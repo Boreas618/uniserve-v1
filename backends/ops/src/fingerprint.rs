@@ -19,13 +19,14 @@
 //! of the same contents. A model loaded again computes its writable tables (rotary frequencies,
 //! routing maps) at addresses of its own; where a table's bytes equal the serving model's, a
 //! launch reading it fingerprints as the serving model's launch does, and a graph captured over
-//! the serving table keeps computing what the new model computes. Such a graph holds the owner of
-//! every range its launches read ([`crate::Context::take_referenced`]), so the serving table
-//! outlives the model that loaded it for as long as a graph addresses it.
+//! the serving table keeps computing what the new model computes. Such a graph holds the lease of
+//! every range its launches read (`platform::Lease`, `crate::context::hold`), so the serving
+//! table outlives the model that loaded it for as long as a graph addresses it.
 
-use std::any::Any;
 use std::collections::BTreeMap;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+use std::sync::{LazyLock, Mutex, PoisonError};
+
+use platform::{Lease, WeakLease};
 
 /// What a fingerprint word starts from: a word no fold reaches from zero inputs.
 pub(crate) const SEED: u64 = 0xcbf2_9ce4_8422_2325;
@@ -49,55 +50,50 @@ pub(crate) fn fold_text(print: u64, text: &str) -> u64 {
     print
 }
 
-/// What keeps a range's memory alive.
-pub type Owner = Arc<dyn Any + Send + Sync>;
-
 /// A range stated equal to an earlier one.
 struct Range {
     /// One past the range's last byte.
     end: u64,
     /// The address its first byte folds as.
     canonical: u64,
-    /// What keeps the range's memory: once it is gone, the addresses may hold anything else.
-    owner: Weak<dyn Any + Send + Sync>,
+    /// The owner of the range's memory, not kept: once it is gone, the addresses may hold
+    /// anything else.
+    owner: WeakLease,
 }
 
 /// Every range stated, by its first address.
 static RANGES: LazyLock<Mutex<BTreeMap<u64, Range>>> = LazyLock::new(Mutex::default);
 
-/// States the `bytes` bytes at `base`, which `owner` keeps, as folding like the range at
-/// `canonical` (`base` itself for a range equal to no earlier one), for as long as `owner` lives.
-/// A range stated over addresses an earlier range whose owner is gone held replaces it.
-pub fn equate(base: u64, bytes: u64, canonical: u64, owner: &Owner) {
+/// States the range `lease` lends as folding like the range at `canonical` (its own address for
+/// a range equal to no earlier one), for as long as the lease's owner lives. A range stated over
+/// addresses an earlier range whose owner is gone held replaces it.
+pub fn equate(lease: &Lease, canonical: u64) {
     let mut ranges = RANGES.lock().unwrap_or_else(PoisonError::into_inner);
-    let end = base.saturating_add(bytes);
+    let end = lease.address().saturating_add(lease.bytes());
 
     // Ranges whose memory was released no longer name any table.
-    ranges.retain(|_, range| range.owner.strong_count() > 0);
+    ranges.retain(|_, range| range.owner.alive());
     ranges.insert(
-        base,
+        lease.address(),
         Range {
             end,
             canonical,
-            owner: Arc::downgrade(owner),
+            owner: lease.downgrade(),
         },
     );
 }
 
 /// The address `address` folds as: the same offset of the earliest equal range when it lies in a
-/// range [`equate`] stated, with that range's owner; `address` itself and no owner otherwise.
-pub fn canonical(address: u64) -> (u64, Option<Owner>) {
+/// range [`equate`] stated whose owner lives; `address` itself otherwise.
+pub fn canonical(address: u64) -> u64 {
     let ranges = RANGES.lock().unwrap_or_else(PoisonError::into_inner);
     let Some((base, range)) = ranges.range(..=address).next_back() else {
-        return (address, None);
+        return address;
     };
-    if address >= range.end {
-        return (address, None);
+    if address >= range.end || !range.owner.alive() {
+        return address;
     }
-    match range.owner.upgrade() {
-        Some(owner) => (range.canonical + (address - base), Some(owner)),
-        None => (address, None),
-    }
+    range.canonical + (address - base)
 }
 
 #[cfg(test)]
@@ -108,18 +104,18 @@ mod tests {
     /// address at the same offset while the range's owner lives, and as itself once it is gone.
     #[test]
     fn an_equal_range_folds_as_the_earlier_one_while_its_owner_lives() {
-        let owner: Owner = Arc::new(());
-        equate(0x7000_0000, 256, 0x5000_0000, &owner);
+        let owner = std::sync::Arc::new(());
+        let range = platform::DeviceRange::new(platform::DevicePtr::from_address(0x7000_0000), 256);
+        // SAFETY: nothing reads the range; the test folds its addresses alone.
+        let lease = unsafe { Lease::new(std::sync::Arc::clone(&owner), range) };
+        equate(&lease, 0x5000_0000);
 
-        assert_eq!(canonical(0x7000_0010).0, 0x5000_0010);
-        assert!(canonical(0x7000_0010).1.is_some());
+        assert_eq!(canonical(0x7000_0010), 0x5000_0010);
         // One past the range's end is no table's.
-        assert_eq!(canonical(0x7000_0100).0, 0x7000_0100);
-        assert!(canonical(0x7000_0100).1.is_none());
+        assert_eq!(canonical(0x7000_0100), 0x7000_0100);
 
-        drop(owner);
-        assert_eq!(canonical(0x7000_0010).0, 0x7000_0010);
-        assert!(canonical(0x7000_0010).1.is_none());
+        drop((owner, lease));
+        assert_eq!(canonical(0x7000_0010), 0x7000_0010);
     }
 
     /// The fold depends on the order of its words.

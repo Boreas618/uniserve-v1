@@ -184,12 +184,10 @@ impl Member {
         }
 
         // A profile run computes over regions of the transport's extents and no memory.
-        let meta = ops::meta();
         let mut regions = Vec::with_capacity(5);
         for (dtype, extents) in shape.regions() {
             let dims: Vec<usize> = extents.iter().map(|&extent| extent as usize).collect();
-            // SAFETY: a tensor over the meta device has no memory: its address is never read.
-            regions.push(unsafe { ops::external(0, dims, dtype, &meta) }?);
+            regions.push(ops::meta_at(0, dims, dtype)?);
         }
 
         let link = Box::new(ops::moe::exchange::HostGroup {
@@ -254,16 +252,13 @@ impl Member {
             views.live,
         ];
         for (region, view) in self.regions.iter_mut().zip(lent) {
-            // SAFETY: the region is the transport's own memory, laid out with these extents,
-            // which the package keeps for as long as the transport this member holds.
-            *region = unsafe {
-                ops::external(
-                    view.ptr.address(),
-                    view.shape().clone(),
-                    view.dtype,
-                    &device,
-                )
-            }?;
+            let lease = view.lease().ok_or(Error::Invariant(
+                "a transport's view carries no lease of its memory".into(),
+            ))?;
+            // SAFETY: the region is the transport's own memory, laid out with these extents and
+            // leased from it, so the transport's release waits for every tensor and graph over
+            // it; the exchange's kernels write it in stream order.
+            *region = unsafe { ops::external(lease, view.shape().clone(), view.dtype, &device) }?;
         }
 
         self.transport = Some(transport);
@@ -297,6 +292,11 @@ impl Member {
     /// [`Error::Invalid`] with the package's refusal; the transport's memory is then left to
     /// the process's exit.
     pub(crate) fn release(mut self) -> Result<()> {
+        // The member's own tensors over the transport's memory hold its leases: they go first,
+        // so the transport's release finds none but those of graphs still to be returned.
+        for region in &mut self.regions {
+            *region = ops::meta_at(0, region.dims().to_vec(), region.dtype())?;
+        }
         match self.transport.take() {
             Some(transport) => transport.release().map_err(|error| {
                 Error::Invalid(format!("releasing the expert transport: {error}"))

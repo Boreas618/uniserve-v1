@@ -29,7 +29,6 @@ use tensor::{DType, Tensor};
 use super::layout::CacheLayout;
 use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
-use crate::memory::lend;
 use crate::memory::tables::Change;
 
 /// A table entry that names no page (`evoserve` kernels read `u32::MAX` as none).
@@ -222,8 +221,7 @@ impl PageTables {
             // them for as long as a tensor over them is in use; only `apply` writes it, in stream
             // order.
             Some(storage) => unsafe { storage.external(offset, shape, DType::U32) },
-            // SAFETY: a meta tensor has no data and its address is never read.
-            None => unsafe { lend(0, shape, DType::U32, None) },
+            None => Ok(ops::meta_at(0, shape, DType::U32)?),
         }
     }
 

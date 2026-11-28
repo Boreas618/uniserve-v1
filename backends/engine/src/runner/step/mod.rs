@@ -1581,7 +1581,7 @@ impl StepRunner {
             false => None,
         };
         Ok(LentState {
-            arena: state.arena,
+            arena: state.arena.clone(),
             pages: live.clone(),
             checkpoints: checkpoints.clone(),
             checkpoint_pages: checkpoint_pages.clone(),

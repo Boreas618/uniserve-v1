@@ -232,7 +232,7 @@ pub(crate) struct Reshape {
     /// loaded or released, or opened in another deployment module; `None` for shapes of the
     /// serving model.
     pub(crate) model: Option<crate::runner::model::Model>,
-    pub(crate) regions: Vec<(Option<platform::DeviceRange>, u64)>,
+    pub(crate) regions: Vec<(Option<platform::Lease>, u64)>,
     /// Whether every bucket of the runners the options shape nothing of is captured again as
     /// well: CUPTI samples the graphs' program counters otherwise than for the serving ones.
     pub(crate) recapture: bool,
@@ -1187,15 +1187,6 @@ impl Worker {
     /// before the generation serves whole; `None` before its preparation began here.
     pub(crate) fn order(&self, number: u64) -> Option<(Vec<Key>, usize)> {
         self.readiness.order(number)
-    }
-
-    /// A submission that completes once generation `number`'s update ended on this worker: its
-    /// commit or rollback was taken, so no graph of the generation it kept serves any longer. It
-    /// completes at once when the worker began no preparation of the generation. A process that
-    /// does not order the workers' commit or rollback (a peer's, whose ranks the scheduler node
-    /// commits) waits for it before it gives back what the kept generation read.
-    pub(crate) fn ended(&self, number: u64) -> Submission {
-        self.readiness.ended(number)
     }
 
     /// Submits the switch of `keys`, buckets whose result is installed for the prepared

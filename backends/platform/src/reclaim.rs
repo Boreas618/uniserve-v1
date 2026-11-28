@@ -12,10 +12,13 @@
 //!   mode would invalidate the capture. The reclaimer thread runs in relaxed
 //!   capture mode, so its calls never interact with other threads' captures.
 //!
-//! The reclaimer does not order releases after device work. Owners guarantee
-//! that no queued or replayable device work still addresses storage when they
-//! drop its last reference (the worker retires storage by events and drains
-//! its streams before shutdown).
+//! A release runs in the order it was queued, and orders itself after device
+//! work only when it waits for it: a captured graph's recording, once dropped,
+//! queues the return of its leases behind a wait for the point recorded after
+//! its last replay on each stream (`ops`), so storage that a lease of it keeps
+//! ([`crate::Lease`]) is released only after every graph over it ended. Other
+//! storage's owners guarantee that no queued device work still addresses it
+//! when they drop its last reference.
 //!
 //! [`flush`] waits for every release queued so far and reports failures; the
 //! worker calls it last during shutdown.

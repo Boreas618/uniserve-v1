@@ -517,7 +517,12 @@ impl HostLayers {
             copies.push(runs);
         }
 
-        let stack = ops::offload::Stack::new(self.slots.address(), self.plan.extent, copies)?;
+        // The stack holds the leases of its slots' range and of the host storage its copies read,
+        // which a capture whose segments copy layers keeps for its graph.
+        let held = std::iter::once(self.slots.lease())
+            .chain(state.storages.iter().map(Storage::lease))
+            .collect();
+        let stack = ops::offload::Stack::new(self.slots.address(), self.plan.extent, copies, held)?;
         // Installing over the stack's base replaces the stack installed before, whose host
         // storage the caller keeps until this returns.
         state.installed = Some(ops::offload::install(stack));
@@ -557,7 +562,7 @@ impl HostLayers {
 
         let address = self.slots.address() + place.layer as u64 * self.plan.extent + place.offset;
         Ok(ops::retained(
-            address,
+            &self.slots.lease().narrow(address, length)?,
             shape.clone(),
             key.dtype,
             &ops::cuda(self.device.0 as usize),

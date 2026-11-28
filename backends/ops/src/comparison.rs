@@ -32,7 +32,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use platform::{Buffer, DevicePtr, Event, EventFlags, PinnedBuffer, Stream};
+use platform::{DevicePtr, Event, EventFlags, Lease, PinnedBuffer, Stream};
 use tensor::DType;
 
 use crate::Operand;
@@ -188,8 +188,9 @@ impl Tally {
 /// are carved from, and the functions, the tolerance and the results of the diagnostic forward in
 /// progress.
 pub struct Comparison {
-    /// The region's memory, of the sandbox rank's scratch pool.
-    region: Buffer,
+    /// The lease of the region's memory, of the sandbox rank's scratch pool: every shadow output
+    /// and differences view lent from it carries it.
+    region: Lease,
     /// The first byte of the region not carved for the call in progress.
     cursor: u64,
     /// Each tensor the call in progress writes, the shadow output the candidate writes in its
@@ -223,7 +224,7 @@ impl Comparison {
     /// A comparison over `region`, device memory of the sandbox rank's scratch pool sized by the
     /// most one call of the runner's forwards writes ([`bytes`]), comparing nothing until a
     /// diagnostic forward begins ([`Comparison::begin`]).
-    pub fn new(region: Buffer) -> Self {
+    pub fn new(region: Lease) -> Self {
         Self {
             region,
             cursor: 0,
@@ -241,7 +242,7 @@ impl Comparison {
 
     /// The number of bytes the region holds.
     pub fn capacity(&self) -> u64 {
-        self.region.len() as u64
+        self.region.bytes()
     }
 
     /// Begins a diagnostic forward that compares every call at the paths `changed` or below them,
@@ -314,10 +315,10 @@ impl Comparison {
         let mut copies = Vec::with_capacity(written.len());
         for (index, real) in written.iter().enumerate() {
             let (start, bytes) = self.carve(real)?;
-            let address = DevicePtr::from_address(self.region.address() + start);
-            copies.push((address, real.ptr, bytes));
+            let shadow = self.region.slice(start, bytes)?;
+            copies.push((shadow.ptr(), real.ptr(), bytes));
             let result = results.get(index).copied().unwrap_or(true);
-            self.outputs.push((real.clone(), real.at(address), result));
+            self.outputs.push((real.clone(), real.at(&shadow)?, result));
         }
         for (output, real, bytes) in copies {
             copy(stream, output, real, bytes)?;
@@ -358,7 +359,7 @@ impl Comparison {
             return Ok(());
         }
         for (left, (_, output, _)) in written.iter().zip(&self.outputs) {
-            if left.ptr == output.ptr {
+            if left.ptr() == output.ptr() {
                 continue;
             }
             let bytes = output.byte_len()?;
@@ -370,7 +371,7 @@ impl Comparison {
                 self.tally.record_refusal(refused(reason));
                 return Ok(());
             }
-            copy(stream, output.ptr, left.ptr, bytes)?;
+            copy(stream, output.ptr(), left.ptr(), bytes)?;
         }
         Ok(())
     }
@@ -446,7 +447,9 @@ impl Comparison {
             self.read_pending(stream)?;
         }
         let first = self.pending_pairs;
-        let differences = DevicePtr::from_address(self.region.address() + DIFFERENCE_BYTES * first);
+        let differences = self
+            .region
+            .slice(DIFFERENCE_BYTES * first, DIFFERENCE_BYTES * count)?;
 
         let (Some(kept), Some(judge)) = (self.kept.clone(), self.judge.clone()) else {
             return Err(Error::NoContext {
@@ -551,7 +554,7 @@ struct Measured {
     /// The first pair's place in the region's differences area, and the area's `[pairs, 2]` FP32
     /// the pairs' differences are written to from there.
     first: u64,
-    differences: DevicePtr,
+    differences: Lease,
     /// The generation the `difference` launches compute under: the serving side's.
     kept: Arc<crate::Generation>,
     /// The packages whose `difference` kernel computes them: the serving side's.
@@ -613,13 +616,13 @@ pub fn compare(
             .enumerate()
             .filter(|(_, (real, _))| real.numel() > 0)
             .try_for_each(|(pair, (real, output))| {
-                let out = DevicePtr::from_address(
-                    measured.differences.address() + DIFFERENCE_BYTES * pair as u64,
-                );
+                let out = measured
+                    .differences
+                    .slice(DIFFERENCE_BYTES * pair as u64, DIFFERENCE_BYTES)?;
                 crate::call::<crate::difference::Difference>(crate::difference::Args {
                     reference: real.clone(),
                     candidate: output.clone(),
-                    out: Operand::new(out, DType::F32, &[2]),
+                    out: Operand::leased(&out, DType::F32, &[2])?,
                 })
             });
         context.state().kernels = paired;
@@ -688,10 +691,10 @@ pub fn profile_difference(
     let _guard = context.enter();
     let _entered = crate::kernel::enter(packages);
 
-    let out = Operand::new(DevicePtr::from_address(0), DType::F32, &[2]);
+    let out = Operand::meta(DevicePtr::from_address(0), DType::F32, &[2]);
     for &(dtype, rank) in layouts {
         let operand = if rank <= 1 {
-            Operand::new(DevicePtr::from_address(0), dtype, &[2])
+            Operand::meta(DevicePtr::from_address(0), dtype, &[2])
         } else {
             // Non-contiguous strides (`3^i * 2`) prevent `merge` from collapsing axes so the
             // exact rank-`rank` traversal specialization is compiled.
@@ -702,7 +705,7 @@ pub fn profile_difference(
                 *slot = stride;
                 stride = stride.saturating_mul(3);
             }
-            Operand::with_strides(DevicePtr::from_address(0), dtype, &dims, &strides)
+            Operand::meta_strided(DevicePtr::from_address(0), dtype, &dims, &strides)
         };
         let _ = crate::call::<crate::difference::Difference>(crate::difference::Args {
             reference: operand.clone(),
@@ -885,8 +888,8 @@ mod tests {
     /// takes nothing.
     #[test]
     fn a_calls_outputs_take_each_tensor_from_an_alignment_boundary() {
-        let output = Operand::new(DevicePtr::from_address(0x1000), DType::BF16, &[3, 50]);
-        let state = Operand::new(DevicePtr::from_address(0x8000), DType::I32, &[129]);
+        let output = Operand::meta(DevicePtr::from_address(0x1000), DType::BF16, &[3, 50]);
+        let state = Operand::meta(DevicePtr::from_address(0x8000), DType::I32, &[129]);
 
         assert_eq!(bytes([&output]), DIFFERENCES_AREA + 300);
         assert_eq!(
@@ -901,7 +904,7 @@ mod tests {
     #[test]
     fn a_clobbered_input_is_no_part_of_a_calls_result() {
         let at =
-            |address: u64| Operand::new(DevicePtr::from_address(address), DType::BF16, &[4, 8]);
+            |address: u64| Operand::meta(DevicePtr::from_address(address), DType::BF16, &[4, 8]);
         let (x, residual, out) = (at(0x1000), at(0x2000), at(0x3000));
         let lent = [
             (x.clone(), at(0x10_000), false),
@@ -912,7 +915,7 @@ mod tests {
         let pairs = super::result_pairs(&[x, residual.clone(), out.clone()], &lent);
         let addresses: Vec<(u64, u64)> = pairs
             .iter()
-            .map(|(real, shadow)| (real.ptr.address(), shadow.ptr.address()))
+            .map(|(real, shadow)| (real.ptr().address(), shadow.ptr().address()))
             .collect();
         assert_eq!(addresses, [(0x2000, 0x11_000), (0x3000, 0x12_000)]);
     }

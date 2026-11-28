@@ -103,8 +103,8 @@ fn page_copies(
     let bytes = snapshot.dims().get(1).copied().unwrap_or(0) as u64 * element;
     let mut copies = platform::CopyBatch::new(platform::SourceOrder::Stream);
     for (row, &page) in pages.iter().enumerate() {
-        let state = base.ptr.address() + page;
-        let kept = rows.ptr.address() + row as u64 * bytes;
+        let state = base.ptr().address() + page;
+        let kept = rows.ptr().address() + row as u64 * bytes;
         let (destination, source) = if keep { (kept, state) } else { (state, kept) };
         copies.push(destination, source, bytes as usize);
     }
@@ -164,7 +164,7 @@ fn active_plane_slots(
         unsafe {
             platform::memcpy_async(
                 host.as_mut_ptr() as u64,
-                operand.ptr.address(),
+                operand.ptr().address(),
                 count * std::mem::size_of::<u32>(),
                 stream,
             )
@@ -209,11 +209,11 @@ fn gather_plane_rows(
     let row_bytes = row_elems * width;
     let src = ops::operand(plane)
         .map_err(|error| error.to_string())?
-        .ptr
+        .ptr()
         .address();
     let dst = ops::operand(&snapshot)
         .map_err(|error| error.to_string())?
-        .ptr
+        .ptr()
         .address();
     for (i, &slot) in slots.iter().enumerate() {
         // SAFETY: `slot < total_rows` was verified by `active_plane_slots`.
@@ -246,11 +246,11 @@ fn scatter_plane_rows(
     let row_bytes = row_elems * width;
     let dst = ops::operand(plane)
         .map_err(|error| error.to_string())?
-        .ptr
+        .ptr()
         .address();
     let src = ops::operand(snapshot)
         .map_err(|error| error.to_string())?
-        .ptr
+        .ptr()
         .address();
     for (i, &slot) in slots.iter().enumerate() {
         // SAFETY: `slot < total_rows` and `snapshot` holds `slots.len()` contiguous rows.
@@ -1106,7 +1106,7 @@ impl TensorHost {
         // The transport returns what its own region holds: sums computed anywhere else would
         // leave the peers reading another step's.
         let sums = self.resolve_tensor(handles, sums)?;
-        if operand(&sums)?.ptr != operand(&exchange.combined)?.ptr {
+        if operand(&sums)?.ptr() != operand(&exchange.combined)?.ptr() {
             return Err(
                 "combine: the sums are not the region the dispatch lent the experts".to_owned(),
             );
@@ -1363,18 +1363,30 @@ impl TensorHost {
         };
 
         let device = match ops::compute::device() {
-            Ok(Some(id)) => ops::cuda(id.0 as usize),
-            _ => ops::meta(),
+            Ok(Some(id)) => Some(ops::cuda(id.0 as usize)),
+            _ => None,
         };
-        let lend = |address: u64, bytes: usize| {
-            ops::retained(address, bytes, DType::U8, &device)
-                .map_err(|error| format!("lending axis {axis:?}'s multicast memory: {error}"))
+        // Each tensor holds the lease of its range, which the communicator's destruction waits
+        // for; a meta context lends meta tensors at the same addresses.
+        let lend = |lease: &platform::Lease, address: u64, bytes: usize| {
+            let lent = match &device {
+                Some(device) => lease
+                    .narrow(address, bytes as u64)
+                    .map_err(ops::Error::from)
+                    .and_then(|lease| ops::retained(&lease, bytes, DType::U8, device)),
+                None => ops::meta_at(address, bytes, DType::U8),
+            };
+            lent.map_err(|error| format!("lending axis {axis:?}'s multicast memory: {error}"))
         };
         let tensors = [
-            lend(window.unicast, window.bytes)?,
-            lend(window.multicast, window.bytes)?,
-            lend(window.peers, window.ranks * window.bytes)?,
-            lend(window.local, window.local_bytes)?,
+            lend(&window.peers_lease, window.unicast, window.bytes)?,
+            lend(&window.multicast_lease, window.multicast, window.bytes)?,
+            lend(
+                &window.peers_lease,
+                window.peers,
+                window.ranks * window.bytes,
+            )?,
+            lend(&window.local_lease, window.local, window.local_bytes)?,
         ];
         let lent = tensors
             .into_iter()
@@ -1475,13 +1487,12 @@ impl TensorHost {
 
         for (index, handle, tensor) in to_bind {
             let output = &outputs[index];
-            let lent = ops::retained(
-                output.ptr.address(),
-                tensor.dims(),
-                tensor.dtype(),
-                tensor.device(),
-            )
-            .map_err(|error| error.to_string())?;
+            // The shadow output is leased from the comparison's region, which the tensor holds.
+            let lease = output.lease().ok_or_else(|| {
+                "a shadow output of a comparison carries no lease of its region".to_owned()
+            })?;
+            let lent = ops::retained(lease, tensor.dims(), tensor.dtype(), tensor.device())
+                .map_err(|error| error.to_string())?;
             handles
                 .replace_object(handle, ObjectEntry::Payload(Box::new(Slot::Bound(lent))))
                 .map_err(|fault| fault.to_string())?;

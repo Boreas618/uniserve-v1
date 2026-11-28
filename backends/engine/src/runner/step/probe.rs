@@ -90,7 +90,7 @@ impl StepRunner {
         }
         let operand = ops::operand(future)?;
         let stride = future.stride().first().copied().unwrap_or(width) as u64;
-        let address = operand.ptr.address() + u64::from(row) * stride * 4;
+        let address = operand.ptr().address() + u64::from(row) * stride * 4;
 
         // SAFETY: `futures` outlives the stream's synchronization below, and `address` is the
         // first element of the slot's row of the future table, `[slots + 1, width]` U32 on the
@@ -123,7 +123,7 @@ impl StepRunner {
         let width = future.dims().get(1).copied().unwrap_or(1);
         let operand = ops::operand(future)?;
         let stride = future.stride().first().copied().unwrap_or(width) as u64;
-        let address = operand.ptr.address() + u64::from(row) * stride * 4;
+        let address = operand.ptr().address() + u64::from(row) * stride * 4;
         let mut words = vec![0_u32; width];
 
         // SAFETY: `words` outlives the stream's synchronization below, and `address` is the
@@ -237,7 +237,7 @@ impl StepRunner {
         &self,
         model: &Arc<crate::package::PackageModel>,
         kernels: Arc<ops::Generation>,
-        (region, values): (Option<platform::DeviceRange>, u64),
+        (region, values): (Option<platform::Lease>, u64),
         profiles: &Profiles,
     ) -> Result<Box<Self>> {
         let graphs = self

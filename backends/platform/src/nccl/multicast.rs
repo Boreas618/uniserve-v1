@@ -15,8 +15,8 @@ use super::UniqueId;
 use crate::driver::{CuResult, Driver, driver, in_context, reserve_addresses};
 use crate::sys::cuda as sys;
 use crate::{
-    DeviceAllocation, DeviceAttribute, DeviceId, Error, PrimaryContext, Result, Stream, lock,
-    memset_d8, reclaim,
+    DeviceAllocation, DeviceAttribute, DeviceId, DevicePtr, DeviceRange, Error, Lease, Lender,
+    PrimaryContext, Result, Stream, lock, memset_d8, reclaim,
 };
 
 /// Upper bound a rank waits for peers in [`MulticastRank::rendezvous`] before
@@ -498,6 +498,9 @@ pub(super) struct MulticastRank {
     rank: usize,
     /// The rank's own zeroed memory lent beside the multicast window.
     local: DeviceAllocation,
+    /// What the window's ranges are leased from ([`MulticastRank::window`]): the communicator's
+    /// destruction waits for and refuses while a lease of them is held.
+    pub(super) lender: Lender,
 }
 
 /// The multicast memory a communicator lends the kernels that meet its ranks through it: one
@@ -511,7 +514,10 @@ pub(super) struct MulticastRank {
 /// straight into the rank that reduces it. The memory lives as long as the communicator and the
 /// base never reads or resets it: the kernels own how they divide it and the protocol of their
 /// barriers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// Each range comes with its lease, which a tensor lent over it and a graph captured over that
+/// tensor hold; the communicator is destroyed only once none is held.
+#[derive(Clone, Debug)]
 pub struct MulticastWindow {
     /// This rank's own memory bound to the object: `peers + rank * bytes`.
     pub unicast: u64,
@@ -528,6 +534,12 @@ pub struct MulticastWindow {
     pub local: u64,
     /// The bytes of `local`.
     pub local_bytes: usize,
+    /// The lease of `multicast`'s `bytes`.
+    pub multicast_lease: Lease,
+    /// The lease of `peers`' `ranks * bytes`, `unicast`'s among them.
+    pub peers_lease: Lease,
+    /// The lease of `local`'s `local_bytes`.
+    pub local_lease: Lease,
 }
 
 // SAFETY: every field is `Send`; `Communicator` enforces single-thread use.
@@ -573,23 +585,41 @@ impl MulticastRank {
         }
         stream.synchronize()?;
 
-        Ok(Self { group, rank, local })
+        Ok(Self {
+            group,
+            rank,
+            local,
+            lender: Lender::new(),
+        })
     }
 
     /// The multicast memory this rank lends ([`MulticastWindow`]).
     pub(super) fn window(&self) -> MulticastWindow {
         let region = &self.group.region;
         let slice = &region.slices[self.rank];
+        let ranks = region.slices.len();
+        let lease = |address: u64, bytes: usize| {
+            // SAFETY: the ranges are the group's mappings and this rank's allocation, which live
+            // as long as the communicator; its destruction asks the lender first
+            // (`Communicator::destroy`).
+            unsafe {
+                self.lender
+                    .lease(DeviceRange::new(DevicePtr::from_address(address), bytes))
+            }
+        };
         MulticastWindow {
             unicast: slice.uc_addr,
             multicast: slice.mc_addr,
             peers: region.team,
-            ranks: region.slices.len(),
+            ranks,
             // The mapped extent, `LENT_BYTES` rounded up to the allocation granularity: the
             // stride of `peers`.
             bytes: region.bytes,
             local: self.local.address(),
             local_bytes: LOCAL_BYTES,
+            multicast_lease: lease(slice.mc_addr, region.bytes),
+            peers_lease: lease(region.team, ranks * region.bytes),
+            local_lease: lease(self.local.address(), LOCAL_BYTES),
         }
     }
 }

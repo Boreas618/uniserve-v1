@@ -465,10 +465,6 @@ pub(crate) struct WeightBinding {
     /// The models a kernel generation of other drafts loaded on the ranks, until its commit or
     /// its release ([`models`]).
     models: Mutex<Option<models::Drafting>>,
-    /// The weights the commit of a kernel generation replaced on this peer's process, by the
-    /// generation, each rank's store with the weights only the replaced model read: they stay
-    /// retained until a later generation's preparation ([`Self::adopt_models`]).
-    replaced: Mutex<Vec<(u64, models::Replaced)>>,
     experts: Mutex<Option<Experts>>,
     /// Signalled when copies that ran leave [`Experts::Copying`], which an abort waits on: the
     /// copies own their storage until they end.
@@ -791,7 +787,6 @@ impl WeightBinding {
             remotes,
             target: Mutex::new(target),
             models: Mutex::new(None),
-            replaced: Mutex::new(Vec::new()),
             experts: Mutex::new(None),
             experts_copied: Condvar::new(),
             adapters: Mutex::new(BTreeMap::new()),
@@ -1542,7 +1537,7 @@ impl WeightBinding {
         runner: crate::runner::RunnerId,
         generation: u64,
         bytes: u64,
-    ) -> Result<platform::DeviceRange> {
+    ) -> Result<platform::Lease> {
         let rank = self
             .ranks
             .iter()
@@ -1568,43 +1563,6 @@ impl WeightBinding {
     /// The first pool's refusal; every rank's are given back all the same.
     pub(crate) fn commit_regions(&self, generation: u64) -> Result<()> {
         self.each_pool(|pool| pool.commit_regions(generation))
-    }
-
-    /// Kernel generation `generation` committed on this peer's process, whose ranks the
-    /// scheduler node commits: the regions it mapped become their runners'
-    /// (`GraphPool::adopt_regions`) and its models serve ([`Self::adopt_models`]), and what they
-    /// replaced stays mapped and retained. The ranks replay the kept generation's graphs for the
-    /// buckets still held until the scheduler node's commit reaches them, which nothing orders
-    /// before this; a later generation's preparation gives it back once every rank ended the
-    /// update ([`Self::held_before`], [`Self::release_regions_before`],
-    /// [`Self::release_models_before`]).
-    pub(crate) fn commit_on_peer(&self, generation: u64) {
-        for rank in &self.ranks {
-            let graphs = Arc::clone(&lock(rank).graphs);
-            lock(&graphs).adopt_regions(generation);
-        }
-        self.adopt_models(generation);
-    }
-
-    /// The kernel generations before `generation` whose regions or models the binding still
-    /// holds for this process's ranks: those a peer's process kept past their rollback or commit
-    /// ([`Self::release_regions_before`], [`Self::release_models_before`]).
-    pub(crate) fn held_before(&self, generation: u64) -> BTreeSet<u64> {
-        let mut held: BTreeSet<u64> = lock(&self.replaced)
-            .iter()
-            .map(|(number, _)| *number)
-            .collect();
-        held.extend(
-            lock(&self.models)
-                .as_ref()
-                .map(models::Drafting::generation),
-        );
-        for rank in &self.ranks {
-            let graphs = Arc::clone(&lock(rank).graphs);
-            held.extend(lock(&graphs).generations());
-        }
-        held.retain(|number| *number < generation);
-        held
     }
 
     /// Gives back every region kernel generation `generation` mapped on this process's ranks

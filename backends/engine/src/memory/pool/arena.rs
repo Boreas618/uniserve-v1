@@ -33,7 +33,7 @@
 
 use std::sync::Arc;
 
-use platform::{DeviceId, Stream, memset_d8};
+use platform::{DeviceId, Lease, Stream, memset_d8};
 use tensor::{DType, Tensor};
 
 use super::segments::{self, PlaneSegment};
@@ -42,7 +42,6 @@ use crate::memory::allocation::Storage;
 use crate::memory::exclusive::{
     CachePlaneRun, CacheSegment, ExclusiveConfig, ExclusiveStorage, SegmentPart, SegmentedConfig,
 };
-use crate::memory::lend;
 
 /// The name the arena's storage is retained under at the Storage Server, within the rank's scope.
 pub(crate) const ARENA: &str = "arena";
@@ -328,6 +327,7 @@ impl Arena {
             offset: 0,
             bytes: self.bytes(),
             device: self.device_id(),
+            lease: self.device.as_ref().map(|device| device.storage.lease()),
         }
     }
 
@@ -651,6 +651,12 @@ pub(crate) struct Spare {
 }
 
 impl Spare {
+    /// Whether storage is mapped for the spare: `false` for one of an arena of no device or
+    /// measured over meta tensors.
+    pub(crate) fn mapped(&self) -> bool {
+        self.storage.is_some()
+    }
+
     /// The byte of the arena the spare's storage starts at.
     pub(crate) fn offset(&self) -> u64 {
         self.offset
@@ -690,8 +696,13 @@ impl std::fmt::Debug for Spare {
 }
 
 /// The range of device addresses an arena's pages lie in, as a forward is lent it: the views a
-/// kernel reads and writes pages through are tensors over it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// kernel reads and writes pages through are tensors over it, each holding the view's lease.
+///
+/// The lease keeps the arena's reservation, and for a shape whose step pages lie in a spare
+/// segment, that segment ([`Spare`]): a graph captured over the view addresses the arena's base,
+/// and keeps them mapped while it can replay. The pages a kernel reaches through a device
+/// table's index inside them are the buffer pool's to give out and take back.
+#[derive(Clone, Debug)]
 pub struct View {
     /// The address of the arena's first byte; `0` for an arena of no device, whose tensors are
     /// meta tensors and whose addresses are never read.
@@ -701,6 +712,8 @@ pub struct View {
     /// The bytes it spans.
     bytes: u64,
     device: Option<DeviceId>,
+    /// The lease of the memory the view spans; `None` for an arena of no device.
+    lease: Option<Lease>,
 }
 
 impl View {
@@ -715,7 +728,7 @@ impl View {
     }
 
     /// The view of the `bytes` from byte `offset` of this one, which addresses its pages from
-    /// that byte.
+    /// that byte, under the same lease.
     pub(crate) fn range(&self, offset: u64, bytes: u64) -> Self {
         Self {
             address: match self.device {
@@ -725,7 +738,56 @@ impl View {
             offset: self.offset + offset,
             bytes: bytes.min(self.bytes.saturating_sub(offset)),
             device: self.device,
+            lease: self.lease.clone(),
         }
+    }
+
+    /// This view under `lease`, which covers it: a shape's view through step pages in a spare
+    /// segment, leased from the spare so the segment stays mapped while a graph over the view
+    /// can replay.
+    pub(crate) fn leased(self, lease: Lease) -> Self {
+        Self {
+            lease: Some(lease),
+            ..self
+        }
+    }
+
+    /// The tensor of `shape` elements of `dtype` at `address`, `strides` elements apart, over
+    /// the view's memory: a tensor of the view's device holding the lease narrowed to the bytes
+    /// it spans, or a meta tensor for an arena of no device.
+    fn tensor(
+        &self,
+        address: u64,
+        shape: &[usize],
+        strides: &[usize],
+        dtype: DType,
+    ) -> Result<Tensor> {
+        let (Some(device), Some(lease)) = (self.device, &self.lease) else {
+            return Ok(ops::meta_strided_at(address, shape, strides, dtype)?);
+        };
+        let size = ops::abi::bytes(dtype).unwrap_or(1);
+        let last: usize = shape
+            .iter()
+            .zip(strides)
+            .map(|(&extent, &stride)| extent.saturating_sub(1) * stride)
+            .sum();
+        let span = if shape.iter().product::<usize>() == 0 {
+            0
+        } else {
+            (last as u64 + 1) * size
+        };
+        let window = lease.narrow(address, span)?;
+        // SAFETY: the view lies inside the arena's memory, which the window's lease keeps
+        // mapped; what writes its pages is ordered by the buffer pool's stamps.
+        Ok(unsafe {
+            ops::external_strided(
+                &window,
+                shape,
+                strides,
+                dtype,
+                &ops::cuda(device.0 as usize),
+            )
+        }?)
     }
 
     /// The arena as `dtype` elements, `[bytes / size]`: what a recurrent kernel addresses by the
@@ -744,10 +806,7 @@ impl View {
                 ))
             })?;
         let elements = (self.bytes / size) as usize;
-
-        // SAFETY: the view spans the arena's mapped storage, which its owner keeps mapped while a
-        // tensor over it is in use; meta tensors have no data.
-        unsafe { lend(self.address, [elements].as_slice(), dtype, self.device) }
+        self.tensor(self.address, &[elements], &[1], dtype)
     }
 
     /// `shape` elements of `dtype` from byte `offset`, `strides` elements apart: one field of
@@ -763,17 +822,13 @@ impl View {
         strides: &[usize],
         dtype: DType,
     ) -> Result<Tensor> {
-        let device = match self.device {
-            Some(device) => ops::cuda(device.0 as usize),
-            None => ops::meta(),
-        };
         let address = match self.device {
             Some(_) => self.address + offset,
             None => 0,
         };
-        // SAFETY: as for `typed`: the caller computed the shape from the view's bytes, so the
-        // strides reach no byte past it.
-        Ok(unsafe { ops::external_strided(address, shape, strides, dtype, &device) }?)
+        // The caller computed the shape from the view's bytes, so the strides reach no byte past
+        // it.
+        self.tensor(address, shape, strides, dtype)
     }
 }
 

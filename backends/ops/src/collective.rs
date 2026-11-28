@@ -151,7 +151,7 @@ pub fn along<T>(axis: usize, operation: impl FnOnce() -> T) -> Result<T> {
 /// through it ([`crate::context::Member::multicast`]), the same under every context of a forward:
 /// `None` without one, or outside any context.
 pub fn multicast() -> Option<MulticastWindow> {
-    context::installed()?.state().multicast
+    context::installed()?.state().multicast.clone()
 }
 
 /// Issues `launch`, a kernel that meets the other ranks of the current axis on the device, as
@@ -561,7 +561,7 @@ fn byte_count(operand: &Operand, count: usize, collective: &'static str) -> Resu
 
 /// The `bytes` bytes `operand` starts at, as the communicator takes a buffer.
 fn range(operand: &Operand, bytes: usize) -> DeviceRange {
-    DeviceRange::new(operand.ptr, bytes)
+    DeviceRange::new(operand.ptr(), bytes)
 }
 
 /// The element type NCCL moves `dtype` as, when NCCL has one: the one conversion of an element
@@ -687,11 +687,11 @@ mod tests {
         all_gather, all_reduce, all_to_all, broadcast, expert_exchange, finish, settle, split,
         start_all_to_all, start_gather_rows,
     };
-    use crate::{Context, Error, meta, operand, retained};
+    use crate::{Context, Error, meta_at, operand};
 
     /// A meta buffer of `elements` elements of `dtype`: no context reads its address.
     fn buffer(dtype: DType, elements: usize) -> Tensor {
-        retained(0x4000, elements, dtype, &meta()).unwrap()
+        meta_at(0x4000, elements, dtype).unwrap()
     }
 
     /// Whether `result` is the refusal of a misused collective.
@@ -777,8 +777,8 @@ mod tests {
         // The root ends with its own tensor, every other rank with one of the root's shape.
         let rows = buffer(DType::BF16, 12);
         assert_eq!(
-            operand(&broadcast(&rows, 1).unwrap()).unwrap().ptr,
-            operand(&rows).unwrap().ptr
+            operand(&broadcast(&rows, 1).unwrap()).unwrap().ptr(),
+            operand(&rows).unwrap().ptr()
         );
         let received = broadcast(&rows, 2).unwrap();
         assert_eq!(
@@ -797,7 +797,7 @@ mod tests {
         let _guard = context.enter();
 
         // Two ranks of five rows, sixteen wide.
-        let gathered = retained(0x4000, (10, 16), DType::BF16, &meta()).unwrap();
+        let gathered = meta_at(0x4000, (10, 16), DType::BF16).unwrap();
         let started = start_gather_rows(&gathered, 5, 2, 3).unwrap();
         finish(started).unwrap();
 
@@ -822,7 +822,7 @@ mod tests {
             attention_ranks: 0,
         };
         let tensor = |shape: (usize, usize), dtype| {
-            operand(&retained(0x4000, shape, dtype, &meta()).unwrap()).unwrap()
+            operand(&meta_at(0x4000, shape, dtype).unwrap()).unwrap()
         };
         ExchangeArgs {
             tokens: 4,
@@ -872,7 +872,7 @@ mod tests {
         let _guard = context.enter();
 
         // Every other column of a matrix is not a run of bytes.
-        let columns = retained(0x4000, (4, 8), DType::F32, &meta()).unwrap();
+        let columns = meta_at(0x4000, (4, 8), DType::F32).unwrap();
         let strided = columns.transpose(0, 1).unwrap();
         assert!(misused(all_reduce(&strided)));
 

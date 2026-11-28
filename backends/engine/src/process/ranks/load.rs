@@ -1365,7 +1365,7 @@ pub(crate) fn load_model_weights(
         device.0 as usize,
         stream.clone(),
         Arc::clone(kernels),
-        platform::DeviceRange::new(platform::DevicePtr::from_address(0), 0),
+        platform::Lease::empty(),
     );
     let loaded = {
         let _guard = context.enter();

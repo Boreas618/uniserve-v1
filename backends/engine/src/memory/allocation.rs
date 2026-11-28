@@ -8,13 +8,15 @@
 //!
 //! A forward reads and writes a storage through a tensor: [`Storage::external`] gives the tensor
 //! over a window of a device allocation, which execution lends for the duration of a call
-//! (`ops::external`). The tensor does not keep the allocation alive; its owner does.
+//! (`ops::external`). The tensor holds the storage's lease ([`Storage::lease`]), and so does a
+//! graph captured over it, so the storage is released only once both are gone.
 
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
 
 use platform::{
-    DeviceAllocation, DeviceId, HostRegistration, PeerMapping, Protection, SegmentedMapping,
+    DeviceAllocation, DeviceId, DevicePtr, DeviceRange, HostRegistration, Lease, PeerMapping,
+    Protection, SegmentedMapping,
 };
 use tensor::{DType, Shape, Tensor};
 
@@ -337,6 +339,22 @@ impl Storage {
         }
     }
 
+    /// A lease of the whole allocation, which shares the storage: its memory is unmapped and
+    /// freed only once the last handle and the last lease of it are gone, so a tensor over it, or
+    /// a graph captured over such a tensor, keeps it (`platform::Lease`).
+    ///
+    /// For segmented storage the lease keeps the reservation and the storage's own segments
+    /// mapped until the storage drops; a segment its owner gives back while the storage lives
+    /// ([`Storage::release_segments`]) holds pages a kernel reaches through a device table's
+    /// index, which the buffer pool's rules govern, not a lease.
+    pub(crate) fn lease(self: &Arc<Self>) -> Lease {
+        let range = DeviceRange::new(DevicePtr::from_address(self.address()), self.bytes());
+        // SAFETY: a storage unmaps and frees its memory in its drop, which the shared handle
+        // defers until the lease's last copy is gone; the segments released before are the
+        // index-addressed pages the documentation above excepts.
+        unsafe { Lease::new(Arc::clone(self), range) }
+    }
+
     /// The length of the allocation in bytes.
     pub(crate) fn bytes(&self) -> usize {
         match &self.kind {
@@ -357,14 +375,15 @@ impl Storage {
     /// for host storage, which no kernel addresses, and for an element narrower than a byte,
     /// whose plane is stated as the bytes that hold it.
     ///
+    /// The tensor holds the storage's lease ([`Storage::lease`]).
+    ///
     /// # Safety
     ///
-    /// The caller keeps this storage alive, its window mapped, and the window's bytes unwritten
-    /// by anything but the kernels launched on the tensor, until every tensor over the window
-    /// is dropped and the stream work issued on them, including the replays of a graph captured
-    /// over them, has completed.
+    /// The caller keeps the window's bytes unwritten by anything but the kernels launched on the
+    /// tensor until the stream work issued on it, including the replays of a graph captured over
+    /// it, has completed.
     pub(crate) unsafe fn external(
-        &self,
+        self: &Arc<Self>,
         offset: usize,
         shape: impl Into<Shape>,
         dtype: DType,
@@ -395,16 +414,13 @@ impl Storage {
             ));
         };
 
-        // SAFETY: the window lies inside this allocation, as checked above, and the caller
-        // keeps it valid and unwritten for as long as the tensor's work may read it.
-        let tensor = unsafe {
-            ops::external(
-                self.address() + offset as u64,
-                shape,
-                dtype,
-                &ops::cuda(device.0 as usize),
-            )
-        }?;
+        let bytes = shape.elem_count() as u64 * element;
+        let window = self.lease().narrow(self.address() + offset as u64, bytes)?;
+        // SAFETY: the window lies inside this allocation, as checked above, the tensor holds
+        // its lease, and the caller keeps it unwritten for as long as the tensor's work may read
+        // it.
+        let tensor =
+            unsafe { ops::external(&window, shape, dtype, &ops::cuda(device.0 as usize)) }?;
         Ok(tensor)
     }
 }

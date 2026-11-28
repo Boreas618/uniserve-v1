@@ -1,5 +1,5 @@
-//! The commit of a kernel generation that changed a rank's model, on a peer's process, through
-//! the weight binding over one rank of a GPU at a Storage Server in the test's process.
+//! The commit and the discard of a kernel generation that changed a rank's model, through the
+//! weight binding over one rank of a GPU at a Storage Server in the test's process.
 //!
 //! The case needs a GPU and the engine's helper executable, which runs the server's Transfer
 //! Server: build it beside the test binary first (`cargo build -p engine --bin engine-helper`).
@@ -7,9 +7,11 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 
+use platform::Lease;
+
 use nn::{DType, FileIdentity, Layout, RetainedWeights as _, Source, WeightKey};
 use platform::{DeviceId, Stream};
-use storage::{Claimant, Client, Item, Role, Scope};
+use storage::{Claimant, Client, Role, Scope};
 use tensor::{Shape, Tensor};
 use testkit::StorageServer;
 
@@ -145,7 +147,7 @@ fn device_bytes(tensor: &Tensor, device: DeviceId) -> Vec<u8> {
     unsafe {
         platform::memcpy_async(
             bytes.as_mut_ptr() as u64,
-            operand.ptr.address(),
+            operand.ptr().address(),
             length,
             &stream,
         )
@@ -155,101 +157,134 @@ fn device_bytes(tensor: &Tensor, device: DeviceId) -> Vec<u8> {
     bytes
 }
 
-/// The device bytes of the weights the Storage Server retains on `device`.
-fn retained(client: &StorageClient, device: DeviceId) -> u64 {
-    let (quota, _) = client.usage(device).unwrap();
-    quota.bytes(|reservation| reservation.item == Item::Weights)
+/// One rank's binding over a GPU: the rank's store, which published `shared` and `dropped` for the
+/// model that serves, and `added` for generation 2's, whose load reads `shared` and `added`; the
+/// runner's region and the region generation 2 mapped for its shape.
+struct Bench {
+    binding: WeightBinding,
+    graphs: Arc<Mutex<GraphPool>>,
+    /// A tensor over `dropped`, which only the serving model reads: what a graph of it holds.
+    dropped: Tensor,
+    /// The runner's region, as a graph of the serving shape holds it.
+    region: Lease,
+    _server: StorageServer,
+    _head: Client,
+    _directory: tempfile::TempDir,
 }
 
-/// The commit of a generation that changed the rank's model reaches a peer's process before the
-/// scheduler node's commit reaches the peer's ranks, which until then replay the kept
-/// generation's graphs for the buckets still held: those graphs read the weights only the kept
-/// model read, and address the runner's region the generation's shape replaced. Both stay mapped
-/// and retained after the peer's commit, and go back at the next generation's preparation.
+impl Bench {
+    fn open() -> Self {
+        let device = DeviceId(0);
+        let server = StorageServer::with_transfer_server(helper());
+        let (head, client) = rank_client(&server);
+        let directory = tempfile::tempdir().unwrap();
+
+        let weights = Arc::new(WeightStore::new(Arc::clone(&client), device).unwrap());
+        let shape = Shape::from((ROWS, COLUMNS));
+        let shared = key(directory.path(), "model.safetensors", "model.embed.weight");
+        let dropped = key(directory.path(), "model.safetensors", "model.mtp.weight");
+        weights.publish(&shared, &shape, &filled(1.0)).unwrap();
+        let dropped_tensor = weights.publish(&dropped, &shape, &filled(2.0)).unwrap();
+        let serving = weights.finish().unwrap();
+
+        // Generation 2's load adds a weight of its own beside the shared one.
+        let added = key(directory.path(), "model.safetensors", "model.draft.weight");
+        weights.publish(&added, &shape, &filled(3.0)).unwrap();
+        weights.finish().unwrap();
+
+        let mut pool = GraphPool::open(
+            Arc::clone(&client),
+            (device, &[]),
+            0.5,
+            &[(RunnerId(0), 2 * MIB)],
+            0,
+        )
+        .unwrap();
+        let region = pool.region(RunnerId(0)).unwrap();
+        drop(pool.open_region(RunnerId(0), 2, 4 * MIB).unwrap());
+        let graphs = Arc::new(Mutex::new(pool));
+
+        let target = Target::of(
+            &testkit::serving::launch().engine_config,
+            std::collections::BTreeMap::new(),
+        );
+        let rank = Rank {
+            rank: 0,
+            worker: Weak::new(),
+            device,
+            fraction: 0.5,
+            client: Arc::clone(&client),
+            weights: Arc::clone(&weights),
+            cache: None,
+            min_cache_units: 0,
+            graphs: Arc::clone(&graphs),
+            stream: Stream::new(device).unwrap(),
+            unattributed: 0,
+            update_reserve: 0,
+            model: Arc::new(Unloaded),
+            serving,
+            encodes: false,
+        };
+        let binding = WeightBinding::new(vec![rank], target, Vec::new());
+        // Generation 2's load, as it left the rank.
+        *service::lock(&binding.models) = Some(Drafting {
+            generation: 2,
+            target: binding.target(),
+            ranks: vec![Loaded {
+                rank: 0,
+                order: vec![(shared, false), (added.clone(), false)],
+                added: vec![added],
+            }],
+        });
+
+        Self {
+            binding,
+            graphs,
+            dropped: dropped_tensor,
+            region,
+            _server: server,
+            _head: head,
+            _directory: directory,
+        }
+    }
+
+    fn mapped(&self) -> u64 {
+        service::lock(&self.graphs).mapped()
+    }
+}
+
+/// The commit of a generation that changed the rank's model gives back the weights only the
+/// replaced model read and the region its shape replaced, whether the commit reaches the process
+/// before its ranks dropped the graphs of the kept generation (a peer's process) or after: what a
+/// kept graph still holds stays mapped, with its bytes, until the graph lets it go.
 #[test]
 #[ignore = "requires a GPU"]
-fn a_peer_s_commit_keeps_what_the_kept_generation_reads_until_the_next_preparation() {
+fn a_commit_keeps_what_a_kept_graph_holds_until_it_lets_go() {
+    let bench = Bench::open();
     let device = DeviceId(0);
-    let server = StorageServer::with_transfer_server(helper());
-    let (_head, client) = rank_client(&server);
-    let directory = tempfile::tempdir().unwrap();
+    let mapped = bench.mapped();
 
-    // The kept model reads `shared` and `dropped`; the generation's reads `shared` alone.
-    let weights = Arc::new(WeightStore::new(Arc::clone(&client), device).unwrap());
-    let shape = Shape::from((ROWS, COLUMNS));
-    let shared = key(directory.path(), "model.safetensors", "model.embed.weight");
-    let dropped = key(directory.path(), "model.safetensors", "model.mtp.weight");
-    weights.publish(&shared, &shape, &filled(1.0)).unwrap();
-    let read = weights.publish(&dropped, &shape, &filled(2.0)).unwrap();
-    let serving = weights.finish().unwrap();
-    let both = retained(&client, device);
-
-    // The runner's region, and the one generation 2 mapped for its shape.
-    let mut pool = GraphPool::open(
-        Arc::clone(&client),
-        (device, &[]),
-        0.5,
-        &[(RunnerId(0), 2 * MIB)],
-        0,
-    )
-    .unwrap();
-    let kept_region = pool.region(RunnerId(0)).unwrap();
-    let shaped = pool.open_region(RunnerId(0), 2, 4 * MIB).unwrap();
-    let mapped = pool.mapped();
-    let graphs = Arc::new(Mutex::new(pool));
-
-    let target = Target::of(
-        &testkit::serving::launch().engine_config,
-        std::collections::BTreeMap::new(),
-    );
-    let rank = Rank {
-        rank: 0,
-        worker: Weak::new(),
-        device,
-        fraction: 0.5,
-        client: Arc::clone(&client),
-        weights: Arc::clone(&weights),
-        cache: None,
-        min_cache_units: 0,
-        graphs: Arc::clone(&graphs),
-        stream: Stream::new(device).unwrap(),
-        unattributed: 0,
-        update_reserve: 0,
-        model: Arc::new(Unloaded),
-        serving,
-        encodes: false,
-    };
-    let binding = WeightBinding::new(vec![rank], target, Vec::new());
-    // Generation 2's load, as it left the rank: the model reads `shared` and nothing it added.
-    *service::lock(&binding.models) = Some(Drafting {
-        generation: 2,
-        target: binding.target(),
-        ranks: vec![Loaded {
-            rank: 0,
-            order: vec![(shared.clone(), false)],
-            added: Vec::new(),
-        }],
-    });
-
-    binding.commit_on_peer(2);
+    bench.binding.commit_regions(2).unwrap();
+    bench.binding.commit_models(2).unwrap();
     platform::reclaim::flush().unwrap();
 
-    // The generation's region is the runner's from the commit on.
-    assert_eq!(service::lock(&graphs).region(RunnerId(0)).unwrap(), shaped);
-    // What the kept generation's graphs read is still retained and mapped.
-    assert_eq!(retained(&client, device), both);
-    assert_eq!(service::lock(&graphs).mapped(), mapped);
-    assert_eq!(device_bytes(&read, device), filled(2.0));
+    // The weight the kept graph reads keeps its mapping and its bytes; the region it addresses
+    // stays mapped, retiring.
+    assert_eq!(device_bytes(&bench.dropped, device), filled(2.0));
+    assert_eq!(bench.mapped(), mapped);
+    assert_eq!(service::lock(&bench.graphs).retiring(), 1);
 
-    // The next generation's preparation, once the ranks ended generation 2's update, gives
-    // them back.
-    binding.release_regions_before(3).unwrap();
-    binding.release_models_before(3).unwrap();
-    platform::reclaim::flush().unwrap();
-
-    assert!(retained(&client, device) < both);
-    assert_eq!(
-        service::lock(&graphs).mapped(),
-        mapped - kept_region.bytes() as u64
-    );
+    // The graph lets go: the region goes back at the pool's next operation.
+    let Bench {
+        graphs,
+        region,
+        dropped,
+        ..
+    } = bench;
+    let kept = region.bytes();
+    drop((region, dropped));
+    let mut pool = service::lock(&graphs);
+    pool.reap().unwrap();
+    assert_eq!(pool.retiring(), 0);
+    assert_eq!(pool.mapped(), mapped - kept);
 }

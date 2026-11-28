@@ -633,9 +633,6 @@ struct Progress {
     /// The submissions waiting for buckets of the generation, each with the buckets it waits
     /// for (`None` for every one).
     waiters: Vec<(Option<Vec<Key>>, Arc<SubmissionState>)>,
-    /// The submissions waiting for the generation's update to end on the worker
-    /// ([`Readiness::ended`]).
-    enders: Vec<Arc<SubmissionState>>,
 }
 
 impl Progress {
@@ -697,41 +694,9 @@ impl Readiness {
     }
 
     /// Forgets every generation up to `generation`, once its update ended: a later wait for one
-    /// of them waits for a preparation that does not come. Every wait for the end of a forgotten
-    /// generation's update completes ([`Readiness::ended`]).
+    /// of them waits for a preparation that does not come.
     pub(crate) fn forget(&self, generation: u64) {
-        let ended: Vec<Arc<SubmissionState>> = {
-            let mut generations = lock(&self.generations);
-            let later = generations.split_off(&generation.saturating_add(1));
-            let forgotten = std::mem::replace(&mut *generations, later);
-            forgotten
-                .into_values()
-                .flat_map(|progress| progress.enders)
-                .collect()
-        };
-        for state in ended {
-            state.finish(Status::Success((BatchOutput::default(), Vec::new())));
-        }
-    }
-
-    /// A submission that completes once generation `generation`'s update ended on the worker:
-    /// its commit or its rollback was taken and nothing of the worker serves its kept
-    /// generation's graphs for it any longer ([`Readiness::forget`]). It completes at once when
-    /// the worker began no preparation of the generation.
-    pub(crate) fn ended(&self, generation: u64) -> Submission {
-        let (submission, state) = Submission::pending(SubmissionId(generation));
-        {
-            let mut generations = lock(&self.generations);
-            if let Some(progress) = generations
-                .get_mut(&generation)
-                .filter(|progress| progress.order.is_some())
-            {
-                progress.enders.push(state);
-                return submission;
-            }
-        }
-        state.finish(Status::Success((BatchOutput::default(), Vec::new())));
-        submission
+        lock(&self.generations).retain(|held, _| *held > generation);
     }
 
     /// The buckets generation `generation` examines, in order, and how many of the first of

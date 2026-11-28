@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use ops::{Context, Generation};
-use platform::{DeviceAllocation, DeviceId, DevicePtr, DeviceRange, PinnedBuffer, Stream};
+use platform::{DeviceAllocation, DeviceId, PinnedBuffer, Stream};
 use tensor::{Device, Tensor};
 
 /// The device memory the context allocates its tensors in.
@@ -25,13 +25,13 @@ fn an_eager_forward_copies_more_than_its_input_buffer_holds() {
     }
     let id = DeviceId(0);
     let stream = Stream::new(id).unwrap();
-    let region = DeviceAllocation::linear(id, REGION).unwrap();
+    let region = Arc::new(DeviceAllocation::linear(id, REGION).unwrap());
     let buffer = PinnedBuffer::new(id, BUFFER).unwrap();
     let context = Context::new(
         0,
         stream.clone(),
         Arc::new(Generation::new(1)),
-        DeviceRange::new(DevicePtr::from_address(region.address()), REGION),
+        region.lease(),
     );
     // SAFETY: the buffer outlives the context's forward, and only the context writes it.
     unsafe { context.set_input_buffer(buffer.as_ptr(), buffer.len() as u64) };

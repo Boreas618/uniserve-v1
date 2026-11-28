@@ -3766,17 +3766,17 @@ impl MainProcess {
             sandbox.committing(generation);
         }
         // A peer's ranks commit on the scheduler node's frame, which switched them before the
-        // trial began, and which nothing orders before this: until its commit reaches them, they
-        // replay the kept generation's graphs for the buckets still held. The generation's
-        // regions and models serve from here on, and what they replaced is given back at the
-        // next preparation, as a rollback's regions and models are (`roll_back`).
+        // trial began: the regions the generation replaced on its devices are given back.
         let binding = Arc::clone(&engine.binding);
         if engine.upstream.is_some() {
             return self.serial(Box::new(move || {
-                binding.commit_on_peer(generation);
+                let committed = binding
+                    .commit_regions(generation)
+                    .and_then(|()| binding.commit_models(generation))
+                    .map_err(anyhow::Error::from);
                 Completed::Committed {
                     generation,
-                    result: Ok(()),
+                    result: committed,
                 }
             }));
         }

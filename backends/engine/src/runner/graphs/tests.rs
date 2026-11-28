@@ -65,7 +65,7 @@ pub(crate) fn embedded(ids: &Tensor, table: &Tensor) -> nn::Result<Tensor> {
 }
 
 fn weight(address: u64, dims: &[usize]) -> Tensor {
-    ops::retained(address, dims, DType::BF16, &ops::meta()).unwrap()
+    ops::meta_at(address, dims, DType::BF16).unwrap()
 }
 
 /// A causal language model of three `nn` operators and one host value.
@@ -88,7 +88,7 @@ struct Tiny {
 impl Tiny {
     fn new() -> Self {
         Self {
-            uncounted: ops::retained(0x6_0000, &[HIDDEN], DType::I64, &ops::meta()).unwrap(),
+            uncounted: ops::meta_at(0x6_0000, &[HIDDEN], DType::I64).unwrap(),
             table: weight(0x1_0000, &[VOCABULARY, HIDDEN]),
             gain: weight(0x2_0000, &[HIDDEN]),
             regained: weight(0x4_0000, &[HIDDEN]),
@@ -928,7 +928,7 @@ fn a_rollback_on_trial_serves_the_kept_generation_again() {
 
 /// The expert load of [`ROUTED`]: `HIDDEN` I64 counters at an address nothing reads.
 fn expert_load() -> ops::moe::ExpertLoad {
-    let counters = ops::retained(0x5_0000, &[HIDDEN], DType::I64, &ops::meta()).unwrap();
+    let counters = ops::meta_at(0x5_0000, &[HIDDEN], DType::I64).unwrap();
     ops::moe::ExpertLoad::new(std::collections::BTreeMap::from([(
         ROUTED.to_owned(),
         counters,

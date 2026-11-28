@@ -35,7 +35,7 @@ use std::ffi::{c_char, c_void};
 use std::sync::Arc;
 
 use platform::{
-    Cluster, Device, DeviceAttribute, DevicePtr, Function, FunctionAttribute, LaunchConfig,
+    Cluster, Device, DeviceAttribute, DevicePtr, Function, FunctionAttribute, LaunchConfig, Lease,
     Library, NativeLibrary, Stream,
 };
 
@@ -384,6 +384,9 @@ pub struct Arguments {
     /// The word the profile scratch address is read from at launch.
     profile_slot: Box<u64>,
     parameters: Vec<*mut c_void>,
+    /// The address of the first view of no lease packed while a capture is in progress, which
+    /// the launch refuses ([`crate::context::hold_operand`]).
+    unleased: Option<u64>,
 }
 
 /// One word an operator packs: the parameter it means and the value it gives it.
@@ -518,21 +521,33 @@ impl Arguments {
             scratch_slot: Box::new(0),
             profile_slot: Box::new(0),
             parameters: Vec::new(),
+            unleased: None,
         }
     }
 
-    /// The device address of the parameter `name`.
-    pub fn pointer(&mut self, name: impl Into<Cow<'static, str>>, pointer: DevicePtr) -> &mut Self {
-        self.packed(name, Value::Address(pointer.address()))
+    /// Holds `view`'s lease for the capture in progress, noting a view of none for the launch to
+    /// refuse.
+    fn hold(&mut self, view: &Operand) {
+        if crate::context::hold_operand(view).is_err() {
+            self.unleased.get_or_insert(view.ptr().address());
+        }
+    }
+
+    /// The device address `pointer` views, for the parameter `name`, whatever element type the
+    /// kernel's signature reads there.
+    pub fn pointer(&mut self, name: impl Into<Cow<'static, str>>, pointer: &Operand) -> &mut Self {
+        self.hold(pointer);
+        self.packed(name, Value::Address(pointer.ptr().address()))
     }
 
     /// The address a tensor view starts at, for the parameter `name`, which the kernel's
     /// signature holds to the view's element size.
     pub fn view(&mut self, name: impl Into<Cow<'static, str>>, view: &Operand) -> &mut Self {
+        self.hold(view);
         self.packed(
             name,
             Value::Operand {
-                address: view.ptr.address(),
+                address: view.ptr().address(),
                 dtype: view.dtype,
             },
         )
@@ -578,8 +593,11 @@ impl Arguments {
     /// A kernel whose metadata declares global scratch takes its address as the last parameter; a
     /// caller that omits it, or supplies one to a kernel that declares none, is launching with the
     /// wrong parameter list and fails here rather than in the driver.
-    pub fn scratch(&mut self, buffer: Option<DevicePtr>) -> &mut Self {
-        self.scratch = buffer;
+    pub fn scratch(&mut self, buffer: Option<&Operand>) -> &mut Self {
+        if let Some(buffer) = buffer {
+            self.hold(buffer);
+        }
+        self.scratch = buffer.map(Operand::ptr);
         self
     }
 
@@ -591,6 +609,9 @@ impl Arguments {
     /// number, a name at a position, or a value its parameter's type does not hold), or the
     /// global scratch with what the metadata declares.
     pub fn parameters(&mut self, metadata: &CubinMetadata) -> Result<&mut [*mut c_void]> {
+        if let Some(address) = self.unleased {
+            return Err(Error::Unleased { address });
+        }
         match (metadata.needs_scratch(), self.scratch) {
             (true, None) => {
                 return Err(self.refused(
@@ -880,10 +901,10 @@ impl NativeMetadata {
 
             let value = match arg {
                 crate::compute::Arg::Read(op) | crate::compute::Arg::Write(op) => Value::Operand {
-                    address: op.ptr.address(),
+                    address: op.ptr().address(),
                     dtype: op.dtype,
                 },
-                crate::compute::Arg::Pointer(ptr) => Value::Address(ptr.address()),
+                crate::compute::Arg::Pointer(ptr) => Value::Address(ptr.ptr().address()),
                 crate::compute::Arg::I32(v) => Value::Integer(i128::from(*v)),
                 crate::compute::Arg::U32(v) => Value::Integer(i128::from(*v)),
                 crate::compute::Arg::I64(v) => Value::Integer(i128::from(*v)),
@@ -1406,7 +1427,8 @@ impl std::fmt::Debug for Image {
 #[cfg(test)]
 mod kernel_tests {
     use super::{Arguments, CubinMetadata, DevicePtr, Image, NativeLibrary, Replacement};
-    use crate::Error;
+    use crate::{Error, Operand};
+    use tensor::DType;
 
     /// A metadata record of `_kernel` taking `signature` (a JSON object, in parameter order) and
     /// `global_scratch_size` bytes of global scratch, the other fields as Triton writes them for a
@@ -1501,7 +1523,10 @@ mod kernel_tests {
         );
         let mut arguments = Arguments::new("operator");
         arguments
-            .pointer("x", DevicePtr::from_address(0x1000))
+            .pointer(
+                "x",
+                &Operand::meta(DevicePtr::from_address(0x1000), DType::U8, &[1]),
+            )
             .u32("rows", 7)
             .i32("offset", -3)
             .f32("eps", 0.5)
@@ -1534,7 +1559,7 @@ mod kernel_tests {
     #[test]
     fn a_pointer_parameter_refuses_an_operand_of_another_element_size() {
         let module = metadata(r#"{"cache_ptr":"*bf16","n":"i32"}"#, 0);
-        let lent = super::Operand::new(DevicePtr::from_address(0x2000), tensor::DType::I32, &[4]);
+        let lent = super::Operand::meta(DevicePtr::from_address(0x2000), tensor::DType::I32, &[4]);
 
         let mut arguments = Arguments::new("operator");
         arguments.view("cache_ptr", &lent).u32("n", 4);
@@ -1545,7 +1570,8 @@ mod kernel_tests {
             other => panic!("expected a signature refusal, not {other}"),
         }
 
-        let halves = super::Operand::new(DevicePtr::from_address(0x2000), tensor::DType::F16, &[4]);
+        let halves =
+            super::Operand::meta(DevicePtr::from_address(0x2000), tensor::DType::F16, &[4]);
         let mut arguments = Arguments::new("operator");
         arguments.view("cache_ptr", &halves).u32("n", 4);
         assert_eq!(
@@ -1573,7 +1599,10 @@ mod kernel_tests {
         );
         let mut arguments = Arguments::new("operator");
         arguments
-            .pointer("x", DevicePtr::from_address(0x1000))
+            .pointer(
+                "x",
+                &Operand::meta(DevicePtr::from_address(0x1000), DType::U8, &[1]),
+            )
             .u32("rows", 7);
         assert_eq!(arguments.parameters(&module).unwrap().len(), 4);
     }
@@ -1583,7 +1612,10 @@ mod kernel_tests {
         let module = metadata(r#"{"x":"*bf16","rows":"i32","eps":"fp32"}"#, 0);
         let mut short = Arguments::new("rms_norm");
         short
-            .pointer("x", DevicePtr::from_address(0x1000))
+            .pointer(
+                "x",
+                &Operand::meta(DevicePtr::from_address(0x1000), DType::U8, &[1]),
+            )
             .u32("rows", 7);
 
         let (operator, kernel, problem) = refusal(&mut short, &module);
@@ -1600,7 +1632,10 @@ mod kernel_tests {
         let module = metadata(r#"{"x":"*bf16","rows":"i32","columns":"i32"}"#, 0);
         let mut swapped = Arguments::new("operator");
         swapped
-            .pointer("x", DevicePtr::from_address(0x1000))
+            .pointer(
+                "x",
+                &Operand::meta(DevicePtr::from_address(0x1000), DType::U8, &[1]),
+            )
             .u32("columns", 64)
             .u32("rows", 7);
 
@@ -1627,8 +1662,14 @@ mod kernel_tests {
 
         let mut address = Arguments::new("operator");
         address
-            .pointer("x", DevicePtr::from_address(0x1000))
-            .pointer("rows", DevicePtr::from_address(0x2000));
+            .pointer(
+                "x",
+                &Operand::meta(DevicePtr::from_address(0x1000), DType::U8, &[1]),
+            )
+            .pointer(
+                "rows",
+                &Operand::meta(DevicePtr::from_address(0x2000), DType::U8, &[1]),
+            );
         let (_, _, problem) = refusal(&mut address, &module);
         assert!(
             problem.contains("the device address 0x2000 for `rows` at position 1"),
@@ -1699,8 +1740,15 @@ mod kernel_tests {
     fn global_scratch_is_a_value_the_caller_supplies_and_its_absence_is_refused() {
         let module = metadata(r#"{"x":"*bf16"}"#, 4096);
         let mut arguments = Arguments::new("operator");
-        arguments.pointer("x", DevicePtr::from_address(0x1000));
-        arguments.scratch(Some(DevicePtr::from_address(0x2000)));
+        arguments.pointer(
+            "x",
+            &Operand::meta(DevicePtr::from_address(0x1000), DType::U8, &[1]),
+        );
+        arguments.scratch(Some(&Operand::meta(
+            DevicePtr::from_address(0x2000),
+            DType::U8,
+            &[1],
+        )));
         // One declared parameter and the two scratch addresses, the global one supplied.
         assert_eq!(
             read(arguments.parameters(&module).unwrap()),
@@ -1708,7 +1756,10 @@ mod kernel_tests {
         );
 
         let mut without = Arguments::new("operator");
-        without.pointer("x", DevicePtr::from_address(0x1000));
+        without.pointer(
+            "x",
+            &Operand::meta(DevicePtr::from_address(0x1000), DType::U8, &[1]),
+        );
         let (_, _, problem) = refusal(&mut without, &module);
         assert!(problem.contains("global scratch"), "{problem}");
     }
@@ -1748,53 +1799,126 @@ use std::fmt;
 
 use tensor::{DType, Layout, Shape};
 
-/// A borrowed view of device memory: an address, an element type, extents and element strides.
+/// A view of device memory: an address, an element type, extents and element strides, and the
+/// lease of the memory it views.
 ///
 /// The address is the first element; a kernel indexes from it with the strides, so a view of a
-/// larger tensor needs no copy to be passed to an operator. Nothing here owns the memory: the
-/// caller keeps it alive until the stream work reading it completes, including the replays of a
-/// captured graph.
+/// larger tensor needs no copy to be passed to an operator. A view of device memory carries the
+/// lease of the range it lies in (`platform::Lease`), which a capture keeps for the graph it makes
+/// (`crate::context::hold_operand`): every view made from a tensor ([`crate::operand`]) or from a
+/// lease ([`Operand::leased`]) has one, and a view derived from another ([`Operand::narrow`],
+/// [`Operand::reshape`]) keeps it. A view of no lease ([`Operand::meta`]) states an address and
+/// backs nothing: a meta forward's, an argument a kernel never dereferences, a test's; a capture
+/// refuses to launch over one at any address but zero.
+///
+/// A view's address is its own: it cannot be moved to memory its lease does not lend.
+///
+/// ```compile_fail
+/// fn moved(view: &mut ops::Operand) {
+///     view.ptr = platform::DevicePtr::from_address(0x1000);
+/// }
+/// ```
 #[derive(Clone)]
 pub struct Operand {
     /// The address of the first element.
-    pub ptr: DevicePtr,
+    ptr: DevicePtr,
     pub dtype: DType,
     /// The extents and element strides, starting at `ptr`: the start offset is always zero.
     layout: Layout,
+    /// The lease of the memory the view lies in; `None` for a view of no memory.
+    lease: Option<Lease>,
 }
 
 impl Operand {
-    /// A row-major view of `dims` elements of `dtype` at `ptr`.
-    pub fn new(ptr: DevicePtr, dtype: DType, dims: &[u64]) -> Self {
-        Self {
-            ptr,
-            dtype,
-            layout: Layout::contiguous(words(dims)),
-        }
+    /// The row-major view of `dims` elements of `dtype` at the start of `lease`'s range.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Shape`] when the elements do not lie inside the range.
+    pub fn leased(lease: &Lease, dtype: DType, dims: &[u64]) -> Result<Self> {
+        Self::leased_layout(lease, dtype, &Layout::contiguous(words(dims)))
     }
 
-    /// A view of `dims` elements of `dtype` at `ptr`, `strides` elements apart along each axis.
+    /// The view of `dims` elements of `dtype` at the start of `lease`'s range, `strides` elements
+    /// apart along each axis.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Shape`] when `strides` has another number of axes than `dims`, or the last
+    /// element does not lie inside the range.
+    pub fn leased_strided(
+        lease: &Lease,
+        dtype: DType,
+        dims: &[u64],
+        strides: &[u64],
+    ) -> Result<Self> {
+        if dims.len() != strides.len() {
+            return Err(Error::Shape(format!(
+                "a view of {dims:?} elements at strides {strides:?}"
+            )));
+        }
+        Self::leased_layout(
+            lease,
+            dtype,
+            &Layout::new(Shape::from(words(dims)), words(strides), 0),
+        )
+    }
+
+    /// The view `layout` states of the elements at the start of `lease`'s range.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Shape`] when an element the layout reaches does not lie inside the range.
+    pub fn leased_layout(lease: &Lease, dtype: DType, layout: &Layout) -> Result<Self> {
+        let view = Self::with_layout(Some(lease.clone()), lease.ptr(), dtype, layout);
+        let span = view.span_bytes();
+        if !lease.covers(lease.address(), span) {
+            return Err(Error::Shape(format!(
+                "a view of {:?} {} elements spans {span} bytes, past the {} its lease lends",
+                view.dims(),
+                abi::name(dtype),
+                lease.bytes()
+            )));
+        }
+        Ok(view)
+    }
+
+    /// The row-major view of `dims` elements of `dtype` at `ptr`, which backs no memory: a meta
+    /// forward's, or an argument no kernel dereferences.
+    pub fn meta(ptr: DevicePtr, dtype: DType, dims: &[u64]) -> Self {
+        Self::with_layout(None, ptr, dtype, &Layout::contiguous(words(dims)))
+    }
+
+    /// As [`Operand::meta`], `strides` elements apart along each axis.
     ///
     /// # Panics
     ///
     /// When `strides` has another number of axes than `dims`.
     #[track_caller]
-    pub fn with_strides(ptr: DevicePtr, dtype: DType, dims: &[u64], strides: &[u64]) -> Self {
+    pub fn meta_strided(ptr: DevicePtr, dtype: DType, dims: &[u64], strides: &[u64]) -> Self {
         assert_eq!(dims.len(), strides.len(), "one stride per axis");
-        Self {
+        Self::with_layout(
+            None,
             ptr,
             dtype,
-            layout: Layout::new(Shape::from(words(dims)), words(strides), 0),
-        }
+            &Layout::new(Shape::from(words(dims)), words(strides), 0),
+        )
     }
 
-    /// The view `layout` states of the elements at `ptr`: `ptr` is the address of the element at
-    /// the layout's start, and the view keeps the layout's extents and strides.
-    pub fn with_layout(ptr: DevicePtr, dtype: DType, layout: &Layout) -> Self {
+    /// The view `layout` states of the elements at `ptr`, of the memory `lease` lends: `ptr` is
+    /// the address of the element at the layout's start, and the view keeps the layout's extents
+    /// and strides. The caller checked that the view lies inside the lease.
+    pub(crate) fn with_layout(
+        lease: Option<Lease>,
+        ptr: DevicePtr,
+        dtype: DType,
+        layout: &Layout,
+    ) -> Self {
         Self {
             ptr,
             dtype,
             layout: Layout::new(layout.shape().clone(), layout.stride().to_vec(), 0),
+            lease,
         }
     }
 
@@ -1803,7 +1927,35 @@ impl Operand {
     /// An operator whose mode leaves an operand unused (the combine of an expert exchange reads
     /// no routes) still takes one; a kernel never dereferences it.
     pub fn unread() -> Self {
-        Self::new(DevicePtr::from_address(0), DType::U8, &[0])
+        Self::meta(DevicePtr::from_address(0), DType::U8, &[0])
+    }
+
+    /// The address of the first element.
+    pub fn ptr(&self) -> DevicePtr {
+        self.ptr
+    }
+
+    /// The lease of the memory the view lies in; `None` for a view of no memory.
+    pub fn lease(&self) -> Option<&Lease> {
+        self.lease.as_ref()
+    }
+
+    /// The bytes from the first element to the end of the last the view reaches: zero for a view
+    /// of no element, and the packed bytes of an element type narrower than a byte.
+    fn span_bytes(&self) -> u64 {
+        if self.numel() == 0 {
+            return 0;
+        }
+        let last: u64 = self
+            .dims()
+            .iter()
+            .zip(self.strides())
+            .map(|(&extent, &stride)| (extent as u64 - 1) * stride as u64)
+            .sum();
+        match abi::bytes(self.dtype) {
+            Some(bytes) => (last + 1) * bytes,
+            None => (last + 1).div_ceil(2),
+        }
     }
 
     /// The extents and strides, starting at the view's address.
@@ -1868,12 +2020,13 @@ impl Operand {
         })
     }
 
-    /// The same view at another address, e.g. its shadow buffer.
-    pub fn at(&self, ptr: DevicePtr) -> Self {
-        Self {
-            ptr,
-            ..self.clone()
-        }
+    /// The same view at the start of `lease`'s range, e.g. its shadow buffer.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Shape`] when the view's elements do not lie inside the range.
+    pub fn at(&self, lease: &Lease) -> Result<Self> {
+        Self::leased_layout(lease, self.dtype, &self.layout)
     }
 
     /// The same elements under the extents `dims`, with the same element type and address.
@@ -1952,6 +2105,7 @@ impl Operand {
             ptr: self.offset_elements(start * self.stride(axis)),
             dtype: self.dtype,
             layout: Layout::new(Shape::from(dims), self.strides().to_vec(), 0),
+            lease: self.lease.clone(),
         })
     }
 
@@ -2059,7 +2213,7 @@ mod operand_tests {
     use super::*;
 
     fn view(shape: &[u64], strides: &[u64]) -> Operand {
-        Operand::with_strides(DevicePtr::from_address(0x1000), DType::BF16, shape, strides)
+        Operand::meta_strided(DevicePtr::from_address(0x1000), DType::BF16, shape, strides)
     }
 
     #[test]
@@ -2081,10 +2235,10 @@ mod operand_tests {
         let frames = raster.narrow(1, 1, 2).unwrap();
         assert_eq!(frames.dims(), &[3, 2, 8, 16]);
         assert_eq!(frames.strides(), raster.strides());
-        assert_eq!(frames.ptr.address(), 0x1000 + 256);
+        assert_eq!(frames.ptr().address(), 0x1000 + 256);
         // Rows of a matrix are the leading axis.
         let rows = view(&[6, 4], &[4, 1]).narrow(0, 5, 1).unwrap();
-        assert_eq!(rows.ptr.address(), 0x1000 + 40);
+        assert_eq!(rows.ptr().address(), 0x1000 + 40);
         assert!(raster.narrow(1, 3, 2).is_err());
         assert!(raster.narrow(4, 0, 1).is_err());
     }
@@ -2445,10 +2599,16 @@ int32_t evoserve_launch(TestCall* call, void* stream) {
         let image = Image::load_native_with_metadata(library, "evoserve_launch", Some(metadata))
             .expect("load native so");
         let mut output = [0.0f32; 4];
+        // The host array the native entry writes, as a view of no lease: no capture reads it.
+        let written = crate::Operand::meta(
+            DevicePtr::from_address(output.as_mut_ptr() as u64),
+            tensor::DType::F32,
+            &[4],
+        );
 
         // 1. Success path: positional arguments packed into C-aligned struct fields.
         let args = [
-            Arg::Pointer(DevicePtr::from_address(output.as_mut_ptr() as u64)),
+            Arg::Pointer(&written),
             Arg::U32(4),
             Arg::I32(0),
             Arg::F32(2.5),
@@ -2460,7 +2620,7 @@ int32_t evoserve_launch(TestCall* call, void* stream) {
 
         // 2. Error path: non-zero return reads trailing C error buffer.
         let fail_args = [
-            Arg::Pointer(DevicePtr::from_address(output.as_mut_ptr() as u64)),
+            Arg::Pointer(&written),
             Arg::U32(4),
             Arg::I32(1),
             Arg::F32(2.5),
@@ -2522,7 +2682,18 @@ int32_t evoserve_launch(TestCall* call, void* stream) {
         )
         .expect("parse moe_sort metadata");
 
-        let ptr = |addr: u64| Arg::Pointer(DevicePtr::from_address(addr));
+        // Views of no lease at the addresses the packed fields state, by address: no capture
+        // reads them.
+        let views: Vec<crate::Operand> = (1..=9_u64)
+            .map(|index| {
+                crate::Operand::meta(
+                    DevicePtr::from_address(index * 0x1000),
+                    tensor::DType::U8,
+                    &[1],
+                )
+            })
+            .collect();
+        let ptr = |address: u64| Arg::Pointer(&views[(address / 0x1000 - 1) as usize]);
         let (buf, span) = moe_sort_meta
             .pack_positional(&[
                 ptr(0x1000),

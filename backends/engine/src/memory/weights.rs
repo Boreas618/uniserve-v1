@@ -48,8 +48,9 @@
 //!
 //! ## A replacement in place
 //!
-//! A weight tensor is `ops::retained` over the address the weight is mapped at, and the
-//! modules and the captured graphs of a rank hold that address. An expert redistribution
+//! A weight tensor is `ops::retained` over the lease of the weight's mapping, and the modules
+//! and the captured graphs of a rank hold that lease, so the mapping outlives a store that forgot
+//! it for as long as any of them reads it. An expert redistribution
 //! (`docs/admin.md`, "Expert redistribution") keeps it: the model is loaded again in the new
 //! expert order beside the weights that serve ([`Reload`](crate::memory::reload::Reload)), each
 //! weight whose key changed is published where the one it replaces lies (in an allocation of the
@@ -176,6 +177,12 @@ impl Mapping {
     /// The device address of the weight's first byte.
     fn address(&self) -> u64 {
         self.storage.address() + self.offset
+    }
+
+    /// The lease of the weight's bytes, which shares the mapping's storage: a tensor of the
+    /// weight, and a graph captured over it, keep the mapping after the store forgets it.
+    fn lease(&self) -> Result<platform::Lease> {
+        Ok(self.storage.lease().narrow(self.address(), self.length)?)
     }
 }
 
@@ -530,12 +537,12 @@ impl WeightStore {
                 .find(|held| held.key == table.key && held.length == table.length);
             let canonical = match earlier {
                 Some(held) if self.read(held)? == self.read(table)? => {
-                    ops::fingerprint::canonical(held.storage.address()).0
+                    ops::fingerprint::canonical(held.storage.address())
                 }
                 _ => address,
             };
-            let owner: ops::fingerprint::Owner = Arc::clone(&table.storage) as _;
-            ops::fingerprint::equate(address, table.length as u64, canonical, &owner);
+            let table_lease = table.storage.lease().narrow(address, table.length as u64)?;
+            ops::fingerprint::equate(&table_lease, canonical);
         }
         Ok(())
     }
@@ -916,7 +923,7 @@ impl WeightStore {
         }
 
         Ok(ops::retained(
-            mapping.address(),
+            &mapping.lease()?,
             shape.clone(),
             key.dtype,
             &ops::cuda(self.device.0 as usize),
@@ -1262,7 +1269,7 @@ impl WeightStore {
         self.stream.synchronize()?;
 
         let tensor = ops::retained(
-            storage.address(),
+            &storage.lease(),
             shape.clone(),
             key.dtype,
             &ops::cuda(self.device.0 as usize),

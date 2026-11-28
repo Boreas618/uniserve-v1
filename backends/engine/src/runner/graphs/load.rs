@@ -15,6 +15,7 @@
 //! the counts reach the host one period after the steps that made them, and none is lost.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use ops::moe::ExpertLoad;
 use platform::{DeviceAllocation, Event, EventFlags, PinnedBuffer, Stream};
@@ -30,7 +31,7 @@ pub(super) struct Counters {
     /// Each routed layer's module path and its experts, in the order of the runs.
     layers: Vec<(String, usize)>,
     /// The counters on the device, `Σ experts` I64.
-    device: DeviceAllocation,
+    device: Arc<DeviceAllocation>,
     /// Where a read copies them.
     host: PinnedBuffer,
     /// Recorded behind each read's copy.
@@ -72,7 +73,7 @@ impl Counters {
         let total: usize = layers.iter().map(|(_, experts)| experts).sum();
         let bytes = total * COUNTER;
 
-        let device = DeviceAllocation::linear(stream.device(), bytes)?;
+        let device = Arc::new(DeviceAllocation::linear(stream.device(), bytes)?);
         // SAFETY: the range is the allocation just made, which this value keeps; the stream
         // orders the fill before every forward that adds into it.
         unsafe { platform::memset_d8(device.address(), 0, bytes, stream) }?;
@@ -83,12 +84,14 @@ impl Counters {
         let mut offset = 0;
         for (module, experts) in &layers {
             let address = device.address() + (offset * COUNTER) as u64;
-            // SAFETY: the run lies inside the allocation this value keeps, which outlives the
-            // graphs that address it: the runner's graphs own both, and drop the counters only
-            // after their stream ran what it holds (`Drop`).
+            let run = device
+                .lease()
+                .narrow(address, (*experts * COUNTER) as u64)?;
+            // SAFETY: the run lies inside the allocation, whose lease the tensor and every graph
+            // captured over it hold; only the routed layers' top-k adds into it, in stream order.
             let counters = unsafe {
                 ops::external(
-                    address,
+                    &run,
                     *experts,
                     DType::I64,
                     &ops::cuda(stream.device().0 as usize),

@@ -51,15 +51,15 @@ use std::ffi::{c_char, c_void};
 use std::fmt;
 use std::sync::Arc;
 
-use platform::DevicePtr;
 use platform::Stream;
+use platform::{DevicePtr, DeviceRange, Lender};
 use tensor::DType;
 
+use crate::Generation;
+use crate::Operand;
 use crate::abi::{self, MESSAGE};
 use crate::compute::{self, Arg};
-use crate::Generation;
 use crate::kernel::{Image, NativeCall};
-use crate::Operand;
 use crate::{Error, LaunchGrid, Result};
 
 /// Which direction of the exchange one launch performs.
@@ -237,7 +237,7 @@ impl TransportShape {
     pub fn args(&self, mode: Mode) -> ExchangeArgs {
         // Views of no row, of the extents and element types a launch's views have.
         let empty = |dtype, width: u32| {
-            Operand::new(DevicePtr::from_address(0), dtype, &[0, u64::from(width)])
+            Operand::meta(DevicePtr::from_address(0), dtype, &[0, u64::from(width)])
         };
         let (hidden, top) = (self.hidden, self.top);
         ExchangeArgs {
@@ -395,6 +395,10 @@ pub struct Transport {
     /// The stream the transport was created on, whose device's context the module's entries
     /// run in.
     stream: Stream,
+    /// What the views of the transport's memory are leased from ([`Transport::views`]): its
+    /// release waits for and refuses while a lease is held, as a graph captured over the views
+    /// holds one.
+    lender: Lender,
 }
 
 // SAFETY: a transport is created and driven on its device's thread, and moves there with its runner.
@@ -444,6 +448,7 @@ impl Transport {
             release,
             shape,
             stream: stream.clone(),
+            lender: Lender::new(),
         })
     }
 
@@ -452,14 +457,19 @@ impl Transport {
     /// retirement, each on its own thread: the entry waits for every rank before any frees memory
     /// a peer reads. The group `create` was given must stay alive until this returns.
     ///
-    /// Nothing may launch over the transport after it: the caller releases it once the graphs
-    /// that captured launches over it are gone and the forwards that borrowed its handle ended.
+    /// Nothing may launch over the transport after it: every lease of its views must have
+    /// returned, which a graph captured over them does after its last replay (`platform::Lender`).
+    /// The release waits for the leases dropped so far and refuses while one is still held.
     ///
     /// # Errors
     ///
-    /// [`Error::Platform`] when the stream's context cannot be made current, or the module's
-    /// refusal; the module's memory is then left to the process's exit.
+    /// [`Error::Platform`] with `platform::Error::Leased` while a lease of the views is held:
+    /// the memory is then left to the process's exit, and the other ranks' releases wait for
+    /// this one; [`Error::Platform`] when
+    /// the stream's context cannot be made current, or the module's refusal; the module's memory
+    /// is then left to the process's exit.
     pub fn release(mut self) -> Result<()> {
+        self.lender.require_idle("an expert transport")?;
         let handle = self.stream.raw() as *mut std::ffi::c_void;
         // The entry frees on the device the calling thread holds current, as `create` allocates.
         let (release, call) = (self.release, &mut self.call);
@@ -507,7 +517,8 @@ impl Transport {
         unsafe { ExchangeTransport::from_handle(self.call.transport) }
     }
 
-    /// The transport's views, as the module laid them out.
+    /// The transport's views, as the module laid them out, each leased from the transport: its
+    /// release refuses while a view, a tensor over one or a graph captured over one is held.
     pub fn views(&self) -> Result<TransportViews> {
         let mut info = Info {
             transport: self.call.transport,
@@ -529,16 +540,26 @@ impl Transport {
         let status = unsafe { (self.info)(&mut info, std::ptr::null_mut()) };
         check(status, "info", &info.error)?;
         let [states, ids, weights, combined, live] = self.shape.regions();
-        let view = |pointer: *mut c_void, (dtype, dims): (DType, Vec<u64>)| {
-            Operand::new(DevicePtr::from_address(pointer as u64), dtype, &dims)
+        let view = |pointer: *mut c_void, (dtype, dims): (DType, Vec<u64>)| -> Result<Operand> {
+            let elements: u64 = dims.iter().product();
+            let bytes = abi::bytes(dtype)
+                .map(|size| elements * size)
+                .unwrap_or_else(|| elements.div_ceil(2));
+            let bytes = usize::try_from(bytes)
+                .map_err(|_| Error::Shape("a transport region past the address space".into()))?;
+            let range = DeviceRange::new(DevicePtr::from_address(pointer as u64), bytes);
+            // SAFETY: the region is memory the module's `create` made for this transport, which
+            // `release` frees only once the lender states no lease of it is held.
+            let lease = unsafe { self.lender.lease(range) };
+            Operand::leased(&lease, dtype, &dims)
         };
         Ok(TransportViews {
             transport: self.handle(),
-            states: view(info.states, states),
-            ids: view(info.ids, ids),
-            weights: view(info.weights, weights),
-            combined: view(info.combined, combined),
-            live: view(info.live, live),
+            states: view(info.states, states)?,
+            ids: view(info.ids, ids)?,
+            weights: view(info.weights, weights)?,
+            combined: view(info.combined, combined)?,
+            live: view(info.live, live)?,
         })
     }
 
@@ -724,7 +745,7 @@ fn refused(args: &ExchangeArgs) -> Result<()> {
 
 /// A device address as a call structure's pointer.
 fn address<T>(operand: &Operand) -> *const T {
-    operand.ptr.address() as usize as *const T
+    operand.ptr().address() as usize as *const T
 }
 
 /// Launches the group's transport in the direction `args` states, over the transport it names.
@@ -828,7 +849,8 @@ mod tests {
     /// calls it; more rows than the transport holds are refused.
     #[test]
     fn a_dispatch_is_checked_against_the_transport() {
-        let view = |dtype, dims: &[u64]| Operand::new(DevicePtr::from_address(0x1000), dtype, dims);
+        let view =
+            |dtype, dims: &[u64]| Operand::meta(DevicePtr::from_address(0x1000), dtype, dims);
         let dispatch = |tokens: u64| ExchangeArgs {
             tokens: tokens as u32,
             state: view(DType::BF16, &[tokens, 2048]),

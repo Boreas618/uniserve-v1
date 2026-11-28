@@ -50,6 +50,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read, Write};
+use std::mem::ManuallyDrop;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -61,7 +62,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, anyhow, bail};
 use evoserve::sampling::parameters::PARAMETER_COLUMNS;
 use half::{bf16, f16};
-use platform::{Allocator, Budget, Device, DeviceId, DevicePtr, DeviceRange, PoolKind, Stream};
+use platform::{Allocator, Budget, Device, DeviceId, DeviceRange, Lender, PoolKind, Stream};
 use proto::config::{EngineArgs, GraphOptions, ShadowBounds};
 use serde::{Deserialize, Serialize};
 use service::shared_memory::ChildSection;
@@ -2035,9 +2036,7 @@ impl Session {
                 let region = Storage::linear(rank.device, bytes).map_err(|error| {
                     Failure::poisoned(format!("allocating the candidate's region: {error}"))
                 })?;
-                let range =
-                    DeviceRange::new(DevicePtr::from_address(region.address()), region.bytes());
-                (Some(range), Some((region, bytes)))
+                (Some(region.lease()), Some((region, bytes)))
             }
         };
         let runner = rank
@@ -2314,6 +2313,13 @@ fn compare_rank(
     let mut allocator = Allocator::new(&device, &[], Arc::new(Unbounded))?;
     allocator.reserve(PoolKind::Scratch, bytes)?;
     let region = allocator.allocate(PoolKind::Scratch, bytes)?;
+    let scratch = Scratch {
+        allocator: ManuallyDrop::new(allocator),
+        lender: Lender::new(),
+    };
+    // SAFETY: the scratch keeps its allocator, and so the region, mapped until no lease of it is
+    // held (`Scratch`'s drop).
+    let region = unsafe { scratch.lender.lease(DeviceRange::from(&region)) };
     let comparison = Arc::new(Mutex::new(ops::Comparison::new(region)));
 
     service::lock(&rank.cache).reset_arena(&rank.stream)?;
@@ -2355,6 +2361,28 @@ fn compare_rank(
         &comparison,
         |block| runner.probe_inputs(bucket, &target.columns, &rank.tables, block),
     )?)
+}
+
+/// The scratch memory one rank's comparison carves its shadow outputs from: its pool is unmapped
+/// when the comparison ends, unless a lease of the region is still held then (a tensor lent over
+/// a shadow output outlived the forward), when it is left to the process's exit.
+struct Scratch {
+    allocator: ManuallyDrop<Allocator>,
+    lender: Lender,
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if !self.lender.idle().unwrap_or(false) {
+            tracing::error!(
+                leases = self.lender.leases(),
+                "a comparison's scratch memory is still leased; it stays mapped"
+            );
+            return;
+        }
+        // SAFETY: dropped once, here, and never used again.
+        unsafe { ManuallyDrop::drop(&mut self.allocator) };
+    }
 }
 
 /// Runs the probe suite on every rank at once, each on a thread of its own: with the baseline's
@@ -2634,7 +2662,7 @@ fn read_outputs(
         unsafe {
             platform::memcpy_async(
                 host.as_mut_ptr() as u64,
-                operand.ptr.address(),
+                operand.ptr().address(),
                 bytes,
                 stream,
             )?;

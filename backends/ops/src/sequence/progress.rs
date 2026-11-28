@@ -251,7 +251,7 @@ mod tests {
         // (`evoserve::kernel::Arg::bound_mut`).
         let (unlent, lent) = (
             Lent(None),
-            Lent(Some(Operand::new(
+            Lent(Some(Operand::meta(
                 DevicePtr::from_address(0x1000),
                 DType::U32,
                 &[4],
@@ -272,7 +272,7 @@ mod tests {
         else {
             panic!("unlent tensors and lent ones crossed as {listed:?}");
         };
-        assert_eq!(read.ptr.address(), 0x1000);
-        assert_eq!(written.ptr.address(), 0x1000);
+        assert_eq!(read.ptr().address(), 0x1000);
+        assert_eq!(written.ptr().address(), 0x1000);
     }
 }

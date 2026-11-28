@@ -7,7 +7,7 @@
 
 use super::device;
 
-use ops::{Context, ContextGuard, Error, cuda, empty, external, meta, operand, retained};
+use ops::{Context, ContextGuard, Error, cuda, empty, meta, meta_at, operand, retained};
 use platform::{DevicePtr, DeviceRange};
 use tensor::{D, DType, Device, DeviceLocation, Result, Shape, Tensor};
 
@@ -22,10 +22,18 @@ fn kernel(operator: &'static str) -> (String, String) {
     (operator.to_owned(), operator.to_owned())
 }
 
+/// A lease of the megabyte from `address`, which no memory backs: what a test's tensor of a
+/// device at a stated address carries, under a meta context that launches nothing.
+fn stated(address: u64) -> platform::Lease {
+    let range = platform::DeviceRange::new(platform::DevicePtr::from_address(address), 1 << 20);
+    // SAFETY: nothing reads the range: the tests run under meta contexts, which launch nothing.
+    unsafe { platform::Lease::new(std::sync::Arc::new(()), range) }
+}
+
 /// A meta input of `shape` elements of `dtype`: a tensor over the meta device, which takes no
 /// block of the context's allocator.
 fn input(shape: impl Into<Shape>, dtype: DType) -> Tensor {
-    retained(0, shape, dtype, &meta()).unwrap()
+    meta_at(0, shape, dtype).unwrap()
 }
 
 /// Runs `forward` under `context` while it records, and returns the launch table as
@@ -68,7 +76,7 @@ fn table(entries: &[(String, String)]) -> Vec<(String, String)> {
 
 /// The address a tensor's first element is at.
 fn address(tensor: &Tensor) -> u64 {
-    operand(tensor).unwrap().ptr.address()
+    operand(tensor).unwrap().ptr().address()
 }
 
 /// The tensor library's error without the backtrace it carries when backtraces are captured.
@@ -399,7 +407,7 @@ fn a_view_as_another_element_type_shares_the_storage_and_launches_nothing() {
         let window = floats.t().unwrap().narrow(0, 2, 3).unwrap();
         let signed = operand(&window.view(DType::I32).unwrap()).unwrap();
         assert_eq!(signed.dtype, DType::I32);
-        assert_eq!(signed.ptr.address(), address(&window));
+        assert_eq!(signed.ptr().address(), address(&window));
         assert_eq!(signed.dims(), [3, 4]);
         assert_eq!(signed.strides(), [1, 8]);
     }
@@ -409,12 +417,12 @@ fn a_view_as_another_element_type_shares_the_storage_and_launches_nothing() {
     // element type narrower than a byte holds no whole number of elements.
     {
         let halves = operand(&floats.view(DType::BF16).unwrap()).unwrap();
-        assert_eq!(halves.ptr.address(), address(&floats));
+        assert_eq!(halves.ptr().address(), address(&floats));
         assert_eq!(halves.dims(), [4, 16]);
         assert_eq!(halves.strides(), [16, 1]);
         let rows = floats.narrow(0, 1, 2).unwrap().view(DType::I64).unwrap();
         let rows = operand(&rows).unwrap();
-        assert_eq!(rows.ptr.address(), address(&floats) + 32);
+        assert_eq!(rows.ptr().address(), address(&floats) + 32);
         assert_eq!(rows.dims(), [2, 4]);
         assert_eq!(rows.strides(), [4, 1]);
     }
@@ -439,7 +447,7 @@ fn a_view_as_another_element_type_shares_the_storage_and_launches_nothing() {
     assert_eq!(context.peak(), 512);
 
     // Lent memory is read as another element type where it is.
-    let bytes = retained(0x4000, (2, 8), DType::U8, &cuda(0)).unwrap();
+    let bytes = retained(&stated(0x4000), (2, 8), DType::U8, &cuda(0)).unwrap();
     let narrow = bytes.view(DType::F8E4M3).unwrap();
     assert_eq!(narrow.dtype(), DType::F8E4M3);
     assert_eq!(address(&narrow), 0x4000);
@@ -867,32 +875,32 @@ fn a_host_tensor_moved_to_the_device_writes_its_bytes_into_the_input_buffer() {
 #[test]
 fn a_kernel_argument_states_the_address_dimensions_and_strides_of_a_view() {
     const BASE: u64 = 0x1_0000;
-    let matrix = retained(BASE, (4, 6), DType::F32, &cuda(0)).unwrap();
+    let matrix = retained(&stated(BASE), (4, 6), DType::F32, &cuda(0)).unwrap();
 
     let whole = operand(&matrix).unwrap();
-    assert_eq!(whole.ptr.address(), BASE);
+    assert_eq!(whole.ptr().address(), BASE);
     assert_eq!(whole.dtype, DType::F32);
     assert_eq!(whole.dims(), [4, 6]);
     assert_eq!(whole.strides(), [6, 1]);
 
     // Columns 2..5: two FP32 elements further, at the matrix's own strides.
     let columns = operand(&matrix.narrow(1, 2, 3).unwrap()).unwrap();
-    assert_eq!(columns.ptr.address(), BASE + 2 * 4);
+    assert_eq!(columns.ptr().address(), BASE + 2 * 4);
     assert_eq!(columns.dims(), [4, 3]);
     assert_eq!(columns.strides(), [6, 1]);
 
     // Rows 1..3: one row of six elements further.
     let rows = operand(&matrix.narrow(0, 1, 2).unwrap()).unwrap();
-    assert_eq!(rows.ptr.address(), BASE + 6 * 4);
+    assert_eq!(rows.ptr().address(), BASE + 6 * 4);
     assert_eq!(rows.dims(), [2, 6]);
 
     let transposed = operand(&matrix.t().unwrap()).unwrap();
-    assert_eq!(transposed.ptr.address(), BASE);
+    assert_eq!(transposed.ptr().address(), BASE);
     assert_eq!(transposed.dims(), [6, 4]);
     assert_eq!(transposed.strides(), [1, 6]);
 
     // A repeated axis is a zero stride.
-    let row = retained(BASE, (1, 6), DType::BF16, &cuda(0)).unwrap();
+    let row = retained(&stated(BASE), (1, 6), DType::BF16, &cuda(0)).unwrap();
     let repeated = operand(&row.broadcast_as((4, 6)).unwrap()).unwrap();
     assert_eq!(repeated.dtype, DType::BF16);
     assert_eq!(repeated.dims(), [4, 6]);
@@ -905,7 +913,7 @@ fn a_kernel_argument_states_the_address_dimensions_and_strides_of_a_view() {
 fn a_tensor_of_more_axes_than_an_operand_carries_is_no_kernel_argument() {
     // An operand carries as many axes as the tensor library's strided operations take.
     let limit = tensor::nditer::MAX_DIMS;
-    let deep = retained(0, vec![1_usize; limit + 1].as_slice(), DType::F32, &meta()).unwrap();
+    let deep = meta_at(0, vec![1_usize; limit + 1].as_slice(), DType::F32).unwrap();
 
     assert!(matches!(
         operand(&deep),
@@ -916,12 +924,11 @@ fn a_tensor_of_more_axes_than_an_operand_carries_is_no_kernel_argument() {
 #[test]
 fn memory_is_lent_on_a_device_of_this_backend() {
     assert!(matches!(
-        retained(0x1000, 8, DType::F32, &Device::Cpu),
+        retained(&stated(0x1000), 8, DType::F32, &Device::Cpu),
         Err(Error::ForeignTensor { .. })
     ));
 
-    // SAFETY: the tensor is meta, so the address is never read.
-    let lent = unsafe { external(0, (2, 3), DType::I64, &meta()) }.unwrap();
+    let lent = meta_at(0, (2, 3), DType::I64).unwrap();
     assert_eq!(lent.dims(), [2, 3]);
     assert_eq!(lent.dtype(), DType::I64);
     assert_eq!(lent.device().location(), META);
@@ -1041,7 +1048,7 @@ fn a_weight_and_a_meta_tensor_concatenate() {
     context.reset();
     let _guard = enter(&context);
 
-    let weight = retained(0x1000, (2, 4), DType::F32, &cuda(0)).unwrap();
+    let weight = retained(&stated(0x1000), (2, 4), DType::F32, &cuda(0)).unwrap();
     let joined = Tensor::cat(&[&weight, &input((3, 4), DType::F32)], 0).unwrap();
 
     assert_eq!(joined.dims(), [5, 4]);

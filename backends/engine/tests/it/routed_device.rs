@@ -35,7 +35,7 @@ use engine::runner::graphs::{Forward, Graphs};
 use engine::worker::Result;
 use nn::{Layout, Rows, Tiles};
 use ops::Argument;
-use platform::{DeviceAllocation, DeviceRange, Stream};
+use platform::{DeviceAllocation, Stream};
 use tensor::{DType, Device, Tensor};
 
 use device::{DEVICE, Kernels, TestResult};
@@ -117,8 +117,9 @@ fn upload(
     bytes: &[u8],
     dims: &[usize],
     dtype: DType,
-) -> (DeviceAllocation, Tensor) {
-    let allocation = DeviceAllocation::linear(DEVICE, bytes.len().max(1)).unwrap();
+) -> (std::sync::Arc<DeviceAllocation>, Tensor) {
+    let allocation =
+        std::sync::Arc::new(DeviceAllocation::linear(DEVICE, bytes.len().max(1)).unwrap());
 
     // SAFETY: the destination is the allocation just made for these bytes, the source this
     // slice, and the stream is waited for before the slice goes.
@@ -134,7 +135,7 @@ fn upload(
     stream.synchronize().unwrap();
 
     let tensor = ops::retained(
-        allocation.address(),
+        &allocation.lease(),
         dims,
         dtype,
         &ops::cuda(DEVICE.0 as usize),
@@ -227,7 +228,7 @@ impl Block {
 /// One call of the products: its rows, routes and live count on the device.
 struct Call {
     tensors: Vec<Tensor>,
-    _memory: Vec<DeviceAllocation>,
+    _memory: Vec<std::sync::Arc<DeviceAllocation>>,
     rows: usize,
     first: usize,
 }
@@ -295,7 +296,7 @@ fn read(stream: &Stream, tensor: &Tensor, rows: usize) -> Vec<f32> {
     unsafe {
         platform::memcpy_async(
             bytes.as_mut_ptr() as u64,
-            operand.ptr.address(),
+            operand.ptr().address(),
             bytes.len(),
             stream,
         )
@@ -361,11 +362,11 @@ fn compare(
         .iter()
         .map(|(bytes, dims, dtype)| upload(&stream, bytes, dims, *dtype))
         .unzip();
-    let region = DeviceAllocation::linear(DEVICE, profiled.graphs.peak() as usize)?;
-    let range = DeviceRange::new(
-        platform::DevicePtr::from_address(region.address()),
-        region.len(),
-    );
+    let region = std::sync::Arc::new(DeviceAllocation::linear(
+        DEVICE,
+        profiled.graphs.peak() as usize,
+    )?);
+    let range = region.lease();
     let runner = Products {
         call: Arc::new(Call {
             tensors,

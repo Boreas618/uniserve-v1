@@ -820,7 +820,7 @@ impl Runner for StepRunner {
         number: u64,
         (options, model): (&GraphOptions, Option<&crate::runner::model::Model>),
         kernels: Arc<ops::Generation>,
-        (region, values): (Option<platform::DeviceRange>, u64),
+        (region, values): (Option<platform::Lease>, u64),
     ) -> Result<bool> {
         if self.prepared.is_some() || self.kept.is_some() {
             return Err(Error::State(
