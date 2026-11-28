@@ -10,7 +10,7 @@
 //! - the **arena** ([`arena`]): the region's memory at the host's Storage Server, and the rank's
 //!   step pages after it ([`step`]): the token pages of a strided step, which no request holds;
 //! - the **page tables** ([`tables`]): per appended context `[layers, slots + 1, width]` of page
-//!   indices with the blocks' writable bits, and the state table `[slots + 1, fields, columns]`
+//!   indices with the blocks' writable bits, and the state table `[slots + 1, columns, fields]`
 //!   of the overwritten contexts' pages;
 //! - the **per-page state** of each appended context: a written flag per page index, and an F32
 //!   scale per page index of each field stored in E4M3;
@@ -332,7 +332,12 @@ impl KvCacheMemory {
             owner,
             stream,
         )?;
-        let tables = PageTables::open(&config.layout, config.slots, config.width, device, stream)?;
+        let tables = PageTables::open(
+            &config.layout,
+            (config.slots, config.width),
+            (device, stream),
+            tables::STAGING_BYTES,
+        )?;
         let per_page = per_page(&config.layout, arena.bytes(), Some((device, stream)))?;
         // An arena of no appended class is lent to no attention, so it holds no workspace.
         let workspace = match config.workspace_bytes {
@@ -503,7 +508,7 @@ impl KvCacheMemory {
         })
     }
 
-    /// The state table `[slots + 1, fields, columns]` U32 and the fields' alignments `[fields]`
+    /// The state table `[slots + 1, columns, fields]` U32 and the fields' alignments `[fields]`
     /// U32 (`evoserve::progress::PrepareArgs::state_tables`); `None` for a model of no
     /// overwritten context.
     pub(crate) fn state_table(&self) -> Result<Option<(Tensor, Tensor)>> {

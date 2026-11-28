@@ -52,7 +52,7 @@ use crate::batch::{Batch, BatchId, BatchOutput, Capacity, Numerics};
 ///
 ///   A table entry is a page's index in the device arena at its class's alignment, `u32::MAX`
 ///   for none; the per-layer tables are `[layers, slots + 1, width]`, the state tables
-///   `[slots + 1, fields, columns]` (column 0 the live page). The executor writes no entry from
+///   `[slots + 1, columns, fields]` (column 0 the live page). The executor writes no entry from
 ///   any other source.
 /// - `stamp`: `Release`, `Detach`, `Commit`, `Lend`, `Replicate`, `Moved` and the
 ///   `Finish { ok: false }` that gives a copy up are applied to `group`'s device tables (the

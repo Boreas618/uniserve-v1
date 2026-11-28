@@ -45,7 +45,7 @@ step:
   padding: id 0, no parent, position 0, no cache slot, draws 0, no following
   token, draw position 0;
 - every row states the pages of its recurrent state, one a layer field of the
-  overwritten context: its state table ``state_tables[r, f]`` holds, for field
+  overwritten context: its state table ``state_tables[r, k, f]`` holds, for field
   ``f``, the live page in column 0 and in column ``k >= 1`` the page that keeps
   the state after position ``k · page_tokens``, each as the page's index at the
   field's alignment ``state_aligns[f]`` (``NONE`` for none). The row's live
@@ -144,8 +144,9 @@ def _state_pages(
     Returns ``BEYOND`` when a page of them lies past ``bound`` bytes of the
     arena, 0 otherwise: such a page is stated as ``NO_PAGE``.
 
-    ``state_tables`` is ``[rows, fields, columns]``: the table of row ``row``
-    and field ``f`` begins at ``(row · fields + f) · columns``. A boundary ``b``
+    ``state_tables`` is ``[rows, columns, fields]``: column ``k`` of row
+    ``row`` begins at ``(row · columns + k) · fields``, its fields side by
+    side. A boundary ``b``
     is kept when ``length < b <= length + count``, its column ``b /
     page_tokens`` lies inside the table and holds a page of every field: the
     placement of a checkpoint is all or nothing, so a column some field lacks
@@ -167,7 +168,7 @@ def _state_pages(
             f = start + tl.arange(0, FIELD_BLOCK)
             inside = f < fields
             entry = tl.load(
-                table + f.to(tl.int64) * columns + column,
+                table + column.to(tl.int64) * fields + f,
                 mask=inside,
                 other=0,
             )
@@ -187,11 +188,9 @@ def _state_pages(
         inside = f < fields
         align = tl.load(state_aligns + f, mask=inside, other=0).to(tl.int64)
         span = tl.load(state_bytes + f, mask=inside, other=0)
-        live = tl.load(
-            table + f.to(tl.int64) * columns, mask=inside, other=NONE
-        )
+        live = tl.load(table + f, mask=inside, other=NONE)
         held = tl.load(
-            table + f.to(tl.int64) * columns + kept,
+            table + kept * fields + f,
             mask=inside & (kept > 0),
             other=NONE,
         )
@@ -229,7 +228,7 @@ def prepare_inputs(
     tables,  # *u32 [layers, rows, pages]
     writable,  # *u32 [rows, pages]
     seeds,  # *u32 [rows, 2]
-    state_tables,  # *u32 [rows, fields, columns]
+    state_tables,  # *u32 [rows, columns, fields]
     state_aligns,  # *u32 [fields]
     staged_following,  # *u32 [rows]
     ids,  # *u32 [tokens]
