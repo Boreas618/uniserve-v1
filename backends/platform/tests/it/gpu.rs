@@ -2389,3 +2389,45 @@ fn two_shot_rank(rank: i32, size: i32, id: UniqueId, barrier: &Barrier) -> Resul
 fn a_barrier_free_two_shot_sum_reduces_through_the_lent_peers() {
     on_local_ranks(two_shot_rank);
 }
+
+/// A lease returned behind a stream stays with its owner until the device ran everything queued
+/// on the stream before the return: a launch's memory stays leased while the launch may still
+/// run, however soon the host call that issued it returned.
+#[test]
+#[ignore = "requires a CUDA device"]
+fn a_lease_returned_behind_a_stream_is_held_until_the_stream_passes() {
+    let _driver = exclusive_driver();
+    let stream = Stream::new(DEVICE).unwrap();
+    let side = Stream::new(DEVICE).unwrap();
+    let flag = DeviceAllocation::linear(DEVICE, 4).unwrap();
+    let flag_address = DevicePtr::from_address(flag.address());
+    // SAFETY: the flag lies inside `flag`, which outlives the synchronizations below.
+    unsafe { memset_d32(flag.address(), 0, 1, &stream) }.unwrap();
+    stream.synchronize().unwrap();
+
+    // The stream waits for the flag: what a launch still running is to the lease.
+    stream
+        .wait_value32(flag_address, 1, WaitValue::Equal)
+        .unwrap();
+    let lender = platform::Lender::new();
+    // SAFETY: the range is the flag's, which the test keeps for as long as the lease exists.
+    let lease = unsafe { lender.lease(DeviceRange::new(flag_address, 4)) };
+    platform::Lease::return_behind(vec![lease], &stream);
+
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(
+        lender.leases(),
+        1,
+        "the lease is held while the stream waits"
+    );
+
+    side.write_value32(flag_address, 1).unwrap();
+    side.synchronize().unwrap();
+    stream.synchronize().unwrap();
+    reclaim::flush().unwrap();
+    assert_eq!(
+        lender.leases(),
+        0,
+        "the lease returns once the stream passed"
+    );
+}
