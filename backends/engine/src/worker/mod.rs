@@ -1189,6 +1189,15 @@ impl Worker {
         self.readiness.order(number)
     }
 
+    /// A submission that completes once generation `number`'s update ended on this worker: its
+    /// commit or rollback was taken, so no graph of the generation it kept serves any longer. It
+    /// completes at once when the worker began no preparation of the generation. A process that
+    /// does not order the workers' commit or rollback (a peer's, whose ranks the scheduler node
+    /// commits) waits for it before it gives back what the kept generation read.
+    pub(crate) fn ended(&self, number: u64) -> Submission {
+        self.readiness.ended(number)
+    }
+
     /// Submits the switch of `keys`, buckets whose result is installed for the prepared
     /// generation `number`, to that generation ahead of the others: it takes effect between the
     /// batches submitted before and after it.
