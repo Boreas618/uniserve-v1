@@ -419,3 +419,22 @@ fn shared_tail_kept_in_quota_drops_only_withdrawn_shared_tail_segments() {
         3
     );
 }
+
+/// A peer's opening of admission, which holds no session head, restores and reserves nothing:
+/// the scheduler node's opening restores and reserves every peer's ranks over their links once
+/// they gave back the segments their warm processes leave no room for, and an opening of the
+/// peer's own that reserved first would measure its warm process beside those segments.
+#[test]
+fn an_opening_without_the_session_head_restores_and_reserves_nothing() {
+    const GROUP: GroupId = GroupId(0);
+    let operated = over(
+        vec![peer(1, vec![GROUP], |operation| match operation {
+            DataOperation::RestoreGraphs | DataOperation::ReserveServing => OperatedReply::Unit,
+            other => panic!("the peer was sent {other:?}"),
+        })],
+        |binding| {
+            crate::process::epoch::promote(&[], None, binding).unwrap();
+        },
+    );
+    assert_eq!(operated, [Vec::<DataOperation>::new()]);
+}

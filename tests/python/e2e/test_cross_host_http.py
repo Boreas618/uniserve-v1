@@ -1,4 +1,9 @@
-"""A worker group over two hosts survives the loss of one host's rank.
+"""A worker group over two hosts starts whole and survives a lost rank.
+
+A tensor group of two ranks over two hosts starts with the KV cache its GPUs'
+quotas hold: once warm, each rank gives back the cache segments its warm
+process leaves no room for, the second host's included, before any rank
+reserves its warm process in its quota, and the deployment serves.
 
 Qwen3 is served by a tensor group of two ranks: rank 0 on this host, whose main
 process holds the scheduler, and rank 1 on a second host, whose main process is
@@ -91,6 +96,44 @@ def _kill_serving_peer(host: RemoteHost, follower: Follower) -> None:
         "--full",
         ENGINE_COMMAND,
     )
+
+
+#: A short greedy count, whose numbers a served group writes.
+SHORT_COUNT = chat.body(
+    NAME,
+    "Count from 1 to 20, separated by commas and spaces. "
+    "Write only the numbers.",
+    256,
+    **chat.GREEDY,
+    **chat.NO_THINKING,
+)
+
+
+def test_a_group_over_two_hosts_starts_with_its_whole_cache(
+    deployments: Deployments, peer_host: RemoteHost
+):
+    config = merged(
+        two_hosts(peer_host),
+        {
+            "model": CHECKPOINTS["qwen3"].model,
+            "served_model_name": NAME,
+            # Rank 0 on this host and rank 1 on the second, the KV cache as
+            # large as each GPU's quota holds: no arena is stated.
+            "tensor_parallel_size": 2,
+            "device_config": {"worker_hosts": [peer_host.name]},
+            "chat_config": {"reasoning_parser": "none"},
+        },
+    )
+    with (
+        deployments.serve(config, serving=False) as server,
+        deployments.follower(peer_host, server),
+    ):
+        response = chat.complete(
+            server.base_url, SHORT_COUNT, server.scaled(chat.COMPLETION_S)
+        )
+
+    numbers = [part.strip() for part in chat.content(response).split(",")]
+    assert numbers[:20] == [str(number) for number in range(1, 21)], response
 
 
 def test_a_group_over_two_hosts_promotes_its_standby_when_a_hosts_rank_is_lost(
