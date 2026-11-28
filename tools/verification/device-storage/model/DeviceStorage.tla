@@ -943,7 +943,13 @@ TsReport(t) ==
 (* `derive`: p's task t fills storage s, `bytes` long at l, counted on the  *)
 (* quota at once, from the read-only tensors `srcs` p's scope and epoch     *)
 (* retains (a get before), for the read-only key k, which no copy at l      *)
-(* holds yet; refused past the quota.                                       *)
+(* holds yet; refused past the quota. A task whose copies read another      *)
+(* host's storage alone names no source here (`srcs` empty): that host's    *)
+(* server answers for its bytes, and the task's end decides the derivation. *)
+(* The sources a derivation names: one tensor of this host, or none, when  *)
+(* its copies read another host's storage alone.                           *)
+SourceSets == {{src} : src \in Ids} \cup {{}}
+
 Derive(p, t, k, l, s, bytes, srcs, prio) ==
     LET d == Dep(p)
         id == <<k, l>>
@@ -954,7 +960,6 @@ Derive(p, t, k, l, s, bytes, srcs, prio) ==
     /\ KeyAccess[k] = "ro"
     /\ ~Exists(id)
     /\ ~sto[s].on
-    /\ srcs # {}
     /\ \A src \in srcs : Exists(src) /\ ten[src].acc = "ro" /\ Retainer(p) \in ten[src].ret
     /\ Admits(d, l, bytes, 0)
     /\ task' = [task EXCEPT ![t] = [st |-> "run", owner |-> p, prio |-> prio, regions |-> srcs,
@@ -1093,8 +1098,8 @@ Next ==
         \/ \E t \in Tasks :
               \/ Cancel(p, t)
               \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
-              \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities :
-                    (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, {src}, prio)
+              \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                    (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
     \* An allocator makes an allocation at least the size asked.
     \/ \E s \in Storages :
           \/ "unallocate" \in Env /\ Unallocate(s)

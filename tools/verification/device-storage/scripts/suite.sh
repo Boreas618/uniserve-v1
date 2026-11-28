@@ -49,7 +49,7 @@ MC_Tasks NoLostTask NoCancelledEnd NoOvertaking
 MC_Restart NoHandover
 MC_Moves NoPacked NoRelocation NoPrune
 MC_Sessions NoSessionClosing
-MC_Derive NoDerived NoLostDerive
+MC_Derive NoDerived NoLostDerive NoRemoteDerived
 "
 
 for part in $parts; do

@@ -245,7 +245,8 @@ impl DeviceStorage {
             assert(pre.retainer_of(proc_id) == ret);
         }
         // Every source is a read-only tensor the worker's scope and epoch retains: a get before.
-        if sources.len() == 0 || !self.sources_retained(&sources, ret, true) {
+        // A derivation that reads another host's storage alone names none.
+        if !self.sources_retained(&sources, ret, true) {
             self.refuse(Refusal::NotDerivable);
             return;
         }
@@ -271,8 +272,6 @@ impl DeviceStorage {
         proof {
             assert(self.spec_view() == pre);
             assert(q0 == old(self).queued());
-            assert(sources@.len() > 0);
-            assert(sources@.to_set().contains(sources@[0]));
         }
         // The copies of a key are looked for at every location a storage was asked for at.
         self.ensure_location(location);

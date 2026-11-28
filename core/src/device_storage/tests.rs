@@ -971,18 +971,33 @@ fn a_derivation_of_a_worker_that_left_publishes_nothing() {
 }
 
 #[test]
+fn a_derivation_that_reads_another_host_alone_publishes_once_its_copies_landed() {
+    let mut m = claimed();
+    // Its spans read another host's storage, which this ledger keeps no record of: it names no
+    // source here, and its copies' end decides it.
+    let derive = derive(&mut m, vec![], 64).expect("admitted");
+    assert!(m.tensor(key(9), 1).is_none());
+    m.take(derive.done(64));
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Done(Done::Derived { tag: 5 })]
+    );
+    let tensor = m.tensor(key(9), 1).expect("published");
+    assert_eq!(tensor.access, TensorAccess::Shared);
+    assert_eq!(tensor.retainers, vec![(1, 1, 1)]);
+}
+
+#[test]
 fn a_derivation_is_refused_without_a_retained_read_only_source() {
     let mut m = claimed();
     put_shared(&mut m, 0..1, 100);
-    // No source, and a source no epoch retains.
-    for sources in [vec![], vec![(key(4), 0)]] {
-        assert_eq!(
-            derive(&mut m, sources, 64).unwrap_err(),
-            vec![Output::Refused {
-                reason: Refusal::NotDerivable
-            }]
-        );
-    }
+    // A source of this host no epoch retains.
+    assert_eq!(
+        derive(&mut m, vec![(key(4), 0)], 64).unwrap_err(),
+        vec![Output::Refused {
+            reason: Refusal::NotDerivable
+        }]
+    );
     // A key with a copy at the location already.
     let s = allocate(&mut m, 10, 1, 64, 64).expect("granted");
     m.take(Input::Put {

@@ -113,8 +113,8 @@ THEOREM StepPriority ==
                \/ \E t \in Tasks :
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
-                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities :
-                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, {src}, prio)
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
     <2>1. PICK p \in Procs :
                \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)
                \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
@@ -135,15 +135,15 @@ THEOREM StepPriority ==
                \/ \E t \in Tasks :
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
-                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities :
-                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, {src}, prio)
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
       BY <1>4
     <2>2. CASE Disconnect(p)
                \/ \E t \in Tasks :
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
-                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities :
-                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, {src}, prio)
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
       <3>1. \A t \in Tasks : task'[t].inflight => task[t].inflight
         <4> SUFFICES ASSUME NEW t \in Tasks PROVE task'[t].inflight => task[t].inflight
           OBVIOUS
@@ -387,8 +387,8 @@ THEOREM StepRetired ==
                \/ \E t \in Tasks :
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
-                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities :
-                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, {src}, prio)
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
     <2>1. PICK p \in Procs :
                \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)
                \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
@@ -409,8 +409,8 @@ THEOREM StepRetired ==
                \/ \E t \in Tasks :
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
-                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities :
-                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, {src}, prio)
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
       BY <1>4
     <2>2. CASE (\E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c))
                \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
@@ -431,8 +431,8 @@ THEOREM StepRetired ==
                \/ (\E t \in Tasks :
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
-                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities :
-                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, {src}, prio))
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio))
       <3>1. UNCHANGED dep
         BY <2>3 DEF Retain, GetWait, Get, PromoteWait, Promote, ReleaseWrite, Reserve, Cancel, Submit, Derive
       <3> QED
@@ -587,8 +587,8 @@ THEOREM StepSessionScoped ==
                \/ \E t \in Tasks :
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
-                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities :
-                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, {src}, prio)
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
     <2>1. PICK p \in Procs :
                \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)
                \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
@@ -609,8 +609,8 @@ THEOREM StepSessionScoped ==
                \/ \E t \in Tasks :
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
-                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities :
-                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, {src}, prio)
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
       BY <1>4
     <2>2. CASE (\E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c))
                \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
@@ -631,8 +631,8 @@ THEOREM StepSessionScoped ==
                \/ (\E t \in Tasks :
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
-                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities :
-                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, {src}, prio))
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio))
       <3>1. UNCHANGED sess
         BY <2>3 DEF Retain, GetWait, Get, PromoteWait, Promote, ReleaseWrite, Reserve, Cancel, Submit, Derive
       <3> QED
@@ -1079,8 +1079,8 @@ THEOREM StepScoped ==
                \/ \E t \in Tasks :
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
-                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities :
-                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, {src}, prio)
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
     <2>1. PICK p \in Procs :
                \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)
                \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
@@ -1101,8 +1101,8 @@ THEOREM StepScoped ==
                \/ \E t \in Tasks :
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
-                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities :
-                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, {src}, prio)
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
       BY <1>6
     <2> DEFINE r == Retainer(p)
     <2>2. CASE (\E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c))
@@ -1425,10 +1425,10 @@ THEOREM StepScoped ==
         BY <3>2, <3>3, <3>4 DEF ScopedStep, SharedInv
     (* A derivation's start grants no tensor: it starts its worker's task,   *)
     (* under the current claim.                                              *)
-    <2>10. CASE \E t \in Tasks : "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities :
-                  (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, {src}, prio)
-      <3>1. PICK t0 \in Tasks, k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities :
-              Derive(p, t0, k, l, FreeStorage, b, {src}, prio)
+    <2>10. CASE \E t \in Tasks : "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                  (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
+      <3>1. PICK t0 \in Tasks, k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+              Derive(p, t0, k, l, FreeStorage, b, R, prio)
         BY <2>10
       <3>2. Current(p) /\ UNCHANGED <<ten, res>>
             /\ task'[t0].owner = p

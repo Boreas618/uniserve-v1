@@ -359,10 +359,13 @@ pub enum Request {
     /// Derive the read-only tensor `tensor` (its key, name, dtype, shape and strides and its
     /// length, [`TensorRecord::bytes`]; its `storage` and `offset` are unused) at the GPU
     /// `location` from read-only tensors of this host that the caller's scope and epoch retains
-    /// (a [`Request::Get`] before): the server creates device storage of at least the tensor's
+    /// (a [`Request::Get`] before), or of another host: the server creates device storage of at least the tensor's
     /// length there, which its deployment's quota counts from the request on, and has its
     /// Transfer Server copy `spans` into it at [`Priority::Background`]. Each span's source is a
-    /// [`Region::Tensor`] of such a tensor at its location, its destination
+    /// [`Region::Tensor`] of such a tensor at its location, or a [`Region::Remote`] naming a
+    /// read-only tensor of another host of the deployment, which that host's server exposes for
+    /// the copy while it holds the tensor (a weight of an epoch on a host the deployment moves
+    /// to, from the serving epoch's copy on the host it moves from); its destination is
     /// `Region::Tensor { key: tensor.key, at: Some(location) }`, its offsets relative to each.
     /// The key is put in the storage, read-only, retained by the caller's scope and epoch, only
     /// once every copy landed, and the request is responded with [`Response::Derived`] then;

@@ -1009,7 +1009,7 @@ pub(crate) mod device {
     }
 
     /// The bytes of `key`'s copy at `at`, as `worker` maps it read-only, and its access.
-    fn mapped(
+    pub(crate) fn mapped(
         worker: &mut ::storage::Client,
         key: ::storage::Key,
         at: Location,
