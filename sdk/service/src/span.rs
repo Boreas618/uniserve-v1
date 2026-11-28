@@ -198,6 +198,13 @@ stages! {
     /// The scheduler's application of a batch's outputs: the rows' tokens, commits and events,
     /// and the requests they submit. The loop reads no completion of the buffer pool meanwhile.
     Output = 39, "output", Scheduler, Batch;
+    /// The scheduler's read of one completion of the buffer pool: the record taken from the
+    /// completion queue and decoded, the request it answers found, and what it maps passed to
+    /// the executor; by the request's number on the queue pair.
+    Read = 40, "read", Scheduler, Submission;
+    /// The scheduler's application of one completion it read: the machine's input and every
+    /// output it performs, and the requests those submit; by the request's number.
+    Respond = 41, "respond", Scheduler, Submission;
     /// The worker copied the batch's inputs from the host to the device.
     CopyIn = 64, "copy_in", Worker, Batch;
     /// The worker launched the batch's graph or its eager forward.
