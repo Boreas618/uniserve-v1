@@ -25,11 +25,13 @@ fn a_recorded_run_replays_with_every_completion_equal_and_an_altered_one_is_caug
     let (inputs, completions) = files(&node_directory(&trace, crate::server::NODE), "model");
 
     // Every request the scenario submitted on its two schedulers' queue pairs is an input of the
-    // trace: seven asked or submitted, one written to the queue pair by hand, and the prefill
-    // allocator's three answers (the grow's `allocate`, and the `migrate` each of the prefill
-    // group's two advances asks).
+    // trace: seven asked or submitted, one written to the queue pair by hand, and four allocator
+    // answers. The prefill allocator answers three: the grow's `allocate`, and the `migrate` each
+    // of the prefill group's two batch ends asks. The decode allocator answers the `migrate` the
+    // first batch end asks of it too (every ledger takes each group's batch ends); its question
+    // stays open, so the second end asks it nothing.
     let (replayed, requests) = replay(&inputs, None).unwrap();
-    assert_eq!(requests, 11, "{replayed} inputs replayed");
+    assert_eq!(requests, 12, "{replayed} inputs replayed");
 
     // The first scheduler's first response, its owner's slot row, altered.
     let record = |slot| {
