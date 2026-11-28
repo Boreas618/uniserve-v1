@@ -443,6 +443,11 @@ pub struct SpeculativeConfig {
     /// rule and whose graphs are captured for it.
     #[reload(generation)]
     pub rejection_sample_method: RejectionSampleMethod,
+    /// How the drafter chooses each draft (vLLM's `draft_sample_method`): its argmax, or a draw
+    /// from its own distribution, which the verification then reads. The model reads it when it
+    /// opens, as the rule: a change is a kernel generation.
+    #[reload(generation)]
+    pub draft_sample_method: DraftSampleMethod,
     /// The mean tokens a verification commits under synthetic rejection
     /// sampling, in `[1, num_draft_tokens + 1]` (vLLM's
     /// `synthetic_acceptance_length`): resolved to vLLM's minimum-variance
@@ -469,6 +474,27 @@ pub enum RejectionSampleMethod {
     /// the measurement setting of vLLM's `"synthetic"` method. The committed tokens are the
     /// drafts that stand and the target's token after them, as under the standard rule.
     Synthetic,
+    /// Block verification (Sun et al., 2024): a chain's drafts are judged together, keeping the
+    /// longest prefix a draw admits under the block's joint acceptance, and the token after them
+    /// is drawn from the block's residual. It reads the target's distribution at every position
+    /// and the drafter's at every parent (one-hot for a drafter that proposes its argmax), keeps
+    /// the target's distribution, and keeps at least as many drafts in expectation as the
+    /// standard rule over sampled drafts (vLLM's `"block"`).
+    Block,
+}
+
+/// How a drafter chooses each draft (`speculative_config.draft_sample_method`, vLLM's names).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftSampleMethod {
+    /// Its most likely token at every depth.
+    #[default]
+    Greedy,
+    /// A draw from its own distribution at every depth, under the request's temperature, which
+    /// the verification reads: under the standard rule a draft then stands by speculative
+    /// sampling, `min(1, p(x) / q(x))`, and the token after the drafts that stand is drawn from
+    /// `max(p - q, 0)` normalized.
+    Probabilistic,
 }
 
 impl SpeculativeConfig {
@@ -502,12 +528,12 @@ impl SpeculativeConfig {
                     ))
                 }
             }
-            (RejectionSampleMethod::Standard, Some(_)) => Err(
+            (RejectionSampleMethod::Standard | RejectionSampleMethod::Block, Some(_)) => Err(
                 "`speculative_config.synthetic_acceptance_length` is only valid with \
                  `speculative_config.rejection_sample_method = \"synthetic\"`"
                     .to_owned(),
             ),
-            (RejectionSampleMethod::Standard, None) => Ok(()),
+            (RejectionSampleMethod::Standard | RejectionSampleMethod::Block, None) => Ok(()),
         }
     }
 
@@ -788,6 +814,7 @@ mod tests {
             num_draft_tokens: drafts,
             rejection_sample_method: method,
             synthetic_acceptance_length: length,
+            ..SpeculativeConfig::default()
         }
     }
 
@@ -842,6 +869,45 @@ mod tests {
             speculative(3, RejectionSampleMethod::Standard, Some(3.25))
                 .check()
                 .is_err_and(|message| message.contains("only valid"))
+        );
+    }
+
+    /// The recipe's options, vLLM's spelling: sampled drafts verified by block verification,
+    /// which states no synthetic length; a change of either is a kernel generation.
+    #[test]
+    fn sampled_drafts_under_block_verification_are_a_generation_s_options() {
+        let speculative: SpeculativeConfig = toml::from_str(
+            r#"
+            num_draft_tokens = 8
+            draft_sample_method = "probabilistic"
+            rejection_sample_method = "block"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            speculative.draft_sample_method,
+            DraftSampleMethod::Probabilistic
+        );
+        assert_eq!(speculative.rejection_sample_method, RejectionSampleMethod::Block);
+        assert_eq!(speculative.check(), Ok(()));
+        assert!(speculative.synthetic_conditional_rates().is_empty());
+        assert!(
+            SpeculativeConfig {
+                synthetic_acceptance_length: Some(3.0),
+                ..speculative.clone()
+            }
+            .check()
+            .is_err_and(|message| message.contains("only valid"))
+        );
+
+        let greedy = SpeculativeConfig {
+            draft_sample_method: DraftSampleMethod::Greedy,
+            ..speculative.clone()
+        };
+        let changes = crate::reload::changes(Some(&greedy), &speculative);
+        assert_eq!(
+            crate::reload::Effects::of(&changes).heaviest(),
+            Some(crate::reload::Effect::Generation)
         );
     }
 }

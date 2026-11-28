@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::RejectionSampleMethod;
+use super::{DraftSampleMethod, RejectionSampleMethod};
 use super::values;
 use crate::request::StandbyStorage;
 
@@ -374,6 +374,10 @@ pub struct GraphOptions {
     /// which the model reads when it opens.
     #[serde(default)]
     pub rejection_sample_method: RejectionSampleMethod,
+    /// How the drafter chooses its drafts (`speculative_config.draft_sample_method`), which the
+    /// model reads when it opens.
+    #[serde(default)]
+    pub draft_sample_method: DraftSampleMethod,
     /// The mean tokens a verification commits under the synthetic method
     /// (`speculative_config.synthetic_acceptance_length`), read with the method.
     #[serde(default)]
@@ -398,6 +402,7 @@ impl GraphOptions {
             || self.max_logprobs != serving.max_logprobs
             || self.num_draft_tokens != serving.num_draft_tokens
             || self.rejection_sample_method != serving.rejection_sample_method
+            || self.draft_sample_method != serving.draft_sample_method
             || self.synthetic_acceptance_length != serving.synthetic_acceptance_length
     }
 }
@@ -443,6 +448,11 @@ impl From<&GraphOptions> for crate::common::GraphOptions {
             rejection_sample_method: match options.rejection_sample_method {
                 RejectionSampleMethod::Standard => 0,
                 RejectionSampleMethod::Synthetic => 1,
+                RejectionSampleMethod::Block => 2,
+            },
+            draft_sample_method: match options.draft_sample_method {
+                DraftSampleMethod::Greedy => 0,
+                DraftSampleMethod::Probabilistic => 1,
             },
             synthetic_acceptance_length: options.synthetic_acceptance_length,
             package: options
@@ -492,7 +502,13 @@ impl TryFrom<crate::common::GraphOptions> for GraphOptions {
             rejection_sample_method: match wire.rejection_sample_method {
                 0 => RejectionSampleMethod::Standard,
                 1 => RejectionSampleMethod::Synthetic,
+                2 => RejectionSampleMethod::Block,
                 other => return Err(format!("a rejection sample method numbered {other}")),
+            },
+            draft_sample_method: match wire.draft_sample_method {
+                0 => DraftSampleMethod::Greedy,
+                1 => DraftSampleMethod::Probabilistic,
+                other => return Err(format!("a draft sample method numbered {other}")),
             },
             synthetic_acceptance_length: wire.synthetic_acceptance_length,
             package: wire.package.map(|directory| Package {

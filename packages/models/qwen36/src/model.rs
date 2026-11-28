@@ -473,8 +473,11 @@ impl Model for Qwen36 {
                 ids,
                 parents,
                 offsets,
+                rule: mtp.rule(),
                 rates: mtp.rates(),
                 draws,
+                target: &Tensor::unbound(),
+                draft: &Tensor::unbound(),
                 commit: &mut commit,
                 committed: &mut committed,
             })?;

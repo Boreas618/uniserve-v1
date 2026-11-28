@@ -51,6 +51,7 @@ pub(crate) fn runner_options(
         drafts: options.num_draft_tokens,
         rejection_sampling: (
             options.rejection_sample_method,
+            options.draft_sample_method,
             options.synthetic_acceptance_length,
         ),
         package: options.package.clone(),

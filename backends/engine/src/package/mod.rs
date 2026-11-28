@@ -428,13 +428,35 @@ type Placement<'a> = (
     &'a ExpertOrder,
 );
 
+/// How a model's verifications accept its drafts under `speculative` (`Checkpoint::acceptance`):
+/// the deployment's rule and draft sample method, and the synthetic rule's rate at each depth.
+pub(crate) fn acceptance(
+    speculative: &proto::config::SpeculativeConfig,
+) -> evoserve::progress::Acceptance {
+    use evoserve::progress::{Drafting, Rule};
+    use proto::config::{DraftSampleMethod, RejectionSampleMethod};
+
+    evoserve::progress::Acceptance {
+        rule: match speculative.rejection_sample_method {
+            RejectionSampleMethod::Standard => Rule::Standard,
+            RejectionSampleMethod::Synthetic => Rule::Synthetic,
+            RejectionSampleMethod::Block => Rule::Block,
+        },
+        drafting: match speculative.draft_sample_method {
+            DraftSampleMethod::Greedy => Drafting::Argmax,
+            DraftSampleMethod::Probabilistic => Drafting::Sampled,
+        },
+        rates: speculative.synthetic_conditional_rates(),
+    }
+}
+
 /// The model the deployment's `module` or the built-in packages' module `builtins` registers
 /// for `architecture`, opened over `checkpoint` at the rank's place `mesh` and read through
 /// `loader` in `load_format`; `bracketed` names the module functions the generation's probes
 /// attach to, `drafts` states how many speculative draft tokens the deployment proposes per
-/// step (`0` without speculation) and `acceptance_rates` the conditional rate its verifications
-/// accept each draft depth at under synthetic rejection sampling (none under the standard
-/// method), which the model reads when it opens, on the meta device and on the rank alike
+/// step (`0` without speculation) and `acceptance` how its verifications accept them (the rule,
+/// how the drafter drafts and the synthetic rule's rates), which the model reads when it opens,
+/// on the meta device and on the rank alike
 /// (`Checkpoint::drafts`, `Checkpoint::acceptance`). Both modules are the ones of one
 /// generation's configuration (`proto::config::EngineConfig::builtins` and `package`).
 ///
@@ -449,7 +471,7 @@ pub(crate) fn load_with_format(
     loader: &WeightLoader<'_>,
     bracketed: &[String],
     load_format: &str,
-    (drafts, acceptance_rates): (u32, &[f32]),
+    (drafts, acceptance): (u32, &evoserve::progress::Acceptance),
 ) -> nn::Result<Arc<crate::package::PackageModel>> {
     if !serves_architecture(builtins, module, architecture)? {
         return Err(refused(format!(
@@ -462,7 +484,7 @@ pub(crate) fn load_with_format(
     let shape_host = ShapeHost::new(Arc::clone(&opened))
         .with_format(load_format)
         .with_drafts(drafts)
-        .with_acceptance_rates(acceptance_rates.to_vec())
+        .with_acceptance(acceptance.clone())
         .ordered(order.clone());
     let shape_host = match blocks.is_empty() {
         true => shape_host,
@@ -545,7 +567,7 @@ pub(crate) fn load_with_format(
         .without(unread);
     let tensor_host = TensorHost::new(files.clone())
         .with_drafts(drafts)
-        .with_acceptance_rates(acceptance_rates.to_vec())
+        .with_acceptance(acceptance.clone())
         .bracketing(bracketed.clone())
         .placed(mesh, order.clone());
     let tensor_host = match blocks.is_empty() {

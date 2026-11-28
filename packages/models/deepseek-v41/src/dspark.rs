@@ -19,6 +19,7 @@
 use evoserve::checkpoint::Selection;
 use evoserve::compute::Started;
 use evoserve::model::Proposal;
+use evoserve::progress::{Acceptance, Rule};
 use layers::nn::{Embedding, RmsNorm};
 use layers::ops::{KvWrite, KvWriteArgs};
 use layers::prelude::*;
@@ -460,6 +461,9 @@ pub struct Dspark {
     /// `[depths]` F32 on the device: the rates a verification accepts the drafts by
     /// (`Checkpoint::acceptance`).
     rates: Tensor,
+    /// The rule a verification judges the drafts by: the target's choices, or the synthetic
+    /// rates.
+    rule: Rule,
     /// The drafts a verification checks: the deployment's, at most the [`DRAFT_TOKENS`] a
     /// proposal holds.
     drafts: usize,
@@ -467,15 +471,22 @@ pub struct Dspark {
 
 impl Dspark {
     /// Opens the drafter at `weights`' `mtp.{0,1,2}`, whose verifications check `drafts` of its
-    /// proposals (the deployment's, `Checkpoint::drafts`) and accept them by `rates`
-    /// (`Checkpoint::acceptance`, one a draft depth).
+    /// proposals (the deployment's, `Checkpoint::drafts`) and accept them as `acceptance` states
+    /// (`Checkpoint::acceptance`: the rule, and its rates, one a draft depth).
+    ///
+    /// # Errors
+    ///
+    /// Among others, an acceptance that reads distributions, which this drafter's argmax
+    /// proposals and the target's choices do not state (`Acceptance::by_choices`).
     pub fn open(
         config: &Config,
         weights: &Weights<'_>,
         mesh: &DeviceMesh,
         drafts: usize,
-        rates: &[f32],
+        acceptance: &Acceptance,
     ) -> Result<Self> {
+        let rule = acceptance.by_choices()?;
+        let rates = &acceptance.rates;
         let n_layers = config.num_nextn_predict_layers.unwrap_or(0);
         if n_layers != 3 {
             return Err(Error::new(format!(
@@ -532,6 +543,7 @@ impl Dspark {
             hidden_size: hidden,
             eps,
             rates,
+            rule,
             drafts: drafts.min(DRAFT_TOKENS),
         })
     }
@@ -539,6 +551,11 @@ impl Dspark {
     /// The drafts a verification checks after the token a request continues from.
     pub fn drafts(&self) -> usize {
         self.drafts
+    }
+
+    /// The rule a verification judges this drafter's proposals by (`AcceptArgs::rule`).
+    pub fn rule(&self) -> Rule {
+        self.rule
     }
 
     /// The rates a verification accepts this drafter's proposals by, one a draft depth
