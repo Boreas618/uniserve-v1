@@ -281,10 +281,12 @@ impl Model for Qwen3 {
                 .as_mut()
                 .ok_or_else(|| Error::new("the residual stream opens at the first layer"))?;
 
-            let mixed =
-                layer
-                    .self_attn
-                    .forward(&normalized, (&cos, &sin), &mut batch.contexts.kv, index)?;
+            let mixed = layer.self_attn.forward(
+                &normalized,
+                Some((&cos, &sin)),
+                &mut batch.contexts.kv,
+                index,
+            )?;
             drop(normalized);
 
             let normalized = layer.post_attention_layernorm.add(mixed, stream)?;
