@@ -689,7 +689,7 @@ extern "C" __global__ void __launch_bounds__(256) align_sm100(
     int64_t block_count,
     int64_t first,
     int64_t held) {
-  // The routing this program groups comes from the router grid, which may still be running.
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   __shared__ __align__(128) uint8_t s_scratch[7168];
   align_body<EVOSERVE_TOP, EVOSERVE_BLOCK_M>(
@@ -769,7 +769,7 @@ __global__ void __launch_bounds__(256) gather_a_kernel(
   const int depth_s = static_cast<int>(depth >> 5);
   const int depth_s_vec = static_cast<int>(depth >> 7);
 
-  // Wait for `align_sm100` to publish `aligned_ptr` before reading tile metadata or activations.
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   if (ld_global_i32(aligned_ptr + held + capacity + block) < 0) {
     asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
@@ -877,6 +877,7 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_up_kernel(
     }
     asm volatile("fence.mbarrier_init.release.cluster;");
   }
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   if (warp == 0) {
     uint32_t addr_smem = smem_u32(s_tmem_addr);
@@ -1470,6 +1471,7 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_up_direct_kernel(
     }
     asm volatile("fence.mbarrier_init.release.cluster;");
   }
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   if (warp == 0) {
     uint32_t addr_smem = smem_u32(s_tmem_addr);
@@ -2213,8 +2215,7 @@ __global__ void __launch_bounds__(256) expert_up_sk_reduce_kernel(
       ((inter & 15) == 0) && ((reinterpret_cast<uintptr_t>(h_codes_ptr) & 15u) == 0u);
   const int zero_vecs = static_cast<int>(inter >> 4);
 
-  // Wait for `expert_up_direct_kernel` to finish writing `part_ptr` before reading any
-  // reused temporary buffers (`aligned_ptr`, `routes_ptr`, `part_ptr`).
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
 
   for (int slot = static_cast<int>(blockIdx.x); slot < static_cast<int>(capacity);
@@ -2767,6 +2768,7 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
     mbar_init(smem_u32(&s_mbars[2 * STAGES + 4]), 1);
     asm volatile("fence.mbarrier_init.release.cluster;");
   }
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   if (warp == 0) {
     uint32_t addr_smem = smem_u32(s_tmem_addr);
@@ -3255,6 +3257,7 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_accum_v3_kernel(
     mbar_init(smem_u32(&s_mbars[2 * STAGES + 6]), 1);  // mb_last
     asm volatile("fence.mbarrier_init.release.cluster;");
   }
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   if (warp == 0) {
     uint32_t addr_smem = smem_u32(s_tmem_addr);
@@ -3591,6 +3594,7 @@ __global__ void __launch_bounds__(256) cast_f32_to_bf16_kernel(
   int64_t i8 = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
   const int64_t total8 = n_elems >> 3;
   const int64_t stride = static_cast<int64_t>(gridDim.x) * 256;
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   uint4* __restrict__ d4 = reinterpret_cast<uint4*>(dst_ptr);
   for (; i8 < total8; i8 += stride) {
@@ -3951,6 +3955,7 @@ __device__ __forceinline__ void shared_up_impl(
     mbar_init(smem_u32(&s_mbars[2 * STAGES + 1]), 4);
     asm volatile("fence.mbarrier_init.release.cluster;");
   }
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   if (warp == 0) {
     uint32_t a = smem_u32(&s_tmem);
@@ -4262,7 +4267,7 @@ __global__ void __launch_bounds__(256) shared_swiglu_quant_reduce_kernel(
     int64_t inter,
     float limit,
     int64_t splits) {
-  // Wait for `shared_up_*_kernel` to finish writing `part_ptr`.
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   const int row = blockIdx.x;
   if (row >= rows) {
@@ -4602,6 +4607,7 @@ __device__ __forceinline__ void shared_dn_impl(
     }
     asm volatile("fence.mbarrier_init.release.cluster;");
   }
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   if (warp == 0) {
     uint32_t a = smem_u32(&s_tmem);

@@ -81,6 +81,9 @@ __global__ void __launch_bounds__(512) evoserve_ar_oneshot_f32(
   const int stride = gridDim.x * blockDim.x;
   const int n_u4 = static_cast<int>(n_elems >> 2);
 
+  // Before `griddepcontrol.wait` this grid reads and writes nothing: `src` and the module's
+  // sequence state are written within the step and become visible only after the wait, and the
+  // staging window and `dst` may still be in use by a predecessor until then.
   asm volatile("griddepcontrol.wait;" ::: "memory");
 
   const uint64_t seq = state_ptr[0] + 1ULL;
@@ -156,6 +159,9 @@ __global__ void __launch_bounds__(512) evoserve_ar_oneshot_bf16(
   const int stride = gridDim.x * blockDim.x;
   const int n_u4 = static_cast<int>(n_elems >> 3);
 
+  // Before `griddepcontrol.wait` this grid reads and writes nothing: `src` and the module's
+  // sequence state are written within the step and become visible only after the wait, and the
+  // staging window and `dst` may still be in use by a predecessor until then.
   asm volatile("griddepcontrol.wait;" ::: "memory");
 
   const uint64_t seq = state_ptr[0] + 1ULL;
@@ -229,6 +235,9 @@ __global__ void __launch_bounds__(512) evoserve_ar_twoshot_f32(
   const int stride = gridDim.x * blockDim.x;
   const int n_u4 = static_cast<int>(n_elems >> 2);
 
+  // Before `griddepcontrol.wait` this grid reads and writes nothing: `src` and the module's
+  // sequence state are written within the step and become visible only after the wait, and the
+  // staging window and `dst` may still be in use by a predecessor until then.
   asm volatile("griddepcontrol.wait;" ::: "memory");
 
   const uint64_t seq = state_ptr[0] + 1ULL;
@@ -329,6 +338,9 @@ __global__ void __launch_bounds__(512) evoserve_ar_twoshot_bf16(
   const int stride = gridDim.x * blockDim.x;
   const int n_u4 = static_cast<int>(n_elems >> 3);
 
+  // Before `griddepcontrol.wait` this grid reads and writes nothing: `src` and the module's
+  // sequence state are written within the step and become visible only after the wait, and the
+  // staging window and `dst` may still be in use by a predecessor until then.
   asm volatile("griddepcontrol.wait;" ::: "memory");
 
   const uint64_t seq = state_ptr[0] + 1ULL;

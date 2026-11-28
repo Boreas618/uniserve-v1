@@ -79,6 +79,8 @@ extern "C" __global__ void evoserve_local_argmax_bf16(
   const int tid = threadIdx.x;
   const __nv_bfloat16* __restrict__ row_ptr = local_logits + row * shard_stride;
 
+  // Before `griddepcontrol.wait` this grid touches no memory: the logits are produced within the
+  // step, and `out_best` may still be in use by a predecessor until the wait returns.
 #if __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
@@ -133,6 +135,8 @@ extern "C" __global__ void evoserve_local_argmax_fp16(
   const int tid = threadIdx.x;
   const __half* __restrict__ row_ptr = local_logits + row * shard_stride;
 
+  // Before `griddepcontrol.wait` this grid touches no memory: the logits are produced within the
+  // step, and `out_best` may still be in use by a predecessor until the wait returns.
 #if __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
@@ -187,6 +191,8 @@ extern "C" __global__ void evoserve_local_argmax_fp32(
   const int tid = threadIdx.x;
   const float* __restrict__ row_ptr = local_logits + row * shard_stride;
 
+  // Before `griddepcontrol.wait` this grid touches no memory: the logits are produced within the
+  // step, and `out_best` may still be in use by a predecessor until the wait returns.
 #if __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
@@ -232,6 +238,8 @@ extern "C" __global__ void evoserve_reduce_argmax(
   const int64_t row = static_cast<int64_t>(blockIdx.x) * 32 + threadIdx.x;
   if (row >= rows) return;
 
+  // Before `griddepcontrol.wait` this grid touches no memory: the per-rank candidates are produced
+  // within the step, and `out_tok` may still be in use by a predecessor until the wait returns.
 #if __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif

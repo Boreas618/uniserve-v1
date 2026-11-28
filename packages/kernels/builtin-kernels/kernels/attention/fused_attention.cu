@@ -147,9 +147,9 @@ __device__ __forceinline__ void norm_rope_head_bf16(
 }
 
 // Zero-smem specialized `head_dim == 256`, `pairs % 8 == 0`, 16-byte aligned warp helper for
-// `rope_kv_stage`: prefetches `q_weight`/`k_weight`, `queries`, `slots`, and vectorized `float4`
-// `cos`/`sin` BEFORE `griddepcontrol.wait` so the entire metadata + weight/RoPE setup overlaps
-// upstream `qkv_gate` via Blackwell PDL.
+// `rope_kv_stage`: prefetches the `q_weight`/`k_weight` gain before `griddepcontrol.wait` so the
+// weight fetch overlaps the upstream `qkv_gate` tail via Blackwell PDL; all step-produced inputs
+// (`queries`, `slots`, `cos`/`sin`, Q/K/V) are read after the wait.
 __device__ __forceinline__ void rope_kv_stage_256_warp(
     const __nv_bfloat16* __restrict__ query,
     const __nv_bfloat16* __restrict__ key,
@@ -191,6 +191,31 @@ __device__ __forceinline__ void rope_kv_stage_256_warp(
                             ((reinterpret_cast<uintptr_t>(sin) & 15u) == 0u);
 
     const bool is_q = head_idx < q_heads;
+
+    // Prefetch the RMSNorm gain before waiting on the upstream grid: `q_weight`/`k_weight` are
+    // model parameters that no kernel of the step writes, and `col_base < 256` keeps the load in
+    // bounds for every lane regardless of whether this `(token, head)` has work.
+    float w[8];
+    {
+        const __nv_bfloat16* w_ptr = is_q ? q_weight : k_weight;
+        const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w_ptr + col_base));
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 wf = __bfloat1622float2(w2[i]);
+            w[2 * i + 0] = centred ? (wf.x + 1.0f) : wf.x;
+            w[2 * i + 1] = centred ? (wf.y + 1.0f) : wf.y;
+        }
+    }
+
+    // Before `griddepcontrol.wait` this grid reads only model parameters and constants and writes
+    // nothing: every buffer produced within the step (`queries`, `slots`, `cos`/`sin`, `query`,
+    // `key`, `value`) is visible only after the wait, and the outputs may still be in use by a
+    // predecessor until then.
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
     int32_t src_tok = slot_idx;
     bool is_pad = false;
     int32_t slot = -1;
@@ -225,45 +250,30 @@ __device__ __forceinline__ void rope_kv_stage_256_warp(
 
     const bool do_work = is_q ? (!is_pad) : (slot >= 0);
 
-    // Preload RMSNorm weight and split-half RoPE factors BEFORE waiting on upstream `qkv_gate`.
-    float w[8];
+    // Split-half RoPE factors for this lane's rotated channels. `cos`/`sin` are produced within
+    // the step, so they use coherent loads rather than the read-only path.
     float cs[8];
     float sn[8];
-    if (do_work) {
-        const __nv_bfloat16* w_ptr = is_q ? q_weight : k_weight;
-        const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w_ptr + col_base));
-        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+    if (do_work && is_rot) {
+        const float* cos_row = cos + static_cast<int64_t>(src_tok) * pairs + p_col;
+        const float* sin_row = sin + static_cast<int64_t>(src_tok) * pairs + p_col;
+        if (aligned_cs) {
+            const float4 c0 = *reinterpret_cast<const float4*>(cos_row);
+            const float4 c1 = *reinterpret_cast<const float4*>(cos_row + 4);
+            const float4 s0 = *reinterpret_cast<const float4*>(sin_row);
+            const float4 s1 = *reinterpret_cast<const float4*>(sin_row + 4);
+            cs[0] = c0.x; cs[1] = c0.y; cs[2] = c0.z; cs[3] = c0.w;
+            cs[4] = c1.x; cs[5] = c1.y; cs[6] = c1.z; cs[7] = c1.w;
+            sn[0] = s0.x; sn[1] = s0.y; sn[2] = s0.z; sn[3] = s0.w;
+            sn[4] = s1.x; sn[5] = s1.y; sn[6] = s1.z; sn[7] = s1.w;
+        } else {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float2 wf = __bfloat1622float2(w2[i]);
-            w[2 * i + 0] = centred ? (wf.x + 1.0f) : wf.x;
-            w[2 * i + 1] = centred ? (wf.y + 1.0f) : wf.y;
-        }
-        if (is_rot) {
-            const float* cos_row = cos + static_cast<int64_t>(src_tok) * pairs + p_col;
-            const float* sin_row = sin + static_cast<int64_t>(src_tok) * pairs + p_col;
-            if (aligned_cs) {
-                const float4 c0 = __ldg(reinterpret_cast<const float4*>(cos_row));
-                const float4 c1 = __ldg(reinterpret_cast<const float4*>(cos_row + 4));
-                const float4 s0 = __ldg(reinterpret_cast<const float4*>(sin_row));
-                const float4 s1 = __ldg(reinterpret_cast<const float4*>(sin_row + 4));
-                cs[0] = c0.x; cs[1] = c0.y; cs[2] = c0.z; cs[3] = c0.w;
-                cs[4] = c1.x; cs[5] = c1.y; cs[6] = c1.z; cs[7] = c1.w;
-                sn[0] = s0.x; sn[1] = s0.y; sn[2] = s0.z; sn[3] = s0.w;
-                sn[4] = s1.x; sn[5] = s1.y; sn[6] = s1.z; sn[7] = s1.w;
-            } else {
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    cs[j] = cos_row[j];
-                    sn[j] = sin_row[j];
-                }
+            for (int j = 0; j < 8; ++j) {
+                cs[j] = cos_row[j];
+                sn[j] = sin_row[j];
             }
         }
     }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
 
     if (is_q) {
         __nv_bfloat16* dst_row =
@@ -498,6 +508,8 @@ extern "C" __global__ void __launch_bounds__(32) evoserve_rope_kv_stage_bf16(
     const int32_t head_idx = static_cast<int32_t>(blockIdx.y);
     const int32_t lane = static_cast<int32_t>(threadIdx.x);
 
+    // Before `griddepcontrol.wait` this grid reads and writes nothing: `queries`, `slots`,
+    // `cos`/`sin` and Q/K/V are produced within the step and become visible only after the wait.
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
@@ -627,8 +639,13 @@ extern "C" __global__ void __launch_bounds__(32) evoserve_gated_scatter_bf16(
         return;
     }
 
-    // `queries` and `gate` are ready prior to `staged_attention`: resolve `src_tok`, load `gate`,
-    // and evaluate the 8 `sigmoid` activations BEFORE `griddepcontrol.wait` to overlap FMHA's tail.
+    // Before `griddepcontrol.wait` this grid reads only constants and writes nothing: `queries`,
+    // `gate` (the `qkv_gate` output) and `attended` are all produced within the step and become
+    // visible only after the wait, and `out` may still be in use by a predecessor until then.
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
     int32_t src_tok = tok;
     bool valid = true;
     if (span > 1) {
@@ -668,10 +685,6 @@ extern "C" __global__ void __launch_bounds__(32) evoserve_gated_scatter_bf16(
             sig[2 * i + 1] = sigmoid_f32(gf.y);
         }
     }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
 
     if (!valid) {
         if (vec8) {
@@ -726,6 +739,13 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_gated_scatter_w4_bf16
     const int32_t col_base = static_cast<int32_t>(blockIdx.y) * 1024 + (tid << 3);
     const bool active = col_base < width;
 
+    // Before `griddepcontrol.wait` this grid reads only constants and writes nothing: `queries`,
+    // `gate` (the `qkv_gate` output) and `attended` are all produced within the step and become
+    // visible only after the wait, and `out` may still be in use by a predecessor until then.
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
     int32_t src_tok = tok;
     bool valid = true;
     if (span > 1) {
@@ -761,10 +781,6 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_gated_scatter_w4_bf16
             sig[2 * i + 1] = sigmoid_f32(gf.y);
         }
     }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
 
     if (active) {
         if (!valid) {

@@ -18,6 +18,14 @@
 #define EVOSERVE_SWIZZLE_SCALES 0
 #endif
 
+// Programmatic dependent launch. A grid may start as soon as its predecessor releases it, while
+// that predecessor and earlier kernels of the step still run; only the wait guarantees that every
+// earlier kernel of the step has completed and its writes are visible. Before the wait a kernel
+// reads only weights and constants; every buffer a kernel of the step writes (activations,
+// indices, routing, positions, slots, workspaces, flags) is read or written only after it. Every
+// grid executes the wait before it completes, so its completion implies that of all earlier
+// kernels of the step. An address-only `prefetch.global.L2` returns no data and only warms the
+// coherent L2, so it may name a step-written buffer before the wait.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 #define DSV41_PDL_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
 #define DSV41_PDL_RELEASE() asm volatile("griddepcontrol.launch_dependents;" ::: "memory")
@@ -237,6 +245,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_dspark_local_argmax(
   float best_v = -__int_as_float(0x7F800000);
   uint32_t best_i = 0xFFFFFFFFu;
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
 
   const int64_t vec_cols = valid_cols >> 2;
@@ -292,6 +301,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_dspark_local_argmax_part
   float best_v = -__int_as_float(0x7F800000);
   uint32_t best_i = 0xFFFFFFFFu;
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
 
   const float4* __restrict__ b4 = reinterpret_cast<const float4*>(base_row);
@@ -337,6 +347,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_local_argmax_f32(
   float best_v = -__int_as_float(0x7F800000);
   uint32_t best_i = 0xFFFFFFFFu;
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
 
   const int64_t vec_cols = valid_cols >> 2;
@@ -381,6 +392,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_local_argmax_f32_part(
   float best_v = -__int_as_float(0x7F800000);
   uint32_t best_i = 0xFFFFFFFFu;
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
 
   const float4* __restrict__ r4 = reinterpret_cast<const float4*>(row_ptr);
@@ -416,6 +428,7 @@ extern "C" __global__ void __launch_bounds__(32) dsv41_argmax_reduce_parts(
   float best_v = -__int_as_float(0x7F800000);
   uint32_t best_i = 0xFFFFFFFFu;
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
 
   const int32_t* __restrict__ row_part = partial_best + row * parts * 2;
@@ -454,6 +467,7 @@ extern "C" __global__ void __launch_bounds__(32) dsv41_dspark_reduce_argmax(
     int64_t vocab) {
   const int64_t row = static_cast<int64_t>(blockIdx.x) * 32 + threadIdx.x;
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
 
   if (row < rows) {
@@ -485,6 +499,7 @@ extern "C" __global__ void __launch_bounds__(128) dsv41_stream_mean_cat_sm100(
   const int64_t tok = blockIdx.x;
   const int64_t c8 = static_cast<int64_t>(blockIdx.y) * 1024 + static_cast<int64_t>(threadIdx.x) * 8;
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
 
   if (c8 < dim) {
@@ -548,6 +563,7 @@ extern "C" __global__ void __launch_bounds__(64) dsv41_dspark_write_context_sm10
   const uint4 rg_pre = dsv41_ld_nc_u4(kv_norm_ptr + c8);
   const float freq_pre = (tid < 32) ? __ldg(freq_ptr + tid) : 0.0f;
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
 
   const int32_t slot = dsv41_ld_i32(slots_ptr + tok);
@@ -646,6 +662,7 @@ extern "C" __global__ void __launch_bounds__(32) dsv41_dspark_build_block_sm100(
     int64_t drafts) {
   const int64_t row = static_cast<int64_t>(blockIdx.x) * 32 + threadIdx.x;
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
 
   if (row < rows) {
@@ -674,6 +691,7 @@ extern "C" __global__ void __launch_bounds__(32) dsv41_dspark_pack_drafts_sm100(
     int64_t hidden_bf16) {
   const int64_t row = static_cast<int64_t>(blockIdx.x) * 32 + threadIdx.x;
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
 
   if (row < rows) {
@@ -695,6 +713,7 @@ extern "C" __global__ void __launch_bounds__(32) dsv41_dspark_pop_draft_sm100(
     int64_t hidden_bf16) {
   const int64_t row = static_cast<int64_t>(blockIdx.x) * 32 + threadIdx.x;
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
 
   if (row < rows) {
@@ -724,6 +743,7 @@ extern "C" __global__ void __launch_bounds__(128) dsv41_stream_mean_cat_quant_sm
   const int64_t c8 = blk * 1024 + static_cast<int64_t>(threadIdx.x) * 8;
   const __nv_bfloat16* src = (src_idx == 0) ? h0_ptr : ((src_idx == 1) ? h1_ptr : h2_ptr);
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
 
   if (c8 < dim) {
@@ -821,6 +841,7 @@ extern "C" __global__ void __launch_bounds__(64) dsv41_dspark_write_context_all_
   const uint4 rg_pre = dsv41_ld_nc_u4(kv_norm_ptr + c8);
   const float freq_pre = (tid < 32) ? __ldg(freq_ptr + tid) : 0.0f;
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
 
   const int32_t slot = dsv41_ld_i32(slots_ptr + tok);
@@ -930,6 +951,7 @@ extern "C" __global__ void __launch_bounds__(64) dsv41_dspark_prepare_entries_sm
 
   __shared__ int32_t s_last[2];
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
 
   if (row < rows) {
@@ -1028,6 +1050,7 @@ extern "C" __global__ void __launch_bounds__(32) dsv41_dspark_pack_proposal3_sm1
     int64_t vocab_cap) {
   const int64_t row = static_cast<int64_t>(blockIdx.x) * 32 + threadIdx.x;
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
 
   if (row < rows) {
@@ -1082,6 +1105,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_dspark_markov_argmax_gem
     asm volatile("prefetch.global.L2 [%0];" : : "l"(markov_weight_ptr + (c_start + warp + 8) * 256 + lane * 8));
   }
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
 
   const int rows_i32 = static_cast<int>(rows);

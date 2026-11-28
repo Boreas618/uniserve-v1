@@ -75,6 +75,10 @@ const char* cublas_status(cublasStatus_t status) {
   }
 }
 
+// Waits for the grid this launch depends on. A dependent launch may start while earlier kernels of
+// the step still run, and the wait makes all their writes visible. The activation scales and the
+// swizzled scale scratch belong to the step, so a swizzle reads and writes global memory only
+// after this wait.
 __device__ __forceinline__ void mxfp8_pdl_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" : : : "memory");

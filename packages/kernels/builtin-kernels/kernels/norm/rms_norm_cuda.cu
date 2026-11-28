@@ -83,6 +83,9 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_rms_norm_bf16(
         }
     }
 
+    // Before `griddepcontrol.wait` this grid reads only the gain (a model parameter) and writes
+    // nothing: `x` is produced within the step and `y` may still be in use by a predecessor until
+    // the wait returns.
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif

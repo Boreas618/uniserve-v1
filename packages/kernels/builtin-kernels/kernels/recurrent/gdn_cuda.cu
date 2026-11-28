@@ -200,6 +200,18 @@ extern "C" __global__ void gdn_recurrent_kernel(
   const int key_head = head / (kValueHeads / kKeyHeads);
   const int tid = static_cast<int>(threadIdx.x);
 
+  // The gate constants are model parameters: fetch them while the upstream grid drains.
+  const float neg_exp_a_log = -expf(to_f32(a_log_ptr[head]));
+  const float dt_bias = to_f32(dt_bias_ptr[head]);
+
+  // Before `griddepcontrol.wait` this grid reads only model parameters and writes nothing: the
+  // row metadata (offsets, queries, lengths, page columns), Q/K/V and gates, and the recurrent
+  // state pages are produced or updated within the step and become visible only after the wait,
+  // and `out` and the state pages may still be in use by a predecessor until then.
+#if __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
   // Packed prefill buckets may pad `tokens` past `offsets_ptr[rows]`; zero those tail slots
   // across the grid so downstream elementwise ops never read uninitialized scratch memory.
   {
@@ -255,9 +267,6 @@ extern "C" __global__ void gdn_recurrent_kernel(
   state_t* const head_base = state_ptr + head_off;
   const int64_t live_off = page_elements(page);
 
-  const float neg_exp_a_log = -expf(to_f32(a_log_ptr[head]));
-  const float dt_bias = to_f32(dt_bias_ptr[head]);
-
   if constexpr (kValueRows) {
     // ---- ValueKey layout `[H, V, K]`: 4 warps, each lane owns 4 contiguous K elements ----
     static_assert(kKeyDim == 128, "ValueKey CUDA kernel expects KEY_DIM == 128");
@@ -282,11 +291,6 @@ extern "C" __global__ void gdn_recurrent_kernel(
         s[vi] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
       }
     }
-
-#if __CUDA_ARCH__ >= 900
-    // Overlap initial state load with upstream `causal_conv1d`; wait before reading q/k/v/a/b.
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
 
     for (int32_t i = 0; i < count; ++i) {
       const int64_t tok = static_cast<int64_t>(first + i);
@@ -462,12 +466,6 @@ extern "C" __global__ void gdn_recurrent_kernel(
         }
       }
     }
-
-#if __CUDA_ARCH__ >= 900
-    // Overlap initial vectorized state load with upstream `causal_conv1d`; wait before reading
-    // q/k/v/a/b.
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
 
     for (int32_t i = 0; i < count; ++i) {
       const int64_t tok = static_cast<int64_t>(first + i);
@@ -712,6 +710,24 @@ extern "C" __global__ void __launch_bounds__(256, 2) gdn_recurrent_norm_kernel(
     const int k_start = warp * kKPerWarp;
     const int v_col = lane * kVecV;
 
+    // Prefetch the static norm weight (warps 0..3) and scalar gate constants (lane 0) in
+    // registers while the upstream grid drains; no pre-loop `__syncthreads()` required.
+    const float norm_w = (tid < kValueDim) ? to_f32(norm_weight_ptr[tid]) : 0.0f;
+    float neg_exp_a_log = 0.0f;
+    float dt_bias = 0.0f;
+    if (tid == 0) {
+      neg_exp_a_log = -expf(to_f32(a_log_ptr[head]));
+      dt_bias = to_f32(dt_bias_ptr[head]);
+    }
+
+    // Before `griddepcontrol.wait` this grid reads only model parameters and writes nothing: the
+    // row metadata (offsets, queries, lengths, page columns), Q/K/V and gates, and the recurrent
+    // state pages are produced or updated within the step and become visible only after the wait,
+    // and `out` and the state pages may still be in use by a predecessor until then.
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
     // Zero any tail padding tokens past `offsets_ptr[rows]` so outputs remain deterministic.
     {
       const int32_t active = offsets_ptr[gridDim.z];
@@ -766,16 +782,6 @@ extern "C" __global__ void __launch_bounds__(256, 2) gdn_recurrent_norm_kernel(
     __shared__ alignas(16) float s_red_k[kNormWarps][kValueDim];
     __shared__ alignas(16) float s_red_q[kNormWarps][kValueDim];
 
-    // Prefetch static norm weight (warps 0..3) and scalar gate constants (lane 0) in registers
-    // before waiting on `causal_conv1d`; no pre-loop `__syncthreads()` required.
-    const float norm_w = (tid < kValueDim) ? to_f32(norm_weight_ptr[tid]) : 0.0f;
-    float neg_exp_a_log = 0.0f;
-    float dt_bias = 0.0f;
-    if (tid == 0) {
-      neg_exp_a_log = -expf(to_f32(a_log_ptr[head]));
-      dt_bias = to_f32(dt_bias_ptr[head]);
-    }
-
     float s[kKPerWarp][kVecV];
     if (start_init > 0) {
       const state_t* src = state_ptr + static_cast<int64_t>(head) * kKeyDim * kValueDim +
@@ -798,11 +804,6 @@ extern "C" __global__ void __launch_bounds__(256, 2) gdn_recurrent_norm_kernel(
         }
       }
     }
-
-#if __CUDA_ARCH__ >= 900
-    // Overlap initial state load and norm weight prefetch with upstream `causal_conv1d`.
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
 
     for (int32_t i = 0; i < count; ++i) {
       const int32_t tok_i32 = first + i;
@@ -1057,9 +1058,9 @@ __device__ __forceinline__ void cluster_sync() {
 // thread-block cluster; every one of them reads the key head's Q/K `WINDOW` channels, and only
 // its first (`blockIdx.x == 0`) writes them back, after the cluster passed `cluster_sync` behind
 // every CTA's reads, so every Q/K/V channel is updated exactly once with no read of a replaced
-// window. Both `WINDOW` and `MATRICES` initial states are prefetched before
-// `griddepcontrol.wait` and their final-token writebacks run after
-// `griddepcontrol.launch_dependents` in the shadow of `out_proj`.
+// window. The norm weight, conv taps and gate constants are prefetched before
+// `griddepcontrol.wait`; the `WINDOW` and `MATRICES` states are read after it, and their
+// final-token writebacks run after `griddepcontrol.launch_dependents` in the shadow of `out_proj`.
 //
 // Grid: (VALUE_HEADS / KEY_HEADS, KEY_HEADS, rows), Block: (256, 1, 1),
 // Cluster: (VALUE_HEADS / KEY_HEADS, 1, 1).
@@ -1113,6 +1114,52 @@ extern "C" __global__ void __launch_bounds__(256, 2) gdn_conv_recurrent_norm_ker
     const int k_start = warp * kKPerWarp;
     const int v_col = lane * kVecV;
 
+    __shared__ float sq[kKeyDim];
+    __shared__ float sk[kKeyDim];
+    __shared__ alignas(16) float sv[kValueDim];
+    __shared__ alignas(16) elem_t s_conv_w[3][kKeyDim][4];
+    // Keep per-thread 3-tap conv histories and CTA-uniform row scalars in smem (zero extra
+    // barriers) so `gdn_conv_recurrent_norm_kernel` stays <= 128 regs with 0 bytes of spill.
+    __shared__ elem_t s_ha[256][3];
+    __shared__ elem_t s_hv[kValueDim][3];
+    __shared__ float s_norm_w[kValueDim];
+    __shared__ float s_head_const[2];
+    __shared__ int64_t s_conv_page;
+    __shared__ int32_t s_meta[4];
+    __shared__ float s_norm_q[4];
+    __shared__ float s_norm_k[4];
+    __shared__ float s_norm_out[4];
+    __shared__ float s_gate[2];
+    __shared__ alignas(16) float s_red_k[kNormWarps][kValueDim];
+    __shared__ alignas(16) float s_red_q[kNormWarps][kValueDim];
+
+    // Prefetch the static norm weight, the conv taps (into 3 KiB of smem, read only by the owning
+    // thread across `i = 0..count-1`) and the scalar gate constants while the upstream `in_proj`
+    // GEMM drains.
+    if (tid < kValueDim) {
+      s_norm_w[tid] = to_f32(norm_weight_ptr[tid]);
+    }
+    if (tid == 0) {
+      s_head_const[0] = -expf(to_f32(a_log_ptr[head]));
+      s_head_const[1] = to_f32(dt_bias_ptr[head]);
+    }
+    if (tid < 128) {
+      copy_conv_taps4(s_conv_w[0][tid], conv_weight_ptr, key_head * kKeyDim + tid);
+      copy_conv_taps4(s_conv_w[1][tid], conv_weight_ptr, 2 * kKeyWidth + head * kValueDim + tid);
+    } else {
+      copy_conv_taps4(
+          s_conv_w[2][tid - 128], conv_weight_ptr, kKeyWidth + key_head * kKeyDim + (tid - 128));
+    }
+
+    // Before `griddepcontrol.wait` this grid reads only model parameters and writes nothing: the
+    // row metadata (offsets, queries, lengths, page columns), the `qkv` and gate activations, and
+    // the `WINDOW` and `MATRICES` state pages are produced or updated within the step and become
+    // visible only after the wait, and `out` and the state pages may still be in use by a
+    // predecessor until then.
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
     // Zero any tail padding tokens past `offsets_ptr[rows]` so outputs remain deterministic.
     {
       const int32_t active = offsets_ptr[gridDim.z];
@@ -1160,46 +1207,18 @@ extern "C" __global__ void __launch_bounds__(256, 2) gdn_conv_recurrent_norm_ker
     const int32_t start_init = end - count;
     const int32_t checkpoint = checkpoints_ptr[row];
 
-    __shared__ float sq[kKeyDim];
-    __shared__ float sk[kKeyDim];
-    __shared__ alignas(16) float sv[kValueDim];
-    __shared__ alignas(16) elem_t s_conv_w[3][kKeyDim][4];
-    // Keep per-thread 3-tap conv histories and CTA-uniform row scalars in smem (zero extra
-    // barriers) so `gdn_conv_recurrent_norm_kernel` stays <= 128 regs with 0 bytes of spill.
-    __shared__ elem_t s_ha[256][3];
-    __shared__ elem_t s_hv[kValueDim][3];
-    __shared__ float s_norm_w[kValueDim];
-    __shared__ float s_head_const[2];
-    __shared__ int64_t s_conv_page;
-    __shared__ int32_t s_meta[4];
-    __shared__ float s_norm_q[4];
-    __shared__ float s_norm_k[4];
-    __shared__ float s_norm_out[4];
-    __shared__ float s_gate[2];
-    __shared__ alignas(16) float s_red_k[kNormWarps][kValueDim];
-    __shared__ alignas(16) float s_red_q[kNormWarps][kValueDim];
-
-    // Prefetch static norm weight, conv taps (into 3 KiB of smem, read only by the owning
-    // thread across `i = 0..count-1`), scalar gate constants, and both `WINDOW` and `MATRICES`
-    // initial states before `griddepcontrol.wait` to overlap upstream `in_proj` GEMM.
-    if (tid < kValueDim) {
-      s_norm_w[tid] = to_f32(norm_weight_ptr[tid]);
-    }
     if (tid == 0) {
-      s_head_const[0] = -expf(to_f32(a_log_ptr[head]));
-      s_head_const[1] = to_f32(dt_bias_ptr[head]);
       s_conv_page = conv_page;
       s_meta[1] = start_init;
       s_meta[2] = checkpoint;
       s_meta[3] = end;
     }
 
+    // Load both `WINDOW` and `MATRICES` initial states.
     const elem_t zero_e = from_f32(0.0f);
     if (tid < 128) {
       const int32_t q_ch = key_head * kKeyDim + tid;
       const int32_t v_ch = 2 * kKeyWidth + head * kValueDim + tid;
-      copy_conv_taps4(s_conv_w[0][tid], conv_weight_ptr, q_ch);
-      copy_conv_taps4(s_conv_w[1][tid], conv_weight_ptr, v_ch);
       if (start_init > 0 && conv_page >= 0) {
         const elem_t* st = conv_state_ptr + conv_page_elements(conv_page);
         s_ha[tid][0] = st[0 * kChannels + q_ch];
@@ -1218,7 +1237,6 @@ extern "C" __global__ void __launch_bounds__(256, 2) gdn_conv_recurrent_norm_ker
       }
     } else {
       const int32_t k_ch = kKeyWidth + key_head * kKeyDim + (tid - 128);
-      copy_conv_taps4(s_conv_w[2][tid - 128], conv_weight_ptr, k_ch);
       if (start_init > 0 && conv_page >= 0) {
         const elem_t* st = conv_state_ptr + conv_page_elements(conv_page);
         s_ha[tid][0] = st[0 * kChannels + k_ch];
@@ -1257,10 +1275,6 @@ extern "C" __global__ void __launch_bounds__(256, 2) gdn_conv_recurrent_norm_ker
         }
       }
     }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
 
     const int64_t qkv_stride = static_cast<int64_t>(qkv_stride_i32);
     for (int32_t i = 0; i < count; ++i) {
@@ -1676,6 +1690,41 @@ extern "C" __global__ void __launch_bounds__(256) gdn_conv_recurrent_norm_cluste
     const int v_local = v_lane * kVecV;
     const int v_col = v_base + v_local;
 
+    __shared__ alignas(16) elem_t s_wq[kKeyDim][4];
+    __shared__ alignas(16) elem_t s_wv[kVPerCta][4];
+    __shared__ alignas(16) elem_t s_wk[kKeyDim][4];
+
+    // Prefetch the static norm weight, the scalar gate constants and the conv taps while the
+    // upstream `in_proj` GEMM drains.
+    const float norm_w = (tid < kVPerCta) ? to_f32(norm_weight_ptr[v_base + tid]) : 0.0f;
+    float neg_exp_a_log = 0.0f;
+    float dt_bias = 0.0f;
+    if (tid == 0) {
+      neg_exp_a_log = -expf(to_f32(a_log_ptr[head]));
+      dt_bias = to_f32(dt_bias_ptr[head]);
+    }
+
+    const int32_t q_ch = key_head * kKeyDim + tid;
+    const int32_t v_ch = 2 * kKeyWidth + head * kValueDim + v_base + tid;
+    const int32_t k_ch = kKeyWidth + key_head * kKeyDim + (tid - 128);
+    if (tid < 128) {
+      copy_conv_taps4(s_wq[tid], conv_weight_ptr, q_ch);
+      if (tid < kVPerCta) {
+        copy_conv_taps4(s_wv[tid], conv_weight_ptr, v_ch);
+      }
+    } else {
+      copy_conv_taps4(s_wk[tid - 128], conv_weight_ptr, k_ch);
+    }
+
+    // Before `griddepcontrol.wait` this grid reads only model parameters and writes nothing: the
+    // row metadata (offsets, queries, lengths, page columns), the `qkv` and gate activations, and
+    // the `WINDOW` and `MATRICES` state pages are produced or updated within the step and become
+    // visible only after the wait, and `out` and the state pages may still be in use by a
+    // predecessor until then.
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
     {
       const int32_t active = offsets_ptr[gridDim.z];
       if (active < tokens && tid < kVPerCta) {
@@ -1726,9 +1775,6 @@ extern "C" __global__ void __launch_bounds__(256) gdn_conv_recurrent_norm_cluste
     __shared__ float sq[kKeyDim];
     __shared__ float sk[kKeyDim];
     __shared__ alignas(16) float sv[kVPerCta];
-    __shared__ alignas(16) elem_t s_wq[kKeyDim][4];
-    __shared__ alignas(16) elem_t s_wv[kVPerCta][4];
-    __shared__ alignas(16) elem_t s_wk[kKeyDim][4];
     __shared__ float s_norm_q[4];
     __shared__ float s_norm_k[4];
     __shared__ float s_norm_out[2];
@@ -1739,25 +1785,10 @@ extern "C" __global__ void __launch_bounds__(256) gdn_conv_recurrent_norm_cluste
     __shared__ alignas(16) float s_red_q[kNormWarps][kVPerCta];
     const bool batch_norm = (count <= kMaxBatched);
 
-    const float norm_w = (tid < kVPerCta) ? to_f32(norm_weight_ptr[v_base + tid]) : 0.0f;
-    float neg_exp_a_log = 0.0f;
-    float dt_bias = 0.0f;
-    if (tid == 0) {
-      neg_exp_a_log = -expf(to_f32(a_log_ptr[head]));
-      dt_bias = to_f32(dt_bias_ptr[head]);
-    }
-
-    const int32_t q_ch = key_head * kKeyDim + tid;
-    const int32_t v_ch = 2 * kKeyWidth + head * kValueDim + v_base + tid;
-    const int32_t k_ch = kKeyWidth + key_head * kKeyDim + (tid - 128);
-
+    // Load both `WINDOW` and `MATRICES` initial states.
     float ha0 = 0.0f, ha1 = 0.0f, ha2 = 0.0f;
     float hv0 = 0.0f, hv1 = 0.0f, hv2 = 0.0f;
     if (tid < 128) {
-      copy_conv_taps4(s_wq[tid], conv_weight_ptr, q_ch);
-      if (tid < kVPerCta) {
-        copy_conv_taps4(s_wv[tid], conv_weight_ptr, v_ch);
-      }
       if (start_init > 0 && conv_page >= 0) {
         const elem_t* st = conv_state_ptr + conv_page_elements(conv_page);
         ha0 = to_f32(st[0 * kChannels + q_ch]);
@@ -1770,7 +1801,6 @@ extern "C" __global__ void __launch_bounds__(256) gdn_conv_recurrent_norm_cluste
         }
       }
     } else {
-      copy_conv_taps4(s_wk[tid - 128], conv_weight_ptr, k_ch);
       if (start_init > 0 && conv_page >= 0) {
         const elem_t* st = conv_state_ptr + conv_page_elements(conv_page);
         ha0 = to_f32(st[0 * kChannels + k_ch]);
@@ -1802,10 +1832,6 @@ extern "C" __global__ void __launch_bounds__(256) gdn_conv_recurrent_norm_cluste
         }
       }
     }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
 
     auto write_state_slice = [&](state_t* dst, bool is_live) {
 #pragma unroll

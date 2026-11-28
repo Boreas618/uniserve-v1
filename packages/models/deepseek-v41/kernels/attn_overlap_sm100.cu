@@ -67,7 +67,14 @@ static_assert(offsetof(evoserve_attn_overlap_call, error) == 192,
 
 namespace {
 
-
+// Programmatic dependent launch. A grid may start as soon as its predecessor releases it, while
+// that predecessor and earlier kernels of the step still run; only the wait guarantees that every
+// earlier kernel of the step has completed and its writes are visible. Before the wait a kernel
+// reads only weights and constants; every buffer a kernel of the step writes (activations,
+// indices, routing, positions, slots, workspaces, flags) is read or written only after it. Every
+// grid executes the wait before it completes, so its completion implies that of all earlier
+// kernels of the step. An address-only `prefetch.global.L2` returns no data and only warms the
+// coherent L2, so it may name a step-written buffer before the wait.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 #define ATTN_OVL_PDL_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
 #define ATTN_OVL_PDL_RELEASE() asm volatile("griddepcontrol.launch_dependents;" ::: "memory")
@@ -164,6 +171,7 @@ __global__ void __launch_bounds__(256, 4) indexer_weights_proj_sm100(
         w_row + static_cast<size_t>(k_warp) * 32u + static_cast<size_t>(tid4) * 8u);
   }
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   ATTN_OVL_PDL_WAIT();
 
   const bool r0_ok = (m0 + gid) < rows;
@@ -410,6 +418,7 @@ __global__ void __launch_bounds__(256) compress_aux_sm100(
     }
   }
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   ATTN_OVL_PDL_WAIT();
 
   const int32_t slot = ovl_ld_i32(slots_ptr + tok_i32);
@@ -1156,6 +1165,7 @@ __global__ void __launch_bounds__(512, 2) select_topk_full_blkmax_aux_sm100(
   for (int i = tid; i < 4096; i += kThr512) s_bitmap[i] = 0u;
   if (tid == 0) s_out_cnt = 0u;
   __syncthreads();
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   ATTN_OVL_PDL_WAIT();
 
   int32_t pos = ovl_ld_i32(positions + token);
@@ -1539,6 +1549,7 @@ __global__ void __launch_bounds__(512, 2) select_topk_candidates_reg512_aux_sm10
   for (int i = tid; i < 4096; i += kThr512) s_bitmap[i] = 0u;
   if (tid == 0) s_out_cnt = 0u;
   __syncthreads();
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   ATTN_OVL_PDL_WAIT();
 
   const int32_t pos = max(ovl_ld_i32(positions + token), 0);
@@ -1649,6 +1660,7 @@ __global__ void __launch_bounds__(512, 2) select_candidate_blocks_blkmax_aux_sm1
   s_bitmap[tid] = 0u;
   if (tid == 0) s_out_cnt = 0u;
   __syncthreads();
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   ATTN_OVL_PDL_WAIT();
 
   int32_t pos = ovl_ld_i32(positions + token);

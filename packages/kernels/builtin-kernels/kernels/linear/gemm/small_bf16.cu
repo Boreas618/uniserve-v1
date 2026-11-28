@@ -10,9 +10,9 @@
 //
 // 1. `m <= 8` (`gemv_bf16_impl<kM, kRowsPerCta>`): zero-smem-weight, L1-cached-input, 128-bit
 //    (`uint4`) warp-cooperative BF16 GEMV with FP32 accumulation (`fmaf`) and 2-deep register
-//    weight prefetching. Preloads the first two `uint4` weight tiles BEFORE `griddepcontrol.wait`
-//    to hide HBM latency behind the upstream kernel's tail, avoids MMA zero-row waste and smem
-//    staging, and uses zero `__syncthreads()` when `kRowsPerCta == 4` (1 warp/row).
+//    weight prefetching. Preloads the first two `uint4` weight tiles before `griddepcontrol.wait`
+//    (weights are the only operand no kernel of the step writes), avoids MMA zero-row waste and
+//    smem staging, and uses zero `__syncthreads()` when `kRowsPerCta == 4` (1 warp/row).
 // 2. `5 <= m <= 16` (`gemm_small_bf16_impl<16, 8|16>`): 4-warp (`128`-thread) intra-CTA split-K
 //    3-stage `cp.async` + `ldmatrix` + `mma.sync.m16n8k16` BF16 Tensor-Core GEMM with PDL and
 //    zero mainloop barriers.
@@ -204,13 +204,17 @@ __device__ __forceinline__ void gemm_small_bf16_impl(
     const int32_t k_start = warp * kBK;
     const int32_t n_iters = (k > k_start) ? ((k - k_start + kStepK - 1) / kStepK) : 0;
 
-    // Overlap `weight` stage-0 fetch with the upstream kernel's tail via Blackwell PDL:
-    // `weight` is invariant across steps and does not depend on the preceding kernel.
+    // `weight` is loaded with the model, so its stage-0 tile streams in while the preceding kernel
+    // finishes.
     if (n_iters > 0) {
         load_w(0, k_start);
         cp_async_commit();
     }
 
+    // A dependent launch may start while earlier kernels of the step still run; the wait makes all
+    // their writes visible. Before it the kernel may read only what no kernel of the step writes:
+    // `input` is produced in the step and `out` may still be read by an earlier kernel, so both
+    // are accessed after it.
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
@@ -409,9 +413,8 @@ __device__ __forceinline__ void gemv_bf16_impl(
     const int32_t col1 = col0 + kStepK;
     const bool row_valid = n_row < n;
 
-    // Issue the first two weight tiles into registers BEFORE `griddepcontrol.wait` so HBM
-    // fetches overlap with the preceding kernel's tail (e.g. `all_reduce_add_rms_norm` or
-    // `gdn_conv_recurrent_norm_kernel`'s deferred state writeback).
+    // `weight` is loaded with the model, so the first two weight tiles load into registers while
+    // the preceding kernel finishes.
     uint4 w_cur = make_uint4(0u, 0u, 0u, 0u);
     uint4 w_nxt = make_uint4(0u, 0u, 0u, 0u);
     if (row_valid && col0 < k) {
@@ -421,6 +424,10 @@ __device__ __forceinline__ void gemv_bf16_impl(
         w_nxt = load_bf16x8(w_row + col1, aligned_w);
     }
 
+    // A dependent launch may start while earlier kernels of the step still run; the wait makes all
+    // their writes visible. Before it the kernel may read only what no kernel of the step writes:
+    // `input` is produced in the step and `out` may still be read by an earlier kernel, so both
+    // are accessed after it.
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif

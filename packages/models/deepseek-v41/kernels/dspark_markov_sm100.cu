@@ -342,7 +342,8 @@ dspark_markov_tma_kernel(
     }
   }
 
-  // Acquire upstream PDL dependency strictly BEFORE `tcgen05.alloc` and dynamic reads.
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
+  // `tcgen05.alloc` also stays below it.
   asm volatile("griddepcontrol.wait;" : : : "memory");
 
   if (bid >= n_tiles) {
@@ -672,6 +673,7 @@ __global__ void __launch_bounds__(128) dspark_markov_reduce_parts_kernel(
   float best_v = neg_inf;
   uint32_t best_i = 0xFFFFFFFFu;
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
 
   const uint2* __restrict__ row_part =
