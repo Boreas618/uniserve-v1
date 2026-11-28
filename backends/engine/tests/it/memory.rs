@@ -754,17 +754,17 @@ fn a_placed_page_beside_a_recurrent_state_reads_zeros() {
         write_device(base + index * align, &vec![0xFF; align as usize], &stream);
     }
 
-    // The pool places pages 1 and 2 for slot 1's first block, one a layer.
-    let page = |index: u64| storage::runtime::Page {
+    // The pool places slot 1's first block at page 1: its two layers' pages are pages 1 and 2.
+    let block = storage::runtime::Page {
         arena: 0,
-        offset: index * align,
-        bytes: align,
+        offset: align,
+        bytes: layout.appended().next().unwrap().1.block_bytes(),
     };
     let placed = Change {
         slot: 1,
         class: 0,
         position: 0,
-        pages: Some(vec![page(1), page(2)]),
+        pages: Some(vec![block]),
         reset: true,
         writable: true,
     };
