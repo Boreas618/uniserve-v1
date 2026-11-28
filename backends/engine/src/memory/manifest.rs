@@ -1,0 +1,648 @@
+//! The weights manifest a rank retains beside its weights, and the layout of a weight's bytes it
+//! states.
+//!
+//! A weight's key ([`nn::WeightKey`]) is its logical identity and its regions, so the key alone
+//! states where each logical element of each tensor lies in the weight's bytes: the regions'
+//! local tensors back to back, row-major, in the key's order, arranged in the key's layout. This
+//! module states that as the copy manifest's vocabulary ([`storage::manifest`]): one
+//! [`StorageLayout`] per weight, a [`Field`] per region.
+//!
+//! - A field names its logical tensor as `<tensor>#<fingerprint>/data`: the checkpoint tensor's
+//!   name and the digest of what determines its values in the weight's element type
+//!   ([`nn::WeightKey::fingerprint`]). Two fields of one name hold the same values at the same
+//!   logical indices, in whatever region and layout each holds them.
+//! - A row-major weight's fields are affine: each region's local tensor at its byte offset.
+//! - A weight of another layout ([`nn::Layout`]) is encoded: its bytes are a function of the
+//!   whole weight, and each field states its region's affine place in the weight's canonical
+//!   form, the row-major bytes [`nn::canonical`] converts the weight to and [`nn::arrange`]
+//!   converts back. Every field of the weight is of one group (the weight), and every field's
+//!   stored bytes are the whole weight's, which the group's conversion writes as one.
+//!
+//! A rank's manifest ([`text`]) lists every weight it retains on one device as a storage of one
+//! chunk: the weight's bytes, under the key the Storage Server retains this GPU's copy by, at its
+//! offset in the allocation that holds it (an allocation of its own, or one shared with other
+//! small weights). It is JSON text in host storage under the name
+//! [`storage::manifest::weights::NAME`], which [`storage::manifest::weights::sources`] reads as
+//! the source epoch of a copy manifest.
+
+use std::collections::BTreeMap;
+
+use nn::{Layout, Region, WeightKey};
+use storage::Key;
+use storage::manifest::weights::{RetainedStorage, VERSION};
+use storage::manifest::{
+    Binding, Canonical, Chunk, Encoding, Field, Logical, Segment, Span, Storage, StorageLayout,
+};
+
+use crate::error::{Error, Result};
+use crate::memory::weights::storage_key;
+
+/// The name a field of `region` of the weight `key` gives its logical tensor: the tensor's name
+/// and the hexadecimal digest of what determines its values ([`nn::WeightKey::fingerprint`]).
+pub(crate) fn tensor_id(key: &WeightKey, region: &Region) -> String {
+    format!(
+        "{}#{}",
+        region.tensor,
+        hex(&key.fingerprint(&region.tensor))
+    )
+}
+
+/// `bytes` in lowercase hexadecimal.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The row-major strides, in elements, of a tensor of `shape`.
+fn row_major(shape: &[u64]) -> Vec<u64> {
+    let mut strides = vec![1; shape.len()];
+    for axis in (0..shape.len().saturating_sub(1)).rev() {
+        strides[axis] = strides[axis + 1] * shape[axis + 1];
+    }
+    strides
+}
+
+/// The logical part `region` is: per axis, its runs at their local positions. No partition is
+/// declared for any axis, so a storage is never cut into chunks along one: a weight is one
+/// chunk.
+fn logical(region: &Region) -> Logical {
+    let segments = region
+        .runs
+        .iter()
+        .map(|runs| {
+            let mut local = 0;
+            runs.iter()
+                .map(|&(start, count)| {
+                    let segment = Segment {
+                        span: Span::range(start, count),
+                        local,
+                    };
+                    local += count;
+                    segment
+                })
+                .collect()
+        })
+        .collect();
+
+    Logical {
+        shape: region.extents.clone(),
+        dims: (0..region.extents.len())
+            .map(|axis| format!("axis{axis}"))
+            .collect(),
+        units: vec![0; region.extents.len()],
+        segments,
+    }
+}
+
+/// The layout of the bytes of the weight `key`: one field per region, affine for a row-major
+/// weight and encoded in its layout otherwise (module documentation).
+///
+/// # Errors
+///
+/// When the key's element type has no whole-byte element, or its regions do not hold the
+/// elements of the extents it is read in.
+pub(crate) fn layout(key: &WeightKey) -> Result<StorageLayout> {
+    let element = ops::abi::bytes(key.dtype).ok_or_else(|| {
+        Error::Unsupported(format!(
+            "a weight of {} has no whole-byte element",
+            ops::abi::name(key.dtype)
+        ))
+    })?;
+    let numel: u64 = key.regions.iter().map(Region::numel).sum();
+    if numel != key.shape.elem_count() as u64 {
+        return Err(Error::Invalid(format!(
+            "the regions of {key} hold {numel} elements, not the {} it is read as",
+            key.shape.elem_count()
+        )));
+    }
+
+    let held: Vec<u64> = key
+        .layout
+        .extents(key.shape.dims())
+        .into_iter()
+        .map(|extent| extent as u64)
+        .collect();
+    let bytes = held.iter().product::<u64>() * element;
+
+    // Each region's local tensor, back to back from the weight's first byte in the canonical
+    // (row-major) form.
+    let mut offset = 0;
+    let mut fields = Vec::with_capacity(key.regions.len());
+    for region in &key.regions {
+        let local = region.local();
+        let strides = row_major(&local);
+        let logical = logical(region);
+        let tensor = format!("{}/data", tensor_id(key, region));
+        let dtype = ops::abi::name(key.dtype).to_owned();
+
+        let field = if key.layout == Layout::ROW_MAJOR {
+            Field {
+                tensor,
+                source: region.tensor.clone(),
+                dtype,
+                element,
+                offset,
+                shape: local,
+                strides,
+                logical,
+                encoding: Encoding::Affine,
+            }
+        } else {
+            // The stored bytes are the whole weight's, in its layout; the region is affine in
+            // the canonical form only.
+            let canonical = Canonical {
+                offset,
+                shape: local,
+                strides,
+                logical: logical.clone(),
+                parameters: serde_json::json!({ "shape": key.shape.dims() }),
+            };
+            Field {
+                tensor,
+                source: region.tensor.clone(),
+                dtype,
+                element,
+                offset: 0,
+                shape: held.clone(),
+                strides: row_major(&held),
+                logical,
+                encoding: Encoding::Encoded {
+                    name: key.layout.to_string(),
+                    group: storage_key(key).hex(),
+                    canonical: Some(Box::new(canonical)),
+                },
+            }
+        };
+        offset += region.numel() * element;
+        fields.push(field);
+    }
+
+    let layout = StorageLayout { bytes, fields };
+    layout
+        .validate()
+        .map_err(|error| Error::Invariant(format!("the layout of {key}: {error}")))?;
+    Ok(layout)
+}
+
+/// The storage the weight `key` is, retained on a GPU under `record` at byte `offset` of the
+/// allocation that holds it: its layout, in one chunk of its bytes.
+///
+/// # Errors
+///
+/// As [`layout`].
+pub(crate) fn storage(key: &WeightKey, record: Key, offset: u64) -> Result<Storage> {
+    let layout = layout(key)?;
+    let chunk = Chunk {
+        offset: 0,
+        length: layout.bytes,
+        key: record,
+        storage_offset: offset,
+        binding: Binding::Rank,
+    };
+    Ok(Storage {
+        layout,
+        chunks: vec![chunk],
+    })
+}
+
+/// The text of the manifest of the weights `retained` of one device, each its key and its
+/// storage ([`storage`]): the manifest's version, every field's tensor with its fingerprint,
+/// and the storages, in the order given.
+///
+/// # Errors
+///
+/// When the manifest cannot be encoded.
+pub(crate) fn text(retained: &[(&WeightKey, Storage)]) -> Result<String> {
+    let mut fingerprints = BTreeMap::new();
+    for (key, _) in retained {
+        for region in &key.regions {
+            let id = tensor_id(key, region);
+            fingerprints.insert(id, hex(&key.fingerprint(&region.tensor)));
+        }
+    }
+    let storages: Vec<RetainedStorage> = retained
+        .iter()
+        .map(|(_, storage)| RetainedStorage {
+            device: Some(0),
+            storage: storage.clone(),
+        })
+        .collect();
+
+    serde_json::to_string(&serde_json::json!({
+        "version": VERSION,
+        "fingerprints": fingerprints,
+        "storages": storages,
+    }))
+    .map_err(|error| Error::Invariant(format!("encoding a weights manifest: {error}")))
+}
+
+/// The key a manifest of `text` is retained under: the digest of its text, so a rank whose
+/// weights did not change retains the same manifest again.
+pub(crate) fn key(text: &str) -> Key {
+    let mut digest = storage::key::Digest::new(b"evoserve-weights-manifest");
+    digest.text(text);
+    digest.key()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use nn::{Checkpoint, DType, Layout, PartBlock, Shape, WeightLoader, WeightSource};
+    use nn_testing::{CpuWeights, stored, write_checkpoint};
+    use storage::manifest::weights::{self, NAME};
+    use storage::manifest::{Epoch, Gpu, Manifest, Rank, Request, Space};
+    use storage::protocol::{
+        Link, LinkBandwidth, LinkEnd, Listing, Retainer, Sharing, TensorListing, TransferListing,
+    };
+    use storage::{Location, Scope};
+
+    use super::*;
+
+    /// Query rows, key and value rows, output projection and norm of a model of hidden width 8,
+    /// whose two query heads and two key-value heads of 4 channels split across tensor-parallel
+    /// ranks.
+    const TENSORS: [(&str, [usize; 2]); 4] =
+        [("q", [8, 8]), ("k", [8, 8]), ("v", [8, 8]), ("o", [8, 8])];
+
+    fn checkpoint(directory: &std::path::Path) -> Checkpoint {
+        let mut tensors: Vec<(&str, Vec<usize>, Vec<f32>)> = TENSORS
+            .iter()
+            .enumerate()
+            .map(|(index, (name, dims))| {
+                let values = (0..64).map(|value| (index * 64 + value) as f32).collect();
+                (*name, dims.to_vec(), values)
+            })
+            .collect();
+        tensors.push(("norm", vec![8], (0..8).map(|value| value as f32).collect()));
+        write_checkpoint(directory, &[&stored(DType::BF16, &tensors)]);
+        Checkpoint::open(directory).unwrap()
+    }
+
+    /// The rows `first..first + count` of the `[8, 8]` tensor `name`.
+    fn rows(name: &str, first: u64, count: u64) -> (String, PartBlock) {
+        let block = PartBlock {
+            start: first * 8,
+            rows: count,
+            columns: 8,
+            row_stride: 8,
+        };
+        (name.to_owned(), block)
+    }
+
+    /// The weights rank `rank` of `degree` tensor-parallel ranks loads, in a stable order: its
+    /// query, key and value rows as one projection, its columns of the output projection read a
+    /// row at a time, and the whole norm.
+    fn rank_keys(checkpoint: &Checkpoint, degree: u64, rank: u64) -> Vec<WeightKey> {
+        let store = CpuWeights::new();
+        let loader = WeightLoader::new(checkpoint, &store, None);
+        let share = 8 / degree;
+        let first = rank * share;
+
+        let qkv = WeightSource::Blocks {
+            parts: ["q", "k", "v"]
+                .into_iter()
+                .map(|name| rows(name, first, share))
+                .collect(),
+            shape: Shape::from((3 * share as usize, 8)),
+        };
+        let columns = WeightSource::Blocks {
+            parts: (0..8)
+                .map(|row| {
+                    let block = PartBlock {
+                        start: row * 8 + first,
+                        rows: 1,
+                        columns: share,
+                        row_stride: 8,
+                    };
+                    ("o".to_owned(), block)
+                })
+                .collect(),
+            shape: Shape::from((8, share as usize)),
+        };
+        let norm = WeightSource::Region {
+            tensor: "norm".to_owned(),
+            start: 0,
+            shape: Shape::from(8),
+        };
+        for source in [qkv, columns, norm] {
+            let shape = match &source {
+                WeightSource::Blocks { shape, .. } | WeightSource::Region { shape, .. } => {
+                    shape.clone()
+                }
+                _ => unreachable!(),
+            };
+            loader
+                .load("weight", &source, Layout::ROW_MAJOR, &shape, None, false)
+                .unwrap();
+        }
+
+        let mut keys = store.keys();
+        keys.sort_by_key(ToString::to_string);
+        keys
+    }
+
+    fn gpu(index: usize) -> Gpu {
+        [index as u8 + 1; 16]
+    }
+
+    /// The links between `gpus` GPUs, a copy within one GPU faster than one between two.
+    fn links(gpus: usize) -> Vec<LinkBandwidth> {
+        let mut links = Vec::new();
+        for source in 0..gpus {
+            for target in 0..gpus {
+                links.push(LinkBandwidth {
+                    link: Link {
+                        source: LinkEnd::Device { gpu: gpu(source) },
+                        destination: LinkEnd::Device { gpu: gpu(target) },
+                    },
+                    bytes_per_second: if source == target { 4 << 40 } else { 4 << 38 },
+                });
+            }
+        }
+        links
+    }
+
+    /// The key the copy of `key` on `gpu` is retained under, as a store publishes it.
+    fn record(key: &WeightKey, gpu: Gpu) -> Key {
+        storage::key::device_weight(&storage_key(key), &gpu)
+    }
+
+    /// A tensor of the listing, retained by epoch 1 of the deployment `model`.
+    fn listed(key: Key, name: &str, location: Location) -> TensorListing {
+        let scope = Scope {
+            deployment: "model".into(),
+            group: "model".into(),
+            rank: 0,
+        };
+        TensorListing {
+            key,
+            name: name.into(),
+            scopes: vec![scope.clone()],
+            retainers: vec![Retainer { scope, epoch: 1 }],
+            location,
+            storage_bytes: 0,
+            dtype: "uint8".into(),
+            shape: vec![0],
+            access: Sharing::Shared,
+            writer: None,
+        }
+    }
+
+    /// The source epoch the manifests of `ranks` (each a GPU and the keys it retains there)
+    /// make, read back as a target's ranks read them ([`weights::sources`]), the fingerprints
+    /// being those of every key of `model`.
+    fn sources(ranks: &[(Gpu, Vec<WeightKey>)], model: &[WeightKey]) -> Epoch {
+        let mut tensors = Vec::new();
+        let mut manifests = BTreeMap::new();
+        for (gpu, keys) in ranks {
+            let retained: Vec<(&WeightKey, Storage)> = keys
+                .iter()
+                .map(|key| (key, storage(key, record(key, *gpu), 0).unwrap()))
+                .collect();
+            for key in keys {
+                tensors.push(listed(
+                    record(key, *gpu),
+                    "weight",
+                    Location::Device { gpu: *gpu },
+                ));
+            }
+            let text = text(&retained).unwrap();
+            let manifest = super::key(&text);
+            tensors.push(listed(manifest, NAME, Location::Host { numa_node: None }));
+            manifests.insert(manifest, text);
+        }
+        let listing = Listing {
+            tensors,
+            transfer: Some(TransferListing {
+                pid: 1,
+                links: links(4),
+                contexts: Vec::new(),
+                tasks: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        let fingerprints: BTreeMap<String, String> = model
+            .iter()
+            .flat_map(|key| {
+                key.regions.iter().map(|region| {
+                    (
+                        tensor_id(key, region),
+                        hex(&key.fingerprint(&region.tensor)),
+                    )
+                })
+            })
+            .collect();
+
+        let read = |key: Key| Ok::<_, ()>(manifests.get(&key).cloned());
+        weights::sources(&listing, "model", Some(&[1]), &fingerprints, read)
+            .unwrap()
+            .unwrap()
+            .epoch
+    }
+
+    /// The bytes of the weight `key` its layout states: each region's elements of the checkpoint
+    /// tensor, row-major, back to back.
+    fn image(checkpoint: &Checkpoint, key: &WeightKey) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for region in &key.regions {
+            let stored = checkpoint.read(&region.tensor).unwrap();
+            // A vector is a matrix of one row.
+            let (rows, columns) = match region.runs.as_slice() {
+                [columns] => (vec![(0, 1)], columns),
+                [rows, columns] => (rows.clone(), columns),
+                other => panic!("a region of {} axes", other.len()),
+            };
+            let width = *region.extents.last().unwrap() as usize;
+            for (first, count) in rows {
+                for row in first..first + count {
+                    for &(column, count) in columns {
+                        let at = (row as usize * width + column as usize) * 2;
+                        bytes.extend_from_slice(&stored[at..at + count as usize * 2]);
+                    }
+                }
+            }
+        }
+        bytes
+    }
+
+    /// The target's storages after the copies and fills of `manifest` from the source images.
+    fn apply(request: &Request, manifest: &Manifest, source: &[Vec<Vec<u8>>]) -> Vec<Vec<Vec<u8>>> {
+        assert!(
+            manifest.stagings.is_empty(),
+            "row-major weights convert nothing"
+        );
+        let mut target: Vec<Vec<Vec<u8>>> = request
+            .target
+            .ranks
+            .iter()
+            .map(|rank| {
+                rank.storages
+                    .iter()
+                    .map(|storage| vec![0xAB; storage.layout.bytes as usize])
+                    .collect()
+            })
+            .collect();
+        for copy in &manifest.copies {
+            let (Space::Storage { storage: from }, Space::Storage { storage: to }) =
+                (copy.source.space, copy.target.space)
+            else {
+                panic!("a copy between storages");
+            };
+            for row in 0..copy.rows {
+                let at = (copy.source.offset + row * copy.source_pitch) as usize;
+                let bytes = &source[copy.source.rank as usize][from as usize]
+                    [at..at + copy.length as usize];
+                let at = (copy.target.offset + row * copy.target_pitch) as usize;
+                target[copy.target.rank as usize][to as usize][at..at + bytes.len()]
+                    .copy_from_slice(bytes);
+            }
+        }
+        target
+    }
+
+    #[test]
+    fn a_rank_maps_every_weight_its_manifest_lists_on_its_own_gpu() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkpoint = checkpoint(directory.path());
+        let ranks: Vec<(Gpu, Vec<WeightKey>)> = (0..2)
+            .map(|rank| (gpu(rank as usize), rank_keys(&checkpoint, 2, rank)))
+            .collect();
+        let model: Vec<WeightKey> = ranks.iter().flat_map(|(_, keys)| keys.clone()).collect();
+        let source = sources(&ranks, &model);
+
+        // The same configuration again on the same GPUs: a cold load's keys, retained on each
+        // GPU under that GPU's copy.
+        let target = Epoch {
+            ranks: ranks
+                .iter()
+                .map(|(gpu, keys)| Rank {
+                    gpu: Some(*gpu),
+                    storages: keys
+                        .iter()
+                        .map(|key| storage(key, record(key, *gpu), 0).unwrap())
+                        .collect(),
+                })
+                .collect(),
+        };
+        let request = Request {
+            source,
+            target,
+            gpus: vec![gpu(0), gpu(1)],
+            links: links(4),
+        };
+        let manifest = Manifest::compute(&request).unwrap();
+
+        assert_eq!(manifest.mappings.len(), 6);
+        assert!(manifest.copies.is_empty() && manifest.missing.is_empty());
+
+        // A host whose Transfer Server measured no link maps them all the same.
+        let uncalibrated = Request {
+            links: Vec::new(),
+            ..request
+        };
+        let manifest = Manifest::compute(&uncalibrated).unwrap();
+        assert_eq!(manifest.mappings.len(), 6);
+        assert!(manifest.copies.is_empty() && manifest.missing.is_empty());
+    }
+
+    #[test]
+    fn another_tensor_parallel_degree_copies_every_weight_from_the_gpus_holding_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkpoint = checkpoint(directory.path());
+        let ranks: Vec<(Gpu, Vec<WeightKey>)> = (0..2)
+            .map(|rank| (gpu(rank as usize), rank_keys(&checkpoint, 2, rank)))
+            .collect();
+        let targets: Vec<Vec<WeightKey>> =
+            (0..4).map(|rank| rank_keys(&checkpoint, 4, rank)).collect();
+        let model: Vec<WeightKey> = targets.iter().flatten().cloned().collect();
+        let source = sources(&ranks, &model);
+
+        // Four ranks on GPUs the manifest assigns: no key of theirs is retained yet.
+        let target = Epoch {
+            ranks: targets
+                .iter()
+                .map(|keys| Rank {
+                    gpu: None,
+                    storages: keys
+                        .iter()
+                        .map(|key| storage(key, storage_key(key), 0).unwrap())
+                        .collect(),
+                })
+                .collect(),
+        };
+        let request = Request {
+            source,
+            target,
+            gpus: (0..4).map(gpu).collect(),
+            links: links(4),
+        };
+        let manifest = Manifest::compute(&request).unwrap();
+
+        // Every byte comes from a source GPU, none from the checkpoint.
+        assert!(manifest.missing.is_empty(), "{:?}", manifest.missing);
+        let images: Vec<Vec<Vec<u8>>> = request
+            .source
+            .ranks
+            .iter()
+            .map(|rank| {
+                rank.storages
+                    .iter()
+                    .map(|held| {
+                        let key = ranks
+                            .iter()
+                            .flat_map(|(_, keys)| keys)
+                            .find(|key| layout(key).unwrap() == held.layout)
+                            .unwrap();
+                        image(&checkpoint, key)
+                    })
+                    .collect()
+            })
+            .collect();
+        let expected: Vec<Vec<Vec<u8>>> = targets
+            .iter()
+            .map(|keys| keys.iter().map(|key| image(&checkpoint, key)).collect())
+            .collect();
+        assert_eq!(apply(&request, &manifest, &images), expected);
+    }
+
+    #[test]
+    fn an_encoded_weight_states_its_regions_in_its_canonical_form() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkpoint = checkpoint(directory.path());
+        let store = CpuWeights::new();
+        let loader = WeightLoader::new(&checkpoint, &store, None);
+        // The query and key rows read as one matrix of 32 rows, whose two halves a gated
+        // product's shuffle interleaves.
+        let shape = Shape::from((32, 4));
+        let source = WeightSource::Blocks {
+            parts: vec![rows("q", 0, 8), rows("k", 0, 8)],
+            shape: shape.clone(),
+        };
+        let layout_of = Layout::new(nn::Rows::Shuffled { gated: true }, nn::Tiles::RowMajor);
+        loader
+            .load("weight", &source, layout_of, &shape, None, false)
+            .unwrap();
+        let key = store.keys().pop().unwrap();
+
+        let stated = layout(&key).unwrap();
+        assert_eq!(stated.bytes, 32 * 4 * 2);
+        let canonical: Vec<(u64, Vec<u64>)> = stated
+            .fields
+            .iter()
+            .map(|field| match &field.encoding {
+                Encoding::Encoded {
+                    name,
+                    canonical: Some(canonical),
+                    ..
+                } => {
+                    assert_eq!(name, "up_gate_row_major");
+                    assert_eq!(field.bytes(), 0..stated.bytes);
+                    (canonical.offset, canonical.shape.clone())
+                }
+                other => panic!("an encoded field, not {other:?}"),
+            })
+            .collect();
+        // Each tensor's eight rows, one after the other in the canonical form.
+        assert_eq!(canonical, [(0, vec![8, 8]), (128, vec![8, 8])]);
+    }
+}

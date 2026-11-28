@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::records::{Sharing, Location};
+use crate::records::{Location, Sharing};
 use crate::transfer::{Link, LinkEnd, Listing, Region, Retainer, TensorListing, TransferListing};
 
 use super::*;
@@ -798,12 +798,20 @@ fn ranks_on_another_host_receive_over_the_links_from_its_gpus() {
         seconds(1)
     );
 
-    // Without a link from the other host's GPUs, no manifest reaches them.
+    // Without a link from the other host's GPUs, no copy reads them: what
+    // only they hold is missing, for the target to load.
     let mut unmeasured = request;
     unmeasured
         .links
         .retain(|measured| !matches!(measured.link.source, LinkEnd::Remote { .. }));
-    assert!(Manifest::compute(&unmeasured).is_err());
+    let manifest = Manifest::compute(&unmeasured).unwrap();
+    assert!(
+        manifest
+            .links
+            .iter()
+            .all(|load| !matches!(load.source, LinkEnd::Remote { .. }))
+    );
+    assert!(!manifest.missing.is_empty());
 }
 
 /// A `u32` field of `tokens` positions of 8 channels holding `segments`.
@@ -1462,19 +1470,20 @@ fn a_epochs_weight_manifests_are_sources_on_the_gpus_holding_all_their_chunks() 
     assert_eq!(combined.epoch.ranks[0].storages, expected);
     assert_eq!(combined.epoch.ranks[1].storages, vec![held]);
 
-    // Another deployment retains none of them, and without a Transfer
-    // Server nothing is copied.
+    // Another deployment retains none of them.
     assert!(
         weights::sources(&listing, "other", Some(&[1]), &fingerprints, read)
             .unwrap()
             .is_none()
     );
+    // A Transfer Server that measured no link copies nothing, and the
+    // weights on each GPU are still its sources, to map in place.
     listing.transfer = None;
-    assert!(
-        weights::sources(&listing, "model", Some(&[1]), &fingerprints, read)
-            .unwrap()
-            .is_none()
-    );
+    let uncalibrated = weights::sources(&listing, "model", Some(&[1]), &fingerprints, read)
+        .unwrap()
+        .unwrap();
+    assert_eq!(uncalibrated.epoch, sources.epoch);
+    assert!(uncalibrated.links.is_empty());
 }
 
 #[test]
