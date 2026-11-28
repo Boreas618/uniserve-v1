@@ -14,11 +14,13 @@
 //! repairs nothing and guesses nothing. What it holds is bounded by the text the model wrote,
 //! which the request's token budget bounds.
 
+mod control;
 mod json;
 mod xml;
 
 use crate::conversation::Tool;
 
+pub use control::ControlJsonToolParser;
 pub use json::JsonToolParser;
 pub use xml::XmlToolParser;
 
@@ -55,7 +57,8 @@ pub trait ToolParser: Send {
 /// Fails with [`Error::Parser`] when a tool's parameter schema is no valid JSON Schema.
 pub fn parser(format: ToolCallFormat, tools: &[Tool]) -> Result<Box<dyn ToolParser>> {
     Ok(match format {
-        ToolCallFormat::Json | ToolCallFormat::ControlJson => Box::new(JsonToolParser::of(format)),
+        ToolCallFormat::Json => Box::new(JsonToolParser::new()),
+        ToolCallFormat::ControlJson => Box::new(ControlJsonToolParser::new()),
         ToolCallFormat::Xml => {
             Box::new(XmlToolParser::new(tools).map_err(|error| Error::Parser {
                 kind: "tool",
