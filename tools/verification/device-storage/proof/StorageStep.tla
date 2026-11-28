@@ -1,15 +1,17 @@
 ---------------------------- MODULE StorageStep ----------------------------
 (***************************************************************************)
 (* The assembly of the proof for DeviceStorage: the inductive step for     *)
-(* every action of Next and for a stutter, then                            *)
+(* every action of Next and for a stutter (CoreInv by StorageStep1 to      *)
+(* StorageStep5 and the derivations' own steps, DeriveInv by               *)
+(* StorageStep6), then                                                     *)
 (*     Spec => []IndInv                                                    *)
 (*     Spec => [](TypeOK /\ Safety)   (S1 QuotaBound, S2 OneWriter,        *)
 (*                                     S3 ReservedLive, S4 TaskEnd,        *)
-(*                                     S8 Layout)                          *)
+(*                                     S8 Layout, S9 DeriveHidden)         *)
 (* The step properties (Scoped, SessionScoped, HandsOver, Retired,         *)
 (* PriorityOrder) are StorageAction's.                                     *)
 (***************************************************************************)
-EXTENDS StorageStep1, StorageStep2, StorageStep3, StorageStep4, StorageStep5
+EXTENDS StorageStep1, StorageStep2, StorageStep3, StorageStep4, StorageStep6
 
 USE Assumptions DEF Design, WellFormed
 
@@ -19,7 +21,7 @@ LEMMA Stutter ==
   <1>1. UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
     BY DEF vars
   <1> QED
-    BY <1>1, TypeKept, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept DEF IndInv
+    BY <1>1, TypeKept, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept, DeriveKept DEF IndInv, CoreInv
 
 (* FreeStorage is a storage number when one is free.                        *)
 LEMMA FreeStorageIn ==
@@ -39,7 +41,7 @@ LEMMA StepHead ==
                /\ MoveBegin(h, {<<FreeStorage, src, l, IF l \in Gpus THEN None ELSE sto[src].loc>>})
          \/ \E e \in Epochs, g \in Gens, c \in {0, dep[HeadOf[h]].claim} : OpenSession(h, e, g, c)
          \/ \E k \in Sessions : CloseSession(h, k)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>1. CASE \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
              \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                    e \notin R /\ Claim(h, cl, S, e, R)
@@ -57,13 +59,13 @@ LEMMA StepHead ==
     <2>2. FreeStorage \in Storages
       BY <2>1, FreeStorageIn
     <2>3. (IF l \in Gpus THEN None ELSE sto[src].loc) \in Locs \cup {None}
-      BY DEF IndInv, TypeInv, StoType, StoRec
+      BY DEF IndInv, CoreInv, TypeInv, StoType, StoRec
     <2> QED
       BY <2>1, <2>2, <2>3, StepMoveBegin
   <1>3. CASE \/ \E e \in Epochs, g \in Gens, c \in {0, dep[HeadOf[h]].claim} : OpenSession(h, e, g, c)
              \/ \E k \in Sessions : CloseSession(h, k)
     <2>1. dep[HeadOf[h]].claim \in Nat
-      BY DEF IndInv, TypeInv, DepType, DepRec
+      BY DEF IndInv, CoreInv, TypeInv, DepType, DepRec
     <2> QED
       BY <1>3, <2>1, StepSessions
   <1> QED
@@ -90,7 +92,9 @@ LEMMA StepProc ==
          \/ \E t \in Tasks :
                \/ Cancel(p, t)
                \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
-  PROVE  IndInv'
+               \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities :
+                     (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, {src}, prio)
+  PROVE  CoreInv'
   <1>1. CASE (\E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c))
              \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
              \/ ("fail" \in Env /\ ShootFail(p)) \/ ("prune" \in Env /\ Prune({p}, {}))
@@ -113,7 +117,7 @@ LEMMA StepProc ==
                C # {} /\ sto[s].on /\ Put(p, {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C})
       BY <1>4
     <2>2. sto[s].loc \in Locs
-      BY <2>1 DEF IndInv, TensorInv
+      BY <2>1 DEF IndInv, CoreInv, TensorInv
     <2>3. {<<k, sto[s].loc, s, KeyOffset[k], 1>> : k \in C} \in SUBSET (Keys \X Locs \X Storages \X Nat \X Nat)
       BY <2>2
     <2> QED
@@ -124,9 +128,13 @@ LEMMA StepProc ==
   <1>6. CASE \E t \in Tasks :
                \/ Cancel(p, t)
                \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
+               \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities :
+                     (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, {src}, prio)
     <2>1. PICK t \in Tasks :
                \/ Cancel(p, t)
                \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
+               \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities :
+                     (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, {src}, prio)
       BY <1>6
     <2>2. CASE Cancel(p, t)
       BY <2>2, StepCancel
@@ -138,14 +146,23 @@ LEMMA StepProc ==
         OBVIOUS
       <3> QED
         BY <3>1, <3>2, StepSubmit
+    <2>4. CASE "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities :
+                 (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, {src}, prio)
+      <3>1. PICK k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities :
+              (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, {src}, prio)
+        BY <2>4
+      <3>2. FreeStorage \in Storages /\ {src} \in SUBSET Ids
+        BY <3>1, FreeStorageIn
+      <3> QED
+        BY <3>1, <3>2, StepDerive DEF IndInv
     <2> QED
-      BY <2>1, <2>2, <2>3
+      BY <2>1, <2>2, <2>3, <2>4
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6
 
 THEOREM Step == IndInv /\ [Next]_vars => IndInv'
-  <1> SUFFICES ASSUME IndInv, [Next]_vars PROVE IndInv'
-    OBVIOUS
+  <1> SUFFICES ASSUME IndInv, [Next]_vars PROVE CoreInv'
+    BY DeriveInvStep DEF IndInv
   <1>1. CASE \E h \in Heads :
                \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
                \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
@@ -178,6 +195,8 @@ THEOREM Step == IndInv /\ [Next]_vars => IndInv'
                \/ \E t \in Tasks :
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, {src}, prio)
     BY <1>2, StepProc
   <1>3. CASE \E s \in Storages :
                \/ "unallocate" \in Env /\ Unallocate(s)
@@ -196,9 +215,11 @@ THEOREM Step == IndInv /\ [Next]_vars => IndInv'
   <1>9. CASE BeginRestart \/ Agree \/ GiveUp \/ Handover
     BY <1>9, StepRestartControl, StepHandover
   <1>10. CASE UNCHANGED vars
-    BY <1>10, Stutter
+    BY <1>10, Stutter DEF IndInv
+  <1>11. CASE \E t \in Tasks, b \in Sizes : DeriveEnd(t, b)
+    BY <1>11, StepDeriveEnd DEF IndInv
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10 DEF Next
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11 DEF Next
 
 -----------------------------------------------------------------------------
 THEOREM Invariant == Spec => []IndInv
@@ -241,6 +262,12 @@ THEOREM SafeTaskEnd == Spec => []TaskEnd
 
 THEOREM SafeLayout == Spec => []Layout
   <1>1. (TypeOK /\ Safety) => Layout
+    BY DEF Safety
+  <1> QED
+    BY <1>1, Safe, PTL
+
+THEOREM SafeDeriveHidden == Spec => []DeriveHidden
+  <1>1. (TypeOK /\ Safety) => DeriveHidden
     BY DEF Safety
   <1> QED
     BY <1>1, Safe, PTL

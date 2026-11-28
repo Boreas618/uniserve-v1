@@ -139,9 +139,9 @@ LEMMA StoragesOnly ==
 THEOREM StepAllocate ==
   ASSUME IndInv, NEW p \in Procs, NEW s \in Storages, NEW l \in Locs, NEW b \in Sizes,
          Allocate(p, s, l, b)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ TensorInv /\ QuotaBound
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1> DEFINE d == Dep(p)
   <1>1. /\ ~sto[s].on
         /\ Admits(d, l, b, 0)
@@ -192,16 +192,16 @@ THEOREM StepAllocate ==
     <2> QED
       BY <1>0, <1>1, <1>5, <2>1, <2>2, QuotaStorages
   <1>8. ProcInv' /\ TaskInv' /\ ReservedLive'
-    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv
+    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>5, <1>6, <1>7, <1>8 DEF IndInv
+    BY <1>5, <1>6, <1>7, <1>8 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepAllocated ==
   ASSUME IndInv, NEW s \in Storages, NEW b \in Sizes, Allocated(s, b)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ TensorInv /\ QuotaBound
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ sto[s].on /\ sto[s].st = "allocating"
         /\ Admits(sto[s].dep, sto[s].loc, b, sto[s].size)
         /\ sto' = [sto EXCEPT ![s].st = "allocated", ![s].size = b]
@@ -250,16 +250,16 @@ THEOREM StepAllocated ==
     <2> QED
       BY <1>0, <1>1, <1>5, <2>1, <2>2, QuotaStorages
   <1>8. ProcInv' /\ TaskInv' /\ ReservedLive'
-    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv
+    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>5, <1>6, <1>7, <1>8 DEF IndInv
+    BY <1>5, <1>6, <1>7, <1>8 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepUnallocate ==
   ASSUME IndInv, NEW s \in Storages, Unallocate(s)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ TensorInv /\ QuotaBound
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ sto[s].on /\ Pending(s)
         /\ sto' = [sto EXCEPT ![s] = NoStorage]
         /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, limits, res, lost, wonly, ts, task, rs>>
@@ -289,16 +289,16 @@ THEOREM StepUnallocate ==
     <2> QED
       BY <1>0, <1>1, <1>3, <1>5, <2>1, QuotaStorages
   <1>8. ProcInv' /\ TaskInv' /\ ReservedLive'
-    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv
+    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>5, <1>6, <1>7, <1>8 DEF IndInv
+    BY <1>5, <1>6, <1>7, <1>8 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepFenced ==
   ASSUME IndInv, NEW p \in Procs, Fenced(p)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ ProcInv /\ TensorInv /\ ReservedLive /\ QuotaBound
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ shot[p] = "killing"
         /\ proc' = [proc EXCEPT ![p].alive = FALSE]
         /\ shot' = [shot EXCEPT ![p] = "done"]
@@ -333,16 +333,16 @@ THEOREM StepFenced ==
     <2> QED
       BY <1>0, <1>1, <2>2 DEF QuotaBound, Fits, HasLimit, Stated, Limit
   <1>9. TaskInv'
-    BY <1>1, TaskKept DEF IndInv
+    BY <1>1, TaskKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>4, <1>5, <1>6, <1>7, <1>8, <1>9 DEF IndInv
+    BY <1>4, <1>5, <1>6, <1>7, <1>8, <1>9 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepShootFail ==
   ASSUME IndInv, NEW p \in Procs, ShootFail(p)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ ProcInv
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ shot[p] = "killing"
         /\ shot' = [shot EXCEPT ![p] = "failed"]
         /\ UNCHANGED <<sess, dep, hconn, proc, ten, sto, limits, res, lost, wonly, ts, task, rs>>
@@ -353,17 +353,17 @@ THEOREM StepShootFail ==
   <1>3. ProcInv'
     BY <1>0, <1>1 DEF ProcInv, TypeInv, ShotType
   <1>4. TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, TensorKept, TaskKept, ReservedKept, QuotaKept DEF IndInv
+    BY <1>1, TensorKept, TaskKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>3, <1>4 DEF IndInv
+    BY <1>2, <1>3, <1>4 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepMoveBegin ==
   ASSUME IndInv, NEW h \in Heads, NEW t \in Storages, NEW src \in Storages, NEW l \in Locs,
          NEW o \in Locs \cup {None}, MoveBegin(h, {<<t, src, l, o>>})
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ TensorInv /\ QuotaBound
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1> DEFINE d == HeadOf[h]
              x == <<t, src, l, o>>
   <1>1. /\ ~sto[t].on /\ Movable(d, src) /\ sto[src].loc # l
@@ -420,16 +420,16 @@ THEOREM StepMoveBegin ==
   <1>8. QuotaBound'
     BY <1>0, <1>1, <1>2, <1>3, <1>4, <1>6, QuotaStorages
   <1>9. ProcInv' /\ TaskInv' /\ ReservedLive'
-    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv
+    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>6, <1>7, <1>8, <1>9 DEF IndInv
+    BY <1>6, <1>7, <1>8, <1>9 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepRelocate ==
   ASSUME IndInv, NEW src \in Storages, NEW tgt \in Storages, NEW b \in Sizes, Relocate(src, tgt, b)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ ProcInv /\ TensorInv /\ QuotaBound
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1> DEFINE d == sto[tgt].dep
              l == sto[tgt].loc
              from == sto[src].loc
@@ -684,9 +684,9 @@ THEOREM StepRelocate ==
     <2> QED
       BY <1>0, <1>1, <1>2, <1>9, <2>1, <2>2, QuotaStorages
   <1>13. ProcInv' /\ TaskInv' /\ ReservedLive'
-    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv
+    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>1, <1>9, <1>11, <1>12, <1>13 DEF IndInv
+    BY <1>1, <1>9, <1>11, <1>12, <1>13 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepSessions ==
@@ -694,9 +694,9 @@ THEOREM StepSessions ==
          \/ \E h \in Heads, e \in Epochs, g \in Gens, c \in Nat : OpenSession(h, e, g, c)
          \/ \E h \in Heads, k \in Sessions : CloseSession(h, k)
          \/ \E k \in Sessions : SessionEnd(k)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ SessType'
         /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
     <2>1. CASE \E h \in Heads, e \in Epochs, g \in Gens, c \in Nat : OpenSession(h, e, g, c)
@@ -721,16 +721,16 @@ THEOREM StepSessions ==
     BY <1>0, <1>1 DEF TypeInv, DepType, HconnType, ProcType, ShotType, TenType, StoType,
        LimitsType, ResType, LostType, WonlyType, TsType, TaskType, RsType
   <1>3. ProcInv' /\ TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept DEF IndInv
+    BY <1>1, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>3 DEF IndInv
+    BY <1>2, <1>3 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepPrune ==
   ASSUME IndInv, NEW p \in Procs, Prune({p}, {})
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ ProcInv /\ TensorInv /\ ReservedLive /\ QuotaBound
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ ForgettableProc(p)
         /\ proc' = [q \in Procs |-> IF q \in {p} THEN [proc[q] EXCEPT !.st = "gone"] ELSE proc[q]]
         /\ UNCHANGED <<sess, dep, hconn, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
@@ -798,7 +798,7 @@ THEOREM StepPrune ==
     <2> QED
       BY <1>0, <1>1, <2>2 DEF QuotaBound, Fits, HasLimit, Stated, Limit
   <1>9. TaskInv'
-    BY <1>1, TaskKept DEF IndInv
+    BY <1>1, TaskKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>4, <1>5, <1>6, <1>7, <1>8, <1>9 DEF IndInv
+    BY <1>4, <1>5, <1>6, <1>7, <1>8, <1>9 DEF IndInv, CoreInv
 =============================================================================
