@@ -71,6 +71,8 @@ const CUDA: Library = Library {
         "CUmemcpy3DOperand",
         "CUmemcpy3DOperandType",
         "CUDA_MEMCPY3D_BATCH_OP",
+        "CUDA_MEMCPY2D",
+        "CUmemorytype",
         "CUlaunchAttribute",
         "CUlaunchAttributeID",
         "CUlaunchAttributeValue",

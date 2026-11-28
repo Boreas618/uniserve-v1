@@ -73,7 +73,7 @@ use std::sync::{Arc, Mutex};
 use evoserve::model::Decoding;
 use evoserve::processor::{Decoded, Muxing};
 use evoserve::request::Media;
-use platform::{CopyBatch, Event, EventFlags, SourceOrder, Stream};
+use platform::{CopyBatch, Ends, Event, EventFlags, Stream};
 use proto::MappedMedia;
 use proto::request::ArtifactMedia as _;
 use proto::request::RequestId;
@@ -762,7 +762,7 @@ impl MediaRunner {
                 )));
             }
 
-            let mut batch = CopyBatch::new(SourceOrder::DuringCall);
+            let mut batch = CopyBatch::new(Ends::Pageable);
             batch.push(super::address(buffer)?, bytes.as_ptr() as u64, bytes.len());
             // SAFETY: the source is `bytes`, alive until the stream synchronizes below; the
             // destination is the request's buffer just allocated, which no call reads yet.
@@ -1634,7 +1634,7 @@ impl MediaRunner {
             "a runner that holds no device reads no buffer",
         ))?;
         let mut host = vec![0u8; bytes];
-        let mut batch = CopyBatch::new(SourceOrder::DuringCall);
+        let mut batch = CopyBatch::new(Ends::Pageable);
         batch.push(
             host.as_mut_ptr() as u64,
             super::address(tensor)? + offset as u64,
@@ -1654,7 +1654,7 @@ impl MediaRunner {
         ))?;
         let size = bytes(tensor) as usize;
         let mut host = vec![0u8; size];
-        let mut batch = CopyBatch::new(SourceOrder::DuringCall);
+        let mut batch = CopyBatch::new(Ends::Pageable);
         batch.push(host.as_mut_ptr() as u64, super::address(tensor)?, size);
         // SAFETY: the destination is `host`, alive until the stream synchronizes below, and the
         // source is the buffer the runner holds, written by calls the stream ordered before.
@@ -1855,7 +1855,7 @@ fn allocate(model: &PackageModel, media: &Arc<Media>, stream: Option<&Stream>) -
 fn upload(values: &[u32], stream: Option<&Stream>) -> Result<Tensor> {
     let tensor = ops::empty(vec![values.len()], DType::U32)?;
     if let Some(stream) = stream {
-        let mut batch = CopyBatch::new(SourceOrder::DuringCall);
+        let mut batch = CopyBatch::new(Ends::Pageable);
         batch.push(
             super::address(&tensor)?,
             values.as_ptr() as u64,

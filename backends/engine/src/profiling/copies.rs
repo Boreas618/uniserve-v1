@@ -107,7 +107,7 @@ mod tests {
         };
         let (start, end) = (Event::new(timing), Event::new(timing));
         start.record(&stream)?;
-        let mut batch = platform::CopyBatch::new(platform::SourceOrder::Stream);
+        let mut batch = platform::CopyBatch::new(platform::Ends::PageLocked);
         batch.push(host.address(), storage.address(), BYTES / 2);
         batch.push(
             host.address() + (BYTES / 2) as u64,

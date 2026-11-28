@@ -101,7 +101,7 @@ fn page_copies(
         .size_in_bytes()
         .ok_or_else(|| "a state of no whole-byte elements".to_owned())? as u64;
     let bytes = snapshot.dims().get(1).copied().unwrap_or(0) as u64 * element;
-    let mut copies = platform::CopyBatch::new(platform::SourceOrder::Stream);
+    let mut copies = platform::CopyBatch::new(platform::Ends::Device);
     for (row, &page) in pages.iter().enumerate() {
         let state = base.ptr().address() + page;
         let kept = rows.ptr().address() + row as u64 * bytes;

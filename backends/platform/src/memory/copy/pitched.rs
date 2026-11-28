@@ -1,7 +1,8 @@
 //! Pitched copies: layers of rows at a byte pitch in each operand, submitted
-//! as one `cuMemcpy3DBatchAsync` call.
+//! as one `cuMemcpy3DBatchAsync` call between device storage and as one
+//! `cuMemcpy2DAsync` per layer with a host end ([`Ends`]).
 
-use super::{SourceOrder, require_batch_stream};
+use super::{Ends, require_batch_stream};
 use crate::driver::{Handle, driver};
 use crate::sys::cuda as sys;
 use crate::{Error, Result, Stream};
@@ -66,19 +67,20 @@ impl Pitched {
     }
 }
 
-/// Pitched copies submitted with one `cuMemcpy3DBatchAsync` call. The same
-/// ordering rules as [`CopyBatch`](super::CopyBatch) apply.
+/// Pitched copies submitted together, as [`Ends`] states. The same ordering
+/// rules as [`CopyBatch`](super::CopyBatch) apply.
 #[derive(Clone, Debug)]
 pub struct PitchedBatch {
     copies: Vec<Pitched>,
-    order: SourceOrder,
+    ends: Ends,
 }
 
 impl PitchedBatch {
-    pub fn new(order: SourceOrder) -> Self {
+    /// An empty batch of pitched copies whose ends are `ends`.
+    pub fn new(ends: Ends) -> Self {
         Self {
             copies: Vec::new(),
-            order,
+            ends,
         }
     }
 
@@ -101,34 +103,90 @@ impl PitchedBatch {
         &self.copies
     }
 
-    /// Submits every copy on `stream`; an empty batch submits nothing.
-    /// Reads sources and fails like [`CopyBatch::submit`](super::CopyBatch::submit).
+    /// Submits every copy on `stream`, behind the work the stream holds; an
+    /// empty batch submits nothing. An [`Ends::Device`] batch is one
+    /// `cuMemcpy3DBatchAsync_v2` call; a batch with a host end is one
+    /// `cuMemcpy2DAsync_v2` per layer of each copy, which reads and writes
+    /// its ends as [`CopyBatch::submit`](super::CopyBatch::submit) states.
     ///
     /// # Safety
-    /// Every addressed row stays valid until the stream reaches the copies.
+    /// Every addressed row stays valid until the stream reaches the copies,
+    /// and each copy's ends are what the batch's [`Ends`] states.
     pub unsafe fn submit(&self, stream: &Stream) -> Result<()> {
         if self.is_empty() {
             return Ok(());
         }
+
+        if self.ends != Ends::Device {
+            require_batch_stream(stream, PITCHED_ENTRY_CALL)?;
+            let _scope = stream.enter()?;
+            for copy in &self.copies {
+                // SAFETY: forwarded from the caller.
+                unsafe { submit_layers(copy, stream) }?;
+            }
+            return Ok(());
+        }
+
         require_batch_stream(stream, PITCHED_BATCH_CALL)?;
         let _scope = stream.enter()?;
 
         // SAFETY: forwarded from the caller.
-        unsafe { submit_pitched_batch(&self.copies, self.order, stream) }
+        unsafe { submit_pitched_batch(&self.copies, stream) }
     }
+}
+
+/// The call a pitched batch with a host end issues for each layer of a copy.
+const PITCHED_ENTRY_CALL: &str = "cuMemcpy2DAsync_v2";
+
+/// Submits each layer of `copy` as one two-dimensional copy between unified
+/// addresses: layer `z` starts `z * layer` rows past each operand's base.
+///
+/// # Safety
+/// As for [`PitchedBatch::submit`]; the stream's context is current.
+unsafe fn submit_layers(copy: &Pitched, stream: &Stream) -> Result<()> {
+    let driver = driver()?;
+
+    // A row's stride in each operand, as the batched call's operands measure
+    // it: the pitch, or the row itself when a layer holds one row and the
+    // pitch is unused.
+    let (source_pitch, destination_pitch) = match copy.height {
+        1 => (copy.width, copy.width),
+        _ => (copy.source_pitch, copy.destination_pitch),
+    };
+    for layer in 0..copy.depth {
+        let source = copy.source + (layer * copy.source_layer * source_pitch) as u64;
+        let destination =
+            copy.destination + (layer * copy.destination_layer * destination_pitch) as u64;
+
+        let parameters = sys::CUDA_MEMCPY2D {
+            srcMemoryType: sys::CU_MEMORYTYPE_UNIFIED,
+            srcDevice: source,
+            srcPitch: source_pitch,
+            dstMemoryType: sys::CU_MEMORYTYPE_UNIFIED,
+            dstDevice: destination,
+            dstPitch: destination_pitch,
+            WidthInBytes: copy.width,
+            Height: copy.height,
+            ..Default::default()
+        };
+        driver.check(
+            // SAFETY: the driver reads the parameters during the call only;
+            // the caller guarantees the addressed rows.
+            unsafe { (driver.memcpy_2d_async)(&parameters, stream.handle() as Handle) },
+            PITCHED_ENTRY_CALL,
+        )?;
+    }
+    Ok(())
 }
 
 const PITCHED_BATCH_CALL: &str = "cuMemcpy3DBatchAsync_v2";
 
-/// Submits pitched copies with one batched call.
+/// Submits pitched copies between device storage with one batched call, their
+/// sources read in stream order.
 ///
 /// # Safety
 /// As for [`PitchedBatch::submit`]; the stream's context is current.
-unsafe fn submit_pitched_batch(
-    copies: &[Pitched],
-    order: SourceOrder,
-    stream: &Stream,
-) -> Result<()> {
+unsafe fn submit_pitched_batch(copies: &[Pitched], stream: &Stream) -> Result<()> {
     let driver = driver()?;
     let copy = driver.memcpy_3d_batch_async;
 
@@ -146,7 +204,7 @@ unsafe fn submit_pitched_batch(
                 height: copy.height,
                 depth: copy.depth,
             },
-            srcAccessOrder: order.raw(),
+            srcAccessOrder: sys::CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
             flags: 0,
         })
         .collect();

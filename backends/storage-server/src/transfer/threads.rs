@@ -67,10 +67,8 @@ use std::time::{Duration, Instant};
 use ::storage::protocol::{
     FabricExport, Link, LinkBandwidth, LinkEnd, Priority, TaskFailure, TaskStatus, Throttle,
 };
-use platform::{
-    DeviceId, Event, EventFlags, Pitched, PitchedBatch, SourceOrder, Stream, memcpy_async,
-};
 use evoserve::kv::Transport;
+use platform::{DeviceId, Ends, Event, EventFlags, Pitched, PitchedBatch, Stream, memcpy_async};
 
 use super::calibration::{Calibration, Cost, RemotePath, Sizing};
 use super::contexts::{Contexts, Hold};
@@ -125,6 +123,12 @@ pub(super) enum End {
 }
 
 impl End {
+    /// Whether the end is host storage of this host (registered, so page-locked), which a GPU's
+    /// copy engines reach over the host interface.
+    fn on_host(&self) -> bool {
+        matches!(self, End::Given { mapped, .. } if matches!(mapped.link_end(), LinkEnd::Host))
+    }
+
     /// The address of byte 0 as `runner`'s copies use it.
     fn address(&self, runner: Runner) -> Result<u64, String> {
         match (self, runner) {
@@ -1066,8 +1070,13 @@ impl Copier for DeviceCopier {
         // unread until the task ends.
         let submitted = unsafe {
             if piece.rows > 1 {
-                // Rows at a pitch run as one pitched copy.
-                let mut batch = PitchedBatch::new(SourceOrder::Stream);
+                // Rows at a pitch run as one pitched copy; one with a host end is submitted on
+                // its own (`Ends`).
+                let ends = match piece.source.on_host() || piece.destination.on_host() {
+                    true => Ends::PageLocked,
+                    false => Ends::Device,
+                };
+                let mut batch = PitchedBatch::new(ends);
                 batch
                     .push(Pitched {
                         destination: destination + piece.destination_offset,

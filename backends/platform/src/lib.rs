@@ -77,8 +77,8 @@ pub use kernel::tensormap::{Interleave, L2Promotion, OobFill, Swizzle, TensorMap
 pub use memory::allocation::{DeviceAllocation, HostRegistration, PeerMapping, PinnedBuffer};
 pub use memory::allocator::{Allocator, Buffer};
 pub use memory::copy::{
-    CopyBatch, Pitched, PitchedBatch, SourceOrder, memcpy_async, memset_2d_d8, memset_2d_d32,
-    memset_d8, memset_d16, memset_d32,
+    CopyBatch, Ends, Pitched, PitchedBatch, memcpy_async, memset_2d_d8, memset_2d_d32, memset_d8,
+    memset_d16, memset_d32,
 };
 pub use memory::lease::{Lease, Lender, WeakLease};
 pub use memory::pool::{Budget, PoolKind, VirtualPool};

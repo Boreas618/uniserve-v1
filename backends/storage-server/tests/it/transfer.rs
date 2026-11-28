@@ -966,8 +966,8 @@ pub(crate) mod device {
     };
     use ::storage::{Claimant, Sharing};
     use platform::{
-        CopyBatch, DeviceAllocation, DeviceId, HandleType, Nvml, PeerMapping, PinnedBuffer,
-        Protection, ShareableHandle, SourceOrder, Stream,
+        CopyBatch, DeviceAllocation, DeviceId, Ends, HandleType, Nvml, PeerMapping, PinnedBuffer,
+        Protection, ShareableHandle, Stream,
     };
 
     use super::{Gpus, Paths, calibration, end_of, pattern, read, serving, span, tensor_region};
@@ -1084,7 +1084,7 @@ pub(crate) mod device {
         let host = unsafe { staging.as_mut_slice() };
         host[..contents.len()].copy_from_slice(contents);
         let stream = Stream::new(mapping.device()).unwrap();
-        let mut batch = CopyBatch::new(SourceOrder::Stream);
+        let mut batch = CopyBatch::new(Ends::PageLocked);
         batch.push(mapping.address(), staging.address(), contents.len());
         // SAFETY: both ranges hold `contents.len()` bytes; the stream drains.
         unsafe { batch.submit(&stream) }.unwrap();
@@ -1101,7 +1101,7 @@ pub(crate) mod device {
         let host = unsafe { staging.as_mut_slice() };
         host[..contents.len()].copy_from_slice(contents);
         let stream = Stream::new(device).unwrap();
-        let mut batch = CopyBatch::new(SourceOrder::Stream);
+        let mut batch = CopyBatch::new(Ends::PageLocked);
         batch.push(allocation.address(), staging.address(), contents.len());
         // SAFETY: both ranges hold `contents.len()` bytes; the stream drains.
         unsafe { batch.submit(&stream) }.unwrap();
@@ -1113,7 +1113,7 @@ pub(crate) mod device {
     pub(crate) fn device_bytes(mapping: &PeerMapping) -> Vec<u8> {
         let staging = PinnedBuffer::new(mapping.device(), mapping.len()).unwrap();
         let stream = Stream::new(mapping.device()).unwrap();
-        let mut batch = CopyBatch::new(SourceOrder::Stream);
+        let mut batch = CopyBatch::new(Ends::PageLocked);
         batch.push(staging.address(), mapping.address(), mapping.len());
         // SAFETY: both ranges hold the mapping's bytes; the stream drains.
         unsafe { batch.submit(&stream) }.unwrap();

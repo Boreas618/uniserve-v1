@@ -186,6 +186,8 @@ driver_table! {
     memcpy_3d_batch_async = "cuMemcpy3DBatchAsync_v2": fn(
         usize, *mut sys::CUDA_MEMCPY3D_BATCH_OP, u64, Handle,
     );
+    // One pitched copy between unified addresses, for copies with a host end.
+    memcpy_2d_async = "cuMemcpy2DAsync_v2": fn(*const sys::CUDA_MEMCPY2D, Handle);
 
     library_load_data = "cuLibraryLoadData": fn(
         *mut Handle, *const c_void, *mut i32, *mut *mut c_void, u32, *mut i32,
