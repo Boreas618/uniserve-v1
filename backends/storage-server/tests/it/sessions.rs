@@ -299,6 +299,24 @@ impl Scheduler {
         }
     }
 
+    /// Answers the next question the pool asks the queue pair's allocator as [`Self::serve`]
+    /// answers it, serving what else arrives under number 0 first. The pool takes a queue pair's
+    /// requests in order, so a request submitted after this returns is taken after the answer.
+    ///
+    /// Panics when a completion of a request arrives before the question.
+    pub(crate) fn answer(&mut self) {
+        loop {
+            let received = self.receive();
+            let question = matches!(received, (RequestId(0), Completion::Ask { .. }));
+            if let Some(completion) = self.serve(received) {
+                panic!("{completion:?} arrived before the allocator was asked");
+            }
+            if question {
+                return;
+            }
+        }
+    }
+
     /// The next completion on the queue pair, of a request or under number 0.
     fn receive(&mut self) -> (RequestId, Completion) {
         let deadline = Instant::now() + crate::PATIENCE;
@@ -415,7 +433,12 @@ pub(crate) fn serve_a_session(server: &Running) {
     });
 
     // The commit takes effect when the group's `completed` reaches its stamp.
+    //
+    // A batch's end with no question open asks the allocator for the moves it wants (`migrate`).
+    // The scheduler answers before its next request, so the pool has taken the answer before
+    // batch 5 completes, and that end asks again: every run gives the pool the same inputs.
     prefill.complete_batches(0, 4);
+    prefill.answer();
     let release = Request::Release {
         owner: OwnerId(1),
         class: KV,
