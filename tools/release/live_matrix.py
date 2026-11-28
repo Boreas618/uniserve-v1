@@ -1999,6 +1999,16 @@ def run(arguments: argparse.Namespace) -> int:
                             f"{entry['imports']['imported']:.0f} requests and "
                             f"failed {entry['imports']['failed']:.0f}"
                         )
+                # A request of the background loop that failed during the
+                # change is a client the change failed, whatever the tokens
+                # of the fixed prompts: the cell fails with it.
+                during = entry.get("serving_during_switch")
+                if failure is None and during and during["failed"] > 0:
+                    failure = (
+                        f"{during['failed']} of "
+                        f"{during['ok'] + during['failed']} requests asked "
+                        f"during the change failed: {during['first_error']}"
+                    )
                 entry["status"] = "failed" if failure else "passed"
                 if failure:
                     entry["first_error"] = failure
