@@ -23,14 +23,19 @@
 //! [`ClientMessage::Proof`]: ::storage::protocol::ClientMessage::Proof
 //! [`Event::Peers`]: ::storage::protocol::Event::Peers
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::os::fd::{AsFd as _, BorrowedFd};
 use std::sync::{Arc, RwLock};
 
 use ::storage::protocol::{
-    ErrorKind, Event, Hello, PeerSecret, Proof, Refusal, Response, Role,
+    ErrorKind, Event, Hello, Key, Location, PeerSecret, Proof, Refusal, Response, RetainedWeights,
+    Retainer, Role, TensorListing, WeightsManifest,
 };
+use evoserve_core::device_storage::TensorAccess;
 
-use super::{Handling, Server, invalid};
+use super::ledger::{Meta, sharing_of};
+use super::{Handling, Server, invalid, resource};
 use crate::ClientId;
 
 /// The peer secret of each deployment the server serves, as its claim's holder stated it,
@@ -219,4 +224,180 @@ impl Server {
             _ => Err(invalid("not a peer")),
         }
     }
+
+    /// See [`::storage::protocol::Request::PeerWeights`]: asks the peer Storage Server at
+    /// `endpoint`, on a helper thread as a [`Role::Peer`] of `deployment` proving its peer
+    /// secret, for the shared tensors and weights manifests it retains for `deployment`. The
+    /// worker's request is held until the helper posts [`Notice::PeerWeights`].
+    pub(super) fn peer_weights(
+        &mut self,
+        (id, request): (ClientId, u64),
+        deployment: &str,
+        endpoint: &str,
+    ) -> Result<Handling, (ErrorKind, String)> {
+        let Some(secret) = self.sessions.secrets().get(deployment) else {
+            return Err(invalid(&format!(
+                "no peer secret of {deployment} was stated"
+            )));
+        };
+        let notifier = self.sessions.notifier();
+        let deployment = deployment.to_owned();
+        let endpoint = endpoint.to_owned();
+        std::thread::Builder::new()
+            .name("peer-weights".into())
+            .spawn(move || {
+                let result = fetch_peer_weights(&endpoint, &deployment, &secret);
+                notifier.peer_weights(id, request, result);
+            })
+            .map_err(resource)?;
+        self.peer_weights += 1;
+        Ok(Handling::Held)
+    }
+
+    /// Delivers the answer of a helper thread started by [`Self::peer_weights`] and resumes the
+    /// waiting client's queue.
+    pub(super) fn finish_peer_weights(
+        &mut self,
+        id: ClientId,
+        request: u64,
+        result: Result<RetainedWeights, (ErrorKind, String)>,
+    ) {
+        self.peer_weights = self.peer_weights.saturating_sub(1);
+        let reply = match result {
+            Ok(weights) => Response::Weights(weights),
+            Err((kind, message)) => Response::Error { kind, message },
+        };
+        self.respond(id, request, reply, &[]);
+        if let Some(client) = self.clients.get_mut(&id) {
+            client.held = false;
+        }
+        self.serve_queue(id);
+    }
+
+    /// See [`::storage::protocol::Request::Weights`]: every shared tensor `deployment` retains on
+    /// this host and the UTF-8 texts of its weights manifests, read from their host storage
+    /// descriptors.
+    pub(super) fn retained_weights(
+        &self,
+        deployment: &str,
+    ) -> Result<Handling, (ErrorKind, String)> {
+        let mut tensors = Vec::new();
+        let mut manifests = BTreeMap::<Key, String>::new();
+        for ((key, location), tensor) in self.ledger.list_tensors() {
+            if tensor.access != TensorAccess::Shared {
+                continue;
+            }
+            let (Some(storage), Some(location)) = (
+                self.ledger.storage(tensor.storage),
+                self.names.location(*location),
+            ) else {
+                continue;
+            };
+            let retainers: BTreeSet<Retainer> = tensor
+                .retainers
+                .iter()
+                .filter_map(|(_, scope, epoch)| {
+                    let scope = self.names.scope(*scope)?;
+                    (scope.deployment == deployment).then(|| Retainer {
+                        scope: scope.clone(),
+                        epoch: *epoch,
+                    })
+                })
+                .collect();
+            if retainers.is_empty() {
+                continue;
+            }
+            let meta = Meta::decode(&tensor.meta);
+            if matches!(location, Location::Host { .. })
+                && meta.name == ::storage::manifest::weights::NAME
+                && !manifests.contains_key(key)
+                && let Some(backing) = self.storages.get(&tensor.storage)
+            {
+                let length = usize::try_from(tensor.len).map_err(|_| {
+                    resource(io::Error::other(
+                        "weights manifest length exceeds address space",
+                    ))
+                })?;
+                let bytes = pread_exact(backing.descriptor.as_fd(), tensor.offset, length)
+                    .map_err(resource)?;
+                if let Ok(text) = String::from_utf8(bytes) {
+                    manifests.insert(*key, text);
+                }
+            }
+            tensors.push(TensorListing {
+                key: *key,
+                name: meta.name,
+                scopes: retainers
+                    .iter()
+                    .map(|retainer| retainer.scope.clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+                retainers: retainers.into_iter().collect(),
+                location,
+                storage_bytes: storage.size,
+                dtype: meta.dtype,
+                shape: meta.shape,
+                access: sharing_of(tensor.access),
+                writer: None,
+            });
+        }
+        tensors.sort_by(|left, right| {
+            left.name
+                .cmp(&right.name)
+                .then(left.key.0.cmp(&right.key.0))
+        });
+        let manifests = manifests
+            .into_iter()
+            .map(|(key, text)| WeightsManifest { key, text })
+            .collect();
+        Ok(Handling::Response(
+            Response::Weights(RetainedWeights { tensors, manifests }),
+            Vec::new(),
+        ))
+    }
+}
+
+/// Connects to the peer Storage Server at `endpoint` as a [`Role::Peer`] of `deployment` proving
+/// `secret` and fetches its retained weights and weights manifests.
+fn fetch_peer_weights(
+    endpoint: &str,
+    deployment: &str,
+    secret: &PeerSecret,
+) -> Result<RetainedWeights, (ErrorKind, String)> {
+    let map = |error: ::storage::Error| match error {
+        ::storage::Error::Server { kind, message } => (kind, message),
+        ::storage::Error::Refused(refusal) => (ErrorKind::Invalid, refusal.to_string()),
+        ::storage::Error::Version(refusal) => (ErrorKind::Invalid, refusal.to_string()),
+        ::storage::Error::Protocol(message) | ::storage::Error::Manifest(message) => {
+            (ErrorKind::Invalid, message)
+        }
+        ::storage::Error::Io(error) => (
+            ErrorKind::Unavailable,
+            format!("reaching peer Storage Server at {endpoint}: {error}"),
+        ),
+    };
+    let mut client = ::storage::Client::connect_peer(endpoint, deployment, secret).map_err(map)?;
+    client.weights(deployment.to_owned()).map_err(map)
+}
+
+/// Reads `length` bytes at `offset` from `descriptor` without altering its file offset or closing
+/// it.
+fn pread_exact(descriptor: BorrowedFd<'_>, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0_u8; length];
+    let mut done = 0;
+    while done < length {
+        match rustix::io::pread(descriptor, &mut bytes[done..], offset + done as u64) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "weights manifest storage shorter than its tensor",
+                ));
+            }
+            Ok(read) => done += read,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(bytes)
 }

@@ -268,6 +268,7 @@ impl Server {
             && self.allocating.is_empty()
             && self.moves.is_empty()
             && self.derives.is_empty()
+            && self.peer_weights == 0
             && self.kv_storage.is_quiescent()
             && self.transfers.tasks.is_empty()
             && self.events.is_empty()
@@ -538,6 +539,7 @@ impl Server {
             program,
             moves: Moves::default(),
             derives: super::derives::Derives::default(),
+            peer_weights: 0,
             events: Vec::new(),
             exec: None,
             trace: Trace::default(),

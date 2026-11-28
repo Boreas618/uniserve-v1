@@ -92,6 +92,7 @@ mod handoff;
 mod hosts;
 mod imports;
 mod polling;
+use polling::Notice;
 #[cfg(test)]
 mod tests;
 
@@ -105,8 +106,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use storage::ServerSettings;
 use storage::protocol::{
-    BufferPoolListing, ErrorKind, Holding, Key, PageShape, Region, Response, Segment, Span,
-    UnitLayout, UnitRun,
+    BufferPoolListing, ErrorKind, Holding, Key, PageShape, Region, Response, RetainedWeights,
+    Segment, Span, UnitLayout, UnitRun,
 };
 use storage::runtime::{Medium, Open, RequestId};
 
@@ -115,7 +116,7 @@ use super::{Handling, StorageId, invalid, resource};
 use crate::ClientId;
 use crate::buffer_pool::{ClientId as PoolSession, NamedPage, NamedRun, QueueId, Revoke};
 use hosts::Here;
-use polling::{HostPart, Notice};
+use polling::HostPart;
 
 #[cfg(doc)]
 use storage::protocol::Request;
@@ -181,6 +182,13 @@ pub(super) enum Dispatch {
     /// The parts of a retired host region, each as its storage and the pool number the connector
     /// maps it under: the main loop releases them ([`Sessions::fit_host_tiers`]).
     Release(Vec<(StorageId, u64)>),
+    /// A helper thread finished reading another host's retained weights and manifests for a
+    /// waiting local worker ([`storage::protocol::Request::PeerWeights`]).
+    PeerWeights {
+        client: ClientId,
+        request: u64,
+        result: Result<RetainedWeights, (ErrorKind, String)>,
+    },
 }
 
 /// The server's sessions and what it keeps for the buffer pools.
@@ -471,6 +479,11 @@ impl Sessions {
     /// conversation of the sessions with another host proves ([`super::peers`]).
     pub(super) fn secrets(&self) -> Secrets {
         self.secrets.clone()
+    }
+
+    /// A notifier that wakes the server's main loop with a [`Notice`].
+    pub(super) fn notifier(&self) -> polling::Notifier {
+        self.thread.notifier()
     }
 
     /// The units of its region the page `page` of `deployment` covers, as the region's ranks
@@ -1457,6 +1470,15 @@ impl Sessions {
             Notice::HostRegionRetired { deployment, region } => {
                 self.host_region_retired(&deployment, &region)
             }
+            Notice::PeerWeights {
+                client,
+                request,
+                result,
+            } => Some(Dispatch::PeerWeights {
+                client,
+                request,
+                result,
+            }),
         }
     }
 

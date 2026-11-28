@@ -168,6 +168,235 @@ fn a_read_from_another_host_fails_when_that_host_cannot_expose_its_source() {
     assert_eq!(read(&destination, 0, 64), [0; 64]);
 }
 
+/// A worker reads the shared tensors and weights manifests another host retains for its
+/// deployment through its own Storage Server, which relays the request as a proven peer;
+/// private tensors and other deployments' tensors and manifests are excluded.
+#[test]
+fn a_worker_reads_another_hosts_retained_weights_and_manifests_through_its_server() {
+    use ::storage::{Scope, WeightsManifest};
+
+    let source_host = Running::with_children(None);
+    let destination_host = Running::with_children(None);
+
+    // Source host: deployment `test` retains one shared weight, one weights manifest, and one
+    // private tensor; deployment `other` retains its own shared weight and manifest.
+    let mut source_head = peer_head(&source_host.socket);
+    let source_claim = source_head
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    let mut source_worker =
+        crate::server::epoch_worker(&source_host.socket, scope("text", 0), 1, source_claim);
+
+    let weight_bytes = pattern(64, 7);
+    let manifest_text = r#"{"version":8,"fingerprints":{"w":"aa"},"storages":[]}"#;
+    let cache_bytes = pattern(64, 9);
+    let _weight = source_worker
+        .put_whole(
+            vec![tensor(key(1), "weight-0", 0, 0, Sharing::Shared)],
+            &[(
+                host(weight_bytes.len() as u64),
+                memfd(&weight_bytes).as_fd(),
+            )],
+        )
+        .unwrap();
+    let _manifest = source_worker
+        .put_whole(
+            vec![tensor(
+                key(2),
+                ::storage::manifest::weights::NAME,
+                0,
+                0,
+                Sharing::Shared,
+            )],
+            &[(
+                host(manifest_text.len() as u64),
+                memfd(manifest_text.as_bytes()).as_fd(),
+            )],
+        )
+        .unwrap();
+    let _private = source_worker
+        .put_whole(
+            vec![tensor(key(3), "kv-cache", 0, 0, Sharing::Private)],
+            &[(host(cache_bytes.len() as u64), memfd(&cache_bytes).as_fd())],
+        )
+        .unwrap();
+
+    // Another deployment on the same source host.
+    let other_scope = Scope {
+        deployment: "other".to_owned(),
+        group: "text".to_owned(),
+        rank: 0,
+    };
+    let mut other_head = Client::connect(
+        &source_host.socket,
+        Role::Head {
+            deployment: "other".to_owned(),
+            epoch: 0,
+            generation: 0,
+            claim: None,
+        },
+    )
+    .unwrap();
+    let other_claim = other_head
+        .claim(Claimant::Head, 1, vec![other_scope.clone()], Vec::new())
+        .unwrap();
+    other_head
+        .admit_peers(::storage::protocol::PeerSecret([0x77; 32]))
+        .unwrap();
+    let mut other_worker = Client::connect(
+        &source_host.socket,
+        Role::Worker {
+            scope: other_scope,
+            generation: 1,
+            claim: other_claim,
+            epoch: 1,
+        },
+    )
+    .unwrap();
+    let other_manifest = r#"{"version":8,"fingerprints":{"o":"bb"},"storages":[]}"#;
+    let _other_weight = other_worker
+        .put_whole(
+            vec![tensor(key(4), "other-weight", 0, 0, Sharing::Shared)],
+            &[(host(32), memfd(&[1; 32]).as_fd())],
+        )
+        .unwrap();
+    let _other_manifest = other_worker
+        .put_whole(
+            vec![tensor(
+                key(5),
+                ::storage::manifest::weights::NAME,
+                0,
+                0,
+                Sharing::Shared,
+            )],
+            &[(
+                host(other_manifest.len() as u64),
+                memfd(other_manifest.as_bytes()).as_fd(),
+            )],
+        )
+        .unwrap();
+
+    // Destination host: deployment `test` asks its own Storage Server for `source_host`'s weights.
+    let mut dest_head = peer_head(&destination_host.socket);
+    let dest_claim = dest_head
+        .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    let mut dest_worker =
+        crate::server::epoch_worker(&destination_host.socket, scope("text", 0), 2, dest_claim);
+
+    let weights = dest_worker
+        .peer_weights(endpoint(&source_host.socket))
+        .unwrap();
+    let keys: Vec<_> = weights.tensors.iter().map(|t| t.key).collect();
+    assert_eq!(
+        keys.len(),
+        2,
+        "expected only shared tensors of model: {keys:?}"
+    );
+    assert!(keys.contains(&key(1)), "missing weight: {keys:?}");
+    assert!(keys.contains(&key(2)), "missing manifest: {keys:?}");
+    assert_eq!(
+        weights.manifests,
+        vec![WeightsManifest {
+            key: key(2),
+            text: manifest_text.to_owned(),
+        }]
+    );
+}
+
+/// Reading another host's retained weights is refused without a peer secret, with a mismatched
+/// peer secret, for an unreachable endpoint, or when a peer asks for another deployment.
+#[test]
+fn reading_another_hosts_weights_is_refused_without_admission_or_for_another_deployment() {
+    let source_host = Running::with_children(None);
+    let mut source_head = peer_head(&source_host.socket);
+    source_head
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+
+    // Local server with no peer secret stated for `test`.
+    let unadmitted_host = Running::with_children(None);
+    let mut unadmitted_head = crate::server::head(&unadmitted_host.socket);
+    let claim = unadmitted_head
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    let mut unadmitted_worker =
+        crate::server::epoch_worker(&unadmitted_host.socket, scope("text", 0), 1, claim);
+    let error = unadmitted_worker
+        .peer_weights(endpoint(&source_host.socket))
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ::storage::Error::Server {
+                kind: ErrorKind::Invalid,
+                ..
+            }
+        ),
+        "expected Invalid without peer secret, got {error:?}"
+    );
+
+    // Local server with a mismatched peer secret.
+    unadmitted_head
+        .admit_peers(::storage::protocol::PeerSecret([0x11; 32]))
+        .unwrap();
+    let error = unadmitted_worker
+        .peer_weights(endpoint(&source_host.socket))
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ::storage::Error::Server {
+                kind: ErrorKind::Invalid,
+                ..
+            }
+        ),
+        "expected Invalid with wrong peer secret, got {error:?}"
+    );
+
+    // Unreachable endpoint (bound socket not listening).
+    let unbound = rustix::net::socket(
+        rustix::net::AddressFamily::INET,
+        rustix::net::SocketType::STREAM,
+        None,
+    )
+    .unwrap();
+    let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+    rustix::net::bind(&unbound, &loopback).unwrap();
+    let bound: rustix::net::SocketAddrAny = rustix::net::getsockname(&unbound).unwrap();
+    let unreachable = std::net::SocketAddr::try_from(bound).unwrap().to_string();
+    let error = unadmitted_worker.peer_weights(unreachable).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ::storage::Error::Server {
+                kind: ErrorKind::Unavailable,
+                ..
+            }
+        ),
+        "expected Unavailable for unreachable peer, got {error:?}"
+    );
+
+    // Direct peer connection for `model` asking `source_host` for `other`.
+    let mut peer = Client::connect_peer(
+        &endpoint(&source_host.socket),
+        "model",
+        &crate::server::PEER_SECRET,
+    )
+    .unwrap();
+    let error = peer.weights("other".to_owned()).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ::storage::Error::Server {
+                kind: ErrorKind::Invalid,
+                ..
+            }
+        ),
+        "expected Invalid for foreign deployment, got {error:?}"
+    );
+}
+
 /// READs between two hosts' GPUs and from host storage: the GPU tests.
 mod device {
     use std::time::Instant;
