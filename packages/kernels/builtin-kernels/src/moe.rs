@@ -17,8 +17,8 @@
 
 use layers::ops::{
     FusedMoe, FusedMoeArgs, SharedExpertAdd, SharedExpertAddArgs, SigmoidGatedAdd,
-    SigmoidGatedAddArgs, SparseExperts, SparseExpertsArgs, TopkSoftmax, TopkSoftmaxArgs,
-    activation,
+    SigmoidGatedAddArgs, SparseExperts, SparseExpertsArgs, TopkSigmoid, TopkSigmoidArgs,
+    TopkSoftmax, TopkSoftmaxArgs, activation,
 };
 use evoserve::compute::{self, Arg, Constant, Grid, Source, Value};
 use evoserve::kernel::Kernel;
@@ -151,6 +151,14 @@ const TOPK_SOFTMAX: Source = Source::Cuda {
     module: "build",
 };
 
+const TOPK_SIGMOID: Source = Source::Cuda {
+    files: &[
+        evoserve::kernel_file!("build.py", "moe/topk_sigmoid_build.py"),
+        evoserve::kernel_file!("topk_sigmoid.cu", "moe/topk_sigmoid.cu"),
+    ],
+    module: "build",
+};
+
 const TOPK_SORT: Source = Source::Cuda {
     files: &[
         evoserve::kernel_file!("build.py", "moe/topk_sort_build.py"),
@@ -238,7 +246,7 @@ fn score_kind(dtype: DType) -> Result<usize> {
         DType::Bf16 => Ok(1),
         DType::F16 => Ok(2),
         other => Err(Error::new(format!(
-            "topk_softmax reads f32, bf16 or f16 scores, not {}",
+            "the routers read f32, bf16 or f16 scores, not {}",
             other.name()
         ))),
     }
@@ -283,6 +291,71 @@ impl Kernel<TopkSoftmax> for Router {
                 Arg::from(experts),
                 Arg::from(a.top),
                 Arg::from(usize::from(a.renormalize)),
+                Arg::Write(a.ids),
+                Arg::Write(a.weights),
+                Arg::Read(a.slots),
+                bound(&live),
+                load,
+            ],
+        )
+    }
+}
+
+/// `topk_sigmoid` (`moe/topk_sigmoid.cu`): one warp a token, as `topk_softmax`; the step's live
+/// rows bound the expert load it adds.
+struct SigmoidRouter;
+
+impl Kernel<TopkSigmoid> for SigmoidRouter {
+    fn launch(&self, a: TopkSigmoidArgs<'_>) -> Result<()> {
+        let tokens = a.scores.len();
+        let experts = a.scores.width();
+        if a.bias.shape() != [experts] || a.bias.dtype() != DType::F32 {
+            return Err(Error::new(format!(
+                "topk_sigmoid's bias is [{experts}] F32, not {:?} {}",
+                a.bias.shape(),
+                a.bias.dtype().name()
+            )));
+        }
+        if a.weights.dtype() != DType::F32 || a.ids.shape() != [tokens, a.top] {
+            return Err(Error::new(format!(
+                "topk_sigmoid writes [{tokens}, {}] U32 ids and F32 weights, not {:?} and {}",
+                a.top,
+                a.ids.shape(),
+                a.weights.dtype().name()
+            )));
+        }
+        if tokens == 0 || experts == 0 {
+            return Ok(());
+        }
+        let warps: usize = if tokens <= 128 { 1 } else { 4 };
+        let live = compute::live_rows()?;
+        let mut load = compute::expert_load(a.block)?;
+
+        let constants: [Constant; 4] = [
+            ("experts", Value::from(experts)),
+            ("top", Value::from(a.top)),
+            ("warps", Value::from(warps)),
+            ("scores", Value::Text(ptr_name(a.scores.dtype()))),
+        ];
+        let program = compute::module(TOPK_SIGMOID, &constants)?;
+        let load = match load.handle() {
+            0 => Arg::from(0),
+            _ => Arg::Write(&mut load),
+        };
+        compute::launch(
+            &program,
+            Grid::linear(tokens.div_ceil(warps)),
+            &mut [
+                Arg::Read(a.scores),
+                Arg::from(score_kind(a.scores.dtype())?),
+                Arg::from(row_stride(a.scores)),
+                Arg::from(tokens),
+                Arg::from(experts),
+                Arg::from(a.top),
+                Arg::from(usize::from(a.renormalize)),
+                Arg::from(a.scale),
+                Arg::from(usize::from(a.rounded)),
+                Arg::Read(a.bias),
                 Arg::Write(a.ids),
                 Arg::Write(a.weights),
                 Arg::Read(a.slots),
@@ -1265,6 +1338,7 @@ fn routes_shared(
 
 pub(crate) fn register() {
     register::kernel::<TopkSoftmax>("", Router);
+    register::kernel::<TopkSigmoid>("", SigmoidRouter);
     register::kernel::<FusedMoe>("bf16", Experts);
     register::kernel::<SparseExperts>("bf16", SparseExpertsKernel);
     register::kernel::<SigmoidGatedAdd>("", GatedAdd);
