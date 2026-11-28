@@ -6,8 +6,9 @@
 //! the path packages it depends on, their workspaces' manifests, the lockfile, and the toolchain
 //! and cargo configuration of its directory: `compile::package::source`) under its digest
 //! ([`service::source_copy`]), and sends it to every other node before an engine there builds the
-//! module: before each engine's launch on a node and before each generation's preparation
-//! (`proto::process::CopySource`). Every process of a node builds the module of a digest from
+//! module: before each engine's launch on a node, and before each generation's preparation or
+//! program swap (`proto::process::CopySource`, which the updater asks of every host of the
+//! update's engines first). Every process of a node builds the module of a digest from
 //! that node's copy ([`service::module_source`]), so a node builds what the leader read whatever
 //! its own copy of the package holds, an update that changes the module's code reaches every
 //! node, and a rollback or a relaunch builds the source its launch names however the leader's

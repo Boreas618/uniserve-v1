@@ -897,23 +897,35 @@ LEMMA ProgramBuiltW ==
   <1> QED
     BY <1>6, <1>7, CommitProgramW, SetContW, ProgramsContOK DEF ProgramBuilt, P, st, w1, Op, others, replicas
 
+LEMMA SourcesCopiedW ==
+  ASSUME NEW w, WorldOK(w)
+  PROVE  WorldOK(SourcesCopied(w))
+  <1>1. IsSeq(U(w).nodes)
+    BY WorldFacts
+  <1> QED
+    BY <1>1, StartProgramW, PrepareEachW DEF SourcesCopied
+
 LEMMA PrepareGenerationW ==
   ASSUME NEW w, WorldOK(w)
   PROVE  WorldOK(PrepareGeneration(w))
-  <1> DEFINE u == U(w)
-  <1>1. IsSeq(u.nodes)
-    BY WorldFacts
-  <1>2. IsSeq(Sorted(NodeHosts(u.nodes)))
-    BY <1>1, NodeHostsFinite, SortedSeq
-  <1>3. \A hs : WorldOK(SetCont(w, [NoCont EXCEPT !.k = "copies", !.hosts = hs, !.next = 2, !.ticket = Ticket(w)]))
+  <1>1. \A hs : WorldOK(SetCont(w, [NoCont EXCEPT !.k = "copies", !.hosts = hs, !.next = 2, !.ticket = Ticket(w)]))
     BY StepContOK, SetContW
   <1> QED
-    BY <1>1, <1>3, AskW, PrepareEachW DEF PrepareGeneration
+    BY <1>1, AskW, SourcesCopiedW DEF PrepareGeneration
 
 LEMMA ProgramDeclinedW ==
   ASSUME NEW w, WorldOK(w)
   PROVE  WorldOK(ProgramDeclined(w))
-  BY SetContW, NoContOK, SetUProgramW, NoProgramOK, PrepareGenerationW DEF ProgramDeclined
+  <1> DEFINE w1 == SetU(SetCont(w, NoCont), "program", NoProgram)
+  <1>1. WorldOK(w1)
+    BY SetContW, NoContOK, SetUProgramW, NoProgramOK
+  <1>2. IsSeq(U(w1).nodes)
+    BY <1>1, WorldFacts
+  <1>3. ProgramDeclined(w) = PrepareEach(w1, U(w1).nodes)
+    BY DEF ProgramDeclined
+  <1> HIDE DEF w1
+  <1> QED
+    BY <1>1, <1>2, <1>3, PrepareEachW
 
 LEMMA ProgramUnbuiltW ==
   ASSUME NEW w, WorldOK(w), NEW rest, IsSeq(rest)
@@ -1545,7 +1557,7 @@ LEMMA SourceCopiedW ==
   <1>2. WorldOK(Settle(Enter(SetU(w, "failed", TRUE), "abandoned")))
     BY SetUW, EnterW, SettleW DEF UFields, SeqUFields
   <1> QED
-    BY <1>1, <1>2, SetContW, AskW, SettleW, PrepareEachW, WorldFacts DEF SourceCopied
+    BY <1>1, <1>2, SetContW, AskW, SettleW, SourcesCopiedW DEF SourceCopied
 
 LEMMA SpawnedW ==
   ASSUME NEW w, WorldOK(w), NEW c, NEW ok, NEW lost

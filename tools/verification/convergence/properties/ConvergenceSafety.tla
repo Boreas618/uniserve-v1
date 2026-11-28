@@ -37,6 +37,12 @@
 (* preparing it (`PrepareTaken`), whatever an earlier update whose         *)
 (* commands did not reach it left prepared.                                *)
 (*                                                                         *)
+(* C8, sources before programs: a program update with the deployment      *)
+(* package's source asks its first replica to build the target's modules  *)
+(* only once every host of its engines was given the source              *)
+(* (`SourceBeforeProgram`): an engine builds or installs a module of the   *)
+(* source's digest from its own node's copy.                              *)
+(*                                                                         *)
 (* C1, revisions, is stated over `Revisions` (`RevisionsSafety.tla`).      *)
 (***************************************************************************)
 EXTENDS Convergence
@@ -136,4 +142,15 @@ PrepareTaken ==
 \* C4: requests are routed only to an epoch an engine of which started: a target that reported
 \* serving, a previous engine serving again, or a replica's engine a recovery started.
 RoutedStarted == [][served' # served => \E l \in Launches : Info[l].epoch = served' /\ eng'[l].life # "absent"]_vars
+
+\* C8: the step that asks a program update's first program, the update carrying the deployment
+\* package's source, is the one that took the end of the last of the update's copies, whose hosts
+\* are every host of the update's engines, its nodes' and its parked standbys'. A copy that failed
+\* ended the update instead.
+SourceBeforeProgram ==
+    [][/\ d'.active /\ d'.u.source /\ d'.u.program.on /\ d'.u.phase = "preparing" /\ d'.cont.k = "programs"
+       /\ ~(d.active /\ d.u.n = d'.u.n /\ d.cont.k = "programs")
+       => /\ d.active /\ d.u.n = d'.u.n
+          /\ d.cont.k = "copies" /\ d.cont.next > Len(d.cont.hosts)
+          /\ SourceHosts(d'.u) \subseteq ToSet(d.cont.hosts)]_vars
 =============================================================================

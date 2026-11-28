@@ -1321,18 +1321,21 @@ LEMMA ProgramBuiltS ==
   <1> QED
     BY <1>6, <1>7, CommitProgramS, SetContS, ContKinds, ProgramsContOK DEF ProgramBuilt, FoldP, st, w1, Op, others, replicas
 
+LEMMA SourcesCopiedS ==
+  ASSUME NEW w, WorldS(w)
+  PROVE  WorldS(SourcesCopied(w))
+  <1>1. IsSeq(U(w).nodes)
+    BY WorldFactsS
+  <1> QED
+    BY <1>1, StartProgramS, PrepareEachS DEF SourcesCopied
+
 LEMMA PrepareGenerationS ==
   ASSUME NEW w, WorldS(w)
   PROVE  WorldS(PrepareGeneration(w))
-  <1> DEFINE u == U(w)
-  <1>1. IsSeq(u.nodes)
-    BY WorldFactsS
-  <1>2. IsSeq(Sorted(NodeHosts(u.nodes)))
-    BY <1>1, NodeHostsFinite, SortedSeq
-  <1>3. \A hs : WorldS(SetCont(w, [NoCont EXCEPT !.k = "copies", !.hosts = hs, !.next = 2, !.ticket = Ticket(w)]))
+  <1>1. \A hs : WorldS(SetCont(w, [NoCont EXCEPT !.k = "copies", !.hosts = hs, !.next = 2, !.ticket = Ticket(w)]))
     BY StepContOK, SetContS, ContKinds
   <1> QED
-    BY <1>1, <1>3, AskS, PrepareEachS DEF PrepareGeneration
+    BY <1>1, AskS, SourcesCopiedS DEF PrepareGeneration
 
 LEMMA ProgramDeclinedS ==
   ASSUME NEW w, WorldS(w)
@@ -1341,10 +1344,16 @@ LEMMA ProgramDeclinedS ==
     BY DEF NoProgram
   <1>2. WorldS(SetCont(w, NoCont))
     BY SetContS, ContKinds, NoContOK
-  <1>3. WorldS(SetU(SetCont(w, NoCont), "program", NoProgram))
+  <1> DEFINE w1 == SetU(SetCont(w, NoCont), "program", NoProgram)
+  <1>3. WorldS(w1)
     BY <1>1, <1>2, SetUProgramS, NoProgramOK
+  <1>4. IsSeq(U(w1).nodes)
+    BY <1>3, WorldFactsS
+  <1>5. ProgramDeclined(w) = PrepareEach(w1, U(w1).nodes)
+    BY DEF ProgramDeclined
+  <1> HIDE DEF w1
   <1> QED
-    BY <1>3, PrepareGenerationS DEF ProgramDeclined
+    BY <1>3, <1>4, <1>5, PrepareEachS
 
 LEMMA ProgramUnbuiltS ==
   ASSUME NEW w, WorldS(w), NEW rest, IsSeq(rest)
@@ -2245,7 +2254,7 @@ LEMMA SourceCopiedS ==
   <1>2. WorldS(Settle(Enter(SetU(w, "failed", TRUE), "abandoned")))
     BY SetUS, EnterS, SettleS DEF UFields, SeqUFields, RouteUFields
   <1> QED
-    BY <1>1, <1>2, SetContS, AskS, SettleS, PrepareEachS, WorldFactsS DEF SourceCopied
+    BY <1>1, <1>2, SetContS, AskS, SettleS, SourcesCopiedS DEF SourceCopied
 
 LEMMA SpawnedS ==
   ASSUME NEW w, WorldS(w), w.d.active, NEW c, c.next \in DOMAIN U(w).launches, NEW ok, NEW lost

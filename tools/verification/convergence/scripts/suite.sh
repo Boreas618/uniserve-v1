@@ -43,6 +43,7 @@ MC_Lease ExpireEarly Holding|Faithful
 MC_Recovery RetainUnproven Holding|Faithful
 MC_Recovery ServeUnstarted RoutedStarted
 MC_Steer CommitPart CommitWhole
+MC_Program ProgramUncopied SourceBeforeProgram
 MC_Steer RelaunchFailedServes LostRelaunched
 MC_Steer RelaunchStale TargetsTracked
 MC_Revisions EarlyCurrent CurrentConverged

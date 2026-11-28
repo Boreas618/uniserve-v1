@@ -725,7 +725,7 @@ LEMMA SourceCopiedS ==
   <1>2. WorldS(Settle(Enter(SetU(w, "failed", TRUE), "abandoned")))
     BY SetUS, EnterS, SettleS DEF UFields, SeqUFields, RouteUFields
   <1> QED
-    BY <1>1, <1>2, SetContS, AskS, SettleS, PrepareEachS, WorldFactsS DEF SourceCopied
+    BY <1>1, <1>2, SetContS, AskS, SettleS, SourcesCopiedS DEF SourceCopied
 
 LEMMA SpawnedS ==
   ASSUME NEW w, WorldS(w), w.d.active, NEW c, c.next \in DOMAIN U(w).launches, NEW ok, NEW lost
@@ -1304,10 +1304,16 @@ LEMMA ProgramDeclinedS ==
     BY DEF NoProgram
   <1>2. WorldS(SetCont(w, NoCont))
     BY SetContS, ContKinds, NoContOK
-  <1>3. WorldS(SetU(SetCont(w, NoCont), "program", NoProgram))
+  <1> DEFINE w1 == SetU(SetCont(w, NoCont), "program", NoProgram)
+  <1>3. WorldS(w1)
     BY <1>1, <1>2, SetUProgramS, NoProgramOK
+  <1>4. IsSeq(U(w1).nodes)
+    BY <1>3, WorldFactsS
+  <1>5. ProgramDeclined(w) = PrepareEach(w1, U(w1).nodes)
+    BY DEF ProgramDeclined
+  <1> HIDE DEF w1
   <1> QED
-    BY <1>3, PrepareGenerationS DEF ProgramDeclined
+    BY <1>3, <1>4, <1>5, PrepareEachS
 
 LEMMA ProgramRollBackS ==
   ASSUME NEW w, WorldS(w), NEW rest, IsSeq(rest)

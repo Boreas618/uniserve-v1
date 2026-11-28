@@ -89,6 +89,20 @@ configurations = ["MC_GenerationTwice", "MC_GenerationTwiceUndeliver"]
 violated_by = []
 status = "checked"
 
+[[property]]
+id = "C8"
+file = "ConvergenceSafety.tla"
+name = "Sources before programs"
+kind = "action"
+statement = """A program update with the deployment package's source asks its first replica to build \
+the target's modules only once every host of its engines, its replicas' and its parked standbys', \
+was given the source: an engine builds or installs a module of the source's digest from its own \
+node's copy, and a copy that fails ends the update before any program."""
+formulas = ["SourceBeforeProgram"]
+configurations = ["MC_Program"]
+violated_by = ["ProgramUncopied"]
+status = "checked"
+
 # The guarantees the data plane's model assumes of convergence
 # (tools/verification/data-plane/README.md).
 

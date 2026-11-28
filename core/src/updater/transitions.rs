@@ -2466,7 +2466,6 @@ impl Phases {
             }
             _ => None,
         };
-        let swaps = program.is_some();
         let form = match spec.form {
             UpdateForm::Generation | UpdateForm::Program { .. } | UpdateForm::Recovery { .. } => ActiveForm::Generation,
             UpdateForm::Epoch(plan) => {
@@ -2579,9 +2578,9 @@ impl Phases {
             stage: Stage::Preparing,
         });
 
-        if is_gen && swaps {
-            self.start_program();
-        } else if is_gen {
+        // A generation update and a program update alike first have every node holding an engine
+        // of theirs hold the deployment package's source.
+        if is_gen {
             self.prepare_generation(now_ns);
         } else {
             self.prepare_epoch(now_ns);
@@ -2591,6 +2590,12 @@ impl Phases {
         }
     }
 
+    /// Starts a generation or program update: with the deployment package's source, it is copied
+    /// to every host of the update's engines first, one copy at a time (the continuation
+    /// `CopySources`), and the update goes on once the last copy ended ([`Self::sources_copied`]).
+    /// An engine on another host than the leader's builds or installs a module of the source's
+    /// digest from its node's copy alone, so neither a preparation nor a program is asked of an
+    /// engine before its node holds that copy.
     fn prepare_generation(&mut self, now_ns: u64)
         requires
             old(self).wf(),
@@ -2605,9 +2610,13 @@ impl Phases {
             final(self).records == old(self).records,
             final(self).ended == old(self).ended,
             final(self).trial_observing == old(self).trial_observing,
+            match &final(self).continuation {
+                None | Some(Continuation::CopySources { .. }) | Some(Continuation::Programs { .. }) => true,
+                _ => false,
+            },
     {
         let copy_hosts = match &self.active {
-            Some(u) if u.has_package_source => Self::node_hosts(u.nodes.as_slice()),
+            Some(u) if u.has_package_source => Self::source_hosts(u),
             _ => Vec::new(),
         };
         if !copy_hosts.is_empty() {
@@ -2622,7 +2631,58 @@ impl Phases {
             self.emit(Output::CopySource(CopySource { ticket, host: first }));
             return;
         }
-        self.send_prepare_commands();
+        self.sources_copied();
+    }
+
+    /// The hosts of `u`'s engines, each once and in order: its nodes' and, for a program update,
+    /// its parked standbys', which install the target's program once the update committed.
+    fn source_hosts(u: &ActiveUpdate) -> Vec<String> {
+        let mut hosts = Self::node_hosts(u.nodes.as_slice());
+        if let Some(swap) = &u.program {
+            let mut i: usize = 0;
+            while i < swap.standbys.len()
+                invariant
+                    0 <= i <= swap.standbys@.len(),
+                decreases swap.standbys@.len() - i,
+            {
+                str_set_insert_sorted(&mut hosts, clone_string(&swap.standbys[i].0));
+                i = i + 1;
+            }
+        }
+        hosts
+    }
+
+    /// Every host of the update's engines holds the deployment package's source (or the update
+    /// has none to copy): a program update has its first replica's engine build the target's
+    /// modules, a generation update has every engine prepare.
+    fn sources_copied(&mut self)
+        requires
+            old(self).wf(),
+            old(self).continuation.is_none(),
+            old(self).active.is_some(),
+            old(self).active.unwrap().stage == Stage::Preparing,
+            !old(self).active.unwrap().back,
+            match &old(self).active.unwrap().form { ActiveForm::Generation => true, _ => false },
+        ensures
+            final(self).wf(),
+            final(self).active == old(self).active,
+            final(self).records == old(self).records,
+            final(self).ended == old(self).ended,
+            final(self).trial_observing == old(self).trial_observing,
+            match &final(self).continuation {
+                None | Some(Continuation::Programs { .. }) => true,
+                _ => false,
+            },
+    {
+        let swaps = match &self.active {
+            Some(u) => u.program.is_some(),
+            None => false,
+        };
+        if swaps {
+            self.start_program();
+        } else {
+            self.send_prepare_commands();
+        }
     }
 
     fn send_prepare_commands(&mut self)
@@ -2862,6 +2922,7 @@ impl Phases {
                     && final(self).spec_view().active.unwrap().stage == Stage::Preparing
                     && !final(self).spec_view().active.unwrap().back
                     && (final(self).spec_view().continuation == SpecContinuation::CopySources
+                        || final(self).spec_view().continuation == SpecContinuation::Programs
                         || final(self).spec_view().continuation == SpecContinuation::None)
                     && final(self).spec_view().ended == old(self).spec_view().ended)
                 ||| (final(self).active.is_none()
@@ -2896,7 +2957,7 @@ impl Phases {
             });
             self.emit(Output::CopySource(CopySource { ticket, host: next_host }));
         } else {
-            self.send_prepare_commands();
+            self.sources_copied();
         }
         proof { self.lemma_wf_implies_spec_inv(); }
     }
@@ -5887,6 +5948,10 @@ impl Phases {
             final(self).records == old(self).records,
             final(self).ended == old(self).ended,
             final(self).trial_observing == old(self).trial_observing,
+            match &final(self).continuation {
+                None | Some(Continuation::Programs { .. }) => true,
+                _ => false,
+            },
     {
         let first = match &self.active {
             Some(u) => match &u.program {
@@ -6374,7 +6439,7 @@ impl Phases {
             if ok {
                 self.program_built(index, rest, now_ns);
             } else if declined && rest.len() == 0 {
-                self.program_declined(now_ns);
+                self.program_declined();
             } else {
                 self.program_unbuilt(launch, reason, rest, now_ns);
             }
@@ -6457,8 +6522,9 @@ impl Phases {
     }
 
     /// The first replica found the modules computing otherwise on the devices: the update goes
-    /// on as a generation's.
-    fn program_declined(&mut self, now_ns: u64)
+    /// on as a generation's, every engine preparing. The source was copied to every host of the
+    /// update's engines before the first replica was asked to build, so none is copied again.
+    fn program_declined(&mut self)
         requires
             old(self).wf(),
             old(self).active.is_some(),
@@ -6474,7 +6540,7 @@ impl Phases {
             u.program = None;
             self.active = Some(u);
         }
-        self.prepare_generation(now_ns);
+        self.send_prepare_commands();
         proof { self.lemma_wf_implies_spec_inv(); }
     }
 
