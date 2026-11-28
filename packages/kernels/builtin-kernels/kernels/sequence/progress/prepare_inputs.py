@@ -32,7 +32,10 @@ step:
   proposal there. A draw is Philox4x32-10 at the counter ``[position, 0, stage,
   0]`` under the request's key, its first word's high 24 bits as a uniform in
   ``[0, 1)``: the base's ``philox`` addressing, so a draw does not depend on
-  the batch or the step;
+  the batch or the step. In a deployment whose drafter draws its drafts, each
+  token also takes ``DRAFT_DRAWS`` draft draws, rows ``2 + d`` of ``draws``:
+  stage 2 at its draw position plus ``1 + d``, the draw of the draft at depth
+  ``d`` a drafter proposes after the token the step chooses there;
 - every token states the token after it (``following``, which a context
   whose entry at a position embeds the next token reads): for a staged token
   the next staged token of its row, for a staged row's last token the prompt
@@ -88,6 +91,11 @@ NO_PAGE = tl.constexpr(-1)
 
 # The fields of a row of `rows`.
 FIELDS = tl.constexpr(6)
+
+# The Philox stage of a drafter's draws (`ACCEPTANCE_STAGE` + 1 of the base's
+# `philox` addressing): a draft's own, apart from the target's choice (0) and
+# the acceptance draw (1) at the same position.
+DRAFT_STAGE = tl.constexpr(2)
 
 
 @triton.jit
@@ -194,7 +202,7 @@ def prepare_inputs(
     parents,  # *i32 [tokens]
     positions,  # *i32 [tokens]
     slots,  # *u32 [layers, tokens]
-    draws,  # *f32 [2, tokens]
+    draws,  # *f32 [2 + DRAFT_DRAWS, tokens]
     seq_lens,  # *u32 [rows]
     checkpoints,  # *u32 [rows]
     state_pages,  # *i64 [fields, rows]
@@ -212,6 +220,7 @@ def prepare_inputs(
     page_tokens: tl.constexpr,
     block: tl.constexpr,
     FIELD_BLOCK: tl.constexpr,  # noqa: N803
+    DRAFT_DRAWS: tl.constexpr,  # noqa: N803
 ):
     row = tl.program_id(0)
     rows_count = tl.num_programs(0)
@@ -378,6 +387,13 @@ def prepare_inputs(
         )
         tl.store(draws + at, tl.where(real, sample, 0.0), mask=inside)
         tl.store(draws + tokens + at, tl.where(real, accept, 0.0), mask=inside)
+        for depth in range(DRAFT_DRAWS):
+            draft = _uniform(key0, key1, drawn_at + 1 + depth, DRAFT_STAGE)
+            tl.store(
+                draws + (2 + depth) * tokens + at,
+                tl.where(real, draft, 0.0),
+                mask=inside,
+            )
         tl.store(
             following + at,
             tl.where(real, after, NONE).to(tl.uint32),

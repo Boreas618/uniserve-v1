@@ -465,6 +465,12 @@ impl ShapeHost {
         contexts: &[(String, evoserve::context::Context)],
     ) -> ([u32; 10], Vec<(String, u32, u32)>) {
         self.opening = false;
+        // The one token's draws, and a draw of each draft after it for a drafter that draws its
+        // drafts (`PrepareArgs::draws`).
+        let draws = 2 + match self.acceptance.drafting {
+            evoserve::progress::Drafting::Sampled => self.drafts as usize,
+            evoserve::progress::Drafting::Argmax => 0,
+        };
         let inputs = [
             lend_meta(
                 handles,
@@ -493,7 +499,7 @@ impl ShapeHost {
             ),
             lend_meta(
                 handles,
-                MetaTensor::contiguous(vec![2, 1], DType::F32),
+                MetaTensor::contiguous(vec![draws, 1], DType::F32),
                 Access::Read,
             ),
             lend_meta(

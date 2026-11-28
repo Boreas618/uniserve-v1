@@ -1489,7 +1489,8 @@ pub(super) struct Prepared {
     pub(super) parents: Tensor,
     /// `[tokens]` I32: each token's rotary position.
     pub(super) positions: Tensor,
-    /// `[2, tokens]` F32: each token's sampling draw, then its acceptance draw.
+    /// `[2 + drafts, tokens]` F32: each token's sampling draw, then its acceptance draw, then,
+    /// for a model whose drafter draws its drafts, the draw of each draft after it.
     pub(super) draws: Tensor,
     /// `[rows]` U32: the keys each row's last token sees.
     pub(super) seq_lens: Tensor,
@@ -1612,7 +1613,13 @@ impl StepRunner {
         let parents = ops::empty(tokens, DType::I32)?;
         let positions = ops::empty(tokens, DType::I32)?;
         let slots = ops::empty((layers, tokens), DType::U32)?;
-        let draws = ops::empty((2, tokens), DType::F32)?;
+        // A drafter that draws its drafts draws each of the drafts a slot's next step holds
+        // after a token by a draw of its own (`PrepareArgs::draws`).
+        let draft_draws = match self.model.draws_drafts() {
+            true => self.layout.width().saturating_sub(1),
+            false => 0,
+        };
+        let draws = ops::empty((2 + draft_draws, tokens), DType::F32)?;
         let seq_lens = ops::empty(rows, DType::U32)?;
         let checkpoints = ops::empty(rows, DType::U32)?;
         let refused = ops::empty(rows, DType::U32)?;

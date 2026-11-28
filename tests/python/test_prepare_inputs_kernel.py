@@ -137,12 +137,14 @@ def launch(
     state_aligns: torch.Tensor | None = None,
     staged_following: torch.Tensor | None = None,
     block: int = 4,
+    draft_draws: int = 0,
 ) -> dict[str, torch.Tensor]:
     """One launch over ``rows`` and ``tables``, its outputs by name.
 
     ``rows`` is ``[rows, 6]`` and ``tables`` ``[layers, rows, pages]``; every
     input the call is not given is empty or inert, and every output is filled
-    with a sentinel first.
+    with a sentinel first. ``draft_draws`` is the draws a drafter that draws
+    its drafts takes after each token beside the token's own two.
     """
     count = rows.shape[0]
     layers, _, pages = tables.shape
@@ -180,7 +182,9 @@ def launch(
         "parents": torch.full((tokens,), 9, dtype=torch.int32).cuda(),
         "positions": torch.full((tokens,), 9, dtype=torch.int32).cuda(),
         "slots": u32([9] * (layers * tokens)).reshape(layers, tokens),
-        "draws": torch.full((2, tokens), 9.0, dtype=torch.float32).cuda(),
+        "draws": torch.full(
+            (2 + draft_draws, tokens), 9.0, dtype=torch.float32
+        ).cuda(),
         "seq_lens": u32([9] * count),
         "checkpoints": u32([9] * count),
         "state_pages": torch.full(
@@ -192,6 +196,7 @@ def launch(
         "refused": u32([9] * count),
         "following": u32([9] * tokens),
         "drawn": torch.full((tokens,), 9, dtype=torch.int32).cuda(),
+        "draft_rows": torch.full((tokens,), 9, dtype=torch.int32).cuda(),
     }
     kernel.prepare_inputs[(count,)](
         lengths,
@@ -218,6 +223,7 @@ def launch(
         page_tokens=page,
         block=block,
         FIELD_BLOCK=4,
+        DRAFT_DRAWS=draft_draws,
     )
     return outputs
 
@@ -463,6 +469,68 @@ def test_a_staged_token_is_followed_by_the_next_prompt_token(
     # Positions 5..7 of row 0 lie in its page 1 (index 2), 0..1 of row 1 in
     # its page 0 (index 5).
     assert as_int(out["slots"][0]) == [9, 10, 11, 20, 21]
+
+
+def test_a_drafter_s_draws_are_its_requests_at_the_drafts_positions(
+    kernel: ModuleType,
+) -> None:
+    # Row 0 verifies its future token and two proposals from draw position
+    # 20; row 1 computes the last chunk of a prompt, drawn from position 3;
+    # its third token is padding. A drafter that draws its 3 drafts draws the
+    # draft at depth d after the token a step chooses at token t at that
+    # token's draw position plus 1 + d, in its own stage (2), whatever the
+    # token: each could be the last that stands.
+    width, drafts = 3, 3
+    lengths = torch.tensor([19, 0, 0], dtype=torch.int32).cuda()
+    sampling = torch.tensor([20, 0, 0], dtype=torch.int32).cuda()
+    future = u32([50, 51, 52] + [0] * 6).reshape(3, width)
+    future_parents = (
+        torch.tensor([-1, 0, 1] + [-1] * 6, dtype=torch.int32)
+        .cuda()
+        .reshape(3, width)
+    )
+    rows = u32(
+        [
+            0, 0, 3, 3, 0, NONE,
+            1, 3, 2, 3, 3, 2,
+        ]
+    ).reshape(2, 6)  # fmt: skip
+    keys = [0x0BAD_CAFE_1234_5678, 0xFEED_0000_0042]
+    out = launch(
+        kernel,
+        rows=rows,
+        tables=u32(list(range(16))).reshape(1, 2, 8),
+        tokens=6,
+        width=width,
+        page=4,
+        lengths=lengths,
+        future=future,
+        future_parents=future_parents,
+        sampling=sampling,
+        staged=u32([NONE] * 3 + [61, 62, NONE]),
+        staged_positions=torch.tensor(
+            [0, 0, 0, 2, 3, 0], dtype=torch.int32
+        ).cuda(),
+        seeds=u32(
+            [word for key in keys for word in (key & MASK, key >> 32)]
+        ).reshape(2, 2),
+        draft_draws=drafts,
+    )
+
+    drawn = as_int(out["drawn"])
+    assert drawn == [20, 21, 22, 3, 4, 0]
+    owners = [keys[0]] * 3 + [keys[1]] * 2
+    expected = [
+        [uniform(key, position + 1 + depth, 2) for key, position in
+         zip(owners, drawn)] + [0.0]
+        for depth in range(drafts)
+    ]  # fmt: skip
+    # The two draws of every token are the ones they were, the drafter's
+    # after them, each a 24-bit dyadic value exact in FP32.
+    assert out["draws"][2:].cpu().tolist() == expected
+    assert out["draws"][0].cpu().tolist() == [
+        uniform(key, position, 0) for key, position in zip(owners, drawn)
+    ] + [0.0]
 
 
 def test_a_row_states_its_live_pages_and_the_last_boundary_every_field_holds(

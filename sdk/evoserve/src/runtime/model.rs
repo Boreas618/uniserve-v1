@@ -265,8 +265,12 @@ pub struct Batch<'step, S = ()> {
     /// The tokens of the step whose next token is chosen: each request's last, and every
     /// position a verification step checks.
     pub logits: &'step Tensor,
-    /// The step's Philox uniform draws (`[2, tokens]` F32): row 0 for sampling, row 1 for
-    /// verification acceptance.
+    /// The step's Philox uniform draws (`[2 + drafts, tokens]` F32): row 0 for sampling, row 1
+    /// for verification acceptance, and, in a deployment whose drafter draws its drafts
+    /// ([`Drafting::Sampled`]), row `2 + d` the draw of the draft at depth `d` a drafter proposes
+    /// after the token the step chooses at the token (`crate::progress`).
+    ///
+    /// [`Drafting::Sampled`]: crate::progress::Drafting::Sampled
     pub draws: &'step Tensor,
     /// Each request's sampling parameters and seed, from its record.
     pub sampling: &'step Tensor,
