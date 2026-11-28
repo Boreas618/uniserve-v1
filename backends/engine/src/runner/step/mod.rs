@@ -734,6 +734,8 @@ impl StepRunner {
             )));
         }
 
+        // Every launch of the graphs leases the arena's held extent until the device ran it.
+        graphs.lend_arena(extent.clone());
         let readback = stream
             .as_ref()
             .map(|stream| Arc::new(Mutex::new(Readback::new(stream.device()))));
@@ -1058,6 +1060,8 @@ impl StepRunner {
             content,
             state,
         } = shape;
+        // The instance's launches lease the arena as the runner's do.
+        graphs.lend_arena(self.extent.clone());
 
         Self {
             // A capturer partitions each function's forwards as its runner does.

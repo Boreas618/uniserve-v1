@@ -54,10 +54,11 @@
 //! row's pages through its block table itself, or a wild offset a consumer kernel derives from a
 //! slot or page it was given, reaches the address unchecked.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
-use platform::{DeviceId, Lease, Stream, memset_d8};
+use platform::{DeviceId, DevicePtr, DeviceRange, Lease, Stream, memset_d8};
 use tensor::{DType, Tensor};
 
 use super::segments::{self, PlaneSegment};
@@ -121,20 +122,146 @@ struct DeviceArena {
 /// "The held extent"): the units of the segments it has not given back, all of them for an arena
 /// that does not split. A runner shares it with the arena and states it to every step it stages,
 /// so the step reads the extent the arena held when the step was issued.
+///
+/// It also lends the region to the launches that address it by index ([`Extent::lease`]): a
+/// replay or an eager forward leases the held extent as it is issued and returns the lease once
+/// the device ran it ([`Lease::return_behind`]), and a give-back waits for every lease that
+/// reaches the units it gives back ([`Extent::wait_returned`]) before it unmaps them. A graph does
+/// not lease the region for its life: its pages are reached by index, through tables the arena
+/// keeps inside the extent, so a launch, not a graph, is what still reaches a unit after the
+/// extent shrank.
 #[derive(Clone, Debug)]
-pub(crate) struct Extent(Arc<AtomicU64>);
+pub(crate) struct Extent(Arc<Held>);
+
+/// The state an [`Extent`] shares.
+#[derive(Debug)]
+struct Held {
+    /// The held extent, and the ends of the launches' live leases, by end with their count.
+    ledger: Mutex<Ledger>,
+    /// Signalled when a lease is returned.
+    returned: Condvar,
+    /// The arena's storage, which a lease keeps; `None` for an arena of no device, whose
+    /// launches address nothing.
+    storage: Option<Weak<Storage>>,
+}
+
+#[derive(Debug, Default)]
+struct Ledger {
+    bytes: u64,
+    live: BTreeMap<u64, usize>,
+}
+
+/// A launch's share of the region, returned to the ledger when its lease drops.
+struct Launched {
+    held: Arc<Held>,
+    end: u64,
+    /// Keeps the arena's storage mapped while the launch may run; `None` for an arena of no
+    /// device.
+    _storage: Option<Arc<Storage>>,
+}
+
+impl Drop for Launched {
+    fn drop(&mut self) {
+        let mut ledger = self
+            .held
+            .ledger
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = ledger.live.get_mut(&self.end) {
+            *count -= 1;
+            if *count == 0 {
+                ledger.live.remove(&self.end);
+            }
+        }
+        drop(ledger);
+        self.held.returned.notify_all();
+    }
+}
 
 impl Extent {
+    /// An extent of `bytes` over `storage`.
+    fn new(bytes: u64, storage: Option<&Arc<Storage>>) -> Self {
+        Self(Arc::new(Held {
+            ledger: Mutex::new(Ledger {
+                bytes,
+                live: BTreeMap::new(),
+            }),
+            returned: Condvar::new(),
+            storage: storage.map(Arc::downgrade),
+        }))
+    }
+
+    fn ledger(&self) -> std::sync::MutexGuard<'_, Ledger> {
+        self.0.ledger.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The bytes the arena holds now.
     pub(crate) fn bytes(&self) -> u64 {
-        // Release/acquire: a runner that reads an extent sees the arena's segments as the
-        // arena held them when it stated it.
-        self.0.load(Ordering::Acquire)
+        self.ledger().bytes
     }
 
     /// States that the arena holds `bytes`.
     fn set(&self, bytes: u64) {
-        self.0.store(bytes, Ordering::Release);
+        self.ledger().bytes = bytes;
+    }
+
+    /// A launch's lease of the region's held extent as it is now, `[0, bytes)` of the arena:
+    /// what a replay or an eager forward that addresses the region by index holds until the
+    /// device ran it ([`Lease::return_behind`]). An arena of no device lends a range at address
+    /// zero, which no launch reads; an arena whose storage was dropped lends an empty lease.
+    pub(crate) fn lease(&self) -> Lease {
+        let storage = match &self.0.storage {
+            Some(storage) => match storage.upgrade() {
+                Some(storage) => Some(storage),
+                None => return Lease::empty(),
+            },
+            None => None,
+        };
+        let mut ledger = self.ledger();
+        let end = ledger.bytes;
+        *ledger.live.entry(end).or_default() += 1;
+        drop(ledger);
+
+        let address = storage.as_ref().map_or(0, |storage| storage.address());
+        let range = DeviceRange::new(DevicePtr::from_address(address), end as usize);
+        let launched = Launched {
+            held: Arc::clone(&self.0),
+            end,
+            _storage: storage,
+        };
+        // SAFETY: the share keeps the storage, and with it the reservation, alive; the units of
+        // `[0, end)` stay mapped while it lives, since a give-back past `end` waits for it
+        // (`wait_returned`) before it unmaps them.
+        unsafe { Lease::new(Arc::new(launched), range) }
+    }
+
+    /// Waits, for at most `bound`, until no launch holds a lease that reaches past byte `from`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::State`]-like refusal naming the leases still live when `bound` passed.
+    pub(crate) fn wait_returned(&self, from: u64, bound: Duration) -> Result<()> {
+        let deadline = Instant::now() + bound;
+        let mut ledger = self.ledger();
+        loop {
+            let reaching: usize = ledger.live.range(from + 1..).map(|(_, count)| count).sum();
+            if reaching == 0 {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(Error::Invalid(format!(
+                    "{reaching} launches in flight still lease the arena past byte {from}: its \
+                     segments from there are not given back"
+                )));
+            }
+            ledger = self
+                .0
+                .returned
+                .wait_timeout(ledger, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
     }
 }
 
@@ -163,7 +290,7 @@ impl Arena {
             unit_bytes,
             step_bytes,
             device: None,
-            extent: Extent(Arc::new(AtomicU64::new(u64::from(units) * unit_bytes))),
+            extent: Extent::new(u64::from(units) * unit_bytes, None),
         })
     }
 
@@ -279,6 +406,7 @@ impl Arena {
         }
         stream.synchronize()?;
 
+        let extent = Extent::new(0, Some(&storage));
         let arena = Self {
             units,
             unit_bytes,
@@ -290,7 +418,7 @@ impl Arena {
                 segments,
                 runs,
             }),
-            extent: Extent(Arc::new(AtomicU64::new(0))),
+            extent,
         };
         arena.extent.set(arena.held_bytes());
         Ok(arena)
@@ -572,6 +700,8 @@ impl Arena {
             first,
             from,
             units: released,
+            extent: self.extent.clone(),
+            held,
         }))
     }
 
@@ -656,12 +786,29 @@ pub(crate) struct SplitRelease {
     first: u32,
     from: u32,
     units: u32,
+    /// The arena's extent, already shrunk to `held` bytes: the launches issued before it shrank
+    /// may still lease the units given back.
+    extent: Extent,
+    held: u64,
 }
 
+/// How long a give-back waits for the launches that still lease its units: a replay or an eager
+/// forward ends in milliseconds, so one that has not ended by then is stuck, and the give-back is
+/// refused rather than unmap memory it may still write.
+const RETURN_BOUND: Duration = Duration::from_secs(60);
+
 impl SplitRelease {
-    /// Unmaps the detached segments and drops their keys at `owner`.
+    /// Unmaps the detached segments and drops their keys at `owner`, once no launch leases them
+    /// any more ([`Extent::wait_returned`]).
+    ///
+    /// # Errors
+    ///
+    /// A launch that still leases the segments after [`RETURN_BOUND`]: nothing is unmapped, and
+    /// the caller restates the segments held (`Arena::reconcile_released`); what `owner`
+    /// refuses.
     pub(crate) fn run(&self, owner: &dyn ExclusiveStorage) -> Result<()> {
         let began = std::time::Instant::now();
+        self.extent.wait_returned(self.held, RETURN_BOUND)?;
         let config = SegmentedConfig {
             name: ARENA,
             device: self.device,
@@ -1094,7 +1241,40 @@ fn addressable((held, region, end): (u64, u64, u64), offset: u64, bytes: u64) ->
 
 #[cfg(test)]
 mod tests {
-    use super::addressable;
+    use std::time::Duration;
+
+    use super::{Extent, addressable};
+
+    /// A give-back waits for the launches whose lease reaches its units, and only for those: a
+    /// launch issued after the extent shrank leases no unit given back. A lease returned on
+    /// another thread ends the wait.
+    #[test]
+    fn a_give_back_waits_for_the_launches_that_lease_its_units() {
+        let short = Duration::from_millis(20);
+        let extent = Extent::new(64, None);
+        let before = extent.lease();
+        assert_eq!(before.bytes(), 64);
+
+        // The arena gives back the units from byte 48: the launch issued before still leases
+        // them, one issued after does not.
+        extent.set(48);
+        let after = extent.lease();
+        assert_eq!(after.bytes(), 48);
+        assert!(extent.wait_returned(48, short).is_err());
+
+        let returned = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(before);
+        });
+        extent.wait_returned(48, Duration::from_secs(10)).unwrap();
+        returned.join().unwrap();
+
+        // The later launch's lease ends at the extent: it holds no unit past it.
+        extent.wait_returned(48, short).unwrap();
+        assert!(extent.wait_returned(40, short).is_err());
+        drop(after);
+        extent.wait_returned(0, short).unwrap();
+    }
 
     /// A range is addressable whole inside the held extent or whole inside the step pages, and
     /// in no unit the arena gave back between them.

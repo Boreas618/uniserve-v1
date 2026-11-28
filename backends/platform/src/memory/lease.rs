@@ -20,7 +20,7 @@ use std::any::Any;
 use std::fmt;
 use std::sync::{Arc, Weak};
 
-use crate::{DeviceAllocation, DevicePtr, DeviceRange, Error, Result};
+use crate::{DeviceAllocation, DevicePtr, DeviceRange, Error, Point, Result, Stream};
 
 /// The owner a lease shares.
 type Owner = Arc<dyn Any + Send + Sync>;
@@ -142,6 +142,30 @@ impl Lease {
     /// the memory's life keeps ([`WeakLease::alive`] tells whether the owner still exists).
     pub fn downgrade(&self) -> WeakLease {
         WeakLease(Arc::downgrade(&self.owner))
+    }
+
+    /// Returns `leases` once the device has run everything queued on `stream` so far: a point is
+    /// recorded there, and the reclaimer drops the leases after it is observed
+    /// ([`crate::reclaim::defer`]). What a launch the host does not wait for (a replay, an eager
+    /// forward) holds its memory with: the memory stays leased until the launch completed on the
+    /// device, not until the host call that issued it returned. A stream on which no point can be
+    /// recorded (a context that faulted) is waited for whole instead.
+    pub fn return_behind(leases: Vec<Self>, stream: &Stream) {
+        if leases.is_empty() {
+            return;
+        }
+        let point = Point::record(stream);
+        let stream = stream.clone();
+        crate::reclaim::defer(move || {
+            let waited = match point {
+                Ok(point) => point.wait().map(drop),
+                Err(_) => stream.synchronize(),
+            };
+            // The leases go whatever the wait reported: a device whose work failed runs none of
+            // it any longer.
+            drop(leases);
+            waited
+        });
     }
 }
 

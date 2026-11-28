@@ -284,10 +284,31 @@ pub struct Graphs {
     /// ([`Graphs::run_eager`]): allocated by the first forward that stages and kept for the
     /// later ones, so serving allocates no page-locked memory a call.
     eager_staging: RefCell<Option<platform::PinnedBuffer>>,
+    /// The device arena the forwards address by index, whose held extent each launch leases
+    /// until the device ran it ([`Graphs::launch_leases`]); `None` for graphs lent no arena.
+    arena: RefCell<Option<crate::memory::pool::Extent>>,
     state: RefCell<State>,
 }
 
 impl Graphs {
+    /// Lends these graphs the device arena their forwards address by index: every replay and
+    /// eager forward leases its held extent as it is issued ([`Graphs::launch_leases`]).
+    pub(crate) fn lend_arena(&self, extent: crate::memory::pool::Extent) {
+        *self.arena.borrow_mut() = Some(extent);
+    }
+
+    /// What a launch on `cuda` holds until the device ran it: the region its context allocates
+    /// from, which outlives these graphs' drop while the launch runs, and the arena's held
+    /// extent, which a give-back of the arena's units waits for. Taken before the launch is
+    /// issued and returned behind it ([`Lease::return_behind`]).
+    fn launch_leases(&self, cuda: &Cuda) -> Vec<Lease> {
+        let mut leases = vec![cuda.region.clone()];
+        if let Some(extent) = self.arena.borrow().as_ref() {
+            leases.push(extent.lease());
+        }
+        leases
+    }
+
     /// Graphs that hold no device, serving `kernels`: profile runs, and captures and generation
     /// updates without their device steps. `inputs` is the bytes of the runner's input tensors.
     pub fn meta(kernels: Arc<Generation>, inputs: u64) -> Self {
@@ -301,6 +322,7 @@ impl Graphs {
             input_block: RefCell::new(None),
             launch_barrier: RefCell::new(None),
             eager_staging: RefCell::new(None),
+            arena: RefCell::new(None),
             state: RefCell::new(State::new(kernels, None)),
         }
     }
@@ -360,6 +382,7 @@ impl Graphs {
             input_block: RefCell::new(Some(block)),
             launch_barrier: RefCell::new(None),
             eager_staging: RefCell::new(None),
+            arena: RefCell::new(None),
             state: RefCell::new(State::new(kernels, Some(buffer))),
         })
     }
@@ -409,6 +432,7 @@ impl Graphs {
             input_block: RefCell::new(Some(block)),
             launch_barrier: RefCell::new(None),
             eager_staging: RefCell::new(None),
+            arena: RefCell::new(None),
             state: RefCell::new(State::new(kernels, None)),
         };
         self.apply_splits(&graphs)?;
@@ -466,6 +490,7 @@ impl Graphs {
             input_block: RefCell::new(None),
             launch_barrier: RefCell::new(None),
             eager_staging: RefCell::new(None),
+            arena: RefCell::new(None),
             state: RefCell::new(State::new(kernels, Some(buffer))),
         };
         self.apply_splits(&graphs)?;
@@ -552,6 +577,7 @@ impl Graphs {
             // A rehearsal's graphs stage through a buffer of their own, made when they first
             // stage, rather than the serving graphs' buffer a serving call may be using.
             eager_staging: RefCell::new(None),
+            arena: RefCell::new(None),
             state: RefCell::new(State::new(kernels, Some(buffer))),
         };
         self.apply_splits(&graphs)?;
@@ -1442,7 +1468,10 @@ impl Graphs {
         if let Some(step_id) = step {
             cuda.launching.sync_step(step_id);
         }
-        bracket(&cuda.stream, step, || executable.launch(&*backend))??;
+        let held = self.launch_leases(cuda);
+        let launched = bracket(&cuda.stream, step, || executable.launch(&*backend));
+        Lease::return_behind(held, &cuda.stream);
+        launched??;
         cuda.traced_forward();
         cuda.done.record(&cuda.stream)?;
         *launches += executable.kernel_nodes();
@@ -1519,7 +1548,10 @@ impl Graphs {
         let step = step.take();
         let backend = backend(&cuda.stream)?;
         let _guard = cuda.launching.enter();
-        bracket(&cuda.stream, step, || executable.launch(&*backend))??;
+        let held = self.launch_leases(cuda);
+        let launched = bracket(&cuda.stream, step, || executable.launch(&*backend));
+        Lease::return_behind(held, &cuda.stream);
+        launched??;
         cuda.traced_forward();
         cuda.done.record(&cuda.stream)?;
         *launches += executable.kernel_nodes();
@@ -1556,10 +1588,15 @@ impl Graphs {
             state.step.take()
         };
         cuda.launching.reset();
+        // The forward's launches hold the region and the arena until the device ran them, not
+        // until the host call returns.
+        let held = self.launch_leases(cuda);
         let outputs = bracket(&cuda.stream, step, || {
             let _guard = cuda.launching.enter();
             runner.forward(bucket)
-        })?;
+        });
+        Lease::return_behind(held, &cuda.stream);
+        let outputs = outputs?;
 
         // The forward's own copies read the slot, so the slot is free only behind them.
         self.with_buffer(|buffer| buffer.release(slot, &cuda.stream))?;
@@ -1608,10 +1645,12 @@ impl Graphs {
             };
         }
         cuda.launching.reset();
+        let held = self.launch_leases(cuda);
         let out = {
             let _guard = cuda.launching.enter();
             f().map_err(Error::from)
         };
+        Lease::return_behind(held, &cuda.stream);
         // The forward is stated before the synchronize below, which observes it.
         cuda.traced_forward();
         if pinned.is_some() {
