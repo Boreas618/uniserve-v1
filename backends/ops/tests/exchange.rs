@@ -562,6 +562,8 @@ fn alltoall_rank(rank: u32, generation: Arc<Generation>, channel: Arc<Channel>) 
             "rank {rank}: restore moved the views, which a captured graph addresses"
         );
     }
+    // The views lease the transport's memory: they go before its release, as a graph's leases do.
+    drop(views);
     transport.release().unwrap();
     drop(group);
     drop(member);
@@ -632,6 +634,8 @@ fn created_and_released(attention: u32) {
             0,
             "rank {rank}: the transport laid out no rows"
         );
+        // The views lease the transport's memory: they go before its release.
+        drop(views);
         transport.release().unwrap();
         drop(group);
         drop(member);
