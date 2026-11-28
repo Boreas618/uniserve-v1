@@ -47,7 +47,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use platform::{CaptureStatus, Event, EventFlags, Lease, Stream};
+use platform::{CaptureStatus, Event, EventFlags, Issued, Lease, Stream};
 
 use crate::abi::Word;
 use crate::base::{Error, Result};
@@ -58,12 +58,21 @@ use crate::dispatch::Arg;
 pub const SLOTS: usize = 4;
 
 /// One copy that fills part of a layer's slot: `bytes` from the registered host address `source`
-/// to byte `offset` of the layer's address range.
+/// to byte `offset` of the layer's address range. The source names a place in host memory the
+/// stack's owner leases ([`Stack::new`]), through whose lease the copy reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Copy {
     pub source: u64,
     pub offset: u64,
     pub bytes: u64,
+}
+
+/// One copy of a stack: the lease of exactly the host bytes it reads, and where in its layer's
+/// address range it writes them.
+#[derive(Debug)]
+struct Part {
+    source: Lease,
+    offset: u64,
 }
 
 /// A layer stack whose weights lie in host memory and stream through device slots.
@@ -74,7 +83,9 @@ pub struct Stack {
     /// The bytes of each layer's address range, and of each slot.
     extent: u64,
     /// Per layer, in the stack's order, the copies that fill its slot.
-    layers: Vec<Vec<Copy>>,
+    layers: Vec<Vec<Part>>,
+    /// The lease of the stack's address range, which every copy's destination narrows.
+    range: Lease,
     /// The leases of the stack's address range and of the host memory its copies read: a
     /// capture whose segments copy layers holds them ([`crate::context::hold`]).
     held: Vec<Lease>,
@@ -89,7 +100,7 @@ impl Stack {
     ///
     /// [`Error::Unsupported`] when the stack holds fewer layers than slots, its ranges overflow
     /// the address space or lie outside every lease of `held`, or a copy lies outside its
-    /// layer's range.
+    /// layer's range or reads host memory outside every lease of `held`.
     pub fn new(base: u64, extent: u64, layers: Vec<Vec<Copy>>, held: Vec<Lease>) -> Result<Self> {
         let refuse = |reason: String| Error::Unsupported {
             operation: "an offloaded layer stack",
@@ -126,17 +137,40 @@ impl Stack {
         }
 
         let bytes = layers.len() as u64 * extent;
-        if !held.iter().any(|lease| lease.covers(base, bytes)) {
+        let Some(range) = held.iter().find_map(|lease| lease.narrow(base, bytes).ok()) else {
             return Err(refuse(format!(
                 "the {bytes} bytes of the stack's address range from {base:#x} lie in no lease \
                  its owner gave"
             )));
+        };
+
+        // Each copy reads its source through the lease of the host memory that holds it.
+        let mut parts = Vec::with_capacity(layers.len());
+        for copies in layers {
+            let mut layer = Vec::with_capacity(copies.len());
+            for copy in copies {
+                let Some(source) = held
+                    .iter()
+                    .find_map(|lease| lease.narrow(copy.source, copy.bytes).ok())
+                else {
+                    return Err(refuse(format!(
+                        "a copy reads {} bytes at {:#x}, in no lease its owner gave",
+                        copy.bytes, copy.source
+                    )));
+                };
+                layer.push(Part {
+                    source,
+                    offset: copy.offset,
+                });
+            }
+            parts.push(layer);
         }
 
         Ok(Self {
             base,
             extent,
-            layers,
+            layers: parts,
+            range,
             held,
         })
     }
@@ -398,6 +432,9 @@ pub(crate) struct Streaming {
     /// a join; `pending` while a copy was issued since the last join.
     joined: Event,
     pending: bool,
+    /// The leases of the eager copies issued since the last join, returned behind a point on the
+    /// copy stream at the join.
+    issued: Option<Issued>,
 }
 
 impl Streaming {
@@ -415,6 +452,7 @@ impl Streaming {
             claimed: false,
             joined: event(),
             pending: false,
+            issued: None,
         })
     }
 
@@ -437,19 +475,24 @@ impl Streaming {
                 self.copy.wait_event(&self.read[slot])?;
             }
 
-            let target = stack.address(copied);
+            // The destination lies inside the layer's address range, which the stack's lease keeps
+            // mapped, and no read of the slot is queued behind this copy's wait above; the source
+            // is host memory its lease keeps registered.
+            let target = stack.address(copied) - stack.base;
             for part in &stack.layers[copied] {
-                // SAFETY: the destination lies inside the layer's address range, which the
-                // stack's owner keeps mapped to the slot while the stack is installed, and no read
-                // of the slot is queued behind this copy's wait above; the source is host memory
-                // the owner keeps registered for as long ([`install`]).
-                unsafe {
-                    platform::memcpy_async(
-                        target + part.offset,
-                        part.source,
-                        part.bytes as usize,
-                        &self.copy,
-                    )?;
+                let to = stack
+                    .range
+                    .slice(target + part.offset, part.source.bytes())?;
+                if self.claimed {
+                    let issued = platform::copy(&to, &part.source, &self.copy)?;
+                    match &mut self.issued {
+                        Some(kept) => kept.join(issued)?,
+                        None => self.issued = Some(issued),
+                    }
+                } else {
+                    // A capture: its graph copies at each replay, and keeps the leases.
+                    let mut keeper = crate::context::Captured::current()?;
+                    platform::Recording::new(&self.copy, &mut keeper)?.copy(&to, &part.source)?;
                 }
             }
             self.ready[slot].record(&self.copy)?;
@@ -476,6 +519,7 @@ impl Streaming {
             self.pending = false;
         }
         self.forked = false;
+        drop(self.issued.take());
         if std::mem::take(&mut self.claimed) {
             release(self.base, compute);
         }
@@ -628,8 +672,26 @@ mod tests {
     fn held() -> Vec<Lease> {
         let range =
             platform::DeviceRange::new(platform::DevicePtr::from_address(1 << 40), 16 << 21);
-        // SAFETY: nothing reads the range: the tests check the stack's bookkeeping alone.
-        vec![unsafe { Lease::new(Arc::new(()), range) }]
+        let host = platform::DeviceRange::new(platform::DevicePtr::from_address(0x1000), 4 << 20);
+        // SAFETY: nothing reads the ranges: the tests check the stack's bookkeeping alone.
+        unsafe {
+            vec![
+                Lease::new(Arc::new(()), range),
+                Lease::page_locked(Arc::new(()), host),
+            ]
+        }
+    }
+
+    /// A copy whose host bytes lie in no lease of the stack is refused.
+    #[test]
+    fn a_copy_of_unleased_host_memory_is_refused() {
+        let mut layers = vec![vec![]; 8];
+        layers[1].push(Copy {
+            source: 0x1000 + (4 << 20) - 16,
+            offset: 0,
+            bytes: 32,
+        });
+        assert!(Stack::new(1 << 40, 1 << 21, layers, held()).is_err());
     }
 
     /// A stack whose address range lies in no lease is refused.

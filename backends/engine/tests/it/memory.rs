@@ -220,19 +220,12 @@ fn device_bytes(tensor: &Tensor, device: DeviceId) -> Vec<u8> {
     let mut bytes = vec![0_u8; length];
     let stream = platform::Stream::new(device).unwrap();
 
-    // SAFETY: the weight is mapped for as long as its store lives, which the caller holds, and
-    // the vector holds `length` writable bytes that are read only after the stream completed
-    // the copy.
-    unsafe {
-        platform::memcpy_async(
-            bytes.as_mut_ptr() as u64,
-            operand.ptr().address(),
-            length,
-            &stream,
-        )
+    let weight = operand
+        .lease()
+        .unwrap()
+        .narrow(operand.ptr().address(), length as u64)
         .unwrap();
-    }
-    stream.synchronize().unwrap();
+    platform::copy_to_host(&mut bytes, &weight, &stream).unwrap();
     bytes
 }
 
@@ -494,18 +487,21 @@ fn read_device(address: u64, bytes: usize, stream: &platform::Stream) -> Vec<u8>
     let mut read = vec![0_u8; bytes];
 
     // SAFETY: the caller names bytes of a storage it keeps mapped, which no work writes while
-    // the stream copies them; the vector holds them and is read after the synchronization.
-    unsafe { platform::memcpy_async(read.as_mut_ptr() as u64, address, bytes, stream).unwrap() };
-    stream.synchronize().unwrap();
+    // the stream copies them.
+    let from = unsafe { crate::lease_at(address, bytes) };
+    platform::copy_to_host(&mut read, &from, stream).unwrap();
     read
 }
 
 /// Writes `bytes` to device memory at `address` on `stream`.
 fn write_device(address: u64, bytes: &[u8], stream: &platform::Stream) {
     // SAFETY: the caller names bytes of a storage it keeps mapped, which no other work
-    // addresses; the host bytes are read before the stream is synchronized.
-    unsafe { platform::memcpy_async(address, bytes.as_ptr() as u64, bytes.len(), stream).unwrap() };
-    stream.synchronize().unwrap();
+    // addresses until the wait below.
+    let to = unsafe { crate::lease_at(address, bytes.len()) };
+    platform::copy_from_host(&to, bytes, stream)
+        .unwrap()
+        .wait()
+        .unwrap();
 }
 
 /// The KV caches a rank of each of two epochs opens over one region address the same cells:

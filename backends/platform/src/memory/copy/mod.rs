@@ -1,43 +1,27 @@
-//! Stream-ordered copies and fills.
+//! Stream-ordered copies and fills over leases.
 //!
-//! Addresses are unified virtual addresses: device storage, pinned or
-//! registered host storage, and (for [`Ends::Pageable`] batches) ordinary host
-//! storage. Every submission is `unsafe` because the caller keeps each
-//! addressed range valid, and not concurrently written by other work, until
-//! the stream reaches the copy.
+//! Every device or page-locked range a copy or fill touches is named by a [`Lease`] of exactly
+//! those bytes, and what the call submits holds the leases until the device passed it
+//! ([`Issued`]): a copy cannot outlive the memory it reads or writes, whoever drops what. Pageable
+//! host memory is a borrowed slice, and only for copies whose host side completes during the call
+//! ([`copy_from_host`], [`copy_to_host`]).
+//!
+//! How a copy is submitted follows from the kinds of its ends ([`Memory`]). Only copies between
+//! device memory go through the driver's batched calls (`cuMemcpyBatchAsync_v2`,
+//! `cuMemcpy3DBatchAsync_v2`): a batched call with a host end, page-locked or pageable, read in
+//! stream order or during the call, loses the device's context in a serving engine on GB200 with
+//! libcuda 580.82.07 (docs/known-issues.md, "Batched copies with a host end"), so a copy with a
+//! page-locked end is submitted with a call of its own.
 
 mod pitched;
 
 use crate::driver::driver;
+use crate::memory::lease::{Issued, Keeper, Lease, Memory};
 use crate::sys::cuda as sys;
-use crate::{Error, Result, Stream};
+use crate::{CaptureStatus, Error, Point, Result, Stream};
 
 pub use pitched::{Pitched, PitchedBatch};
 
-/// What the copies of a batch connect, which decides how the batch is
-/// submitted.
-///
-/// Only copies between device storage go through the driver's batched calls
-/// (`cuMemcpyBatchAsync_v2`, `cuMemcpy3DBatchAsync_v2`). A batched call with a
-/// host end, page-locked or pageable, read in stream order or during the call,
-/// loses the device's context in a serving engine on GB200 with libcuda
-/// 580.82.07 (docs/known-issues.md, "Batched copies with a host end"), so a
-/// batch with a host end submits each copy with its own call.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ends {
-    /// Device storage at both ends: one batched call, sources read in stream
-    /// order behind preceding work on the stream.
-    Device,
-    /// Page-locked (pinned or registered) host storage at one end: one call
-    /// per copy, each returning at once and reading its source in stream
-    /// order.
-    PageLocked,
-    /// Pageable host storage at one end: one call per copy, which stages a
-    /// pageable source before it returns and completes a copy into pageable
-    /// storage before it returns, so every source has been read, and a host
-    /// destination written, when the submission returns.
-    Pageable,
-}
 /// Rejects streams on which the batch APIs are not used: the legacy NULL
 /// stream (not allowed by the API) and capturing streams (capture of batch
 /// copies is undocumented, so storage copies never rely on it).
@@ -50,35 +34,134 @@ fn require_batch_stream(stream: &Stream, call: &'static str) -> Result<()> {
     stream.require_eager(call)
 }
 
+/// Fails unless `to` and `from` lend the same number of bytes.
+fn require_same_length(to: u64, from: u64) -> Result<()> {
+    if to != from {
+        return Err(Error::invalid(format!(
+            "a copy of {from} bytes into {to} bytes: a copy's ends are leases of exactly the \
+             bytes it copies"
+        )));
+    }
+    Ok(())
+}
+
+/// Copies the bytes `from` lends into the bytes `to` lends, behind the work `stream` holds
+/// (`cuMemcpyAsync`). Each end is device or page-locked memory; the copy reads and writes them in
+/// stream order, after the call returned.
+///
+/// # Errors
+///
+/// [`Error::InvalidArgument`] when the leases differ in length; [`Error::Capturing`] on a
+/// capturing stream, whose copies a [`Recording`] records; the driver's refusal.
+pub fn copy(to: &Lease, from: &Lease, stream: &Stream) -> Result<Issued> {
+    require_same_length(to.bytes(), from.bytes())?;
+    stream.require_eager(ENTRY_CALL)?;
+
+    let mut issued = Issued::new(stream);
+    if to.bytes() == 0 {
+        return Ok(issued);
+    }
+    // SAFETY: both ranges are leased; `issued` holds the leases until the device passed the copy.
+    unsafe { memcpy_async(to.address(), from.address(), to.bytes() as usize, stream) }?;
+    issued.hold(to.clone());
+    issued.hold(from.clone());
+    Ok(issued)
+}
+
+/// Copies the pageable host bytes `from` into the bytes `to` lends, behind the work `stream`
+/// holds (`cuMemcpyAsync`): the driver stages the bytes before the call returns, so `from` may be
+/// reused at once; the device writes `to` in stream order.
+///
+/// `from` is pageable memory: page-locked memory is reached through its lease, whose owner never
+/// lends it as a slice ([`Lease::page_locked`]).
+///
+/// # Errors
+///
+/// [`Error::InvalidArgument`] when the lengths differ; [`Error::Capturing`] on a capturing stream;
+/// the driver's refusal.
+pub fn copy_from_host(to: &Lease, from: &[u8], stream: &Stream) -> Result<Issued> {
+    require_same_length(to.bytes(), from.len() as u64)?;
+    stream.require_eager(ENTRY_CALL)?;
+
+    let mut issued = Issued::new(stream);
+    if from.is_empty() {
+        return Ok(issued);
+    }
+    // SAFETY: the destination is leased by `issued`; a pageable source is staged before the call
+    // returns, within the borrow of `from`.
+    unsafe { memcpy_async(to.address(), from.as_ptr() as u64, from.len(), stream) }?;
+    issued.hold(to.clone());
+    Ok(issued)
+}
+
+/// Copies the bytes `from` lends into the pageable host bytes `to`, behind the work `stream`
+/// holds, and returns once they are there: a copy into pageable memory completes before the
+/// driver's call returns, and a point recorded behind it is observed before this returns.
+///
+/// # Errors
+///
+/// [`Error::InvalidArgument`] when the lengths differ; [`Error::Capturing`] on a capturing stream;
+/// the driver's refusal, or a device fault reported for the work the stream held.
+pub fn copy_to_host(to: &mut [u8], from: &Lease, stream: &Stream) -> Result<()> {
+    require_same_length(to.len() as u64, from.bytes())?;
+    stream.require_eager(ENTRY_CALL)?;
+    if to.is_empty() {
+        return Ok(());
+    }
+
+    // SAFETY: the source is leased for the call; the destination is borrowed until the point
+    // below was observed, behind the copy.
+    unsafe { memcpy_async(to.as_mut_ptr() as u64, from.address(), to.len(), stream) }?;
+    Point::record(stream)?.wait()?;
+    Ok(())
+}
+
 /// Copies `bytes` from `source` to `destination` after preceding work on
 /// `stream` (`cuMemcpyAsync`; direction inferred from unified addresses).
 ///
 /// # Safety
 /// Both ranges stay valid until the copy completes, and a host range that is
 /// not page-locked makes the call synchronous with respect to the host.
-pub unsafe fn memcpy_async(
-    destination: u64,
-    source: u64,
-    bytes: usize,
-    stream: &Stream,
-) -> Result<()> {
+unsafe fn memcpy_async(destination: u64, source: u64, bytes: usize, stream: &Stream) -> Result<()> {
     let _scope = stream.enter()?;
     let driver = driver()?;
     // SAFETY: forwarded from the caller.
     driver.check(
         unsafe { (driver.memcpy_async)(destination, source, bytes, stream.handle()) },
-        "cuMemcpyAsync",
+        ENTRY_CALL,
     )
 }
 
-macro_rules! memset {
-    ($(#[$doc:meta])* $name:ident, $field:ident, $call:literal, $value:ty) => {
-        $(#[$doc])*
+/// A value a fill repeats: one byte, or a 16- or 32-bit word.
+trait Word: Copy {
+    /// The driver call that fills `count` values at `destination` with `value`.
+    ///
+    /// # Safety
+    /// The destination holds `count` aligned values on the stream's device
+    /// and stays valid until the fill completes.
+    unsafe fn fill(destination: u64, value: Self, count: usize, stream: &Stream) -> Result<()>;
+}
+
+macro_rules! word {
+    ($value:ty, $raw:ident, $field:ident, $call:literal) => {
+        impl Word for $value {
+            unsafe fn fill(
+                destination: u64,
+                value: Self,
+                count: usize,
+                stream: &Stream,
+            ) -> Result<()> {
+                // SAFETY: forwarded from the caller.
+                unsafe { $raw(destination, value, count, stream) }
+            }
+        }
+
+        /// The fill over an address, for the crate's own owners of memory no lease lends.
         ///
         /// # Safety
         /// The destination holds `count` aligned values on the stream's device
         /// and stays valid until the fill completes.
-        pub unsafe fn $name(
+        pub(crate) unsafe fn $raw(
             destination: u64,
             value: $value,
             count: usize,
@@ -96,178 +179,364 @@ macro_rules! memset {
     };
 }
 
-memset!(
-    /// Fills `count` bytes with `value` (`cuMemsetD8Async`).
-    memset_d8, memset_d8_async, "cuMemsetD8Async", u8
-);
-memset!(
-    /// Fills `count` 16-bit words with `value` (`cuMemsetD16Async`).
-    memset_d16, memset_d16_async, "cuMemsetD16Async", u16
-);
-memset!(
-    /// Fills `count` 32-bit words with `value` (`cuMemsetD32Async`).
-    memset_d32, memset_d32_async, "cuMemsetD32Async", u32
-);
+word!(u8, memset_d8, memset_d8_async, "cuMemsetD8Async");
+word!(u16, memset_d16, memset_d16_async, "cuMemsetD16Async");
+word!(u32, memset_d32, memset_d32_async, "cuMemsetD32Async");
 
-/// Fills `height` rows of `width` bytes, `pitch` bytes apart
-/// (`cuMemsetD2D8Async`).
+/// Issues a fill of every value `to` lends with `value` on `stream`, eager or capturing: the
+/// caller holds the lease for as long as the fill can run.
+fn issue_fill<V: Word>(to: &Lease, value: V, stream: &Stream) -> Result<()> {
+    let width = size_of::<V>() as u64;
+    if !to.bytes().is_multiple_of(width) || !to.address().is_multiple_of(width) {
+        return Err(Error::invalid(format!(
+            "a fill of {width}-byte values over {} bytes at {:#x}",
+            to.bytes(),
+            to.address()
+        )));
+    }
+    if to.bytes() == 0 {
+        return Ok(());
+    }
+    // SAFETY: the destination is `to`'s whole range of aligned values, which the caller holds
+    // until the fill ran.
+    unsafe { V::fill(to.address(), value, (to.bytes() / width) as usize, stream) }
+}
+
+/// Fills `to` on `stream` as [`fill_u8`] and its kin state.
+fn fill<V: Word>(to: &Lease, value: V, stream: &Stream) -> Result<Issued> {
+    stream.require_eager(FILL_CALL)?;
+    issue_fill(to, value, stream)?;
+
+    let mut issued = Issued::new(stream);
+    issued.hold(to.clone());
+    Ok(issued)
+}
+
+/// Sets every byte `to` lends to `value`, behind the work `stream` holds (`cuMemsetD8Async`).
 ///
-/// # Safety
-/// Every row lies in device storage valid until the fill completes.
-pub unsafe fn memset_2d_d8(
-    destination: u64,
+/// # Errors
+///
+/// [`Error::Capturing`] on a capturing stream, whose fills a [`Recording`] records; the driver's
+/// refusal.
+pub fn fill_u8(to: &Lease, value: u8, stream: &Stream) -> Result<Issued> {
+    fill(to, value, stream)
+}
+
+/// Sets every 16-bit word `to` lends to `value`, behind the work `stream` holds
+/// (`cuMemsetD16Async`).
+///
+/// # Errors
+///
+/// [`Error::InvalidArgument`] when the lease's bytes are not whole, aligned words;
+/// [`Error::Capturing`] on a capturing stream; the driver's refusal.
+pub fn fill_u16(to: &Lease, value: u16, stream: &Stream) -> Result<Issued> {
+    fill(to, value, stream)
+}
+
+/// Sets every 32-bit word `to` lends to `value`, behind the work `stream` holds
+/// (`cuMemsetD32Async`).
+///
+/// # Errors
+///
+/// [`Error::InvalidArgument`] when the lease's bytes are not whole, aligned words;
+/// [`Error::Capturing`] on a capturing stream; the driver's refusal.
+pub fn fill_u32(to: &Lease, value: u32, stream: &Stream) -> Result<Issued> {
+    fill(to, value, stream)
+}
+
+/// The call a fill's refusal on a capturing stream names.
+const FILL_CALL: &str = "cuMemsetD*Async";
+
+/// Copies and fills recorded on a stream being captured. The graph copies and fills at each of
+/// its replays, so every lease named goes to the keeper, which keeps it for as long as the graph
+/// can replay: nothing recorded returns an [`Issued`], and nothing is held by a value a caller
+/// could drop.
+pub struct Recording<'a, K: Keeper> {
+    stream: &'a Stream,
+    keeper: &'a mut K,
+}
+
+impl<'a, K: Keeper> Recording<'a, K> {
+    /// The recording of copies and fills on `stream`, whose leases `keeper` keeps.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] unless the stream is being captured (eager copies and fills
+    /// are [`copy`] and [`fill_u8`]).
+    pub fn new(stream: &'a Stream, keeper: &'a mut K) -> Result<Self> {
+        if stream.capture_status()? != CaptureStatus::Active {
+            return Err(Error::invalid(
+                "copies and fills are recorded on a stream being captured",
+            ));
+        }
+        Ok(Self { stream, keeper })
+    }
+
+    /// Records a copy of the bytes `from` lends into the bytes `to` lends.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when the leases differ in length; the keeper's refusal of a
+    /// lease; the driver's refusal.
+    pub fn copy(&mut self, to: &Lease, from: &Lease) -> Result<()> {
+        require_same_length(to.bytes(), from.bytes())?;
+        if to.bytes() == 0 {
+            return Ok(());
+        }
+
+        // The keeper holds the leases before the graph can hold their addresses.
+        self.keeper.keep(to.clone())?;
+        self.keeper.keep(from.clone())?;
+        // SAFETY: both ranges are leased by the keeper for as long as the graph can replay.
+        unsafe {
+            memcpy_async(
+                to.address(),
+                from.address(),
+                to.bytes() as usize,
+                self.stream,
+            )
+        }
+    }
+
+    /// Records a fill of every byte `to` lends with `value`.
+    ///
+    /// # Errors
+    ///
+    /// The keeper's refusal of the lease; the driver's refusal.
+    pub fn fill_u8(&mut self, to: &Lease, value: u8) -> Result<()> {
+        self.keeper.keep(to.clone())?;
+        issue_fill(to, value, self.stream)
+    }
+
+    /// Records a fill of every 32-bit word `to` lends with `value`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when the lease's bytes are not whole, aligned words; the
+    /// keeper's refusal of the lease; the driver's refusal.
+    pub fn fill_u32(&mut self, to: &Lease, value: u32) -> Result<()> {
+        self.keeper.keep(to.clone())?;
+        issue_fill(to, value, self.stream)
+    }
+}
+
+/// The bytes `height` rows of `row` bytes, `pitch` bytes apart, span from the first.
+fn rows_span(pitch: usize, row: usize, height: usize) -> Result<u64> {
+    if height > 1 && pitch < row {
+        return Err(Error::invalid(format!(
+            "rows of {row} bytes overlap at a pitch of {pitch} bytes"
+        )));
+    }
+    height
+        .checked_sub(1)
+        .and_then(|rows| rows.checked_mul(pitch))
+        .and_then(|start| start.checked_add(row))
+        .map(|span| span as u64)
+        .ok_or_else(|| Error::invalid("rows that span more than the address space"))
+}
+
+/// `height` rows of `width` values, `pitch` bytes apart.
+#[derive(Clone, Copy)]
+struct Rows {
     pitch: usize,
+    width: usize,
+    height: usize,
+}
+
+/// Fills `height` rows of `width` values from the first byte `to` lends, `pitch` bytes apart.
+///
+/// # Errors
+///
+/// [`Error::InvalidArgument`] when the rows reach past the lease or overlap, or the lease is not
+/// aligned to the value; [`Error::Capturing`] on a capturing stream; the driver's refusal.
+fn fill_rows(
+    to: &Lease,
+    Rows {
+        pitch,
+        width,
+        height,
+    }: Rows,
+    value_bytes: usize,
+    stream: &Stream,
+    call: &'static str,
+    fill: impl FnOnce(&crate::driver::Driver) -> sys::CUresult,
+) -> Result<Issued> {
+    let row = width
+        .checked_mul(value_bytes)
+        .ok_or_else(|| Error::invalid("a row longer than the address space"))?;
+    let span = rows_span(pitch, row, height)?;
+    if span > to.bytes() || !to.address().is_multiple_of(value_bytes as u64) {
+        return Err(Error::invalid(format!(
+            "{height} rows of {width} {value_bytes}-byte values at a pitch of {pitch} bytes span \
+             {span} bytes, past the {} bytes leased at {:#x}",
+            to.bytes(),
+            to.address()
+        )));
+    }
+    stream.require_eager(call)?;
+
+    let mut issued = Issued::new(stream);
+    if width == 0 || height == 0 {
+        return Ok(issued);
+    }
+    let _scope = stream.enter()?;
+    let driver = driver()?;
+    driver.check(fill(driver), call)?;
+    issued.hold(to.clone());
+    Ok(issued)
+}
+
+/// Fills `height` rows of `width` bytes with `value`, `pitch` bytes apart, from the first byte
+/// `to` lends (`cuMemsetD2D8Async`).
+///
+/// # Errors
+///
+/// As `fill_rows_u32`.
+pub fn fill_rows_u8(
+    to: &Lease,
+    pitch: usize,
+    width: usize,
+    height: usize,
     value: u8,
-    width: usize,
-    height: usize,
     stream: &Stream,
-) -> Result<()> {
-    let _scope = stream.enter()?;
-    let driver = driver()?;
-    // SAFETY: forwarded from the caller.
-    driver.check(
-        unsafe {
-            (driver.memset_d2d8_async)(destination, pitch, value, width, height, stream.handle())
-        },
-        "cuMemsetD2D8Async",
-    )
+) -> Result<Issued> {
+    let (address, handle) = (to.address(), stream.handle());
+    let rows = Rows {
+        pitch,
+        width,
+        height,
+    };
+    fill_rows(to, rows, 1, stream, "cuMemsetD2D8Async", |driver| {
+        // SAFETY: the rows lie inside the lease, which the returned work holds until the device
+        // passed the fill.
+        unsafe { (driver.memset_d2d8_async)(address, pitch, value, width, height, handle) }
+    })
 }
 
-/// Fills `height` rows of `width` 32-bit words, `pitch` bytes apart
-/// (`cuMemsetD2D32Async`).
+/// Fills `height` rows of `width` 32-bit words with `value`, `pitch` bytes apart, from the first
+/// byte `to` lends (`cuMemsetD2D32Async`).
 ///
-/// # Safety
-/// Every row lies in 4-byte aligned device storage valid until the fill
-/// completes.
-pub unsafe fn memset_2d_d32(
-    destination: u64,
+/// # Errors
+///
+/// [`Error::InvalidArgument`] when the rows reach past the lease or overlap, or the lease is not
+/// 4-byte aligned; [`Error::Capturing`] on a capturing stream; the driver's refusal.
+pub fn fill_rows_u32(
+    to: &Lease,
     pitch: usize,
-    value: u32,
     width: usize,
     height: usize,
+    value: u32,
     stream: &Stream,
-) -> Result<()> {
-    let _scope = stream.enter()?;
-    let driver = driver()?;
-    // SAFETY: forwarded from the caller.
-    driver.check(
-        unsafe {
-            (driver.memset_d2d32_async)(destination, pitch, value, width, height, stream.handle())
-        },
-        "cuMemsetD2D32Async",
-    )
+) -> Result<Issued> {
+    let (address, handle) = (to.address(), stream.handle());
+    let rows = Rows {
+        pitch,
+        width,
+        height,
+    };
+    fill_rows(to, rows, 4, stream, "cuMemsetD2D32Async", |driver| {
+        // SAFETY: the rows lie inside the lease, which the returned work holds until the device
+        // passed the fill.
+        unsafe { (driver.memset_d2d32_async)(address, pitch, value, width, height, handle) }
+    })
 }
 
-/// Contiguous copies submitted together, as [`Ends`] states: one batched call
-/// per [`MAX_BATCH_COPIES`] copies between device storage, one call per copy
-/// with a host end.
+/// Contiguous copies submitted together: one batched call per [`MAX_BATCH_COPIES`] copies
+/// between device memory, one call per copy with a page-locked end.
 ///
 /// Copies in one batch are unordered with respect to each other: a batch must
 /// never contain overlapping destinations, or a destination that another
 /// entry reads. The batch keeps its entries after submission, so a fixed
 /// batch can be resubmitted.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct CopyBatch {
-    destinations: Vec<u64>,
-    sources: Vec<u64>,
-    sizes: Vec<usize>,
-    ends: Ends,
+    /// `(destination, source)` leases of the copies between device memory.
+    device: Vec<(Lease, Lease)>,
+    /// `(destination, source)` leases of the copies with a page-locked end.
+    host: Vec<(Lease, Lease)>,
 }
 
 impl CopyBatch {
-    /// An empty batch of copies whose ends are `ends`.
-    pub fn new(ends: Ends) -> Self {
-        Self {
-            destinations: Vec::new(),
-            sources: Vec::new(),
-            sizes: Vec::new(),
-            ends,
-        }
+    /// An empty batch.
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Adds one copy. Empty copies are ignored (the API rejects zero sizes).
-    pub fn push(&mut self, destination: u64, source: u64, bytes: usize) {
-        if bytes == 0 {
-            return;
+    /// Adds a copy of the bytes `from` lends into the bytes `to` lends. Empty copies are ignored
+    /// (the batched call rejects zero sizes).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when the leases differ in length.
+    pub fn push(&mut self, to: Lease, from: Lease) -> Result<()> {
+        require_same_length(to.bytes(), from.bytes())?;
+        if to.bytes() == 0 {
+            return Ok(());
         }
-        self.destinations.push(destination);
-        self.sources.push(source);
-        self.sizes.push(bytes);
+        match (to.memory(), from.memory()) {
+            (Memory::Device, Memory::Device) => self.device.push((to, from)),
+            _ => self.host.push((to, from)),
+        }
+        Ok(())
     }
 
     pub fn len(&self) -> usize {
-        self.sizes.len()
+        self.device.len() + self.host.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.sizes.is_empty()
+        self.len() == 0
     }
 
-    /// The `(destination, source, bytes)` entries in insertion order.
-    pub fn iter(&self) -> impl Iterator<Item = (u64, u64, usize)> + '_ {
-        self.destinations
-            .iter()
-            .zip(&self.sources)
-            .zip(&self.sizes)
-            .map(|((destination, source), bytes)| (*destination, *source, *bytes))
+    /// The `(destination, source)` leases of every copy: those between device memory, then
+    /// those with a page-locked end, each in insertion order.
+    pub fn iter(&self) -> impl Iterator<Item = &(Lease, Lease)> + '_ {
+        self.device.iter().chain(&self.host)
     }
 
-    /// Submits every entry on `stream`, behind the work the stream holds; an
-    /// empty batch submits nothing.
+    /// Submits every copy on `stream`, behind the work the stream holds; an empty batch submits
+    /// nothing. The copies between device memory are one `cuMemcpyBatchAsync_v2` call per
+    /// [`MAX_BATCH_COPIES`] of them, their sources read in stream order; a copy with a
+    /// page-locked end is one `cuMemcpyAsync`, which returns at once and reads its source in
+    /// stream order. The returned work holds every copy's leases.
     ///
-    /// An [`Ends::Device`] batch is one `cuMemcpyBatchAsync_v2` call per
-    /// [`MAX_BATCH_COPIES`] entries, its sources read in stream order. A batch
-    /// with a host end is one `cuMemcpyAsync` per entry: from page-locked
-    /// storage each call returns at once and the copy reads its source in
-    /// stream order; with a pageable end each call stages the source, or
-    /// completes the copy into the pageable destination, before it returns.
+    /// # Errors
     ///
-    /// Fails with [`Error::Capturing`] on a capturing stream.
-    ///
-    /// # Safety
-    /// Every range stays valid until the stream reaches the copies, the
-    /// sources of an [`Ends::Device`] or [`Ends::PageLocked`] batch included.
-    /// Each entry's ends are what the batch's [`Ends`] states.
-    pub unsafe fn submit(&self, stream: &Stream) -> Result<()> {
+    /// [`Error::Capturing`] on a capturing stream, [`Error::InvalidArgument`] on the legacy NULL
+    /// stream; the driver's refusal, after which the copies submitted before it stay held.
+    pub fn submit(&self, stream: &Stream) -> Result<Issued> {
+        let mut issued = Issued::new(stream);
         if self.is_empty() {
-            return Ok(());
+            return Ok(issued);
         }
-
-        if self.ends != Ends::Device {
-            require_batch_stream(stream, ENTRY_CALL)?;
-            for (destination, source, bytes) in self.iter() {
-                // SAFETY: forwarded from the caller; a pageable end is staged
-                // or copied before the call returns.
-                unsafe { memcpy_async(destination, source, bytes, stream) }?;
-            }
-            return Ok(());
-        }
-
         require_batch_stream(stream, BATCH_CALL)?;
         let _scope = stream.enter()?;
 
-        let mut offset = 0;
-        while offset < self.sizes.len() {
-            let end = (offset + MAX_BATCH_COPIES).min(self.sizes.len());
-            // SAFETY: forwarded from the caller; each slice is a disjoint
-            // chunk of the batch's entries.
-            unsafe {
-                submit_batch(
-                    &self.destinations[offset..end],
-                    &self.sources[offset..end],
-                    &self.sizes[offset..end],
-                    stream,
-                )?;
-            }
-            offset = end;
+        for (to, from) in &self.host {
+            issued.hold(to.clone());
+            issued.hold(from.clone());
+            // SAFETY: both ends are leased, and `issued` holds them from here on.
+            unsafe { memcpy_async(to.address(), from.address(), to.bytes() as usize, stream) }?;
         }
-        Ok(())
+
+        for chunk in self.device.chunks(MAX_BATCH_COPIES) {
+            let destinations: Vec<u64> = chunk.iter().map(|(to, _)| to.address()).collect();
+            let sources: Vec<u64> = chunk.iter().map(|(_, from)| from.address()).collect();
+            let sizes: Vec<usize> = chunk.iter().map(|(to, _)| to.bytes() as usize).collect();
+            for (to, from) in chunk {
+                issued.hold(to.clone());
+                issued.hold(from.clone());
+            }
+            // SAFETY: every end of the chunk is device memory held by `issued`.
+            unsafe { submit_batch(&destinations, &sources, &sizes, stream) }?;
+        }
+        Ok(issued)
     }
 }
 
 const BATCH_CALL: &str = "cuMemcpyBatchAsync_v2";
 
-/// The call a batch with a host end issues for each entry.
+/// The call a copy with a page-locked or pageable end issues.
 const ENTRY_CALL: &str = "cuMemcpyAsync";
 
 /// Maximum entries passed to a single `cuMemcpyBatchAsync_v2` call, so that one
@@ -312,4 +581,82 @@ unsafe fn submit_batch(
         },
         BATCH_CALL,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{DevicePtr, DeviceRange};
+
+    /// A lease over addresses nothing dereferences, of the given kind.
+    fn lease(address: u64, bytes: usize, memory: Memory) -> Lease {
+        let range = DeviceRange::new(DevicePtr::from_address(address), bytes);
+        // SAFETY: nothing copies over the range; the tests only check what a batch accepts.
+        unsafe {
+            match memory {
+                Memory::Device => Lease::new(Arc::new(()), range),
+                Memory::PageLocked => Lease::page_locked(Arc::new(()), range),
+            }
+        }
+    }
+
+    /// A copy's ends are leases of exactly the bytes it copies: ends of different lengths are
+    /// refused, and a copy of no byte adds nothing.
+    #[test]
+    fn a_batch_refuses_ends_of_different_lengths() {
+        let mut batch = CopyBatch::new();
+        assert!(
+            batch
+                .push(
+                    lease(0x1000, 64, Memory::Device),
+                    lease(0x2000, 32, Memory::Device)
+                )
+                .is_err()
+        );
+        batch
+            .push(
+                lease(0x1000, 0, Memory::Device),
+                lease(0x2000, 0, Memory::Device),
+            )
+            .unwrap();
+        assert!(batch.is_empty());
+
+        batch
+            .push(
+                lease(0x1000, 64, Memory::Device),
+                lease(0x2000, 64, Memory::PageLocked),
+            )
+            .unwrap();
+        batch
+            .push(
+                lease(0x3000, 64, Memory::Device),
+                lease(0x4000, 64, Memory::Device),
+            )
+            .unwrap();
+        assert_eq!(batch.len(), 2);
+    }
+
+    /// A pitched copy is accepted only when every row of every layer of each operand lies
+    /// inside that operand's lease.
+    #[test]
+    fn a_pitched_copy_lies_inside_its_leases() {
+        let pitched = |source_bytes| Pitched {
+            destination: lease(0x10_0000, 3 * 2 * 16, Memory::Device),
+            destination_pitch: 16,
+            destination_layer: 2,
+            source: lease(0x20_0000, source_bytes, Memory::PageLocked),
+            source_pitch: 32,
+            source_layer: 3,
+            width: 16,
+            height: 2,
+            depth: 3,
+        };
+        // The source's last row of its last layer starts at (2 * 3 + 1) * 32 = 224.
+        let mut batch = PitchedBatch::new();
+        batch.push(pitched(224 + 16)).unwrap();
+        assert!(batch.push(pitched(224 + 15)).is_err());
+        assert_eq!(batch.len(), 1);
+    }
 }

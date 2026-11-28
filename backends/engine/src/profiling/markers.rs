@@ -631,21 +631,29 @@ impl DeviceMarkers {
             }
             filled.as_mut_slice().fill(0);
             clock_out.as_mut_slice().fill(0);
-            // The stamp kernel's master word, on for the markers' life: a stamp is launched only
-            // where a probe attached, so none is switched off.
-            platform::memset_d32(switches.address(), 1, 1, &control)?;
-            platform::memset_d32(counters.address(), 0, 4, &control)?;
-            platform::memset_d32(cells.address(), 0, CELLS, &control)?;
         }
-        control.synchronize()?;
 
         let lender = Lender::new();
-        let view = |address: u64, bytes: usize| -> Result<Operand> {
+        let lend = |address: u64, bytes: usize| {
             // SAFETY: the buffers are the markers', which a process static holds and never
             // releases, so every range stays mapped for the process's life.
-            let lease =
-                unsafe { lender.lease(DeviceRange::new(DevicePtr::from_address(address), bytes)) };
-            Ok(Operand::leased(&lease, DType::U8, &[bytes as u64])?)
+            unsafe { lender.lease(DeviceRange::new(DevicePtr::from_address(address), bytes)) }
+        };
+        let words = |allocation: &DeviceAllocation| lend(allocation.address(), allocation.len());
+        // The stamp kernel's master word, on for the markers' life: a stamp is launched only
+        // where a probe attached, so none is switched off. The words the markers' views read are
+        // filled on the control stream before any launch; the fills hold the lender's leases until
+        // the device passed them.
+        let mut filled_words = platform::fill_u32(&words(&switches), 1, &control)?;
+        filled_words.join(platform::fill_u32(&words(&counters), 0, &control)?)?;
+        filled_words.join(platform::fill_u32(&words(&cells), 0, &control)?)?;
+        filled_words.wait()?;
+        let view = |address: u64, bytes: usize| -> Result<Operand> {
+            Ok(Operand::leased(
+                &lend(address, bytes),
+                DType::U8,
+                &[bytes as u64],
+            )?)
         };
         let views = Views {
             switches: view(switches.address(), 4)?,

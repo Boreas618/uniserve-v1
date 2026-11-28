@@ -68,8 +68,8 @@ pub use backend::{
 pub use base::{Allocator, Error, Profiler, Result, Tolerance};
 pub use comparison::{Compared, Comparison};
 pub use context::{
-    Context, ContextGuard, Generation, Group, Member, StepBarrier, clone_templates, has_build,
-    retarget, set_build, set_sources,
+    Context, ContextGuard, Generation, Group, InputCopy, Member, StepBarrier, clone_templates,
+    has_build, retarget, set_build, set_sources,
 };
 pub use dispatch::{begin_call, call, end_call};
 pub use kernel::{

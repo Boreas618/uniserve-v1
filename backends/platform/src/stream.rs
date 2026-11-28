@@ -826,7 +826,40 @@ impl Device {
 /// The host learns that the device passed it only by observing it ([`Point::wait`],
 /// [`Point::poll`]), which alone make an [`Observed`].
 pub struct Point {
-    event: Event,
+    /// Shared only with [`Watch`]es, which wait for it and never record it again.
+    event: std::sync::Arc<Event>,
+}
+
+/// A handle that waits for a [`Point`] from another thread or value: it observes the point's
+/// record and can never record the event again, so it names exactly the work the point covers.
+/// Waiting through it makes no [`Observed`]: only the point's owner states an observation.
+#[derive(Clone)]
+pub struct Watch(std::sync::Arc<Event>);
+
+impl std::fmt::Debug for Watch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Watch").finish_non_exhaustive()
+    }
+}
+
+impl Watch {
+    /// Blocks until the device passed the point.
+    ///
+    /// # Errors
+    ///
+    /// A device fault, which the driver reports for the work the point covers.
+    pub fn synchronize(&self) -> Result<()> {
+        self.0.synchronize()
+    }
+
+    /// Whether the device passed the point.
+    ///
+    /// # Errors
+    ///
+    /// A device fault, as [`Watch::synchronize`].
+    pub fn query(&self) -> Result<bool> {
+        self.0.query()
+    }
 }
 
 impl std::fmt::Debug for Point {
@@ -857,7 +890,31 @@ impl Point {
     pub fn record(stream: &Stream) -> Result<Self> {
         let event = Event::new(EventFlags::default());
         event.record(stream)?;
-        Ok(Self { event })
+        Ok(Self {
+            event: std::sync::Arc::new(event),
+        })
+    }
+
+    /// A handle that waits for this point elsewhere ([`Watch`]).
+    pub fn watch(&self) -> Watch {
+        Watch(std::sync::Arc::clone(&self.event))
+    }
+
+    /// A point recorded on `stream` behind the work queued on it so far, whose wait blocks the
+    /// waiting thread rather than spinning on it: for a thread that waits for long copies.
+    ///
+    /// # Errors
+    ///
+    /// As [`Point::record`].
+    pub fn record_blocking(stream: &Stream) -> Result<Self> {
+        let event = Event::new(EventFlags {
+            blocking: true,
+            ..EventFlags::default()
+        });
+        event.record(stream)?;
+        Ok(Self {
+            event: std::sync::Arc::new(event),
+        })
     }
 
     /// Blocks until the device passed the point, and returns the observation.

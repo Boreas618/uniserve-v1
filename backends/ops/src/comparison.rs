@@ -32,7 +32,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use platform::{DevicePtr, Event, EventFlags, Lease, PinnedBuffer, Stream};
+use platform::{DevicePtr, Lease, PinnedBuffer, Stream};
 use tensor::DType;
 
 use crate::Operand;
@@ -199,7 +199,7 @@ pub struct Comparison {
     outputs: Vec<(Operand, Operand, bool)>,
     /// The page-locked copy of the pending differences, [`DIFFERENCE_BYTES`] a pair; grown to
     /// the most pairs read at once so far.
-    host: Option<PinnedBuffer>,
+    host: Option<Arc<PinnedBuffer>>,
     /// The compared calls whose differences are written to the region's differences area and
     /// not read yet, in the forward's order, and the pairs they take there.
     pending: Vec<Pending>,
@@ -207,7 +207,7 @@ pub struct Comparison {
     /// Superseded page-locked buffers retained until the comparison drops, after its forward
     /// ended, so a diagnostic forward never invokes `cuMemFreeHost` while the ranks of a
     /// tensor-parallel group execute its NCCL collectives.
-    retired: Vec<PinnedBuffer>,
+    retired: Vec<Arc<PinnedBuffer>>,
     /// Per-forward comparison state and deferred refusal.
     tally: Tally,
     /// The generation the references of the diagnostic forward compute under, the serving one, and,
@@ -316,12 +316,14 @@ impl Comparison {
         for (index, real) in written.iter().enumerate() {
             let (start, bytes) = self.carve(real)?;
             let shadow = self.region.slice(start, bytes)?;
-            copies.push((shadow.ptr(), real.ptr(), bytes));
+            copies.push((shadow.clone(), real.clone(), bytes));
             let result = results.get(index).copied().unwrap_or(true);
             self.outputs.push((real.clone(), real.at(&shadow)?, result));
         }
+        // Each copy's leases return behind a point on the stream once it is dropped here: a
+        // diagnostic forward copies a handful of outputs a call.
         for (output, real, bytes) in copies {
-            copy(stream, output, real, bytes)?;
+            drop(platform::copy(&output, &span(&real, bytes)?, stream)?);
         }
 
         self.tally.enter_call();
@@ -371,7 +373,11 @@ impl Comparison {
                 self.tally.record_refusal(refused(reason));
                 return Ok(());
             }
-            copy(stream, output.ptr(), left.ptr(), bytes)?;
+            drop(platform::copy(
+                &span(output, bytes)?,
+                &span(left, bytes)?,
+                stream,
+            )?);
         }
         Ok(())
     }
@@ -481,25 +487,25 @@ impl Comparison {
         if bytes == 0 {
             return Ok(());
         }
-        let held = self.host.as_ref().map_or(0, PinnedBuffer::len);
+        let held = self.host.as_ref().map_or(0, |host| host.len());
         if held < bytes {
             let grown = PinnedBuffer::new(stream.device(), bytes.next_power_of_two())?;
-            if let Some(old) = self.host.replace(grown) {
+            if let Some(old) = self.host.replace(Arc::new(grown)) {
                 self.retired.push(old);
             }
         }
         let Some(host) = &self.host else {
             return Ok(());
         };
-        // SAFETY: the host buffer holds at least `bytes` page-locked bytes; the source is the
-        // region's differences area, which the launches before this copy on the same stream
-        // wrote.
-        unsafe {
-            platform::memcpy_async(host.address(), self.region.address(), bytes, stream)?;
-        }
-        let copied = Event::new(EventFlags::default());
-        copied.record(stream)?;
-        copied.synchronize()?;
+        // The source is the region's differences area, which the launches before this copy on
+        // the same stream wrote; the copy is waited for before the buffer is read.
+        let length = bytes as u64;
+        platform::copy(
+            &host.lease().slice(0, length)?,
+            &self.region.slice(0, length)?,
+            stream,
+        )?
+        .wait()?;
 
         // SAFETY: the buffer is this comparison's own page-locked memory, read once the copy
         // into it completed.
@@ -865,14 +871,15 @@ fn refused(reason: String) -> Error {
     }
 }
 
-/// Copies `bytes` device bytes from `source` to `destination` on `stream`.
-fn copy(stream: &Stream, destination: DevicePtr, source: DevicePtr, bytes: u64) -> Result<()> {
-    let bytes = usize::try_from(bytes)
-        .map_err(|_| Error::Shape(format!("a {bytes}-byte copy is larger than usize::MAX")))?;
-    // SAFETY: both ranges address device memory the caller keeps alive until the copy completes
-    // and until the stream work after it finishes.
-    unsafe { platform::memcpy_async(destination.address(), source.address(), bytes, stream) }?;
-    Ok(())
+/// The lease of the first `bytes` bytes of `operand`'s memory, which a copy of them names.
+///
+/// # Errors
+///
+/// [`Error::Unleased`] for an operand of no lease; a range outside its lease.
+fn span(operand: &Operand, bytes: u64) -> Result<platform::Lease> {
+    let address = operand.ptr().address();
+    let lease = operand.lease().ok_or(Error::Unleased { address })?;
+    Ok(lease.narrow(address, bytes)?)
 }
 
 #[cfg(test)]

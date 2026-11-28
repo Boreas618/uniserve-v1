@@ -89,12 +89,13 @@ impl HostTier {
         &self.stream
     }
 
-    /// The host address of `page`, a page of a region whose part the tier maps.
+    /// The lease of `page`, a page of a region whose part the tier maps: page-locked host
+    /// memory.
     ///
     /// # Errors
     ///
     /// A region the tier maps no part of, or a page outside the part.
-    pub(crate) fn address(&self, page: &Page) -> Result<u64> {
+    pub(crate) fn address(&self, page: &Page) -> Result<platform::Lease> {
         let part = self
             .numbers
             .get(&page.arena)

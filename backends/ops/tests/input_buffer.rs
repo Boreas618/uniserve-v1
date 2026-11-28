@@ -26,7 +26,7 @@ fn an_eager_forward_copies_more_than_its_input_buffer_holds() {
     let id = DeviceId(0);
     let stream = Stream::new(id).unwrap();
     let region = Arc::new(DeviceAllocation::linear(id, REGION).unwrap());
-    let buffer = PinnedBuffer::new(id, BUFFER).unwrap();
+    let buffer = Arc::new(PinnedBuffer::new(id, BUFFER).unwrap());
     let context = Context::new(
         0,
         stream.clone(),
@@ -34,7 +34,8 @@ fn an_eager_forward_copies_more_than_its_input_buffer_holds() {
         region.lease(),
     );
     // SAFETY: the buffer outlives the context's forward, and only the context writes it.
-    unsafe { context.set_input_buffer(buffer.as_ptr(), buffer.len() as u64) };
+    unsafe { context.set_input_buffer(buffer.as_ptr(), buffer.len() as u64, Some(buffer.lease())) }
+        .unwrap();
 
     let large: Vec<f32> = (0..10 * BUFFER / 4)
         .map(|index| index as f32 * 0.5)

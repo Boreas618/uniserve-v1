@@ -12,8 +12,9 @@ use std::time::Instant;
 
 use platform::{
     Device, HandleType, LaunchConfig, Library, PinnedBuffer, Protection, SegmentedMapping, Stream,
-    memcpy_async, memset_d8,
 };
+
+use crate::{at, locked};
 
 use super::gpu::{DEVICE, exclusive_driver, read};
 
@@ -89,7 +90,8 @@ fn writing_a_read_only_shared_block_faults_and_keeps_bytes() {
 
     // Initialize the block while writable (private).
     // SAFETY: segment 0 is mapped writable for `granularity` bytes and synchronized below.
-    unsafe { memset_d8(mapping.address(), 0xA5, granularity, &stream) }.unwrap();
+    unsafe { platform::fill_u8(&at(mapping.address(), granularity), 0xA5, &stream).map(drop) }
+        .unwrap();
     stream.synchronize().unwrap();
 
     // Measure `cuMemSetAccess` publish latency (ReadWrite -> ReadOnly -> ReadWrite -> ReadOnly).
@@ -139,7 +141,15 @@ fn writing_a_read_only_shared_block_faults_and_keeps_bytes() {
     // Verify every physical byte in the shared block is completely untouched in the parent's
     // unpoisoned context.
     // SAFETY: segment 0 remains mapped read-only and synchronized before reading `host`.
-    unsafe { memcpy_async(host.address(), mapping.address(), granularity, &stream) }.unwrap();
+    unsafe {
+        platform::copy(
+            &locked(host.address(), granularity),
+            &at(mapping.address(), granularity),
+            &stream,
+        )
+        .map(drop)
+    }
+    .unwrap();
     stream.synchronize().unwrap();
     let bytes = read(&host);
     assert!(

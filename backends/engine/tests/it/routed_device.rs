@@ -136,18 +136,12 @@ fn upload(
     let allocation =
         std::sync::Arc::new(DeviceAllocation::linear(DEVICE, bytes.len().max(1)).unwrap());
 
-    // SAFETY: the destination is the allocation just made for these bytes, the source this
-    // slice, and the stream is waited for before the slice goes.
-    unsafe {
-        platform::memcpy_async(
-            allocation.address(),
-            bytes.as_ptr() as u64,
-            bytes.len(),
-            stream,
-        )
+    // The destination is the allocation just made for these bytes.
+    let to = allocation.lease().slice(0, bytes.len() as u64).unwrap();
+    platform::copy_from_host(&to, bytes, stream)
+        .unwrap()
+        .wait()
         .unwrap();
-    }
-    stream.synchronize().unwrap();
 
     let tensor = ops::retained(
         &allocation.lease(),
@@ -312,18 +306,13 @@ impl Forward for Products {
 fn read(stream: &Stream, tensor: &Tensor, rows: usize, dtype: DType) -> Vec<f32> {
     let operand = ops::operand(tensor).unwrap();
     let mut bytes = vec![0_u8; rows * HIDDEN * 2];
-    // SAFETY: the source is the products' leading rows and the destination this vector, which
-    // outlives the synchronization.
-    unsafe {
-        platform::memcpy_async(
-            bytes.as_mut_ptr() as u64,
-            operand.ptr().address(),
-            bytes.len(),
-            stream,
-        )
+    // The source is the products' leading rows.
+    let from = operand
+        .lease()
+        .unwrap()
+        .narrow(operand.ptr().address(), bytes.len() as u64)
         .unwrap();
-    }
-    stream.synchronize().unwrap();
+    platform::copy_to_host(&mut bytes, &from, stream).unwrap();
     widened(&bytes, dtype)
 }
 

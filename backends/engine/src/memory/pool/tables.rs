@@ -28,7 +28,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use platform::{CopyBatch, DeviceId, Ends, Event, EventFlags, PinnedBuffer, Stream, memset_d32};
+use platform::{Behind, CopyBatch, DeviceId, Lease, PinnedBuffer, Stream};
 use storage::runtime::Page;
 use tensor::{DType, Tensor};
 
@@ -46,26 +46,27 @@ pub(crate) const NO_PAGE: u32 = u32::MAX;
 pub(crate) const STAGING_BYTES: usize = 4 << 20;
 
 /// Page-locked host memory the device tables' writes are staged in and the device reads in stream
-/// order ([`Ends::PageLocked`]), a ring of regions. A write leases the region it stages its
-/// words in from the moment it fills it; the lease returns only once the stream is observed past
-/// the event recorded after the region's copies, and a region is filled only where no lease
-/// holds a byte. A write that finds no room waits for the oldest lease's event.
+/// order, a ring of regions. A write holds the region it stages its words in from the moment it
+/// fills it; the region returns only once the stream is observed past the point recorded after
+/// the region's copies, and a region is filled only where no write holds a byte. A write that
+/// finds no room waits for the oldest write's point. The copies hold the ring's and the tables'
+/// leases until the same point.
 struct Staging {
-    memory: PinnedBuffer,
+    memory: Arc<PinnedBuffer>,
     /// Where the next region begins.
     head: usize,
-    /// The regions leased, oldest first: their bytes `[start, end)` and the event recorded after
-    /// their copies.
-    leases: VecDeque<(usize, usize, Event)>,
+    /// The regions held, oldest first: their bytes `[start, end)` and their copies behind the
+    /// point recorded after them.
+    held: VecDeque<(usize, usize, Behind)>,
 }
 
 impl Staging {
     /// A ring of `bytes` page-locked bytes, allocated through `device`'s primary context.
     fn new(device: DeviceId, bytes: usize) -> Result<Self> {
         Ok(Self {
-            memory: PinnedBuffer::new(device, bytes)?,
+            memory: Arc::new(PinnedBuffer::new(device, bytes)?),
             head: 0,
-            leases: VecDeque::new(),
+            held: VecDeque::new(),
         })
     }
 
@@ -74,16 +75,16 @@ impl Staging {
         self.memory.len()
     }
 
-    /// The start of a region of `bytes` (at most the ring's) that no lease holds: returns every
-    /// lease whose event the device passed, then waits for the oldest one until the region at
+    /// The start of a region of `bytes` (at most the ring's) that no write holds: returns every
+    /// region whose point the device passed, then waits for the oldest one until the region at
     /// the head, or at the ring's start once the head leaves too few bytes, is free.
     fn region(&mut self, bytes: usize) -> Result<usize> {
         loop {
-            while let Some((_, _, event)) = self.leases.front() {
-                if !event.query()? {
+            while let Some((_, _, copies)) = self.held.front_mut() {
+                if !copies.poll()? {
                     break;
                 }
-                self.leases.pop_front();
+                self.held.pop_front();
             }
             let start = if self.head + bytes <= self.capacity() {
                 self.head
@@ -92,15 +93,15 @@ impl Staging {
             };
             let end = start + bytes;
             if self
-                .leases
+                .held
                 .iter()
                 .all(|&(leased, until, _)| until <= start || leased >= end)
             {
                 self.head = end;
                 return Ok(start);
             }
-            match self.leases.pop_front() {
-                Some((_, _, event)) => event.synchronize()?,
+            match self.held.pop_front() {
+                Some((_, _, copies)) => copies.wait()?,
                 None => {
                     return Err(Error::Invalid(format!(
                         "a table write of {bytes} bytes in a staging ring of {}",
@@ -111,16 +112,17 @@ impl Staging {
         }
     }
 
-    /// Copies `runs`, each `(device address, words)`, through one region of the ring to the
-    /// device on `stream` in stream order, and leases the region until the stream passes them.
-    /// The runs' bytes fit the ring.
-    fn copy(&mut self, runs: &[(u64, &[u32])], stream: &Stream) -> Result<()> {
+    /// Copies `runs`, each `(byte offset in the tables' storage, words)`, through one region of
+    /// the ring into `tables`, the lease of the tables' storage, on `stream` in stream order, and
+    /// holds the region until the stream passes them. The runs' bytes fit the ring.
+    fn copy(&mut self, tables: &Lease, runs: &[(u64, &[u32])], stream: &Stream) -> Result<()> {
         let bytes: usize = runs.iter().map(|(_, words)| words.len() * 4).sum();
         let start = self.region(bytes)?;
+        let ring = self.memory.lease();
 
-        let mut batch = CopyBatch::new(Ends::PageLocked);
+        let mut batch = CopyBatch::new();
         let mut at = start;
-        for &(address, words) in runs {
+        for &(offset, words) in runs {
             let length = words.len() * 4;
             // SAFETY: `[at, at + length)` lies inside the region `region` returned, which no
             // lease holds: no copy the device has not passed reads it.
@@ -131,16 +133,16 @@ impl Staging {
                     length,
                 );
             }
-            batch.push(address, self.memory.address() + at as u64, length);
+            batch.push(
+                tables.slice(offset, length as u64)?,
+                ring.slice(at as u64, length as u64)?,
+            )?;
             at += length;
         }
-        // SAFETY: the destinations are ranges of the tables' storage, and the sources lie in the
-        // leased region, page-locked, which is not filled again before the event recorded next is
-        // observed passed.
-        unsafe { batch.submit(stream) }?;
-        let event = Event::new(EventFlags::default());
-        event.record(stream)?;
-        self.leases.push_back((start, start + bytes, event));
+        // The sources lie in the held region, which is not filled again before the point
+        // recorded next is observed passed.
+        let copies = batch.submit(stream)?.behind()?;
+        self.held.push_back((start, start + bytes, copies));
         Ok(())
     }
 }
@@ -275,29 +277,20 @@ impl PageTables {
         // Every word but the writable bits and the alignments names no page: the whole storage
         // is filled with `NO_PAGE`, then the writable bits cleared and the alignments written.
         let words = Self::bytes(layout, slots, width) as usize / 4;
-        // SAFETY: the fill spans exactly the storage just allocated; the stream is drained below.
-        unsafe { memset_d32(storage.address(), NO_PAGE, words, stream) }?;
-        let mut batch = CopyBatch::new(Ends::Pageable);
+        let whole = storage.lease().slice(0, words as u64 * 4)?;
+        let mut issued = platform::fill_u32(&whole, NO_PAGE, stream)?;
         for index in 0..tables.appended.len() {
             let offset = tables.writable_offset(index);
-            let bits = &tables.appended[index].writable;
-            batch.push(
-                storage.address() + offset as u64,
-                bits.as_ptr() as u64,
-                bits.len() * 4,
-            );
+            let bits = bytemuck::cast_slice::<u32, u8>(&tables.appended[index].writable);
+            let to = whole.slice(offset as u64, bits.len() as u64)?;
+            issued.join(platform::copy_from_host(&to, bits, stream)?)?;
         }
         if !tables.aligns.is_empty() {
-            batch.push(
-                storage.address() + tables.aligns_offset() as u64,
-                tables.aligns.as_ptr() as u64,
-                tables.aligns.len() * 4,
-            );
+            let aligns = bytemuck::cast_slice::<u32, u8>(&tables.aligns);
+            let to = whole.slice(tables.aligns_offset() as u64, aligns.len() as u64)?;
+            issued.join(platform::copy_from_host(&to, aligns, stream)?)?;
         }
-        // SAFETY: the destinations are distinct ranges of the storage just allocated, and the host
-        // vectors are read during the call.
-        unsafe { batch.submit(stream) }?;
-        stream.synchronize()?;
+        issued.wait()?;
 
         tables.device = Some(storage);
         // Allocated before the tables serve: a page-locked allocation while collectives run on
@@ -510,6 +503,7 @@ impl PageTables {
         if let (Some(storage), Some(staging), Some(stream)) =
             (&self.device, self.staging.as_mut(), stream)
         {
+            let tables = storage.lease();
             // Each run of consecutive touched words of a table is one copy, its device address
             // and its host words, in parts that each fit the staging ring.
             let mut runs: Vec<(u64, &[u32])> = Vec::new();
@@ -537,10 +531,7 @@ impl PageTables {
                     let mut at = first;
                     while at < end {
                         let part = (end - at).min(limit);
-                        runs.push((
-                            storage.address() + (offset + at * 4) as u64,
-                            &host[at..at + part],
-                        ));
+                        runs.push(((offset + at * 4) as u64, &host[at..at + part]));
                         at += part;
                     }
                 }
@@ -555,7 +546,7 @@ impl PageTables {
                     words += runs[end].1.len();
                     end += 1;
                 }
-                staging.copy(&runs[start..end], stream)?;
+                staging.copy(&tables, &runs[start..end], stream)?;
                 start = end;
             }
         }
@@ -936,15 +927,12 @@ mod tests {
         let words = PageTables::bytes(&layout, slots, width) as usize / 4;
         let mut device_words = vec![0_u32; words];
         let storage = tables.device.as_ref().unwrap();
-        let mut batch = CopyBatch::new(Ends::Pageable);
-        batch.push(
-            device_words.as_mut_ptr() as u64,
-            storage.address(),
-            words * 4,
-        );
-        // SAFETY: the destination is a host vector of the storage's size, read after the call.
-        unsafe { batch.submit(&stream) }.unwrap();
-        stream.synchronize().unwrap();
+        platform::copy_to_host(
+            bytemuck::cast_slice_mut(&mut device_words),
+            &storage.lease().slice(0, (words * 4) as u64).unwrap(),
+            &stream,
+        )
+        .unwrap();
 
         let pages = &tables.appended[0].pages;
         let writable = &tables.appended[0].writable;

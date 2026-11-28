@@ -966,8 +966,8 @@ pub(crate) mod device {
     };
     use ::storage::{Claimant, Sharing};
     use platform::{
-        CopyBatch, DeviceAllocation, DeviceId, Ends, HandleType, Nvml, PeerMapping, PinnedBuffer,
-        Protection, ShareableHandle, Stream,
+        DeviceAllocation, DeviceId, HandleType, Nvml, PeerMapping, Protection, ShareableHandle,
+        Stream,
     };
 
     use super::{Gpus, Paths, calibration, end_of, pattern, read, serving, span, tensor_region};
@@ -1079,16 +1079,24 @@ pub(crate) mod device {
         if contents.is_empty() {
             return;
         }
-        let mut staging = PinnedBuffer::new(mapping.device(), contents.len()).unwrap();
-        // SAFETY: a pinned buffer this test owns, written before any copy.
-        let host = unsafe { staging.as_mut_slice() };
-        host[..contents.len()].copy_from_slice(contents);
         let stream = Stream::new(mapping.device()).unwrap();
-        let mut batch = CopyBatch::new(Ends::PageLocked);
-        batch.push(mapping.address(), staging.address(), contents.len());
-        // SAFETY: both ranges hold `contents.len()` bytes; the stream drains.
-        unsafe { batch.submit(&stream) }.unwrap();
-        stream.synchronize().unwrap();
+        // SAFETY: the mapping holds `contents.len()` bytes and outlives the wait below.
+        let to = unsafe { lease_at(mapping.address(), contents.len()) };
+        platform::copy_from_host(&to, contents, &stream)
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+
+    /// A lease of the `bytes` at `address`, of an owner that keeps nothing.
+    ///
+    /// # Safety
+    ///
+    /// The caller keeps the memory mapped until the copies over the lease completed.
+    unsafe fn lease_at(address: u64, bytes: usize) -> platform::Lease {
+        let range = platform::DeviceRange::new(platform::DevicePtr::from_address(address), bytes);
+        // SAFETY: forwarded from the caller.
+        unsafe { platform::Lease::new(std::sync::Arc::new(()), range) }
     }
 
     /// A device allocation this process creates and holds, of `contents.len()` bytes on
@@ -1096,31 +1104,24 @@ pub(crate) mod device {
     pub(crate) fn own_storage(device: DeviceId, contents: &[u8]) -> DeviceAllocation {
         let devices: Vec<DeviceId> = (0..DeviceId::count().unwrap()).map(DeviceId).collect();
         let allocation = DeviceAllocation::retainable(device, contents.len(), &devices).unwrap();
-        let mut staging = PinnedBuffer::new(device, contents.len()).unwrap();
-        // SAFETY: a pinned buffer this test owns, written before any copy.
-        let host = unsafe { staging.as_mut_slice() };
-        host[..contents.len()].copy_from_slice(contents);
         let stream = Stream::new(device).unwrap();
-        let mut batch = CopyBatch::new(Ends::PageLocked);
-        batch.push(allocation.address(), staging.address(), contents.len());
-        // SAFETY: both ranges hold `contents.len()` bytes; the stream drains.
-        unsafe { batch.submit(&stream) }.unwrap();
-        stream.synchronize().unwrap();
+        // SAFETY: the allocation holds `contents.len()` bytes and outlives the wait below.
+        let to = unsafe { lease_at(allocation.address(), contents.len()) };
+        platform::copy_from_host(&to, contents, &stream)
+            .unwrap()
+            .wait()
+            .unwrap();
         allocation
     }
 
     /// The bytes of the device storage `mapping` maps.
     pub(crate) fn device_bytes(mapping: &PeerMapping) -> Vec<u8> {
-        let staging = PinnedBuffer::new(mapping.device(), mapping.len()).unwrap();
         let stream = Stream::new(mapping.device()).unwrap();
-        let mut batch = CopyBatch::new(Ends::PageLocked);
-        batch.push(staging.address(), mapping.address(), mapping.len());
-        // SAFETY: both ranges hold the mapping's bytes; the stream drains.
-        unsafe { batch.submit(&stream) }.unwrap();
-        stream.synchronize().unwrap();
-        // SAFETY: the copy into the buffer completed.
-        let host = unsafe { staging.as_slice() };
-        host[..mapping.len()].to_vec()
+        // SAFETY: the mapping holds its bytes for the call, which returns once the copy ended.
+        let from = unsafe { lease_at(mapping.address(), mapping.len()) };
+        let mut bytes = vec![0_u8; mapping.len()];
+        platform::copy_to_host(&mut bytes, &from, &stream).unwrap();
+        bytes
     }
 
     /// The request of device storage of `bytes` on `device`, as a put's storage states it.

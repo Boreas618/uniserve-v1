@@ -15,7 +15,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use platform::{CopyBatch, Ends, Stream};
+use platform::Stream;
 use storage::runtime::Page;
 use tensor::{DType, Tensor};
 
@@ -55,11 +55,9 @@ fn constants(
         .flat_map(|(values, _)| values.iter().copied())
         .collect();
     let storage = Storage::linear(stream.device(), (all.len() * 8).max(8))?;
-    let mut batch = CopyBatch::new(Ends::Pageable);
-    batch.push(storage.address(), all.as_ptr() as u64, all.len() * 8);
-    // SAFETY: the destination is the storage just allocated, and `all` is read during the call.
-    unsafe { batch.submit(stream) }?;
-    stream.synchronize()?;
+    let bytes: &[u8] = bytemuck::cast_slice(&all);
+    let to = storage.lease().slice(0, bytes.len() as u64)?;
+    platform::copy_from_host(&to, bytes, stream)?.wait()?;
 
     let mut offset = 0;
     let mut tensors = Vec::with_capacity(values.len());

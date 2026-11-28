@@ -62,10 +62,7 @@ mod tables;
 
 use std::sync::Arc;
 
-use platform::{
-    CopyBatch, DeviceId, DevicePtr, DeviceRange, Ends, Event, EventFlags, Lease, Stream, memset_d8,
-    memset_d32,
-};
+use platform::{Behind, CopyBatch, DeviceId, DevicePtr, DeviceRange, Issued, Lease, Stream};
 use storage::runtime::Page;
 use tensor::{DType, Tensor};
 
@@ -765,35 +762,29 @@ impl KvCacheMemory {
         }
 
         if let Some(stream) = stream {
+            let mut filled = Issued::new(stream);
+
             // One fill per range of side-by-side placed blocks, as for the flags below.
             for (start, end) in byte_runs(cleared) {
-                let address = self.arena.range(start, end - start)?;
-                // SAFETY: the range is placed blocks of the arena's region, checked above, which
-                // no table entry named before this write; the batch that reads them follows on
-                // the same stream.
-                unsafe { memset_d8(address, 0, (end - start) as usize, stream) }?;
+                let range = self.arena.range(start, end - start)?;
+                filled.join(platform::fill_u8(&range, 0, stream)?)?;
             }
 
             // One fill per run of consecutive page indices of a class: a block's pages lie side by
             // side, so a prefill's thousands of placed pages are a few hundred runs, where a fill
             // per page issued thousands of driver calls a step.
+            // Each entry of a run is a page index's entry of a storage this value owns, inside it
+            // since every page lies in the arena's view; written before the batch on the same
+            // stream reads it. The fills return their leases behind one point.
             for (class, first, count) in index_runs(resets) {
                 let per_page = self.per_page(class)?;
-                // SAFETY: each entry of the run is a page index's entry of a storage this value
-                // owns, inside it since every page lies in the arena's view; written before the
-                // batch on the same stream reads it.
-                unsafe {
-                    if let Some(written) = &per_page.written {
-                        memset_d8(written.address() + first as u64, 0, count, stream)?;
-                    }
-                    for scales in per_page.scales.iter().flatten() {
-                        memset_d32(
-                            scales.address() + 4 * first as u64,
-                            UNIT_SCALE,
-                            count,
-                            stream,
-                        )?;
-                    }
+                if let Some(written) = &per_page.written {
+                    let flags = written.lease().slice(first as u64, count as u64)?;
+                    filled.join(platform::fill_u8(&flags, 0, stream)?)?;
+                }
+                for scales in per_page.scales.iter().flatten() {
+                    let scales = scales.lease().slice(4 * first as u64, 4 * count as u64)?;
+                    filled.join(platform::fill_u32(&scales, UNIT_SCALE, stream)?)?;
                 }
             }
         }
@@ -831,33 +822,33 @@ impl KvCacheMemory {
     pub(crate) fn reset_arena(&self, stream: &Stream) -> Result<()> {
         // The region's units the arena holds: a segment it gave back is mapped no more.
         let bytes = self.arena.held_bytes();
-        let address = self.arena.range(0, bytes)?;
-        // SAFETY: the fill spans the region's held units, which this value owns and maps; the
-        // batches that read it after run on the same stream.
-        unsafe { memset_d8(address, 0, bytes as usize, stream) }?;
+        // The fills span the region's held units and each per-page storage's `indices` entries;
+        // the batches that read them after run on the same stream.
+        let mut filled = platform::fill_u8(&self.arena.range(0, bytes)?, 0, stream)?;
         for per_page in &self.per_page {
-            // SAFETY: each fill spans a per-page storage this value owns, `indices` entries long.
-            unsafe {
-                if let Some(written) = &per_page.written {
-                    memset_d8(written.address(), 0, per_page.indices, stream)?;
-                }
-                for scales in per_page.scales.iter().flatten() {
-                    memset_d32(scales.address(), UNIT_SCALE, per_page.indices, stream)?;
-                }
+            let indices = per_page.indices as u64;
+            if let Some(written) = &per_page.written {
+                let flags = written.lease().slice(0, indices)?;
+                filled.join(platform::fill_u8(&flags, 0, stream)?)?;
+            }
+            for scales in per_page.scales.iter().flatten() {
+                let scales = scales.lease().slice(0, 4 * indices)?;
+                filled.join(platform::fill_u32(&scales, UNIT_SCALE, stream)?)?;
             }
         }
+        drop(filled);
         Ok(())
     }
 
     /// Copies each page of `moves` to its new place, `(from, to)` in the arena's region, with the
     /// per-page state of every page in an appended class's block, on `stream`, the batch's:
     /// behind every batch that read the page before, ahead of the table write that repoints it
-    /// and of every batch that reads it after. Returns the event recorded on `stream` behind the
-    /// copies: the moves' own completion, which the device reaches once every copy read its
-    /// source and wrote its destination. Nothing else marks that point: a batch that carries the
-    /// moves may run no device work behind them, so a source may be given out again only once
-    /// this event completed. An arena of no device checks them, issues nothing and returns
-    /// `None`.
+    /// and of every batch that reads it after. Returns the copies behind the point recorded on
+    /// `stream` after them: the moves' own completion, which the device reaches once every copy
+    /// read its source and wrote its destination. Nothing else marks that point: a batch that
+    /// carries the moves may run no device work behind them, so a source may be given out again
+    /// only once this point was passed. An arena of no device checks them, issues nothing and
+    /// returns `None`.
     ///
     /// # Errors
     ///
@@ -866,7 +857,7 @@ impl KvCacheMemory {
         &self,
         moves: &[(Page, Page)],
         stream: Option<&Stream>,
-    ) -> Result<Option<Event>> {
+    ) -> Result<Option<Behind>> {
         let region = self.arena.region_bytes();
         for (from, to) in moves {
             if from.bytes != to.bytes
@@ -889,13 +880,12 @@ impl KvCacheMemory {
             platform::trace::issue(stream.raw(), traced(from), (false, false), true, 0);
             platform::trace::issue(stream.raw(), traced(to), (true, true), true, 0);
         }
-        let mut batch = CopyBatch::new(Ends::Device);
+        let mut batch = CopyBatch::new();
         for (from, to) in moves {
             batch.push(
                 self.arena.range(to.offset, to.bytes)?,
                 self.arena.range(from.offset, from.bytes)?,
-                from.bytes as usize,
-            );
+            )?;
             // A block of an appended class carries the per-page state of each of its layers'
             // pages: the class is the one whose blocks are of its bytes and alignment.
             for per_page in &self.per_page {
@@ -918,25 +908,20 @@ impl KvCacheMemory {
                     let source = (from.offset + offset) / appended.align;
                     let target = (to.offset + offset) / appended.align;
                     if let Some(written) = &per_page.written {
-                        batch.push(written.address() + target, written.address() + source, 1);
+                        let flags = written.lease();
+                        batch.push(flags.slice(target, 1)?, flags.slice(source, 1)?)?;
                     }
                     for scales in per_page.scales.iter().flatten() {
-                        batch.push(
-                            scales.address() + 4 * target,
-                            scales.address() + 4 * source,
-                            4,
-                        );
+                        let scales = scales.lease();
+                        batch.push(scales.slice(4 * target, 4)?, scales.slice(4 * source, 4)?)?;
                     }
                 }
             }
         }
-        // SAFETY: every range lies in storage this value owns, checked above; the stream orders
-        // the copies after the batches that read the sources and before those that read the
-        // destinations; the event below marks their end, which a source's return waits for.
-        unsafe { batch.submit(stream) }?;
-        let copied = Event::new(EventFlags::default());
-        copied.record(stream)?;
-        Ok(Some(copied))
+        // The stream orders the copies after the batches that read the sources and before those
+        // that read the destinations; the point recorded after them marks their end, which a
+        // source's return waits for.
+        Ok(Some(batch.submit(stream)?.behind()?))
     }
 
     /// Issues `restores`, a batch's state restores, each the pages of a checkpoint and the live
@@ -985,18 +970,18 @@ impl KvCacheMemory {
             platform::trace::issue(stream.raw(), traced(source), (false, false), false, 0);
             platform::trace::issue(stream.raw(), traced(target), (true, true), false, 0);
         }
-        let mut batch = CopyBatch::new(Ends::Device);
+        let mut batch = CopyBatch::new();
         for (source, target) in pairs {
             batch.push(
                 self.arena.range(target.offset, target.bytes)?,
                 self.arena.range(source.offset, source.bytes)?,
-                source.bytes as usize,
-            );
+            )?;
         }
-        // SAFETY: every range lies in the arena, checked above. The sources are checkpoints the
-        // buffer pool holds shared, which nothing writes, and the destinations live pages of the
-        // batch's own requests, which the forward that follows on `stream` reads after the copy.
-        unsafe { batch.submit(stream) }?;
+        // The sources are checkpoints the buffer pool holds shared, which nothing writes, and the
+        // destinations live pages of the batch's own requests, which the forward that follows on
+        // `stream` reads after the copy; the copies hold their leases until the device passed
+        // them.
+        drop(batch.submit(stream)?);
         Ok(())
     }
 
@@ -1028,7 +1013,8 @@ impl KvCacheMemory {
 
     /// Issues `copies`, each from a page to a page of as many bytes, between the arena's region
     /// and the host tier or inside the region, on the host tier's copy stream (or `stream` for
-    /// copies inside the arena), and returns the events the batch's end waits for. A copy writes
+    /// copies inside the arena), and returns the copies behind their points, which the batch's
+    /// end waits for. A copy writes
     /// only its destination, which no table entry names until the copy is reported done, and
     /// reads a source the buffer pool holds until then: nothing orders it against the forwards of
     /// the batch.
@@ -1043,7 +1029,7 @@ impl KvCacheMemory {
         &mut self,
         copies: &[(Page, Page)],
         stream: Option<&Stream>,
-    ) -> Result<Vec<Event>> {
+    ) -> Result<Vec<Behind>> {
         if copies.is_empty() {
             return Ok(Vec::new());
         }
@@ -1062,7 +1048,7 @@ impl KvCacheMemory {
             .appended()
             .any(|(_, appended)| appended.parts.iter().any(|part| part.scaled()));
 
-        // Every copy as `(destination address, source address, bytes, inside the arena)`.
+        // Every copy as `(destination, source, inside the arena)`.
         let mut issued = Vec::with_capacity(copies.len());
         for (from, to) in copies {
             if from.bytes != to.bytes {
@@ -1071,7 +1057,7 @@ impl KvCacheMemory {
                     from.bytes, to.bytes
                 )));
             }
-            let place = |page: &Page| -> Result<u64> {
+            let place = |page: &Page| -> Result<Lease> {
                 if page.arena == arena {
                     return self.arena.range(page.offset, page.bytes);
                 }
@@ -1088,7 +1074,7 @@ impl KvCacheMemory {
                 host.address(page)
             };
             let inside = from.arena == arena && to.arena == arena;
-            issued.push((place(to)?, place(from)?, from.bytes as usize, inside));
+            issued.push((place(to)?, place(from)?, inside));
         }
         let Some(stream) = stream else {
             return Ok(Vec::new());
@@ -1100,21 +1086,15 @@ impl KvCacheMemory {
         };
         let mut events = Vec::with_capacity(2);
         for (inside, on) in [(true, stream), (false, copy_stream)] {
-            // Copies inside the arena join device storage; the others have a page of the
-            // host tier, page-locked, at one end.
-            let ends = match inside {
-                true => Ends::Device,
-                false => Ends::PageLocked,
-            };
-            let mut batch = CopyBatch::new(ends);
-            let mut any = false;
-            for (to, from, bytes, held) in &issued {
+            // Copies inside the arena join device storage; the others have a page of the host
+            // tier, page-locked, at one end, which their leases state.
+            let mut batch = CopyBatch::new();
+            for (to, from, held) in &issued {
                 if *held == inside {
-                    batch.push(*to, *from, *bytes);
-                    any = true;
+                    batch.push(to.clone(), from.clone())?;
                 }
             }
-            if !any {
+            if batch.is_empty() {
                 continue;
             }
             for (from, to) in copies {
@@ -1123,32 +1103,31 @@ impl KvCacheMemory {
                     platform::trace::issue(on.raw(), traced(to), (true, true), false, 0);
                 }
             }
-            let copied = Event::new(EventFlags::default());
-            let result = (|| -> Result<()> {
+            let result = (|| -> Result<Behind> {
                 // The host tier's copy stream is timed by events around each issue
                 // (`profiling::copies`): CUPTI records no batch of copies.
                 let timed = (!inside).then(crate::profiling::copies::take_pair);
                 if let Some((started, _)) = &timed {
                     started.record(on)?;
                 }
-                // SAFETY: every range is a page of the arena or of the host tier, checked above;
-                // the destinations are written by these copies alone until they are reported.
-                unsafe { batch.submit(on) }?;
+                // The destinations are written by these copies alone until they are reported.
+                let submitted = batch.submit(on)?;
                 if let Some((started, ended)) = timed {
                     ended.record(on)?;
                     crate::profiling::copies::record(started, ended);
                 }
-                copied.record(on)?;
-                Ok(())
+                Ok(submitted.behind()?)
             })();
-            if let Err(error) = result {
-                // The copies issued before the failure end before it is reported.
-                for event in &events {
-                    let _ = Event::synchronize(event);
+            match result {
+                Ok(copied) => events.push(copied),
+                Err(error) => {
+                    // The copies issued before the failure end before it is reported.
+                    for copied in events {
+                        let _ = copied.wait();
+                    }
+                    return Err(error);
                 }
-                return Err(error);
             }
-            events.push(copied);
         }
         Ok(events)
     }
@@ -1291,14 +1270,13 @@ fn per_page(
                     return Ok(None);
                 };
                 let storage = Storage::linear(device, (indices * unit).max(unit))?;
-                // SAFETY: the fill spans the storage just allocated; the caller drains the
-                // stream before a reader addresses it.
-                unsafe {
-                    match unit {
-                        1 => memset_d8(storage.address(), fill as u8, indices, stream)?,
-                        _ => memset_d32(storage.address(), fill, indices, stream)?,
-                    }
-                }
+                // The fill spans the storage's `indices` entries; the caller drains the stream
+                // before a reader addresses it, and the fill holds the storage until then.
+                let entries = storage.lease().slice(0, (indices * unit) as u64)?;
+                drop(match unit {
+                    1 => platform::fill_u8(&entries, fill as u8, stream)?,
+                    _ => platform::fill_u32(&entries, fill, stream)?,
+                });
                 Ok(Some(storage))
             };
 

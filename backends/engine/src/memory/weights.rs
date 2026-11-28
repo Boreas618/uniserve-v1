@@ -550,17 +550,8 @@ impl WeightStore {
     /// The bytes of `table`, read to the host on this store's stream.
     fn read(&self, table: &Written) -> Result<Vec<u8>> {
         let mut bytes = vec![0_u8; table.length];
-        // SAFETY: the source is `length` bytes of the table's storage, which `table` keeps, and
-        // the pageable destination is written before the stream is waited for below.
-        unsafe {
-            platform::memcpy_async(
-                bytes.as_mut_ptr() as u64,
-                table.storage.address(),
-                table.length,
-                &self.stream,
-            )?;
-        }
-        self.stream.synchronize()?;
+        let from = table.storage.lease().slice(0, table.length as u64)?;
+        platform::copy_to_host(&mut bytes, &from, &self.stream)?;
         Ok(bytes)
     }
 
@@ -676,8 +667,8 @@ impl WeightStore {
                 source.length
             )));
         }
-        let slot = (length / count) as usize;
-        let base = source.address();
+        let slot = length / count;
+        let base = source.lease()?;
 
         let tensor = self.publish_with(
             key,
@@ -685,20 +676,16 @@ impl WeightStore {
             length as usize,
             Some(replaced),
             |target, stream| {
+                // The source is the serving weight's read-only mapping and the destination the
+                // writable mapping this publication created; the copies hold both until the
+                // device passed them.
+                let mut copied = platform::Issued::new(stream);
                 for (to, from) in slots.iter().enumerate() {
-                    // SAFETY: both ranges lie inside live device allocations of `length` bytes
-                    // from the weights' first bytes: the source is the serving weight's
-                    // read-only mapping, which `source` holds until the copies completed, and
-                    // the destination is the writable mapping this publication created.
-                    unsafe {
-                        platform::memcpy_async(
-                            target + (to * slot) as u64,
-                            base + (*from * slot) as u64,
-                            slot,
-                            stream,
-                        )?;
-                    }
+                    let to = target.slice(to as u64 * slot, slot)?;
+                    let from = base.slice(*from as u64 * slot, slot)?;
+                    copied.join(platform::copy(&to, &from, stream)?)?;
                 }
+                copied.wait()?;
                 Ok(())
             },
         )?;
@@ -1034,12 +1021,9 @@ impl WeightStore {
         }
 
         self.publish_with(key, shape, bytes.len(), replaced, |target, stream| {
-            // SAFETY: `target` is the first of `bytes.len()` writable device bytes of the
-            // mapping this publication created, and the pageable source is read before the
-            // call returns.
-            unsafe {
-                platform::memcpy_async(target, bytes.as_ptr() as u64, bytes.len(), stream)?;
-            }
+            // `target` is the weight's writable device bytes of the mapping this publication
+            // created; the copy is waited for before the weight is mapped read-only.
+            platform::copy_from_host(target, bytes, stream)?.wait()?;
             Ok(())
         })
     }
@@ -1056,7 +1040,7 @@ impl WeightStore {
         shape: &Shape,
         length: usize,
         replaced: Option<&WeightKey>,
-        write: impl FnOnce(u64, &Stream) -> Result<()>,
+        write: impl FnOnce(&platform::Lease, &Stream) -> Result<()>,
     ) -> Result<Tensor> {
         if length == 0 {
             return Err(Error::Invalid(format!("the weight {key} holds no bytes")));
@@ -1077,7 +1061,7 @@ impl WeightStore {
         if self.readonly.is_some() {
             drop(state);
             let storage = Storage::retainable(self.device, length)?;
-            write(storage.address(), &self.stream)?;
+            write(&storage.lease().slice(0, length as u64)?, &self.stream)?;
             self.stream.synchronize()?;
             let mapping = Mapping {
                 storage,
@@ -1125,7 +1109,7 @@ impl WeightStore {
         &self,
         key: Key,
         length: usize,
-        write: impl FnOnce(u64, &Stream) -> Result<()>,
+        write: impl FnOnce(&platform::Lease, &Stream) -> Result<()>,
     ) -> Result<Mapping> {
         let allocation = allocation_bytes(length, self.granularity).ok_or_else(|| {
             Error::Invalid(format!(
@@ -1143,7 +1127,7 @@ impl WeightStore {
             &[],
             Protection::ReadWrite,
         )?;
-        write(written.address(), &self.stream)?;
+        write(&written.lease().slice(0, length as u64)?, &self.stream)?;
         self.stream.synchronize()?;
 
         let tensor = byte_tensor(key, weight_name(&key), 0, length as u64, Sharing::Shared);
@@ -1169,7 +1153,7 @@ impl WeightStore {
         key: Key,
         length: usize,
         at: Option<usize>,
-        write: impl FnOnce(u64, &Stream) -> Result<()>,
+        write: impl FnOnce(&platform::Lease, &Stream) -> Result<()>,
     ) -> Result<Mapping> {
         let allocation = self.granularity;
 
@@ -1213,7 +1197,10 @@ impl WeightStore {
         };
         let pack = &mut state.packs[index];
 
-        write(pack.written.address() + offset as u64, &self.stream)?;
+        write(
+            &pack.written.lease().slice(offset as u64, length as u64)?,
+            &self.stream,
+        )?;
         self.stream.synchronize()?;
 
         // The weight's own read-only mapping of the allocation: the writable one is the pack's
@@ -1261,12 +1248,8 @@ impl WeightStore {
         })?;
 
         let storage = Storage::retainable(self.device, length)?;
-        // SAFETY: the storage holds at least `length` writable device bytes and outlives the
-        // fill, which completes before the synchronization returns.
-        unsafe {
-            platform::memset_d8(storage.address(), 0, length, &self.stream)?;
-        }
-        self.stream.synchronize()?;
+        let zeroed = storage.lease().slice(0, length as u64)?;
+        platform::fill_u8(&zeroed, 0, &self.stream)?.wait()?;
 
         let tensor = ops::retained(
             &storage.lease(),

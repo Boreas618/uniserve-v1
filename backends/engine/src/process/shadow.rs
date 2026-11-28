@@ -3190,18 +3190,10 @@ fn read_outputs(
             .ok_or_else(|| {
                 crate::error::Error::Invariant("a probe output's size overflows".into())
             })?;
-        let operand = ops::operand(tensor)?;
         let mut host = vec![0_u8; bytes];
-        // SAFETY: `host` outlives the synchronization below, and the operand addresses `bytes`
-        // contiguous bytes of the output on the stream's device.
-        unsafe {
-            platform::memcpy_async(
-                host.as_mut_ptr() as u64,
-                operand.ptr().address(),
-                bytes,
-                stream,
-            )?;
-        }
+        // The output's `bytes` contiguous bytes, read once the stream passed what wrote them.
+        let from = crate::runner::span(tensor, bytes as u64)?;
+        platform::copy_to_host(&mut host, &from, stream)?;
         Ok(host)
     };
     let chosen_bytes = read(chosen)?;

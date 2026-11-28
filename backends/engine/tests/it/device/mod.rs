@@ -117,17 +117,8 @@ pub(crate) fn weight(
         .collect();
     let allocation = std::sync::Arc::new(DeviceAllocation::linear(DEVICE, bytes.len())?);
 
-    // SAFETY: the destination is the allocation just made for exactly these bytes, the source
-    // is this vector, and the stream is waited for before the vector goes.
-    unsafe {
-        platform::memcpy_async(
-            allocation.address(),
-            bytes.as_ptr() as u64,
-            bytes.len(),
-            stream,
-        )?;
-    }
-    stream.synchronize()?;
+    // The destination is the allocation just made for exactly these bytes.
+    platform::copy_from_host(&allocation.lease(), &bytes, stream)?.wait()?;
 
     let tensor = ops::retained(
         &allocation.lease(),

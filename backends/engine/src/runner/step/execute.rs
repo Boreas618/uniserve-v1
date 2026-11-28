@@ -1077,7 +1077,7 @@ impl Runner for StepRunner {
             "the runner's graphs hold no device to read a step from",
         ))?);
         let landed = Arc::new(Landed::default());
-        let event = lock(&readback).event(&flight.pending);
+        let event = lock(&readback).event(&flight.pending)?;
         let batch_copy_waits = std::mem::take(copy_waits);
         let landing = Landing {
             flight,

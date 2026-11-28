@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 
 use ::storage::protocol::LinkEnd;
 use evoserve::kv::Transport;
-use platform::{DeviceId, Stream, memcpy_async};
+use platform::{DeviceId, DevicePtr, DeviceRange, Issued, Lease, Stream};
 
 use super::contexts::{Hold, StagingReservation};
 use super::network::Network;
@@ -108,6 +108,16 @@ impl Place {
     /// The place's first byte in this process.
     fn address(&self) -> u64 {
         self.storage.address + self.offset
+    }
+
+    /// A lease of the place's first `bytes` bytes, device storage of its chunk, which shares the
+    /// chunk's storage.
+    fn lease(&self, bytes: usize) -> Lease {
+        let range = DeviceRange::new(DevicePtr::from_address(self.address()), bytes);
+        // SAFETY: the chunk's storage keeps its mapping, its reservation and the hold on its
+        // GPU's session, in which it is mapped, until its last handle drops; the place holds
+        // at least `bytes` bytes of it (the caller sized the place by the range).
+        unsafe { Lease::new(Arc::clone(&self.storage), range) }
     }
 }
 
@@ -277,6 +287,29 @@ pub(super) struct Range<'a> {
 /// CPU. Each range and its place lie at the same end, and the place holds the range's bytes.
 pub(super) fn copy(ranges: &[Range<'_>], places: &[Place], way: Way) -> Result<(), String> {
     let mut streams: Vec<(DeviceId, Stream)> = Vec::new();
+    let mut issued: Vec<Issued> = Vec::new();
+    let copied = issue(ranges, places, way, &mut streams, &mut issued);
+
+    // Every copy issued completes before this returns, whether or not a later one failed: the
+    // ranges are the caller's, borrowed for the call alone.
+    for (device, stream) in &streams {
+        stream
+            .synchronize()
+            .map_err(|error| format!("waiting for a staging copy on {device}: {error}"))?;
+    }
+    drop(issued);
+    copied
+}
+
+/// Issues the copies [`copy`] makes, the device ones on `streams` (one per GPU), with what they
+/// hold in `issued`.
+fn issue(
+    ranges: &[Range<'_>],
+    places: &[Place],
+    way: Way,
+    streams: &mut Vec<(DeviceId, Stream)>,
+    issued: &mut Vec<Issued>,
+) -> Result<(), String> {
     for (range, place) in ranges.iter().zip(places) {
         let bytes =
             usize::try_from(place.bytes).map_err(|_| "a range exceeds the address space")?;
@@ -284,9 +317,16 @@ pub(super) fn copy(ranges: &[Range<'_>], places: &[Place], way: Way) -> Result<(
             Some(hold) => {
                 let device = range.mapped.device()?;
                 let first = hold.session()?.device_address(range.mapped)? + range.offset;
+                let span = DeviceRange::new(DevicePtr::from_address(first), bytes);
+                // SAFETY: the range lies within its allocation's mapping (the server checked it,
+                // and `network::register` against the allocation's bytes), mapped in the GPU's
+                // session, which `hold` keeps open; the caller keeps the allocation for the call,
+                // and `copy` waits for every copy it issued before it returns.
+                let ranged = unsafe { Lease::new(Arc::new(()), span) };
+                let placed = place.lease(bytes);
                 let (destination, source) = match way {
-                    Way::Place => (place.address(), first),
-                    Way::Land => (first, place.address()),
+                    Way::Place => (placed, ranged),
+                    Way::Land => (ranged, placed),
                 };
                 let stream = match streams.iter().position(|(of, _)| *of == device) {
                     Some(index) => &streams[index].1,
@@ -298,14 +338,11 @@ pub(super) fn copy(ranges: &[Range<'_>], places: &[Place], way: Way) -> Result<(
                         &streams[streams.len() - 1].1
                     }
                 };
-                // SAFETY: the range lies within its allocation's mapping (the server checked it,
-                // and `network::register` against the allocation's bytes) and the place within
-                // its chunk, both mapped in the GPU's session, which `hold` and the place's
-                // storage keep open until the stream is synchronized below. No peer operation
-                // reaches the place meanwhile: a READ's place is reported only after this copy,
-                // and a landing follows the peer's end of its operations.
-                unsafe { memcpy_async(destination, source, bytes, stream) }
+                // No peer operation reaches the place meanwhile: a READ's place is reported only
+                // after this copy, and a landing follows the peer's end of its operations.
+                let submitted = platform::copy(&destination, &source, stream)
                     .map_err(|error| format!("submitting a staging copy: {error}"))?;
+                issued.push(submitted);
             }
             None => {
                 let first = range.mapped.host_address()? + range.offset;
@@ -325,11 +362,6 @@ pub(super) fn copy(ranges: &[Range<'_>], places: &[Place], way: Way) -> Result<(
                 }
             }
         }
-    }
-    for (device, stream) in &streams {
-        stream
-            .synchronize()
-            .map_err(|error| format!("waiting for a staging copy on {device}: {error}"))?;
     }
     Ok(())
 }

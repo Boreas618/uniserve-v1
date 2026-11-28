@@ -15,15 +15,30 @@
 //!
 //! A lease keeps the range mapped and at its addresses. It says nothing about what the bytes mean:
 //! an index into a device table that names a page the table's owner gave back is outside it.
+//!
+//! A lease also states the kind of memory it lends ([`Memory`]): device memory, or page-locked
+//! host memory a device reaches at the same unified address. Copies and fills name their ends by
+//! leases ([`crate::copy`]) and choose how to submit a copy from its ends' kinds, and what they
+//! submit holds the leases of their ends until the device passed them ([`Issued`]).
 
 use std::any::Any;
 use std::fmt;
 use std::sync::{Arc, Weak};
 
-use crate::{DeviceAllocation, DevicePtr, DeviceRange, Error, Point, Result, Stream};
+use crate::{DeviceAllocation, DevicePtr, DeviceRange, Error, PinnedBuffer, Point, Result, Stream};
 
 /// The owner a lease shares.
 type Owner = Arc<dyn Any + Send + Sync>;
+
+/// The kind of memory a lease lends, which its owner states when it mints the lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Memory {
+    /// Device memory: an allocation, a mapping or a reservation of a device's address space.
+    Device,
+    /// Page-locked host memory (pinned, or registered with the driver), which copies on a stream
+    /// read and write at its unified address after the submitting call returned.
+    PageLocked,
+}
 
 /// An owning share of the range `[address, address + bytes)` of device memory: while any lease of
 /// an owner exists, the owner exists, and so does the memory it keeps mapped.
@@ -31,6 +46,7 @@ type Owner = Arc<dyn Any + Send + Sync>;
 pub struct Lease {
     owner: Owner,
     range: DeviceRange,
+    memory: Memory,
 }
 
 impl fmt::Debug for Lease {
@@ -40,6 +56,7 @@ impl fmt::Debug for Lease {
             .field("owner", &self.id())
             .field("address", &self.address())
             .field("bytes", &self.bytes())
+            .field("memory", &self.memory)
             .finish()
     }
 }
@@ -53,7 +70,28 @@ impl Lease {
     /// other use for as long as it exists: its release of the range happens in its drop, or in an
     /// explicit release that it refuses or defers while it is shared beyond the owner's own handle.
     pub unsafe fn new<T: Any + Send + Sync>(owner: Arc<T>, range: DeviceRange) -> Self {
-        Self { owner, range }
+        Self {
+            owner,
+            range,
+            memory: Memory::Device,
+        }
+    }
+
+    /// A lease of `range`, page-locked host memory at its unified address, that shares `owner`.
+    ///
+    /// # Safety
+    ///
+    /// As [`Lease::new`], and every byte of `range` is page-locked (pinned or registered with the
+    /// driver) in every context a copy over the lease runs in, for as long as `owner` exists. The
+    /// owner never hands the range to a copy as a pageable slice ([`crate::copy_from_host`],
+    /// [`crate::copy_to_host`]) while it is page-locked: the driver reads and writes page-locked
+    /// memory after the submitting call returned, past the slice's borrow.
+    pub unsafe fn page_locked<T: Any + Send + Sync>(owner: Arc<T>, range: DeviceRange) -> Self {
+        Self {
+            owner,
+            range,
+            memory: Memory::PageLocked,
+        }
     }
 
     /// A lease of no bytes: what a context that allocates nothing (a weight load's) is given
@@ -62,7 +100,13 @@ impl Lease {
         Self {
             owner: Arc::new(()),
             range: DeviceRange::new(DevicePtr::from_address(0), 0),
+            memory: Memory::Device,
         }
+    }
+
+    /// The kind of memory the lease lends.
+    pub fn memory(&self) -> Memory {
+        self.memory
     }
 
     /// The range the lease lends.
@@ -112,6 +156,7 @@ impl Lease {
         Ok(Self {
             owner: Arc::clone(&self.owner),
             range: DeviceRange::new(DevicePtr::from_address(address), bytes),
+            memory: self.memory,
         })
     }
 
@@ -143,20 +188,204 @@ impl Lease {
     pub fn downgrade(&self) -> WeakLease {
         WeakLease(Arc::downgrade(&self.owner))
     }
+}
 
-    /// Returns `leases` once the device has run everything queued on `stream` so far: a point is
-    /// recorded there, and the reclaimer drops the leases after it is observed
-    /// ([`crate::reclaim::defer`]). What a launch the host does not wait for (a replay, an eager
-    /// forward) holds its memory with: the memory stays leased until the launch completed on the
-    /// device, not until the host call that issued it returned. A stream on which no point can be
-    /// recorded (a context that faulted) is waited for whole instead.
-    pub fn return_behind(leases: Vec<Self>, stream: &Stream) {
+/// Device work issued on one stream and not yet known to have ended: the leases of the memory
+/// it uses, and the stream.
+///
+/// Copies and fills return one ([`crate::copy`]); a launch that the host does not wait for (a
+/// replay, an eager forward) holds its memory in one. Leases are only ever added ([`Issued::hold`],
+/// [`Issued::join`]); they return once a point recorded on the stream behind the work was
+/// observed: when the value is waited for ([`Issued::wait`]) or dropped, in which case the point
+/// is recorded at the drop and the reclaimer observes it ([`crate::reclaim::defer`]). Dropping it
+/// therefore delays the release of its memory until the device passed everything the stream
+/// held, and never makes one early. Work issued on the stream after the drop is covered too,
+/// which only delays further.
+///
+/// One value gathers the work of a stretch on one stream, so that the stretch pays one point:
+/// a step's copies join the leases its launch already holds ([`Issued::join`]).
+#[must_use = "dropped, issued work records a point on its stream to return its leases behind"]
+pub struct Issued {
+    stream: Stream,
+    leases: Vec<Lease>,
+}
+
+impl fmt::Debug for Issued {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Issued")
+            .field("leases", &self.leases.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Issued {
+    /// Work on `stream` that holds no lease yet.
+    pub fn new(stream: &Stream) -> Self {
+        Self {
+            stream: stream.clone(),
+            leases: Vec::new(),
+        }
+    }
+
+    /// Holds `lease` for the work: it returns with the others, behind the work's point.
+    pub fn hold(&mut self, lease: Lease) {
+        self.leases.push(lease);
+    }
+
+    /// Takes over the leases of `other`, work issued on the same stream: both return behind one
+    /// point recorded after the later of them.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `other` was issued on another stream, whose work a point
+    /// on this one does not cover; `other` then returns its leases behind its own point.
+    pub fn join(&mut self, mut other: Issued) -> Result<()> {
+        if other.stream.raw() != self.stream.raw() {
+            return Err(Error::invalid(
+                "issued work joins only work issued on the same stream",
+            ));
+        }
+        self.leases.append(&mut other.leases);
+        Ok(())
+    }
+
+    /// The stream the work was issued on.
+    pub fn stream(&self) -> &Stream {
+        &self.stream
+    }
+
+    /// The leases the work holds.
+    pub fn leases(&self) -> &[Lease] {
+        &self.leases
+    }
+
+    /// Blocks until the device ran the work, and returns its leases.
+    ///
+    /// # Errors
+    ///
+    /// The driver's refusal to record the point, or a device fault reported for the work. The
+    /// leases go whatever the wait reported: a device whose work failed runs none of it any
+    /// longer.
+    pub fn wait(mut self) -> Result<()> {
+        let leases = std::mem::take(&mut self.leases);
+        let waited = Point::record(&self.stream).and_then(Point::wait).map(drop);
+        drop(leases);
+        waited
+    }
+
+    /// The work's leases behind a point recorded now, whose wait blocks the waiting thread
+    /// ([`Point::record_blocking`]): what a thread that submits work now and waits for it later,
+    /// past other work it submits meanwhile, holds.
+    ///
+    /// # Errors
+    ///
+    /// The driver's refusal to record the point; the leases then return behind a point recorded
+    /// at the drop, as an [`Issued`] dropped does.
+    pub fn behind(mut self) -> Result<Behind> {
+        let point = Point::record_blocking(&self.stream)?;
+        Ok(Behind {
+            point: Some(point),
+            leases: std::mem::take(&mut self.leases),
+        })
+    }
+}
+
+/// Issued work's leases behind a point recorded after it ([`Issued::behind`]). Its wait observes
+/// the point and returns the leases; dropped, it hands both to the reclaimer, which returns the
+/// leases once it observed the point.
+#[must_use = "dropped, its leases return only once the reclaimer observed its point"]
+pub struct Behind {
+    /// `None` only once [`Behind::wait`] took it.
+    point: Option<Point>,
+    leases: Vec<Lease>,
+}
+
+impl fmt::Debug for Behind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Behind")
+            .field("leases", &self.leases.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Behind {
+    /// A handle that waits for the point elsewhere, such as on a thread that lands the work's
+    /// results; `None` once the point was observed.
+    pub fn watch(&self) -> Option<crate::Watch> {
+        self.point.as_ref().map(Point::watch)
+    }
+
+    /// Whether the device passed the point, without waiting: once it did, the leases return,
+    /// and every later call answers `true`.
+    ///
+    /// # Errors
+    ///
+    /// A device fault reported for the work. The leases go with the value then, as after
+    /// [`Behind::wait`]'s failure: a device whose work failed runs none of it any longer.
+    pub fn poll(&mut self) -> Result<bool> {
+        let Some(point) = self.point.take() else {
+            return Ok(true);
+        };
+        match point.poll() {
+            Ok(Ok(_observed)) => {
+                self.leases.clear();
+                Ok(true)
+            }
+            Ok(Err(point)) => {
+                self.point = Some(point);
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Blocks until the device passed the point, and returns the leases.
+    ///
+    /// # Errors
+    ///
+    /// A device fault reported for the work. The leases go whatever the wait reported: a device
+    /// whose work failed runs none of it any longer.
+    pub fn wait(mut self) -> Result<()> {
+        let leases = std::mem::take(&mut self.leases);
+        let waited = match self.point.take() {
+            Some(point) => point.wait().map(drop),
+            None => Ok(()),
+        };
+        drop(leases);
+        waited
+    }
+}
+
+impl Drop for Behind {
+    fn drop(&mut self) {
+        let leases = std::mem::take(&mut self.leases);
+        let Some(point) = self.point.take() else {
+            return;
+        };
+        crate::reclaim::defer(move || {
+            let waited = point.wait().map(drop);
+            // The leases go whatever the wait reported, as in `Behind::wait`.
+            drop(leases);
+            waited
+        });
+    }
+}
+
+impl Drop for Issued {
+    fn drop(&mut self) {
+        let leases = std::mem::take(&mut self.leases);
         if leases.is_empty() {
             return;
         }
-        let point = Point::record(stream);
-        let stream = stream.clone();
+
+        // The reclaimer blocks on the point rather than spinning a core while the work runs.
+        let point = Point::record_blocking(&self.stream);
+        let stream = self.stream.clone();
         crate::reclaim::defer(move || {
+            // A stream on which no point can be recorded (a context that faulted) is waited for
+            // whole instead.
             let waited = match point {
                 Ok(point) => point.wait().map(drop),
                 Err(_) => stream.synchronize(),
@@ -167,6 +396,26 @@ impl Lease {
             waited
         });
     }
+}
+
+/// What keeps the leases of copies recorded into a CUDA graph: the graph's recording, which holds
+/// them until its last replay ended on the device. A copy recorded on a capturing stream gives its
+/// leases to a keeper instead of returning [`Issued`] ([`crate::Recording`]), since the work it
+/// records runs at every later replay, not behind a point the stream reaches now. A keeper that
+/// cannot take a lease refuses it, and the copy is then not recorded.
+///
+/// # Safety
+///
+/// An implementor keeps every lease [`Keeper::keep`] accepted until every replay of each graph
+/// captured from the stream the copy was recorded on has ended on the device.
+pub unsafe trait Keeper {
+    /// Keeps `lease` for the capture in progress.
+    ///
+    /// # Errors
+    ///
+    /// The keeper's refusal, such as when its capture is no longer in progress; the lease is
+    /// dropped, and the copy that named it is not recorded.
+    fn keep(&mut self, lease: Lease) -> Result<()>;
 }
 
 /// A weak handle of a lease's owner ([`Lease::downgrade`]).
@@ -231,6 +480,16 @@ impl Lender {
         unsafe { Lease::new(Arc::clone(&self.0), range) }
     }
 
+    /// A lease of `range`, page-locked host memory, which this lender's owner lends.
+    ///
+    /// # Safety
+    ///
+    /// As [`Lender::lease`], and the range is page-locked for as long ([`Lease::page_locked`]).
+    pub unsafe fn lease_page_locked(&self, range: DeviceRange) -> Lease {
+        // SAFETY: forwarded from the caller, whose release asks `idle` first.
+        unsafe { Lease::page_locked(Arc::clone(&self.0), range) }
+    }
+
     /// Whether no lease of this lender is held, once every lease dropped so far was returned: a
     /// captured graph returns its leases after its last replay completed, through the reclaimer
     /// ([`crate::reclaim`]), so this first waits for the releases queued there.
@@ -272,6 +531,19 @@ impl DeviceAllocation {
         // SAFETY: the allocation keeps its bytes mapped until it drops, which the shared handle
         // defers until the lease's last copy is gone.
         unsafe { Lease::new(Arc::clone(self), range) }
+    }
+}
+
+impl PinnedBuffer {
+    /// A lease of the whole buffer, page-locked host memory, which shares it: the buffer is freed
+    /// once its last handle and its last lease are gone.
+    pub fn lease(self: &Arc<Self>) -> Lease {
+        let range = DeviceRange::new(DevicePtr::from_address(self.address()), self.len());
+        // SAFETY: the buffer is page-locked from its allocation to its free, which runs in its
+        // drop, deferred by the shared handle until the lease's last copy is gone. Its slices
+        // are reached only through `as_slice`/`as_mut_slice`, whose contracts keep them out of
+        // pageable copies.
+        unsafe { Lease::page_locked(Arc::clone(self), range) }
     }
 }
 

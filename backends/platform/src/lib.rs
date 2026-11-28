@@ -37,13 +37,13 @@
 //! | One position of a stream | [`Point`], [`Observed`] | `cuEventDestroy` on drop |
 //!
 //! Device addresses are plain `u64` values (`CUdeviceptr`, unified with host
-//! pointers). Operations that read or write through an address are `unsafe`:
-//! the caller keeps the storage alive until the stream work completes. What
-//! a graph captures is kept alive by the graph itself: the owner of a range
-//! lends it as a [`Lease`], which the tensors and operands of `ops` carry and
-//! a capture keeps until its last replay ended (`memory::lease`).
-//! Releasing storage never synchronizes on the dropping thread; see
-//! [`reclaim`].
+//! pointers). Copies and fills name every range they touch by a [`Lease`]
+//! (`memory::copy`), and what they submit holds the leases until the device
+//! passed it ([`Issued`]). What a graph captures is kept alive by the graph
+//! itself: the owner of a range lends it as a [`Lease`], which the tensors and
+//! operands of `ops` carry and a capture keeps until its last replay ended
+//! (`memory::lease`). Releasing storage never synchronizes on the dropping
+//! thread; see [`reclaim`].
 
 mod context;
 pub mod cupti;
@@ -77,17 +77,19 @@ pub use kernel::tensormap::{Interleave, L2Promotion, OobFill, Swizzle, TensorMap
 pub use memory::allocation::{DeviceAllocation, HostRegistration, PeerMapping, PinnedBuffer};
 pub use memory::allocator::{Allocator, Buffer};
 pub use memory::copy::{
-    CopyBatch, Ends, Pitched, PitchedBatch, memcpy_async, memset_2d_d8, memset_2d_d32, memset_d8,
-    memset_d16, memset_d32,
+    CopyBatch, Pitched, PitchedBatch, Recording, copy, copy_from_host, copy_to_host, fill_rows_u8,
+    fill_rows_u32, fill_u8, fill_u16, fill_u32,
 };
-pub use memory::lease::{Lease, Lender, WeakLease};
+pub use memory::lease::{Behind, Issued, Keeper, Lease, Lender, Memory, WeakLease};
 pub use memory::pool::{Budget, PoolKind, VirtualPool};
 pub use memory::vmm::{
     HandleType, PhysicalAllocation, Protection, SegmentedMapping, ShareableHandle, created_bytes,
 };
 pub use nccl::{Communicator, DataType, MulticastWindow, UniqueId};
 pub use nvml::{Nvml, NvmlMemory};
-pub use stream::{CaptureStatus, Device, Event, EventFlags, Observed, Point, Stream, WaitValue};
+pub use stream::{
+    CaptureStatus, Device, Event, EventFlags, Observed, Point, Stream, WaitValue, Watch,
+};
 
 /// Lock `mutex`.
 ///

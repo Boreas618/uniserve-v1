@@ -34,7 +34,6 @@ use crate::memory::allocation::Storage;
 use crate::memory::context::StateField;
 use crate::package::PackageModel;
 use crate::package::media::HostMedia;
-use crate::runner::address;
 
 /// The `(operator, key)` of each kernel a profile run launched.
 type LaunchKeys = Vec<(Cow<'static, str>, String)>;
@@ -170,10 +169,8 @@ impl ContentState {
                 let bytes = usize::try_from(bytes)
                     .map_err(|_| Error::Resource("content staging buffer exceeds address space"))?;
                 let storage = Storage::linear(stream.device(), bytes)?;
-                // SAFETY: `marks_offset..marks_offset + tokens` lies within `storage`.
-                unsafe {
-                    platform::memset_d8(storage.address() + marks_offset, 0, tokens, stream)
-                }?;
+                let marks = storage.lease().slice(marks_offset, tokens as u64)?;
+                drop(platform::fill_u8(&marks, 0, stream)?);
                 Some(storage)
             }
             None => None,
@@ -250,39 +247,35 @@ impl ContentState {
         let (Some(stream), Some(_)) = (stream, &self.storage) else {
             return Ok(());
         };
-        let marks = address(&self.marks)?;
+        let marks = crate::runner::span(&self.marks, self.tokens as u64)?;
+        let mut issued = platform::Issued::new(stream);
         if self.marked {
-            // SAFETY: the marks lie inside `self.storage`, which outlives the stream's work.
-            unsafe { platform::memset_d8(marks, 0, self.tokens, stream) }?;
+            issued.join(platform::fill_u8(&marks, 0, stream)?)?;
         }
         self.marked = !batch.columns.vision.is_empty();
 
         for block in &batch.columns.vision {
-            self.encode_block(model, graphs, stream, block)
-                .map_err(|error| Error::Invalid(format!("batch {}: {error}", batch.id.0)))?;
-            // SAFETY: `encode_block` checked that the block's rows lie within the marks.
-            unsafe {
-                platform::memset_d8(
-                    marks + u64::from(block.token),
-                    1,
-                    block.rows as usize,
-                    stream,
-                )
-            }?;
+            issued.join(
+                self.encode_block(model, graphs, stream, block)
+                    .map_err(|error| Error::Invalid(format!("batch {}: {error}", batch.id.0)))?,
+            )?;
+            // `encode_block` checked that the block's rows lie within the marks.
+            let rows = marks.slice(u64::from(block.token), u64::from(block.rows))?;
+            issued.join(platform::fill_u8(&rows, 1, stream)?)?;
         }
         Ok(())
     }
 
     /// Encodes `block`'s image into the staging's rows of the block (see [`ContentState::encode`]):
     /// a whole block straight into them, a partial one into the spill, whose rows of the block
-    /// are then copied there on `stream`.
+    /// are then copied there on `stream`; returns those copies.
     fn encode_block(
         &self,
         model: &PackageModel,
         graphs: &crate::runner::graphs::Graphs,
         stream: &Stream,
         block: &VisionRows,
-    ) -> Result<()> {
+    ) -> Result<platform::Issued> {
         let (token, rows) = (block.token as usize, block.rows as usize);
         let (skip, encoded) = (block.skip as usize, block.encoded as usize);
         if rows == 0 || token + rows > self.tokens || skip + rows > encoded || encoded > self.tokens
@@ -324,21 +317,20 @@ impl ContentState {
             let _packages = ops::packages::enter(model.packages());
             model.encode_content(&payload, &views)
         })?;
+        let mut issued = platform::Issued::new(stream);
         if whole {
-            return Ok(());
+            return Ok(issued);
         }
 
-        // The block's rows of the spilled output, into the staging behind the encode.
+        // The block's rows of the spilled output, into the staging behind the encode that
+        // writes them.
         for ((_, row, tensor), spilled) in self.tensors.iter().zip(&self.spill) {
-            let from = address(&spilled.narrow(0, skip, rows)?)?;
-            let to = address(&tensor.narrow(0, token, rows)?)?;
-            let bytes = usize::try_from(*row * rows as u64)
-                .map_err(|_| Error::Resource("an image block's rows exceed the address space"))?;
-            // SAFETY: both ranges lie inside `self.storage`, which outlives the stream's work,
-            // and the copy is ordered behind the encode that writes its source.
-            unsafe { platform::memcpy_async(to, from, bytes, stream) }?;
+            let bytes = *row * rows as u64;
+            let from = crate::runner::span(&spilled.narrow(0, skip, rows)?, bytes)?;
+            let to = crate::runner::span(&tensor.narrow(0, token, rows)?, bytes)?;
+            issued.join(platform::copy(&to, &from, stream)?)?;
         }
-        Ok(())
+        Ok(issued)
     }
 
     /// Returns narrowed read-only views of all declared content fields and the `[tokens, 1]` mask.

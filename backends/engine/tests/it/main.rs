@@ -15,6 +15,17 @@ mod obligations;
 mod pixels_device;
 mod routed_device;
 
+/// A lease of the `bytes` of device memory at `address`, of an owner that keeps nothing.
+///
+/// # Safety
+///
+/// The calling test keeps the memory mapped until the copies over the lease completed.
+pub(crate) unsafe fn lease_at(address: u64, bytes: usize) -> platform::Lease {
+    let range = platform::DeviceRange::new(platform::DevicePtr::from_address(address), bytes);
+    // SAFETY: forwarded from the caller.
+    unsafe { platform::Lease::new(std::sync::Arc::new(()), range) }
+}
+
 /// The tests' helper executable as the program a device test's Storage Server runs its Transfer
 /// Server from: its `storage-server` command is the executable's own (`tests/helper`).
 fn helper() -> storage_server::Program {

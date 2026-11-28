@@ -214,7 +214,10 @@ impl Rank {
         let mut bytes = Vec::new();
         host.write_bytes(&mut bytes).unwrap();
         let allocation = Arc::new(DeviceAllocation::linear(self.id, bytes.len().max(1)).unwrap());
-        self.write(allocation.address(), &bytes);
+        self.write(
+            &allocation.lease().slice(0, bytes.len() as u64).unwrap(),
+            &bytes,
+        );
         // The tensor holds the allocation's lease, which keeps it for as long as the tensor.
         ops::retained(
             &allocation.lease(),
@@ -225,33 +228,24 @@ impl Rank {
         .unwrap()
     }
 
-    /// `bytes` written at the device address `address`, waited for.
-    fn write(&self, address: u64, bytes: &[u8]) {
-        // SAFETY: the destination holds `bytes.len()` bytes of this device, and the stream is
-        // waited for before the source goes.
-        unsafe {
-            platform::memcpy_async(address, bytes.as_ptr() as u64, bytes.len(), &self.stream)
-                .unwrap();
-        }
-        self.stream.synchronize().unwrap();
+    /// `bytes` written into the device memory `to` lends, waited for.
+    fn write(&self, to: &platform::Lease, bytes: &[u8]) {
+        platform::copy_from_host(to, bytes, &self.stream)
+            .unwrap()
+            .wait()
+            .unwrap();
     }
 
     /// The bytes of `operand`, once the stream has passed what wrote them.
     fn read(&self, operand: &Operand) -> Vec<u8> {
         let length = operand.byte_len().unwrap() as usize;
         let mut bytes = vec![0_u8; length];
-        // SAFETY: the source is the operand's bytes and the destination this vector, which
-        // outlives the synchronization.
-        unsafe {
-            platform::memcpy_async(
-                bytes.as_mut_ptr() as u64,
-                operand.ptr().address(),
-                length,
-                &self.stream,
-            )
+        let source = operand
+            .lease()
+            .unwrap()
+            .narrow(operand.ptr().address(), length as u64)
             .unwrap();
-        }
-        self.stream.synchronize().unwrap();
+        platform::copy_to_host(&mut bytes, &source, &self.stream).unwrap();
         bytes
     }
 
@@ -476,7 +470,14 @@ fn alltoall_rank(rank: u32, generation: Arc<Generation>, channel: Arc<Channel>) 
             }
         }
         if received > 0 {
-            device.write(views.combined.ptr().address(), &bf16_bytes(&combined));
+            let bytes = bf16_bytes(&combined);
+            let to = views
+                .combined
+                .lease()
+                .unwrap()
+                .narrow(views.combined.ptr().address(), bytes.len() as u64)
+                .unwrap();
+            device.write(&to, &bytes);
         }
         let combine = ExchangeArgs {
             state: Operand::unread(),

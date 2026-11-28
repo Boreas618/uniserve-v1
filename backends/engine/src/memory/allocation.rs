@@ -339,7 +339,8 @@ impl Storage {
         }
     }
 
-    /// A lease of the whole allocation, which shares the storage: its memory is unmapped and
+    /// A lease of the whole allocation, which shares the storage: device memory, or page-locked
+    /// host memory for host storage. Its memory is unmapped and
     /// freed only once the last handle and the last lease of it are gone, so a tensor over it, or
     /// a graph captured over such a tensor, keeps it (`platform::Lease`).
     ///
@@ -351,8 +352,14 @@ impl Storage {
         let range = DeviceRange::new(DevicePtr::from_address(self.address()), self.bytes());
         // SAFETY: a storage unmaps and frees its memory in its drop, which the shared handle
         // defers until the lease's last copy is gone; the segments released before are the
-        // index-addressed pages the documentation above excepts.
-        unsafe { Lease::new(Arc::clone(self), range) }
+        // index-addressed pages the documentation above excepts. Host storage is registered
+        // with the driver, page-locked, until the same drop.
+        unsafe {
+            match &self.kind {
+                Kind::HostMapped(_) => Lease::page_locked(Arc::clone(self), range),
+                _ => Lease::new(Arc::clone(self), range),
+            }
+        }
     }
 
     /// The length of the allocation in bytes.

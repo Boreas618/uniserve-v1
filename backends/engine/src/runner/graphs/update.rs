@@ -1407,10 +1407,10 @@ pub(super) fn served<'a>(
 /// A copy starts at the first aligned offset after the one before it ends (`ops::input`), so the
 /// copies of another forward of no more copies and no more bytes in all end within this, however
 /// their sizes fall against the alignment.
-pub(crate) fn input_bound(copies: &[(u64, u64, u64)]) -> u64 {
+pub(crate) fn input_bound(copies: &[ops::InputCopy]) -> u64 {
     copies
         .iter()
-        .map(|(_, _, bytes)| bytes + (ALIGNMENT - 1))
+        .map(|copy| copy.bytes() + (ALIGNMENT - 1))
         .sum()
 }
 

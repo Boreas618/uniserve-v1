@@ -88,7 +88,7 @@ pub mod step;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use platform::Stream;
+use platform::{Issued, Lease, Stream};
 use tensor::Tensor;
 
 pub use step::StepRunner;
@@ -110,26 +110,45 @@ pub use self::graphs::Forward;
 /// and an overlapping batch's lander thread so the device worker thread never blocks on
 /// `cuEventSynchronize` and never drains a later pipelined batch's copy events.
 pub struct CopyWait {
-    event: platform::Event,
+    /// The copies behind their point until a wait observed it.
+    copies: std::sync::Mutex<Option<platform::Behind>>,
     done: AtomicBool,
 }
 
 impl CopyWait {
-    /// Creates a new wait handle around a recorded CUDA `event`.
-    pub fn new(event: platform::Event) -> Self {
+    /// A wait for `copies`, issued copies behind the point recorded after them.
+    pub fn new(copies: platform::Behind) -> Self {
         Self {
-            event,
+            copies: std::sync::Mutex::new(Some(copies)),
             done: AtomicBool::new(false),
         }
     }
 
-    /// Blocks until the recorded event completes on the device, returning immediately if an
-    /// earlier caller already observed completion.
+    /// Blocks until the device passed the copies, returning immediately if an earlier caller
+    /// already observed it; the copies' leases return then.
+    ///
+    /// # Errors
+    ///
+    /// A device fault reported for the copies, to the caller that observed it and to every
+    /// later one.
     pub fn wait(&self) -> Result<()> {
         if self.done.load(Ordering::Acquire) {
             return Ok(());
         }
-        self.event.synchronize()?;
+        // The lock is held across the wait, so a second caller returns only once the copies
+        // were observed.
+        let mut copies = service::lock(&self.copies);
+        if self.done.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        match copies.take() {
+            Some(pending) => pending.wait()?,
+            None => {
+                return Err(crate::error::Error::State(
+                    "the wait for a batch's copies failed before",
+                ));
+            }
+        }
         self.done.store(true, Ordering::Release);
         Ok(())
     }
@@ -634,8 +653,9 @@ impl Forward for HostForward {
     }
 }
 
-/// A copy of device bytes: from an address, to an address, and how many bytes.
-pub(crate) type DeviceCopy = (u64, u64, u64);
+/// A copy of device bytes: the lease of its source, then of its destination, each of exactly
+/// the bytes copied.
+pub(crate) type DeviceCopy = (Lease, Lease);
 
 /// A call's output before anything is known of it: performed, with no token and the default
 /// state.
@@ -662,30 +682,33 @@ pub(crate) fn refused(message: String) -> CallOutput {
     }
 }
 
-/// The address of `tensor`'s first element: a device address, or for a meta tensor the address
-/// it was made at, which nothing reads.
-pub(crate) fn address(tensor: &Tensor) -> Result<u64> {
-    Ok(ops::operand(tensor)?.ptr().address())
+/// The lease of the first `bytes` bytes of `tensor`'s memory, which a copy of them names.
+///
+/// # Errors
+///
+/// A meta tensor or one over memory no owner lent, or bytes past its lease.
+pub(crate) fn span(tensor: &Tensor, bytes: u64) -> Result<Lease> {
+    let operand = ops::operand(tensor)?;
+    let address = operand.ptr().address();
+    let lease = operand.lease().ok_or_else(|| {
+        crate::error::Error::Invariant(format!(
+            "a copy names the tensor at {address:#x}, over memory no owner lent"
+        ))
+    })?;
+    Ok(lease.narrow(address, bytes)?)
 }
 
-/// Issues `copies` on `stream`, behind the work issued on it before; with no stream, for a
-/// runner whose memory holds no device, nothing is issued.
-///
-/// # Safety
-///
-/// Every range lies in device memory its owner keeps mapped until the stream has passed the
-/// copies, and nothing but these copies writes the destinations meanwhile.
-pub(crate) unsafe fn issue(copies: &[DeviceCopy], stream: Option<&Stream>) -> Result<()> {
+/// Issues `copies` on `stream`, behind the work issued on it before, and returns them holding
+/// their leases until the device passed them; with no stream, for a runner whose memory holds
+/// no device, nothing is issued. Nothing but these copies writes the destinations meanwhile.
+pub(crate) fn issue(copies: &[DeviceCopy], stream: Option<&Stream>) -> Result<Option<Issued>> {
     let Some(stream) = stream else {
-        return Ok(());
+        return Ok(None);
     };
 
-    for &(from, to, bytes) in copies {
-        let bytes = usize::try_from(bytes)
-            .map_err(|_| crate::error::Error::Resource("a copy exceeds the address space"))?;
-
-        // SAFETY: forwarded from the caller.
-        unsafe { platform::memcpy_async(to, from, bytes, stream) }?;
+    let mut issued = Issued::new(stream);
+    for (from, to) in copies {
+        issued.join(platform::copy(to, from, stream)?)?;
     }
-    Ok(())
+    Ok(Some(issued))
 }
