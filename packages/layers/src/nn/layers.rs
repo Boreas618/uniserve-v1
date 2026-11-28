@@ -8,6 +8,7 @@ use evoserve::compute::collective;
 use evoserve::context::{Context, Slice};
 use evoserve::kernel::call;
 use evoserve::mesh::{Axis, DeviceMesh, Parallel, Projection, Split};
+use evoserve::primitives::Unary;
 use evoserve::tensor::{DType, Tensor};
 
 use super::quantized::{Share, Weight};
@@ -188,6 +189,26 @@ impl Linear {
         })
     }
 
+    /// A linear map without bias from `input` features to `output` features whose dense weight
+    /// the checkpoint stores transposed at `position` (the tensor itself, `[input, output]`),
+    /// its output features split by `parallel`.
+    ///
+    /// # Errors
+    ///
+    /// A split of the contraction (`Parallel::Row`, a [`RowLinear`]'s), or the load's.
+    pub fn transposed(
+        position: Weights<'_>,
+        input: usize,
+        output: usize,
+        parallel: Parallel,
+    ) -> Result<Self> {
+        let share = Share::of(whole_rows(parallel)?, (output, input));
+        Ok(Self {
+            parts: vec![Weight::transposed(&position, &share)?],
+            bias: None,
+        })
+    }
+
     /// A linear map with bias from `input` features to `output` features at `weights`.
     ///
     /// # Errors
@@ -308,6 +329,21 @@ impl Linear {
         }
     }
 
+    /// `x · weightᵀ` in `dtype` (an FP32 output keeps the product's FP32 accumulation).
+    ///
+    /// # Errors
+    ///
+    /// A map of several parts or of an encoded weight, whose products write their activations'
+    /// type, or the product's.
+    pub fn forward_as(&self, x: &Tensor, dtype: DType) -> Result<Tensor> {
+        match self.parts.as_slice() {
+            [weight] if self.bias.is_none() => weight.forward_as(x, None, dtype),
+            _ => Err(evoserve::Error::new(
+                "a typed output is computed by a map of one weight without bias alone",
+            )),
+        }
+    }
+
     /// Output features on this rank.
     pub fn features(&self) -> usize {
         self.parts.iter().map(Weight::features).sum()
@@ -355,6 +391,22 @@ impl RowLinear {
         let share = Share::of(Parallel::Row(split), (output, input));
         Ok(Self {
             weight: Weight::load(&weights, quantization, &share)?,
+            over: (split.parts > 1).then_some(Axis::Tensor),
+        })
+    }
+
+    /// The map whose dense weight the checkpoint stores transposed at `position` (the tensor
+    /// itself, `[input, output]`), from `input` features to `output` features, its contraction
+    /// split by `split` over the tensor axis.
+    pub fn transposed(
+        position: Weights<'_>,
+        input: usize,
+        output: usize,
+        split: Split,
+    ) -> Result<Self> {
+        let share = Share::of(Parallel::Row(split), (output, input));
+        Ok(Self {
+            weight: Weight::transposed(&position, &share)?,
             over: (split.parts > 1).then_some(Axis::Tensor),
         })
     }
@@ -737,6 +789,66 @@ impl Attention {
         })
     }
 
+    /// Attention whose query, key and value projections the checkpoint stores as one fused
+    /// matrix (`[queries | keys | values]` rows, as Ergo's `wqkv`) at `projections.0` and whose
+    /// output projection is at `projections.1`, with its per-head norms at `q_norm` and `k_norm`
+    /// in FP32, over `hidden` features with full head layout `heads`, sharded by `parallel`:
+    /// each rank reads its heads' rows of each part of the fused matrix.
+    pub fn fused(
+        weights: Weights<'_>,
+        projections: (&str, &str),
+        quantization: &Quantization,
+        hidden: usize,
+        heads: Heads,
+        parallel: Parallel,
+        eps: f32,
+    ) -> Result<Self> {
+        let tensor_split = match parallel {
+            Parallel::Column(split) | Parallel::Row(split) => split,
+            Parallel::None => Split::WHOLE,
+        };
+        let query_width = heads.heads * heads.head_dim;
+        let kv_width = heads.kv_heads * heads.head_dim;
+        let local = heads.split(tensor_split)?;
+
+        // Each rank's block of every part's rows: its query heads' rows, then its key/value
+        // heads' rows of the keys' and the values' parts.
+        let query = tensor_split.range(query_width);
+        let keys = tensor_split.range(kv_width);
+        let part = |start: usize, rows: &Range<usize>| start + rows.start..start + rows.end;
+        let fused = weights.at(projections.0);
+        let project = |rows: Range<usize>| -> Result<Linear> {
+            Linear::concat(
+                quantization,
+                hidden,
+                &[(fused.clone(), std::slice::from_ref(&rows))],
+            )
+        };
+        let norm =
+            |name: &str| RmsNorm::new(weights.at(name).with_dtype(DType::F32), heads.head_dim, eps);
+
+        Ok(Self {
+            query: project(query)?,
+            key: project(part(query_width, &keys))?,
+            value: project(part(query_width + kv_width, &keys))?,
+            output: RowLinear::new(
+                weights.at(projections.1),
+                quantization,
+                query_width,
+                hidden,
+                tensor_split,
+            )?,
+            query_norm: norm("q_norm")?,
+            key_norm: norm("k_norm")?,
+            heads: local,
+            scale: 1.0 / (heads.head_dim as f32).sqrt(),
+            sequence: Split::WHOLE,
+            projection: Projection::Gather,
+            rotation: Rotation::default(),
+            window: 0,
+        })
+    }
+
     /// Ulysses sequence-parallel attention over `hidden` features with full head layout `heads`.
     pub fn sequence(
         weights: Weights<'_>,
@@ -774,6 +886,14 @@ impl Attention {
             rotation: Rotation::default(),
             window: 0,
         })
+    }
+
+    /// This layer's attention logits multiplied by `factor` beside `1 / sqrt(head_dim)` (a
+    /// global layer's `global_attention_scale`).
+    #[must_use]
+    pub fn scaled(mut self, factor: f32) -> Self {
+        self.scale *= factor;
+        self
     }
 
     /// This layer encoding positions by `rotation` ([`Rotation::Halves`] unless stated).
@@ -1038,12 +1158,64 @@ impl Mlp {
     }
 }
 
+/// A feed-forward network without a gate: `down(act(up(x)))`, its intermediate features split
+/// over the tensor axis (`up` by its output features, `down` by its contraction). The
+/// activation is `relu(x)²` (Ergo's, Nemotron's), evaluated in FP32 and rounded once into the
+/// activations' type.
+pub struct UngatedMlp {
+    up: Linear,
+    down: RowLinear,
+}
+
+impl UngatedMlp {
+    /// The network of the projections `up` (column-split) and `down` (contraction-split), which
+    /// a model reads in whatever arrangement its checkpoint stores them.
+    pub fn new((up, down): (Linear, RowLinear)) -> Self {
+        Self { up, down }
+    }
+
+    /// The network's two projections read from their modules `up` and `down`, stored as
+    /// projections (`[output, input]`).
+    pub fn of_modules(
+        (up, down): (Weights<'_>, Weights<'_>),
+        quantization: &Quantization,
+        (hidden, intermediate): (usize, usize),
+        parallel: Parallel,
+    ) -> Result<Self> {
+        let split = match parallel {
+            Parallel::Column(split) | Parallel::Row(split) => split,
+            Parallel::None => Split::WHOLE,
+        };
+        Ok(Self::new((
+            Linear::new(
+                up,
+                quantization,
+                hidden,
+                intermediate,
+                Parallel::Column(split),
+            )?,
+            RowLinear::new(down, quantization, intermediate, hidden, split)?,
+        )))
+    }
+
+    /// This rank's addend of `down(relu(up(x))²)`, a sum over the tensor axis.
+    pub fn forward(&self, x: &Tensor) -> Result<Partial> {
+        let up = self.up.forward(x)?;
+        let activated = up.unary(Unary::Relu)?.unary(Unary::Sqr)?;
+        drop(up);
+        self.down.forward(&activated)
+    }
+}
+
 /// Language model head projecting `[rows, hidden]` to FP32 `[rows, vocabulary]` logits.
 pub struct Head {
     projection: Linear,
     vocabulary: usize,
     rank: usize,
     ranks: usize,
+    /// The element type the projection writes before its FP32 logits: the activations' type
+    /// unless the model states FP32 ([`Head::fp32`]).
+    product: Option<DType>,
 }
 
 impl Head {
@@ -1081,7 +1253,17 @@ impl Head {
             vocabulary,
             rank,
             ranks,
+            product: None,
         })
+    }
+
+    /// This head computing its logits in FP32 from its activations' type: the product
+    /// accumulates in FP32 and writes FP32, never rounding a logit to the activations' type (a
+    /// model whose reference serves FP32 logits from a BF16 product, as Ergo's).
+    #[must_use]
+    pub fn fp32(mut self) -> Self {
+        self.product = Some(DType::F32);
+        self
     }
 
     /// Pure-greedy distributed argmax over TP-sharded logits for gathered `rows`: each rank
@@ -1153,7 +1335,10 @@ impl Head {
 
     pub fn project(&self, hidden: &Tensor) -> Result<Tensor> {
         let rows = hidden.len();
-        let projected = self.projection.forward(hidden)?;
+        let projected = match self.product {
+            None => self.projection.forward(hidden)?,
+            Some(dtype) => self.projection.forward_as(hidden, dtype)?,
+        };
 
         let shards = match self.ranks {
             1 => projected,
