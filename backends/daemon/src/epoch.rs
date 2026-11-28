@@ -689,6 +689,16 @@ mod tests {
         };
         assert_eq!(change(&drafting(2), &drafting(4)), Change::Generation);
         assert_eq!(change(&drafting(2), &base), Change::Generation);
+        // A drafter released as a checkpoint of its own is loaded beside the serving weights as
+        // the drafts' drafter is: another one is a generation as well.
+        let separate = |directory: &str| {
+            let mut config = drafting(2).config;
+            config.speculative_config.model_dir = Some(directory.into());
+            Epoch::of(config).expect("the configuration resolves")
+        };
+        assert_eq!(change(&drafting(2), &separate("/a")), Change::Generation);
+        assert_eq!(change(&separate("/a"), &separate("/b")), Change::Generation);
+        assert!(!drafting(2).engine.requires_epoch(&separate("/a").engine));
         // Switched on, the capability needs the storage a new epoch lays out.
         let mut uncached = Config::default();
         uncached.kv_cache_config.prefix_caching = false;

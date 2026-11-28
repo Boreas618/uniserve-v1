@@ -160,9 +160,18 @@ pub struct GraphOptions {
     /// (`crate::process::binding`); the runner reads its buckets' strides alone.
     pub drafts: u32,
     /// The rule by which the deployment's model accepts its drafts
-    /// (`speculative_config.rejection_sample_method` and `synthetic_acceptance_length`), which
+    /// (`speculative_config.rejection_sample_method`, `draft_sample_method` and
+    /// `synthetic_acceptance_length`), which
     /// the model reads when the process opens it; the runner reads none of it.
-    pub rejection_sampling: (proto::config::RejectionSampleMethod, Option<f32>),
+    pub rejection_sampling: (
+        proto::config::RejectionSampleMethod,
+        proto::config::DraftSampleMethod,
+        Option<f32>,
+    ),
+    /// The directory of the drafter released as a checkpoint of its own
+    /// (`speculative_config.model_dir`), which the process opens the model's checkpoint with as
+    /// its `drafter` component; the runner reads none of it.
+    pub drafter: Option<std::path::PathBuf>,
     /// The deployment's root package whose module's model the runner computes with; `None`
     /// for the engine's own family.
     pub package: Option<proto::config::Package>,

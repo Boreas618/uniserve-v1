@@ -441,7 +441,9 @@ impl Leader {
             leader.replicas.push(replica);
         }
 
-        let deployment = crate::epoch::Epoch::of(config.clone())?;
+        // The epoch's record names the drafter's directory, as its engines opened it.
+        let mut deployment = crate::epoch::Epoch::of(config.clone())?;
+        checkpoints.resolve_drafter(&mut deployment.engine);
         leader.updates.install(epoch, &deployment);
         if let Some((engine, interface)) = leader
             .replicas()

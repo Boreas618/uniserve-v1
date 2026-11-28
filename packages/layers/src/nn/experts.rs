@@ -21,7 +21,7 @@ use evoserve::{Error, Result};
 use super::moe::Held;
 use crate::ops::{
     DequantFusedMoe, DequantFusedMoeArgs, DynamicScale, DynamicScaleArgs, FusedMoe, FusedMoeArgs,
-    NVFP4_BLOCK, Nvfp4FusedMoe, Nvfp4FusedMoeArgs,
+    MX_BLOCK, Mxfp4FusedMoe, Mxfp4FusedMoeArgs, NVFP4_BLOCK, Nvfp4FusedMoe, Nvfp4FusedMoeArgs,
 };
 use crate::quantization::{Quantization, Scheme};
 
@@ -53,6 +53,11 @@ pub enum Stacks {
         down: Encoded,
         block: (usize, usize),
     },
+    /// MXFP4 stacks (E2M1 codes under UE8M0 block scales of 32) with MXFP8-encoded activations
+    /// ([`Mxfp4FusedMoe`]); `up` holds a gated activation's up rows then gate rows, a non-gated
+    /// one's rows alone. Their `scale` fields are unbound: the block scales are the whole
+    /// scaling.
+    Mxfp4 { up: Encoded, down: Encoded },
 }
 
 /// What a routed product reads beside the stacks: each row's routes, the leading rows that
@@ -65,6 +70,10 @@ pub struct Routes<'a> {
     pub experts: usize,
     pub first: usize,
     pub activation: usize,
+    /// Each held expert's RMSNorm weight of its routes' outputs (`[held, hidden]` F32) and the
+    /// norm's epsilon, for a block whose experts normalize their outputs before the weighted
+    /// sum; unbound for a block that does not.
+    pub norm: (&'a Tensor, f32),
 }
 
 impl Stacks {
@@ -73,6 +82,7 @@ impl Stacks {
         match self {
             Self::Dense { up_gate, .. } => up_gate,
             Self::Nvfp4 { up_gate, .. } | Self::Dequant { up_gate, .. } => &up_gate.values,
+            Self::Mxfp4 { up, .. } => &up.values,
         }
     }
 
@@ -86,9 +96,32 @@ impl Stacks {
             experts,
             first,
             activation,
+            norm: (norm, eps),
         } = routes;
 
+        // Only the MXFP4 products normalize each route before the weighted sum.
+        if norm.is_bound() && !matches!(self, Self::Mxfp4 { .. }) {
+            return Err(Error::new(
+                "a per-expert output norm is computed by the MXFP4 routed products alone",
+            ));
+        }
         match self {
+            Self::Mxfp4 { up, down } => call::<Mxfp4FusedMoe>(Mxfp4FusedMoeArgs {
+                hidden,
+                up: &up.values,
+                up_scales: &up.scales,
+                down: &down.values,
+                down_scales: &down.scales,
+                ids,
+                weights,
+                live,
+                norm,
+                eps,
+                experts,
+                first,
+                activation,
+                out,
+            }),
             Self::Dense { up_gate, down } => call::<FusedMoe>(FusedMoeArgs {
                 hidden,
                 up_gate,
@@ -293,6 +326,121 @@ impl Held {
                 experts.path()
             ))),
         }
+    }
+}
+
+/// The runs of one axis a read selects.
+type Run<'r> = (usize, &'r [Range<usize>]);
+
+/// The names a checkpoint stores a block's stacked MXFP4 experts under, beside the block's
+/// module: one tensor a projection, `[experts, rows, columns / 2]` U8 E2M1 codes, and its UE8M0
+/// block scales `[experts, rows, columns / 32]` U8 (Ergo's `up_proj` and `up_proj_scale`).
+#[derive(Clone, Copy, Debug)]
+pub struct StackedNames {
+    /// The first product's codes and scales: a gated activation's up rows then gate rows, or a
+    /// non-gated one's rows.
+    pub up: (&'static str, &'static str),
+    /// The second product's codes and scales.
+    pub down: (&'static str, &'static str),
+}
+
+impl Held {
+    /// The held experts' MXFP4 stacks from a checkpoint that stores each projection of a block's
+    /// experts as one stacked tensor at `block` (`names`), the first product's rows for
+    /// `activation`: of each expert in slot order its rows of `columns` of the width, and the
+    /// same columns of its down projection's contraction, in the layouts the products read
+    /// ([`Mxfp4FusedMoe`]).
+    ///
+    /// # Errors
+    ///
+    /// A share of each expert's width that is not whole scale blocks, or a load's.
+    pub fn stacked_mxfp4(
+        &self,
+        block: &Weights<'_>,
+        names: StackedNames,
+        (hidden, width): (usize, usize),
+        columns: &Range<usize>,
+        activation: usize,
+    ) -> Result<Stacks> {
+        if !columns.start.is_multiple_of(MX_BLOCK) || !columns.len().is_multiple_of(MX_BLOCK) {
+            return Err(Error::new(format!(
+                "the experts at `{}`: columns {columns:?} of each expert are no whole blocks of \
+                 {MX_BLOCK}",
+                block.path()
+            )));
+        }
+        let gated = crate::ops::activation::gated(activation);
+        let halves = if gated { 2 } else { 1 };
+
+        // The first product: each expert's rows of the share (in each half of a gated stack),
+        // whole along the hidden contraction; the second: each expert's columns of the share
+        // along its contraction.
+        let up_rows: Vec<Range<usize>> = (0..halves)
+            .map(|half| half * width + columns.start..half * width + columns.end)
+            .collect();
+        let up = |leaf: &str, per: usize, layout: Layout| -> Result<Tensor> {
+            let field = block.at(leaf).with_dtype(DType::U8).layout(layout);
+            let shape = [self.experts.len(), halves * columns.len(), hidden / per];
+            self.stacked(&field, (1, &up_rows), &shape)
+        };
+        let down = |leaf: &str, per: usize, layout: Layout| -> Result<Tensor> {
+            let field = block.at(leaf).with_dtype(DType::U8).layout(layout);
+            let share = columns.start / per..columns.end / per;
+            let shape = [self.experts.len(), hidden, share.len()];
+            self.stacked(&field, (2, std::slice::from_ref(&share)), &shape)
+        };
+
+        Ok(Stacks::Mxfp4 {
+            up: Encoded {
+                values: up(names.up.0, 2, Mxfp4FusedMoe::up(activation))?,
+                scales: up(names.up.1, MX_BLOCK, Mxfp4FusedMoe::up_scales(activation))?,
+                scale: Tensor::unbound(),
+            },
+            down: Encoded {
+                values: down(names.down.0, 2, Mxfp4FusedMoe::DOWN)?,
+                scales: down(names.down.1, MX_BLOCK, Mxfp4FusedMoe::DOWN_SCALES)?,
+                scale: Tensor::unbound(),
+            },
+        })
+    }
+
+    /// Each held expert's row of the per-expert table `field` (`[experts, width]`, such as each
+    /// expert's output norm weight), in slot order: `[held, width]`.
+    ///
+    /// # Errors
+    ///
+    /// The load's.
+    pub fn rows(&self, field: &Weights<'_>, width: usize) -> Result<Tensor> {
+        let whole = 0..width;
+        self.stacked(
+            field,
+            (1, std::slice::from_ref(&whole)),
+            &[self.experts.len(), width],
+        )
+    }
+
+    /// The held experts' entries of the stacked tensor `field`, in slot order, each its `runs`
+    /// along `axis`, concatenated into `shape`.
+    fn stacked(
+        &self,
+        field: &Weights<'_>,
+        (axis, runs): Run<'_>,
+        shape: &[usize],
+    ) -> Result<Tensor> {
+        let experts: Vec<Range<usize>> = self
+            .experts
+            .iter()
+            .map(|&expert| expert..expert + 1)
+            .collect();
+        let selections: Vec<[Run<'_>; 2]> = experts
+            .iter()
+            .map(|expert| [(0, std::slice::from_ref(expert)), (axis, runs)])
+            .collect();
+        let parts: Vec<(Weights<'_>, Selection<'_>)> = selections
+            .iter()
+            .map(|selection| (field.clone(), &selection[..]))
+            .collect();
+        Weights::concat(shape, &parts)
     }
 }
 

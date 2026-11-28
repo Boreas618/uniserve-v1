@@ -7,9 +7,9 @@
 //! tokenizer's special tokens), and calls it for every chat request of the architecture:
 //!
 //! ```text
-//! request body ──(protocol)──▶ Messages ──render──▶ Prompt { text, inputs, reasoning }
-//!                                                     │ the base tokenizes `text`, keys each
-//!                                                     │ input by its bytes, and before the
+//! request body ──(protocol)──▶ Messages ──render──▶ Prompt { pieces, inputs, reasoning }
+//!                                                     │ the base tokenizes each piece, keys
+//!                                                     │ each input by its bytes, and before the
 //!                                                     │ input's function runs decodes its
 //!                                                     │ container (an image's frame) through
 //!                                                     ▼ its media backend
@@ -19,6 +19,10 @@
 //!                                                     ▼
 //! message JSON ◀──parse── Completion { text, finished, reasoning, tools }
 //! ```
+//!
+//! The completion's text keeps the special tokens the processor parses as delimiters
+//! ([`Processor::delimiters`]), such as Ergo's control pieces, whether or not the request skips
+//! special tokens; every other special token is decoded as the request asks.
 //!
 //! A media model's processor lowers a media generation request ([`Processor::process`]): the base
 //! parses the client's request into a [`Video`], its references' containers fetched, and the
@@ -61,7 +65,7 @@ pub trait Processor: Sized + 'static {
     /// Files the processor cannot read as its model's.
     fn open(checkpoint: &Checkpoint) -> Result<Self>;
 
-    /// Lowers a conversation into the model's prompt: its text, with a placeholder where each
+    /// Lowers a conversation into the model's prompt: its pieces, with a placeholder where each
     /// content input stands, the inputs, and the region the completion begins in.
     ///
     /// # Errors
@@ -78,6 +82,21 @@ pub trait Processor: Sized + 'static {
     ///
     /// Text that breaks the format the model writes in, such as a malformed tool call.
     fn parse(&self, completion: &Completion) -> Result<Vec<u8>>;
+
+    /// The tokens of the model's vocabulary that delimit what [`Processor::parse`] reads: the
+    /// texts its reasoning and tool-call delimiters are written with.
+    ///
+    /// The base decodes the completion it hands `parse` keeping each of these that is a special
+    /// token of the checkpoint's tokenizer, also when the request skips special tokens
+    /// (`skip_special_tokens`), and dropping every other special token as the request asks; the
+    /// parse consumes the delimiters, so the message never states them. A token that is no
+    /// special token of the tokenizer decodes as text whatever the request asks, and a text that
+    /// is not one token of the vocabulary is no delimiter the base can keep. The base asks once
+    /// per opened processor generation. The default declares none, for a model whose parse reads
+    /// no special token.
+    fn delimiters(&self) -> Vec<String> {
+        Vec::new()
+    }
 
     // NAME-PENDING: `mux`, `Decoded`, `Muxing`.
     /// How the base writes what a media model's decoders generated for one request into its
@@ -258,13 +277,31 @@ impl Messages {
 /// A conversation lowered into the model's prompt.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Prompt {
-    /// The text the base tokenizes, with each input's placeholder where the input stands.
-    pub text: String,
-    /// The content inputs, in the order their placeholders stand in [`Self::text`].
+    /// The prompt in order, as pieces the base tokenizes each on its own and joins: no token
+    /// spans two pieces. A processor that renders a template states its text as one
+    /// [`Piece::Markup`]; one whose protocol frames ordinary text with special tokens states each
+    /// text and each token as a piece of its own, so a text a client wrote never becomes a
+    /// special token.
+    pub pieces: Vec<Piece>,
+    /// The content inputs, in the order their placeholders stand in [`Self::pieces`].
     pub inputs: Vec<Input>,
     /// Whether the completion begins inside the message's reasoning: the prompt ends opening
     /// it, as a template that lets the model think writes its reasoning's opening delimiter.
     pub reasoning: bool,
+}
+
+/// One piece of a [`Prompt`], which the base tokenizes with the checkpoint's tokenizer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Piece {
+    /// Text as a chat template renders it: the text of each special token of the tokenizer in it
+    /// is that token, and each input's placeholder in it stands where the input stands.
+    Markup(String),
+    /// Ordinary text, tokenized without matching special tokens: the text of a special token in
+    /// it is text, as any other, and no input's placeholder stands in it.
+    Text(String),
+    /// One special token of the tokenizer, named by its text, which the base appends by its
+    /// identifier. A prompt naming a text that is no special token of the tokenizer is refused.
+    Special(String),
 }
 
 /// One content input of a prompt: its bytes as the client sent them, and the model function
@@ -284,8 +321,8 @@ pub struct Input {
     pub mime: String,
     /// The container as the client sent it (a PNG, JPEG or WebP image).
     pub bytes: Vec<u8>,
-    /// The text of [`Prompt::text`] that stands where the input's rows stand: the next
-    /// occurrence of it after the previous input's.
+    /// The text of a [`Piece::Markup`] of the prompt that stands where the input's rows stand:
+    /// the next occurrence of it after the previous input's.
     pub placeholder: String,
     /// The context rows the input takes in the prompt, one cache position each: what the
     /// model's function writes of it, sized by the processor from the probed dimensions.
@@ -397,6 +434,9 @@ pub trait Processing {
     /// `Processor::parse` of the opened processor.
     fn parse(&self, processor: &dyn Any, completion: &Completion) -> Result<Vec<u8>>;
 
+    /// `Processor::delimiters` of the opened processor.
+    fn delimiters(&self, processor: &dyn Any) -> Result<Vec<String>>;
+
     /// `Processor::mux` of the opened processor.
     fn mux(&self, processor: &dyn Any, decoded: &Decoded) -> Result<Muxing>;
 
@@ -425,8 +465,10 @@ impl Interface for dyn Processing {
         "process",
         "capabilities",
         "dummy_requests",
+        "delimiters",
     ];
     const ACCESS: &'static [interface::Access] = &[
+        interface::Access::Read,
         interface::Access::Read,
         interface::Access::Read,
         interface::Access::Read,
@@ -488,6 +530,14 @@ impl Interface for dyn Processing {
                 output(&processing.dummy_requests(opened(processor), &served)?)
             }
 
+            // delimiters(processor) -> the delimiter tokens `parse` reads. A module built before
+            // the method answers this ordinal with `unknown`, which the base reads as none.
+            7 => {
+                let (processor, ()): (u64, ()) = abi::decode(input)?;
+
+                output(&processing.delimiters(opened(processor))?)
+            }
+
             other => Err(unknown(Self::NAME, other)),
         }
     }
@@ -537,6 +587,10 @@ impl<P: Processor> Processing for Typed<P> {
         Self::processor(processor)?.parse(completion)
     }
 
+    fn delimiters(&self, processor: &dyn Any) -> Result<Vec<String>> {
+        Ok(Self::processor(processor)?.delimiters())
+    }
+
     fn mux(&self, processor: &dyn Any, decoded: &Decoded) -> Result<Muxing> {
         Self::processor(processor)?.mux(decoded)
     }
@@ -577,7 +631,11 @@ mod tests {
                 return Err(Refusal::of("messages", "no conversation"));
             }
             Ok(Prompt {
-                text: "<image>What is it?".to_owned(),
+                pieces: vec![
+                    Piece::Markup("<image>What is it?".to_owned()),
+                    Piece::Text("<image>".to_owned()),
+                    Piece::Special("<end>".to_owned()),
+                ],
                 inputs: vec![Input {
                     function: "encode".to_owned(),
                     mime: "image/png".to_owned(),
@@ -612,14 +670,22 @@ mod tests {
             .unwrap()
     }
 
-    /// The base receives each content input as the processor stated it: the container's bytes
-    /// as the client sent them, the rows it takes and the positions the text after it skips;
-    /// and a refusal names the field at fault.
+    /// The base receives the prompt's pieces and each content input as the processor stated
+    /// them: each piece of its kind, and the container's bytes as the client sent them, the rows
+    /// it takes and the positions the text after it skips; and a refusal names the field at
+    /// fault.
     #[test]
     fn a_rendered_prompt_reaches_the_base_as_the_processor_states_it() {
         let png = b"\x89PNG\r\n\x1a\n";
         let prompt = rendered(png).expect("a prompt");
-        assert_eq!(prompt.text, "<image>What is it?");
+        assert_eq!(
+            prompt.pieces,
+            [
+                Piece::Markup("<image>What is it?".to_owned()),
+                Piece::Text("<image>".to_owned()),
+                Piece::Special("<end>".to_owned()),
+            ]
+        );
         let [input] = &prompt.inputs[..] else {
             panic!("one input, not {:?}", prompt.inputs);
         };
