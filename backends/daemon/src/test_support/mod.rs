@@ -190,6 +190,26 @@ impl Supervision {
     }
 }
 
+/// A client of a parked engine of epoch `epoch` and the engine's end of its request link, over
+/// which a test states what the engine does, as a promoted target states `Serving` there.
+pub(crate) fn parked_client(epoch: u64) -> (EngineClient, Connection) {
+    let (daemon, engine) = UnixStream::pair().expect("a socket pair");
+    let reader = Connection::new(daemon).expect("the daemon's end of the request link");
+    let writer = reader.writer().expect("a write half of the request link");
+    let client = EngineClient::new(
+        reader,
+        writer,
+        epoch,
+        engine_info(),
+        EngineState::Parked,
+        Box::new(|_| {}),
+        unsupervised(1),
+    )
+    .expect("a client");
+    let engine = Connection::new(engine).expect("the engine's end of the request link");
+    (client, engine)
+}
+
 /// A client of a serving engine of epoch `epoch` driven by `script` over a socket pair.
 pub(crate) fn scripted_client(
     epoch: u64,
