@@ -1047,6 +1047,15 @@ pub mod activation {
     pub const GELU: usize = 1;
     pub const GELU_TANH: usize = 2;
     pub const SIGMOID: usize = 3;
+    /// `relu(x)²`, a non-gated activation: the expert's first product has no gate rows and
+    /// the activation applies to its one product (`up`) alone.
+    pub const RELU2: usize = 4;
+
+    /// Whether `activation` gates a second product (`act(gate) · up`) rather than applying to
+    /// one product alone.
+    pub const fn gated(activation: usize) -> bool {
+        activation != RELU2
+    }
 }
 
 /// `out = activation(gate) · value`.
