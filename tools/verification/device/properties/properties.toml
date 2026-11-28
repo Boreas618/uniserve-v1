@@ -1,0 +1,36 @@
+# Property list of the device interface.
+
+[[property]]
+id = "NoUnmappedUse"
+file = "DeviceSafety.tla"
+name = "No unmapped or reissued address under work in flight"
+kind = "safety"
+statement = """A use the device has not passed names a range that is mapped, by the mapping it was \
+issued under."""
+formulas = ["NoUnmappedUse", "LeaseRule"]
+violated_by = ["EarlyReturn", "ReleaseOnMessage", "ReissueLive"]
+status = "verified_in_place_checked"
+configurations = ["MC_Lease"]
+
+[[property]]
+id = "ReportCovers"
+file = "DeviceSafety.tla"
+name = "A reported end is a device end"
+kind = "safety"
+statement = """Every use of a batch a rank reported ended was passed by the device."""
+formulas = ["ReportCovers", "CompletionRule", "Truth"]
+violated_by = ["UnawaitedMove", "UnawaitedWork", "FailedNotLost"]
+status = "verified_in_place_checked"
+configurations = ["MC_Order"]
+
+[[property]]
+id = "NoRace"
+file = "DeviceSafety.tla"
+name = "Conflicting uses on two streams are ordered"
+kind = "safety"
+statement = """Of two uses on two streams that touch one range, one of them writing, the later \
+passes only after the earlier."""
+formulas = ["NoRace"]
+violated_by = ["UnorderedReuse"]
+status = "verified_in_place_checked"
+configurations = ["MC_Order"]
