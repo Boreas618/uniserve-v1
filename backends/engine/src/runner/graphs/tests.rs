@@ -19,7 +19,7 @@ use tensor::{DType, Device, Tensor};
 
 use storage::runtime::GroupId;
 
-use super::{FirstUses, Graphs, Prepared};
+use super::{FirstUses, Graphs, Prepared, Probed};
 use crate::error::{Error, Result};
 use crate::memory::tables::BlockTables;
 use crate::runner::buckets::Bucket;
@@ -1192,4 +1192,30 @@ fn an_input_tensor_lies_inside_the_runner_s_input_block() {
     // Unaligned, and past the block.
     assert!(runner.graphs.input(4, ROWS, DType::U32).is_err());
     assert!(runner.graphs.input(OFFSETS, 65, DType::U32).is_err());
+}
+
+/// The instantiation the warm-up projects is the measured bytes of the probe's kernel nodes
+/// scaled to the nodes left: graphs of as many nodes as the probe's take what the probe took,
+/// none take nothing, and a probe that covered no node projects nothing rather than dividing by
+/// it. A projection of more nodes than fit in a product of two `u64`s stays exact.
+#[test]
+fn the_projected_instantiation_scales_the_probe_by_kernel_nodes() {
+    let probed = Probed {
+        bytes: 3 << 30,
+        nodes: 150_000,
+    };
+    assert_eq!(probed.projected(150_000), 3 << 30);
+    assert_eq!(probed.projected(450_000), 9 << 30);
+    assert_eq!(probed.projected(0), 0);
+    assert_eq!(probed.projected(50_000), 1 << 30);
+
+    let empty = Probed { bytes: 0, nodes: 0 };
+    assert_eq!(empty.projected(1_000_000), 0);
+
+    let large = Probed {
+        bytes: u64::MAX / 2,
+        nodes: 4,
+    };
+    assert_eq!(large.projected(4), u64::MAX / 2);
+    assert_eq!(large.projected(8), u64::MAX - 1);
 }
