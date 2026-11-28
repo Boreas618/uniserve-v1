@@ -34,7 +34,7 @@ use crossbeam_channel::{Receiver, unbounded};
 use engine::batch::Capacity;
 use engine::batch::cache::ContextPolicy;
 use engine::batch::{Batch, BatchOutput, CallOutput, CallStatus, ErrorCode, Shape, StepMode};
-use engine::scheduler::{Clock, GraphLimits, Message, Output, Scheduler};
+use engine::scheduler::{Clock, GraphLimits, Message, ModelCheckpoint, Output, Scheduler};
 use proto::config::{
     BlockConfig, KvCacheConfig, SchedulerConfig, Tuning, WorkerGroupConfig, WorkerGroupId,
     WorkerGroupRole, WorkerRank,
@@ -448,7 +448,7 @@ impl Deployment {
         .unwrap_or_else(|refusal| panic!("the scheduler refuses the deployment: {refusal}"));
         if self.media {
             scheduler
-                .serve_model(Arc::new(nn::Checkpoint::config_only(&media_checkpoint())))
+                .serve_model(media_model())
                 .unwrap_or_else(|refusal| panic!("the scheduler opens no media model: {refusal}"));
         }
 
@@ -774,8 +774,9 @@ impl Deployment {
     }
 
     /// What a kernel generation of this deployment's graphs bounds a serving scheduler to
-    /// (`Message::SetGraphs`): each group's captured shapes and functions, and the scheduler
-    /// configuration, as a generation of another `num_draft_tokens` states them at its switch.
+    /// (`Message::SetGraphs`): each group's captured shapes and functions, the scheduler
+    /// configuration, and the model the scheduler asks (the media model's, the one it was
+    /// opened over), as a generation of another `num_draft_tokens` states them at its switch.
     pub(crate) fn graphs(&self) -> GraphLimits {
         let ids = 0..self.groups.len();
         GraphLimits {
@@ -788,6 +789,7 @@ impl Deployment {
                 .map(|index| (group_id(index), self.capacity(index).functions))
                 .collect(),
             max_logprobs: limits().max_logprobs,
+            model: self.media.then(|| ModelCheckpoint(media_model())),
         }
     }
 
@@ -889,6 +891,14 @@ fn media_checkpoint() -> std::path::PathBuf {
         root
     })
     .clone()
+}
+
+/// The checkpoint of the suite's media model as its schedulers ask it: one opening, which every
+/// scheduler's model and every generation's graphs name.
+fn media_model() -> Arc<nn::Checkpoint> {
+    static MODEL: OnceLock<Arc<nn::Checkpoint>> = OnceLock::new();
+
+    Arc::clone(MODEL.get_or_init(|| Arc::new(nn::Checkpoint::config_only(&media_checkpoint()))))
 }
 
 /// A media request of `steps` denoising steps, which writes no cache and reads none, as the
