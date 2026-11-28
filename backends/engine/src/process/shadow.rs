@@ -26,7 +26,10 @@
 //! grant ([`Grant`]): `ShadowRequest::Grant` while every scheduler of the engine holds no request
 //! (`scheduler::Output::Idle`), or once an update needs the baseline ([`ShadowSandbox::verify`]),
 //! which then pays the suite as it pays its candidate's; `ShadowRequest::Hold` once a request
-//! arrives, which stops the suite before its next step. The sandbox is ready
+//! arrives, which stops the suite before its next step. A step a request interrupts runs to its
+//! end under load, so an unforced grant starts a step only once the engine has stayed idle for a
+//! quiet period long compared with the suite's measured probe steps ([`QUIET_STEPS`],
+//! [`QUIET_FLOOR`]). The sandbox is ready
 //! ([`ShadowFrame::Ready`]) only once its baseline exists. What the suite computes does not
 //! depend on when its steps run: a held suite resumes where it stopped.
 //!
@@ -191,9 +194,10 @@ struct ShadowSpec {
 /// A request of the engine to its sandbox.
 #[derive(Debug, Serialize, Deserialize)]
 enum ShadowRequest {
-    /// The GPUs are the sandbox's: no request runs or waits on the engine, or an update needs the
-    /// baseline. A baseline suite computes its next probe step and those after it.
-    Grant,
+    /// The GPUs are the sandbox's: no request runs or waits on the engine, or, `forced`, an update
+    /// needs the baseline. A baseline suite computes its next probe step and those after it: at
+    /// once when forced, else once the engine has stayed idle for the quiet period ([`Grant`]).
+    Grant { forced: bool },
     /// Requests run or wait on the engine again: a baseline suite stops before its next probe
     /// step until the next `Grant`.
     Hold,
@@ -371,8 +375,9 @@ struct Granting {
     forced: bool,
     /// The socket of the sandbox whose baseline is pending; `None` while none is.
     writer: Option<UnixStream>,
-    /// Whether that sandbox holds the grant: a sandbox starts held.
-    granted: bool,
+    /// What that sandbox was last told: whether it holds the grant, and whether forced. A
+    /// sandbox starts held.
+    told: (bool, bool),
 }
 
 impl Granting {
@@ -382,18 +387,21 @@ impl Granting {
         let Some(writer) = self.writer.as_mut() else {
             return;
         };
-        if grant == self.granted {
+        let told = (grant, grant && self.forced);
+        if told == self.told {
             return;
         }
         let frame = match grant {
-            true => ShadowRequest::Grant,
+            true => ShadowRequest::Grant {
+                forced: self.forced,
+            },
             false => ShadowRequest::Hold,
         };
         match write_frame(writer, &frame) {
             // Only a sandbox whose baseline is pending is told, so a change is logged at most a
             // few times per sandbox.
             Ok(()) => {
-                self.granted = grant;
+                self.told = told;
                 tracing::info!(
                     granted = grant,
                     idle = self.idle,
@@ -478,7 +486,7 @@ impl ShadowSandbox {
     fn attach(&self, writer: UnixStream) {
         let mut granting = service::lock(&self.granting);
         granting.writer = Some(writer);
-        granting.granted = false;
+        granting.told = (false, false);
         granting.send();
     }
 
@@ -486,7 +494,7 @@ impl ShadowSandbox {
     fn detach(&self) {
         let mut granting = service::lock(&self.granting);
         granting.writer = None;
-        granting.granted = false;
+        granting.told = (false, false);
     }
 
     /// Starts a sandbox on a thread of its own, when none runs or starts: at the engine's start,
@@ -904,7 +912,7 @@ impl ShadowSandbox {
                     .context("starting the shadow sandbox")?;
                 // An update waits: the baseline computes at once, under the same bound.
                 let ready = wait_loaded(&mut child).and_then(|(init_ms, ranks)| {
-                    write_frame(&mut child.ipc, &ShadowRequest::Grant)
+                    write_frame(&mut child.ipc, &ShadowRequest::Grant { forced: true })
                         .context("granting the shadow sandbox's baseline")?;
                     let (suite_ms, held_ms) = wait_baseline(&mut child, Some(COMPILE_TIMEOUT))?;
                     Ok((init_ms, ranks, suite_ms, held_ms))
@@ -1787,7 +1795,7 @@ pub(crate) fn run_shadow_worker(spec: RawFd, ipc: RawFd) -> Result<()> {
         service::msgpack::decode(&encoded).context("decoding the sandbox's specification")?;
 
     let began = Instant::now();
-    let grant = Arc::new(Grant::default());
+    let grant = Arc::new(Grant::new(QUIET_FLOOR));
     let requests = listen(&ipc, &grant)?;
     let mut session = match Session::load(&spec) {
         Ok(session) => session,
@@ -1843,7 +1851,7 @@ pub(crate) fn run_shadow_worker(spec: RawFd, ipc: RawFd) -> Result<()> {
         };
         let failed = match request {
             // The reader applies the grant itself (`listen`); a ready sandbox needs none.
-            ShadowRequest::Grant | ShadowRequest::Hold => None,
+            ShadowRequest::Grant { .. } | ShadowRequest::Hold => None,
             ShadowRequest::Verify {
                 generation,
                 stated,
@@ -1908,8 +1916,8 @@ fn listen(
         .spawn(move || {
             loop {
                 match read_frame::<ShadowRequest>(&mut reader) {
-                    Ok(ShadowRequest::Grant) => grant.set(true),
-                    Ok(ShadowRequest::Hold) => grant.set(false),
+                    Ok(ShadowRequest::Grant { forced }) => grant.set(true, forced),
+                    Ok(ShadowRequest::Hold) => grant.set(false, false),
                     Ok(request) => {
                         if sender.send(request).is_err() {
                             break;
@@ -1924,26 +1932,45 @@ fn listen(
     Ok(requests)
 }
 
+/// The shortest time the engine must have stayed idle before a baseline suite passes a point
+/// unforced ([`Grant`]), whatever its measured probe steps: the bound before the suite has
+/// measured any step (its start and first step), and the least wait between one client's
+/// consecutive requests, whose scheduler goes idle for a round trip between them.
+const QUIET_FLOOR: Duration = Duration::from_millis(250);
+
+/// How many of the suite's longest measured probe steps the engine must have stayed idle before
+/// a baseline suite passes a point unforced ([`Grant`]): a step a request interrupts runs to its
+/// end time-sliced against the serving engine without MPS, about ten times as long as idle (about
+/// one second against 45-150 ms for a TP4 suite).
+const QUIET_STEPS: u32 = 10;
+
 /// The engine's grant of the GPUs to the sandbox's baseline suite, as the sandbox holds it: set
 /// by the engine's `Grant` and `Hold` ([`listen`]), and passed by every rank before each point of
 /// a baseline suite ([`Granted`]): its start, then each probe step.
+///
+/// A hold stops the suite before its next point, but a step it interrupts runs to its end under
+/// load, time-sliced against the serving engine. So an unforced grant passes a point only once
+/// the engine has stayed idle for the quiet period ([`GrantState::quiet`]): [`QUIET_STEPS`] times
+/// the longest probe step the suite measured, at least [`QUIET_FLOOR`]; an idle spell that has
+/// lasted that long is long compared with the step a request arriving now would overlap. A grant
+/// an update forces passes at once.
 ///
 /// Every rank computes the same steps, whose collectives meet across the ranks, so whether a
 /// point is passed is decided once for all of them: the first rank to reach a point passes it
 /// only under the grant, and every rank that reaches it later passes it whatever the grant is
 /// by then. A hold therefore stops every rank before the same step, never one rank inside a
 /// collective the others do not join.
-#[derive(Default)]
 struct Grant {
     state: Mutex<GrantState>,
     changed: Condvar,
 }
 
 /// What [`Grant`] guards.
-#[derive(Default)]
 struct GrantState {
-    /// Whether the engine grants the GPUs.
-    granted: bool,
+    /// Since when the engine has granted the GPUs, idle; `None` while it holds them.
+    granted_since: Option<Instant>,
+    /// Whether an update forced the grant.
+    forced: bool,
     /// Whether the engine closed its socket: it ended, and no grant comes any more.
     ended: bool,
     /// The last point of the running suite the ranks were let compute: 0 its start, `i + 1` its
@@ -1953,12 +1980,47 @@ struct GrantState {
     stopped: Option<Instant>,
     /// How long the running suite stood held.
     held: Duration,
+    /// The longest probe step a rank of the suite measured.
+    longest: Duration,
+    /// The least quiet period ([`QUIET_FLOOR`]).
+    floor: Duration,
+}
+
+impl GrantState {
+    /// How long the engine must have stayed idle before an unforced grant passes a point.
+    fn quiet(&self) -> Duration {
+        self.floor.max(self.longest * QUIET_STEPS)
+    }
 }
 
 impl Grant {
-    /// The engine grants the GPUs (`granted`) or holds them.
-    fn set(&self, granted: bool) {
-        service::lock(&self.state).granted = granted;
+    /// A held grant whose quiet period is at least `floor`.
+    fn new(floor: Duration) -> Self {
+        Self {
+            state: Mutex::new(GrantState {
+                granted_since: None,
+                forced: false,
+                ended: false,
+                opened: None,
+                stopped: None,
+                held: Duration::ZERO,
+                longest: Duration::ZERO,
+                floor,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    /// The engine grants the GPUs (`granted`, an update's grant when `forced`) or holds them. A
+    /// grant that continues keeps the time it began.
+    fn set(&self, granted: bool, forced: bool) {
+        let mut state = service::lock(&self.state);
+        state.granted_since = match granted {
+            true => Some(state.granted_since.unwrap_or_else(Instant::now)),
+            false => None,
+        };
+        state.forced = granted && forced;
+        drop(state);
         self.changed.notify_all();
     }
 
@@ -1981,8 +2043,14 @@ impl Grant {
         service::lock(&self.state).held
     }
 
-    /// Passes `point` of the running suite: at once when another rank passed it, else once the
-    /// engine grants the GPUs.
+    /// A rank computed a probe step in `elapsed`.
+    fn measured(&self, elapsed: Duration) {
+        let mut state = service::lock(&self.state);
+        state.longest = state.longest.max(elapsed);
+    }
+
+    /// Passes `point` of the running suite: at once when another rank passed it or an update
+    /// forced the grant, else once the engine has granted the GPUs for the quiet period.
     ///
     /// # Errors
     ///
@@ -1993,7 +2061,12 @@ impl Grant {
             if state.opened.is_some_and(|opened| opened >= point) {
                 return Ok(());
             }
-            if state.granted {
+            let left = match state.granted_since {
+                Some(_) if state.forced => Duration::ZERO,
+                Some(since) => state.quiet().saturating_sub(since.elapsed()),
+                None => Duration::MAX,
+            };
+            if left.is_zero() {
                 if let Some(stopped) = state.stopped.take() {
                     state.held += stopped.elapsed();
                 }
@@ -2004,16 +2077,24 @@ impl Grant {
                 bail!("the engine ended while the shadow sandbox's baseline waited for the GPUs");
             }
             state.stopped.get_or_insert_with(Instant::now);
-            state = self
-                .changed
-                .wait(state)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = match state.granted_since {
+                None => self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                Some(_) => {
+                    self.changed
+                        .wait_timeout(state, left)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .0
+                }
+            };
         }
     }
 }
 
 /// A rank's side of a baseline suite that starts and computes each probe step only as `grant`
-/// passes it ([`Grant::pass`]).
+/// passes it ([`Grant::pass`]), and tells it how long each step took.
 struct Granted<'g, S> {
     side: S,
     grant: &'g Grant,
@@ -2027,7 +2108,10 @@ impl<S: ProbeSide> ProbeSide for Granted<'_, S> {
 
     fn step(&mut self, plan: &ProbePlan, index: usize) -> Result<Option<StepOutputs>> {
         self.grant.pass(index + 1)?;
-        self.side.step(plan, index)
+        let began = Instant::now();
+        let outputs = self.side.step(plan, index)?;
+        self.grant.measured(began.elapsed());
+        Ok(outputs)
     }
 
     fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()> {
@@ -4568,7 +4652,7 @@ mod tests {
         sandbox.serving_idle(true);
         assert!(matches!(
             next_request(&mut sandbox_end, QUIET),
-            Some(ShadowRequest::Grant)
+            Some(ShadowRequest::Grant { forced: false })
         ));
         sandbox.serving_idle(true);
         sandbox.serving_idle(false);
@@ -4601,7 +4685,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             next_request(&mut sandbox_end, QUIET),
-            Some(ShadowRequest::Grant)
+            Some(ShadowRequest::Grant { forced: false })
         ));
         assert!(matches!(
             *service::lock(&sandbox.slot),
@@ -4658,7 +4742,7 @@ mod tests {
         };
         assert!(matches!(
             next_request(&mut sandbox_end, QUIET),
-            Some(ShadowRequest::Grant)
+            Some(ShadowRequest::Grant { forced: true })
         ));
         assert!(
             next_request(&mut sandbox_end, QUIET).is_none(),
@@ -4718,7 +4802,7 @@ mod tests {
             if let Some((at, grant)) = &self.hold
                 && *at == index
             {
-                grant.set(false);
+                grant.set(false, false);
             }
             self.meeting.wait();
             self.computed
@@ -4747,7 +4831,7 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let grant = Arc::new(Grant::default());
+        let grant = Arc::new(Grant::new(Duration::ZERO));
         grant.begin();
         let meeting = Arc::new(std::sync::Barrier::new(RANKS));
         let counts: Vec<Arc<std::sync::atomic::AtomicUsize>> =
@@ -4786,7 +4870,7 @@ mod tests {
         assert_eq!(computed(), [0; RANKS], "a held suite started");
 
         // Granted, every rank starts and computes up to the step the hold reached, inclusive.
-        grant.set(true);
+        grant.set(true, false);
         let held_at = vec![1 + HOLD_AT + 1; RANKS];
         let deadline = Instant::now() + Duration::from_secs(5);
         while computed() != held_at && Instant::now() < deadline {
@@ -4799,7 +4883,7 @@ mod tests {
             "the ranks did not stop before the same step"
         );
 
-        grant.set(true);
+        grant.set(true, false);
         for rank in ranks {
             let outputs = rank.join().unwrap().unwrap().unwrap();
             assert_eq!(difference(&unheld, &outputs), 0.0);
@@ -4808,12 +4892,60 @@ mod tests {
         assert!(grant.held() >= QUIET);
     }
 
+    /// An unforced grant starts a baseline suite only once the engine has stayed idle for the
+    /// quiet period, and a grant an update forces starts it at once: a request arriving within a
+    /// short idle spell finds no probe step under way.
+    #[test]
+    fn a_baseline_starts_only_after_the_quiet_period_unless_an_update_forces_it() {
+        const QUIET: Duration = Duration::from_millis(600);
+        let plan = Arc::new(ProbePlan::build(
+            &shape(64, 1, 0),
+            (16, &formula(ToySide::VOCABULARY as u32)),
+        ));
+        let suite = |grant: &Arc<Grant>| {
+            let (grant, plan) = (Arc::clone(grant), Arc::clone(&plan));
+            std::thread::spawn(move || {
+                grant.begin();
+                let began = Instant::now();
+                let mut side = Granted {
+                    side: ToySide::new(0.0),
+                    grant: &grant,
+                };
+                let outputs = run_steps(&mut side, &plan, None).unwrap().unwrap();
+                (began.elapsed(), outputs)
+            })
+        };
+
+        // An idle spell shorter than the quiet period starts nothing; one that lasts it does.
+        let grant = Arc::new(Grant::new(QUIET));
+        let unforced = suite(&grant);
+        grant.set(true, false);
+        std::thread::sleep(QUIET / 3);
+        grant.set(false, false);
+        std::thread::sleep(QUIET);
+        assert!(
+            !unforced.is_finished(),
+            "a suite started within a short idle spell"
+        );
+        let granted = Instant::now();
+        grant.set(true, false);
+        let (_, outputs) = unforced.join().unwrap();
+        assert!(granted.elapsed() >= QUIET);
+        assert!(!outputs.steps.is_empty());
+
+        // An update's grant does not wait.
+        let grant = Arc::new(Grant::new(QUIET));
+        grant.set(true, true);
+        let (elapsed, _) = suite(&grant).join().unwrap();
+        assert!(elapsed < QUIET / 2, "a forced grant waited {elapsed:?}");
+    }
+
     /// The engine ending while a baseline is held ends the suite: no rank waits for a grant
     /// that cannot come.
     #[test]
     fn a_held_baseline_ends_with_the_engine() {
         let plan = ProbePlan::build(&shape(64, 1, 0), (16, &formula(ToySide::VOCABULARY as u32)));
-        let grant = Grant::default();
+        let grant = Grant::new(Duration::ZERO);
         grant.begin();
         grant.end();
         let ended = run_steps(
@@ -4932,7 +5064,7 @@ mod tests {
                     Ok(ShadowRequest::Discard { .. }) => {
                         write_frame(&mut sandbox_end, &ShadowFrame::Ack).unwrap();
                     }
-                    Ok(ShadowRequest::Grant | ShadowRequest::Hold) => {}
+                    Ok(ShadowRequest::Grant { .. } | ShadowRequest::Hold) => {}
                     Ok(ShadowRequest::Verify { generation, .. }) => {
                         judged.push((generation, baseline));
                         let outcome = VerifyOutcome {
