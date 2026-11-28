@@ -8,7 +8,7 @@ use super::layout::{Encoding, Field, Logical, Piece, Segment};
 use super::region::{Span, atoms, volume};
 use super::{
     Binding, Conversion, Copy, Endpoint, Error, Fill, Gpu, LinkLoad, Manifest, Mapping, Missing,
-    Request, Result, Side, Space, Staging,
+    Reason, Request, Result, Side, Space, Staging,
 };
 use crate::Key;
 use crate::transfer::LinkEnd;
@@ -908,6 +908,7 @@ impl<'c, 'r> Draft<'c, 'r> {
                     storage: at.storage,
                     tensor: field.tensor.clone(),
                     logical: cell,
+                    reason: Reason::Absent,
                 });
             } else {
                 self.cells.push(Cell {
@@ -1009,6 +1010,7 @@ impl<'c, 'r> Draft<'c, 'r> {
                             storage: at.storage,
                             tensor: field.tensor.clone(),
                             logical,
+                            reason: Reason::Absent,
                         });
                     }
                     continue;
@@ -1153,6 +1155,7 @@ impl<'c, 'r> Draft<'c, 'r> {
                 storage: cell.target.storage,
                 tensor: field.tensor.clone(),
                 logical,
+                reason: Reason::Unreachable,
             });
         }
     }

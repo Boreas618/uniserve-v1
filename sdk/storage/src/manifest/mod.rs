@@ -436,13 +436,25 @@ pub struct Fill {
     pub pitch: u64,
 }
 
-/// A region of a target field no source holds: the target loads it.
+/// A region of a target field no source gives the target: the target loads it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Missing {
     pub rank: u32,
     pub storage: u32,
     pub tensor: String,
     pub logical: Vec<Span>,
+    pub reason: Reason,
+}
+
+/// Why a region is [`Missing`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    /// No source holds the region in a form the target can take.
+    Absent,
+    /// Sources hold the region, but no link the request states reaches the target from any of
+    /// them: a host whose transfer calibration timed no path between them.
+    Unreachable,
 }
 
 /// The bytes a manifest moves over one link and their estimated time.
