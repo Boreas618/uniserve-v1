@@ -43,6 +43,7 @@ def parse(path, limit):
             "b": 0,
             "x": 0,
             "w": False,
+            "f": False,
             "m": False,
             "l": 0,
             "p": 0,
@@ -51,13 +52,14 @@ def parse(path, limit):
         args = words[1:]
         kind = words[0]
         if kind == "issue":
-            stream, rank, batch, range_, write, moved, lease = args
+            stream, rank, batch, range_, write, fill, moved, lease = args
             step.update(
                 s=int(stream),
                 r=ranks if rank == "-" else int(rank),
                 b=int(batch),
                 x=int(range_),
                 w=write == "1",
+                f=fill == "1",
                 m=moved == "1",
                 l=0 if lease == "-" else int(lease) + 1,
             )

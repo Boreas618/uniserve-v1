@@ -35,10 +35,11 @@
 (*   only once it was unmapped, so only after every lease of the previous  *)
 (*   mapping returned;                                                     *)
 (* - truth: nothing but an observed point raises `observed`;              *)
-(* - contents: a use reads a range only once a write of it was issued     *)
-(*   since the range was last mapped or placed (given to a new holder): a *)
-(*   read names that write as its source, which the order rule and the    *)
-(*   stream's order put before it.                                         *)
+(* - contents: a use reads a range only once a write that fills it (every *)
+(*   byte: a clear, a whole-page copy) was issued since the range was last *)
+(*   mapped or placed (given to a new holder): a read names that write as  *)
+(*   its source, which the order rule and the stream's order put before   *)
+(*   it. A partial write (a token's slots of a page) fills nothing.        *)
 (*                                                                         *)
 (* Index-addressed ranges (KV and state pages, reached through device      *)
 (* tables) carry no lease: the buffer pool's stamps protect them, which    *)
@@ -88,7 +89,8 @@ Max(a, b) == IF a >= b THEN a ELSE b
 
 Item == [kind : {"use", "record", "wait"}, id : Nat]
 Use == [stream : Streams, rank : Ranks \cup {NoRank}, batch : Nat, range : Ranges,
-        write : BOOLEAN, moved : BOOLEAN, lease : Nat, epoch : Nat, pos : Nat, source : Nat]
+        write : BOOLEAN, fill : BOOLEAN, moved : BOOLEAN, lease : Nat, epoch : Nat, pos : Nat,
+        source : Nat]
 Point == [stream : Streams, pos : Nat, cover : [Streams -> Nat]]
 Lease == [range : Direct, epoch : Nat, live : BOOLEAN]
 
@@ -132,11 +134,13 @@ Init ==
 (***************************************************************************)
 (* Issue: the backend enqueues a use of range x on stream s, for batch b   *)
 (* of rank r (b = 0 and r = NoRank for work no batch numbers), holding     *)
-(* lease l for a direct range. `moved` marks a page move's copy.           *)
+(* lease l for a direct range. `moved` marks a page move's copy; `f`      *)
+(* marks a write that fills the range (every byte of it).                  *)
 (***************************************************************************)
-Issue(s, r, b, x, w, m, l) ==
+Issue(s, r, b, x, w, f, m, l) ==
     /\ Len(uses) < MaxUses
     /\ Len(items[s]) < MaxItems
+    /\ f => w
     /\ \/ r = NoRank /\ b = 0
        \/ r \in Ranks /\ b \in 1..MaxBatch /\ b > reported[r]
     /\ IF x \in Direct
@@ -151,10 +155,12 @@ Issue(s, r, b, x, w, m, l) ==
        \/ \A a \in UseIds :
              (uses[a].stream # s /\ uses[a].range = x /\ (uses[a].write \/ w)) => Known(s, a)
     /\ uses' = Append(uses, [stream |-> s, rank |-> r, batch |-> b, range |-> x, write |-> w,
-                             moved |-> m, lease |-> l, epoch |-> epoch[x], pos |-> Len(items[s]),
+                             fill |-> f, moved |-> m, lease |-> l, epoch |-> epoch[x], pos |-> Len(items[s]),
                              source |-> IF w THEN 0 ELSE written[x]])
     /\ items' = [items EXCEPT ![s] = Append(@, [kind |-> "use", id |-> Len(uses) + 1])]
-    /\ written' = IF w THEN [written EXCEPT ![x] = Len(uses) + 1] ELSE written
+    \* PartialFill takes a partial write for one that fills the range.
+    /\ written' = IF w /\ (f \/ "PartialFill" \in Hazards)
+                     THEN [written EXCEPT ![x] = Len(uses) + 1] ELSE written
     /\ UNCHANGED <<passed, lost, points, horizon, observed, reported, leases, mapping, epoch>>
 
 (* Record: a fresh point on stream s, after everything issued on it. *)
@@ -272,8 +278,8 @@ Unmap(x) ==
 
 Next ==
     \/ \E s \in Streams, r \in Ranks \cup {NoRank}, b \in 0..MaxBatch, x \in Ranges,
-          w \in BOOLEAN, m \in BOOLEAN, l \in 0..MaxLeases :
-          Issue(s, r, b, x, w, m, l)
+          w \in BOOLEAN, f \in BOOLEAN, m \in BOOLEAN, l \in 0..MaxLeases :
+          Issue(s, r, b, x, w, f, m, l)
     \/ \E s \in Streams : Record(s) \/ Pass(s) \/ Lose(s)
     \/ \E s \in Streams, p \in PointIds : Wait(s, p)
     \/ \E p \in PointIds : Observe(p)

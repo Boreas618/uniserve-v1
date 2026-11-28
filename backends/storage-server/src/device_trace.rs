@@ -308,6 +308,7 @@ impl Replay<'_> {
             batch: 0,
             range,
             write: true,
+            fill: true,
             moved: false,
             lease,
         })?;
@@ -336,9 +337,11 @@ impl Replay<'_> {
                 };
                 let moved = record.field("move")? == "1";
                 let write = record.field("w")? == "1";
-                if write {
+                // A trace written before `fill` was stated took every write for a fill.
+                let fill = record.field("fill").map_or(write, |fill| fill == "1");
+                if fill {
                     self.written.insert(range);
-                } else {
+                } else if !write {
                     self.fill(range, lease)?;
                 }
                 self.checked.uses += 1;
@@ -349,6 +352,7 @@ impl Replay<'_> {
                     batch: record.number("batch")?,
                     range,
                     write,
+                    fill,
                     moved,
                     lease,
                 }
@@ -497,12 +501,14 @@ fn step(input: &DeviceInput) -> String {
             batch,
             range,
             write,
+            fill,
             moved,
             lease,
         } => format!(
-            "issue {stream} {} {batch} {range} {} {} {}",
+            "issue {stream} {} {batch} {range} {} {} {} {}",
             optional(rank),
             u8::from(write),
+            u8::from(fill),
             u8::from(moved),
             optional(lease)
         ),
@@ -653,6 +659,29 @@ issue t=7 s=0x10 rank=- batch=0 range=page:1:0 w=0 move=0 lease=-
         assert_eq!(checked.refusals.len(), 1, "{}", describe(&checked, 3));
         assert_eq!(checked.refusals[0].rule, Rule::Unwritten);
         assert_eq!(checked.refusals[0].record.line, 5);
+    }
+
+    /// A KV page placed where a recurrent state was holds the state's bytes until cleared:
+    /// a forward that writes its new token's slots and reads the whole page through masked
+    /// attention reads them. With the page cleared at its placement, the read is taken.
+    #[test]
+    fn a_placed_page_read_whole_after_a_partial_write_is_refused_unless_cleared() {
+        let placed = "\
+issue t=1 s=0x10 rank=- batch=0 range=page:1:0 w=1 fill=1 move=0 lease=-
+place t=2 range=page:1:0
+";
+        let forward = "\
+issue t=4 s=0x10 rank=0.0 batch=1 range=page:1:0 w=1 fill=0 move=0 lease=-
+issue t=5 s=0x10 rank=0.0 batch=1 range=page:1:0 w=0 fill=0 move=0 lease=-
+";
+        let checked = check(&records(&format!("{placed}{forward}")), None).unwrap();
+        assert_eq!(checked.refusals.len(), 1, "{}", describe(&checked, 3));
+        assert_eq!(checked.refusals[0].rule, Rule::Unwritten);
+        assert_eq!(checked.refusals[0].record.line, 4);
+
+        let clear = "issue t=3 s=0x10 rank=- batch=0 range=page:1:0 w=1 fill=1 move=0 lease=-\n";
+        let checked = check(&records(&format!("{placed}{clear}{forward}")), None).unwrap();
+        assert!(checked.refusals.is_empty(), "{}", describe(&checked, 3));
     }
 
     #[test]
