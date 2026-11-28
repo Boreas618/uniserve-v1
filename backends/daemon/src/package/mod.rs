@@ -15,9 +15,10 @@
 //! module is built from is identified by a digest ([`Source::digest`]): the files of every path
 //! package the root package depends on, transitively, and the `Cargo.lock` that pins every
 //! other dependency, read by `compile::package::source`, as the built-in packages the deployment
-//! is served with are (`compile::package::builtins`). A package that depends on the interface
-//! crate `evoserve` has a module: the engines build it from the package's directory and serve
-//! what its `main` registers (`proto::config::Package`).
+//! is served with are (`compile::package::builtins`). A package whose dependencies reach the
+//! interface crate `evoserve`, directly or through another package (a probe package whose `main`
+//! calls a reference probe's `register`), has a module: the engines build it from the package's
+//! directory and serve what its `main` registers (`proto::config::Package`).
 
 pub mod copy;
 pub mod revision;
@@ -28,8 +29,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context as _, ensure};
-use compile::package::{Content, INTERFACE, METADATA, Read};
 pub(crate) use compile::package::MANIFEST;
+use compile::package::{Content, INTERFACE, METADATA, Read};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 
@@ -56,6 +57,12 @@ pub struct Source {
     /// directory by its digest ([`proto::config::Package::kernels`]).
     #[serde(default, skip_serializing_if = "proto::config::Kernels::is_empty")]
     pub kernels: proto::config::Kernels,
+    /// Whether the root package has a module: its dependencies reach the interface crate,
+    /// directly or through another package (`compile::package::Read::module`). A record written
+    /// before the source stated it leaves it false, and its manifest's direct dependency, which
+    /// decided it when that record was read, decides it ([`Package::from_files`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub module: bool,
 }
 
 /// A deployment's package: its name, its options and the root package's files.
@@ -170,6 +177,7 @@ impl Package {
             digest,
             files: source_files,
             kernels,
+            module,
         } = read?;
         let files = files.context("the package's files were not read")??;
         let source = Source {
@@ -178,6 +186,7 @@ impl Package {
             commit,
             digest,
             kernels,
+            module,
         };
         let mut package = Self::from_files(files, source)?;
         // A package read from its directory is served with the built-in packages of this
@@ -232,13 +241,16 @@ impl Package {
         );
         let (mut config, stated) = crate::config::parse_table(options)
             .with_context(|| format!("in `package.metadata.{METADATA}` of {name}"))?;
-        // A package that depends on the interface crate registers implementations: the engines
-        // build its module from its directory, as the digest identifies it.
-        let interface = manifest
+        // A package whose dependencies reach the interface crate registers implementations: the
+        // engines build its module from its directory, as the digest identifies it. The source's
+        // reading states whether they reach it through any package; a manifest that names the
+        // interface crate itself reaches it, which decides it for a recorded source that does not
+        // state it (one read when only that dependency gave a package a module).
+        let direct = manifest
             .get("dependencies")
             .and_then(toml::Value::as_table)
             .is_some_and(|dependencies| dependencies.contains_key(INTERFACE));
-        config.package = interface.then(|| proto::config::Package {
+        config.package = (source.module || direct).then(|| proto::config::Package {
             directory: source.directory.to_string_lossy().into_owned(),
             digest: source.digest.clone(),
             kernels: source.kernels.clone(),
@@ -267,6 +279,7 @@ impl Package {
             commit: None,
             digest: String::new(),
             kernels: proto::config::Kernels::new(),
+            module: false,
         };
         let mut package = Self::from_files(files, source)?;
         package.config.package = config.package;
@@ -946,6 +959,91 @@ mod tests {
         );
     }
 
+    /// A package whose `main` registers another package that depends on the interface crate, as a
+    /// probe package registers a reference probe, has a module built from both: applying it over
+    /// the same deployment without one is a generation, and an edit of the package it registers
+    /// changes its module's digest.
+    #[test]
+    fn a_package_that_reaches_the_interface_through_another_has_a_module() {
+        let interface = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/evoserve");
+        let probe = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(probe.path().join("src")).unwrap();
+        std::fs::write(
+            probe.path().join(MANIFEST),
+            format!(
+                "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                 [dependencies]\nevoserve = {{ path = \"{}\" }}\n",
+                interface.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(probe.path().join("src/lib.rs"), "pub fn register() {}\n").unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let address = directory.path().to_string_lossy().into_owned();
+        write_package(directory.path(), "d", "model = \"m\"", &[]);
+        let bare = Package::read(&address).unwrap();
+        assert_eq!(bare.config.package, None);
+
+        write_package(
+            directory.path(),
+            "d",
+            &format!(
+                "model = \"m\"\n[dependencies]\nprobe = {{ path = \"{}\" }}\n",
+                probe.path().display()
+            ),
+            &[("src/main.rs", "fn main() {\n    probe::register();\n}\n")],
+        );
+        let probed = Package::read(&address).unwrap();
+        let module = probed
+            .config
+            .package
+            .as_ref()
+            .expect("a package registering a package of the interface crate has a module");
+        assert_eq!(module.digest, probed.source.digest);
+        let changes = proto::reload::changes(Some(&bare.config), &probed.config);
+        assert!(
+            changes.iter().any(|change| change.path == "package"
+                && change.effect == proto::reload::Effect::Generation),
+            "{changes:?}"
+        );
+
+        std::fs::write(
+            probe.path().join("src/lib.rs"),
+            "pub fn register() {\n    let _ = 1;\n}\n",
+        )
+        .unwrap();
+        assert_ne!(
+            Package::read(&address).unwrap().source.digest,
+            probed.source.digest
+        );
+    }
+
+    /// A source recorded before readings stated whether the package has a module reads as it was
+    /// served: a manifest that names the interface crate has one, any other none.
+    #[test]
+    fn a_recorded_source_without_its_module_fact_reads_as_served() {
+        let record = "address = \"/d\"\ndirectory = \"/d\"\ndigest = \"00\"\n";
+        let source: Source = toml::from_str(record).unwrap();
+        assert!(!source.module);
+        let manifest = |dependencies: &str| {
+            BTreeMap::from([(
+                PathBuf::from(MANIFEST),
+                format!(
+                    "[package]\nname = \"d\"\nversion = \"0.1.0\"\n\n\
+                     [package.metadata.evoserve]\nmodel = \"m\"\n\n[dependencies]\n{dependencies}"
+                )
+                .into_bytes(),
+            )])
+        };
+        let direct =
+            Package::from_files(manifest("evoserve = { path = \"/e\" }\n"), source.clone())
+                .unwrap();
+        assert_eq!(direct.config.package.unwrap().digest, "00");
+        let other = Package::from_files(manifest("probe = { path = \"/p\" }\n"), source).unwrap();
+        assert_eq!(other.config.package, None);
+    }
+
     /// `peek_local_name` reads `[package].name` for local directories while deferring git
     /// addresses.
     #[test]
@@ -980,7 +1078,10 @@ mod tests {
         );
         let mut read_back =
             Package::from_files(changed.files.clone(), changed.source.clone()).unwrap();
-        read_back.config.builtins.clone_from(&changed.config.builtins);
+        read_back
+            .config
+            .builtins
+            .clone_from(&changed.config.builtins);
         assert_eq!(read_back, changed);
     }
 
