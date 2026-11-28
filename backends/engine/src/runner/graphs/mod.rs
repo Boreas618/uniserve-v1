@@ -1443,6 +1443,7 @@ impl Graphs {
             cuda.launching.sync_step(step_id);
         }
         bracket(&cuda.stream, step, || executable.launch(&*backend))??;
+        cuda.traced_forward();
         cuda.done.record(&cuda.stream)?;
         *launches += executable.kernel_nodes();
         *replays += 1;
@@ -1519,6 +1520,7 @@ impl Graphs {
         let backend = backend(&cuda.stream)?;
         let _guard = cuda.launching.enter();
         bracket(&cuda.stream, step, || executable.launch(&*backend))??;
+        cuda.traced_forward();
         cuda.done.record(&cuda.stream)?;
         *launches += executable.kernel_nodes();
         *replays += 1;
@@ -1561,6 +1563,7 @@ impl Graphs {
 
         // The forward's own copies read the slot, so the slot is free only behind them.
         self.with_buffer(|buffer| buffer.release(slot, &cuda.stream))?;
+        cuda.traced_forward();
         cuda.done.record(&cuda.stream)?;
 
         // A forward that ran launched what the bucket's profile run did.
@@ -1609,6 +1612,8 @@ impl Graphs {
             let _guard = cuda.launching.enter();
             f().map_err(Error::from)
         };
+        // The forward is stated before the synchronize below, which observes it.
+        cuda.traced_forward();
         if pinned.is_some() {
             let synced = cuda.stream.synchronize();
             // SAFETY: null withdraws the staging buffer once all copies completed.
@@ -1651,6 +1656,9 @@ impl Graphs {
             launching,
             stream,
             replays_on,
+            lease: platform::trace::Lease::grant(platform::trace::Range::Address(
+                region.ptr().address(),
+            )),
             region,
             done: Event::new(EventFlags::default()),
             rehearsal: RefCell::new(None),
@@ -2080,6 +2088,7 @@ impl Graphs {
         cuda.launching.set_expert_load(load);
 
         let released = self.with_buffer(|buffer| buffer.release(slot, &cuda.stream));
+        cuda.traced_forward();
         let recorded = cuda.done.record(&cuda.stream);
         let synced = cuda.stream.synchronize();
         let value = result?;
@@ -2141,6 +2150,7 @@ impl Graphs {
         cuda.launching.set_expert_load(load);
 
         let released = self.with_buffer(|buffer| buffer.release(slot, &cuda.stream));
+        cuda.traced_forward();
         let recorded = cuda.done.record(&cuda.stream);
         // The comparison reads every compared call's differences once, behind the forward.
         let compared =

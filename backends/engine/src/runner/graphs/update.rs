@@ -70,6 +70,23 @@ pub(super) struct Cuda {
     /// The runner's expert load, which the launching context lends its forwards, once it was
     /// given its routed layers ([`Graphs::set_expert_load`]).
     pub(super) load: RefCell<Option<Counters>>,
+    /// The memory trace's lease of `region`, which these graphs' forwards hold and which is
+    /// given back when the graphs drop.
+    pub(super) lease: platform::trace::Lease,
+}
+
+impl Cuda {
+    /// States, in the memory trace, a forward these graphs issued on their stream over their
+    /// region, holding their lease: called before the point recorded behind it.
+    pub(super) fn traced_forward(&self) {
+        platform::trace::issue(
+            self.stream.raw(),
+            platform::trace::Range::Address(self.region.ptr().address()),
+            true,
+            false,
+            self.lease.id(),
+        );
+    }
 }
 
 /// What changes while a runner serves.

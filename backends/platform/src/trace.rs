@@ -1,0 +1,326 @@
+//! The memory trace: the device operations of a traced run, in the terms of the device
+//! interface's model (`tools/verification/device`, `evoserve_core::device::DeviceModel`).
+//!
+//! A run is traced when the process starts with `EVOSERVE_MEMORY_TRACE` naming a directory:
+//! the process appends one line per operation to `memory-<pid>-<start>.trace` there, through a
+//! writer of its own that every thread shares, so the file's order is an order of the operations
+//! every thread made. A process without the variable writes nothing and pays one load of a
+//! cached flag per operation. The trace is a verification instrument of GPU suites, end-to-end
+//! and live-matrix runs; serving does not trace.
+//!
+//! Each line is a record kind followed by `key=value` fields, the first `t`, the nanoseconds
+//! since the Unix epoch when the record was written (which joins the trace with the buffer
+//! pool's, whose records carry the same clock):
+//!
+//! | Record | Fields | What happened |
+//! | --- | --- | --- |
+//! | `issue` | `s`, `rank`, `batch`, `range`, `w`, `move`, `lease` | a use of `range` was enqueued on stream `s`, for batch `batch` of rank `rank` (`-` and 0 for work no batch numbers), writing when `w=1`, a page move's copy when `move=1`, holding lease `lease` (`-` for none) |
+//! | `record` | `s`, `p` | point `p`, a fresh number, was recorded on `s` behind everything issued on it |
+//! | `wait` | `s`, `p` | `s` waits point `p` |
+//! | `observe` | `p` | the host saw the device pass `p` (a query or a synchronize that succeeded) |
+//! | `report` | `rank`, `batch` | `rank` stated every batch up to `batch` ended |
+//! | `grant` | `l`, `range` | lease `l` of `range`'s mapping was taken |
+//! | `return` | `l` | lease `l` was given back |
+//! | `map`, `release`, `unmap` | `range` | `range` was mapped; its owner gave it up; it was unmapped |
+//!
+//! A range is `page:<arena>:<offset>` for a page of the buffer pool's memory (reached through
+//! device tables, protected by stamps) or `addr:<address>` for a directly addressed range
+//! (protected by leases), named by its first byte. Streams are named by their driver handle.
+//!
+//! Records are written where the operation is made, after it was made: a use before the point
+//! recorded behind it, an observation after the wait that saw it, a report before the word it
+//! raises is stored, a return after the release it permits is decided.
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::fmt::{self, Write as _};
+use std::fs::{File, OpenOptions};
+use std::io::{LineWriter, Write as _};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::lock;
+
+/// The variable that names the directory a traced process writes its trace into.
+pub const DIRECTORY: &str = "EVOSERVE_MEMORY_TRACE";
+
+/// A named range of memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Range {
+    /// A page of the buffer pool's memory `arena`, starting at byte `offset` of it.
+    Page { arena: u32, offset: u64 },
+    /// A directly addressed range, by its first device address.
+    Address(u64),
+}
+
+impl fmt::Display for Range {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Page { arena, offset } => write!(formatter, "page:{arena}:{offset}"),
+            Self::Address(address) => write!(formatter, "addr:{address:#x}"),
+        }
+    }
+}
+
+/// A rank whose batches are numbered: its worker group and its place in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rank {
+    pub group: u32,
+    pub rank: u32,
+}
+
+impl fmt::Display for Rank {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}.{}", self.group, self.rank)
+    }
+}
+
+/// The state of a directly addressed range as the trace stated it, so a block a pool gives out
+/// again is stated unmapped before it is stated mapped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Owned,
+    Retiring,
+}
+
+struct Trace {
+    file: LineWriter<File>,
+    /// The directly addressed ranges stated mapped and not unmapped.
+    mapped: HashMap<u64, Held>,
+}
+
+/// The process's trace, opened at its first record: `None` for an untraced process, or when the
+/// file could not be opened.
+fn trace() -> Option<&'static Mutex<Trace>> {
+    static TRACE: OnceLock<Option<Mutex<Trace>>> = OnceLock::new();
+    TRACE
+        .get_or_init(|| {
+            let directory = PathBuf::from(std::env::var_os(DIRECTORY)?);
+            let start = now();
+            let path = directory.join(format!("memory-{}-{start}.trace", std::process::id()));
+            let opened = std::fs::create_dir_all(&directory)
+                .and_then(|()| OpenOptions::new().create(true).append(true).open(&path));
+            match opened {
+                Ok(file) => Some(Mutex::new(Trace {
+                    file: LineWriter::new(file),
+                    mapped: HashMap::new(),
+                })),
+                Err(error) => {
+                    // A trace that cannot be written stops the trace, not the run.
+                    eprintln!(
+                        "the memory trace {} cannot be written: {error}",
+                        path.display()
+                    );
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+        })
+}
+
+/// Whether this process traces.
+pub fn enabled() -> bool {
+    trace().is_some()
+}
+
+/// Appends one record of `kind`, whose fields `fields` writes, under the trace's lock, which
+/// also guards the ranges' state a mapping's record keeps.
+fn append(kind: &str, fields: impl FnOnce(&mut Trace, &mut String)) {
+    let Some(trace) = trace() else {
+        return;
+    };
+    let mut trace = lock(trace);
+    let mut line = String::with_capacity(96);
+    let _ = write!(line, "{kind} t={}", now());
+    fields(&mut trace, &mut line);
+    line.push('\n');
+    if let Err(error) = trace.file.write_all(line.as_bytes()) {
+        eprintln!("the memory trace stopped: {error}");
+    }
+}
+
+/// Fresh numbers of points and leases, never reused in a process.
+fn fresh() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+thread_local! {
+    /// The numbered batch the thread issues work for: its rank and its number.
+    static BATCH: Cell<Option<(Rank, u64)>> = const { Cell::new(None) };
+}
+
+/// While the returned guard lives, the uses this thread issues belong to batch `batch` of
+/// `rank`.
+pub fn batch(rank: Rank, batch: u64) -> BatchScope {
+    let previous = BATCH.with(|current| current.replace(Some((rank, batch))));
+    BatchScope { previous }
+}
+
+/// The scope of [`batch`]: the thread's batch before it comes back when it drops.
+pub struct BatchScope {
+    previous: Option<(Rank, u64)>,
+}
+
+impl Drop for BatchScope {
+    fn drop(&mut self) {
+        BATCH.with(|current| current.set(self.previous));
+    }
+}
+
+/// States a use of `range` enqueued on `stream`, writing when `write`, a page move's copy when
+/// `moved`, holding `lease` (0 for none), for the thread's batch.
+pub fn issue(stream: usize, range: Range, write: bool, moved: bool, lease: u64) {
+    if !enabled() {
+        return;
+    }
+    let batch = BATCH.with(Cell::get);
+    append("issue", |_, line| {
+        let _ = write!(line, " s={stream:#x}");
+        match batch {
+            Some((rank, number)) => {
+                let _ = write!(line, " rank={rank} batch={number}");
+            }
+            None => line.push_str(" rank=- batch=0"),
+        }
+        let _ = write!(
+            line,
+            " range={range} w={} move={}",
+            u8::from(write),
+            u8::from(moved)
+        );
+        if lease == 0 {
+            line.push_str(" lease=-");
+        } else {
+            let _ = write!(line, " lease={lease}");
+        }
+    });
+}
+
+/// States a point recorded on `stream`; returns its number (0 in an untraced process).
+pub fn record(stream: usize) -> u64 {
+    if !enabled() {
+        return 0;
+    }
+    let point = fresh();
+    append("record", |_, line| {
+        let _ = write!(line, " s={stream:#x} p={point}");
+    });
+    point
+}
+
+/// States that `stream` waits `point` (none for 0).
+pub fn wait(stream: usize, point: u64) {
+    if point == 0 {
+        return;
+    }
+    append("wait", |_, line| {
+        let _ = write!(line, " s={stream:#x} p={point}");
+    });
+}
+
+/// States that the host saw the device pass `point` (none for 0).
+pub fn observe(point: u64) {
+    if point == 0 {
+        return;
+    }
+    append("observe", |_, line| {
+        let _ = write!(line, " p={point}");
+    });
+}
+
+/// States that `rank` ended every batch up to `batch`.
+pub fn report(rank: Rank, batch: u64) {
+    append("report", |_, line| {
+        let _ = write!(line, " rank={rank} batch={batch}");
+    });
+}
+
+/// States that `range` was mapped for a new holder. A range a pool gave out before and took back
+/// without unmapping it (a freed block given out again) is stated unmapped first, so the model
+/// checks that no lease of its previous holder lives.
+pub fn map(range: Range) {
+    let Range::Address(address) = range else {
+        return;
+    };
+    let Some(trace) = trace() else {
+        return;
+    };
+    let retiring = lock(trace).mapped.get(&address) == Some(&Held::Retiring);
+    if retiring {
+        unmap(range);
+    }
+    append("map", |trace, line| {
+        trace.mapped.insert(address, Held::Owned);
+        let _ = write!(line, " range={range}");
+    });
+}
+
+/// States that `range`'s owner gave it up; it stays mapped until [`unmap`].
+pub fn release(range: Range) {
+    let Range::Address(address) = range else {
+        return;
+    };
+    append("release", |trace, line| {
+        trace.mapped.insert(address, Held::Retiring);
+        let _ = write!(line, " range={range}");
+    });
+}
+
+/// States that `range` was unmapped.
+pub fn unmap(range: Range) {
+    let Range::Address(address) = range else {
+        return;
+    };
+    append("unmap", |trace, line| {
+        trace.mapped.remove(&address);
+        let _ = write!(line, " range={range}");
+    });
+}
+
+/// A lease of a directly addressed range's mapping, given back when dropped: what a holder of
+/// work over the range keeps for as long as that work may run.
+pub struct Lease {
+    id: u64,
+}
+
+impl Lease {
+    /// Takes a lease of `range` (none in an untraced process).
+    pub fn grant(range: Range) -> Self {
+        if !enabled() {
+            return Self { id: 0 };
+        }
+        let id = fresh();
+        append("grant", |_, line| {
+            let _ = write!(line, " l={id} range={range}");
+        });
+        Self { id }
+    }
+
+    /// The lease's number, which a use holding it states (0 in an untraced process).
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if self.id == 0 {
+            return;
+        }
+        let id = self.id;
+        append("return", |_, line| {
+            let _ = write!(line, " l={id}");
+        });
+    }
+}

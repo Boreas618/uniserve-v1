@@ -59,6 +59,7 @@ mod nvml;
 pub mod reclaim;
 mod stream;
 mod sys;
+pub mod trace;
 
 pub use context::{DeviceGuard, PrimaryContext, profiler_start, profiler_stop};
 pub use device::{DeviceAttribute, DeviceId, DevicePtr, DeviceRange, DeviceUuid, MemoryInfo};
