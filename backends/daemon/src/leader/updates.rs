@@ -612,11 +612,12 @@ impl Leader {
         }
     }
 
-    /// Whether the serving epoch's engines run another build than this daemon's image.
+    /// Whether the serving epoch's engines run another build than this daemon's image starts
+    /// with its sysroot.
     pub(crate) fn runs_other_build(&self) -> bool {
         self.epochs
             .serving()
-            .is_some_and(|(_, record)| record.config.executable != proto::ENGINE_BUILD)
+            .is_some_and(|(_, record)| record.config.executable != compile::sysroot::engine_build())
     }
 
     /// The per-replica path of a change that starts no update.
