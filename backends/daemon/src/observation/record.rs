@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use proto::admin::{ManagedProcess, Rates};
 use proto::report::{DomainSchedulerStats, ForwardStats, Sample, SchedulerStats};
-use proto::request::wire::DeviceMemory;
+use proto::request::wire::{DeviceMemory, WeightLoad};
 use proto::request::{Event, FinishReason};
 use tracing::warn;
 
@@ -738,6 +738,34 @@ impl Recorder {
                     pool.mapped as f64,
                 );
             }
+        }
+    }
+
+    /// Records where each rank of replica `replica`'s main process took its weights from since
+    /// it started: `evoserve_weights_checkpoint_bytes`, the bytes its loads read from the
+    /// checkpoint, and `evoserve_weights_derived_bytes`, the bytes the Storage Server derived on
+    /// its GPU from copies the host's GPUs retain, each labelled by replica, rank and device.
+    pub(crate) fn weights(&self, replica: u32, ranks: &[WeightLoad]) {
+        let revision = self.revision();
+        for rank in ranks {
+            let labels: Labels = [
+                ("replica".to_owned(), replica.to_string()),
+                ("rank".to_owned(), rank.rank.to_string()),
+                ("device".to_owned(), rank.device.to_string()),
+            ]
+            .into();
+            self.set(
+                "evoserve_weights_checkpoint_bytes",
+                &labels,
+                revision,
+                rank.checkpoint_bytes as f64,
+            );
+            self.set(
+                "evoserve_weights_derived_bytes",
+                &labels,
+                revision,
+                rank.derived_bytes as f64,
+            );
         }
     }
 

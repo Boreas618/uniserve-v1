@@ -409,6 +409,8 @@ pub enum Stats {
     /// The main process's allocators: each device's budget and the bytes each
     /// of its pools has mapped now.
     Memory(Vec<wire::DeviceMemory>),
+    /// Where each of the main process's ranks took its weights from since it started.
+    Weights(Vec<wire::WeightLoad>),
     /// The routing answers of the deployment's schedule the main process
     /// refused since its previous report.
     RoutingRefusals(u64),
@@ -2024,6 +2026,7 @@ fn handle_frame(
         }
         Some(from_engine::Kind::Metrics(metrics)) => {
             stats(Stats::Memory(metrics.memory));
+            stats(Stats::Weights(metrics.weights));
             if metrics.schedule_refusals > 0 {
                 stats(Stats::RoutingRefusals(metrics.schedule_refusals));
             }
