@@ -858,8 +858,12 @@ fn the_deepseek_v41_package_lays_out_its_draft_cache_whatever_the_drafts() {
     // device region, which an epoch's generations keep.
     let laid = |model: &Model| {
         let contexts = model.contexts();
-        let stored = crate::process::ranks::stored_type(&contexts, model.dtype(), None)
-            .expect("the cache's element type");
+        let stored = crate::process::ranks::stored_types(
+            &contexts,
+            model.dtype(),
+            &proto::config::KvCacheConfig::default(),
+        )
+        .expect("the cache's element types");
         let layout = crate::memory::pool::CacheLayout::new(&contexts, PAGE_TOKENS, stored)
             .expect("the arena's layout");
         let mut digest = storage::key::Digest::new(b"layout");
@@ -877,10 +881,13 @@ fn the_deepseek_v41_package_lays_out_its_draft_cache_whatever_the_drafts() {
     assert_eq!(serving, drafting);
     assert_eq!(serving_digest, drafting_digest);
 
-    let refusal = crate::process::ranks::stored_type(
+    let refusal = crate::process::ranks::stored_types(
         &serving,
         DType::BF16,
-        Some(PrefixCacheDtype::Float8E4m3Fn),
+        &proto::config::KvCacheConfig {
+            dtype: Some(PrefixCacheDtype::Float8E4m3Fn),
+            ..proto::config::KvCacheConfig::default()
+        },
     )
     .expect_err("an FP8 cache over the model's own encoding")
     .to_string();

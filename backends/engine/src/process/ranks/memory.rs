@@ -34,7 +34,9 @@ use crate::memory::client::{StorageClient, quota_limit};
 use crate::memory::context::ContextLayout;
 use crate::memory::division;
 use crate::memory::pool::segments::{self, PlaneSegment};
-use crate::memory::pool::{ATTENTION_WORKSPACE_BYTES, CacheLayout, KvCacheConfig, StepCounts};
+use crate::memory::pool::{
+    ATTENTION_WORKSPACE_BYTES, CacheLayout, KvCacheConfig, StepCounts, Stored,
+};
 use crate::memory::room;
 use crate::parallel::HostGroup;
 use crate::runner::step::{StepConfig, StepRunner};
@@ -171,12 +173,12 @@ impl ModelRunner {
     ///
     /// A layout the model's declarations cannot state, a cache element type the model's
     /// activations have none of or a context's own encoding cannot be stored in
-    /// ([`stored_type`]), or a first appended context that depends on the input after its
+    /// ([`stored_types`]), or a first appended context that depends on the input after its
     /// positions: its blocks' keys are those every other context's chain follows.
     pub(crate) fn cache_layout(&self, model: &crate::package::PackageModel) -> Result<CacheLayout> {
         let contexts = model.contexts();
         let kv = &self.engine_config().kv_cache;
-        let stored = stored_type(&contexts, model.dtype(), kv.dtype)?;
+        let stored = stored_types(&contexts, model.dtype(), kv)?;
 
         if let Some(first) = contexts.iter().find(|context| context.is_paged())
             && first.after > 0
@@ -896,43 +898,59 @@ pub(super) fn cache_dtype(
     }
 }
 
-/// The element type the arena stores the fields of `contexts` kept at every position in: the
-/// deployment's cache element type `stated` (`kv_cache_config.dtype`), or the model's
-/// `activations`' without one ([`cache_dtype`]).
+/// The element types the arena stores the fields of `contexts` kept at every position in, per
+/// context kind ([`Stored`]): the type the deployment states for the kind
+/// (`kv_cache_config.dtypes`), else its cache element type (`kv_cache_config.dtype`), else the
+/// model's `activations`' ([`cache_dtype`]).
 ///
 /// A context that holds the model's own encoding (`evoserve::context::Context::encoded`, such as
 /// DeepSeek-V4.1's compact MXFP8/NVFP4 planes in BF16 containers) keeps its declared types,
 /// which its kernels address its pages by, whatever the deployment states
-/// (`crate::memory::pool::layout`). A deployment that states another type for its cache states
+/// (`crate::memory::pool::layout`). A deployment that states another type for its kind states
 /// a representation those fields cannot take, so it is refused here, before the arena is laid
 /// out, naming the option, rather than served in a cache that ignores it.
 ///
 /// # Errors
 ///
-/// As [`cache_dtype`]; and a stated type other than the declared type of a field such a context
-/// keeps at every position.
-pub(crate) fn stored_type(
+/// As [`cache_dtype`]; and a type stated for an encoded context's kind other than the declared
+/// type of a field it keeps at every position.
+pub(crate) fn stored_types(
     contexts: &[ContextLayout],
     activations: DType,
-    stated: Option<proto::request::PrefixCacheDtype>,
-) -> Result<DType> {
-    let stored = ops::abi::from_wire(cache_dtype(activations, stated)?.dtype());
-    let Some(stated) = stated else {
-        return Ok(stored);
+    kv: &proto::config::KvCacheConfig,
+) -> Result<Stored> {
+    let wire = |dtype: proto::request::PrefixCacheDtype| ops::abi::from_wire(dtype.dtype());
+    let stored = Stored {
+        default: wire(cache_dtype(activations, kv.dtype)?),
+        kinds: kv
+            .dtypes
+            .iter()
+            .map(|(kind, dtype)| (*kind, wire(*dtype)))
+            .collect(),
     };
 
     for context in contexts.iter().filter(|context| context.encoded) {
+        let kind = context.kind();
+        let Some(stated) = kv.dtype_of(kind) else {
+            continue;
+        };
+        let option = match kv.dtypes.contains_key(&kind) {
+            true => format!("kv_cache_config.dtypes.{}", kind.name()),
+            false => "kv_cache_config.dtype".to_owned(),
+        };
+        let required = wire(stated);
+
         // The fields of the context's first layer: every layer keeps the same ones.
         let fields = context.fields.first().into_iter().flatten();
         let mut every_position = fields
             .zip(&context.strides)
             .filter(|&(_, &every)| every <= 1)
             .map(|(field, _)| field);
-        if let Some(field) = every_position.find(|field| field.dtype != stored) {
+        if let Some(field) = every_position.find(|field| field.dtype != required) {
             bail!(
-                "kv_cache_config.dtype `{stated}` cannot store the model's context `{}`: its \
-                 field `{}` holds the model's own encoding in {} elements, which its kernels \
-                 address it by; state no kv_cache_config.dtype for this model, or that type",
+                "{option} `{stated}` cannot store the model's context `{}`: its field `{}` holds \
+                 the model's own encoding in {} elements, which its kernels address it by; state \
+                 no {option} for this model, or that type",
                 context.name,
                 field.name,
                 ops::abi::name(field.dtype)
@@ -1103,6 +1121,32 @@ mod tests {
         assert!(format!("{error:#}").contains("holds none"), "{error:#}");
     }
 
+    /// The deployment's cache options `dtype` and per-kind `dtypes`.
+    fn kv(
+        dtype: Option<proto::request::PrefixCacheDtype>,
+        dtypes: &[(proto::config::ContextKind, proto::request::PrefixCacheDtype)],
+    ) -> proto::config::KvCacheConfig {
+        proto::config::KvCacheConfig {
+            dtype,
+            dtypes: dtypes.iter().copied().collect(),
+            ..proto::config::KvCacheConfig::default()
+        }
+    }
+
+    /// The element type of each part of each appended class of `contexts` laid out under `kv`.
+    fn part_types(
+        contexts: &[ContextLayout],
+        activations: DType,
+        kv: &proto::config::KvCacheConfig,
+    ) -> Vec<Vec<DType>> {
+        let stored = stored_types(contexts, activations, kv).unwrap();
+        let layout = CacheLayout::new(contexts, 64, stored).unwrap();
+        layout
+            .appended()
+            .map(|(_, appended)| appended.parts.iter().map(|part| part.dtype).collect())
+            .collect()
+    }
+
     /// A context that holds the model's own encoding (DeepSeek-V4.1's marks and planes in BF16
     /// containers) keeps its declared types whatever cache type the arena stores the other
     /// contexts in, and a deployment that states another type for its cache is refused, naming
@@ -1127,16 +1171,12 @@ mod tests {
         ];
 
         // An FP8 cache stores the plain keys and values in E4M3, and is refused over the encoding.
+        let fp8 = kv(Some(PrefixCacheDtype::Float8E4m3Fn), &[]);
         assert_eq!(
-            stored_type(
-                &contexts[1..],
-                DType::BF16,
-                Some(PrefixCacheDtype::Float8E4m3Fn)
-            )
-            .unwrap(),
-            DType::F8E4M3
+            part_types(&contexts[1..], DType::BF16, &fp8),
+            [vec![DType::F8E4M3; 2]]
         );
-        let refusal = stored_type(&contexts, DType::BF16, Some(PrefixCacheDtype::Float8E4m3Fn))
+        let refusal = stored_types(&contexts, DType::BF16, &fp8)
             .unwrap_err()
             .to_string();
         assert!(
@@ -1146,18 +1186,99 @@ mod tests {
 
         // Stated as the encoding's own type, or unstated over activations of another type, the
         // encoding keeps its declared width beside keys and values in the cache's type.
-        let bf16 = Some(PrefixCacheDtype::BFloat16);
+        let bf16 = kv(Some(PrefixCacheDtype::BFloat16), &[]);
         assert_eq!(
-            stored_type(&contexts, DType::BF16, bf16).unwrap(),
-            DType::BF16
+            part_types(&contexts, DType::BF16, &bf16),
+            [vec![DType::BF16; 3], vec![DType::BF16; 2]]
         );
-        let stored = stored_type(&contexts, DType::F16, None).unwrap();
+        assert_eq!(
+            part_types(&contexts, DType::F16, &kv(None, &[])),
+            [vec![DType::BF16; 3], vec![DType::F16; 2]]
+        );
+    }
+
+    /// A deployment that states a type for a kind of context (vLLM's
+    /// `--kv-cache-dtype-skip-layers sliding_window`) stores every context of that kind in it and
+    /// every other context in `kv_cache_config.dtype`: Ergo's sliding-window layers in BF16
+    /// beside its global layers and its draft cache in E4M3. A page's bytes follow its own type.
+    #[test]
+    fn a_kind_s_stated_cache_type_stores_its_contexts_beside_the_others_in_the_default() {
+        use proto::config::ContextKind;
+        use proto::request::PrefixCacheDtype;
+
+        let keys = || {
+            vec![
+                field("key", DType::BF16, &[2, 128]),
+                field("value", DType::BF16, &[2, 128]),
+            ]
+        };
+        let contexts = [
+            ContextLayout::appended_planes("local", (512, 0), 48, keys()),
+            ContextLayout::appended_planes("global", (0, 0), 16, keys()),
+            ContextLayout::appended_planes("drafter", (32768, 0), 5, keys()).draft(true),
+        ];
+        assert_eq!(
+            contexts.each_ref().map(ContextLayout::kind),
+            [
+                ContextKind::SlidingWindow,
+                ContextKind::FullAttention,
+                ContextKind::Draft
+            ]
+        );
+
+        let recipe = kv(
+            Some(PrefixCacheDtype::Float8E4m3Fn),
+            &[(ContextKind::SlidingWindow, PrefixCacheDtype::BFloat16)],
+        );
+        assert_eq!(
+            part_types(&contexts, DType::BF16, &recipe),
+            [
+                vec![DType::BF16; 2],
+                vec![DType::F8E4M3; 2],
+                vec![DType::F8E4M3; 2]
+            ]
+        );
+        let stored = stored_types(&contexts, DType::BF16, &recipe).unwrap();
         let layout = CacheLayout::new(&contexts, 64, stored).unwrap();
-        let dtypes: Vec<Vec<DType>> = layout
-            .appended()
-            .map(|(_, appended)| appended.parts.iter().map(|part| part.dtype).collect())
-            .collect();
-        assert_eq!(dtypes, [vec![DType::BF16; 3], vec![DType::F16; 2]]);
+        let bytes: Vec<u64> = layout.appended().map(|(_, page)| page.bytes).collect();
+        assert_eq!(bytes, [64 << 10, 32 << 10, 32 << 10]);
+
+        // A kind stated without `dtype` overrides the model's compute type for that kind alone.
+        let draft_only = kv(
+            None,
+            &[(ContextKind::Draft, PrefixCacheDtype::Float8E4m3Fn)],
+        );
+        assert_eq!(
+            part_types(&contexts, DType::BF16, &draft_only),
+            [
+                vec![DType::BF16; 2],
+                vec![DType::BF16; 2],
+                vec![DType::F8E4M3; 2]
+            ]
+        );
+    }
+
+    /// A type stated for the kind of an encoded context is held to the encoding as `dtype` is,
+    /// and the refusal names the kind's option.
+    #[test]
+    fn a_kind_s_stated_type_an_encoded_context_cannot_take_names_the_kind() {
+        use proto::config::ContextKind;
+        use proto::request::PrefixCacheDtype;
+
+        let planes = vec![field("plane0", DType::BF16, &[1216])];
+        let contexts = [ContextLayout::appended_planes("rows", (128, 0), 1, planes).encoded(true)];
+        let stated = kv(
+            None,
+            &[(ContextKind::SlidingWindow, PrefixCacheDtype::Float8E4m3Fn)],
+        );
+
+        let refusal = stored_types(&contexts, DType::BF16, &stated)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refusal.contains("kv_cache_config.dtypes.sliding_window"),
+            "{refusal}"
+        );
     }
 
     #[test]

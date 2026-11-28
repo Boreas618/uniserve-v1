@@ -1,5 +1,6 @@
 //! Server, loader, KV cache, scheduler, speculative, logging, profiling, KV events, and migration sections.
 
+use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
@@ -252,6 +253,15 @@ pub struct KvCacheConfig {
     /// each layer's compute type when unset.
     #[reload(epoch)]
     pub dtype: Option<PrefixCacheDtype>,
+    /// The element type of the contexts of one kind, in place of `dtype` for them (vLLM's
+    /// `--kv-cache-dtype-skip-layers`): a model's sliding-window layers kept in BF16 beside
+    /// global layers in E4M3, say. A kind stated nowhere here takes `dtype`. The kinds are
+    /// facts of the model's declarations ([`ContextKind`]), so a deployment states them without
+    /// knowing its model's context names. Empty unless stated; the arena is laid out by it, so a
+    /// change of it is an epoch's.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[reload(epoch)]
+    pub dtypes: BTreeMap<ContextKind, PrefixCacheDtype>,
     /// Reuse and retain cached prompt prefixes across requests. Switched off, the schedulers
     /// neither read nor write cached prefixes from their next step on, and the cached pages
     /// leave by eviction; switched on, a new epoch builds what an epoch that caches prefixes
@@ -337,6 +347,7 @@ impl Default for KvCacheConfig {
             arena_bytes: None,
             block_size: None,
             dtype: None,
+            dtypes: BTreeMap::new(),
             prefix_caching: true,
             host_tier: true,
             host_ratio: DEFAULT_HOST_RATIO,
@@ -354,6 +365,40 @@ impl KvCacheConfig {
     /// The tokens one KV page holds: the stated `block_size`, or [`DEFAULT_BLOCK_SIZE`].
     pub fn block_tokens(&self) -> u32 {
         self.block_size.map_or(DEFAULT_BLOCK_SIZE, NonZeroU32::get)
+    }
+
+    /// The element type stated for the contexts of `kind`: its entry in `dtypes`, else `dtype`;
+    /// `None` when neither states one, and the model's compute type stores them.
+    pub fn dtype_of(&self, kind: ContextKind) -> Option<PrefixCacheDtype> {
+        self.dtypes.get(&kind).copied().or(self.dtype)
+    }
+}
+
+/// What an appended context of a model's keeps, as its declaration states it
+/// (`evoserve::context::Context`), by which a deployment states a cache element type for every
+/// context of a kind (`kv_cache_config.dtypes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextKind {
+    /// A context that keeps every position of the request: a full-attention layer's keys and
+    /// values.
+    FullAttention,
+    /// A context that keeps the last positions of a window only (`Context::window`): a
+    /// sliding-window layer's keys and values.
+    SlidingWindow,
+    /// The model's draft cache (`Context::draft`), which only its drafter writes, whatever its
+    /// window.
+    Draft,
+}
+
+impl ContextKind {
+    /// The kind's name, as a deployment states it under `kv_cache_config.dtypes`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::FullAttention => "full_attention",
+            Self::SlidingWindow => "sliding_window",
+            Self::Draft => "draft",
+        }
     }
 }
 
@@ -656,6 +701,39 @@ impl Default for MigrationConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A deployment states a cache element type per context kind by the kind's name, each in
+    /// place of `dtype` for the contexts of its kind, every other kind taking `dtype`; a name
+    /// that is no kind is refused. A different stated type is a different epoch layout.
+    #[test]
+    fn a_cache_type_stated_for_a_context_kind_overrides_dtype_for_it_alone() {
+        let kv: KvCacheConfig = toml::from_str(
+            r#"
+            dtype = "float8_e4m3fn"
+            [dtypes]
+            sliding_window = "bfloat16"
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            kv.dtype_of(ContextKind::SlidingWindow),
+            Some(PrefixCacheDtype::BFloat16)
+        );
+        for kind in [ContextKind::FullAttention, ContextKind::Draft] {
+            assert_eq!(kv.dtype_of(kind), Some(PrefixCacheDtype::Float8E4m3Fn));
+        }
+        assert_eq!(KvCacheConfig::default().dtype_of(ContextKind::Draft), None);
+
+        let unknown = toml::from_str::<KvCacheConfig>("[dtypes]\nlocal = \"bfloat16\"\n");
+        assert!(unknown.is_err(), "{unknown:?}");
+
+        let changes = crate::reload::changes(Some(&KvCacheConfig::default()), &kv);
+        assert_eq!(
+            crate::reload::Effects::of(&changes).heaviest(),
+            Some(crate::reload::Effect::Epoch)
+        );
+    }
 
     /// A video submission takes `max_request_body` plus the base64 size of the media total, a
     /// deployment without a media total takes `max_request_body`, and the daemon's buffer holds

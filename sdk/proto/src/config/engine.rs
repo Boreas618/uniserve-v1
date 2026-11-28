@@ -12,9 +12,9 @@ use super::device::{
 };
 use super::media::{MediaConfig, VideoConfig};
 use super::serving::{
-    DEFAULT_BLOCK_SIZE, DEFAULT_BOUNDARY_INTERVAL, DEFAULT_LEASE, DEFAULT_PREFETCH_TIMEOUT_BASE,
-    DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN, KvCacheConfig, KvEventsConfig, LoadConfig,
-    ProfilingConfig, SpeculativeConfig,
+    ContextKind, DEFAULT_BLOCK_SIZE, DEFAULT_BOUNDARY_INTERVAL, DEFAULT_LEASE,
+    DEFAULT_PREFETCH_TIMEOUT_BASE, DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN, KvCacheConfig,
+    KvEventsConfig, LoadConfig, ProfilingConfig, SpeculativeConfig,
 };
 use super::values;
 use super::worker_group::{WorkerGroupConfig, WorkerGroupRole};
@@ -584,6 +584,7 @@ impl EngineConfig {
             arena_bytes,
             block_size,
             dtype,
+            dtypes,
             prefix_caching,
             host_tier,
             host_ratio,
@@ -623,6 +624,7 @@ impl EngineConfig {
                 arena_bytes: *arena_bytes,
                 block_size: *block_size,
                 dtype: *dtype,
+                dtypes,
                 prefix_caching: *prefix_caching,
                 host_tier: *host_tier,
                 host_ratio: *host_ratio,
@@ -674,6 +676,7 @@ impl EngineConfig {
             max_running_requests: self.max_running_requests,
             block_size: self.kv_cache.block_size,
             dtype: self.kv_cache.dtype,
+            dtypes: self.kv_cache.dtypes.clone(),
         }
     }
 }
@@ -687,6 +690,10 @@ pub struct KvCacheBuildPart<'a> {
     pub arena_bytes: Option<NonZeroU64>,
     pub block_size: Option<NonZeroU32>,
     pub dtype: Option<PrefixCacheDtype>,
+    /// Empty unless stated, and then not serialized, so a deployment that states no kind keeps
+    /// the identity it had before the option existed.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub dtypes: &'a BTreeMap<ContextKind, PrefixCacheDtype>,
     pub prefix_caching: bool,
     pub host_tier: bool,
     pub host_ratio: f64,
@@ -796,6 +803,10 @@ pub struct Layout {
     pub max_running_requests: NonZeroUsize,
     pub block_size: Option<NonZeroU32>,
     pub dtype: Option<PrefixCacheDtype>,
+    /// The element types stated per context kind (`kv_cache_config.dtypes`), not serialized when
+    /// empty, so a layout that states none keeps the identity it had before the option existed.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub dtypes: BTreeMap<ContextKind, PrefixCacheDtype>,
 }
 
 impl Layout {
