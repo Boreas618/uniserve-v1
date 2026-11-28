@@ -19,6 +19,14 @@
 //!
 //! A request keeps two contexts: the sliding-window layers' keys and values over the last
 //! positions of their window, and the global layers' over every position.
+//!
+//! A deployment that states Ergo's DSpark drafter (`speculative_config.model =
+//! "Amazon-FMR/Ergo-dspark"`, composed as the checkpoint's drafter component) declares a third,
+//! the draft cache, and with drafts drafts inside the forward (`layers::nn::dspark::Drafter`):
+//! the forward keeps the residual stream after the drafter's target layers (1, 16, 31, 46, 61),
+//! a verification judges the drafts by the deployment's rule (`accept`, over the target's
+//! distributions and the drafts' where the rule reads them), and the drafter drafts its block
+//! after the token the step committed last, through Ergo's embedding and head.
 
 mod config;
 mod encoding;
