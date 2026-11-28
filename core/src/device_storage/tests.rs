@@ -829,7 +829,11 @@ fn a_failed_copy_frees_its_target() {
 }
 
 /// Process 10 derives `key(9)` on GPU 1, `bytes` long, from `sources`: the ledger's derivation.
-fn derive(m: &mut DeviceStorage, sources: Vec<TensorId>, bytes: u64) -> Result<Derive, Vec<Output>> {
+fn derive(
+    m: &mut DeviceStorage,
+    sources: Vec<TensorId>,
+    bytes: u64,
+) -> Result<Derive, Vec<Output>> {
     m.take(Input::Derive {
         proc_id: 10,
         key: key(9),
@@ -854,7 +858,10 @@ fn a_derived_tensor_is_published_only_once_its_copies_landed() {
     let mut m = claimed();
     put_shared(&mut m, 0..2, 100);
     let derive = derive(&mut m, vec![(key(0), 0), (key(1), 0)], 64).expect("admitted");
-    assert_eq!((derive.location(), derive.bytes(), derive.tag()), (1, 64, 5));
+    assert_eq!(
+        (derive.location(), derive.bytes(), derive.tag()),
+        (1, 64, 5)
+    );
     // While its copies run the storage counts on GPU 1's quota, and no copy of the key exists.
     assert_eq!(m.quota(1, 1).storages, 64);
     assert!(m.tensor(key(9), 1).is_none());
@@ -865,14 +872,25 @@ fn a_derived_tensor_is_published_only_once_its_copies_landed() {
         mode: GetMode::Read,
     });
     let out = outputs(&mut m);
-    assert!(matches!(&out[..], [Output::Grant(g)] if g.tensors().is_empty() && g.missing() == &vec![key(9)]));
+    assert!(
+        matches!(&out[..], [Output::Grant(g)] if g.tensors().is_empty() && g.missing() == &vec![key(9)])
+    );
 
     let storage = derive.storage();
     m.take(derive.done(80));
-    assert_eq!(outputs(&mut m), vec![Output::Done(Done::Derived { tag: 5 })]);
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Done(Done::Derived { tag: 5 })]
+    );
     let tensor = m.tensor(key(9), 1).expect("published");
     assert_eq!(
-        (tensor.access, tensor.storage, tensor.offset, tensor.len, tensor.writer),
+        (
+            tensor.access,
+            tensor.storage,
+            tensor.offset,
+            tensor.len,
+            tensor.writer
+        ),
         (TensorAccess::Shared, storage, 0, 64, None)
     );
     assert_eq!(tensor.retainers, vec![(1, 1, 1)]);
@@ -942,7 +960,12 @@ fn a_derivation_of_a_worker_that_left_publishes_nothing() {
     m.take(derive.done(64));
     assert!(matches!(
         outputs(&mut m)[..],
-        [Output::Refused { reason: Refusal::UnknownProcess }, Output::Release(_)]
+        [
+            Output::Refused {
+                reason: Refusal::UnknownProcess
+            },
+            Output::Release(_)
+        ]
     ));
     assert!(m.tensor(key(9), 1).is_none());
 }
