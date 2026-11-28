@@ -476,7 +476,30 @@ impl Leader {
     /// Changes the deployment to `target`, whose package states `stated` and whose checkpoints
     /// resolved to `checkpoints`, as operation `number` of revision `revision`. Every engine the
     /// change launches opens the resolved checkpoints: nothing is resolved again.
+    ///
+    /// A change that starts an update (`Convergence::Update`) renames the deployment to the
+    /// target's served name once that update commits; one that converges in place renames it at
+    /// once.
     pub(crate) async fn apply(
+        &self,
+        target: Config,
+        stated: Stated,
+        checkpoints: &Checkpoints,
+        force: bool,
+        number: u64,
+        revision: u64,
+    ) -> Result<Convergence, UpdateError> {
+        let name = crate::config::served_model_name(&target).to_owned();
+        let applied =
+            Box::pin(self.apply_change(target, stated, checkpoints, force, number, revision)).await;
+        if matches!(applied, Ok(Convergence::Update(_))) && *self.served_model_name() != *name {
+            self.rename_after(number, &name);
+        }
+        applied
+    }
+
+    /// [`Self::apply`] but for the rename of a change an update carries.
+    async fn apply_change(
         &self,
         target: Config,
         stated: Stated,
