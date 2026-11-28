@@ -695,6 +695,96 @@ fn a_tables_write_resets_the_flags_of_the_placed_pages_alone() {
     );
 }
 
+/// In an arena that also keeps a recurrent state, the tables' write clears the bytes of the pages
+/// the buffer pool placed for an appended context, since the attention kernels read a block's
+/// positions past a row's last: bytes a page last held as an F32 state read as BF16 entries can
+/// be non-finite, which a zero weight does not cancel. Pages it did not place keep their bytes.
+#[test]
+#[ignore = "requires a GPU"]
+fn a_placed_page_beside_a_recurrent_state_reads_zeros() {
+    use engine::memory::context::{ContextLayout, StateField};
+
+    let device = DeviceId(0);
+    let stream = platform::Stream::new(device).unwrap();
+    let server = StorageServer::with_transfer_server(crate::helper());
+    let (_head, client) = rank(&server);
+
+    // Keys and values as in the tests above, and a gated delta layer's F32 state matrices.
+    let field = |name: &str, dtype: DType, dims: Vec<usize>| StateField {
+        name: name.to_owned(),
+        dtype,
+        dims,
+    };
+    let keys = ContextLayout::appended_planes(
+        "kv",
+        (0, 0),
+        2,
+        vec![
+            field("keys", DType::BF16, vec![2, 256]),
+            field("values", DType::BF16, vec![2, 256]),
+        ],
+    );
+    let state = ContextLayout::overwritten(
+        "gdn",
+        0,
+        vec![vec![field("recurrent", DType::F32, vec![4, 128, 128])]],
+    );
+    let layout = Arc::new(CacheLayout::new(&[keys, state], 64, DType::BF16).unwrap());
+    let granularity = platform::DeviceAllocation::granularity(device).unwrap() as u64;
+    let units = 8;
+    let config = KvCacheConfig {
+        layout: Arc::clone(&layout),
+        units,
+        unit_bytes: granularity,
+        slots: 2,
+        width: 4,
+        segments: segments::own(EPOCH, units, granularity, granularity),
+        workspace_bytes: 1 << 20,
+        step: Default::default(),
+    };
+    let mut cache = KvCacheMemory::open(config, (device, &[], EPOCH), &*client, &stream).unwrap();
+
+    // Pages 1 to 3 of the keys' class hold all-ones bytes, a NaN as BF16 and as F32, as bytes a
+    // state left there.
+    let align = layout.appended().next().unwrap().1.align;
+    let blocks = cache.blocks(0).unwrap();
+    let (keys, _, _) = blocks.field(0, "keys").unwrap();
+    let base = engine_address(&keys);
+    for index in 1..=3 {
+        write_device(base + index * align, &vec![0xFF; align as usize], &stream);
+    }
+
+    // The pool places pages 1 and 2 for slot 1's first block, one a layer.
+    let page = |index: u64| storage::runtime::Page {
+        arena: 0,
+        offset: index * align,
+        bytes: align,
+    };
+    let placed = Change {
+        slot: 1,
+        class: 0,
+        position: 0,
+        pages: Some(vec![page(1), page(2)]),
+        reset: true,
+        writable: true,
+    };
+    cache.apply(&[placed], Some(&stream)).unwrap();
+    stream.synchronize().unwrap();
+
+    for index in 1..=2 {
+        let bytes = read_device(base + index * align, align as usize, &stream);
+        assert!(
+            bytes.iter().all(|&byte| byte == 0),
+            "placed page {index} is cleared"
+        );
+    }
+    let kept = read_device(base + 3 * align, align as usize, &stream);
+    assert!(
+        kept.iter().all(|&byte| byte == 0xFF),
+        "page 3, not placed, keeps its bytes"
+    );
+}
+
 /// The device address of `tensor`'s first element.
 fn engine_address(tensor: &Tensor) -> u64 {
     ops::operand(tensor).unwrap().ptr().address()

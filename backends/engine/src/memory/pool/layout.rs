@@ -389,6 +389,25 @@ impl CacheLayout {
             })
     }
 
+    /// Whether a page an appended class is placed on must be cleared before a batch reads it.
+    ///
+    /// The attention kernels read a block's page whole, past a row's last written position, and
+    /// mask those positions with zero weights; a non-finite value there still poisons the sum
+    /// (`0 · NaN`). A page that held the class's own entries before holds finite values of its
+    /// element type, but one whose bytes last held a recurrent state (an F32 matrix read as BF16
+    /// halves) or a field of another element type can hold NaN or infinity. So a placed page is
+    /// cleared when the arena also keeps an overwritten context or appended fields of more than
+    /// one element type, the condition under which vLLM zeroes its newly allocated attention
+    /// blocks (`KVCacheConfig::needs_kv_cache_zeroing`: Mamba layers or mixed-precision KV).
+    pub fn clears_placed_pages(&self) -> bool {
+        let mut dtypes = self
+            .appended()
+            .flat_map(|(_, appended)| appended.parts.iter().map(|part| part.dtype));
+        let first = dtypes.next();
+
+        self.overwritten().next().is_some() || dtypes.any(|dtype| Some(dtype) != first)
+    }
+
     /// The overwritten classes, each with its class number.
     pub fn overwritten(&self) -> impl Iterator<Item = (u8, &Overwritten)> {
         self.classes
