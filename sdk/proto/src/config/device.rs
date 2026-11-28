@@ -358,13 +358,14 @@ impl Default for PeakMemory {
 /// The options a kernel generation captures the engines' CUDA graphs for: the buckets
 /// (`cuda_graph_config`), the candidates every sampling graph computes for a scored row
 /// (`max_logprobs`), the drafts a verification holds at most
-/// (`speculative_config.num_draft_tokens`) and the rule by which it accepts them
+/// (`speculative_config.num_draft_tokens`), the rule by which it accepts them
 /// (`rejection_sample_method`, `synthetic_acceptance_length`), which the model reads when it
-/// opens, and the deployment's and built-in packages, whose model, kernels and probes the graphs
-/// launch ([`EngineConfig::graph_options`]). A generation whose buckets, candidates, drafts or
-/// acceptance rule differ from the serving one's opens its model and captures every graph again
-/// ([`GraphOptions::reshapes`]); one whose packages alone differ keeps the shapes and captures
-/// again the graphs whose launches its model changes.
+/// opens, the drafter released as a checkpoint of its own (`speculative_config.model`,
+/// `model_dir`), and the deployment's and built-in packages, whose model, kernels and probes the
+/// graphs launch ([`EngineConfig::graph_options`]). A generation whose buckets, candidates,
+/// drafts, acceptance rule or drafter differ from the serving one's opens its model and captures
+/// every graph again ([`GraphOptions::reshapes`]); one whose packages alone differ keeps the
+/// shapes and captures again the graphs whose launches its model changes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GraphOptions {
     pub cuda_graph: CudaGraphConfig,
@@ -382,6 +383,13 @@ pub struct GraphOptions {
     /// (`speculative_config.synthetic_acceptance_length`), read with the method.
     #[serde(default)]
     pub synthetic_acceptance_length: Option<f32>,
+    /// The drafter released as a checkpoint of its own, which the model opens as its checkpoint's
+    /// `drafter` component (`speculative_config.model_dir`, where the leader resolved
+    /// `speculative_config.model` to: [`crate::config::SpeculativeConfig::drafter_source`]);
+    /// `None` for a model that drafts with the drafter its own checkpoint carries. The options
+    /// a leader sends its engines name a directory.
+    #[serde(default)]
+    pub drafter: Option<String>,
     /// The deployment's root package the model computes with ([`EngineConfig::package`]):
     /// another source builds another module, which computes another forward and whose probes
     /// may attach to other kernels, so every graph is captured again.
@@ -394,7 +402,8 @@ pub struct GraphOptions {
 
 impl GraphOptions {
     /// Whether these options shape a runner otherwise than `serving`: other buckets, candidates
-    /// or drafts, or another acceptance rule, which the model holds from its open and every
+    /// or drafts, another acceptance rule, which the model holds from its open and every
+    /// verification's graph launches with, or another drafter, whose weights and layers every
     /// verification's graph launches with, so each is captured again. Options that differ in
     /// their packages alone keep every runner's shape.
     pub fn reshapes(&self, serving: &Self) -> bool {
@@ -404,6 +413,7 @@ impl GraphOptions {
             || self.rejection_sample_method != serving.rejection_sample_method
             || self.draft_sample_method != serving.draft_sample_method
             || self.synthetic_acceptance_length != serving.synthetic_acceptance_length
+            || self.drafter != serving.drafter
     }
 }
 
@@ -455,6 +465,7 @@ impl From<&GraphOptions> for crate::common::GraphOptions {
                 DraftSampleMethod::Probabilistic => 1,
             },
             synthetic_acceptance_length: options.synthetic_acceptance_length,
+            drafter: options.drafter.clone(),
             package: options
                 .package
                 .as_ref()
@@ -511,6 +522,7 @@ impl TryFrom<crate::common::GraphOptions> for GraphOptions {
                 other => return Err(format!("a draft sample method numbered {other}")),
             },
             synthetic_acceptance_length: wire.synthetic_acceptance_length,
+            drafter: wire.drafter,
             package: wire.package.map(|directory| Package {
                 directory,
                 digest: wire.package_digest,

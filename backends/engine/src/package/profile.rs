@@ -776,7 +776,9 @@ fn the_qwen36_mtp_package_drafts() {
 }
 
 /// The checkpoint the deployment `tests/deployments/<root>` serves: the directory its manifest
-/// names (`[package.metadata.evoserve] model_dir`), as a transformers checkpoint.
+/// names (`[package.metadata.evoserve] model_dir`), as a transformers checkpoint, with the
+/// drafter it states as a checkpoint of its own (`speculative_config.model_dir`) composed as its
+/// `drafter` component, as a rank opens them.
 fn deployment_checkpoint(root: &str) -> nn::Checkpoint {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/deployments")
@@ -787,19 +789,21 @@ fn deployment_checkpoint(root: &str) -> nn::Checkpoint {
     let table: toml::Table = text
         .parse()
         .unwrap_or_else(|error| panic!("{}: {error}", manifest.display()));
-    let directory = table
+    let options = table
         .get("package")
         .and_then(|package| package.get("metadata"))
-        .and_then(|metadata| metadata.get("evoserve"))
+        .and_then(|metadata| metadata.get("evoserve"));
+    let directory = options
         .and_then(|options| options.get("model_dir"))
         .and_then(toml::Value::as_str)
         .unwrap_or_else(|| panic!("{} names no model_dir", manifest.display()));
+    let drafter = options
+        .and_then(|options| options.get("speculative_config"))
+        .and_then(|speculative| speculative.get("model_dir"))
+        .and_then(toml::Value::as_str);
 
-    nn::Checkpoint::shards(
-        &nn::Source::Local(directory.into()),
-        nn::Library::Transformers,
-    )
-    .unwrap_or_else(|error| panic!("{directory}: {error}"))
+    super::open_checkpoint(Path::new(directory), None, drafter.map(Path::new))
+        .unwrap_or_else(|error| panic!("{directory}: {error}"))
 }
 
 /// The DeepSeek-V4.1 package loads and profiles on every rank of the tensor split of four its

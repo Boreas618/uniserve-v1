@@ -59,22 +59,26 @@ impl WeightBinding {
     /// Whether a kernel generation of `options` serves its shapes with a model other than the
     /// serving one: its drafts differ from the serving ones, which load or release the drafter
     /// and lay the model's recurrent state out, its acceptance rule does, which the model reads
-    /// when it opens, or it names another deployment module or other built-in packages, whose
-    /// model computes another forward (module documentation).
+    /// when it opens, it names another drafter released as a checkpoint of its own, whose
+    /// weights the load publishes beside the serving ones, or it names another deployment
+    /// module or other built-in packages, whose model computes another forward (module
+    /// documentation).
     fn loads_model(&self, options: &GraphOptions) -> bool {
         let target = lock(&self.target);
         target.drafts != options.drafts
             || target.rejection_sampling != options.rejection_sampling
+            || target.drafter != options.drafter
             || target.package != options.package
             || target.builtins != options.builtins
     }
 
-    /// The target the ranks serve, at the drafts, the acceptance rule and the modules of
-    /// `options`.
+    /// The target the ranks serve, at the drafts, the acceptance rule, the drafter and the
+    /// modules of `options`.
     fn drafting(&self, options: &GraphOptions) -> Target {
         Target {
             drafts: options.drafts,
             rejection_sampling: options.rejection_sampling,
+            drafter: options.drafter.clone(),
             package: options.package.clone(),
             builtins: options.builtins.clone(),
             ..self.target()

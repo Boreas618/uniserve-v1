@@ -1641,6 +1641,132 @@ mod tests {
         );
     }
 
+    /// A model whose deployment states its drafter as a checkpoint of its own reads the
+    /// drafter's tensors under the `drafter` component through the same reads as its own, and
+    /// the drafter's `config.json` below it; each weight is kept under the files it was read
+    /// from, so the drafter's under the drafter's own. A model of a deployment that states no
+    /// drafter is told which options state one.
+    #[test]
+    fn a_drafter_released_apart_is_read_as_a_component_of_the_models_checkpoint() {
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+
+        use evoserve::checkpoint::DRAFTER;
+        use nn::{FileIdentity, RetainedWeights, Shape, WeightKey, WeightLoader};
+        use safetensors::tensor::{Dtype as SafeDtype, TensorView};
+
+        /// The files each published weight was keyed by, by its tensors.
+        #[derive(Default)]
+        struct KeyedStore(Mutex<BTreeMap<String, Vec<FileIdentity>>>);
+
+        impl RetainedWeights for KeyedStore {
+            fn retained(&self, _key: &WeightKey, _shape: &Shape) -> nn::Result<Option<Tensor>> {
+                Ok(None)
+            }
+
+            fn publish(&self, key: &WeightKey, shape: &Shape, bytes: &[u8]) -> nn::Result<Tensor> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .insert(key.tensors.join(","), key.files.clone());
+                let values: Vec<f32> = bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(f32::from_le_bytes)
+                    .collect();
+                Ok(Tensor::from_vec(values, shape.clone(), &Device::Cpu)?)
+            }
+
+            fn writable(&self, key: &WeightKey, shape: &Shape) -> nn::Result<Tensor> {
+                Ok(Tensor::zeros(shape.clone(), key.dtype, &Device::Cpu)?)
+            }
+        }
+
+        /// A transformers checkpoint in `directory` of one F32 tensor `name` and `config`.
+        fn write(directory: &std::path::Path, name: &str, values: [f32; 2], config: &str) {
+            let bytes: Vec<u8> = values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect();
+            let tensors = BTreeMap::from([(
+                name.to_owned(),
+                TensorView::new(SafeDtype::F32, vec![2], &bytes).unwrap(),
+            )]);
+            safetensors::serialize_to_file(&tensors, None, &directory.join("model.safetensors"))
+                .unwrap();
+            std::fs::write(directory.join("config.json"), config).unwrap();
+        }
+
+        let (target, drafter) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        write(
+            target.path(),
+            "model.norm.weight",
+            [1.0, 2.0],
+            r#"{"architectures": ["ErgoForCausalLM"]}"#,
+        );
+        write(
+            drafter.path(),
+            "layers.0.input_layernorm.weight",
+            [3.0, 4.0],
+            r#"{"architectures": ["DSparkDraftModel"], "block_size": 8}"#,
+        );
+        let checkpoint =
+            crate::package::open_checkpoint(target.path(), None, Some(drafter.path())).unwrap();
+
+        let store = KeyedStore::default();
+        let loader = WeightLoader::new(&checkpoint, &store, None);
+        let mut host = TensorHost::new(Files::of(&checkpoint));
+        let mut handles = Handles::new();
+        // SAFETY: `loader` outlives all calls before `end_lending`.
+        unsafe { host.lend_loader(&loader) };
+        let mut read = |name: &str| {
+            host.checkpoint_tensor(&mut handles, name, (0, Split::WHOLE), DType::F32, ROW_MAJOR)
+                .unwrap()
+        };
+        let drafted = read(&format!("{DRAFTER}.layers.0.input_layernorm.weight"));
+        let own = read("model.norm.weight");
+        host.end_lending(&mut handles);
+
+        let values = |handle| -> Vec<f32> {
+            host.tensor(&handles, handle)
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+        };
+        assert_eq!(values(drafted), [3.0, 4.0]);
+        assert_eq!(values(own), [1.0, 2.0]);
+        let keys = store.0.lock().unwrap();
+        assert_eq!(
+            keys["layers.0.input_layernorm.weight"],
+            [checkpoint
+                .stage(DRAFTER)
+                .unwrap()
+                .identity("layers.0.input_layernorm.weight")
+                .unwrap()
+                .clone()]
+        );
+        assert_ne!(
+            keys["layers.0.input_layernorm.weight"],
+            keys["model.norm.weight"]
+        );
+
+        let config: serde_json::Value = serde_json::from_slice(
+            &Files::of(&checkpoint)
+                .read(&format!("{DRAFTER}/config.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(config["block_size"], 8);
+
+        let alone = crate::package::open_checkpoint(target.path(), None, None).unwrap();
+        let refused = Files::of(&alone)
+            .read(&format!("{DRAFTER}/config.json"))
+            .unwrap_err();
+        assert!(refused.contains("speculative_config.model"), "{refused}");
+    }
+
     /// The base objects of a rank's host over no checkpoint, which a package reaches through
     /// `Objects::dispatch_object` as its calls do.
     fn rank_objects() -> (

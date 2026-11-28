@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -456,6 +457,25 @@ pub struct SpeculativeConfig {
     /// when the model opens, as the method is: a change is a kernel generation.
     #[reload(generation)]
     pub synthetic_acceptance_length: Option<f32>,
+    /// The drafter released as a Hugging Face checkpoint of its own (vLLM's
+    /// `speculative_config.model`), `<owner>/<name>[@<revision>][/<folder>]`, resolved as the
+    /// top-level `model` is: the leader resolves the revision to its commit and reads the
+    /// standard Hugging Face cache's snapshot of it. Unset, the model drafts with the drafter
+    /// its own checkpoint carries (Qwen3.6's MTP layer, DeepSeek-V4.1's DSpark). The engines
+    /// open the drafter's files as the `drafter` component of the model's checkpoint
+    /// (`evoserve::checkpoint::DRAFTER`). In an engine configuration the leader resolved, the
+    /// reference is unset and `model_dir` names the snapshot. A change loads the model again
+    /// beside the serving weights with the other drafter's: a kernel generation, as a change of
+    /// the drafts is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[reload(generation)]
+    pub model: Option<String>,
+    /// The drafter as a local checkpoint directory, read in place, instead of a repository
+    /// (`model`); stating both is refused ([`SpeculativeConfig::check`]). The directory the
+    /// engines open the drafter from once the leader resolved the configuration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[reload(generation)]
+    pub model_dir: Option<PathBuf>,
 }
 
 /// How a verification decides which of a request's drafts stand
@@ -498,14 +518,24 @@ pub enum DraftSampleMethod {
 }
 
 impl SpeculativeConfig {
-    /// Checks the rejection sampling options against each other and the drafts, as vLLM 0.34.0's
-    /// `SpeculativeConfig` does: the synthetic method states its acceptance length, in
-    /// `[1, num_draft_tokens + 1]`; the standard method states none.
+    /// Checks the options against each other: the drafter's checkpoint is stated once, as a
+    /// repository or a directory; and, as vLLM 0.34.0's `SpeculativeConfig` checks the rejection
+    /// sampling options against the drafts, the synthetic method states its acceptance length,
+    /// in `[1, num_draft_tokens + 1]`, and the standard method states none.
     ///
     /// # Errors
     ///
     /// A message naming the broken rule.
     pub fn check(&self) -> Result<(), String> {
+        // The drafter's checkpoint is stated once, as the top-level model's is.
+        if self.model.is_some() && self.model_dir.is_some() {
+            return Err(
+                "`speculative_config.model` and `speculative_config.model_dir` both state one \
+                 drafter checkpoint: state one of them"
+                    .to_owned(),
+            );
+        }
+
         let drafts = self.num_draft_tokens;
         match (
             self.rejection_sample_method,
@@ -535,6 +565,31 @@ impl SpeculativeConfig {
             ),
             (RejectionSampleMethod::Standard | RejectionSampleMethod::Block, None) => Ok(()),
         }
+    }
+
+    /// The directory of the drafter released as a checkpoint of its own, as an engine
+    /// configuration the leader resolved names it (`model_dir`); `None` for a model that drafts
+    /// with the drafter its own checkpoint carries.
+    pub fn drafter(&self) -> Option<&Path> {
+        self.model_dir.as_deref()
+    }
+
+    /// The drafter's checkpoint as this configuration names it: the directory (`model_dir`), or
+    /// the repository (`model`) a configuration the leader has not resolved states; `None` for a
+    /// model that drafts with the drafter its own checkpoint carries. What a kernel generation's
+    /// graph options carry (`GraphOptions::drafter`), which the leader's targets state resolved.
+    pub fn drafter_source(&self) -> Option<String> {
+        match (&self.model_dir, &self.model) {
+            (Some(directory), _) => Some(directory.to_string_lossy().into_owned()),
+            (None, model) => model.clone(),
+        }
+    }
+
+    /// States `directory`, where the leader resolved the stated drafter checkpoint (`model` or
+    /// `model_dir`) to, as the directory the engines open, in place of the stated reference.
+    pub fn resolve_drafter(&mut self, directory: PathBuf) {
+        self.model = None;
+        self.model_dir = Some(directory);
     }
 
     /// The conditional acceptance rate of each draft offset, `num_draft_tokens` of them, under
@@ -909,5 +964,65 @@ mod tests {
             crate::reload::Effects::of(&changes).heaviest(),
             Some(crate::reload::Effect::Generation)
         );
+    }
+
+    /// A drafter released as a checkpoint of its own is stated as the top-level model is, by
+    /// vLLM's name: a Hugging Face repository at a revision, or a local directory, never both.
+    /// Another drafter is a kernel generation, as other drafts are, and a resolution states the
+    /// directory the engines open in place of the reference.
+    #[test]
+    fn a_separate_drafter_is_stated_once_as_a_repository_or_a_directory() {
+        let repository: SpeculativeConfig = toml::from_str(
+            r#"
+            num_draft_tokens = 7
+            model = "Amazon-FMR/Ergo-dspark@dd6ea892"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            repository.model.as_deref(),
+            Some("Amazon-FMR/Ergo-dspark@dd6ea892")
+        );
+        assert_eq!(repository.check(), Ok(()));
+        assert_eq!(
+            repository.drafter(),
+            None,
+            "a reference is no directory yet"
+        );
+
+        let directory: SpeculativeConfig =
+            toml::from_str("model_dir = \"/models/Ergo-dspark\"\n").unwrap();
+        assert_eq!(directory.drafter(), Some(Path::new("/models/Ergo-dspark")));
+        assert_eq!(directory.check(), Ok(()));
+
+        let both: SpeculativeConfig = toml::from_str(
+            "model = \"Amazon-FMR/Ergo-dspark\"\nmodel_dir = \"/models/Ergo-dspark\"\n",
+        )
+        .unwrap();
+        assert!(
+            both.check()
+                .is_err_and(|message| message.contains("state one of them")),
+            "{both:?}"
+        );
+
+        for (from, to) in [
+            (SpeculativeConfig::default(), repository.clone()),
+            (repository.clone(), directory.clone()),
+        ] {
+            let changes = crate::reload::changes(Some(&from), &to);
+            assert_eq!(
+                crate::reload::Effects::of(&changes).heaviest(),
+                Some(crate::reload::Effect::Generation)
+            );
+        }
+
+        let mut resolved = repository;
+        resolved.resolve_drafter(PathBuf::from("/cache/snapshots/dd6ea892"));
+        assert_eq!(resolved.model, None);
+        assert_eq!(
+            resolved.drafter(),
+            Some(Path::new("/cache/snapshots/dd6ea892"))
+        );
+        assert_eq!(resolved.check(), Ok(()));
     }
 }

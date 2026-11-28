@@ -63,6 +63,12 @@ message GraphOptions {
   // `speculative_config.draft_sample_method`): 0 for `greedy`, 1 for
   // `probabilistic` (from `proto::SAMPLED_DRAFTS`).
   uint32 draft_sample_method = 16;
+  // The directory of the drafter released as a checkpoint of its own, which
+  // the model opens as its checkpoint's `drafter` component
+  // (`speculative_config.model_dir`, where the leader resolved
+  // `speculative_config.model` to; from `proto::DRAFTER_CHECKPOINTS`); none
+  // for a model that drafts with the drafter its own checkpoint carries.
+  optional string drafter = 17;
 }
 
 // One file of a package's kernel sources: the package's name, the file's path in

@@ -86,7 +86,7 @@ pub mod process {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, DRAFT_DISTRIBUTIONS);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, DRAFTER_CHECKPOINTS);
 
 // NAME-PENDING: `FETCH`.
 /// The version of the engine interface in which the handler of an admin request reads the
@@ -255,6 +255,13 @@ pub const SAMPLED_DRAFTS: u32 = 36;
 /// `draft_rows`). They come out of the memory the engine gives its cache. A model package built
 /// for an engine of an earlier version is lent neither and states none.
 pub const DRAFT_DISTRIBUTIONS: u32 = 37;
+
+/// The version of the engine interface in which the graph options name the drafter released as a
+/// checkpoint of its own (`GraphOptions::drafter`, `speculative_config.model` and `model_dir`),
+/// which a kernel generation's model opens as its checkpoint's `drafter` component. A leader
+/// sends a generation only to engines of its own build, which speak this version; an engine of
+/// an earlier version reads no drafter and drafts with the one its checkpoint carries.
+pub const DRAFTER_CHECKPOINTS: u32 = 38;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the

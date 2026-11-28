@@ -347,7 +347,9 @@ pub struct ModelConfig {
     pub root: Option<crate::checkpoint::RootFile>,
     /// The sources the checkpoint, its adapter and its base were resolved to, each locked at the
     /// commit the resolution read ([`crate::checkpoint::Locks`]): the identity of the weights the
-    /// launch serves.
+    /// launch serves. A drafter released as a checkpoint of its own is a kernel generation's
+    /// option, which an epoch's generations change, so its lock is the revision's alone and its
+    /// directory is `speculative.model_dir`.
     #[serde(default)]
     pub locks: crate::checkpoint::Locks,
     /// The local snapshot of the base release the checkpoint continues, whose directories it
@@ -606,6 +608,9 @@ impl EngineConfig {
             rejection_sample_method: _,
             draft_sample_method: _,
             synthetic_acceptance_length: _,
+            // The drafter's checkpoint: a generation loads the model again with its weights.
+            model: _,
+            model_dir: _,
         } = speculative;
         let ProfilingConfig {
             nvtx_ranges: _,
@@ -645,7 +650,8 @@ impl EngineConfig {
     }
 
     /// Takes from `target` the values a kernel generation moves the serving engines to (the graph
-    /// options: the buckets, `max_logprobs`, `speculative_config`'s drafts and acceptance rule,
+    /// options: the buckets, `max_logprobs`, `speculative_config`'s drafts, acceptance rule and
+    /// drafter,
     /// `package` and `builtins`): what a relaunch and a standby start from once the generation
     /// committed.
     pub fn take_generation(&mut self, target: &EngineConfig) {
@@ -666,6 +672,7 @@ impl EngineConfig {
             rejection_sample_method: self.speculative.rejection_sample_method,
             draft_sample_method: self.speculative.draft_sample_method,
             synthetic_acceptance_length: self.speculative.synthetic_acceptance_length,
+            drafter: self.speculative.drafter_source(),
             package: self.package.clone(),
             builtins: self.builtins.clone(),
         }
