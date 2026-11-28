@@ -46,6 +46,7 @@ pub(crate) fn single_node(
         nnodes: 1,
         node_rank: 0,
         host: host.to_owned(),
+        address: None,
         dist_init_addr: None,
         socket,
         join_timeout: daemon::JOIN_TIMEOUT,

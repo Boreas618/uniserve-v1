@@ -175,16 +175,19 @@ fn other_image(image: &std::path::Path) -> bool {
     }
 }
 
-/// Runs this node of `package`'s deployment until `shutdown` is cancelled.
+/// Runs this node of `package`'s deployment until `shutdown` is cancelled: the entry of the
+/// package's `hosts` named `node` when the node is started as one, else the entry that resolves
+/// to an address of this host ([`crate::config::identity`]).
 pub async fn serve(
     package: Package,
+    node: Option<String>,
     ready: Option<service::ReadyFd>,
     shutdown: CancellationToken,
 ) -> Result<()> {
     let deployment = package.name.clone();
     crate::config::validate(&package.config, &package.stated)
         .context("invalid serving configuration")?;
-    let identity = crate::config::identity(&package.config)?;
+    let identity = crate::config::identity(&package.config, node.as_deref())?;
     if !identity.leads() {
         return member(package.config, deployment, identity, ready, shutdown).await;
     }
@@ -911,7 +914,8 @@ impl Node {
         join: Option<(::service::Listener, ::service::Endpoint)>,
     ) -> Result<Option<Deployment>> {
         let token = self.shutdown.clone();
-        let identity = crate::config::identity(&config)?;
+        // The node that brings the deployment up serves its API: the leader, its first host.
+        let identity = crate::config::leader_identity(&config)?;
         let runtime =
             service::RuntimeDirectory::of_user().context("finding the user's runtime directory")?;
         let mut options = crate::supervision::daemon_options(

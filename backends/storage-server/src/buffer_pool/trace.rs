@@ -164,6 +164,14 @@ pub(crate) enum Input {
     RetireRegion(String),
 }
 
+/// The directory the traces of the node `node` are recorded in under `directory`, the one a
+/// deployment names (`storage_config.buffer_pool_trace`): a directory per node, by its name in the
+/// deployment, so that the Storage Servers of a deployment's several nodes record into one shared
+/// directory apart, whatever their machines' host names.
+pub fn node_directory(directory: &std::path::Path, node: &str) -> std::path::PathBuf {
+    directory.join(node)
+}
+
 #[cfg(feature = "verification")]
 mod recording {
     use super::*;
@@ -326,14 +334,6 @@ mod recording {
         Ok(5 + u64::from(length))
     }
 
-    /// The directory this host's traces are recorded in under `directory`, the one a deployment
-    /// names (`storage_config.buffer_pool_trace`): a directory per host, by its name, so that the
-    /// Storage Servers of a deployment's several hosts record into one shared directory apart.
-    pub fn host_directory(directory: &Path) -> PathBuf {
-        let host = crate::host_name().unwrap_or_else(|_| "host".to_owned());
-        directory.join(host)
-    }
-
     /// The files of the trace of `deployment` in `directory`: its inputs, and
     /// the completions beside them. A character of the deployment's name that a
     /// file name may not hold safely is `_` there.
@@ -368,9 +368,8 @@ mod recording {
     }
 
     impl Trace {
-        /// Starts the trace of `pool`, the pool of `deployment`, in this host's directory under
-        /// `directory` ([`host_directory`]):
-        /// its files are appended to, and it begins with the pool's image.
+        /// Starts the trace of `pool`, the pool of `deployment`, in `directory`, the node's
+        /// ([`super::node_directory`]): its files are appended to, and it begins with the pool's image.
         ///
         /// # Errors
         ///
@@ -380,9 +379,8 @@ mod recording {
             deployment: &str,
             pool: &BufferPool,
         ) -> io::Result<Self> {
-            let directory = host_directory(directory);
-            std::fs::create_dir_all(&directory)?;
-            let (inputs, completions) = files(&directory, deployment);
+            std::fs::create_dir_all(directory)?;
+            let (inputs, completions) = files(directory, deployment);
             let open = |path: &Path| OpenOptions::new().create(true).append(true).open(path);
             let inputs = open(&inputs)?;
             let position = inputs.metadata()?.len();
@@ -558,4 +556,4 @@ mod recording {
 #[cfg(feature = "verification")]
 pub(crate) use recording::Trace;
 #[cfg(feature = "verification")]
-pub use recording::{files, host_directory};
+pub use recording::files;

@@ -112,7 +112,8 @@ impl Local {
             Err(error) => {
                 // The supervisor changed nothing; the claims go on from their handoff, as the
                 // next image would take them.
-                match ClaimHolder::adopt(self.address, claims, claim_descriptors) {
+                let node = self.supervisor.host().to_owned();
+                match ClaimHolder::adopt(node, self.address, claims, claim_descriptors) {
                     Ok(claims) => self.claims = claims,
                     Err(again) => {
                         return Err(anyhow::Error::new(error).context(format!(
@@ -157,8 +158,8 @@ impl Local {
             "the service's handoff lacks descriptors"
         );
         Ok(Self::new(
-            Supervisor::adopt(host, handoff.processes, processes)?,
-            ClaimHolder::adopt(handoff.address, handoff.claims, claims)?,
+            Supervisor::adopt(host.clone(), handoff.processes, processes)?,
+            ClaimHolder::adopt(host, handoff.address, handoff.claims, claims)?,
             handoff.address,
         ))
     }

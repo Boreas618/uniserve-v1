@@ -145,6 +145,9 @@ pub struct Options {
     /// `handoff_transports`): a server that serves other hosts then starts its engine with the
     /// process, as it starts its NIXL agent.
     pub mooncake: bool,
+    /// The node the server serves, by its name in the deployment (an entry of its `hosts`, which
+    /// every node resolves): the other nodes' Transfer Engines reach this one there.
+    pub node: String,
     /// The host's calibration: the GPUs to copy on (the CUDA driver loads only when it states
     /// one), the device storage the context takes on each, and the cost of every path. `None`
     /// for a server whose settings name no calibration: the Transfer Server then serves every
@@ -162,7 +165,11 @@ pub struct Options {
 impl Options {
     /// The options of a server serving with `settings` and the host's `calibration`, none when
     /// its settings name none.
-    pub fn of(settings: &::storage::ServerSettings, calibration: Option<Calibration>) -> Self {
+    pub fn of(
+        settings: &::storage::ServerSettings,
+        node: &str,
+        calibration: Option<Calibration>,
+    ) -> Self {
         Self {
             chunk: settings.transfer_chunk(),
             progress: settings.transfer_progress(),
@@ -171,6 +178,7 @@ impl Options {
             mooncake: settings
                 .handoff_transports
                 .contains(&evoserve::kv::Transport::Mooncake),
+            node: node.to_owned(),
             calibration,
             contexts: None,
         }
@@ -221,7 +229,7 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
             wake: Arc::clone(&wake),
         },
     )?);
-    let network = Arc::new(Network::new(options.transports));
+    let network = Arc::new(Network::new(options.transports, options.node.clone()));
     let mut warmup_handles = Vec::new();
     // A server that serves other hosts starts its agent now, beside the first tasks, so the first
     // READ from or of this host does not wait for UCX to come up (several seconds) inside a

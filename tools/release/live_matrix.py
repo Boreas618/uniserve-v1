@@ -37,8 +37,11 @@ directory:
 A plan may span two hosts: the leader runs on this host and a follower daemon
 on the peer (``--peer``, an ssh destination that mounts the repository and
 the Hugging Face cache at the same paths), which joins the leader and runs
-the ranks the layouts place there. A cell that waits on a defect being fixed
-elsewhere is recorded ``pending`` with that defect and not run.
+the ranks the layouts place there. The deployment names both hosts by the
+addresses of the ssh connection between them, never by their host names,
+which can be equal (:class:`evoserve_testing.remote.RemoteHost`). A cell that
+waits on a defect being fixed elsewhere is recorded ``pending`` with that
+defect and not run.
 
 The driver holds the GPU lock files of the devices it uses for its whole life
 (``specs/gpu-locks``; the peer's through an ssh process on the peer) and
@@ -86,6 +89,7 @@ from typing import Any
 import httpx
 from evoserve_testing import admin, chat, packages
 from evoserve_testing.packages import merged
+from evoserve_testing.remote import RemoteHost
 from evoserve_testing.servers import Server, environment, launch
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -176,10 +180,23 @@ ROLLBACK_AFTER_S = 5.0
 
 @dataclasses.dataclass(frozen=True)
 class Hosts:
-    """The hosts a plan runs on: the leader (this host) and the peer, if any."""
+    """The hosts a plan runs on: the leader (this host) and the peer, if any,
+    each by the name its lock files know it by (the peer's is its ssh
+    destination), and with a peer the deployment's ``hosts``: each host's
+    entry, the address the other host reaches it at.
+    """  # noqa: D205
 
     leader: str
     peer: str | None
+    entries: tuple[str, str] | None = None
+
+    @property
+    def peer_entry(self) -> str:
+        """The peer's entry in the deployment's ``hosts``, which its ranks
+        name.
+        """  # noqa: D205
+        assert self.entries is not None, "the plan runs on one host"
+        return self.entries[1]
 
 
 def group(name: str, ranks: list[str], block: Mapping[str, Any]) -> dict:
@@ -192,11 +209,14 @@ def group(name: str, ranks: list[str], block: Mapping[str, Any]) -> dict:
     }
 
 
-def devices(host: str, first: int, count: int) -> str:
-    """The rank entry of `count` consecutive GPUs of `host` from `first`."""
+def devices(host: str | None, first: int, count: int) -> str:
+    """The rank entry of `count` consecutive GPUs from `first` of the node
+    `host` names (an entry of the deployment's ``hosts``), or of the leader
+    when `None`: a rank entry that names no host runs on the leader's.
+    """  # noqa: D205
     last = first + count - 1
     span = f"cuda:{first}" if count == 1 else f"cuda:{first}-{last}"
-    return f"{host}/{span}"
+    return span if host is None else f"{host}/{span}"
 
 
 def tensor(size: int) -> Callable[[Hosts], dict]:
@@ -206,14 +226,14 @@ def tensor(size: int) -> Callable[[Hosts], dict]:
 
     def layout(hosts: Hosts) -> dict:
         if size <= 4:
-            ranks = [devices(hosts.leader, 0, size)]
+            ranks = [devices(None, 0, size)]
         else:
             assert hosts.peer is not None, (
                 "a group of eight ranks spans two hosts"
             )
             ranks = [
-                devices(hosts.leader, 0, 4),
-                devices(hosts.peer, 0, size - 4),
+                devices(None, 0, 4),
+                devices(hosts.peer_entry, 0, size - 4),
             ]
         return {
             "worker_groups": [
@@ -231,15 +251,13 @@ def experts(size: int) -> Callable[[Hosts], dict]:
     """  # noqa: D205
 
     def layout(hosts: Hosts) -> dict:
-        placed = [
-            devices(hosts.leader, index, 1) for index in range(min(size, 4))
-        ]
+        placed = [devices(None, index, 1) for index in range(min(size, 4))]
         if size > 4:
             assert hosts.peer is not None, (
                 "a union of eight ranks spans two hosts"
             )
             placed += [
-                devices(hosts.peer, index, 1) for index in range(size - 4)
+                devices(hosts.peer_entry, index, 1) for index in range(size - 4)
             ]
         groups = [
             group(f"model-{index}", [rank], {})
@@ -265,9 +283,7 @@ def ulysses(degree: int) -> Callable[[Hosts], dict]:
             "sequence_parallel": {"kind": "ulysses", "ulysses_degree": degree},
         }
         return {
-            "worker_groups": [
-                group("model", [devices(hosts.leader, 0, degree)], block)
-            ]
+            "worker_groups": [group("model", [devices(None, 0, degree)], block)]
         }
 
     return layout
@@ -281,16 +297,16 @@ def replicas(size: int) -> Callable[[Hosts], dict]:
     def layout(hosts: Hosts) -> dict:
         if 2 * size <= 4:
             ranks = [
-                devices(hosts.leader, 0, size),
-                devices(hosts.leader, size, size),
+                devices(None, 0, size),
+                devices(None, size, size),
             ]
         else:
             assert hosts.peer is not None, (
                 "replicas of four ranks take one host each"
             )
             ranks = [
-                devices(hosts.leader, 0, size),
-                devices(hosts.peer, 0, size),
+                devices(None, 0, size),
+                devices(hosts.peer_entry, 0, size),
             ]
         groups = [
             group(f"model-{index}", [rank], {"tensor_parallel_size": size})
@@ -585,8 +601,8 @@ def base_options(plan: Plan, hosts: Hosts, settings: Settings) -> dict:
     options["storage_config"] = {
         "transfer_calibration": str(settings.calibration)
     }
-    if hosts.peer is not None:
-        options["hosts"] = [hosts.leader, hosts.peer]
+    if hosts.entries is not None:
+        options["hosts"] = list(hosts.entries)
         options["admin_config"] = {"join": settings.join_port}
     return merged(options, plan.options)
 
@@ -1660,10 +1676,14 @@ def run(arguments: argparse.Namespace) -> int:
         raise SystemExit(f"{cells_path} exists; move the earlier run out first")
     (out / "command").write_text(shlex.join(sys.argv) + "\n")
 
-    # The deployment names its hosts by their host names: each node finds
-    # itself in `hosts` by `uname -n`.
-    leader = os.uname().nodename
-    hosts = Hosts(leader, arguments.peer if plan.two_hosts else None)
+    # A two-host deployment names both hosts by the addresses of the ssh
+    # connection between them, never by their host names, which can be equal.
+    leader = lock_host
+    if plan.two_hosts:
+        peer = RemoteHost.of(arguments.peer, Path(arguments.evoserve).resolve())
+        hosts = Hosts(leader, arguments.peer, (peer.here, peer.name))
+    else:
+        hosts = Hosts(leader, None)
     gpus = [int(value) for value in arguments.devices.split(",")]
     peer_gpus = [int(value) for value in arguments.peer_devices.split(",")]
     visible = ",".join(map(str, gpus))
@@ -1828,6 +1848,7 @@ def run(arguments: argparse.Namespace) -> int:
                 "cell": cell.name,
                 "model": plan.model,
                 "hosts": [h for h in (hosts.leader, hosts.peer) if h],
+                "entries": list(hosts.entries or ()),
             }
             if cell.pending:
                 entry.update(status="pending", waits_on=cell.pending)

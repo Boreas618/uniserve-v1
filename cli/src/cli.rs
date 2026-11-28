@@ -58,9 +58,9 @@ impl LogLevels {
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     /// Serve the package at ADDRESS, a local directory or a git address, on this node, in the
-    /// foreground: the node finds itself in the package's `hosts` by its host name; the leader
-    /// (the first host, or this host when the package lists none) serves the OpenAI API, and
-    /// every other node joins it. Run again while the package's name serves, it is the
+    /// foreground: the node is the entry of the package's `hosts` that resolves to an address of
+    /// its own, or the one `--node` names; the leader (the first host, or this host when the
+    /// package lists none) serves the OpenAI API, and every other node joins it. Run again while the package's name serves, it is the
     /// deployment's update: on trial while it runs, committed at its normal end, rolled back
     /// when it is interrupted.
     Serve(Box<ServeArgs>),
@@ -83,8 +83,9 @@ pub(crate) enum Command {
     Sysroot,
 }
 
-/// `evoserve serve`'s arguments: the package's address, and the descriptors a caller or the
-/// daemon's previous image passes, which are no option of the configuration.
+/// `evoserve serve`'s arguments: the package's address, the node a starting daemon is, and the
+/// descriptors a caller or the daemon's previous image passes, which are no option of the
+/// configuration.
 #[derive(Debug, Args)]
 pub(crate) struct ServeArgs {
     /// The package: a local directory or a git address (`https://`, `ssh://`, `git@`,
@@ -92,6 +93,12 @@ pub(crate) struct ServeArgs {
     /// deployment's, which names its persistent state on every node.
     #[arg(value_name = "ADDRESS", required_unless_present = "exec")]
     pub address: Option<String>,
+    /// The entry of the package's `hosts` this node is, for a node that is not the one entry
+    /// resolving to an address of its own: one of several nodes sharing a machine, or one the
+    /// others reach through an address translation. A starting daemon's alone: an update takes
+    /// none.
+    #[arg(long, value_name = "HOST", conflicts_with = "exec")]
+    pub node: Option<String>,
     /// The inherited descriptor the daemon writes its readiness record to (one JSON line per
     /// state): once its listeners are bound (`listening`, with their endpoints) and once it
     /// serves (`serving`).

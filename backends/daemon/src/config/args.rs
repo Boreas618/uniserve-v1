@@ -707,8 +707,8 @@ mod tests {
         );
     }
 
-    /// A node finds itself in `hosts` by its host name; the first host leads and accepts the
-    /// others at its join port, and a host the list does not name serves none of it.
+    /// A node's place is its entry's position in `hosts`; the first entry leads and accepts the
+    /// others at its join port, and a node the list does not name serves none of it.
     #[test]
     fn a_node_finds_its_place_in_the_hosts() {
         use super::super::Identity;

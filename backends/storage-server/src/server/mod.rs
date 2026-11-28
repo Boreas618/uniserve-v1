@@ -35,7 +35,7 @@ use service::{Connection, Endpoint, Endpoints, State};
 
 use crate::ClientId;
 use crate::child::{Children, Program};
-use crate::{child, directory, host_name, memory};
+use crate::{child, directory, memory};
 pub use exec::Handoff;
 use kv_storage::{KvStorage, Task};
 use ledger::{Answer, Backing, DeviceStorage, GPUS, Input, Names, PARTS, refused};
@@ -211,11 +211,15 @@ pub struct Server {
     directory: directory::Directory,
     /// The server's trace, while `storage_config.server_trace` names its directory ([`trace`]).
     trace: trace::Trace,
+    /// The node the server serves, by its name in the deployment (an entry of its `hosts`, or
+    /// this host's name for a deployment of one node): the cluster directory knows the node's
+    /// reports by it, and the node's buffer-pool traces are recorded under it.
+    node: String,
 }
 
 impl Server {
-    /// Serve on `listener`, which the caller bound with mode 0600, with `settings`, running
-    /// `children` when given.
+    /// Serve the node `node` on `listener`, which the caller bound with mode 0600, with
+    /// `settings`, running `children` when given.
     ///
     /// # Errors
     ///
@@ -223,6 +227,7 @@ impl Server {
     /// start.
     pub fn new(
         listener: UnixListener,
+        node: String,
         settings: ::storage::Settings,
         children: Option<Children>,
     ) -> io::Result<Self> {
@@ -251,9 +256,10 @@ impl Server {
             exec: None,
             sessions: sessions::Sessions::new(&settings.server)?,
             readiness: None,
-            directory: directory::Directory::new(host_name()?, &settings)?,
+            directory: directory::Directory::new(node.clone(), &settings)?,
             trace: trace::Trace::open(settings.server.server_trace.as_deref()),
             settings,
+            node,
         };
         let trace = server.settings.server.buffer_pool_trace.clone();
         server.watch_pools(trace);
@@ -295,10 +301,12 @@ impl Server {
             .map(|(_, address)| Endpoint::tcp(*address))
     }
 
-    /// From now on, records the trace of every buffer pool's inputs in the
-    /// directory `trace` (the architecture documentation;
+    /// From now on, records the trace of every buffer pool's inputs in the node's directory
+    /// under `trace` (`buffer_pool::trace::node_directory`; the architecture documentation;
     /// `buffer_pool::replay` replays it and checks the pool's tables after every input).
     pub fn watch_pools(&mut self, trace: Option<std::path::PathBuf>) {
+        let trace = trace
+            .map(|directory| crate::buffer_pool::trace::node_directory(&directory, &self.node));
         self.sessions.watch_pools(trace);
     }
 
