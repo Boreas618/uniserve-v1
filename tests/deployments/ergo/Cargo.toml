@@ -1,0 +1,26 @@
+[package]
+name = "ergo-tep8"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Amazon Ergo (MXFP4 experts) served by its package on eight GPUs of two hosts: attention tensor-parallel over the eight ranks, the routed experts whole on each rank (expert parallel inside the tensor group)."
+
+[dependencies]
+ergo = { path = "../../../packages/models/ergo" }
+evoserve.workspace = true
+
+[lints]
+workspace = true
+
+# The released checkpoint (Amazon-FMR/Ergo, revision 368c86648a928e769539f3f720a42aa85450d1eb) as
+# the hosts hold it. The profile runs read its headers alone.
+[package.metadata.evoserve]
+model_dir = "/workspace/models/Ergo"
+served_model_name = "Ergo"
+tensor_parallel_size = 8
+max_running_requests = 64
+kv_cache_config = { dtype = "float8_e4m3fn", prefix_caching = true }
+
+[package.metadata.evoserve.moe_config]
+expert_parallel = true

@@ -216,7 +216,10 @@ fn loaded_from(
         &loader,
         &[],
         "safetensors",
-        (split.draft_tokens, &evoserve::progress::Acceptance::default()),
+        (
+            split.draft_tokens,
+            &evoserve::progress::Acceptance::default(),
+        ),
     )
 }
 
@@ -815,6 +818,30 @@ fn the_deepseek_v41_package_profiles_every_tensor_rank() {
         assert_eq!(
             context::all_pages(&package.contexts()).first(),
             Some(&("rows", 1)),
+            "{what}"
+        );
+        assert_rank_profiles(&what, &package, &[split.tensor], None);
+    }
+}
+
+/// The Ergo package loads and profiles on one rank holding the whole model and on every rank of
+/// the tensor split of eight its deployment serves (attention over the eight ranks, the routed
+/// experts whole on each, 32 a layer): two appended contexts, the sliding-window layers' and the
+/// global layers'.
+#[test]
+#[ignore = "reads the checkpoint the deployment tests/deployments/ergo names and builds a package \
+            for wasm32"]
+fn the_ergo_package_profiles_one_rank_and_every_rank_of_its_tensor_split() {
+    let splits = std::iter::once(("whole", TextSplit::WHOLE))
+        .chain((0..8).map(|rank| ("tensor rank of 8", tensor_experts_rank(8, rank))));
+    for (index, (shape, split)) in splits.enumerate() {
+        let what = format!("Ergo, {shape} ({index})");
+        let package = loaded_from(deployment_checkpoint("ergo"), Some("ergo"), &split)
+            .unwrap_or_else(|error| panic!("{what}: the package's model: {error}"));
+        let contexts = package.contexts();
+        assert_eq!(
+            context::all_pages(&contexts),
+            [("local", 48), ("global", 16)],
             "{what}"
         );
         assert_rank_profiles(&what, &package, &[split.tensor], None);
