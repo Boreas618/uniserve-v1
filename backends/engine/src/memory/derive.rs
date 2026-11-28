@@ -37,11 +37,11 @@ use crate::error::{Error, Result};
 /// What a rank's derivation came to: how many of its weights a source maps in place, how many
 /// it derived and their bytes, and how many it left to the checkpoint.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Derived {
-    pub(crate) mapped: usize,
-    pub(crate) derived: usize,
-    pub(crate) bytes: u64,
-    pub(crate) loaded: usize,
+pub struct Derived {
+    pub mapped: usize,
+    pub derived: usize,
+    pub bytes: u64,
+    pub loaded: usize,
 }
 
 /// Derives the weights of `loads` (each `(key, writable, length)`, in the load's order) that the
@@ -56,7 +56,7 @@ pub(crate) struct Derived {
 ///
 /// When the host's listing, a weights manifest or a source cannot be read, or the manifest
 /// cannot be computed.
-pub(crate) fn derive(store: &WeightStore, loads: &[(WeightKey, bool, u64)]) -> Result<Derived> {
+pub fn derive(store: &WeightStore, loads: &[(WeightKey, bool, u64)]) -> Result<Derived> {
     let mut outcome = Derived::default();
     if store.is_readonly() {
         return Ok(outcome);
