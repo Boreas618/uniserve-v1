@@ -106,7 +106,13 @@ impl StepRunner {
         }
         let state = state(cache, &config, stream.as_ref(), None)?;
 
-        let runner = Self::new(model, config, graphs, stream, contexts, state)?;
+        let runner = Self::new(
+            model,
+            config,
+            graphs,
+            stream,
+            (contexts, state, cache.extent()),
+        )?;
         Ok(runner)
     }
 

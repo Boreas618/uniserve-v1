@@ -304,6 +304,9 @@ pub struct StepRunner {
     /// What the arena lends a model that keeps a recurrent state: what the serving shape's
     /// forwards address the rows' pages in.
     state: Option<State>,
+    /// The bytes of the arena's region it holds now, which every step is staged with
+    /// ([`Column::Bound`]): what its tables' entries may name.
+    extent: crate::memory::pool::Extent,
     /// The rank's arena, which a shape that steps through more step pages than it laid out takes
     /// its own from (`StepRunner::shape_state`); `None` for a runner built over an arena it does
     /// not share ([`StepRunner::over`]).
@@ -574,7 +577,12 @@ impl StepRunner {
         let joined = Bucket::step("", crate::batch::StepMode::DECODE_GREEDY, 1, 1);
         let idle = columns::idle(&joined, self.config.page_size, self.config.max_kv_len);
         columns::fill(
-            (&self.layout, self.config.slots, self.model.vocabulary()),
+            (
+                &self.layout,
+                self.config.slots,
+                self.model.vocabulary(),
+                self.extent.bytes(),
+            ),
             &idle,
             &joined,
             columns,
@@ -654,6 +662,7 @@ impl StepRunner {
     ///   writable bits, its per-page state and the workspace. A forward gathers its rows'
     ///   tables from them.
     /// - `state` is what the arena lends a model that keeps a recurrent state ([`State`]).
+    /// - `extent` is the arena's held extent, which every step is staged with ([`Column::Bound`]).
     ///
     /// The caller keeps the memory of `cache` and `state` valid and at its addresses for as
     /// long as the runner exists, and writes it only on `stream`.
@@ -669,8 +678,7 @@ impl StepRunner {
         config: StepConfig,
         graphs: Graphs,
         stream: Option<Stream>,
-        cache: Vec<Blocks>,
-        state: Option<State>,
+        (cache, state, extent): (Vec<Blocks>, Option<State>, crate::memory::pool::Extent),
     ) -> Result<Self> {
         for bucket in config.buckets.iter() {
             bucket.causal_lm()?;
@@ -730,6 +738,7 @@ impl StepRunner {
             slots,
             cache,
             state,
+            extent,
             arena: None,
             page_work: None,
             union: None,
@@ -1048,6 +1057,7 @@ impl StepRunner {
             slots,
             cache: self.cache.clone(),
             state,
+            extent: self.extent.clone(),
             arena: None,
             page_work: None,
             buckets,
@@ -1295,7 +1305,12 @@ impl StepRunner {
         block: &mut [u8],
     ) -> Result<Vec<u32>> {
         columns::fill(
-            (&self.layout, self.config.slots, self.model.vocabulary()),
+            (
+                &self.layout,
+                self.config.slots,
+                self.model.vocabulary(),
+                self.extent.bytes(),
+            ),
             &batch.columns,
             bucket,
             block,
@@ -1537,6 +1552,7 @@ impl StepRunner {
                 Some((
                     state.table.index_select(&slot_rows, 0)?,
                     state.aligns.clone(),
+                    state.bytes.clone(),
                 ))
             }
             None => None,
@@ -1592,15 +1608,16 @@ impl StepRunner {
     /// [`StepRunner::prepare`] over one appended context `context` of the rows, its tables
     /// gathered: `lengths` states the position each slot's first future token takes in it,
     /// `[slots + 1]` I32, and `page` the positions of one of its blocks. When `state` is
-    /// `Some((state_tables, state_aligns))`, the rows' gathered state table rows and the fields'
-    /// alignments, the rows' state pages and checkpoints are computed from them; when `None`,
-    /// the call states no field. Returns the inputs and the context's `[layers, tokens]` cache
-    /// slots.
+    /// `Some((state_tables, state_aligns, state_bytes))`, the rows' gathered state table rows and
+    /// the fields' alignments and page bytes, the rows' state pages and checkpoints are computed
+    /// from them; when `None`, the call states no field. Every entry the call turns into an
+    /// address is checked against the arena's extent the step was staged with
+    /// ([`Column::Bound`]). Returns the inputs and the context's `[layers, tokens]` cache slots.
     pub(super) fn prepare_over(
         &self,
         (rows, tokens): (usize, usize),
         (lengths, context, page): (&Tensor, &Blocks, u32),
-        state: Option<&(Tensor, Tensor)>,
+        state: Option<&(Tensor, Tensor, Tensor)>,
     ) -> Result<(Prepared, Tensor)> {
         let layers = context.layers();
         let ids = ops::empty(tokens, DType::U32)?;
@@ -1614,11 +1631,12 @@ impl StepRunner {
         let following = ops::empty(tokens, DType::U32)?;
         let drawn = ops::empty(tokens, DType::I32)?;
         // A call that states no field reads a table of no field and writes columns of none.
-        let (state_tables, state_aligns) = match state {
-            Some((tables, aligns)) => (tables.clone(), aligns.clone()),
+        let (state_tables, state_aligns, state_bytes) = match state {
+            Some((tables, aligns, bytes)) => (tables.clone(), aligns.clone(), bytes.clone()),
             None => (
                 ops::empty((rows, 0, 1), DType::U32)?,
                 ops::empty(0, DType::U32)?,
+                ops::empty(0, DType::I64)?,
             ),
         };
         let fields = state_aligns.dim(0)?;
@@ -1653,6 +1671,10 @@ impl StepRunner {
             staged_following: ops::operand(&self.column(Column::StagedFollowing, rows)?)?,
             following: ops::operand(&following)?,
             drawn: ops::operand(&drawn)?,
+            bound: ops::operand(&self.column(Column::Bound, 1)?)?,
+            state_bytes: ops::operand(&state_bytes)?,
+            align: context.layout.align,
+            page_bytes: context.layout.bytes,
         })?;
 
         let prepared = Prepared {

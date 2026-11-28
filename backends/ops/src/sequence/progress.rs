@@ -98,8 +98,9 @@ pub struct PrepareArgs {
     /// field, `u64::MAX` for none.
     #[written]
     pub checkpoint_pages: Operand,
-    /// `[rows]` u32: receives 1 for a row whose device-placed tokens name an entry it may not
-    /// write, 0 otherwise.
+    /// `[rows]` u32: receives each row's refusals: bit 0 for a row whose device-placed tokens
+    /// name an entry it may not write, bit 1 for a row an entry of which names a page past
+    /// `bound`; 0 for none.
     #[written]
     pub refused: Operand,
     /// The positions of a page of `tables`, and between two columns of `state_tables`.
@@ -115,6 +116,15 @@ pub struct PrepareArgs {
     /// `[tokens]` i32: receives each token's draw position.
     #[written]
     pub drawn: Operand,
+    /// `[1]` i64: the bytes of the device arena a table entry may name, read when the operator
+    /// runs.
+    pub bound: Operand,
+    /// `[fields]` i64: the bytes of a page of each layer field.
+    pub state_bytes: Operand,
+    /// The byte alignment of a page of `tables`.
+    pub align: u64,
+    /// The bytes of a page of `tables`.
+    pub page_bytes: u64,
 }
 
 /// Prepare a step's inputs from the requests' progress.

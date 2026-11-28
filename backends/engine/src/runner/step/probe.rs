@@ -164,7 +164,12 @@ impl StepRunner {
             )));
         }
         columns::fill(
-            (&self.layout, self.config.slots, self.model.vocabulary()),
+            (
+                &self.layout,
+                self.config.slots,
+                self.model.vocabulary(),
+                self.extent.bytes(),
+            ),
             columns,
             bucket,
             block,

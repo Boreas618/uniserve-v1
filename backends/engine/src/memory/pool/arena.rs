@@ -30,8 +30,27 @@
 //! Server, and no other epoch maps one. An epoch that opens with the wider shape lays its step
 //! pages out for it at its open. There are two spare segments so that the serving shape's pages
 //! and those of the shape a generation prepares beside it can coexist.
+//!
+//! ## The held extent
+//!
+//! A page table names pages of the region's memory alone: the buffer pool places no page among
+//! the step pages or in a spare segment, and a step reaches its step pages through columns of
+//! their own, never through a table entry. Of the region, the arena holds the units of the
+//! segments it has not given back: its [`Extent`], the bytes from its start that a table entry
+//! may name. Every kernel that turns a table entry into an address checks the entry's page
+//! against it when it runs (`evoserve::progress::PrepareArgs::bound`), so an entry that names
+//! a page the arena gave back, or one past the region, is refused by name instead of reaching
+//! unmapped addresses; it is not where the step pages or the spare segments lie, which no entry
+//! names, and a segment reserved but not mapped is outside it.
+//!
+//! The check covers the entries `prepare_inputs` turns into the step's cache slots and state and
+//! checkpoint pages, which every kernel that writes a page reads them through. It does not see
+//! an address a kernel computes otherwise: an attention kernel that reads a row's pages through
+//! its block table itself, or a wild offset a consumer kernel derives from a slot or page it was
+//! given, reaches the address unchecked.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use platform::{DeviceId, Lease, Stream, memset_d8};
 use tensor::{DType, Tensor};
@@ -93,6 +112,27 @@ struct DeviceArena {
     runs: Vec<CachePlaneRun>,
 }
 
+/// The bytes of the region's memory the arena holds now, from its start (module documentation,
+/// "The held extent"): the units of the segments it has not given back, all of them for an arena
+/// that does not split. A runner shares it with the arena and states it to every step it stages,
+/// so the step reads the extent the arena held when the step was issued.
+#[derive(Clone, Debug)]
+pub(crate) struct Extent(Arc<AtomicU64>);
+
+impl Extent {
+    /// The bytes the arena holds now.
+    pub(crate) fn bytes(&self) -> u64 {
+        // Release/acquire: a runner that reads an extent sees the arena's segments as the
+        // arena held them when it stated it.
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// States that the arena holds `bytes`.
+    fn set(&self, bytes: u64) {
+        self.0.store(bytes, Ordering::Release);
+    }
+}
+
 /// The arena: on one device, or none for an arena that holds no device, whose tensors are meta
 /// tensors.
 pub(crate) struct Arena {
@@ -103,6 +143,8 @@ pub(crate) struct Arena {
     /// Bytes of the step pages after the region's memory.
     step_bytes: u64,
     device: Option<DeviceArena>,
+    /// The bytes of the region the arena holds, which every change of its segments restates.
+    extent: Extent,
 }
 
 impl Arena {
@@ -116,6 +158,7 @@ impl Arena {
             unit_bytes,
             step_bytes,
             device: None,
+            extent: Extent(Arc::new(AtomicU64::new(u64::from(units) * unit_bytes))),
         })
     }
 
@@ -231,7 +274,7 @@ impl Arena {
         }
         stream.synchronize()?;
 
-        Ok(Self {
+        let arena = Self {
             units,
             unit_bytes,
             step_bytes,
@@ -242,7 +285,10 @@ impl Arena {
                 segments,
                 runs,
             }),
-        })
+            extent: Extent(Arc::new(AtomicU64::new(0))),
+        };
+        arena.extent.set(arena.held_bytes());
+        Ok(arena)
     }
 
     /// The device side, or the refusal of an arena that holds no device.
@@ -305,16 +351,31 @@ impl Arena {
 
     /// The bytes the arena maps on the device; a sleeping rank's segments are not in it.
     pub(crate) fn mapped_bytes(&self) -> u64 {
-        let Some(device) = &self.device else {
-            return 0;
-        };
-        match &device.segments {
-            None => self.bytes(),
+        match &self.device {
+            None => 0,
+            Some(_) => self.held_bytes() + self.step_bytes,
+        }
+    }
+
+    /// The bytes of the region's memory the arena holds now (module documentation, "The held
+    /// extent"): of a split arena the units of the segments `[0, held)`, the whole region of any
+    /// other.
+    pub(crate) fn held_bytes(&self) -> u64 {
+        match self
+            .device
+            .as_ref()
+            .and_then(|device| device.segments.as_ref())
+        {
             Some(segments) => {
                 u64::from(segments.first_unit(segments.released_from)) * self.unit_bytes
-                    + self.step_bytes
             }
+            None => self.region_bytes(),
         }
+    }
+
+    /// The arena's [`Extent`], which follows every change of the segments it holds.
+    pub(crate) fn extent(&self) -> Extent {
+        self.extent.clone()
     }
 
     /// The device address of byte `offset` of the arena, or `0` for an arena of no device, whose
@@ -489,6 +550,10 @@ impl Arena {
         let indices = (first..from).map(|index| index as usize).collect();
         let released = segments.first_unit(from) - segments.first_unit(first);
         segments.released_from = first;
+        // The extent shrinks before the segments are unmapped: every step issued from here on
+        // refuses an entry of them.
+        let held = u64::from(segments.first_unit(first)) * self.unit_bytes;
+        self.extent.set(held);
 
         Ok(Some(SplitRelease {
             device: device.device,
@@ -520,6 +585,8 @@ impl Arena {
             held = segment + 1;
         }
         segments.released_from = held;
+        let held = u64::from(segments.first_unit(held)) * self.unit_bytes;
+        self.extent.set(held);
         Ok(())
     }
 
@@ -557,7 +624,8 @@ impl Arena {
         }))
     }
 
-    /// Records the segments `[0, held)` as held once a [`SplitRestore`] completed.
+    /// Records the segments `[0, held)` as held once a [`SplitRestore`] completed: the extent
+    /// grows only once they are mapped again.
     pub(crate) fn commit_restore(&mut self, held: u32) {
         if let Some(segments) = self
             .device
@@ -566,6 +634,7 @@ impl Arena {
         {
             segments.released_from = held;
         }
+        self.extent.set(self.held_bytes());
     }
 }
 
