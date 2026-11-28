@@ -491,8 +491,20 @@ pub fn release(range: Range) {
     });
 }
 
+/// States that `range` was unmapped because its owner dropped (a pool or a segmented mapping
+/// torn down with what maps it): the tables that named it went with the owner, so no entry is
+/// left to clear, but steps in flight must still have passed. A range unmapped already is not
+/// stated again.
+pub fn unmap_dropped(range: Range) {
+    unmapped(range, true);
+}
+
 /// States that `range` was unmapped. A range unmapped already is not stated again.
 pub fn unmap(range: Range) {
+    unmapped(range, false);
+}
+
+fn unmapped(range: Range, dropped: bool) {
     let Range::Address(address) = range else {
         return;
     };
@@ -505,6 +517,9 @@ pub fn unmap(range: Range) {
     append("unmap", |trace, line| {
         trace.mapped.insert(address, Held::Unmapped);
         let _ = write!(line, " range={range}");
+        if dropped {
+            line.push_str(" drop=1");
+        }
     });
 }
 

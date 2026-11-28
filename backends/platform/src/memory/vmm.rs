@@ -1280,7 +1280,7 @@ impl Drop for SegmentedMapping {
                 // The memory trace states the segment unmapped when its owner gives it up.
                 let segment = crate::trace::Range::Address(self.address + *offset as u64);
                 crate::trace::release(segment);
-                crate::trace::unmap(segment);
+                crate::trace::unmap_dropped(segment);
                 match Arc::into_inner(handle) {
                     Some(raw) => {
                         self.range

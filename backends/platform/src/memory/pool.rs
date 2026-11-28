@@ -868,7 +868,7 @@ impl Drop for VirtualPool {
         for chunk in &self.chunks {
             let block = crate::trace::Range::Address(address + chunk.offset);
             crate::trace::release(block);
-            crate::trace::unmap(block);
+            crate::trace::unmap_dropped(block);
         }
         let mapped: Vec<(u64, usize, u64)> = self
             .chunks
