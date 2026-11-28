@@ -57,6 +57,10 @@
 //! a replica that does not take it takes the update back, restoring every replica that did, and
 //! a restore that does not end in the serving program is named in the update's failure. A first
 //! replica that declines the program as a generation's change has the update go on as one.
+//! Before any replica takes the program, the update has every host of its engines (its nodes'
+//! and its parked standbys') hold the deployment package's source, one [`CopySource`] at a time,
+//! as a generation update does before its engines prepare: an engine builds or installs a module
+//! of the source's digest from its own node's copy, and a copy that fails abandons the update.
 //!
 //! A recovery ([`UpdateForm::Recovery`]) starts replicas whose engines are gone directly at a new
 //! epoch: each replica's start is an effect ([`Restart`]) whose end is an input

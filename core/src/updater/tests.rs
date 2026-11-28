@@ -858,6 +858,117 @@ fn a_program_the_first_replica_declines_goes_on_as_a_generation_update() {
     assert_eq!(u.stage_of(1), Some(Stage::Preparing));
 }
 
+/// A program update of `gen_spec`'s two replicas (launch 4 on `host-0`, launch 5 on `host-1`)
+/// whose target carries the deployment package's source, with a parked standby (launch 8) on
+/// `host-2`.
+fn program_spec_with_source() -> UpdateSpec {
+    UpdateSpec {
+        has_package_source: true,
+        form: UpdateForm::Program {
+            standbys: vec![("host-2".to_owned(), 8)],
+        },
+        ..gen_spec()
+    }
+}
+
+/// The source copies among `outputs`, and the others.
+fn copies_of(outputs: Vec<Output>) -> (Vec<CopySource>, Vec<Output>) {
+    let mut copies = Vec::new();
+    let mut others = Vec::new();
+    for output in outputs {
+        match output {
+            Output::CopySource(copy) => copies.push(copy),
+            other => others.push(other),
+        }
+    }
+    (copies, others)
+}
+
+/// An engine installs a module of the source's digest from its own node's copy, so a program
+/// update has every host of its engines (each replica's and the standby's) hold the source, one
+/// copy at a time, before the first replica's engine is asked to build; the update then goes on
+/// as one without a source does.
+#[test]
+fn a_program_update_copies_the_source_to_every_host_before_the_first_replica_builds() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    u.take(Input::Apply {
+        spec: program_spec_with_source(),
+        now_ns: 10,
+    });
+
+    let mut copied_hosts = Vec::new();
+    let mut outputs = drain(&mut u);
+    let build = loop {
+        let (mut copies, others) = copies_of(outputs);
+        let (mut programs, _) = programs_of(others);
+        if let Some(copy) = copies.pop() {
+            assert!(
+                copies.is_empty() && programs.is_empty(),
+                "a copy goes out alone, with no program before the last copy ended"
+            );
+            copied_hosts.push(copy.host().to_owned());
+            u.take(copy.copied(20));
+            outputs = drain(&mut u);
+            continue;
+        }
+        assert_eq!(programs.len(), 1);
+        break programs.remove(0);
+    };
+    assert_eq!(copied_hosts, ["host-0", "host-1", "host-2"]);
+    assert_eq!(
+        (build.launch(), build.builds(), build.restores()),
+        (4, true, false)
+    );
+
+    u.take(build.swapped(30));
+    let (mut programs, _) = programs_of(drain(&mut u));
+    assert_eq!(programs.len(), 1);
+    let install = programs.remove(0);
+    assert_eq!(
+        (install.launch(), install.builds(), install.restores()),
+        (5, false, false)
+    );
+    u.take(install.swapped(40));
+    let (_, others) = programs_of(drain(&mut u));
+    assert_eq!(ended_of(&others), Some((Stage::Committed, None, false)));
+    assert_eq!(u.refusals(), 0);
+    assert!(u.check().is_ok());
+}
+
+/// A copy of the source that fails abandons the program update before any replica's engine is
+/// asked to take the program, naming the copy's failure.
+#[test]
+fn a_program_update_whose_source_copy_fails_is_abandoned_before_any_program() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    u.take(Input::Apply {
+        spec: program_spec_with_source(),
+        now_ns: 10,
+    });
+    let (mut copies, others) = copies_of(drain(&mut u));
+    assert!(programs_of(others).0.is_empty());
+    u.take(copies.remove(0).copied(20));
+
+    let (mut copies, others) = copies_of(drain(&mut u));
+    assert!(programs_of(others).0.is_empty());
+    let copy = copies.remove(0);
+    assert_eq!(copy.host(), "host-1");
+    u.take(copy.failed("no space left on device".to_owned(), 30));
+
+    let outputs = drain(&mut u);
+    assert!(
+        outputs
+            .iter()
+            .all(|output| !matches!(output, Output::Program(_) | Output::CopySource(_)))
+    );
+    let (stage, reason, _) = ended_of(&outputs).expect("the update ended");
+    assert_eq!(stage, Stage::Abandoned);
+    assert_eq!(reason.as_deref(), Some("no space left on device"));
+    assert_eq!(u.refusals(), 0);
+    assert!(u.check().is_ok());
+}
+
 /// A retention of epoch 1's weights, whose engines are launches 4 and 5, of which `ended` were
 /// reaped already.
 fn retain_epoch_one(u: &mut Updater, ended: Vec<u64>) -> Vec<Output> {

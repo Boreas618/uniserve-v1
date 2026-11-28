@@ -479,9 +479,11 @@ ProgressRollback(w) ==
                                         {u.targets[j].launch : j \in DOMAIN u.targets})
 
 (***************************************************************************)
-(* A program update (`UpdateForm::Program`): the first replica's engine   *)
-(* builds the target's modules and takes its program (`Program` effect),  *)
-(* every other replica then installs them; the update commits once every  *)
+(* A program update (`UpdateForm::Program`): once every host of its       *)
+(* engines holds the deployment package's source (`PrepareGeneration`),   *)
+(* the first replica's engine builds the target's modules and takes its   *)
+(* program (`Program` effect), every other replica then installs them     *)
+(* from its node's copy; the update commits once every                    *)
 (* replica took it, and its parked standbys install it then (effects whose *)
 (* ends no update awaits). A replica that does not take it takes the      *)
 (* update back by restoring every replica that did; a first replica that  *)
@@ -545,17 +547,30 @@ ProgramBuilt(w, i, rest) ==
 PrepareCmd(w, node) == Send(w, [k |-> "prepare", to |-> node.launch, n |-> U(w).n, g |-> U(w).n + 1])
 PrepareEach(w, ns) == Fold(ns, w, LAMBDA x, n : PrepareCmd(x, n))
 
-\* `prepare_generation`: with the deployment package's source the update copies it to every
-\* host of its engines first, one copy at a time, then has them prepare.
+\* `sources_copied`: every host of the update's engines holds the deployment package's source; a
+\* program update has its first replica build the target's modules, a generation update has its
+\* engines prepare.
+SourcesCopied(w) == IF U(w).program.on THEN StartProgram(w) ELSE PrepareEach(w, U(w).nodes)
+
+\* `source_hosts`: the hosts of the update's engines, its nodes' and its parked standbys'.
+SourceHosts(u) == NodeHosts(u.nodes) \cup NodeHosts(u.program.standbys)
+
+\* `prepare_generation`: with the deployment package's source a generation or program update
+\* copies it to every host of its engines first, one copy at a time, then goes on: an engine
+\* builds or installs a module of the source's digest from its own node's copy.
 PrepareGeneration(w) ==
     LET u == U(w)
-        hosts == IF u.source THEN Sorted(NodeHosts(u.nodes)) ELSE << >>
+        hosts == IF u.source THEN Sorted(SourceHosts(u)) ELSE << >>
     IN IF hosts # << >>
        THEN Ask(SetCont(w, [NoCont EXCEPT !.k = "copies", !.hosts = hosts, !.next = 2, !.ticket = Ticket(w)]),
                 [k |-> "copy", ticket |-> Ticket(w), host |-> hosts[1]])
-       ELSE PrepareEach(w, u.nodes)
+       ELSE SourcesCopied(w)
 
-ProgramDeclined(w) == PrepareGeneration(SetU(SetCont(w, NoCont), "program", NoProgram))
+\* `program_declined`: the update goes on as a generation's; the source was copied to every host
+\* of its engines before the first replica built, so its engines prepare at once.
+ProgramDeclined(w) ==
+    LET w1 == SetU(SetCont(w, NoCont), "program", NoProgram)
+    IN PrepareEach(w1, U(w1).nodes)
 
 ProgramUnbuilt(w, rest) == Abandon(SetCont(w, IF rest # << >> THEN ProgramsCont(rest) ELSE NoCont))
 
@@ -1047,7 +1062,10 @@ ApplyUpdate(w, input) ==
              w2 == IF input.form = "epoch"
                    THEN Record(w1, input.te, [status |-> "preparing", mods |-> input.tmods, prev |-> "none", gen |-> 0])
                    ELSE w1
-         IN IF U(w2).program.on THEN StartProgram(w2)
+         \* A program update, as a generation update, copies the source first (`PrepareGeneration`).
+         \* Hazard `ProgramUncopied`: a program update's first replica builds at once, before any
+         \* node was given the source.
+         IN IF U(w2).program.on /\ "ProgramUncopied" \in Hazards THEN StartProgram(w2)
             ELSE IF input.form = "epoch" THEN PrepareEpoch(w2)
             ELSE PrepareGeneration(w2)
 
@@ -1099,15 +1117,15 @@ RetentionKept(w, ticket, outcome) ==
 (***************************************************************************)
 (* The ends of the effects (`handle_done`).                               *)
 (***************************************************************************)
-\* `reply_source_copied`: the next host's copy, then the preparation; a copy that failed
-\* abandons the update.
+\* `reply_source_copied`: the next host's copy, then the preparation or the program update's first
+\* program; a copy that failed abandons the update before any engine was asked anything.
 SourceCopied(w, c, ok) ==
     IF Ended(U(w).phase) THEN Settle(w)
     ELSE IF ~ok THEN Settle(Enter(SetU(w, "failed", TRUE), "abandoned"))
     ELSE IF c.next <= Len(c.hosts)
     THEN Ask(SetCont(w, [c EXCEPT !.next = c.next + 1, !.ticket = Ticket(w)]),
              [k |-> "copy", ticket |-> Ticket(w), host |-> c.hosts[c.next]])
-    ELSE PrepareEach(w, U(w).nodes)
+    ELSE SourcesCopied(w)
 
 \* `reply_spawned`: a spawn that started an engine, or may have, makes it a target; one the
 \* node refused abandons the update. An update abandoned meanwhile stops what the spawn started.
