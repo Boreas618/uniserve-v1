@@ -168,6 +168,10 @@ pub struct GraphOptions {
         proto::config::DraftSampleMethod,
         Option<f32>,
     ),
+    /// The directory of the drafter released as a checkpoint of its own
+    /// (`speculative_config.model_dir`), which the process opens the model's checkpoint with as
+    /// its `drafter` component; the runner reads none of it.
+    pub drafter: Option<std::path::PathBuf>,
     /// The deployment's root package whose module's model the runner computes with; `None`
     /// for the engine's own family.
     pub package: Option<proto::config::Package>,

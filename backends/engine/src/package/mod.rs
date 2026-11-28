@@ -306,20 +306,58 @@ pub(crate) fn loader<'a>(
 /// `modular_model_index.json` declares, each of its components from its own directory with its
 /// own shards (`nn::PipelineIndex::open`): under `root`, or under `base`, the snapshot of the base
 /// release an export continues (`proto::config::ModelConfig::base`), for a component the export
-/// omits. A pipeline holds no shard set at its root.
+/// omits. A pipeline holds no shard set at its root. A drafter released as a checkpoint of its
+/// own (`drafter`, `speculative_config.model_dir`) is composed as its `drafter` component
+/// ([`compose_drafter`]).
 ///
 /// # Errors
 ///
-/// A directory that states neither, a pipeline component neither holds, or shards that do not
-/// parse.
-pub(crate) fn open_checkpoint(root: &Path, base: Option<&Path>) -> nn::Result<nn::Checkpoint> {
-    match RootFile::of(root).map_err(unstated)? {
-        RootFile::Config => nn::Checkpoint::open(root),
+/// A directory that states neither, a pipeline component neither holds, shards that do not
+/// parse, or a drafter that does not compose.
+pub(crate) fn open_checkpoint(
+    root: &Path,
+    base: Option<&Path>,
+    drafter: Option<&Path>,
+) -> nn::Result<nn::Checkpoint> {
+    let checkpoint = match RootFile::of(root).map_err(unstated)? {
+        RootFile::Config => nn::Checkpoint::open(root)?,
         RootFile::ModularIndex => {
             let source = nn::Source::Local(root.to_path_buf());
             let base = base.map(|base| nn::Source::Local(base.to_path_buf()));
-            nn::PipelineIndex::read(&source, RootFile::ModularIndex)?.open(&source, base.as_ref())
+            nn::PipelineIndex::read(&source, RootFile::ModularIndex)?
+                .open(&source, base.as_ref())?
         }
+    };
+    let drafter = drafter.map(nn::Checkpoint::open).transpose()?;
+
+    compose_drafter(checkpoint, drafter)
+}
+
+/// The configuration of the checkpoint at `root` and of the drafter released as a checkpoint of
+/// its own at `drafter`, composed as [`open_checkpoint`] composes them, reading or mapping no
+/// weight shard of either (`load_format = "dummy"`).
+///
+/// # Errors
+///
+/// A drafter that does not compose.
+pub(crate) fn config_checkpoint(root: &Path, drafter: Option<&Path>) -> nn::Result<nn::Checkpoint> {
+    compose_drafter(
+        nn::Checkpoint::config_only(root),
+        drafter.map(nn::Checkpoint::config_only),
+    )
+}
+
+/// `checkpoint` with `drafter`, a drafter released as a checkpoint of its own, composed as its
+/// component [`evoserve::checkpoint::DRAFTER`]: the model reads the drafter's tensors under the
+/// component's name and its files below it, each from the drafter's own shards and directory,
+/// so its weights are kept under its own files (`nn::WeightKey`).
+fn compose_drafter(
+    checkpoint: nn::Checkpoint,
+    drafter: Option<nn::Checkpoint>,
+) -> nn::Result<nn::Checkpoint> {
+    match drafter {
+        Some(drafter) => checkpoint.with_component(evoserve::checkpoint::DRAFTER, drafter),
+        None => Ok(checkpoint),
     }
 }
 

@@ -231,7 +231,8 @@ impl ModelRunner {
     }
 
     /// This rank's model runner pointed at `target`'s checkpoint, drafts, acceptance rule,
-    /// deployment module and built-in packages: the configuration the model it opens reads.
+    /// drafter, deployment module and built-in packages: the configuration the model it opens
+    /// reads.
     pub(crate) fn aimed(&self, target: &crate::process::binding::Target) -> Result<Self> {
         let mut model_runner = self.clone();
         let config = &mut Arc::make_mut(&mut model_runner.launch).engine_config;
@@ -241,6 +242,8 @@ impl ModelRunner {
             .as_ref()
             .map(|base| base.to_string_lossy().into_owned());
         config.speculative.num_draft_tokens = target.drafts;
+        config.speculative.model = None;
+        config.speculative.model_dir.clone_from(&target.drafter);
         (
             config.speculative.rejection_sample_method,
             config.speculative.draft_sample_method,
@@ -265,6 +268,13 @@ impl ModelRunner {
             .base
             .as_deref()
             .map(Path::new)
+    }
+
+    /// The directory of the drafter released as a checkpoint of its own, which the checkpoint
+    /// composes as its `drafter` component (`speculative_config.model_dir`); `None` for a model
+    /// that drafts with the drafter its own checkpoint carries.
+    pub(super) fn drafter(&self) -> Option<&Path> {
+        self.launch.engine_config.speculative.drafter()
     }
 
     /// The stages of this rank's pipeline, one for a rank of no pipeline.
@@ -507,11 +517,7 @@ impl ModelRunner {
         drafts: u32,
     ) -> Result<Arc<crate::package::PackageModel>> {
         let load_format = self.engine_config().load.format.as_str();
-        let opened = Arc::new(if load_format == "dummy" {
-            nn::Checkpoint::config_only(self.checkpoint())
-        } else {
-            crate::package::open_checkpoint(self.checkpoint(), self.base())?
-        });
+        let opened = Arc::new(self.checkpoint_read()?);
 
         // The model the deployment's module or a built-in package registers for the
         // checkpoint's architecture, opened at the rank's place in the
@@ -681,14 +687,16 @@ pub(crate) fn member(rank: usize, ranks: usize) -> (u64, u64) {
 }
 
 impl ModelRunner {
-    /// The checkpoint the deployment's model reads.
+    /// The checkpoint the deployment's model reads, with the drafter it states as a checkpoint
+    /// of its own composed as its `drafter` component; its configuration alone under
+    /// `load_format = "dummy"`.
     pub(crate) fn checkpoint_read(&self) -> Result<nn::Checkpoint> {
-        if self.engine_config().load.format == "dummy" {
-            Ok(nn::Checkpoint::config_only(self.checkpoint()))
+        let opened = if self.engine_config().load.format == "dummy" {
+            crate::package::config_checkpoint(self.checkpoint(), self.drafter())
         } else {
-            crate::package::open_checkpoint(self.checkpoint(), self.base())
-                .with_context(|| format!("opening the checkpoint {}", self.checkpoint().display()))
-        }
+            crate::package::open_checkpoint(self.checkpoint(), self.base(), self.drafter())
+        };
+        opened.with_context(|| format!("opening the checkpoint {}", self.checkpoint().display()))
     }
 
     /// The deployment's configuration of this rank's worker group.
