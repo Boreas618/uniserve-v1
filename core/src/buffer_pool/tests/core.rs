@@ -281,6 +281,96 @@ fn evict_reclaims_only_shared_blocks_that_nothing_else_holds() {
     assert_eq!(fixture.free(UNITS), 4);
 }
 
+/// One key cached in the arenas of two schedulers of a session (each placing its own group's
+/// pages through its own queue pair) is two copies: one scheduler's eviction of the key, which it
+/// asks once its machine reclaimed its own block, takes only the copy in the arena it places, and
+/// the other scheduler, whose machine still holds its copy as cached, pins it.
+#[test]
+fn an_eviction_takes_only_the_copy_in_the_asking_schedulers_arena() {
+    let mut fixture = Fixture::apart(4);
+    fixture.cached(1, 9);
+
+    // The decode scheduler caches the same key in its own arena.
+    let on_apart = |fixture: &mut Fixture, request: Request| {
+        let id = fixture.submit(APART_QUEUE, request);
+        fixture.response(id)
+    };
+    assert!(matches!(
+        on_apart(
+            &mut fixture,
+            Request::Attach {
+                owner: OwnerId(2),
+                group: DECODE
+            }
+        ),
+        Some(Completion::Attached { .. })
+    ));
+    let stamp = fixture.pool.group_completed(SERVING, DECODE).unwrap() + 1;
+    assert!(matches!(
+        on_apart(
+            &mut fixture,
+            Request::Grow {
+                group: DECODE,
+                stamp,
+                items: vec![(OwnerId(2), vec![(KV, 1)])],
+            }
+        ),
+        Some(Completion::Place { .. })
+    ));
+    let commit = Request::Commit {
+        owner: OwnerId(2),
+        class: KV,
+        at: 0,
+        key: key(9),
+        tokens: 64,
+        after: Vec::new(),
+    };
+    assert_eq!(on_apart(&mut fixture, commit), Some(Completion::Committed));
+    assert_eq!(
+        on_apart(
+            &mut fixture,
+            Request::Detach {
+                owner: OwnerId(2),
+                after: Vec::new()
+            }
+        ),
+        Some(Completion::Done)
+    );
+
+    // The prefill scheduler reclaims its block and evicts the key.
+    assert_eq!(
+        fixture.ask(Request::Evict { keys: vec![key(9)] }),
+        Some(Completion::Evicted { keys: vec![key(9)] })
+    );
+    assert_eq!(fixture.free(UNITS), 4);
+
+    // The decode scheduler's next request maps its own copy.
+    assert!(matches!(
+        on_apart(
+            &mut fixture,
+            Request::Attach {
+                owner: OwnerId(3),
+                group: DECODE
+            }
+        ),
+        Some(Completion::Attached { .. })
+    ));
+    let pinned = on_apart(
+        &mut fixture,
+        Request::Pin {
+            owner: OwnerId(3),
+            class: KV,
+            at: 0,
+            keys: vec![key(9)],
+        },
+    );
+    assert!(
+        matches!(&pinned, Some(Completion::Pinned { blocks, .. }) if blocks.len() == 1),
+        "the decode scheduler's own copy was taken by the prefill scheduler's eviction: {pinned:?}"
+    );
+    assert_eq!(fixture.free(APART), 3);
+}
+
 /// A shortage that an eviction relieves while no batch runs: the blocks a detached owner left
 /// cached fill the arena, another owner's grow is short, and once one key is evicted the same
 /// grow is placed with no `completed` word moving in between: the evicted block's page returns

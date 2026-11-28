@@ -1234,6 +1234,22 @@ impl BufferPool {
         None
     }
 
+    /// Whether an eviction queue pair `queue` asks reaches the copies in region `region`: the
+    /// region is an arena `queue` places (its own ledger's, or one whose lease it holds), or a
+    /// region no allocator answers for, whose copies are no scheduler's own.
+    pub(crate) fn evicts_in(&self, queue: QueueId, region: u8) -> (yes: bool)
+        requires
+            self.inv(),
+    {
+        match self.arena_ledger(region) {
+            Some(lidx) => {
+                let ledger = self.ledgers.val_at(lidx);
+                ledger.owner() == queue || ledger.lessee() == queue
+            },
+            None => true,
+        }
+    }
+
     /// The ledger queue pair `queue` holds the lease of, if any.
     pub(crate) fn lease_find(&self, queue: QueueId) -> (res: Option<usize>)
         requires
