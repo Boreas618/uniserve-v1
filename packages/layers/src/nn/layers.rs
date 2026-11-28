@@ -13,12 +13,13 @@ use evoserve::tensor::{DType, Tensor};
 use super::quantized::{Share, Weight};
 use crate::ops::{
     AddRmsNorm, AddRmsNormArgs, AllReduce, AllReduceAddRmsNorm, AllReduceAddRmsNormArgs,
-    AllReduceArgs, AllReduceArgmax, AllReduceArgmaxArgs, Embedding as EmbeddingOp, EmbeddingArgs,
-    IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs, KEYS, LocalArgmax, LocalArgmaxArgs,
-    PagedAttention, PagedAttentionArgs, QkNormRope, QkNormRopeArgs, ReduceArgmax,
-    ReduceArgmaxArgs, RmsNorm as RmsNormOp, RmsNormArgs, RopeFrequencies, RopeFrequenciesArgs,
-    Rotary as RotaryOp, RotaryArgs, RotaryFactors, RotaryFactorsArgs, Sample, SampleArgs,
-    SiluAndMul, SiluAndMulArgs, TensorExt, VALUES, VocabUnpad, VocabUnpadArgs, concat, made,
+    AllReduceArgmax, AllReduceArgmaxArgs, AllReduceArgs, Distribution, DistributionArgs,
+    Embedding as EmbeddingOp, EmbeddingArgs, IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs,
+    KEYS, LocalArgmax, LocalArgmaxArgs, PagedAttention, PagedAttentionArgs, QkNormRope,
+    QkNormRopeArgs, ReduceArgmax, ReduceArgmaxArgs, RmsNorm as RmsNormOp, RmsNormArgs,
+    RopeFrequencies, RopeFrequenciesArgs, Rotary as RotaryOp, RotaryArgs, RotaryFactors,
+    RotaryFactorsArgs, Sample, SampleArgs, SiluAndMul, SiluAndMulArgs, TensorExt, VALUES,
+    VocabUnpad, VocabUnpadArgs, concat, made,
 };
 use crate::quantization::{Quantization, Scheme};
 
@@ -1096,4 +1097,11 @@ pub fn sample(logits: &Tensor, sampling: &Tensor) -> Result<Tensor> {
     })?;
 
     Ok(tokens)
+}
+
+/// Overwrites each row of `logits` (contiguous `[rows, vocabulary]` F32) with the distribution
+/// [`sample`] draws its token from ([`Distribution`]). Call it after every operator that reads
+/// the same logits as logits.
+pub fn distribution(logits: &mut Tensor) -> Result<()> {
+    call::<Distribution>(DistributionArgs { logits })
 }
