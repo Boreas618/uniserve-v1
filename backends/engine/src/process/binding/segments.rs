@@ -549,14 +549,29 @@ impl WeightBinding {
                     // The process as its reservation will state it once the warm-up's graphs are
                     // all instantiated, and by how much the quota's reservations would pass its
                     // limit with it.
-                    let process =
-                        measure(&nvml, device, &pools, unattributed)?.saturating_add(ahead);
+                    let measured = measure(&nvml, device, &pools, unattributed)?;
+                    let process = measured.saturating_add(ahead);
                     let (quota, _) = client.usage(device)?;
                     let epoch = client.epoch();
                     let excess = division::excess(&quota, epoch, process)?;
 
                     let kept = kept_beside(&table, unit_bytes, epoch, excess);
-                    if kept < table.held {
+                    // Before the graphs are instantiated, what the warm process is made of: what
+                    // the instantiation then takes is stated beside the projection
+                    // (`WeightBinding::instantiate_graphs`), and the warm process after it here
+                    // again, so a projection that misses is found and attributed.
+                    if ahead > 0 {
+                        tracing::info!(
+                            device = device.0,
+                            measured,
+                            projected_graphs = ahead,
+                            process,
+                            excess,
+                            held = table.held,
+                            kept,
+                            "the warm process counts the graphs the warm-up has yet to instantiate"
+                        );
+                    } else if kept < table.held {
                         tracing::info!(
                             device = device.0,
                             process,
