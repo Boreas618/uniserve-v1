@@ -15,7 +15,7 @@
 //! their device block, then the area the forward's host-to-device copies write at the offsets the
 //! bucket's capture recorded.
 
-use platform::{CopyBatch, DeviceId, Event, EventFlags, PinnedBuffer, SourceOrder, Stream};
+use platform::{CopyBatch, DeviceId, Ends, Event, EventFlags, PinnedBuffer, Stream};
 
 use crate::error::{Error, Result};
 use ops::allocator::ALIGNMENT;
@@ -181,7 +181,7 @@ impl InputBuffer {
 
         // The destinations are disjoint: the input tensors' block, and one block per input copy
         // that the capture's allocator gave to no other tensor of the forward.
-        let mut batch = CopyBatch::new(SourceOrder::Stream);
+        let mut batch = CopyBatch::new(Ends::PageLocked);
         if column_bytes > 0 {
             batch.push(inputs, base, column_bytes as usize);
         }

@@ -9,10 +9,10 @@ use std::thread;
 use platform::nccl::{Communicator, ReduceOp, UniqueId};
 use platform::{
     Capture, CaptureMode, CaptureStatus, Cluster, CopyBatch, Device, DeviceAllocation,
-    DeviceAttribute, DeviceId, DevicePtr, DeviceRange, Error, Event, EventFlags, FunctionAttribute,
-    HandleType, Interleave, L2Promotion, LaunchConfig, Library, Nvml, OobFill, PeerMapping,
-    PhysicalAllocation, PinnedBuffer, Pitched, PitchedBatch, PrimaryContext, Protection,
-    SegmentedMapping, ShareableHandle, SourceOrder, Stream, Swizzle, TensorMap, TensorMapSpec,
+    DeviceAttribute, DeviceId, DevicePtr, DeviceRange, Ends, Error, Event, EventFlags,
+    FunctionAttribute, HandleType, Interleave, L2Promotion, LaunchConfig, Library, Nvml, OobFill,
+    PeerMapping, PhysicalAllocation, PinnedBuffer, Pitched, PitchedBatch, PrimaryContext,
+    Protection, SegmentedMapping, ShareableHandle, Stream, Swizzle, TensorMap, TensorMapSpec,
     WaitValue, fence, memcpy_async, memset_2d_d8, memset_d8, memset_d32, reclaim, resume,
 };
 
@@ -120,7 +120,7 @@ fn operations_need_no_current_context_on_the_calling_thread() {
     // A fresh thread has no current CUDA context.
     thread::scope(|scope| {
         scope.spawn(|| {
-            let mut batch = CopyBatch::new(SourceOrder::Stream);
+            let mut batch = CopyBatch::new(Ends::PageLocked);
             batch.push(host.address(), device.address(), 256);
             // SAFETY: both ranges outlive the synchronization below.
             unsafe {
@@ -138,7 +138,7 @@ fn operations_need_no_current_context_on_the_calling_thread() {
 
 #[test]
 #[ignore = "requires a CUDA device"]
-fn during_call_batches_read_host_sources_before_returning() {
+fn pageable_batches_read_host_sources_before_returning() {
     let _driver = exclusive_driver();
     let stream = Stream::new(DEVICE).unwrap();
     let device = DeviceAllocation::linear(DEVICE, 64).unwrap();
@@ -147,14 +147,14 @@ fn during_call_batches_read_host_sources_before_returning() {
     // Hold the stream so that the copy cannot run before the source changes.
     let release = block(&stream);
     let mut source: Vec<u8> = (0..64).collect();
-    let mut batch = CopyBatch::new(SourceOrder::DuringCall);
+    let mut batch = CopyBatch::new(Ends::Pageable);
     batch.push(device.address(), source.as_ptr() as u64, 64);
     // SAFETY: the device range outlives the synchronization below; the
     // pageable source is read before submit returns.
     unsafe { batch.submit(&stream).unwrap() };
     source.fill(0xff);
 
-    let mut back = CopyBatch::new(SourceOrder::Stream);
+    let mut back = CopyBatch::new(Ends::PageLocked);
     back.push(readback.address(), device.address(), 64);
     // SAFETY: as above.
     unsafe { back.submit(&stream).unwrap() };
@@ -164,13 +164,13 @@ fn during_call_batches_read_host_sources_before_returning() {
     assert_eq!(read(&readback), (0..64).collect::<Vec<u8>>());
 }
 
-/// A batch read during the call takes rows of a pageable host buffer as the block tables write
+/// A batch with a pageable end takes rows of a pageable host buffer as the block tables write
 /// theirs (whole rows of tens of kilobytes, scattered over a table), and the buffer is freed,
 /// its pages unmapped, before the stream reaches the copies: what the device copies is still
 /// what the rows held when `submit` returned, and the device reads no host page after it.
 #[test]
 #[ignore = "requires a CUDA device"]
-fn during_call_batches_copy_rows_of_a_freed_pageable_buffer() {
+fn pageable_batches_copy_rows_of_a_freed_buffer() {
     const ROW: usize = 61_680;
     // 640 rows, 39.5 MB: above glibc's largest mmap threshold, so every round's buffer is a
     // mapping of its own, which dropping it unmaps.
@@ -193,7 +193,7 @@ fn during_call_batches_copy_rows_of_a_freed_pageable_buffer() {
         let rows: Vec<usize> = (round % 15..ROWS).step_by(15).collect();
 
         let release = block(&stream);
-        let mut batch = CopyBatch::new(SourceOrder::DuringCall);
+        let mut batch = CopyBatch::new(Ends::Pageable);
         for &row in &rows {
             batch.push(
                 device.address() + (row * ROW) as u64,
@@ -210,7 +210,7 @@ fn during_call_batches_copy_rows_of_a_freed_pageable_buffer() {
         stream.synchronize().unwrap();
     }
 
-    let mut back = CopyBatch::new(SourceOrder::Stream);
+    let mut back = CopyBatch::new(Ends::PageLocked);
     back.push(readback.address(), device.address(), ROW * ROWS);
     // SAFETY: both ranges outlive the synchronization below.
     unsafe { back.submit(&stream).unwrap() };
@@ -507,7 +507,7 @@ fn capturing_streams_report_capture_and_reject_storage_operations() {
     let capture = Capture::begin(&stream, CaptureMode::Relaxed).unwrap();
     assert_eq!(stream.capture_status().unwrap(), CaptureStatus::Active);
 
-    let mut batch = CopyBatch::new(SourceOrder::Stream);
+    let mut batch = CopyBatch::new(Ends::Device);
     batch.push(device.address(), device.address() + 128, 64);
     assert!(matches!(
         // SAFETY: rejected before any copy is enqueued.
@@ -719,6 +719,91 @@ fn a_pitched_fill_across_a_released_segment_is_refused() {
     );
 }
 
+/// A pitched copy with a page-locked host end lands each row of each layer
+/// at its pitch: two layers of three rows of 48 bytes, the source rows 64
+/// bytes apart with layers four rows apart, written into a device buffer at a
+/// pitch of 80 bytes with layers three rows apart, and read back.
+#[test]
+#[ignore = "requires a CUDA device"]
+fn pitched_copies_with_a_host_end_land_every_row_at_its_pitch() {
+    const WIDTH: usize = 48;
+    const ROWS: usize = 3;
+    const LAYERS: usize = 2;
+    const SOURCE_PITCH: usize = 64;
+    const SOURCE_LAYER: usize = 4;
+    const DESTINATION_PITCH: usize = 80;
+
+    let _driver = exclusive_driver();
+    let stream = Stream::new(DEVICE).unwrap();
+    let mut source = PinnedBuffer::new(DEVICE, SOURCE_PITCH * SOURCE_LAYER * LAYERS).unwrap();
+    let device = DeviceAllocation::linear(DEVICE, DESTINATION_PITCH * ROWS * LAYERS).unwrap();
+    let readback = PinnedBuffer::new(DEVICE, DESTINATION_PITCH * ROWS * LAYERS).unwrap();
+
+    // Byte `x` of row `y` of layer `z` holds `z * 100 + y * 10 + x % 10`; the
+    // padding between rows holds 0xff, which must not be copied.
+    // SAFETY: nothing else reads or writes the buffer yet.
+    let bytes = unsafe { source.as_mut_slice() };
+    bytes.fill(0xff);
+    for z in 0..LAYERS {
+        for y in 0..ROWS {
+            let row = (z * SOURCE_LAYER + y) * SOURCE_PITCH;
+            for x in 0..WIDTH {
+                bytes[row + x] = (z * 100 + y * 10 + x % 10) as u8;
+            }
+        }
+    }
+
+    let mut batch = PitchedBatch::new(Ends::PageLocked);
+    batch
+        .push(Pitched {
+            destination: device.address(),
+            destination_pitch: DESTINATION_PITCH,
+            destination_layer: ROWS,
+            source: source.address(),
+            source_pitch: SOURCE_PITCH,
+            source_layer: SOURCE_LAYER,
+            width: WIDTH,
+            height: ROWS,
+            depth: LAYERS,
+        })
+        .unwrap();
+    // SAFETY: every range outlives the synchronization below.
+    unsafe {
+        memset_d8(
+            device.address(),
+            0,
+            DESTINATION_PITCH * ROWS * LAYERS,
+            &stream,
+        )
+        .unwrap();
+        batch.submit(&stream).unwrap();
+        memcpy_async(
+            readback.address(),
+            device.address(),
+            DESTINATION_PITCH * ROWS * LAYERS,
+            &stream,
+        )
+        .unwrap();
+    }
+    stream.synchronize().unwrap();
+
+    let copied = read(&readback);
+    for z in 0..LAYERS {
+        for y in 0..ROWS {
+            let row = (z * ROWS + y) * DESTINATION_PITCH;
+            for x in 0..WIDTH {
+                assert_eq!(copied[row + x], (z * 100 + y * 10 + x % 10) as u8);
+            }
+            assert!(
+                copied[row + WIDTH..row + DESTINATION_PITCH]
+                    .iter()
+                    .all(|&byte| byte == 0),
+                "bytes past row {y} of layer {z} were written"
+            );
+        }
+    }
+}
+
 /// A pitched copy whose rows lie in mapped segments while the range they
 /// span holds a segment given back, as a strided copy of one cache unit
 /// across the columns of planes given back in part: the driver refuses
@@ -744,7 +829,7 @@ fn a_pitched_copy_across_a_released_segment_is_refused() {
     // Both rows of the source as one pitched copy, which spans the released
     // segment between them, and as one contiguous copy per row, each inside a
     // mapped segment.
-    let mut spanning = PitchedBatch::new(SourceOrder::Stream);
+    let mut spanning = PitchedBatch::new(Ends::Device);
     spanning
         .push(Pitched {
             destination: target.address(),
@@ -758,7 +843,7 @@ fn a_pitched_copy_across_a_released_segment_is_refused() {
             depth: 1,
         })
         .unwrap();
-    let mut bounded = CopyBatch::new(SourceOrder::Stream);
+    let mut bounded = CopyBatch::new(Ends::Device);
     for row in 0..2 {
         bounded.push(
             target.address() + (row * width) as u64,
@@ -1525,10 +1610,18 @@ fn a_copy_of_a_template_launches_another_function_at_its_kernel_nodes() {
         stream.synchronize().unwrap();
         words(&host)
     };
-    assert_eq!(launched(&copied), vec![105; 16], "the copy runs the edited function");
+    assert_eq!(
+        launched(&copied),
+        vec![105; 16],
+        "the copy runs the edited function"
+    );
     let mut captured_words = vec![5; 8];
     captured_words.extend([0; 8]);
-    assert_eq!(launched(&kept), captured_words, "the kept executable runs what it captured");
+    assert_eq!(
+        launched(&kept),
+        captured_words,
+        "the kept executable runs what it captured"
+    );
 }
 
 /// An executable takes a new capture of its own topology in place: its next

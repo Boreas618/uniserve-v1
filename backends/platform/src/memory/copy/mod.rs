@@ -1,10 +1,10 @@
 //! Stream-ordered copies and fills.
 //!
 //! Addresses are unified virtual addresses: device storage, pinned or
-//! registered host storage, and (for [`SourceOrder::DuringCall`] sources)
-//! ordinary host storage. Every submission is `unsafe` because the caller keeps
-//! each addressed range valid, and not concurrently written by other work,
-//! until the stream reaches the copy.
+//! registered host storage, and (for [`Ends::Pageable`] batches) ordinary host
+//! storage. Every submission is `unsafe` because the caller keeps each
+//! addressed range valid, and not concurrently written by other work, until
+//! the stream reaches the copy.
 
 mod pitched;
 
@@ -14,28 +14,30 @@ use crate::{Error, Result, Stream};
 
 pub use pitched::{Pitched, PitchedBatch};
 
-/// When a batched copy reads its sources (`CUmemcpySrcAccessOrder`).
+/// What the copies of a batch connect, which decides how the batch is
+/// submitted.
+///
+/// Only copies between device storage go through the driver's batched calls
+/// (`cuMemcpyBatchAsync_v2`, `cuMemcpy3DBatchAsync_v2`). A batched call with a
+/// host end, page-locked or pageable, read in stream order or during the call,
+/// loses the device's context in a serving engine on GB200 with libcuda
+/// 580.82.07 (docs/known-issues.md, "Batched copies with a host end"), so a
+/// batch with a host end submits each copy with its own call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SourceOrder {
-    /// Sources are read in stream order, after preceding work on the stream.
-    Stream,
-    /// Sources are read before the submitting call returns, so a host source
-    /// may be reused or freed immediately after `submit` (for small, ephemeral
-    /// payloads such as block-table updates). Each entry has a pageable host
-    /// end, its source or its destination: an entry between page-locked and
-    /// device storage is read in stream order.
-    DuringCall,
+pub enum Ends {
+    /// Device storage at both ends: one batched call, sources read in stream
+    /// order behind preceding work on the stream.
+    Device,
+    /// Page-locked (pinned or registered) host storage at one end: one call
+    /// per copy, each returning at once and reading its source in stream
+    /// order.
+    PageLocked,
+    /// Pageable host storage at one end: one call per copy, which stages a
+    /// pageable source before it returns and completes a copy into pageable
+    /// storage before it returns, so every source has been read, and a host
+    /// destination written, when the submission returns.
+    Pageable,
 }
-
-impl SourceOrder {
-    fn raw(self) -> sys::CUmemcpySrcAccessOrder {
-        match self {
-            Self::Stream => sys::CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
-            Self::DuringCall => sys::CU_MEMCPY_SRC_ACCESS_ORDER_DURING_API_CALL,
-        }
-    }
-}
-
 /// Rejects streams on which the batch APIs are not used: the legacy NULL
 /// stream (not allowed by the API) and capturing streams (capture of batch
 /// copies is undocumented, so storage copies never rely on it).
@@ -156,7 +158,9 @@ pub unsafe fn memset_2d_d32(
     )
 }
 
-/// Contiguous copies submitted with one `cuMemcpyBatchAsync` call.
+/// Contiguous copies submitted together, as [`Ends`] states: one batched call
+/// per [`MAX_BATCH_COPIES`] copies between device storage, one call per copy
+/// with a host end.
 ///
 /// Copies in one batch are unordered with respect to each other: a batch must
 /// never contain overlapping destinations, or a destination that another
@@ -167,16 +171,17 @@ pub struct CopyBatch {
     destinations: Vec<u64>,
     sources: Vec<u64>,
     sizes: Vec<usize>,
-    order: SourceOrder,
+    ends: Ends,
 }
 
 impl CopyBatch {
-    pub fn new(order: SourceOrder) -> Self {
+    /// An empty batch of copies whose ends are `ends`.
+    pub fn new(ends: Ends) -> Self {
         Self {
             destinations: Vec::new(),
             sources: Vec::new(),
             sizes: Vec::new(),
-            order,
+            ends,
         }
     }
 
@@ -207,42 +212,32 @@ impl CopyBatch {
             .map(|((destination, source), bytes)| (*destination, *source, *bytes))
     }
 
-    /// Submits every entry on `stream`; an empty batch submits nothing.
+    /// Submits every entry on `stream`, behind the work the stream holds; an
+    /// empty batch submits nothing.
     ///
-    /// A [`SourceOrder::Stream`] batch is one `cuMemcpyBatchAsync_v2` call per
-    /// [`MAX_BATCH_COPIES`] entries. A [`SourceOrder::DuringCall`] batch is one
-    /// `cuMemcpyAsync` per entry, which stages a pageable source before it
-    /// returns (and completes a copy into pageable memory): given pageable
-    /// sources read during the call, `cuMemcpyBatchAsync_v2` of libcuda
-    /// 580.82.07 on GB200 has the channel's host interface fault on an
-    /// address no allocation of the process maps (Xid 31, `GR_HOST0
-    /// HUBCLIENT_ESC0`, `FAULT_PDE`) once the stream reaches the copies, and
-    /// the context is lost; an engine writing its page-table rows that way on
-    /// every step faults within a minute of serving. A [`SourceOrder::Stream`]
-    /// batch of page-locked host sources faults the same way (Qwen3.6 at TP4
-    /// writing its table words from a page-locked ring, within minutes), so a
-    /// caller that copies host words on every step issues [`memcpy_async`] per
-    /// range instead.
-    ///
-    /// With [`SourceOrder::DuringCall`] every source has been read when this
-    /// returns.
+    /// An [`Ends::Device`] batch is one `cuMemcpyBatchAsync_v2` call per
+    /// [`MAX_BATCH_COPIES`] entries, its sources read in stream order. A batch
+    /// with a host end is one `cuMemcpyAsync` per entry: from page-locked
+    /// storage each call returns at once and the copy reads its source in
+    /// stream order; with a pageable end each call stages the source, or
+    /// completes the copy into the pageable destination, before it returns.
     ///
     /// Fails with [`Error::Capturing`] on a capturing stream.
     ///
     /// # Safety
-    /// Every range stays valid until the stream reaches the copies; with
-    /// [`SourceOrder::Stream`] that includes the sources. Each entry of a
-    /// [`SourceOrder::DuringCall`] batch has a pageable host end.
+    /// Every range stays valid until the stream reaches the copies, the
+    /// sources of an [`Ends::Device`] or [`Ends::PageLocked`] batch included.
+    /// Each entry's ends are what the batch's [`Ends`] states.
     pub unsafe fn submit(&self, stream: &Stream) -> Result<()> {
         if self.is_empty() {
             return Ok(());
         }
 
-        if self.order == SourceOrder::DuringCall {
-            require_batch_stream(stream, STAGED_CALL)?;
+        if self.ends != Ends::Device {
+            require_batch_stream(stream, ENTRY_CALL)?;
             for (destination, source, bytes) in self.iter() {
-                // SAFETY: forwarded from the caller; the entry's pageable end is
-                // staged or copied before the call returns.
+                // SAFETY: forwarded from the caller; a pageable end is staged
+                // or copied before the call returns.
                 unsafe { memcpy_async(destination, source, bytes, stream) }?;
             }
             return Ok(());
@@ -261,7 +256,6 @@ impl CopyBatch {
                     &self.destinations[offset..end],
                     &self.sources[offset..end],
                     &self.sizes[offset..end],
-                    self.order,
                     stream,
                 )?;
             }
@@ -273,14 +267,15 @@ impl CopyBatch {
 
 const BATCH_CALL: &str = "cuMemcpyBatchAsync_v2";
 
-/// The call a [`SourceOrder::DuringCall`] batch issues for each entry.
-const STAGED_CALL: &str = "cuMemcpyAsync";
+/// The call a batch with a host end issues for each entry.
+const ENTRY_CALL: &str = "cuMemcpyAsync";
 
 /// Maximum entries passed to a single `cuMemcpyBatchAsync_v2` call, so that one
 /// call never hands the driver thousands of scattered transfers.
 const MAX_BATCH_COPIES: usize = 256;
 
-/// Submits parallel arrays of contiguous copies with one batched call.
+/// Submits parallel arrays of contiguous copies between device storage with
+/// one batched call, their sources read in stream order.
 ///
 /// # Safety
 /// As for [`CopyBatch::submit`]; the stream's context is current.
@@ -288,7 +283,6 @@ unsafe fn submit_batch(
     destinations: &[u64],
     sources: &[u64],
     sizes: &[usize],
-    order: SourceOrder,
     stream: &Stream,
 ) -> Result<()> {
     let driver = driver()?;
@@ -296,7 +290,7 @@ unsafe fn submit_batch(
 
     // One attribute applies to every entry (attrsIdxs[0] must be 0).
     let mut attributes = sys::CUmemcpyAttributes {
-        srcAccessOrder: order.raw(),
+        srcAccessOrder: sys::CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
         ..Default::default()
     };
     let mut first = 0_usize;

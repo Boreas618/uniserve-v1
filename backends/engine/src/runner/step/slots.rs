@@ -447,7 +447,7 @@ impl Slots {
         }
 
         // Column 0 of every row, the padding row's zero included.
-        let mut batch = platform::PitchedBatch::new(platform::SourceOrder::Stream);
+        let mut batch = platform::PitchedBatch::new(platform::Ends::Device);
         batch.push(platform::Pitched {
             destination: to,
             destination_pitch: into.width as usize * 4,

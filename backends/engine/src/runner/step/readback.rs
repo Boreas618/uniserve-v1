@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use ops::allocator::ALIGNMENT;
-use platform::{CopyBatch, DeviceId, Event, EventFlags, PinnedBuffer, SourceOrder, Stream};
+use platform::{CopyBatch, DeviceId, Ends, Event, EventFlags, PinnedBuffer, Stream};
 use tensor::{DType, Tensor};
 
 use crate::error::{Error, Result};
@@ -148,7 +148,7 @@ impl Readback {
 
         // The destinations are disjoint ranges of the turn, which no copy in flight writes: the
         // turn is free.
-        let mut copies = CopyBatch::new(SourceOrder::Stream);
+        let mut copies = CopyBatch::new(Ends::PageLocked);
         for (&(_, _, offset, size), &source) in layout.iter().zip(&sources) {
             if size > 0 {
                 copies.push(base + offset as u64, source, size);

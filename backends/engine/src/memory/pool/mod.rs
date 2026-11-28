@@ -63,8 +63,8 @@ mod tables;
 use std::sync::Arc;
 
 use platform::{
-    CopyBatch, DeviceId, DevicePtr, DeviceRange, Event, EventFlags, Lease, SourceOrder, Stream,
-    memset_d8, memset_d32,
+    CopyBatch, DeviceId, DevicePtr, DeviceRange, Ends, Event, EventFlags, Lease, Stream, memset_d8,
+    memset_d32,
 };
 use storage::runtime::Page;
 use tensor::{DType, Tensor};
@@ -889,7 +889,7 @@ impl KvCacheMemory {
             platform::trace::issue(stream.raw(), traced(from), (false, false), true, 0);
             platform::trace::issue(stream.raw(), traced(to), (true, true), true, 0);
         }
-        let mut batch = CopyBatch::new(SourceOrder::Stream);
+        let mut batch = CopyBatch::new(Ends::Device);
         for (from, to) in moves {
             batch.push(
                 self.arena.range(to.offset, to.bytes)?,
@@ -985,7 +985,7 @@ impl KvCacheMemory {
             platform::trace::issue(stream.raw(), traced(source), (false, false), false, 0);
             platform::trace::issue(stream.raw(), traced(target), (true, true), false, 0);
         }
-        let mut batch = CopyBatch::new(SourceOrder::Stream);
+        let mut batch = CopyBatch::new(Ends::Device);
         for (source, target) in pairs {
             batch.push(
                 self.arena.range(target.offset, target.bytes)?,
@@ -1100,7 +1100,13 @@ impl KvCacheMemory {
         };
         let mut events = Vec::with_capacity(2);
         for (inside, on) in [(true, stream), (false, copy_stream)] {
-            let mut batch = CopyBatch::new(SourceOrder::Stream);
+            // Copies inside the arena join device storage; the others have a page of the
+            // host tier, page-locked, at one end.
+            let ends = match inside {
+                true => Ends::Device,
+                false => Ends::PageLocked,
+            };
+            let mut batch = CopyBatch::new(ends);
             let mut any = false;
             for (to, from, bytes, held) in &issued {
                 if *held == inside {
