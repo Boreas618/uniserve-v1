@@ -221,9 +221,19 @@ FILLED: dict[str, Any] = {
 #: sampling the base's.
 DUMMY_WEIGHTS_MAIN = "fn main() {\n    mock::weights(42);\n}\n"
 
-#: How long a request waits for a relaunch to serve, in seconds (scaled): it
-#: starts as the deployment's engine did.
-RELAUNCH_S = 1800.0
+#: The tokens the request through the kill generates: dummy weights draw any
+#: token, so the request ignores the end of sequence and generates them all.
+FILLED_TOKENS = 1024
+
+#: A request through the kill of an engine over :data:`FILLED`.
+FILLED_COUNT = chat.body(
+    NAME,
+    "Count from 1 to 5000.",
+    FILLED_TOKENS,
+    logprobs=True,
+    ignore_eos=True,
+    **chat.GREEDY,
+)
 
 
 def _left(server: Any) -> tuple[float, float]:
@@ -260,23 +270,41 @@ def test_a_lost_engine_whose_cache_filled_its_quota_is_relaunched(
         left, process = _left(server)
         assert 0 < process and left < process, (left, process)
 
+        # A request admitted before the kill migrates on the loss and waits
+        # in the leader's hold while the daemon starts another engine, which
+        # continues it; a relaunch that fails closes the hold, and the
+        # stream ends with its reason. Every token it generates is one the
+        # sampler drew, end-of-sequence included, until the bound.
         before = admin.replica(server)
-        os.kill(admin.serving_engine(server)["pid"], signal.SIGKILL)
-
-        # The request waits in the leader's hold while the daemon starts
-        # another engine, and is answered once it serves; a relaunch that
-        # fails closes the hold, and the response names why. Nothing of the
-        # deployment's observation store answers until an engine serves.
-        response = httpx.post(
+        engine = admin.serving_engine(server)["pid"]
+        streamed: list[str] = []
+        usage = None
+        lines: list[str] = []
+        with httpx.stream(
+            "POST",
             f"{server.base_url}/v1/chat/completions",
-            json=chat.body(NAME, "Count from 1 to 10.", 16, **chat.GREEDY),
-            timeout=server.scaled(RELAUNCH_S),
-        )
-        assert response.status_code == httpx.codes.OK, response.text
-        assert response.json()["usage"]["completion_tokens"] > 0, response.text
+            json=chat.stream_options(FILLED_COUNT),
+            timeout=server.scaled(KILL_GAP_S),
+        ) as response:
+            response.raise_for_status()
+            killed = False
+            for line in response.iter_lines():
+                lines = [*lines[-4:], line]
+                tokens, line_usage, done = chat.stream_tokens(line)
+                if done:
+                    break
+                streamed.extend(tokens)
+                usage = line_usage or usage
+                if not killed and len(streamed) >= EARLY_TOKENS:
+                    os.kill(engine, signal.SIGKILL)
+                    killed = True
+        assert killed, lines
+        assert len(streamed) == FILLED_TOKENS, (len(streamed), lines)
+        assert usage is not None, lines
+        assert usage["completion_tokens"] == FILLED_TOKENS, usage
 
         # Another engine process serves.
-        after = admin.replica(server)
+        after = admin.replica(server, after=admin.now(server))
         assert after.state == "serving", after
         assert after.generation not in (None, before.generation), (
             before,
