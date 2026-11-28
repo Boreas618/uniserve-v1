@@ -1141,12 +1141,16 @@ fn warm_up(workers: &[Arc<Worker>]) -> Result<()> {
     })?;
     for (index, probed) in probed.iter().enumerate() {
         for probe in probed {
+            let (large, small) = (probe.large, probe.small);
             tracing::info!(
                 rank = index,
-                bytes = probe.bytes,
-                nodes = probe.nodes,
-                bytes_per_node = probe.bytes.checked_div(probe.nodes).unwrap_or(0),
-                "the warm-up's probe measured the instantiation of a kernel node"
+                large_bytes = large.bytes,
+                large_graphs = large.graphs,
+                large_nodes = large.nodes,
+                small_bytes = small.bytes,
+                small_graphs = small.graphs,
+                small_nodes = small.nodes,
+                "the warm-up's probe measured the instantiation of its largest and smallest graphs"
             );
         }
     }
