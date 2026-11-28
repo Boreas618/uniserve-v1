@@ -905,10 +905,13 @@ def follower(
         "CARGO_BUILD_JOBS": "16",
         "LANG": "C.UTF-8",
         "PATH": os.environ["PATH"],
+        # The run's shared-library search path, when it states one, reaches
+        # the peer's daemon as it reaches the leader's (`environment`): its
+        # directories lie on the shared file system.
         **{
             name: value
             for name, value in os.environ.items()
-            if name.startswith("HF_")
+            if name == "LD_LIBRARY_PATH" or name.startswith("HF_")
         },
     }
     command = shlex.join(
