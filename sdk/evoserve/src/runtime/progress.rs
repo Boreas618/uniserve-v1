@@ -40,10 +40,10 @@
 //!                              write: a staged token's is a recomputed one, which refuses nothing)
 //!               seq_lens[r]  = start + count
 //!               draws[s, t]  = Philox(key, drawn[t], stage s)     s = 0 sampling, 1 acceptance
-//!               state_pages[f, r]      = state_tables[r, f, 0] · state_aligns[f]
+//!               state_pages[f, r]      = state_tables[r, 0, f] · state_aligns[f]
 //!               checkpoints[r]         = the last b = k · page in (start, start + count] whose
 //!                                        column k holds a page of every field f; 0 for none
-//!               checkpoint_pages[f, r] = state_tables[r, f, k] · state_aligns[f]
+//!               checkpoint_pages[f, r] = state_tables[r, k, f] · state_aligns[f]
 //! ```
 //!
 //! A table entry is a page's index in the device arena at the page's alignment, `u32::MAX` for
@@ -113,9 +113,9 @@ pub struct PrepareArgs<'a> {
     pub writable: &'a Tensor,
     /// `[rows, 2]` U32: each row's random stream, the low and high words of its key.
     pub seeds: &'a Tensor,
-    /// `[rows, fields, columns]` U32: each row's state table of each layer field of the
-    /// overwritten context: column 0 its live page, column `k ≥ 1` the page that keeps the state
-    /// after position `k · page`, each as the page's index in the device arena at
+    /// `[rows, columns, fields]` U32: each row's state table of each layer field of the
+    /// overwritten context, a column's fields side by side: column 0 its live page, column
+    /// `k ≥ 1` the page that keeps the state after position `k · page`, each as the page's index in the device arena at
     /// `state_aligns[f]`, `u32::MAX` for none. Zero fields for a model without an overwritten
     /// context.
     pub state_tables: &'a Tensor,

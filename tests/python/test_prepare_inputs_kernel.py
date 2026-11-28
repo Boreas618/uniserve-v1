@@ -187,7 +187,7 @@ def launch(
         state_aligns = u32([256])
         fields, columns = 0, 1
     else:
-        _, fields, columns = state_tables.shape
+        _, columns, fields = state_tables.shape
     if state_bytes is None:
         state_bytes = state_aligns.to(torch.int64)
     if staged_following is None:
@@ -515,7 +515,13 @@ def test_a_row_states_its_live_pages_and_the_last_boundary_every_field_holds(
         [[70, 71, 72, 73], [80, 81, 82, 83], [90, 91, 92, 93]],
         [[NONE] * 4] * 3,
     ]
-    flat = [entry for row in tables for field in row for entry in field]
+    # The kernel reads [rows, columns, fields]: a column's fields side by side.
+    flat = [
+        row[field][column]
+        for row in tables
+        for column in range(columns)
+        for field in range(len(aligns))
+    ]
     rows = u32(
         [
             0, 0, 8, 8, 0, NONE,
@@ -532,7 +538,7 @@ def test_a_row_states_its_live_pages_and_the_last_boundary_every_field_holds(
         width=1,
         page=page,
         lengths=torch.tensor([3, 8, 5, 0, 0], dtype=torch.int32).cuda(),
-        state_tables=u32(flat).reshape(4, 3, columns),
+        state_tables=u32(flat).reshape(4, columns, 3),
         state_aligns=u32(aligns),
         block=8,
     )
@@ -599,8 +605,8 @@ def test_a_state_page_past_the_arenas_bound_is_no_page_and_refuses_its_row(
     # that holds 4096 bytes. Row 0's live page 7 spans [1792, 2304), inside;
     # row 1's live page 15 spans [3840, 4352), past the bound; row 2's live
     # page 3 is inside, its checkpoint after position 4 at page 64 past it.
-    tables = [[[7, NONE]], [[15, NONE]], [[3, 64]]]
-    flat = [entry for row in tables for field in row for entry in field]
+    tables = [[[7], [NONE]], [[15], [NONE]], [[3], [64]]]
+    flat = [entry for row in tables for column in row for entry in column]
     rows = u32(
         [
             0, 0, 1, 1, 0, NONE,
@@ -616,7 +622,7 @@ def test_a_state_page_past_the_arenas_bound_is_no_page_and_refuses_its_row(
         width=2,
         page=page,
         lengths=torch.tensor([1, 1, 3, 0], dtype=torch.int32).cuda(),
-        state_tables=u32(flat).reshape(3, 1, columns),
+        state_tables=u32(flat).reshape(3, columns, 1),
         state_aligns=u32([256]),
         state_bytes=i64([512]),
         bound=4096,
@@ -661,7 +667,7 @@ def test_a_token_page_outside_the_mapped_step_pages_is_no_page_and_refuses(
         tokens=4,
         width=2,
         page=4,
-        state_tables=u32([3, NONE, 3, NONE, 4, NONE, 4, NONE]).reshape(2, 2, 2),
+        state_tables=u32([3, 3, NONE, NONE, 4, 4, NONE, NONE]).reshape(2, 2, 2),
         state_aligns=u32([512, 512]),
         steps=(8192, 10240),
         token_pages=laid[:, :4],

@@ -63,7 +63,7 @@ pub struct PrepareArgs {
     pub writable: Operand,
     /// `[rows, 2]` u32: each row's random stream, the low and high words of its key.
     pub seeds: Operand,
-    /// `[rows, fields, columns]` u32: each row's state table of each layer field, column 0 the
+    /// `[rows, columns, fields]` u32: each row's state table of each layer field, column 0 the
     /// live page and column `k ≥ 1` the page after position `k · page`, each a page's index at
     /// the field's alignment, `u32::MAX` for none.
     pub state_tables: Operand,

@@ -142,8 +142,8 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
             [layers, _, pages] => (layers, pages),
             _ => (0, 0),
         };
-        let (fields, columns) = match args.state_tables.shape()[..] {
-            [_, fields, columns] => (fields, columns),
+        let (columns, fields) = match args.state_tables.shape()[..] {
+            [_, columns, fields] => (columns, fields),
             _ => (0, 0),
         };
         if args.page == 0 || width == 0 || pages == 0 || columns == 0 {
@@ -151,7 +151,7 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
                 PrepareInputs::NAME,
                 format!(
                     "pages of {} positions, futures {width} wide, tables {:?} and state tables \
-                     {:?}: [layers, rows, pages] and [rows, fields, columns] of at least one page \
+                     {:?}: [layers, rows, pages] and [rows, columns, fields] of at least one page \
                      and one column expected",
                     args.page,
                     args.tables.shape(),
@@ -221,7 +221,7 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
             "the state tables",
             args.state_tables,
             DType::U32,
-            &[Some(rows), Some(fields), Some(columns)],
+            &[Some(rows), Some(columns), Some(fields)],
         )?;
         operand(
             "the state alignments",

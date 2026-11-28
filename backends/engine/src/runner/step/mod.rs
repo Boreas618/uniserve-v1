@@ -265,7 +265,7 @@ pub(crate) type PageWorkHook = Box<dyn FnMut(PageWork<'_>) -> Result<()> + Send>
 pub(crate) struct State {
     /// The arena's view.
     pub(crate) arena: View,
-    /// `[slots + 1, fields, columns]` U32: each slot's live page and checkpoints of each layer
+    /// `[slots + 1, columns, fields]` U32: each slot's live page and checkpoints of each layer
     /// field, as page indices at the field's alignment.
     pub(crate) table: Tensor,
     /// `[fields]` U32: each layer field's alignment.
