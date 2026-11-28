@@ -772,6 +772,7 @@ impl KvCacheMemory {
                     .map(|page| self.arena.address((page.offset / unit_bytes) * unit_bytes));
                 platform::trace::entry(
                     stream.raw(),
+                    self.arena.address(0),
                     (change.class, change.slot, change.position),
                     unit,
                 );
