@@ -70,6 +70,16 @@ pub struct Cost {
     pub overhead_ns: u64,
 }
 
+/// The cost of a copy from a GPU to itself over a link its calibration did not time (a server
+/// that runs by no calibration): such a copy runs on the GPU's own copy engine and needs no path
+/// measured. The rate lies well below what GB200 calibrations measure, 2.74 to 2.83 TB/s with 16
+/// to 20 us per copy, so a plan never prefers a copy within a GPU for a rate it does not reach;
+/// a calibration that times the link states the measured cost instead.
+pub const WITHIN_GPU: Cost = Cost {
+    bytes_per_second: 1_000_000_000_000,
+    overhead_ns: 25_000,
+};
+
 /// A link within the host and its cost.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -294,6 +304,17 @@ impl Calibration {
             .iter()
             .find(|measured| measured.link == *link)
             .map(|measured| measured.cost)
+            .or_else(|| self.within_gpu(link).then_some(WITHIN_GPU))
+    }
+
+    /// Whether `link` copies from a GPU the Transfer Server copies on to itself.
+    fn within_gpu(&self, link: &Link) -> bool {
+        match (&link.source, &link.destination) {
+            (LinkEnd::Device { gpu }, LinkEnd::Device { gpu: other }) => {
+                gpu == other && self.gpus.iter().any(|context| context.gpu == *gpu)
+            }
+            _ => false,
+        }
     }
 
     /// The cost of copies from another host into `destination` along `path`.
@@ -304,15 +325,26 @@ impl Calibration {
             .map(|remote| remote.cost)
     }
 
-    /// Each link within the host and its bandwidth, as the listing states them.
+    /// Each link within the host and its bandwidth, as the listing states them: the links the
+    /// calibration timed, and each GPU to itself at [`WITHIN_GPU`] where it timed none.
     pub fn bandwidths(&self) -> Vec<LinkBandwidth> {
-        self.links
+        let measured = self.links.iter().map(|measured| LinkBandwidth {
+            link: measured.link.clone(),
+            bytes_per_second: measured.cost.bytes_per_second,
+        });
+        let within = self
+            .gpus
             .iter()
-            .map(|measured| LinkBandwidth {
-                link: measured.link.clone(),
-                bytes_per_second: measured.cost.bytes_per_second,
+            .map(|context| Link {
+                source: LinkEnd::Device { gpu: context.gpu },
+                destination: LinkEnd::Device { gpu: context.gpu },
             })
-            .collect()
+            .filter(|link| self.links.iter().all(|measured| measured.link != *link))
+            .map(|link| LinkBandwidth {
+                link,
+                bytes_per_second: WITHIN_GPU.bytes_per_second,
+            });
+        measured.chain(within).collect()
     }
 }
 
@@ -443,6 +475,47 @@ mod tests {
         assert_eq!(read.remote(RemotePath::Read, &gpu), Some(cost(50e9 as u64)));
         assert_eq!(read.remote(RemotePath::Fabric, &gpu), None);
         assert_eq!(read.bandwidths().len(), 4);
+    }
+
+    /// A server that runs by no calibration still copies within each of its GPUs, at the stated
+    /// cost, and states that link in its listing; it copies over no other path.
+    #[test]
+    fn an_untimed_calibration_copies_within_each_gpu_at_the_stated_cost() {
+        let gpu = LinkEnd::Device { gpu: GPU };
+        let other = LinkEnd::Device { gpu: [8; 16] };
+        let untimed = Calibration::untimed(vec![ContextBytes {
+            gpu: GPU,
+            bytes: 500 << 20,
+        }]);
+        let within = Link {
+            source: gpu.clone(),
+            destination: gpu.clone(),
+        };
+        assert_eq!(untimed.link(&within), Some(WITHIN_GPU));
+        for (source, destination) in [
+            (gpu.clone(), other.clone()),
+            (other.clone(), other.clone()),
+            (LinkEnd::Host, gpu.clone()),
+            (gpu.clone(), LinkEnd::Host),
+        ] {
+            let link = Link {
+                source,
+                destination,
+            };
+            assert_eq!(untimed.link(&link), None, "{link:?}");
+        }
+        assert_eq!(
+            untimed.bandwidths(),
+            vec![LinkBandwidth {
+                link: within.clone(),
+                bytes_per_second: WITHIN_GPU.bytes_per_second,
+            }]
+        );
+
+        // A calibration that timed the link states its measured cost, once.
+        let timed = calibration();
+        assert_eq!(timed.link(&within), Some(cost(2e12 as u64)));
+        assert_eq!(timed.bandwidths().len(), 4);
     }
 
     /// Writing an invalid calibration fails without creating or clobbering the destination file.

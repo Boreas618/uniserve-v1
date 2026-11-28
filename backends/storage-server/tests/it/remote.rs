@@ -310,8 +310,8 @@ mod device {
     /// A server whose settings name no transfer calibration runs its Transfer Server all the
     /// same, the allocator of its device storage: a worker's device allocation is created on the
     /// GPU, holds what the worker writes, and the Transfer Server lists the context it measured
-    /// there and no link. A copy from another host is refused, naming the path no calibration
-    /// states, and writes nothing.
+    /// there and no link but the GPU's to itself, which needs no calibration. A copy from
+    /// another host is refused, naming the path no calibration states, and writes nothing.
     #[test]
     #[ignore = "requires a CUDA device, a usable RDMA port and NIXL"]
     fn a_server_without_a_calibration_creates_device_storage_and_copies_over_no_path() {
@@ -346,7 +346,21 @@ mod device {
             "{:?}",
             transfer.contexts
         );
-        assert!(transfer.links.is_empty(), "{:?}", transfer.links);
+        let within = ::storage::protocol::LinkEnd::Device { gpu: uuid };
+        assert!(
+            transfer
+                .links
+                .iter()
+                .all(|listed| listed.link.source == listed.link.destination
+                    && matches!(listed.link.source, ::storage::protocol::LinkEnd::Device { .. })),
+            "{:?}",
+            transfer.links
+        );
+        assert!(
+            transfer.links.iter().any(|listed| listed.link.source == within),
+            "{:?}",
+            transfer.links
+        );
         let granularity = DeviceAllocation::granularity(gpu).unwrap();
         const COPIED: usize = 1 << 20;
 
