@@ -41,11 +41,15 @@ __device__ __forceinline__ int32_t tiles_of(int32_t count, int32_t tile_tokens) 
 
 }  // namespace
 
+// `scores`, `map` and `live` are read after `griddepcontrol.wait` with ordinary coherent loads, so
+// they are not `__restrict__`: the compiler would otherwise turn their reads into read-only-path
+// (`ld.global.nc`) loads, which may be served from a non-coherent line fetched before the
+// predecessor's writes and which `ptxas` may move above the wait.
 template <int kMaxWords>
 __device__ __forceinline__ void topk_sort_bf16_impl(
-    const __nv_bfloat16* __restrict__ scores,
-    const int32_t* __restrict__ map,
-    const int32_t* __restrict__ live,
+    const __nv_bfloat16* scores,
+    const int32_t* map,
+    const int32_t* live,
     unsigned long long* __restrict__ load,
     float* __restrict__ weights,
     int32_t* __restrict__ tile_to_expert,
@@ -331,9 +335,9 @@ __device__ __forceinline__ void topk_sort_bf16_impl(
 
 // Grid: `(1, 1, 1)`, Block: `(1024, 1, 1)` (32 warps), `pdl = True`.
 extern "C" __global__ void __launch_bounds__(1024) evoserve_topk_sort_32_bf16(
-    const __nv_bfloat16* __restrict__ scores,
-    const int32_t* __restrict__ map,
-    const int32_t* __restrict__ live,
+    const __nv_bfloat16* scores,
+    const int32_t* map,
+    const int32_t* live,
     unsigned long long* __restrict__ load,
     float* __restrict__ weights,
     int32_t* __restrict__ tile_to_expert,
@@ -355,9 +359,9 @@ extern "C" __global__ void __launch_bounds__(1024) evoserve_topk_sort_32_bf16(
 }
 
 extern "C" __global__ void __launch_bounds__(1024) evoserve_topk_sort_64_bf16(
-    const __nv_bfloat16* __restrict__ scores,
-    const int32_t* __restrict__ map,
-    const int32_t* __restrict__ live,
+    const __nv_bfloat16* scores,
+    const int32_t* map,
+    const int32_t* live,
     unsigned long long* __restrict__ load,
     float* __restrict__ weights,
     int32_t* __restrict__ tile_to_expert,

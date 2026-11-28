@@ -12,6 +12,12 @@
 // every row, and its rows permuted for the 128-row epilogue tile. A first product's rows
 // `[up (width) | gate (width)]` are first interleaved (up row `c` at `2c`, gate row `c` at
 // `2c + 1`); then within each block of 32 rows, row `r` moves to `(r % 4) · 8 + r / 4`.
+//
+// The step-produced operands (activations, slots, route weights, router gate) are read only after
+// `griddepcontrol.wait`, with ordinary coherent loads, so they are not `__restrict__`: the compiler
+// would otherwise turn their reads into read-only-path (`ld.global.nc`) loads, which may be served
+// from a non-coherent line fetched before the predecessor's writes and which `ptxas` may move above
+// the wait. The expert stacks are model weights and keep `__ldg`.
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -66,9 +72,9 @@ __device__ __forceinline__ int32_t stored_row(int32_t r) {
 /// Grid `(ceil(intermediate / 8), tokens · top)`, 256 threads: a warp an output column, the
 /// token's row staged in shared memory (`hidden % 8 == 0`, `hidden · 2` bytes of it).
 extern "C" __global__ void __launch_bounds__(256) evoserve_routes_up_gate_bf16(
-    const __nv_bfloat16* __restrict__ hidden,
+    const __nv_bfloat16* hidden,
     const __nv_bfloat16* __restrict__ up_gate,
-    const uint32_t* __restrict__ ids,
+    const uint32_t* ids,
     __nv_bfloat16* __restrict__ gated,
     int32_t tokens,
     int32_t top,
@@ -182,10 +188,10 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_routes_up_gate_bf16(
 /// Grid `(ceil(hidden / 16), tokens)`, 256 threads: a half-warp an output channel, the token's
 /// gated rows staged in shared memory (`top · intermediate · 2 + top · 8` bytes).
 extern "C" __global__ void __launch_bounds__(256) evoserve_routes_down_bf16(
-    const __nv_bfloat16* __restrict__ gated,
+    const __nv_bfloat16* gated,
     const __nv_bfloat16* __restrict__ down,
-    const uint32_t* __restrict__ ids,
-    const float* __restrict__ weights,
+    const uint32_t* ids,
+    const float* weights,
     __nv_bfloat16* __restrict__ out,
     int32_t tokens,
     int32_t top,
@@ -348,13 +354,13 @@ __device__ __forceinline__ uint4 silu_mul_u4_r(uint4 gv, uint4 uv) {
 /// Grid `(ceil(hidden / 16), tokens)`, 256 threads. Dynamic shared memory:
 /// `(top * intermediate + shared_k) * 2 + top * 8 + 4` bytes (rounded up to 16 bytes).
 extern "C" __global__ void __launch_bounds__(256) evoserve_routes_down_shared_bf16(
-    const __nv_bfloat16* __restrict__ gated,
+    const __nv_bfloat16* gated,
     const __nv_bfloat16* __restrict__ down,
-    const uint32_t* __restrict__ ids,
-    const float* __restrict__ weights,
-    const __nv_bfloat16* __restrict__ shared_gate,
-    const __nv_bfloat16* __restrict__ shared_up,
-    const __nv_bfloat16* __restrict__ router_gate,
+    const uint32_t* ids,
+    const float* weights,
+    const __nv_bfloat16* shared_gate,
+    const __nv_bfloat16* shared_up,
+    const __nv_bfloat16* router_gate,
     const __nv_bfloat16* __restrict__ shared_down,
     __nv_bfloat16* __restrict__ out,
     int32_t tokens,

@@ -324,9 +324,27 @@ __device__ __forceinline__ void gemm_small_bf16_impl(
 #endif
 }
 
-__device__ __forceinline__ uint4 load_bf16x8(const __nv_bfloat16* ptr, bool aligned) {
+// Eight BF16 weights through the read-only path: the weights are model parameters no kernel of
+// the step writes.
+__device__ __forceinline__ uint4 load_weight_bf16x8(const __nv_bfloat16* ptr, bool aligned) {
     if (aligned) {
         return __ldg(reinterpret_cast<const uint4*>(ptr));
+    }
+    uint4 v;
+    auto* dst = reinterpret_cast<__nv_bfloat16*>(&v);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        dst[i] = ptr[i];
+    }
+    return v;
+}
+
+// Eight BF16 activations with an ordinary coherent load, after `griddepcontrol.wait`: a
+// read-only-path (`__ldg` / `ld.global.nc`) load may be served from a non-coherent line fetched
+// before the predecessor's writes, and `ptxas` may move it above the wait.
+__device__ __forceinline__ uint4 load_input_bf16x8(const __nv_bfloat16* ptr, bool aligned) {
+    if (aligned) {
+        return *reinterpret_cast<const uint4*>(ptr);
     }
     uint4 v;
     auto* dst = reinterpret_cast<__nv_bfloat16*>(&v);
@@ -418,10 +436,10 @@ __device__ __forceinline__ void gemv_bf16_impl(
     uint4 w_cur = make_uint4(0u, 0u, 0u, 0u);
     uint4 w_nxt = make_uint4(0u, 0u, 0u, 0u);
     if (row_valid && col0 < k) {
-        w_cur = load_bf16x8(w_row + col0, aligned_w);
+        w_cur = load_weight_bf16x8(w_row + col0, aligned_w);
     }
     if (row_valid && col1 < k) {
-        w_nxt = load_bf16x8(w_row + col1, aligned_w);
+        w_nxt = load_weight_bf16x8(w_row + col1, aligned_w);
     }
 
     // A dependent launch may start while earlier kernels of the step still run; the wait makes all
@@ -445,13 +463,13 @@ __device__ __forceinline__ void gemv_bf16_impl(
 #pragma unroll
             for (int mi = 0; mi < kM; ++mi) {
                 const uint4 x_packed =
-                    load_bf16x8(input + static_cast<int64_t>(mi) * in_stride + col, aligned_x);
+                    load_input_bf16x8(input + static_cast<int64_t>(mi) * in_stride + col, aligned_x);
                 acc[mi] = dot_bf16x8_f32(x_packed, wf, acc[mi]);
             }
         } else {
             for (int mi = 0; mi < m; ++mi) {
                 const uint4 x_packed =
-                    load_bf16x8(input + static_cast<int64_t>(mi) * in_stride + col, aligned_x);
+                    load_input_bf16x8(input + static_cast<int64_t>(mi) * in_stride + col, aligned_x);
                 acc[mi] = dot_bf16x8_f32(x_packed, wf, acc[mi]);
             }
         }
@@ -462,7 +480,7 @@ __device__ __forceinline__ void gemv_bf16_impl(
         for (int32_t col = col1; col < k; col += kStepK) {
             uint4 w_pref = make_uint4(0u, 0u, 0u, 0u);
             if (col + kStepK < k) {
-                w_pref = load_bf16x8(w_row + col + kStepK, aligned_w);
+                w_pref = load_weight_bf16x8(w_row + col + kStepK, aligned_w);
             }
             accum_tile(col, w_nxt);
             w_nxt = w_pref;

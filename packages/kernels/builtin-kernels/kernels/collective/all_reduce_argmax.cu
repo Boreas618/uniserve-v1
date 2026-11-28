@@ -16,6 +16,11 @@
 // single-packet GPU-aggregated NVSwitch barrier, and reduces across all ranks via hardware
 // `multimem.ld_reduce.relaxed.sys.global.max.u64`.
 //
+// The logits are read only after `griddepcontrol.wait`, with ordinary coherent loads, so they are
+// not `__restrict__`: a read-only-path (`__ldg` / `ld.global.nc`) load, which the compiler would
+// otherwise emit for them, may be served from a non-coherent line fetched before the predecessor's
+// writes, and `ptxas` may move it above the wait.
+//
 // Shared lent multicast window layout (32 MiB total; disjoint from norm and all_reduce):
 //   region  [0, 30 MiB)        `all_reduce_add_rms_norm` & `all_reduce` data windows
 //           [30 MiB + 0, 512)  norm (+0/+128) and `all_reduce` (+256/+384) barrier flags
@@ -201,7 +206,7 @@ __device__ __forceinline__ uint64_t block_reduce_key(float best_v, uint32_t best
 
 template <typename T>
 __device__ __forceinline__ void scan_slice(
-    const T* __restrict__ row_ptr,
+    const T* row_ptr,
     int64_t col_start,
     int64_t col_end,
     int64_t rank_base,
@@ -210,7 +215,7 @@ __device__ __forceinline__ void scan_slice(
 
 template <>
 __device__ __forceinline__ void scan_slice<__nv_bfloat16>(
-    const __nv_bfloat16* __restrict__ row_ptr,
+    const __nv_bfloat16* row_ptr,
     int64_t col_start,
     int64_t col_end,
     int64_t rank_base,
@@ -220,9 +225,9 @@ __device__ __forceinline__ void scan_slice<__nv_bfloat16>(
   int64_t c = col_start;
   if (((reinterpret_cast<uintptr_t>(row_ptr + col_start) & 15u) == 0u) && ((col_start & 7) == 0)) {
     const int64_t vec_count = (col_end - col_start) >> 3;
-    const uint4* __restrict__ r8 = reinterpret_cast<const uint4*>(row_ptr + col_start);
+    const uint4* r8 = reinterpret_cast<const uint4*>(row_ptr + col_start);
     for (int64_t vi = tid; vi < vec_count; vi += kThreads) {
-      const uint4 raw = __ldg(r8 + vi);
+      const uint4 raw = r8[vi];
       const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&raw);
       const uint32_t c0 = static_cast<uint32_t>(rank_base + col_start + (vi << 3));
 #pragma unroll
@@ -242,7 +247,7 @@ __device__ __forceinline__ void scan_slice<__nv_bfloat16>(
     c = col_start + (vec_count << 3);
   }
   for (int64_t col = c + tid; col < col_end; col += kThreads) {
-    const float v = __bfloat162float(__ldg(row_ptr + col));
+    const float v = __bfloat162float(row_ptr[col]);
     const uint32_t gi = static_cast<uint32_t>(rank_base + col);
     if (better_pair(v, gi, best_v, best_i)) {
       best_v = v;
@@ -253,7 +258,7 @@ __device__ __forceinline__ void scan_slice<__nv_bfloat16>(
 
 template <>
 __device__ __forceinline__ void scan_slice<__half>(
-    const __half* __restrict__ row_ptr,
+    const __half* row_ptr,
     int64_t col_start,
     int64_t col_end,
     int64_t rank_base,
@@ -263,9 +268,9 @@ __device__ __forceinline__ void scan_slice<__half>(
   int64_t c = col_start;
   if (((reinterpret_cast<uintptr_t>(row_ptr + col_start) & 15u) == 0u) && ((col_start & 7) == 0)) {
     const int64_t vec_count = (col_end - col_start) >> 3;
-    const uint4* __restrict__ r8 = reinterpret_cast<const uint4*>(row_ptr + col_start);
+    const uint4* r8 = reinterpret_cast<const uint4*>(row_ptr + col_start);
     for (int64_t vi = tid; vi < vec_count; vi += kThreads) {
-      const uint4 raw = __ldg(r8 + vi);
+      const uint4 raw = r8[vi];
       const __half2* pairs = reinterpret_cast<const __half2*>(&raw);
       const uint32_t c0 = static_cast<uint32_t>(rank_base + col_start + (vi << 3));
 #pragma unroll
@@ -285,7 +290,7 @@ __device__ __forceinline__ void scan_slice<__half>(
     c = col_start + (vec_count << 3);
   }
   for (int64_t col = c + tid; col < col_end; col += kThreads) {
-    const float v = __half2float(__ldg(row_ptr + col));
+    const float v = __half2float(row_ptr[col]);
     const uint32_t gi = static_cast<uint32_t>(rank_base + col);
     if (better_pair(v, gi, best_v, best_i)) {
       best_v = v;
@@ -296,7 +301,7 @@ __device__ __forceinline__ void scan_slice<__half>(
 
 template <>
 __device__ __forceinline__ void scan_slice<float>(
-    const float* __restrict__ row_ptr,
+    const float* row_ptr,
     int64_t col_start,
     int64_t col_end,
     int64_t rank_base,
@@ -306,9 +311,9 @@ __device__ __forceinline__ void scan_slice<float>(
   int64_t c = col_start;
   if (((reinterpret_cast<uintptr_t>(row_ptr + col_start) & 15u) == 0u) && ((col_start & 3) == 0)) {
     const int64_t vec_count = (col_end - col_start) >> 2;
-    const float4* __restrict__ r4 = reinterpret_cast<const float4*>(row_ptr + col_start);
+    const float4* r4 = reinterpret_cast<const float4*>(row_ptr + col_start);
     for (int64_t vi = tid; vi < vec_count; vi += kThreads) {
-      const float4 v = __ldg(r4 + vi);
+      const float4 v = r4[vi];
       const uint32_t c0 = static_cast<uint32_t>(rank_base + col_start + (vi << 2));
       if (better_pair(v.x, c0 + 0u, best_v, best_i)) { best_v = v.x; best_i = c0 + 0u; }
       if (better_pair(v.y, c0 + 1u, best_v, best_i)) { best_v = v.y; best_i = c0 + 1u; }
@@ -318,7 +323,7 @@ __device__ __forceinline__ void scan_slice<float>(
     c = col_start + (vec_count << 2);
   }
   for (int64_t col = c + tid; col < col_end; col += kThreads) {
-    const float v = __ldg(row_ptr + col);
+    const float v = row_ptr[col];
     const uint32_t gi = static_cast<uint32_t>(rank_base + col);
     if (better_pair(v, gi, best_v, best_i)) {
       best_v = v;
@@ -329,7 +334,7 @@ __device__ __forceinline__ void scan_slice<float>(
 
 template <typename T>
 __global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_kernel(
-    const T* __restrict__ local_logits,
+    const T* local_logits,
     uint32_t* __restrict__ out_tok,
     uint64_t* __restrict__ uc_slot0,
     uint64_t* __restrict__ uc_slot1,
@@ -461,9 +466,10 @@ __global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_kernel(
       }
     }
   }
-  // Do not emit `griddepcontrol.launch_dependents`: downstream consumers (`Accept`,
-  // `mtp_prepare_entries`, `embedding`) read `out_tok` immediately without a PDL wait, so
-  // stream serialization must guarantee every CTA's write to `out_tok` retires before they launch.
+  // No `griddepcontrol.launch_dependents`: a dependent launches only once every CTA has exited.
+  // The `out_tok` consumers that overlap through PDL (`mtp_prepare`, `dual_norm_cat`, the
+  // embedding row gather) read it only after their own `griddepcontrol.wait`; the others are
+  // stream-ordered.
 }
 
 // Zero-barrier 3-ring Multimem Lamport vocabulary-parallel greedy argmax:
@@ -472,7 +478,7 @@ __global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_kernel(
 // polling across the `NRanks` fixed lanes of `slot = seq % 3`.
 template <typename T, int NRanks>
 __global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_lamport_kernel(
-    const T* __restrict__ local_logits,
+    const T* local_logits,
     uint32_t* __restrict__ out_tok,
     uint64_t* __restrict__ uc_lamport_base,
     uint64_t* __restrict__ mc_lamport_base,

@@ -40,7 +40,10 @@
 // indices, routing, positions, slots, workspaces, flags) is read or written only after it. Every
 // grid executes the wait before it completes, so its completion implies that of all earlier
 // kernels of the step. An address-only `prefetch.global.L2` returns no data and only warms the
-// coherent L2, so it may name a step-written buffer before the wait.
+// coherent L2, so it may name a step-written buffer before the wait. After the wait, step-written
+// data is read with ordinary coherent loads, never `__ldg` or `ld.global.nc`: a read-only load may
+// be served from an L1 line fetched before the predecessor's writes, and `ptxas` may hoist it above
+// the wait. Weights and constants may use the read-only path.
 // Each kernel releases its successor after its last global store, so adjacent decode kernels
 // overlap launch ramp and tails instead of draining fully between launches.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -713,8 +716,9 @@ extern "C" __global__ void __launch_bounds__(256) hc_post_from_f32_sm100(
     const int64_t c0 = static_cast<int64_t>(blockIdx.y) * 1024 + threadIdx.x * 4;
     if (c0 >= dim) return;
 
-    // L2-prefetch prior-sublayer residual streams behind the upstream tail without using
-    // non-coherent `ld.global.nc` on dynamic `Tensor::temporary` buffers.
+    // L2-prefetch prior-sublayer residual streams behind the upstream tail. The prefetch returns
+    // no data and L2 is the coherence point, so it may name these step-written buffers before
+    // the wait; their values are read only after it, with ordinary loads.
     #pragma unroll
     for (int s = 0; s < 4; ++s) {
         asm volatile("prefetch.global.L2 [%0];" : : "l"(residual_ptr + (tok * 4 + s) * dim + c0));
@@ -880,8 +884,9 @@ extern "C" __global__ void __launch_bounds__(128) hc_post_bf16_sm100(
     const int64_t c0 = static_cast<int64_t>(blockIdx.y) * 1024 + threadIdx.x * 8;
     if (c0 >= dim) return;
 
-    // L2-prefetch prior-sublayer residual streams behind the upstream tail without using
-    // non-coherent `ld.global.nc` on dynamic `Tensor::temporary` buffers.
+    // L2-prefetch prior-sublayer residual streams behind the upstream tail. The prefetch returns
+    // no data and L2 is the coherence point, so it may name these step-written buffers before
+    // the wait; their values are read only after it, with ordinary loads.
     #pragma unroll
     for (int s = 0; s < 4; ++s) {
         asm volatile("prefetch.global.L2 [%0];" : : "l"(residual_ptr + (tok * 4 + s) * dim + c0));

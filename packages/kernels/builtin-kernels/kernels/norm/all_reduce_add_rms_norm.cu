@@ -29,7 +29,11 @@
 // rank waits for the flag to reach the sequence number times the ranks. The kernels are
 // launched with programmatic dependent launch (`griddepcontrol.wait` / `launch_dependents`), so
 // a kernel overlaps the end of the product before it, with at most one CTA a multiprocessor so
-// the arrival barrier's CTAs are co-resident.
+// the arrival barrier's CTAs are co-resident. `src` is written within the step and read after the
+// wait with ordinary coherent loads, so it is not `__restrict__`: the compiler would otherwise
+// turn its reads into read-only-path (`ld.global.nc`) loads, which may be served from a
+// non-coherent line fetched before the predecessor's writes and which `ptxas` may move above the
+// wait.
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -181,7 +185,7 @@ __device__ __forceinline__ bool has_neg_zero_u4(uint4 v) {
 // GPU-wide arrival barrier, NVSwitch flag round-trip, and second `multimem.ld_reduce` round-trip.
 template <int NRanks>
 __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_narrow_bf16(
-    const void* __restrict__ src_ptr,
+    const void* src_ptr,
     void* __restrict__ residual_ptr,
     const void* __restrict__ weight_ptr,
     void* __restrict__ out_ptr,
@@ -454,7 +458,7 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_narrow_b
 // RMSNorm reductions into a single `__syncthreads()` (`smem[2][8]`).
 template <int NRanks>
 __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_multirow2_bf16(
-    const void* __restrict__ src_ptr,
+    const void* src_ptr,
     void* __restrict__ residual_ptr,
     const void* __restrict__ weight_ptr,
     void* __restrict__ out_ptr,
@@ -758,7 +762,7 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_multirow
 // 2 rows, zero inter-iteration barrier for 4-row BS=128).
 template <int NRanks>
 __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_multirow_pipe2_bf16(
-    const void* __restrict__ src_ptr,
+    const void* src_ptr,
     void* __restrict__ residual_ptr,
     const void* __restrict__ weight_ptr,
     void* __restrict__ out_ptr,
@@ -1081,7 +1085,7 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_multirow
 // adjacent `o_proj`/`down_proj` and `qkv_proj`/`gate_up_proj` GEMMs across BS=1..128.
 // Launched with `gridDim.x` the entry's CTA count, as every kernel of the module.
 extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_oneshot_narrow_bf16(
-    const void* __restrict__ src_ptr,
+    const void* src_ptr,
     void* __restrict__ residual_ptr,
     const void* __restrict__ weight_ptr,
     void* __restrict__ out_ptr,
@@ -1297,7 +1301,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_onesh
 // General wide 1-shot NVSwitch `multimem` BF16 All-Reduce + AddRmsNorm (`bytes <= 2 MiB`,
 // `2048 < hidden <= 8192`, `hidden % 8 == 0`).
 extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_oneshot_bf16(
-    const void* __restrict__ src_ptr,
+    const void* src_ptr,
     void* __restrict__ residual_ptr,
     const void* __restrict__ weight_ptr,
     void* __restrict__ out_ptr,
@@ -1435,7 +1439,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_onesh
 // `hidden <= 2048`, `hidden % 8 == 0`): dedicated warp-per-row prefill kernel (8 warps/CTA =
 // 1,024 independent warps, zero CTA barriers during normalization, ~22K regs/SM).
 extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_twoshot_warp_bf16(
-    const void* __restrict__ src_ptr,
+    const void* src_ptr,
     void* __restrict__ residual_ptr,
     const void* __restrict__ weight_ptr,
     void* __restrict__ out_ptr,
@@ -1585,7 +1589,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_twosh
 // General wide 2-shot NVSwitch `multimem` BF16 All-Reduce + AddRmsNorm (`2 MiB < bytes <= 24 MiB`,
 // `2048 < hidden <= 8192`, chunked by whole rows by the caller when payloads exceed 24 MiB).
 extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_twoshot_bf16(
-    const void* __restrict__ src_ptr,
+    const void* src_ptr,
     void* __restrict__ residual_ptr,
     const void* __restrict__ weight_ptr,
     void* __restrict__ out_ptr,

@@ -89,17 +89,22 @@ __device__ __forceinline__ void store_ring_state(
 }  // namespace
 
 // Grid: (ceil(channels / 128), rows, 1), Block: (128, 1, 1).
+//
+// `x` and the row metadata are read after `griddepcontrol.wait` with ordinary coherent loads, so
+// they are not `__restrict__`: the compiler would otherwise turn their reads into read-only-path
+// (`ld.global.nc`) loads, which may be served from a non-coherent line fetched before the
+// predecessor's writes and which `ptxas` may move above the wait.
 extern "C" __global__ void __launch_bounds__(128) causal_conv1d_short(
-    const elem_t* __restrict__ x_ptr,
+    const elem_t* x_ptr,
     const elem_t* __restrict__ weight_ptr,
     elem_t* __restrict__ out_ptr,
-    const int32_t* __restrict__ offsets_ptr,
-    const int32_t* __restrict__ queries_ptr,
-    const int32_t* __restrict__ seq_lens_ptr,
-    const int64_t* __restrict__ pages_ptr,
-    const int32_t* __restrict__ checkpoints_ptr,
-    const int64_t* __restrict__ checkpoint_pages_ptr,
-    const int64_t* __restrict__ token_pages_ptr,
+    const int32_t* offsets_ptr,
+    const int32_t* queries_ptr,
+    const int32_t* seq_lens_ptr,
+    const int64_t* pages_ptr,
+    const int32_t* checkpoints_ptr,
+    const int64_t* checkpoint_pages_ptr,
+    const int64_t* token_pages_ptr,
     elem_t* __restrict__ state_ptr,
     int32_t channels_i32,
     int32_t x_row_stride_i32,

@@ -17,10 +17,13 @@
 
 namespace {
 
+// `ids` and `table` are not `__restrict__`: both may be written within the step (an
+// `index_select` source is an activation), and the compiler would otherwise turn their reads into
+// read-only-path loads.
 template <typename IndexT>
 __device__ __forceinline__ void row_gather_u128_impl(
-    const IndexT* __restrict__ ids,
-    const uint8_t* __restrict__ table,
+    const IndexT* ids,
+    const uint8_t* table,
     uint8_t* __restrict__ out,
     int64_t tokens,
     int64_t row_bytes,
@@ -42,7 +45,9 @@ __device__ __forceinline__ void row_gather_u128_impl(
 
     // Before `griddepcontrol.wait` this grid touches no memory: `ids` (and an `index_select`
     // source) are produced within the step, and `out` may still be in use by a predecessor until
-    // the wait returns.
+    // the wait returns. After it they are read with ordinary coherent loads: a read-only-path
+    // (`__ldg` / `ld.global.nc`) load may be served from a non-coherent line fetched before the
+    // predecessor's writes, and `ptxas` may move it above the wait.
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
@@ -58,7 +63,7 @@ __device__ __forceinline__ void row_gather_u128_impl(
         const uint8_t* src_row = table + local * row_bytes;
         const bool aligned_src = ((reinterpret_cast<uintptr_t>(src_row) & 15u) == 0u);
         if (aligned_src) {
-            val = __ldg(reinterpret_cast<const uint4*>(src_row) + vec_idx);
+            val = reinterpret_cast<const uint4*>(src_row)[vec_idx];
         } else {
             const uint8_t* s = src_row + (vec_idx << 4);
             auto* d = reinterpret_cast<uint8_t*>(&val);
@@ -90,8 +95,8 @@ __device__ __forceinline__ void row_gather_u128_impl(
 }  // namespace
 
 extern "C" __global__ void __launch_bounds__(256) evoserve_row_gather_u32_u128(
-    const uint32_t* __restrict__ ids,
-    const uint8_t* __restrict__ table,
+    const uint32_t* ids,
+    const uint8_t* table,
     uint8_t* __restrict__ out,
     int64_t tokens,
     int64_t row_bytes,
@@ -104,8 +109,8 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_row_gather_u32_u128(
 }
 
 extern "C" __global__ void __launch_bounds__(256) evoserve_row_gather_i32_u128(
-    const int32_t* __restrict__ ids,
-    const uint8_t* __restrict__ table,
+    const int32_t* ids,
+    const uint8_t* table,
     uint8_t* __restrict__ out,
     int64_t tokens,
     int64_t row_bytes,
@@ -118,8 +123,8 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_row_gather_i32_u128(
 }
 
 extern "C" __global__ void __launch_bounds__(256) evoserve_row_gather_i64_u128(
-    const int64_t* __restrict__ ids,
-    const uint8_t* __restrict__ table,
+    const int64_t* ids,
+    const uint8_t* table,
     uint8_t* __restrict__ out,
     int64_t tokens,
     int64_t row_bytes,
