@@ -101,16 +101,19 @@ def test_a_tensor_group_of_four_replicates_two_kv_heads(
 
 
 @pytest.mark.model("qwen3")
+@pytest.mark.parametrize("experts", ["split", "whole"])
 def test_a_tensor_group_larger_than_the_kv_heads_generates_the_divided_outputs(
-    deployments: Deployments, peer_host: RemoteHost
+    deployments: Deployments, peer_host: RemoteHost, experts: str
 ):
-    # Both groups hold whole experts, 32 and 16 a rank, so that the groups
-    # differ by their attention's split alone: an eighth of an expert's 768
-    # intermediate features is no whole block of the routed product.
+    # Both groups hold the experts alike: each rank its block of every
+    # expert's 768 intermediate features (192 of them in the group of 4, 96
+    # in the group of 8, which the routed product's layouts pad to 128), or
+    # whole experts, 32 and 16 a rank, so that the groups differ by their
+    # attention's split alone.
     model = {
         "model": CHECKPOINTS["qwen3"].model,
         "served_model_name": SERVED_MODEL,
-        "moe_config": {"expert_parallel": True},
+        "moe_config": {"expert_parallel": experts == "whole"},
     }
 
     # The reference: four ranks of this host, one key/value head each.
