@@ -131,66 +131,25 @@ pub(super) struct State {
     pub(super) probed: Option<Probed>,
 }
 
-/// What the instantiation of some graphs took of the device, both executables of each (the
-/// graph's own and its copy for the standing update room): the fall of the device's free memory
-/// across them, with how many graphs they were and the kernel nodes they launch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Sample {
+/// The device bytes the instantiation of some graphs took, both executables of each (the graph's
+/// own and its copy for the standing update room), and the kernel nodes those graphs launch: the
+/// measured cost of a kernel node's instantiation on the device ([`Graphs::probe`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Probed {
     /// The fall of the device's free memory across the instantiations.
     pub bytes: u64,
-    /// The graphs instantiated.
-    pub graphs: u64,
     /// The kernel nodes of the graphs instantiated.
     pub nodes: u64,
 }
 
-/// The measured cost of the warm-up's instantiation on a device ([`Graphs::probe`]): a sample of
-/// its largest graphs and one of its smallest, from which a cost per graph and a cost per kernel
-/// node are solved ([`Probed::projected`]). A graph's executable holds memory that grows with its
-/// kernel nodes and memory of its own however few nodes it has, and the warm-up holds hundreds
-/// of small graphs beside a few large ones, so a cost per node alone, read from either end,
-/// misjudges the other.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Probed {
-    /// The largest graphs.
-    pub large: Sample,
-    /// The smallest graphs.
-    pub small: Sample,
-}
-
 impl Probed {
-    /// The device bytes the instantiation of `graphs` graphs of `nodes` kernel nodes in all takes,
-    /// both executables of each: the cost per graph and per node that take exactly each sample's
-    /// bytes, or, when the samples do not tell the two costs apart (graphs of one size, a sample
-    /// of no graph) or tell them apart only with a negative one, the samples' bytes per node.
-    pub fn projected(&self, graphs: u64, nodes: u64) -> u64 {
-        let (large, small) = (self.large, self.small);
-        let wide = |value: u64| i128::from(value);
-
-        // bytes = graphs * per_graph + nodes * per_node, solved over both samples by Cramer's
-        // rule, the projection kept as one exact quotient.
-        let determinant =
-            wide(large.graphs) * wide(small.nodes) - wide(small.graphs) * wide(large.nodes);
-        let per_graph =
-            wide(large.bytes) * wide(small.nodes) - wide(small.bytes) * wide(large.nodes);
-        let per_node =
-            wide(large.graphs) * wide(small.bytes) - wide(small.graphs) * wide(large.bytes);
-        let solved = match determinant.signum() {
-            0 => None,
-            sign => Some((per_graph * sign, per_node * sign, determinant.abs())),
-        };
-        let bytes = match solved {
-            Some((per_graph, per_node, denominator)) if per_graph >= 0 && per_node >= 0 => {
-                (wide(graphs) * per_graph + wide(nodes) * per_node) / denominator
-            }
-            _ => {
-                let measured = wide(large.nodes) + wide(small.nodes);
-                if measured == 0 {
-                    return 0;
-                }
-                wide(nodes) * (wide(large.bytes) + wide(small.bytes)) / measured
-            }
-        };
+    /// The device bytes the instantiation of graphs of `nodes` kernel nodes takes at the
+    /// measured cost per node, both executables of each.
+    pub fn projected(&self, nodes: u64) -> u64 {
+        if self.nodes == 0 {
+            return 0;
+        }
+        let bytes = u128::from(nodes) * u128::from(self.bytes) / u128::from(self.nodes);
         u64::try_from(bytes).unwrap_or(u64::MAX)
     }
 }

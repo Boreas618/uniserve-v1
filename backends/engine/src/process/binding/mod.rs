@@ -1469,21 +1469,15 @@ impl WeightBinding {
                             (graphs + more, nodes + of)
                         });
                     let probed = runners.iter().find_map(|runner| runner.graphs().probed());
-                    let (large, small) =
-                        probed.map_or_else(Default::default, |probed| (probed.large, probed.small));
+                    let (measured, over) = probed.map_or((0, 0), |probed| (probed.bytes, probed.nodes));
                     return Err(Error::Invalid(format!(
                         "rank {number} cannot instantiate its warm-up's graphs on device {}: {graphs} \
                          graphs of {nodes} kernel nodes are left, which take {ahead} bytes at the \
-                         costs the warm-up measured (both executables of each graph: {} bytes for \
-                         its {} largest graphs of {} kernel nodes, {} bytes for its {} smallest of \
-                         {}), and the device has {free} bytes free beside the cache the start kept",
+                         {} bytes a kernel node measured ({measured} bytes over {over} nodes, both \
+                         executables of each graph), and the device has {free} bytes free beside \
+                         the cache the start kept",
                         device.0,
-                        large.bytes,
-                        large.graphs,
-                        large.nodes,
-                        small.bytes,
-                        small.graphs,
-                        small.nodes,
+                        measured.checked_div(over).unwrap_or(0),
                     )));
                 }
 
