@@ -45,6 +45,13 @@
 //! (`memory::lease`). Releasing storage never synchronizes on the dropping
 //! thread; see [`reclaim`].
 
+// The device boundary makes device addresses, which the backends past it reach only through
+// leases (`clippy.toml`).
+#![allow(
+    clippy::disallowed_methods,
+    reason = "platform is the device boundary, where addresses are made"
+)]
+
 mod context;
 pub mod cupti;
 mod device;

@@ -339,6 +339,10 @@ fn read_into_device_mapped_again(device: DeviceId, agent: &Agent, peer: &str, so
 ///
 /// The caller keeps the storage mapped until the copies over the lease completed.
 unsafe fn lease_at(address: u64, bytes: usize) -> Lease {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test states the range of memory it holds for the copy"
+    )]
     let range = DeviceRange::new(DevicePtr::from_address(address), bytes);
     // SAFETY: forwarded from the caller.
     unsafe { Lease::new(std::sync::Arc::new(()), range) }

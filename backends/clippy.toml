@@ -11,7 +11,15 @@ allow-expect-in-tests = true
 # so no backend calls either: on the host, the one code that does is the proxy the interface macro
 # generates in the interface crate, which turns the positions a package's instance returned into
 # picks. An `impl` of a decision interface in a backend can therefore answer nothing.
+#
+# Device addresses are made only at the device boundary, `platform` and `ops`, which allow the
+# two entries below for themselves: every other backend reaches device and page-locked memory
+# through a lease (`platform::Lease`), which only the memory's owner mints. An owner that mints
+# the lease of its own memory under `Lease::new`'s contract, or a backend that states an address
+# as a value (a trace record, a fingerprint, a log), says why where it does with `#[expect]`.
 disallowed-methods = [
   { path = "evoserve_core::decision::Candidates::split", reason = "a decision is a package's: the base lends candidates and never picks among them" },
   { path = "evoserve_core::decision::Candidates::partition", reason = "a decision is a package's: the base lends candidates and never divides them" },
+  { path = "platform::DevicePtr::from_address", reason = "device addresses are made only in `platform` and `ops`; reach memory through its lease (`platform::Lease`)" },
+  { path = "platform::DeviceRange::new", reason = "device ranges are made only in `platform` and `ops`; reach memory through its lease (`platform::Lease`)" },
 ]

@@ -485,6 +485,10 @@ impl KvCacheMemory {
         // too: a graph captured over the view keeps the segment mapped while it can replay.
         let view = match spare.mapped() {
             true => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "an owner states the range of its own memory to mint its lease"
+                )]
                 let range = DeviceRange::new(
                     DevicePtr::from_address(self.arena.address(0)),
                     usize::try_from(view.bytes())

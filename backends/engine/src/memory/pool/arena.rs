@@ -224,6 +224,10 @@ impl Extent {
         drop(ledger);
 
         let address = storage.as_ref().map_or(0, |storage| storage.address());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "an owner states the range of its own memory to mint its lease"
+        )]
         let range = DeviceRange::new(DevicePtr::from_address(address), end as usize);
         let launched = Launched {
             held: Arc::clone(&self.0),

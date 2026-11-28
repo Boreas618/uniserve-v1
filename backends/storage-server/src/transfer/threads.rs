@@ -168,6 +168,10 @@ impl End {
             .ok_or("a piece's range runs past the address space")?;
         let bytes =
             usize::try_from(bytes).map_err(|_| "a piece's range exceeds the address space")?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "an owner states the range of its own memory to mint its lease"
+        )]
         let range = DeviceRange::new(DevicePtr::from_address(first), bytes);
         let owner = Arc::new(self.clone());
         // SAFETY: the end holds its allocation (`Mapping`, `Fabric`) and the hold of the GPU

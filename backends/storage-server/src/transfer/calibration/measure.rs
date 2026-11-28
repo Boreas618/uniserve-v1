@@ -294,6 +294,10 @@ struct Registered {
 impl Registered {
     /// A lease of the whole buffer, page-locked while the registration lasts, which shares it.
     fn lease(self: &Arc<Self>) -> Lease {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "an owner states the range of its own memory to mint its lease"
+        )]
         let range = DeviceRange::new(
             DevicePtr::from_address(self.registration.address()),
             self.bytes,
@@ -465,6 +469,10 @@ impl Timing {
             let import =
                 PeerMapping::import(gpu.device, &ShareableHandle::Fabric(handle), exported.len())?;
             let import = Arc::new(import);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "an owner states the range of its own memory to mint its lease"
+            )]
             let range = DeviceRange::new(DevicePtr::from_address(import.address()), import.len());
             // SAFETY: the import maps its bytes until its last handle drops, which the lease
             // shares.

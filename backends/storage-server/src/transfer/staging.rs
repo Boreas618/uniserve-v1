@@ -113,6 +113,10 @@ impl Place {
     /// A lease of the place's first `bytes` bytes, device storage of its chunk, which shares the
     /// chunk's storage.
     fn lease(&self, bytes: usize) -> Lease {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "an owner states the range of its own memory to mint its lease"
+        )]
         let range = DeviceRange::new(DevicePtr::from_address(self.address()), bytes);
         // SAFETY: the chunk's storage keeps its mapping, its reservation and the hold on its
         // GPU's session, in which it is mapped, until its last handle drops; the place holds
@@ -317,6 +321,10 @@ fn issue(
             Some(hold) => {
                 let device = range.mapped.device()?;
                 let first = hold.session()?.device_address(range.mapped)? + range.offset;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "the range of an allocation the call borrows and waits for"
+                )]
                 let span = DeviceRange::new(DevicePtr::from_address(first), bytes);
                 // SAFETY: the range lies within its allocation's mapping (the server checked it,
                 // and `network::register` against the allocation's bytes), mapped in the GPU's

@@ -25,6 +25,10 @@ fn kernel(operator: &'static str) -> (String, String) {
 /// A lease of the megabyte from `address`, which no memory backs: what a test's tensor of a
 /// device at a stated address carries, under a meta context that launches nothing.
 fn stated(address: u64) -> platform::Lease {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a meta context's addresses are values no launch reads"
+    )]
     let range = platform::DeviceRange::new(platform::DevicePtr::from_address(address), 1 << 20);
     // SAFETY: nothing reads the range: the tests run under meta contexts, which launch nothing.
     unsafe { platform::Lease::new(std::sync::Arc::new(()), range) }
@@ -724,6 +728,10 @@ fn run(context: &Context) -> Vec<u64> {
 
 #[test]
 fn two_runs_of_one_forward_from_a_reset_receive_the_same_addresses() {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a meta context's addresses are values no launch reads"
+    )]
     let region = DeviceRange::new(DevicePtr::from_address(0x1000_0000), 1 << 20);
     let context = meta_context(Some(region));
 
@@ -737,6 +745,10 @@ fn two_runs_of_one_forward_from_a_reset_receive_the_same_addresses() {
 #[test]
 fn a_counting_context_places_and_peaks_as_a_context_over_a_region_does() {
     const BASE: u64 = 0x1000_0000;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a meta context's addresses are values no launch reads"
+    )]
     let region = DeviceRange::new(DevicePtr::from_address(BASE), 1 << 20);
     let placed = meta_context(Some(region));
     let counting = meta_context(None);

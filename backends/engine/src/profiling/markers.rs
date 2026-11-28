@@ -634,6 +634,10 @@ impl DeviceMarkers {
         }
 
         let lender = Lender::new();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "an owner states the range of its own memory to mint its lease"
+        )]
         let lend = |address: u64, bytes: usize| {
             // SAFETY: the buffers are the markers', which a process static holds and never
             // releases, so every range stays mapped for the process's life.

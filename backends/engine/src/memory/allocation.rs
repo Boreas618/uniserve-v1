@@ -349,6 +349,10 @@ impl Storage {
     /// ([`Storage::release_segments`]) holds pages a kernel reaches through a device table's
     /// index, which the buffer pool's rules govern, not a lease.
     pub(crate) fn lease(self: &Arc<Self>) -> Lease {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "an owner states the range of its own memory to mint its lease"
+        )]
         let range = DeviceRange::new(DevicePtr::from_address(self.address()), self.bytes());
         // SAFETY: a storage unmaps and frees its memory in its drop, which the shared handle
         // defers until the lease's last copy is gone; the segments released before are the

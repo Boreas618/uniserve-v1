@@ -21,6 +21,10 @@ mod routed_device;
 ///
 /// The calling test keeps the memory mapped until the copies over the lease completed.
 pub(crate) unsafe fn lease_at(address: u64, bytes: usize) -> platform::Lease {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test states the range of memory it holds for the copy"
+    )]
     let range = platform::DeviceRange::new(platform::DevicePtr::from_address(address), bytes);
     // SAFETY: forwarded from the caller.
     unsafe { platform::Lease::new(std::sync::Arc::new(()), range) }
