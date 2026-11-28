@@ -174,6 +174,8 @@ Every request has a timeline of its own: the stages it passes through in the dae
 | | `perform` | batch | The performing of every output the machine gave for that step's end: commits, publishes, releases, events and the requests they submit |
 | | `answer` | question | The answer to one of the buffer pool's questions to the scheduler's allocator: from reading the question until the answer was submitted, the schedule served before the allocator's call within it, with the `bytes` of the pages it asks for |
 | worker | `wait` | batch | The batch in its worker's queue: from its submission until the worker took it, behind the jobs submitted before it |
+| | `prepare` | batch | The worker's work ahead of the batch's launch: the moves it carries out, the table changes it writes and the copies it starts with the batch |
+| | `tables` | batch | Within `prepare`, the table changes written to every runner: the per-page state of the pages placed since reset and the changed rows written |
 | | `copy_in` | batch | The batch's columns, slots and inputs, up to the replay |
 | | `launch` | batch | The replay of its graph |
 | | `copy_out` | batch | From the issue of its outputs' copy until the host holds them |

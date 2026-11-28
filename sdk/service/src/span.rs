@@ -228,6 +228,12 @@ stages! {
     /// The batch in its worker's queue: from its submission until the worker took it, behind
     /// the jobs submitted before it.
     Wait = 69, "wait", Worker, Batch;
+    /// The worker's work on the batch ahead of its launch: the moves it carries out, the table
+    /// changes it writes and the copies it starts with the batch.
+    Prepare = 70, "prepare", Worker, Batch;
+    /// Within `prepare`, the table changes written to every runner of the rank: the per-page
+    /// state of the pages placed since reset and the changed table rows written.
+    Tables = 71, "tables", Worker, Batch;
     /// A prefill-to-decode handoff: the buffer pool copied the request's blocks into its decode
     /// group's memory, with the bytes it copied.
     Handoff = 96, "handoff", Storage, Request;
