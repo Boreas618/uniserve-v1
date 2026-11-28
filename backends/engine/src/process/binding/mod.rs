@@ -1484,6 +1484,16 @@ impl WeightBinding {
                 for runner in runners.iter() {
                     runner.graphs().instantiate()?;
                 }
+                // What the instantiation took of the device, both executables of each graph,
+                // beside what the probe projected it to take.
+                let took = free.saturating_sub(device.memory_info()?.free);
+                tracing::info!(
+                    rank = number,
+                    device = device.0,
+                    projected = ahead,
+                    took,
+                    "the warm-up instantiated its graphs"
+                );
                 Ok(runners
                     .iter()
                     .map(|runner| runner.graphs().update_bytes(None))
