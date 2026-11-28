@@ -11,11 +11,13 @@
 //! object `arguments`, whatever its other keys and their order, is a call; any other payload is
 //! text, written without its pieces; and a payload the generation leaves open is text at the
 //! finish. A call's arguments are the object written as Python's `json.dumps` writes it (`", "`
-//! and `": "` separators, keys in their order, non-ASCII text as is), the reference's spelling.
+//! and `": "` separators, keys in their order, non-ASCII text as is, floats as Python spells them;
+//! `crate::json`), the reference's spelling.
 
 use serde_json::Value;
 
 use super::{ToolCallDelta, ToolParser, ToolParserOutput, text_before};
+use crate::json::{self, Separators};
 use crate::output::{Result, ToolCallFormat};
 
 /// The format this module parses.
@@ -86,50 +88,7 @@ fn call(payload: &str) -> Option<(String, String)> {
     };
     let name = object.get("name")?.as_str()?.to_owned();
     let arguments = object.get("arguments").filter(|value| value.is_object())?;
-    Some((name, python_json(arguments)))
-}
-
-/// `value` as Python's `json.dumps(value, ensure_ascii=False)` writes it.
-fn python_json(value: &Value) -> String {
-    let mut bytes = Vec::new();
-    let mut serializer = serde_json::Serializer::with_formatter(&mut bytes, PythonFormatter);
-    // A `Value` always serializes, into a vector of bytes that cannot fail.
-    let _ = serde::Serialize::serialize(value, &mut serializer);
-    String::from_utf8(bytes).unwrap_or_default()
-}
-
-/// Python's default JSON separators: `", "` between items and `": "` after a key.
-struct PythonFormatter;
-
-impl serde_json::ser::Formatter for PythonFormatter {
-    fn begin_array_value<W: ?Sized + std::io::Write>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> std::io::Result<()> {
-        match first {
-            true => Ok(()),
-            false => writer.write_all(b", "),
-        }
-    }
-
-    fn begin_object_key<W: ?Sized + std::io::Write>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> std::io::Result<()> {
-        match first {
-            true => Ok(()),
-            false => writer.write_all(b", "),
-        }
-    }
-
-    fn begin_object_value<W: ?Sized + std::io::Write>(
-        &mut self,
-        writer: &mut W,
-    ) -> std::io::Result<()> {
-        writer.write_all(b": ")
-    }
+    Some((name, json::dumps(arguments, Separators::Spaced)))
 }
 
 impl ToolParser for ControlJsonToolParser {

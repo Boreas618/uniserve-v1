@@ -3,7 +3,7 @@
 //! in the model's formats.
 
 use serde_json::{Value, json};
-use evoserve::processor::{Completion, Messages};
+use evoserve::processor::{Completion, Messages, Piece, Prompt};
 
 use super::{Chat, Formats, ImageMarkup, ReasoningFormat, ToolCallFormat};
 
@@ -48,6 +48,14 @@ fn messages(document: Value) -> Messages {
     Messages::new(document.to_string().into_bytes())
 }
 
+/// The text of a template's prompt: its one piece, which the base tokenizes as markup.
+fn markup(prompt: &Prompt) -> &str {
+    let [Piece::Markup(text)] = &prompt.pieces[..] else {
+        panic!("one markup piece, not {:?}", prompt.pieces);
+    };
+    text
+}
+
 fn parsed(chat: &Chat, completion: &Completion) -> Value {
     serde_json::from_slice(&chat.parse(completion).unwrap()).unwrap()
 }
@@ -60,7 +68,7 @@ fn the_prompt_states_the_region_its_completion_begins_in() {
     let thinking = chat
         .render(&messages(json!({"messages": [{"role": "user", "content": "hi"}]})))
         .unwrap();
-    assert!(thinking.text.ends_with("<|im_start|>assistant\n<think>\n"));
+    assert!(markup(&thinking).ends_with("<|im_start|>assistant\n<think>\n"));
     assert!(thinking.reasoning);
 
     let direct = chat
@@ -176,7 +184,12 @@ fn an_image_is_an_input_at_its_placeholder() {
     assert_eq!(prompt.inputs[0].function, "encode");
     assert_eq!(prompt.inputs[0].mime, "image/png");
     assert_eq!(prompt.inputs[0].bytes, [0x89, b'P', b'N', b'G', b'\r', b'\n']);
-    assert_eq!(prompt.text.matches(prompt.inputs[0].placeholder.as_str()).count(), 1);
+    assert_eq!(
+        markup(&prompt)
+            .matches(prompt.inputs[0].placeholder.as_str())
+            .count(),
+        1
+    );
 
     let text = Chat::new(
         Formats { images: None, ..FORMATS },

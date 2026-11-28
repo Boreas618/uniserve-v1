@@ -8,6 +8,8 @@
 //!   [`Messages`] and validated against the OpenAI protocol;
 //! - [`template`]: the Hugging Face Jinja chat template a checkpoint publishes, rendered with
 //!   Python Jinja's semantics;
+//! - [`json`]: JSON as Python's `json.dumps` writes it, as reference servings write the JSON of
+//!   their prompts and messages;
 //! - [`output`]: the reasoning and tool-call formats a model writes, each named for what is
 //!   written and not for a model ([`ReasoningFormat`], [`ToolCallFormat`]), and the streaming
 //!   parser that splits a completion into reasoning, content and tool calls.
@@ -17,6 +19,7 @@
 //! `Processor` over a `Chat`.
 
 pub mod conversation;
+pub mod json;
 pub mod output;
 pub mod template;
 #[cfg(test)]
@@ -29,7 +32,7 @@ use std::collections::BTreeSet;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use evoserve::checkpoint::Checkpoint;
-use evoserve::processor::{Completion, Input, Messages, Prompt, Refusal};
+use evoserve::processor::{Completion, Input, Messages, Piece, Prompt, Refusal};
 
 use conversation::{Conversation, Tool};
 use output::{Event, Options, Parser};
@@ -175,9 +178,9 @@ impl Chat {
         })
     }
 
-    /// Lowers `messages` into the model's prompt: the template's text, with the model's image
-    /// placeholder where each image stands, an [`Input`] for each image, and whether the prompt
-    /// opens the model's reasoning.
+    /// Lowers `messages` into the model's prompt: the template's text, one [`Piece::Markup`] with
+    /// the model's image placeholder where each image stands, an [`Input`] for each image, and
+    /// whether the prompt opens the model's reasoning.
     ///
     /// # Errors
     ///
@@ -216,7 +219,7 @@ impl Chat {
 
         Ok(Prompt {
             reasoning: self.opens_reasoning(&text),
-            text,
+            pieces: vec![Piece::Markup(text)],
             inputs,
         })
     }

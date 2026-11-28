@@ -992,11 +992,12 @@ mod tests {
 
         let markup = crate::IMAGE_MARKUP;
         assert_eq!(
-            prompt.text,
-            // The template's last newline is dropped, as Jinja drops it by default.
-            format!(
+            prompt.pieces,
+            // The template's text, one piece; its last newline is dropped, as Jinja drops it by
+            // default.
+            [evoserve::processor::Piece::Markup(format!(
                 "<|im_start|>user\n{markup}and{markup}what differs?<|im_end|>\n<|im_start|>assistant"
-            )
+            ))]
         );
         let sized: Vec<_> = prompt
             .inputs
