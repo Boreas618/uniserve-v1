@@ -286,8 +286,9 @@ pub enum Output {
 /// What a kernel generation's graphs bound a scheduler's steps to (`Message::SetGraphs`): the
 /// configuration a scheduler resolves against its groups, of the generation's batched tokens,
 /// drafts and graph tiers ([`SchedulerConfig::of`]); each group's captured shapes under the
-/// generation and the phases they serve, by the group's number; and the candidates a request may
-/// ask for at a position.
+/// generation and the phases they serve, by the group's number; the candidates a request may
+/// ask for at a position; and the checkpoint whose model the scheduler asks what each request
+/// computes next under the generation.
 /// A generation of other graph options switches every scheduler to its own, and a rollback to
 /// the one the kept generation captured.
 #[derive(Clone, Debug, PartialEq)]
@@ -302,6 +303,34 @@ pub struct GraphLimits {
     pub functions: Vec<(GroupId, BTreeMap<String, u32>)>,
     /// The most likely tokens a request may ask for at a position (`max_logprobs`).
     pub max_logprobs: u32,
+    /// The checkpoint whose model the scheduler asks what each request computes next
+    /// (`Model::next`) under the generation: the deployment's checkpoint with the drafter the
+    /// generation's options state composed into it, which the ranks' model reads too; `None` for
+    /// an engine whose schedulers ask no model.
+    pub model: Option<ModelCheckpoint>,
+}
+
+/// A checkpoint as the schedulers' model is opened over it ([`GraphLimits::model`]): one opening,
+/// shared by the generations that read the same files. Two are equal when they are the same
+/// opening, which is how a generation that keeps the serving drafter hands the serving one on, so
+/// a scheduler opens its model again only for a generation that reads other files.
+#[derive(Clone)]
+pub struct ModelCheckpoint(pub Arc<nn::Checkpoint>);
+
+impl PartialEq for ModelCheckpoint {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl fmt::Debug for ModelCheckpoint {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ModelCheckpoint")
+            .field("root", &self.0.root())
+            .field("drafter", &self.0.component(evoserve::checkpoint::DRAFTER))
+            .finish()
+    }
 }
 
 /// What one step may assemble: the step values of the
