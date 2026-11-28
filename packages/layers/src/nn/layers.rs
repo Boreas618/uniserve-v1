@@ -664,7 +664,24 @@ pub fn attention_context(layers: usize, heads: Slice, head_dim: usize, dtype: DT
         .shard(VALUES, 0, &[heads])
 }
 
-/// Causal self-attention with Q/K RMSNorm + RoPE and paged KV context.
+/// How an attention layer encodes the positions of its queries and keys after their per-head
+/// norm.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Rotation {
+    /// Rotary embedding turning channel `i` with channel `i + d/2` (GPT-NeoX's split halves,
+    /// Hugging Face's `rotate_half`).
+    #[default]
+    Halves,
+    /// Rotary embedding turning channel `2i` with channel `2i + 1` (GPT-J's adjacent pairs,
+    /// Hugging Face's interleaved rotation, vLLM's `is_neox_style=False`).
+    Pairs,
+    /// No position encoding (NoPE): the queries and keys are normalized and not rotated.
+    None,
+}
+
+/// Causal self-attention with per-head Q/K RMSNorm, a position encoding ([`Rotation`]) and a
+/// paged KV context, attending every earlier key or a sliding window of them
+/// ([`Attention::window`]).
 pub struct Attention {
     query: Linear,
     key: Linear,
@@ -676,6 +693,9 @@ pub struct Attention {
     scale: f32,
     sequence: Split,
     projection: Projection,
+    rotation: Rotation,
+    /// The keys each query sees, its own included; zero for every earlier key.
+    window: usize,
 }
 
 impl Attention {
@@ -712,6 +732,8 @@ impl Attention {
             scale: 1.0 / (heads.head_dim as f32).sqrt(),
             sequence: Split::WHOLE,
             projection: Projection::Gather,
+            rotation: Rotation::default(),
+            window: 0,
         })
     }
 
@@ -749,19 +771,49 @@ impl Attention {
             scale: 1.0 / (heads.head_dim as f32).sqrt(),
             sequence: split,
             projection: mesh.projection,
+            rotation: Rotation::default(),
+            window: 0,
         })
+    }
+
+    /// This layer encoding positions by `rotation` ([`Rotation::Halves`] unless stated).
+    #[must_use]
+    pub fn rotation(mut self, rotation: Rotation) -> Self {
+        self.rotation = rotation;
+        self
+    }
+
+    /// This layer attending a sliding window of `positions` keys: a query at position `p` sees
+    /// the keys `[p − positions + 1, p]`, its own included (Hugging Face's `sliding_window`,
+    /// vLLM's `per_layer_sliding_window`); `0` sees every key up to `p`, as a layer does unless
+    /// this states otherwise. The layer's context may keep as few as `positions` positions
+    /// (`Context::window`).
+    #[must_use]
+    pub fn window(mut self, positions: usize) -> Self {
+        self.window = positions;
+        self
     }
 
     /// The layer's output over `x`: this rank's addend of the output projection's sum over the
     /// tensor axis.
+    ///
+    /// `rope` is the step's rotary factors, `[tokens, pairs]` cosine and sine tables over the
+    /// whole sequence (every rank's tokens under a sequence split), which a rotating layer turns
+    /// its queries and keys by; a layer of [`Rotation::None`] turns nothing and takes them, when
+    /// given, only for the step's token count, which it otherwise reads from the context's lent
+    /// write slots.
+    ///
+    /// # Errors
+    ///
+    /// A rotating layer given no factors, a context that keeps fewer positions than the layer's
+    /// window, and any failure of the layer's operators.
     pub fn forward(
         &self,
         x: &Tensor,
-        rope: (&Tensor, &Tensor),
+        rope: Option<(&Tensor, &Tensor)>,
         context: &mut Context,
         layer: usize,
     ) -> Result<Partial> {
-        let (own, tokens) = (x.len(), rope.0.len());
         let Heads {
             heads,
             kv_heads,
@@ -769,26 +821,64 @@ impl Attention {
             max_kv_len,
         } = self.heads;
 
+        // A context that releases what lies before its window must keep every key the layer's
+        // window reads: the kernels read from each query's window start and would find those
+        // keys' blocks released.
+        if let Some(kept) = context.kept()
+            && (self.window == 0 || self.window > kept)
+        {
+            return Err(evoserve::Error::new(format!(
+                "attention layer {layer} sees {} keys a query, and its context keeps the last \
+                 {kept} positions",
+                match self.window {
+                    0 => "all earlier".to_owned(),
+                    window => window.to_string(),
+                },
+            )));
+        }
+
+        let factors = match (self.rotation, rope) {
+            (Rotation::None, _) => None,
+            (_, Some(rope)) => Some(rope),
+            (rotation, None) => {
+                return Err(evoserve::Error::new(format!(
+                    "attention layer {layer} rotates by {rotation:?} and was given no rotary \
+                     factors"
+                )));
+            }
+        };
+        let own = x.len();
+        let tokens = match rope {
+            Some((cos, _)) => cos.len(),
+            // The step writes one slot a token, its whole sequence's under a sequence split.
+            None => evoserve::context::pages(context.split().1, layer, KEYS)?
+                .slots
+                .len(),
+        };
+
         let [query, key, value] = self.project(x, tokens)?;
         let mut query = query.reshape(&[tokens, heads, head_dim])?;
         let mut key = key.reshape(&[tokens, kv_heads, head_dim])?;
         let value = value.reshape(&[tokens, kv_heads, head_dim])?;
 
+        // Unbound factors (NoPE) select the norm alone.
+        let unbound = Tensor::unbound();
+        let (cos, sin) = factors.unwrap_or((&unbound, &unbound));
         call::<QkNormRope>(QkNormRopeArgs {
             query: &mut query,
             key: &mut key,
             query_weight: self.query_norm.weight(),
             key_weight: self.key_norm.weight(),
-            cos: rope.0,
-            sin: rope.1,
+            cos,
+            sin,
             eps: self.query_norm.eps(),
             centred: self.query_norm.is_centred(),
+            interleaved: self.rotation == Rotation::Pairs,
         })?;
 
         let (past, present) = context.split();
         let mut attended = query.like();
 
-        let unbound = Tensor::unbound();
         call::<PagedAttention>(PagedAttentionArgs {
             query: &query,
             key: &key,
@@ -804,6 +894,7 @@ impl Attention {
             queries: &unbound,
             slots: &unbound,
             span: crate::ops::DEFAULT_SPAN,
+            window: self.window,
         })?;
         drop((query, key, value));
 

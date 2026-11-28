@@ -89,6 +89,14 @@ const QK_NORM_ROPE_NARROWED_SOURCE: Source = Source::Triton {
     kernel: "_qk_norm_rope_narrowed_inplace_kernel",
 };
 
+/// `qk_norm_rope` of a call without rotary factors (NoPE): the weighted norm alone, a program
+/// with no factor ports.
+const QK_NORM_SOURCE: Source = Source::Triton {
+    files: QK_NORM_ROPE_FILES,
+    module: "qk_norm_rope",
+    kernel: "_qk_norm_inplace_kernel",
+};
+
 const LOGITS_GATHER_SOURCE: Source = Source::Triton {
     files: &[evoserve::kernel_file!(
         "logits_gather.py",
@@ -939,11 +947,56 @@ impl Kernel<QkNormRope> for BuiltinQkNormRope {
         }
         let q_token_stride = q_strides[0];
         let k_token_stride = k_strides[0];
-        let pairs = a.cos.width();
-        let rotated = 2 * pairs;
+        if a.cos.is_bound() != a.sin.is_bound() {
+            return Err(Error::new(
+                "qk_norm_rope: the cosine and sine factors are bound together or not at all",
+            ));
+        }
         if tokens == 0 {
             return Ok(());
         }
+        let programs =
+            (tokens * q_heads).div_ceil(QK_NORM_ROWS) + (tokens * k_heads).div_ceil(QK_NORM_ROWS);
+
+        // A call without factors (NoPE) normalizes and turns nothing: its own program, which
+        // has no factor ports.
+        if !a.cos.is_bound() {
+            let constants: [Constant; 15] = [
+                ("query_ptr", ptr_unaligned(a.query.dtype())),
+                ("key_ptr", ptr_unaligned(a.key.dtype())),
+                ("q_weight_ptr", ptr_unaligned(a.query_weight.dtype())),
+                ("k_weight_ptr", ptr_unaligned(a.key_weight.dtype())),
+                ("tokens", I64_ARG),
+                ("q_token_stride", I64_ARG),
+                ("k_token_stride", I64_ARG),
+                ("epsilon", F32_ARG),
+                ("Q_HEADS", Value::from(q_heads)),
+                ("K_HEADS", Value::from(k_heads)),
+                ("DIM", Value::from(head_dim)),
+                ("ROWS", Value::from(QK_NORM_ROWS)),
+                ("CENTRED", Value::Bool(a.centred)),
+                ("PDL", Value::Bool(true)),
+                ("num_warps", Value::Integer(4)),
+            ];
+            let program = compute::module(QK_NORM_SOURCE, &constants)?;
+            return compute::launch(
+                &program,
+                Grid::linear(programs),
+                &mut [
+                    Arg::Write(a.query),
+                    Arg::Write(a.key),
+                    Arg::Read(a.query_weight),
+                    Arg::Read(a.key_weight),
+                    Arg::from(tokens),
+                    Arg::from(q_token_stride),
+                    Arg::from(k_token_stride),
+                    Arg::from(a.eps),
+                ],
+            );
+        }
+
+        let pairs = a.cos.width();
+        let rotated = 2 * pairs;
         if rotated == 0 || rotated > head_dim {
             return Err(Error::new(format!(
                 "qk_norm_rope: rotated width {rotated} does not fit head_dim {head_dim}"
@@ -973,7 +1026,7 @@ impl Kernel<QkNormRope> for BuiltinQkNormRope {
             ("ROTATED", Value::from(rotated)),
             ("PAIRS", Value::from((rotated / 2).next_power_of_two())),
             ("ROWS", Value::from(QK_NORM_ROWS)),
-            ("INTERLEAVED", Value::Bool(false)),
+            ("INTERLEAVED", Value::Bool(a.interleaved)),
             ("AFFINE", Value::Bool(true)),
             ("CENTRED", Value::Bool(a.centred)),
             ("PDL", Value::Bool(true)),
@@ -985,8 +1038,6 @@ impl Kernel<QkNormRope> for BuiltinQkNormRope {
             QK_NORM_ROPE_SOURCE
         };
         let program = compute::module(source, &constants)?;
-        let programs =
-            (tokens * q_heads).div_ceil(QK_NORM_ROWS) + (tokens * k_heads).div_ceil(QK_NORM_ROWS);
         let mut arguments = vec![
             Arg::Write(a.query),
             Arg::Write(a.key),

@@ -212,6 +212,7 @@ impl Attention {
             sin: rope.1,
             eps: self.eps,
             centred: true,
+            interleaved: false,
         })?;
         let (past, present) = kv.split();
         call::<KvWrite>(KvWriteArgs {
