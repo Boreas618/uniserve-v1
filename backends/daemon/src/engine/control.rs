@@ -1602,24 +1602,39 @@ pub(crate) fn host_scopes(
     config: &proto::config::EngineConfig,
     host: &str,
 ) -> Vec<proto::process::Scope> {
+    host_ranks(config, host)
+        .into_iter()
+        .map(|(scope, _)| scope)
+        .collect()
+}
+
+/// The ranks of `config` on `host`, in the order of their numbers: each rank's
+/// Storage Server scope ([`host_scopes`]) with the CUDA ordinal of the device the
+/// rank runs on (`None` for a device of another kind), which the rank's
+/// storage lies on.
+pub(crate) fn host_ranks(
+    config: &proto::config::EngineConfig,
+    host: &str,
+) -> Vec<(proto::process::Scope, Option<u32>)> {
     let groups = &config.parallel.worker_groups;
     let firsts = proto::config::WorkerGroupConfig::first_ranks(groups);
-    let mut scopes = Vec::new();
+    let mut ranks = Vec::new();
     for (first, group) in firsts.into_iter().zip(groups) {
         for (position, rank) in group.ranks.iter().enumerate() {
             if rank.host != host {
                 continue;
             }
             if let Ok(number) = u32::try_from(first + position) {
-                scopes.push(proto::process::Scope {
+                let scope = proto::process::Scope {
                     group: group.id.0.clone(),
                     rank: number,
-                });
+                };
+                ranks.push((scope, rank.device.cuda_ordinal()));
             }
         }
     }
-    scopes.sort_unstable_by_key(|scope| scope.rank);
-    scopes
+    ranks.sort_unstable_by_key(|(scope, _)| scope.rank);
+    ranks
 }
 
 /// The hosts of the deployment's worker groups, in the order of the first rank each holds, each
