@@ -7,9 +7,9 @@
 //! tokenizer's special tokens), and calls it for every chat request of the architecture:
 //!
 //! ```text
-//! request body ──(protocol)──▶ Messages ──render──▶ Prompt { text, inputs, reasoning }
-//!                                                     │ the base tokenizes `text`, keys each
-//!                                                     │ input by its bytes, and before the
+//! request body ──(protocol)──▶ Messages ──render──▶ Prompt { pieces, inputs, reasoning }
+//!                                                     │ the base tokenizes each piece, keys
+//!                                                     │ each input by its bytes, and before the
 //!                                                     │ input's function runs decodes its
 //!                                                     │ container (an image's frame) through
 //!                                                     ▼ its media backend
@@ -65,7 +65,7 @@ pub trait Processor: Sized + 'static {
     /// Files the processor cannot read as its model's.
     fn open(checkpoint: &Checkpoint) -> Result<Self>;
 
-    /// Lowers a conversation into the model's prompt: its text, with a placeholder where each
+    /// Lowers a conversation into the model's prompt: its pieces, with a placeholder where each
     /// content input stands, the inputs, and the region the completion begins in.
     ///
     /// # Errors
@@ -277,13 +277,31 @@ impl Messages {
 /// A conversation lowered into the model's prompt.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Prompt {
-    /// The text the base tokenizes, with each input's placeholder where the input stands.
-    pub text: String,
-    /// The content inputs, in the order their placeholders stand in [`Self::text`].
+    /// The prompt in order, as pieces the base tokenizes each on its own and joins: no token
+    /// spans two pieces. A processor that renders a template states its text as one
+    /// [`Piece::Markup`]; one whose protocol frames ordinary text with special tokens states each
+    /// text and each token as a piece of its own, so a text a client wrote never becomes a
+    /// special token.
+    pub pieces: Vec<Piece>,
+    /// The content inputs, in the order their placeholders stand in [`Self::pieces`].
     pub inputs: Vec<Input>,
     /// Whether the completion begins inside the message's reasoning: the prompt ends opening
     /// it, as a template that lets the model think writes its reasoning's opening delimiter.
     pub reasoning: bool,
+}
+
+/// One piece of a [`Prompt`], which the base tokenizes with the checkpoint's tokenizer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Piece {
+    /// Text as a chat template renders it: the text of each special token of the tokenizer in it
+    /// is that token, and each input's placeholder in it stands where the input stands.
+    Markup(String),
+    /// Ordinary text, tokenized without matching special tokens: the text of a special token in
+    /// it is text, as any other, and no input's placeholder stands in it.
+    Text(String),
+    /// One special token of the tokenizer, named by its text, which the base appends by its
+    /// identifier. A prompt naming a text that is no special token of the tokenizer is refused.
+    Special(String),
 }
 
 /// One content input of a prompt: its bytes as the client sent them, and the model function
@@ -303,8 +321,8 @@ pub struct Input {
     pub mime: String,
     /// The container as the client sent it (a PNG, JPEG or WebP image).
     pub bytes: Vec<u8>,
-    /// The text of [`Prompt::text`] that stands where the input's rows stand: the next
-    /// occurrence of it after the previous input's.
+    /// The text of a [`Piece::Markup`] of the prompt that stands where the input's rows stand:
+    /// the next occurrence of it after the previous input's.
     pub placeholder: String,
     /// The context rows the input takes in the prompt, one cache position each: what the
     /// model's function writes of it, sized by the processor from the probed dimensions.
@@ -613,7 +631,11 @@ mod tests {
                 return Err(Refusal::of("messages", "no conversation"));
             }
             Ok(Prompt {
-                text: "<image>What is it?".to_owned(),
+                pieces: vec![
+                    Piece::Markup("<image>What is it?".to_owned()),
+                    Piece::Text("<image>".to_owned()),
+                    Piece::Special("<end>".to_owned()),
+                ],
                 inputs: vec![Input {
                     function: "encode".to_owned(),
                     mime: "image/png".to_owned(),
@@ -648,14 +670,22 @@ mod tests {
             .unwrap()
     }
 
-    /// The base receives each content input as the processor stated it: the container's bytes
-    /// as the client sent them, the rows it takes and the positions the text after it skips;
-    /// and a refusal names the field at fault.
+    /// The base receives the prompt's pieces and each content input as the processor stated
+    /// them: each piece of its kind, and the container's bytes as the client sent them, the rows
+    /// it takes and the positions the text after it skips; and a refusal names the field at
+    /// fault.
     #[test]
     fn a_rendered_prompt_reaches_the_base_as_the_processor_states_it() {
         let png = b"\x89PNG\r\n\x1a\n";
         let prompt = rendered(png).expect("a prompt");
-        assert_eq!(prompt.text, "<image>What is it?");
+        assert_eq!(
+            prompt.pieces,
+            [
+                Piece::Markup("<image>What is it?".to_owned()),
+                Piece::Text("<image>".to_owned()),
+                Piece::Special("<end>".to_owned()),
+            ]
+        );
         let [input] = &prompt.inputs[..] else {
             panic!("one input, not {:?}", prompt.inputs);
         };

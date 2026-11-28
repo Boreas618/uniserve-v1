@@ -21,6 +21,7 @@
 //! positions of their window, and the global layers' over every position.
 
 mod config;
+mod encoding;
 mod model;
 mod processor;
 

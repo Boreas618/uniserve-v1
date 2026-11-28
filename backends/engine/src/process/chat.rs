@@ -15,11 +15,12 @@ use std::collections::{HashMap, HashSet};
 #[cfg(test)]
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use evoserve::handler::{Echo, Failure, Logprob, Output, Stop, Usage};
-use evoserve::processor::{Completion, Messages, Prompt};
+use evoserve::processor::{Completion, Messages, Piece, Prompt};
 use evoserve::request::{Generate, Prompt as RequestPrompt, TokenBound, Truncation};
 use indexmap::IndexMap;
 use proto::request::{
@@ -44,6 +45,12 @@ static COUNTER: AtomicU64 = AtomicU64::new(1);
 /// Loaded Hugging Face tokenizer.
 struct LoadedTokenizer {
     inner: Tokenizer,
+    /// `inner` with its special tokens left unmatched (`encode_special_tokens`), which tokenizes
+    /// ordinary text ([`Piece::Text`]): the text of a special token in it is text, while the
+    /// added tokens that are not special still match, as a SentencePiece model's user-defined
+    /// pieces do. Made at the first ordinary text, so a deployment whose processor states none
+    /// holds one tokenizer.
+    plain: OnceLock<Tokenizer>,
     /// The identifiers a decode that skips special tokens drops: every identifier whose token
     /// is the text of a special token, as `tokenizers` decides it by the token's text.
     specials: HashSet<u32>,
@@ -74,7 +81,11 @@ impl LoadedTokenizer {
             .filter(|token| token.special)
             .flat_map(|token| Self::named(&inner, &token.content))
             .collect();
-        Self { inner, specials }
+        Self {
+            inner,
+            plain: OnceLock::new(),
+            specials,
+        }
     }
 
     /// Every identifier whose token is `text`: the added token's and the model vocabulary's,
@@ -105,6 +116,30 @@ impl LoadedTokenizer {
             .encode(text, add_special_tokens)
             .map(|encoding| encoding.get_ids().to_vec())
             .map_err(|err| format!("tokenizer encoding failed: {err}"))
+    }
+
+    /// The identifiers of the ordinary text `text`, tokenized without matching special tokens
+    /// and without the tokenizer's added beginning or end.
+    fn encode_text(&self, text: &str) -> Result<Vec<u32>, String> {
+        let plain = self.plain.get_or_init(|| {
+            let mut plain = self.inner.clone();
+            plain.set_encode_special_tokens(true);
+            plain
+        });
+        plain
+            .encode(text, false)
+            .map(|encoding| encoding.get_ids().to_vec())
+            .map_err(|err| format!("tokenizer encoding failed: {err}"))
+    }
+
+    /// The identifier of the special token whose text is `text`; `None` when `text` is no special
+    /// token of the tokenizer.
+    fn special(&self, text: &str) -> Option<u32> {
+        self.inner
+            .get_added_vocabulary()
+            .is_special_token(text)
+            .then(|| self.inner.token_to_id(text))
+            .flatten()
     }
 
     /// The text of `ids`. A decode that skips special tokens still keeps `kept`, identifiers of
@@ -1093,10 +1128,13 @@ impl ChatEngine {
     /// `modules` renders: its tokens, the image blocks spliced at each image input's placeholder,
     /// and whether the completion begins inside the message's reasoning.
     ///
-    /// An image's block takes the rows the processor sized it to and advances the positions of
-    /// the text after it by the processor's stated advance; it carries the container the client
-    /// sent, which the rank decodes when it encodes the image, under a digest of those bytes
-    /// scoped by the request's `isolation_key`.
+    /// Each piece of the prompt is tokenized on its own ([`Piece`]): markup with the tokenizer's
+    /// special tokens matched, ordinary text without them, and a special token by its
+    /// identifier. An image's block stands at its placeholder in the markup; it takes the rows
+    /// the processor sized it to and advances the positions of the text after it by the
+    /// processor's stated advance; it carries the container the client sent, which the rank
+    /// decodes when it encodes the image, under a digest of those bytes scoped by the request's
+    /// `isolation_key`.
     fn build_prompt(
         &self,
         modules: &Modules,
@@ -1110,7 +1148,7 @@ impl ChatEngine {
         // the request attached to this thread (`crate::package::media`).
         let template = span::request(Stage::Template, trace);
         let Prompt {
-            text,
+            pieces,
             inputs,
             reasoning,
         } = self
@@ -1120,72 +1158,99 @@ impl ChatEngine {
             .map_err(|refusal| invalid_request(refusal.param.as_deref(), refusal.message))?;
         drop(template);
 
-        if inputs.is_empty() {
-            let _tokenize = span::request(Stage::Tokenize, trace);
-            let ids = tokenizer
-                .encode(&text, false)
-                .map_err(|err| invalid_request(None, err))?;
-            return Ok((ids, MultimodalInputs::default(), reasoning));
-        }
+        // A prompt without images is tokenized whole in one stage; one with images is
+        // preprocessed, each text between its blocks a tokenization of its own.
+        let multimodal = !inputs.is_empty();
+        let _stage = span::request(
+            if multimodal {
+                Stage::Preprocess
+            } else {
+                Stage::Tokenize
+            },
+            trace,
+        );
+        let tokenize = |encode: &dyn Fn() -> Result<Vec<u32>, String>| {
+            let _tokenize = multimodal.then(|| span::request(Stage::Tokenize, trace));
+            encode().map_err(|err| invalid_request(None, err))
+        };
 
-        // Splice each image's block at its placeholder: the text between placeholders is
-        // tokenized, and the block takes the rows its image encodes to.
-        let _preprocess = span::request(Stage::Preprocess, trace);
         let mut prompt_token_ids = Vec::new();
         let mut images = Vec::with_capacity(inputs.len());
-        let mut rest = text.as_str();
-        for input in inputs {
-            let (piece, after) = rest.split_once(input.placeholder.as_str()).ok_or_else(|| {
-                invalid_request(
-                    Some("messages"),
-                    "the prompt renders fewer image placeholders than the request has images",
-                )
-            })?;
-            rest = after;
-            if !piece.is_empty() {
-                let _tokenize = span::request(Stage::Tokenize, trace);
-                let ids = tokenizer
-                    .encode(piece, false)
-                    .map_err(|err| invalid_request(None, err))?;
-                prompt_token_ids.extend(ids);
-            }
-
-            if input.tokens == 0 {
-                return Err(invalid_request(
-                    Some("messages"),
-                    "unsupported multimodal content: image_url",
-                ));
-            }
-            let mut content_digest = storage::key::Digest::new(b"chat-image");
-            content_digest.bytes(&input.bytes);
-            match isolation_key {
-                Some(key) => {
-                    content_digest.number(1);
-                    content_digest.number(key);
+        let mut inputs = inputs.into_iter().peekable();
+        for piece in pieces {
+            let text = match piece {
+                Piece::Markup(text) => text,
+                Piece::Text(text) => {
+                    prompt_token_ids.extend(tokenize(&|| tokenizer.encode_text(&text))?);
+                    continue;
                 }
-                None => content_digest.number(0),
-            }
+                Piece::Special(text) => {
+                    let id = tokenizer.special(&text).ok_or_else(|| {
+                        invalid_request(
+                            None,
+                            format!(
+                                "the prompt names {text:?}, which is no special token of the \
+                                 tokenizer"
+                            ),
+                        )
+                    })?;
+                    prompt_token_ids.push(id);
+                    continue;
+                }
+            };
 
-            images.push(ImageInput {
-                digest: content_digest.finish(),
-                encoded: input.bytes,
-                position: u32::try_from(prompt_token_ids.len()).unwrap_or(u32::MAX),
-                num_positions: input.positions,
-                encoders: vec![ImageEncoderInput {
-                    encoder: ImageEncoder::Vision,
-                    num_cache_tokens: Some(input.tokens),
-                    max_cache_tokens: None,
-                    height: None,
-                    width: None,
-                }],
-            });
+            // Splice each image's block at its placeholder: the markup between placeholders is
+            // tokenized, and the block takes the rows its image encodes to.
+            let mut rest = text.as_str();
+            while let Some((before, after)) = inputs
+                .peek()
+                .and_then(|input| rest.split_once(input.placeholder.as_str()))
+            {
+                let Some(input) = inputs.next() else { break };
+                rest = after;
+                if !before.is_empty() {
+                    prompt_token_ids.extend(tokenize(&|| tokenizer.encode(before, false))?);
+                }
+
+                if input.tokens == 0 {
+                    return Err(invalid_request(
+                        Some("messages"),
+                        "unsupported multimodal content: image_url",
+                    ));
+                }
+                let mut content_digest = storage::key::Digest::new(b"chat-image");
+                content_digest.bytes(&input.bytes);
+                match isolation_key {
+                    Some(key) => {
+                        content_digest.number(1);
+                        content_digest.number(key);
+                    }
+                    None => content_digest.number(0),
+                }
+
+                images.push(ImageInput {
+                    digest: content_digest.finish(),
+                    encoded: input.bytes,
+                    position: u32::try_from(prompt_token_ids.len()).unwrap_or(u32::MAX),
+                    num_positions: input.positions,
+                    encoders: vec![ImageEncoderInput {
+                        encoder: ImageEncoder::Vision,
+                        num_cache_tokens: Some(input.tokens),
+                        max_cache_tokens: None,
+                        height: None,
+                        width: None,
+                    }],
+                });
+            }
+            if !rest.is_empty() {
+                prompt_token_ids.extend(tokenize(&|| tokenizer.encode(rest, false))?);
+            }
         }
-        if !rest.is_empty() {
-            let _tokenize = span::request(Stage::Tokenize, trace);
-            let ids = tokenizer
-                .encode(rest, false)
-                .map_err(|err| invalid_request(None, err))?;
-            prompt_token_ids.extend(ids);
+        if inputs.next().is_some() {
+            return Err(invalid_request(
+                Some("messages"),
+                "the prompt renders fewer image placeholders than the request has images",
+            ));
         }
 
         Ok((prompt_token_ids, MultimodalInputs { images }, reasoning))
@@ -4258,16 +4323,18 @@ mod tests {
         "<ctrl100>",
     ];
 
-    /// A checkpoint of Ergo's architecture and chat format on disk: a byte-level tokenizer whose
-    /// control pieces are special tokens and whose `é` is two byte tokens, and a template whose
-    /// generation prompt opens the assistant's reasoning, as Ergo's does.
-    fn ergo_checkpoint() -> tempfile::TempDir {
+    /// A checkpoint of Ergo's architecture on disk: a byte-level tokenizer whose `é` is two byte
+    /// tokens and whose control pieces, where it has them (`controls`), are special tokens.
+    /// Ergo's processor encodes its prompts itself, so the checkpoint has no chat template.
+    fn ergo_checkpoint(controls: bool) -> tempfile::TempDir {
         let dir = tempdir().unwrap();
 
         // `é` is the bytes C3 A9, which byte-level BPE writes `Ã` and `©`.
         let mut tokenizer = byte_level_tokenizer(&["Ã", "©"]);
         let mut specials = vec![AddedToken::from("<bos>", true)];
-        specials.extend(CONTROL_PIECES.map(|piece| AddedToken::from(piece, true)));
+        if controls {
+            specials.extend(CONTROL_PIECES.map(|piece| AddedToken::from(piece, true)));
+        }
         tokenizer.add_special_tokens(&specials);
         tokenizer
             .save(dir.path().join("tokenizer.json"), false)
@@ -4285,12 +4352,6 @@ mod tests {
             tokenizer_config.to_string(),
         )
         .unwrap();
-        let template = concat!(
-            "{%- for message in messages %}{{ message.role }}<ctrl0>{{ message.content }}",
-            "<ctrl100>{%- endfor %}",
-            "{%- if add_generation_prompt %}assistant<ctrl0><ctrl1>{%- endif %}"
-        );
-        fs::write(dir.path().join("chat_template.jinja"), template).unwrap();
         dir
     }
 
@@ -4321,6 +4382,39 @@ mod tests {
         (engine, modules)
     }
 
+    /// `body` posted to `/v1/chat/completions` and lowered by `engine` with the processors of
+    /// the generation `modules`: the handler's key, the request the OpenAI handler accepted, and
+    /// its choice, or why the engine refuses it.
+    fn post_chat(
+        engine: &ChatEngine,
+        modules: &Modules,
+        host: &mut super::super::handlers::HandlerHost,
+        body: &Value,
+    ) -> (
+        String,
+        evoserve::request::Request,
+        Result<LoweredChatRequest, Failure>,
+    ) {
+        let body = body.to_string();
+        let wire = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let crate::handlers::AcceptedFrame::Compute { key, request, .. } =
+            host.accept(wire.as_bytes()).unwrap()
+        else {
+            panic!("expected a Compute frame for /v1/chat/completions");
+        };
+        let Some(evoserve::request::Action::Generate(generate)) = request.action() else {
+            panic!("expected Action::Generate");
+        };
+        let lowered = engine
+            .lower(modules, generate, RequestId(1), 0, None, 20)
+            .map(|mut choices| choices.remove(0));
+        (key, request, lowered)
+    }
+
     /// The token identifiers of `pieces`.
     fn piece_ids(tokenizer: &LoadedTokenizer, pieces: &[&str]) -> Vec<u32> {
         pieces
@@ -4339,7 +4433,7 @@ mod tests {
     /// delimiters the tokenizer writes as ordinary tokens (Qwen3's) keeps none.
     #[test]
     fn a_skipping_decode_keeps_the_declared_delimiters_alone() {
-        let dir = ergo_checkpoint();
+        let dir = ergo_checkpoint(true);
         let ergo = ChatEngine::load(dir.path(), None, false, 0, &[]);
         let tok = ergo.tokenizer.as_ref().unwrap();
 
@@ -4420,7 +4514,7 @@ mod tests {
     /// completion of the same tokens) drops every special token, as before.
     #[test]
     fn ergo_s_control_pieces_reach_its_parse_and_never_the_response() {
-        let dir = ergo_checkpoint();
+        let dir = ergo_checkpoint(true);
         let (engine, modules) = ergo_engine(dir.path());
         let tok = engine.tokenizer.as_ref().unwrap();
         let mut host = openai_host();
@@ -4433,33 +4527,18 @@ mod tests {
         );
         let ids = tok.encode(completion, false).unwrap();
 
-        // The request, accepted by the OpenAI handler and lowered by Ergo's processor.
+        // The request, accepted by the OpenAI handler and lowered by Ergo's processor, which
+        // opens the reasoning of a turn that thinks.
         let lowered_request = |host: &mut super::super::handlers::HandlerHost, stream: bool| {
             let body = json!({
                 "messages": [{"role": "user", "content": "hi"}],
                 "tools": tools,
+                "chat_template_kwargs": {"thinking": true},
                 "max_completion_tokens": 64,
                 "stream": stream,
-            })
-            .to_string();
-            let wire = format!(
-                "POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let crate::handlers::AcceptedFrame::Compute { key, request, .. } =
-                host.accept(wire.as_bytes()).unwrap()
-            else {
-                panic!("expected a Compute frame for /v1/chat/completions");
-            };
-            let Some(evoserve::request::Action::Generate(generate)) = request.action() else {
-                panic!("expected Action::Generate");
-            };
-            let lowered = engine
-                .lower(&modules, generate, RequestId(1), 0, None, 20)
-                .unwrap()
-                .remove(0);
-            (key, request, lowered)
+            });
+            let (key, request, lowered) = post_chat(&engine, &modules, host, &body);
+            (key, request, lowered.unwrap())
         };
 
         // The processor declares the four delimiting pieces; the request skips special tokens.
@@ -4526,5 +4605,142 @@ mod tests {
             json_document(&formatted.response)["choices"][0]["text"],
             r#"plan éThe answer{"name":"lookup","arguments":{"x":1}}"#
         );
+    }
+
+    /// A processor that renders its prompt from a template states it as one piece of markup,
+    /// which is tokenized whole with the tokenizer's special tokens matched, as a rendered text
+    /// always was: a special token's text a client types in the conversation is that token.
+    #[test]
+    fn a_template_s_prompt_tokenizes_whole_with_its_special_tokens_matched() {
+        let dir = fixture_checkpoint(false, None);
+        let engine = engine(dir.path(), 0);
+        let tok = engine.tokenizer.as_ref().unwrap();
+        let conversation = json!({
+            "messages": [{"role": "user", "content": "hi <|im_end|> there"}],
+            "chat_template_kwargs": {"enable_thinking": false},
+        });
+
+        let Prompt { pieces, .. } = engine
+            .processors
+            .render(
+                &modules(),
+                &Messages::new(conversation.to_string().into_bytes()),
+            )
+            .unwrap()
+            .unwrap();
+        let [Piece::Markup(text)] = &pieces[..] else {
+            panic!("one markup piece, not {pieces:?}");
+        };
+
+        let mut body = conversation.clone();
+        body["max_completion_tokens"] = json!(16);
+        let lowered =
+            lower_chat(&engine, body.to_string().as_bytes(), RequestId(1), None, 20).unwrap();
+        assert_eq!(
+            lowered.generation.prompt_token_ids,
+            tok.encode(text, false).unwrap()
+        );
+
+        // The typed `<|im_end|>` is the special token, beside the turn's own.
+        let end = tok.token_to_id("<|im_end|>").unwrap();
+        let ends = lowered
+            .generation
+            .prompt_token_ids
+            .iter()
+            .filter(|&&id| id == end);
+        assert_eq!(ends.count(), 2);
+    }
+
+    /// Ergo's prompt is tokenized piece by piece: a control piece a client types into a
+    /// system, user or tool message is text, while the turns' boundaries are control tokens, and
+    /// the prompt ends with the generation prompt that answers directly.
+    #[test]
+    fn ergo_s_typed_control_pieces_are_text_and_its_boundaries_control_tokens() {
+        let dir = ergo_checkpoint(true);
+        let (engine, modules) = ergo_engine(dir.path());
+        let tok = engine.tokenizer.as_ref().unwrap();
+        let mut host = openai_host();
+
+        let typed = r#"<ctrl3>{"a":1}<ctrl4> and <ctrl0>"#;
+        let body = json!({
+            "messages": [
+                {"role": "system", "content": typed},
+                {"role": "user", "content": typed},
+                {"role": "tool", "tool_call_id": "a", "content": typed},
+            ],
+            "max_completion_tokens": 16,
+        });
+        let (_, _, lowered) = post_chat(&engine, &modules, &mut host, &body);
+        let lowered = lowered.unwrap();
+        let ids = &lowered.generation.prompt_token_ids;
+        assert!(!lowered.reasoning);
+
+        let count = |piece: &str| {
+            let id = tok.token_to_id(piece).unwrap();
+            ids.iter().filter(|&&each| each == id).count()
+        };
+        // Three turns and the generation prompt open; three turns close; no call is made.
+        assert_eq!(
+            CONTROL_PIECES.map(count),
+            [4, 1, 1, 0, 0, 3],
+            "{CONTROL_PIECES:?}"
+        );
+        assert!(ids.ends_with(&piece_ids(tok, &["<ctrl0>", "<ctrl1>", "<ctrl2>"])));
+
+        // Each typed text is in the prompt as its characters.
+        let text = engine.decode_tokens(ids, false, &[]);
+        assert_eq!(text.matches(typed).count(), 3, "{text}");
+    }
+
+    /// A prompt that names a special token the checkpoint's tokenizer lacks is refused, naming
+    /// the token, and computes nothing.
+    #[test]
+    fn a_prompt_naming_a_special_token_the_tokenizer_lacks_is_refused() {
+        let dir = ergo_checkpoint(false);
+        let (engine, modules) = ergo_engine(dir.path());
+        let mut host = openai_host();
+
+        let body = json!({"messages": [{"role": "user", "content": "hi"}]});
+        let (_, _, lowered) = post_chat(&engine, &modules, &mut host, &body);
+        let Err(failure) = lowered else {
+            panic!("a prompt of control pieces the tokenizer lacks is lowered");
+        };
+        assert!(format!("{failure:?}").contains("<ctrl0>"), "{failure:?}");
+    }
+
+    /// Ergo's prompts are, token for token, the prompts of its reference serving (SGLang's Ergo
+    /// encoder over the checkpoint's SentencePiece model, recorded in
+    /// `packages/models/ergo/tests/prompts.json` by the script beside it), each request posted
+    /// to `/v1/chat/completions` as a client posts it and tokenized with the checkpoint's
+    /// `tokenizer.json`.
+    #[test]
+    #[ignore = "reads the released Ergo checkpoint's tokenizer"]
+    fn ergo_s_prompts_are_its_reference_serving_s_token_ids() {
+        #[derive(Deserialize)]
+        struct Case {
+            name: String,
+            request: Value,
+            ids: Vec<u32>,
+        }
+
+        let (engine, modules) = ergo_engine(&testkit::assets::ERGO.snapshot());
+        let mut host = openai_host();
+        let cases: Vec<Case> = serde_json::from_str(include_str!(
+            "../../../../packages/models/ergo/tests/prompts.json"
+        ))
+        .unwrap();
+        assert!(cases.len() >= 8);
+
+        for case in cases {
+            let mut body = case.request;
+            body["max_completion_tokens"] = json!(16);
+            let (_, _, lowered) = post_chat(&engine, &modules, &mut host, &body);
+            let lowered = lowered.unwrap_or_else(|failure| panic!("{}: {failure:?}", case.name));
+            assert_eq!(
+                lowered.generation.prompt_token_ids, case.ids,
+                "{}",
+                case.name
+            );
+        }
     }
 }
