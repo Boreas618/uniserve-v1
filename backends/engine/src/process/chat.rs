@@ -30,7 +30,7 @@ use proto::request::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use service::span::{self, Stage};
-use tokenizers::{AddedToken, Tokenizer};
+use tokenizers::{AddedToken, Model as _, Tokenizer};
 
 use crate::package::processor::{Modules, Processors};
 
@@ -44,6 +44,9 @@ static COUNTER: AtomicU64 = AtomicU64::new(1);
 /// Loaded Hugging Face tokenizer.
 struct LoadedTokenizer {
     inner: Tokenizer,
+    /// The identifiers a decode that skips special tokens drops: every identifier whose token
+    /// is the text of a special token, as `tokenizers` decides it by the token's text.
+    specials: HashSet<u32>,
 }
 
 impl LoadedTokenizer {
@@ -60,7 +63,41 @@ impl LoadedTokenizer {
             register_declared_tokens(&mut inner, declared);
         }
 
-        Ok(Self { inner })
+        Ok(Self::of(inner))
+    }
+
+    /// The tokenizer `inner`, with the identifiers of its special tokens.
+    fn of(inner: Tokenizer) -> Self {
+        let specials = inner
+            .get_added_tokens_decoder()
+            .into_values()
+            .filter(|token| token.special)
+            .flat_map(|token| Self::named(&inner, &token.content))
+            .collect();
+        Self { inner, specials }
+    }
+
+    /// Every identifier whose token is `text`: the added token's and the model vocabulary's,
+    /// which a vocabulary may state apart.
+    fn named(inner: &Tokenizer, text: &str) -> Vec<u32> {
+        let mut ids: Vec<u32> = [inner.token_to_id(text), inner.get_model().token_to_id(text)]
+            .into_iter()
+            .flatten()
+            .collect();
+        ids.dedup();
+        ids
+    }
+
+    /// The identifiers a decode keeps for `text`, a delimiter a processor parses
+    /// (`Processor::delimiters`), where the request skips special tokens: those of the special
+    /// token `text` is, and none for a text that is no special token, which decodes whatever the
+    /// request asks.
+    fn delimiter(&self, text: &str) -> Vec<u32> {
+        if self.inner.get_added_vocabulary().is_special_token(text) {
+            Self::named(&self.inner, text)
+        } else {
+            Vec::new()
+        }
     }
 
     fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>, String> {
@@ -70,10 +107,28 @@ impl LoadedTokenizer {
             .map_err(|err| format!("tokenizer encoding failed: {err}"))
     }
 
-    fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> Result<String, String> {
-        self.inner
-            .decode(ids, skip_special_tokens)
-            .map_err(|err| format!("tokenizer decoding failed: {err}"))
+    /// The text of `ids`. A decode that skips special tokens still keeps `kept`, identifiers of
+    /// special tokens a processor parses as delimiters ([`Self::delimiter`]): the other special
+    /// tokens are taken out before the rest decodes with every token, which is the skipping
+    /// decode itself where nothing is kept, since `tokenizers` drops special tokens before its
+    /// decoder joins the rest.
+    fn decode(
+        &self,
+        ids: &[u32],
+        skip_special_tokens: bool,
+        kept: &[u32],
+    ) -> Result<String, String> {
+        let decoded = if skip_special_tokens && !kept.is_empty() {
+            let ids: Vec<u32> = ids
+                .iter()
+                .copied()
+                .filter(|id| kept.contains(id) || !self.specials.contains(id))
+                .collect();
+            self.inner.decode(&ids, false)
+        } else {
+            self.inner.decode(ids, skip_special_tokens)
+        };
+        decoded.map_err(|err| format!("tokenizer decoding failed: {err}"))
     }
 
     #[cfg(test)]
@@ -124,6 +179,9 @@ pub(super) struct LoweredChatRequest {
     /// Whether the generated text is parsed into a chat message (reasoning, content and tool
     /// calls); a completion's text is responded as it was generated.
     pub(super) message: bool,
+    /// The special tokens the generated text keeps for the processor's parse where the request
+    /// skips special tokens ([`ChatEngine::delimiters`]); none for a text that is no message.
+    pub(super) delimiters: Vec<u32>,
     /// The prompt's text a completion that echoes its prompt prepends to its output.
     pub(super) echo: Option<String>,
     /// Whether a listed token is named `token_id:<id>` rather than by its text
@@ -150,6 +208,8 @@ pub(super) struct CompletedChat<'a> {
     pub(super) return_logprobs: bool,
     pub(super) return_prompt_logprobs: bool,
     pub(super) skip_special_tokens: bool,
+    /// The special tokens the text keeps for the parse ([`LoweredChatRequest::delimiters`]).
+    pub(super) delimiters: &'a [u32],
     pub(super) tools: Option<&'a str>,
     pub(super) reason: FinishReason,
     pub(super) stop_reason: Option<StopReason>,
@@ -224,6 +284,12 @@ pub(super) struct ChatFormatSession {
     return_logprobs: bool,
     return_prompt_logprobs: bool,
     skip_special_tokens: bool,
+    /// The special tokens every decode of the session keeps for the processor's parse
+    /// ([`LoweredChatRequest::delimiters`]). The session carries them, so every engine that
+    /// formats it decodes alike; a session that states none (one of a completion, or one an
+    /// earlier build encoded) decodes as the request asks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    delimiters: Vec<u32>,
     /// The tools the model may call, as a JSON array.
     #[serde(default)]
     tools: Option<String>,
@@ -325,6 +391,7 @@ impl ChatFormatSession {
             return_logprobs: lowered.return_logprobs,
             return_prompt_logprobs: lowered.return_prompt_logprobs,
             skip_special_tokens: lowered.skip_special_tokens,
+            delimiters: lowered.delimiters.clone(),
             tools: lowered.tools.clone(),
             priority: lowered.generation.priority,
             probe_request_id,
@@ -557,6 +624,7 @@ impl ChatEngine {
                         reasoning: tokens.reasoning,
                         modules: modules.clone(),
                         message: tokens.message,
+                        delimiters: tokens.delimiters.clone(),
                         echo: tokens.echo.clone(),
                     },
                     generate,
@@ -593,6 +661,7 @@ impl ChatEngine {
                     reasoning,
                     tools: conversation_tools(messages)?,
                     message: true,
+                    delimiters: self.delimiters(modules)?,
                     echo: None,
                     param: "messages",
                 });
@@ -632,7 +701,7 @@ impl ChatEngine {
             if generate.return_token_ids {
                 String::new()
             } else {
-                text.map_or_else(|| self.decode_tokens(&token_ids, false), str::to_owned)
+                text.map_or_else(|| self.decode_tokens(&token_ids, false, &[]), str::to_owned)
             }
         });
         Ok(PromptTokens {
@@ -641,6 +710,7 @@ impl ChatEngine {
             reasoning: false,
             tools: None,
             message: false,
+            delimiters: Vec::new(),
             echo,
             param: "prompt",
         })
@@ -667,6 +737,7 @@ impl ChatEngine {
             reasoning,
             modules,
             message,
+            delimiters,
             echo,
         } = lowering;
 
@@ -726,6 +797,7 @@ impl ChatEngine {
             reasoning,
             modules,
             message,
+            delimiters,
             echo,
             tokens_by_id: generate.return_tokens_as_token_ids,
             counts_prompt: true,
@@ -749,12 +821,38 @@ impl ChatEngine {
         }
     }
 
+    /// The special tokens a message's text keeps for the parse of the processor of the
+    /// generation `modules` where its request skips special tokens: the identifiers of the
+    /// delimiters the processor declares (`Processor::delimiters`) that are special tokens of the
+    /// checkpoint's tokenizer. Resolved once per generation, whose processors' pool keeps them;
+    /// none without a tokenizer.
+    ///
+    /// # Errors
+    ///
+    /// A processor that does not open or faults, as the render that preceded it would.
+    fn delimiters(&self, modules: &Modules) -> Result<Vec<u32>, Failure> {
+        let Some(tokenizer) = &self.tokenizer else {
+            return Ok(Vec::new());
+        };
+        self.processors
+            .delimiters(modules, |text| tokenizer.delimiter(text))
+            .map(|kept| kept.to_vec())
+            .map_err(|error| invalid_request(None, error))
+    }
+
     /// Decodes a token sequence into text using the loaded tokenizer, falling back to UTF-8 lossy
-    /// bytes only when no tokenizer is available (synthetic test checkpoints).
-    pub(super) fn decode_tokens(&self, tokens: &[u32], skip_special_tokens: bool) -> String {
+    /// bytes only when no tokenizer is available (synthetic test checkpoints). A decode that
+    /// skips special tokens keeps those of `kept`, the delimiters the request's processor parses
+    /// ([`Self::delimiters`]).
+    pub(super) fn decode_tokens(
+        &self,
+        tokens: &[u32],
+        skip_special_tokens: bool,
+        kept: &[u32],
+    ) -> String {
         if let Some(tokenizer) = &self.tokenizer {
             tokenizer
-                .decode(tokens, skip_special_tokens)
+                .decode(tokens, skip_special_tokens, kept)
                 .unwrap_or_default()
         } else {
             let bytes: Vec<u8> = tokens
@@ -819,8 +917,12 @@ impl ChatEngine {
             cached_tokens: completed.cached_tokens,
         }];
 
-        // 2. Decode generated tokens to text.
-        let decoded_text = self.decode_tokens(completed.tokens, completed.skip_special_tokens);
+        // 2. Decode generated tokens to text, keeping the delimiters the processor parses.
+        let decoded_text = self.decode_tokens(
+            completed.tokens,
+            completed.skip_special_tokens,
+            completed.delimiters,
+        );
 
         // 3. Parse reasoning (`<think>...</think>`) and tool calls (`<tool_call>...</tool_call>`).
         let mut tool_calls: u32 = 0;
@@ -1104,7 +1206,7 @@ impl ChatEngine {
             // Decode each logprob candidate individually with `skip_special_tokens = false` so
             // special tokens keep their literal representation and never collide as empty keys.
             tokenizer
-                .decode(&[token_id], false)
+                .decode(&[token_id], false, &[])
                 .unwrap_or_else(|_| format!("token_id:{token_id}"))
         } else {
             u8::try_from(token_id)
@@ -1199,7 +1301,11 @@ impl ChatEngine {
     /// Decodes `session.tokens` into the prefix safe to emit during streaming: holds back any
     /// trailing U+FFFD (incomplete multi-byte UTF-8) until `finished`.
     fn safe_streaming_text(&self, session: &ChatFormatSession, finished: bool) -> String {
-        let mut text = self.decode_tokens(&session.tokens, session.skip_special_tokens);
+        let mut text = self.decode_tokens(
+            &session.tokens,
+            session.skip_special_tokens,
+            &session.delimiters,
+        );
         if !finished {
             while text.ends_with('\u{FFFD}') {
                 text.pop();
@@ -1211,7 +1317,9 @@ impl ChatEngine {
     /// Incrementally decodes newly appended `session.tokens` in O(1) time per step using a
     /// bounded BPE prefix context window, holding back incomplete trailing UTF-8 sequences until
     /// `finished`. Falls back to full-sequence decoding if a migrated session has uninitialized
-    /// prefix state or if a tokenizer rewrites characters across the context window.
+    /// prefix state or if a tokenizer rewrites characters across the context window. Every decode
+    /// keeps the session's delimiters as the full decode does, so the increments concatenate to
+    /// the full decode's text.
     fn advance_streaming_outputs(
         &self,
         session: &mut ChatFormatSession,
@@ -1237,6 +1345,7 @@ impl ChatEngine {
                 self.decode_tokens(
                     &session.tokens[read_start..prev_len],
                     session.skip_special_tokens,
+                    &session.delimiters,
                 )
             } else {
                 String::new()
@@ -1252,6 +1361,7 @@ impl ChatEngine {
             let mut full_ctx = self.decode_tokens(
                 &session.tokens[read_start..target_len],
                 session.skip_special_tokens,
+                &session.delimiters,
             );
             if !finished {
                 while target_len > min_target && full_ctx.ends_with('\u{FFFD}') {
@@ -1263,6 +1373,7 @@ impl ChatEngine {
                     full_ctx = self.decode_tokens(
                         &session.tokens[read_start..target_len],
                         session.skip_special_tokens,
+                        &session.delimiters,
                     );
                 }
                 if full_ctx.ends_with('\u{FFFD}')
@@ -1809,6 +1920,7 @@ impl ChatEngine {
                 return_logprobs: session.return_logprobs,
                 return_prompt_logprobs: session.return_prompt_logprobs,
                 skip_special_tokens: session.skip_special_tokens,
+                delimiters: &session.delimiters,
                 tools: session.tools.as_deref(),
                 reason: ended.reason.clone(),
                 stop_reason: ended.stop_reason.clone(),
@@ -2225,6 +2337,8 @@ struct PromptTokens {
     tools: Option<String>,
     /// Whether the completion is parsed into a chat message.
     message: bool,
+    /// The special tokens the completion's text keeps for the processor's parse.
+    delimiters: Vec<u32>,
     /// The text an echo of the prompt prepends.
     echo: Option<String>,
     /// The field of the generation a refusal of the prompt's length names.
@@ -2249,6 +2363,7 @@ struct Lowering {
     /// The generation whose processor rendered the prompt.
     modules: Modules,
     message: bool,
+    delimiters: Vec<u32>,
     echo: Option<String>,
 }
 
@@ -2352,11 +2467,11 @@ mod tests {
     /// Builds a minimal Qwen3-like checkpoint on disk (BPE tokenizer with ChatML / `<think>` /
     /// `<tool_call>` / `<|image_pad|>` tokens, `config.json`, `tokenizer_config.json`,
     /// `chat_template.jinja`, and optional `generation_config.json` / Qwen-VL processor files).
-    fn fixture_checkpoint(vision: bool, gen_config: Option<&str>) -> tempfile::TempDir {
-        let dir = tempdir().unwrap();
-
+    /// A byte-level BPE tokenizer without merges whose vocabulary is one token per printable
+    /// ASCII character, newline and tab, so any such text encodes cleanly, and one per byte-level
+    /// character of `characters`.
+    fn byte_level_tokenizer(characters: &[&str]) -> Tokenizer {
         let mut vocab: Vocab = Vocab::new();
-        // Printable ASCII characters + newline/tab so any test string encodes cleanly.
         let mut next_id = 0_u32;
         vocab.insert("<unk>".to_owned(), next_id);
         next_id += 1;
@@ -2373,6 +2488,10 @@ mod tests {
             vocab.insert(ch, next_id);
             next_id += 1;
         }
+        for &character in characters {
+            vocab.insert(character.to_owned(), next_id);
+            next_id += 1;
+        }
         let model = BPE::builder()
             .vocab_and_merges(vocab, Vec::new())
             .unk_token("<unk>".to_owned())
@@ -2381,6 +2500,13 @@ mod tests {
         let mut tokenizer = Tokenizer::new(model);
         tokenizer.with_pre_tokenizer(Some(ByteLevel::new(false, true, false)));
         tokenizer.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+        tokenizer
+    }
+
+    fn fixture_checkpoint(vision: bool, gen_config: Option<&str>) -> tempfile::TempDir {
+        let dir = tempdir().unwrap();
+
+        let mut tokenizer = byte_level_tokenizer(&[]);
         tokenizer.add_special_tokens(&[
             AddedToken::from("<|im_start|>", true),
             AddedToken::from("<|im_end|>", true),
@@ -2806,6 +2932,7 @@ mod tests {
                 return_logprobs: true,
                 return_prompt_logprobs: true,
                 skip_special_tokens: true,
+                delimiters: &[],
                 tools: Some(&tools),
                 reason: FinishReason::Stop,
                 stop_reason: Some(StopReason::Token(151645)),
@@ -3013,6 +3140,7 @@ mod tests {
                 return_logprobs: true,
                 return_prompt_logprobs: true,
                 skip_special_tokens: true,
+                delimiters: &[],
                 tools: None,
                 reason: FinishReason::Stop,
                 stop_reason: None,
@@ -3079,6 +3207,7 @@ mod tests {
                 return_logprobs: false,
                 return_prompt_logprobs: false,
                 skip_special_tokens: true,
+                delimiters: &[],
                 tools: None,
                 reason: FinishReason::Eos,
                 stop_reason: None,
@@ -4114,6 +4243,287 @@ mod tests {
                 "template",
                 "tokenize"
             ]
+        );
+    }
+
+    /// The control pieces of Ergo's tokenizer, all special tokens: `<ctrl0>` opens a turn's text
+    /// and `<ctrl100>` ends the turn, `<ctrl1>`…`<ctrl2>` delimit reasoning and `<ctrl3>`…`<ctrl4>`
+    /// a tool call.
+    const CONTROL_PIECES: [&str; 6] = [
+        "<ctrl0>",
+        "<ctrl1>",
+        "<ctrl2>",
+        "<ctrl3>",
+        "<ctrl4>",
+        "<ctrl100>",
+    ];
+
+    /// A checkpoint of Ergo's architecture and chat format on disk: a byte-level tokenizer whose
+    /// control pieces are special tokens and whose `é` is two byte tokens, and a template whose
+    /// generation prompt opens the assistant's reasoning, as Ergo's does.
+    fn ergo_checkpoint() -> tempfile::TempDir {
+        let dir = tempdir().unwrap();
+
+        // `é` is the bytes C3 A9, which byte-level BPE writes `Ã` and `©`.
+        let mut tokenizer = byte_level_tokenizer(&["Ã", "©"]);
+        let mut specials = vec![AddedToken::from("<bos>", true)];
+        specials.extend(CONTROL_PIECES.map(|piece| AddedToken::from(piece, true)));
+        tokenizer.add_special_tokens(&specials);
+        tokenizer
+            .save(dir.path().join("tokenizer.json"), false)
+            .unwrap();
+
+        // The architecture the `ergo` package registers its processor at.
+        let config = json!({
+            "architectures": ["ErgoForCausalLM"],
+            "max_position_embeddings": 1024
+        });
+        fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+        let tokenizer_config = json!({"eos_token": "<ctrl100>", "bos_token": "<bos>"});
+        fs::write(
+            dir.path().join("tokenizer_config.json"),
+            tokenizer_config.to_string(),
+        )
+        .unwrap();
+        let template = concat!(
+            "{%- for message in messages %}{{ message.role }}<ctrl0>{{ message.content }}",
+            "<ctrl100>{%- endfor %}",
+            "{%- if add_generation_prompt %}assistant<ctrl0><ctrl1>{%- endif %}"
+        );
+        fs::write(dir.path().join("chat_template.jinja"), template).unwrap();
+        dir
+    }
+
+    /// The chat engine of the Ergo checkpoint at `dir`, with the generation whose processors are
+    /// the tree's built-in packages' and the deployment `tests/deployments/ergo`'s, which
+    /// registers Ergo's processor.
+    fn ergo_engine(dir: &Path) -> (ChatEngine, Modules) {
+        let engine = ChatEngine::load(dir, None, false, 0, &[]);
+        let deployment = proto::config::Package {
+            directory: Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/deployments/ergo")
+                .to_string_lossy()
+                .into_owned(),
+            digest: String::new(),
+            kernels: proto::config::Kernels::new(),
+        };
+        let module = crate::package::module(&deployment).expect("the Ergo deployment builds");
+        let builtins = proto::config::Package {
+            directory: "packages/builtins".to_owned(),
+            digest: "tree".to_owned(),
+            kernels: proto::config::Kernels::new(),
+        };
+        let modules = Modules::of(&builtins, Some(&deployment));
+        let tree = registry::tree_builtins().expect("the built-in packages build");
+        engine
+            .processors
+            .adopt(&modules, (tree.clone(), Some(module)));
+        (engine, modules)
+    }
+
+    /// The token identifiers of `pieces`.
+    fn piece_ids(tokenizer: &LoadedTokenizer, pieces: &[&str]) -> Vec<u32> {
+        pieces
+            .iter()
+            .map(|piece| {
+                tokenizer
+                    .token_to_id(piece)
+                    .expect("a piece of the vocabulary")
+            })
+            .collect()
+    }
+
+    /// A decode that skips special tokens keeps the special tokens a processor parses as
+    /// delimiters and drops every other; one that keeps special tokens keeps them all. A text
+    /// that is no special token, or no token at all, names nothing to keep, so a processor whose
+    /// delimiters the tokenizer writes as ordinary tokens (Qwen3's) keeps none.
+    #[test]
+    fn a_skipping_decode_keeps_the_declared_delimiters_alone() {
+        let dir = ergo_checkpoint();
+        let ergo = ChatEngine::load(dir.path(), None, false, 0, &[]);
+        let tok = ergo.tokenizer.as_ref().unwrap();
+
+        let kept: Vec<u32> = ["<ctrl1>", "<ctrl2>"]
+            .iter()
+            .flat_map(|piece| tok.delimiter(piece))
+            .collect();
+        assert_eq!(kept, piece_ids(tok, &["<ctrl1>", "<ctrl2>"]));
+        assert!(tok.delimiter("a").is_empty());
+        assert!(tok.delimiter("<tool_call>").is_empty());
+
+        let ids = tok
+            .encode("<ctrl1>plan é<ctrl2>done<ctrl100>", false)
+            .unwrap();
+        assert_eq!(
+            ergo.decode_tokens(&ids, true, &kept),
+            "<ctrl1>plan é<ctrl2>done"
+        );
+        assert_eq!(ergo.decode_tokens(&ids, true, &[]), "plan édone");
+        assert_eq!(
+            ergo.decode_tokens(&ids, false, &kept),
+            "<ctrl1>plan é<ctrl2>done<ctrl100>"
+        );
+
+        // Qwen3's `<think>` and `<tool_call>` are ordinary added tokens of its tokenizer.
+        let dir = fixture_checkpoint(false, None);
+        let qwen = engine(dir.path(), 0);
+        let lowered = lower_chat(
+            &qwen,
+            json!({"messages": [{"role": "user", "content": "hi"}]})
+                .to_string()
+                .as_bytes(),
+            RequestId(1),
+            None,
+            20,
+        )
+        .unwrap();
+        assert!(lowered.message && lowered.delimiters.is_empty());
+    }
+
+    /// The message a streamed chat response's chunks state, concatenated: its reasoning, its
+    /// content and each tool call's name and arguments; and every chunk's payload, which no
+    /// replacement character or control piece may be in.
+    fn streamed_message(payloads: &[String]) -> (String, String, Vec<(String, String)>) {
+        let (mut reasoning, mut content) = (String::new(), String::new());
+        let mut calls: Vec<(String, String)> = Vec::new();
+        for payload in payloads.iter().filter(|payload| *payload != "[DONE]") {
+            assert!(
+                !payload.contains('\u{FFFD}') && !payload.contains("<ctrl"),
+                "{payload}"
+            );
+            let chunk: Value = serde_json::from_str(payload).unwrap();
+            let Some(delta) = chunk["choices"].get(0).map(|choice| &choice["delta"]) else {
+                continue;
+            };
+            reasoning.push_str(delta["reasoning"].as_str().unwrap_or_default());
+            content.push_str(delta["content"].as_str().unwrap_or_default());
+            for call in delta["tool_calls"].as_array().into_iter().flatten() {
+                let function = &call["function"];
+                if let Some(name) = function["name"].as_str() {
+                    calls.push((name.to_owned(), String::new()));
+                }
+                if let (Some(arguments), Some(open)) =
+                    (function["arguments"].as_str(), calls.last_mut())
+                {
+                    open.1.push_str(arguments);
+                }
+            }
+        }
+        (reasoning, content, calls)
+    }
+
+    /// Ergo's completion reaches its processor's parse through the engine's chat path with the
+    /// control pieces that delimit its reasoning and tool call, though the request skips special
+    /// tokens, while the turn's end is dropped; the response states none of them. The message is
+    /// the same whether it is formatted whole or streamed token by token, a character of two
+    /// byte tokens held back until it completes. A completion that is no message (a plain text
+    /// completion of the same tokens) drops every special token, as before.
+    #[test]
+    fn ergo_s_control_pieces_reach_its_parse_and_never_the_response() {
+        let dir = ergo_checkpoint();
+        let (engine, modules) = ergo_engine(dir.path());
+        let tok = engine.tokenizer.as_ref().unwrap();
+        let mut host = openai_host();
+
+        let tools = json!([{"type": "function", "function": {"name": "lookup", "parameters": {
+            "type": "object", "properties": {"x": {"type": "integer"}}}}}]);
+        let completion = concat!(
+            "plan é<ctrl2>The answer",
+            r#"<ctrl3>{"name":"lookup","arguments":{"x":1}}<ctrl4><ctrl100>"#
+        );
+        let ids = tok.encode(completion, false).unwrap();
+
+        // The request, accepted by the OpenAI handler and lowered by Ergo's processor.
+        let lowered_request = |host: &mut super::super::handlers::HandlerHost, stream: bool| {
+            let body = json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": tools,
+                "max_completion_tokens": 64,
+                "stream": stream,
+            })
+            .to_string();
+            let wire = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let crate::handlers::AcceptedFrame::Compute { key, request, .. } =
+                host.accept(wire.as_bytes()).unwrap()
+            else {
+                panic!("expected a Compute frame for /v1/chat/completions");
+            };
+            let Some(evoserve::request::Action::Generate(generate)) = request.action() else {
+                panic!("expected Action::Generate");
+            };
+            let lowered = engine
+                .lower(&modules, generate, RequestId(1), 0, None, 20)
+                .unwrap()
+                .remove(0);
+            (key, request, lowered)
+        };
+
+        // The processor declares the four delimiting pieces; the request skips special tokens.
+        let (key, request, lowered) = lowered_request(&mut host, false);
+        assert!(lowered.skip_special_tokens && lowered.reasoning);
+        assert_eq!(
+            lowered.delimiters,
+            piece_ids(tok, &["<ctrl1>", "<ctrl2>", "<ctrl3>", "<ctrl4>"])
+        );
+        let prompt = lowered.generation.prompt_token_ids.len();
+
+        // Formatted whole.
+        let mut session = ChatFormatSession::new(key, request, &lowered, 1, 1_000);
+        let formatted = format(
+            &engine,
+            &mut host,
+            &mut session,
+            generated(0, prompt, &ids, FinishReason::Stop),
+        );
+        assert!(formatted.finished && !formatted.failed);
+        let wire = String::from_utf8_lossy(&formatted.response).into_owned();
+        assert!(!wire.contains("<ctrl"), "{wire}");
+        let message = &json_document(&formatted.response)["choices"][0]["message"];
+        assert_eq!(message["reasoning"], "plan é");
+        assert_eq!(message["content"], "The answer");
+        assert_eq!(message["tool_calls"][0]["function"]["name"], "lookup");
+        assert_eq!(
+            message["tool_calls"][0]["function"]["arguments"],
+            r#"{"x":1}"#
+        );
+
+        // Streamed one token per step: the same message.
+        let (key, request, lowered) = lowered_request(&mut host, true);
+        let mut session = ChatFormatSession::new(key, request, &lowered, 2, 1_000);
+        let mut events = generated(0, prompt, &ids, FinishReason::Stop);
+        let finish = events.pop().expect("the finish");
+        let mut payloads = Vec::new();
+        for event in events {
+            let step = format(&engine, &mut host, &mut session, vec![event]);
+            payloads.extend(sse(&step.response));
+        }
+        let last = format(&engine, &mut host, &mut session, vec![finish]);
+        assert!(last.finished && !last.failed);
+        payloads.extend(sse(&last.response));
+        let (reasoning, content, calls) = streamed_message(&payloads);
+        assert_eq!(reasoning, "plan é");
+        assert_eq!(content, "The answer");
+        assert_eq!(calls, [("lookup".to_owned(), r#"{"x":1}"#.to_owned())]);
+
+        // A text completion of the same tokens is no message: every special token is dropped.
+        let body = json!({"prompt": [5, 6], "max_tokens": 64});
+        let (key, request) = accept_completion(&mut host, &body);
+        let choices = lower_completion(&engine, &body).unwrap();
+        assert!(choices[0].delimiters.is_empty());
+        let mut session = completion_session(&engine, key, request, choices);
+        let formatted = format(
+            &engine,
+            &mut host,
+            &mut session,
+            generated(0, 2, &ids, FinishReason::Stop),
+        );
+        assert_eq!(
+            json_document(&formatted.response)["choices"][0]["text"],
+            r#"plan éThe answer{"name":"lookup","arguments":{"x":1}}"#
         );
     }
 }

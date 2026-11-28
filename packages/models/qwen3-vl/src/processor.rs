@@ -530,6 +530,10 @@ impl<M: Modalities + 'static> evoserve::processor::Processor for QwenProcessor<M
     fn parse(&self, completion: &evoserve::processor::Completion) -> SdkResult<Vec<u8>> {
         self.chat.parse(completion)
     }
+
+    fn delimiters(&self) -> Vec<String> {
+        self.chat.delimiters()
+    }
 }
 
 /// The rotary coordinates of the merged rows of a vision block of `grid` (patches, `[time,

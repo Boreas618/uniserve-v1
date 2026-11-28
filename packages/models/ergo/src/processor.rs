@@ -29,4 +29,10 @@ impl Processor for ErgoProcessor {
     fn parse(&self, completion: &Completion) -> evoserve::Result<Vec<u8>> {
         self.0.parse(completion)
     }
+
+    /// The control pieces `<ctrl1>`…`<ctrl4>`: special tokens of Ergo's tokenizer, which the
+    /// base keeps in the completion for the parse even when the request skips special tokens.
+    fn delimiters(&self) -> Vec<String> {
+        self.0.delimiters()
+    }
 }
