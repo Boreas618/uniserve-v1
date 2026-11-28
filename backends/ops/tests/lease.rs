@@ -113,3 +113,63 @@ fn a_capture_refuses_a_view_no_lease_covers() {
     assert!(taken.is_ok());
     assert!(pack(&unleased).is_ok());
 }
+
+/// A dropped recording returns its leases only once the device passed its last replay: with the
+/// stream held behind the replay, the owner of the memory the capture named outlives the drop,
+/// and goes once the stream is let go.
+#[test]
+fn a_dropped_recording_keeps_the_memory_until_its_last_replay_passed() {
+    if DeviceId::count().unwrap_or(0) < 1 {
+        eprintln!("skipped: a capture needs a CUDA device");
+        return;
+    }
+    let owner = Arc::new(DeviceAllocation::linear(DeviceId(0), 4096).unwrap());
+    let weak: Weak<DeviceAllocation> = Arc::downgrade(&owner);
+    let lease = owner.lease();
+    drop(owner);
+
+    let stream = Stream::new(DeviceId(0)).unwrap();
+    let region = Arc::new(DeviceAllocation::linear(DeviceId(0), REGION).unwrap());
+    let context = Context::new(
+        0,
+        stream.clone(),
+        Arc::new(Generation::new(1)),
+        region.lease(),
+    );
+    let _guard = context.enter();
+    let Device::Backend(backend) = ops::cuda(0) else {
+        unreachable!("the CUDA device is a backend device");
+    };
+    let mut recording = backend
+        .capture(&mut || {
+            let tensor = ops::retained(&lease, 1024_usize, DType::F32, &ops::cuda(0))?;
+            ops::operand(&tensor)?;
+            Ok(())
+        })
+        .unwrap();
+    drop(lease);
+    recording.instantiate().unwrap();
+    backend.replay(&*recording).unwrap();
+
+    // Host work behind the replay holds the stream; the recording is dropped meanwhile.
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    stream
+        .launch_host_fn(move || {
+            let _ = gate.recv();
+        })
+        .unwrap();
+    drop(recording);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(
+        weak.upgrade().is_some(),
+        "the owner went before the stream passed the replay"
+    );
+
+    release.send(()).unwrap();
+    stream.synchronize().unwrap();
+    platform::reclaim::flush().unwrap();
+    assert!(
+        weak.upgrade().is_none(),
+        "the owner went with the recording"
+    );
+}
