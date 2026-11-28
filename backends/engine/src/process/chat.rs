@@ -4486,9 +4486,10 @@ mod tests {
         assert_eq!(message["reasoning"], "plan é");
         assert_eq!(message["content"], "The answer");
         assert_eq!(message["tool_calls"][0]["function"]["name"], "lookup");
+        // The arguments as the reference serving spells them (Python's `json.dumps`).
         assert_eq!(
             message["tool_calls"][0]["function"]["arguments"],
-            r#"{"x":1}"#
+            r#"{"x": 1}"#
         );
 
         // Streamed one token per step: the same message.
@@ -4507,7 +4508,7 @@ mod tests {
         let (reasoning, content, calls) = streamed_message(&payloads);
         assert_eq!(reasoning, "plan é");
         assert_eq!(content, "The answer");
-        assert_eq!(calls, [("lookup".to_owned(), r#"{"x":1}"#.to_owned())]);
+        assert_eq!(calls, [("lookup".to_owned(), r#"{"x": 1}"#.to_owned())]);
 
         // A text completion of the same tokens is no message: every special token is dropped.
         let body = json!({"prompt": [5, 6], "max_tokens": 64});

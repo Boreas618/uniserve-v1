@@ -71,6 +71,22 @@ impl Formats {
 
         reasoning.chain(tool_calls).map(str::to_owned).collect()
     }
+
+    /// The control pieces the formats delimit with (`output::CONTROL`, `ControlJson`): special
+    /// tokens the model never writes as text. A piece the parse does not consume, such as one
+    /// inside the reasoning or a closing piece without its opening, is dropped from the message's
+    /// text, as the model's reference serving drops every control piece outside its grammar.
+    fn control_pieces(&self) -> Vec<&'static str> {
+        let mut pieces = Vec::new();
+        if self.reasoning == Some(output::CONTROL) {
+            pieces.extend([output::CONTROL.open, output::CONTROL.close]);
+        }
+        if self.tool_calls == Some(ToolCallFormat::ControlJson) {
+            let (open, close) = ToolCallFormat::ControlJson.delimiters();
+            pieces.extend([open, close]);
+        }
+        pieces
+    }
 }
 
 /// How a chat model's prompts take images.
@@ -284,7 +300,25 @@ pub fn parse(formats: &Formats, completion: &Completion) -> evoserve::Result<Vec
         events
     };
 
+    // Control pieces left in the text are no text of the message.
+    let pieces = formats.control_pieces();
+    let events = events
+        .into_iter()
+        .map(|event| match event {
+            Event::Content(text) => Event::Content(without(text, &pieces)),
+            Event::Reasoning(text) => Event::Reasoning(without(text, &pieces)),
+            other => other,
+        })
+        .collect();
+
     Ok(message(events).to_string().into_bytes())
+}
+
+/// `text` without any of `pieces`.
+fn without(text: String, pieces: &[&str]) -> String {
+    pieces
+        .iter()
+        .fold(text, |text, piece| text.replace(piece, ""))
 }
 
 /// The message `events` state, as OpenAI's chat completion message: its visible text, its

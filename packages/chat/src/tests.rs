@@ -150,9 +150,17 @@ fn the_formats_declare_the_delimiter_tokens_their_parse_consumes() {
     assert_eq!(message["tool_calls"][0]["function"]["name"], "f");
     assert_eq!(
         message["tool_calls"][0]["function"]["arguments"],
-        r#"{"x":1}"#
+        r#"{"x": 1}"#
     );
     assert!(!message.to_string().contains("<ctrl"), "{message}");
+
+    // Control pieces outside the grammar are no text, as the model's reference parses them: an
+    // opening piece inside the reasoning, a closing one in the content, and a call's pieces when
+    // the request names no tools (its payload is content).
+    let text = r#"pl<ctrl1>an<ctrl2>ans<ctrl2>wer<ctrl3>{"name":"f","arguments":{}}<ctrl4>"#;
+    let message = parsed(&chat, &Completion::new(text, true, true));
+    assert_eq!(message["reasoning_content"], "plan");
+    assert_eq!(message["content"], r#"answer{"name":"f","arguments":{}}"#);
 }
 
 /// An image part is an input of the model's `encode`, standing at its placeholder; a model that

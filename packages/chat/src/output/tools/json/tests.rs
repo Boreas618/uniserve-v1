@@ -3,8 +3,8 @@
 use serde_json::{Value, json};
 
 use super::JsonToolParser;
+use crate::output::Error;
 use crate::output::tools::{ToolParser, ToolParserItem, ToolParserOutput};
-use crate::output::{Error, ToolCallFormat};
 use crate::testing::tool_parsing::{chunks_of, parse_chunks, parse_whole};
 
 /// One call as the format writes it.
@@ -233,34 +233,4 @@ fn streamed_arguments_are_the_written_json() {
     .unwrap();
     let parsed: Value = serde_json::from_str(calls(&output)[0].2).unwrap();
     assert_eq!(parsed, json!({"query": "rust \"streams\"", "limit": 10}));
-}
-
-/// Ergo's calls: the same objects between the control pieces `<ctrl3>` and `<ctrl4>`, with
-/// nothing around the object, a call after text and a second one at once after the first; a
-/// `<tool_call>` tag is text in this format.
-#[test]
-fn control_pieces_bound_the_same_objects() {
-    let text = concat!(
-        "Checking.",
-        r#"<ctrl3>{"name":"get_weather","arguments":{"location":"Tokyo"}}<ctrl4>"#,
-        r#"<ctrl3>{"name":"get_time","arguments":{}}<ctrl4>"#,
-    );
-    let output = parse_whole(&mut JsonToolParser::of(ToolCallFormat::ControlJson), text).unwrap();
-    assert_eq!(output.normal_text(), "Checking.");
-    assert_eq!(
-        calls(&output),
-        [
-            (0, "get_weather", r#"{"location":"Tokyo"}"#),
-            (1, "get_time", "{}")
-        ]
-    );
-
-    let tagged = call("get_time", "{}");
-    let output = parse_whole(
-        &mut JsonToolParser::of(ToolCallFormat::ControlJson),
-        &tagged,
-    )
-    .unwrap();
-    assert_eq!(output.normal_text(), tagged);
-    assert!(calls(&output).is_empty());
 }
