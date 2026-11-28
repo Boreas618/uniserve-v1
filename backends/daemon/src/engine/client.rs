@@ -3045,13 +3045,16 @@ mod tests {
         .unwrap();
         drop(link);
 
+        // The metrics' reports (each of its statistics), then the end, which comes last.
         let within = std::time::Duration::from_secs(10);
-        let ended: Vec<bool> = [
-            reported.recv_timeout(within).unwrap(),
-            reported.recv_timeout(within).unwrap(),
-        ]
-        .into();
-        assert_eq!(ended, [false, true]);
+        let mut ended = Vec::new();
+        while ended.last() != Some(&true) {
+            ended.push(reported.recv_timeout(within).unwrap());
+        }
+        assert!(
+            ended.len() > 1,
+            "the metrics reported nothing before the end"
+        );
         assert!(
             reported
                 .recv_timeout(std::time::Duration::from_millis(100))
