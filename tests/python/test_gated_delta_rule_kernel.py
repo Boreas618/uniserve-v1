@@ -996,3 +996,293 @@ def test_the_fused_convolution_computes_what_its_two_programs_do(
             atol=bf16_ulp * reference[reference.isfinite()].abs().max().item(),
             equal_nan=True,
         )
+
+
+# ---- The state's precision over a long request ----
+
+#: A long request: prompt steps of the chunked rule, each continuing from the
+#: page the step before it wrote, then one decode step a token on the CUDA
+#: recurrence.
+PROMPT_STEPS, PROMPT_STEP_TOKENS, DECODE_TOKENS = 4, 1024, 4096
+
+#: The decode tokens after which the states are compared.
+MEASURED = (64, 256, 1024, DECODE_TOKENS)
+
+#: Each value head's step size `softplus(a + dt_bias)` at `a = 0`, with
+#: `A_log = 0`: a decay of `exp(−dt)` a token, so the heads remember about
+#: 1000, 100, 10 and 1 tokens. The long memories are those over which a
+#: rounding of the stored state accumulates.
+STEP_SIZES = (1e-3, 1e-2, 1e-1, 1.0)
+
+#: FP32's unit roundoff.
+FP32_UNIT = 2.0**-24
+
+#: The probabilistic rounding-error bound's multiplier (Higham and Mary, "A
+#: New Approach to Probabilistic Rounding Error Analysis", SIAM J. Sci.
+#: Comput. 41(5), 2019, Theorem 2.4): `n` roundings of unit roundoff `u`
+#: perturb a result by at most `λ·√n·u` relative with probability at least
+#: `1 − 2n·exp(−λ²(1 − u)²/2)`, above `1 − 10⁻⁴` here for λ = 7.
+LAMBDA = 7.0
+
+
+@pytest.fixture(scope="module")
+def long_inputs() -> dict[str, torch.Tensor]:
+    """One request's per-token inputs over its prompt and decode, in BF16."""
+    generator = torch.Generator(device="cuda").manual_seed(3)
+    positions = PROMPT_STEPS * PROMPT_STEP_TOKENS + DECODE_TOKENS
+    width = 2 * KEY_HEADS * KEY_DIM + VALUE_HEADS * VALUE_DIM
+
+    def normal(*shape: int, scale: float = 1.0) -> torch.Tensor:
+        values = torch.randn(*shape, device="cuda", generator=generator)
+        return (values * scale).to(torch.bfloat16)
+
+    # `dt_bias` is the softplus' inverse of each head's step size.
+    steps = torch.tensor(STEP_SIZES, dtype=torch.float64, device="cuda")
+    return {
+        "qkv": normal(positions, width),
+        "a": normal(positions, VALUE_HEADS, scale=0.25),
+        "b": normal(positions, VALUE_HEADS),
+        "a_log": torch.zeros(VALUE_HEADS, dtype=torch.bfloat16, device="cuda"),
+        "dt_bias": torch.log(torch.expm1(steps)).to(torch.bfloat16),
+    }
+
+
+def _reference(
+    inputs: dict[str, torch.Tensor], state: torch.Tensor, first: int, last: int
+) -> tuple[torch.Tensor, dict[int, torch.Tensor], torch.Tensor]:
+    """The rule over tokens ``first .. last`` from ``state`` in float64.
+
+    Computes the formula of ``gated_delta_rule.py`` on the BF16 inputs the
+    kernels read, each widened exactly to float64.
+
+    Returns:
+        The state after the last token, the state after each token count of
+        ``MEASURED`` (counted from ``first``), and the largest
+        ``‖S‖_F + ‖v‖₂`` of each head over the tokens: the magnitude the
+        state's rounding errors are relative to.
+    """
+    keys = KEY_HEADS * KEY_DIM
+    group = VALUE_HEADS // KEY_HEADS
+    scale = KEY_DIM**-0.5
+    a_log = inputs["a_log"].double()
+    dt_bias = inputs["dt_bias"].double()
+
+    state = state.double().clone()
+    measured = {}
+    magnitude = torch.zeros(VALUE_HEADS, dtype=torch.float64, device="cuda")
+    for token in range(first, last):
+        row = inputs["qkv"][token].double()
+        q = row[:keys].view(KEY_HEADS, KEY_DIM).repeat_interleave(group, 0)
+        k = row[keys : 2 * keys].view(KEY_HEADS, KEY_DIM)
+        k = k.repeat_interleave(group, 0)
+        v = row[2 * keys :].view(VALUE_HEADS, VALUE_DIM)
+        x = inputs["a"][token].double() + dt_bias
+        softplus = torch.where(x > 20.0, x, torch.log1p(torch.exp(x)))
+        g = -torch.exp(a_log) * softplus
+        beta = torch.sigmoid(inputs["b"][token].double())
+
+        q = q * torch.rsqrt((q * q).sum(-1, keepdim=True) + 1e-6) * scale
+        k = k * torch.rsqrt((k * k).sum(-1, keepdim=True) + 1e-6)
+        state = state * torch.exp(g)[:, None, None]
+        recalled = torch.einsum("hk,hkv->hv", k, state)
+        delta = (v - recalled) * beta[:, None]
+        state = state + k[:, :, None] * delta[:, None, :]
+
+        magnitude = torch.maximum(
+            magnitude, state.flatten(1).norm(dim=1) + v.norm(dim=1)
+        )
+        if token + 1 - first in MEASURED:
+            measured[token + 1 - first] = state.clone()
+    return state, measured, magnitude
+
+
+def _prompt_step(
+    kernels, inputs, arena: torch.Tensor, dtype, start: int, count: int
+) -> None:
+    """One prompt step of ``count`` tokens from position ``start`` on the
+    chunked rule's three stages, as the operator launches them, continuing
+    from and writing the arena's one page.
+    """  # noqa: D205
+    keys = KEY_HEADS * KEY_DIM
+    qkv = inputs["qkv"][start : start + count]
+    a = inputs["a"][start : start + count]
+    b = inputs["b"][start : start + count]
+    query, key, value = (
+        qkv[:, :keys],
+        qkv[:, keys : 2 * keys],
+        qkv[:, 2 * keys :],
+    )
+    columns = _columns([Row(count=count, end=start + count, state=0)], 0)
+    offsets, queries = columns["offsets"], columns["queries"]
+    lengths, checkpoints = columns["lengths"], columns["checkpoints"]
+    live, kept = _pages([0]), _pages([NO_PAGE])
+    state = arena.view(dtype)
+    heads = {
+        "KEY_HEADS": KEY_HEADS,
+        "VALUE_HEADS": VALUE_HEADS,
+        "KEY_DIM": KEY_DIM,
+        "VALUE_DIM": VALUE_DIM,
+    }
+    bf16 = {"dtype": torch.bfloat16, "device": "cuda"}
+    row_stride, gate_stride = qkv.stride(0), a.stride(0)
+
+    max_chunks = -(-count // CHUNK) + 1
+    w = torch.empty(count, VALUE_HEADS, KEY_DIM, **bf16)
+    u = torch.empty(count, VALUE_HEADS, VALUE_DIM, **bf16)
+    gamma = torch.empty(count, VALUE_HEADS, dtype=torch.float32, device="cuda")
+    kernels._gdn_chunk_prepare_kernel[(max_chunks, VALUE_HEADS, 1)](
+        key, value, a, b, inputs["a_log"], inputs["dt_bias"], offsets,
+        queries, lengths, live, w, u, gamma, row_stride, gate_stride, 1,
+        **heads, CHUNK=CHUNK, LEVELS=LEVELS, FAST_TF32=True, DOT_MODE=1,
+        num_warps=8,
+    )  # fmt: skip
+    slots = count // CHUNK + 2
+    chunk_states = torch.empty(slots, VALUE_HEADS, KEY_DIM, VALUE_DIM, **bf16)
+    kernels._gdn_chunk_state_kernel[(VALUE_DIM // 32, VALUE_HEADS, 1)](
+        key, w, u, gamma, offsets, queries, lengths, live, checkpoints, kept,
+        state, chunk_states, row_stride, 1, **heads, BLOCK=32, CHUNK=CHUNK,
+        VALUE_ROWS=False, DOT_MODE=1, num_warps=4, num_stages=3,
+    )  # fmt: skip
+    out = torch.empty(count, VALUE_HEADS, VALUE_DIM, **bf16)
+    grid = (max_chunks * (VALUE_DIM // 64), VALUE_HEADS, 1)
+    kernels._gdn_chunk_output_kernel[grid](
+        query, key, u, gamma, chunk_states, offsets, queries, lengths, live,
+        out, row_stride, KEY_DIM**-0.5, 1, **heads, BLOCK=64, CHUNK=CHUNK,
+        DOT_MODE=1, num_warps=8,
+    )  # fmt: skip
+
+
+def _decode_step(
+    recurrence, inputs, arena: torch.Tensor, dtype, position: int
+) -> None:
+    """One decode step of the token at ``position`` on the CUDA recurrence
+    (``gdn_recurrent_kernel``), advancing the arena's one page in place.
+    """  # noqa: D205
+    from cuda.bindings import driver
+
+    keys = KEY_HEADS * KEY_DIM
+    qkv = inputs["qkv"][position : position + 1]
+    a = inputs["a"][position : position + 1]
+    b = inputs["b"][position : position + 1]
+    columns = _columns([Row(count=1, end=position + 1, state=0)], 0)
+    out = torch.empty(
+        1, VALUE_HEADS, VALUE_DIM, dtype=torch.bfloat16, device="cuda"
+    )
+    pointers = [
+        qkv[:, :keys], qkv[:, keys : 2 * keys], qkv[:, 2 * keys :], a, b,
+        inputs["a_log"], inputs["dt_bias"], columns["offsets"],
+        columns["queries"], columns["lengths"], _pages([0]),
+        columns["checkpoints"], _pages([NO_PAGE]), _pages([NO_PAGE]), arena,
+        out,
+    ]  # fmt: skip
+    arguments = [(tensor.data_ptr(), ctypes.c_void_p) for tensor in pointers]
+    arguments += [
+        (qkv.stride(0), ctypes.c_int32),
+        (a.stride(0), ctypes.c_int32),
+        (KEY_DIM**-0.5, ctypes.c_float),
+        (0, ctypes.c_int32),
+        (UNBOUNDED, ctypes.c_int32),
+        (1, ctypes.c_int32),
+    ]
+    function = _checked(
+        driver.cuModuleGetFunction(
+            recurrence(False, dtype), b"gdn_recurrent_kernel"
+        )
+    )
+    values, types = zip(*arguments, strict=True)
+    stream = torch.cuda.current_stream().cuda_stream
+    _checked(
+        driver.cuLaunchKernel(
+            function, VALUE_DIM // TILE_V, VALUE_HEADS, 1, 128, 1, 1, 0,
+            stream, (values, types), 0,
+        )
+    )  # fmt: skip
+    # The launch reads the tensors' addresses: they live until it completes.
+    torch.cuda.synchronize()
+
+
+def _long_request(kernels, recurrence, inputs, dtype):
+    """The request's prompt and decode with its state stored in ``dtype``.
+
+    Returns:
+        The state after the prompt and after each token count of
+        ``MEASURED`` of the decode, as the page holds them, in float64.
+    """
+    shape = (VALUE_HEADS, KEY_DIM, VALUE_DIM)
+    arena = torch.zeros(
+        VALUE_HEADS * KEY_DIM * VALUE_DIM * dtype.itemsize,
+        dtype=torch.uint8,
+        device="cuda",
+    )
+
+    def page() -> torch.Tensor:
+        return arena.view(dtype).view(shape).double().clone()
+
+    for step in range(PROMPT_STEPS):
+        start = step * PROMPT_STEP_TOKENS
+        _prompt_step(kernels, inputs, arena, dtype, start, PROMPT_STEP_TOKENS)
+    torch.cuda.synchronize()
+    prompted = page()
+
+    first = PROMPT_STEPS * PROMPT_STEP_TOKENS
+    measured = {}
+    for index in range(DECODE_TOKENS):
+        _decode_step(recurrence, inputs, arena, dtype, first + index)
+        if index + 1 in MEASURED:
+            measured[index + 1] = page()
+    return prompted, measured
+
+
+def test_an_fp32_state_tracks_the_float64_rule_where_a_bf16_one_drifts(
+    kernels, recurrence, long_inputs
+):
+    """The state a long request's decode keeps, against the rule in float64.
+
+    The rule's step is non-expansive in the state (`exp(g) ≤ 1`, `β ≤ 1`
+    and `‖k̂‖ ≤ 1` make `exp(g)(I − β k̂k̂ᵀ)` a contraction), so a rounding
+    error of one step is never amplified by later ones, and the error after
+    `T` steps is the sum of the steps' own. A step rounds each state element
+    through a key-length dot product and a few more operations, about
+    `K + 16` roundings relative to `‖S‖_F + ‖v‖`, so by the probabilistic
+    bound an FP32 state stays within `λ·√(T·(K + 16))·u` of the float64 rule,
+    relative to the largest such magnitude. Each decode starts from the state
+    its own prompt left, so only the decode's arithmetic is measured.
+
+    A BF16 state is rounded to eight significant bits after every token; on
+    the head that remembers about a thousand tokens those roundings
+    accumulate beyond what FP32 arithmetic explains, and grow with the
+    decode's length.
+    """
+    first = PROMPT_STEPS * PROMPT_STEP_TOKENS
+    last = first + DECODE_TOKENS
+    zero = torch.zeros(VALUE_HEADS, KEY_DIM, VALUE_DIM, device="cuda")
+    prompted, _, _ = _reference(long_inputs, zero, 0, first)
+
+    errors = {}
+    for dtype in (torch.float32, torch.bfloat16):
+        state, measured = _long_request(kernels, recurrence, long_inputs, dtype)
+        _, reference, magnitude = _reference(long_inputs, state, first, last)
+        prompt_error = (state - prompted).flatten(1).norm(dim=1)
+        print(
+            f"{dtype}: prompt of {first} tokens, ‖ΔS‖_F / ‖S‖_F a head "
+            f"{(prompt_error / prompted.flatten(1).norm(dim=1)).tolist()}"
+        )
+        errors[dtype] = {}
+        for count in MEASURED:
+            error = (measured[count] - reference[count]).flatten(1).norm(dim=1)
+            errors[dtype][count] = error / magnitude
+            print(
+                f"{dtype}: after {count} decode tokens, ‖ΔS‖_F relative a "
+                f"head {errors[dtype][count].tolist()}"
+            )
+
+    bound = LAMBDA * (DECODE_TOKENS * (KEY_DIM + 16)) ** 0.5 * FP32_UNIT
+    print(f"FP32 bound after {DECODE_TOKENS} tokens: {bound:.3e}")
+    for count in MEASURED:
+        bound_at = LAMBDA * (count * (KEY_DIM + 16)) ** 0.5 * FP32_UNIT
+        assert (errors[torch.float32][count] <= bound_at).all(), count
+
+    remembering = STEP_SIZES.index(min(STEP_SIZES))
+    drift = errors[torch.bfloat16]
+    assert drift[DECODE_TOKENS][remembering] > bound
+    assert drift[DECODE_TOKENS][remembering] > drift[MEASURED[0]][remembering]

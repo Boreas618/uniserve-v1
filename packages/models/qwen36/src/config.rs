@@ -84,6 +84,10 @@ pub struct TextConfig {
     pub mtp_num_hidden_layers: usize,
     #[serde(default, alias = "dtype")]
     pub torch_dtype: Option<String>,
+    /// The element type the checkpoint keeps its gated delta rules' state matrices in
+    /// (`mamba_ssm_dtype`, `float32` in the released checkpoints); `None` where it states none.
+    #[serde(default, deserialize_with = "layers::nn::state_dtype")]
+    pub mamba_ssm_dtype: Option<DType>,
 }
 
 fn gated() -> bool {
@@ -146,9 +150,11 @@ impl TextConfig {
             .count()
     }
 
-    /// The gated delta networks' shape and numerics: SiLU-gated output norms, each value head's
-    /// matrix stored `[key_dim, value_dim]` for coalesced chunked prefill and tiled recurrence.
-    pub fn gated_delta(&self) -> GatedDeltaConfig {
+    /// The gated delta networks' shape and numerics over activations of `activations`: SiLU-gated
+    /// output norms, each value head's matrix stored `[key_dim, value_dim]` for coalesced chunked
+    /// prefill and tiled recurrence, in the type the checkpoint states (`mamba_ssm_dtype`), else
+    /// in the activations' type.
+    pub fn gated_delta(&self, activations: DType) -> GatedDeltaConfig {
         GatedDeltaConfig {
             key_heads: self.linear_num_key_heads,
             key_dim: self.linear_key_head_dim,
@@ -158,6 +164,7 @@ impl TextConfig {
             eps: self.rms_norm_eps,
             sigmoid_gate: false,
             axes: axes::KEY_VALUE,
+            state: self.mamba_ssm_dtype.unwrap_or(activations),
         }
     }
 
@@ -192,16 +199,18 @@ impl TextConfig {
         )
     }
 
-    /// The gated delta layers among `layers` on the rank `mesh` places: their config, their
-    /// count, and the tensor split each splits its heads over, from which the model declares
-    /// their overwritten context ([`GatedDeltaConfig::context`]).
+    /// The gated delta layers among `layers` on the rank `mesh` places, over activations of
+    /// `activations`: their config, their count, and the tensor split each splits its heads
+    /// over, from which the model declares their overwritten context
+    /// ([`GatedDeltaConfig::context`]).
     pub fn gated_delta_layers(
         &self,
         layers: Range<usize>,
         mesh: &DeviceMesh,
+        activations: DType,
     ) -> (GatedDeltaConfig, usize, Split) {
         (
-            self.gated_delta(),
+            self.gated_delta(activations),
             self.layers_of(layers, LayerType::LinearAttention),
             mesh.tensor,
         )

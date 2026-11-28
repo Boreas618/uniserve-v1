@@ -8,6 +8,7 @@ use evoserve::kernel::call;
 use evoserve::mesh::{DeviceMesh, Parallel, Split};
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result};
+use serde::{Deserialize, Deserializer};
 
 use super::layers::{Linear, Partial, RowLinear};
 use crate::quantization::Quantization;
@@ -24,6 +25,33 @@ pub struct GatedDeltaConfig {
     pub eps: f32,
     pub sigmoid_gate: bool,
     pub axes: usize,
+    /// The element type the context keeps the rule's state matrices in. The rule accumulates in
+    /// FP32 registers either way; a 16-bit type rounds the state between steps (and between the
+    /// tokens of a verification, so it matches single-token decoding), F32 keeps it whole.
+    pub state: DType,
+}
+
+/// Reads a checkpoint configuration's `mamba_ssm_dtype`: the element type the checkpoint keeps
+/// its gated delta rules' state matrices in, by its PyTorch name (`float32`, `bfloat16` or
+/// `float16`). A model whose checkpoint states none keeps them in its activations' type, as vLLM
+/// does for such a checkpoint (its `mamba_ssm_cache_dtype` `auto`).
+///
+/// For `#[serde(default, deserialize_with = "layers::nn::state_dtype")]` on an
+/// `Option<DType>` field; any other name is refused when the configuration is read.
+pub fn state_dtype<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<DType>, D::Error> {
+    let Some(name) = Option::<String>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    match name.as_str() {
+        "float32" => Ok(Some(DType::F32)),
+        "bfloat16" => Ok(Some(DType::Bf16)),
+        "float16" => Ok(Some(DType::F16)),
+        other => Err(serde::de::Error::custom(format!(
+            "`mamba_ssm_dtype` {other:?}: float32, bfloat16 or float16 expected"
+        ))),
+    }
 }
 
 impl GatedDeltaConfig {
@@ -48,10 +76,10 @@ impl GatedDeltaConfig {
 
     /// The overwritten context of `layers` such networks of a rank of the tensor split
     /// `tensor`: each layer keeps a request's convolution window, the last `width − 1` inputs of
-    /// its channels in `dtype`, and its rule's state matrices in `dtype` (matching the activation
-    /// precision in HBM while the rule accumulates in FP32 registers), in the order
-    /// [`Self::axes`] states. The window is split over the group by its channels
-    /// ([`Self::channel_slices`]), the matrices by their value heads, as the rank computes them.
+    /// its channels in the activations' type `dtype`, and its rule's state matrices in
+    /// [`Self::state`], in the order [`Self::axes`] states. The window is split over the group
+    /// by its channels ([`Self::channel_slices`]), the matrices by their value heads, as the rank
+    /// computes them.
     pub fn context(&self, layers: usize, tensor: Split, dtype: DType) -> Context {
         let parts = tensor.parts.max(1) as usize;
         let heads = Slice::of(tensor, self.value_heads);
@@ -65,7 +93,7 @@ impl GatedDeltaConfig {
             layers,
             &[
                 (WINDOW, dtype, &[self.width - 1, self.channels(parts)]),
-                (MATRICES, dtype, &matrices),
+                (MATRICES, self.state, &matrices),
             ],
         )
         .shard(WINDOW, 1, &self.channel_slices(tensor))
