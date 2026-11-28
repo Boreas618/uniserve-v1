@@ -19,7 +19,7 @@ use tensor::{DType, Device, Tensor};
 
 use storage::runtime::GroupId;
 
-use super::{FirstUses, Graphs, Prepared, Probed};
+use super::{FirstUses, Graphs, Prepared, Probed, spread};
 use crate::error::{Error, Result};
 use crate::memory::tables::BlockTables;
 use crate::runner::buckets::Bucket;
@@ -1218,4 +1218,31 @@ fn the_projected_instantiation_scales_the_probe_by_kernel_nodes() {
     };
     assert_eq!(large.projected(4), u64::MAX / 2);
     assert_eq!(large.projected(8), u64::MAX - 1);
+}
+
+/// A probe's order spreads every prefix evenly over the graphs sorted by size: a prefix of a
+/// power of two's length takes one position from each equal share of the positions, and the
+/// order holds every position once.
+#[test]
+fn a_probe_takes_its_graphs_spread_evenly_over_their_sizes() {
+    assert_eq!(spread(0), Vec::<usize>::new());
+    assert_eq!(spread(1), [0]);
+    assert_eq!(spread(8), [0, 4, 2, 6, 1, 5, 3, 7]);
+    assert_eq!(spread(5), [0, 4, 2, 1, 3]);
+
+    let count = 1000;
+    let order = spread(count);
+    let mut sorted = order.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, (0..count).collect::<Vec<_>>());
+    for length in [2, 4, 8, 16] {
+        let share = 1024 / length;
+        let mut shares: Vec<usize> = order[..length].iter().map(|&p| p / share).collect();
+        shares.sort_unstable();
+        assert_eq!(
+            shares,
+            (0..length).collect::<Vec<_>>(),
+            "prefix of {length}"
+        );
+    }
 }
