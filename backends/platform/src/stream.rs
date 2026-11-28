@@ -1,6 +1,6 @@
 //! Streams, capture status and host functions.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::device::DevicePtr;
@@ -381,11 +381,15 @@ impl Stream {
     /// Blocks the calling thread until all work queued on the stream completes.
     pub fn synchronize(&self) -> Result<()> {
         let driver = driver()?;
-        // SAFETY: self is a live stream.
+        // The memory trace states the wait as a point behind everything queued, observed.
+        let point = crate::trace::record(self.raw());
         driver.check(
+            // SAFETY: self is a live stream.
             unsafe { (driver.stream_synchronize)(self.raw) },
             "cuStreamSynchronize",
-        )
+        )?;
+        crate::trace::observe(point);
+        Ok(())
     }
 
     /// Orders later work on this stream after the event's most recent record.
@@ -404,11 +408,16 @@ impl Stream {
         };
 
         let driver = driver()?;
-        // SAFETY: both handles are live; the event Arc is held for the call.
         driver.check(
+            // SAFETY: both handles are live; the event Arc is held for the call.
             unsafe { (driver.stream_wait_event)(self.raw, handle.raw(), flags) },
             "cuStreamWaitEvent",
-        )
+        )?;
+        // A wait captured into a graph orders the graph's nodes, not this stream.
+        if crate::trace::enabled() && self.capture_status()? == CaptureStatus::None {
+            crate::trace::wait(self.raw(), event.point.load(Ordering::Acquire));
+        }
+        Ok(())
     }
 
     /// Writes `value` into the 32-bit flag at `address` in stream order
@@ -573,6 +582,9 @@ pub struct Event {
     current: Mutex<Option<Arc<EventHandle>>>,
     /// Records announced and not yet made.
     queued: AtomicUsize,
+    /// The memory trace's number of the most recent record's point (0 for none, and in an
+    /// untraced process): what a wait or an observation of this event names.
+    point: AtomicU64,
 }
 
 impl Event {
@@ -581,6 +593,7 @@ impl Event {
             flags,
             current: Mutex::new(None),
             queued: AtomicUsize::new(0),
+            point: AtomicU64::new(0),
         }
     }
 
@@ -649,11 +662,18 @@ impl Event {
             }
         };
 
-        // SAFETY: both the event and the stream are live and share a context.
         driver.check(
+            // SAFETY: both the event and the stream are live and share a context.
             unsafe { (driver.event_record_with_flags)(handle.raw, stream.handle(), record_flags) },
             "cuEventRecordWithFlags",
-        )
+        )?;
+        // A record under capture is a node of the graph, not a point of the stream; the lock
+        // on `current` orders this point against any other record of the event.
+        if crate::trace::enabled() && stream.capture_status()? == CaptureStatus::None {
+            self.point
+                .store(crate::trace::record(stream.raw()), Ordering::Release);
+        }
+        Ok(())
     }
 
     /// Whether all work captured by the most recent record has completed.
@@ -663,6 +683,8 @@ impl Event {
         if self.queued.load(Ordering::Acquire) > 0 {
             return Ok(false);
         }
+        // The point read before the query: a later record is observed by a later query.
+        let point = self.point.load(Ordering::Acquire);
         let Some(handle) = self.current() else {
             return Ok(true);
         };
@@ -673,20 +695,25 @@ impl Event {
             return Ok(false);
         }
         driver.check(status, "cuEventQuery")?;
+        crate::trace::observe(point);
         Ok(true)
     }
 
     /// Blocks the calling thread until the most recent record completes.
     pub fn synchronize(&self) -> Result<()> {
+        // The point read before the wait: a later record is observed by a later wait.
+        let point = self.point.load(Ordering::Acquire);
         let Some(handle) = self.current() else {
             return Ok(());
         };
         let driver = driver()?;
-        // SAFETY: the handle is live while the Arc is held.
         driver.check(
+            // SAFETY: the handle is live while the Arc is held.
             unsafe { (driver.event_synchronize)(handle.raw) },
             "cuEventSynchronize",
-        )
+        )?;
+        crate::trace::observe(point);
+        Ok(())
     }
 
     /// Milliseconds between this event's and `end`'s most recent records.

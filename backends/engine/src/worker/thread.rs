@@ -362,6 +362,13 @@ impl Thread {
             self.launch(sequence);
         }
 
+        // The device work this turn issues belongs to the job's number, in the memory trace.
+        let _traced = sequence.map(|sequence| {
+            platform::trace::batch(
+                super::sequences::trace_rank(self.sequences.group(), self.rank),
+                sequence,
+            )
+        });
         let turn = self.perform(job, queued);
         if turn.is_err() {
             // A failure may be the first symptom of a sticky error.

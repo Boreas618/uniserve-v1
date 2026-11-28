@@ -825,6 +825,12 @@ impl KvCacheMemory {
             return Ok(None);
         };
 
+        // The memory trace states each move as a read of its source and a write of its target
+        // on the batch's stream.
+        for (from, to) in moves {
+            platform::trace::issue(stream.raw(), traced(from), false, true, 0);
+            platform::trace::issue(stream.raw(), traced(to), true, true, 0);
+        }
         let mut batch = CopyBatch::new(SourceOrder::Stream);
         for (from, to) in moves {
             batch.push(
@@ -917,6 +923,10 @@ impl KvCacheMemory {
             return Ok(());
         };
 
+        for (source, target) in &pairs {
+            platform::trace::issue(stream.raw(), traced(source), false, false, 0);
+            platform::trace::issue(stream.raw(), traced(target), true, false, 0);
+        }
         let mut batch = CopyBatch::new(SourceOrder::Stream);
         for (source, target) in pairs {
             batch.push(
@@ -1042,6 +1052,12 @@ impl KvCacheMemory {
             }
             if !any {
                 continue;
+            }
+            for (from, to) in copies {
+                if (from.arena == arena && to.arena == arena) == inside {
+                    platform::trace::issue(on.raw(), traced(from), false, false, 0);
+                    platform::trace::issue(on.raw(), traced(to), true, false, 0);
+                }
             }
             let copied = Event::new(EventFlags::default());
             let result = (|| -> Result<()> {
@@ -1240,6 +1256,14 @@ fn per_page(
             })
         })
         .collect()
+}
+
+/// The memory trace's name of `page`: its memory and its first byte.
+fn traced(page: &Page) -> platform::trace::Range {
+    platform::trace::Range::Page {
+        arena: page.arena,
+        offset: page.offset,
+    }
 }
 
 #[cfg(test)]

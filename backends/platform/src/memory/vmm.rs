@@ -986,6 +986,7 @@ impl SegmentedMapping {
             }
             self.segments[index].2 = Some(Arc::new(handle));
             self.segments[index].3 = protection;
+            crate::trace::map(crate::trace::Range::Address(address));
             mapped.push((offset, bytes));
         }
         // Release any handles that were already imported in parallel past a failing segment.
@@ -1132,6 +1133,10 @@ impl SegmentedMapping {
                 // SAFETY: the segment was mapped by this mapping.
                 let unmapped =
                     driver.check(unsafe { (driver.mem_unmap)(address, bytes) }, "cuMemUnmap");
+                if unmapped.is_ok() {
+                    crate::trace::release(crate::trace::Range::Address(address));
+                    crate::trace::unmap(crate::trace::Range::Address(address));
+                }
                 result = result.and(unmapped);
                 if let Some(raw) = Arc::into_inner(handle) {
                     // SAFETY: this was the last segment referencing the imported handle.
@@ -1231,6 +1236,7 @@ impl SegmentedMapping {
             return Err(error);
         }
         self.segments[index].2 = Some(Arc::new(handle));
+        crate::trace::map(crate::trace::Range::Address(address));
         self.grant(offset, bytes, self.segments[index].3)
     }
 

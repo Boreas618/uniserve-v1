@@ -204,6 +204,7 @@ impl Allocator {
     pub fn allocate(&mut self, pool: PoolKind, bytes: usize) -> Result<Buffer> {
         let allocator = self.pool(pool)?;
         let (address, block) = allocator.allocate_block(bytes)?;
+        crate::trace::map(crate::trace::Range::Address(address));
         Ok(Buffer {
             block,
             address,
@@ -217,6 +218,9 @@ impl Allocator {
     pub fn free(&mut self, buffer: Buffer) {
         if let Some(allocator) = self.pools[buffer.pool.index()].as_mut() {
             allocator.free(buffer.address);
+            // The block stays mapped for the pool's next holder, which the trace states as a
+            // new mapping of the address once it is given out again.
+            crate::trace::release(crate::trace::Range::Address(buffer.address));
         }
     }
 
@@ -240,6 +244,9 @@ impl Allocator {
         let device = self.device.id();
         let allocator = self.pool(pool)?;
         let given = allocator.allocate_parts(bytes, parts)?;
+        for (address, _) in &given {
+            crate::trace::map(crate::trace::Range::Address(*address));
+        }
 
         Ok(given
             .into_iter()
@@ -271,7 +278,11 @@ impl Allocator {
                 self.device.id()
             )));
         }
-        self.pool(buffer.pool())?.release(buffer.address())
+        let address = buffer.address();
+        self.pool(buffer.pool())?.release(address)?;
+        crate::trace::release(crate::trace::Range::Address(address));
+        crate::trace::unmap(crate::trace::Range::Address(address));
+        Ok(())
     }
 
     /// Changes what the pool's device and its peers may do with `buffer`'s

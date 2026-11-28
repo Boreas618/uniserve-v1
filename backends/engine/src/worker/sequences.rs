@@ -79,7 +79,11 @@ impl Sequences {
         let Some(ended) = self.ended.get(rank) else {
             return;
         };
-        ended.fetch_max(sequence, Ordering::AcqRel);
+        let before = ended.fetch_max(sequence, Ordering::AcqRel);
+        if sequence > before {
+            // The memory trace states the report before the word it may raise is stored.
+            platform::trace::report(trace_rank(self.group, rank), sequence);
+        }
 
         let mut registers = lock(&self.registers);
         let completed = self.completed();
@@ -93,6 +97,15 @@ impl Sequences {
             // A buffer pool asleep with requests waiting for this stamp wakes.
             pair.notify_registers();
         }
+    }
+}
+
+/// The name of `rank` of `group` in the memory trace, which the uses it issues carry
+/// (`platform::trace::batch`).
+pub(crate) fn trace_rank(group: GroupId, rank: usize) -> platform::trace::Rank {
+    platform::trace::Rank {
+        group: u32::from(group.0),
+        rank: u32::try_from(rank).unwrap_or(u32::MAX),
     }
 }
 

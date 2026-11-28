@@ -24,6 +24,8 @@
 pub mod buffer_pool;
 mod child;
 pub mod command;
+#[cfg(feature = "verification")]
+pub mod device_trace;
 mod directory;
 mod dlopen;
 mod error;
