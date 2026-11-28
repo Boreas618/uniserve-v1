@@ -13,8 +13,9 @@
 (* storages, the engines' buffer pool sessions opened under the claim, the *)
 (* processes and heads the server forgets, the Transfer Server's tasks     *)
 (* with their priorities, cancellations and deadlines, the Transfer        *)
-(* Server's loss, and the restart in place that hands everything to a      *)
-(* successor.                                                              *)
+(* Server's loss, storages a worker derives from tensors its epoch retains *)
+(* by a Transfer Server task, and the restart in place that hands          *)
+(* everything to a successor.                                              *)
 (*                                                                         *)
 (* The server's state is what `DeviceStorage` holds: `dep` its             *)
 (* deployments, `ten` its tensors, `sto` its storages, `shot` its          *)
@@ -66,7 +67,8 @@ CONSTANTS
     MaxTsStarts,  \* the Transfer Server processes the server starts (a bound)
     Env,          \* the environment's optional behaviours a configuration searches: a fence
                   \* that fails ("fail"), an allocation freed before it is put ("unallocate"),
-                  \* the server forgetting a process ("prune")
+                  \* the server forgetting a process ("prune"), a worker deriving a storage
+                  \* ("derive")
     Hazards       \* the hazards switched on
 
 None == "none"
@@ -83,8 +85,12 @@ NoTensor == [on |-> FALSE, acc |-> "ro", ret |-> {}, pub |-> <<None, 0>>, writer
 NoStorage == [on |-> FALSE, size |-> 0, loc |-> None, dep |-> None, st |-> "none", holder |-> None,
               origin |-> None]
 NoSession == [on |-> FALSE, opener |-> None, closing |-> FALSE, c |-> 0]
+(* A task's `dst` is its derivation: "none" for a task that copies between *)
+(* retained tensors, "copying" while it fills the storage `dsto` that the  *)
+(* key `dkey` is derived into, then "published" or "failed".               *)
 NoTask == [st |-> "free", owner |-> None, prio |-> 0, regions |-> {}, cancel |-> FALSE,
-           deadline |-> FALSE, left |-> 0, inflight |-> FALSE, reaped |-> FALSE]
+           deadline |-> FALSE, left |-> 0, inflight |-> FALSE, reaped |-> FALSE,
+           dkey |-> None, dsto |-> 0, dst |-> "none"]
 
 (***************************************************************************)
 (* Hazards. The first eight are the code as it was built; the model found  *)
@@ -127,6 +133,8 @@ StatedAdmission == H("StatedAdmission")
 ForeignMerge == H("ForeignMerge")
 \* A session opens without the deployment's current claim, of an epoch it may not hold.
 UnclaimedSession == H("UnclaimedSession")
+\* A derived tensor is put at its derivation's submission, before its copies landed.
+EarlyPublish == H("EarlyPublish")
 
 VARIABLES
     dep,     \* [Deployments -> [claim, head, epochs, pub, disc, named]]
@@ -483,9 +491,11 @@ Allocated(s, observed) ==
     /\ UNCHANGED <<dep, hconn, proc, shot, ten, limits, res, lost, wonly, sess, ts, task, rs>>
 
 (* A pending allocation is freed: its allocator failed, its holder left, a *)
-(* quota refused its observed size, or its move failed.                     *)
+(* quota refused its observed size, or its move failed. A derivation's     *)
+(* storage is freed by its end alone (`DeriveEnd`).                         *)
 Unallocate(s) ==
     /\ sto[s].on /\ Pending(s)
+    /\ sto[s].holder # "derive"
     /\ sto' = [sto EXCEPT ![s] = NoStorage]
     /\ UNCHANGED <<dep, hconn, proc, shot, ten, limits, res, lost, wonly, sess, ts, task, rs>>
 
@@ -873,7 +883,7 @@ Submit(c, t, srcs, dsts, prio, dl) ==
     /\ \A id \in dsts : ten[id].acc = "x"
     /\ task' = [task EXCEPT ![t] = [st |-> "run", owner |-> c, prio |-> prio, regions |-> srcs \cup dsts,
                                     cancel |-> FALSE, deadline |-> dl, left |-> Chunks, inflight |-> FALSE,
-                                    reaped |-> FALSE]]
+                                    reaped |-> FALSE, dkey |-> None, dsto |-> 0, dst |-> "none"]]
     /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, sess, ts, rs>>
 
 (* `cancel` of t by a client of its owner's deployment, and a deadline that *)
@@ -922,6 +932,85 @@ TsReport(t) ==
     /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, sess, ts, rs>>
 
 (***************************************************************************)
+(* Derived storage: a worker has the server create a storage for a         *)
+(* read-only key at a location and fill it by a Transfer Server task from  *)
+(* tensors its epoch retains (a weight resharded from another epoch's      *)
+(* copies). The key is put, read-only, with the worker's retainer, only    *)
+(* when the task copied every chunk; a task that ended otherwise, a        *)
+(* worker that left or lost its claim, or a source its epoch stopped       *)
+(* retaining frees the storage and publishes nothing.                      *)
+(***************************************************************************)
+(* `derive`: p's task t fills storage s, `bytes` long at l, counted on the  *)
+(* quota at once, from the read-only tensors `srcs` p's scope and epoch     *)
+(* retains (a get before), for the read-only key k, which no copy at l      *)
+(* holds yet; refused past the quota.                                       *)
+Derive(p, t, k, l, s, bytes, srcs, prio) ==
+    LET d == Dep(p)
+        id == <<k, l>>
+    IN
+    /\ Connected(p) /\ Held(p)
+    /\ ts.conn
+    /\ task[t].st = "free"
+    /\ KeyAccess[k] = "ro"
+    /\ ~Exists(id)
+    /\ ~sto[s].on
+    /\ srcs # {}
+    /\ \A src \in srcs : Exists(src) /\ ten[src].acc = "ro" /\ Retainer(p) \in ten[src].ret
+    /\ Admits(d, l, bytes, 0)
+    /\ task' = [task EXCEPT ![t] = [st |-> "run", owner |-> p, prio |-> prio, regions |-> srcs,
+                                    cancel |-> FALSE, deadline |-> FALSE, left |-> Chunks, inflight |-> FALSE,
+                                    reaped |-> FALSE, dkey |-> k, dsto |-> s, dst |-> "copying"]]
+    /\ IF EarlyPublish
+       \* The hazard: the key is readable while the task copies.
+       THEN /\ sto' = [sto EXCEPT ![s] = [on |-> TRUE, size |-> bytes, loc |-> l, dep |-> d, st |-> "retained",
+                                          holder |-> None, origin |-> None]]
+            /\ ten' = [ten EXCEPT ![id] = [on |-> TRUE, acc |-> "ro", ret |-> {Retainer(p)}, pub |-> <<d, proc[p].e>>,
+                                           writer |-> None, standby |-> {}, sto |-> s, wrote |-> {},
+                                           off |-> 0, len |-> bytes]]
+       ELSE /\ sto' = [sto EXCEPT ![s] = [on |-> TRUE, size |-> bytes, loc |-> l, dep |-> d, st |-> "allocating",
+                                          holder |-> "derive", origin |-> None]]
+            /\ UNCHANGED ten
+    /\ UNCHANGED <<dep, hconn, proc, shot, limits, res, lost, wonly, sess, ts, rs>>
+
+(* Whether derivation t publishes when it ends, its storage `observed`      *)
+(* bytes long: its task copied every chunk and was not cancelled, its       *)
+(* worker still reaches its deployment's tensors and its epoch still        *)
+(* retains every source, the key has no copy at the location, and the quota *)
+(* admits the observed size.                                                *)
+DeriveOK(t, observed) ==
+    LET p == task[t].owner
+        s == task[t].dsto
+    IN
+    /\ task[t].st = "done" /\ task[t].left = 0 /\ ~task[t].cancel
+    /\ Connected(p) /\ Held(p)
+    /\ \A src \in task[t].regions : Exists(src) /\ Retainer(p) \in ten[src].ret
+    /\ ~Exists(<<task[t].dkey, sto[s].loc>>)
+    /\ Admits(sto[s].dep, sto[s].loc, observed, sto[s].size)
+
+(* Derivation t ends once its task ended (or a restart in place orphaned   *)
+(* it): its key is put, read-only, in its storage at the observed size     *)
+(* with its worker's retainer, or its storage is freed.                    *)
+DeriveEnd(t, observed) ==
+    LET p == task[t].owner
+        s == task[t].dsto
+        id == <<task[t].dkey, sto[s].loc>>
+        ok == DeriveOK(t, observed)
+    IN
+    /\ task[t].dst = "copying"
+    /\ task[t].st \in {"done", "orphan"}
+    /\ sto[s].size <= observed
+    /\ ten' = IF ok
+              THEN [ten EXCEPT ![id] = [on |-> TRUE, acc |-> "ro", ret |-> {Retainer(p)},
+                                       pub |-> <<Dep(p), proc[p].e>>, writer |-> None, standby |-> {},
+                                       sto |-> s, wrote |-> {}, off |-> 0, len |-> sto[s].size]]
+              ELSE ten
+    /\ sto' = IF ok
+              THEN [sto EXCEPT ![s] = [@ EXCEPT !.size = observed, !.st = "retained", !.holder = None]]
+              ELSE [sto EXCEPT ![s] = NoStorage]
+    /\ task' = [task EXCEPT ![t].dst = IF ok THEN "published" ELSE "failed", ![t].dsto = 0]
+    /\ UNCHANGED <<dep, hconn, proc, shot, limits, res, lost, wonly, sess, ts, rs>>
+
+(***************************************************************************)
 (* Restart in place.                                                       *)
 (***************************************************************************)
 BeginRestart ==
@@ -940,11 +1029,13 @@ GiveUp ==
     /\ rs' = [rs EXCEPT !.st = "none", !.n = @ + 1]
     /\ UNCHANGED <<dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, sess, ts, task>>
 
-(* Nothing in flight: no shoot-down runs and the Transfer Server runs no    *)
-(* task.                                                                    *)
+(* Nothing in flight: no shoot-down runs, the Transfer Server runs no task *)
+(* and no derivation waits for its end (its key and sources are the        *)
+(* server's alone, which no image carries).                                 *)
 Quiet ==
     /\ \A p \in Procs : shot[p] # "killing"
     /\ BusyHandover \/ \A t \in Tasks : task[t].st \in {"free", "done"}
+    /\ \A t \in Tasks : task[t].dst # "copying"
 
 (* The handover: the server stops its Transfer Server and passes            *)
 (* everything else to its successor (`DeviceStorage::image`, `restore`),    *)
@@ -963,9 +1054,10 @@ Handover ==
 (***************************************************************************)
 (* The specification. The configurations take one storage per allocation, *)
 (* the first free number, puts of the keys of a set into one allocation    *)
-(* (each at its `KeyOffset`, one byte long), moves of one storage, and one *)
-(* item per reservation; the trace checker (`StorageTrace`) takes each     *)
-(* action with the arguments the server recorded.                          *)
+(* (each at its `KeyOffset`, one byte long), moves of one storage,         *)
+(* derivations from one source, and one item per reservation; the trace   *)
+(* checker (`StorageTrace`) takes each action with the arguments the       *)
+(* server recorded.                                                         *)
 (***************************************************************************)
 FreeStorage == CHOOSE s \in Storages : ~sto[s].on
 
@@ -1001,6 +1093,8 @@ Next ==
         \/ \E t \in Tasks :
               \/ Cancel(p, t)
               \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
+              \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities :
+                    (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, {src}, prio)
     \* An allocator makes an allocation at least the size asked.
     \/ \E s \in Storages :
           \/ "unallocate" \in Env /\ Unallocate(s)
@@ -1010,6 +1104,7 @@ Next ==
     \/ TsStart \/ TsDie \/ TsClose \/ TsReap \/ TsSettle
     \/ \E g \in Gpus, i \in Items, b \in Bytes \cup {0} : TsReserve(g, {<<i, b>>})
     \/ \E t \in Tasks : StartChunk(t) \/ EndChunk(t) \/ TsReport(t) \/ Expire(t)
+    \/ \E t \in Tasks, b \in Sizes : DeriveEnd(t, b)
     \/ BeginRestart \/ Agree \/ GiveUp \/ Handover
 
 Spec == Init /\ [][Next]_vars
