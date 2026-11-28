@@ -42,7 +42,7 @@ enum Message {
 static DISCARDING: AtomicBool = AtomicBool::new(false);
 
 /// Whether the process is discarding deferred CUDA releases for exit.
-pub(crate) fn discarding() -> bool {
+pub fn discarding() -> bool {
     DISCARDING.load(Ordering::Acquire)
 }
 

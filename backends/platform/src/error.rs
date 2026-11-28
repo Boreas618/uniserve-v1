@@ -13,6 +13,16 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// behind `Arc` for that reason.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum Error {
+    /// An owner's release of memory that a lease of it still holds ([`crate::Lender`]): a graph
+    /// captured over it, or a tensor or operand over it, still exists. The memory stays mapped.
+    #[error("{what} is still held by {leases} leases and stays mapped")]
+    Leased {
+        /// What the release would have freed.
+        what: &'static str,
+        /// The leases held when it was asked.
+        leases: usize,
+    },
+
     /// A shared library could not be opened (for example, no NVIDIA driver).
     #[error("cannot load {library}: {source}")]
     Load {

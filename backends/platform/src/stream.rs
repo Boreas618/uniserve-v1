@@ -788,3 +788,67 @@ impl Device {
         Stream::new(self.id)
     }
 }
+
+/// One position of one stream: an event created for it and recorded once, behind everything
+/// queued on the stream when it was made. It covers exactly that work: unlike an [`Event`], which
+/// a later record moves, a point never names other work than the work it was recorded behind.
+///
+/// The host learns that the device passed it only by observing it ([`Point::wait`],
+/// [`Point::poll`]), which alone make an [`Observed`].
+pub struct Point {
+    event: Event,
+}
+
+impl std::fmt::Debug for Point {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Point").finish_non_exhaustive()
+    }
+}
+
+/// The host's observation that the device passed a [`Point`]: every use queued on its stream
+/// before the point ended. Only a point's [`Point::wait`] or [`Point::poll`] makes one.
+#[derive(Debug)]
+pub struct Observed(Point);
+
+impl Observed {
+    /// The point observed.
+    pub fn point(&self) -> &Point {
+        &self.0
+    }
+}
+
+impl Point {
+    /// A point recorded on `stream` behind the work queued on it so far.
+    ///
+    /// # Errors
+    ///
+    /// The driver's refusal to create or record the event, such as on a stream whose context
+    /// faulted.
+    pub fn record(stream: &Stream) -> Result<Self> {
+        let event = Event::new(EventFlags::default());
+        event.record(stream)?;
+        Ok(Self { event })
+    }
+
+    /// Blocks until the device passed the point, and returns the observation.
+    ///
+    /// # Errors
+    ///
+    /// A device fault, which the driver reports for the work the point covers.
+    pub fn wait(self) -> Result<Observed> {
+        self.event.synchronize()?;
+        Ok(Observed(self))
+    }
+
+    /// The observation when the device passed the point; the point again when it has not.
+    ///
+    /// # Errors
+    ///
+    /// A device fault, which the driver reports for the work the point covers.
+    pub fn poll(self) -> Result<std::result::Result<Observed, Self>> {
+        match self.event.query()? {
+            true => Ok(Ok(Observed(self))),
+            false => Ok(Err(self)),
+        }
+    }
+}

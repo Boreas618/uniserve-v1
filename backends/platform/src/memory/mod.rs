@@ -3,5 +3,6 @@
 pub(crate) mod allocation;
 pub(crate) mod allocator;
 pub(crate) mod copy;
+pub(crate) mod lease;
 pub(crate) mod pool;
 pub(crate) mod vmm;
