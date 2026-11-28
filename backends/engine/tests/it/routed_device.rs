@@ -1,5 +1,6 @@
 //! The routed experts' products of the built-in kernel package (`fused_moe`) on a device,
-//! against the operator's formula computed on the host in FP32 over the same BF16 operands.
+//! against the operator's formula computed on the host in FP32 over the same BF16 or FP16
+//! operands.
 //!
 //! The kernel is the package's (`packages/kernels/builtin-kernels/src/moe.rs`), reached the way
 //! the base reaches a package kernel (`ops::Packages`): a profile run names its modules, which
@@ -12,10 +13,14 @@
 //! - a decode step's own rows with fewer routes than held experts (the per-route products),
 //!   whose rows past the step's live count are left to padding.
 //!
-//! The bound is the products' own rounding: the gated rows are rounded once to BF16 between the
-//! two products and the output once, each a relative error of at most 2^-9, and every sum is
-//! FP32. Two such roundings of terms of either sign bound an element's error by 2% of the
-//! largest reference value plus 1e-3.
+//! Each runs over BF16 and over FP16 stacks and activations; FP16 takes the per-route products
+//! at every step.
+//!
+//! The bound is the products' own rounding: the gated rows are rounded once to the element type
+//! between the two products and the output once, each a relative error of at most its unit
+//! roundoff (2^-9 for BF16, 2^-11 for FP16), and every sum is FP32. Two such roundings of terms
+//! of either sign bound an element's error by 2% of the largest reference value plus 1e-3 for
+//! BF16, and by a quarter of that share for FP16.
 //!
 //! The cases need GPU 0 and compile their modules through the tree's compile environment; their
 //! tensors take a few megabytes. Run them on a GPU host:
@@ -78,24 +83,34 @@ impl Draw {
     }
 }
 
-/// `values` rounded to BF16, as FP32, and their BF16 bytes.
-fn bf16(values: &[f32]) -> (Vec<f32>, Vec<u8>) {
+/// `values` rounded to the 16-bit `dtype` (BF16 or FP16), as FP32, and their bytes.
+fn rounded(values: &[f32], dtype: DType) -> (Vec<f32>, Vec<u8>) {
     let tensor = Tensor::from_vec(values.to_vec(), values.len(), &Device::Cpu)
         .unwrap()
-        .to_dtype(DType::BF16)
+        .to_dtype(dtype)
         .unwrap();
     let mut bytes = Vec::new();
     tensor.write_bytes(&mut bytes).unwrap();
-    let rounded = bytes
+    (widened(&bytes, dtype), bytes)
+}
+
+/// The FP32 values of the 16-bit `dtype` elements in `bytes`.
+fn widened(bytes: &[u8], dtype: DType) -> Vec<f32> {
+    bytes
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|half| f32::from_bits(u32::from(u16::from_le_bytes(*half)) << 16))
-        .collect();
-    (rounded, bytes)
+        .map(|element| {
+            let bits = u16::from_le_bytes(*element);
+            match dtype {
+                DType::F16 => half::f16::from_bits(bits).to_f32(),
+                _ => f32::from_bits(u32::from(bits) << 16),
+            }
+        })
+        .collect()
 }
 
-/// The BF16 bytes of `matrices` row-major `[rows, columns]` matrices in trtllm-gen's
+/// The 16-bit bytes of `matrices` row-major `[rows, columns]` matrices in trtllm-gen's
 /// `BlockMajorK` arrangement (`Layout::new(Rows::Shuffled { gated }, Tiles::BlockMajorK)`).
 fn block_major_k(
     bytes: &[u8],
@@ -152,7 +167,7 @@ fn bytes_of<T: Copy>(values: &[T], encode: impl Fn(T) -> [u8; 4]) -> Vec<u8> {
 /// The held experts' stacks and one call of the products over them.
 struct Block {
     /// `[held, 2 · width, hidden]` up rows then gate rows of each held expert, as FP32 values of
-    /// their BF16 rounding, row-major.
+    /// their rounding to the element type, row-major.
     up_gate: Vec<f32>,
     /// `[held, hidden, width]`, likewise.
     down: Vec<f32>,
@@ -162,7 +177,7 @@ struct Block {
 }
 
 impl Block {
-    fn new(first: usize, held: usize, draw: &mut Draw) -> (Self, Vec<u8>, Vec<u8>) {
+    fn new(first: usize, held: usize, dtype: DType, draw: &mut Draw) -> (Self, Vec<u8>, Vec<u8>) {
         let scale = 1.0 / (HIDDEN as f32).sqrt();
         let up_gate: Vec<f32> = (0..held * 2 * WIDTH * HIDDEN)
             .map(|_| draw.normal() * scale)
@@ -170,8 +185,8 @@ impl Block {
         let down: Vec<f32> = (0..held * HIDDEN * WIDTH)
             .map(|_| draw.normal() / (WIDTH as f32).sqrt())
             .collect();
-        let (up_gate, up_gate_bytes) = bf16(&up_gate);
-        let (down, down_bytes) = bf16(&down);
+        let (up_gate, up_gate_bytes) = rounded(&up_gate, dtype);
+        let (down, down_bytes) = rounded(&down, dtype);
         let up_gate_bytes = block_major_k(&up_gate_bytes, (held, 2 * WIDTH, HIDDEN), true);
         let down_bytes = block_major_k(&down_bytes, (held, HIDDEN, WIDTH), false);
         (
@@ -231,6 +246,8 @@ struct Call {
     _memory: Vec<std::sync::Arc<DeviceAllocation>>,
     rows: usize,
     first: usize,
+    /// The element type of the stacks, the activations and the output.
+    dtype: DType,
 }
 
 /// A runner of one eager forward: the call of `fused_moe` over [`Call`]'s tensors.
@@ -253,13 +270,17 @@ impl Forward for Products {
         let [hidden, up_gate, down, ids, weights, live] = &self.call.tensors[..] else {
             unreachable!("a call states six tensors");
         };
-        let out = ops::empty((self.call.rows, HIDDEN), DType::BF16)?;
+        let out = ops::empty((self.call.rows, HIDDEN), self.call.dtype)?;
 
         let operands = [hidden, up_gate, down, ids, weights, live, &out]
             .map(|tensor| ops::operand(tensor).unwrap());
         let [hidden, up_gate, down, ids, weights, live, written] = &operands;
+        let key = match self.call.dtype {
+            DType::F16 => "fused_moe/f16",
+            _ => "fused_moe/bf16",
+        };
         device::packages().launch(
-            "fused_moe/bf16",
+            key,
             &[
                 Argument::Read(hidden),
                 Argument::Read(up_gate),
@@ -287,8 +308,8 @@ impl Forward for Products {
     }
 }
 
-/// The BF16 bytes of the products of `rows` rows, read back from the device.
-fn read(stream: &Stream, tensor: &Tensor, rows: usize) -> Vec<f32> {
+/// The products of `rows` rows in the 16-bit `dtype`, read back from the device.
+fn read(stream: &Stream, tensor: &Tensor, rows: usize, dtype: DType) -> Vec<f32> {
     let operand = ops::operand(tensor).unwrap();
     let mut bytes = vec![0_u8; rows * HIDDEN * 2];
     // SAFETY: the source is the products' leading rows and the destination this vector, which
@@ -303,27 +324,23 @@ fn read(stream: &Stream, tensor: &Tensor, rows: usize) -> Vec<f32> {
         .unwrap();
     }
     stream.synchronize().unwrap();
-    bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|half| f32::from_bits(u32::from(u16::from_le_bytes(*half)) << 16))
-        .collect()
+    widened(&bytes, dtype)
 }
 
 /// Runs the products of `ids` and `weights` over `hidden`'s rows, `live` of them holding a token,
-/// with `block`'s stacks, and checks the live rows against the formula.
+/// with `block`'s stacks of the element type `dtype`, and checks the live rows against the
+/// formula.
 fn compare(
     (block, up_gate, down): (&Block, &[u8], &[u8]),
     (hidden, ids, weights): (&[f32], &[u32], &[f32]),
-    live: usize,
+    (live, dtype): (usize, DType),
     case: &str,
 ) -> TestResult {
     let rows = ids.len() / TOP;
-    let (hidden, hidden_bytes) = bf16(hidden);
-    let stack = |bytes: &[u8], dims: &[usize]| (bytes.to_vec(), dims.to_vec(), DType::BF16);
+    let (hidden, hidden_bytes) = rounded(hidden, dtype);
+    let stack = |bytes: &[u8], dims: &[usize]| (bytes.to_vec(), dims.to_vec(), dtype);
     let operands = [
-        (hidden_bytes, vec![rows, HIDDEN], DType::BF16),
+        (hidden_bytes, vec![rows, HIDDEN], dtype),
         stack(up_gate, &[block.held, 2 * WIDTH, HIDDEN]),
         stack(down, &[block.held, HIDDEN, WIDTH]),
         (bytes_of(ids, u32::to_le_bytes), vec![rows, TOP], DType::U32),
@@ -351,6 +368,7 @@ fn compare(
             _memory: Vec::new(),
             rows,
             first: block.first,
+            dtype,
         }),
         graphs: Graphs::meta(Arc::new(engine::modules::generation(0)), INPUTS),
     };
@@ -373,6 +391,7 @@ fn compare(
             _memory: memory,
             rows,
             first: block.first,
+            dtype,
         }),
         graphs: Graphs::new(
             stream.clone(),
@@ -391,7 +410,7 @@ fn compare(
     })?;
     let outputs = runner.graphs.eager(&runner, &bucket)?;
     runner.graphs.wait()?;
-    let got = read(&stream, &outputs[0], live);
+    let got = read(&stream, &outputs[0], live, dtype);
 
     let expected: Vec<f32> = (0..live)
         .flat_map(|row| {
@@ -405,7 +424,12 @@ fn compare(
     let peak = expected
         .iter()
         .fold(0.0_f32, |peak, value| peak.max(value.abs()));
-    let bound = 0.02 * peak + 1e-3;
+    // The share of the peak scales with the element type's unit roundoff (2^-9 for BF16).
+    let share = match dtype {
+        DType::F16 => 0.02 / 4.0,
+        _ => 0.02,
+    };
+    let bound = share * peak + 1e-3;
     for (at, (got, want)) in got.iter().zip(&expected).enumerate() {
         assert!(
             (got - want).abs() <= bound,
@@ -434,14 +458,12 @@ fn routes(rows: usize, draw: &mut Draw) -> (Vec<u32>, Vec<f32>) {
     (ids, weights)
 }
 
-#[test]
-#[ignore = "requires a GPU"]
-fn the_products_of_dispatched_rows_sum_the_held_experts_routes() -> TestResult {
-    // Two source ranks' blocks of sixteen rows; the first sent twelve, the second fourteen, and
-    // the rows after each count route to no slot. This rank holds slots 8..16.
+/// Two source ranks' blocks of sixteen rows; the first sent twelve, the second fourteen, and
+/// the rows after each count route to no slot. This rank holds slots 8..16.
+fn dispatched_rows(dtype: DType) -> TestResult {
     const BLOCK_ROWS: usize = 16;
     let mut draw = Draw::new(7);
-    let (block, up_gate, down) = Block::new(EXPERTS / 2, EXPERTS / 2, &mut draw);
+    let (block, up_gate, down) = Block::new(EXPERTS / 2, EXPERTS / 2, dtype, &mut draw);
 
     let rows = 2 * BLOCK_ROWS;
     let hidden: Vec<f32> = (0..rows * HIDDEN).map(|_| draw.normal()).collect();
@@ -455,18 +477,16 @@ fn the_products_of_dispatched_rows_sum_the_held_experts_routes() -> TestResult {
     compare(
         (&block, &up_gate, &down),
         (&hidden, &ids, &weights),
-        rows,
+        (rows, dtype),
         "dispatched rows",
     )
 }
 
-#[test]
-#[ignore = "requires a GPU"]
-fn the_products_of_a_decode_step_with_fewer_routes_than_experts_sum_each_route() -> TestResult {
-    // Three rows of four routes over the sixteen slots a rank holds whole, twelve routes for
-    // sixteen experts: the per-route products. Of the bucket's three rows the step holds two.
+/// Three rows of four routes over the sixteen slots a rank holds whole, twelve routes for
+/// sixteen experts: the per-route products. Of the bucket's three rows the step holds two.
+fn decode_rows(dtype: DType) -> TestResult {
     let mut draw = Draw::new(11);
-    let (block, up_gate, down) = Block::new(0, EXPERTS, &mut draw);
+    let (block, up_gate, down) = Block::new(0, EXPERTS, dtype, &mut draw);
 
     let rows = 3;
     let hidden: Vec<f32> = (0..rows * HIDDEN).map(|_| draw.normal()).collect();
@@ -474,7 +494,31 @@ fn the_products_of_a_decode_step_with_fewer_routes_than_experts_sum_each_route()
     compare(
         (&block, &up_gate, &down),
         (&hidden, &ids, &weights),
-        2,
+        (2, dtype),
         "decode rows",
     )
+}
+
+#[test]
+#[ignore = "requires a GPU"]
+fn the_products_of_dispatched_rows_sum_the_held_experts_routes() -> TestResult {
+    dispatched_rows(DType::BF16)
+}
+
+#[test]
+#[ignore = "requires a GPU"]
+fn the_products_of_a_decode_step_with_fewer_routes_than_experts_sum_each_route() -> TestResult {
+    decode_rows(DType::BF16)
+}
+
+#[test]
+#[ignore = "requires a GPU"]
+fn the_fp16_products_of_dispatched_rows_sum_the_held_experts_routes() -> TestResult {
+    dispatched_rows(DType::F16)
+}
+
+#[test]
+#[ignore = "requires a GPU"]
+fn the_fp16_products_of_a_decode_step_sum_each_route() -> TestResult {
+    decode_rows(DType::F16)
 }
