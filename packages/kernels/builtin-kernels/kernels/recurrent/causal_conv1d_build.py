@@ -94,5 +94,8 @@ def compile(request):
             signature=signature,
             shared=0,
             pdl=(kernel_name == "causal_conv1d_short"),
+            # The convolution weight, a model parameter no kernel of a step
+            # writes.
+            constant=("weight_ptr",) if "weight_ptr" in signature else (),
         ),
     )

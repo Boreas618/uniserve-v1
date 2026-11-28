@@ -23,6 +23,12 @@ def compile(request):
         request,
         unit,
         cuda.Kernel(
-            name=name, warps=8, signature=SIGNATURE, shared=0, pdl=True
+            name=name,
+            warps=8,
+            signature=SIGNATURE,
+            shared=0,
+            pdl=True,
+            # The RMSNorm gain, a model parameter no kernel of a step writes.
+            constant=("w",),
         ),
     )
