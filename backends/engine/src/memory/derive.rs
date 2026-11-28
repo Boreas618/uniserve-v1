@@ -179,6 +179,7 @@ pub(crate) fn derive(store: &WeightStore, loads: &[(WeightKey, bool, u64)]) -> R
             Ok(_) => {
                 outcome.derived += 1;
                 outcome.bytes += length;
+                store.note_derived(length);
                 client.record_retained([*record]);
             }
             Err(error) => {

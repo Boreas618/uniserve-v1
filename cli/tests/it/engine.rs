@@ -186,6 +186,19 @@ fn started(
     storage: &StorageServer,
     inherited: &[BorrowedFd<'_>],
 ) -> Daemon {
+    let claim_client = storage::ClaimClient::connect(&storage.socket, DEPLOYMENT).unwrap();
+    started_under(directory, launch, storage, inherited, claim_client)
+}
+
+/// [`started`] under the deployment's claim `claim_client` holds, as a daemon claims every epoch
+/// of its node over one connection: the claim of the engine's epoch is made over it.
+fn started_under(
+    directory: &Path,
+    launch: &EngineArgs,
+    storage: &StorageServer,
+    inherited: &[BorrowedFd<'_>],
+    mut claim_client: storage::ClaimClient,
+) -> Daemon {
     let requests_socket = Listener::bind(&launch.requests.parse().unwrap()).unwrap();
     let processes_socket = Listener::bind(&launch.processes.parse().unwrap()).unwrap();
     let launch_file = directory.join("launch.json");
@@ -285,8 +298,7 @@ fn started(
             rank: scope.rank,
         })
         .collect();
-    let mut claim_client =
-        storage::ClaimClient::connect(&storage.socket, &claim.deployment).unwrap();
+    assert_eq!(claim.deployment, DEPLOYMENT);
     let token = claim_client
         .claim(
             storage::Claimant::Engine(launch.engine),
@@ -1602,4 +1614,99 @@ fn the_two_host_reference_epoch_serves_and_shuts_down() {
         (testkit::layouts::ulysses8_reference_two_host, minimax_h3()),
         4,
     );
+}
+
+/// The launch of the Qwen3-MoE fixture's main process of epoch `epoch`, engine `epoch`, on GPUs
+/// `0..ranks` at tensor degree `ranks`, each rank's share of its GPU small enough that two epochs
+/// share GPU 0; its daemon's sockets are in `directory`.
+fn fixture_on_gpus(directory: &Path, epoch: u64, ranks: usize) -> EngineArgs {
+    let mut launch = testkit::serving::launch();
+    launch.epoch = epoch;
+    launch.engine = epoch;
+    launch.scheduler_node = true;
+    launch.requests = format!("unix:{}", directory.join("requests.sock").display());
+    launch.processes = format!("unix:{}", directory.join("processes.sock").display());
+    launch.devices = (0..ranks as u32).collect();
+    launch.engine_config.mem_fraction_static = 0.3;
+    let parallel = &mut launch.engine_config.parallel;
+    parallel.tensor_parallel_size = std::num::NonZeroUsize::new(ranks).unwrap();
+    parallel.worker_groups = vec![WorkerGroupConfig::placed(
+        &["localhost".to_owned()],
+        proto::config::DeviceKind::Cuda,
+        ranks,
+        2,
+        WorkerGroupConfig::single_block(proto::config::DEFAULT_BLOCK, ranks),
+    )];
+    launch
+}
+
+/// An engine of a later epoch at another tensor degree takes every weight from the copies the
+/// serving epoch retains on the host's GPUs: epoch 1 serves the Qwen3-MoE fixture at tensor
+/// degree 1 on GPU 0 and is committed; epoch 2 starts beside it at tensor degree 2 on GPUs 0
+/// and 1, and the metrics of its main process state, for each rank, that its load read nothing
+/// from the checkpoint and published nothing from reads, every byte derived on its GPU or mapped
+/// (`docs/architecture.md`, Copy manifests).
+#[test]
+#[ignore = "needs GPUs 0 and 1"]
+fn an_epoch_of_another_tensor_degree_reads_no_weight_from_the_checkpoint() {
+    let storage = StorageServer::with_transfer_server(transfer_program());
+    let serving = |requests: &mut Connection| {
+        until(requests, DEVICE_BOUND, |kind| match kind {
+            from_engine::Kind::State(state) if state.state == wire::EngineState::Serving as i32 => {
+                Some(())
+            }
+            _ => None,
+        });
+    };
+
+    let first_directory = tempfile::tempdir().unwrap();
+    let first_launch = fixture_on_gpus(first_directory.path(), 1, 1);
+    let Daemon {
+        engine: _first,
+        requests: mut first_requests,
+        processes: _first_processes,
+        _claim: mut claim_client,
+        token: _,
+    } = started(first_directory.path(), &first_launch, &storage, &[]);
+    serving(&mut first_requests);
+    // Committed, its weights are every later epoch's to read, as the daemon publishes the epoch
+    // an update commits.
+    claim_client.publish(vec![1]).unwrap();
+
+    let second_directory = tempfile::tempdir().unwrap();
+    let second_launch = fixture_on_gpus(second_directory.path(), 2, 2);
+    let Daemon {
+        engine: _second,
+        requests: mut second_requests,
+        processes: _second_processes,
+        _claim: _held,
+        token: _,
+    } = started_under(
+        second_directory.path(),
+        &second_launch,
+        &storage,
+        &[],
+        claim_client,
+    );
+    serving(&mut second_requests);
+
+    let loads = until(&mut second_requests, LONG, |kind| match kind {
+        from_engine::Kind::Metrics(metrics) if metrics.weights.len() == 2 => Some(metrics.weights),
+        _ => None,
+    });
+    for load in &loads {
+        assert_eq!(
+            (load.checkpoint_bytes, load.published),
+            (0, 0),
+            "rank {} on GPU {} read from the checkpoint",
+            load.rank,
+            load.device
+        );
+        assert!(
+            load.derived_bytes > 0,
+            "rank {} on GPU {} derived nothing",
+            load.rank,
+            load.device
+        );
+    }
 }

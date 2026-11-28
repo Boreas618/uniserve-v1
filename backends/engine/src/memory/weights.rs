@@ -243,6 +243,9 @@ struct State {
     published: usize,
     /// The bytes of the weights it published from its load's reads ([`WeightStore::publish`]).
     checkpoint_bytes: u64,
+    /// The bytes of the weights the Storage Server derived on its GPU for it from copies of
+    /// weights the host's GPUs retain ([`super::derive`]).
+    derived_bytes: u64,
     /// Of the weights published, how many were packed, and the allocations they share.
     packed: usize,
     packed_allocations: usize,
@@ -691,6 +694,18 @@ impl WeightStore {
     /// place or derived from another epoch's copies ([`super::derive`]).
     pub fn checkpoint_bytes(&self) -> u64 {
         lock(&self.state).checkpoint_bytes
+    }
+
+    /// The bytes of the weights the Storage Server derived on this rank's GPU for its loads from
+    /// copies of weights the host's GPUs retain ([`super::derive`]), which no checkpoint read
+    /// gave.
+    pub fn derived_bytes(&self) -> u64 {
+        lock(&self.state).derived_bytes
+    }
+
+    /// Counts `bytes` of a weight derived for this store's loads.
+    pub(crate) fn note_derived(&self, bytes: u64) {
+        lock(&self.state).derived_bytes += bytes;
     }
 
     /// The key the Storage Server retains this device's copy of `weight` under.
