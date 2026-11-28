@@ -107,8 +107,42 @@ extern "C" __global__ void __launch_bounds__(128) causal_conv1d_short(
   const int64_t ch = static_cast<int64_t>(blockIdx.x) * 128 + threadIdx.x;
   const int64_t channels = static_cast<int64_t>(channels_i32);
   const bool in_bounds = (ch < channels);
-
   const int row = static_cast<int>(blockIdx.y);
+
+  // The conv taps are model parameters: fetch them while the upstream grid drains.
+  float w[kWidth];
+  if (in_bounds) {
+#if EVOSERVE_DTYPE == 1
+    if constexpr (kWidth == 4) {
+      const uint2 raw = *reinterpret_cast<const uint2*>(weight_ptr + ch * 4);
+      const float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+      const float2 w23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+      w[0] = w01.x;
+      w[1] = w01.y;
+      w[2] = w23.x;
+      w[3] = w23.y;
+    } else {
+#pragma unroll
+      for (int t = 0; t < kWidth; ++t) {
+        w[t] = to_f32(weight_ptr[ch * kWidth + t]);
+      }
+    }
+#else
+#pragma unroll
+    for (int t = 0; t < kWidth; ++t) {
+      w[t] = to_f32(weight_ptr[ch * kWidth + t]);
+    }
+#endif
+  }
+
+  // Before `griddepcontrol.wait` this grid reads only model parameters and writes nothing: the
+  // row metadata (offsets, queries, lengths, page columns), `x` and the `WINDOW` state pages are
+  // produced or updated within the step and become visible only after the wait, and `out` and
+  // the state pages may still be in use by a predecessor until then.
+#if __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
   const int32_t first = offsets_ptr[row];
   const int32_t count = queries_ptr[row];
 
@@ -138,30 +172,6 @@ extern "C" __global__ void __launch_bounds__(128) causal_conv1d_short(
   const int64_t x_row_stride = static_cast<int64_t>(x_row_stride_i32);
   const int64_t held_at = page_elements(page);
 
-  float w[kWidth];
-  if (in_bounds) {
-#if EVOSERVE_DTYPE == 1
-    if constexpr (kWidth == 4) {
-      const uint2 raw = *reinterpret_cast<const uint2*>(weight_ptr + ch * 4);
-      const float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
-      const float2 w23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
-      w[0] = w01.x;
-      w[1] = w01.y;
-      w[2] = w23.x;
-      w[3] = w23.y;
-    } else {
-#pragma unroll
-      for (int t = 0; t < kWidth; ++t) {
-        w[t] = to_f32(weight_ptr[ch * kWidth + t]);
-      }
-    }
-#else
-#pragma unroll
-    for (int t = 0; t < kWidth; ++t) {
-      w[t] = to_f32(weight_ptr[ch * kWidth + t]);
-    }
-#endif
-  }
 
   // Fast register-specialized path for Qwen3.6's WIDTH=4, DILATION=1 (H=3).
   if constexpr (kWidth == 4 && kDilation == 1) {
@@ -174,10 +184,6 @@ extern "C" __global__ void __launch_bounds__(128) causal_conv1d_short(
       h1 = to_f32(st[1 * channels + ch]);
       h2 = to_f32(st[2 * channels + ch]);
     }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
 
     if (count <= 4) {
       // Decode / speculative verify fast path (`count in 1..4`): compute and store every
@@ -288,9 +294,6 @@ extern "C" __global__ void __launch_bounds__(128) causal_conv1d_short(
   if (!in_bounds) return;
 
   // General WIDTH / DILATION ring buffer path.
-#if __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
   float hist[kHistory];
 #pragma unroll
   for (int j = 0; j < kHistory; ++j) {

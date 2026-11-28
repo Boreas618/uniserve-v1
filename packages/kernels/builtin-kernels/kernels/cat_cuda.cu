@@ -24,7 +24,8 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_cat2_last_axis_u128(
     const uint8_t* r_row = right + row * right_bytes;
     uint8_t* o_row = out + row * total_bytes;
 
-    // Wait for upstream writes before reading either input slice.
+    // Before `griddepcontrol.wait` this grid touches no memory: both inputs are produced within
+    // the step, and `out` may still be in use by a predecessor until the wait returns.
     asm volatile("griddepcontrol.wait;" ::: "memory");
 
     int64_t vec_idx = tile * 256 + static_cast<int64_t>(threadIdx.x);

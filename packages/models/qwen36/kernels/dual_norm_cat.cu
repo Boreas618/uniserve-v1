@@ -144,6 +144,10 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_embed_dual_rms_norm_c
   const bool prefetch_w = (width == 2048) && ((reinterpret_cast<uintptr_t>(w_ptr) & 15) == 0);
   const uint4 wv = prefetch_w ? reinterpret_cast<const uint4*>(w_ptr)[tid]
                               : make_uint4(0u, 0u, 0u, 0u);
+
+  // Before `griddepcontrol.wait` this grid reads only model parameters (the norm weights) and
+  // writes nothing: `ids` and `right` are produced within the step and become visible only after
+  // the wait, and `out` may still be in use by a predecessor until then.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
 #endif
@@ -188,9 +192,14 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_dual_rms_norm_cat_bf1
   __nv_bfloat16* dst_row = out + static_cast<int64_t>(row) * (static_cast<int64_t>(width) * 2) +
                            static_cast<int64_t>(half) * width;
 
+  // Prefetch static norm weights while overlapping the upstream tail.
   const bool prefetch_w = (width == 2048) && ((reinterpret_cast<uintptr_t>(w_ptr) & 15) == 0);
   const uint4 wv = prefetch_w ? reinterpret_cast<const uint4*>(w_ptr)[tid]
                               : make_uint4(0u, 0u, 0u, 0u);
+
+  // Before `griddepcontrol.wait` this grid reads only model parameters (the norm weights) and
+  // writes nothing: `left` and `right` are produced within the step and become visible only after
+  // the wait, and `out` may still be in use by a predecessor until then.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
 #endif

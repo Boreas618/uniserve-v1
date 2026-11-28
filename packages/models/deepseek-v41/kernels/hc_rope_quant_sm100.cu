@@ -33,9 +33,16 @@
 #define EVOSERVE_SKIP_X_OUT 0
 #endif
 
-// Blackwell programmatic dependent launch: each kernel resolves its stream dependency
-// explicitly and releases its successor after its last global store, so adjacent decode
-// kernels overlap launch ramp and tails instead of draining fully between launches.
+// Programmatic dependent launch. A grid may start as soon as its predecessor releases it, while
+// that predecessor and earlier kernels of the step still run; only the wait guarantees that every
+// earlier kernel of the step has completed and its writes are visible. Before the wait a kernel
+// reads only weights and constants; every buffer a kernel of the step writes (activations,
+// indices, routing, positions, slots, workspaces, flags) is read or written only after it. Every
+// grid executes the wait before it completes, so its completion implies that of all earlier
+// kernels of the step. An address-only `prefetch.global.L2` returns no data and only warms the
+// coherent L2, so it may name a step-written buffer before the wait.
+// Each kernel releases its successor after its last global store, so adjacent decode kernels
+// overlap launch ramp and tails instead of draining fully between launches.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 #define DSV41_PDL_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
 #define DSV41_PDL_RELEASE() asm volatile("griddepcontrol.launch_dependents;" ::: "memory")
@@ -367,6 +374,11 @@ extern "C" __global__ void __launch_bounds__(256, 3) hc_mix_tcgen05_sm100(
   }
   const uint32_t acc_full = hc_smem_u32(&s_mbars[STAGES]);
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
+  // It precedes the empty-run zero fill, which writes the step's `partial` buffer, and
+  // `tcgen05.alloc`, so this grid never holds TMEM a co-resident predecessor `tcgen05` grid needs.
+  DSV41_PDL_WAIT();
+
   if (n_slabs <= 0) {
     if (warp < 4 && lane < 16) {
       int tok = m0 + warp * 16 + lane;
@@ -379,10 +391,6 @@ extern "C" __global__ void __launch_bounds__(256, 3) hc_mix_tcgen05_sm100(
     DSV41_PDL_RELEASE();
     return;
   }
-
-  // Acquire upstream PDL dependency BEFORE allocating tensor memory (`tcgen05.alloc`),
-  // preventing TMEM exhaustion deadlocks when co-resident with an upstream `tcgen05` grid.
-  DSV41_PDL_WAIT();
 
   if (warp == 0) {
     uint32_t a = hc_smem_u32(&s_tmem);
@@ -573,6 +581,7 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_reduce_rmsnorm_quant_sm1
     uint4 v_bf16[2];
     float sq = 0.0f;
 
+    // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     DSV41_PDL_WAIT();
 
     if (first != 0) {
@@ -711,6 +720,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_post_from_f32_sm100(
         asm volatile("prefetch.global.L2 [%0];" : : "l"(residual_ptr + (tok * 4 + s) * dim + c0));
     }
 
+    // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     DSV41_PDL_WAIT();
 
     const float* w = weights_ptr + tok * 24;
@@ -797,6 +807,7 @@ extern "C" __global__ void __launch_bounds__(256) rope_heads_sm100(
         }
     }
 
+    // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     DSV41_PDL_WAIT();
 
     const int n_heads = static_cast<int>(heads);
@@ -876,6 +887,7 @@ extern "C" __global__ void __launch_bounds__(128) hc_post_bf16_sm100(
         asm volatile("prefetch.global.L2 [%0];" : : "l"(residual_ptr + (tok * 4 + s) * dim + c0));
     }
 
+    // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     DSV41_PDL_WAIT();
 
     const float* w = weights_ptr + tok * 24;
@@ -965,6 +977,7 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_post_reduce_norm_quant_s
     // The mix weights and branch output come from upstream grids; stage the 24 CTA-uniform
     // mix weights in SMEM strictly after `DSV41_PDL_WAIT()` so `ptxas` never hoists them above
     // `ACQBULK` and 320 threads x 4 CTAs/SM stays strictly 0-spill.
+    // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     DSV41_PDL_WAIT();
 
     __shared__ float s_w[24];
@@ -1159,6 +1172,7 @@ extern "C" __global__ void __launch_bounds__(160, 6) hc_post_reduce_norm_quant_s
         }
     }
 
+    // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     DSV41_PDL_WAIT();
 
     __shared__ float s_w[24];
@@ -1322,6 +1336,7 @@ extern "C" __global__ void __launch_bounds__(64) rope_heads_inv_quant_sm100(
         }
     }
 
+    // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     DSV41_PDL_WAIT();
 
     if (tid < 32) {
@@ -1397,6 +1412,7 @@ extern "C" __global__ void __launch_bounds__(256) quantize_sm100(
         return;
     }
 
+    // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     DSV41_PDL_WAIT();
 
     uint4 raw = dsv41_ld_u4(x_ptr + idx * 8);
@@ -1505,6 +1521,7 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
         }
     }
 
+    // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     DSV41_PDL_WAIT();
 
     if (warp < 5) {
@@ -1710,6 +1727,7 @@ extern "C" __global__ void __launch_bounds__(256) rope_heads_index_sm100(
         }
     }
 
+    // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     DSV41_PDL_WAIT();
 
     // Overlap 128-bit query load latency with warp-0's `positions_ptr` load + `sincosf`.
@@ -1794,6 +1812,7 @@ extern "C" __global__ void __launch_bounds__(256) swiglu_quant_sm100(
         : (idx / g_vec);
     const int64_t c8 = (idx - tok * g_vec) << 3;
 
+    // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     DSV41_PDL_WAIT();
 
     const __nv_bfloat16* row = x_ptr + tok * (2 * width);
@@ -1893,6 +1912,7 @@ extern "C" __global__ void __launch_bounds__(128) engram_hash_sm100(
     const int lane = threadIdx.x & 31;
     const int32_t tok = static_cast<int32_t>(blockIdx.x) * 4 + warp;
 
+    // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     DSV41_PDL_WAIT();
 
     if (tok < static_cast<int32_t>(tokens)) {
@@ -1989,6 +2009,7 @@ extern "C" __global__ void __launch_bounds__(32) engram_lookup_sm100(
     const int64_t col = blockIdx.y;
     const int lane = threadIdx.x;
 
+    // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     DSV41_PDL_WAIT();
 
     const int64_t row = static_cast<int64_t>(dsv41_ld_i32(hashes_ptr + (tok * LAYERS + layer) * COLS + col)) - first;
@@ -2086,6 +2107,7 @@ extern "C" __global__ void __launch_bounds__(320, 4) engram_gate_sm100(
     const uint4 k0 = dsv41_ld_nc_u4(k_weight_ptr + w_off + tid * 16 + 0);
     const uint4 k1 = dsv41_ld_nc_u4(k_weight_ptr + w_off + tid * 16 + 8);
 
+    // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     DSV41_PDL_WAIT();
 
     const uint4 h0 = dsv41_ld_u4(h_ptr + h_off + tid * 16 + 0);
@@ -2250,6 +2272,7 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_sm100(
         }
     }
 
+    // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     DSV41_PDL_WAIT();
 
     if (warp < 5) {
@@ -2465,6 +2488,7 @@ extern "C" __global__ void __launch_bounds__(256) compress_sm100(
 
     // Acquire upstream dependency BEFORE early exit so transitive stream ordering across PDL
     // (e.g. `split_q_kv_norm_commit -> compress -> indexer`) holds even when all CTAs skip.
+    // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     DSV41_PDL_WAIT();
 
     const int32_t slot = dsv41_ld_i32(slots_ptr + tok_i32);
@@ -2763,6 +2787,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_expand_sm100(
     int64_t dim) {
     const int64_t tok = blockIdx.x;
     const int64_t c8 = (static_cast<int64_t>(blockIdx.y) * 256 + threadIdx.x) * 8;
+    // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     DSV41_PDL_WAIT();
     if (c8 < dim) {
         const uint4 v = dsv41_ld_u4(x_ptr + tok * dim + c8);

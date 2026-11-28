@@ -537,7 +537,8 @@ __device__ __forceinline__ void block_linear_tcgen05_body(
     }
   }
 
-  // Resolve stream dependency before allocating TMEM or reading upstream activations.
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
+  // `tcgen05.alloc` also stays below it.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   if (warp == 0) {
     const uint32_t a = smem_u32(&s_tmem);
@@ -926,6 +927,7 @@ __global__ void __launch_bounds__(256) linear_sum_sm100(
     int64_t count,
     int64_t splits) {
   const int64_t idx = (static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x) * 4;
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   if (idx < count) {
     float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -977,6 +979,7 @@ __global__ void __launch_bounds__(128) linear_sum_quant_sm100(
   const int64_t blk = static_cast<int64_t>(blockIdx.x) * 16 + (tid >> 3);
   const int lane8 = tid & 7;
   const int64_t n_blks = count >> 5;
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   if (blk < n_blks) {
     const int64_t idx4 = (blk << 5) + (lane8 << 2);
@@ -1076,6 +1079,7 @@ __global__ void __launch_bounds__(K_WARPS * 32) mxfp8_stream_linear_sm100(
   const int N = static_cast<int>(width);
   const int K = static_cast<int>(depth);
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   if (n_base >= N) {
     asm volatile("griddepcontrol.launch_dependents;" : : : "memory");

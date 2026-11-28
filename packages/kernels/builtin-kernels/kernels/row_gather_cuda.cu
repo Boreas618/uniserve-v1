@@ -40,6 +40,9 @@ __device__ __forceinline__ void row_gather_u128_impl(
         return;
     }
 
+    // Before `griddepcontrol.wait` this grid touches no memory: `ids` (and an `index_select`
+    // source) are produced within the step, and `out` may still be in use by a predecessor until
+    // the wait returns.
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif

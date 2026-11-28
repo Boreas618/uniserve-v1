@@ -89,6 +89,9 @@ __device__ __forceinline__ void topk_sort_bf16_impl(
   }
   __syncthreads();
 
+  // A dependent launch may start while earlier kernels of the step still run; the wait makes all
+  // their writes visible. Before it the kernel touches only its own shared memory: the scores,
+  // the expert map, the live count and every output buffer are read or written after it.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
 #endif

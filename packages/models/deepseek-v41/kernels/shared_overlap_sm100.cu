@@ -73,6 +73,14 @@ namespace {
 // Blackwell PDL helpers
 // ============================================================================
 
+// Programmatic dependent launch. A grid may start as soon as its predecessor releases it, while
+// that predecessor and earlier kernels of the step still run; only the wait guarantees that every
+// earlier kernel of the step has completed and its writes are visible. Before the wait a kernel
+// reads only weights and constants; every buffer a kernel of the step writes (activations,
+// indices, routing, positions, slots, workspaces, flags) is read or written only after it. Every
+// grid executes the wait before it completes, so its completion implies that of all earlier
+// kernels of the step. An address-only `prefetch.global.L2` returns no data and only warms the
+// coherent L2, so it may name a step-written buffer before the wait.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 #define SHARED_PDL_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
 #define SHARED_PDL_RELEASE() asm volatile("griddepcontrol.launch_dependents;" ::: "memory")
@@ -420,6 +428,7 @@ __device__ __forceinline__ void shared_up_swiglu_quant_impl(
     cp_async_commit();
   }
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   SHARED_PDL_WAIT();
 
   if (n_iters > 0) {
@@ -705,6 +714,7 @@ __device__ __forceinline__ void shared_down_f32_impl(
     cp_async_commit();
   }
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   SHARED_PDL_WAIT();
 
   if (n_iters > 0) {
@@ -833,6 +843,7 @@ __device__ __forceinline__ void shared_combine_bf16_impl(
   const int32_t col_u4 = static_cast<int32_t>(blockIdx.x) * 64 + static_cast<int32_t>(threadIdx.x);
   const int32_t n_u4 = hidden >> 3;
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   SHARED_PDL_WAIT();
 
   if (m < tokens && col_u4 < n_u4) {
@@ -1233,6 +1244,7 @@ extern "C" __global__ void __launch_bounds__(224, 3) shared_up_swiglu_quant_tcge
     asm volatile("fence.mbarrier_init.release.cluster;" : : : "memory");
   }
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   SHARED_PDL_WAIT();
 
   if (warp == 0) {
@@ -1570,6 +1582,7 @@ extern "C" __global__ void __launch_bounds__(224, 3) shared_down_f32_tcgen05_m64
     asm volatile("fence.mbarrier_init.release.cluster;" : : : "memory");
   }
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   SHARED_PDL_WAIT();
 
   if (warp == 0) {

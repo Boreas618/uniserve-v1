@@ -210,12 +210,17 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_narrow_b
     const uint4* w_u4 = reinterpret_cast<const uint4*>(weight_ptr);
     uint4* out_u4 = reinterpret_cast<uint4*>(out_ptr);
 
-    // Prefetch norm weight and residual before waiting on the upstream GEMM via Blackwell PDL.
+    // Prefetch the norm weight while the upstream GEMM drains.
     const uint4 wv = active ? w_u4[tid] : make_uint4(0u, 0u, 0u, 0u);
+
+    // Before `griddepcontrol.wait` this grid reads only the norm weight (a model parameter) and
+    // writes nothing: `src`, the residual stream and the module's sequence and Lamport state are
+    // written within the step and become visible only after the wait, and every output may still
+    // be in use by a predecessor until then.
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+
     const uint4 rv =
         (active && src_ptr != residual_ptr) ? res_u4[idx] : make_uint4(0u, 0u, 0u, 0u);
-
-    asm volatile("griddepcontrol.wait;" ::: "memory");
 
     const uint64_t arrive_inc =
         (bid == 0) ? (static_cast<uint64_t>(arrival_stride - static_cast<int32_t>(gridDim.x)) + 1ULL)
@@ -443,8 +448,8 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_narrow_b
 // e.g. BS=64 / 256 tokens at TP4):
 //
 // Shares the exact same 3-ring `[32 MiB, 56 MiB)` (3 x 8 MiB) Lamport buffers and `lstate` layout
-// as `evoserve_ar_add_rms_norm_lamport_narrow_bf16`. Prefetches norm weight and both residual rows
-// before `griddepcontrol.wait`, keeps both `x_self` rows in registers (eliminating the second
+// as `evoserve_ar_add_rms_norm_lamport_narrow_bf16`. Prefetches the norm weight before
+// `griddepcontrol.wait`, keeps both `x_self` rows in registers (eliminating the second
 // `src_u4` read), advances `lstate` inside the NVSwitch flight window, and fuses both rows'
 // RMSNorm reductions into a single `__syncthreads()` (`smem[2][8]`).
 template <int NRanks>
@@ -484,13 +489,18 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_multirow
     const uint4* w_u4 = reinterpret_cast<const uint4*>(weight_ptr);
     uint4* out_u4 = reinterpret_cast<uint4*>(out_ptr);
 
-    // Prefetch norm weight and both residual rows before waiting on the upstream GEMM via PDL.
+    // Prefetch the norm weight while the upstream GEMM drains.
     const uint4 wv = col_active ? w_u4[tid] : make_uint4(0u, 0u, 0u, 0u);
+
+    // Before `griddepcontrol.wait` this grid reads only the norm weight (a model parameter) and
+    // writes nothing: `src`, the residual stream and the module's sequence and Lamport state are
+    // written within the step and become visible only after the wait, and every output may still
+    // be in use by a predecessor until then.
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+
     const bool distinct_res = (src_ptr != residual_ptr);
     const uint4 rv0 = (active0 && distinct_res) ? res_u4[idx0] : make_uint4(0u, 0u, 0u, 0u);
     const uint4 rv1 = (active1 && distinct_res) ? res_u4[idx1] : make_uint4(0u, 0u, 0u, 0u);
-
-    asm volatile("griddepcontrol.wait;" ::: "memory");
 
     // Issue both source row loads alongside `lstate[0..1]` right after `griddepcontrol.wait` so
     // `multimem.st` fires at the earliest possible cycle.
@@ -777,8 +787,16 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_multirow
     const uint4* w_u4 = reinterpret_cast<const uint4*>(weight_ptr);
     uint4* out_u4 = reinterpret_cast<uint4*>(out_ptr);
 
-    // Prefetch norm weight and the first two residual rows before `griddepcontrol.wait`.
+    // Prefetch the norm weight while the upstream GEMM drains.
     const uint4 wv = col_active ? w_u4[tid] : make_uint4(0u, 0u, 0u, 0u);
+
+    // Before `griddepcontrol.wait` this grid reads only the norm weight (a model parameter) and
+    // writes nothing: `src`, the residual stream and the module's sequence and Lamport state are
+    // written within the step and become visible only after the wait, and every output may still
+    // be in use by a predecessor until then.
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+
+    // Load the first two residual rows ahead of the Lamport exchange.
     const bool distinct_res = (src_ptr != residual_ptr);
     const uint4 rv0_pre =
         (col_active && distinct_res && bid < rows)
@@ -788,8 +806,6 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_multirow
         (col_active && distinct_res && (bid + gridDim.x) < rows)
             ? res_u4[static_cast<int64_t>(bid + gridDim.x) * row_u4 + tid]
             : make_uint4(0u, 0u, 0u, 0u);
-
-    asm volatile("griddepcontrol.wait;" ::: "memory");
 
     uint64_t init_done;
     asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(init_done) : "l"(lstate + 0));
@@ -1093,16 +1109,21 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_onesh
     const uint4* w_u4 = reinterpret_cast<const uint4*>(weight_ptr);
     uint4* out_u4 = reinterpret_cast<uint4*>(out_ptr);
 
-    // Prefetch norm weight, local sequence counter, and this CTA's first residual vector before
-    // waiting on the upstream GEMM (`src_ptr`), overlapping their loads via Blackwell PDL.
+    // Prefetch the norm weight while the upstream GEMM drains.
     const uint4 wv = active ? w_u4[tid] : make_uint4(0, 0, 0, 0);
+
+    // Before `griddepcontrol.wait` this grid reads only the norm weight (a model parameter) and
+    // writes nothing: `src`, the residual stream and the module's sequence state are written
+    // within the step and become visible only after the wait, and every output may still
+    // be in use by a predecessor until then.
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+
+    // Load the local sequence counter and this CTA's first residual vector together.
     const uint64_t seq = state_ptr[0] + 1ULL;
     const bool prefetch_res0 = active && (src_ptr != residual_ptr) && (bid < rows);
     const uint4 rv0 = prefetch_res0
                           ? res_u4[static_cast<int64_t>(bid) * row_u4 + tid]
                           : make_uint4(0, 0, 0, 0);
-
-    asm volatile("griddepcontrol.wait;" ::: "memory");
 
     void* uc_buf = (seq & 1ULL) ? uc_buf1 : uc_buf0;
     void* mc_buf = (seq & 1ULL) ? mc_buf1 : mc_buf0;
@@ -1299,6 +1320,9 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_onesh
     const int row_u4 = static_cast<int>(hidden >> 3);
     const int64_t n_u4 = rows * static_cast<int64_t>(row_u4);
 
+    // Before `griddepcontrol.wait` this grid reads and writes nothing: `src`, the residual stream
+    // and the module's sequence state are written within the step and become visible only after
+    // the wait, and every output may still be in use by a predecessor until then.
     asm volatile("griddepcontrol.wait;" ::: "memory");
 
     const uint64_t seq = state_ptr[0] + 1ULL;
@@ -1432,6 +1456,9 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_twosh
     const int row_u4 = static_cast<int>(hidden >> 3);
     const int64_t n_u4 = rows * static_cast<int64_t>(row_u4);
 
+    // Before `griddepcontrol.wait` this grid reads and writes nothing: `src`, the residual stream
+    // and the module's sequence state are written within the step and become visible only after
+    // the wait, and every output may still be in use by a predecessor until then.
     asm volatile("griddepcontrol.wait;" ::: "memory");
 
     const uint64_t seq = state_ptr[0] + 1ULL;
@@ -1579,6 +1606,9 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_twosh
     const int row_u4 = static_cast<int>(hidden >> 3);
     const int64_t n_u4 = rows * static_cast<int64_t>(row_u4);
 
+    // Before `griddepcontrol.wait` this grid reads and writes nothing: `src`, the residual stream
+    // and the module's sequence state are written within the step and become visible only after
+    // the wait, and every output may still be in use by a predecessor until then.
     asm volatile("griddepcontrol.wait;" ::: "memory");
 
     const uint64_t seq = state_ptr[0] + 1ULL;

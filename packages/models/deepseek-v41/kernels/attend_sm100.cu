@@ -677,6 +677,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) dsv41_attend_cuda(
   }
 #endif
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   if (warp == 0) {
     uint32_t a = smem_u32(s_tmem);
@@ -1240,6 +1241,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h16_8w_cuda(
   }
 #endif
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   if (warp == 0) {
     uint32_t a = smem_u32(s_tmem);
@@ -2763,6 +2765,7 @@ extern "C" __global__ void __launch_bounds__(384, 1) dsv41_attend_g4_k64_cuda(
   }
 #endif
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   if (warp == 0) {
     uint32_t a = smem_u32(s_tmem);
@@ -4153,6 +4156,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_dedup_selection_g4_cu
   uint4 neg1_4 = make_uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
   ht_key4[tid] = neg1_4;
   ht_key4[tid + 512] = neg1_4;
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
 
   if (t_base >= tokens) {
@@ -4375,6 +4379,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_attend_reduce_cuda(
 
   // Preload immutable `sink` before PDL wait.
   float sink_pre = (tid == 0) ? __ldg(sink_ptr + head) : 0.0f;
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
 
   __shared__ float s_w[DSV41_PARTS];
@@ -4464,6 +4469,7 @@ extern "C" __global__ void __launch_bounds__(64) dsv41_attend_reduce_inv_quant_c
     }
   }
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
 
   __shared__ float s_w[DSV41_PARTS];
@@ -4595,6 +4601,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_attend_reduce_inv_qua
     }
   }
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
 
   __shared__ float s_cos[32];
@@ -4777,6 +4784,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dspark_attend_inv_quant_sm1
   }
   float freq_pre = (!oob && warp == 1) ? __ldg(freq_ptr + lane) : 0.0f;
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   if (oob) {
     asm volatile("griddepcontrol.launch_dependents;" : : : "memory");

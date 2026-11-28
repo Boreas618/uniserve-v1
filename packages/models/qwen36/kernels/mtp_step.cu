@@ -141,17 +141,20 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_mtp_prepare(
   const int32_t warp = tid >> 5;
   const int32_t lane = tid & 31;
 
-  // Initialize `chain_offsets` before waiting on upstream `Accept` / `all_reduce_argmax`.
+  // Before `griddepcontrol.wait` this grid reads and writes nothing: every input is produced
+  // within the step, and every output may be a step temporary a predecessor still reads or writes
+  // until the wait returns.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
+
+  // The chained steps carry one query per row, so their offsets are the identity prefix sum.
   if (tid == 0) {
     chain_offsets[row] = static_cast<uint32_t>(row);
     if (row == rows - 1) {
       chain_offsets[rows] = static_cast<uint32_t>(rows);
     }
   }
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.wait;\n" ::: "memory");
-#endif
 
   const int32_t start = static_cast<int32_t>(offsets[row]);
   const int32_t end = static_cast<int32_t>(offsets[row + 1]);
@@ -278,6 +281,9 @@ extern "C" __global__ void __launch_bounds__(64) evoserve_mtp_pack_proposal(
     return;
   }
 
+  // Before `griddepcontrol.wait` this grid reads and writes nothing: the draft columns and
+  // `chain_queries` are produced within the step and the proposal may still be in use by a
+  // predecessor until the wait returns.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
 #endif

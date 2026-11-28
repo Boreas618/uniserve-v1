@@ -688,6 +688,7 @@ __device__ __forceinline__ void radix_topk_row(
   s_hist[tid + 1024] = 0u;
   if (tid == 0) s_cnt = 0u;
   if constexpr (kWaitPdl) {
+    // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     asm volatile("griddepcontrol.wait;" : : : "memory");
   }
   __syncthreads();
@@ -796,6 +797,7 @@ extern "C" __global__ void __launch_bounds__(1024, 2) dsv41_select_topk_full(
   const int64_t token = q_offset + local_q;
   const int tid = threadIdx.x;
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   int32_t pos = max(ld_global_coh(positions + token), 0);
   int32_t visible = (ld_global_coh(slots + token) >= 0)
@@ -830,6 +832,7 @@ extern "C" __global__ void __launch_bounds__(1024, 2) dsv41_select_candidate_blo
   const int64_t token = q_offset + local_q;
   const int tid = threadIdx.x;
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   int32_t pos = max(ld_global_coh(positions + token), 0);
   int32_t visible = (ld_global_coh(slots + token) >= 0)
@@ -1007,6 +1010,7 @@ extern "C" __global__ void __launch_bounds__(1024, 2) dsv41_select_topk_and_bloc
     s_cnt_tok = 0u;
     s_cnt_blk = 0u;
   }
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   __syncthreads();
 
@@ -1247,6 +1251,7 @@ extern "C" __global__ void __launch_bounds__(1024, 2) dsv41_select_topk_candidat
   const int64_t token = q_offset + local_q;
   const int tid = threadIdx.x;
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   int32_t pos = max(ld_global_coh(positions + token), 0);
   int32_t visible = (ld_global_coh(slots + token) >= 0)
@@ -1752,6 +1757,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_select_topk_candidate
   for (int i = tid; i < 4096; i += kThr512) s_bitmap[i] = 0u;
   if (tid == 0) s_out_cnt = 0u;
   __syncthreads();
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
 
   int32_t pos = max(ld_global_coh(positions + token), 0);
@@ -1873,6 +1879,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_select_topk_full_blkm
   for (int i = tid; i < 4096; i += kThr512) s_bitmap[i] = 0u;
   if (tid == 0) s_out_cnt = 0u;
   __syncthreads();
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
 
   int32_t pos = ld_global_coh(positions + token);
@@ -2264,6 +2271,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_select_candidate_bloc
   s_bitmap[tid] = 0u;
   if (tid == 0) s_out_cnt = 0u;
   __syncthreads();
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
 
   int32_t pos = ld_global_coh(positions + token);

@@ -345,6 +345,9 @@ __global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_kernel(
     int64_t rank_base,
     int64_t vocab,
     int32_t splits) {
+  // Before `griddepcontrol.wait` this grid reads and writes nothing: the logits and the module's
+  // sequence state are written within the step and become visible only after the wait, and the
+  // ping-pong slots and `out_tok` may still be in use by a predecessor until then.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
@@ -493,6 +496,9 @@ __global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_lamport_k
   const uint64_t arrive_inc =
       (bid == 0) ? (static_cast<uint64_t>(kArrivalStride - nctas) + 1ULL) : 1ULL;
 
+  // Before `griddepcontrol.wait` this grid reads and writes nothing: the logits and the module's
+  // Lamport state are written within the step and become visible only after the wait, and the
+  // Lamport lanes and `out_tok` may still be in use by a predecessor until then.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif

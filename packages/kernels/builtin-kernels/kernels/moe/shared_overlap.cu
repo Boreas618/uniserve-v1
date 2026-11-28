@@ -359,8 +359,8 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_write_f
 //
 // All 64 threads (2 warps) of a CTA belong to the same token `m = blockIdx.y` and cover 512
 // contiguous BF16 columns (`64` `uint4` vectors = 4 full 128-byte coalesced L2 cache lines per
-// warp), so `perm[m, r]` and `rw[m, r]` are warp-uniform with zero divergent gathers. Preloads
-// `shared_out`, `perm`, and `rw` BEFORE `griddepcontrol.wait` to overlap `FC2`'s tail.
+// warp), so `perm[m, r]` and `rw[m, r]` are warp-uniform with zero divergent gathers. Every
+// operand is produced in the step, so the kernel reads nothing before `griddepcontrol.wait`.
 //
 // Grid: `(ceil(n / 512), tokens, 1)`, Block: 64; `n` is a multiple of 8.
 extern "C" __global__ void __launch_bounds__(64) evoserve_combine_add_f32_bf16(
@@ -379,7 +379,13 @@ extern "C" __global__ void __launch_bounds__(64) evoserve_combine_add_f32_bf16(
     return;
   }
 
-  // Preload precomputed FP32 shared-expert output and token routing metadata BEFORE waiting on FC2.
+  // A dependent launch may start while kernels of this step still run. `shared_out`, the routing
+  // map and weights, and `products` are all produced in this step, so every read follows the wait,
+  // which makes the writes of every preceding kernel of the step visible.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
   const float4* sh4 = reinterpret_cast<const float4*>(shared_out);
   const int64_t sh_base = static_cast<int64_t>(m) * (n_u4 << 1) + (col_u4 << 1);
   const float4 s_lo = __ldg(sh4 + sh_base + 0);
@@ -409,10 +415,6 @@ extern "C" __global__ void __launch_bounds__(64) evoserve_combine_add_f32_bf16(
     const float w6 = route_weights[r_base + 6];
     const float w7 = route_weights[r_base + 7];
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
-
     const uint4 v0 = (p0 >= 0) ? __ldg(prod_u4 + static_cast<int64_t>(p0) * n_u4 + col_u4) : zero4;
     const uint4 v1 = (p1 >= 0) ? __ldg(prod_u4 + static_cast<int64_t>(p1) * n_u4 + col_u4) : zero4;
     const uint4 v2 = (p2 >= 0) ? __ldg(prod_u4 + static_cast<int64_t>(p2) * n_u4 + col_u4) : zero4;
@@ -431,9 +433,6 @@ extern "C" __global__ void __launch_bounds__(64) evoserve_combine_add_f32_bf16(
     if (p6 >= 0) accumulate_routed_vec8(v6, w6, acc);
     if (p7 >= 0) accumulate_routed_vec8(v7, w7, acc);
   } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
     for (int32_t r = 0; r < top; ++r) {
       const int32_t p = expanded_to_permuted[r_base + r];
       if (p >= 0) {
