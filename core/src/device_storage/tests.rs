@@ -827,3 +827,150 @@ fn a_failed_copy_frees_its_target() {
     assert_eq!(m.storage(target), None);
     assert_eq!(m.copies(key(0)), before);
 }
+
+/// Process 10 derives `key(9)` on GPU 1, `bytes` long, from `sources`: the ledger's derivation.
+fn derive(m: &mut DeviceStorage, sources: Vec<TensorId>, bytes: u64) -> Result<Derive, Vec<Output>> {
+    m.take(Input::Derive {
+        proc_id: 10,
+        key: key(9),
+        location: 1,
+        bytes,
+        sources,
+        meta: vec![3; 4],
+        tag: 5,
+    });
+    let mut out = outputs(m);
+    match (out.pop(), out.is_empty()) {
+        (Some(Output::Derive(derive)), true) => Ok(derive),
+        (last, _) => {
+            out.extend(last);
+            Err(out)
+        }
+    }
+}
+
+#[test]
+fn a_derived_tensor_is_published_only_once_its_copies_landed() {
+    let mut m = claimed();
+    put_shared(&mut m, 0..2, 100);
+    let derive = derive(&mut m, vec![(key(0), 0), (key(1), 0)], 64).expect("admitted");
+    assert_eq!((derive.location(), derive.bytes(), derive.tag()), (1, 64, 5));
+    // While its copies run the storage counts on GPU 1's quota, and no copy of the key exists.
+    assert_eq!(m.quota(1, 1).storages, 64);
+    assert!(m.tensor(key(9), 1).is_none());
+    m.take(Input::Get {
+        proc_id: 10,
+        keys: vec![key(9)],
+        at: vec![1],
+        mode: GetMode::Read,
+    });
+    let out = outputs(&mut m);
+    assert!(matches!(&out[..], [Output::Grant(g)] if g.tensors().is_empty() && g.missing() == &vec![key(9)]));
+
+    let storage = derive.storage();
+    m.take(derive.done(80));
+    assert_eq!(outputs(&mut m), vec![Output::Done(Done::Derived { tag: 5 })]);
+    let tensor = m.tensor(key(9), 1).expect("published");
+    assert_eq!(
+        (tensor.access, tensor.storage, tensor.offset, tensor.len, tensor.writer),
+        (TensorAccess::Shared, storage, 0, 64, None)
+    );
+    assert_eq!(tensor.retainers, vec![(1, 1, 1)]);
+    assert_eq!(tensor.meta, vec![3; 4]);
+    // The quota counts the storage at the size its allocator observed.
+    assert_eq!(m.quota(1, 1).storages, 80);
+}
+
+#[test]
+fn a_derivation_whose_copy_failed_frees_its_storage_and_publishes_nothing() {
+    let mut m = claimed();
+    put_shared(&mut m, 0..1, 100);
+    let derive = derive(&mut m, vec![(key(0), 0)], 64).expect("admitted");
+    let storage = derive.storage();
+    m.take(derive.failed());
+    assert_eq!(
+        outputs(&mut m),
+        vec![
+            Output::Refused {
+                reason: Refusal::CopyFailed
+            },
+            Output::Release(Release {
+                storages: vec![storage]
+            }),
+        ]
+    );
+    assert!(m.tensor(key(9), 1).is_none());
+    assert_eq!(m.storage(storage), None);
+    assert_eq!(m.quota(1, 1).storages, 0);
+}
+
+#[test]
+fn a_derivation_whose_source_its_epoch_stopped_retaining_publishes_nothing() {
+    let mut m = claimed();
+    put_shared(&mut m, 0..2, 100);
+    let derive = derive(&mut m, vec![(key(0), 0), (key(1), 0)], 64).expect("admitted");
+    let storage = derive.storage();
+    // The worker's epoch keeps key 1 alone: key 0, a source, is released while the copy runs.
+    m.take(Input::Retain {
+        proc_id: 10,
+        keys: vec![key(1)],
+        at: vec![],
+    });
+    outputs(&mut m);
+    m.take(derive.done(64));
+    assert_eq!(
+        outputs(&mut m),
+        vec![
+            Output::Refused {
+                reason: Refusal::NotDerivable
+            },
+            Output::Release(Release {
+                storages: vec![storage]
+            }),
+        ]
+    );
+    assert!(m.tensor(key(9), 1).is_none());
+}
+
+#[test]
+fn a_derivation_of_a_worker_that_left_publishes_nothing() {
+    let mut m = claimed();
+    put_shared(&mut m, 0..1, 100);
+    let derive = derive(&mut m, vec![(key(0), 0)], 64).expect("admitted");
+    m.take(Input::DisconnectProc { proc_id: 10 });
+    outputs(&mut m);
+    m.take(derive.done(64));
+    assert!(matches!(
+        outputs(&mut m)[..],
+        [Output::Refused { reason: Refusal::UnknownProcess }, Output::Release(_)]
+    ));
+    assert!(m.tensor(key(9), 1).is_none());
+}
+
+#[test]
+fn a_derivation_is_refused_without_a_retained_read_only_source() {
+    let mut m = claimed();
+    put_shared(&mut m, 0..1, 100);
+    // No source, and a source no epoch retains.
+    for sources in [vec![], vec![(key(4), 0)]] {
+        assert_eq!(
+            derive(&mut m, sources, 64).unwrap_err(),
+            vec![Output::Refused {
+                reason: Refusal::NotDerivable
+            }]
+        );
+    }
+    // A key with a copy at the location already.
+    let s = allocate(&mut m, 10, 1, 64, 64).expect("granted");
+    m.take(Input::Put {
+        proc_id: 10,
+        tensors: vec![put(key(9), TensorAccess::Shared, s, 0, 64)],
+    });
+    outputs(&mut m);
+    assert_eq!(
+        derive(&mut m, vec![(key(0), 0)], 64).unwrap_err(),
+        vec![Output::Refused {
+            reason: Refusal::StorageExists
+        }]
+    );
+}

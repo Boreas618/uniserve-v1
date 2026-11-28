@@ -1112,7 +1112,7 @@ impl DeviceStorage {
         }
         // The copies of a key are looked for at every location a storage was asked for at.
         self.ensure_location(location);
-        self.add_storage(s, location, bytes, d, StorageState::Allocating(StorageHolder::Proc(proc_id)), None);
+        self.add_storage(s, location, bytes, d, StorageState::Allocating(StorageHolder::Proc(proc_id)), None, None);
         let ghost out0 = Output::Allocate(Allocate { storage: s, location, bytes, tag });
         self.outputs.push_back(Output::Allocate(Allocate { storage: s, location, bytes, tag }));
         proof {
@@ -1123,6 +1123,7 @@ impl DeviceStorage {
                 owner: d,
                 state: StorageState::Allocating(StorageHolder::Proc(proc_id)),
                 origin: None,
+                derive: None,
             };
             assert(post.storages =~= pre.storages.insert(s, st));
             assert(post == (DeviceStorageSpec { storages: post.storages, ..pre }));

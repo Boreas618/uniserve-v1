@@ -145,6 +145,8 @@ pub(super) enum Owner {
     Client(ClientId),
     /// Item `index` of the server's own weight move `number`.
     Move { number: u64, index: usize },
+    /// The copies of the server's derivation `number` ([`super::derives`]).
+    Derive { number: u64 },
     /// The buffer pool task the server numbered `number`: a transfer
     /// between worker groups ([`crate::sessions`]).
     Pool { number: u64 },
@@ -469,7 +471,8 @@ impl Server {
                 update,
             } => {
                 let owner = Owner::Client(id);
-                let task = self.submit_for(owner, &deployment, spans, *priority, Some(*update))?;
+                let task =
+                    self.submit_for(owner, &deployment, spans, *priority, Some(*update), None)?;
                 Ok(Handling::Response(Response::Submitted { task }, Vec::new()))
             }
             Request::OpenSession { gpus } => {
@@ -1092,6 +1095,9 @@ impl Server {
     }
 
     /// Check and forward a transfer of `owner`'s; returns its task.
+    /// `target`, for a derivation: the storage it fills, which no tensor lies in yet, as the
+    /// region the spans' destinations name (each the derived key at its location), and its size;
+    /// a span with any other destination is refused.
     pub(super) fn submit_for(
         &mut self,
         owner: Owner,
@@ -1099,6 +1105,7 @@ impl Server {
         spans: &[Span],
         priority: Priority,
         update: Option<u64>,
+        target: Option<(&Region, StorageId)>,
     ) -> Result<u64, (ErrorKind, String)> {
         let Some(transfer_server) = self.transfers.client else {
             return Err(unavailable());
@@ -1178,7 +1185,15 @@ impl Server {
                 need(&mut needed, source);
                 continue;
             }
-            let (destination, base, limit) = self.resolve(deployment, &span.destination, true)?;
+            let (destination, base, limit) = match target {
+                Some((region, storage)) => {
+                    if &span.destination != region {
+                        return Err(invalid("a derivation's span writes its derived tensor alone"));
+                    }
+                    self.derived_target(storage)?
+                }
+                None => self.resolve(deployment, &span.destination, true)?,
+            };
             let reach = extent(span.destination_pitch)?;
             let destination_offset = within(
                 &destination,
@@ -1265,6 +1280,24 @@ impl Server {
             touches,
         };
         Ok(self.forward_task(transfer_server, task, moves))
+    }
+
+    /// The storage a derivation fills, mapped writable for its copies: all of it, from its
+    /// first byte.
+    fn derived_target(&self, storage: StorageId) -> Result<(Mapping, u64, u64), (ErrorKind, String)> {
+        let backing = self
+            .storages
+            .get(&storage)
+            .ok_or_else(|| invalid("a derivation's storage was released"))?;
+        let bytes = backing.record.bytes;
+        let mapping = Mapping {
+            allocation: Allocation::Storage { storage },
+            end: LinkEnd::from(backing.record.location),
+            bytes,
+            attachment: Some(Attachment::Storage(storage)),
+            writable: true,
+        };
+        Ok((mapping, 0, bytes))
     }
 
     /// Have the Transfer Server copy the whole of storage `source` into
@@ -1719,6 +1752,7 @@ impl Server {
                 let owner = match task.owner {
                     Owner::Client(client) => format!("c{client}"),
                     Owner::Move { .. } => "move".to_owned(),
+                    Owner::Derive { .. } => "derive".to_owned(),
                     Owner::Pool { .. } => "pool".to_owned(),
                 };
                 let value = serde_json::json!({

@@ -217,9 +217,11 @@ use crate::runtime::{Open, Opened};
 /// other tensor-parallel layouts. In version 43 the server names the storages one request freed
 /// in one event ([`Event::StoragesReleased`]), the Transfer Server reports the creating handles
 /// it released ([`Request::Released`]), and a request whose handling freed such storage is
-/// responded once they are released, so its storage has left the GPU. No earlier version is
-/// spoken.
-pub const VERSIONS: service::Versions = service::Versions::new(39, 43);
+/// responded once they are released, so its storage has left the GPU. In version 44 a worker
+/// derives a read-only tensor on a GPU from the read-only tensors its epoch retains
+/// ([`Request::Derive`]), which the server publishes only once every copy landed. No earlier
+/// version is spoken.
+pub const VERSIONS: service::Versions = service::Versions::new(39, 44);
 
 /// The bytes of a peer's live exposures on one host beyond which the peer exposes nothing more
 /// until one of them ends, unless it has none live ([`Request::Expose`]): the bound of the
@@ -353,6 +355,25 @@ pub enum Request {
     Put {
         storages: Vec<u64>,
         tensors: Vec<TensorRecord>,
+    },
+    /// Derive the read-only tensor `tensor` (its key, name, dtype, shape and strides and its
+    /// length, [`TensorRecord::bytes`]; its `storage` and `offset` are unused) at the GPU
+    /// `location` from read-only tensors of this host that the caller's scope and epoch retains
+    /// (a [`Request::Get`] before): the server creates device storage of at least the tensor's
+    /// length there, which its deployment's quota counts from the request on, and has its
+    /// Transfer Server copy `spans` into it at [`Priority::Background`]. Each span's source is a
+    /// [`Region::Tensor`] of such a tensor at its location, its destination
+    /// `Region::Tensor { key: tensor.key, at: Some(location) }`, its offsets relative to each.
+    /// The key is put in the storage, read-only, retained by the caller's scope and epoch, only
+    /// once every copy landed, and the request is responded with [`Response::Derived`] then;
+    /// nothing reads the storage before. A derivation whose copy did not complete, whose caller
+    /// left or lost its claim, or a source of which the caller's epoch stopped retaining, frees
+    /// the storage and publishes nothing, and its request gets the error. The key must have no
+    /// copy at the location.
+    Derive {
+        location: Location,
+        tensor: TensorRecord,
+        spans: Vec<Span>,
     },
     /// Make the caller the writer of exclusive tensors it holds in standby,
     /// once their previous writer is out.
@@ -890,6 +911,11 @@ pub enum Response {
     /// What an `Offload` or a `Restore` moved: its storages and their bytes.
     Moved {
         storages: u64,
+        bytes: u64,
+    },
+    /// A [`Request::Derive`]'s copies landed and its tensor lies, read-only, in storage the
+    /// server holds, `bytes` long as its creator made it.
+    Derived {
         bytes: u64,
     },
     /// The ranges of a [`Request::Expose`], placed in the peer's staging, which the agent of
