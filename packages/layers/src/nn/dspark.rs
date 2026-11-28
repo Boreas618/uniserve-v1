@@ -480,7 +480,11 @@ pub struct Target<'a> {
 /// position, its Qwen3 layers attend them and the block causally over a sliding window, and its
 /// Markov head chains the block's drafts (module documentation).
 pub struct Drafter {
+    /// The projection of the target's states, its output features split over the tensor axis
+    /// as a column-parallel projection's ([`Drafter::project`]).
     fc: Linear,
+    /// The ranks `fc`'s output features are split over.
+    fc_ranks: usize,
     hidden_norm: RmsNorm,
     layers: Vec<DraftLayer>,
     norm: RmsNorm,
@@ -579,13 +583,16 @@ impl Drafter {
         let markov = weights.at("markov_head");
 
         Ok(Self {
+            // Each rank projects its block of the output features over every input feature, so
+            // each feature is one rank's whole sum; the ranks' blocks are gathered after.
             fc: Linear::new(
                 weights.at("fc"),
                 &Quantization::DENSE,
                 targets.len() * hidden,
                 hidden,
-                Parallel::None,
+                parallel,
             )?,
+            fc_ranks: mesh.tensor.parts.max(1) as usize,
             hidden_norm: RmsNorm::new(weights.at("hidden_norm"), hidden, eps)?,
             layers,
             norm: RmsNorm::new(weights.at("norm"), hidden, eps)?,
@@ -655,7 +662,7 @@ impl Drafter {
 
         // 1. Each position's context entry: the projection of the target's states, written as
         //    each layer's keys and values at the position's own slot.
-        let projected = self.fc.forward(step.captured)?;
+        let projected = self.project(step.captured)?;
         let entries = self.hidden_norm.forward(&projected)?;
         drop(projected);
         let (cos, sin) = self.rotary.forward(step.positions)?;
@@ -782,6 +789,30 @@ impl Drafter {
             Some(distributions) => proposal.drawn_from(distributions),
             None => proposal,
         })
+    }
+
+    /// `fc` over `captured`, `[tokens, targets · hidden]`: every rank's block of the output
+    /// features gathered over the tensor axis into the whole `[tokens, hidden]` projection, each
+    /// rank's block at its columns. `fc`'s weight is split by its output rows, so each rank reads
+    /// an eighth of it at a split of eight, and every feature is computed whole on one rank, its
+    /// sum over the input features never split.
+    fn project(&self, captured: &Tensor) -> Result<Tensor> {
+        let local = self.fc.forward(captured)?;
+        let (tokens, block) = (local.len(), local.width());
+        if self.fc_ranks <= 1 || tokens == 0 {
+            return Ok(local);
+        }
+
+        // The gather stacks the ranks' blocks along the first axis, `[ranks · tokens, block]`;
+        // block `r` holds features `[r · block, (r + 1) · block)` of every token.
+        let mut gathered = Tensor::temporary(&[self.fc_ranks * tokens, block], local.dtype());
+        collective::all_gather(Axis::Tensor, &local, &mut gathered)?;
+        drop(local);
+        gathered
+            .reshape(&[self.fc_ranks, tokens, block])?
+            .transpose(0, 1)?
+            .contiguous()?
+            .reshape(&[tokens, self.fc_ranks * block])
     }
 
     /// The cache slot of each token of each row's block in layer `layer` of the draft cache.
