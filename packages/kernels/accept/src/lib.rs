@@ -87,12 +87,15 @@ impl Kernel<Accept> for TritonAccept {
             || committed.len() != tokens
             || offsets.is_empty()
             || rates_len == 0
-            || draws.shape() != [2, tokens]
+            // The step's draws: each token's sampling and acceptance draws, rows 0 and 1, which
+            // the kernel reads; a deployment whose drafter draws its drafts has its draft draws
+            // after them (`Batch::draws`).
+            || !matches!(draws.shape()[..], [stages, held] if stages >= 2 && held == tokens)
         {
             return Err(Error::new(format!(
                 "accept expects U32 [T] ids/commit/committed, I32 [T] parents, U32 [R+1] \
-                 offsets, F32 [D] rates and F32 [2, T] draws, got {:?}, {:?}, {:?}, {:?}, {:?}, \
-                 {:?} and {:?}",
+                 offsets, F32 [D] rates and F32 [2 + drafts, T] draws, got {:?}, {:?}, {:?}, \
+                 {:?}, {:?}, {:?} and {:?}",
                 ids.shape(),
                 parents.shape(),
                 offsets.shape(),
@@ -410,6 +413,8 @@ mod tests {
                         .is_err()
                 );
             }
+            // A drafter that draws its drafts lends its draft draws after the two a token reads.
+            let drafted = Tensor::new(&[2 + 3, 8], DType::F32);
             TritonAccept.launch(AcceptArgs {
                 chosen: &unbound,
                 ids: &ids,
@@ -417,7 +422,7 @@ mod tests {
                 offsets: &offsets,
                 rule: Rule::Standard,
                 rates: &rates,
-                draws: &draws,
+                draws: &drafted,
                 target: &target,
                 draft: &table,
                 draft_rows: &draft_rows,
