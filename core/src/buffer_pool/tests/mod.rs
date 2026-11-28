@@ -40,6 +40,10 @@ const LATENTS: u8 = 4;
 /// The host encoder pool: units of 256 bytes, a part of 128 on each of two
 /// ranks.
 const ENCODERS: u8 = 7;
+/// The decode group's KV arena of [`Fixture::apart`], which [`APART_QUEUE`] places.
+const APART: u8 = 8;
+/// The second queue pair of the serving session in [`Fixture::apart`].
+const APART_QUEUE: (u32, u16) = (SERVING, 1);
 
 const PREFILL: GroupId = GroupId(0);
 const DECODE: GroupId = GroupId(1);
@@ -169,9 +173,24 @@ impl Fixture {
         Self::built(PART, PART, 4, host)
     }
 
+    /// As [`Self::new`], with the decode group's KV in an arena of its own ([`APART`], `units`
+    /// pages), which a second queue pair of the session ([`APART_QUEUE`]) places, as two
+    /// schedulers of one session each place their own group's pages in their own arena (an
+    /// expert union's schedulers, one group each).
+    fn apart(units: u32) -> Self {
+        let mut fixture = Self::built_with(PART, PART, units, 2, true);
+        fixture.arena(APART_QUEUE, APART, units);
+        fixture.checked();
+        fixture
+    }
+
     fn built(prefill: Memories, decode: Memories, units: u32, host: u32) -> Self {
+        Self::built_with(prefill, decode, units, host, false)
+    }
+
+    fn built_with(prefill: Memories, decode: Memories, units: u32, host: u32, apart: bool) -> Self {
         let mut pool = BufferPool::new((1_000, 1_000));
-        for space in 0..8 {
+        for space in 0..9 {
             pool.grant(space, 0, 1 << 20);
         }
         assert_eq!(
@@ -202,6 +221,20 @@ impl Fixture {
             pool.open_region("encoders", Medium::Host, 7, (256, 128), 0, 16, 16),
             ENCODERS
         );
+        if apart {
+            assert_eq!(
+                pool.open_region(
+                    "decode units",
+                    Medium::Device,
+                    8,
+                    (PAGE, PAGE),
+                    0,
+                    units + 1,
+                    units + 1
+                ),
+                APART
+            );
+        }
 
         // The memories as admission numbers them: the groups' device memories, then the host
         // parts, which `PART` and `OTHER_PART` name.
@@ -214,15 +247,16 @@ impl Fixture {
         ] {
             pool.number_memory(memory, &mut reserved);
         }
-        let regions = || vec![vec![UNITS], Vec::new(), vec![5, 6], vec![5]];
+        let regions = |kv| vec![vec![kv], Vec::new(), vec![5, 6], vec![5]];
+        let decode_kv = if apart { APART } else { UNITS };
         pool.open(
             SERVING,
             1,
             false,
             classes(),
             vec![
-                (PREFILL, group(0, 1, regions(), prefill)),
-                (DECODE, group(1, 2, regions(), decode)),
+                (PREFILL, group(0, 1, regions(UNITS), prefill)),
+                (DECODE, group(1, 2, regions(decode_kv), decode)),
             ],
         );
         let mut fixture = Self {

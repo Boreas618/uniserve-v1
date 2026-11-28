@@ -3503,7 +3503,7 @@ impl BufferPool {
                         Ok(None)
                     }
                 },
-                Request::Evict { keys } => Ok(Some(self.evict(keys.as_slice()))),
+                Request::Evict { keys } => Ok(Some(self.evict(queue, keys.as_slice()))),
                 Request::List => Ok(Some(self.list(queue.0))),
                 Request::Resize { arena, bytes } => self.resize(queue, arena, bytes),
                 Request::Clone {
@@ -5200,7 +5200,13 @@ impl BufferPool {
         Completion::Committed
     }
 
-    fn evict(&mut self, keys: &[Key]) -> Completion
+    /// Evicts each of `keys` that nothing holds from the arenas queue pair `queue` places (its
+    /// own, or one it holds the lease of), and from every region no allocator answers for. A key
+    /// cached in several sessions' or schedulers' arenas is several copies, and the copies of an
+    /// arena another queue pair places are that scheduler's: its machine still holds them as
+    /// cached, so another scheduler's eviction, which follows a reclaim of its own block, leaves
+    /// them.
+    fn evict(&mut self, queue: QueueId, keys: &[Key]) -> Completion
         requires
             old(self).inv(),
         ensures
@@ -5228,10 +5234,14 @@ impl BufferPool {
                 let mut di: usize = 0;
                 while di < entry.device.len()
                     invariant
+                        self.inv(),
                         0 <= di <= entry.device@.len(),
                     decreases entry.device@.len() - di,
                 {
-                    regions.push(self.block_region(entry.device[di].0));
+                    let region = self.block_region(entry.device[di].0);
+                    if self.evicts_in(queue, region) {
+                        regions.push(region);
+                    }
                     di = di + 1;
                 }
             }
