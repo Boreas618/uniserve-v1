@@ -27,9 +27,10 @@
 //! token's log-probability, near ties), and, past the strict bound, a comparison of every call
 //! of a function the candidate changes, computed by both sides on the step that differed most
 //! (`ops::comparison`, [`Session::compare_operators`]), which also names the operator a refused
-//! candidate diverged at. A run whose candidate chose another token than the baseline is
-//! teacher-forced back onto the baseline's tokens, and a commit of such a candidate computes its
-//! baseline again, free-running.
+//! candidate diverged at. A run whose candidate chose another token than the baseline, or whose
+//! proposer wrote other drafts, is teacher-forced back onto the baseline's next inputs (the
+//! token and, in a deployment that speculates, the drafts a verification reads after it), and a
+//! commit of such a candidate computes its baseline again, free-running.
 //!
 //! The engine watches the sandbox in two phases: compiling and loading the candidate within
 //! [`COMPILE_TIMEOUT`], then its probe forwards within the update's `compare_timeout`. A
@@ -946,14 +947,17 @@ impl Budget for Unbounded {
 }
 
 /// One probe step's outputs on the host: each logits row's chosen token, and the logits rows,
-/// `[rows, vocabulary]` row-major; for a verification, each slot's next inputs after it, the
-/// token it reads next and the drafts the proposer wrote ([`StepRunner::probe_futures`]).
+/// `[rows, vocabulary]` row-major; and, in a suite that verifies drafts
+/// ([`ProbePlan::speculates`]), each slot's next inputs after the step, in the order of the
+/// step's slots: the token the slot reads next and the drafts the proposer wrote after it
+/// ([`StepRunner::probe_futures`]). Those are what the slot's next step reads, a verification
+/// its drafts included, so a candidate's run is forced onto the baseline's ([`run_steps`]).
 #[derive(Clone, Default)]
 struct StepOutputs {
     rows: usize,
     chosen: Vec<u32>,
     logits: Vec<f32>,
-    drafts: Vec<Vec<u32>>,
+    futures: Vec<Vec<u32>>,
 }
 
 /// A rank's outputs of every step of the probe suite.
@@ -1088,6 +1092,15 @@ struct ProbePlan {
     steps: Vec<ProbeStep>,
 }
 
+impl ProbePlan {
+    /// Whether the suite verifies drafts: a verification reads the drafts the proposer wrote
+    /// after its slot's step before, so every step's next inputs are kept and compared
+    /// ([`StepOutputs::futures`]).
+    fn speculates(&self) -> bool {
+        self.buckets.iter().any(|bucket| bucket.stride() > 1)
+    }
+}
+
 /// One rank of the sandbox.
 struct ShadowRank {
     model_runner: ModelRunner,
@@ -1133,8 +1146,10 @@ pub(crate) struct ProbeMetrics {
     /// The rows compared, and those whose choice differs from the baseline's.
     pub(crate) rows: usize,
     pub(crate) flips: usize,
-    /// The draft tokens a verification's proposer wrote otherwise than the baseline's, on steps
-    /// that chose every token alike.
+    /// The draft tokens the proposer wrote otherwise than the baseline's after a step, on steps
+    /// that chose every token alike. The next verification of the slot reads the baseline's
+    /// drafts all the same ([`run_steps`]), so a proposer's difference is counted here and never
+    /// reaches the logits compared.
     pub(crate) draft_mismatches: usize,
     /// The step whose logits differed most, `(index, label, difference)`.
     pub(crate) worst_step: Option<(usize, String, f64)>,
@@ -1271,14 +1286,16 @@ impl ProbeMetrics {
                     near += usize::from(row.near_tie);
                 }
 
+                // A slot's next inputs past the first are the drafts its proposer wrote.
                 if kept.chosen == next.chosen {
                     metrics.draft_mismatches += kept
-                        .drafts
+                        .futures
                         .iter()
-                        .zip(&next.drafts)
+                        .zip(&next.futures)
                         .map(|(kept, next)| {
                             kept.iter()
                                 .zip(next)
+                                .skip(1)
                                 .filter(|(kept, next)| kept != next)
                                 .count()
                         })
@@ -2425,8 +2442,9 @@ trait ProbeSide {
     /// compute no logits of their own.
     fn step(&mut self, plan: &ProbePlan, index: usize) -> Result<Option<StepOutputs>>;
 
-    /// Writes `token` as the next input of `slot`: the token the slot's next step reads.
-    fn force(&mut self, slot: u32, token: u32) -> Result<()>;
+    /// Writes `futures` as the first next inputs of `slot`: the token the slot's next step
+    /// reads and, after it, the drafts a verification of the slot reads.
+    fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()>;
 }
 
 /// A rank's runner computing the suite under `kernels` over the sandbox's cache and tables.
@@ -2468,29 +2486,36 @@ impl ProbeSide for RankSide<'_> {
         };
         let mut outputs = read_outputs(&stream, rows, &chosen, &logits)?;
 
-        // A verification's proposer wrote each slot's drafts: what the next verification reads.
-        if bucket.stride() > 1 {
+        // Where the suite verifies drafts, each step's proposer wrote its slots' drafts after
+        // the token they read next: what the slot's next step reads, a verification included.
+        if plan.speculates() {
             for &slot in &step.columns.slots {
                 let slot = u32::try_from(slot).context("a probe slot past u32")?;
-                outputs.drafts.push(self.runner.probe_futures(slot)?);
+                outputs.futures.push(self.runner.probe_futures(slot)?);
             }
         }
         Ok(Some(outputs))
     }
 
-    fn force(&mut self, slot: u32, token: u32) -> Result<()> {
-        Ok(self.runner.set_probe_future(slot, token)?)
+    fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()> {
+        Ok(self.runner.set_probe_futures(slot, futures)?)
     }
 }
 
 /// Runs every step of `plan` on `side`, from freshly started slots, and returns each step's
 /// outputs; `None` for a side that computes no logits.
 ///
-/// With `baseline`, a step whose chosen token of a slot differs from the baseline's (a flip at a
-/// near tie, or a defect the judgement refuses) has the baseline's token written as the slot's
-/// next input, so the steps after it read what the baseline's did and compare their logits alone.
-/// Such a run is a comparison, never a baseline of its own: its later steps' logits follow the
-/// baseline's tokens, not the ones it chose ([`refreshes_baseline`]).
+/// With `baseline`, a step after which a slot's next inputs differ from the baseline's has the
+/// baseline's written as the slot's, so the steps after it read what the baseline's did and
+/// compare their logits alone. The next inputs are the token the slot's last logits row chose (a
+/// flip at a near tie, or a defect the judgement refuses) and, in a suite that verifies drafts,
+/// the drafts the step's proposer wrote after it, which a verification reads as its rows'
+/// tokens: a draft its proposer chose otherwise (at a near tie of the proposer's own) would have
+/// the verification's draft rows compute over other tokens than the baseline's, as far apart as
+/// two distributions can be, so the drafts are forced too and counted apart
+/// ([`ProbeMetrics::draft_mismatches`]). Such a run is a comparison, never a baseline of its own:
+/// its later steps' logits follow the baseline's inputs, not the ones it chose
+/// ([`refreshes_baseline`]).
 fn run_steps(
     side: &mut impl ProbeSide,
     plan: &ProbePlan,
@@ -2504,14 +2529,28 @@ fn run_steps(
             return Ok(None);
         };
 
-        // The candidate goes on from the baseline's tokens: a row's chosen token is its slot's
-        // next input, the one of the slot's last logits row.
+        // The candidate goes on from the baseline's next inputs: the token, a row's chosen
+        // token at the slot's last logits row, and, where the suite verifies drafts, the drafts
+        // after it.
         if let Some(kept) = baseline.and_then(|baseline| baseline.steps.get(index)) {
             let step = &plan.steps[index];
             let bucket = &plan.buckets[step.bucket];
-            for (slot, chose, kept) in last_choices((step, bucket), &outputs, kept) {
-                if chose != kept {
-                    side.force(slot, kept)?;
+            if plan.speculates() {
+                let futures = step.columns.slots.iter().zip(&outputs.futures);
+                for ((&slot, next), kept) in futures.zip(&kept.futures) {
+                    // Both rows hold the token and every draft a verification of the serving
+                    // generation reads; a candidate's wider row keeps its own past them.
+                    let width = next.len().min(kept.len());
+                    if next[..width] != kept[..width] {
+                        let slot = u32::try_from(slot).context("a probe slot past u32")?;
+                        side.force(slot, &kept[..width])?;
+                    }
+                }
+            } else {
+                for (slot, chose, kept) in last_choices((step, bucket), &outputs, kept) {
+                    if chose != kept {
+                        side.force(slot, &[kept])?;
+                    }
                 }
             }
         }
@@ -2548,9 +2587,10 @@ fn last_choices(
 }
 
 /// Whether committing a candidate whose comparison run chose `staged` must compute the baseline
-/// again: the run was teacher-forced wherever a chosen token differed from `baseline`'s, so its
-/// logits after such a step follow tokens it did not choose ([`run_steps`]), and a baseline made
-/// of them would differ from any free-running suite of the same generation.
+/// again: the run was teacher-forced wherever a chosen token or a draft differed from
+/// `baseline`'s, so its logits after such a step follow inputs it did not choose
+/// ([`run_steps`]), and a baseline made of them would differ from any free-running suite of the
+/// same generation.
 fn refreshes_baseline(baseline: &[Option<SuiteOutputs>], staged: &[Option<SuiteOutputs>]) -> bool {
     baseline
         .iter()
@@ -2558,11 +2598,9 @@ fn refreshes_baseline(baseline: &[Option<SuiteOutputs>], staged: &[Option<SuiteO
         .any(|(kept, next)| match (kept, next) {
             (Some(kept), Some(next)) => {
                 kept.steps.len() != next.steps.len()
-                    || kept
-                        .steps
-                        .iter()
-                        .zip(&next.steps)
-                        .any(|(kept, next)| kept.chosen != next.chosen)
+                    || kept.steps.iter().zip(&next.steps).any(|(kept, next)| {
+                        kept.chosen != next.chosen || kept.futures != next.futures
+                    })
             }
             (None, None) => false,
             _ => true,
@@ -2643,7 +2681,7 @@ fn read_outputs(
         rows,
         chosen,
         logits,
-        drafts: Vec::new(),
+        futures: Vec::new(),
     })
 }
 
@@ -3183,19 +3221,33 @@ mod tests {
     /// favour the token after the sum of its slot's history, except at the decode of history
     /// length [`ToySide::TIE_AT`], where two tokens tie but for `tilt`, the one place a
     /// candidate's arithmetic differs from the baseline's.
+    ///
+    /// Where the suite verifies drafts, a proposer writes each slot's drafts after every step by
+    /// the same rule, each draft continuing the tokens before it, except at the history length
+    /// [`ToySide::DRAFT_TIE_AT`], where its two tokens tie but for `draft_tilt`. A verification
+    /// computes one logits row per token, each over the slot's history through that token, as a
+    /// verification reads its slot's next token and drafts.
     struct ToySide {
         tilt: f32,
+        draft_tilt: f32,
         histories: BTreeMap<u32, Vec<u32>>,
-        next: BTreeMap<u32, u32>,
+        /// Each slot's next inputs: the token it reads next and the drafts after it.
+        next: BTreeMap<u32, Vec<u32>>,
     }
 
     impl ToySide {
         const VOCABULARY: usize = 8;
         const TIE_AT: usize = 36;
+        const DRAFT_TIE_AT: usize = 207;
 
         fn new(tilt: f32) -> Self {
+            Self::drafting(tilt, 0.0)
+        }
+
+        fn drafting(tilt: f32, draft_tilt: f32) -> Self {
             Self {
                 tilt,
+                draft_tilt,
                 histories: BTreeMap::new(),
                 next: BTreeMap::new(),
             }
@@ -3211,6 +3263,16 @@ mod tests {
             }
             logits
         }
+
+        /// The proposer's draft after `history`.
+        fn draft(&self, history: &[u32]) -> u32 {
+            let favoured = (history.iter().sum::<u32>() as usize + 1) % Self::VOCABULARY;
+            let other = (favoured + 3) % Self::VOCABULARY;
+            match history.len() == Self::DRAFT_TIE_AT && self.draft_tilt > 1e-4 {
+                true => other as u32,
+                false => favoured as u32,
+            }
+        }
     }
 
     impl ProbeSide for ToySide {
@@ -3221,7 +3283,16 @@ mod tests {
         }
 
         fn step(&mut self, plan: &ProbePlan, index: usize) -> Result<Option<StepOutputs>> {
-            let columns = &plan.steps[index].columns;
+            let step = &plan.steps[index];
+            let columns = &step.columns;
+            let decode = plan.buckets[step.bucket].is_decode();
+            let drafts = plan
+                .buckets
+                .iter()
+                .map(|bucket| bucket.stride().saturating_sub(1) as usize)
+                .max()
+                .unwrap_or(0);
+
             let (mut chosen, mut logits) = (Vec::new(), Vec::new());
             for call in &columns.rows.calls {
                 let row = call.rows.start as usize;
@@ -3229,30 +3300,57 @@ mod tests {
                     columns.rows.query_offsets[row] as usize,
                     columns.rows.query_offsets[row + 1] as usize,
                 );
-                let history = self.histories.entry(call.slot).or_default();
-                for token in first..end {
+                // A decode's tokens are the slot's next inputs, a prompt's its columns' ids.
+                let futures = self.next.get(&call.slot).cloned().unwrap_or_default();
+                let mut top = 0;
+                for (offset, token) in (first..end).enumerate() {
                     let input = match columns.input_ids[token] {
-                        -1 => self.next[&call.slot],
+                        -1 => futures[offset],
                         id => id as u32,
                     };
-                    history.push(input);
+                    self.histories.entry(call.slot).or_default().push(input);
+                    if decode || token + 1 == end {
+                        let row_logits = self.logits(&self.histories[&call.slot]);
+                        top = top_tokens(&row_logits, 1)[0];
+                        chosen.push(top);
+                        logits.extend(row_logits);
+                    }
                 }
-                let row_logits = self.logits(&self.histories[&call.slot]);
-                let top = top_tokens(&row_logits, 1)[0];
-                self.next.insert(call.slot, top);
-                chosen.push(top);
-                logits.extend(row_logits);
+
+                // The proposer drafts after the chosen token, each draft after the one before.
+                let mut proposed = self.histories[&call.slot].clone();
+                proposed.push(top);
+                let mut row = vec![top];
+                for _ in 0..drafts {
+                    let draft = self.draft(&proposed);
+                    proposed.push(draft);
+                    row.push(draft);
+                }
+                self.next.insert(call.slot, row);
             }
+
+            let futures = match plan.speculates() {
+                true => columns
+                    .slots
+                    .iter()
+                    .map(|&slot| self.next[&(slot as u32)].clone())
+                    .collect(),
+                false => Vec::new(),
+            };
             Ok(Some(StepOutputs {
                 rows: chosen.len(),
                 chosen,
                 logits,
-                drafts: Vec::new(),
+                futures,
             }))
         }
 
-        fn force(&mut self, slot: u32, token: u32) -> Result<()> {
-            self.next.insert(slot, token);
+        fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()> {
+            let row = self.next.entry(slot).or_default();
+            if row.len() < futures.len() {
+                row.resize(futures.len(), 0);
+            }
+            row[..futures.len()].copy_from_slice(futures);
             Ok(())
         }
     }
@@ -3311,6 +3409,38 @@ mod tests {
             .unwrap();
 
         assert!(!refreshes_baseline(&[Some(baseline)], &[Some(candidate)]));
+    }
+
+    #[test]
+    fn a_verification_reads_the_baselines_drafts_when_the_proposer_drafts_otherwise() {
+        // A deployment that verifies three drafts per row: slot 1's suite ends with a
+        // verification of its token and the three drafts the proposer wrote after its last
+        // decode, the second of them at the proposer's near tie.
+        let plan = ProbePlan::build(
+            &shape(512, 1, 3),
+            (16, &formula(ToySide::VOCABULARY as u32)),
+        );
+        let verification = plan.steps.len() - 1;
+        assert_eq!(plan.buckets[plan.steps[verification].bucket].stride(), 4);
+
+        let baseline = run_steps(&mut ToySide::drafting(0.0, 0.0), &plan, None)
+            .unwrap()
+            .unwrap();
+        let candidate = run_steps(&mut ToySide::drafting(0.0, 2e-4), &plan, Some(&baseline))
+            .unwrap()
+            .unwrap();
+
+        // The candidate's model computes as the baseline's: its verification, over the
+        // baseline's drafts, computes the baseline's logits, and only the drafts its proposer
+        // chose otherwise are counted.
+        assert_eq!(difference(&baseline, &candidate), 0.0);
+        let metrics = ProbeMetrics::of(&plan, &[Some(&baseline)], &[Some(candidate.clone())], 0.5);
+        assert_eq!(metrics.flips, 0);
+        assert_eq!(metrics.js_max, 0.0);
+        assert!(metrics.draft_mismatches > 0);
+
+        // The run read drafts it did not propose, so a commit computes its baseline again.
+        assert!(refreshes_baseline(&[Some(baseline)], &[Some(candidate)]));
     }
 
     /// A checkpoint directory holding a word-level `tokenizer.json` that encodes `the` as
@@ -3696,11 +3826,11 @@ mod tests {
     #[test]
     fn the_metrics_cover_every_row_and_count_flips_and_drafts() {
         let plan = ProbePlan::build(&shape(64, 1, 0), (16, &formula(8)));
-        let step = |chosen: u32, logits: Vec<f32>, drafts: Vec<u32>| StepOutputs {
+        let step = |chosen: u32, logits: Vec<f32>, futures: Vec<u32>| StepOutputs {
             rows: 1,
             chosen: vec![chosen],
             logits,
-            drafts: vec![drafts],
+            futures: vec![futures],
         };
         let kept = SuiteOutputs {
             steps: vec![
