@@ -205,6 +205,10 @@ stages! {
     /// The scheduler's application of one completion it read: the machine's input and every
     /// output it performs, and the requests those submit; by the request's number.
     Respond = 41, "respond", Scheduler, Submission;
+    /// A batch in its group's queue: from its formation until the scheduler submitted it to the
+    /// executor, once fewer of the group's batches than its queue depth were in flight and no
+    /// row of it waited for a pin's or a clone's answer.
+    Queued = 42, "queued", Scheduler, Batch;
     /// The worker copied the batch's inputs from the host to the device.
     CopyIn = 64, "copy_in", Worker, Batch;
     /// The worker launched the batch's graph or its eager forward.
@@ -215,6 +219,9 @@ stages! {
     Postprocess = 67, "postprocess", Worker, Batch;
     /// The batch's step on the device, between its step markers.
     Step = 68, "step", Worker, Batch;
+    /// The batch in its worker's queue: from its submission until the worker took it, behind
+    /// the jobs submitted before it.
+    Wait = 69, "wait", Worker, Batch;
     /// A prefill-to-decode handoff: the buffer pool copied the request's blocks into its decode
     /// group's memory, with the bytes it copied.
     Handoff = 96, "handoff", Storage, Request;

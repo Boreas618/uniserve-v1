@@ -1646,6 +1646,7 @@ impl Scheduler {
             // order, so the stamp of a `Grow` the step's batches write counts it.
             self.groups[index].submitted += 1;
             self.count_submitted(&batch, now);
+            self.queued_at.insert(batch.id.0, service::span::now());
             self.groups[index].queued.push_back(batch);
             submitted += 1;
         }
@@ -1705,6 +1706,7 @@ impl Scheduler {
         };
         self.next_batch += 1;
         self.groups[index].submitted += 1;
+        self.queued_at.insert(batch.id.0, service::span::now());
         self.groups[index].queued.push_back(batch);
         self.submit_queued(index);
     }
@@ -1741,6 +1743,9 @@ impl Scheduler {
                 return;
             };
             group.in_flight += 1;
+            if let Some(formed) = self.queued_at.remove(&batch.id.0) {
+                super::spans::submitted(batch.id.0, formed);
+            }
 
             // The releases stated so far reach the workers' tables before the batch, and a row
             // that continues from the device is stated where the machine expects it now: a

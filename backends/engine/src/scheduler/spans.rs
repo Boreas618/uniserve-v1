@@ -65,6 +65,12 @@ pub(super) fn completion(number: u64, read: u64, applied: u64) {
     span::interval(Stage::Respond, number, applied, span::now());
 }
 
+/// Batch `batch`, formed at `formed` (nanoseconds of [`span::now`]), was submitted to the
+/// executor now: its wait in its group's queue.
+pub(super) fn submitted(batch: u64, formed: u64) {
+    span::interval(Stage::Queued, batch, formed, span::now());
+}
+
 /// The outputs of batch `batch`, applied from `started` (nanoseconds of [`span::now`]) until now.
 pub(super) fn applied(batch: u64, started: u64) {
     span::interval(Stage::Output, batch, started, span::now());
