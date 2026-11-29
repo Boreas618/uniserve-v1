@@ -49,11 +49,11 @@ def _scores(
     scale,
     kv_head,
     lanes,
-    KV_HEADS: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
-    PAGE: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    SCALED: tl.constexpr,
+    KV_HEADS: tl.constexpr,  # noqa: N803
+    HEAD_DIM: tl.constexpr,  # noqa: N803
+    PAGE: tl.constexpr,  # noqa: N803
+    BLOCK_N: tl.constexpr,  # noqa: N803
+    SCALED: tl.constexpr,  # noqa: N803
 ):
     """The scores of ``BLOCK_N`` selection columns from ``start``, ``-inf``
     where a column names no position, the cache rows of those positions and
@@ -100,13 +100,13 @@ def _indexed_attention_kernel(
     columns,
     page_stride,
     scale,
-    HEADS: tl.constexpr,
-    KV_HEADS: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
-    DIM_PAD: tl.constexpr,
-    PAGE: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    SCALED: tl.constexpr,
+    HEADS: tl.constexpr,  # noqa: N803
+    KV_HEADS: tl.constexpr,  # noqa: N803
+    HEAD_DIM: tl.constexpr,  # noqa: N803
+    DIM_PAD: tl.constexpr,  # noqa: N803
+    PAGE: tl.constexpr,  # noqa: N803
+    BLOCK_N: tl.constexpr,  # noqa: N803
+    SCALED: tl.constexpr,  # noqa: N803
 ):
     """Attend query head ``program_id(0)`` of token ``program_id(1)``.
 
