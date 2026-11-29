@@ -2390,7 +2390,12 @@ impl Node {
             }
         }
         let restore_live = self.live();
-        let was_paused = leader.paused();
+        let pre_freeze_paused: Vec<bool> = leader
+            .replicas()
+            .iter()
+            .map(|replica| replica.is_paused())
+            .collect();
+        let was_paused = !pre_freeze_paused.is_empty() && pre_freeze_paused.iter().all(|&p| p);
         self.set(Serving::Handing);
         if !was_paused {
             leader.pause_all();
@@ -2431,13 +2436,14 @@ impl Node {
             .collect();
         let replicas: Vec<handoff::HandoverReplica> = engines
             .iter()
-            .map(|replica| handoff::HandoverReplica {
+            .enumerate()
+            .map(|(index, replica)| handoff::HandoverReplica {
                 engine: replica.engine,
                 next_engine: replica.next_engine,
                 processes: replica.processes.clone(),
                 served: replica.served.clone(),
                 config: target_config_printed.clone(),
-                paused: replica.paused,
+                paused: pre_freeze_paused.get(index).copied().unwrap_or(false),
                 asleep: replica.asleep,
                 sleep_paused: replica.sleep_paused,
                 unavailable: replica.unavailable.clone(),
