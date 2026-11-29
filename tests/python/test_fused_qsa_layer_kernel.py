@@ -993,7 +993,7 @@ def ranks(module) -> list[Rank]:
 
 @dataclass
 class Bound:
-    """A rank's copy of a step's caches, in this layout, and its columns."""
+    """A rank's copy of a step's inputs and caches, and its columns."""
 
     arena: torch.Tensor
     keys: torch.Tensor
@@ -1009,6 +1009,7 @@ class Bound:
     columns: dict
     stride: int
     index_stride: int
+    inputs: list
 
 
 def bind(step: Step, rank: int) -> Bound:
@@ -1103,7 +1104,18 @@ def bind(step: Step, rank: int) -> Bound:
         columns=columns,
         stride=block_bytes // element,
         index_stride=block_bytes // 2,
+        inputs=[
+            x.to(device) for x in (step.hidden, step.block_output, step.logits)
+        ],
     )
+
+
+def gemm_f32(x, weight):
+    """`x · weightᵀ` of BF16 operands into FP32 (FP32 accumulation).
+
+    The runtime's GEMM computes a product of an FP32 output the same way.
+    """
+    return torch.mm(x, weight.t(), out_dtype=torch.float32)
 
 
 def splits_of(rows: int) -> int:
@@ -1184,9 +1196,7 @@ def run(
             hc_mixed=out["mixed"],
         )
         if rows != 4:
-            product = F.linear(
-                out["normed"].float(), hc["down"].float()
-            ).contiguous()
+            product = gemm_f32(out["normed"], hc["down"])
             module.launch(
                 "hyper_low",
                 rank.stream,
@@ -1208,11 +1218,7 @@ def run(
         s[name] = out
 
     def attention_hyper(r, rank, s):
-        dev = rank.device
-        inputs = [
-            padded(t.to(dev))
-            for t in (step.hidden, step.block_output, step.logits)
-        ]
+        inputs = [padded(x) for x in bound[r].inputs]
         s.setdefault("keep", []).extend(inputs)
         hyper(r, rank, s, "attention", *inputs)
 
@@ -1410,7 +1416,7 @@ def run(
                 rows, GATE_ROWS, dtype=torch.float32, device=dev
             )
         else:
-            t["logits"] = F.linear(x.float(), rank.gate.float()).contiguous()
+            t["logits"] = gemm_f32(x, rank.gate)
         for name, shape, dtype in (
             ("counts", (EXPERTS + 1,), torch.int32),
             ("active", (EXPERTS,), torch.int32),
@@ -1451,9 +1457,7 @@ def run(
         )
         shared = None
         if rows != 4:
-            shared = F.linear(
-                t["shared_mid"].float(), rank.w["shared_down"].float()
-            ).contiguous()
+            shared = gemm_f32(t["shared_mid"], rank.w["shared_down"])
             s["keep"].append(shared)
         module.launch(
             "combine",
