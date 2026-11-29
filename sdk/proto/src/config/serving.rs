@@ -1,6 +1,8 @@
 //! Server, loader, KV cache, scheduler, speculative, logging, profiling, KV events, and migration sections.
 
+use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -252,6 +254,15 @@ pub struct KvCacheConfig {
     /// each layer's compute type when unset.
     #[reload(epoch)]
     pub dtype: Option<PrefixCacheDtype>,
+    /// The element type of the contexts of one kind, in place of `dtype` for them (vLLM's
+    /// `--kv-cache-dtype-skip-layers`): a model's sliding-window layers kept in BF16 beside
+    /// global layers in E4M3, say. A kind stated nowhere here takes `dtype`. The kinds are
+    /// facts of the model's declarations ([`ContextKind`]), so a deployment states them without
+    /// knowing its model's context names. Empty unless stated; the arena is laid out by it, so a
+    /// change of it is an epoch's.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[reload(epoch)]
+    pub dtypes: BTreeMap<ContextKind, PrefixCacheDtype>,
     /// Reuse and retain cached prompt prefixes across requests. Switched off, the schedulers
     /// neither read nor write cached prefixes from their next step on, and the cached pages
     /// leave by eviction; switched on, a new epoch builds what an epoch that caches prefixes
@@ -337,6 +348,7 @@ impl Default for KvCacheConfig {
             arena_bytes: None,
             block_size: None,
             dtype: None,
+            dtypes: BTreeMap::new(),
             prefix_caching: true,
             host_tier: true,
             host_ratio: DEFAULT_HOST_RATIO,
@@ -354,6 +366,40 @@ impl KvCacheConfig {
     /// The tokens one KV page holds: the stated `block_size`, or [`DEFAULT_BLOCK_SIZE`].
     pub fn block_tokens(&self) -> u32 {
         self.block_size.map_or(DEFAULT_BLOCK_SIZE, NonZeroU32::get)
+    }
+
+    /// The element type stated for the contexts of `kind`: its entry in `dtypes`, else `dtype`;
+    /// `None` when neither states one, and the model's compute type stores them.
+    pub fn dtype_of(&self, kind: ContextKind) -> Option<PrefixCacheDtype> {
+        self.dtypes.get(&kind).copied().or(self.dtype)
+    }
+}
+
+/// What an appended context of a model's keeps, as its declaration states it
+/// (`evoserve::context::Context`), by which a deployment states a cache element type for every
+/// context of a kind (`kv_cache_config.dtypes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextKind {
+    /// A context that keeps every position of the request: a full-attention layer's keys and
+    /// values.
+    FullAttention,
+    /// A context that keeps the last positions of a window only (`Context::window`): a
+    /// sliding-window layer's keys and values.
+    SlidingWindow,
+    /// The model's draft cache (`Context::draft`), which only its drafter writes, whatever its
+    /// window.
+    Draft,
+}
+
+impl ContextKind {
+    /// The kind's name, as a deployment states it under `kv_cache_config.dtypes`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::FullAttention => "full_attention",
+            Self::SlidingWindow => "sliding_window",
+            Self::Draft => "draft",
+        }
     }
 }
 
@@ -398,6 +444,11 @@ pub struct SpeculativeConfig {
     /// rule and whose graphs are captured for it.
     #[reload(generation)]
     pub rejection_sample_method: RejectionSampleMethod,
+    /// How the drafter chooses each draft (vLLM's `draft_sample_method`): its argmax, or a draw
+    /// from its own distribution, which the verification then reads. The model reads it when it
+    /// opens, as the rule: a change is a kernel generation.
+    #[reload(generation)]
+    pub draft_sample_method: DraftSampleMethod,
     /// The mean tokens a verification commits under synthetic rejection
     /// sampling, in `[1, num_draft_tokens + 1]` (vLLM's
     /// `synthetic_acceptance_length`): resolved to vLLM's minimum-variance
@@ -406,6 +457,25 @@ pub struct SpeculativeConfig {
     /// when the model opens, as the method is: a change is a kernel generation.
     #[reload(generation)]
     pub synthetic_acceptance_length: Option<f32>,
+    /// The drafter released as a Hugging Face checkpoint of its own (vLLM's
+    /// `speculative_config.model`), `<owner>/<name>[@<revision>][/<folder>]`, resolved as the
+    /// top-level `model` is: the leader resolves the revision to its commit and reads the
+    /// standard Hugging Face cache's snapshot of it. Unset, the model drafts with the drafter
+    /// its own checkpoint carries (Qwen3.6's MTP layer, DeepSeek-V4.1's DSpark). The engines
+    /// open the drafter's files as the `drafter` component of the model's checkpoint
+    /// (`evoserve::checkpoint::DRAFTER`). In an engine configuration the leader resolved, the
+    /// reference is unset and `model_dir` names the snapshot. A change loads the model again
+    /// beside the serving weights with the other drafter's: a kernel generation, as a change of
+    /// the drafts is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[reload(generation)]
+    pub model: Option<String>,
+    /// The drafter as a local checkpoint directory, read in place, instead of a repository
+    /// (`model`); stating both is refused ([`SpeculativeConfig::check`]). The directory the
+    /// engines open the drafter from once the leader resolved the configuration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[reload(generation)]
+    pub model_dir: Option<PathBuf>,
 }
 
 /// How a verification decides which of a request's drafts stand
@@ -424,17 +494,48 @@ pub enum RejectionSampleMethod {
     /// the measurement setting of vLLM's `"synthetic"` method. The committed tokens are the
     /// drafts that stand and the target's token after them, as under the standard rule.
     Synthetic,
+    /// Block verification (Sun et al., 2024): a chain's drafts are judged together, keeping the
+    /// longest prefix a draw admits under the block's joint acceptance, and the token after them
+    /// is drawn from the block's residual. It reads the target's distribution at every position
+    /// and the drafter's at every parent (one-hot for a drafter that proposes its argmax), keeps
+    /// the target's distribution, and keeps at least as many drafts in expectation as the
+    /// standard rule over sampled drafts (vLLM's `"block"`).
+    Block,
+}
+
+/// How a drafter chooses each draft (`speculative_config.draft_sample_method`, vLLM's names).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftSampleMethod {
+    /// Its most likely token at every depth.
+    #[default]
+    Greedy,
+    /// A draw from its own distribution at every depth, under the request's temperature, which
+    /// the verification reads: under the standard rule a draft then stands by speculative
+    /// sampling, `min(1, p(x) / q(x))`, and the token after the drafts that stand is drawn from
+    /// `max(p - q, 0)` normalized.
+    Probabilistic,
 }
 
 impl SpeculativeConfig {
-    /// Checks the rejection sampling options against each other and the drafts, as vLLM 0.34.0's
-    /// `SpeculativeConfig` does: the synthetic method states its acceptance length, in
-    /// `[1, num_draft_tokens + 1]`; the standard method states none.
+    /// Checks the options against each other: the drafter's checkpoint is stated once, as a
+    /// repository or a directory; and, as vLLM 0.34.0's `SpeculativeConfig` checks the rejection
+    /// sampling options against the drafts, the synthetic method states its acceptance length,
+    /// in `[1, num_draft_tokens + 1]`, and the standard method states none.
     ///
     /// # Errors
     ///
     /// A message naming the broken rule.
     pub fn check(&self) -> Result<(), String> {
+        // The drafter's checkpoint is stated once, as the top-level model's is.
+        if self.model.is_some() && self.model_dir.is_some() {
+            return Err(
+                "`speculative_config.model` and `speculative_config.model_dir` both state one \
+                 drafter checkpoint: state one of them"
+                    .to_owned(),
+            );
+        }
+
         let drafts = self.num_draft_tokens;
         match (
             self.rejection_sample_method,
@@ -457,13 +558,38 @@ impl SpeculativeConfig {
                     ))
                 }
             }
-            (RejectionSampleMethod::Standard, Some(_)) => Err(
+            (RejectionSampleMethod::Standard | RejectionSampleMethod::Block, Some(_)) => Err(
                 "`speculative_config.synthetic_acceptance_length` is only valid with \
                  `speculative_config.rejection_sample_method = \"synthetic\"`"
                     .to_owned(),
             ),
-            (RejectionSampleMethod::Standard, None) => Ok(()),
+            (RejectionSampleMethod::Standard | RejectionSampleMethod::Block, None) => Ok(()),
         }
+    }
+
+    /// The directory of the drafter released as a checkpoint of its own, as an engine
+    /// configuration the leader resolved names it (`model_dir`); `None` for a model that drafts
+    /// with the drafter its own checkpoint carries.
+    pub fn drafter(&self) -> Option<&Path> {
+        self.model_dir.as_deref()
+    }
+
+    /// The drafter's checkpoint as this configuration names it: the directory (`model_dir`), or
+    /// the repository (`model`) a configuration the leader has not resolved states; `None` for a
+    /// model that drafts with the drafter its own checkpoint carries. What a kernel generation's
+    /// graph options carry (`GraphOptions::drafter`), which the leader's targets state resolved.
+    pub fn drafter_source(&self) -> Option<String> {
+        match (&self.model_dir, &self.model) {
+            (Some(directory), _) => Some(directory.to_string_lossy().into_owned()),
+            (None, model) => model.clone(),
+        }
+    }
+
+    /// States `directory`, where the leader resolved the stated drafter checkpoint (`model` or
+    /// `model_dir`) to, as the directory the engines open, in place of the stated reference.
+    pub fn resolve_drafter(&mut self, directory: PathBuf) {
+        self.model = None;
+        self.model_dir = Some(directory);
     }
 
     /// The conditional acceptance rate of each draft offset, `num_draft_tokens` of them, under
@@ -657,6 +783,39 @@ impl Default for MigrationConfig {
 mod tests {
     use super::*;
 
+    /// A deployment states a cache element type per context kind by the kind's name, each in
+    /// place of `dtype` for the contexts of its kind, every other kind taking `dtype`; a name
+    /// that is no kind is refused. A different stated type is a different epoch layout.
+    #[test]
+    fn a_cache_type_stated_for_a_context_kind_overrides_dtype_for_it_alone() {
+        let kv: KvCacheConfig = toml::from_str(
+            r#"
+            dtype = "float8_e4m3fn"
+            [dtypes]
+            sliding_window = "bfloat16"
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            kv.dtype_of(ContextKind::SlidingWindow),
+            Some(PrefixCacheDtype::BFloat16)
+        );
+        for kind in [ContextKind::FullAttention, ContextKind::Draft] {
+            assert_eq!(kv.dtype_of(kind), Some(PrefixCacheDtype::Float8E4m3Fn));
+        }
+        assert_eq!(KvCacheConfig::default().dtype_of(ContextKind::Draft), None);
+
+        let unknown = toml::from_str::<KvCacheConfig>("[dtypes]\nlocal = \"bfloat16\"\n");
+        assert!(unknown.is_err(), "{unknown:?}");
+
+        let changes = crate::reload::changes(Some(&KvCacheConfig::default()), &kv);
+        assert_eq!(
+            crate::reload::Effects::of(&changes).heaviest(),
+            Some(crate::reload::Effect::Epoch)
+        );
+    }
+
     /// A video submission takes `max_request_body` plus the base64 size of the media total, a
     /// deployment without a media total takes `max_request_body`, and the daemon's buffer holds
     /// the video route's chunked body between a head and a trailer section.
@@ -710,6 +869,7 @@ mod tests {
             num_draft_tokens: drafts,
             rejection_sample_method: method,
             synthetic_acceptance_length: length,
+            ..SpeculativeConfig::default()
         }
     }
 
@@ -765,5 +925,104 @@ mod tests {
                 .check()
                 .is_err_and(|message| message.contains("only valid"))
         );
+    }
+
+    /// The recipe's options, vLLM's spelling: sampled drafts verified by block verification,
+    /// which states no synthetic length; a change of either is a kernel generation.
+    #[test]
+    fn sampled_drafts_under_block_verification_are_a_generation_s_options() {
+        let speculative: SpeculativeConfig = toml::from_str(
+            r#"
+            num_draft_tokens = 8
+            draft_sample_method = "probabilistic"
+            rejection_sample_method = "block"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            speculative.draft_sample_method,
+            DraftSampleMethod::Probabilistic
+        );
+        assert_eq!(speculative.rejection_sample_method, RejectionSampleMethod::Block);
+        assert_eq!(speculative.check(), Ok(()));
+        assert!(speculative.synthetic_conditional_rates().is_empty());
+        assert!(
+            SpeculativeConfig {
+                synthetic_acceptance_length: Some(3.0),
+                ..speculative.clone()
+            }
+            .check()
+            .is_err_and(|message| message.contains("only valid"))
+        );
+
+        let greedy = SpeculativeConfig {
+            draft_sample_method: DraftSampleMethod::Greedy,
+            ..speculative.clone()
+        };
+        let changes = crate::reload::changes(Some(&greedy), &speculative);
+        assert_eq!(
+            crate::reload::Effects::of(&changes).heaviest(),
+            Some(crate::reload::Effect::Generation)
+        );
+    }
+
+    /// A drafter released as a checkpoint of its own is stated as the top-level model is, by
+    /// vLLM's name: a Hugging Face repository at a revision, or a local directory, never both.
+    /// Another drafter is a kernel generation, as other drafts are, and a resolution states the
+    /// directory the engines open in place of the reference.
+    #[test]
+    fn a_separate_drafter_is_stated_once_as_a_repository_or_a_directory() {
+        let repository: SpeculativeConfig = toml::from_str(
+            r#"
+            num_draft_tokens = 7
+            model = "Amazon-FMR/Ergo-dspark@dd6ea892"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            repository.model.as_deref(),
+            Some("Amazon-FMR/Ergo-dspark@dd6ea892")
+        );
+        assert_eq!(repository.check(), Ok(()));
+        assert_eq!(
+            repository.drafter(),
+            None,
+            "a reference is no directory yet"
+        );
+
+        let directory: SpeculativeConfig =
+            toml::from_str("model_dir = \"/models/Ergo-dspark\"\n").unwrap();
+        assert_eq!(directory.drafter(), Some(Path::new("/models/Ergo-dspark")));
+        assert_eq!(directory.check(), Ok(()));
+
+        let both: SpeculativeConfig = toml::from_str(
+            "model = \"Amazon-FMR/Ergo-dspark\"\nmodel_dir = \"/models/Ergo-dspark\"\n",
+        )
+        .unwrap();
+        assert!(
+            both.check()
+                .is_err_and(|message| message.contains("state one of them")),
+            "{both:?}"
+        );
+
+        for (from, to) in [
+            (SpeculativeConfig::default(), repository.clone()),
+            (repository.clone(), directory.clone()),
+        ] {
+            let changes = crate::reload::changes(Some(&from), &to);
+            assert_eq!(
+                crate::reload::Effects::of(&changes).heaviest(),
+                Some(crate::reload::Effect::Generation)
+            );
+        }
+
+        let mut resolved = repository;
+        resolved.resolve_drafter(PathBuf::from("/cache/snapshots/dd6ea892"));
+        assert_eq!(resolved.model, None);
+        assert_eq!(
+            resolved.drafter(),
+            Some(Path::new("/cache/snapshots/dd6ea892"))
+        );
+        assert_eq!(resolved.check(), Ok(()));
     }
 }

@@ -31,8 +31,9 @@
 //! context of step rows hold no page of the arena.
 //!
 //! A field an appended context keeps at every position is stored in the deployment's cache
-//! element type ([`CacheLayout::new`]'s `stored`), and in E4M3 with one F32 scale per page of the
-//! field ([`Part::scaled`]); a field kept once every several positions (an indexer's keys), and
+//! element type for the context's kind ([`Stored`]: `kv_cache_config.dtypes`, else
+//! `kv_cache_config.dtype`), and in E4M3 with one F32 scale per page of the field
+//! ([`Part::scaled`]); a field kept once every several positions (an indexer's keys), and
 //! every field of a context that holds the model's own encoding
 //! (`evoserve::context::Context::encoded`, whose kernels address it by its declared widths),
 //! keep the type the model declared. Every field of an overwritten context keeps its declared
@@ -45,7 +46,10 @@
 //! the split dimension in the stored element type. A handoff reshards a page between replicas of
 //! other layouts by it.
 
+use std::collections::BTreeMap;
+
 use evoserve::context::Shard;
+use proto::config::ContextKind;
 use storage::protocol::{ArenaClass, ArenaPage, AxisRange, PagePart};
 use tensor::DType;
 
@@ -65,6 +69,37 @@ pub const MAX_ALIGN: u64 = 2 << 20;
 /// [`MAX_ALIGN`]. Zero for a page of no bytes.
 pub fn align_of(bytes: u64) -> u64 {
     bytes.isolate_lowest_one().min(MAX_ALIGN)
+}
+
+/// The element types the arena stores the fields an appended context keeps at every position in:
+/// one for each context kind the deployment states one for (`kv_cache_config.dtypes`), and one
+/// for every other context (`kv_cache_config.dtype`, else the model's compute type).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stored {
+    /// The type of a context whose kind `kinds` does not name.
+    pub default: DType,
+    /// The type of each context of a kind the deployment states one for.
+    pub kinds: BTreeMap<ContextKind, DType>,
+}
+
+impl Stored {
+    /// The type the arena stores `context`'s fields kept at every position in, by its kind.
+    pub fn of(&self, context: &ContextLayout) -> DType {
+        self.kinds
+            .get(&context.kind())
+            .copied()
+            .unwrap_or(self.default)
+    }
+}
+
+impl From<DType> for Stored {
+    /// Every context in `dtype`.
+    fn from(dtype: DType) -> Self {
+        Self {
+            default: dtype,
+            kinds: BTreeMap::new(),
+        }
+    }
 }
 
 /// One field's part of a page of an appended context: one layer's entries of the field for the
@@ -324,14 +359,20 @@ pub struct CacheLayout {
 
 impl CacheLayout {
     /// The layout of `contexts`, a model's declarations, in blocks of `positions` positions, an
-    /// appended context's fields kept at every position stored in `stored`.
+    /// appended context's fields kept at every position stored in the type `stored` states for
+    /// its kind ([`Stored::of`]).
     ///
     /// # Errors
     ///
     /// A block of no positions; an appended context of no layer, of no field, of a field kept
     /// every number of positions that does not divide a block, or of a field whose element type
     /// has no whole-byte width; an overwritten context of a field of no bytes; or no class.
-    pub fn new(contexts: &[ContextLayout], positions: u32, stored: DType) -> Result<Self> {
+    pub fn new(
+        contexts: &[ContextLayout],
+        positions: u32,
+        stored: impl Into<Stored>,
+    ) -> Result<Self> {
+        let stored = stored.into();
         if positions == 0 {
             return Err(Error::Invalid("a block of no positions".into()));
         }
@@ -365,7 +406,7 @@ impl CacheLayout {
                 fields.extend(overwritten.pages().cloned());
                 Class::Overwritten(overwritten)
             } else if context.is_paged() {
-                Class::Appended(appended(context, positions, stored)?)
+                Class::Appended(appended(context, positions, stored.of(context))?)
             } else {
                 continue;
             };

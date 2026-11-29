@@ -227,8 +227,9 @@ struct Stated<'a> {
     /// `[logits]` U32: which logits rows stand, `None` where the function states every one.
     commit: Option<&'a Tensor>,
     /// `[rows, width − 1]` U32 and I32: the tokens the function proposed for each row's next
-    /// step and their parents, `None` where it proposed none.
-    proposal: Option<&'a (Tensor, Tensor)>,
+    /// step and their parents, with the `[rows, width − 1, vocabulary]` F32 distributions they
+    /// were drawn from where it states them; `None` where it proposed none.
+    proposal: Option<&'a crate::package::Proposed>,
     /// `[tokens]`: each token's rotary position, draw position and parent, as `prepare_inputs`
     /// computed them.
     prepared: (&'a Tensor, &'a Tensor, &'a Tensor),
@@ -277,7 +278,8 @@ impl StepRunner {
     /// Commits a step into its slots' progress, on the step's stream behind its forward: the
     /// `commit` operator (`evoserve::progress::Commit`) over the step's rows, which also advances
     /// each slot's token history by the ids its row commits for a model whose layers read them
-    /// (`slots`, the context table), then, for a step of
+    /// (`slots`, the context table) and, where the slots keep draft distributions, installs the
+    /// distributions each row's proposal was drawn from with it, then, for a step of
     /// a stride above one, the moves it states: the standing tokens' entries of every appended
     /// context (`compact_entries`, each context's views with the cache slots `prepare_inputs`
     /// stated of its layers) and the state after each row's last standing token into its live
@@ -287,7 +289,8 @@ impl StepRunner {
     /// # Errors
     ///
     /// [`Error::Invariant`] for a proposal that is not `[rows, width − 1]` for the slots' future
-    /// width; what the operators refuse.
+    /// width, or that states no distributions where the slots keep them; what the operators
+    /// refuse.
     fn commit(
         &self,
         step: &Stated<'_>,
@@ -295,17 +298,37 @@ impl StepRunner {
         pages: &[Blocks],
     ) -> Result<Tensor> {
         let width = self.slots.future().dim(1)?;
-        if let Some((proposed, parents)) = step.proposal {
+        if let Some(proposed) = step.proposal {
             let expected = [rows, width.saturating_sub(1)];
-            if width < 2 || proposed.dims() != expected || parents.dims() != expected {
+            let (tokens, parents) = (&proposed.tokens, &proposed.parents);
+            if width < 2 || tokens.dims() != expected || parents.dims() != expected {
                 return Err(Error::Invariant(format!(
                     "a proposal of {:?} tokens and {:?} parents for {rows} rows whose slots hold \
                      {width} future tokens",
-                    proposed.dims(),
+                    tokens.dims(),
                     parents.dims()
                 )));
             }
         }
+        // The distributions a proposal's tokens were drawn from go into the slots that keep
+        // them, and into none where the slots keep none (a deployment whose verification reads
+        // none). Slots that keep them take every proposal's: the next verification reads them.
+        let distributions = self.slots.distributions();
+        if distributions.is_some()
+            && step
+                .proposal
+                .is_some_and(|proposed| proposed.distributions.is_none())
+        {
+            return Err(Error::Invariant(
+                "a proposal states no distributions its tokens were drawn from, under a \
+                 verification that reads them"
+                    .into(),
+            ));
+        }
+        let drawn_from = step
+            .proposal
+            .and_then(|proposed| proposed.distributions.as_ref())
+            .filter(|_| distributions.is_some());
         let (positions, drawn, parents) = step.prepared;
 
         let committed = ops::empty(rows, DType::U32)?;
@@ -319,8 +342,9 @@ impl StepRunner {
             sampled: ops::operand(&sampled)?,
             tokens: ops::operand(step.chosen)?,
             commit: lent(step.commit)?,
-            proposal: lent(step.proposal.map(|(proposed, _)| proposed))?,
-            proposal_parents: lent(step.proposal.map(|(_, parents)| parents))?,
+            proposal: lent(step.proposal.map(|proposed| &proposed.tokens))?,
+            proposal_parents: lent(step.proposal.map(|proposed| &proposed.parents))?,
+            proposal_distributions: lent(drawn_from)?,
             positions: ops::operand(positions)?,
             drawn: ops::operand(drawn)?,
             parents: ops::operand(parents)?,
@@ -328,6 +352,7 @@ impl StepRunner {
             lengths: ops::operand(self.slots.lengths())?,
             future: ops::operand(self.slots.future())?,
             future_parents: ops::operand(self.slots.parents())?,
+            distributions: lent(distributions)?,
             logical: ops::operand(self.slots.logical())?,
             sampling: ops::operand(self.slots.sampling())?,
             penalties: ops::operand(self.slots.counts())?,
@@ -454,6 +479,7 @@ impl StepRunner {
             refused,
             following,
             drawn,
+            draft_rows,
         } = prepared;
 
         // The state the step's overwritten contexts read and write: the rows' live pages, with
@@ -508,6 +534,17 @@ impl StepRunner {
             parents: Some(parents.clone()),
             draws: Some(draws.clone()),
             following: Some(following.clone()),
+            // The slots' draft distributions, `[slots + 1, width − 1, vocabulary]`, as the rows
+            // of `draft_rows` name them.
+            draft: self
+                .slots
+                .distributions()
+                .map(|table| -> Result<Tensor> {
+                    let (entries, vocabulary) = (table.dim(0)? * table.dim(1)?, table.dim(2)?);
+                    Ok(table.reshape((entries, vocabulary))?)
+                })
+                .transpose()?,
+            draft_rows: Some(draft_rows),
         };
         batch.check()?;
 

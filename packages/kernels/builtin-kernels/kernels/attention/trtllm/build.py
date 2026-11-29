@@ -21,8 +21,9 @@ Steps:
 
 The constants are the kernel's (`attention.rs` of the built-in kernels): the
 phase (`prefill` or `decode`), the element type of the queries, the cache and
-the output (`bf16` or `f16`), the head width, the page's tokens, and whether
-the mask is causal.
+the output (`bf16` or `f16`), the head width, the page's tokens, whether
+the mask is causal, and whether a sliding window bounds it (``windowed``; the
+window itself is a launch argument, ``window_left``).
 """
 
 import hashlib
@@ -70,10 +71,20 @@ def options(fields: dict[str, Any]) -> dict[str, Any]:
     cover the same keys, and the entry hands them a causal one. The
     prefill's mask is the call's. The queries, the cache and the output are
     one element type, the only pairs the library holds dense kernels for.
+
+    A windowed module's kernels are the sliding-window ones
+    (``SlidingOrChunkedCausal``) in both phases: a causal mask bounded on the
+    left by the call's reach, which the entry hands them at run time.
     """
     decode = fields["phase"] == "decode"
     causal = decode or fields["causal"]
     dtype = DATA_TYPES[fields["dtype"]]
+    if fields["windowed"]:
+        mask = "TrtllmGenAttentionMaskType::SlidingOrChunkedCausal"
+    elif causal:
+        mask = "TrtllmGenAttentionMaskType::Causal"
+    else:
+        mask = "TrtllmGenAttentionMaskType::Dense"
     return {
         "mDataTypeQ": dtype,
         "mDataTypeKv": dtype,
@@ -82,11 +93,7 @@ def options(fields: dict[str, Any]) -> dict[str, Any]:
         "mHeadDimV": fields["head_dim"],
         "mQkvLayout": "QkvLayout::PagedKv",
         "mNumTokensPerPage": min(fields["page"], 128),
-        "mMaskType": (
-            "TrtllmGenAttentionMaskType::Causal"
-            if causal
-            else "TrtllmGenAttentionMaskType::Dense"
-        ),
+        "mMaskType": mask,
         "mKernelType": (
             [
                 "FmhaKernelType::SwapsMmaAbForGeneration",
@@ -142,8 +149,8 @@ def compile(request: Request) -> None:
         )
 
     # The fields of `evoserve_paged_attention_call` in declaration order: a
-    # launch passes one argument a field, but for the window, which this module
-    # is compiled without, and the error buffer, which trails the fields.
+    # launch passes one argument a field, and the error buffer trails the
+    # fields.
     metadata = {
         "name": "evoserve_launch",
         "signature": {
@@ -174,7 +181,7 @@ def compile(request: Request) -> None:
             "o_stride_tokens": "i64",
             "o_stride_heads": "i64",
             "scale": "fp64",
-            "window_left": "i64=-1",
+            "window_left": "i64",
             "causal": "i64",
             "workspace_bytes": "i64",
             "dtype_query": "i64",

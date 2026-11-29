@@ -48,6 +48,17 @@ device row's standing path. A row that commits nothing (padding, a row error)
 leaves it as it was, so the history always ends where the slot's length does,
 however many of a verification's drafts stand.
 
+Where the slots keep the distributions their proposed tokens were drawn from
+(``distributions``, ``[slots + 1, WIDTH - 1, vocabulary]`` F32, the
+deployment's verification reading them), a second program,
+``commit_distributions``, launched behind ``commit`` on the same stream, copies
+each row's ``proposal_distributions[r]`` into its slot's ``distributions[s]``
+wherever ``commit`` installed the row's proposal: a row on a request slot that
+is no row error and either continues from the device or is a staged row that
+samples. Every other row writes nothing, so a slot's distributions stay with
+the proposal they belong to. One program copies one tile of one proposed
+column of one row.
+
 Every write is bounded by its tensor: a slot's state only for a request slot,
 a penalty only for a token inside the vocabulary, and a row's moves only at
 its tokens inside the step. A slot is unique within a step, so a row's reads
@@ -393,3 +404,46 @@ def commit(
                 _remember(
                     history, slot, appended, total, HISTORY, HISTORY_BLOCK
                 )
+
+
+@triton.jit
+def commit_distributions(
+    rows,  # *u32 [rows, FIELDS]
+    sampled,  # *u32 [rows, SAMPLED]
+    committed,  # *u32 [rows], as `commit` wrote it
+    proposal_distributions,  # *f32 [rows, WIDTH - 1, vocabulary]
+    distributions,  # *f32 [slots + 1, WIDTH - 1, vocabulary]
+    slots,  # the request slots
+    vocabulary,  # the tokens of a distribution
+    WIDTH: tl.constexpr,  # noqa: N803  the future tokens a slot holds
+    BLOCK: tl.constexpr,  # noqa: N803  the tokens one program copies
+):
+    """Copies the distributions of row ``program_id(0)``'s proposed column
+    ``program_id(1)``, tile ``program_id(2)`` of the vocabulary, into its slot,
+    where ``commit`` installed the row's proposal (module documentation).
+    """  # noqa: D205
+    row = tl.program_id(0).to(tl.int64)
+    column = tl.program_id(1).to(tl.int64)
+    tile = tl.program_id(2).to(tl.int64)
+
+    fields = rows + row * FIELDS
+    slot = tl.load(fields).to(tl.int64)
+    count = tl.load(fields + 2)
+    start = tl.load(fields + 5)
+    logits_rows = tl.load(sampled + row * SAMPLED + 1)
+    stated = tl.load(committed + row)
+
+    # `commit` installs a proposal for a row on a request slot that commits
+    # (no row error): a row on the device, or a staged row that samples.
+    installs = (
+        (slot < slots)
+        & (stated != NONE)
+        & ((start == NONE) | ((logits_rows > 0) & (count > 0)))
+    )
+    if installs:
+        lane = tile * BLOCK + tl.arange(0, BLOCK)
+        inside = lane < vocabulary
+        source = (row * (WIDTH - 1) + column) * vocabulary + lane
+        values = tl.load(proposal_distributions + source, mask=inside)
+        target = (slot * (WIDTH - 1) + column) * vocabulary + lane
+        tl.store(distributions + target, values, mask=inside)

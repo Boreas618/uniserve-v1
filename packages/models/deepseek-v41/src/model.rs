@@ -581,8 +581,12 @@ impl Model for DeepseekV41 {
                 ids,
                 parents,
                 offsets,
+                rule: dspark.rule(),
                 rates: dspark.rates(),
                 draws,
+                target: &Tensor::unbound(),
+                draft: &Tensor::unbound(),
+                draft_rows: &Tensor::unbound(),
                 commit: &mut commit,
                 committed: &mut committed,
             })?;

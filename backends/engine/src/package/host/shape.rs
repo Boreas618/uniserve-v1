@@ -328,9 +328,8 @@ pub(crate) struct ShapeHost {
     checkpoint: Arc<nn::Checkpoint>,
     load_format: String,
     drafts: u32,
-    /// The conditional acceptance rate of each draft depth under synthetic rejection sampling,
-    /// empty under the standard method (`Checkpoint::acceptance`).
-    acceptance_rates: Vec<f32>,
+    /// How the deployment's verifications accept drafts (`Checkpoint::acceptance`).
+    acceptance: evoserve::progress::Acceptance,
     /// Each appended context whose fields a kernel borrowed (`context_pages`).
     paged: Paged,
     rows: BTreeMap<String, (Vec<usize>, DType)>,
@@ -363,7 +362,7 @@ impl ShapeHost {
             checkpoint,
             load_format: "safetensors".to_owned(),
             drafts: 0,
-            acceptance_rates: Vec::new(),
+            acceptance: evoserve::progress::Acceptance::default(),
             paged: Paged::new(),
             rows: BTreeMap::new(),
             hidden: None,
@@ -406,10 +405,10 @@ impl ShapeHost {
         self
     }
 
-    /// Sets the acceptance rates exposed through `Checkpoint::acceptance`: the conditional rate
-    /// of each draft depth under synthetic rejection sampling, none under the standard method.
-    pub(crate) fn with_acceptance_rates(mut self, rates: Vec<f32>) -> Self {
-        self.acceptance_rates = rates;
+    /// Sets how the deployment's verifications accept drafts, exposed through
+    /// `Checkpoint::acceptance`.
+    pub(crate) fn with_acceptance(mut self, acceptance: evoserve::progress::Acceptance) -> Self {
+        self.acceptance = acceptance;
         self
     }
 
@@ -464,8 +463,14 @@ impl ShapeHost {
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         contexts: &[(String, evoserve::context::Context)],
-    ) -> ([u32; 8], Vec<(String, u32, u32)>) {
+    ) -> ([u32; 10], Vec<(String, u32, u32)>) {
         self.opening = false;
+        // The one token's draws, and a draw of each draft after it for a drafter that draws its
+        // drafts (`PrepareArgs::draws`).
+        let draws = 2 + match self.acceptance.drafting {
+            evoserve::progress::Drafting::Sampled => self.drafts as usize,
+            evoserve::progress::Drafting::Argmax => 0,
+        };
         let inputs = [
             lend_meta(
                 handles,
@@ -494,7 +499,7 @@ impl ShapeHost {
             ),
             lend_meta(
                 handles,
-                MetaTensor::contiguous(vec![2, 1], DType::F32),
+                MetaTensor::contiguous(vec![draws, 1], DType::F32),
                 Access::Read,
             ),
             lend_meta(
@@ -506,6 +511,13 @@ impl ShapeHost {
             lend_meta(
                 handles,
                 MetaTensor::contiguous(vec![1], DType::U32),
+                Access::Read,
+            ),
+            // No draft distributions: the one token was drawn from none.
+            0,
+            lend_meta(
+                handles,
+                MetaTensor::contiguous(vec![1], DType::I32),
                 Access::Read,
             ),
         ];
@@ -954,7 +966,7 @@ impl InterfaceBackend for ShapeCheckpointBackend {
             }
             5 => ok_reply(&host.load_format),
             6 => ok_reply(&host.drafts),
-            7 => ok_reply(&host.acceptance_rates),
+            7 => ok_reply(&host.acceptance),
             other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }

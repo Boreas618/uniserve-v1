@@ -14,7 +14,7 @@ use chat::conversation::{Content, ContentPart, Conversation, Message};
 use chat::{Formats, output::THINK as REASONING};
 use serde_json::Value;
 use evoserve::checkpoint::Checkpoint;
-use evoserve::processor::{Completion, Messages, Processor, Prompt, Refusal};
+use evoserve::processor::{Completion, Messages, Piece, Processor, Prompt, Refusal};
 
 const BOS: &str = "<｜begin▁of▁sentence｜>";
 const EOS: &str = "<｜end▁of▁sentence｜>";
@@ -105,7 +105,7 @@ impl Processor for Encoding {
         // The prompt ends opening the reasoning when its last turn opened with `<think>`.
         Ok(Prompt {
             reasoning: prompt.ends_with(THINK),
-            text: prompt,
+            pieces: vec![Piece::Markup(prompt)],
             inputs: Vec::new(),
         })
     }
@@ -117,6 +117,10 @@ impl Processor for Encoding {
         let trimmed = Completion::new(text, completion.finished(), completion.reasoning());
 
         chat::parse(&FORMATS, &trimmed)
+    }
+
+    fn delimiters(&self) -> Vec<String> {
+        FORMATS.delimiters()
     }
 }
 
@@ -191,12 +195,20 @@ mod tests {
         Messages::new(document.to_string().into_bytes())
     }
 
+    /// The text of a rendered prompt: its one piece, which the base tokenizes as markup.
+    fn markup(prompt: &Prompt) -> &str {
+        let [Piece::Markup(text)] = &prompt.pieces[..] else {
+            panic!("one markup piece, not {:?}", prompt.pieces);
+        };
+        text
+    }
+
     #[test]
     fn renders_chat_and_thinking_prompts_and_parses_their_completions() {
         let chat = Encoding
             .render(&messages(json!({"messages": [{"role": "user", "content": "hi"}]})))
             .unwrap();
-        assert_eq!(chat.text, format!("{BOS}{USER}hi{ASSISTANT}{THOUGHT}"));
+        assert_eq!(markup(&chat), format!("{BOS}{USER}hi{ASSISTANT}{THOUGHT}"));
         assert!(!chat.reasoning);
 
         let thinking = Encoding
@@ -206,8 +218,8 @@ mod tests {
                 "reasoning_effort": "low"
             })))
             .unwrap();
-        assert!(thinking.text.contains("Reasoning Effort: 50"));
-        assert!(thinking.text.ends_with(&format!("{USER}solve{ASSISTANT}{THINK}")));
+        assert!(markup(&thinking).contains("Reasoning Effort: 50"));
+        assert!(markup(&thinking).ends_with(&format!("{USER}solve{ASSISTANT}{THINK}")));
         assert!(thinking.reasoning);
 
         let parse = |text: String, reasoning: bool| -> serde_json::Value {

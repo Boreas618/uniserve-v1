@@ -338,6 +338,38 @@ impl Checkpoint {
         })
     }
 
+    /// This checkpoint with `part`, a checkpoint released apart from it, composed as its
+    /// component `name`: a drafter released as a checkpoint of its own beside its target's
+    /// (`speculative_config.model`), which the model reads as one checkpoint with its target's.
+    /// The part keeps its own shards and file identities: a read names its tensors by the
+    /// component (`drafter.layers.0.mlp.up_proj.weight`) and its files below it
+    /// (`drafter/config.json`, [`Checkpoint::sidecar`]), and the weights read from it are kept
+    /// under its files.
+    ///
+    /// # Errors
+    ///
+    /// When this checkpoint composes a component `name` already, or holds a tensor of its own
+    /// below the name, which a read of the component's tensors would find in its place.
+    pub fn with_component(mut self, name: &str, part: Checkpoint) -> Result<Self> {
+        let refuse = |problem: String| Error::Checkpoint {
+            path: self.root().to_path_buf(),
+            problem,
+        };
+        if self.stages.contains_key(name) || self.directories.contains_key(name) {
+            return Err(refuse(format!("composes a component `{name}` already")));
+        }
+        let prefix = format!("{name}.");
+        if let Some(tensor) = self.names().find(|tensor| tensor.starts_with(&prefix)) {
+            return Err(refuse(format!(
+                "holds the tensor `{tensor}` of its own, below the component `{name}` a \
+                 checkpoint released apart is composed as"
+            )));
+        }
+
+        self.stages.insert(name.to_owned(), part);
+        Ok(self)
+    }
+
     /// Open the shard set `paths`, files of the directory `source`, as one flat checkpoint.
     pub(crate) fn from_shards(source: &Source, paths: Vec<PathBuf>) -> Result<Self> {
         Ok(Self {
@@ -374,9 +406,11 @@ impl Checkpoint {
             .map(String::as_str)
     }
 
-    /// Whether this checkpoint is a pipeline of components rather than one model's shards.
+    /// Whether this checkpoint is a pipeline of components rather than one model's shards: its
+    /// stages hold its tensors and its root holds none. A model's checkpoint with a part released
+    /// apart from it ([`Checkpoint::with_component`]) is one model's shards.
     pub fn is_pipeline(&self) -> bool {
-        !self.stages.is_empty()
+        self.shards.tensors.is_empty() && self.stages.values().any(|stage| !stage.is_empty())
     }
 
     /// The stage `name`, with its own shards and file identities.
