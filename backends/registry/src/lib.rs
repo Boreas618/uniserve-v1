@@ -17,15 +17,17 @@ mod registry;
 mod rewrite;
 mod stats;
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-pub use egress::{Egress, Unreachable};
 pub use build::{BUILD_TIMEOUT, built_kernel_directories, tree_builtins};
+pub use egress::{Egress, Unreachable};
 pub use evoserve::abi::{Argument, Level};
 pub use evoserve_core::{Access, Binding, Extent, Fault, Handle, HandleInfo, Handles, Term};
-pub use instance::{Budget, Entry, Instance, Module, Origin, PROBE, Span, rearm_budget, take_crossings};
+pub use instance::{
+    Budget, Entry, Instance, Module, Origin, PROBE, Span, rearm_budget, take_crossings,
+};
 pub use mount_table::{Lease, MountTable};
 pub use objects::{
     InterfaceBackend, Koid, NativeObject, ObjectEntry, Objects, OperatorBackend, RegisteredObject,
@@ -37,6 +39,22 @@ pub use probes::close_probe;
 pub use probes::{Closed, Observer, Probes, Record, Runtime, interface_functions, kernel_function};
 pub use registry::Registry;
 pub use stats::{Discard, Kind, Sample, Series, Sink, Unread};
+
+impl Objects {
+    /// The object table every host builds on: the services every module instance is lent
+    /// whatever interface it implements — the base's clock (`Clock`, [`crate::clock`]), the log
+    /// (`Log`), the metrics it writes, which go to `sink`, the time series it reads, read
+    /// from `series` (`Stats`, and the `Series` handles `Stats` lends), and the outbound
+    /// connections it dials, carried by `egress` (`Connection`, [`crate::egress`]). A host adds
+    /// the services of its interface to it ([`Self::register_service`]).
+    pub fn new(series: Arc<dyn Series>, sink: Arc<dyn Sink>, egress: Arc<dyn Egress>) -> Self {
+        let mut objects = Self::with_base_services();
+        objects.register_backend_service(stats::StatsBackend(sink), Access::Write);
+        objects.register_backend(stats::SeriesBackend(series));
+        objects.register_backend_service(egress::ConnectionBackend(egress), Access::Write);
+        objects
+    }
+}
 
 /// Wall-clock period of one wasmtime epoch tick, in milliseconds.
 pub const EPOCH_TICK_MS: u64 = 10;
@@ -158,10 +176,12 @@ pub fn engine() -> Result<&'static wasmtime::Engine> {
         let ticker = engine.clone();
         let _ = std::thread::Builder::new()
             .name("evoserve-epoch".to_owned())
-            .spawn(move || loop {
-                std::thread::sleep(Duration::from_millis(EPOCH_TICK_MS));
-                EPOCH.fetch_add(1, Ordering::Release);
-                ticker.increment_epoch();
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_millis(EPOCH_TICK_MS));
+                    EPOCH.fetch_add(1, Ordering::Release);
+                    ticker.increment_epoch();
+                }
             });
         Ok(engine)
     });

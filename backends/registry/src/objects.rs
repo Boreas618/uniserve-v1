@@ -7,7 +7,6 @@
 //! registered for that handle or interface.
 
 use std::any::Any;
-use std::sync::Arc;
 
 use evoserve::abi::Argument;
 use evoserve::interface::Interface;
@@ -503,23 +502,13 @@ pub struct Objects {
 }
 
 impl Objects {
-    /// The object table every host builds on: the services every module instance is lent
-    /// whatever interface it implements — the base's clock (`Clock`, [`crate::clock`]), the log
-    /// (`Log`), the metrics it writes, which go to `sink`, the time series it reads, read
-    /// from `series` (`Stats`, and the `Series` handles `Stats` lends), and the outbound
-    /// connections it dials, carried by `egress` (`Connection`, [`crate::egress`]). A host adds
-    /// the services of its interface to it ([`Self::register_service`]).
-    pub fn new(
-        series: Arc<dyn crate::Series>,
-        sink: Arc<dyn crate::Sink>,
-        egress: Arc<dyn crate::Egress>,
-    ) -> Self {
+    /// An object table seeded with the base services defined alongside [`Objects`] (`Clock` and
+    /// `Log`). Crate assembly ([`Objects::new`]) registers `Stats`, `Series`, and `Connection`
+    /// backends on top of this table.
+    pub(crate) fn with_base_services() -> Self {
         let mut objects = Self::empty();
         objects.register_service::<dyn ClockObject>(Box::new(BaseClock), Access::Read);
         objects.register_service::<dyn LogObject>(Box::new(PackageLog), Access::Write);
-        objects.register_backend_service(crate::stats::StatsBackend(sink), Access::Write);
-        objects.register_backend(crate::stats::SeriesBackend(series));
-        objects.register_backend_service(crate::egress::ConnectionBackend(egress), Access::Write);
         objects
     }
 
@@ -1260,11 +1249,7 @@ mod tests {
     #[test]
     fn no_handle_is_0_and_services_are_lent_when_an_instance_starts() {
         const CLOCK: &str = <dyn ClockObject as Interface>::NAME;
-        let mut objects = Objects::new(
-                Arc::new(crate::Unread),
-                Arc::new(crate::Discard),
-                Arc::new(crate::Unreachable),
-            );
+        let mut objects = Objects::with_base_services();
         objects.register_backend(CounterBackend { calls: 0 });
         let first = objects.instantiate().unwrap();
         let second = objects.instantiate().unwrap();
@@ -1315,7 +1300,10 @@ mod tests {
                 .unwrap();
             args.push(Argument::Read(h));
         }
-        assert_eq!(check_operator_arguments(objects.handles(), &args[..4]), Ok(()));
+        assert_eq!(
+            check_operator_arguments(objects.handles(), &args[..4]),
+            Ok(())
+        );
         assert_eq!(check_operator_arguments(objects.handles(), &args), Ok(()));
 
         // Write-aliasing a read-only handle faults past the inline stack threshold too.

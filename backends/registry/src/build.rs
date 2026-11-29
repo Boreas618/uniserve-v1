@@ -140,14 +140,30 @@ impl Module {
     }
 
     /// Builds only the device slice of the root crate in `directory` into `target/slice` and
-    /// returns its digest ([`Module::slice`]), caching compiled wasmtime artifacts in `cache`.
+    /// returns its digest ([`Module::slice`]), caching compiled wasmtime artifacts in `cache`:
+    /// the empty digest when the slice registers nothing, as no module computes nothing on the
+    /// devices, and otherwise the SHA-256 of its sections ([`sections_digest`]).
     ///
     /// # Errors
     ///
     /// [`Error::Load`] when the slice does not build, compile, or parse.
     pub fn build_slice(directory: &Path, target: &Path, cache: &Path) -> Result<String> {
         outside(cache, target)?;
-        slice(directory, &target.join(SLICE_TARGET), cache)
+        let (file, _) = binary(directory, &target.join(SLICE_TARGET), Image::Slice)?;
+        let bytes = std::fs::read(&file)
+            .map_err(|error| Error::Load(format!("reading {}: {error}", file.display())))?;
+
+        // A slice is compiled through the package cache like a module: a host-only edit leaves its
+        // bytes as they were, so its compiled code is read back rather than compiled again.
+        let registers = Self::cached(&bytes, cache)?
+            .registrations(crate::Budget::MODEL)?
+            .interfaces()
+            .next()
+            .is_some();
+        Ok(match registers {
+            true => sections_digest(&bytes)?,
+            false => String::new(),
+        })
     }
 }
 
@@ -182,28 +198,6 @@ pub fn built_kernel_directories() -> Vec<(String, PathBuf)> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
-}
-
-/// The digest of the device slice of the root crate in `directory` ([`Module::slice`]), built
-/// into `target`, its compiled code kept in `cache`: the empty digest when the slice registers
-/// nothing, as no module computes nothing on the devices, and otherwise the SHA-256 of its
-/// sections ([`sections_digest`]).
-fn slice(directory: &Path, target: &Path, cache: &Path) -> Result<String> {
-    let (file, _) = binary(directory, target, Image::Slice)?;
-    let bytes = std::fs::read(&file)
-        .map_err(|error| Error::Load(format!("reading {}: {error}", file.display())))?;
-
-    // A slice is compiled through the package cache like a module: a host-only edit leaves its
-    // bytes as they were, so its compiled code is read back rather than compiled again.
-    let registers = Module::cached(&bytes, cache)?
-        .registrations(crate::Budget::MODEL)?
-        .interfaces()
-        .next()
-        .is_some();
-    Ok(match registers {
-        true => sections_digest(&bytes)?,
-        false => String::new(),
-    })
 }
 
 /// The lowercase hexadecimal SHA-256 of the module `bytes`' sections other than its custom
