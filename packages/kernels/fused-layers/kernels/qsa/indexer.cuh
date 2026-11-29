@@ -227,19 +227,30 @@ __device__ __forceinline__ void prepare_request(const Prepare& p, int t, int lan
 
 /// Blocks `[0, rows)`: a token row each, eleven warps (six query heads, the key with the value,
 /// four index heads). Blocks `[rows, 2 · rows)`: the request whose first token is the block's row
-/// minus `rows`, one warp. Launched as a programmatic dependent of the projection: everything
-/// before the grid dependency reads only weights and the step's columns.
+/// minus `rows`, one warp. Launched as a programmatic dependent of the projection: before the grid
+/// dependency it reads only parameters (the norms' gains, the rotary frequencies) and writes
+/// nothing; the step's columns (`live`, `leading`, `position`, ...), which an earlier kernel of the
+/// step may still be writing when this one starts, and every output follow it.
 template<bool Dependency>
 __global__ __launch_bounds__(352) void prepare_kernel(const Prepare p, int rows) {
     cudaTriggerProgrammaticLaunchCompletion();
     int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
     if (blockIdx.x >= rows) {
         int t = blockIdx.x - rows;
-        if (warp != 0 || t >= p.tokens || !p.live[t] || p.leading[t] != 0) return;
+        if (warp != 0 || t >= p.tokens) return;
         if constexpr (Dependency) cudaGridDependencySynchronize();
+        if (!p.live[t] || p.leading[t] != 0) return;
         prepare_request(p, t, lane);
         return;
     }
+    // The warp's gains: a query head's eight (warps 0-5), the key's eight (warp 6), an index head's
+    // four (warps 7-10).
+    const bf16* weight = warp < 6 ? p.q_norm : warp == 6 ? p.k_norm : p.index_q_norm;
+    float gain[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) gain[j] = j < 4 || warp < 7 ? float(weight[lane + 32 * j]) : 0.f;
+    float frequency = p.inv_freq[lane];
+    if constexpr (Dependency) cudaGridDependencySynchronize();
     int64_t row = blockIdx.x;
     bool live = row < p.tokens && p.live[row];
     if (!live) {
@@ -260,13 +271,9 @@ __global__ __launch_bounds__(352) void prepare_kernel(const Prepare p, int rows)
     }
     int64_t position = p.position[row];
     float co, si;
-    rotation(position, p.inv_freq[lane], co, si);
+    rotation(position, frequency, co, si);
     if (warp >= 7) {
         int head = warp - 7;
-        float gain[4];
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) gain[j] = float(p.index_q_norm[lane + 32 * j]);
-        if constexpr (Dependency) cudaGridDependencySynchronize();
         const bf16* raw = p.projected + row * QKV + INDEX_COLUMN + head * ID;
         float v[4];
         #pragma unroll
@@ -278,11 +285,6 @@ __global__ __launch_bounds__(352) void prepare_kernel(const Prepare p, int rows)
         return;
     }
     // A query head, or the key with the value: RMSNorm, rotation.
-    const bf16* weight = warp < 6 ? p.q_norm : p.k_norm;
-    float gain[8];
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) gain[j] = float(weight[lane + 32 * j]);
-    if constexpr (Dependency) cudaGridDependencySynchronize();
     const bf16* raw = p.projected + row * QKV + (warp < 6 ? warp * 512 : KEY_COLUMN);
     float v[8];
     #pragma unroll
@@ -356,13 +358,16 @@ __global__ __launch_bounds__(128) void index_scores_kernel(const Scores s) {
     __shared__ __align__(128) bf16 queries[16 * SCORE_STRIDE];
     __shared__ __align__(128) bf16 keys[64 * SCORE_STRIDE];
     int t = blockIdx.x;
-    if (t >= s.tokens || !s.live[t] || s.leading[t] != 0) return;
+    if (t >= s.tokens) return;
+    // A programmatic dependent: the step's columns (`live`, `leading`, `trailing`, `position`,
+    // `entry`), like the index queries and keys, are read after the dependency wait.
+    cudaGridDependencySynchronize();
+    if (!s.live[t] || s.leading[t] != 0) return;
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     int n = min(s.trailing[t] + 1, min(4, s.tokens - t));
     int64_t first = s.position[t];
     int64_t visible_last = (first + n) / COMPRESS;   // the groups the request's last token sees
     const uint32_t* table = s.index_tables + int64_t(s.entry[t]) * s.index_width;
-    cudaGridDependencySynchronize();
 
     // The request's queries: row `4 u + h` is token `t + u`'s head `h`; rows past its tokens zero.
     for (int i = threadIdx.x; i < 16 * 16; i += 128) {

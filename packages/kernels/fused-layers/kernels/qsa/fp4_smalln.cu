@@ -280,6 +280,8 @@ __global__ void first_split_reduce_kernel(const int* counts, const int* active,
     const float* gs, const int* route_slots, int rows, const float* partial,
     uint8_t* activation, uint8_t* activation_sf) {
     cudaTriggerProgrammaticLaunchCompletion();
+    // The routing metadata is the step's: read after the dependency wait, like the partials.
+    cudaGridDependencySynchronize();
     int group = blockIdx.y;
     if (group >= counts[512]) return;
     int e = active[group], count = counts[e];
@@ -288,7 +290,6 @@ __global__ void first_split_reduce_kernel(const int* counts, const int* active,
     int split = m0 < 256 ? 64 : 32;
     float input_scale = gs[e];
     const float global = gs[EXPERT_COUNT];
-    cudaGridDependencySynchronize();
     for (int n = threadIdx.x / 64; n < count; n += 2) {
         float value = 0.f;
         if (d < split) {
@@ -322,6 +323,10 @@ __global__ void down_wide_kernel(const uint8_t* x, const uint8_t* xs, const uint
     const uint8_t* ws, const int* counts, const int* active, float* out, int rp, int width,
     const uint8_t* tiled = nullptr, const int* route_slots = nullptr, int rows = 0,
     const float* first_scales = nullptr, const float* first_partials = nullptr) {
+    // A bulk launch is a programmatic dependent of the first projection. The routing metadata
+    // (`counts`, `active`, `route_slots`) is the step's, read only after the dependency wait like
+    // the routed activations, and the expert's weights, which it names, are copied after it.
+    if constexpr (Bulk) cudaGridDependencySynchronize();
     int group = blockIdx.y;
     if (group >= counts[512]) return;
     int e = active[group], count = counts[e], m0 = blockIdx.x * (128 * Parts);
@@ -395,9 +400,6 @@ __global__ void down_wide_kernel(const uint8_t* x, const uint8_t* xs, const uint
         }
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
-    // Immutable weight copies can overlap the first projection. Routed
-    // activations become visible after the programmatic dependency wait.
-    // Route metadata was completed by the router before either projection.
     int lane = threadIdx.x % 32, route_slot = 0;
     if constexpr (Bulk && PrefetchScales) {
         if (lane < 8 && lane < count) {
@@ -407,7 +409,6 @@ __global__ void down_wide_kernel(const uint8_t* x, const uint8_t* xs, const uint
     }
     float first_input_scale = 0.f;
     if constexpr (FromPartials) first_input_scale = first_scales[e];
-    if constexpr (Bulk) cudaGridDependencySynchronize();
     int phase = 0;
     for (int n0 = 0; n0 < count; n0 += 8) {
         if constexpr (Bulk && PrefetchScales) {

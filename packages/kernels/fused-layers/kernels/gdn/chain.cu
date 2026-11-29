@@ -26,7 +26,7 @@ struct CombineP {
   Zero z[2];               // accumulator slices of later kernels to clear
   uint8_t* zero;           // a plain byte range to clear, or null
   uint64_t zero_bytes;
-  int early;               // the inputs do not depend on an earlier kernel: load the first pass before the wait
+  int early;               // launched without programmatic dependence: load the first pass before the (no-op) wait
   int T, NW, inj_stride;
   Sync sy;
   Trace tr;
@@ -77,14 +77,15 @@ __global__ void __launch_bounds__(COMBINE_THREADS, 1) k_combine(const __grid_con
   };
   // the first combine's inputs are the layer's inputs: its first pass loads them before anything else
   if (p.early) load(blockIdx.x, true);
+  pdl_wait(p.sy);
+  trace_wait(p.tr);
+  // the clearing is a write: after the wait
   if (p.zero) {   // every CTA its share of the 16-byte vectors
     const uint64_t nvec = (p.zero_bytes + 15) / 16;
     const uint64_t a = blockIdx.x * nvec / gridDim.x, b = (blockIdx.x + 1) * nvec / gridDim.x;
     for (uint64_t o = a + v; o < b; o += COMBINE_THREADS) *reinterpret_cast<uint4*>(p.zero + o * 16) = make_uint4(0, 0, 0, 0);
   }
   zero_slice(p.z[0]); zero_slice(p.z[1]);
-  pdl_wait(p.sy);
-  trace_wait(p.tr);
 #pragma unroll 1
   for (int row0 = blockIdx.x; row0 < nrow; row0 += CB_G * gridDim.x) {
     if (!(p.early && row0 == (int)blockIdx.x)) load(row0, true);
@@ -212,8 +213,6 @@ __global__ void __launch_bounds__(G_THREADS, 1) k_gemm(const __grid_constant__ G
   }
   probe(p.tr, 0);
   if (warp == 0) tmem_alloc_keep(tmaddr, p.tmem_cols);
-  zero_slice(p.z);
-  if (p.zero) for (uint32_t o = threadIdx.x * 16; o < p.zero_bytes; o += blockDim.x * 16) *reinterpret_cast<uint4*>(p.zero + o) = make_uint4(0, 0, 0, 0);
   // The weights the ring does not hold yet: one load per line brings them into L2 while the predecessor still runs
   // (DRAM is idle then; after the wait the copies would queue for it, now they run at L2 speed).
   if (p.touch) {
@@ -226,6 +225,12 @@ __global__ void __launch_bounds__(G_THREADS, 1) k_gemm(const __grid_constant__ G
   pdl_wait(p.sy);
   trace_wait(p.tr);
 
+  // The clearing is a write, so it follows the wait: warps 1-7 clear while thread 0 issues the tensor-core work.
+  if (warp > 0) {
+    const uint32_t worker = threadIdx.x - 32, workers = blockDim.x - 32;
+    zero_slice(p.z, (int)worker, (int)workers);
+    if (p.zero) for (uint32_t o = worker * 16; o < p.zero_bytes; o += workers * 16) *reinterpret_cast<uint4*>(p.zero + o) = make_uint4(0, 0, 0, 0);
+  }
   if (threadIdx.x == 0) {
     for (int ci = 0; ci < min(nchunk, G_NSLOT); ci++) {
       const int n = min(sps, nk - ci * sps);
@@ -339,9 +344,9 @@ __global__ void __launch_bounds__(LOW_THREADS, 1) k_lowop(const __grid_constant_
 #if GDN_TARGET
   trace_start(p.tr);
   pdl_launch(p.sy);
-  zero_slice(p.z);
   pdl_wait(p.sy);
   trace_wait(p.tr);
+  zero_slice(p.z);   // a write: after the wait
   const int nitem = (HC_RANK / 8) * p.T;
   const int i0 = (int)((long long)blockIdx.x * nitem / gridDim.x), i1 = (int)((long long)(blockIdx.x + 1) * nitem / gridDim.x);
   for (int i = i0 + threadIdx.x; i < i1; i += blockDim.x) {
@@ -440,7 +445,6 @@ __global__ void __launch_bounds__(UP_THREADS, 1) k_up(const __grid_constant__ Up
   // stores cover few cache lines.
   const float* fsrc[UP_FR]; uint32_t fdst[UP_FR]; int fn = 0;
   if (p.fuse) {
-    zero_slice(p.z);
     if (u0 < nunit) {
       const int tok0 = (u0 / UP_TILES) * M, ntok = min(M, p.T - tok0);
       const int tpw = ntok >= 8 ? 8 : 4, kpw = 32 / tpw, ntp = (ntok + tpw - 1) / tpw;
@@ -467,6 +471,7 @@ __global__ void __launch_bounds__(UP_THREADS, 1) k_up(const __grid_constant__ Up
   probe(p.tr, 1);
   pdl_wait(p.sy);
   trace_wait(p.tr);
+  if (p.fuse) zero_slice(p.z);   // a write: after the wait
   fence_after();
   const uint32_t tm = *tmaddr;
   const int q = warp & 3, half = warp >> 2;
@@ -606,8 +611,9 @@ __device__ __forceinline__ float warp_sum(float x) {
 // state are written by k_snap from the source state, the normalized keys, the decays and the deltas.
 // Warp w owns rows [16w, 16w + 16); lane (g, c4) = (lane / 4, lane % 4) holds the columns 16m + 4c4 .. + 3
 // (m < 8) of rows g and g + 8 in the tensor cores' fragment order.
-// A unit's inputs are contiguous segments, bulk-copied into shared memory by warp 0, a copy per lane:
-// what does not depend on the in-projection (state, conv window, taps) before the wait.
+// A unit's inputs are contiguous segments, bulk-copied into shared memory by warp 0, a copy per lane, after the
+// dependency wait: the states, their pages and the requests' lengths are data of the step, which a chain kernel reads
+// only after its wait (the stage hand-over, `common.cuh`); only the taps, parameters, go into L2 before it.
 // =============================================================================================
 // The requests' recurrent states: the window and matrices fields of the layer's overwritten context, each a view
 // of the device arena with the byte offsets of every request's pages (`gdn_layer.h`).
@@ -753,14 +759,18 @@ __global__ void __launch_bounds__(GD_THREADS, 1) k_gdn(const __grid_constant__ G
   };
   const int u0 = blockIdx.x;
   if (tid == 0) { mbar_init(&bar[0], 1); mbar_init(&bar[1], 1); fence_mbar_init(); }
-  if (tid == 0 && blockIdx.x == 0) *p.snap_next = 0;
   __syncthreads();
-  zero_slice(p.z);
-  if (warp == 0 && u0 < nunit) issue_a(u0);
-  const float gw = p.gnorm[tid & 127];   // the gated norm's weight of this thread's two elements
+  // Before the wait only parameters: the first unit's taps on their way into L2 (part A copies them once the wait has
+  // made the request's pages, lengths and states readable) and the gated norm's weight of this thread's two elements.
+  if (warp == 0 && u0 < nunit && lane < 3) bulk_prefetch_l2(p.conv1d + (size_t)seg0(u0, lane) * 4, 2048);
+  const float gw = p.gnorm[tid & 127];
   pdl_wait(p.sy);
   trace_wait(p.tr);
-  if (warp == 0 && u0 < nunit) issue_b(u0);
+  // Every read of the step and every write follow the wait: the first unit's copies (the request's pages and
+  // lengths, its states, the in-projection sums), then the clearing.
+  if (warp == 0 && u0 < nunit) { issue_a(u0); issue_b(u0); }
+  if (tid == 0 && blockIdx.x == 0) *p.snap_next = 0;
+  zero_slice(p.z);
   float* vec = wk + GD_VEC; float* xv = wk + GD_XV; float* os = wk + GD_OS; float* scal = wk + GD_SCAL; float* part = wk + GD_PART;
   float* tl = wk + GD_TILE + warp * 192;
   int k = 0;
@@ -1216,7 +1226,6 @@ __global__ void __launch_bounds__(R_THREADS, 1) k_route(const __grid_constant__ 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   trace_start(p.tr);
   pdl_launch(p.sy);
-  zero_slice(p.z);
   const int sr0 = (int)((long long)blockIdx.x * HIDDEN / gridDim.x), sr1 = (int)((long long)(blockIdx.x + 1) * HIDDEN / gridDim.x);
   const bool shw = p.fsh && warp >= R_SHW && warp - R_SHW < p.T;
   if (shw && lane < ED / 8) {   // this CTA's weight rows into L2 (a few dozen lines)
@@ -1226,6 +1235,7 @@ __global__ void __launch_bounds__(R_THREADS, 1) k_route(const __grid_constant__ 
   }
   pdl_wait(p.sy);
   trace_wait(p.tr);
+  zero_slice(p.z);   // a write: after the wait
   if (shw) {
     const int tt = warp - R_SHW;
     const float* row = p.acc + (size_t)tt * p.acc_stride;
@@ -1906,7 +1916,9 @@ struct Runner {
     p.z[0] = zslice(which ? A_DOWN2 : A_DOWN1, DOWN_ROWS);
     if (which && fuse_sh) p.z[1] = zslice(A_EXP, HIDDEN);   // the routing kernel and the experts add into it
     p.T = T; p.NW = NWd;
-    p.early = which == 0;   // the layer's inputs: launched first (`go`), so they are complete when it starts
+    // The layer's inputs, loaded before the wait only by the call's first kernel: `go` launches it without
+    // programmatic dependence, so they are complete when it starts.
+    p.early = first;
     p.tr = Trace{nullptr, which ? S_COMBINE2 : S_COMBINE1};
     return go(k_combine, p, nsm, COMBINE_THREADS, 0, s);
   }
