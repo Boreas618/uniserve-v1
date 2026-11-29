@@ -25,6 +25,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
+use crate::record::hex;
 use crate::spec::Launch;
 
 /// How many files are read at once: the checkpoint's shards are independent,
@@ -228,8 +229,4 @@ fn file_digest(path: &Path) -> Result<String> {
         hasher.update(&buffer[..read]);
     }
     Ok(hex(&hasher.finalize()))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

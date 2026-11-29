@@ -15,29 +15,12 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::record::{DecodedImage, canonical, hex};
+use crate::record::{DecodedImage, canonical, hex, sorted};
 
 /// One bundle's directory and its `samples/`.
 pub struct Bundle {
     directory: PathBuf,
     samples: PathBuf,
-}
-
-/// A value with every object's keys sorted.
-pub fn sorted(value: &Value) -> Value {
-    match value {
-        Value::Object(entries) => {
-            let mut keys: Vec<&String> = entries.keys().collect();
-            keys.sort();
-            Value::Object(
-                keys.into_iter()
-                    .map(|key| (key.clone(), sorted(&entries[key])))
-                    .collect(),
-            )
-        }
-        Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
-        other => other.clone(),
-    }
 }
 
 /// Writes `data` to `path` atomically: a temporary file in the same directory,
