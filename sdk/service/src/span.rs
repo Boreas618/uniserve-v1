@@ -665,23 +665,32 @@ struct Edge {
 /// end of the same id and point in time order, the members of each batch over its
 /// [`Stage::Batch`] span. In the order the spans began.
 pub fn spans(records: &[(Label, Vec<Record>)]) -> Vec<Span> {
+    spans_in(records, 0, None)
+}
+
+/// Like [`spans`], retaining only spans whose `end` lies within `[since, until]` (`until`
+/// inclusive when `Some`) so out-of-window spans are never allocated.
+pub fn spans_in(records: &[(Label, Vec<Record>)], since: u64, until: Option<u64>) -> Vec<Span> {
     let mut edges = Vec::new();
     let mut members = Vec::new();
     for (label, ring) in records {
         // A byte count belongs to the next end its writer writes of the same id and point.
-        let mut moved: Vec<(u64, u16, u64)> = Vec::new();
+        let mut moved: std::collections::HashMap<(u64, u16), std::collections::VecDeque<u64>> =
+            std::collections::HashMap::new();
         for record in ring {
             match record.mark {
                 Mark::Member => members.push((record.id, record.time)),
-                Mark::Bytes => moved.push((record.id, record.point, record.time)),
+                Mark::Bytes => moved
+                    .entry((record.id, record.point))
+                    .or_default()
+                    .push_back(record.time),
                 Mark::Begin | Mark::End => {
                     let begins = record.mark == Mark::Begin;
                     let bytes = (!begins)
                         .then(|| {
-                            let at = moved.iter().position(|&(id, point, _)| {
-                                id == record.id && point == record.point
-                            })?;
-                            Some(moved.swap_remove(at).2)
+                            moved
+                                .get_mut(&(record.id, record.point))
+                                .and_then(std::collections::VecDeque::pop_front)
                         })
                         .flatten();
                     edges.push(Edge {
@@ -701,6 +710,8 @@ pub fn spans(records: &[(Label, Vec<Record>)]) -> Vec<Span> {
 
     let mut open: std::collections::HashMap<(u64, u16), std::collections::VecDeque<&Edge>> =
         std::collections::HashMap::new();
+    let mut formed: std::collections::HashMap<u64, (u64, u64, Label)> =
+        std::collections::HashMap::new();
     let mut spans = Vec::new();
     for edge in &edges {
         let key = (edge.id, edge.point);
@@ -714,6 +725,9 @@ pub fn spans(records: &[(Label, Vec<Record>)]) -> Vec<Span> {
         else {
             continue;
         };
+        if edge.time < since || until.is_some_and(|end| edge.time > end) {
+            continue;
+        }
         // A point that names no stage of this build makes no span.
         let Some(stage) = Stage::of(edge.point) else {
             continue;
@@ -729,6 +743,9 @@ pub fn spans(records: &[(Label, Vec<Record>)]) -> Vec<Span> {
             Label::None => edge.label,
             label => label,
         };
+        if stage == Stage::Batch {
+            formed.insert(edge.id, (begin.time, edge.time, label));
+        }
         spans.push(Span {
             start: begin.time,
             end: edge.time,
@@ -744,30 +761,94 @@ pub fn spans(records: &[(Label, Vec<Record>)]) -> Vec<Span> {
     }
 
     // Each member spans its batch's formation, in the scheduler that formed it.
-    let formed: std::collections::HashMap<u64, (u64, u64, Label)> = spans
-        .iter()
-        .filter(|span| span.name == Name::Stage(Stage::Batch.name().to_owned()))
-        .filter_map(|span| Some((span.batch?, (span.start, span.end, span.label))))
-        .collect();
-    for (request, batch) in members {
-        if let Some(&(start, end, label)) = formed.get(&(batch % IDS)) {
-            spans.push(Span {
-                start,
-                end,
-                process: Process::Scheduler,
-                label,
-                name: Name::Stage(Stage::Batch.name().to_owned()),
-                request: Some(request),
-                batch: Some(batch % IDS),
-                question: None,
-                submission: None,
-                bytes: None,
-            });
+    if !formed.is_empty() {
+        for (request, batch) in members {
+            if let Some(&(start, end, label)) = formed.get(&(batch % IDS)) {
+                spans.push(Span {
+                    start,
+                    end,
+                    process: Process::Scheduler,
+                    label,
+                    name: Name::Stage(Stage::Batch.name().to_owned()),
+                    request: Some(request),
+                    batch: Some(batch % IDS),
+                    question: None,
+                    submission: None,
+                    bytes: None,
+                });
+            }
         }
     }
 
     spans.sort_by_key(|span| (span.start, std::cmp::Reverse(span.end)));
     spans
+}
+
+/// Writes the MessagePack array header for `len` items into `out`.
+fn write_array_header(out: &mut Vec<u8>, len: usize) -> std::io::Result<()> {
+    let len = u32::try_from(len).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "too many spans for a MessagePack array",
+        )
+    })?;
+    if len <= 15 {
+        out.push(0x90 | (len as u8));
+    } else if let Ok(short) = u16::try_from(len) {
+        out.push(0xdc);
+        out.extend_from_slice(&short.to_be_bytes());
+    } else {
+        out.push(0xdd);
+        out.extend_from_slice(&len.to_be_bytes());
+    }
+    Ok(())
+}
+
+/// Encodes one page from a slice of spans already sorted by `span.end` in a single pass without
+/// per-span allocations or double-encoding. Returns `(encoded_bytes, count_taken, next_end)`.
+fn page_sorted_slice(
+    spans: &[Span],
+    bytes: usize,
+) -> std::io::Result<(Vec<u8>, usize, Option<u64>)> {
+    let mut body = Vec::with_capacity(bytes.min(1 << 20));
+    let mut cut = spans.len();
+    let mut cut_body_len = 0usize;
+    let mut group_start = 0usize;
+    let mut group_body_len = 0usize;
+    let mut first_end_overflowed = false;
+
+    for (at, span) in spans.iter().enumerate() {
+        if at > 0 && spans[at - 1].end != span.end {
+            if first_end_overflowed {
+                cut = at;
+                cut_body_len = body.len();
+                break;
+            }
+            group_start = at;
+            group_body_len = body.len();
+        }
+        rmp_serde::encode::write_named(&mut body, span)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+        // Reserve up to 5 bytes for the MessagePack array header.
+        if !first_end_overflowed && body.len().saturating_add(5) > bytes {
+            if group_start > 0 {
+                cut = group_start;
+                cut_body_len = group_body_len;
+                break;
+            }
+            // The first `end` group alone exceeds `bytes`: emit all spans sharing `spans[0].end`.
+            first_end_overflowed = true;
+        }
+    }
+    if cut == spans.len() {
+        cut_body_len = body.len();
+    }
+
+    let next = spans.get(cut).map(|span| span.end);
+    let mut out = Vec::with_capacity(5 + cut_body_len);
+    write_array_header(&mut out, cut)?;
+    out.extend_from_slice(&body[..cut_body_len]);
+    Ok((out, cut, next))
 }
 
 /// The page of `spans` that starts at `since` (nanoseconds since the Unix epoch): of the spans
@@ -788,33 +869,105 @@ pub fn page(
     spans.retain(|span| span.end >= since);
     // A stable sort: the spans of one end keep the order they began in.
     spans.sort_by_key(|span| span.end);
+    let (encoded, _, next) = page_sorted_slice(&spans, bytes)?;
+    Ok((encoded, next))
+}
 
-    // A list's encoding is its length's (at most 5 bytes) and then each span's.
-    let mut taken = 5;
-    let mut cut = spans.len();
-    for (at, span) in spans.iter().enumerate() {
-        taken += crate::msgpack::encode(span)?.len();
-        if taken <= bytes {
-            continue;
+/// Bounded snapshot pager for multi-page span reads: caches one end-sorted snapshot per active
+/// query so pages after the first slice directly in O(page) without re-reading rings, re-calling
+/// peer/storage processes, or chasing newly appended live spans.
+#[derive(Default)]
+pub struct Pager {
+    snapshots: std::collections::VecDeque<Snapshot>,
+}
+
+struct Snapshot {
+    captured: std::time::Instant,
+    next: u64,
+    offset: usize,
+    spans: Vec<Span>,
+}
+
+impl Pager {
+    /// Maximum concurrent active span snapshots retained (matches query concurrency).
+    const MAX_SNAPSHOTS: usize = 4;
+    /// Idle snapshot lifetime before it is evicted to bound memory.
+    const TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// An empty pager holding no snapshots.
+    pub const fn new() -> Self {
+        Self {
+            snapshots: std::collections::VecDeque::new(),
         }
-        let first = spans[..at]
-            .iter()
-            .rposition(|earlier| earlier.end != span.end)
-            .map_or(0, |before| before + 1);
-        cut = if first > 0 {
-            first
-        } else {
-            spans
-                .iter()
-                .position(|later| later.end != span.end)
-                .unwrap_or(spans.len())
-        };
-        break;
     }
 
-    let next = spans.get(cut).map(|span| span.end);
-    spans.truncate(cut);
-    Ok((crate::msgpack::encode(&spans)?, next))
+    fn prune(&mut self) {
+        self.snapshots
+            .retain(|snapshot| snapshot.captured.elapsed() < Self::TTL);
+    }
+
+    /// Serves the next page starting at `since` from a matching active snapshot, returning `None`
+    /// when no cached snapshot continues at `since`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `InvalidInput` when a span has no MessagePack form.
+    pub fn take_page(
+        &mut self,
+        since: u64,
+        bytes: usize,
+    ) -> Option<std::io::Result<(Vec<u8>, Option<u64>)>> {
+        self.prune();
+        let position = self
+            .snapshots
+            .iter()
+            .position(|snapshot| snapshot.next == since)?;
+        let mut snapshot = self.snapshots.remove(position)?;
+        let page = match page_sorted_slice(&snapshot.spans[snapshot.offset..], bytes) {
+            Ok((encoded, taken, next)) => {
+                snapshot.offset += taken;
+                if let Some(next_end) = next {
+                    snapshot.next = next_end;
+                    snapshot.captured = std::time::Instant::now();
+                    self.snapshots.push_back(snapshot);
+                }
+                Ok((encoded, next))
+            }
+            Err(error) => Err(error),
+        };
+        Some(page)
+    }
+
+    /// Sorts `spans` once (filtered to `[since, cutoff]`), encodes the first page within `bytes`,
+    /// and caches the remaining suffix if another page follows.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `InvalidInput` when a span has no MessagePack form.
+    pub fn start_snapshot(
+        &mut self,
+        mut spans: Vec<Span>,
+        since: u64,
+        cutoff: u64,
+        bytes: usize,
+    ) -> std::io::Result<(Vec<u8>, Option<u64>)> {
+        self.prune();
+        spans.retain(|span| span.end >= since && span.end <= cutoff);
+        spans.sort_by_key(|span| span.end);
+        let (encoded, taken, next) = page_sorted_slice(&spans, bytes)?;
+        if let Some(next_end) = next {
+            while self.snapshots.len() >= Self::MAX_SNAPSHOTS {
+                self.snapshots.pop_front();
+            }
+            self.snapshots.push_back(Snapshot {
+                captured: std::time::Instant::now(),
+                next: next_end,
+                offset: taken,
+                spans,
+            });
+        }
+        Ok((encoded, next))
+    }
 }
 
 #[cfg(test)]
@@ -1114,6 +1267,123 @@ mod tests {
         let part: Vec<Span> = crate::msgpack::decode(&encoded).unwrap();
         assert_eq!(part, spans[..3]);
         assert_eq!(next, Some(20));
+    }
+
+    /// `page` produces valid MessagePack identical to `msgpack::encode` across fixarray (<=15),
+    /// array16 (16..=65535), and empty outputs.
+    #[test]
+    fn page_matches_msgpack_encode_across_array_header_sizes() {
+        let make = |n: usize| -> Vec<Span> {
+            (0..n as u64)
+                .map(|i| Span {
+                    start: i,
+                    end: 100 + i,
+                    process: Process::Worker,
+                    label: Label::Worker { group: 0, rank: 0 },
+                    name: stage("step"),
+                    request: None,
+                    batch: Some(i),
+                    question: None,
+                    submission: None,
+                    bytes: None,
+                })
+                .collect()
+        };
+        for count in [0usize, 1, 15, 16, 200] {
+            let spans = make(count);
+            let (encoded, next) = page(spans.clone(), 0, 1 << 20).unwrap();
+            assert_eq!(next, None);
+            assert_eq!(encoded, crate::msgpack::encode(&spans).unwrap());
+            let decoded: Vec<Span> = crate::msgpack::decode(&encoded).unwrap();
+            assert_eq!(decoded, spans);
+        }
+    }
+
+    /// `spans_in` filters by `[since, until]` before allocating spans and preserves batch member
+    /// spans whose batch lies inside the window.
+    #[test]
+    fn spans_in_filters_window_and_preserves_batch_members() {
+        let records = vec![(
+            Label::Scheduler(0),
+            vec![
+                at(10, 1, Stage::Batch, Mark::Begin),
+                Record {
+                    time: 1,
+                    id: 101,
+                    point: Stage::Batch.point(),
+                    mark: Mark::Member,
+                },
+                at(20, 1, Stage::Batch, Mark::End),
+                at(50, 2, Stage::Batch, Mark::Begin),
+                Record {
+                    time: 2,
+                    id: 102,
+                    point: Stage::Batch.point(),
+                    mark: Mark::Member,
+                },
+                at(60, 2, Stage::Batch, Mark::End),
+                at(90, 3, Stage::Batch, Mark::Begin),
+                Record {
+                    time: 3,
+                    id: 103,
+                    point: Stage::Batch.point(),
+                    mark: Mark::Member,
+                },
+                at(100, 3, Stage::Batch, Mark::End),
+            ],
+        )];
+        let window = spans_in(&records, 50, Some(80));
+        assert_eq!(window.len(), 2, "batch 2 plus its one member");
+        assert!(window.iter().all(|span| span.batch == Some(2)));
+    }
+
+    /// `Pager` serves multi-page reads from a single bounded snapshot without re-collecting and
+    /// drops spans ending past the snapshot cutoff.
+    #[test]
+    fn pager_serves_subsequent_pages_from_cached_snapshot_bounded_at_cutoff() {
+        let all: Vec<Span> = (0..2_000_u64)
+            .map(|i| Span {
+                start: i,
+                end: 1_000 + i * 2,
+                process: Process::Scheduler,
+                label: Label::Scheduler(0),
+                name: stage("batch"),
+                request: None,
+                batch: Some(i),
+                question: None,
+                submission: None,
+                bytes: None,
+            })
+            .collect();
+        let cutoff = 1_000 + 1_500 * 2;
+        let mut pager = Pager::new();
+        let mut collects = 0usize;
+        let mut collected = Vec::new();
+        let mut start = Some(1_000u64);
+        let mut pages = 0usize;
+        while let Some(since) = start {
+            let (encoded, next) = match pager.take_page(since, 16 << 10) {
+                Some(result) => result.unwrap(),
+                None => {
+                    collects += 1;
+                    pager
+                        .start_snapshot(all.clone(), since, cutoff, 16 << 10)
+                        .unwrap()
+                }
+            };
+            let part: Vec<Span> = crate::msgpack::decode(&encoded).unwrap();
+            collected.extend(part);
+            start = next;
+            pages += 1;
+        }
+        assert_eq!(collects, 1, "snapshot must be collected only once");
+        assert!(pages > 1, "expected multiple pages");
+        assert_eq!(collected.len(), 1_501, "spans past cutoff must be excluded");
+        assert_eq!(collected, all[..1_501]);
+        assert!(
+            pager.take_page(1_000, 16 << 10).is_none(),
+            "finished snapshot must be evicted"
+        );
     }
 
     /// The cost of one record on this host: a clock read and the three stores, measured over a

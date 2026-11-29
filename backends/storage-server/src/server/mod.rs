@@ -1266,8 +1266,7 @@ impl Server {
                 Vec::new(),
             )),
             (Request::Spans { since }, Role::Head { .. }) => {
-                let mut spans = service::span::spans(&service::span::records());
-                spans.retain(|span| span.end >= *since);
+                let spans = service::span::spans_in(&service::span::records(), *since, None);
                 Ok(Handling::Response(Response::Spans { spans }, Vec::new()))
             }
             (

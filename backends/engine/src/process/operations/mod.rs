@@ -393,9 +393,7 @@ fn here(binding: &Arc<WeightBinding>, operation: &RankOperation) -> Result<RankR
 /// `since` (nanoseconds since the Unix epoch): its control thread's, its schedulers' and its
 /// workers'.
 fn read_spans(since: u64) -> Vec<service::span::Span> {
-    let mut spans = service::span::spans(&service::span::records());
-    spans.retain(|span| span.end >= since);
-    spans
+    service::span::spans_in(&service::span::records(), since, None)
 }
 
 /// What a peer runs each operation of the scheduler node's data plane with

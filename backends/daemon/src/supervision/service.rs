@@ -80,6 +80,9 @@ pub(crate) struct Local {
     pub(crate) claims: ClaimHolder,
     /// This node's address other nodes reach; `None` on a single node.
     pub(crate) address: Option<IpAddr>,
+    /// Cached end-sorted span snapshots so multi-page `Spans` queries read the daemon and
+    /// Storage Server rings once instead of on every page.
+    pub(crate) span_pager: service::span::Pager,
 }
 
 impl Local {
@@ -94,6 +97,7 @@ impl Local {
             supervisor,
             claims,
             address,
+            span_pager: service::span::Pager::new(),
         }
     }
 
@@ -277,17 +281,43 @@ impl Local {
                     Err(error) => reply.error = format!("{error:#}"),
                 }
             }
-            // A page of the node's spans: this daemon's own, which it names itself, and its
-            // Storage Server's, within what a reply takes.
+            // A page of the node's spans: this daemon's own and its Storage Server's, served from
+            // a single bounded snapshot cached across pages so Storage Server is queried once per
+            // read instead of once per page.
             Some(request::Kind::Spans(query)) => {
-                let read = self.claims.spans(&query.deployment, query.since);
-                match read.and_then(|mut spans| {
-                    let mut daemon = service::span::spans(&service::span::records());
-                    spans.append(&mut daemon);
-                    let (spans, next) =
-                        service::span::page(spans, query.since, proto::SPAN_PAGE_BYTES)?;
-                    Ok(NodeSpans { spans, next })
-                }) {
+                const STREAM_SPAN_PAGE_BYTES: usize = 1 << 20;
+                let page_bytes = STREAM_SPAN_PAGE_BYTES.min(proto::SPAN_PAGE_BYTES);
+                let paged = if query.deployment != self.claims.deployment() {
+                    Err(anyhow::anyhow!(
+                        "this node's daemon serves deployment {}, not {}",
+                        self.claims.deployment(),
+                        query.deployment
+                    ))
+                } else if let Some(cached) = self.span_pager.take_page(query.since, page_bytes) {
+                    cached
+                        .map(|(spans, next)| NodeSpans { spans, next })
+                        .map_err(anyhow::Error::from)
+                } else {
+                    let cutoff = service::span::now();
+                    self.claims
+                        .spans(&query.deployment, query.since)
+                        .and_then(|mut spans| {
+                            let mut daemon = service::span::spans_in(
+                                &service::span::records(),
+                                query.since,
+                                Some(cutoff),
+                            );
+                            spans.append(&mut daemon);
+                            let (spans, next) = self.span_pager.start_snapshot(
+                                spans,
+                                query.since,
+                                cutoff,
+                                page_bytes,
+                            )?;
+                            Ok(NodeSpans { spans, next })
+                        })
+                };
+                match paged {
                     Ok(spans) => reply.kind = Some(reply::Kind::Spans(spans)),
                     Err(error) => reply.error = format!("{error:#}"),
                 }

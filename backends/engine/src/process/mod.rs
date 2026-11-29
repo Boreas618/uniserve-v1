@@ -1252,6 +1252,9 @@ pub(crate) struct MainProcess {
     /// engine prepares it (`shadow`); `None` before the engine serves, and for an engine of ranks
     /// on several hosts.
     shadow: Option<Arc<shadow::ShadowSandbox>>,
+    /// Cached end-sorted span snapshots so multi-page `ReadSpans` queries do not re-read rings or
+    /// chase newly appended spans on every page.
+    span_pager: Arc<std::sync::Mutex<service::span::Pager>>,
     /// Why the control thread ends: a shutdown or the daemon gone (`Ok`), or a failure.
     ending: Option<Result<()>>,
     /// Whether the supervising daemon ended this process with `SIGTERM`: its requests then leave
@@ -1401,6 +1404,7 @@ impl MainProcess {
             chat: None,
             storage: None,
             shadow: None,
+            span_pager: Arc::new(std::sync::Mutex::new(service::span::Pager::new())),
             ending: None,
             terminated: false,
         })

@@ -370,11 +370,15 @@ impl MainProcess {
     }
 
     /// `ReadSpans`: one page of every process's spans, this one's and its peers', that ended at
-    /// or after `since` (`service::span::page`), with the epoch that qualifies their batch ids.
-    /// Each process names its own spans and leaves out those that ended before `since`; the page
-    /// holds the earliest ends of all of them within `proto::SPAN_PAGE_BYTES`, so no response
-    /// exceeds what a message of the request interface takes, and states where the next starts.
+    /// or after `since` (`service::span::Pager`), with the epoch that qualifies their batch ids.
+    /// Pages are capped well below `proto::SPAN_PAGE_BYTES` (1 MiB) and served from a bounded
+    /// snapshot captured once on the first page so live token events on the shared front socket
+    /// are not blocked behind multi-megabyte synchronous writes or repeated ring scans.
     pub(super) fn read_spans(&mut self, front: usize, id: u64, since: u64) {
+        /// Page budget for `ReadSpans` responses on the shared request socket so live token
+        /// frames interleave with sub-millisecond jitter.
+        const STREAM_SPAN_PAGE_BYTES: usize = 1 << 20;
+
         let Some(binding) = self
             .engine
             .as_ref()
@@ -386,28 +390,44 @@ impl MainProcess {
         // A daemon of an interface before `proto::HANDLER_SPANS` decodes no span of the
         // `handler` process: its pages leave them out.
         let handler_spans = self.agreed.0 >= proto::HANDLER_SPANS;
+        let pager = Arc::clone(&self.span_pager);
+        let page_bytes = STREAM_SPAN_PAGE_BYTES.min(proto::SPAN_PAGE_BYTES);
         self.work(Box::new(move || {
-            let read = operations::on_ranks(&binding, &RankOperation::ReadSpans { since })
-                .and_then(|reports| {
-                    let RankReports::Spans(processes) = reports else {
-                        anyhow::bail!(
-                            "the processes responded to a read of their spans with {reports:?}"
-                        );
-                    };
-                    let spans = processes
-                        .into_iter()
-                        .flatten()
-                        .filter(|span| {
-                            handler_spans || span.process != service::span::Process::Handler
-                        })
-                        .collect();
-                    let (spans, next) = service::span::page(spans, since, proto::SPAN_PAGE_BYTES)?;
-                    Ok(Some(wire::operated::Reports::Spans(wire::Spans {
-                        spans,
-                        epoch,
-                        next,
-                    })))
-                });
+            let cached = service::lock(&pager).take_page(since, page_bytes);
+            let read = match cached {
+                Some(result) => result.map_err(anyhow::Error::from),
+                None => {
+                    let cutoff = service::span::now();
+                    operations::on_ranks(&binding, &RankOperation::ReadSpans { since }).and_then(
+                        |reports| {
+                            let RankReports::Spans(processes) = reports else {
+                                anyhow::bail!(
+                                    "the processes responded to a read of their spans with \
+                                     {reports:?}"
+                                );
+                            };
+                            let spans = processes
+                                .into_iter()
+                                .flatten()
+                                .filter(|span| {
+                                    (handler_spans
+                                        || span.process != service::span::Process::Handler)
+                                        && span.end <= cutoff
+                                })
+                                .collect();
+                            Ok(service::lock(&pager)
+                                .start_snapshot(spans, since, cutoff, page_bytes)?)
+                        },
+                    )
+                }
+            }
+            .map(|(spans, next)| {
+                Some(wire::operated::Reports::Spans(wire::Spans {
+                    spans,
+                    epoch,
+                    next,
+                }))
+            });
             Completed::Operated {
                 front,
                 id,
