@@ -409,18 +409,31 @@ impl ModelRunner {
             (source.clone(), constants("stamp")),
             (source, constants("clock")),
         ];
-        let compiled = self
-            .devices
-            .iter()
-            .map(|&device| {
-                let images = compiler.images(device, &sources)?;
-                let kernels = crate::profiling::markers::Kernels {
-                    stamp: Arc::clone(&images[0]),
-                    clock: Arc::clone(&images[1]),
-                };
-                Ok((device, kernels))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let compiled = std::thread::scope(|scope| {
+            let handles: Vec<_> = self
+                .devices
+                .iter()
+                .map(|&device| {
+                    let sources = &sources;
+                    scope.spawn(move || {
+                        let images = compiler.images(device, sources)?;
+                        let kernels = crate::profiling::markers::Kernels {
+                            stamp: Arc::clone(&images[0]),
+                            clock: Arc::clone(&images[1]),
+                        };
+                        Ok::<_, anyhow::Error>((device, kernels))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("loading range markers panicked"))?
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
         Ok(Some(compiled))
     }
 
