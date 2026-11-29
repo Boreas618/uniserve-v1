@@ -225,6 +225,42 @@ fn shown(record: &[u8]) -> String {
 ///
 /// The first difference: the input after which it arose, with the run's
 /// record and the replay's.
+/// The `completed` words the pool of the trace `inputs` acted on, each as `(time, group,
+/// value)`: the time is the real time of the first clock record after it (the end of the
+/// interval in which the pool acted on it), or of the last clock record when none follows, in
+/// nanoseconds since the Unix epoch. A memory trace's reports are joined against them
+/// (`crate::device_trace::join`).
+///
+/// # Errors
+///
+/// A trace that cannot be read or decoded.
+pub fn completed_words(inputs: &Path) -> Result<Vec<(u64, u8, u64)>, String> {
+    let bytes = std::fs::read(inputs).map_err(|error| format!("{}: {error}", inputs.display()))?;
+    let mut words = Vec::new();
+    // The words since the last clock record, which the next one places in time.
+    let mut waiting = Vec::new();
+    let mut last = 0;
+    for (at, kind, body) in frames(&bytes)? {
+        if kind == CLOCK {
+            let real = body
+                .get(8..16)
+                .and_then(|field| field.try_into().ok())
+                .map_or(0, u64::from_le_bytes);
+            last = real;
+            words.extend(waiting.drain(..).map(|(group, value)| (real, group, value)));
+            continue;
+        }
+        if kind == COMPLETED
+            && let Input::Completed(_, group, value) = Input::decode(kind, body)
+                .map_err(|error| format!("the input at byte {at}: {error}"))?
+        {
+            waiting.push((group.0, value));
+        }
+    }
+    words.extend(waiting.drain(..).map(|(group, value)| (last, group, value)));
+    Ok(words)
+}
+
 pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64, u64), String> {
     let read =
         |path: &Path| std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()));

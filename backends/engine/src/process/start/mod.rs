@@ -155,6 +155,9 @@ pub(crate) struct SchedulerThread {
     pub(crate) outputs: Receiver<Output>,
     /// The thread the scheduler runs on until it stops.
     pub(crate) thread: JoinHandle<()>,
+    /// Whether the scheduler holds no request, as its last `Output::Idle` stated: a new
+    /// scheduler holds none.
+    pub(crate) idle: bool,
 }
 
 impl Engine {
@@ -322,6 +325,7 @@ impl Engine {
                 inbox,
                 outputs,
                 thread,
+                idle: true,
             });
         }
 

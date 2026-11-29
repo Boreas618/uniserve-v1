@@ -219,6 +219,14 @@ impl Thread {
             let counted = job.runs_forwards();
             let launched = if counted { self.launches() } else { 0 };
             let started = Instant::now();
+            // A batch's first turn ends its wait in the queue (`wait` stage).
+            if let Job::Execute { batch, .. } = &job {
+                let waited = started.saturating_duration_since(submitted);
+                let now = service::span::now();
+                let since =
+                    now.saturating_sub(u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX));
+                service::span::interval(service::span::Stage::Wait, batch.id.0, since, now);
+            }
 
             // A timeline shows each turn's host work beside the kernels it issues, under the
             // batch it belongs to (`docs/profiling.md`); the range closes with the turn.
@@ -362,6 +370,9 @@ impl Thread {
             self.launch(sequence);
         }
 
+        // The device work this turn issues belongs to the job's number, in the memory trace.
+        let _traced = sequence
+            .map(|sequence| platform::trace::batch(self.sequences.trace_rank(self.rank), sequence));
         let turn = self.perform(job, queued);
         if turn.is_err() {
             // A failure may be the first symptom of a sticky error.
@@ -542,17 +553,31 @@ impl Thread {
             }
         }
 
+        let preparing = service::span::now();
         if let Some(sequence) = sequence
             && !is_alone
         {
             self.carry_moves(index, (sequence, batch.copy_budget));
         }
+        let writing = service::span::now();
         self.write_tables()?;
+        service::span::interval(
+            service::span::Stage::Tables,
+            step,
+            writing,
+            service::span::now(),
+        );
         let mut copies = if sequence.is_some() && !is_alone {
             self.start_copies(index, batch.copy_budget)
         } else {
             (Vec::new(), Vec::new(), Vec::new())
         };
+        service::span::interval(
+            service::span::Stage::Prepare,
+            step,
+            preparing,
+            service::span::now(),
+        );
 
         // The step's range markers are launched by the graphs, around the forward itself, which
         // `start` may issue.

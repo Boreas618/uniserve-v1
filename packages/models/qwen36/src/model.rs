@@ -91,7 +91,7 @@ impl DecoderLayer {
                 eps,
             )?),
             LayerType::LinearAttention => Mixer::Linear(GatedDeltaNet::new(
-                config.gated_delta(),
+                config.gated_delta(weights.dtype()),
                 weights.at("linear_attn"),
                 quantization,
                 config.hidden_size,
@@ -374,7 +374,10 @@ impl Model for Qwen36 {
             mtp,
             draft_kv,
             kv: text.attention_heads(held.clone(), mesh),
-            gated_delta: (text.gated_delta_layers(held, mesh), embed_tokens.dtype()),
+            gated_delta: (
+                text.gated_delta_layers(held, mesh, embed_tokens.dtype()),
+                embed_tokens.dtype(),
+            ),
             image_width,
             embed_tokens,
             layers,

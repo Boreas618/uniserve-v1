@@ -155,7 +155,7 @@ impl Kernel<GatedDeltaRule> for ChunkedGatedDelta {
             ("pages_ptr", pages.clone()),
             ("checkpoints_ptr", column),
             ("checkpoint_pages_ptr", pages),
-            ("state_ptr", pointer(DType::F32)?),
+            ("state_ptr", pointer(field.arena.dtype())?),
             ("out_ptr", element),
             ("row_stride", INTEGER),
             ("value_stride", INTEGER),

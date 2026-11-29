@@ -95,6 +95,10 @@ pub struct TextConfig {
     pub mtp_num_hidden_layers: usize,
     #[serde(default, alias = "dtype")]
     pub torch_dtype: Option<String>,
+    /// The element type the checkpoint keeps its gated delta rules' state matrices in
+    /// (`mamba_ssm_dtype`, `float32` in the released checkpoints); `None` where it states none.
+    #[serde(default, deserialize_with = "layers::nn::state_dtype")]
+    pub mamba_ssm_dtype: Option<DType>,
 }
 
 impl TextConfig {
@@ -149,9 +153,10 @@ impl TextConfig {
             .count()
     }
 
-    /// The gated delta networks' shape and numerics: each value head's matrix stored
-    /// `[value_dim, key_dim]`, as vLLM keeps it.
-    pub fn gated_delta(&self) -> GatedDeltaConfig {
+    /// The gated delta networks' shape and numerics over activations of `activations`: each
+    /// value head's matrix stored `[value_dim, key_dim]`, as vLLM keeps it, in the type the
+    /// checkpoint states (`mamba_ssm_dtype`), else in the activations' type.
+    pub fn gated_delta(&self, activations: DType) -> GatedDeltaConfig {
         GatedDeltaConfig {
             key_heads: self.linear_num_key_heads,
             key_dim: self.linear_key_head_dim,
@@ -161,6 +166,7 @@ impl TextConfig {
             eps: self.rms_norm_eps,
             sigmoid_gate: self.output_gate_type == "sigmoid",
             axes: axes::VALUE_KEY,
+            state: self.mamba_ssm_dtype.unwrap_or(activations),
         }
     }
 
@@ -244,9 +250,10 @@ impl TextConfig {
     }
 
     /// The overwritten context of every gated delta layer on a rank of the tensor split
-    /// `tensor`, its convolution windows in `dtype`.
+    /// `tensor`: its convolution windows in the activations' type `dtype`, its state matrices in
+    /// the type [`Self::gated_delta`] states.
     pub fn gated_delta_context(&self, tensor: Split, dtype: DType) -> Context {
-        self.gated_delta()
+        self.gated_delta(dtype)
             .context(self.layers_of(LayerType::LinearAttention), tensor, dtype)
     }
 

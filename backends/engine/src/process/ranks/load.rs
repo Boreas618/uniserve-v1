@@ -914,6 +914,16 @@ fn load_rank(
     })?;
     let layout = Arc::new(model_runner.cache_layout(meta.as_ref())?);
     let least = fewest_units(&layout, META_UNIT);
+    // The element types the rank keeps each recurrent state in, as the model declared them: the
+    // precision of a deployment's states, read from its log.
+    for (_, overwritten) in layout.overwritten() {
+        tracing::info!(
+            rank = model_runner.rank(),
+            context = %overwritten.name,
+            fields = %overwritten.fields(),
+            "the rank keeps an overwritten context's state in these fields"
+        );
+    }
     tracing::info!(
         rank = model_runner.rank(),
         elapsed_ms = elapsed_ms(),

@@ -242,6 +242,33 @@ impl Overwritten {
         self.layers.iter().flatten()
     }
 
+    /// Each distinct field of the context with the element type and extents of one request's
+    /// state of it and the layers that keep it, in declaration order: `"conv bf16 [3, 2048] x 30,
+    /// recurrent f32 [8, 128, 128] x 30"`. The precision a deployment keeps its recurrent states
+    /// in, as the rank states it at its start.
+    pub fn fields(&self) -> String {
+        let mut fields: Vec<(&StateField, usize)> = Vec::new();
+        for page in self.pages() {
+            match fields.iter_mut().find(|(field, _)| **field == page.field) {
+                Some((_, layers)) => *layers += 1,
+                None => fields.push((&page.field, 1)),
+            }
+        }
+
+        fields
+            .iter()
+            .map(|(field, layers)| {
+                format!(
+                    "{} {} {:?} x {layers}",
+                    field.name,
+                    field.dtype.as_str(),
+                    field.dims
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     /// Where field `field` of layer `layer` lies in a block, in bytes from the block's first;
     /// `None` for a page the context does not hold.
     pub fn page_offset(&self, layer: usize, field: usize) -> Option<u64> {
@@ -428,6 +455,25 @@ impl CacheLayout {
                 Class::Appended(appended) => Some((class as u8, appended)),
                 Class::Overwritten(_) => None,
             })
+    }
+
+    /// Whether a page an appended class is placed on must be cleared before a batch reads it.
+    ///
+    /// The attention kernels read a block's page whole, past a row's last written position, and
+    /// mask those positions with zero weights; a non-finite value there still poisons the sum
+    /// (`0 · NaN`). A page that held the class's own entries before holds finite values of its
+    /// element type, but one whose bytes last held a recurrent state (an F32 matrix read as BF16
+    /// halves) or a field of another element type can hold NaN or infinity. So a placed page is
+    /// cleared when the arena also keeps an overwritten context or appended fields of more than
+    /// one element type, the condition under which vLLM zeroes its newly allocated attention
+    /// blocks (`KVCacheConfig::needs_kv_cache_zeroing`: Mamba layers or mixed-precision KV).
+    pub fn clears_placed_pages(&self) -> bool {
+        let mut dtypes = self
+            .appended()
+            .flat_map(|(_, appended)| appended.parts.iter().map(|part| part.dtype));
+        let first = dtypes.next();
+
+        self.overwritten().next().is_some() || dtypes.any(|dtype| Some(dtype) != first)
     }
 
     /// The overwritten classes, each with its class number.
@@ -995,5 +1041,24 @@ mod tests {
         };
         assert_eq!(ple.first, 6);
         assert_eq!(layout.state_bytes(), 4 * 768 + 3 * 131_072);
+    }
+
+    #[test]
+    fn an_overwritten_context_states_each_field_s_element_type_once() {
+        let fields = vec![
+            vec![
+                field("conv", DType::BF16, &[3, 100]),
+                field("recurrent", DType::F32, &[2, 128, 128]),
+            ];
+            3
+        ];
+        let contexts = [ContextLayout::overwritten("gdn", 0, fields)];
+        let layout = CacheLayout::new(&contexts, 64, DType::BF16).unwrap();
+
+        let (_, gdn) = layout.overwritten().next().unwrap();
+        assert_eq!(
+            gdn.fields(),
+            "conv bf16 [3, 100] x 3, recurrent f32 [2, 128, 128] x 3"
+        );
     }
 }

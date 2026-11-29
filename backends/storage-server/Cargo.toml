@@ -70,6 +70,16 @@ test = false
 doc = false
 bench = false
 
+# The check of engines' memory traces against the device interface's model
+# (`tools/verification/device`).
+[[bin]]
+name = "device-verify"
+path = "src/bin/device-verify.rs"
+required-features = ["verification"]
+test = false
+doc = false
+bench = false
+
 [[test]]
 name = "it"
 path = "tests/it/main.rs"
