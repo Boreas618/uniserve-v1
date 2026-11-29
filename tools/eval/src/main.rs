@@ -11,6 +11,7 @@
 //! names, for the whole selection: one lock every benchmark launcher of the host
 //! takes, so no two servers or harnesses measure on it at once.
 
+use eval::record;
 use eval::reports::{case, check, compare, stops};
 use eval::runtime::{bundle, checkpoint, load, pipeline, server};
 use eval::spec;
@@ -279,7 +280,7 @@ async fn dispatch(command: Command) -> Result<ExitCode> {
             Ok(report) => {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&bundle::sorted(&report))?
+                    serde_json::to_string_pretty(&record::sorted(&report))?
                 );
                 Ok(if report["verdict"] == "accepted" {
                     ExitCode::SUCCESS
@@ -359,12 +360,12 @@ async fn dispatch(command: Command) -> Result<ExitCode> {
             std::fs::write(run.join("result.md"), case::render(&report))?;
             std::fs::write(
                 run.join("case.json"),
-                serde_json::to_string_pretty(&bundle::sorted(&report))?,
+                serde_json::to_string_pretty(&record::sorted(&report))?,
             )?;
             if let Some(report) = report.as_object_mut() {
                 report.remove("streams");
             }
-            println!("{}", serde_json::to_string(&bundle::sorted(&report))?);
+            println!("{}", serde_json::to_string(&record::sorted(&report))?);
             Ok(if report["pass"] == true {
                 ExitCode::SUCCESS
             } else {
@@ -433,7 +434,7 @@ fn report(
     let path = result.unwrap_or_else(|| run.join("result.md"));
     std::fs::write(&path, render(&report))
         .with_context(|| format!("writing {}", path.display()))?;
-    println!("{}", serde_json::to_string(&bundle::sorted(&report))?);
+    println!("{}", serde_json::to_string(&record::sorted(&report))?);
     Ok(if report["pass"] == true {
         ExitCode::SUCCESS
     } else {
