@@ -81,7 +81,7 @@ impl Interface for dyn Runner {
             // following, draft, draft_rows], requests): the step's function and tokens, and the
             // batch's inputs lent for the call.
             2 => {
-                type Lent = (Forward, u32, [u32; 10], Vec<Request>);
+                type Lent = (Forward, u32, crate::model::BatchHandles, Vec<Request>);
                 let (forward, id, inputs, requests): Lent = abi::decode(input)?;
                 let [
                     ids,

@@ -110,7 +110,7 @@ impl Interface for dyn Architecture {
                     u64,
                     String,
                     u32,
-                    [u32; 10],
+                    crate::model::BatchHandles,
                     Vec<(String, u32, u32)>,
                     Vec<Request>,
                     Vec<(String, u32)>,
@@ -458,13 +458,13 @@ mod tests {
             <dyn Architecture as Interface>::dispatch(&mut arch, 0, &open_input).unwrap();
         let model: u64 = abi::decode(&open_reply[1..]).unwrap();
 
-        // Dispatch `forward` with `[0u32; 10]` (as `encode` and non-token stages pass) with no
-        // test object dispatcher installed: any call to handle 0 would fail immediately.
+        // Dispatch `forward` with `BatchHandles::default()` (as `encode` and non-token stages pass)
+        // with no test object dispatcher installed: any call to handle 0 would fail immediately.
         let forward_input = abi::encode(&(
             model,
             "encode".to_owned(),
             0u32,
-            [0u32; 10],
+            crate::model::BatchHandles::default(),
             Vec::<(String, u32, u32)>::new(),
             Vec::<Request>::new(),
             Vec::<(String, u32)>::new(),

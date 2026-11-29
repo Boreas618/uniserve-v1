@@ -246,6 +246,14 @@ pub enum Partition {
     Units,
 }
 
+/// The tensor handles lent with one [`Batch`] across the WebAssembly boundary:
+/// `[ids, parents, positions, offsets, logits, draws, sampling, following, draft, draft_rows]`.
+///
+/// Every host and module caller encoding or decoding `Model::forward` or `Runner::run` uses this
+/// type so a change to [`Batch`]'s lent tensors fails to compile at every call site rather than
+/// mismatching the decoder at runtime.
+pub type BatchHandles = [u32; 10];
+
 /// One step's batch on one rank: the requests a schedule put together, their tokens, and their
 /// contexts lent for the step.
 #[derive(Debug)]

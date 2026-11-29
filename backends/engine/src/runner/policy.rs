@@ -542,7 +542,7 @@ impl Policy {
                 &(
                     Forward::named(function.to_owned(), tokens),
                     batch,
-                    [0u32; 10],
+                    evoserve::model::BatchHandles::default(),
                     requests,
                 ),
             )
