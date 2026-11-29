@@ -76,15 +76,7 @@ static FILE: OnceLock<(File, u64)> = OnceLock::new();
 ///
 /// Fails when the file cannot be created.
 pub fn create() -> io::Result<OwnedFd> {
-    // SAFETY: the name is a NUL-terminated literal; a successful call returns a descriptor this
-    // function owns.
-    let descriptor =
-        unsafe { libc::memfd_create(c"evoserve-shared-memory".as_ptr(), libc::MFD_CLOEXEC) };
-    if descriptor < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the descriptor was just created and is owned by nothing else.
-    Ok(unsafe { OwnedFd::from_raw_fd(descriptor) })
+    crate::memfd(c"evoserve-shared-memory")
 }
 
 /// Has the process `command` starts inherit `file` at its descriptor number, which [`VARIABLE`]

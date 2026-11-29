@@ -3,7 +3,7 @@
 //! `stand-in-engine` binary, the image the tests' nodes run their engines from.
 
 use std::collections::VecDeque;
-use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::path::PathBuf;
 
 use daemon::DaemonOptions;
@@ -280,17 +280,9 @@ pub(crate) struct Process {
 impl Process {
     /// The process `pid`, which runs.
     pub(crate) fn of(pid: u32) -> Self {
-        // SAFETY: the call takes integers only.
-        let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
-        assert!(
-            descriptor >= 0,
-            "process {pid} is gone: {}",
-            std::io::Error::last_os_error()
-        );
-        Self {
-            // SAFETY: the call returned a new descriptor this test owns.
-            pidfd: unsafe { OwnedFd::from_raw_fd(descriptor as libc::c_int) },
-        }
+        let pidfd = service::pidfd_open(pid)
+            .unwrap_or_else(|error| panic!("process {pid} is gone: {error}"));
+        Self { pidfd }
     }
 
     /// Whether the process runs: its pidfd is not readable.

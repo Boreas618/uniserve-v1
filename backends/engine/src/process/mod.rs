@@ -60,7 +60,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::batch::Numerics;
@@ -711,111 +711,19 @@ impl From<anyhow::Error> for Failed {
     }
 }
 
-/// Write end of the `SIGTERM` self-pipe installed by [`install_term_signal`], or `-1` when none is
-/// active. Accessed from the async-signal-safe `on_sigterm` handler.
-static TERM_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
-
-extern "C" fn on_sigterm(_: libc::c_int) {
-    let fd = TERM_WAKE_FD.load(Ordering::Relaxed);
-    if fd >= 0 {
-        let byte = [1_u8; 1];
-        // SAFETY: `write` on a non-blocking pipe descriptor is POSIX async-signal-safe.
-        unsafe {
-            let _ = libc::write(fd, byte.as_ptr().cast(), 1);
-        }
-    }
-}
-
-/// Closes the `SIGTERM` self-pipe write end when the main process finishes so the watcher thread
-/// exits cleanly.
-struct TermSignalGuard {
-    write_fd: libc::c_int,
-}
-
-impl Drop for TermSignalGuard {
-    fn drop(&mut self) {
-        TERM_WAKE_FD.store(-1, Ordering::Release);
-        // SAFETY: `write_fd` is owned exclusively by this guard.
-        unsafe {
-            libc::close(self.write_fd);
-        }
-    }
-}
-
-/// Installs an async-signal-safe `SIGTERM` handler backed by a self-pipe that forwards
+/// Installs an async-signal-safe `SIGTERM` watcher ([`service::SignalWatch`]) that forwards
 /// [`Input::Terminate`] into `inbox`, waking `MainProcess::serve` immediately so the engine can
 /// close its workers and destroy NCCL communicators cleanly instead of leaking `/dev/shm/nccl-*`.
-fn install_term_signal(inbox: Sender<Input>) -> Option<TermSignalGuard> {
-    let mut fds = [-1_i32; 2];
-    // SAFETY: `fds` is a valid 2-element array for `pipe2`.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        tracing::warn!(
-            error = %std::io::Error::last_os_error(),
-            "failed to create SIGTERM wake pipe"
-        );
-        return None;
-    }
-    let (read_fd, write_fd) = (fds[0], fds[1]);
-    // Keep the write end non-blocking so the signal handler never blocks.
-    // SAFETY: `write_fd` is a valid pipe descriptor owned here.
-    unsafe {
-        let flags = libc::fcntl(write_fd, libc::F_GETFL);
-        if flags >= 0 {
-            libc::fcntl(write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+fn install_term_signal(inbox: Sender<Input>) -> Option<service::SignalWatch> {
+    match service::SignalWatch::once(libc::SIGTERM, "sigterm-watch", move || {
+        let _ = inbox.send(Input::Terminate);
+    }) {
+        Ok(watch) => Some(watch),
+        Err(error) => {
+            tracing::warn!(%error, "failed to install SIGTERM watcher");
+            None
         }
     }
-    TERM_WAKE_FD.store(write_fd, Ordering::Release);
-    // SAFETY: `on_sigterm` is strictly async-signal-safe (`AtomicI32::load` + `libc::write`).
-    unsafe {
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = on_sigterm as *const () as usize;
-        libc::sigemptyset(&raw mut action.sa_mask);
-        action.sa_flags = libc::SA_RESTART;
-        if libc::sigaction(libc::SIGTERM, &raw const action, std::ptr::null_mut()) != 0 {
-            tracing::warn!(
-                error = %std::io::Error::last_os_error(),
-                "failed to install SIGTERM handler"
-            );
-            TERM_WAKE_FD.store(-1, Ordering::Release);
-            libc::close(read_fd);
-            libc::close(write_fd);
-            return None;
-        }
-    }
-    let spawned = std::thread::Builder::new()
-        .name("sigterm-watch".to_owned())
-        .spawn(move || {
-            let mut byte = [0_u8; 1];
-            loop {
-                // SAFETY: `read_fd` is owned exclusively by this watcher thread.
-                let n = unsafe { libc::read(read_fd, byte.as_mut_ptr().cast(), 1) };
-                if n > 0 {
-                    let _ = inbox.send(Input::Terminate);
-                    break;
-                }
-                if n == 0 {
-                    break;
-                }
-                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                    break;
-                }
-            }
-            // SAFETY: `read_fd` is owned exclusively by this watcher thread.
-            unsafe {
-                libc::close(read_fd);
-            }
-        });
-    if let Err(error) = spawned {
-        tracing::warn!(%error, "failed to spawn SIGTERM watcher thread");
-        TERM_WAKE_FD.store(-1, Ordering::Release);
-        // SAFETY: `read_fd` and `write_fd` are owned here on spawn failure.
-        unsafe {
-            libc::close(read_fd);
-            libc::close(write_fd);
-        }
-        return None;
-    }
-    Some(TermSignalGuard { write_fd })
 }
 
 /// What the daemon is handed for the subscription `request`, which the handler at `key` accepted

@@ -1053,14 +1053,10 @@ fn spawn_child(
     let spec_file = sealed_file(&encoded).context("writing the sandbox's specification")?;
     let (ipc, theirs) = UnixStream::pair().context("making the sandbox's socket pair")?;
 
-    let mut ends = [-1_i32; 2];
-    // SAFETY: `ends` holds the two descriptors `pipe2` writes.
-    if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("making the sandbox's lifeline");
-    }
-    // SAFETY: both descriptors were just made by `pipe2` and nothing else owns them.
-    let (lifeline_read, lifeline_write) =
-        unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+    let service::Lifeline {
+        read: lifeline_read,
+        write: lifeline_write,
+    } = service::Lifeline::new().context("making the sandbox's lifeline")?;
 
     let inherited = [
         spec_file.as_raw_fd(),
@@ -1142,19 +1138,9 @@ fn spawn_child(
     })
 }
 
-/// An anonymous file holding `bytes`, read from its start.
+/// A sealed anonymous memory file holding `bytes`, positioned at its start.
 fn sealed_file(bytes: &[u8]) -> Result<OwnedFd> {
-    let name = std::ffi::CString::new("evoserve-shadow-spec")?;
-    // SAFETY: `name` is a valid C string; the call returns a new descriptor or -1.
-    let raw = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
-    if raw < 0 {
-        return Err(std::io::Error::last_os_error()).context("memfd_create");
-    }
-    // SAFETY: `raw` is the descriptor just made, which nothing else owns.
-    let mut file = unsafe { std::fs::File::from_raw_fd(raw) };
-    file.write_all(bytes)?;
-    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0))?;
-    Ok(OwnedFd::from(file))
+    service::sealed_memfd(c"evoserve-shadow-spec", bytes).context("creating sealed shadow spec")
 }
 
 /// Writes `value` as one frame: its length, four bytes little-endian, then its MessagePack.

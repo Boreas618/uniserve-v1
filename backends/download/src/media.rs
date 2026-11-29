@@ -23,7 +23,7 @@
 use std::fs::File;
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::fd::{FromRawFd as _, OwnedFd};
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::Arc;
 
 use reqwest::header::{ACCEPT, LOCATION};
@@ -337,31 +337,13 @@ fn embedded_v4(address: Ipv6Addr) -> Option<Ipv4Addr> {
 
 /// A new anonymous memory file that may be sealed.
 fn memory_file() -> std::io::Result<File> {
-    // SAFETY: `memfd_create` reads the NUL-terminated name and returns a new descriptor, or -1.
-    let descriptor = unsafe {
-        libc::memfd_create(
-            c"evoserve-media".as_ptr(),
-            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-        )
-    };
-    if descriptor < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: the descriptor is new and owned by nothing else.
-    Ok(File::from(unsafe { OwnedFd::from_raw_fd(descriptor) }))
+    service::sealable_memfd(c"evoserve-media")
 }
 
 /// Seals `file` against writes, size changes and further seals, as a medium that crosses a
 /// process boundary must be before its reader maps it (`proto::MappedMedia::map`).
 fn seal(file: &File) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd as _;
-
-    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
-    // SAFETY: `fcntl(F_ADD_SEALS)` only changes the seals of the open file the descriptor names.
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
+    service::seal_memfd(file.as_fd())
 }
 
 #[cfg(test)]
