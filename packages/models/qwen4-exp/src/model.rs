@@ -189,19 +189,23 @@ impl DecoderLayer {
 
         match (&self.fused, fused) {
             (Some(Fused::GatedDelta(layer)), true) => {
-                return layer.forward(&streams, pending, &mut state.gdn, self.ordinal);
+                return layer
+                    .forward(&streams, pending, &mut state.gdn, self.ordinal)
+                    .map_err(|error| at("the fused gated delta layer", error));
             }
             (Some(Fused::Indexed(layer)), true) => {
                 let axes = coordinates.shape()[0];
-                return layer.forward(
-                    &streams,
-                    pending,
-                    columns,
-                    (rotary.inv_freq(), axes),
-                    &mut state.kv,
-                    &mut state.ring,
-                    self.ordinal,
-                );
+                return layer
+                    .forward(
+                        &streams,
+                        pending,
+                        columns,
+                        (rotary.inv_freq(), axes),
+                        &mut state.kv,
+                        &mut state.ring,
+                        self.ordinal,
+                    )
+                    .map_err(|error| at("the fused indexed attention layer", error));
             }
             _ => {}
         }
@@ -211,17 +215,21 @@ impl DecoderLayer {
 
         // The hyper connection mixes whole outputs: each sum is reduced before it.
         let mixed = match &self.mixer {
-            Mixer::Linear(network) => network.forward(&input, &mut state.gdn, self.ordinal)?,
-            Mixer::Attention(attention) => attention.forward(
-                &input,
-                rope,
-                rotary,
-                coordinates,
-                columns,
-                &mut state.kv,
-                &mut state.ring,
-                self.ordinal,
-            )?,
+            Mixer::Linear(network) => network
+                .forward(&input, &mut state.gdn, self.ordinal)
+                .map_err(|error| at("the gated delta network", error))?,
+            Mixer::Attention(attention) => attention
+                .forward(
+                    &input,
+                    rope,
+                    rotary,
+                    coordinates,
+                    columns,
+                    &mut state.kv,
+                    &mut state.ring,
+                    self.ordinal,
+                )
+                .map_err(|error| at("the indexed attention", error))?,
         }
         .reduce()?;
         drop(input);
@@ -231,9 +239,19 @@ impl DecoderLayer {
             .forward(streams, Some((mixed, logits)))?;
         let logits = logits.ok_or_else(|| Error::new("a block's read states combine logits"))?;
 
-        let output = self.mlp.forward(&input)?.reduce()?;
+        let output = self
+            .mlp
+            .forward(&input)
+            .map_err(|error| at("the routed block", error))?
+            .reduce()?;
         Ok((streams, output, logits))
     }
+}
+
+/// `error` of a decoder layer's `part`, named so a refusal points at the computation that made
+/// it.
+fn at(part: &str, error: Error) -> Error {
+    Error::new(format!("{part}: {error}"))
 }
 
 /// The fused operator of the layer at `weights` mixing with `kind`, where its kernels serve the
@@ -464,18 +482,24 @@ impl Qwen4Exp {
             HyperStreams::new(streams, self.config.hidden_size).expand_flat(&hidden)?;
         drop(hidden);
         let mut pending: Option<(Tensor, Tensor)> = None;
-        for layer in &self.layers {
-            let (folded, output, logits) = layer.forward(
-                residual,
-                pending.take(),
-                (&cos, &sin),
-                &self.rotary,
-                &coordinates,
-                &columns,
-                context.as_ref(),
-                state,
-                fused,
-            )?;
+        for (index, layer) in self.layers.iter().enumerate() {
+            let (folded, output, logits) = layer
+                .forward(
+                    residual,
+                    pending.take(),
+                    (&cos, &sin),
+                    &self.rotary,
+                    &coordinates,
+                    &columns,
+                    context.as_ref(),
+                    state,
+                    fused,
+                )
+                .map_err(|error| {
+                    Error::new(format!(
+                        "decoder layer {index} ({tokens} tokens, fused {fused}): {error}"
+                    ))
+                })?;
             (residual, pending) = (folded, Some((output, logits)));
         }
 
