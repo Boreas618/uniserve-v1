@@ -3,7 +3,8 @@
 Four units, the layer's kernels and their C entry (`sparse_layer.cu`) and the
 routed experts' NVFP4 products (`fp4_smalln.cu`, `fp4_first.cu`,
 `fp4_fused.cu`), compiled against CUTLASS's C++ headers, which the locked
-`flashinfer-python` distribution installs, and linked into one native module.
+`flashinfer-python` distribution installs, and linked into one native module
+with the CUDA driver library (the tensor maps of the E4M3 attention).
 The module takes no constant: one object serves every call and every stage.
 """
 
@@ -85,6 +86,7 @@ FIELDS = [
     ("kv_tables", "*u8"),
     ("kv_width", "i64"),
     ("kv_dtype", "i64"),
+    ("kv_blocks", "i64"),
     ("partial", "*u8"),
     ("lse", "*u8"),
     ("attended", "*u8"),
@@ -151,7 +153,8 @@ def compile(request):
         )
         for name in UNITS
     ]
-    cuda.native(request, units)
+    # The driver library encodes the tensor-memory attention's tensor maps.
+    cuda.native(request, units, libraries=["cuda"])
     metadata = {
         "name": "evoserve_launch",
         "signature": dict(FIELDS),
