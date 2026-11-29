@@ -5,8 +5,10 @@ against the serving's own batch variance rather than a single response.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
-from evoserve_testing import chat
+from evoserve_testing import chat, packages
 
 pytestmark = pytest.mark.unit
 
@@ -60,3 +62,29 @@ def test_agreeing_with_one_reference_holds() -> None:
 
 def test_a_prefix_of_a_reference_holds() -> None:
     chat.assert_close_to_any(REFERENCES, REFERENCES[0][:2], "case")
+
+
+def test_ranked_prompt_tokens_picks_likeliest_per_scored_position() -> None:
+    response = {
+        "prompt_logprobs": [
+            None,
+            {},
+            {"a": -1.2, "b": -0.3, "c": -2.5},
+            {"x": -0.1, "y": -0.9},
+        ]
+    }
+    assert chat.ranked_prompt_tokens(response) == [
+        ("b", {"a", "b", "c"}),
+        ("x", {"x", "y"}),
+    ]
+
+
+def test_path_dependencies_resolves_evoserve_and_workspace_packages() -> None:
+    repo = Path(__file__).resolve().parents[2]
+    deps = packages.path_dependencies(repo, "layers", "qwen3", "openai")
+    assert deps == {
+        "evoserve": {"path": str(repo / "sdk" / "evoserve")},
+        "layers": {"path": str(repo / "packages" / "layers")},
+        "qwen3": {"path": str(repo / "packages" / "models" / "qwen3")},
+        "openai": {"path": str(repo / "packages" / "protocols" / "openai")},
+    }

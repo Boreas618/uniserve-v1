@@ -122,16 +122,6 @@ REPORTED_S = 30
 Ranked = list[list[tuple[str, set[str]]]]
 
 
-def _dependencies(repository: Path, package: str) -> dict[str, Any]:
-    """The ``[dependencies]`` of a deployment of the interface crate and the
-    package `package` of the tree's ``packages`` directory.
-    """  # noqa: D205
-    return {
-        "evoserve": {"path": str(repository / "sdk" / "evoserve")},
-        package: {"path": str(packages.package_dir(repository, package))},
-    }
-
-
 def _completions(
     base_url: str, prompts: tuple[str, ...] = PROMPTS
 ) -> list[dict[str, Any]]:
@@ -187,20 +177,6 @@ def _scored(base_url: str) -> dict[str, Any]:
     )
 
 
-def _prompt_ranked(response: dict[str, Any]) -> list[tuple[str, set[str]]]:
-    """Each scored prompt position's most likely token with the tokens
-    ranked beside it: a position states its token's and its most likely
-    tokens' log-probabilities by token.
-    """  # noqa: D205
-    ranked = []
-    for position in response["prompt_logprobs"]:
-        if not position:
-            continue
-        likeliest = max(position, key=position.__getitem__)
-        ranked.append((likeliest, set(position)))
-    return ranked
-
-
 def _assert_close(expected: Ranked, actual: Ranked) -> None:
     pairs = zip(expected, actual, strict=True)
     for index, (reference, response) in enumerate(pairs):
@@ -217,7 +193,7 @@ def test_the_hybrid_package_responds_as_the_built_in_package(
     with deployments.serve(
         OPTIONS,
         name="package",
-        dependencies=_dependencies(repository, "qwen36"),
+        dependencies=packages.path_dependencies(repository, "qwen36"),
         main=MAIN,
     ) as server:
         responses = _ranked(server.base_url)
@@ -238,7 +214,9 @@ def test_the_hybrid_package_responds_as_the_built_in_package(
     assert SERVED in log
     _assert_close(builtin, responses)
     chat.assert_logprobs_close(
-        _prompt_ranked(builtin_scored), _prompt_ranked(scored), "the prompt"
+        chat.ranked_prompt_tokens(builtin_scored),
+        chat.ranked_prompt_tokens(scored),
+        "the prompt",
     )
     chat.assert_logprobs_close(
         chat.ranked_tokens(builtin_scored),
@@ -280,7 +258,7 @@ def test_the_hybrid_package_drafts_as_the_built_in_package(
     with deployments.serve(
         options,
         name="package-mtp",
-        dependencies=_dependencies(repository, "qwen36"),
+        dependencies=packages.path_dependencies(repository, "qwen36"),
         main=MAIN,
     ) as server:
         responses = _ranked(server.base_url, prompts)
@@ -309,7 +287,7 @@ def test_the_hybrid_package_drafts_as_the_built_in_package(
 def test_the_hybrid_package_speculating_responds_as_without_speculation(
     deployments: Deployments, repository: Path
 ):
-    dependencies = _dependencies(repository, "qwen36")
+    dependencies = packages.path_dependencies(repository, "qwen36")
     with deployments.serve(
         OPTIONS, name="package", dependencies=dependencies, main=MAIN
     ) as server:
@@ -416,7 +394,7 @@ def test_a_trapped_hybrid_package_is_loaded_again_and_its_requests_go_on(
     with deployments.serve(
         options,
         name=name,
-        dependencies=_dependencies(repository, "qwen36"),
+        dependencies=packages.path_dependencies(repository, "qwen36"),
         main=MAIN,
     ) as server:
         traffic = Traffic(server.base_url, prompts)
@@ -521,7 +499,7 @@ def test_a_hybrid_package_is_transferred_without_computing_its_prompt(
     deployments: Deployments, repository: Path
 ):
     prompts = PROMPTS[2:]
-    dependencies = _dependencies(repository, "qwen36")
+    dependencies = packages.path_dependencies(repository, "qwen36")
     with deployments.serve(
         OPTIONS,
         name="package-undivided",
