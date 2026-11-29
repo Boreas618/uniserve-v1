@@ -172,24 +172,30 @@ const LOW_WATERMARK: usize = 1;
 /// The requests and shared blocks a scheduler names to the machine and the pool.
 #[derive(Default)]
 pub(super) struct Blocks {
-    /// The identity of each published block by its key, and the key and publication time of each
-    /// identity.
+    /// The identity of each published block by its key, and the key, context class, and
+    /// publication time of each identity.
     ids: HashMap<Key, usize>,
-    keys: BTreeMap<usize, (Key, Instant)>,
+    keys: BTreeMap<usize, (Key, u8, Instant)>,
     next: usize,
 }
 
 impl Blocks {
-    /// The identity of the block published under `key`, given the first time it is.
-    fn identity(&mut self, key: Key) -> usize {
+    /// The identity of the block published under `key` for context class `class`, given the first
+    /// time it is.
+    fn identity(&mut self, key: Key, class: u8) -> usize {
         if let Some(id) = self.ids.get(&key) {
             return *id;
         }
         let id = self.next;
         self.next += 1;
         self.ids.insert(key, id);
-        self.keys.insert(id, (key, Instant::now()));
+        self.keys.insert(id, (key, class, Instant::now()));
         id
+    }
+
+    /// The context class recorded for block `id`, if still published.
+    fn class_of(&self, id: usize) -> Option<u8> {
+        self.keys.get(&id).map(|&(_, class, _)| class)
     }
 
     /// The identities of every block published and not reclaimed.
@@ -199,12 +205,15 @@ impl Blocks {
 
     /// The identity and key of every block published and not reclaimed.
     pub(super) fn published_keys(&self) -> Vec<(usize, Key)> {
-        self.keys.iter().map(|(&id, (key, _))| (id, *key)).collect()
+        self.keys
+            .iter()
+            .map(|(&id, (key, ..))| (id, *key))
+            .collect()
     }
 
     /// Forgets the block `id`, returning its key.
     fn forget(&mut self, id: usize) -> Option<Key> {
-        let (key, _) = self.keys.remove(&id)?;
+        let (key, ..) = self.keys.remove(&id)?;
         self.ids.remove(&key);
         Some(key)
     }
@@ -1682,7 +1691,19 @@ impl Scheduler {
         self.next_batch += 1;
         self.groups[index].submitted += 1;
         self.queued_at.insert(batch.id.0, service::span::now());
-        self.groups[index].queued.push_back(batch);
+        // If the front queued batch is waiting on a pin or clone copy, place the empty carrier
+        // ahead of it so the copy it waits on is not deadlocked behind it.
+        let front_waits = self.groups[index].queued.front().is_some_and(|queued| {
+            queued
+                .requests
+                .iter()
+                .any(|id| self.cache.get(id).is_some_and(|entry| entry.unanswered > 0))
+        });
+        if front_waits {
+            self.groups[index].queued.push_front(batch);
+        } else {
+            self.groups[index].queued.push_back(batch);
+        }
         self.submit_queued(index);
     }
 
@@ -1718,6 +1739,7 @@ impl Scheduler {
                 return;
             };
             group.in_flight += 1;
+            self.pending_carriers.remove(&batch.group);
             if let Some(formed) = self.queued_at.remove(&batch.id.0) {
                 super::spans::submitted(batch.id.0, formed);
             }
@@ -1885,7 +1907,7 @@ impl Scheduler {
             return;
         };
         let published = matches!(completion, Completion::Committed | Completion::Duplicate);
-        let identity = published.then(|| self.blocks.identity(*key));
+        let identity = published.then(|| self.blocks.identity(*key, *class));
         // Every page a commit names was placed by the step's `Grow` (a checkpoint as the reach
         // of its overwritten class), so a refusal is no lack of a page: the machine took the
         // block as published, and the request cannot run on a block the pool did not take. It
@@ -2285,7 +2307,7 @@ impl Scheduler {
             .map(|(digest, _)| digest)
             .collect();
         for block in missing.into_iter().flat_map(|(.., blocks)| blocks) {
-            let Some(key) = self.blocks.keys.get(&block).map(|(key, _)| *key) else {
+            let Some(key) = self.blocks.keys.get(&block).map(|(key, ..)| *key) else {
                 continue;
             };
             self.vanished.insert(block);
@@ -2580,7 +2602,7 @@ impl Scheduler {
             }
             // A store under way copies the block from its device pages, which the pool keeps
             // until the copy ends: the eviction waits for it.
-            if self.storing.iter().any(|store| store.digest().0 == key.0) {
+            if self.storing.contains_key(&key) {
                 self.behind_stores.push(key);
                 return;
             }
@@ -2958,7 +2980,7 @@ impl Scheduler {
                     KeyForm::Prefix
                 };
                 let digest = evoserve_core::key::Key(key.0);
-                blocks.push((self.blocks.identity(key), digest, context, form));
+                blocks.push((self.blocks.identity(key, class), digest, context, form));
             }
         }
         if relist && listing {
@@ -3346,7 +3368,7 @@ impl Scheduler {
             let held = !loading.unfilled.contains(&index);
             match (*ok == Some(true), past) {
                 (true, false) => {
-                    ids.push(self.blocks.identity(*key));
+                    ids.push(self.blocks.identity(*key, *class));
                     if held {
                         filled.push((*class, *at));
                     }
@@ -3526,7 +3548,7 @@ impl Scheduler {
                 Completion::Copy { group, .. },
             ) => {
                 self.cloning.insert(number.0, (*owner, *class, *at, *key));
-                self.carry(*group);
+                self.pending_carriers.insert(*group);
                 return;
             }
             (
@@ -3633,7 +3655,7 @@ impl Scheduler {
                 Completion::Copy { group, .. },
             ) => {
                 self.load_copies.insert(number.0, (*owner, *class, *at));
-                self.carry(*group);
+                self.pending_carriers.insert(*group);
             }
             (
                 Some(runtime::Request::Load {
@@ -3674,14 +3696,31 @@ impl Scheduler {
                     self.loaded(owner, class, at, ok.then_some(true));
                 }
             }
-            (Some(runtime::Request::Store { keys, .. }), Completion::Copy { group, .. }) => {
-                self.store_copies.insert(number.0, keys.clone());
-                self.carry(*group);
+            (
+                Some(runtime::Request::Store { keys, .. }),
+                Completion::Copy {
+                    group,
+                    keys: copied,
+                    ..
+                },
+            ) => {
+                if copied.len() < keys.len() {
+                    let copied_set: HashSet<Key> = copied.iter().copied().collect();
+                    let skipped: Vec<(Key, StoreEnd)> = keys
+                        .iter()
+                        .filter(|key| !copied_set.contains(key))
+                        .map(|key| (*key, StoreEnd::Skipped))
+                        .collect();
+                    self.stored(skipped);
+                }
+                self.store_copies.insert(number.0, copied.clone());
+                self.pending_carriers.insert(*group);
             }
             // Answered at once, the store copied nothing but the keys it names.
             (Some(runtime::Request::Store { keys, .. }), Completion::Stored { keys: held }) => {
+                let held_set: HashSet<Key> = held.iter().copied().collect();
                 self.stored(keys.iter().map(|key| {
-                    let end = if held.contains(key) {
+                    let end = if held_set.contains(key) {
                         StoreEnd::Held
                     } else {
                         StoreEnd::Skipped
@@ -3717,14 +3756,17 @@ impl Scheduler {
     /// is responded to.
     fn stored(&mut self, ended: impl IntoIterator<Item = (Key, StoreEnd)>) {
         for (key, end) in ended {
-            let Some(position) = self
-                .storing
-                .iter()
-                .position(|store| store.digest().0 == key.0)
-            else {
+            if let Some((group, bytes)) = self.store_key_bytes.remove(&key)
+                && let Some(in_flight) = self.store_bytes_in_flight.get_mut(&group)
+            {
+                *in_flight = in_flight.saturating_sub(bytes);
+                if *in_flight == 0 {
+                    self.store_bytes_in_flight.remove(&group);
+                }
+            }
+            let Some(store) = self.storing.remove(&key) else {
                 continue;
             };
-            let store = self.storing.remove(position);
             match end {
                 StoreEnd::Held => self.take(store.stored()),
                 StoreEnd::Skipped => {}
@@ -3740,14 +3782,16 @@ impl Scheduler {
             }
         }
         // The reclaimed blocks whose stores ended give their device pages back now.
-        let storing = &self.storing;
-        let (waiting, ended): (Vec<storage::Key>, Vec<storage::Key>) =
-            std::mem::take(&mut self.behind_stores)
-                .into_iter()
-                .partition(|key| storing.iter().any(|store| store.digest().0 == key.0));
-        self.behind_stores = waiting;
-        if !ended.is_empty() {
-            self.pair.submit_evicts(ended);
+        if !self.behind_stores.is_empty() {
+            let storing = &self.storing;
+            let (waiting, ended): (Vec<storage::Key>, Vec<storage::Key>) =
+                std::mem::take(&mut self.behind_stores)
+                    .into_iter()
+                    .partition(|key| storing.contains_key(key));
+            self.behind_stores = waiting;
+            if !ended.is_empty() {
+                self.pair.submit_evicts(ended);
+            }
         }
         self.perform();
         self.reply_to_demote();
@@ -3802,8 +3846,8 @@ impl Scheduler {
         self.perform();
     }
 
-    /// `Store`: the host tier is asked for a copy of the block under its digest, from the
-    /// group's device copy.
+    /// `Store`: queues the block for a `copy_budget`-paced host-tier `Request::Store` wave grouped
+    /// by `(group, class)` ([`Scheduler::flush_stores`]).
     fn store(&mut self, store: Store) {
         let key = Key(store.digest().0);
         // The machine names a group by its index among the scheduler's groups.
@@ -3814,15 +3858,87 @@ impl Scheduler {
         else {
             return;
         };
-        self.pair.submit(runtime::Request::Store {
-            group,
-            keys: vec![key],
-            tier: runtime::Medium::Host,
-        });
+        let class = self.blocks.class_of(store.block()).unwrap_or(0);
         if let Some((_, pending, _)) = self.demoting.as_mut() {
             pending.insert(key);
         }
-        self.storing.push(store);
+        self.storing.insert(key, store);
+        self.pending_stores
+            .entry((group, class))
+            .or_default()
+            .push_back(key);
+    }
+
+    /// Submits batched `Request::Store` waves within each group's remaining `copy_budget` so
+    /// copies start immediately on the next batch instead of queueing thousands of individual
+    /// `Store` requests whose copy timeouts expire while waiting behind `copy_budget`.
+    pub(super) fn flush_stores(&mut self) {
+        /// Upper bound on keys per batched `Request::Store` wave so a near-full host tier only
+        /// rejects at most one modest wave on shortage.
+        const MAX_STORE_WAVE_KEYS: usize = 64;
+
+        if self.pending_stores.is_empty() {
+            return;
+        }
+        let max_ring_keys = self.pair.max_store_keys();
+        let buckets: Vec<(runtime::GroupId, u8)> = self.pending_stores.keys().copied().collect();
+        for (group, class) in buckets {
+            let block_bytes = self.class_block_bytes(class).max(1);
+            let in_flight = self.store_bytes_in_flight.get(&group).copied().unwrap_or(0);
+            let remaining = self.budget.copy_budget.saturating_sub(in_flight);
+            let by_budget = if in_flight == 0 {
+                usize::try_from(remaining / block_bytes)
+                    .unwrap_or(usize::MAX)
+                    .max(1)
+            } else {
+                usize::try_from(remaining / block_bytes).unwrap_or(usize::MAX)
+            };
+            let limit = by_budget.min(max_ring_keys).min(MAX_STORE_WAVE_KEYS);
+            if limit == 0 {
+                continue;
+            }
+            let mut keys = Vec::with_capacity(limit);
+            let empty = if let Some(queue) = self.pending_stores.get_mut(&(group, class)) {
+                while keys.len() < limit {
+                    let Some(key) = queue.pop_front() else {
+                        break;
+                    };
+                    keys.push(key);
+                }
+                queue.is_empty()
+            } else {
+                true
+            };
+            if empty {
+                self.pending_stores.remove(&(group, class));
+            }
+            if !keys.is_empty() {
+                let wave_bytes = (keys.len() as u64).saturating_mul(block_bytes);
+                for &key in &keys {
+                    self.store_key_bytes.insert(key, (group, block_bytes));
+                }
+                let entry = self.store_bytes_in_flight.entry(group).or_default();
+                *entry = entry.saturating_add(wave_bytes);
+                self.pair.submit(runtime::Request::Store {
+                    group,
+                    keys,
+                    tier: runtime::Medium::Host,
+                });
+            }
+        }
+    }
+
+    /// Total device bytes of one block of context class `class`.
+    fn class_block_bytes(&self, class: u8) -> u64 {
+        self.layout_classes
+            .get(usize::from(class))
+            .map_or(0, |class| {
+                class
+                    .pages
+                    .iter()
+                    .map(|&(bytes, _)| bytes)
+                    .fold(0u64, u64::saturating_add)
+            })
     }
 
     /// Applies a completion the queue pair read, after the executor took what it maps.
@@ -4504,7 +4620,7 @@ impl Scheduler {
             .blocks
             .keys
             .iter()
-            .filter_map(|(&id, (key, published))| {
+            .filter_map(|(&id, (key, _, published))| {
                 let at = evoserve::time::Instant::from_nanos(registry::clock::at(*published));
                 let holders =
                     u32::try_from(contexts.holder_count(index, &evoserve_core::key::Key(key.0)))
@@ -4832,7 +4948,7 @@ impl Scheduler {
             .blocks
             .keys
             .iter()
-            .filter(|(_, (key, _))| {
+            .filter(|(_, (key, ..))| {
                 contexts.holder_count(index, &evoserve_core::key::Key(key.0)) == 0
             })
             .map(|(&id, _)| id)
@@ -4956,7 +5072,7 @@ impl Scheduler {
             .blocks
             .keys
             .values()
-            .filter(|(key, _)| contexts.holder_count(index, &evoserve_core::key::Key(key.0)) > 0)
+            .filter(|(key, ..)| contexts.holder_count(index, &evoserve_core::key::Key(key.0)) > 0)
             .count();
         tracing::warn!(
             request = id.0,

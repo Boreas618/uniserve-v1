@@ -989,6 +989,68 @@ fn a_loaded_block_past_where_the_prefix_ends_is_given_back_before_it_is_computed
     assert_eq!(first_written(&harness, reader), Some(0), "the prefix ended short");
 }
 
+/// Host-tier stores for a long prompt are batched into `copy_budget`-sized waves instead of
+/// submitting one `Request::Store` and one empty carrier batch per block: all committed blocks
+/// reach the host tier, waves respect `copy_budget`, and active decoding is not flooded with
+/// empty carrier batches.
+#[test]
+fn host_stores_batch_within_copy_budget_without_carrier_storm() {
+    let mut harness = Deployment::tokens().host(256).kv_units(256).build();
+    // Cap each wave to 3 blocks so a 12-block prompt must be stored in multiple paced waves.
+    harness.tune(|tuning| tuning.copy_budget = 3 * crate::harness::KV_UNIT);
+
+    let id = harness.submit(token(1, 12 * BLOCK + 1, 8));
+    harness.run_until(400, |harness| harness.terminal(id).is_some());
+    assert!(harness.finished_with(id, FinishReason::MaxTokens));
+
+    let committed = keys_of(&commits(&harness, harness.owner(id, A).unwrap()), 0);
+    assert!(committed.len() >= 12, "expected at least 12 full blocks");
+    harness.run_until(200, |harness| {
+        let held = on_the_host(harness);
+        committed.iter().all(|key| held.contains(key))
+    });
+    harness.settle(50);
+
+    let store_requests: Vec<Vec<Key>> = harness
+        .taken()
+        .into_iter()
+        .filter_map(|request| match request {
+            Request::Store {
+                keys,
+                tier: Medium::Host,
+                ..
+            } => Some(keys),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        store_requests.iter().any(|keys| keys.len() > 1),
+        "expected batched Request::Store waves, got {store_requests:?}"
+    );
+    assert!(
+        store_requests.iter().all(|keys| keys.len() <= 3),
+        "each Request::Store wave must stay within copy_budget (3 blocks), got {:?}",
+        store_requests.iter().map(Vec::len).collect::<Vec<_>>()
+    );
+    assert!(
+        store_requests.len() < committed.len(),
+        "expected fewer Request::Store submissions ({}) than blocks ({})",
+        store_requests.len(),
+        committed.len()
+    );
+    let given_up = harness
+        .taken()
+        .into_iter()
+        .filter(|request| matches!(request, Request::Finish { ok: false, .. }))
+        .count();
+    assert_eq!(given_up, 0, "no host-tier store copy should time out");
+    let held = on_the_host(&harness);
+    assert!(
+        committed.iter().all(|key| held.contains(key)),
+        "every committed block must reach the host tier"
+    );
+}
+
 /// Sends `Flush` and steps until it is replied to.
 fn flush(harness: &mut Harness) {
     let (reply, flushed) = crossbeam_channel::bounded(1);
