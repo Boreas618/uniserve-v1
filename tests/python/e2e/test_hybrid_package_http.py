@@ -43,11 +43,9 @@ forward writes and keeps snapshots of at block boundaries.
 from __future__ import annotations
 
 import json
-import threading
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
 from evoserve_testing import admin, chat, client, packages
 from evoserve_testing.assets import CHECKPOINTS
@@ -320,66 +318,6 @@ def test_the_hybrid_package_speculating_responds_as_without_speculation(
     assert accepted > 0, accepted
 
 
-class Traffic:
-    """A closed loop of greedy requests, one per prompt, that records every
-    response and every failure as it happens.
-    """  # noqa: D205
-
-    def __init__(self, base_url: str, prompts: tuple[str, ...]) -> None:
-        self.base_url = base_url
-        self.failures: list[str] = []
-        self.responses: dict[str, list[list[tuple[str, set[str]]]]] = {
-            prompt: [] for prompt in prompts
-        }
-        self.completed = 0
-        self._progress = threading.Condition()
-        self._stop = threading.Event()
-        self._threads = [
-            threading.Thread(target=self._loop, args=(prompt,), daemon=True)
-            for prompt in prompts
-        ]
-        for thread in self._threads:
-            thread.start()
-
-    def served(self, count: int) -> None:
-        """Wait until the loop completed `count` requests, or one failed."""
-        with self._progress:
-            self._progress.wait_for(
-                lambda: self.completed >= count or bool(self.failures)
-            )
-
-    def _loop(self, prompt: str) -> None:
-        while not self._stop.is_set():
-            try:
-                response = chat.complete(
-                    self.base_url,
-                    chat.body(
-                        SERVED_MODEL,
-                        prompt,
-                        MAX_TOKENS,
-                        **chat.GREEDY,
-                        **chat.NO_THINKING,
-                        logprobs=True,
-                        top_logprobs=5,
-                    ),
-                )
-            except httpx.HTTPError as error:
-                with self._progress:
-                    self.failures.append(f"{prompt!r}: {error!r}")
-                    self._progress.notify_all()
-                return
-            with self._progress:
-                self.responses[prompt].append(chat.ranked_tokens(response))
-                self.completed += 1
-                self._progress.notify_all()
-
-    def stop(self) -> None:
-        """End the loop once every request in flight responded."""
-        self._stop.set()
-        for thread in self._threads:
-            thread.join()
-
-
 def test_a_trapped_hybrid_package_is_loaded_again_and_its_requests_go_on(
     deployments: Deployments, repository: Path
 ):
@@ -397,7 +335,16 @@ def test_a_trapped_hybrid_package_is_loaded_again_and_its_requests_go_on(
         dependencies=packages.path_dependencies(repository, "qwen36"),
         main=MAIN,
     ) as server:
-        traffic = Traffic(server.base_url, prompts)
+        traffic = chat.Traffic(
+            server.base_url,
+            SERVED_MODEL,
+            prompts,
+            MAX_TOKENS,
+            **chat.GREEDY,
+            **chat.NO_THINKING,
+            logprobs=True,
+            top_logprobs=5,
+        )
         try:
             traffic.served(len(prompts))
             before = traffic.completed

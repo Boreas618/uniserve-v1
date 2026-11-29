@@ -63,13 +63,11 @@ import math
 import re
 import signal
 import subprocess
-import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
 from evoserve_testing import admin, chat, packages, updates
 from evoserve_testing.assets import CHECKPOINTS
@@ -386,105 +384,6 @@ def served(
         yield server
 
 
-class Traffic:
-    """A closed loop of greedy requests, one in flight per prompt, that
-    records every completion, every failure, and optionally each prompt's
-    ranked token responses as they happen.
-    """  # noqa: D205
-
-    def __init__(
-        self,
-        base_url: str,
-        *,
-        name: str = NAME,
-        max_tokens: int = MAX_TOKENS,
-        record_ranked: bool = False,
-    ) -> None:
-        self.base_url = base_url
-        self.name = name
-        self.max_tokens = max_tokens
-        self._record_ranked = record_ranked
-        self.failures: list[str] = []
-        self.responses: dict[str, list[list[tuple[str, set[str]]]]] = {
-            prompt: [] for prompt in PROMPTS
-        }
-        self.completed = 0
-        self._progress = threading.Condition()
-        self._stop = threading.Event()
-        self._threads = [
-            threading.Thread(target=self._loop, args=(prompt,), daemon=True)
-            for prompt in PROMPTS
-        ]
-        for thread in self._threads:
-            thread.start()
-
-    def served(self, count: int) -> None:
-        """Wait until the loop completed `count` requests, or one failed."""
-        with self._progress:
-            self._progress.wait_for(
-                lambda: self.completed >= count or bool(self.failures)
-            )
-
-    def served_each(self, count: int) -> None:
-        """Wait until the loop kept `count` responses of every prompt, or one
-        request failed.
-        """  # noqa: D205
-        with self._progress:
-            self._progress.wait_for(
-                lambda: (
-                    bool(self.failures)
-                    or all(
-                        len(kept) >= count for kept in self.responses.values()
-                    )
-                )
-            )
-
-    def counts(self) -> dict[str, int]:
-        """How many responses of each prompt the loop has kept so far."""
-        with self._progress:
-            return {
-                prompt: len(responses)
-                for prompt, responses in self.responses.items()
-            }
-
-    def _loop(self, prompt: str) -> None:
-        if self._record_ranked:
-            request: dict[str, Any] = {
-                **chat.body(
-                    self.name,
-                    prompt,
-                    self.max_tokens,
-                    **chat.GREEDY,
-                    **chat.NO_THINKING,
-                ),
-                "logprobs": True,
-                "top_logprobs": 5,
-            }
-        else:
-            request = chat.body(
-                self.name, prompt, self.max_tokens, temperature=0.0
-            )
-        while not self._stop.is_set():
-            try:
-                response = chat.complete(self.base_url, request)
-            except httpx.HTTPError as error:
-                with self._progress:
-                    self.failures.append(f"{prompt!r}: {error!r}")
-                    self._progress.notify_all()
-                return
-            with self._progress:
-                if self._record_ranked:
-                    self.responses[prompt].append(chat.ranked_tokens(response))
-                self.completed += 1
-                self._progress.notify_all()
-
-    def stop(self) -> None:
-        """End the loop once every request in flight responded."""
-        self._stop.set()
-        for thread in self._threads:
-            thread.join()
-
-
 def logged(server: Server, line: re.Pattern[str]) -> list[dict[str, str]]:
     """Every match of `line` in the deployment's log, in log order."""
     assert server.log_path is not None
@@ -531,7 +430,9 @@ def committed(
     """  # noqa: D205
     serving, *changes = mains
     with served(deployments, repository, serving, degree=degree) as server:
-        traffic = Traffic(server.base_url)
+        traffic = chat.Traffic(
+            server.base_url, NAME, PROMPTS, MAX_TOKENS, temperature=0.0
+        )
         try:
             traffic.served(len(PROMPTS))
             started = module_keys(server)
@@ -584,7 +485,9 @@ def refused(
     """  # noqa: D205
     updates = []
     with served(deployments, repository, serving, degree=degree) as server:
-        traffic = Traffic(server.base_url)
+        traffic = chat.Traffic(
+            server.base_url, NAME, PROMPTS, MAX_TOKENS, temperature=0.0
+        )
         try:
             traffic.served(len(PROMPTS))
             for _ in range(attempts):
@@ -646,7 +549,9 @@ def rolled_back(
     """  # noqa: D205
     with served(deployments, repository, MODEL, degree=degree) as server:
         assert server.package is not None and server.executable is not None
-        traffic = Traffic(server.base_url)
+        traffic = chat.Traffic(
+            server.base_url, NAME, PROMPTS, MAX_TOKENS, temperature=0.0
+        )
         try:
             traffic.served(len(PROMPTS))
             after_event = admin.now(server)
@@ -970,11 +875,15 @@ def _kernel_generation(
         main=_model_main(crate, chunked=False),
     ) as server:
         assert server.package is not None
-        loop = Traffic(
+        loop = chat.Traffic(
             server.base_url,
-            name=name,
-            max_tokens=GENERATION_TOKENS,
-            record_ranked=True,
+            name,
+            PROMPTS,
+            GENERATION_TOKENS,
+            **chat.GREEDY,
+            **chat.NO_THINKING,
+            logprobs=True,
+            top_logprobs=5,
         )
         # Each prompt's responses served before the update: the serving's own
         # batch variance, which every later response holds to.
@@ -1180,11 +1089,15 @@ def test_speculation_turns_on_and_off_in_place_under_requests(
         options, name=name, dependencies=serving, main=QWEN36_MAIN
     ) as server:
         assert server.package is not None
-        loop = Traffic(
+        loop = chat.Traffic(
             server.base_url,
-            name=name,
-            max_tokens=GENERATION_TOKENS,
-            record_ranked=True,
+            name,
+            PROMPTS,
+            GENERATION_TOKENS,
+            **chat.GREEDY,
+            **chat.NO_THINKING,
+            logprobs=True,
+            top_logprobs=5,
         )
         # Each prompt's responses served before the first update: the
         # serving's own batch variance, which every later response holds to.

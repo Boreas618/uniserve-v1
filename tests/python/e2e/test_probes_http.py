@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import json
 import re
-import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -249,54 +248,6 @@ def served(deployments: Deployments, repository: Path) -> Iterator[Server]:
         yield server
 
 
-class Traffic:
-    """A closed loop of greedy requests that records every completion and
-    every failure as it happens.
-    """  # noqa: D205
-
-    def __init__(self, base_url: str) -> None:
-        self.base_url = base_url
-        self.failures: list[str] = []
-        self.completed = 0
-        self._progress = threading.Condition()
-        self._stop = threading.Event()
-        self._threads = [
-            threading.Thread(target=self._loop, args=(prompt,), daemon=True)
-            for prompt in PROMPTS
-        ]
-        for thread in self._threads:
-            thread.start()
-
-    def served(self, count: int) -> None:
-        """Wait until the loop completed `count` requests, or one failed."""
-        with self._progress:
-            self._progress.wait_for(
-                lambda: self.completed >= count or bool(self.failures)
-            )
-
-    def _loop(self, prompt: str) -> None:
-        while not self._stop.is_set():
-            try:
-                chat.complete(
-                    self.base_url,
-                    chat.body(NAME, prompt, MAX_TOKENS, temperature=0.0),
-                )
-            except httpx.HTTPError as error:
-                with self._progress:
-                    self.failures.append(f"{prompt!r}: {error!r}")
-                    self._progress.notify_all()
-                return
-            with self._progress:
-                self.completed += 1
-                self._progress.notify_all()
-
-    def stop(self) -> None:
-        """End the loop once every request in flight responded."""
-        self._stop.set()
-        for thread in self._threads:
-            thread.join()
-
-
 def observed(
     record: dict[str, Any], output: str, samples: dict[str, float]
 ) -> None:
@@ -321,7 +272,9 @@ def test_a_probe_is_a_package_attached_and_detached_by_an_update(
     is judged by ``agreement``; no request fails.
     """  # noqa: D205
     with served(deployments, repository) as server:
-        traffic = Traffic(server.base_url)
+        traffic = chat.Traffic(
+            server.base_url, NAME, PROMPTS, MAX_TOKENS, temperature=0.0
+        )
         try:
             traffic.served(2 * len(PROMPTS))
 
