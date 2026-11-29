@@ -545,7 +545,15 @@ pub(crate) fn same_modules(
         }
         let next = crate::modules::module(next).context("building the generation's module")?;
         let kept = crate::modules::module(kept).context("building the serving module")?;
-        Ok(next.bytes() == kept.bytes())
+        if next.bytes() == kept.bytes() {
+            return Ok(true);
+        }
+        Ok(next
+            .sections_digest()
+            .context("hashing the generation's module sections")?
+            == kept
+                .sections_digest()
+                .context("hashing the serving module sections")?)
     };
     let package = match (&stated.package, &serving.package) {
         (None, None) => true,

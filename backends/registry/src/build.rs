@@ -20,6 +20,7 @@
 //! out every function only host code reaches. Two modules of equal slices compute alike on the
 //! devices: an edit of host code alone changes the module and keeps its slice.
 
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -50,18 +51,78 @@ fn build_memory() -> u64 {
     }
 }
 
-/// Cargo `--config` override selecting `getrandom`'s `custom` backend for `wasm32-unknown-unknown`.
+/// POSIX shell `build.rustc-wrapper` script that remaps each compiled wasm32 crate's own
+/// `CARGO_MANIFEST_DIR` to `/evoserve-pkg/<CARGO_PKG_NAME>` without embedding path-dependent
+/// prefixes in global `rustflags`.
 ///
-/// EvoServe hosts provide only `evoserve` host functions, never a JavaScript runtime. Without this
-/// setting, crates built outside the workspace (which do not inherit `.cargo/config.toml`) compile
-/// transitive `getrandom` dependencies with the default `wasm_js` backend, pulling `wasm-bindgen`
-/// imports into the module that fail instantiation.
-const WASM_RUSTFLAGS_CONFIG: &str =
-    r#"target.wasm32-unknown-unknown.rustflags=["--cfg", "getrandom_backend=\"custom\""]"#;
+/// Passing per-dependency `--remap-path-prefix` flags through Cargo's global `rustflags` changes
+/// the fingerprint of every crate in the dependency graph whenever any single path dependency
+/// moves, forcing a full cold rebuild of all registry and unchanged path crates. Applying each
+/// crate's own remap inside a constant wrapper preserves Cargo's incremental cache for every
+/// untouched crate while still normalizing embedded `file!()` / panic paths across directory moves.
+const RUSTC_REMAP_WRAPPER: &str = "\
+#!/bin/sh
+rustc=\"$1\"
+shift
+if [ -n \"${CARGO_MANIFEST_DIR:-}\" ] && [ -n \"${CARGO_PKG_NAME:-}\" ]; then
+    for arg in \"$@\"; do
+        if [ \"$arg\" = \"wasm32-unknown-unknown\" ]; then
+            phys=\"$(cd \"${CARGO_MANIFEST_DIR}\" 2>/dev/null && pwd -P)\"
+            if [ -n \"$phys\" ] && [ \"$phys\" != \"${CARGO_MANIFEST_DIR}\" ]; then
+                exec \"$rustc\" \"$@\" \"--remap-path-prefix=${phys}=/evoserve-pkg/${CARGO_PKG_NAME}\" \"--remap-path-prefix=${CARGO_MANIFEST_DIR}=/evoserve-pkg/${CARGO_PKG_NAME}\"
+            fi
+            exec \"$rustc\" \"$@\" \"--remap-path-prefix=${CARGO_MANIFEST_DIR}=/evoserve-pkg/${CARGO_PKG_NAME}\"
+        fi
+    done
+fi
+exec \"$rustc\" \"$@\"
+";
 
-/// [`WASM_RUSTFLAGS_CONFIG`] with the configuration of a module's device slice,
-/// `evoserve_slice = "device"`, which the interface crate's host-side registrations read.
-const SLICE_RUSTFLAGS_CONFIG: &str = r#"target.wasm32-unknown-unknown.rustflags=["--cfg", "getrandom_backend=\"custom\"", "--cfg", "evoserve_slice=\"device\""]"#;
+/// Ensures the constant [`RUSTC_REMAP_WRAPPER`] script exists in `target` without rewriting its
+/// mtime when already up to date, and returns the `--config build.rustc-wrapper=...` argument.
+fn rustc_wrapper_config(target: &Path) -> Result<String> {
+    let path = target.join(".evoserve-rustc-remap.sh");
+    let up_to_date = std::fs::read_to_string(&path).is_ok_and(|cur| cur == RUSTC_REMAP_WRAPPER);
+    if !up_to_date {
+        let tmp = target.join(format!(".evoserve-rustc-remap.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, RUSTC_REMAP_WRAPPER)
+            .map_err(|error| Error::Load(format!("writing {}: {error}", tmp.display())))?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+            .map_err(|error| Error::Load(format!("chmod {}: {error}", tmp.display())))?;
+        std::fs::rename(&tmp, &path)
+            .map_err(|error| Error::Load(format!("installing {}: {error}", path.display())))?;
+    }
+    let canonical = path.canonicalize().unwrap_or(path);
+    let encoded = toml::Value::String(canonical.to_string_lossy().into_owned());
+    Ok(format!("build.rustc-wrapper={encoded}"))
+}
+
+/// Builds the constant Cargo `--config` `target.wasm32-unknown-unknown.rustflags=[...]` argument
+/// selecting `getrandom`'s custom backend (plus `evoserve_slice="device"` for [`Image::Slice`])
+/// and remapping `CARGO_HOME` without introducing any dependency-path-sensitive global flags.
+fn rustflags_config(image: Image) -> String {
+    let mut flags: Vec<String> = vec![
+        "--cfg".to_owned(),
+        "getrandom_backend=\"custom\"".to_owned(),
+    ];
+    if matches!(image, Image::Slice) {
+        flags.push("--cfg".to_owned());
+        flags.push("evoserve_slice=\"device\"".to_owned());
+    }
+    if let Some(cargo_home) = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")))
+    {
+        let canonical = cargo_home.canonicalize().unwrap_or(cargo_home);
+        flags.push(format!(
+            "--remap-path-prefix={}=/evoserve-cargo",
+            canonical.display()
+        ));
+    }
+
+    let encoded = toml::Value::Array(flags.into_iter().map(toml::Value::String).collect());
+    format!("target.wasm32-unknown-unknown.rustflags={encoded}")
+}
 
 /// The directory under a module's target directory that cargo builds its device slice in: the
 /// slice's crates are built with another configuration, so they keep a cache of their own
@@ -209,7 +270,7 @@ pub fn built_kernel_directories() -> Vec<(String, PathBuf)> {
 /// # Errors
 ///
 /// [`Error::Load`] for bytes that do not parse as a module.
-fn sections_digest(bytes: &[u8]) -> Result<String> {
+pub(crate) fn sections_digest(bytes: &[u8]) -> Result<String> {
     use sha2::{Digest, Sha256};
 
     let malformed = |error: wasmparser::BinaryReaderError| {
@@ -277,19 +338,16 @@ fn binary(
     let lockfile = lockfile(directory)?;
     std::fs::create_dir_all(target)
         .map_err(|error| Error::Load(format!("creating {}: {error}", target.display())))?;
+    let rustflags = rustflags_config(image);
+    let wrapper = rustc_wrapper_config(target)?;
 
     let mut child = compile::cargo::child(directory, BUILD_TIMEOUT, build_memory())
         .map_err(|error| Error::Load(format!("building {}: {error}", directory.display())))?
         .current_dir(directory)
         .args(["build", "--release", "--offline", "--quiet"])
         .args(["--target", "wasm32-unknown-unknown"])
-        .args([
-            "--config",
-            match image {
-                Image::Module => WASM_RUSTFLAGS_CONFIG,
-                Image::Slice => SLICE_RUSTFLAGS_CONFIG,
-            },
-        ]);
+        .args(["--config", &rustflags])
+        .args(["--config", &wrapper]);
     // Build the device slice in a single codegen unit so ThinLTO partitioning does not shift
     // device code across CGUs when a host-only module in the same model crate is edited.
     if matches!(image, Image::Slice) {
@@ -524,6 +582,141 @@ mod tests {
         assert_ne!(
             sections_digest(&module("i32.const 1 drop").expect("the module parses")).unwrap(),
             plain
+        );
+    }
+
+    /// Moving a path dependency to a new directory produces identical executable Wasm sections
+    /// (`sections_digest`) AND preserves Cargo's incremental cache for untouched dependencies
+    /// (because per-crate remapping runs via `build.rustc-wrapper` rather than mutating global
+    /// `rustflags`).
+    #[test]
+    fn moving_path_dependency_preserves_sections_digest_and_untouched_crate_cache() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let stable_dir = tempfile::tempdir().unwrap();
+        let stable = stable_dir.path().join("stable-dep");
+        std::fs::create_dir_all(stable.join("src")).unwrap();
+        std::fs::write(
+            stable.join("Cargo.toml"),
+            "[package]\nname = \"stable-dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            stable.join("src/lib.rs"),
+            "#[inline(never)]\npub fn stable_val() -> usize { 42 }\n",
+        )
+        .unwrap();
+
+        let write_helper = |dep: &std::path::Path, msg: &str| {
+            std::fs::create_dir_all(dep.join("src")).unwrap();
+            std::fs::write(
+                dep.join("Cargo.toml"),
+                "[package]\nname = \"helper-dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dep.join("src/lib.rs"),
+                format!(
+                    "#[inline(never)]\npub fn where_am_i(fail: bool) -> &'static str {{\n\
+                     if fail {{ panic!(\"{msg}\"); }}\n\
+                     file!()\n\
+                     }}\n"
+                ),
+            )
+            .unwrap();
+        };
+        let write_app = |app: &std::path::Path, helper_path: &std::path::Path| {
+            std::fs::create_dir_all(app.join("src")).unwrap();
+            std::fs::write(
+                app.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"remap-app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+                     [workspace]\n\
+                     [dependencies]\n\
+                     helper-dep = {{ path = \"{}\" }}\n\
+                     stable-dep = {{ path = \"{}\" }}\n",
+                    helper_path.display(),
+                    stable.display(),
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                app.join("src/main.rs"),
+                "fn main() {\n\
+                 let p = helper_dep::where_am_i(false);\n\
+                 let here = file!();\n\
+                 if p.len() == 999999 && here.len() == 999999 && stable_dep::stable_val() == 0 {\n\
+                     panic!(\"never\");\n\
+                 }\n\
+                 }\n",
+            )
+            .unwrap();
+        };
+
+        let dep_a = dir_a.path().join("dep-a");
+        let dep_b = dir_b.path().join("much-longer/nested/dep-b");
+        write_helper(&dep_a, "boom");
+        write_helper(&dep_b, "boom");
+
+        let app_a = dir_a.path().join("app");
+        let app_b = dir_b.path().join("other/app");
+        write_app(&app_a, &dep_a);
+        write_app(&app_b, &dep_b);
+
+        // 1. Completely separate checkouts and target dirs produce identical executable sections.
+        let target_a = dir_a.path().join("target");
+        let target_b = dir_b.path().join("target");
+        let (wasm_a, _) = super::binary(&app_a, &target_a, super::Image::Module).unwrap();
+        let (wasm_b, _) = super::binary(&app_b, &target_b, super::Image::Module).unwrap();
+        let digest_a = sections_digest(&std::fs::read(&wasm_a).unwrap()).unwrap();
+        let digest_b = sections_digest(&std::fs::read(&wasm_b).unwrap()).unwrap();
+        assert_eq!(
+            digest_a, digest_b,
+            "executable wasm sections digest must not depend on checkout/dependency directory path"
+        );
+
+        // 2. Moving helper-dep from dep-a to dep-b in the SAME app & target dir must preserve the
+        //    compiled `.rlib` of untouched `stable-dep` (no global rustflags invalidation) while
+        //    producing the exact same sections digest.
+        let deps_dir = target_a.join("wasm32-unknown-unknown/release/deps");
+        let stable_rlib = || {
+            std::fs::read_dir(&deps_dir)
+                .unwrap()
+                .filter_map(std::result::Result::ok)
+                .map(|entry| entry.path())
+                .find(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| {
+                            name.starts_with("libstable_dep-") && name.ends_with(".rlib")
+                        })
+                })
+                .expect("libstable_dep-*.rlib must exist after initial build")
+        };
+        let rlib_before = stable_rlib();
+        let mtime_before = std::fs::metadata(&rlib_before).unwrap().modified().unwrap();
+
+        // Ensure filesystem mtime resolution would distinguish a rebuild.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        write_app(&app_a, &dep_b);
+        let (wasm_moved, _) = super::binary(&app_a, &target_a, super::Image::Module).unwrap();
+        let digest_moved = sections_digest(&std::fs::read(&wasm_moved).unwrap()).unwrap();
+        assert_eq!(digest_moved, digest_a);
+        let rlib_after = stable_rlib();
+        let mtime_after = std::fs::metadata(&rlib_after).unwrap().modified().unwrap();
+        assert_eq!(
+            (rlib_before, mtime_before),
+            (rlib_after, mtime_after),
+            "untouched dependency crate must not be recompiled when a sibling path dependency moves"
+        );
+
+        // 3. Any actual source edit in the moved path dependency must still alter sections_digest.
+        write_helper(&dep_b, "changed");
+        let (wasm_c, _) = super::binary(&app_a, &target_a, super::Image::Module).unwrap();
+        assert_ne!(
+            sections_digest(&std::fs::read(&wasm_c).unwrap()).unwrap(),
+            digest_a,
+            "a real source edit must still change the sections digest"
         );
     }
 }

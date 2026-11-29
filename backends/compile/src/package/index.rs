@@ -29,6 +29,7 @@
 //! once read and saves it, on a thread of its own, when an entry changed ([`save`]).
 
 use std::collections::HashMap;
+use std::io::Read as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -201,14 +202,32 @@ fn load() -> Option<Index> {
 ///
 /// The file cannot be read.
 pub(super) fn digest(path: &Path) -> anyhow::Result<(u64, [u8; 32])> {
+    let (length, digest, _) = digest_inner(path, false)?;
+    Ok((length, digest))
+}
+
+/// Length, SHA-256 digest, and optional file bytes returned when a cold miss read the file.
+pub(super) type DigestRead = (u64, [u8; 32], Option<Vec<u8>>);
+
+/// Like [`digest`], returning the file's bytes when a cache miss required reading them from disk
+/// so callers (`manifest_at`, `keep_kernel_file`) can reuse those bytes without a second open and
+/// read on cold network filesystems.
+///
+/// # Errors
+///
+/// The file cannot be read.
+pub(super) fn digest_with_bytes(path: &Path) -> anyhow::Result<DigestRead> {
+    digest_inner(path, true)
+}
+
+fn digest_inner(path: &Path, keep_bytes: bool) -> anyhow::Result<DigestRead> {
     // The file a symbolic link names is the one read, so its `stat` is the one an entry records:
     // retargeting the link changes the inode.
-    let stat_of = |path: &Path| {
-        std::fs::metadata(path)
-            .map(|meta| Stat::of(&meta))
-            .with_context(|| format!("reading {}", path.display()))
-    };
-    let stat = stat_of(path)?;
+    let meta = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
+    digest_with_stat(path, Stat::of(&meta), keep_bytes)
+}
+
+fn digest_with_stat(path: &Path, stat: Stat, keep_bytes: bool) -> anyhow::Result<DigestRead> {
     {
         let mut index = service::lock(index());
         let saves = index.saves;
@@ -217,7 +236,7 @@ pub(super) fn digest(path: &Path) -> anyhow::Result<(u64, [u8; 32])> {
             && stat.last_change() + SETTLED <= entry.digested
         {
             entry.confirmed = saves + 1;
-            return Ok((stat.size, entry.digest));
+            return Ok((stat.size, entry.digest, None));
         }
     }
 
@@ -226,9 +245,22 @@ pub(super) fn digest(path: &Path) -> anyhow::Result<(u64, [u8; 32])> {
         .map_or(0, |since| {
             i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
         });
-    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    // Single open + fstat before/after reading avoids extra path-resolution RPCs on network
+    // filesystems while still refusing to cache files modified mid-read.
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let before = file
+        .metadata()
+        .with_context(|| format!("reading {}", path.display()))?;
+    let mut bytes = Vec::with_capacity(usize::try_from(before.size()).unwrap_or(0));
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let after = file
+        .metadata()
+        .with_context(|| format!("reading {}", path.display()))?;
     let digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
-    if stat_of(path)? == stat {
+    let before_stat = Stat::of(&before);
+    if before_stat == stat && Stat::of(&after) == stat {
         let mut index = service::lock(index());
         let confirmed = index.saves + 1;
         index.entries.insert(
@@ -242,7 +274,8 @@ pub(super) fn digest(path: &Path) -> anyhow::Result<(u64, [u8; 32])> {
         );
         index.dirty = true;
     }
-    Ok((bytes.len() as u64, digest))
+    let length = bytes.len() as u64;
+    Ok((length, digest, keep_bytes.then_some(bytes)))
 }
 
 /// [`digest`] of the file at `path`, `None` when no file lies there.
@@ -251,8 +284,17 @@ pub(super) fn digest(path: &Path) -> anyhow::Result<(u64, [u8; 32])> {
 ///
 /// The path cannot be read for another reason than its absence.
 pub(super) fn digest_if_present(path: &Path) -> anyhow::Result<Option<(u64, [u8; 32])>> {
+    Ok(digest_if_present_with_bytes(path, false)?.map(|(length, digest, _)| (length, digest)))
+}
+
+/// Like [`digest_if_present`], avoiding a second `stat` syscall and optionally returning the
+/// bytes read on a cold cache miss.
+pub(super) fn digest_if_present_with_bytes(
+    path: &Path,
+    keep_bytes: bool,
+) -> anyhow::Result<Option<DigestRead>> {
     match std::fs::metadata(path) {
-        Ok(meta) if meta.is_file() => digest(path).map(Some),
+        Ok(meta) if meta.is_file() => digest_with_stat(path, Stat::of(&meta), keep_bytes).map(Some),
         Ok(_) => Ok(None),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
