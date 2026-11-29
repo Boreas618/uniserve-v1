@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import importlib.util
 import json
 import os
 import re
@@ -43,20 +42,7 @@ import tlc_sim  # noqa: E402
 import tool_paths as _tool_paths  # noqa: E402
 
 TLA_TOOLS = _tool_paths.find_tla_tools()
-
-
-def _load_shared_tlc_drive():
-    spec = importlib.util.spec_from_file_location(
-        "shared_tlc_drive", VERIF_DIR / "tlc_drive.py"
-    )
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["shared_tlc_drive"] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-shared_tlc_drive = _load_shared_tlc_drive()
+shared_tlc_drive = _tool_paths.load_module("shared_tlc_drive", VERIF_DIR / "tlc_drive.py")
 
 EXPORTER_RS = (
     core_rs.COMMON_RS
