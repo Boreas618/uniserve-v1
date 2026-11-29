@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::fs::FileExt as _;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt as _;
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use proto::MappedMedia;
 use proto::media::ArtifactMedia as _;
-use service::Connection;
+use service::{Connection, Lifeline};
 
 use super::protocol::{
     CHANNEL_OPTION, LIFELINE_OPTION, Request, Response, ensure_no_descriptors,
@@ -24,60 +24,6 @@ use super::protocol::{
 use crate::limits::{CALL_CPU, CALL_GRACE, CHILD_ADDRESS_SPACE, CHILD_PROCESSES};
 use crate::types::{AudioTransform, Container, DecodedTrack, Rgb24Frames, VideoClip};
 use crate::{Error, Result};
-
-/// Pipe pair coupling the child process lifetime to its supervisor.
-struct Lifeline {
-    read: OwnedFd,
-    write: OwnedFd,
-}
-
-impl Lifeline {
-    fn new() -> io::Result<Self> {
-        let mut ends = [0; 2];
-        // SAFETY: `pipe2` initializes both pipe descriptors on success.
-        if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `pipe2` created two newly owned descriptors.
-        Ok(unsafe {
-            Self {
-                read: OwnedFd::from_raw_fd(ends[0]),
-                write: OwnedFd::from_raw_fd(ends[1]),
-            }
-        })
-    }
-}
-
-/// Opens a Linux `pidfd` referring to `pid` (close-on-exec by kernel default).
-#[cfg(target_os = "linux")]
-fn open_pidfd(pid: u32) -> io::Result<OwnedFd> {
-    let pid = libc::pid_t::try_from(pid).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("process id {pid} exceeds pid_t"),
-        )
-    })?;
-    // SAFETY: `SYS_pidfd_open` accepts a PID and flags (0) and returns a new close-on-exec fd.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `SYS_pidfd_open` returned a newly allocated descriptor owned exclusively here.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
-}
-
-/// Returns whether a Linux `pidfd` reports `POLLIN` (the referenced process has terminated).
-#[cfg(target_os = "linux")]
-fn pidfd_exited(pidfd: BorrowedFd<'_>) -> bool {
-    let mut pollfd = libc::pollfd {
-        fd: pidfd.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: `poll` inspects one valid stack `pollfd` with zero timeout (non-blocking).
-    let ready = unsafe { libc::poll(&mut pollfd, 1, 0) };
-    ready > 0 && (pollfd.revents & libc::POLLIN) != 0
-}
 
 /// Reusable handle to a long-lived, supervised `evoserve-media` child process speaking typed
 /// MessagePack frames over a Unix socketpair with `SCM_RIGHTS` sealed `memfd` payloads.
@@ -150,7 +96,7 @@ impl Client {
         drop(lifeline.read);
 
         #[cfg(target_os = "linux")]
-        let pidfd = match open_pidfd(child.id()) {
+        let pidfd = match service::pidfd_open(child.id()) {
             Ok(fd) => fd,
             Err(error) => {
                 let _ = child.kill();
@@ -205,7 +151,7 @@ impl Client {
     /// Returns whether the child process is still running.
     pub fn is_alive(&mut self) -> bool {
         #[cfg(target_os = "linux")]
-        if pidfd_exited(self.pidfd.as_fd()) {
+        if service::pidfd_exited(self.pidfd.as_fd()) {
             let _ = self.child.try_wait();
             return false;
         }

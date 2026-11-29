@@ -15,7 +15,6 @@ anyhow.workspace = true
 async-trait.workspace = true
 clap.workspace = true
 hf-hub.workspace = true
-libc.workspace = true
 # The Hub client: listings and file downloads with connect and idle timeouts.
 reqwest.workspace = true
 serde.workspace = true
@@ -31,17 +30,5 @@ tracing.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 
-# A backend crate (`unsafe` allowed): the workspace lints without the workspace's `unsafe_code`
-# ban, which every other crate inherits.
-[lints.rust]
-unsafe_op_in_unsafe_fn = "deny"
-unreachable_pub = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(evoserve_slice, values("device"))'] }
-
-[lints.clippy]
-clone_on_ref_ptr = "warn"
-large_futures = "warn"
-mem_forget = "warn"
-unwrap_used = "deny"
-expect_used = "deny"
-undocumented_unsafe_blocks = "deny"
+[lints]
+workspace = true

@@ -285,12 +285,7 @@ mod tests {
     use super::*;
 
     fn pipe() -> (OwnedFd, OwnedFd) {
-        let mut ends = [0; 2];
-        // SAFETY: pipe2 fills the two descriptors it creates.
-        let created = unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) };
-        assert_eq!(created, 0);
-        // SAFETY: pipe2 returned two new descriptors this test owns.
-        unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) }
+        crate::pipe_cloexec().expect("create test pipe")
     }
 
     /// A reader waiting for the serving record skips the listening one and reads the endpoints

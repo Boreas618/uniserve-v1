@@ -4,7 +4,7 @@
 
 #![cfg(test)]
 
-use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::fd::{AsFd as _, AsRawFd as _};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -95,13 +95,10 @@ fn subprocess_records_exit_reason_on_bad_startup_arguments() {
 #[test]
 fn subprocess_exits_when_lifeline_write_end_closes() {
     let (_ours, theirs) = UnixStream::pair().unwrap();
-    let mut ends = [0; 2];
-    // SAFETY: `pipe2` initializes both pipe descriptors.
-    let rc = unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) };
-    assert_eq!(rc, 0);
-    // SAFETY: `pipe2` returned two newly owned descriptors.
-    let (read_end, write_end) =
-        unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+    let service::Lifeline {
+        read: read_end,
+        write: write_end,
+    } = service::Lifeline::new().expect("create lifeline");
 
     let mut command = Command::new(download_bin());
     command

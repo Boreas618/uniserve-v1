@@ -52,6 +52,7 @@ pub mod host;
 pub mod logging;
 mod mapping;
 pub mod msgpack;
+mod os;
 pub mod program;
 mod readiness;
 mod runtime;
@@ -69,6 +70,10 @@ pub use directories::{
 };
 pub use endpoint::{Endpoint, EndpointError};
 pub use mapping::Mapping;
+pub use os::{
+    Lifeline, SignalWatch, memfd, pidfd_exited, pidfd_open, pipe_cloexec, pipe_cloexec_nonblock,
+    seal_memfd, sealable_memfd, sealed_memfd, stop_signals,
+};
 pub use readiness::{Endpoints, Readiness, ReadyFd, ReadyReader, State};
 pub use runtime::{Instance, RuntimeDirectory};
 pub use versions::Versions;
@@ -77,8 +82,8 @@ use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt as _;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::Ordering;
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 /// What a thread that finds a lock poisoned states as it panics too.
@@ -208,40 +213,6 @@ pub fn raise_descriptor_limit() -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
-}
-
-/// A descriptor that becomes readable, and a flag that is set, when SIGTERM
-/// or SIGINT arrives: a server that polls waits on the descriptor, and one
-/// that loops reads the flag.
-///
-/// # Errors
-///
-/// Fails when the pipe or a handler cannot be made.
-pub fn stop_signals() -> io::Result<(OwnedFd, Arc<AtomicBool>)> {
-    let mut ends = [0; 2];
-    // SAFETY: pipe2 fills the two descriptors it creates.
-    if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: pipe2 returned two new descriptors this function owns.
-    let (reader, writer) =
-        unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
-
-    // The write end lives for the process: a handler may run until exit.
-    let writer = Box::leak(Box::new(writer)).as_raw_fd();
-    let stop = Arc::new(AtomicBool::new(false));
-    for signal in [libc::SIGTERM, libc::SIGINT] {
-        let flag = Arc::clone(&stop);
-        // SAFETY: the action stores to an atomic and writes to a descriptor
-        // that is never closed, both async-signal-safe.
-        unsafe {
-            signal_hook_registry::register(signal, move || {
-                flag.store(true, Ordering::Release);
-                let _ = libc::write(writer, b"x".as_ptr().cast(), 1);
-            })
-        }?;
-    }
-    Ok((reader, stop))
 }
 
 // NAME-PENDING: `default_stop_signals`.

@@ -22,7 +22,7 @@
 //! the daemon, depends on this crate alone.
 
 use std::io;
-use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -174,7 +174,10 @@ impl Client {
     /// starting the process.
     pub fn spawn(mut command: Command) -> io::Result<Self> {
         let (ours, theirs) = UnixStream::pair()?;
-        let (lifeline_read, lifeline_write) = lifeline()?;
+        let crate::Lifeline {
+            read: lifeline_read,
+            write: lifeline_write,
+        } = crate::Lifeline::new()?;
         let reason = crate::exit_reason::create()?;
 
         command
@@ -436,17 +439,6 @@ fn unexpected(request: &str, response: &Response) -> io::Error {
         io::ErrorKind::InvalidData,
         format!("evoserve-download answered {request} with {response:?}"),
     )
-}
-
-/// A close-on-exec pipe: (read end, write end).
-fn lifeline() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut ends = [0; 2];
-    // SAFETY: `pipe2` initializes both elements of `ends` on success.
-    if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `pipe2` returned two new descriptors this function owns exclusively.
-    Ok(unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) })
 }
 
 #[cfg(test)]

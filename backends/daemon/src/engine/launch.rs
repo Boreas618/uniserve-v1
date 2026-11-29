@@ -11,17 +11,12 @@
 //! descriptor. The launch's contents travel to that daemon in the spawn request
 //! (`process::Spawn::launch`), so an engine on any node reads a launch of its own host.
 
-use std::io::{self, Seek as _, Write as _};
-use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::io;
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::process::CommandExt as _;
 use std::process::Command;
 
 use proto::config::EngineArgs;
-
-/// The seals that make a launch's memfd immutable: no write, no change of size, and no further
-/// change of the seals themselves.
-const SEALS: libc::c_int =
-    libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
 
 /// A sealed memfd that holds `launch`, positioned at its start, for the process it starts to read
 /// ([`inherit`]). The descriptor is close-on-exec in this process.
@@ -32,26 +27,7 @@ const SEALS: libc::c_int =
 pub(crate) fn memfd(launch: &EngineArgs) -> io::Result<OwnedFd> {
     let bytes = serde_json::to_vec(launch)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    // SAFETY: the name is a NUL-terminated literal; a successful call returns a descriptor this
-    // function owns.
-    let descriptor = unsafe {
-        libc::memfd_create(
-            c"evoserve-launch".as_ptr(),
-            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-        )
-    };
-    if descriptor < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the descriptor was just created and is owned by nothing else.
-    let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(descriptor) });
-    file.write_all(&bytes)?;
-    file.rewind()?;
-    // SAFETY: fcntl on the descriptor `file` owns, with an integer argument.
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, SEALS) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(OwnedFd::from(file))
+    ::service::sealed_memfd(c"evoserve-launch", &bytes)
 }
 
 /// Has the process `command` starts inherit `launch` at its descriptor number, named by the
@@ -81,7 +57,7 @@ pub(crate) fn inherit(command: &mut Command, launch: OwnedFd) {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::io::Read as _;
+    use std::io::{Read as _, Write as _};
 
     use serde_json::{Value, json};
 

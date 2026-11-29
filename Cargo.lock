@@ -1291,7 +1291,6 @@ dependencies = [
  "async-trait",
  "clap",
  "hf-hub",
- "libc",
  "reqwest",
  "serde",
  "serde_json",
