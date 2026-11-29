@@ -55,9 +55,49 @@ pub(crate) struct EncoderConfig {
     latents_std: Vec<f32>,
 }
 
+/// One downsampling stage of the encoder: its width transition and downsampling strides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DownStage {
+    in_channels: usize,
+    out_channels: usize,
+    spatial_factor: usize,
+    temporal_factor: usize,
+}
+
 impl EncoderConfig {
     pub(crate) fn read(checkpoint: &Checkpoint) -> Result<Self> {
         sidecar(checkpoint, "vae/config.json")
+    }
+
+    /// The encoder's downsampling stages, validating that the parallel stage arrays are non-empty
+    /// and agree in length.
+    fn stages(&self) -> Result<Vec<DownStage>> {
+        let count = self.block_out_channels.len();
+        if count == 0 {
+            return Err(Error::new("encoder config has no block_out_channels"));
+        }
+        if self.spatial_factors.len() != count || self.temporal_factors.len() != count {
+            return Err(Error::new(format!(
+                "encoder config stage arrays disagree: {} channels, {} spatial, {} temporal",
+                count,
+                self.spatial_factors.len(),
+                self.temporal_factors.len()
+            )));
+        }
+
+        let mut width = self.block_out_channels[0];
+        let mut stages = Vec::with_capacity(count);
+        for index in 0..count {
+            let out_channels = self.block_out_channels[index];
+            stages.push(DownStage {
+                in_channels: width,
+                out_channels,
+                spatial_factor: self.spatial_factors[index],
+                temporal_factor: self.temporal_factors[index],
+            });
+            width = out_channels;
+        }
+        Ok(stages)
     }
 
     /// The padding mode the padding operators take.
@@ -196,21 +236,23 @@ impl VideoEncoder {
     /// The encoder at `weights` (the VAE's directory).
     pub(crate) fn new(config: EncoderConfig, weights: &Weights<'_>) -> Result<Self> {
         let encoder = weights.at("encoder");
-        let mut width = config.block_out_channels[0];
-
         let mut down_blocks = Vec::new();
-        for (index, &out) in config.block_out_channels.iter().enumerate() {
+        for (index, spec) in config.stages()?.into_iter().enumerate() {
             let stage = encoder.at("down_blocks").at(index);
             let resnets = (0..config.layers_per_block)
                 .map(|block| {
                     let resnet = stage.at("resnets").at(block);
-                    let from = if block == 0 { width } else { out };
+                    let from = if block == 0 {
+                        spec.in_channels
+                    } else {
+                        spec.out_channels
+                    };
                     Ok(ResnetBlock {
                         norm1: FrameNorm::new(&resnet.at("norm1"))?,
                         conv1: Convolution::new(&resnet.at("conv1"), [1; 3])?,
                         norm2: FrameNorm::new(&resnet.at("norm2"))?,
                         conv2: Convolution::new(&resnet.at("conv2"), [1; 3])?,
-                        shortcut: (from != out)
+                        shortcut: (from != spec.out_channels)
                             .then(|| Convolution::new(&resnet.at("conv_shortcut"), [1; 3]))
                             .transpose()?,
                     })
@@ -219,10 +261,7 @@ impl VideoEncoder {
 
             // A stage whose strides are all one has no convolution, and only a stride of two
             // pads the bottom and the right.
-            let (space, time) = (
-                config.spatial_factors[index],
-                config.temporal_factors[index],
-            );
+            let (space, time) = (spec.spatial_factor, spec.temporal_factor);
             let downsampler = (space * time > 1)
                 .then(|| {
                     Convolution::new(
@@ -236,7 +275,6 @@ impl VideoEncoder {
                 downsampler,
                 edge: usize::from(space == 2),
             });
-            width = out;
         }
 
         let conv_in = Convolution::new(&encoder.at("conv_in"), [1; 3])?;
@@ -384,4 +422,69 @@ fn clips_of(frames: usize) -> Vec<(usize, usize)> {
         first += length;
     }
     spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_config(
+        channels: Vec<usize>,
+        spatial: Vec<usize>,
+        temporal: Vec<usize>,
+    ) -> EncoderConfig {
+        EncoderConfig {
+            block_out_channels: channels,
+            layers_per_block: 2,
+            spatial_factors: spatial,
+            temporal_factors: temporal,
+            groups: 32,
+            eps: 1e-6,
+            padding_mode: PaddingMode::Replicate,
+            latent_channels: 16,
+            latents_mean: vec![0.0; 16],
+            latents_std: vec![1.0; 16],
+        }
+    }
+
+    #[test]
+    fn stages_pair_widths_and_downsampling_factors() {
+        let config = sample_config(vec![128, 256, 512], vec![2, 2, 1], vec![1, 2, 1]);
+        let stages = config.stages().expect("valid stages");
+        assert_eq!(
+            stages,
+            vec![
+                DownStage {
+                    in_channels: 128,
+                    out_channels: 128,
+                    spatial_factor: 2,
+                    temporal_factor: 1,
+                },
+                DownStage {
+                    in_channels: 128,
+                    out_channels: 256,
+                    spatial_factor: 2,
+                    temporal_factor: 2,
+                },
+                DownStage {
+                    in_channels: 256,
+                    out_channels: 512,
+                    spatial_factor: 1,
+                    temporal_factor: 1,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn stages_reject_empty_and_mismatched_stage_arrays() {
+        let empty = sample_config(vec![], vec![], vec![]);
+        assert!(empty.stages().is_err());
+
+        let mismatched_spatial = sample_config(vec![128, 256], vec![2], vec![1, 2]);
+        assert!(mismatched_spatial.stages().is_err());
+
+        let mismatched_temporal = sample_config(vec![128, 256], vec![2, 2], vec![1]);
+        assert!(mismatched_temporal.stages().is_err());
+    }
 }
