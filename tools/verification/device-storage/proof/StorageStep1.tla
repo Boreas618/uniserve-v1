@@ -10,27 +10,27 @@ USE Assumptions DEF Design, WellFormed
 -----------------------------------------------------------------------------
 THEOREM StepHeadConnect ==
   ASSUME IndInv, NEW h \in Heads, HeadConnect(h)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>1. /\ hconn' = [hconn EXCEPT ![h] = TRUE]
         /\ UNCHANGED <<sess, dep, proc, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
     BY DEF HeadConnect
   <1>2. TypeInv'
     <2>1. HconnType'
-      BY <1>1 DEF IndInv, TypeInv, HconnType
+      BY <1>1 DEF IndInv, CoreInv, TypeInv, HconnType
     <2> QED
-      BY <1>1, <2>1 DEF IndInv, TypeInv, DepType, ProcType, ShotType, TenType, StoType,
+      BY <1>1, <2>1 DEF IndInv, CoreInv, TypeInv, DepType, ProcType, ShotType, TenType, StoType,
                         LimitsType, ResType, LostType, WonlyType, SessType, TsType, TaskType, RsType
   <1>3. ProcInv' /\ TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept DEF IndInv
+    BY <1>1, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>3 DEF IndInv
+    BY <1>2, <1>3 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepHeadDisconnect ==
   ASSUME IndInv, NEW h \in Heads, HeadDisconnect(h)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ hconn' = [hconn EXCEPT ![h] = FALSE]
         /\ dep' = [dep EXCEPT ![HeadOf[h]].head = IF @ = h THEN None ELSE @]
         /\ task' = [t \in Tasks |-> IF task[t].owner = h /\ task[t].st \in {"run", "lost"}
@@ -79,18 +79,18 @@ THEOREM StepHeadDisconnect ==
       <3> QED
         BY <1>1, <3>1 DEF TaskRec
     <2> QED
-      BY <1>1, <2>1 DEF IndInv, TaskInv
+      BY <1>1, <2>1 DEF IndInv, CoreInv, TaskInv
   <1>4. ProcInv' /\ TensorInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept DEF IndInv
+    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>3, <1>4 DEF IndInv
+    BY <1>2, <1>3, <1>4 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepClaimWait ==
   ASSUME IndInv, NEW h \in Heads, ClaimWait(h)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ ProcInv /\ TensorInv
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1> DEFINE d == HeadOf[h]
   <1>1. /\ shot' = [p \in Procs |-> IF p \in ClaimVictims(d) /\ shot[p] = "none" THEN "killing" ELSE shot[p]]
         /\ UNCHANGED <<sess, dep, hconn, proc, ten, sto, limits, res, lost, wonly, ts, task, rs>>
@@ -128,17 +128,17 @@ THEOREM StepClaimWait ==
     <2> QED
       BY <1>0, <1>1, <2>1, <2>2 DEF ProcInv
   <1>4. TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, TensorKept, TaskKept, ReservedKept, QuotaKept DEF IndInv
+    BY <1>1, TensorKept, TaskKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>3, <1>4 DEF IndInv
+    BY <1>2, <1>3, <1>4 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepClaim ==
   ASSUME IndInv, NEW h \in Heads, NEW cl \in Claimants, NEW S \in SUBSET Scopes,
          NEW e \in Epochs, NEW R \in SUBSET Epochs, Claim(h, cl, S, e, R)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ TensorInv /\ QuotaBound
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1> DEFINE d == HeadOf[h]
              held == dep[d].head = h
              trial == dep[d].epochs \ dep[d].pub
@@ -271,16 +271,16 @@ THEOREM StepClaim ==
     <2> QED
       BY <1>0, <1>3, <2>3, QuotaMonotone
   <1>5. ProcInv' /\ TaskInv' /\ ReservedLive'
-    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv
+    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5 DEF IndInv
+    BY <1>2, <1>3, <1>4, <1>5 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepUnclaim ==
   ASSUME IndInv, NEW h \in Heads, NEW e \in Epochs, NEW S \in SUBSET Scopes, Unclaim(h, e, S)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ TensorInv /\ QuotaBound
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1> DEFINE d == HeadOf[h]
              tens == Drop(LAMBDA id, r : r[1] = d /\ r[3] = e /\ r[2] \in S)
   <1>1. /\ dep' = [dep EXCEPT ![d].named[e] = IF e \in dep[d].epochs THEN [c \in Claimants |-> @[c] \ S] ELSE @]
@@ -370,16 +370,16 @@ THEOREM StepUnclaim ==
     <2> QED
       BY <1>0, <1>3, <2>1, QuotaMonotone
   <1>5. ProcInv' /\ TaskInv' /\ ReservedLive'
-    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv
+    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5 DEF IndInv
+    BY <1>2, <1>3, <1>4, <1>5 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepPublish ==
   ASSUME IndInv, NEW h \in Heads, NEW E \in SUBSET Epochs, Publish(h, E)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ dep' = [dep EXCEPT ![HeadOf[h]].pub = @ \cup E]
         /\ UNCHANGED <<sess, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
     BY DEF Publish
@@ -394,16 +394,16 @@ THEOREM StepPublish ==
       BY <1>0, <1>1, <2>1 DEF TypeInv, HconnType, ProcType, ShotType, TenType, StoType,
                               LimitsType, ResType, LostType, WonlyType, SessType, TsType, TaskType, RsType
   <1>3. ProcInv' /\ TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept DEF IndInv
+    BY <1>1, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>3 DEF IndInv
+    BY <1>2, <1>3 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepKeepWeights ==
   ASSUME IndInv, NEW h \in Heads, NEW E \in SUBSET Epochs, NEW C, KeepWeights(h, E, C)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ TensorInv /\ QuotaBound
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1> DEFINE d == HeadOf[h]
              tens == Drop(LAMBDA id, r : r[1] = d /\ r[3] \in E /\ ten[id].acc = "x" /\ id[1] \notin C)
   <1>1. /\ Settle(tens)
@@ -493,7 +493,7 @@ THEOREM StepKeepWeights ==
     <2> QED
       BY <1>0, <1>3, <2>3, QuotaMonotone
   <1>5. ProcInv' /\ TaskInv' /\ ReservedLive'
-    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv
+    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5 DEF IndInv
+    BY <1>2, <1>3, <1>4, <1>5 DEF IndInv, CoreInv
 =============================================================================

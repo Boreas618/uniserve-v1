@@ -89,6 +89,7 @@ pub(crate) open spec fn target_storages(
             owner: d,
             state: StorageState::Allocating(StorageHolder::Move),
             origin: targets[t].2,
+            derive: None,
         },
     )
 }
@@ -163,6 +164,7 @@ pub(crate) proof fn lemma_target_added(
             owner: d,
             state: StorageState::Allocating(StorageHolder::Move),
             origin: plan[made.len() as int].2,
+            derive: None,
         }),
     ensures
         cur.insert(t, st) =~= pre.storages.union_prefer_right(target_storages(pre, d, plan_targets(plan, made.push(t), first))),
@@ -863,6 +865,7 @@ impl DeviceStorage {
                     owner: d,
                     state: StorageState::Allocating(StorageHolder::Move),
                     origin: targets[t].2,
+                    derive: None,
                 },
             )));
             assert forall|g: LocationId| spec_fits_at(post, d, g) by {
@@ -961,7 +964,7 @@ impl DeviceStorage {
                 lemma_target_fresh(pre, d, plan@, made, next0, cur, t);
                 assert(self.spec_view().storage_bytes(d, loc) == pre.storage_bytes(d, loc) + added_at(plan@, k as int, loc));
             }
-            self.add_storage(t, loc, size, d, StorageState::Allocating(StorageHolder::Move), origin);
+            self.add_storage(t, loc, size, d, StorageState::Allocating(StorageHolder::Move), origin, None);
             let ghost out = Output::Move(Move { source, target: t, location: loc, bytes: size, tag });
             self.outputs.push_back(Output::Move(Move { source, target: t, location: loc, bytes: size, tag }));
             proof {
@@ -971,6 +974,7 @@ impl DeviceStorage {
                     owner: d,
                     state: StorageState::Allocating(StorageHolder::Move),
                     origin,
+                    derive: None,
                 };
                 let made0 = made;
                 made = made.push(t);
@@ -1408,6 +1412,7 @@ impl DeviceStorage {
             old(self).spec_view().spec_inv(),
             old(self).spec_view().storages.contains_key(target),
             old(self).spec_view().storages[target].pending(),
+            !spec_deriving(old(self).spec_view().storages[target].state),
         ensures
             final(self).wf_struct(),
             final(self).spec_view().spec_inv(),

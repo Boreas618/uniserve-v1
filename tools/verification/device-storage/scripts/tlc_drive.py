@@ -3,15 +3,17 @@
 """TLC -> Rust replay of `DeviceStorage`: model behaviours driven into the shipped machine.
 
 Generates behaviours of `model/DeviceStorage.tla` with TLC `-simulate` in each of the
-eight design configurations (`MC_Tasks`, `MC_Quota`, `MC_Restart`, `MC_Foreign`,
-`MC_Claims`, `MC_Moves`, `MC_Merge`, `MC_Sessions`) and replays every step into the
+nine design configurations (`MC_Tasks`, `MC_Quota`, `MC_Restart`, `MC_Foreign`,
+`MC_Claims`, `MC_Moves`, `MC_Merge`, `MC_Sessions`, `MC_Derive`) and replays every step into the
 shipped `evoserve_core::device_storage::DeviceStorage`, compiled from
 `core/src/device_storage/` without the `verification` feature, so that the replay can
 only reach the machine through its public API: each step is the input the step names,
 and a step that ends an effect answers it by consuming the effect's output (`Fenced`
 and `ShootDone` by `Kill::exited`, `ShootFail` by `Kill::failed`, `Allocated` by
 `Allocate::done`, `Relocate` by `Move::done`, `Unallocate` by `Allocate::failed` or
-`Move::failed`, `SessionEnd` by `Open::refused` or `Close::closed`).
+`Move::failed`, `SessionEnd` by `Open::refused` or `Close::closed`, `DeriveEnd` by
+`Derive::done` when the derivation's task copied every chunk and was not cancelled, by
+`Derive::failed` otherwise).
 
 At every step it asserts:
 
@@ -113,6 +115,7 @@ ALL_CONFIGS: tuple[str, ...] = (
     "MC_Moves",
     "MC_Merge",
     "MC_Sessions",
+    "MC_Derive",
 )
 
 # The modules of `core/src/` the machine needs: the machine and its collections, and
@@ -220,6 +223,13 @@ SimReleaseWrite(p, k) == (\E id \in Ids : id[1] = k /\ Exists(id) /\ ten[id].wri
 SimReserve(p, g, lim, i, b) == TRUE /\ Reserve(p, g, lim, {{<<i, b>>}}) /\ Same
 SimCancel(p, t) == TRUE /\ Cancel(p, t) /\ Same
 SimSubmit(p, t, src, dst, prio, dl) == TRUE /\ Submit(p, t, {{src}}, {{dst}}, prio, dl) /\ Same
+SimDerive(p, t, k, l, b, src, prio) ==
+    "derive" \in Env /\ Free # {{}} /\ Derive(p, t, k, l, FreeStorage, b, {{src}}, prio) /\ Same
+SimDeriveRemote(p, t, k, l, b, prio) ==
+    "derive" \in Env /\ Free # {{}} /\ Derive(p, t, k, l, FreeStorage, b, {{}}, prio) /\ Same
+(* A derivation's end that publishes its key, and one that frees its storage. *)
+SimDerivePublish(t, b) == DeriveEnd(t, b) /\ task'[t].dst = "published" /\ Same
+SimDeriveFail(t, b) == DeriveEnd(t, b) /\ task'[t].dst = "failed" /\ Same
 
 SimTsStart == TRUE /\ TsStart /\ Same
 SimTsDie == TRUE /\ TsDie /\ Same
@@ -342,6 +352,16 @@ SIM_NEXT: tuple[tuple[str, str], ...] = (
         "Submit",
         r"\E p \in Procs, t \in Tasks, src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : SimSubmit(p, t, src, dst, prio, dl)",
     ),
+    (
+        "Derive",
+        r"\E p \in Procs, t \in Tasks, k \in Keys, l \in Locs, b \in Sizes, src \in Ids, prio \in Priorities : SimDerive(p, t, k, l, b, src, prio)",
+    ),
+    (
+        "DeriveRemote",
+        r"\E p \in Procs, t \in Tasks, k \in Keys, l \in Locs, b \in Sizes, prio \in Priorities : SimDeriveRemote(p, t, k, l, b, prio)",
+    ),
+    ("DerivePublish", r"\E t \in Tasks, b \in Sizes : SimDerivePublish(t, b)"),
+    ("DeriveFail", r"\E t \in Tasks, b \in Sizes : SimDeriveFail(t, b)"),
     ("Prune", r"SimPrune(Forgettable)"),
     ("Unallocate", r"\E s \in Storages : SimUnallocate(s)"),
     ("Allocated", r"\E s \in Storages, b \in Sizes : SimAllocated(s, b)"),
@@ -394,6 +414,12 @@ SWARM: frozenset[str] = frozenset(
         "TsClose",
         "Expire",
         "GiveUp",
+        # Requests that change nothing a derivation's end reads: left out, a behaviour reaches
+        # the end of a derivation's copies more often.
+        "Get",
+        "Reserve",
+        "Submit",
+        "Publish",
     }
 )
 
@@ -516,7 +542,7 @@ use std::io::{self, BufRead, Write};
 use std::str::FromStr;
 
 use evoserve_core::device_storage::{
-    Allocate, Close, DeploymentId, DeviceStorage, GetMode, Input, Kill, LocationId, Move, Open,
+    Allocate, Close, DeploymentId, Derive, DeviceStorage, GetMode, Input, Kill, LocationId, Move, Open,
     Output, ProcId, ProcIdentity, Put, SessionId, StorageId, TensorAccess,
 };
 use evoserve_core::key::Key;
@@ -528,6 +554,7 @@ struct Held {
     kill: BTreeMap<ProcId, Kill>,
     allocate: BTreeMap<StorageId, Allocate>,
     moves: BTreeMap<StorageId, Move>,
+    derives: BTreeMap<StorageId, Derive>,
     open: BTreeMap<SessionId, Open>,
     close: BTreeMap<SessionId, Close>,
 }
@@ -635,6 +662,25 @@ fn input(w: &[&str]) -> Input {
         "ts_reset" => Input::TransferServerReset,
         "offload" => Input::Offload { head: num(w[1]), epoch: num(w[2]), host: num(w[3]), tag: num(w[4]) },
         "restore" => Input::Restore { head: num(w[1]), epoch: num(w[2]), tag: num(w[3]) },
+        "derive" => Input::Derive {
+            proc_id: num(w[1]),
+            key: Key([num(w[2]); 32]),
+            location: num(w[3]),
+            bytes: num(w[4]),
+            sources: if w[5] == "-" {
+                Vec::new()
+            } else {
+                w[5]
+                    .split(',')
+                    .map(|x| {
+                        let f: Vec<&str> = x.split(':').collect();
+                        (Key([num(f[0]); 32]), num(f[1]))
+                    })
+                    .collect()
+            },
+            meta: Vec::new(),
+            tag: num(w[6]),
+        },
         "open" => Input::OpenSession { head: num(w[1]), epoch: num(w[2]), generation: num(w[3]), token: token(w[4]) },
         "close" => Input::CloseSession { head: num(w[1]), epoch: num(w[2]), generation: num(w[3]) },
         "prune" => Input::Prune,
@@ -648,6 +694,7 @@ fn answer(held: &mut Held, w: &[&str]) -> Option<Input> {
         "kill" => held.kill.remove(&num(w[1])).map(|k| if w[2] == "exited" { k.exited() } else { k.failed() }),
         "allocate" => held.allocate.remove(&num(w[1])).map(|a| if w[2] == "done" { a.done(num(w[3])) } else { a.failed() }),
         "move" => held.moves.remove(&num(w[1])).map(|m| if w[2] == "done" { m.done(num(w[3])) } else { m.failed() }),
+        "derive" => held.derives.remove(&num(w[1])).map(|d| if w[2] == "done" { d.done(num(w[3])) } else { d.failed() }),
         "open" => held.open.remove(&session(w[1])).map(|o| o.refused()),
         "close" => {
             // A session that closes was not refused: its opening needs no answer any more.
@@ -667,6 +714,7 @@ fn hold(held: &mut Held, outputs: Vec<Output>) {
             Output::Kill(k) => held.kill.insert(k.proc_id(), k).is_none(),
             Output::Allocate(a) => held.allocate.insert(a.storage(), a).is_none(),
             Output::Move(m) => held.moves.insert(m.target(), m).is_none(),
+            Output::Derive(d) => held.derives.insert(d.storage(), d).is_none(),
             Output::Open(o) => held.open.insert(o.session(), o).is_none(),
             Output::Close(c) => held.close.insert(c.session(), c).is_none(),
             _ => true,
@@ -1223,9 +1271,10 @@ class Tla:
 def holder_state(sym: Symbols, s: dict[str, Any]) -> Any:
     if s["st"] == "retained":
         return "Retained"
-    holder = (
-        "Move" if s["holder"] == "move" else ("Proc", sym.proc[s["holder"]])
-    )
+    if s["holder"] in ("move", "derive"):
+        holder = s["holder"].capitalize()
+    else:
+        holder = ("Proc", sym.proc[s["holder"]])
     return ("Allocating" if s["st"] == "allocating" else "Allocated", holder)
 
 
@@ -1233,7 +1282,12 @@ def rust_holder_state(v: Any) -> Any:
     if v == "Retained":
         return "Retained"
     h = v["_"][0]
-    return (v["$"], "Move" if h == "Move" else ("Proc", h["_"][0]))
+    if h == "Move":
+        return (v["$"], "Move")
+    # The model's storage held for a derivation names no process: its task does.
+    if h["$"] == "Derive":
+        return (v["$"], "Derive")
+    return (v["$"], ("Proc", h["_"][0]))
 
 
 def model_view(sym: Symbols, t: Tla, smap: dict[int, int]) -> dict[str, Any]:
@@ -1456,7 +1510,7 @@ def norm_out(o: Any) -> tuple[Any, ...]:
             return ("Done", name, frozenset(body["newly"]))
         if name == "Reserved":
             return ("Done", name, body["gpu"], opt(body["deployment"]))
-        if name == "Moved":
+        if name in ("Moved", "Derived"):
             return ("Done", name, body["tag"])
         raise ValueError(f"unknown Done {body!r}")
     if kind == "Kill":
@@ -1501,6 +1555,14 @@ def norm_out(o: Any) -> tuple[Any, ...]:
             "Move",
             body["source"],
             body["target"],
+            body["location"],
+            body["bytes"],
+            body["tag"],
+        )
+    if kind == "Derive":
+        return (
+            "Derive",
+            body["storage"],
             body["location"],
             body["bytes"],
             body["tag"],
@@ -1560,6 +1622,8 @@ class Replay:
         self.rs = {"st": "none", "n": 0, "handed": 0}
         # The tag of the move each model target storage was created by.
         self.move_tag: dict[int, int] = {}
+        # The tag of the derivation each model task copies for.
+        self.derive_tag: dict[Any, int] = {}
         # The machine's last report: the state every step starts from.
         self.last: Response | None = None
         self.pre_image: dict[str, Any] | None = None
@@ -1576,6 +1640,9 @@ class Replay:
             "left": 0,
             "inflight": False,
             "reaped": False,
+            "dkey": "none",
+            "dsto": 0,
+            "dst": "none",
         }
 
     def start(self, st: dict[str, Any]) -> None:
@@ -2142,7 +2209,128 @@ class Replay:
             "left": sym.chunks,
             "inflight": False,
             "reaped": False,
+            "dkey": "none",
+            "dsto": 0,
+            "dst": "none",
         }
+
+    def on_derive(
+        self,
+        pre: Tla,
+        post: Tla,
+        p: Any,
+        t: Any,
+        k: Any,
+        loc: Any,
+        b: int,
+        src: Any,
+        prio: int,
+    ) -> Any:
+        return self._derive(pre, post, p, t, k, loc, b, frozenset({src}), prio)
+
+    def on_derive_remote(
+        self,
+        pre: Tla,
+        post: Tla,
+        p: Any,
+        t: Any,
+        k: Any,
+        loc: Any,
+        b: int,
+        prio: int,
+    ) -> Any:
+        return self._derive(pre, post, p, t, k, loc, b, frozenset(), prio)
+
+    def _derive(
+        self,
+        pre: Tla,
+        post: Tla,
+        p: Any,
+        t: Any,
+        k: Any,
+        loc: Any,
+        b: int,
+        srcs: frozenset[Any],
+        prio: int,
+    ) -> Any:
+        # The server admits a derivation's task beside the machine: its Transfer Server
+        # connected and the task free; the machine admits the derivation itself.
+        sym = self.sym
+        if not self.ts["conn"] or self.task[t]["st"] != "free":
+            raise DivergenceError(
+                f"Derive into task {t} the server does not admit"
+            )
+        s = post.task[t]["dsto"]
+        tag = self.next_tag()
+        self.derive_tag[t] = tag
+        src_arg = (
+            ",".join(
+                f"{sym.key[src[0]]}:{sym.loc[src[1]]}"
+                for src in sorted(
+                    srcs, key=lambda x: (sym.key[x[0]], sym.loc[x[1]])
+                )
+            )
+            if srcs
+            else "-"
+        )
+        resp = self.take(
+            f"derive {sym.proc[p]} {sym.key[k]} {sym.loc[loc]} {b} {src_arg} {tag}"
+        )
+        self.task[t] = {
+            "st": "run",
+            "owner": p,
+            "prio": prio,
+            "regions": srcs,
+            "cancel": False,
+            "deadline": False,
+            "left": sym.chunks,
+            "inflight": False,
+            "reaped": False,
+            "dkey": k,
+            "dsto": s,
+            "dst": "copying",
+        }
+
+        def expected(r: Response) -> list[tuple[Any, ...]]:
+            made = [
+                o["_"][0]["storage"]
+                for o in r.outs
+                if isinstance(o, dict) and o["$"] == "Derive"
+            ]
+            if len(made) == 1:
+                self.bind(s, made[0])
+            return [("Derive", self.smap.get(s, -1), sym.loc[loc], b, tag)]
+
+        return resp, expected
+
+    def on_derive_publish(self, pre: Tla, post: Tla, t: Any, b: int) -> Any:
+        return self.on_derive_end(pre, post, t, b)
+
+    def on_derive_fail(self, pre: Tla, post: Tla, t: Any, b: int) -> Any:
+        return self.on_derive_end(pre, post, t, b)
+
+    def on_derive_end(self, pre: Tla, post: Tla, t: Any, b: int) -> Any:
+        # The task's end goes back to the machine: done when it copied every chunk and was
+        # not cancelled, failed otherwise; the machine decides whether the key is published.
+        tk = self.task[t]
+        rust = self.smap[tk["dsto"]]
+        landed = tk["st"] == "done" and tk["left"] == 0 and not tk["cancel"]
+        how = f"done {b}" if landed else "failed"
+        resp = self.ex.send(f"answer derive {rust} {how}")
+        published = post.task[t]["dst"] == "published"
+        tag = self.derive_tag[t]
+        tk.update(dst=post.task[t]["dst"], dsto=0)
+
+        def expected(r: Response) -> list[tuple[Any, ...]]:
+            if published:
+                return [("Done", "Derived", tag)]
+            refused = [
+                o for o in r.outs if isinstance(o, dict) and o["$"] == "Refused"
+            ]
+            reason = refused[0]["reason"] if refused else "-"
+            return [("Refused", reason), ("Release", frozenset([rust]))]
+
+        return resp, expected
 
     def on_cancel(self, pre: Tla, post: Tla, p: Any, t: Any) -> Any:
         self.task[t]["cancel"] = True

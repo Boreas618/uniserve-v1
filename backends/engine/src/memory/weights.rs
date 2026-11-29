@@ -8,16 +8,24 @@
 //!
 //! ## The key
 //!
-//! A weight is filed under the digest of [`nn::WeightKey`]'s text ([`storage_key`]): the
-//! identity of every checkpoint file the weight was read from, the element type the loader
-//! resolved, the layout the reading operator declares, and the region inside the logical
-//! tensor. No kernel's name or revision enters it, so a generation that changes which kernel
-//! reads a weight finds the weight retained; a change of mathematics, precision or format
-//! changes the element type, the layout or the checkpoint, and the key with it.
+//! A weight is filed under the digest of [`nn::WeightKey`]'s text ([`storage_key`]): its logical
+//! identity (the identity of every checkpoint file the weight was read from, the tensors, the
+//! element type the loader resolved and the layout the reading operator declares) and its
+//! regions, the indices of each logical tensor it holds. No kernel's name or revision enters it,
+//! so a generation that changes which kernel reads a weight finds the weight retained; a change
+//! of mathematics, precision or format changes the element type, the layout or the checkpoint,
+//! and the key with it, and another parallel configuration's shard is another region.
 //!
 //! A record names the allocation on the GPU that published it, so each GPU keeps a copy of its
 //! own under the key of that GPU (`storage::key::device_weight`): two ranks of one host never
 //! read one allocation across the link between their devices.
+//!
+//! ## The manifest
+//!
+//! Each load a store finishes retains, beside the weights, the manifest of the weights it maps on
+//! its device ([`manifest`]): every weight's layout in logical tensors and the record it lies
+//! in. The manifests an epoch retains are the source epoch another epoch's copy manifest is
+//! computed from (`storage::manifest::weights::sources`).
 //!
 //! ## The allocations
 //!
@@ -69,6 +77,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -81,6 +90,7 @@ use crate::error::report;
 use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::client::{StorageClient, byte_tensor};
+use crate::memory::manifest;
 use crate::memory::offload::{HostLayers, Plan, Scope};
 use crate::memory::room::RoomAsk;
 use service::lock;
@@ -231,9 +241,17 @@ struct State {
     from_store: usize,
     /// How many weights this rank published.
     published: usize,
+    /// The bytes of the weights it published from its load's reads ([`WeightStore::publish`]).
+    checkpoint_bytes: u64,
+    /// The bytes of the weights the Storage Server derived on its GPU for it from copies of
+    /// weights the host's GPUs retain ([`super::derive`]).
+    derived_bytes: u64,
     /// Of the weights published, how many were packed, and the allocations they share.
     packed: usize,
     packed_allocations: usize,
+    /// The key of the weights manifest the store retains for its device's weights
+    /// ([`WeightStore::finish`]).
+    manifest: Option<Key>,
 }
 
 /// A rank's retained weights on one device: the mappings of the weights it serves from, and
@@ -275,6 +293,11 @@ pub struct WeightStore {
     /// the device when the store was made: the only weights it maps from the server. `None` for a
     /// store that publishes its weights there.
     readonly: Option<BTreeSet<Key>>,
+    /// The built-in package's kernel sources the store's conversions between layouts compile
+    /// from ([`Self::converter`]); `None` for a store that converts nothing on its device.
+    kernel_sources: Option<ops::compute::Sources>,
+    /// The gather of runs on the store's device, compiled at the first conversion.
+    converter: OnceLock<Arc<super::convert::Converter>>,
     state: Mutex<State>,
 }
 
@@ -304,6 +327,8 @@ impl WeightStore {
             planned_remaining: AtomicU64::new(0),
             offload: OnceLock::new(),
             readonly: None,
+            kernel_sources: None,
+            converter: OnceLock::new(),
             state: Mutex::new(State::default()),
         })
     }
@@ -368,6 +393,152 @@ impl WeightStore {
     pub(crate) fn with_room(mut self, room: Arc<dyn RoomAsk>) -> Self {
         self.room = Some(room);
         self
+    }
+
+    /// The store, converting weights between layouts on its device with the gather of runs of
+    /// `sources`, the built-in package's kernel sources ([`super::convert`]).
+    pub(crate) fn with_kernel_sources(mut self, sources: ops::compute::Sources) -> Self {
+        self.kernel_sources = Some(sources);
+        self
+    }
+
+    /// The gather of runs on the store's device, compiled through the process's compile cache
+    /// at its first use; `None` for a store given no kernel sources or a process that compiles
+    /// nothing (a start onto the meta device).
+    ///
+    /// # Errors
+    ///
+    /// When the gather does not compile or load.
+    pub(crate) fn converter(&self) -> Result<Option<&super::convert::Converter>> {
+        let (Some(sources), Some(compiler)) =
+            (&self.kernel_sources, crate::modules::kernels::compiler())
+        else {
+            return Ok(None);
+        };
+        if let Some(converter) = self.converter.get() {
+            return Ok(Some(converter));
+        }
+        let converter = super::convert::Converter::new(compiler, sources, self.device)?;
+        Ok(Some(self.converter.get_or_init(|| Arc::new(converter))))
+    }
+
+    /// Has the Storage Server derive `tensor` of `bytes` bytes on the store's GPU from the copies
+    /// `spans` ([`storage::Client::derive`]), doing `what`. A refusal for want of the GPU's quota
+    /// asks the store's [`RoomAsk`] for the tensor's bytes, and the derivation is asked again,
+    /// as a publication the quota refuses is ([`Self::allocate`]). Returns the bytes derived.
+    ///
+    /// # Errors
+    ///
+    /// When the server refuses or the derivation fails, or no room was made.
+    pub(crate) fn derive_within_room(
+        &self,
+        what: &str,
+        tensor: TensorRecord,
+        spans: Vec<storage::protocol::Span>,
+    ) -> Result<u64> {
+        let location = Location::Device { gpu: self.gpu };
+        let bytes = tensor.bytes;
+        let derive =
+            |client: &mut storage::Client| client.derive(location, tensor.clone(), spans.clone());
+        // The derived storage counts on the GPU's quota as an allocation does, against the
+        // remaining load the store planned ([`Self::ask_room`]).
+        let consume = || {
+            let _ =
+                self.planned_remaining
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |rem| {
+                        Some(rem.saturating_sub(bytes))
+                    });
+        };
+        let Some(room) = &self.room else {
+            let derived = self.client.call(what, derive)?;
+            consume();
+            return Ok(derived);
+        };
+        let refused = match self.client.call_within_quota(what, derive)? {
+            Ok(derived) => {
+                consume();
+                return Ok(derived);
+            }
+            Err(refused) => refused,
+        };
+
+        // As an allocation the quota refuses ([`Self::allocate`]): room for the rest of the load
+        // first, then for this storage alone.
+        let ask = bytes.max(self.planned_remaining.load(Ordering::Relaxed));
+        if let Err(reason) = room.ask(&[(self.gpu, ask)]) {
+            if ask > bytes {
+                room.ask(&[(self.gpu, bytes)]).map_err(|exact_reason| {
+                    Error::Unsupported(format!(
+                        "{what}: the GPU's quota refused {bytes} bytes ({refused}), and no room \
+                         was made for them: {exact_reason}"
+                    ))
+                })?;
+            } else {
+                return Err(Error::Unsupported(format!(
+                    "{what}: the GPU's quota refused {bytes} bytes ({refused}), and no room was \
+                     made for them: {reason}"
+                )));
+            }
+        }
+        let derived = self
+            .client
+            .call_within_quota(what, derive)?
+            .map_err(|refused| {
+                Error::Unsupported(format!(
+                    "{what}: the GPU's quota refused {bytes} bytes again once room was made for \
+                     them: {refused}"
+                ))
+            })?;
+        consume();
+        Ok(derived)
+    }
+
+    /// Runs `read` over the device address and length of the record `key` the Storage Server
+    /// retains on the store's GPU, mapped read-only for the call alone, then ends this rank's
+    /// retention of it; `None`, running nothing, when the server retains no such record. The
+    /// caller has observed the completion of every device read `read` issued before it returns,
+    /// since the mapping ends with the call.
+    ///
+    /// # Errors
+    ///
+    /// When the record cannot be mapped, or as `read` fails.
+    pub(crate) fn with_record<T>(
+        &self,
+        key: Key,
+        read: impl FnOnce(u64, u64) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let Some(mapping) = self.fetch(key)? else {
+            return Ok(None);
+        };
+        let read = read(mapping.address(), mapping.length);
+        drop(mapping);
+        self.client
+            .end_retention(&BTreeSet::from([key]), "releasing a record read once")?;
+        read.map(Some)
+    }
+
+    /// Publishes the weight `key` of `length` bytes in an allocation of its own, its bytes
+    /// written on the device by `write` (the allocation's writable address and the store's
+    /// stream), read-only and retained by this rank's epoch, without mapping it: the load maps
+    /// it as any weight its GPU retains. `write` observes the completion of what it issued before
+    /// it returns ([`Self::publish_own`] synchronizes the stream again before the put).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::publish_own`].
+    pub(crate) fn publish_device(
+        &self,
+        key: &WeightKey,
+        length: u64,
+        write: impl FnOnce(u64, &Stream) -> Result<()>,
+    ) -> Result<()> {
+        let record = self.key(key);
+        if lock(&self.state).mapped.contains_key(&record) {
+            return Ok(());
+        }
+        let length = usize::try_from(length)
+            .map_err(|_| Error::Invalid(format!("the weight {key} exceeds the address space")))?;
+        self.publish_own(record, length, write).map(drop)
     }
 
     /// Has the Storage Server create device storage of at least `bytes` on the store's GPU, the
@@ -497,8 +668,81 @@ impl WeightStore {
             state.staged_tables = Some(loaded_tables);
         }
 
+        let order = std::mem::take(&mut state.order);
+        self.retain_manifest(&mut state, &order)?;
+
         self.planned_remaining.store(0, Ordering::Relaxed);
-        Ok(std::mem::take(&mut state.order))
+        Ok(order)
+    }
+
+    /// Retains the manifest of the weights `order` names that this store maps on its device
+    /// ([`manifest`]): host bytes beside the weights, under the name the copy manifest reads the
+    /// source epochs of weights by, and ends the retention of the manifest it retained before,
+    /// when that one differs. A weight the model writes after the load or an offloaded layer
+    /// stack holds in host storage lies on no device of a source and is not listed; a read-only
+    /// store publishes nothing.
+    ///
+    /// # Errors
+    ///
+    /// When a weight's layout cannot be stated, or the Storage Server refuses the manifest's
+    /// storage or its put.
+    fn retain_manifest(&self, state: &mut State, order: &[(WeightKey, bool)]) -> Result<()> {
+        if self.readonly.is_some() {
+            return Ok(());
+        }
+
+        let mut listed = BTreeSet::new();
+        let mut retained = Vec::new();
+        for (key, writable) in order {
+            if *writable || self.offloaded(key).is_some() {
+                continue;
+            }
+            let record = self.key(key);
+            if !state.mapped.contains_key(&record) {
+                continue;
+            }
+            if listed.insert(record) {
+                retained.push((key, manifest::storage(key, record)?));
+            }
+        }
+        if retained.is_empty() {
+            return Ok(());
+        }
+
+        let text = manifest::text(&retained)?;
+        let key = manifest::key(&text);
+        if state.manifest == Some(key) {
+            return Ok(());
+        }
+
+        let length = text.len() as u64;
+        let (storage, _, descriptor) = self.client.call(
+            "creating the host storage of the weights manifest",
+            |client| client.allocate(Location::Host { numa_node: None }, length, None),
+        )?;
+        std::fs::File::from(descriptor)
+            .write_all_at(text.as_bytes(), 0)
+            .map_err(|error| Error::Invalid(format!("writing the weights manifest: {error}")))?;
+        let record = byte_tensor(
+            key,
+            storage::manifest::weights::NAME.to_owned(),
+            0,
+            length,
+            Sharing::Shared,
+        );
+        self.client
+            .call("publishing the weights manifest", |client| {
+                client.put(vec![storage], vec![record])
+            })?;
+        self.client.record_retained([key]);
+
+        if let Some(previous) = state.manifest.replace(key) {
+            self.client.end_retention(
+                &BTreeSet::from([previous]),
+                "releasing a superseded weights manifest",
+            )?;
+        }
+        Ok(())
     }
 
     /// Ends a load that will not serve: returns the weights it reached, in its order, for the
@@ -589,6 +833,56 @@ impl WeightStore {
         lock(&self.state).from_store
     }
 
+    /// The bytes of the weights this rank published from what its load read from the
+    /// checkpoint: zero for a load whose every weight the Storage Server already held, mapped in
+    /// place or derived from another epoch's copies ([`super::derive`]).
+    pub fn checkpoint_bytes(&self) -> u64 {
+        lock(&self.state).checkpoint_bytes
+    }
+
+    /// The bytes of the weights the Storage Server derived on this rank's GPU for its loads from
+    /// copies of weights the host's GPUs retain ([`super::derive`]), which no checkpoint read
+    /// gave.
+    pub fn derived_bytes(&self) -> u64 {
+        lock(&self.state).derived_bytes
+    }
+
+    /// Counts `bytes` of a weight derived for this store's loads.
+    pub(crate) fn note_derived(&self, bytes: u64) {
+        lock(&self.state).derived_bytes += bytes;
+    }
+
+    /// The key the Storage Server retains this device's copy of `weight` under.
+    pub(crate) fn record(&self, weight: &WeightKey) -> Key {
+        self.key(weight)
+    }
+
+    /// Whether this rank maps the record `record`: a weight it serves, whose retention by the
+    /// rank's epoch outlives any one load.
+    pub(crate) fn maps(&self, record: Key) -> bool {
+        lock(&self.state).mapped.contains_key(&record)
+    }
+
+    /// The GPU of the store's device.
+    pub(crate) fn gpu(&self) -> [u8; 16] {
+        self.gpu
+    }
+
+    /// The connection the store retains its weights over.
+    pub(crate) fn client(&self) -> &Arc<StorageClient> {
+        &self.client
+    }
+
+    /// Whether the store publishes nothing ([`Self::new_readonly`]).
+    pub(crate) fn is_readonly(&self) -> bool {
+        self.readonly.is_some()
+    }
+
+    /// Whether `key` lies in the host storage of an offloaded layer stack.
+    pub(crate) fn is_offloaded(&self, key: &WeightKey) -> bool {
+        self.offloaded(key).is_some()
+    }
+
     /// How many weights this rank published to the Storage Server.
     ///
     /// The server keeps a weight for as long as an epoch retains it, so this is what the host
@@ -627,6 +921,9 @@ impl WeightStore {
         bytes: &[u8],
         replaced: &WeightKey,
     ) -> Result<Tensor> {
+        // The bytes a reload publishes are the ones it read from the checkpoint, as a first
+        // load's are.
+        lock(&self.state).checkpoint_bytes += bytes.len() as u64;
         self.publish_bytes(key, shape, bytes, Some(replaced))
     }
 
@@ -1308,6 +1605,8 @@ impl RetainedWeights for WeightStore {
     }
 
     fn publish(&self, key: &WeightKey, shape: &Shape, bytes: &[u8]) -> nn::Result<Tensor> {
+        // The bytes a load publishes are the ones it read and converted from the checkpoint.
+        lock(&self.state).checkpoint_bytes += bytes.len() as u64;
         if let Some(layers) = self.offloaded(key) {
             let tensor = layers
                 .publish(key, shape, bytes)
@@ -1377,9 +1676,8 @@ mod tests {
             dtype,
             layout: Layout::ROW_MAJOR,
             tensors: vec![tensor.to_owned()],
-            start: 0,
             shape: Shape::from((4, 8)),
-            stride: None,
+            regions: vec![nn::Region::whole(tensor, &[4, 8])],
             provenance: None,
         }
     }
@@ -1417,6 +1715,16 @@ mod tests {
             ..base.clone()
         };
         assert_ne!(storage_key(&base), storage_key(&other));
+        // Other rows of the same tensor: another tensor-parallel rank's shard.
+        let shard = WeightKey {
+            regions: vec![nn::Region {
+                tensor: "model.layers.0.mlp.up".to_owned(),
+                extents: vec![8, 8],
+                runs: vec![vec![(4, 4)], vec![(0, 8)]],
+            }],
+            ..base.clone()
+        };
+        assert_ne!(storage_key(&base), storage_key(&shard));
     }
 
     /// A load beside the weights the server retains takes room for the others alone: a

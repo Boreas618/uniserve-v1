@@ -49,6 +49,7 @@ pub use collective::Split;
 pub use error::{Error, ModelId, Refusal, Result};
 pub use tensor::{D, DType, Device, IndexOp, Module, Shape, Tensor};
 pub use weights::{
-    Layout, MetaWeights, Padding, PartBlock, Provenance, RetainedWeights, Rows, Tiles, VarBuilder,
-    WeightKey, WeightLoader, WeightSource, arrange, check_arrange,
+    Layout, MetaWeights, Padding, PartBlock, Provenance, Region, RetainedWeights, Rows, Runs,
+    Tiles, VarBuilder, WeightKey, WeightLoader, WeightSource, arrange, arrange_runs, canonical,
+    canonical_runs, check_arrange,
 };

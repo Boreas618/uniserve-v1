@@ -107,13 +107,28 @@ pub struct DeploymentState {
     pub named: Vec<(EpochId, Vec<(ClaimantId, Vec<ScopeId>)>)>,
 }
 
-/// Who a pending allocation is for: the worker that asked for it, which puts tensors in it, or a
-/// weight move, whose copy fills it.
+/// Who a pending allocation is for: the worker that asked for it, which puts tensors in it, a
+/// weight move, whose copy fills it, or a worker's derivation, whose Transfer Server task fills
+/// it and whose key the ledger puts in it once every copy landed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub enum StorageHolder {
     Proc(ProcId),
     Move,
+    Derive(ProcId),
+}
+
+/// What a storage being derived holds once its copies landed: the read-only key it is derived
+/// for, the tensors its copies read (each retained by the worker's scope and epoch), the key's
+/// DLPack record (name, dtype, shape, strides), which the machine carries and never reads, and
+/// the tag of the request it answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
+pub struct Derivation {
+    pub key: TensorKey,
+    pub sources: Vec<TensorId>,
+    pub meta: Vec<u8>,
+    pub tag: u64,
 }
 
 /// Lifecycle of a storage: its allocator creates it, then it waits empty for its holder, then
@@ -157,11 +172,13 @@ pub struct StorageRecord {
     pub state: StorageState,
     /// The GPU a weight move's host copy came from, which a restore returns it to.
     pub origin: Option<LocationId>,
+    /// The derivation a storage held for one ([`StorageHolder::Derive`]) completes.
+    pub derivation: Option<Derivation>,
     pub(crate) members: DenseMap<(TensorKey, LocationId), ()>,
 }
 
 /// A storage as an image states it: [`StorageRecord`] without its index of tensors.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub struct StorageImage {
     pub location: LocationId,
@@ -169,6 +186,7 @@ pub struct StorageImage {
     pub owner: DeploymentId,
     pub state: StorageState,
     pub origin: Option<LocationId>,
+    pub derivation: Option<Derivation>,
 }
 
 /// Everything a [`DeviceStorage`] holds, as plain data: what crosses an exec of the Storage
@@ -319,6 +337,24 @@ pub enum Input {
     },
     /// A move's copy ended: [`Move::done`] or [`Move::failed`].
     Moved(Moved),
+    /// A worker derives the read-only `key` at `location`, `bytes` long, from the read-only
+    /// tensors `sources` of this host its scope and epoch retains: the server creates a storage
+    /// for it, counted on the quota at once, which a Transfer Server task fills; the key is put in
+    /// it, with the worker's retainer, only once every copy landed ([`Input::Derived`]). A
+    /// derivation whose copies read another host's storage alone names no source here: that
+    /// host's server answers for those bytes, and the copies' end decides the derivation. `meta`
+    /// is the key's DLPack record; `tag` names the request for the response.
+    Derive {
+        proc_id: ProcId,
+        key: TensorKey,
+        location: LocationId,
+        bytes: u64,
+        sources: Vec<TensorId>,
+        meta: Vec<u8>,
+        tag: u64,
+    },
+    /// A derivation's copy ended: [`Derive::done`] or [`Derive::failed`].
+    Derived(Derived),
     /// An engine's main process opens its session under the claim token it states.
     OpenSession {
         head: HeadId,
@@ -358,6 +394,13 @@ pub struct Moved {
     pub(crate) target: StorageId,
     pub(crate) bytes: Option<u64>,
     pub(crate) tag: u64,
+}
+
+/// How a derivation's copy ended. Only [`Derive::done`] and [`Derive::failed`] construct one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Derived {
+    pub(crate) storage: StorageId,
+    pub(crate) bytes: Option<u64>,
 }
 
 /// How a session's open or close ended. Only [`Open::refused`] and [`Close::closed`] construct
@@ -470,6 +513,48 @@ impl Move {
     /// The target was not created or the copy did not complete.
     pub fn failed(self) -> Input {
         Input::Moved(Moved { source: self.source, target: self.target, bytes: None, tag: self.tag })
+    }
+}
+
+/// Create storage `storage` of at least `bytes` at `location` and fill it by a Transfer Server
+/// task from the spans of the derivation request `tag` names; report the size the allocator made
+/// it once every copy of the task landed, or that the task ended otherwise. Nothing reads the
+/// storage before: the ledger puts the derived key in it only on [`Derive::done`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct Derive {
+    pub(crate) storage: StorageId,
+    pub(crate) location: LocationId,
+    pub(crate) bytes: u64,
+    pub(crate) tag: u64,
+}
+
+impl Derive {
+    pub fn storage(&self) -> StorageId {
+        self.storage
+    }
+
+    pub fn location(&self) -> LocationId {
+        self.location
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// The request the derivation answers, as its input named it.
+    pub fn tag(&self) -> u64 {
+        self.tag
+    }
+
+    /// The storage exists, `observed` bytes long, and every copy of its task landed.
+    pub fn done(self, observed: u64) -> Input {
+        Input::Derived(Derived { storage: self.storage, bytes: Some(observed) })
+    }
+
+    /// The storage was not created, or its task ended without copying every chunk (cancelled,
+    /// past its deadline, failed, or its Transfer Server lost).
+    pub fn failed(self) -> Input {
+        Input::Derived(Derived { storage: self.storage, bytes: None })
     }
 }
 
@@ -634,6 +719,10 @@ pub enum Done {
     Moved {
         tag: u64,
     },
+    /// A derivation's copies landed and its key lies, read-only, in its storage.
+    Derived {
+        tag: u64,
+    },
 }
 
 /// Outputs emitted by [`DeviceStorage`].
@@ -651,6 +740,7 @@ pub enum Output {
     Grant(Grant),
     Release(Release),
     Move(Move),
+    Derive(Derive),
     Open(Open),
     Close(Close),
 }
@@ -682,6 +772,11 @@ pub enum Refusal {
     Overflow,
     /// An input names one item twice.
     Repeated,
+    /// A derivation names no source, or a source that is not a read-only tensor the caller's
+    /// scope and epoch retains (at its request, or when its copies landed).
+    NotDerivable,
+    /// A derivation's copy did not complete, or made a storage smaller than asked.
+    CopyFailed,
 }
 
 /// Pure Storage Server claim/retention/quota/fencing machine: the only ledger of the GPU storage
@@ -741,6 +836,13 @@ impl Moved {
             bytes,
             tag,
         }
+    }
+}
+
+#[cfg(any(test, feature = "verification"))]
+impl Derived {
+    pub fn forge(storage: StorageId, bytes: Option<u64>) -> Self {
+        Self { storage, bytes }
     }
 }
 

@@ -32,6 +32,12 @@ NoPacked == ~\E s \in Storages : \E id, other \in Ids :
 NoRelocation == ~\E id \in Ids : Exists(id) /\ sto[ten[id].sto].origin # None
 \* The server forgets a process nothing refers to.
 NoPrune == ~\E p \in Procs : proc[p].st = "gone"
+\* A derived tensor is published.
+NoDerived == ~\E t \in Tasks : task[t].dst = "published"
+\* A derivation that names no source of this host (its copies read another host) publishes.
+NoRemoteDerived == ~\E t \in Tasks : task[t].dst = "published" /\ task[t].regions = {}
+\* A derivation fails with chunks left that no one cancelled: its Transfer Server was lost mid-copy.
+NoLostDerive == ~\E t \in Tasks : task[t].dst = "failed" /\ task[t].left > 0 /\ ~task[t].cancel
 \* A session opened under the claim closes after its opener's connection closed.
 NoSessionClosing == ~\E k \in Sessions : sess[k].on /\ sess[k].closing /\ ~hconn[sess[k].opener]
 =============================================================================

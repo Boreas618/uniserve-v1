@@ -9,8 +9,8 @@ use tensor::{CpuStorage, DType, Shape, Storage, Tensor};
 use super::super::checkpoint::{Checkpoint, FileIdentity, TensorLocation};
 use super::super::shards::{dim, last, numel};
 use super::store::{
-    Layout, PartBlock, Provenance, RetainedWeights, Rows, Span, Tiles, WeightKey, WeightSource,
-    stored_bytes,
+    Layout, PartBlock, Provenance, Region, RetainedWeights, Rows, Span, Tiles, WeightKey,
+    WeightSource, regions, stored_bytes,
 };
 use crate::error::{Error, Result};
 
@@ -113,7 +113,6 @@ impl<'a> WeightLoader<'a> {
         nonzero: bool,
     ) -> Result<Tensor> {
         let names = source_names(source);
-        let (start, source_shape, stride) = source_region(source);
         if let WeightSource::Parts { shape: fused, .. } | WeightSource::Blocks { shape: fused, .. } =
             source
             && shape != fused
@@ -131,39 +130,23 @@ impl<'a> WeightLoader<'a> {
         let files = self.identities(&names)?;
         let source_dtype = self.checkpoint_dtype(&names)?;
         let dtype = self.target_dtype(&names, pinned)?;
-        let provenance = match source {
-            WeightSource::Blocks { parts, .. } => {
-                // Digest every selected block coordinate so two permutations of a stacked tensor
-                // (even when slot 0 is unchanged) produce distinct retained keys while remaining
-                // pairable during live expert redistribution (`memory::reload::paired`).
-                let mut desc = Vec::with_capacity(parts.len() * 48);
-                for (part_name, block) in parts {
-                    desc.extend_from_slice(&(part_name.len() as u64).to_le_bytes());
-                    desc.extend_from_slice(part_name.as_bytes());
-                    desc.extend_from_slice(&block.start.to_le_bytes());
-                    desc.extend_from_slice(&block.rows.to_le_bytes());
-                    desc.extend_from_slice(&block.columns.to_le_bytes());
-                    desc.extend_from_slice(&block.row_stride.to_le_bytes());
-                }
-                Some(Provenance::computed("nn::Blocks", &desc))
-            }
-            _ => None,
-        };
+
+        // The bytes the source names, computed from the headers: every bound below is checked
+        // on every load, over every store and whether or not the store holds the key, and only
+        // the copy waits for the publish.
+        // Every bound is checked against the length the header states for each tensor, which is
+        // the length of the payload slice a device load copies from.
+        let checkpoint = self.checkpoint;
+        let spans = spans_in(source, &names, &|name| checkpoint.tensor(name))?;
         let key = WeightKey {
             files,
             dtype,
             layout,
             tensors: names.clone(),
-            start,
-            shape: source_shape,
-            stride,
-            provenance,
+            shape: shape.clone(),
+            regions: span_regions(&spans)?,
+            provenance: None,
         };
-
-        // The bytes the source names, computed from the headers: every bound below is checked
-        // on every load, over every store and whether or not the store holds the key, and only
-        // the copy waits for the publish.
-        let spans = self.spans(source, &key)?;
         if source_dtype != dtype {
             conversion(source_dtype, dtype, name)?;
         }
@@ -309,9 +292,11 @@ impl<'a> WeightLoader<'a> {
             // The logical name first: the double underscore marks a computed weight, so the key
             // is a region neither source names on its own.
             tensors: vec![format!("{name}__weight_norm"), v.to_owned(), g.to_owned()],
-            start: 0,
             shape: value.shape.clone(),
-            stride: None,
+            regions: vec![Region::whole(
+                format!("{name}__weight_norm"),
+                &extents(&value.shape),
+            )],
             provenance: None,
         };
         if let Some(weight) = self.retained(&key, &value.shape)? {
@@ -565,15 +550,6 @@ impl<'a> WeightLoader<'a> {
         Ok(dtype)
     }
 
-    /// The byte ranges a source names, in the source's logical order, computed from the headers.
-    ///
-    /// Every bound is checked against the length the header states for each tensor, which is the
-    /// length of the payload slice a device load copies from.
-    pub(crate) fn spans(&self, source: &WeightSource, key: &WeightKey) -> Result<Vec<Span<'a>>> {
-        let checkpoint = self.checkpoint;
-        spans_in(source, key, &|name| checkpoint.tensor(name))
-    }
-
     /// The payload bytes of `spans`, concatenated in order ([`Checkpoint::gather`]).
     pub(crate) fn gather(&self, spans: &[Span<'_>]) -> Result<Vec<u8>> {
         self.checkpoint.gather(spans)
@@ -605,11 +581,46 @@ fn computed_key(name: &str, dtype: DType, shape: &Shape) -> WeightKey {
         dtype,
         layout: Layout::ROW_MAJOR,
         tensors: vec![name.to_owned()],
-        start: 0,
         shape: shape.clone(),
-        stride: None,
+        regions: vec![Region::whole(name, &extents(shape))],
         provenance: None,
     }
+}
+
+/// The extents of `shape`, as a region counts them.
+fn extents(shape: &Shape) -> Vec<u64> {
+    shape.dims().iter().map(|extent| *extent as u64).collect()
+}
+
+/// The regions of the checkpoint tensors `spans` read, in their order ([`regions`]): each span
+/// a run of its tensor's row-major elements.
+///
+/// # Errors
+///
+/// When a span's tensor has no whole-byte element, or a span is not whole elements of it.
+fn span_regions(spans: &[Span<'_>]) -> Result<Vec<Region>> {
+    let mut ranges = Vec::with_capacity(spans.len());
+    for (location, range) in spans {
+        let element = ops::abi::bytes(location.dtype).ok_or_else(|| {
+            Error::weight(
+                &location.tensor,
+                format!("{} has no whole-byte size", ops::abi::name(location.dtype)),
+            )
+        })?;
+        let (start, end) = (range.start as u64, range.end as u64);
+        if !start.is_multiple_of(element) || !end.is_multiple_of(element) {
+            return Err(Error::weight(
+                &location.tensor,
+                format!("bytes {start}..{end} are no whole elements of {element} bytes"),
+            ));
+        }
+        ranges.push((
+            location.tensor.clone(),
+            extents(&location.shape),
+            start / element..end / element,
+        ));
+    }
+    Ok(regions(ranges))
 }
 
 /// `tensor`, which a store returned for `key`, checked to be `shape` elements of the key's type.
@@ -651,42 +662,13 @@ pub(crate) fn source_names(source: &WeightSource) -> Vec<String> {
     }
 }
 
-/// The first element, the extents and the row stride that key `source`'s region.
-///
-/// A block's start and stride key the region: two ranks' blocks of one expert stack have one
-/// fused shape and must not share retained storage, and two ranks' blocks of one stacked tensor
-/// begin at different rows.
-pub(crate) fn source_region(source: &WeightSource) -> (u64, Shape, Option<u64>) {
-    match source {
-        WeightSource::Region { start, shape, .. } => (*start, shape.clone(), None),
-        WeightSource::Strided {
-            start,
-            shape,
-            row_stride,
-            ..
-        } => (*start, shape.clone(), Some(*row_stride)),
-        WeightSource::Parts { shape, block, .. } => (
-            block.map_or(0, |block| block.start),
-            shape.clone(),
-            block.map(|block| block.row_stride),
-        ),
-        WeightSource::Blocks { parts, shape } => {
-            let first = parts.first().map(|(_, block)| *block);
-            // Individual block coordinates are digested into `WeightKey::provenance`, so `start`
-            // stays 0 and two expert-order permutations of the same stacked tensor remain pairable
-            // while still receiving distinct storage keys.
-            (0, shape.clone(), first.map(|block| block.row_stride))
-        }
-    }
-}
-
 /// The byte ranges `source` names, in its logical order, over the tensors `locate` finds: the
 /// checkpoint's own, or the decoded matrices a weight-only NVFP4 read gathers from.
 ///
 /// Every bound is checked against the length each location states.
 fn spans_in<'l>(
     source: &WeightSource,
-    key: &WeightKey,
+    names: &[String],
     locate: &dyn Fn(&str) -> Option<&'l TensorLocation>,
 ) -> Result<Vec<Span<'l>>> {
     let element_of = |name: &str, location: &TensorLocation| {
@@ -760,7 +742,7 @@ fn spans_in<'l>(
             for (name, block) in parts {
                 spans.extend(block_spans(locate, name, block)?);
             }
-            fused(spans, key)
+            fused(spans, names)
         }
 
         WeightSource::Parts {
@@ -772,7 +754,7 @@ fn spans_in<'l>(
             for name in parts {
                 spans.extend(block_spans(locate, name, block)?);
             }
-            fused(spans, key)
+            fused(spans, names)
         }
 
         WeightSource::Parts { parts, .. } => {
@@ -810,16 +792,16 @@ fn spans_in<'l>(
                     .map_err(|_| Error::weight(name, "a part is past usize::MAX"))?;
                 spans.push((location, 0..to));
             }
-            fused(spans, key)
+            fused(spans, names)
         }
     }
 }
 
 /// `spans`, the parts of a fused weight, refused when no part holds a byte.
-fn fused<'l>(spans: Vec<Span<'l>>, key: &WeightKey) -> Result<Vec<Span<'l>>> {
+fn fused<'l>(spans: Vec<Span<'l>>, names: &[String]) -> Result<Vec<Span<'l>>> {
     if spans.iter().all(|(_, range)| range.is_empty()) {
         return Err(Error::weight(
-            &key.tensors.join("+"),
+            &names.join("+"),
             "a fused weight has no part",
         ));
     }
@@ -933,8 +915,50 @@ pub fn check_arrange(tensor: &str, shape: &[usize], layout: Layout) -> Result<()
 
 /// Arranges row-major tensor bytes of logical extents `shape` and element width `element` bytes
 /// into `layout` (`Rows` permutation, then `Padding` with zeros, then `Tiles` packing,
-/// parallelized across leading matrix stacks). The result holds [`Layout::extents`] of `shape`.
+/// parallelized across leading matrix stacks). The result holds [`Layout::extents`] of `shape`;
+/// positions the layout pads hold zeros.
+///
+/// # Errors
+///
+/// When `element` is zero, `shape` does not satisfy [`check_arrange`], or `bytes` is not
+/// `shape` elements.
 pub fn arrange(bytes: &[u8], shape: &[usize], element: usize, layout: Layout) -> Result<Vec<u8>> {
+    convert_layout(bytes, shape, element, layout, Direction::Arrange)
+}
+
+/// The row-major bytes of a tensor of logical extents `shape` and element width `element` bytes
+/// that `layout` holds as `bytes`: the inverse of [`arrange`], the canonical form every layout
+/// of the tensor converts to, whatever it pads dropped.
+///
+/// # Errors
+///
+/// When `element` is zero, `shape` does not satisfy [`check_arrange`], or `bytes` is not the
+/// extents `layout` holds `shape` in ([`Layout::extents`]).
+pub fn canonical(bytes: &[u8], shape: &[usize], element: usize, layout: Layout) -> Result<Vec<u8>> {
+    convert_layout(bytes, shape, element, layout, Direction::Canonical)
+}
+
+/// Which way [`convert_layout`] converts: from the row-major form into a layout, or back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    Arrange,
+    Canonical,
+}
+
+/// Converts between the row-major bytes of a tensor of logical extents `shape` and the bytes
+/// `layout` holds it in, in `direction`.
+///
+/// Each matrix (the last two axes; every leading axis a stack of them) is converted on its own.
+/// Element `(r, c)` of a matrix lies in the held matrix at one position ([`held_position`]), and
+/// the elements of a row that share a run of the layout's tile width lie back to back there, so
+/// both directions copy whole runs.
+fn convert_layout(
+    bytes: &[u8],
+    shape: &[usize],
+    element: usize,
+    layout: Layout,
+    direction: Direction,
+) -> Result<Vec<u8>> {
     if element == 0 {
         return Err(Error::weight("", "arrange requires non-zero element width"));
     }
@@ -950,135 +974,286 @@ pub fn arrange(bytes: &[u8], shape: &[usize], element: usize, layout: Layout) ->
         acc.checked_mul(dim)
             .ok_or_else(|| Error::weight("", "arrange leading extent overflow"))
     })?;
-    let expected = matrices
+    let row_major = matrices
         .checked_mul(rows)
         .and_then(|v| v.checked_mul(cols))
         .and_then(|v| v.checked_mul(element))
         .ok_or_else(|| Error::weight("", "arrange byte length overflow"))?;
-    if bytes.len() != expected {
-        return Err(Error::weight(
-            "",
-            format!(
-                "arrange received {} bytes, expected {expected} for {shape:?} ({element} B/elem)",
-                bytes.len()
-            ),
-        ));
-    }
-
-    let held_shape = layout.extents(shape);
-    let held_elems = held_shape.iter().try_fold(1usize, |acc, &dim| {
+    let held_elems = layout.extents(shape).iter().try_fold(1usize, |acc, &dim| {
         acc.checked_mul(dim)
             .ok_or_else(|| Error::weight("", "arrange output extent overflow"))
     })?;
     let held_bytes = held_elems
         .checked_mul(element)
         .ok_or_else(|| Error::weight("", "arrange output byte length overflow"))?;
+
+    let (input, output) = match direction {
+        Direction::Arrange => (row_major, held_bytes),
+        Direction::Canonical => (held_bytes, row_major),
+    };
+    if bytes.len() != input {
+        return Err(Error::weight(
+            "",
+            format!(
+                "a layout conversion received {} bytes, expected {input} for {shape:?} in \
+                 `{layout}` ({element} B/elem)",
+                bytes.len()
+            ),
+        ));
+    }
     if matrices == 0 || rows == 0 || cols == 0 {
-        return Ok(vec![0u8; held_bytes]);
+        return Ok(vec![0u8; output]);
     }
 
-    // Step 1: compute row destination permutation table for each matrix.
-    let dest_rows: Vec<usize> = match layout.rows {
+    let dest_rows = held_rows(layout.rows, rows);
+    // The tiles arrange the padded matrix: its rows and columns past the matrix's own are the
+    // zeros the output starts as.
+    let (padded_rows, padded_cols) = layout.padding.whole((rows, cols));
+    let width = match layout.tiles {
+        Tiles::RowMajor => cols,
+        Tiles::BlockMajorK => 64,
+        Tiles::Swizzled => 4,
+    };
+    let row_major_matrix = rows * cols * element;
+    let held_matrix = held_bytes / matrices;
+
+    // One matrix: each run of `width` columns of each row, copied between its row-major
+    // position and its held one.
+    let convert_matrix = |source: &[u8], target: &mut [u8]| {
+        for (r, &held_row) in dest_rows.iter().enumerate() {
+            for c in (0..cols).step_by(width) {
+                let run = width.min(cols - c) * element;
+                let plain = (r * cols + c) * element;
+                let held =
+                    held_position(layout.tiles, padded_rows, padded_cols, held_row, c) * element;
+                let (from, to) = match direction {
+                    Direction::Arrange => (plain, held),
+                    Direction::Canonical => (held, plain),
+                };
+                target[to..to + run].copy_from_slice(&source[from..from + run]);
+            }
+        }
+    };
+    let (source_matrix, target_matrix) = match direction {
+        Direction::Arrange => (row_major_matrix, held_matrix),
+        Direction::Canonical => (held_matrix, row_major_matrix),
+    };
+
+    let mut out = vec![0u8; output];
+    if matrices == 1 {
+        convert_matrix(bytes, &mut out);
+        return Ok(out);
+    }
+
+    // Parallel across the leading matrix stacks: each worker converts whole matrices.
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .clamp(1, matrices);
+    let chunk_matrices = matrices.div_ceil(workers);
+    let convert_ref = &convert_matrix;
+    std::thread::scope(|scope| {
+        for (chunk_idx, target_chunk) in out.chunks_mut(chunk_matrices * target_matrix).enumerate()
+        {
+            let first = chunk_idx * chunk_matrices;
+            let count = target_chunk.len() / target_matrix;
+            let source_chunk = &bytes[first * source_matrix..(first + count) * source_matrix];
+            scope.spawn(move || {
+                for local in 0..count {
+                    convert_ref(
+                        &source_chunk[local * source_matrix..(local + 1) * source_matrix],
+                        &mut target_chunk[local * target_matrix..(local + 1) * target_matrix],
+                    );
+                }
+            });
+        }
+    });
+    Ok(out)
+}
+
+/// A layout conversion of one matrix as a gather of equal runs of bytes, which a device runs as
+/// one kernel over every matrix of a stack: the converted matrix is its runs in order, run `j`
+/// the input matrix's run `index[j]`, or zeros where `index[j]` is [`Runs::ZERO`] (a position the
+/// layout pads). [`arrange_runs`] and [`canonical_runs`] state [`arrange`] and [`canonical`] of
+/// one matrix this way; applying them gives the same bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Runs {
+    /// The bytes of every run of both matrices.
+    pub run: usize,
+    /// The bytes of one input matrix.
+    pub input: usize,
+    /// For each run of the converted matrix, in order, the input run it copies.
+    pub index: Vec<u32>,
+}
+
+impl Runs {
+    /// The index of a run the converted matrix holds zeros in.
+    pub const ZERO: u32 = u32::MAX;
+
+    /// The bytes of one converted matrix.
+    pub fn output(&self) -> usize {
+        self.index.len() * self.run
+    }
+
+    /// The conversion of `matrices` input matrices back to back in `input`, on the host.
+    ///
+    /// # Errors
+    ///
+    /// When `input` is not `matrices` input matrices.
+    pub fn apply(&self, input: &[u8], matrices: usize) -> Result<Vec<u8>> {
+        if input.len() != matrices * self.input {
+            return Err(Error::weight(
+                "",
+                format!(
+                    "a gather of runs received {} bytes, not {matrices} matrices of {}",
+                    input.len(),
+                    self.input
+                ),
+            ));
+        }
+        let mut output = vec![0u8; matrices * self.output()];
+        for matrix in 0..matrices {
+            let from = &input[matrix * self.input..(matrix + 1) * self.input];
+            let into = &mut output[matrix * self.output()..(matrix + 1) * self.output()];
+            for (run, &source) in self.index.iter().enumerate() {
+                if source != Self::ZERO {
+                    let at = source as usize * self.run;
+                    into[run * self.run..(run + 1) * self.run]
+                        .copy_from_slice(&from[at..at + self.run]);
+                }
+            }
+        }
+        Ok(output)
+    }
+}
+
+/// [`arrange`] of one matrix of `rows` x `cols` elements of `element` bytes into `layout`, as a
+/// gather of runs from its row-major bytes.
+///
+/// # Errors
+///
+/// As [`check_arrange`], and when `element` is zero.
+pub fn arrange_runs(rows: usize, cols: usize, element: usize, layout: Layout) -> Result<Runs> {
+    layout_runs(rows, cols, element, layout, Direction::Arrange)
+}
+
+/// [`canonical`] of one matrix of `rows` x `cols` elements of `element` bytes held in `layout`,
+/// as a gather of runs from its held bytes.
+///
+/// # Errors
+///
+/// As [`check_arrange`], and when `element` is zero.
+pub fn canonical_runs(rows: usize, cols: usize, element: usize, layout: Layout) -> Result<Runs> {
+    layout_runs(rows, cols, element, layout, Direction::Canonical)
+}
+
+/// The runs of [`arrange_runs`] or [`canonical_runs`]. A run is the widest stretch of a row that
+/// lies back to back in both forms and divides every row: the layout's tile width, or the row,
+/// whichever divides the other ([`convert_layout`] copies the same stretches).
+fn layout_runs(
+    rows: usize,
+    cols: usize,
+    element: usize,
+    layout: Layout,
+    direction: Direction,
+) -> Result<Runs> {
+    if element == 0 || rows == 0 || cols == 0 {
+        return Err(Error::weight(
+            "",
+            "a gather of runs converts a matrix of whole elements",
+        ));
+    }
+    check_arrange("", &[rows, cols], layout)?;
+
+    let width = match layout.tiles {
+        Tiles::RowMajor => cols,
+        Tiles::BlockMajorK => 64,
+        Tiles::Swizzled => 4,
+    };
+    // The tiles arrange the padded matrix ([`convert_layout`]): a run divides its rows, a tile
+    // and a padded row, so every run starts at a multiple of its length in both forms.
+    let (padded_rows, padded_cols) = layout.padding.whole((rows, cols));
+    let run_elements = gcd(gcd(width, cols), padded_cols);
+    let run = run_elements * element;
+    let plain_runs = rows * cols / run_elements;
+    let held_runs = layout.extents(&[rows, cols]).iter().product::<usize>() / run_elements;
+    let to_index = |value: usize| {
+        u32::try_from(value)
+            .ok()
+            .filter(|value| *value != Runs::ZERO)
+            .ok_or_else(|| Error::weight("", "a matrix of more runs than a gather numbers"))
+    };
+
+    let (input, length) = match direction {
+        Direction::Arrange => (plain_runs, held_runs),
+        Direction::Canonical => (held_runs, plain_runs),
+    };
+    let mut index = vec![Runs::ZERO; length];
+    let dest_rows = held_rows(layout.rows, rows);
+    for (r, &held_row) in dest_rows.iter().enumerate() {
+        for c in (0..cols).step_by(run_elements) {
+            let plain = (r * cols + c) / run_elements;
+            let held =
+                held_position(layout.tiles, padded_rows, padded_cols, held_row, c) / run_elements;
+            match direction {
+                Direction::Arrange => index[held] = to_index(plain)?,
+                Direction::Canonical => index[plain] = to_index(held)?,
+            }
+        }
+    }
+
+    Ok(Runs {
+        run,
+        input: input * run,
+        index,
+    })
+}
+
+/// The greatest common divisor of `a` and `b`.
+fn gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// The row each row of a matrix of `rows` rows is held at under `order`.
+fn held_rows(order: Rows, rows: usize) -> Vec<usize> {
+    match order {
         Rows::Stored => (0..rows).collect(),
         Rows::Shuffled { gated } => {
             let half = rows / 2;
             (0..rows)
                 .map(|r| {
-                    let interleaved = if gated {
-                        if r < half {
-                            2 * r
-                        } else {
-                            2 * (r - half) + 1
-                        }
-                    } else {
-                        r
+                    let interleaved = match (gated, r < half) {
+                        (true, true) => 2 * r,
+                        (true, false) => 2 * (r - half) + 1,
+                        (false, _) => r,
                     };
                     (interleaved / 32) * 32 + (interleaved % 4) * 8 + (interleaved % 32) / 4
                 })
                 .collect()
         }
-    };
-
-    // Step 2: apply tile layout per matrix, parallelizing across leading matrix stacks. The
-    // padding's rows and columns are the zeros `out` starts as: each source row lands in the
-    // first `cols` columns of its destination row, and no source row lands past `rows`, so
-    // the tiles below place only the matrix's own elements.
-    let src_matrix_bytes = rows * cols * element;
-    let dst_matrix_bytes = held_bytes / matrices;
-    let (padded_rows, padded_cols) = layout.padding.whole((rows, cols));
-    let mut out = vec![0u8; held_bytes];
-
-    let arrange_matrix = |src: &[u8], dst: &mut [u8]| match layout.tiles {
-        Tiles::RowMajor => {
-            let (src_row_bytes, dst_row_bytes) = (cols * element, padded_cols * element);
-            for (src_r, &dst_r) in dest_rows.iter().enumerate() {
-                dst[dst_r * dst_row_bytes..dst_r * dst_row_bytes + src_row_bytes]
-                    .copy_from_slice(&src[src_r * src_row_bytes..(src_r + 1) * src_row_bytes]);
-            }
-        }
-        Tiles::BlockMajorK => {
-            // `[padded_rows, padded_cols]` held as `[padded_cols / 64, padded_rows, 64]`: a
-            // source row fills its blocks' leading columns, the padding's blocks stay zero.
-            const BLOCK_K: usize = 64;
-            let row_bytes = cols * element;
-            let block_bytes = BLOCK_K * element;
-            for (src_r, &dst_r) in dest_rows.iter().enumerate() {
-                let src_row = &src[src_r * row_bytes..(src_r + 1) * row_bytes];
-                for (kb, block) in src_row.chunks(block_bytes).enumerate() {
-                    let dst_off = (kb * padded_rows + dst_r) * block_bytes;
-                    dst[dst_off..dst_off + block.len()].copy_from_slice(block);
-                }
-            }
-        }
-        Tiles::Swizzled => {
-            let padded_cols = padded_cols.div_ceil(4) * 4;
-            for (src_r, &dst_r) in dest_rows.iter().enumerate() {
-                let tile_row = (dst_r / 128) * (128 * padded_cols)
-                    + (dst_r % 32) * 16
-                    + ((dst_r % 128) / 32) * 4;
-                let src_row_base = src_r * cols;
-                for c in 0..cols {
-                    let dst_elem = tile_row + (c / 4) * 512 + (c % 4);
-                    let src_off = (src_row_base + c) * element;
-                    let dst_off = dst_elem * element;
-                    dst[dst_off..dst_off + element]
-                        .copy_from_slice(&src[src_off..src_off + element]);
-                }
-            }
-        }
-    };
-
-    if matrices == 1 {
-        arrange_matrix(bytes, &mut out);
-    } else {
-        let workers = std::thread::available_parallelism()
-            .map(std::num::NonZeroUsize::get)
-            .unwrap_or(1)
-            .clamp(1, matrices);
-        let chunk_matrices = matrices.div_ceil(workers);
-        let arrange_ref = &arrange_matrix;
-        std::thread::scope(|scope| {
-            for (chunk_idx, dst_chunk) in
-                out.chunks_mut(chunk_matrices * dst_matrix_bytes).enumerate()
-            {
-                let start_m = chunk_idx * chunk_matrices;
-                let count = dst_chunk.len() / dst_matrix_bytes;
-                let src_chunk =
-                    &bytes[start_m * src_matrix_bytes..(start_m + count) * src_matrix_bytes];
-                scope.spawn(move || {
-                    for local_m in 0..count {
-                        let src_m =
-                            &src_chunk[local_m * src_matrix_bytes..(local_m + 1) * src_matrix_bytes];
-                        let dst_m = &mut dst_chunk
-                            [local_m * dst_matrix_bytes..(local_m + 1) * dst_matrix_bytes];
-                        arrange_ref(src_m, dst_m);
-                    }
-                });
-            }
-        });
     }
+}
 
-    Ok(out)
+/// The element of a held matrix of `rows` x `cols` logical elements under `tiles` that holds
+/// column `c` of the row held at `row`.
+fn held_position(tiles: Tiles, rows: usize, cols: usize, row: usize, c: usize) -> usize {
+    match tiles {
+        Tiles::RowMajor => row * cols + c,
+        // `[cols / 64, rows, 64]`.
+        Tiles::BlockMajorK => (c / 64 * rows + row) * 64 + c % 64,
+        // The 128x4 atom over columns padded to 4 ([`Tiles::Swizzled`]).
+        Tiles::Swizzled => {
+            let padded_cols = cols.div_ceil(4) * 4;
+            (row / 128) * (128 * padded_cols)
+                + (row % 32) * 16
+                + ((row % 128) / 32) * 4
+                + (c / 4) * 512
+                + c % 4
+        }
+    }
 }
 
 /// The elements of `tensor`, a contiguous or strided CPU tensor of integers or floats, as the
@@ -1283,43 +1458,220 @@ fn from_f32(dtype: DType, values: &[f32], tensor: &str) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
     use super::*;
+
+    /// Every layout a weight is held in: each row order beside each tile packing.
+    fn layouts() -> Vec<Layout> {
+        let rows = [
+            Rows::Stored,
+            Rows::Shuffled { gated: false },
+            Rows::Shuffled { gated: true },
+        ];
+        let tiles = [Tiles::RowMajor, Tiles::BlockMajorK, Tiles::Swizzled];
+        rows.iter()
+            .flat_map(|rows| tiles.iter().map(|tiles| Layout::new(*rows, *tiles)))
+            .flat_map(|layout| [layout, layout.padded(128, 1), layout.padded(1, 64)])
+            .collect()
+    }
+
+    /// A conversion as a gather of runs gives the bytes [`arrange`] and [`canonical`] give, for
+    /// every layout (padded to the products' tiles among them), element width and matrix shape
+    /// a layout holds (padded rows and columns among them), over a stack of matrices: the
+    /// device's conversion is bit-exact with the host's.
+    #[test]
+    fn a_gather_of_runs_converts_every_layout_as_the_host_does() {
+        let matrices = 3;
+        for layout in layouts() {
+            for &(rows, cols) in &[(32, 64), (64, 128), (160, 6), (128, 192), (96, 384)] {
+                if check_arrange("", &[rows, cols], layout).is_err() {
+                    continue;
+                }
+                for element in [1, 2, 4] {
+                    let shape = [matrices, rows, cols];
+                    let plain: Vec<u8> = (0..matrices * rows * cols * element)
+                        .map(|byte| (byte * 7 % 251) as u8)
+                        .collect();
+                    let held = arrange(&plain, &shape, element, layout).unwrap();
+
+                    let runs = arrange_runs(rows, cols, element, layout).unwrap();
+                    assert_eq!(
+                        runs.apply(&plain, matrices).unwrap(),
+                        held,
+                        "{layout} {rows}x{cols}x{element}: arranged"
+                    );
+                    let runs = canonical_runs(rows, cols, element, layout).unwrap();
+                    assert_eq!(
+                        runs.apply(&held, matrices).unwrap(),
+                        canonical(&held, &shape, element, layout).unwrap(),
+                        "{layout} {rows}x{cols}x{element}: canonical"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_key_names_the_checkpoint_the_type_the_layout_and_the_region() {
         let shard = tempfile::NamedTempFile::new().unwrap();
         let file = FileIdentity::of(shard.path()).unwrap();
         let key = WeightKey {
-            files: vec![file.clone()],
+            files: vec![file.clone(), file.clone()],
             dtype: DType::BF16,
             layout: Layout::new(Rows::Shuffled { gated: true }, Tiles::BlockMajorK),
             tensors: vec!["up".to_owned(), "gate".to_owned()],
-            start: 0,
-            shape: Shape::from((128, 1536, 2048)),
-            stride: None,
+            shape: Shape::from((2, 64, 64)),
+            regions: vec![
+                Region {
+                    tensor: "up".to_owned(),
+                    extents: vec![4, 32, 64],
+                    runs: vec![vec![(3, 1), (0, 1)], vec![(0, 32)], vec![(0, 64)]],
+                },
+                Region::whole("gate", &[2, 32, 64]),
+            ],
             provenance: None,
         };
 
         assert_eq!(
             key.to_string(),
             format!(
-                "{file}|bf16|up_gate_block_k|up+gate[0..{}][128, 1536, 2048]",
-                128 * 1536 * 2048
+                "{file}+{file}|bf16|up_gate_block_k|up+gate|up[4, 32, 64]{{3+1,0+1;0+32;0+64}}+\
+                 gate[2, 32, 64]{{0+2;0+32;0+64}}[2, 64, 64]"
             )
         );
 
-        // A strided region and a computed weight add their own fields, in this order.
-        let strided = WeightKey {
-            stride: Some(64),
+        // A computed weight adds its provenance last.
+        let computed = WeightKey {
             provenance: Some(Provenance::computed("nn::Linear", &[1, 2, 3])),
             ..key
         };
-        let text = strided.to_string();
-        let tail = text
-            .split("|stride_64|computed:nn::Linear:")
-            .nth(1)
-            .unwrap();
+        let text = computed.to_string();
+        let tail = text.split("|computed:nn::Linear:").nth(1).unwrap();
         assert_eq!(tail.len(), 64, "a SHA-256 digest in hexadecimal");
+    }
+
+    /// The elements `elements` of `tensor` of `extents`, as a read names them.
+    fn range(
+        tensor: &str,
+        extents: &[u64],
+        elements: Range<u64>,
+    ) -> (String, Vec<u64>, Range<u64>) {
+        (tensor.to_owned(), extents.to_vec(), elements)
+    }
+
+    #[test]
+    fn a_column_block_read_row_by_row_is_one_region() {
+        // Columns 4..8 of a [3, 8] tensor, one read a row, as a row-parallel shard reads them.
+        let rows = (0..3).map(|row| range("o", &[3, 8], row * 8 + 4..row * 8 + 8));
+        assert_eq!(
+            regions(rows),
+            vec![Region {
+                tensor: "o".to_owned(),
+                extents: vec![3, 8],
+                runs: vec![vec![(0, 3)], vec![(4, 4)]],
+            }]
+        );
+
+        // Rows 2..6 of a [8, 4] tensor read at once: one run of the split axis.
+        assert_eq!(
+            regions([range("q", &[8, 4], 8..24)]),
+            vec![Region {
+                tensor: "q".to_owned(),
+                extents: vec![8, 4],
+                runs: vec![vec![(2, 4)], vec![(0, 4)]],
+            }]
+        );
+    }
+
+    #[test]
+    fn a_range_that_cuts_rows_is_the_boxes_of_its_elements() {
+        // Elements 3..13 of a [4, 4] tensor: the end of row 0, rows 1 and 2, the start of row 3.
+        assert_eq!(
+            regions([range("t", &[4, 4], 3..13)]),
+            vec![
+                Region {
+                    tensor: "t".to_owned(),
+                    extents: vec![4, 4],
+                    runs: vec![vec![(0, 1)], vec![(3, 1)]],
+                },
+                Region {
+                    tensor: "t".to_owned(),
+                    extents: vec![4, 4],
+                    runs: vec![vec![(1, 2)], vec![(0, 4)]],
+                },
+                Region {
+                    tensor: "t".to_owned(),
+                    extents: vec![4, 4],
+                    runs: vec![vec![(3, 1)], vec![(0, 1)]],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn experts_in_another_order_are_runs_of_one_region_and_fused_tensors_their_own() {
+        // Experts 2, 0 and 1 of a [3, 2, 4] stack, then the whole of another tensor.
+        let stack = [2, 0, 1].map(|expert| range("w", &[3, 2, 4], expert * 8..expert * 8 + 8));
+        let read = stack.into_iter().chain([range("b", &[2, 4], 0..8)]);
+        assert_eq!(
+            regions(read),
+            vec![
+                Region {
+                    tensor: "w".to_owned(),
+                    extents: vec![3, 2, 4],
+                    runs: vec![vec![(2, 1), (0, 2)], vec![(0, 2)], vec![(0, 4)]],
+                },
+                Region::whole("b", &[2, 4]),
+            ]
+        );
+    }
+
+    /// Row-major bytes of `shape` elements of `element` bytes, every byte distinct where it can be.
+    fn plain(shape: &[usize], element: usize) -> Vec<u8> {
+        let count = shape.iter().product::<usize>() * element;
+        (0..count).map(|index| (index % 251) as u8 + 1).collect()
+    }
+
+    #[test]
+    fn every_layout_converts_back_to_its_row_major_form() {
+        let layouts = [
+            Layout::new(Rows::Shuffled { gated: true }, Tiles::RowMajor),
+            Layout::new(Rows::Shuffled { gated: false }, Tiles::RowMajor),
+            Layout::new(Rows::Stored, Tiles::BlockMajorK),
+            Layout::new(Rows::Shuffled { gated: true }, Tiles::BlockMajorK),
+            Layout::new(Rows::Shuffled { gated: false }, Tiles::BlockMajorK),
+            Layout::new(Rows::Stored, Tiles::Swizzled),
+        ];
+        for layout in layouts {
+            // A stack of two matrices whose rows and columns the layout's units divide, of two-
+            // byte elements.
+            let shape = [2, 64, 128];
+            let bytes = plain(&shape, 2);
+            let held = arrange(&bytes, &shape, 2, layout).unwrap();
+            assert_eq!(
+                canonical(&held, &shape, 2, layout).unwrap(),
+                bytes,
+                "{layout}"
+            );
+        }
+    }
+
+    #[test]
+    fn swizzled_scales_pad_with_zeros_and_drop_the_padding_back() {
+        // 130 rows of 6 one-byte scales: held as 256 rows of 8 columns.
+        let layout = Layout::new(Rows::Stored, Tiles::Swizzled);
+        let shape = [130, 6];
+        let bytes = plain(&shape, 1);
+        let held = arrange(&bytes, &shape, 1, layout).unwrap();
+        assert_eq!(held.len(), 256 * 8);
+
+        // Every byte the rows and columns hold lies once in the held form; the rest are zero.
+        assert_eq!(held.iter().filter(|byte| **byte != 0).count(), 130 * 6);
+        assert_eq!(canonical(&held, &shape, 1, layout).unwrap(), bytes);
+
+        // A held form of other extents is refused.
+        assert!(canonical(&held[..held.len() - 1], &shape, 1, layout).is_err());
     }
 
     /// A PCM sample converts to its nearest integer, ties to even, and clamps at both ends: a

@@ -1214,8 +1214,16 @@ fn load_rank(
     // meta load of the model states; a publication the GPU's quota still refuses asks for its
     // own room and is published again. A relaunch of a lost rank loads into the reservations the
     // Storage Server kept for it, which no serving epoch can give back (`division::load_room`).
-    let store =
-        Arc::new(WeightStore::new(Arc::clone(&client), device)?.with_room(Arc::clone(room)));
+    // The store converts weights between layouts on the rank's device with the built-in
+    // package's gather of runs, which a derivation from another epoch's copies may need.
+    let built = &model_runner.launch.engine_config;
+    let sources = crate::modules::sources(&built.builtins, built.package.as_ref(), None)
+        .context("reading the kernel sources of the weights' conversions")?;
+    let store = Arc::new(
+        WeightStore::new(Arc::clone(&client), device)?
+            .with_room(Arc::clone(room))
+            .with_kernel_sources(sources),
+    );
     let available = {
         let (quota, _) = client.usage(device)?;
         client.load_room(&quota, device.memory_info()?.free)?
@@ -1240,12 +1248,35 @@ fn load_rank(
             "the serving epoch made room for the weights the rank's load adds"
         );
     }
+    // The weights another epoch retains on this host's GPUs or on peer hosts (`weight_peers`)
+    // are derived on this rank's GPU from their copies, by the copy manifest, before the load
+    // maps them; the rest it reads.
+    let derived =
+        crate::memory::derive::derive(store.as_ref(), &loads, &model_runner.launch.weight_peers)
+            .context("deriving the rank's weights from another epoch's copies")?;
+    if derived.mapped + derived.derived > 0 {
+        tracing::info!(
+            rank = model_runner.rank(),
+            device = %device,
+            mapped = derived.mapped,
+            derived = derived.derived,
+            derived_bytes = derived.bytes,
+            loaded = derived.loaded,
+            "the rank's weights from another epoch's copies"
+        );
+    }
     let model = load_model_weights(
         &model_runner,
         store.as_ref(),
         &experts,
         (device, &kernels),
     )?;
+    tracing::info!(
+        rank = model_runner.rank(),
+        device = %device,
+        checkpoint_bytes = store.checkpoint_bytes(),
+        "the rank's load published the weights it read from the checkpoint"
+    );
     let weights = store.finish().context(
         "publishing the multiples of the allocation granularity of the epoch's packed weights",
     )?;

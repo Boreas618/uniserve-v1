@@ -124,6 +124,27 @@ message Metrics {
   // decisions that the interface refused since the previous `Metrics` (an
   // interval's count, as a scheduler's `schedule_refusals`).
   uint64 schedule_refusals = 10;
+  // Where each rank's weights came from, from its start on: what the daemon
+  // records as `evoserve_weights_checkpoint_bytes` and
+  // `evoserve_weights_derived_bytes`.
+  repeated WeightLoad weights = 11;
+}
+
+// What one rank's loads of its weights read and published since the rank
+// started: its start's load, and every redistribution of its experts.
+message WeightLoad {
+  // The rank's number in its epoch.
+  uint32 rank = 1;
+  // The rank's CUDA device.
+  uint32 device = 2;
+  // The bytes its loads read from the checkpoint and published.
+  uint64 checkpoint_bytes = 3;
+  // The bytes the Storage Server derived on its GPU from copies of weights
+  // the host's GPUs retain (`Request::Derive`), which no checkpoint read gave.
+  uint64 derived_bytes = 4;
+  // The weights its loads published from what they read: none for a load
+  // whose every weight was retained already or derived.
+  uint64 published = 5;
 }
 
 message QueueDepth {
