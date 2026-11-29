@@ -539,6 +539,7 @@ pub(crate) async fn adopt_handover_replicas(
                                 &processes,
                                 replica.next_engine,
                                 served.epoch,
+                                None,
                                 sink,
                                 Some(abandoned),
                             ) {
@@ -559,6 +560,7 @@ pub(crate) async fn adopt_handover_replicas(
                                 control: None,
                                 engine: replica.engine,
                                 next_engine: replica.next_engine,
+                                processes: replica.processes,
                                 served: replica.served,
                                 config: replica.config,
                                 paused: replica.paused,
@@ -709,6 +711,8 @@ struct ReplicaHandoff {
     control: Option<(usize, bool, Vec<u8>)>,
     engine: u64,
     next_engine: u64,
+    #[serde(default)]
+    processes: Vec<(String, u64)>,
     served: proto::config::EngineArgs,
     config: String,
     paused: bool,
@@ -1056,6 +1060,7 @@ fn hand_controls(
             control,
             engine: replica.engine,
             next_engine: replica.next_engine,
+            processes: replica.processes.clone(),
             served: replica.served.clone(),
             config,
             paused: replica.paused,
@@ -1692,6 +1697,36 @@ pub(crate) struct Adopted {
     client: Option<crate::engine::client::EngineClient>,
 }
 
+/// Resolves the `(host, engine)` process list to adopt across a daemon `exec`:
+/// - Uses the serialized `replica_processes` when present and consistent with `served`.
+/// - When resuming from an older daemon image (which did not serialize `processes`) or when a
+///   previous exec left a single-host member replica tagged with `leader_host`, derives the
+///   single host from `world_hosts(&served.engine_config)` so member-hosted replicas keep or
+///   recover their actual host identity without restarting.
+fn resolved_adopted_processes(
+    replica_processes: &[(String, u64)],
+    engine: u64,
+    served: &proto::config::EngineArgs,
+    leader_host: &str,
+) -> Vec<(String, u64)> {
+    if let Ok(world) = crate::engine::control::world_hosts(&served.engine_config)
+        && world.len() == 1
+    {
+        let placed = &world[0].host;
+        if replica_processes.is_empty()
+            || (replica_processes.len() == 1
+                && replica_processes[0].1 == engine
+                && replica_processes[0].0 != *placed)
+        {
+            return vec![(placed.clone(), engine)];
+        }
+    }
+    if !replica_processes.is_empty() {
+        return replica_processes.to_vec();
+    }
+    vec![(leader_host.to_owned(), engine)]
+}
+
 /// Adopts the engine of every replica the exec handed over (`replicas`, each with its engine's
 /// control connection), in handoff order. Each adoption waits for its engine to dial the request
 /// socket again and greet, so the replicas are adopted on threads of their own, at once.
@@ -1703,6 +1738,7 @@ async fn adopt_replicas(
 ) -> anyhow::Result<Vec<Adopted>> {
     let adopting = Arc::clone(control);
     let daemon_options = config.clone();
+    let leader_host = crate::config::leader_host(config);
     let reporting = recorder.clone();
     tokio::task::spawn_blocking(move || {
         std::thread::scope(|scope| {
@@ -1712,6 +1748,7 @@ async fn adopt_replicas(
                 .map(|(index, (replica, connection))| {
                     let adopting = &adopting;
                     let daemon_options = &daemon_options;
+                    let leader_host = &leader_host;
                     let reporting = &reporting;
                     scope.spawn(move || -> anyhow::Result<_> {
                         let options = replica_options(&replica.config, daemon_options)?;
@@ -1722,8 +1759,14 @@ async fn adopt_replicas(
                         let client = if replica.engine == 0 {
                             None
                         } else {
-                            Some(adopting.adopt(
+                            let processes = resolved_adopted_processes(
+                                &replica.processes,
                                 replica.engine,
+                                &served,
+                                leader_host,
+                            );
+                            Some(adopting.adopt_world(
+                                &processes,
                                 replica.next_engine,
                                 served.epoch,
                                 connection,
@@ -2146,5 +2189,32 @@ mod tests {
         let placed = crate::engine::control::world_hosts(&on_member.engine_config).unwrap();
         assert_eq!(placed.len(), 1);
         assert_eq!(placed[0].host, "10.0.0.2");
+    }
+
+    #[test]
+    fn adopted_processes_preserves_and_self_heals_member_hosted_replicas() {
+        let member_cfg = Config {
+            hosts: vec!["10.0.0.1".to_owned(), "10.0.0.2".to_owned()],
+            engine_host: Some("10.0.0.2".to_owned()),
+            ..Config::default()
+        };
+        let served =
+            proto::config::EngineArgs::new(crate::config::engine_config(&member_cfg).unwrap());
+
+        // Serialized member host is preserved.
+        assert_eq!(
+            resolved_adopted_processes(&[("10.0.0.2".to_owned(), 7)], 7, &served, "10.0.0.1"),
+            vec![("10.0.0.2".to_owned(), 7)]
+        );
+        // Older handoff without `processes` derives the member host from `served.engine_config`.
+        assert_eq!(
+            resolved_adopted_processes(&[], 7, &served, "10.0.0.1"),
+            vec![("10.0.0.2".to_owned(), 7)]
+        );
+        // A prior exec that mistagged a member-hosted replica as the leader self-heals.
+        assert_eq!(
+            resolved_adopted_processes(&[("10.0.0.1".to_owned(), 7)], 7, &served, "10.0.0.1"),
+            vec![("10.0.0.2".to_owned(), 7)]
+        );
     }
 }

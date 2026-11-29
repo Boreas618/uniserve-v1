@@ -724,14 +724,16 @@ impl EngineControl {
         }
     }
 
-    /// Adopts an already-running engine world across a planned leader handover: accepts the
-    /// scheduler engine (`processes[0]`) and every peer engine (`processes[1..]`), tagging each
-    /// with its recorded host identity.
+    /// Adopts an already-running engine world across a daemon exec or planned leader handover:
+    /// accepts the scheduler engine (`processes[0]`, optionally passing its handed-over `control`
+    /// connection) and every peer engine (`processes[1..]`), tagging each with its recorded host
+    /// identity.
     pub fn adopt_world(
         &self,
         processes: &[(String, u64)],
         next_engine: u64,
         epoch: u64,
+        control: Option<Connection>,
         stats: StatsSink,
         abandoned: Option<&Cancellation>,
     ) -> anyhow::Result<EngineClient> {
@@ -739,7 +741,7 @@ impl EngineControl {
             .split_first()
             .context("an adopted engine world names no process")?;
         let scheduler = self
-            .adopt(*head_engine, next_engine, epoch, None, stats, abandoned)?
+            .adopt(*head_engine, next_engine, epoch, control, stats, abandoned)?
             .on_host(head_host);
         if rest.is_empty() {
             return Ok(scheduler);
