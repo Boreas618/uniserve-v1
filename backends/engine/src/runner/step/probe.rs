@@ -30,6 +30,7 @@ use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Profiles;
 
 /// What profiling a candidate model's probe steps found ([`StepRunner::profile_shadow_model`]).
+#[derive(Clone)]
 pub(crate) struct ShadowProfile {
     /// Each probe bucket's launch table, which the candidate's graphs adopt.
     pub(crate) profiles: Profiles,

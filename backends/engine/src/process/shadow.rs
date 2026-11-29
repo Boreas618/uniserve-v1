@@ -95,12 +95,12 @@ use crate::package::PackageModel;
 use crate::process::binding::Target;
 use crate::process::generation::same_modules;
 use crate::process::ranks::{
-    Backing, Keys, Loaded, Meeting, ModelRunner, Resolve, load_model_weights, load_ranks,
-    open_shadow_ranks,
+    Backing, Keys, LeadGuard, Loaded, Meeting, ModelRunner, ProfileRole, ProfileShare, Resolve,
+    is_symmetric_tp, load_model_weights, load_ranks, open_shadow_ranks,
 };
 use crate::runner::Forward;
 use crate::runner::buckets::{Bucket, Buckets};
-use crate::runner::step::StepRunner;
+use crate::runner::step::{ShadowProfile, StepRunner};
 
 /// The launch generation the sandbox's ranks connect to the Storage Server under: one no engine
 /// launch takes (the daemon numbers those from one), so the sandbox's connections never stand
@@ -1375,6 +1375,9 @@ struct ShadowRank {
     keys: Keys,
     /// Whether the difference kernels of the layouts the probe steps write are loaded.
     differences: bool,
+    /// Whether this rank's worker-group communicator holds symmetric buffer support, checked before
+    /// adopting another symmetric TP rank's profile pass.
+    symmetric: bool,
     /// The baseline's outputs; `None` for a rank that computes no logits (a pipeline stage
     /// before the last, a dedicated expert rank).
     baseline: Option<SuiteOutputs>,
@@ -1718,6 +1721,185 @@ fn judge(
     }
 }
 
+/// Profile output published by rank 0 of a symmetric local TP group during [`Session::remodeled`]
+/// so peer ranks skip redundant meta-model loading and probe profiling.
+#[derive(Clone)]
+struct SharedShadowProfile {
+    symmetric: bool,
+    profile: ShadowProfile,
+    keys: Keys,
+}
+
+/// Combines per-rank preparation results in rank order, escalating to `poisoned: true` if any rank
+/// failed with a poisoned context even when an earlier rank failed cleanly.
+fn collect_rank_results<T>(
+    results: Vec<std::result::Result<T, Failure>>,
+) -> std::result::Result<Vec<T>, Failure> {
+    let mut values = Vec::with_capacity(results.len());
+    let mut first_failure: Option<Failure> = None;
+    for outcome in results {
+        match outcome {
+            Ok(value) => values.push(value),
+            Err(failure) => match &mut first_failure {
+                None => first_failure = Some(failure),
+                Some(existing) if !existing.poisoned && failure.poisoned => {
+                    *existing = failure;
+                }
+                Some(_) => {}
+            },
+        }
+    }
+    match first_failure {
+        Some(failure) => Err(failure),
+        None => Ok(values),
+    }
+}
+
+/// [`Session::remodeled`] on one rank.
+fn remodel_rank(
+    compiler: &crate::modules::kernels::Compiler,
+    buckets: &[Bucket],
+    rank: &ShadowRank,
+    generation: u64,
+    (sources, stated): (&Arc<ops::compute::Sources>, &GraphOptions),
+    profile_role: ProfileRole<SharedShadowProfile>,
+) -> std::result::Result<Candidate, Failure> {
+    let target = target(&rank.model_runner, stated);
+    let aimed = rank
+        .model_runner
+        .aimed(&target)
+        .map_err(|error| Failure::clean(format!("aiming the rank: {error:#}")))?;
+    let experts = aimed.experts();
+    let unserved =
+        Arc::new(crate::modules::kernels::generation(generation).with_sources(Arc::clone(sources)));
+
+    let adopted = match &profile_role {
+        ProfileRole::Follower(share) => {
+            let shared = share
+                .wait()
+                .map_err(|reason| Failure::clean(format!("rank 0 profile failed: {reason}")))?;
+            (shared.symmetric == rank.symmetric).then_some(shared)
+        }
+        ProfileRole::Lead(_) | ProfileRole::Solo => None,
+    };
+    let lead_guard = match profile_role {
+        ProfileRole::Lead(share) => Some(LeadGuard::new(share)),
+        ProfileRole::Follower(_) | ProfileRole::Solo => None,
+    };
+
+    let (profile, keys) = if let Some(shared) = adopted {
+        (shared.profile, shared.keys)
+    } else {
+        // The kernels the model's opening launches are keyed by the candidate's sources.
+        let profiled = (|| -> std::result::Result<(ShadowProfile, Keys), Failure> {
+            let opening = ops::Context::meta(None);
+            opening.set_kernels(Arc::clone(&unserved));
+            opening.record_launches();
+            let meta = {
+                let _guard = opening.enter();
+                aimed.load_text(&nn::MetaWeights::new(), &experts)
+            }
+            .map_err(|error| Failure::clean(format!("loading the candidate's model: {error:#}")))?;
+            let open_keys: Keys = opening
+                .take_launches()
+                .into_iter()
+                .map(|(operator, key, ..)| (operator, key))
+                .collect();
+
+            let profile = rank
+                .runner
+                .profile_shadow_model(&meta, &unserved, buckets)
+                .map_err(|error| Failure::clean(format!("profiling the candidate: {error}")))?;
+            let mut keys = profile.keys.clone();
+            keys.extend(open_keys);
+            Ok((profile, keys))
+        })();
+        match profiled {
+            Ok((profile, keys)) => {
+                if let Some(guard) = lead_guard {
+                    guard.complete(SharedShadowProfile {
+                        symmetric: rank.symmetric,
+                        profile: profile.clone(),
+                        keys: keys.clone(),
+                    });
+                }
+                (profile, keys)
+            }
+            Err(failure) => {
+                if let Some(guard) = lead_guard {
+                    guard.fail(failure.reason.clone());
+                }
+                return Err(failure);
+            }
+        }
+    };
+
+    let wanted = crate::modules::kernels::module_keys(&keys)
+        .map_err(|error| Failure::clean(format!("reading the candidate's keys: {error:#}")))?;
+    let missing: BTreeSet<compile::Key> = wanted
+        .iter()
+        .filter(|key| rank.kernels.module(key).is_none())
+        .cloned()
+        .collect();
+    let loaded = compile_and_load(compiler, rank.device, &missing)?;
+    // The candidate's model launches exactly what its opening and its profile reached: it holds
+    // no other module of the serving generation, so a commit leaves those to the release of
+    // unused modules.
+    let unreached: Vec<compile::Key> = rank
+        .kernels
+        .module_keys()
+        .filter(|key| !wanted.contains(*key))
+        .cloned()
+        .collect();
+    let kernels = Arc::new(
+        rank.kernels
+            .next(generation)
+            .with_sources(Arc::clone(sources))
+            .without_modules(&unreached)
+            .with_modules(loaded),
+    );
+
+    let model = load_model_weights(
+        &aimed,
+        rank.store.as_ref(),
+        &experts,
+        (rank.device, &kernels),
+    )
+    .map_err(|error| Failure::poisoned(format!("opening the candidate's model: {error:#}")))?;
+    rank.store.finish().map_err(|error| {
+        Failure::poisoned(format!("recording the candidate's own weights: {error}"))
+    })?;
+
+    let peak = (profile.peak as usize).max(1);
+    let (range, region) = match peak <= rank.region_bytes {
+        true => (None, None),
+        false => {
+            let bytes = (peak + REGION_HEADROOM).next_multiple_of(2 * 1024 * 1024);
+            let region = Storage::linear(rank.device, bytes).map_err(|error| {
+                Failure::poisoned(format!("allocating the candidate's region: {error}"))
+            })?;
+            (Some(region.lease()), Some((region, bytes)))
+        }
+    };
+    let runner = rank
+        .runner
+        .remodel_shadow(
+            &model,
+            Arc::clone(&kernels),
+            (range, profile.inputs.max(1024 * 1024)),
+            &profile.profiles,
+        )
+        .map_err(|error| Failure::poisoned(format!("opening the candidate's runner: {error}")))?;
+
+    let changed = changed_paths(&rank.keys, &keys);
+    Ok(Candidate {
+        kernels,
+        keys,
+        changed,
+        replacement: Some((model, *runner, region)),
+    })
+}
+
 /// A candidate of another model on a rank: its model, the runner over it, and the region the
 /// runner computes in when the rank's own is too small for it.
 type Replacement = (Arc<PackageModel>, StepRunner, Option<(Arc<Storage>, usize)>);
@@ -1744,6 +1926,7 @@ struct Staged {
 
 /// Why a request of the engine failed in the sandbox: `poisoned` when the sandbox's device
 /// context may be faulted, and the sandbox ends.
+#[derive(Debug)]
 struct Failure {
     reason: String,
     poisoned: bool,
@@ -2241,6 +2424,10 @@ impl Session {
                 .context("a shadow rank serves no device")?;
             let store = rank.store.context("a shadow rank holds no weight store")?;
             let Loaded::Text(text) = rank.loaded;
+            let symmetric = text
+                .group
+                .as_ref()
+                .is_some_and(|group| group.communicator().symmetric().is_some());
             let runner = text.runner.context("a shadow rank was not opened")?;
             let layout = Arc::clone(service::lock(&text.cache).layout());
             let tables = probe_tables(&layout, (plan.slots, plan.pages))?;
@@ -2261,6 +2448,7 @@ impl Session {
                 kernels: rank.kernels,
                 keys: rank.keys,
                 differences: false,
+                symmetric,
                 baseline: None,
             });
         }
@@ -2412,54 +2600,76 @@ impl Session {
         Ok((metrics, operator))
     }
 
-    /// The candidate of the serving modules with the kernel sources `sources`, on every rank:
-    /// the serving generation with the modules compiled from a changed source replaced by those
-    /// the candidate compiles them under, each loaded on the rank's device.
+    /// The candidate of the serving modules with the kernel sources `sources`, on every rank in
+    /// parallel: the serving generation with the modules compiled from a changed source replaced
+    /// by those the candidate compiles them under, each loaded on the rank's device.
     fn replaced(
-        &self,
+        &mut self,
         generation: u64,
         sources: &Arc<ops::compute::Sources>,
     ) -> std::result::Result<Vec<Candidate>, Failure> {
-        let mut candidates = Vec::with_capacity(self.ranks.len());
-        for rank in &self.ranks {
-            let serving = crate::modules::kernels::module_keys(&rank.keys)
-                .map_err(|error| Failure::clean(format!("reading the serving keys: {error:#}")))?;
-            let next = rank
-                .kernels
-                .next(generation)
-                .with_sources(Arc::clone(sources));
-            let replaced = next.replaced(&serving).map_err(|error| {
-                Failure::clean(format!("keying the candidate's modules: {error}"))
-            })?;
-            let missing: BTreeSet<compile::Key> = replaced
-                .values()
-                .filter(|key| rank.kernels.module(key).is_none())
-                .cloned()
+        let compiler = Arc::clone(&self.compiler);
+        let outcomes = std::thread::scope(|scope| {
+            let handles: Vec<_> = self
+                .ranks
+                .iter_mut()
+                .map(|rank| {
+                    let compiler = Arc::clone(&compiler);
+                    let sources = Arc::clone(sources);
+                    scope.spawn(move || -> std::result::Result<Candidate, Failure> {
+                        let serving =
+                            crate::modules::kernels::module_keys(&rank.keys).map_err(|error| {
+                                Failure::clean(format!("reading the serving keys: {error:#}"))
+                            })?;
+                        let next = rank.kernels.next(generation).with_sources(sources);
+                        let replaced = next.replaced(&serving).map_err(|error| {
+                            Failure::clean(format!("keying the candidate's modules: {error}"))
+                        })?;
+                        let missing: BTreeSet<compile::Key> = replaced
+                            .values()
+                            .filter(|key| rank.kernels.module(key).is_none())
+                            .cloned()
+                            .collect();
+                        let loaded = compile_and_load(&compiler, rank.device, &missing)?;
+                        // The serving modules a replaced key names are no launch's of the
+                        // candidate's: it holds them no more, so a commit leaves them to the
+                        // release of unused modules.
+                        let launched = super::generation::sourced_modules(&serving, &replaced);
+                        let superseded: Vec<&compile::Key> =
+                            serving.difference(&launched).collect();
+                        Ok(Candidate {
+                            kernels: Arc::new(
+                                next.without_modules(superseded.iter().copied())
+                                    .with_modules(loaded),
+                            ),
+                            keys: relabeled(&rank.keys, &replaced),
+                            changed: replaced_paths(&rank.keys, &replaced),
+                            replacement: None,
+                        })
+                    })
+                })
                 .collect();
-            let loaded = self.compile_and_load(rank.device, &missing)?;
-            // The serving modules a replaced key names are no launch's of the candidate's: it
-            // holds them no more, so a commit leaves them to the release of unused modules.
-            let launched = super::generation::sourced_modules(&serving, &replaced);
-            let superseded: Vec<&compile::Key> = serving.difference(&launched).collect();
-            candidates.push(Candidate {
-                kernels: Arc::new(
-                    next.without_modules(superseded.iter().copied())
-                        .with_modules(loaded),
-                ),
-                keys: relabeled(&rank.keys, &replaced),
-                changed: replaced_paths(&rank.keys, &replaced),
-                replacement: None,
-            });
-        }
-        Ok(candidates)
+            handles
+                .into_iter()
+                .enumerate()
+                .map(|(index, handle)| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(Failure::poisoned(format!(
+                            "replacing kernels on shadow rank {index} panicked"
+                        )))
+                    })
+                })
+                .collect()
+        });
+        collect_rank_results(outcomes)
     }
 
-    /// The candidate of other modules `stated` with the kernel sources `sources`, on every rank:
-    /// its model profiled over the probe steps, its modules loaded, its model opened over the
-    /// serving weights the rank maps, and its runner over the rank's slot state, cache and
-    /// communicators.
+    /// The candidate of other modules `stated` with the kernel sources `sources`, on every rank
+    /// in parallel: for symmetric local TP groups, rank 0 profiles once and shares the probe
+    /// profile with peer ranks, while compilation (single-flight deduplicated), CUDA loading,
+    /// weight mapping, and runner construction run concurrently across all devices.
     fn remodeled(
-        &self,
+        &mut self,
         generation: u64,
         (sources, stated): (&Arc<ops::compute::Sources>, &GraphOptions),
     ) -> std::result::Result<Vec<Candidate>, Failure> {
@@ -2469,133 +2679,54 @@ impl Session {
                 rank.store.release_tables();
             }
         };
-        let mut candidates = Vec::with_capacity(self.ranks.len());
-        for rank in &self.ranks {
-            let prepared = self.remodel_rank(rank, generation, (sources, stated));
-            match prepared {
-                Ok(candidate) => candidates.push(candidate),
-                Err(failure) => {
-                    given_back(&self.ranks);
-                    return Err(failure);
-                }
+        let symmetric_tp = is_symmetric_tp(self.ranks.iter().map(|rank| &rank.model_runner));
+        let shared_profile = symmetric_tp.then(|| Arc::new(ProfileShare::new()));
+        let compiler = Arc::clone(&self.compiler);
+        let buckets = &self.plan.buckets;
+
+        let outcomes = std::thread::scope(|scope| {
+            let handles: Vec<_> = self
+                .ranks
+                .iter_mut()
+                .enumerate()
+                .map(|(index, rank)| {
+                    let compiler = Arc::clone(&compiler);
+                    let role = match &shared_profile {
+                        Some(share) if index == 0 => ProfileRole::Lead(Arc::clone(share)),
+                        Some(share) => ProfileRole::Follower(Arc::clone(share)),
+                        None => ProfileRole::Solo,
+                    };
+                    scope.spawn(move || {
+                        remodel_rank(
+                            &compiler,
+                            buckets,
+                            rank,
+                            generation,
+                            (sources, stated),
+                            role,
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .enumerate()
+                .map(|(index, handle)| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(Failure::poisoned(format!(
+                            "remodeling shadow rank {index} panicked"
+                        )))
+                    })
+                })
+                .collect()
+        });
+        match collect_rank_results(outcomes) {
+            Ok(candidates) => Ok(candidates),
+            Err(failure) => {
+                given_back(&self.ranks);
+                Err(failure)
             }
         }
-        Ok(candidates)
-    }
-
-    /// [`Session::remodeled`] on one rank.
-    fn remodel_rank(
-        &self,
-        rank: &ShadowRank,
-        generation: u64,
-        (sources, stated): (&Arc<ops::compute::Sources>, &GraphOptions),
-    ) -> std::result::Result<Candidate, Failure> {
-        let target = target(&rank.model_runner, stated);
-        let aimed = rank
-            .model_runner
-            .aimed(&target)
-            .map_err(|error| Failure::clean(format!("aiming the rank: {error:#}")))?;
-        let experts = aimed.experts();
-        let unserved = Arc::new(
-            crate::modules::kernels::generation(generation).with_sources(Arc::clone(sources)),
-        );
-
-        // The kernels the model's opening launches are keyed by the candidate's sources.
-        let opening = ops::Context::meta(None);
-        opening.set_kernels(Arc::clone(&unserved));
-        opening.record_launches();
-        let meta = {
-            let _guard = opening.enter();
-            aimed.load_text(&nn::MetaWeights::new(), &experts)
-        }
-        .map_err(|error| Failure::clean(format!("loading the candidate's model: {error:#}")))?;
-        let open_keys: Keys = opening
-            .take_launches()
-            .into_iter()
-            .map(|(operator, key, ..)| (operator, key))
-            .collect();
-
-        let profile = rank
-            .runner
-            .profile_shadow_model(&meta, &unserved, &self.plan.buckets)
-            .map_err(|error| Failure::clean(format!("profiling the candidate: {error}")))?;
-        let mut keys = profile.keys.clone();
-        keys.extend(open_keys);
-        let wanted = crate::modules::kernels::module_keys(&keys)
-            .map_err(|error| Failure::clean(format!("reading the candidate's keys: {error:#}")))?;
-        let missing: BTreeSet<compile::Key> = wanted
-            .iter()
-            .filter(|key| rank.kernels.module(key).is_none())
-            .cloned()
-            .collect();
-        let loaded = self.compile_and_load(rank.device, &missing)?;
-        // The candidate's model launches exactly what its opening and its profile reached: it
-        // holds no other module of the serving generation, so a commit leaves those to the
-        // release of unused modules.
-        let unreached: Vec<compile::Key> = rank
-            .kernels
-            .module_keys()
-            .filter(|key| !wanted.contains(*key))
-            .cloned()
-            .collect();
-        let kernels = Arc::new(
-            rank.kernels
-                .next(generation)
-                .with_sources(Arc::clone(sources))
-                .without_modules(&unreached)
-                .with_modules(loaded),
-        );
-
-        let model = load_model_weights(
-            &aimed,
-            rank.store.as_ref(),
-            &experts,
-            (rank.device, &kernels),
-        )
-        .map_err(|error| Failure::poisoned(format!("opening the candidate's model: {error:#}")))?;
-        rank.store.finish().map_err(|error| {
-            Failure::poisoned(format!("recording the candidate's own weights: {error}"))
-        })?;
-
-        let peak = (profile.peak as usize).max(1);
-        let (range, region) = match peak <= rank.region_bytes {
-            true => (None, None),
-            false => {
-                let bytes = (peak + REGION_HEADROOM).next_multiple_of(2 * 1024 * 1024);
-                let region = Storage::linear(rank.device, bytes).map_err(|error| {
-                    Failure::poisoned(format!("allocating the candidate's region: {error}"))
-                })?;
-                (Some(region.lease()), Some((region, bytes)))
-            }
-        };
-        let runner = rank
-            .runner
-            .remodel_shadow(
-                &model,
-                Arc::clone(&kernels),
-                (range, profile.inputs.max(1024 * 1024)),
-                &profile.profiles,
-            )
-            .map_err(|error| {
-                Failure::poisoned(format!("opening the candidate's runner: {error}"))
-            })?;
-
-        let changed = changed_paths(&rank.keys, &keys);
-        Ok(Candidate {
-            kernels,
-            keys,
-            changed,
-            replacement: Some((model, *runner, region)),
-        })
-    }
-
-    /// Compiles `missing` through the compile cache and loads them on `device`.
-    fn compile_and_load(
-        &self,
-        device: DeviceId,
-        missing: &BTreeSet<compile::Key>,
-    ) -> std::result::Result<Vec<(compile::Key, Arc<ops::Image>)>, Failure> {
-        compile_and_load(&self.compiler, device, missing)
     }
 
     /// Compares every call of a function `staged` changes, computed by both sides on the same
@@ -2625,42 +2756,61 @@ impl Session {
             ..OperatorCheck::default()
         };
 
-        // The difference kernels of the layouts the probe steps write are loaded once.
+        // The difference kernels of the layouts the probe steps write are loaded once across all
+        // ranks in parallel.
         let compiler = Arc::clone(&self.compiler);
-        for rank in &mut self.ranks {
-            if rank.differences {
-                continue;
-            }
-            let loaded = (|| -> std::result::Result<(), Failure> {
-                let layouts = Forward::graphs(&rank.runner).written_layouts();
-                let keys: Keys = ops::comparison::profile_difference(
-                    Arc::clone(&rank.kernels),
-                    rank.model.packages(),
-                    &layouts,
-                )
-                .into_iter()
+        let load_outcomes = std::thread::scope(|scope| {
+            let handles: Vec<_> = self
+                .ranks
+                .iter_mut()
+                .map(|rank| {
+                    let compiler = Arc::clone(&compiler);
+                    scope.spawn(move || -> std::result::Result<(), Failure> {
+                        if rank.differences {
+                            return Ok(());
+                        }
+                        let layouts = Forward::graphs(&rank.runner).written_layouts();
+                        let keys: Keys = ops::comparison::profile_difference(
+                            Arc::clone(&rank.kernels),
+                            rank.model.packages(),
+                            &layouts,
+                        )
+                        .into_iter()
+                        .collect();
+                        let wanted = crate::modules::kernels::module_keys(&keys)
+                            .map_err(|error| Failure::clean(format!("{error:#}")))?;
+                        let missing: BTreeSet<compile::Key> = wanted
+                            .into_iter()
+                            .filter(|key| rank.kernels.module(key).is_none())
+                            .collect();
+                        if !missing.is_empty() {
+                            let loaded = compile_and_load(&compiler, rank.device, &missing)?;
+                            rank.kernels = Arc::new(
+                                rank.kernels
+                                    .next(rank.kernels.number())
+                                    .with_modules(loaded),
+                            );
+                        }
+                        rank.differences = true;
+                        Ok(())
+                    })
+                })
                 .collect();
-                let wanted = crate::modules::kernels::module_keys(&keys)
-                    .map_err(|error| Failure::clean(format!("{error:#}")))?;
-                let missing: BTreeSet<compile::Key> = wanted
-                    .into_iter()
-                    .filter(|key| rank.kernels.module(key).is_none())
-                    .collect();
-                if !missing.is_empty() {
-                    let loaded = compile_and_load(&compiler, rank.device, &missing)?;
-                    rank.kernels = Arc::new(
-                        rank.kernels
-                            .next(rank.kernels.number())
-                            .with_modules(loaded),
-                    );
-                }
-                Ok(())
-            })();
-            if let Err(failure) = loaded {
-                check.refused = Some(failure.reason);
-                return Some(check);
-            }
-            rank.differences = true;
+            handles
+                .into_iter()
+                .enumerate()
+                .map(|(index, handle)| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(Failure::poisoned(format!(
+                            "loading difference kernels on shadow rank {index} panicked"
+                        )))
+                    })
+                })
+                .collect()
+        });
+        if let Err(failure) = collect_rank_results(load_outcomes) {
+            check.refused = Some(failure.reason);
+            return Some(check);
         }
 
         let plan = &self.plan;
@@ -5148,5 +5298,57 @@ mod tests {
         drop(sandbox);
 
         assert_eq!(sandbox_side.join().unwrap(), vec![(3, 2)]);
+    }
+
+    #[test]
+    fn profile_share_broadcasts_to_followers_and_wakes_on_early_lead_drop() {
+        let share = Arc::new(ProfileShare::<String>::new());
+        let followers: Vec<_> = (0..3)
+            .map(|_| {
+                let share = Arc::clone(&share);
+                std::thread::spawn(move || share.wait())
+            })
+            .collect();
+        let guard = LeadGuard::new(Arc::clone(&share));
+        guard.complete("shared-profile".to_owned());
+        for handle in followers {
+            assert_eq!(handle.join().unwrap().as_deref(), Ok("shared-profile"));
+        }
+
+        // Dropping LeadGuard without calling complete must wake waiting followers with an error.
+        let aborted = Arc::new(ProfileShare::<String>::new());
+        let waiting = {
+            let aborted = Arc::clone(&aborted);
+            std::thread::spawn(move || aborted.wait())
+        };
+        let guard = LeadGuard::new(Arc::clone(&aborted));
+        drop(guard);
+        assert!(waiting.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn collect_rank_results_preserves_order_and_escalates_poisoned_failures() {
+        let ok = collect_rank_results(vec![Ok(10_u32), Ok(20), Ok(30)]).unwrap();
+        assert_eq!(ok, vec![10, 20, 30]);
+
+        let clean = collect_rank_results::<u32>(vec![
+            Ok(1),
+            Err(Failure::clean("rank 1 clean")),
+            Err(Failure::clean("rank 2 clean")),
+        ])
+        .unwrap_err();
+        assert!(!clean.poisoned);
+        assert_eq!(clean.reason, "rank 1 clean");
+
+        // A poisoned failure on a later rank must override an earlier clean failure so the sandbox
+        // exits rather than continuing with a faulted device context.
+        let poisoned = collect_rank_results::<u32>(vec![
+            Err(Failure::clean("rank 0 clean")),
+            Err(Failure::poisoned("rank 1 poisoned")),
+            Ok(2),
+        ])
+        .unwrap_err();
+        assert!(poisoned.poisoned);
+        assert_eq!(poisoned.reason, "rank 1 poisoned");
     }
 }
