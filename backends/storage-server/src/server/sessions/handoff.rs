@@ -34,6 +34,23 @@ pub(super) struct Rank {
     pub(super) layout: Option<UnitLayout>,
 }
 
+impl Rank {
+    /// The one field a rank's units of an arena region hold, which its pages lie in.
+    pub(super) fn sole_field(&self) -> Result<&str, String> {
+        let mut fields = self.runs.iter().map(|run| run.field.as_str());
+        let first = fields
+            .next()
+            .ok_or("a rank of the handoff placed no unit of its region")?;
+        if fields.any(|field| field != first) {
+            return Err(format!(
+                "a rank holds its units in fields {first} and others with no layout of its pages: a \
+                 page's bytes name no one of them"
+            ));
+        }
+        Ok(first)
+    }
+}
+
 /// One page a handoff copies: its class and the units its block takes on each side, in page
 /// order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,6 +116,29 @@ impl<'a> RunIndex<'a> {
         let pos = runs.partition_point(|run| run.first <= unit);
         let run = runs.get(pos.checked_sub(1)?)?;
         (unit < run.first + run.count).then_some(*run)
+    }
+
+    /// Where byte `byte` of a rank's part of a region lies in `field`: the storage and the byte's
+    /// offset in it, and the bytes left of its run from there, which lie one after another in
+    /// that storage (consecutive units of a run are consecutive bytes of its storage).
+    pub(super) fn byte_at(&self, field: &str, byte: u64) -> Result<((Region, u64), u64), String> {
+        let unit_bytes = self
+            .unit_bytes(field)
+            .filter(|bytes| *bytes > 0)
+            .ok_or_else(|| format!("no run of the rank holds {field}"))?;
+        let unit = u32::try_from(byte / unit_bytes)
+            .map_err(|_| format!("byte {byte} lies past every unit of the rank"))?;
+        let run = self
+            .find(field, unit)
+            .ok_or_else(|| format!("unit {unit}'s {field} lies in no run of its rank"))?;
+        let within = byte % unit_bytes;
+        let storage = Region::Tensor {
+            key: run.key,
+            at: Some(run.location),
+        };
+        let offset = run.offset + u64::from(unit - run.first) * run.bytes + within;
+        let left = u64::from(run.first + run.count - unit) * run.bytes - within;
+        Ok(((storage, offset), left))
     }
 }
 
