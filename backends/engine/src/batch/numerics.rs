@@ -93,11 +93,7 @@ mod tests {
     use super::*;
 
     fn build(toolchain: &str) -> Build {
-        Build {
-            toolchain: toolchain.to_owned(),
-            target: "sm_100a".to_owned(),
-            device: "NVIDIA GB200".to_owned(),
-        }
+        Build::new(toolchain, "sm_100a", "NVIDIA GB200")
     }
 
     fn sources(file: &str, digest: &str) -> Kernels {

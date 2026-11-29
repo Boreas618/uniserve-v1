@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::child::{Child, Sink};
-use crate::key::hex;
+use crate::key::{Toolchains, hex};
 use crate::source::Kind;
 use crate::{Error, Result};
 
@@ -293,12 +293,16 @@ pub struct Cudnn {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Kernels {
-    /// The SHA-256 of the library's files, in hex: what a source imports and includes, and so
-    /// part of every key.
+    /// The SHA-256 of every file in the library (Python modules and C ABI headers), in hex: used
+    /// for native CUDA and CuTe DSL compilations.
     pub digest: String,
     /// The directory of the C headers the library ships, the include directory of every native
     /// compilation.
     pub include: PathBuf,
+    /// The SHA-256 of the library's non-header Python files, in hex: used for Triton
+    /// compilations, which never read C ABI headers. Falls back to [`Self::digest`] when empty.
+    #[serde(default)]
+    pub python_digest: String,
 }
 
 /// The toolchain description `evoserve-compile toolchain --json` prints
@@ -310,7 +314,11 @@ pub struct Toolchain {
     pub interpreter: PathBuf,
     /// The SHA-256 of the compile driver's files, in hex.
     pub driver: String,
-    /// The kernel sources' shared library: its digest and its include directory.
+    /// Per-compiler-kind digests of the compile driver's relevant files, keyed by [`Kind::name`]
+    /// (`triton`, `cute_dsl`, `cuda`).
+    #[serde(default)]
+    pub drivers: BTreeMap<String, String>,
+    /// The kernel sources' shared library: its digests and its include directory.
     pub kernels: Entry<Kernels>,
     /// Every installed distribution by its normalized name, with its version.
     pub distributions: BTreeMap<String, String>,
@@ -320,32 +328,41 @@ pub struct Toolchain {
     pub cudnn: Entry<Cudnn>,
     pub host_compiler: Entry<PathBuf>,
     /// The SHA-256 of what the environment installs beyond the distributions' names and
-    /// versions: every distribution's record of its files and every `.pth` file of its site
-    /// directories (`evoserve_compile.toolchain.installed`).
+    /// versions: every distribution's normalized record of its files and every normalized `.pth`
+    /// file of its site directories (`evoserve_compile.toolchain.installed`).
     #[serde(default)]
     pub installed: String,
-    /// The digest of everything above, which every key carries ([`Toolchain::identity`]);
-    /// computed when the description is read, never printed by the environment.
+    /// The combined and per-kind identities computed when the description is read, never printed
+    /// by the environment.
     #[serde(default, skip_serializing)]
-    identity: String,
+    identities: Toolchains,
 }
 
 impl Toolchain {
     /// Parses a JSON toolchain description printed by the compile environment and computes its
-    /// [`Self::identity`].
+    /// combined and per-kind identities ([`Self::identities`]).
     fn from_json(bytes: &[u8]) -> std::result::Result<Self, serde_json::Error> {
         let mut toolchain: Self = serde_json::from_slice(bytes)?;
-        toolchain.identity = toolchain.digest();
+        toolchain.identities = toolchain.compute_identities();
         Ok(toolchain)
     }
 
-    /// What every module compiled through this environment is compiled by, as one digest: the
-    /// compile driver, the kernel sources' shared library, the version of every compiler and
-    /// library the environment describes, its distributions, and what it installs. A build
-    /// module may use any of them (a CuTe DSL kernel linked by nvcc, FlashInfer's sources), so a
-    /// change of any is another key.
+    /// What every module compiled through this environment is compiled by, as one combined digest
+    /// covering every compiler, driver, shared library, and installed distribution.
     pub fn identity(&self) -> &str {
-        &self.identity
+        &self.identities.all
+    }
+
+    /// The scoped toolchain identity for compilations of `kind`: covers only the compile driver
+    /// files, shared kernel library subset, and compiler versions that can affect a module of
+    /// `kind`, together with the environment's installed distributions.
+    pub fn identity_for(&self, kind: Kind) -> &str {
+        self.identities.for_kind(kind)
+    }
+
+    /// Both the combined identity and the per-compiler-kind identities of this environment.
+    pub fn identities(&self) -> &Toolchains {
+        &self.identities
     }
 
     /// Whether the environment holds the compiler of `kind`.
@@ -365,35 +382,82 @@ impl Toolchain {
         }
     }
 
-    fn digest(&self) -> String {
-        let mut described = self.clone();
-        described.identity = String::new();
+    fn compute_identities(&self) -> Toolchains {
+        let driver_for = |kind: Kind| -> &str {
+            self.drivers
+                .get(kind.name())
+                .map_or(self.driver.as_str(), String::as_str)
+        };
+        let kernels_all = match &self.kernels {
+            Entry::Available(kernels) => kernels.digest.as_str(),
+            Entry::Missing(_) => "none",
+        };
+        let kernels_python = match &self.kernels {
+            Entry::Available(kernels) if !kernels.python_digest.is_empty() => {
+                kernels.python_digest.as_str()
+            }
+            Entry::Available(kernels) => kernels.digest.as_str(),
+            Entry::Missing(_) => "none",
+        };
+        let cuda_ver = match &self.cuda {
+            Entry::Available(cuda) => cuda.version.as_str(),
+            Entry::Missing(_) => "none",
+        };
+        let cudnn_ver = match &self.cudnn {
+            Entry::Available(cudnn) => cudnn.version.as_str(),
+            Entry::Missing(_) => "none",
+        };
+
         // The interpreter's and the libraries' paths are where this host installed them, which
-        // the versions and digests already name; a key is the same on every host that holds the
-        // same toolchain.
-        described.interpreter = PathBuf::new();
-        let text = format!(
+        // the versions and digests already name; a key is the same on every host and sysroot path
+        // that holds the same toolchain.
+        let all_text = format!(
             "driver {}; kernels {}; triton {}; cute_dsl {}; cuda {}; cudnn {}; distributions {:?}; \
              installed {}",
-            described.driver,
-            match &described.kernels {
-                Entry::Available(kernels) => kernels.digest.as_str(),
-                Entry::Missing(_) => "none",
-            },
-            version(&described.triton),
-            version(&described.cute_dsl),
-            match &described.cuda {
-                Entry::Available(cuda) => cuda.version.as_str(),
-                Entry::Missing(_) => "none",
-            },
-            match &described.cudnn {
-                Entry::Available(cudnn) => cudnn.version.as_str(),
-                Entry::Missing(_) => "none",
-            },
-            described.distributions,
-            described.installed,
+            self.driver,
+            kernels_all,
+            version(&self.triton),
+            version(&self.cute_dsl),
+            cuda_ver,
+            cudnn_ver,
+            self.distributions,
+            self.installed,
         );
-        hex(&Sha256::digest(text.as_bytes()))
+        let triton_text = format!(
+            "kind triton; driver {}; kernels {}; triton {}; distributions {:?}; installed {}",
+            driver_for(Kind::Triton),
+            kernels_python,
+            version(&self.triton),
+            self.distributions,
+            self.installed,
+        );
+        let cute_dsl_text = format!(
+            "kind cute_dsl; driver {}; kernels {}; cute_dsl {}; cuda {}; cudnn {}; distributions {:?}; \
+             installed {}",
+            driver_for(Kind::CuteDsl),
+            kernels_all,
+            version(&self.cute_dsl),
+            cuda_ver,
+            cudnn_ver,
+            self.distributions,
+            self.installed,
+        );
+        let cuda_text = format!(
+            "kind cuda; driver {}; kernels {}; cuda {}; cudnn {}; distributions {:?}; installed {}",
+            driver_for(Kind::Nvcc),
+            kernels_all,
+            cuda_ver,
+            cudnn_ver,
+            self.distributions,
+            self.installed,
+        );
+
+        Toolchains {
+            all: hex(&Sha256::digest(all_text.as_bytes())),
+            triton: Some(hex(&Sha256::digest(triton_text.as_bytes()))),
+            cute_dsl: Some(hex(&Sha256::digest(cute_dsl_text.as_bytes()))),
+            cuda: Some(hex(&Sha256::digest(cuda_text.as_bytes()))),
+        }
     }
 }
 
@@ -402,5 +466,115 @@ fn version(entry: &Entry<String>) -> &str {
     match entry {
         Entry::Available(version) => version,
         Entry::Missing(_) => "none",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_toolchain_json(
+        cuda_driver: &str,
+        triton_driver: &str,
+        kernels_all: &str,
+        kernels_python: &str,
+        cuda_version: &str,
+    ) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "interpreter": "/env/bin/python",
+            "driver": format!("all-{cuda_driver}-{triton_driver}"),
+            "drivers": {
+                "triton": triton_driver,
+                "cute_dsl": format!("cute-{cuda_driver}"),
+                "cuda": cuda_driver,
+            },
+            "kernels": {
+                "available": {
+                    "digest": kernels_all,
+                    "python_digest": kernels_python,
+                    "include": "/env/include",
+                }
+            },
+            "distributions": {"triton": "3.7.1"},
+            "triton": {"available": "3.7.1"},
+            "cute_dsl": {"available": "4.8.0"},
+            "cuda": {
+                "available": {
+                    "version": cuda_version,
+                    "root": "/cuda",
+                    "nvcc": "/cuda/bin/nvcc",
+                    "include": "/cuda/include",
+                    "lib": "/cuda/lib",
+                    "stubs": "/cuda/lib/stubs",
+                }
+            },
+            "cudnn": {
+                "available": {
+                    "version": "9.20.0",
+                    "include": "/cudnn/include",
+                    "lib": "/cudnn/lib",
+                }
+            },
+            "host_compiler": {"available": "/usr/bin/c++"},
+            "installed": "same-installed",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn per_kind_identities_isolate_cuda_changes_from_triton_and_vice_versa() {
+        let base = Toolchain::from_json(&sample_toolchain_json(
+            "cuda-v1",
+            "triton-v1",
+            "kern-all-v1",
+            "kern-py-v1",
+            "13.0.48",
+        ))
+        .unwrap();
+        let cuda_changed = Toolchain::from_json(&sample_toolchain_json(
+            "cuda-v2",
+            "triton-v1",
+            "kern-all-v2",
+            "kern-py-v1",
+            "13.0.88",
+        ))
+        .unwrap();
+        let triton_changed = Toolchain::from_json(&sample_toolchain_json(
+            "cuda-v1",
+            "triton-v2",
+            "kern-all-v1",
+            "kern-py-v1",
+            "13.0.48",
+        ))
+        .unwrap();
+
+        assert_eq!(
+            base.identity_for(Kind::Triton),
+            cuda_changed.identity_for(Kind::Triton),
+            "CUDA driver, C header, and nvcc changes must not alter Triton identity"
+        );
+        assert_ne!(
+            base.identity_for(Kind::Nvcc),
+            cuda_changed.identity_for(Kind::Nvcc)
+        );
+        assert_ne!(
+            base.identity_for(Kind::CuteDsl),
+            cuda_changed.identity_for(Kind::CuteDsl)
+        );
+
+        assert_eq!(
+            base.identity_for(Kind::Nvcc),
+            triton_changed.identity_for(Kind::Nvcc),
+            "Triton driver changes must not alter CUDA identity"
+        );
+        assert_eq!(
+            base.identity_for(Kind::CuteDsl),
+            triton_changed.identity_for(Kind::CuteDsl),
+            "Triton driver changes must not alter CuTe DSL identity"
+        );
+        assert_ne!(
+            base.identity_for(Kind::Triton),
+            triton_changed.identity_for(Kind::Triton)
+        );
     }
 }

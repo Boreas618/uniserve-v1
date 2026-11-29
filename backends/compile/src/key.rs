@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::source::{File, Kind, Source, Value};
@@ -18,18 +18,108 @@ use crate::{Error, Result};
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Key(String);
 
+/// The toolchain identities of a compile environment: the combined identity for the environment
+/// as a whole ([`Self::all`]) plus optional per-compiler-kind identities so editing one compiler
+/// driver or header set does not invalidate modules compiled by unrelated toolchains.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Toolchains {
+    /// Combined environment identity covering every compiler and shared library.
+    pub all: String,
+    /// Scoped identity for [`Kind::Triton`] compilations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triton: Option<String>,
+    /// Scoped identity for [`Kind::CuteDsl`] compilations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cute_dsl: Option<String>,
+    /// Scoped identity for [`Kind::Nvcc`] compilations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda: Option<String>,
+}
+
+impl Toolchains {
+    /// One uniform identity used for every compiler kind.
+    pub fn uniform(identity: impl Into<String>) -> Self {
+        Self {
+            all: identity.into(),
+            triton: None,
+            cute_dsl: None,
+            cuda: None,
+        }
+    }
+
+    /// The identity that keys modules of `kind`: the kind's scoped identity when present, else
+    /// [`Self::all`].
+    pub fn for_kind(&self, kind: Kind) -> &str {
+        let scoped = match kind {
+            Kind::Triton => self.triton.as_deref(),
+            Kind::CuteDsl => self.cute_dsl.as_deref(),
+            Kind::Nvcc => self.cuda.as_deref(),
+        };
+        scoped.unwrap_or(&self.all)
+    }
+}
+
 /// What a module is compiled for beside its source and constants: the toolchain's identity and the
 /// GPU.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Build {
-    /// The compile environment's identity: the digest of its toolchain description
-    /// ([`crate::Toolchain::identity`]), which names every compiler version, the compile driver
-    /// and the libraries a source imports.
+    /// The compile environment's combined identity ([`crate::Toolchain::identity`]), naming every
+    /// compiler version, compile driver, and shared library of the environment.
     pub toolchain: String,
     /// The target the module is compiled for, such as `sm_100a`.
     pub target: String,
     /// The device's model as its driver names it, such as `NVIDIA GB200`.
     pub device: String,
+    /// Optional per-kind identities scoped to each compiler ([`Kind`]).
+    triton: Option<String>,
+    cute_dsl: Option<String>,
+    cuda: Option<String>,
+}
+
+impl Build {
+    /// A build with one uniform toolchain identity across all compiler kinds.
+    pub fn new(
+        toolchain: impl Into<String>,
+        target: impl Into<String>,
+        device: impl Into<String>,
+    ) -> Self {
+        Self {
+            toolchain: toolchain.into(),
+            target: target.into(),
+            device: device.into(),
+            triton: None,
+            cute_dsl: None,
+            cuda: None,
+        }
+    }
+
+    /// A build carrying both the combined identity and any per-kind scoped identities from
+    /// `toolchains`.
+    pub fn from_toolchains(
+        toolchains: Toolchains,
+        target: impl Into<String>,
+        device: impl Into<String>,
+    ) -> Self {
+        Self {
+            toolchain: toolchains.all,
+            target: target.into(),
+            device: device.into(),
+            triton: toolchains.triton,
+            cute_dsl: toolchains.cute_dsl,
+            cuda: toolchains.cuda,
+        }
+    }
+
+    /// The toolchain identity that keys modules of `kind`: the kind's scoped identity when set,
+    /// else [`Self::toolchain`].
+    pub fn toolchain_for(&self, kind: Kind) -> &str {
+        let scoped = match kind {
+            Kind::Triton => self.triton.as_deref(),
+            Kind::CuteDsl => self.cute_dsl.as_deref(),
+            Kind::Nvcc => self.cuda.as_deref(),
+        };
+        scoped.unwrap_or(&self.toolchain)
+    }
 }
 
 /// The canonical record a key digests: every input in a fixed order.
@@ -106,7 +196,7 @@ impl Key {
             kernel,
             files,
             constants: named,
-            toolchain: &build.toolchain,
+            toolchain: build.toolchain_for(kind),
             target: &build.target,
             device: &build.device,
         };
@@ -182,11 +272,7 @@ mod tests {
     };
 
     fn build() -> Build {
-        Build {
-            toolchain: "t".to_owned(),
-            target: "sm_100a".to_owned(),
-            device: "NVIDIA GB200".to_owned(),
-        }
+        Build::new("t", "sm_100a", "NVIDIA GB200")
     }
 
     #[test]
@@ -285,5 +371,48 @@ mod tests {
             &build(),
         );
         assert!(matches!(refused, Err(Error::Constants(_))));
+    }
+
+    #[test]
+    fn scoped_toolchains_isolate_unrelated_compiler_kinds() {
+        const CUDA_FILES: &[File] = &[File {
+            path: "build.py",
+            text: "def compile(req): pass\n",
+        }];
+        const CUDA_SOURCE: Source = Source::Cuda {
+            files: CUDA_FILES,
+            module: "build",
+        };
+        let first = Build::from_toolchains(
+            Toolchains {
+                all: "all-1".to_owned(),
+                triton: Some("triton-same".to_owned()),
+                cute_dsl: Some("cute-1".to_owned()),
+                cuda: Some("cuda-1".to_owned()),
+            },
+            "sm_100a",
+            "NVIDIA GB200",
+        );
+        let second = Build::from_toolchains(
+            Toolchains {
+                all: "all-2".to_owned(),
+                triton: Some("triton-same".to_owned()),
+                cute_dsl: Some("cute-2".to_owned()),
+                cuda: Some("cuda-2".to_owned()),
+            },
+            "sm_100a",
+            "NVIDIA GB200",
+        );
+
+        assert_eq!(
+            Key::new(&SOURCE, &[], &first).unwrap(),
+            Key::new(&SOURCE, &[], &second).unwrap(),
+            "Triton key must stay unchanged when only CUDA/CuTe DSL identities change"
+        );
+        assert_ne!(
+            Key::new(&CUDA_SOURCE, &[], &first).unwrap(),
+            Key::new(&CUDA_SOURCE, &[], &second).unwrap(),
+            "CUDA key must change when CUDA toolchain identity changes"
+        );
     }
 }

@@ -2090,11 +2090,7 @@ mod tests {
         let checkpoint = Checkpoint::open(dir.path()).unwrap();
 
         let run_open = |store: &dyn RetainedWeights, toolchain: &str, pack_src: &str| {
-            let build = Build {
-                toolchain: toolchain.to_owned(),
-                target: "sm_100a".to_owned(),
-                device: "NVIDIA GB200".to_owned(),
-            };
+            let build = Build::new(toolchain, "sm_100a", "NVIDIA GB200");
             let sources = Sources::of([
                 ("test-pkg", "pack.cu", pack_src),
                 ("test-pkg", "tmp.cu", "extern \"C\" void tmp() {}"),
