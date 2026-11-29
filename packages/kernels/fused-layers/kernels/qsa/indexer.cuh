@@ -175,11 +175,13 @@ __device__ __forceinline__ void prepare_request(const Prepare& p, int t, int lan
         bool writes = p.slots[t + u] != 0xffffffffu && column < p.index_width;
         if (writes) {
             uint32_t block = p.index_tables[int64_t(p.entry[t]) * p.index_width + column];
-            bf16* destination = p.index_keys + int64_t(block) * p.index_stride
-                + (group % p.groups_per_block) * ID;
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) destination[lane + 32 * j] = __float2bfloat16_rn(pooled[j]);
-            if (p.index_written && lane == 0) p.index_written[block] = 1;
+            if (block != NO_BLOCK) {
+                bf16* destination = p.index_keys + int64_t(block) * p.index_stride
+                    + (group % p.groups_per_block) * ID;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) destination[lane + 32 * j] = __float2bfloat16_rn(pooled[j]);
+                if (p.index_written && lane == 0) p.index_written[block] = 1;
+            }
         }
     }
     // Every lane has read the ring before any lane overwrites it.
@@ -377,12 +379,11 @@ __global__ __launch_bounds__(128) void index_scores_kernel(const Scores s) {
         for (int i = threadIdx.x; i < 64 * 16; i += 128) {
             int row = i / 16, chunk = i % 16;
             int64_t group = base + row;
-            bool valid = group < visible_last;
+            uint32_t block = group < visible_last ? table[group / s.groups_per_block] : NO_BLOCK;
+            bool valid = block != NO_BLOCK;
             const bf16* source = s.index_keys;
-            if (valid) {
-                uint32_t block = table[group / s.groups_per_block];
+            if (valid)
                 source += int64_t(block) * s.index_stride + (group % s.groups_per_block) * ID + chunk * 8;
-            }
             copy_async16(keys + row * SCORE_STRIDE + chunk * 8, source, valid);
         }
         asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");

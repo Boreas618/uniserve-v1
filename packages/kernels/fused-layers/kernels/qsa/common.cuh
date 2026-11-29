@@ -39,6 +39,9 @@ constexpr int HC_DOWN_ROWS = 336;
 /// Positions a compressed index key stands for, groups a token selects, the selection's width:
 /// 512 groups of four positions, three tail positions, the count last.
 constexpr int COMPRESS = 4, BLOCK_TOPK = 512, SELECTION = 2052;
+/// A block table's entry that names no block (`u32::MAX`): a table entry past the pages a row
+/// holds. No row is read or written through it; a step's padding tokens select such entries.
+constexpr uint32_t NO_BLOCK = 0xffffffffu;
 
 __device__ __forceinline__ float sigmoid(float x) { return __fdividef(1.f, 1.f + __expf(-x)); }
 __device__ __forceinline__ float silu(float x) { return x * sigmoid(x); }
