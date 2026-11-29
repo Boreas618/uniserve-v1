@@ -1,0 +1,1110 @@
+//! The sparse layer ([`SparseLayer`]): one step of a decoder layer of indexed sparse attention and
+//! a sparse MoE over four hyper-connected streams at four tensor-parallel ranks, and the open-time
+//! packs of its weights ([`PackDenseTiles`], [`PackStreamGates`], [`PackExperts`]).
+//!
+//! The kernels are one native module (`kernels/qsa/sparse_layer.cu`) whose entry runs one stage
+//! of a step a launch. A step of four rows (four tokens, or fewer padded to four) runs every
+//! product in the module's four-row kernels; any other step runs its dense products through the
+//! runtime's [`Gemm`] between the stages, and the cache write through the runtime's [`KvWrite`]:
+//!
+//! ```text
+//! HYPER_NORM [gemm HYPER_LOW gemm HYPER_MIX]           the attention block's hyper-connection
+//! PROJECT | gemm   PREPARE   kv_write   ATTEND          the attention block
+//! OUTPUT | gemm REDUCE                                  its output projection, all-reduced
+//! HYPER_NORM [gemm HYPER_LOW gemm HYPER_MIX]           the MoE block's hyper-connection
+//! [gemm] EXPERTS [gemm] COMBINE                         the MoE block, all-reduced
+//! ```
+//!
+//! Both all-reduces run inside the module's kernels, as FlashInfer's one-shot Lamport exchange,
+//! through the operator's own symmetric buffer ([`BUFFER`]): three rotating buffers of a step's
+//! largest exchange filled with the sentinel `0x8000_0000`, and the protocol's state words in the
+//! buffer's local memory, whose zeros are the protocol's initial state.
+
+use evoserve::compute::{self, Arg, Grid, Module, Source, collective};
+use evoserve::context;
+use evoserve::kernel::{Kernel, call};
+use evoserve::mesh::Axis;
+use evoserve::primitives::{Gemm, GemmArgs};
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result, kernel_file, register};
+use layers::ops::{
+    INDEX_KEYS, KEYS, KvWrite, KvWriteArgs, PackDenseTiles, PackDenseTilesArgs, PackExperts,
+    PackExpertsArgs, PackStreamGates, PackStreamGatesArgs, RING_KEYS, RING_POSITIONS,
+    SPARSE_GATE_RANK, SPARSE_GATE_ROWS, SPARSE_HIDDEN, SPARSE_PROJECTION_ROWS, SPARSE_STREAMS,
+    SparseLayer, SparseLayerArgs, TensorExt, VALUES, concat,
+};
+
+/// The module: its build module, its translation units and every file they include.
+const SOURCE: Source = Source::Cuda {
+    files: &[
+        kernel_file!("build.py", "qsa/sparse_layer_build.py"),
+        kernel_file!("sparse_layer.cu", "qsa/sparse_layer.cu"),
+        kernel_file!("sparse_layer.h", "qsa/sparse_layer.h"),
+        kernel_file!("fp4.h", "qsa/fp4.h"),
+        kernel_file!("fp4_smalln.cu", "qsa/fp4_smalln.cu"),
+        kernel_file!("fp4_first.cu", "qsa/fp4_first.cu"),
+        kernel_file!("fp4_fused.cu", "qsa/fp4_fused.cu"),
+        kernel_file!("common.cuh", "qsa/common.cuh"),
+        kernel_file!("lamport.cuh", "qsa/lamport.cuh"),
+        kernel_file!("dense.cuh", "qsa/dense.cuh"),
+        kernel_file!("hyper.cuh", "qsa/hyper.cuh"),
+        kernel_file!("moe.cuh", "qsa/moe.cuh"),
+        kernel_file!("indexer.cuh", "qsa/indexer.cuh"),
+        kernel_file!("select.cuh", "qsa/select.cuh"),
+        kernel_file!("attention.cuh", "qsa/attention.cuh"),
+        kernel_file!("pack.cuh", "qsa/pack.cuh"),
+        kernel_file!(
+            "vendor/vllm/topk_histogram_4096.cuh",
+            "qsa/vendor/vllm/topk_histogram_4096.cuh"
+        ),
+        kernel_file!(
+            "vendor/vllm/topk_histogram_4096_overflow.cuh",
+            "qsa/vendor/vllm/topk_histogram_4096_overflow.cuh"
+        ),
+    ],
+    module: "build",
+};
+
+/// The operator's symmetric buffer: its name, three Lamport buffers of the largest exchange (256
+/// rows of four ranks' 2560 BF16 features, 5 MiB each), and the 16 state words of the protocol.
+pub const BUFFER: &str = "fused-layers/qsa";
+const LAMPORT_BYTES: usize = 3 * MAX_ROWS * 4 * SPARSE_HIDDEN * 2;
+const STATE_BYTES: usize = 64;
+
+/// The most tokens a step holds, the fewest rows a step runs (fewer tokens are padded), the
+/// ranks of the tensor-parallel axis.
+const MAX_ROWS: usize = 256;
+const FOUR: usize = 4;
+const RANKS: u64 = 4;
+
+/// Widths of the layer: a head, an index head, the query heads, the experts and a route's.
+const HEAD: usize = 256;
+const INDEX_HEAD: usize = 128;
+const HEADS: usize = 6;
+const EXPERTS: usize = 512;
+const TOP: usize = 10;
+const EXPERT_COLUMNS: usize = 160;
+
+/// The positions a compressed index key stands for, and the width of a token's selection.
+const COMPRESS: usize = 4;
+const SELECTION: usize = 2052;
+
+/// The selection widths the module's histogram and radix selectors serve (`sparse_layer.cu`).
+const HISTOGRAM_COLUMNS: usize = 20480;
+const RADIX_COLUMNS: usize = 262_144;
+
+/// The module's stages (`evoserve_sparse_layer_stage`, `sparse_layer.h`).
+#[derive(Clone, Copy)]
+enum Stage {
+    PackFirst = 1,
+    PackSecond = 2,
+    PackDense = 3,
+    PackStreamGates = 4,
+    PackScales = 5,
+    HyperNorm = 10,
+    HyperLow = 11,
+    HyperMix = 12,
+    Project = 13,
+    Prepare = 14,
+    Attend = 15,
+    Output = 16,
+    Reduce = 17,
+    Experts = 18,
+    Combine = 19,
+}
+
+/// The fields of `evoserve_sparse_layer_call` in declaration order (`sparse_layer.h`); a launch
+/// states every one, zero where its stage reads none.
+#[derive(Clone, Copy)]
+enum Field {
+    Stage,
+    Rows,
+    Tokens,
+    Multiprocessors,
+    HcHidden,
+    HcBlock,
+    HcLogits,
+    HcLogitsStride,
+    HcNorm,
+    HcDown,
+    HcUpTiles,
+    HcNext,
+    HcNormed,
+    HcProduct,
+    HcLow,
+    HcInjection,
+    HcGates,
+    HcMixed,
+    BlockInput,
+    Projected,
+    QkvTiles,
+    QNorm,
+    KNorm,
+    IndexQNorm,
+    IndexKNorm,
+    InvFreq,
+    Position,
+    Entry,
+    StateEntry,
+    Live,
+    Leading,
+    Trailing,
+    Query,
+    IndexQuery,
+    Key,
+    Value,
+    IndexKeys,
+    IndexStride,
+    GroupsPerBlock,
+    IndexTables,
+    IndexWidth,
+    IndexWritten,
+    Slots,
+    RingKeys,
+    RingPositions,
+    RingKeyPages,
+    RingPositionPages,
+    TokenKeyPages,
+    TokenPositionPages,
+    Capacity,
+    Lanes,
+    Axes,
+    Scores,
+    Columns,
+    TopScores,
+    TopIndices,
+    TopWidth,
+    Chosen,
+    SelectScratch,
+    KvKeys,
+    KvValues,
+    KeyScales,
+    ValueScales,
+    KvStride,
+    Page,
+    KvTables,
+    KvWidth,
+    KvDtype,
+    Partial,
+    Lse,
+    Attended,
+    OTiles,
+    ReduceInput,
+    ReduceOutput,
+    Unicast,
+    Multicast,
+    Local,
+    RegionBytes,
+    Rank,
+    Ranks,
+    GateTiles,
+    Logits,
+    Counts,
+    Active,
+    RouteRows,
+    RouteSlots,
+    SlotExperts,
+    SlotIndices,
+    RouteWeights,
+    RouteScales,
+    SharedMid,
+    Quantized,
+    QuantizedScales,
+    FirstTiles,
+    FirstStream,
+    SecondTiles,
+    FirstScales,
+    SecondScales,
+    ExpertPartials,
+    Activation,
+    ActivationScales,
+    Routed,
+    SharedDown,
+    SharedProduct,
+    Combined,
+    PackSource,
+    PackScales,
+    PackOutput,
+    PackOutputScales,
+    PackTiles,
+    PackStream,
+    PackInputScale,
+    PackIntermediateScale,
+    PackRows,
+    PackColumns,
+}
+
+/// The number of fields.
+const FIELDS: usize = Field::PackColumns as usize + 1;
+
+/// One launch of the module: every field zero until a stage states it.
+struct Launch<'a> {
+    arguments: Vec<Arg<'a>>,
+}
+
+impl<'a> Launch<'a> {
+    fn new(stage: Stage) -> Self {
+        let mut arguments: Vec<Arg<'a>> = (0..FIELDS).map(|_| Arg::from(0usize)).collect();
+        arguments[Field::Stage as usize] = Arg::from(stage as usize);
+        Self { arguments }
+    }
+
+    fn read(mut self, field: Field, tensor: &'a Tensor) -> Self {
+        self.arguments[field as usize] = Arg::Read(tensor);
+        self
+    }
+
+    fn write(mut self, field: Field, tensor: &'a mut Tensor) -> Self {
+        self.arguments[field as usize] = Arg::Write(tensor);
+        self
+    }
+
+    /// A tensor the stage may read where it is bound, zero where it is not.
+    fn bound(self, field: Field, tensor: &'a Tensor) -> Self {
+        match tensor.is_bound() {
+            true => self.read(field, tensor),
+            false => self,
+        }
+    }
+
+    /// A tensor the stage may write where it is bound, zero where it is not.
+    fn bound_mut(self, field: Field, tensor: &'a mut Tensor) -> Self {
+        match tensor.is_bound() {
+            true => self.write(field, tensor),
+            false => self,
+        }
+    }
+
+    fn integer(mut self, field: Field, value: usize) -> Self {
+        self.arguments[field as usize] = Arg::from(value);
+        self
+    }
+
+    /// The step's extents: its rows, its tokens and the device's multiprocessors.
+    fn step(self, rows: usize, tokens: usize, multiprocessors: usize) -> Self {
+        self.integer(Field::Rows, rows)
+            .integer(Field::Tokens, tokens)
+            .integer(Field::Multiprocessors, multiprocessors)
+    }
+
+    fn run(mut self, module: &Module) -> Result<()> {
+        compute::launch(module, Grid::linear(1), &mut self.arguments)
+    }
+
+    /// Launches a stage that meets the axis's other ranks through the symmetric buffer.
+    fn run_along(mut self, axis: Axis, module: &Module) -> Result<()> {
+        collective::launch(axis, module, Grid::linear(1), &mut self.arguments)
+    }
+}
+
+/// `out = input · weightᵀ` through the runtime's GEMM, into a `[rows, n]` temporary of `dtype`.
+fn product(input: &Tensor, weight: &Tensor, dtype: DType) -> Result<Tensor> {
+    let mut out = Tensor::temporary(&[input.len(), weight.len()], dtype);
+    call::<Gemm>(GemmArgs::nxk(input, weight, &mut out))?;
+    Ok(out)
+}
+
+/// A contiguous tensor of `shape` and `dtype`, or the refusal naming it.
+fn expect(
+    operator: &str,
+    name: &str,
+    tensor: &Tensor,
+    shape: &[usize],
+    dtype: DType,
+) -> Result<()> {
+    let contiguous = {
+        let mut stride = 1;
+        let mut strides = vec![0; shape.len()];
+        for (axis, extent) in shape.iter().enumerate().rev() {
+            strides[axis] = stride;
+            stride *= extent;
+        }
+        strides
+    };
+    if tensor.shape() != shape || tensor.dtype() != dtype || tensor.strides() != contiguous {
+        return Err(Error::new(format!(
+            "{operator}: the {name} are {:?} {:?} at strides {:?}, contiguous {shape:?} {dtype:?} \
+             expected",
+            tensor.shape(),
+            tensor.dtype(),
+            tensor.strides()
+        )));
+    }
+    Ok(())
+}
+
+/// The elements between two blocks of a field of an appended context, each block's entries
+/// contiguous.
+fn block_stride(name: &str, blocks: &Tensor, entry: usize) -> Result<usize> {
+    let shape = blocks.shape();
+    let strides = blocks.strides();
+    let inner: usize = shape.iter().skip(1).product();
+    if shape.len() < 2
+        || strides.last() != Some(&1)
+        || inner != shape[1] * entry
+        || strides[1] != entry
+    {
+        return Err(Error::new(format!(
+            "sparse_layer: the {name} are {shape:?} at strides {strides:?}: blocks of contiguous \
+             entries of {entry} elements expected"
+        )));
+    }
+    Ok(strides[0])
+}
+
+/// A hyper-connection's tensors of one step.
+struct Hyper {
+    next: Tensor,
+    normed: Tensor,
+    low: Tensor,
+    injection: Tensor,
+    mixed: Tensor,
+}
+
+impl Hyper {
+    fn new(rows: usize) -> Self {
+        let width = SPARSE_STREAMS * SPARSE_HIDDEN;
+        Self {
+            next: Tensor::temporary(&[rows, width], DType::Bf16),
+            normed: Tensor::temporary(&[rows, width], DType::Bf16),
+            low: Tensor::temporary(&[rows, SPARSE_GATE_RANK], DType::Bf16),
+            injection: Tensor::temporary(&[rows, SPARSE_STREAMS], DType::Bf16),
+            mixed: Tensor::temporary(&[rows, SPARSE_HIDDEN], DType::Bf16),
+        }
+    }
+}
+
+/// What a hyper-connection reads: the streams, the pending block output and combine logits, and
+/// its weights (norm gains, down projection, up projection and its four-row tiles).
+struct HyperInputs<'t> {
+    hidden: &'t Tensor,
+    block: &'t Tensor,
+    logits: &'t Tensor,
+    norm: &'t Tensor,
+    down: &'t Tensor,
+    up: &'t Tensor,
+    up_tiles: &'t Tensor,
+}
+
+/// The step's extents as every stage reads them.
+#[derive(Clone, Copy)]
+struct Extents {
+    rows: usize,
+    tokens: usize,
+    multiprocessors: usize,
+}
+
+/// A hyper-connection: the combine and norm, then the stream gate's products, in the module's
+/// four-row kernel or through the runtime's GEMM.
+fn hyper(module: &Module, at: Extents, inputs: &HyperInputs<'_>, out: &mut Hyper) -> Result<()> {
+    let stride = inputs.logits.strides()[0];
+    Launch::new(Stage::HyperNorm)
+        .step(at.rows, at.tokens, at.multiprocessors)
+        .read(Field::HcHidden, inputs.hidden)
+        .read(Field::HcBlock, inputs.block)
+        .read(Field::HcLogits, inputs.logits)
+        .integer(Field::HcLogitsStride, stride)
+        .read(Field::HcNorm, inputs.norm)
+        .read(Field::HcDown, inputs.down)
+        .read(Field::HcUpTiles, inputs.up_tiles)
+        .write(Field::HcNext, &mut out.next)
+        .write(Field::HcNormed, &mut out.normed)
+        .write(Field::HcLow, &mut out.low)
+        .write(Field::HcInjection, &mut out.injection)
+        .write(Field::HcMixed, &mut out.mixed)
+        .run(module)?;
+    if at.rows == FOUR {
+        return Ok(());
+    }
+
+    let down = product(&out.normed, inputs.down, DType::F32)?;
+    Launch::new(Stage::HyperLow)
+        .step(at.rows, at.tokens, at.multiprocessors)
+        .read(Field::HcProduct, &down)
+        .write(Field::HcLow, &mut out.low)
+        .write(Field::HcInjection, &mut out.injection)
+        .run(module)?;
+    drop(down);
+    let gates = product(&out.low, inputs.up, DType::Bf16)?;
+    Launch::new(Stage::HyperMix)
+        .step(at.rows, at.tokens, at.multiprocessors)
+        .read(Field::HcNormed, &out.normed)
+        .read(Field::HcGates, &gates)
+        .write(Field::HcMixed, &mut out.mixed)
+        .run(module)
+}
+
+/// The rows a step runs: its tokens, at least four.
+fn rows_of(tokens: usize) -> usize {
+    tokens.max(FOUR)
+}
+
+/// The splits of a token's selection the attention runs in parallel (the module's rule,
+/// `attention_splits` in `sparse_layer.cu`).
+fn splits_of(rows: usize) -> usize {
+    match rows {
+        0..=4 => 33,
+        5..=64 => 8,
+        _ => 4,
+    }
+}
+
+/// A step's input `[tokens, columns]` padded with zero rows to `rows`: the four-row kernels read
+/// four rows, and a padding row's results are no token's.
+fn padded(input: &Tensor, rows: usize) -> Result<Tensor> {
+    if input.len() == rows {
+        return input.narrow(0, 0, rows);
+    }
+    let zeros = input.zeros_on(&[rows - input.len(), input.width()], input.dtype())?;
+    concat(&[&input.contiguous()?, &zeros], 0)
+}
+
+/// The sparse layer's kernel.
+pub struct NativeSparseLayer;
+
+impl Kernel<SparseLayer> for NativeSparseLayer {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the stages of one step in their order"
+    )]
+    fn launch(&self, a: SparseLayerArgs<'_>) -> Result<()> {
+        const NAME: &str = "sparse_layer";
+
+        let properties = compute::properties()?;
+        if properties.capability.0 != 10 {
+            return Err(Error::new(format!(
+                "{NAME}: the module is compiled for compute capability 10.0 (sm_100a), not {:?}",
+                properties.capability
+            )));
+        }
+        let axis = Axis::of(a.axis as u32)
+            .ok_or_else(|| Error::new(format!("{NAME}: unknown axis {}", a.axis)))?;
+        // Reserved on every call, whatever the step's shape, so the profile run makes it before
+        // any capture.
+        let mut buffer = collective::symmetric(
+            axis,
+            BUFFER,
+            LAMPORT_BYTES,
+            STATE_BYTES,
+            collective::Fill::Bits32(0x8000_0000),
+        )?
+        .ok_or_else(|| {
+            Error::new(format!(
+                "{NAME}: the axis has no symmetric buffers (multicast memory of one host's ranks)"
+            ))
+        })?;
+        if buffer.ranks != RANKS {
+            return Err(Error::new(format!(
+                "{NAME}: the layer's products are split over four ranks, and the axis has {}",
+                buffer.ranks
+            )));
+        }
+
+        // The step.
+        let tokens = a.hidden.len();
+        if tokens == 0 || tokens > MAX_ROWS {
+            return Err(Error::new(format!(
+                "{NAME}: a step of {tokens} tokens; 1 to {MAX_ROWS} expected"
+            )));
+        }
+        let rows = rows_of(tokens);
+        let width = SPARSE_STREAMS * SPARSE_HIDDEN;
+        expect(NAME, "streams", a.hidden, &[tokens, width], DType::Bf16)?;
+        expect(
+            NAME,
+            "block output",
+            a.block_output,
+            &[tokens, SPARSE_HIDDEN],
+            DType::Bf16,
+        )?;
+        if a.logits.len() != tokens
+            || a.logits.width() < SPARSE_STREAMS
+            || a.logits.dtype() != DType::Bf16
+            || a.logits.strides().last() != Some(&1)
+        {
+            return Err(Error::new(format!(
+                "{NAME}: the combine logits are {:?} {:?} at strides {:?}, [{tokens}, ≥ 4] BF16 \
+                 rows expected",
+                a.logits.shape(),
+                a.logits.dtype(),
+                a.logits.strides()
+            )));
+        }
+        for (name, column, dtype) in [
+            ("entries", a.entry, DType::U32),
+            ("positions", a.position, DType::I32),
+            ("state entries", a.state_entry, DType::U32),
+            ("live tokens", a.live, DType::U8),
+            ("leading tokens", a.leading, DType::I32),
+            ("trailing tokens", a.trailing, DType::I32),
+        ] {
+            expect(NAME, name, column, &[tokens], dtype)?;
+        }
+        expect(NAME, "inverse frequencies", a.inv_freq, &[32], DType::F32)?;
+        let lanes = a.axes.max(1).next_power_of_two();
+        if a.capacity == 0 || a.capacity > 8 || a.capacity * lanes > 32 || a.axes == 0 {
+            return Err(Error::new(format!(
+                "{NAME}: a ring of {} rows of {} coordinate axes",
+                a.capacity, a.axes
+            )));
+        }
+        let at = Extents {
+            rows,
+            tokens,
+            multiprocessors: properties.multiprocessors as usize,
+        };
+        let module = compute::module(SOURCE, &[])?;
+
+        // The contexts: the cache's keys, values and index keys, and the ring's two fields.
+        let keys = context::pages(a.kv_present, a.layer, KEYS)?;
+        let values = context::pages(a.kv_present, a.layer, VALUES)?;
+        let mut index = context::pages(a.kv_present, a.layer, INDEX_KEYS)?;
+        let mut ring_keys = context::field(a.ring, a.layer, RING_KEYS)?;
+        let mut ring_positions = context::field(a.ring, a.layer, RING_POSITIONS)?;
+        let page = keys.page;
+        let kv_dtype = keys.blocks.dtype();
+        if !matches!(kv_dtype, DType::Bf16 | DType::Fp8)
+            || values.blocks.dtype() != kv_dtype
+            || keys.blocks.shape().get(1..) != Some(&[page, 1, HEAD][..])
+            || values.blocks.shape() != keys.blocks.shape()
+            || !page.is_multiple_of(COMPRESS)
+        {
+            return Err(Error::new(format!(
+                "{NAME}: keys {:?} {:?} and values {:?} {:?}: one BF16 or E4M3 head of {HEAD} a \
+                 position, in blocks of a multiple of {COMPRESS} positions",
+                keys.blocks.shape(),
+                kv_dtype,
+                values.blocks.shape(),
+                values.blocks.dtype()
+            )));
+        }
+        let kv_stride = block_stride("keys", &keys.blocks, HEAD)?;
+        if block_stride("values", &values.blocks, HEAD)? != kv_stride {
+            return Err(Error::new(format!(
+                "{NAME}: keys and values at block strides {:?} and {:?}",
+                keys.blocks.strides(),
+                values.blocks.strides()
+            )));
+        }
+        let encoded = kv_dtype == DType::Fp8;
+        if encoded != keys.scales.is_bound() || encoded != values.scales.is_bound() {
+            return Err(Error::new(format!(
+                "{NAME}: {kv_dtype:?} keys and values lent scales {} and {}: an E4M3 cache \
+                 reads one scale a block",
+                keys.scales.is_bound(),
+                values.scales.is_bound()
+            )));
+        }
+        let groups_per_block = page / COMPRESS;
+        if index.blocks.dtype() != DType::Bf16
+            || index.blocks.shape().get(1..) != Some(&[groups_per_block, INDEX_HEAD][..])
+        {
+            return Err(Error::new(format!(
+                "{NAME}: index keys {:?} {:?}, BF16 [blocks, {groups_per_block}, {INDEX_HEAD}] \
+                 expected",
+                index.blocks.shape(),
+                index.blocks.dtype()
+            )));
+        }
+        let index_stride = block_stride("index keys", &index.blocks, INDEX_HEAD)?;
+        let [_, index_width] = index.tables.shape()[..] else {
+            return Err(Error::new(format!(
+                "{NAME}: the index key tables are {:?}",
+                index.tables.shape()
+            )));
+        };
+        let [_, kv_width] = keys.tables.shape()[..] else {
+            return Err(Error::new(format!(
+                "{NAME}: the key tables are {:?}",
+                keys.tables.shape()
+            )));
+        };
+        if ring_keys.arena.dtype() != DType::Bf16 || ring_positions.arena.dtype() != DType::I32 {
+            return Err(Error::new(format!(
+                "{NAME}: a ring of {:?} keys and {:?} coordinates, BF16 and I32 expected",
+                ring_keys.arena.dtype(),
+                ring_positions.arena.dtype()
+            )));
+        }
+        let columns = index_width * groups_per_block;
+
+        // The attention block's hyper-connection.
+        let hidden = padded(a.hidden, rows)?;
+        let block_output = padded(a.block_output, rows)?;
+        let logits = padded(a.logits, rows)?;
+        let mut attention = Hyper::new(rows);
+        hyper(
+            &module,
+            at,
+            &HyperInputs {
+                hidden: &hidden,
+                block: &block_output,
+                logits: &logits,
+                norm: a.attention_norm,
+                down: a.attention_down,
+                up: a.attention_up,
+                up_tiles: a.attention_up_tiles,
+            },
+            &mut attention,
+        )?;
+        drop((hidden, block_output, logits));
+
+        // The dense projection, then the queries, the staged keys and values, the index keys and
+        // the ring.
+        let projected = match rows {
+            FOUR => {
+                let mut projected = Tensor::temporary(&[rows, SPARSE_PROJECTION_ROWS], DType::Bf16);
+                Launch::new(Stage::Project)
+                    .step(rows, tokens, at.multiprocessors)
+                    .read(Field::BlockInput, &attention.mixed)
+                    .read(Field::QkvTiles, a.projection_tiles)
+                    .write(Field::Projected, &mut projected)
+                    .run(&module)?;
+                projected
+            }
+            _ => product(&attention.mixed, a.projection, DType::Bf16)?,
+        };
+        let mut query = Tensor::temporary(&[rows, HEADS, HEAD], DType::Bf16);
+        let mut index_query = Tensor::temporary(&[rows, 4, INDEX_HEAD], DType::Bf16);
+        let mut key = Tensor::temporary(&[rows, 1, HEAD], DType::Bf16);
+        let mut value = Tensor::temporary(&[rows, 1, HEAD], DType::Bf16);
+        Launch::new(Stage::Prepare)
+            .step(rows, tokens, at.multiprocessors)
+            .read(Field::Projected, &projected)
+            .read(Field::QNorm, a.q_norm)
+            .read(Field::KNorm, a.k_norm)
+            .read(Field::IndexQNorm, a.index_q_norm)
+            .read(Field::IndexKNorm, a.index_k_norm)
+            .read(Field::InvFreq, a.inv_freq)
+            .read(Field::Position, a.position)
+            .read(Field::Entry, a.entry)
+            .read(Field::StateEntry, a.state_entry)
+            .read(Field::Live, a.live)
+            .read(Field::Leading, a.leading)
+            .read(Field::Trailing, a.trailing)
+            .write(Field::Query, &mut query)
+            .write(Field::IndexQuery, &mut index_query)
+            .write(Field::Key, &mut key)
+            .write(Field::Value, &mut value)
+            .write(Field::IndexKeys, &mut index.blocks)
+            .integer(Field::IndexStride, index_stride)
+            .integer(Field::GroupsPerBlock, groups_per_block)
+            .read(Field::IndexTables, &index.tables)
+            .integer(Field::IndexWidth, index_width)
+            .bound_mut(Field::IndexWritten, &mut index.written)
+            .read(Field::Slots, &keys.slots)
+            .write(Field::RingKeys, &mut ring_keys.arena)
+            .write(Field::RingPositions, &mut ring_positions.arena)
+            .read(Field::RingKeyPages, &ring_keys.pages)
+            .read(Field::RingPositionPages, &ring_positions.pages)
+            .bound(Field::TokenKeyPages, &ring_keys.token_pages)
+            .bound(Field::TokenPositionPages, &ring_positions.token_pages)
+            .integer(Field::Capacity, a.capacity)
+            .integer(Field::Lanes, lanes)
+            .integer(Field::Axes, a.axes)
+            .run(&module)?;
+        drop((keys, values));
+
+        // The cache write: the runtime's, which keeps the cache's element type and block scales.
+        call::<KvWrite>(KvWriteArgs {
+            key: &key.narrow(0, 0, tokens)?,
+            value: &value.narrow(0, 0, tokens)?,
+            past: a.kv_past,
+            present: a.kv_present,
+            layer: a.layer,
+        })?;
+        drop((key, value));
+
+        // The index scores, the selection, the attention and its gate.
+        let keys = context::pages(a.kv_present, a.layer, KEYS)?;
+        let values = context::pages(a.kv_present, a.layer, VALUES)?;
+        let mut scores = Tensor::temporary(&[rows, columns], DType::F32);
+        let partition = columns > HISTOGRAM_COLUMNS && (rows > FOUR || columns > RADIX_COLUMNS);
+        let radix = columns > HISTOGRAM_COLUMNS && !partition;
+        let top_width = columns.div_ceil(4096) * 512;
+        let (mut top_scores, mut top_indices) = match partition {
+            true => (
+                Tensor::temporary(&[2, rows, top_width], DType::F32),
+                Tensor::temporary(&[2, rows, top_width], DType::I32),
+            ),
+            false => (Tensor::unbound(), Tensor::unbound()),
+        };
+        // The radix selector's exchange: 16 blocks of a token's row, 4096 bins and two counters
+        // each.
+        let mut select_scratch = match radix {
+            true => Tensor::temporary(&[rows * 16 * (4096 + 2)], DType::U32),
+            false => Tensor::unbound(),
+        };
+        let mut chosen = Tensor::temporary(&[rows, SELECTION], DType::I32);
+        let splits = splits_of(rows);
+        let mut partial = Tensor::temporary(&[rows, HEADS, splits, HEAD], DType::F32);
+        let mut lse = Tensor::temporary(&[rows, HEADS, splits], DType::F32);
+        let mut attended = Tensor::temporary(&[rows, HEADS * HEAD], DType::Bf16);
+        let kv_code = match encoded {
+            true => 6,
+            false => 4,
+        };
+        Launch::new(Stage::Attend)
+            .step(rows, tokens, at.multiprocessors)
+            .read(Field::Projected, &projected)
+            .read(Field::Position, a.position)
+            .read(Field::Entry, a.entry)
+            .read(Field::Live, a.live)
+            .read(Field::Leading, a.leading)
+            .read(Field::Trailing, a.trailing)
+            .read(Field::IndexQuery, &index_query)
+            .read(Field::IndexKeys, &index.blocks)
+            .integer(Field::IndexStride, index_stride)
+            .integer(Field::GroupsPerBlock, groups_per_block)
+            .read(Field::IndexTables, &index.tables)
+            .integer(Field::IndexWidth, index_width)
+            .read(Field::Query, &query)
+            .write(Field::Scores, &mut scores)
+            .integer(Field::Columns, columns)
+            .bound_mut(Field::TopScores, &mut top_scores)
+            .bound_mut(Field::TopIndices, &mut top_indices)
+            .integer(Field::TopWidth, top_width)
+            .write(Field::Chosen, &mut chosen)
+            .bound_mut(Field::SelectScratch, &mut select_scratch)
+            .read(Field::KvKeys, &keys.blocks)
+            .read(Field::KvValues, &values.blocks)
+            .bound(Field::KeyScales, &keys.scales)
+            .bound(Field::ValueScales, &values.scales)
+            .integer(Field::KvStride, kv_stride)
+            .integer(Field::Page, page)
+            .read(Field::KvTables, &keys.tables)
+            .integer(Field::KvWidth, kv_width)
+            .integer(Field::KvDtype, kv_code)
+            .write(Field::Partial, &mut partial)
+            .write(Field::Lse, &mut lse)
+            .write(Field::Attended, &mut attended)
+            .run(&module)?;
+        drop((
+            scores,
+            top_scores,
+            top_indices,
+            select_scratch,
+            chosen,
+            partial,
+            lse,
+        ));
+        drop((
+            query,
+            index_query,
+            keys,
+            values,
+            index,
+            ring_keys,
+            ring_positions,
+        ));
+
+        // The output projection, all-reduced.
+        let mut output = Tensor::temporary(&[rows, SPARSE_HIDDEN], DType::Bf16);
+        let region = buffer.unicast.len();
+        match rows {
+            FOUR => Launch::new(Stage::Output)
+                .step(rows, tokens, at.multiprocessors)
+                .read(Field::Attended, &attended)
+                .read(Field::OTiles, a.o_proj_tiles)
+                .write(Field::ReduceOutput, &mut output)
+                .write(Field::Unicast, &mut buffer.unicast)
+                .write(Field::Multicast, &mut buffer.multicast)
+                .write(Field::Local, &mut buffer.local)
+                .integer(Field::RegionBytes, region)
+                .integer(Field::Rank, buffer.rank as usize)
+                .integer(Field::Ranks, buffer.ranks as usize)
+                .run_along(axis, &module)?,
+            _ => {
+                let projected_out = product(&attended, a.o_proj, DType::Bf16)?;
+                Launch::new(Stage::Reduce)
+                    .step(rows, tokens, at.multiprocessors)
+                    .read(Field::ReduceInput, &projected_out)
+                    .write(Field::ReduceOutput, &mut output)
+                    .write(Field::Unicast, &mut buffer.unicast)
+                    .write(Field::Multicast, &mut buffer.multicast)
+                    .write(Field::Local, &mut buffer.local)
+                    .integer(Field::RegionBytes, region)
+                    .integer(Field::Rank, buffer.rank as usize)
+                    .integer(Field::Ranks, buffer.ranks as usize)
+                    .run_along(axis, &module)?;
+            }
+        }
+        drop((attended, projected));
+
+        // The MoE block's hyper-connection.
+        let mut moe = Hyper::new(rows);
+        hyper(
+            &module,
+            at,
+            &HyperInputs {
+                hidden: &attention.next,
+                block: &output,
+                logits: &attention.injection,
+                norm: a.moe_norm,
+                down: a.moe_down,
+                up: a.moe_up,
+                up_tiles: a.moe_up_tiles,
+            },
+            &mut moe,
+        )?;
+        drop((attention, output));
+
+        // Routing, the routed experts and the combine with the shared expert, all-reduced.
+        let routes = rows * TOP;
+        let groups = routes.min(EXPERTS);
+        let mut router = match rows {
+            FOUR | 32 => Tensor::temporary(&[rows, SPARSE_GATE_ROWS], DType::F32),
+            _ => product(&moe.mixed, a.gate, DType::F32)?,
+        };
+        let mut counts = Tensor::temporary(&[EXPERTS + 1], DType::I32);
+        let mut active = Tensor::temporary(&[EXPERTS], DType::I32);
+        let mut route_rows = Tensor::temporary(&[EXPERTS * rows], DType::I32);
+        let mut route_slots = Tensor::temporary(&[EXPERTS * rows], DType::I32);
+        let mut slot_experts = Tensor::temporary(&[routes], DType::I32);
+        let mut slot_indices = Tensor::temporary(&[routes], DType::I32);
+        let mut route_weights = Tensor::temporary(&[routes], DType::F32);
+        let mut route_scales = Tensor::temporary(&[routes], DType::F32);
+        let mut shared_mid = Tensor::temporary(&[rows, EXPERT_COLUMNS], DType::Bf16);
+        let mut quantized = Tensor::temporary(&[rows, SPARSE_HIDDEN / 2], DType::U8);
+        let mut quantized_scales = Tensor::temporary(&[rows, SPARSE_HIDDEN / 16], DType::U8);
+        let mut expert_partials = match rows {
+            FOUR => Tensor::temporary(&[groups * 2 * rows * 384], DType::F32),
+            _ => Tensor::unbound(),
+        };
+        let (mut activation, mut activation_scales) = match rows {
+            FOUR | MAX_ROWS => (Tensor::unbound(), Tensor::unbound()),
+            _ => (
+                Tensor::temporary(&[routes, 96], DType::U8),
+                Tensor::temporary(&[routes, 12], DType::U8),
+            ),
+        };
+        let mut routed = Tensor::temporary(&[routes, SPARSE_HIDDEN], DType::F32);
+        Launch::new(Stage::Experts)
+            .step(rows, tokens, at.multiprocessors)
+            .read(Field::BlockInput, &moe.mixed)
+            .read(Field::GateTiles, a.gate_tiles)
+            .write(Field::Logits, &mut router)
+            .write(Field::Counts, &mut counts)
+            .write(Field::Active, &mut active)
+            .write(Field::RouteRows, &mut route_rows)
+            .write(Field::RouteSlots, &mut route_slots)
+            .write(Field::SlotExperts, &mut slot_experts)
+            .write(Field::SlotIndices, &mut slot_indices)
+            .write(Field::RouteWeights, &mut route_weights)
+            .write(Field::RouteScales, &mut route_scales)
+            .write(Field::SharedMid, &mut shared_mid)
+            .write(Field::Quantized, &mut quantized)
+            .write(Field::QuantizedScales, &mut quantized_scales)
+            .read(Field::FirstTiles, a.first_tiles)
+            .read(Field::FirstStream, a.first_stream)
+            .read(Field::SecondTiles, a.second_tiles)
+            .read(Field::FirstScales, a.first_scales)
+            .read(Field::SecondScales, a.second_scales)
+            .bound_mut(Field::ExpertPartials, &mut expert_partials)
+            .bound_mut(Field::Activation, &mut activation)
+            .bound_mut(Field::ActivationScales, &mut activation_scales)
+            .write(Field::Routed, &mut routed)
+            .run(&module)?;
+        drop((
+            quantized,
+            quantized_scales,
+            expert_partials,
+            activation,
+            activation_scales,
+        ));
+        drop((counts, active, route_rows, route_slots, slot_indices));
+
+        let shared = match rows {
+            FOUR => Tensor::unbound(),
+            _ => product(&shared_mid, a.shared_down, DType::F32)?,
+        };
+        let mut combined = Tensor::temporary(&[rows, SPARSE_HIDDEN], DType::Bf16);
+        Launch::new(Stage::Combine)
+            .step(rows, tokens, at.multiprocessors)
+            .read(Field::SharedMid, &shared_mid)
+            .read(Field::SharedDown, a.shared_down)
+            .bound(Field::SharedProduct, &shared)
+            .read(Field::Routed, &routed)
+            .read(Field::RouteWeights, &route_weights)
+            .read(Field::RouteScales, &route_scales)
+            .read(Field::Logits, &router)
+            .read(Field::SlotExperts, &slot_experts)
+            .read(Field::SecondScales, a.second_scales)
+            .write(Field::Combined, &mut combined)
+            .write(Field::Unicast, &mut buffer.unicast)
+            .write(Field::Multicast, &mut buffer.multicast)
+            .write(Field::Local, &mut buffer.local)
+            .integer(Field::RegionBytes, region)
+            .integer(Field::Rank, buffer.rank as usize)
+            .integer(Field::Ranks, buffer.ranks as usize)
+            .run_along(axis, &module)?;
+
+        *a.hidden_out = moe.next.narrow(0, 0, tokens)?;
+        *a.block_out = combined.narrow(0, 0, tokens)?;
+        *a.logits_out = moe.injection.narrow(0, 0, tokens)?;
+        Ok(())
+    }
+}
+
+/// The four-row tiles of a dense weight.
+pub struct NativePackDenseTiles;
+
+impl Kernel<PackDenseTiles> for NativePackDenseTiles {
+    fn launch(&self, a: PackDenseTilesArgs<'_>) -> Result<()> {
+        let [columns, inner] = a.weight.shape()[..] else {
+            return Err(Error::new(format!(
+                "pack_dense_tiles: a weight of {:?}, [columns, inner] expected",
+                a.weight.shape()
+            )));
+        };
+        expect(
+            "pack_dense_tiles",
+            "weight",
+            a.weight,
+            &[columns, inner],
+            DType::Bf16,
+        )?;
+        if !inner.is_multiple_of(8) {
+            return Err(Error::new(format!(
+                "pack_dense_tiles: an inner dimension of {inner}, a multiple of 8 expected"
+            )));
+        }
+        let bytes = columns.div_ceil(16) * 8 * inner.div_ceil(128) * 512;
+        let mut out = Tensor::new(&[bytes], DType::U8);
+        Launch::new(Stage::PackDense)
+            .read(Field::PackSource, a.weight)
+            .write(Field::PackTiles, &mut out)
+            .integer(Field::PackRows, columns)
+            .integer(Field::PackColumns, inner)
+            .run(&compute::module(SOURCE, &[])?)?;
+        *a.out = out;
+        Ok(())
+    }
+}
+
+/// The four-row tiles of a hyper-connection's up projection.
+pub struct NativePackStreamGates;
+
+impl Kernel<PackStreamGates> for NativePackStreamGates {
+    fn launch(&self, a: PackStreamGatesArgs<'_>) -> Result<()> {
+        let shape = [SPARSE_STREAMS * SPARSE_HIDDEN, SPARSE_GATE_RANK];
+        expect(
+            "pack_stream_gates",
+            "up projection",
+            a.up,
+            &shape,
+            DType::Bf16,
+        )?;
+        let mut out = Tensor::new(&[shape[0] * shape[1] * 2], DType::U8);
+        Launch::new(Stage::PackStreamGates)
+            .read(Field::PackSource, a.up)
+            .write(Field::PackTiles, &mut out)
+            .run(&compute::module(SOURCE, &[])?)?;
+        *a.out = out;
+        Ok(())
+    }
+}
+
+/// The routed experts' tiles and scales.
+pub struct NativePackExperts;
+
+impl Kernel<PackExperts> for NativePackExperts {
+    fn launch(&self, a: PackExpertsArgs<'_>) -> Result<()> {
+        const NAME: &str = "pack_experts";
+        let first_rows = 2 * EXPERT_COLUMNS;
+        expect(
+            NAME,
+            "first products",
+            a.first,
+            &[EXPERTS, first_rows, SPARSE_HIDDEN / 2],
+            DType::U8,
+        )?;
+        expect(
+            NAME,
+            "first scales",
+            a.first_scales,
+            &[EXPERTS, first_rows, SPARSE_HIDDEN / 16],
+            DType::Fp8,
+        )?;
+        expect(
+            NAME,
+            "second products",
+            a.second,
+            &[EXPERTS, SPARSE_HIDDEN, EXPERT_COLUMNS / 2],
+            DType::U8,
+        )?;
+        expect(
+            NAME,
+            "second scales",
+            a.second_scales,
+            &[EXPERTS, SPARSE_HIDDEN, EXPERT_COLUMNS / 16],
+            DType::Fp8,
+        )?;
+        expect(
+            NAME,
+            "first weight scales",
+            a.first_global,
+            &[EXPERTS],
+            DType::F32,
+        )?;
+        expect(
+            NAME,
+            "second weight scales",
+            a.second_global,
+            &[EXPERTS],
+            DType::F32,
+        )?;
+        expect(NAME, "input scale", a.input_scale, &[1], DType::F32)?;
+        expect(
+            NAME,
+            "intermediate scale",
+            a.intermediate_scale,
+            &[1],
+            DType::F32,
+        )?;
+        let module = compute::module(SOURCE, &[])?;
+
+        // The first products' tiles (`[512, 3, 10, 18432]`) and their streaming layout
+        // (`[512, 3, 184320]`), whose storage also holds both repacks before it is written.
+        let mut first_tiles = Tensor::new(&[EXPERTS * 3 * 10 * 18432], DType::U8);
+        let mut first_stream = Tensor::new(&[EXPERTS * 3 * 184_320], DType::U8);
+        let mut second_tiles = Tensor::new(&[EXPERTS * 20 * 13_824], DType::U8);
+        Launch::new(Stage::PackSecond)
+            .read(Field::PackSource, a.second)
+            .read(Field::PackScales, a.second_scales)
+            .write(Field::PackTiles, &mut second_tiles)
+            .write(Field::PackStream, &mut first_stream)
+            .run(&module)?;
+        Launch::new(Stage::PackFirst)
+            .read(Field::PackSource, a.first)
+            .read(Field::PackScales, a.first_scales)
+            .write(Field::PackTiles, &mut first_tiles)
+            .write(Field::PackStream, &mut first_stream)
+            .run(&module)?;
+
+        let mut first_out = Tensor::new(&[EXPERTS + 2], DType::F32);
+        let mut second_out = Tensor::new(&[EXPERTS], DType::F32);
+        Launch::new(Stage::PackScales)
+            .read(Field::PackSource, a.first_global)
+            .read(Field::PackScales, a.second_global)
+            .read(Field::PackInputScale, a.input_scale)
+            .read(Field::PackIntermediateScale, a.intermediate_scale)
+            .write(Field::PackOutput, &mut first_out)
+            .write(Field::PackOutputScales, &mut second_out)
+            .run(&module)?;
+
+        *a.first_tiles = first_tiles;
+        *a.first_stream = first_stream;
+        *a.second_tiles = second_tiles;
+        *a.first_out_scales = first_out;
+        *a.second_out_scales = second_out;
+        Ok(())
+    }
+}
+
+pub(crate) fn register() {
+    register::kernel::<SparseLayer>("", NativeSparseLayer);
+    register::kernel::<PackDenseTiles>("", NativePackDenseTiles);
+    register::kernel::<PackStreamGates>("", NativePackStreamGates);
+    register::kernel::<PackExperts>("", NativePackExperts);
+}

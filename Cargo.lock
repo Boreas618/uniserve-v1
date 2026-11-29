@@ -1741,6 +1741,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fused-layers"
+version = "2.0.0"
+dependencies = [
+ "evoserve",
+ "layers",
+]
+
+[[package]]
 name = "futures"
 version = "0.3.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,429 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// The positions each token attends: the four positions of each of its 512 best groups (all of
+// them when it sees 512 or fewer), then the positions of its own unfinished group up to itself.
+//
+//   visible = (position + 1) / 4,   kept = min(512, visible),   tail = (position + 1) mod 4
+//   chosen[t] = 4 g + 0..3 for the kept groups g, then 4 visible + 0 .. tail − 1, count last
+//
+// `chosen` holds `SELECTION` (2052) ints a token row: the positions, then the count at entry
+// 2051. A token of no request selects nothing (count 0). The order of the selected groups is
+// free. Three selectors serve the step's score width (`columns`, the block tables' groups):
+//
+// - up to 20480 groups: vLLM's histogram top-k (`vendor/vllm`), one block a token;
+// - a step of at most four tokens over more groups: a 12-bit radix pass on the score's order-
+//   preserving key, one cluster of blocks a token (`select_kernel`);
+// - any other step over more groups: an exact hierarchical top-512 over partitions of 4096
+//   groups (`partition_top512_kernel`), reduced until one partition remains.
+
+#pragma once
+
+namespace qsa {
+
+/// A token's selection facts: whether it selects at all, its visible groups, and its tail.
+struct Selected {
+    bool live;
+    int visible, kept, tail, count;
+};
+
+__device__ __forceinline__ Selected selected_of(const int* position, const uint8_t* live,
+    int tokens, int row) {
+    Selected s{};
+    s.live = row < tokens && live[row];
+    if (!s.live) return s;
+    int64_t p = position[row];
+    s.visible = int((p + 1) / COMPRESS);
+    s.kept = min(BLOCK_TOPK, s.visible);
+    s.tail = int((p + 1) % COMPRESS);
+    s.count = s.kept * COMPRESS + s.tail;
+    return s;
+}
+
+/// The positions of a token's tail and its count, and −1 past them, from entry `from` on.
+__device__ __forceinline__ void finish_selection(int* chosen, const Selected& s, int from, int step) {
+    for (int i = from; i < SELECTION; i += step) {
+        int value = -1;
+        if (i >= s.kept * COMPRESS && i < s.count) value = s.visible * COMPRESS + i - s.kept * COMPRESS;
+        if (i == SELECTION - 1) value = s.count;
+        if (i >= s.kept * COMPRESS) chosen[i] = value;
+    }
+}
+
+template<int Vectors>
+__global__ __launch_bounds__(1024, 1) void histogram_select_kernel(const float* scores,
+    const int* position, const uint8_t* live, int tokens, int* chosen, int64_t width) {
+    namespace hist = vllm::topk_histogram_4096;
+    __shared__ __align__(128) unsigned char scratch[sizeof(hist::Histogram4096Smem<512, 12>)];
+    __shared__ int selected[512];
+    int row = blockIdx.x;
+    Selected s = selected_of(position, live, tokens, row);
+    int* out = chosen + int64_t(row) * SELECTION;
+    if (!s.live) {
+        for (int i = threadIdx.x; i < SELECTION; i += blockDim.x) out[i] = i == SELECTION - 1 ? 0 : -1;
+        return;
+    }
+    if (s.visible > BLOCK_TOPK)
+        hist::histogram_4096_topk<512, 12, Vectors, true, hist::OverflowRecovery::kFp32Rescan>(
+            scores + int64_t(row) * width, selected, s.visible, scratch);
+    else if (threadIdx.x < s.kept) selected[threadIdx.x] = threadIdx.x;
+    __syncthreads();
+    for (int i = threadIdx.x; i < s.kept * COMPRESS; i += blockDim.x) out[i] = selected[i / 4] * 4 + i % 4;
+    finish_selection(out, s, threadIdx.x, blockDim.x);
+}
+
+// Hierarchical exact top-512. A global top-512 item belongs to the top-512 of its partition, so
+// each reduction keeps every candidate. `indices` null reads a score's own column as its group;
+// a column at or past its row's bound (`bounds`, the token's visible groups, or `width`) is −inf.
+template<bool Expand>
+__global__ void partition_top512_kernel(const float* scores, const int* indices,
+    float* top_scores, int* top_indices, int64_t width, int output_width,
+    const int* position, const uint8_t* live, int tokens) {
+    using Scan = cub::BlockScan<int, 256>;
+    __shared__ typename Scan::TempStorage temporary;
+    __shared__ int histogram[256], selected_rank, selected_count;
+    __shared__ uint32_t selected_prefix;
+    int row = blockIdx.x, partition = blockIdx.y;
+    Selected s = selected_of(position, live, tokens, row);
+    if constexpr (Expand) {
+        int* out = top_indices + int64_t(row) * SELECTION;
+        finish_selection(out, s, threadIdx.x, 256);
+        if (!s.live) return;
+    }
+    int64_t bound = width;
+    if (!Expand && !indices) bound = s.live ? s.visible : 0;
+    float keys[16]; int ids[16];
+    uint32_t ordered[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        int64_t index = int64_t(partition) * 4096 + threadIdx.x + i * 256;
+        bool valid = index < bound;
+        keys[i] = valid ? scores[int64_t(row) * width + index] : -CUDART_INF_F;
+        ids[i] = valid ? (indices ? indices[int64_t(row) * width + index] : int(index)) : -1;
+        uint32_t bits = __float_as_uint(keys[i]);
+        ordered[i] = keys[i] == keys[i] ? bits ^ ((bits & 0x80000000u) ? 0xffffffffu : 0x80000000u) : 0xffffffffu;
+    }
+    // MSB-first radix selection over the order-preserving float transform of ATen's
+    // SortingRadixSelect.cuh. A unique surviving key finishes the selection early.
+    uint32_t prefix = 0, mask = 0;
+    int rank = 511, lane = threadIdx.x % 32;
+    #pragma unroll 1
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        histogram[threadIdx.x] = 0;
+        __syncthreads();
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            bool active = (ordered[i] & mask) == prefix;
+            unsigned participants = __ballot_sync(0xffffffff, active);
+            if (active) {
+                int digit = (ordered[i] >> shift) & 255;
+                unsigned peers = __match_any_sync(participants, digit);
+                if (lane == __ffs(peers) - 1) atomicAdd(histogram + digit, __popc(peers));
+            }
+        }
+        __syncthreads();
+        int digit = 255 - threadIdx.x;
+        int count = histogram[digit], preceding;
+        Scan(temporary).ExclusiveSum(count, preceding);
+        if (rank >= preceding && rank < preceding + count) {
+            selected_rank = rank - preceding;
+            selected_count = count;
+            selected_prefix = prefix | (uint32_t(digit) << shift);
+        }
+        __syncthreads();
+        prefix = selected_prefix;
+        rank = selected_rank;
+        mask |= 255u << shift;
+        if (selected_count == 1) {
+            #pragma unroll
+            for (int i = 0; i < 16; ++i)
+                if ((ordered[i] & mask) == prefix) atomicExch(&selected_prefix, ordered[i]);
+            __syncthreads();
+            prefix = selected_prefix;
+            break;
+        }
+    }
+    int greater = 0, equal = 0;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        greater += ordered[i] > prefix;
+        equal += ordered[i] == prefix;
+    }
+    int greater_offset, equal_offset, greater_total;
+    Scan(temporary).ExclusiveSum(greater, greater_offset, greater_total);
+    __syncthreads();
+    Scan(temporary).ExclusiveSum(equal, equal_offset);
+    __syncthreads();
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        int destination = -1;
+        if (ordered[i] > prefix) destination = greater_offset++;
+        else if (ordered[i] == prefix) {
+            int tie = equal_offset++;
+            if (tie < 512 - greater_total) destination = greater_total + tie;
+        }
+        if (destination >= 0) {
+            if constexpr (Expand) {
+                if (destination < s.kept) {
+                    int token = ids[i] * 4;
+                    reinterpret_cast<int4*>(top_indices + int64_t(row) * SELECTION)[destination] =
+                        make_int4(token, token + 1, token + 2, token + 3);
+                }
+            } else {
+                int64_t at = int64_t(row) * output_width + partition * 512 + destination;
+                top_scores[at] = keys[i];
+                top_indices[at] = ids[i];
+            }
+        }
+    }
+}
+
+// The radix selector of a step of at most four tokens over many groups: one 12-bit pass on the
+// float key finds the bin holding the 512th best score; every value above that bin is selected,
+// and the bin itself is filled with whichever of its members are seen first.
+//
+// A row's scores are read once and kept as bins in registers (1024 threads, NV vectors each). A
+// row too wide for one block is split over P blocks of one cluster, exchanging 4096-bin
+// histograms and two-count summaries through global memory (`scratch`).
+namespace radix {
+
+constexpr int kBins = 4096;   // 12-bit bins on the float key
+constexpr int kShift = 20;    // key >> 20
+constexpr int kTop = 512;
+constexpr int kBlock = 1024;  // threads per block
+constexpr uint32_t kNone = 0xffffffffu;
+
+__device__ __forceinline__ uint32_t key_of(float x) {
+    uint32_t b;
+    asm("mov.b32 %0, %1;" : "=r"(b) : "f"(x));
+    return (b & 0x80000000u) ? ~b : (b ^ 0x80000000u);
+}
+
+// The four 12-bit bins of a vector of scores. Lanes past `n` (the end of the visible groups) are
+// kNone and never selected.
+__device__ __forceinline__ void load4(const float* p, int n, uint32_t* bin) {
+    if (n >= 4) {
+        float4 v = *reinterpret_cast<const float4*>(p);
+        bin[0] = key_of(v.x) >> kShift;
+        bin[1] = key_of(v.y) >> kShift;
+        bin[2] = key_of(v.z) >> kShift;
+        bin[3] = key_of(v.w) >> kShift;
+    } else if (n > 0) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) bin[j] = j < n ? (key_of(p[j]) >> kShift) : kNone;
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) bin[j] = kNone;
+    }
+}
+
+__device__ __forceinline__ void cluster_barrier() {
+    __threadfence();
+    asm volatile("barrier.cluster.arrive.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
+    __threadfence();
+}
+
+// One value per thread over the block: the exclusive prefix of each thread, and the block total.
+__device__ __forceinline__ uint32_t block_scan(uint32_t value, uint32_t* warptot, uint32_t* warpbase,
+    uint32_t* total, int lane, int warp) {
+    uint32_t incl = value;
+    #pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        uint32_t v = __shfl_up_sync(0xffffffffu, incl, o);
+        if (lane >= o) incl += v;
+    }
+    if (lane == 31) warptot[warp] = incl;
+    __syncthreads();
+    if (warp == 0) {
+        uint32_t t = warptot[lane], u = t;
+        #pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            uint32_t v = __shfl_up_sync(0xffffffffu, u, o);
+            if (lane >= o) u += v;
+        }
+        warpbase[lane] = u - t;
+        if (lane == 31) *total = u;
+    }
+    __syncthreads();
+    return warpbase[warp] + (incl - value);
+}
+
+__device__ __forceinline__ void write_group(int* out, uint32_t slot, int g) {
+    if (slot < uint32_t(kTop))
+        *reinterpret_cast<int4*>(out + 4 * slot) = make_int4(4 * g, 4 * g + 1, 4 * g + 2, 4 * g + 3);
+}
+
+// NV vectors of four scores per thread; MULTI: P blocks per row in one cluster exchanging through
+// `scratch` (rows · P · kBins histogram words, then rows · 2 counters).
+template<int NV, bool MULTI>
+__global__ void __launch_bounds__(kBlock) select_kernel(const float* __restrict__ scores,
+    const int* __restrict__ position, const uint8_t* __restrict__ live, int tokens,
+    int* __restrict__ chosen, uint32_t* __restrict__ scratch, int64_t stride, int parts) {
+    __shared__ __align__(16) uint32_t hist[kBins + 1];   // one extra bin for the padding values
+    __shared__ uint32_t warptot[32], warpbase[32], s_total, s_bin, s_above, s_counter[2], s_block[2];
+
+    const int row = MULTI ? blockIdx.y : blockIdx.x;
+    const int rank = MULTI ? blockIdx.x : 0;
+    const int P = MULTI ? parts : 1;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+
+    Selected s = selected_of(position, live, tokens, row);
+    const int V = s.visible;
+    int* out = chosen + int64_t(row) * SELECTION;
+
+    if (!s.live || V <= kTop) {             // everything visible is selected
+        if (rank == 0) {
+            for (int g = tid; g < s.kept; g += kBlock) write_group(out, g, g);
+            finish_selection(out, s, tid, kBlock);
+        }
+        return;
+    }
+
+    // This block's share of the row: vectors [vlo, vhi/4), vhi counted in elements.
+    const int nvec = V >> 2;
+    const int vlo = int((long long)nvec * rank / P);
+    const int vhi = rank == P - 1 ? V : 4 * int((long long)nvec * (rank + 1) / P);
+    uint32_t bin[NV][4];
+    #pragma unroll
+    for (int i = 0; i < NV; ++i) {
+        int vg = vlo + tid + i * kBlock;
+        load4(scores + (long long)row * stride + 4 * vg, vhi - 4 * vg, bin[i]);
+    }
+
+    for (int i = tid; i <= kBins; i += kBlock) hist[i] = 0;
+    if (tid == 0) { s_block[0] = 0; s_block[1] = 0; }
+    __syncthreads();
+    #pragma unroll
+    for (int i = 0; i < NV; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            uint32_t k = bin[i][j];                 // no branch, no aggregation: one atomic a value
+            atomicAdd(&hist[k == kNone ? kBins : k], 1u);
+        }
+    __syncthreads();
+
+    if constexpr (MULTI) {                  // the row's histogram, through global memory
+        uint32_t* mine = scratch + ((long long)row * P + rank) * kBins;
+        *reinterpret_cast<uint4*>(mine + 4 * tid) = *reinterpret_cast<const uint4*>(hist + 4 * tid);
+        if (rank == 0 && tid == 0) {   // the row's slot counters, before the same barrier
+            uint32_t* ctr = scratch + (long long)gridDim.y * P * kBins + (long long)row * 2;
+            ctr[0] = 0;
+            ctr[1] = 0;
+        }
+        cluster_barrier();
+        uint4 sum = *reinterpret_cast<const uint4*>(hist + 4 * tid);
+        for (int q = 0; q < P; ++q) {
+            if (q == rank) continue;
+            uint4 v = *reinterpret_cast<const uint4*>(scratch + ((long long)row * P + q) * kBins + 4 * tid);
+            sum.x += v.x; sum.y += v.y; sum.z += v.z; sum.w += v.w;
+        }
+        *reinterpret_cast<uint4*>(hist + 4 * tid) = sum;
+    }
+
+    // The bin holding rank 512, ascending: bin b keeps the 512th best when the count of values in
+    // bins above it is below 512 and the count at or above it reaches 512.
+    uint4 h4 = *reinterpret_cast<const uint4*>(hist + 4 * tid);
+    uint32_t sum = (h4.x + h4.y) + (h4.z + h4.w);
+    uint32_t below = block_scan(sum, warptot, warpbase, &s_total, lane, warp);
+    uint32_t skip = s_total - kTop;         // values at or below the 512th best
+    if (below <= skip && skip < below + sum) {
+        uint32_t acc = below + h4.x;
+        if (skip < acc) { s_bin = 4 * tid; s_above = s_total - acc; }
+        else if (skip < (acc += h4.y)) { s_bin = 4 * tid + 1; s_above = s_total - acc; }
+        else if (skip < (acc += h4.z)) { s_bin = 4 * tid + 2; s_above = s_total - acc; }
+        else { acc += h4.w; s_bin = 4 * tid + 3; s_above = s_total - acc; }
+        s_counter[0] = 0;
+        s_counter[1] = s_above;
+    }
+    __syncthreads();
+    const uint32_t thr = s_bin;
+
+    // My count of values above the bin and in it; a prefix inside the block, after the blocks
+    // before it.
+    uint32_t cnt_a = 0, cnt_t = 0;
+    #pragma unroll
+    for (int i = 0; i < NV; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            cnt_a += bin[i][j] != kNone && bin[i][j] > thr;
+            cnt_t += bin[i][j] == thr;
+        }
+    uint32_t packed = block_scan(cnt_a | (cnt_t << 16), warptot, warpbase, &s_total, lane, warp);
+    uint32_t slot_a = packed & 0xffffu, slot_t = s_above + (packed >> 16);
+    if constexpr (MULTI) {          // the row's slot counters: one reservation per block
+        if (tid == 0) {
+            uint32_t* ctr = scratch + (long long)gridDim.y * P * kBins + (long long)row * 2;
+            s_counter[0] = atomicAdd(ctr, s_total & 0xffffu);
+            s_counter[1] = atomicAdd(ctr + 1, s_total >> 16);
+        }
+        __syncthreads();
+        slot_a += s_counter[0];
+        slot_t += s_counter[1];
+    }
+
+    #pragma unroll
+    for (int i = 0; i < NV; ++i) {
+        int g0 = 4 * (vlo + tid + i * kBlock);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            uint32_t k = bin[i][j];
+            if (k == kNone) continue;
+            if (k > thr) write_group(out, slot_a++, g0 + j);
+            else if (k == thr) write_group(out, slot_t++, g0 + j);
+        }
+    }
+    if (rank == 0) finish_selection(out, s, tid, kBlock);
+}
+
+// Blocks per row from the row width: `stride` bounds the visible groups of a row,
+// `nv · 4 · 1024 · parts ≥ stride`.
+inline int plan_parts(int64_t stride) {
+    if (stride <= 4096) return 1;
+    if (stride <= 20480) return 4;
+    return 16;
+}
+
+inline int64_t scratch_words(int64_t stride, int64_t rows) {
+    int parts = plan_parts(stride);
+    return parts == 1 ? 0 : rows * parts * (kBins + 2);
+}
+
+template<int NV, bool MULTI>
+inline cudaError_t launch(cudaStream_t stream, const float* scores, const int* position,
+    const uint8_t* live, int tokens, int* chosen, uint32_t* scratch, int64_t stride, int rows,
+    int parts) {
+    auto kernel = select_kernel<NV, MULTI>;
+    if constexpr (MULTI) {
+        cudaError_t status = cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+        if (status != cudaSuccess) return status;
+        cudaLaunchConfig_t config{};
+        config.gridDim = dim3(unsigned(parts), unsigned(rows));
+        config.blockDim = dim3(kBlock);
+        config.stream = stream;
+        cudaLaunchAttribute attribute{};
+        attribute.id = cudaLaunchAttributeClusterDimension;
+        attribute.val.clusterDim = {unsigned(parts), 1u, 1u};
+        config.attrs = &attribute;
+        config.numAttrs = 1;
+        return cudaLaunchKernelEx(&config, kernel, scores, position, live, tokens, chosen, scratch,
+            stride, parts);
+    } else {
+        kernel<<<dim3(unsigned(rows)), kBlock, 0, stream>>>(scores, position, live, tokens, chosen,
+            scratch, stride, parts);
+        return cudaGetLastError();
+    }
+}
+
+inline cudaError_t launch_select(cudaStream_t stream, const float* scores, const int* position,
+    const uint8_t* live, int tokens, int* chosen, uint32_t* scratch, int64_t stride, int rows) {
+    int parts = plan_parts(stride);
+    if (parts <= 1)
+        return launch<1, false>(stream, scores, position, live, tokens, chosen, scratch, stride, rows, 1);
+    if (stride <= 65536)
+        return launch<1, true>(stream, scores, position, live, tokens, chosen, scratch, stride, rows, parts);
+    return launch<4, true>(stream, scores, position, live, tokens, chosen, scratch, stride, rows, parts);
+}
+
+}  // namespace radix
+
+}  // namespace qsa
