@@ -178,12 +178,17 @@ __global__ void partition_top512_kernel(const float* scores, const int* indices,
 }
 
 // The radix selector of a step of at most four tokens over many groups: one 12-bit pass on the
-// float key finds the bin holding the 512th best score; every value above that bin is selected,
-// and the bin itself is filled with whichever of its members are seen first.
+// float key finds the bin holding the 512th best score; every value above that bin is selected.
+// Below 100 000 groups the bin itself is filled with whichever of its members are seen first,
+// which is the exact answer there (the bin holds a handful of groups). Over more groups (TIE) the
+// bin holds on the order of a thousand members for some 300 slots, so its members are ranked
+// exactly: each block publishes its members with their full keys, and the last block of the row
+// to arrive ranks them by the next twelve key bits and fills the slots with the best of them.
 //
 // A row's scores are read once and kept as bins in registers (1024 threads, NV vectors each). A
 // row too wide for one block is split over P blocks of one cluster, exchanging 4096-bin
-// histograms and two-count summaries through global memory (`scratch`).
+// histograms and two-count summaries through global memory (`scratch`), and with TIE the bin's
+// members (`kCap` a row at most) and an arrival count after them.
 namespace radix {
 
 constexpr int kBins = 4096;   // 12-bit bins on the float key
@@ -191,6 +196,12 @@ constexpr int kShift = 20;    // key >> 20
 constexpr int kTop = 512;
 constexpr int kBlock = 1024;  // threads per block
 constexpr uint32_t kNone = 0xffffffffu;
+constexpr int kCap = 2048;    // boundary-bin members one row may publish (the tie pass)
+// A row's words of the tie pass: its member count, a word of padding that keeps the members
+// 8-byte aligned, then `kCap` members of two words (full key, group). The count has a word of its
+// own: a member stored over it would corrupt the reservations of the blocks that follow, and the
+// last block would read members never written.
+constexpr int kRow = 2 + 2 * kCap;
 
 __device__ __forceinline__ uint32_t key_of(float x) {
     uint32_t b;
@@ -255,7 +266,7 @@ __device__ __forceinline__ void write_group(int* out, uint32_t slot, int g) {
 
 // NV vectors of four scores per thread; MULTI: P blocks per row in one cluster exchanging through
 // `scratch` (rows · P · kBins histogram words, then rows · 2 counters).
-template<int NV, bool MULTI>
+template<int NV, bool MULTI, bool TIE>
 __global__ void __launch_bounds__(kBlock) select_kernel(const float* __restrict__ scores,
     const int* __restrict__ position, const uint8_t* __restrict__ live, int tokens,
     int* __restrict__ chosen, uint32_t* __restrict__ scratch, int64_t stride, int parts) {
@@ -305,10 +316,15 @@ __global__ void __launch_bounds__(kBlock) select_kernel(const float* __restrict_
     if constexpr (MULTI) {                  // the row's histogram, through global memory
         uint32_t* mine = scratch + ((long long)row * P + rank) * kBins;
         *reinterpret_cast<uint4*>(mine + 4 * tid) = *reinterpret_cast<const uint4*>(hist + 4 * tid);
-        if (rank == 0 && tid == 0) {   // the row's slot counters, before the same barrier
+        if (rank == 0 && tid == 0) {   // the row's counters, before the same barrier
             uint32_t* ctr = scratch + (long long)gridDim.y * P * kBins + (long long)row * 2;
             ctr[0] = 0;
             ctr[1] = 0;
+            if constexpr (TIE) {
+                uint32_t* cbase = scratch + (long long)gridDim.y * P * kBins + (long long)gridDim.y * 2;
+                cbase[(long long)row * kRow] = 0;                         // the member count
+                cbase[(long long)gridDim.y * kRow + row] = 0;             // the arrival count
+            }
         }
         cluster_barrier();
         uint4 sum = *reinterpret_cast<const uint4*>(hist + 4 * tid);
@@ -368,8 +384,83 @@ __global__ void __launch_bounds__(kBlock) select_kernel(const float* __restrict_
         for (int j = 0; j < 4; ++j) {
             uint32_t k = bin[i][j];
             if (k == kNone) continue;
-            if (k > thr) write_group(out, slot_a++, g0 + j);
-            else if (k == thr) write_group(out, slot_t++, g0 + j);
+            if (k > thr) { write_group(out, slot_a++, g0 + j); bin[i][j] = kNone; }
+            else if (k == thr && (!MULTI || !TIE)) { write_group(out, slot_t++, g0 + j); bin[i][j] = kNone; }
+        }
+    }
+    if constexpr (MULTI && TIE) {
+        // The bin's members, published with their full keys; the last block of the row to arrive
+        // ranks them. No second cluster barrier is needed.
+        uint32_t* cbase = scratch + (long long)gridDim.y * P * kBins + (long long)gridDim.y * 2;
+        uint32_t* ctr_c = cbase + (long long)row * kRow;
+        uint32_t* members = ctr_c + 2;
+        uint32_t* arrive = cbase + (long long)gridDim.y * kRow + row;
+        if (tid == 0) s_block[0] = atomicAdd(ctr_c, s_total >> 16);
+        __syncthreads();
+        uint32_t w = s_block[0] + (packed >> 16);
+        #pragma unroll
+        for (int i = 0; i < NV; ++i) {
+            int g0 = 4 * (vlo + tid + i * kBlock);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (bin[i][j] != thr) continue;
+                if (w < uint32_t(kCap)) {
+                    uint2 e;
+                    e.x = key_of(scores[(long long)row * stride + g0 + j]);
+                    e.y = uint32_t(g0 + j);
+                    *reinterpret_cast<uint2*>(members + 2 * w) = e;
+                }
+                ++w;
+            }
+        }
+        __threadfence();                        // the members are published before the arrival
+        __syncthreads();
+        if (tid == 0) s_bin = (atomicAdd(arrive, 1u) == uint32_t(P) - 1u);
+        __syncthreads();
+        if (s_bin) {                            // the last block of the row has them all
+            __threadfence();
+            uint32_t n = *reinterpret_cast<volatile uint32_t*>(ctr_c);
+            if (n > uint32_t(kCap)) n = uint32_t(kCap);
+            const uint32_t left = kTop - s_above;   // slots the boundary bin still supplies
+            if (left > 0) {
+                // The next twelve key bits of the bin's members order all but exact ties, so the
+                // slots go to the best of them.
+                for (int o = 0; o < kBins; o += 4 * kBlock)
+                    *reinterpret_cast<uint4*>(hist + o + 4 * tid) = make_uint4(0, 0, 0, 0);
+                __syncthreads();
+                for (uint32_t i = tid; i < n; i += kBlock)
+                    atomicAdd(&hist[(*reinterpret_cast<const uint2*>(members + 2 * i)).x >> 8 & (kBins - 1)], 1u);
+                __syncthreads();
+                uint4 h4 = *reinterpret_cast<const uint4*>(hist + 4 * tid);
+                uint32_t sum = (h4.x + h4.y) + (h4.z + h4.w);
+                uint32_t below = block_scan(sum, warptot, warpbase, &s_total, lane, warp);
+                uint32_t skip = s_total - left;         // sub-bin members kept
+                if (below <= skip && skip < below + sum) {
+                    uint32_t acc = below + h4.x;
+                    if (skip < acc) { s_bin = 4 * tid; s_counter[0] = s_total - acc; }
+                    else if (skip < (acc += h4.y)) { s_bin = 4 * tid + 1; s_counter[0] = s_total - acc; }
+                    else if (skip < (acc += h4.z)) { s_bin = 4 * tid + 2; s_counter[0] = s_total - acc; }
+                    else { acc += h4.w; s_bin = 4 * tid + 3; s_counter[0] = s_total - acc; }
+                }
+                __syncthreads();
+                const uint32_t thr2 = s_bin, above2 = s_counter[0];
+                uint32_t ca = 0, ct = 0;
+                for (uint32_t i = tid; i < n; i += kBlock) {
+                    const uint32_t b = (*reinterpret_cast<const uint2*>(members + 2 * i)).x >> 8 & (kBins - 1);
+                    if (b > thr2) ++ca;
+                    else if (b == thr2) ++ct;
+                }
+                uint32_t packed2 = block_scan(ca | (ct << 16), warptot, warpbase, &s_total, lane, warp);
+                uint32_t sa2 = s_above + (packed2 & 0xffffu);
+                uint32_t st2 = s_above + above2 + (packed2 >> 16);
+                for (uint32_t i = tid; i < n; i += kBlock) {
+                    uint2 e = *reinterpret_cast<const uint2*>(members + 2 * i);
+                    const uint32_t b = e.x >> 8 & (kBins - 1);
+                    if (b > thr2) write_group(out, sa2++, int(e.y));
+                    else if (b == thr2) write_group(out, st2++, int(e.y));
+                }
+                __syncthreads();
+            }
         }
     }
     if (rank == 0) finish_selection(out, s, tid, kBlock);
@@ -383,16 +474,20 @@ inline int plan_parts(int64_t stride) {
     return 16;
 }
 
+/// Rows wider than this rank their boundary bin exactly (the tie pass).
+constexpr int64_t kTieColumns = 100000;
+
 inline int64_t scratch_words(int64_t stride, int64_t rows) {
     int parts = plan_parts(stride);
-    return parts == 1 ? 0 : rows * parts * (kBins + 2);
+    if (parts == 1) return 0;
+    return rows * parts * (kBins + 2) + (stride > kTieColumns ? rows * (kRow + 1) : 0);
 }
 
-template<int NV, bool MULTI>
+template<int NV, bool MULTI, bool TIE>
 inline cudaError_t launch(cudaStream_t stream, const float* scores, const int* position,
     const uint8_t* live, int tokens, int* chosen, uint32_t* scratch, int64_t stride, int rows,
     int parts) {
-    auto kernel = select_kernel<NV, MULTI>;
+    auto kernel = select_kernel<NV, MULTI, TIE>;
     if constexpr (MULTI) {
         cudaError_t status = cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
         if (status != cudaSuccess) return status;
@@ -418,10 +513,12 @@ inline cudaError_t launch_select(cudaStream_t stream, const float* scores, const
     const uint8_t* live, int tokens, int* chosen, uint32_t* scratch, int64_t stride, int rows) {
     int parts = plan_parts(stride);
     if (parts <= 1)
-        return launch<1, false>(stream, scores, position, live, tokens, chosen, scratch, stride, rows, 1);
+        return launch<1, false, false>(stream, scores, position, live, tokens, chosen, scratch, stride, rows, 1);
     if (stride <= 65536)
-        return launch<1, true>(stream, scores, position, live, tokens, chosen, scratch, stride, rows, parts);
-    return launch<4, true>(stream, scores, position, live, tokens, chosen, scratch, stride, rows, parts);
+        return launch<1, true, false>(stream, scores, position, live, tokens, chosen, scratch, stride, rows, parts);
+    if (stride <= kTieColumns)
+        return launch<4, true, false>(stream, scores, position, live, tokens, chosen, scratch, stride, rows, parts);
+    return launch<4, true, true>(stream, scores, position, live, tokens, chosen, scratch, stride, rows, parts);
 }
 
 }  // namespace radix
