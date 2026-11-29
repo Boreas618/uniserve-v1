@@ -233,6 +233,14 @@ Prepare prepare_of(const Call* call) {
     p.ring_position_pages = as<int64_t>(call->ring_position_pages);
     p.token_key_pages = as<int64_t>(call->token_key_pages);
     p.token_position_pages = as<int64_t>(call->token_position_pages);
+    if (call->kv_dtype == EVOSERVE_DTYPE_BF16) {
+        p.cache_keys = as<bf16>(call->kv_keys);
+        p.cache_values = as<bf16>(call->kv_values);
+        p.cache_stride = call->kv_stride;
+        p.page = int(call->page);
+        p.key_written = as<uint8_t>(call->key_written);
+        p.value_written = as<uint8_t>(call->value_written);
+    }
     p.capacity = int(call->capacity);
     p.lanes = int(call->lanes);
     p.axes = int(call->axes);

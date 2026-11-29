@@ -1002,6 +1002,8 @@ class Bound:
     key_scales: torch.Tensor | None
     value_scales: torch.Tensor | None
     written: torch.Tensor
+    key_written: torch.Tensor
+    value_written: torch.Tensor
     tables: torch.Tensor
     ring: torch.Tensor
     ring_key_pages: torch.Tensor
@@ -1097,6 +1099,8 @@ def bind(step: Step, rank: int) -> Bound:
         key_scales=key_scales,
         value_scales=value_scales,
         written=torch.zeros(blocks, dtype=torch.uint8, device=device),
+        key_written=torch.zeros(blocks, dtype=torch.uint8, device=device),
+        value_written=torch.zeros(blocks, dtype=torch.uint8, device=device),
         tables=step.tables.to(device),
         ring=ring,
         ring_key_pages=key_pages,
@@ -1282,11 +1286,21 @@ def run(
             capacity=RING,
             lanes=4,
             axes=3,
+            kv_dtype=4 if step.kv == "bf16" else 6,
+            kv_keys=b.keys,
+            kv_values=b.values,
+            kv_stride=b.stride,
+            page=PAGE,
+            key_written=b.key_written,
+            value_written=b.value_written,
         )
-        # The runtime's cache write, on the rank's stream after the prepare
-        # stage.
-        write_rows(b.keys, b.key_scales, c["slots"].long(), key[:tokens])
-        write_rows(b.values, b.value_scales, c["slots"].long(), value[:tokens])
+        # An E4M3 cache takes the rows from the runtime's write, on the rank's
+        # stream after the prepare stage; a BF16 cache from the stage itself.
+        if step.kv != "bf16":
+            write_rows(b.keys, b.key_scales, c["slots"].long(), key[:tokens])
+            write_rows(
+                b.values, b.value_scales, c["slots"].long(), value[:tokens]
+            )
         columns = b.tables.shape[1] * PAGE // COMPRESS
         scores = torch.empty(rows, columns, dtype=torch.float32, device=dev)
         top_width = -(-columns // 4096) * 512
@@ -1540,6 +1554,14 @@ def check(
             if not ok:
                 failures.append(f"rank {r} {name}: {message}")
     slots = slots_of(step)
+    if step.kv == "bf16":
+        # The stage writes a BF16 cache itself and raises each written block's
+        # flags, as the runtime's write does.
+        for r in range(WORLD):
+            blocks = (slots // PAGE).to(bound[r].key_written.device)
+            for flags in (bound[r].key_written, bound[r].value_written):
+                if not bool((flags[blocks] == 1).all()):
+                    failures.append(f"rank {r}: a written block's flag is down")
     for head in range(2):
         b = bound[2 * head]
         keys = decoded(b.keys, b.key_scales).to("cuda:0")

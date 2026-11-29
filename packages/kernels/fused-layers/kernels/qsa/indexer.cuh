@@ -6,7 +6,8 @@
 // key`, 4224 columns) into what the attention and the indexer read:
 //
 //   query[h]       = bf16(rope(gemma(q_h; q_norm)))                     six heads of 256
-//   key            = bf16(rope(gemma(k; k_norm))),  value = v           staged for the cache write
+//   key            = bf16(rope(gemma(k; k_norm))),  value = v           into a BF16 cache, or staged
+//                                                                         for the runtime's write
 //   index_query[h] = bf16(rope(gemma(iq_h; index_q_norm)))              four heads of 128
 //
 // and, once per request of the step, keeps the indexer's state: the compressed key of the group of
@@ -58,6 +59,15 @@ struct Prepare {
     bf16* index_query;
     bf16* key;
     bf16* value;
+    // A BF16 cache the step writes directly (null for a cache the runtime's write keeps, an E4M3
+    // one): each token's key and value row at its slot (`slots`), in blocks `cache_stride`
+    // elements apart of `page` positions, the blocks' written flags raised.
+    bf16* cache_keys;
+    bf16* cache_values;
+    int64_t cache_stride;
+    int page;
+    uint8_t* key_written;
+    uint8_t* value_written;
     // The layer's index keys: `[blocks, groups_per_block, 128]` at `index_stride` elements a
     // block, through `index_tables` (`[rows, index_width]` U32), the block's written flag raised.
     bf16* index_keys;
@@ -231,7 +241,7 @@ __global__ __launch_bounds__(352) void prepare_kernel(const Prepare p, int rows)
         // A row of no request: zeros, so nothing downstream reads unwritten memory.
         if (warp < 6)
             for (int d = lane; d < HD; d += 32) p.query[(row * 6 + warp) * HD + d] = __float2bfloat16_rn(0.f);
-        else if (warp == 6)
+        else if (warp == 6 && !p.cache_keys)
             for (int d = lane; d < HD; d += 32) {
                 p.key[row * HD + d] = __float2bfloat16_rn(0.f);
                 p.value[row * HD + d] = __float2bfloat16_rn(0.f);
@@ -276,11 +286,25 @@ __global__ __launch_bounds__(352) void prepare_kernel(const Prepare p, int rows)
         for (int j = 0; j < 8; ++j) destination[lane + 32 * j] = __float2bfloat16_rn(v[j]);
     } else {
         const bf16* value = p.projected + row * QKV + VALUE_COLUMN;
+        uint32_t slot = p.slots[row];
+        bf16* key_row = p.key + row * HD;
+        bf16* value_row = p.value + row * HD;
+        if (p.cache_keys) {
+            if (slot == 0xffffffffu) return;
+            int64_t block = slot / uint32_t(p.page);
+            int64_t at = block * p.cache_stride + int64_t(slot % uint32_t(p.page)) * HD;
+            key_row = p.cache_keys + at;
+            value_row = p.cache_values + at;
+            if (lane == 0) {
+                if (p.key_written) p.key_written[block] = 1;
+                if (p.value_written) p.value_written[block] = 1;
+            }
+        }
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             int d = lane + 32 * j;
-            p.key[row * HD + d] = __float2bfloat16_rn(v[j]);
-            p.value[row * HD + d] = value[d];
+            key_row[d] = __float2bfloat16_rn(v[j]);
+            value_row[d] = value[d];
         }
     }
 }
