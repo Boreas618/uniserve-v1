@@ -1933,7 +1933,9 @@ impl Kernel<IndexScores> for BuiltinIndexScores {
 /// Position `n` of a token's request is row `n mod page` of block `tables[entry[t], n / page]`;
 /// a negative entry of the selection names none, and a token that names none receives zeros.
 /// The scores (times `scale`), the softmax and the sum are FP32; each probability is rounded
-/// into the cache's element type before it multiplies its value, and the output rounds once.
+/// into the cache's element type before it multiplies its value, and the output rounds once. An
+/// E4M3 cache reads each row as its codes times its block's scale (the lent `scales`, as the
+/// write keeps them), its probabilities FP32.
 struct BuiltinIndexedAttention;
 
 impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
@@ -1955,11 +1957,11 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
             || values.blocks.dtype() != cache
             || key_dim != head_dim
             || !heads.is_multiple_of(kv_heads)
-            || !matches!(cache, DType::Bf16 | DType::F16 | DType::F32)
+            || !matches!(cache, DType::Bf16 | DType::F16 | DType::F32 | DType::Fp8)
         {
             return Err(Error::new(format!(
                 "{NAME}: {heads} query heads of {head_dim} over {cache:?} keys of {:?} and \
-                 {:?} values of {:?}: a BF16, F16 or F32 cache the query heads group",
+                 {:?} values of {:?}: a BF16, F16, F32 or E4M3 cache the query heads group",
                 keys.blocks.shape(),
                 values.blocks.dtype(),
                 values.blocks.shape()
@@ -1973,6 +1975,19 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
                 values.blocks.strides()
             )));
         }
+        // An E4M3 cache's block scales; a dense cache reads none, and its launch states a
+        // placeholder for them.
+        let scaled = scale_of(NAME, "keys", &keys)?.is_some();
+        if scale_of(NAME, "values", &values)?.is_some() != scaled {
+            return Err(Error::new(format!(
+                "{NAME}: keys and values of one cache, scaled alike"
+            )));
+        }
+        let placeholder = Tensor::temporary(&[1], DType::F32);
+        let (key_scales, value_scales) = match scaled {
+            true => (&keys.scales, &values.scales),
+            false => (&placeholder, &placeholder),
+        };
         let max_pages = indexed_table(NAME, &keys, a.entry, tokens)?;
         let [selected, columns] = a.selection.shape()[..] else {
             return Err(Error::new(format!(
@@ -1997,6 +2012,8 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
                 ("query", ptr_unaligned(dtype)),
                 ("key", ptr_unaligned(cache)),
                 ("value", ptr_unaligned(cache)),
+                ("key_scales", F32_PTR_UNALIGNED),
+                ("value_scales", F32_PTR_UNALIGNED),
                 ("page_table", I32_PTR_UNALIGNED),
                 ("rows", I32_PTR_UNALIGNED),
                 ("selection", I32_PTR_UNALIGNED),
@@ -2011,6 +2028,7 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
                 ("DIM_PAD", Value::from(dim_pad)),
                 ("PAGE", Value::from(page)),
                 ("BLOCK_N", Value::from(indexed_rows(dim_pad, 64))),
+                ("SCALED", Value::Bool(scaled)),
                 ("num_warps", Value::Integer(INDEXED_WARPS)),
             ],
         )?;
@@ -2021,6 +2039,8 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
                 Arg::Read(a.query),
                 Arg::Read(&keys.blocks),
                 Arg::Read(&values.blocks),
+                Arg::Read(key_scales),
+                Arg::Read(value_scales),
                 Arg::Read(&keys.tables),
                 Arg::Read(a.entry),
                 Arg::Read(a.selection),

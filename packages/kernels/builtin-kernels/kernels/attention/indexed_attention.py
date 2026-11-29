@@ -16,12 +16,17 @@ names no position. A position whose table entry names no page (`u32::MAX`, the
 arena's `NO_PAGE`, which the i32 table reads as -1) is none either: it is
 neither loaded nor weighed.
 
+An E4M3 cache (``SCALED``) keeps one F32 scale a page for its keys and one for
+its values (``key_scales``, ``value_scales``, ``[pages]``): a row reads as its
+codes times its page's scale.
+
 The scores, the softmax and the sum are FP32. Each probability is rounded
 into the values' element type before it multiplies its value, as the
-operator states, and that needs the normalized probability: the program visits
-the selection twice, once for the scores' maximum and normaliser and once for
-the weighted sum, reading the keys again. A row that names no position
-writes zeros.
+operator states (an E4M3 cache's probabilities stay FP32: its values are its
+codes times a scale, whose type no probability is rounded into), and that needs
+the normalized probability: the program visits the selection twice, once for
+the scores' maximum and normaliser and once for the weighted sum, reading the
+keys again. A row that names no position writes zeros.
 """
 
 import triton
@@ -32,6 +37,7 @@ import triton.language as tl
 def _scores(
     query,
     key,
+    key_scales,
     page_table,
     selection,
     row,
@@ -47,9 +53,11 @@ def _scores(
     HEAD_DIM: tl.constexpr,
     PAGE: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    SCALED: tl.constexpr,
 ):
     """The scores of ``BLOCK_N`` selection columns from ``start``, ``-inf``
-    where a column names no position, and the cache rows of those positions.
+    where a column names no position, the cache rows of those positions and
+    their pages.
     """  # noqa: D205
     column = start + tl.arange(0, BLOCK_N)
     position = tl.load(
@@ -71,8 +79,10 @@ def _scores(
         mask=named[:, None] & (lanes[None, :] < HEAD_DIM),
         other=0.0,
     ).to(tl.float32)
+    if SCALED:
+        keys = keys * tl.load(key_scales + page, mask=named, other=0.0)[:, None]
     scores = tl.sum(keys * query[None, :], axis=1) * scale
-    return tl.where(named, scores, float("-inf")), named, rows
+    return tl.where(named, scores, float("-inf")), named, rows, page
 
 
 @triton.jit
@@ -80,6 +90,8 @@ def _indexed_attention_kernel(
     query,
     key,
     value,
+    key_scales,
+    value_scales,
     page_table,
     rows,
     selection,
@@ -94,6 +106,7 @@ def _indexed_attention_kernel(
     DIM_PAD: tl.constexpr,
     PAGE: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    SCALED: tl.constexpr,
 ):
     """Attend query head ``program_id(0)`` of token ``program_id(1)``.
 
@@ -117,9 +130,10 @@ def _indexed_attention_kernel(
     running_max = tl.full([], float("-inf"), tl.float32)
     normaliser = tl.full([], 0.0, tl.float32)
     for start in range(0, columns, BLOCK_N):
-        scores, named, _ = _scores(
+        scores, named, _, _ = _scores(
             q,
             key,
+            key_scales,
             page_table,
             selection,
             row,
@@ -135,6 +149,7 @@ def _indexed_attention_kernel(
             HEAD_DIM,
             PAGE,
             BLOCK_N,
+            SCALED,
         )
         block_max = tl.max(scores, axis=0)
         new_max = tl.maximum(running_max, block_max)
@@ -152,9 +167,10 @@ def _indexed_attention_kernel(
     inverse = tl.where(normaliser > 0.0, 1.0 / normaliser, 0.0)
     accumulator = tl.zeros([DIM_PAD], tl.float32)
     for start in range(0, columns, BLOCK_N):
-        scores, named, cached = _scores(
+        scores, named, cached, page = _scores(
             q,
             key,
+            key_scales,
             page_table,
             selection,
             row,
@@ -170,9 +186,14 @@ def _indexed_attention_kernel(
             HEAD_DIM,
             PAGE,
             BLOCK_N,
+            SCALED,
         )
         weights = tl.where(named, tl.exp(scores - running_max) * inverse, 0.0)
-        weights = weights.to(value.dtype.element_ty).to(tl.float32)
+        if SCALED:
+            scales = tl.load(value_scales + page, mask=named, other=0.0)
+            weights = weights * scales
+        else:
+            weights = weights.to(value.dtype.element_ty).to(tl.float32)
         values = tl.load(
             value + cached[:, None] + lanes[None, :],
             mask=named[:, None] & within[None, :],

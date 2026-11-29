@@ -562,13 +562,25 @@ def index_scores() -> ModuleType:
     return _load("index_scores")
 
 
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16, torch.float8_e4m3fn], ids=["bf16", "e4m3"]
+)
 def test_indexed_attention_reads_selected_positions_through_the_layers_table(
-    indexed: ModuleType,
+    indexed: ModuleType, dtype: torch.dtype
 ) -> None:
+    """Each named position's row, through the row's table, attended.
+
+    A BF16 cache's rows read as stored; an E4M3 cache's as its codes times its
+    page's scale, a key scale and a value scale a page.
+    """
     heads = 2 * KV_HEADS
     rows, max_pages = 2, 4
-    arena = Arena(count=2 * LAYERS * rows * max_pages, dtype=torch.bfloat16)
+    arena = Arena(count=2 * LAYERS * rows * max_pages, dtype=dtype)
     fill(arena, seed=19)
+    scaled = dtype == torch.float8_e4m3fn
+    pages_of_view = arena.keys.shape[0]
+    key_scales = 0.5 + torch.rand(pages_of_view, device="cuda")
+    value_scales = 0.5 + torch.rand(pages_of_view, device="cuda")
     tables = layer_tables(arena, rows, max_pages, seed=23)
     scale = 1.0 / math.sqrt(HEAD_DIM)
     generator = torch.Generator(device="cuda").manual_seed(29)
@@ -587,6 +599,8 @@ def test_indexed_attention_reads_selected_positions_through_the_layers_table(
             query,
             arena.keys,
             arena.values,
+            key_scales,
+            value_scales,
             table,
             torch.tensor(token_rows, dtype=torch.int32, device="cuda"),
             torch.tensor(selection, dtype=torch.int32, device="cuda"),
@@ -601,6 +615,7 @@ def test_indexed_attention_reads_selected_positions_through_the_layers_table(
             DIM_PAD=HEAD_DIM,
             PAGE=PAGE,
             BLOCK_N=16,
+            SCALED=scaled,
         )
         torch.cuda.synchronize()
 
@@ -613,11 +628,17 @@ def test_indexed_attention_reads_selected_positions_through_the_layers_table(
             values = torch.stack(
                 [arena.values[i, p % PAGE] for i, p in zip(pages, positions)]
             ).float()
+            if scaled:
+                index = torch.tensor(pages, device="cuda")
+                keys = keys * key_scales[index][:, None, None]
+                values = values * value_scales[index][:, None, None]
             for head in range(heads):
                 kv = head // (heads // KV_HEADS)
                 scores = (keys[:, kv] @ query[token, head].float()) * scale
                 weights = torch.softmax(scores, 0)
-                expected = weights.to(torch.bfloat16).float() @ values[:, kv]
+                if not scaled:
+                    weights = weights.to(torch.bfloat16).float()
+                expected = weights @ values[:, kv]
                 torch.testing.assert_close(
                     out[token, head].float(), expected, atol=3e-2, rtol=3e-2
                 )
