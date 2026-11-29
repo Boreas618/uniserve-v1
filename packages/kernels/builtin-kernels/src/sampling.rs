@@ -1,8 +1,8 @@
 //! The kernels of what a step does with the tokens it chooses (`evoserve::sampling`): the choice
-//! of each row's token over the sampling record the step lends (`sample`) and the scores of the
-//! chosen tokens.
+//! of each row's token over the sampling record the step lends (`sample`), the distribution that
+//! choice is drawn from (`distribution`), and the scores of the chosen tokens.
 
-use layers::ops::{Sample, SampleArgs};
+use layers::ops::{Distribution, DistributionArgs, Sample, SampleArgs};
 use evoserve::compute::{self, Arg, Grid, Source, Value};
 use evoserve::kernel::Kernel;
 use evoserve::sampling::{self, Logprobs, LogprobsArgs, Sampling};
@@ -73,7 +73,9 @@ const TOP_LOGPROBS: Source = sampler_program!(
     "_top_logprobs_kernel"
 );
 
-/// The draw: radix selection of each filter's boundary, then one pass in token order.
+/// The draw and its distribution: radix selection of each row's kept set, then the draw in token
+/// order, or the kept set's probabilities; and the distribution of a greedy choice. Each module
+/// is one entry of the source, which its `kernel` constant names.
 const SAMPLING_FROM_LOGITS: Source = Source::Cuda {
     files: &[
         kernel_file!("build.py", "linear/sampler/sampling_from_logits/build.py"),
@@ -108,7 +110,7 @@ const ARGMAX_BLOCK: usize = 1024;
 /// block of 1024.
 const SAMPLING_MAX_VOCABULARY: usize = 1 << 20;
 
-/// The warps of a draw's block, which draws one row.
+/// The warps of a draw's block, which draws one row (and of a distribution's, which writes one).
 const SAMPLING_WARPS: i64 = 32;
 
 /// The columns one chunk of the first `top_logprobs` selection reads.
@@ -351,6 +353,29 @@ fn logits_shape(logits: &Tensor, record: &Sampling) -> Result<Tensor> {
     Ok(shaped)
 }
 
+/// The rows and vocabulary of shaped logits the draw and its distribution read: a vocabulary the
+/// draw's segments cover.
+fn sampled_matrix(shaped: &Tensor) -> Result<(usize, usize)> {
+    let (rows, vocabulary) = matrix(shaped)?;
+    if vocabulary == 0 || vocabulary > SAMPLING_MAX_VOCABULARY {
+        return Err(Error::new(format!(
+            "sample: a vocabulary of {vocabulary} is outside 1..={SAMPLING_MAX_VOCABULARY}"
+        )));
+    }
+    Ok((rows, vocabulary))
+}
+
+/// The module of one entry of the sampler's draw source (`SAMPLING_FROM_LOGITS`).
+fn sampler_entry(kernel: &'static str) -> Result<compute::Module> {
+    compute::module(
+        SAMPLING_FROM_LOGITS,
+        &[
+            ("kernel", Value::Text(kernel)),
+            ("warps", Value::Integer(SAMPLING_WARPS)),
+        ],
+    )
+}
+
 /// One token per row drawn from its shaped logits under its top-k width, nucleus and min-p, into
 /// `tokens`, and whether each row's kept candidates formed a distribution, into `valid`.
 fn sampling_from_logits(
@@ -359,16 +384,8 @@ fn sampling_from_logits(
     tokens: &mut Tensor,
     valid: &mut Tensor,
 ) -> Result<()> {
-    let (rows, vocabulary) = matrix(shaped)?;
-    if vocabulary == 0 || vocabulary > SAMPLING_MAX_VOCABULARY {
-        return Err(Error::new(format!(
-            "sample: a vocabulary of {vocabulary} is outside 1..={SAMPLING_MAX_VOCABULARY}"
-        )));
-    }
-    let module = compute::module(
-        SAMPLING_FROM_LOGITS,
-        &[("warps", Value::Integer(SAMPLING_WARPS))],
-    )?;
+    let (rows, vocabulary) = sampled_matrix(shaped)?;
+    let module = sampler_entry("evoserve_sampling_from_logits")?;
     compute::launch(
         &module,
         Grid::linear(rows),
@@ -381,6 +398,55 @@ fn sampling_from_logits(
             Arg::Read(&record.draws),
             Arg::Write(tokens),
             Arg::Write(valid),
+        ],
+    )
+}
+
+/// The distribution `sampling_from_logits` draws each row's token from, written into
+/// `distribution` (`[rows, vocabulary]` F32, not overlapping `shaped`): each kept token's mass over
+/// the kept total and zero elsewhere, an all-zero row where the kept set is unusable, and each
+/// row's validity into `valid` as the draw writes it.
+fn sampling_distribution(
+    shaped: &Tensor,
+    record: &Sampling,
+    distribution: &mut Tensor,
+    valid: &mut Tensor,
+) -> Result<()> {
+    let (rows, vocabulary) = sampled_matrix(shaped)?;
+    let module = sampler_entry("evoserve_sampling_distribution")?;
+    let stride = distribution.strides()[0];
+    compute::launch(
+        &module,
+        Grid::linear(rows),
+        &mut [
+            Arg::Read(shaped),
+            Arg::from(shaped.strides()[0]),
+            Arg::from(rows),
+            Arg::from(vocabulary),
+            Arg::Read(&record.parameters),
+            Arg::Write(distribution),
+            Arg::from(stride),
+            Arg::Write(valid),
+        ],
+    )
+}
+
+/// The distribution of a greedy choice, written into `distribution` (`[rows, vocabulary]` F32):
+/// one at each row's token of `tokens` (`[rows]` U32), zero elsewhere, and an all-zero row for a
+/// token past the vocabulary (a row with no numeric logit).
+fn one_hot(tokens: &Tensor, distribution: &mut Tensor) -> Result<()> {
+    let (rows, vocabulary) = matrix(distribution)?;
+    let module = sampler_entry("evoserve_sampling_one_hot")?;
+    let stride = distribution.strides()[0];
+    compute::launch(
+        &module,
+        Grid::linear(rows),
+        &mut [
+            Arg::Read(tokens),
+            Arg::from(rows),
+            Arg::from(vocabulary),
+            Arg::Write(distribution),
+            Arg::from(stride),
         ],
     )
 }
@@ -738,6 +804,55 @@ impl Kernel<Sample> for SampleKernel {
     }
 }
 
+/// `distribution` over the record the step lends, in place: the distribution [`SampleKernel`]
+/// draws each row's token from. A step that draws shapes its rows and writes its kept sets'
+/// probabilities and its rows' validity through the draw's own selection; a step with no draws
+/// writes one-hot rows at the fused greedy pass's choice, and a step that lends no record at each
+/// row's largest raw logit: the tokens `sample` takes there.
+struct DistributionKernel;
+
+impl Kernel<Distribution> for DistributionKernel {
+    fn launch(&self, args: DistributionArgs<'_>) -> Result<()> {
+        let logits = args.logits;
+        let (rows, vocabulary) = matrix(logits)?;
+        if rows == 0 || vocabulary == 0 {
+            return Ok(());
+        }
+        // The shaping and greedy programs read row `r` at `r * vocabulary`.
+        if logits.dtype() != DType::F32 || logits.strides()[0] != vocabulary {
+            return Err(Error::new(format!(
+                "distribution: the logits are contiguous [rows, vocabulary] F32, not {} {:?} at \
+                 {:?}",
+                logits.dtype().name(),
+                logits.shape(),
+                logits.strides(),
+            )));
+        }
+
+        let Some(mut record) = sampling::lent()? else {
+            let mut tokens = Tensor::temporary(&[rows], DType::U32);
+            argmax(logits, &mut tokens)?;
+            return one_hot(&tokens, logits);
+        };
+        match record.draws.is_bound() {
+            false => {
+                let mut tokens = Tensor::temporary(&[rows], DType::U32);
+                greedy_sample(logits, &record, &mut tokens)?;
+                one_hot(&tokens, logits)
+            }
+            true => {
+                // The shaped rows are a temporary, so the distribution overwrites the logits
+                // without reading back what it wrote.
+                let shaped = logits_shape(logits, &record)?;
+                let mut valid = std::mem::replace(&mut record.valid, Tensor::unbound());
+                sampling_distribution(&shaped, &record, logits, &mut valid)?;
+                record.valid = valid;
+                Ok(())
+            }
+        }
+    }
+}
+
 /// `logprobs`: the scores of one token per row, and the most likely candidates when the call's
 /// candidate outputs are wider than zero.
 struct LogprobsKernel;
@@ -764,5 +879,6 @@ impl Kernel<Logprobs> for LogprobsKernel {
 /// Registers the sampling kernels at their operators' names.
 pub(crate) fn register() {
     register::kernel::<Sample>("", SampleKernel);
+    register::kernel::<Distribution>("", DistributionKernel);
     register::kernel::<Logprobs>("", LogprobsKernel);
 }

@@ -2142,7 +2142,10 @@ impl Session {
         config.max_logprobs = spec.serving.max_logprobs;
         config.speculative.num_draft_tokens = spec.serving.num_draft_tokens;
         config.speculative.rejection_sample_method = spec.serving.rejection_sample_method;
+        config.speculative.draft_sample_method = spec.serving.draft_sample_method;
         config.speculative.synthetic_acceptance_length = spec.serving.synthetic_acceptance_length;
+        config.speculative.model = None;
+        config.speculative.model_dir = spec.serving.drafter.as_ref().map(PathBuf::from);
         config.package.clone_from(&spec.serving.package);
         config.builtins.clone_from(&spec.serving.builtins);
         let launch = &launch;
@@ -3747,8 +3750,10 @@ fn target(model_runner: &ModelRunner, options: &GraphOptions) -> Target {
     target.drafts = options.num_draft_tokens;
     target.rejection_sampling = (
         options.rejection_sample_method,
+        options.draft_sample_method,
         options.synthetic_acceptance_length,
     );
+    target.drafter = options.drafter.as_ref().map(PathBuf::from);
     target.package.clone_from(&options.package);
     target.builtins.clone_from(&options.builtins);
     target

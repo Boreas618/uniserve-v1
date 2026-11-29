@@ -11,7 +11,17 @@ use crate::mesh::{Parallel, Split};
 use crate::tensor::{DType, Tensor};
 use crate::{Error, Result, base};
 
-/// A checkpoint directory, which the base resolved from the `model` option.
+/// The component a drafter released as a checkpoint of its own is composed as
+/// (`speculative_config.model`, `model_dir`): the base opens the drafter's files as a part of
+/// the model's checkpoint, so a model reads the drafter's tensors under this name through the
+/// ordinary weights (`checkpoint.weights(dtype).at(DRAFTER).at("layers.0.self_attn.q_proj")`)
+/// and its configuration below it (`checkpoint.file("drafter/config.json")`). A deployment that
+/// states no such drafter composes none, and a read of the component is refused, naming the
+/// options.
+pub const DRAFTER: &str = "drafter";
+
+/// A checkpoint directory, which the base resolved from the `model` option, with the components
+/// the deployment composes into it (a drafter released apart, [`DRAFTER`]).
 ///
 /// The base lends a model or a processor its checkpoint for the call that opens it, and a model
 /// lends it on to the `load` kernels that call reads weights through. A package holds a
@@ -47,7 +57,7 @@ impl Checkpoint {
     }
 
     /// The file `name` of the checkpoint's directory, such as a pipeline component's
-    /// `transformer/config.json`.
+    /// `transformer/config.json` or a drafter's released apart, `drafter/config.json`.
     ///
     /// # Errors
     ///
@@ -77,19 +87,20 @@ impl Checkpoint {
         base::checkpoint_drafts(self.id) as usize
     }
 
-    /// The rates the deployment's verifications accept drafts by
-    /// (`speculative_config.rejection_sample_method`), as the acceptance operator takes them
-    /// ([`AcceptArgs::rates`](crate::progress::AcceptArgs::rates)): under vLLM's synthetic
-    /// method the conditional acceptance rate of each draft depth, the draft at depth `j + 1`
-    /// standing when its parent's acceptance draw is below rate `j`; under the standard method,
-    /// which accepts a draft its parent's choice equals, `-1` at every depth. One rate a draft
-    /// depth, at least one. A model reads them when it opens.
-    pub fn acceptance(&self) -> Vec<f32> {
-        let synthetic = base::checkpoint_acceptance(self.id);
-        if synthetic.is_empty() {
-            return vec![-1.0; self.drafts().max(1)];
+    /// How the deployment's verifications accept drafts (`speculative_config`), which a model
+    /// reads when it opens: the rule its acceptance operator takes
+    /// ([`AcceptArgs::rule`](crate::progress::AcceptArgs::rule)), how its drafter drafts, and
+    /// the rates the operator reads ([`AcceptArgs::rates`](crate::progress::AcceptArgs::rates)):
+    /// under vLLM's synthetic method the conditional acceptance rate of each draft depth, the
+    /// draft at depth `j + 1` standing when its parent's acceptance draw is below rate `j`; under
+    /// every other rule, which reads none, zero at every depth. One rate a draft depth, at
+    /// least one.
+    pub fn acceptance(&self) -> crate::progress::Acceptance {
+        let mut acceptance = base::checkpoint_acceptance(self.id);
+        if acceptance.rates.is_empty() {
+            acceptance.rates = vec![0.0; self.drafts().max(1)];
         }
-        synthetic
+        acceptance
     }
 
     /// The checkpoint's weights in the model's default compute element type `dtype`.

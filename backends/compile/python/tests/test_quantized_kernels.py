@@ -3,9 +3,12 @@
 The operators are ``layers::ops::quantized``'s: ``dynamic_scale``,
 ``fp8_quantize``, ``nvfp4_quantize``, ``nvfp4_gemm``, ``fp8_gemm`` and
 ``dequant_gemm``, each scale the ``[1]`` F32 multiplier that decodes an
-encoding (``value = code · block scale · scale``). These tests compile the
-programs the package's launches compile (``src/quantized.rs``), with the same
-constants and through the compile environment's own drivers, launch them as
+encoding (``value = code · block scale · scale``), and the routed experts'
+sums over quantized stacks (``nvfp4_fused_moe``, ``dequant_fused_moe`` and
+``mxfp4_fused_moe``, whose MX encodings are their block scales alone). These
+tests compile the programs the package's launches compile
+(``src/quantized.rs``, ``src/quantized_moe.rs``), with the same constants and
+through the compile environment's own drivers, launch them as
 the launches do, and compare with the operators' formulas evaluated in FP32:
 an encoder's bytes exactly, a measured scale exactly, a product to the one
 rounding of its FP32 result into the output's type.
@@ -2067,3 +2070,586 @@ def test_dequant_fused_moe_is_the_routed_sum_of_the_decoded_products(
     )
     torch.cuda.synchronize()
     assert_within(out, reference, bound, route.live_rows)
+
+
+# ---------------------------------------------------------------------------
+# The MXFP4 routed experts (``mxfp4_fused_moe``), as `src/quantized_moe.rs`
+# launches them: the tokens' MXFP8 encoding, the sort, trtllm-gen's routed
+# first product (MXFP8 activations, MXFP4 weights, the activation and the
+# MXFP8 encoding of its rows fused) and second product (BF16 rows), and the
+# combine, normalizing each route by its expert's output norm when the block
+# states one.
+
+MXFP8_ROWS = {"mxfp8_rows.py": "moe/mxfp8_rows.py"}
+COMBINE_NORMED = {"combine_normed.py": "moe/combine_normed.py"}
+MXFP4_PRODUCTS = {
+    product: {
+        "build.py": f"moe/mxfp4_{product}_build.py",
+        "mxfp4_options.py": "moe/mxfp4_options.py",
+        f"mxfp4_{product}.cu": f"moe/mxfp4_{product}.cu",
+        f"mxfp4_{product}.h": f"moe/mxfp4_{product}.h",
+        "routed_gemm.h": "moe/routed_gemm.h",
+    }
+    for product in ("up", "down")
+}
+
+#: The elements an MX block scale covers, and the blocks one encoding program
+#: covers (``MXFP8_BLOCKS``).
+MX_BLOCK = 32
+MXFP8_BLOCKS = 16
+
+
+def mxfp8_rows(root, x: torch.Tensor):
+    """``encode_mxfp8``: E4M3 codes and row-major UE8M0 scales of ``x``."""
+    rows, columns = x.shape
+    codes = torch.empty(rows, columns, dtype=torch.uint8, device="cuda")
+    scales = torch.empty(
+        rows, columns // MX_BLOCK, dtype=torch.uint8, device="cuda"
+    )
+    program(
+        root,
+        MXFP8_ROWS,
+        "mxfp8_rows",
+        "_mxfp8_rows_kernel",
+        {
+            "x_ptr": pointer(element(x.dtype)),
+            "codes_ptr": pointer("*u8"),
+            "scales_ptr": pointer("*u8"),
+            "rows": I32,
+            "columns": I32,
+            "x_stride": I32,
+            "BLOCKS": MXFP8_BLOCKS,
+            "num_warps": 4,
+        },
+    ).launch(
+        (rows, -(-(columns // MX_BLOCK) // MXFP8_BLOCKS), 1),
+        x,
+        codes,
+        scales,
+        rows,
+        columns,
+        x.stride(0),
+    )
+    return codes, scales
+
+
+def moe_combine_normed(root, products, maps, norm, eps, tile, out):
+    """``combine_normed``: ``maps`` is the sort's ``(expanded_to_permuted,
+    weights, tile_to_expert)``, read as the unsigned words the launch states.
+    """  # noqa: D205
+    expanded, weights, tile_to_expert = maps
+    tokens, top = weights.shape
+    hidden = out.shape[1]
+    block = 1 << (hidden - 1).bit_length()
+    program(
+        root,
+        COMBINE_NORMED,
+        "combine_normed",
+        "_combine_normed_kernel",
+        {
+            "products_ptr": pointer("*bf16"),
+            "expanded_ptr": pointer("*u32"),
+            "weights_ptr": pointer("*fp32"),
+            "tile_to_expert_ptr": pointer("*u32"),
+            "norm_ptr": pointer("*fp32"),
+            "out_ptr": pointer("*bf16"),
+            "tokens": I32,
+            "eps": F32,
+            "TOP": top,
+            "HIDDEN": hidden,
+            "TILE": tile,
+            "BLOCK": block,
+            "num_warps": 16 if block >= 4096 else 8,
+        },
+    ).launch(
+        (tokens, 1, 1),
+        products,
+        expanded,
+        weights,
+        tile_to_expert,
+        norm,
+        out,
+        tokens,
+        eps,
+    )
+
+
+@dataclasses.dataclass
+class Mxfp4Pipeline:
+    """One ``mxfp4_fused_moe`` launch's output and its intermediates."""
+
+    out: torch.Tensor
+    codes: torch.Tensor
+    scales: torch.Tensor
+    tile: int
+    sorted_: Sorted
+    activated: torch.Tensor
+    activated_scales: torch.Tensor
+    products: torch.Tensor
+
+
+def mxfp4_fused_moe(root, hidden, stacks, route, activation, norm=None):
+    """``mxfp4_fused_moe``'s launches: ``stacks`` is the arranged ``(up,
+    up_scales, down, down_scales)``, ``norm`` ``None`` or ``(weights, eps)``.
+    """  # noqa: D205
+    up, up_scales, down, down_scales = stacks
+    tokens, k = hidden.shape
+    held = up.shape[0]
+    width = up.shape[1] if activation == "relu2" else up.shape[1] // 2
+    top = route.ids.shape[1]
+
+    codes, scales = mxfp8_rows(root, hidden)
+    tile = token_tile(tokens * top, held, TILE_TOKENS)
+    rows_cluster = cluster(tile, width, k)
+    sorted_ = moe_sort(
+        root, route.ids, route.weights, route.live, route.window, tile
+    )
+    rows = sorted_.rows
+
+    def product(name, fields):
+        fields = {
+            "hidden": k,
+            "intermediate": width,
+            "experts": held,
+            "top": top,
+            "tile": [tile, TILE_COLUMNS],
+            "cluster": list(rows_cluster),
+            **fields,
+        }
+        key = "-".join(
+            ["mxfp4", name, str(k), str(width), str(held), str(top)]
+            + [str(tile), *map(str, rows_cluster), fields.get("activation", "")]
+        )
+        return module(root, "cuda", MXFP4_PRODUCTS[name], fields, key)
+
+    tactic = (
+        tokens,
+        rows,
+        k,
+        width,
+        held,
+        top,
+        tile,
+        TILE_COLUMNS,
+        *rows_cluster,
+    )
+    # The activated rows' scales in extents that hold either tile layout:
+    # the 128x4 tiles' padding covers the 8x4 tiles'.
+    activated = torch.empty(rows, width, dtype=torch.uint8, device="cuda")
+    activated_scales = torch.zeros(
+        swizzled_extents(rows, width // MX_BLOCK),
+        dtype=torch.uint8,
+        device="cuda",
+    )
+    workspace = torch.empty(GEMM_WORKSPACE, dtype=torch.uint8, device="cuda")
+    product("up", {"activation": activation}).launch(
+        codes,
+        scales,
+        up,
+        up_scales,
+        sorted_.tile_to_expert,
+        sorted_.tile_to_limit,
+        sorted_.permuted_to_token,
+        sorted_.working,
+        sorted_.padded,
+        activated,
+        activated_scales,
+        workspace,
+        GEMM_WORKSPACE,
+        *tactic,
+        abi_code(torch.uint8),
+    )
+    products = torch.empty(rows, k, dtype=torch.bfloat16, device="cuda")
+    product("down", {}).launch(
+        activated,
+        activated_scales,
+        down,
+        down_scales,
+        sorted_.tile_to_expert,
+        sorted_.tile_to_limit,
+        sorted_.working,
+        sorted_.padded,
+        products,
+        workspace,
+        GEMM_WORKSPACE,
+        *tactic,
+        abi_code(torch.bfloat16),
+    )
+    out = torch.empty(tokens, k, dtype=torch.bfloat16, device="cuda")
+    if norm is None:
+        moe_combine(
+            root, products, sorted_.expanded_to_permuted, route.weights, out
+        )
+    else:
+        maps = (
+            sorted_.expanded_to_permuted,
+            route.weights,
+            sorted_.tile_to_expert,
+        )
+        moe_combine_normed(root, products, maps, *norm, tile, out)
+    torch.cuda.synchronize()
+    return Mxfp4Pipeline(
+        out, codes, scales, tile, sorted_, activated, activated_scales, products
+    )
+
+
+# The MX encodings' formulas.
+
+
+def ue8m0_round_up(s: torch.Tensor) -> torch.Tensor:
+    """The UE8M0 code of ``s`` (nonnegative) rounded up to a power of two:
+    ``ceil(log2 s) + 127``, at least 0 (``2^-127``), 0 for zeros.
+    """  # noqa: D205
+    mantissa, exponent = torch.frexp(s.double())
+    power = torch.where(mantissa == 0.5, exponent - 1, exponent)
+    code = (power + 127).clamp(min=0, max=254)
+    return torch.where(s == 0, torch.zeros_like(code), code)
+
+
+def mxfp8_encode(x: torch.Tensor):
+    """FlashInfer's MXFP8 encoding of the FP32 values of ``x``
+    (``cvt_warp_fp16_to_mxfp8``): each block's largest magnitude times ``1 /
+    448`` (FP32) rounded up to a power of two is its scale, each element over
+    it the nearest E4M3 code; a block of scale code 0 is signed zeros.
+    """  # noqa: D205
+    rows, columns = x.shape
+    blocks = x.float().reshape(rows, columns // MX_BLOCK, MX_BLOCK)
+    s = blocks.abs().amax(dim=-1) * torch.tensor(1.0 / FP8_RANGE)
+    code = ue8m0_round_up(s)
+    scale = torch.pow(2.0, (code - 127).double())[..., None]
+    quotient = torch.where(
+        code[..., None] > 0, blocks.double() / scale, blocks.double() * 0.0
+    )
+    codes = e4m3(quotient.float()).view(torch.uint8)
+    return codes.reshape(rows, columns), code.to(torch.uint8)
+
+
+def mx_decoded(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """E4M3 ``codes`` ``[rows, columns]`` under UE8M0 ``scales`` of 32, FP64."""
+    factors = torch.pow(2.0, scales.double() - 127.0)
+    values = codes.view(torch.float8_e4m3fn).double()
+    return values * factors.repeat_interleave(MX_BLOCK, dim=-1)
+
+
+def mxfp4_decoded(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """Packed E2M1 ``codes`` (the low nibble first) under UE8M0 ``scales`` of
+    32, FP64.
+    """  # noqa: D205
+    nibbles = torch.stack([codes & 15, codes >> 4], dim=-1).flatten(-2)
+    factors = torch.pow(2.0, scales.double() - 127.0)
+    return e2m1_value(nibbles).double() * factors.repeat_interleave(
+        MX_BLOCK, dim=-1
+    )
+
+
+def tile_scales(stored: torch.Tensor, rows: int, columns: int, tile: int):
+    """The ``[rows, columns]`` scales a product reads from ``stored`` in the
+    layout of the token tile's cubins: 128x4 tiles for tiles 128 and 256
+    (``Tiles::Swizzled``), 8x4 tiles otherwise (``SfLayout::R8c4``: entry
+    ``(r, c)`` at ``c % 4 + (c // 4) · 32 + (r % 8) · 4 + (r // 8) · 8 ·
+    padded columns``).
+    """  # noqa: D205
+    padded = -(-columns // 4) * 4
+    r = torch.arange(rows, device=stored.device)[:, None]
+    c = torch.arange(columns, device=stored.device)[None, :]
+    if tile in (128, 256):
+        offset = (
+            c % 4
+            + (c // 4) * 512
+            + (r % 32) * 16
+            + ((r % 128) // 32) * 4
+            + (r // 128) * 128 * padded
+        )
+    else:
+        offset = c % 4 + (c // 4) * 32 + (r % 8) * 4 + (r // 8) * 8 * padded
+    return stored.flatten()[offset]
+
+
+@dataclasses.dataclass
+class Mxfp4Stack:
+    """An MXFP4 expert stack: its E2M1 codes, UE8M0 scales and FP64 values."""
+
+    codes: torch.Tensor
+    scales: torch.Tensor
+
+    @property
+    def decoded(self) -> torch.Tensor:
+        return mxfp4_decoded(self.codes, self.scales)
+
+    def arranged(self, gated: bool):
+        """The codes and scales in ``Mxfp4FusedMoe``'s layouts: rows
+        ``Shuffled { gated }``, the scales also ``Swizzled``.
+        """  # noqa: D205
+        scales = arranged(self.scales, gated)
+        return (
+            arranged(self.codes, gated),
+            torch.stack([swizzle(one) for one in scales]),
+        )
+
+
+def mxfp4_stack(held: int, rows: int, k: int, exponents=(119, 123)):
+    """Random E2M1 codes under UE8M0 scales in ``exponents``."""
+    codes = torch.randint(0, 256, (held, rows, k // 2), device="cuda")
+    scales = torch.randint(
+        *exponents, (held, rows, k // MX_BLOCK), device="cuda"
+    )
+    return Mxfp4Stack(codes.to(torch.uint8), scales.to(torch.uint8))
+
+
+# The routed sum's reference, stage by stage, each against the formula of
+# its stage evaluated in FP64 over the previous stage's device output, and
+# end to end against the formulas over exact operands.
+
+
+def held_routes(route: Routing):
+    """Each held expert's live routes: ``(expert, tokens, k)`` per expert."""
+    tokens = route.ids.shape[0]
+    live = torch.arange(tokens, device="cuda")[:, None] < route.live_rows
+    for e in range(route.held):
+        token, k = ((route.ids == route.first + e) & live).nonzero(
+            as_tuple=True
+        )
+        yield e, token, k
+
+
+def first_product(x, up, activation):
+    """The activated rows of ``x`` (FP64) through ``up`` and the bound of the
+    device's FP32 sums and activation (``2 · terms · 2^-24`` of each sum's
+    magnitudes, carried through the activation's slope).
+    """  # noqa: D205
+    k = x.shape[1]
+    pre = x @ up.T
+    error = 2 * k * UNIT * (x.abs() @ up.abs().T)
+    if activation == "relu2":
+        positive = pre.clamp(min=0.0)
+        a = positive * positive
+        bound = (2 * positive + error) * error + 2 * UNIT * a
+        return a, bound
+    width = up.shape[0] // 2
+    value, gate = pre[:, :width], pre[:, width:]
+    value_error, gate_error = error[:, :width], error[:, width:]
+    gated = torch.nn.functional.silu(gate)
+    a = gated * value
+    bound = (
+        gated.abs() * value_error
+        + SLOPE * gate_error * (value.abs() + value_error)
+        + APPROXIMATE * a.abs()
+    )
+    return a, bound
+
+
+def mxfp8_bound(a, error, scales):
+    """How far the MXFP8 decoding of values within ``error`` of ``a`` under
+    block ``scales`` (UE8M0 codes) lies from ``a``: the error, and half an
+    E4M3 ulp of the value over its scale (``2^-4`` of it, or ``2^-10`` in
+    the subnormal codes).
+    """  # noqa: D205
+    factor = torch.pow(2.0, scales.double() - 127.0).repeat_interleave(
+        MX_BLOCK, dim=-1
+    )
+    magnitude = a.abs() + error
+    return error + torch.maximum(magnitude * 2.0**-4, factor * 2.0**-10)
+
+
+def check_mxfp4_pipeline(pipeline, hidden, stacks, route, activation, norm):
+    """Holds each stage of ``pipeline`` to its formula, and the output to the
+    formulas end to end; returns the measured errors and their bounds.
+
+    ``stacks`` are the decoded ``(up, down)`` in the checkpoint's row order.
+    """  # noqa: D205
+    up, down = stacks
+    tokens, k = hidden.shape
+    top = route.ids.shape[1]
+    width = down.shape[2]
+    tile = pipeline.tile
+    sorted_ = pipeline.sorted_
+    half = 2.0**-8
+    report = {}
+
+    # The encoder writes FlashInfer's bytes.
+    codes, scales = mxfp8_encode(hidden)
+    assert torch.equal(pipeline.codes, codes)
+    assert torch.equal(pipeline.scales, scales)
+    x = mx_decoded(codes, scales)
+
+    # The activated rows, their scales read in the layout of the tile's
+    # cubins.
+    stored_scales = tile_scales(
+        pipeline.activated_scales, sorted_.rows, width // MX_BLOCK, tile
+    )
+    activated = mx_decoded(pipeline.activated, stored_scales)
+    # Each route's product row: the device's, and the exact one with the
+    # bound of its distance from the device's.
+    routes = torch.zeros(tokens, top, k, dtype=torch.float64, device="cuda")
+    exact_routes = torch.zeros_like(routes)
+    exact_route_bound = torch.zeros_like(routes)
+    worst = {"activated": 0.0, "products": 0.0}
+    mismatched_scales = zero_blocks = 0
+    for e, token, k_ in held_routes(route):
+        if len(token) == 0:
+            continue
+        # The sort gave each held live route a row of its token, in a tile of
+        # its expert.
+        rows = sorted_.expanded_to_permuted[token, k_].long()
+        assert (rows >= 0).all()
+        assert torch.equal(sorted_.permuted_to_token[rows].long(), token)
+        assert (sorted_.tile_to_expert[rows // tile] == e).all()
+
+        # The first product: the activated rows within the encoding's
+        # rounding at the scales the device chose, each scale the rule's for
+        # some value within the sums' error of the block's largest magnitude.
+        # A block the product encodes as zeros (relu2's negative sums) takes
+        # the library's scale 1 (code 127) where the rule's is code 0; its
+        # values are zeros either way.
+        a, a_error = first_product(x[token], up[e], activation)
+        device_scales = stored_scales[rows]
+        blocks = a.reshape(len(token), -1, MX_BLOCK)
+        blocks_error = a_error.reshape(len(token), -1, MX_BLOCK)
+        largest = blocks.abs().amax(dim=-1)
+        slack = blocks_error.amax(dim=-1)
+        low = ue8m0_round_up(
+            ((largest - slack).clamp(min=0) / FP8_RANGE).float()
+        )
+        high = ue8m0_round_up(((largest + slack) / FP8_RANGE).float())
+        zeros = (activated[rows].reshape(len(token), -1, MX_BLOCK) == 0).all(
+            dim=-1
+        )
+        zero_scales = torch.where(
+            low == 0, torch.full_like(low, 127), torch.zeros_like(low)
+        )
+        outside = (device_scales < low) | (device_scales > high)
+        outside &= ~(zeros & (device_scales == zero_scales))
+        mismatched_scales += int(outside.sum().item())
+        zero_blocks += int((zeros & (device_scales == 127)).sum().item())
+        bound = mxfp8_bound(a, a_error, device_scales)
+        error = (activated[rows] - a).abs()
+        worst["activated"] = max(
+            worst["activated"], (error / bound).max().item()
+        )
+
+        # The second product over the device's activated rows: one rounding
+        # of an FP32 sum into BF16.
+        y = activated[rows]
+        product = y @ down[e].T
+        spread = y.abs() @ down[e].abs().T
+        product_bound = 2 * width * UNIT * spread
+        product_bound = product_bound + (product.abs() + product_bound) * half
+        error = (pipeline.products[rows].double() - product).abs()
+        worst["products"] = max(
+            worst["products"], (error / product_bound).max().item()
+        )
+
+        # End to end: the same products over exact operands, with the
+        # activated rows encoded by the rule (both encodings within their
+        # rounding of the exact rows).
+        exact_codes, exact_scales = mxfp8_encode(a.float())
+        exact_y = mx_decoded(exact_codes, exact_scales)
+        deviation = bound + mxfp8_bound(a, a_error, exact_scales)
+        routes[token, k_] = pipeline.products[rows].double()
+        exact_routes[token, k_] = exact_y @ down[e].T
+        exact_route_bound[token, k_] = (
+            product_bound + deviation @ down[e].abs().T
+        )
+    report["activated_error_over_bound"] = worst["activated"]
+    report["products_error_over_bound"] = worst["products"]
+    report["scales_outside_rule"] = mismatched_scales
+    report["zero_blocks_of_scale_1"] = zero_blocks
+    assert mismatched_scales == 0, (
+        f"{mismatched_scales} scales outside the rule"
+    )
+    assert worst["activated"] <= 1.0, worst
+    assert worst["products"] <= 1.0, worst
+
+    # The combine over the device's products, and end to end over the exact
+    # routes.
+    weights = route.weights.double()
+    held = torch.zeros(tokens, top, dtype=torch.bool, device="cuda")
+    for _, token, k_ in held_routes(route):
+        held[token, k_] = True
+    weights = weights * held
+    expert = (route.ids.long() - route.first).clamp(0, route.held - 1)
+    for name, xs, deviation in (
+        ("combine", routes, torch.zeros_like(routes)),
+        ("end_to_end", exact_routes, exact_route_bound),
+    ):
+        if norm is None:
+            terms = weights[..., None] * xs
+            spread = (weights[..., None].abs() * (xs.abs() + deviation)).sum(1)
+            reference = terms.sum(dim=1)
+            bound = (weights[..., None].abs() * deviation).sum(1)
+            bound = bound + top * UNIT * spread
+        else:
+            gains, eps = norm
+            g = gains.double()[expert]
+            r = torch.sqrt((xs * xs).mean(dim=-1, keepdim=True) + eps)
+            normalized = xs / r * g
+            # The norm of values within ``deviation``: its root moves by at
+            # most the deviation's root mean square.
+            moved = torch.sqrt(
+                (deviation * deviation).mean(dim=-1, keepdim=True)
+            )
+            lower = (r - moved).clamp(min=torch.finfo(torch.float64).tiny)
+            norm_deviation = g.abs() * (
+                deviation / r + (xs.abs() + deviation) * moved / (r * lower)
+            )
+            relative = k * UNIT / 2 + 2.0**-22 + 2 * UNIT
+            route_error = norm_deviation + normalized.abs() * (relative + half)
+            route_error = route_error * (1 + 2 * half)
+            reference = (weights[..., None] * normalized).sum(dim=1)
+            spread = (
+                weights[..., None].abs() * (normalized.abs() + route_error)
+            ).sum(1)
+            bound = (weights[..., None].abs() * route_error).sum(1)
+            bound = bound + top * UNIT * spread
+        bound = bound + (reference.abs() + bound) * half
+        live = route.live_rows
+        error = (pipeline.out[:live].double() - reference[:live]).abs()
+        ratio = (error / bound[:live]).nan_to_num(0.0).max().item()
+        report[f"{name}_error_over_bound"] = ratio
+        report[f"{name}_max_error"] = error.max().item()
+        report[f"{name}_max_reference"] = reference[:live].abs().max().item()
+        assert ratio <= 1.0, (name, report)
+    return report
+
+
+#: The routed blocks: the experts' activation and whether they normalize
+#: their outputs (Ergo's relu2 experts with their output norm; relu2 summed
+#: as they are; a gated silu block).
+MXFP4_BLOCKS = {
+    "relu2_normed": ("relu2", True),
+    "relu2": ("relu2", False),
+    "silu": ("silu", False),
+}
+
+
+@pytest.mark.parametrize("step", ["decode", "prefill"])
+@pytest.mark.parametrize("block", list(MXFP4_BLOCKS))
+def test_mxfp4_fused_moe_is_the_routed_sum_of_the_mx_products(
+    workspace, block, step
+):
+    torch.manual_seed(9)
+    tokens, top, live = STEPS[step]
+    activation, normed = MXFP4_BLOCKS[block]
+    gated = activation == "silu"
+    # Eight held experts of 256 columns over 512 features, slots 8 .. 16 of
+    # 16: the decode step's tiles of 8 rows read the activated rows' scales
+    # in 8x4 tiles, the prefill step's tiles of 128 rows in 128x4 tiles and
+    # run in clusters of two.
+    held, width, k, window = 8, 256, 512, (16, 8, 8)
+    route = routing(tokens, top, window, live)
+    up = mxfp4_stack(held, (2 if gated else 1) * width, k)
+    down = mxfp4_stack(held, k, width)
+    hidden = normal(tokens, k)
+    norm = None
+    if normed:
+        gains = torch.rand(held, k, device="cuda") + 0.5
+        norm = (gains, 1e-12)
+
+    stacks = (*up.arranged(gated), *down.arranged(False))
+    pipeline = mxfp4_fused_moe(
+        workspace, hidden, stacks, route, activation, norm
+    )
+
+    check_mxfp4_pipeline(
+        pipeline, hidden, (up.decoded, down.decoded), route, activation, norm
+    )

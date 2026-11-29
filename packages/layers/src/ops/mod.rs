@@ -7,6 +7,7 @@ mod indexed;
 mod moe;
 mod quantized;
 mod recurrent;
+mod speculative;
 mod tensor;
 
 pub use core::*;
@@ -15,6 +16,7 @@ pub use indexed::*;
 pub use moe::*;
 pub use quantized::*;
 pub use recurrent::*;
+pub use speculative::*;
 pub use tensor::*;
 pub use evoserve::checkpoint::{Load, LoadArgs};
 pub use evoserve::kernel::{Arg, Kernel, Op, call, listed};

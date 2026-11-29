@@ -10,7 +10,7 @@
 // module's load entry (`evoserve_trtllm/cubins.h`, `evoserve_load`).
 //
 // What this unit owns is the operator's side of the trade: the tier's
-// configuration (paged KV, causal or dense mask, persistent scheduler for the
+// configuration (paged KV, causal, sliding-window or dense mask, persistent scheduler for the
 // prefill and static multi-CTA for the decode), the workspace carve-out between
 // the multi-CTA counter and the split-KV scratch, and the refusal of a call the
 // module does not serve. The call arrives packed by the module's positional
@@ -160,9 +160,12 @@ extern "C" int32_t evoserve_launch(const evoserve_paged_attention_call* call, vo
       call->workspace == nullptr) {
     return refuse_call("paged_attention needs out, query, key, value, page_table, seq_lens and workspace");
   }
-  if (call->window_left >= 0) {
-    return refuse_call("the trtllm module is compiled without an attention window");
+  // A window's reach is the keys before a query's own it sees; -1 is none. A windowed module
+  // holds the sliding-window kernels alone (`build.py`), which take the reach at run time.
+  if (call->window_left < -1) {
+    return refuse_call("paged_attention takes a window reach of -1 (none) or at least 0");
   }
+  const bool windowed = call->window_left >= 0;
   if (call->q_heads % call->kv_heads != 0) {
     return refuse_call("paged_attention needs q_heads to be a multiple of kv_heads");
   }
@@ -261,9 +264,10 @@ extern "C" int32_t evoserve_launch(const evoserve_paged_attention_call* call, vo
   params.scaleSoftmaxLog2Ptr = nullptr;
   params.oSfPtr = nullptr;
   params.mChunkedAttentionSize = 0;
-  params.mLeftSlidingWindow =
-      call->window_left < 0 ? -1 : static_cast<int>(call->window_left);
-  params.mRightSlidingWindow = -1;
+  // A sliding window is causal: no key after a query's own, so its right reach is zero, as
+  // FlashInfer's launcher completes a causal window.
+  params.mLeftSlidingWindow = windowed ? static_cast<int>(call->window_left) : -1;
+  params.mRightSlidingWindow = windowed ? 0 : -1;
   params.mMaxSeqLenQ = call->max_q_len;
   params.mSumOfSeqLensQ = call->tokens;
   params.mUsesSharedPagedKvIdx = true;
@@ -283,7 +287,8 @@ extern "C" int32_t evoserve_launch(const evoserve_paged_attention_call* call, vo
     // small batches still split KV across SMs within one wave (`CgaSmemReduction` / 1-wave
     // `GmemReduction`), while large batches walk long contexts in lockstep without multi-wave
     // GMEM partial reduction overhead.
-    params.mMaskType = TrtllmGenAttentionMaskType::Causal;
+    params.mMaskType = windowed ? TrtllmGenAttentionMaskType::SlidingOrChunkedCausal
+                                : TrtllmGenAttentionMaskType::Causal;
     params.mKernelType = FmhaKernelType::Generation;
     params.mTileScheduler = TileScheduler::Static;
     params.mMultiCtasKvMode = true;
@@ -293,8 +298,9 @@ extern "C" int32_t evoserve_launch(const evoserve_paged_attention_call* call, vo
     params.cumSeqLensQPtr = nullptr;
     params.cumSeqLensKvPtr = nullptr;
   } else {
-    params.mMaskType =
-        call->causal != 0 ? TrtllmGenAttentionMaskType::Causal : TrtllmGenAttentionMaskType::Dense;
+    params.mMaskType = windowed ? TrtllmGenAttentionMaskType::SlidingOrChunkedCausal
+                       : call->causal != 0 ? TrtllmGenAttentionMaskType::Causal
+                                           : TrtllmGenAttentionMaskType::Dense;
     params.mKernelType = FmhaKernelType::Context;
     params.mTileScheduler = TileScheduler::Persistent;
     params.mMultiCtasKvMode = false;

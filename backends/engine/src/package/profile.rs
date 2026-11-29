@@ -56,7 +56,7 @@ fn batch_reading(
     history: Option<&nn::family::TokenHistory>,
 ) -> nn::TokenBatch {
     // Every step is lent the token after each token, which a context whose positions depend on
-    // the input after them embeds.
+    // the input after them embeds, and each token's row of the draft distributions.
     record(&[], || {
         let batch = text::batch(
             decode,
@@ -77,6 +77,9 @@ fn batch_reading(
         );
         Ok(nn::TokenBatch {
             following: Some(meta(tokens, DType::U32)),
+            // Each token's row of the draft distributions; the meta profile's deployment keeps
+            // none (`Acceptance::default`), so no table is lent.
+            draft_rows: Some(meta(tokens, DType::I32)),
             ..batch
         })
     })
@@ -183,6 +186,22 @@ fn loaded_from(
     root: Option<&str>,
     split: &TextSplit,
 ) -> nn::Result<Model> {
+    loaded_accepting(
+        checkpoint,
+        root,
+        split,
+        &evoserve::progress::Acceptance::default(),
+    )
+}
+
+/// [`loaded_from`] for a deployment whose verifications accept the drafts as `acceptance` states
+/// (`speculative_config.draft_sample_method`, `rejection_sample_method`).
+fn loaded_accepting(
+    checkpoint: nn::Checkpoint,
+    root: Option<&str>,
+    split: &TextSplit,
+    acceptance: &evoserve::progress::Acceptance,
+) -> nn::Result<Model> {
     let checkpoint = Arc::new(checkpoint);
     let store = MetaWeights::new();
 
@@ -216,7 +235,7 @@ fn loaded_from(
         &loader,
         &[],
         "safetensors",
-        (split.draft_tokens, &[]),
+        (split.draft_tokens, acceptance),
     )
 }
 
@@ -262,6 +281,17 @@ fn assert_rank_profiles(
     axes: &[Split],
     exchanged: Option<u32>,
 ) -> u64 {
+    assert_steps_profile(what, model, (axes, exchanged), 0)
+}
+
+/// [`assert_rank_profiles`] of a model whose drafter draws `drafts` drafts after each token, each
+/// by a draw the step lends beside the token's own (`Batch::draws`, `[2 + drafts, tokens]`).
+fn assert_steps_profile(
+    what: &str,
+    model: &crate::package::PackageModel,
+    (axes, exchanged): (&[Split], Option<u32>),
+    drafts: usize,
+) -> u64 {
     let routes = model.experts().map(|shape| (model.dtype(), shape));
     let mut moved = 0;
 
@@ -270,6 +300,17 @@ fn assert_rank_profiles(
         let row_pages = (tokens / rows).div_ceil(PAGE_TOKENS as usize).max(2);
         let history = model.token_history();
         let batch = batch_reading(decode, rows, tokens, row_pages, history.as_ref());
+        let batch = match drafts {
+            0 => batch,
+            _ => record(&[], || {
+                Ok(nn::TokenBatch {
+                    draws: Some(meta((2 + drafts, tokens), DType::F32)),
+                    ..batch.clone()
+                })
+            })
+            .0
+            .expect("a step's draws"),
+        };
         let lent = exchanged.map(|ranks| {
             exchange(
                 ranks,
@@ -839,8 +880,16 @@ fn the_qwen36_mtp_package_drafts() {
 }
 
 /// The checkpoint the deployment `tests/deployments/<root>` serves: the directory its manifest
-/// names (`[package.metadata.evoserve] model_dir`), as a transformers checkpoint.
+/// names (`[package.metadata.evoserve] model_dir`), as a transformers checkpoint, with the
+/// drafter it states as a checkpoint of its own (`speculative_config.model_dir`) composed as its
+/// `drafter` component, as a rank opens them.
 fn deployment_checkpoint(root: &str) -> nn::Checkpoint {
+    deployment_checkpoint_with(root, None)
+}
+
+/// [`deployment_checkpoint`] with the drafter at `drafter` composed in place of the one the
+/// manifest states, when one is given.
+fn deployment_checkpoint_with(root: &str, drafter: Option<&Path>) -> nn::Checkpoint {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/deployments")
         .join(root)
@@ -850,19 +899,22 @@ fn deployment_checkpoint(root: &str) -> nn::Checkpoint {
     let table: toml::Table = text
         .parse()
         .unwrap_or_else(|error| panic!("{}: {error}", manifest.display()));
-    let directory = table
+    let options = table
         .get("package")
         .and_then(|package| package.get("metadata"))
-        .and_then(|metadata| metadata.get("evoserve"))
+        .and_then(|metadata| metadata.get("evoserve"));
+    let directory = options
         .and_then(|options| options.get("model_dir"))
         .and_then(toml::Value::as_str)
         .unwrap_or_else(|| panic!("{} names no model_dir", manifest.display()));
+    let stated = options
+        .and_then(|options| options.get("speculative_config"))
+        .and_then(|speculative| speculative.get("model_dir"))
+        .and_then(toml::Value::as_str)
+        .map(Path::new);
 
-    nn::Checkpoint::shards(
-        &nn::Source::Local(directory.into()),
-        nn::Library::Transformers,
-    )
-    .unwrap_or_else(|error| panic!("{directory}: {error}"))
+    super::open_checkpoint(Path::new(directory), None, drafter.or(stated))
+        .unwrap_or_else(|error| panic!("{directory}: {error}"))
 }
 
 /// The DeepSeek-V4.1 package loads and profiles on every rank of the tensor split of four its
@@ -884,6 +936,30 @@ fn the_deepseek_v41_package_profiles_every_tensor_rank() {
         assert_eq!(
             context::all_pages(&package.contexts()).first(),
             Some(&("rows", 1)),
+            "{what}"
+        );
+        assert_rank_profiles(&what, &package, &[split.tensor], None);
+    }
+}
+
+/// The Ergo package loads and profiles on one rank holding the whole model and on every rank of
+/// the tensor split of eight its deployment serves (attention over the eight ranks, the routed
+/// experts whole on each, 32 a layer): two appended contexts, the sliding-window layers' and the
+/// global layers'.
+#[test]
+#[ignore = "reads the checkpoint the deployment tests/deployments/ergo names and builds a package \
+            for wasm32"]
+fn the_ergo_package_profiles_one_rank_and_every_rank_of_its_tensor_split() {
+    let splits = std::iter::once(("whole", TextSplit::WHOLE))
+        .chain((0..8).map(|rank| ("tensor rank of 8", tensor_experts_rank(8, rank))));
+    for (index, (shape, split)) in splits.enumerate() {
+        let what = format!("Ergo, {shape} ({index})");
+        let package = loaded_from(deployment_checkpoint("ergo"), Some("ergo"), &split)
+            .unwrap_or_else(|error| panic!("{what}: the package's model: {error}"));
+        let contexts = package.contexts();
+        assert_eq!(
+            context::all_pages(&contexts),
+            [("local", 48), ("global", 16)],
             "{what}"
         );
         assert_rank_profiles(&what, &package, &[split.tensor], None);
@@ -927,8 +1003,12 @@ fn the_deepseek_v41_package_lays_out_its_draft_cache_whatever_the_drafts() {
     // device region, which an epoch's generations keep.
     let laid = |model: &Model| {
         let contexts = model.contexts();
-        let stored = crate::process::ranks::stored_type(&contexts, model.dtype(), None)
-            .expect("the cache's element type");
+        let stored = crate::process::ranks::stored_types(
+            &contexts,
+            model.dtype(),
+            &proto::config::KvCacheConfig::default(),
+        )
+        .expect("the cache's element types");
         let layout = crate::memory::pool::CacheLayout::new(&contexts, PAGE_TOKENS, stored)
             .expect("the arena's layout");
         let mut digest = storage::key::Digest::new(b"layout");
@@ -946,14 +1026,206 @@ fn the_deepseek_v41_package_lays_out_its_draft_cache_whatever_the_drafts() {
     assert_eq!(serving, drafting);
     assert_eq!(serving_digest, drafting_digest);
 
-    let refusal = crate::process::ranks::stored_type(
+    let refusal = crate::process::ranks::stored_types(
         &serving,
         DType::BF16,
-        Some(PrefixCacheDtype::Float8E4m3Fn),
+        &proto::config::KvCacheConfig {
+            dtype: Some(PrefixCacheDtype::Float8E4m3Fn),
+            ..proto::config::KvCacheConfig::default()
+        },
     )
     .expect_err("an FP8 cache over the model's own encoding")
     .to_string();
     assert!(refusal.contains("kv_cache_config.dtype"), "{refusal}");
+}
+
+/// Ergo's DSpark drafter as the hosts hold it (`Amazon-FMR/Ergo-dspark`, revision dd6ea892), a
+/// checkpoint of its own that a deployment composes as the drafter component
+/// (`speculative_config.model`).
+const ERGO_DRAFTER: &str = "/workspace/models/Ergo-dspark";
+
+/// The drafts Ergo's DSpark deployment proposes a step (`num_draft_tokens`), its drafter's block.
+const ERGO_DRAFTS: u32 = 8;
+
+/// The Ergo package of the deployment `tests/deployments/ergo`, its DSpark drafter composed, at
+/// the rank `split` places, proposing `drafts` drafts a step as `acceptance` states.
+fn ergo_drafting(
+    split: &TextSplit,
+    drafts: u32,
+    acceptance: &evoserve::progress::Acceptance,
+) -> nn::Result<Model> {
+    let split = TextSplit {
+        drafter: drafts > 0,
+        draft_tokens: drafts,
+        ..*split
+    };
+    loaded_accepting(
+        deployment_checkpoint_with("ergo", Some(Path::new(ERGO_DRAFTER))),
+        Some("ergo"),
+        &split,
+        acceptance,
+    )
+}
+
+/// A profile run of a drafting `model`'s verification at the rank's place `axes`: one step of
+/// 8 rows of `drafts + 1` tokens, every token a logits row, lent each token's parent, the draws a drafter that draws its
+/// drafts reads beside each token's own, every row's sampling parameters and, where the
+/// deployment keeps them, the slots' draft distributions.
+fn assert_verification_profiles(what: &str, model: &Model, axes: &[Split], drafts: usize) {
+    let (rows, tokens) = (8_usize, 8 * (drafts + 1));
+    let row_pages = (tokens / rows).div_ceil(PAGE_TOKENS as usize).max(2);
+    let draws = 2 + match model.draws_drafts() {
+        true => drafts,
+        false => 0,
+    };
+    let vocabulary = model.vocabulary() as usize;
+    let batch = batch(true, rows, tokens, row_pages);
+    let lent = record(&[], || {
+        Ok(nn::TokenBatch {
+            // Every position a verification checks chooses its next token: a logits row a
+            // token. Each token's parent among its row's, which the acceptance walks.
+            logits_rows: meta(tokens, DType::U32),
+            parents: Some(meta(tokens, DType::I32)),
+            draws: Some(meta((draws, tokens), DType::F32)),
+            draft: model
+                .keeps_distributions()
+                .then(|| meta(((rows + 1) * drafts, vocabulary), DType::F32)),
+            ..batch.clone()
+        })
+    })
+    .0
+    .expect("a verification's batch");
+
+    profiled(
+        &format!(
+            "{what}: a verification of {rows} rows of {} tokens",
+            drafts + 1
+        ),
+        || {
+            let launches = step(model, &lent, axes, |stated, ids, pages, state| {
+                let sampling = meta((tokens, 8), DType::F32);
+                model
+                    .step(
+                        "verify",
+                        stated,
+                        (ids, &stated.logits_rows, &sampling),
+                        (pages, state, None),
+                        None,
+                    )
+                    .map(drop)
+            });
+            model_launches(what, launches)
+        },
+    );
+}
+
+/// The Ergo package with its DSpark drafter (`Amazon-FMR/Ergo-dspark`, composed as the drafter
+/// component) drafting 8 sampled drafts a step that block verification judges, the deployment
+/// step 4 of the model-support plan serves, loads and profiles on one rank holding the whole
+/// model and on every rank of its tensor split of eight: its prompt and decode steps, which
+/// draft, and its verification, which judges the drafts by the slots' draft distributions and
+/// drafts again. It declares the draft cache beside its two contexts; a rank opened for
+/// greedy drafts under the standard rule profiles too, and so does every rank of the timing
+/// version, sampled drafts under the synthetic rule at 7 tokens a verification, which keeps no
+/// distributions and draws each draft on the ranks' vocabulary shards.
+#[test]
+#[ignore = "reads the checkpoints the deployment tests/deployments/ergo and its drafter name and \
+            builds a package for wasm32"]
+fn the_ergo_package_drafts_with_its_dspark_drafter_on_one_rank_and_every_rank_of_its_split() {
+    use evoserve::progress::{Acceptance, Drafting, Rule};
+
+    let sampled = Acceptance {
+        rule: Rule::Block,
+        drafting: Drafting::Sampled,
+        rates: Vec::new(),
+    };
+    let greedy = Acceptance::default();
+    // vLLM's minimum-variance rates of 7 tokens a verification over 8 drafts: the first six
+    // drafts stand, the rest never.
+    let synthetic = Acceptance {
+        rule: Rule::Synthetic,
+        drafting: Drafting::Sampled,
+        rates: vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0],
+    };
+    let splits = std::iter::once(("whole", TextSplit::WHOLE, &sampled))
+        .chain((0..8).map(|rank| ("tensor rank of 8", tensor_experts_rank(8, rank), &sampled)))
+        .chain(std::iter::once((
+            "whole, greedy drafts",
+            TextSplit::WHOLE,
+            &greedy,
+        )))
+        .chain((0..8).map(|rank| {
+            (
+                "tensor rank of 8, synthetic acceptance",
+                tensor_experts_rank(8, rank),
+                &synthetic,
+            )
+        }));
+    for (index, (shape, split, acceptance)) in splits.enumerate() {
+        let what = format!("Ergo with DSpark, {shape} ({index})");
+        let package = ergo_drafting(&split, ERGO_DRAFTS, acceptance)
+            .unwrap_or_else(|error| panic!("{what}: the package's model: {error}"));
+        assert_eq!(
+            context::all_pages(&package.contexts()),
+            [("local", 48), ("global", 16), ("drafter", 5)],
+            "{what}"
+        );
+        assert_eq!(
+            package.keeps_distributions(),
+            acceptance.keeps_distributions(),
+            "{what}"
+        );
+        let drawn = match package.draws_drafts() {
+            true => ERGO_DRAFTS as usize,
+            false => 0,
+        };
+        assert_steps_profile(&what, &package, (&[split.tensor], None), drawn);
+        assert_verification_profiles(&what, &package, &[split.tensor], ERGO_DRAFTS as usize);
+    }
+}
+
+/// The Ergo package lays out one arena whatever the drafts its rank opens it for, as long as
+/// the deployment composes its drafter: the DSpark draft cache (`drafter`, five layers of the
+/// drafter's key/value heads) is kept in pages beside the two contexts at no drafts as at eight,
+/// so a kernel generation that starts drafting finds it in the layout its epoch laid out. Only
+/// the block's reach past a step's commit (`Context::ahead`) follows the drafts.
+#[test]
+#[ignore = "reads the checkpoints the deployment tests/deployments/ergo and its drafter name and \
+            builds a package for wasm32"]
+fn the_ergo_package_lays_out_its_draft_cache_whatever_the_drafts() {
+    use evoserve::progress::{Acceptance, Drafting, Rule};
+
+    let acceptance = Acceptance {
+        rule: Rule::Block,
+        drafting: Drafting::Sampled,
+        rates: Vec::new(),
+    };
+    let laid = |drafts: u32| {
+        let model = ergo_drafting(&tensor_experts_rank(8, 0), drafts, &acceptance)
+            .unwrap_or_else(|error| panic!("Ergo of {drafts} drafts: {error}"));
+        let contexts = model.contexts();
+        let stored = crate::process::ranks::stored_types(
+            &contexts,
+            model.dtype(),
+            &proto::config::KvCacheConfig::default(),
+        )
+        .expect("the cache's element types");
+        let layout = crate::memory::pool::CacheLayout::new(&contexts, PAGE_TOKENS, stored)
+            .expect("the arena's layout");
+        let mut digest = storage::key::Digest::new(b"layout");
+        layout.digest(&mut digest);
+        (contexts, digest.finish())
+    };
+
+    let (serving, serving_digest) = laid(0);
+    let (drafting, drafting_digest) = laid(ERGO_DRAFTS);
+    assert_eq!(
+        context::all_pages(&serving),
+        [("local", 48), ("global", 16), ("drafter", 5)],
+        "the draft cache in pages without drafts"
+    );
+    assert_eq!(context::all_pages(&serving), context::all_pages(&drafting));
+    assert_eq!(serving_digest, drafting_digest);
 }
 
 /// A kernel package's calls name the modules they reach, as the built-in package's do: every

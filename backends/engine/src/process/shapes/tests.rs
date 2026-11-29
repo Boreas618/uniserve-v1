@@ -63,7 +63,7 @@ fn serving(config: &EngineConfig) -> Bounds {
         capacities,
         ceilings,
         limits,
-        SchedulerConfig::of(config, 2, 32),
+        (SchedulerConfig::of(config, 2, 32), None),
     )
 }
 

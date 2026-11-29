@@ -18,8 +18,8 @@ use super::experts::{Routes, Stacks};
 use super::layers::{Linear, Mlp, Partial, RowLinear};
 use crate::ops::{
     SharedExpertAdd, SharedExpertAddArgs, SigmoidGatedAdd, SigmoidGatedAddArgs, SiluAndMul,
-    SiluAndMulArgs, SparseExperts, SparseExpertsArgs, TensorExt, TopkSoftmax, TopkSoftmaxArgs,
-    activation,
+    SiluAndMulArgs, SparseExperts, SparseExpertsArgs, TensorExt, TopkSigmoid, TopkSigmoidArgs,
+    TopkSoftmax, TopkSoftmaxArgs, activation,
 };
 
 /// How a routed block selects experts.
@@ -101,9 +101,30 @@ impl Routing {
     }
 }
 
+/// How a block's router turns its scores into each token's routes.
+pub enum Scoring {
+    /// A softmax over the experts ([`TopkSoftmax`]), the top-k renormalized when the block's
+    /// routing states it.
+    Softmax,
+    /// Sigmoid scores, the top-k chosen by score plus `bias` (`[experts]` F32 on the device),
+    /// weighted by score (renormalized when the block's routing states it) times `scale`, and
+    /// rounded to BF16 when `rounded` ([`TopkSigmoid`]).
+    Sigmoid {
+        bias: Tensor,
+        scale: f32,
+        rounded: bool,
+    },
+}
+
 /// A block of routed experts on one rank: the router's choice over its scores, and the held
 /// experts' products of each token's routes.
 pub struct Moe {
+    scoring: Scoring,
+    /// The experts' activation ([`activation`]).
+    activation: usize,
+    /// Each held expert's RMSNorm weight of its routes' outputs (`[held, hidden]` F32) and the
+    /// norm's epsilon; unbound for a block whose experts' outputs are summed as they are.
+    norm: (Tensor, f32),
     stacks: Stacks,
     /// `[experts]` U32 on the device: each expert's slot ([`Held::slots`]).
     slots: Tensor,
@@ -129,6 +150,9 @@ impl Moe {
         let exchanges = mesh.exchanges_experts();
 
         Ok(Self {
+            scoring: Scoring::Softmax,
+            activation: activation::SILU,
+            norm: (Tensor::unbound(), 0.0),
             over: (mesh.tensor.parts > 1 && !exchanges).then_some(Axis::Tensor),
             first: held.first,
             exchanges,
@@ -136,6 +160,44 @@ impl Moe {
             slots,
             routing,
         })
+    }
+
+    /// This block, its router scoring as `scoring` states.
+    #[must_use]
+    pub fn scoring(mut self, scoring: Scoring) -> Self {
+        self.scoring = scoring;
+        self
+    }
+
+    /// This block, its experts applying `activation` ([`activation`]): the stacks are the
+    /// activation's, a non-gated one's first product holding no gate rows.
+    #[must_use]
+    pub fn activation(mut self, activation: usize) -> Self {
+        self.activation = activation;
+        self
+    }
+
+    /// This block, each route's output normalized by its expert's RMSNorm before the weighted
+    /// sum: `norm` is each held expert's weight (`[held, hidden]` F32), `eps` the norm's. The
+    /// norm reads a route's whole output, so the rank holds its experts whole: a share of each
+    /// expert's width is refused.
+    ///
+    /// # Errors
+    ///
+    /// The rank holds a share of each expert's width (`DeviceMesh::expert_tensor`), whose route
+    /// outputs are partial sums no norm can be applied to.
+    pub fn normed(mut self, norm: Tensor, eps: f32, mesh: &DeviceMesh) -> Result<Self> {
+        if mesh.expert_tensor().parts > 1 {
+            return Err(evoserve::Error::new(format!(
+                "the experts of {} normalize each route's output, which needs every expert whole \
+                 on its rank, and this rank holds 1/{} of each one's width: state \
+                 moe_config.expert_parallel",
+                self.routing.block,
+                mesh.expert_tensor().parts
+            )));
+        }
+        self.norm = (norm, eps);
+        Ok(self)
     }
 
     /// The block's output over `x`, `[tokens, hidden]`, from the router's `scores`
@@ -147,15 +209,33 @@ impl Moe {
 
         let mut ids = Tensor::temporary(&[tokens, top], DType::U32);
         let mut weights = Tensor::temporary(&[tokens, top], DType::F32);
-        call::<TopkSoftmax>(TopkSoftmaxArgs {
-            scores,
-            top,
-            renormalize: self.routing.renormalize,
-            slots: &self.slots,
-            block: &self.routing.block,
-            ids: &mut ids,
-            weights: &mut weights,
-        })?;
+        match &self.scoring {
+            Scoring::Softmax => call::<TopkSoftmax>(TopkSoftmaxArgs {
+                scores,
+                top,
+                renormalize: self.routing.renormalize,
+                slots: &self.slots,
+                block: &self.routing.block,
+                ids: &mut ids,
+                weights: &mut weights,
+            })?,
+            Scoring::Sigmoid {
+                bias,
+                scale,
+                rounded,
+            } => call::<TopkSigmoid>(TopkSigmoidArgs {
+                scores,
+                bias,
+                top,
+                renormalize: self.routing.renormalize,
+                scale: *scale,
+                rounded: *rounded,
+                slots: &self.slots,
+                block: &self.routing.block,
+                ids: &mut ids,
+                weights: &mut weights,
+            })?,
+        }
 
         // An expert group's rows go to the ranks that hold their experts, whose products of
         // every rank's rows come back summed; a rank of no group computes its own rows over the
@@ -190,7 +270,8 @@ impl Moe {
             live,
             experts: self.routing.experts,
             first: self.first,
-            activation: activation::SILU,
+            activation: self.activation,
+            norm: (&self.norm.0, self.norm.1),
         };
         self.stacks.products(routes, out)
     }
@@ -305,6 +386,9 @@ impl SparseMoe {
                 // BF16 on the same reduction axis without expert-parallel exchange, fuse routing,
                 // routed products, combine, and shared-expert down projection into `SparseExperts`.
                 if !self.experts.exchanges
+                    && matches!(self.experts.scoring, Scoring::Softmax)
+                    && self.experts.activation == activation::SILU
+                    && !self.experts.norm.0.is_bound()
                     && let Stacks::Dense {
                         up_gate,
                         down: routed_down,

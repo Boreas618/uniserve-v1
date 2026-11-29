@@ -185,7 +185,7 @@ const I32_PTR: Value = Value::Type {
 
 impl Kernel<Accept> for Agreed {
     fn launch(&self, a: AcceptArgs<'_>) -> Result<()> {
-        let tokens = a.chosen.len();
+        let tokens = a.ids.len();
         let rows = a.offsets.len().saturating_sub(1);
         if a.ids.len() != tokens
             || a.parents.len() != tokens

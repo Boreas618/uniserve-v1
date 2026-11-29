@@ -1104,6 +1104,7 @@ async fn restore(
     let first_meta = client
         .as_ref()
         .map(|c| (c.interface(), c.build().map(str::to_owned)));
+    let first_served = served.engine_config.clone();
     let leader = Arc::new(
         Leader::finish_optional(
             &config,
@@ -1130,7 +1131,7 @@ async fn restore(
             served_epoch,
             (first_handoff.engine, interface, build.as_deref()),
             adopted_pids.get(&first_handoff.engine).copied(),
-            &options,
+            (&options, &first_served),
         )?;
     }
     if admissions_paused {
@@ -1163,7 +1164,7 @@ async fn restore(
                 served.epoch,
                 (handoff.engine, client.interface(), client.build()),
                 adopted_pids.get(&handoff.engine).copied(),
-                &options,
+                (&options, &served.engine_config),
             )?;
         }
         leader.adopt_replica(
@@ -1359,17 +1360,17 @@ async fn adopt_replicas(
 }
 
 /// Records the epoch `epoch` a replica's adopted engine serves, as the engine `engine` (its launch,
-/// interface and build) of process `pid` states it, and adopts that process into the epochs'
-/// table.
+/// interface and build) of process `pid` states it, of the configuration `options` and the engine
+/// configuration `served` it was launched with, and adopts that process into the epochs' table.
 fn record_adopted(
     epochs: &crate::epoch::Epochs,
     recorder: &Recorder,
     epoch: u64,
     engine: (u64, Option<u32>, Option<&str>),
     pid: Option<u32>,
-    options: &Config,
+    (options, served): (&Config, &proto::config::EngineConfig),
 ) -> anyhow::Result<()> {
-    let (record, process) = adopted_epoch(epoch, engine, pid, options)?;
+    let (record, process) = adopted_epoch(epoch, engine, pid, (options, served))?;
     epochs.record(epoch, record);
     recorder.process(&crate::config::leader_host(options), &process);
     epochs.adopt_process(process);
@@ -1397,11 +1398,19 @@ fn adopted_epoch(
     epoch: u64,
     (engine, interface, build): (u64, Option<u32>, Option<&str>),
     pid: Option<u32>,
-    options: &Config,
+    (options, served): (&Config, &proto::config::EngineConfig),
 ) -> anyhow::Result<(crate::epoch::EpochRecord, proto::admin::ManagedProcess)> {
     let mut deployment = crate::epoch::Epoch::of(options.clone())?;
     if let Some(build) = build {
         build.clone_into(&mut deployment.engine.executable);
+    }
+    // The record names the drafter's directory the engine opened, as the leader that launched it
+    // resolved it (`Checkpoints::resolve_drafter`), so the next change compares with it.
+    if let Some(drafter) = served.speculative.drafter() {
+        deployment
+            .engine
+            .speculative
+            .resolve_drafter(drafter.to_path_buf());
     }
     let record = crate::epoch::EpochRecord {
         config: deployment.engine.clone(),
@@ -1599,9 +1608,14 @@ mod tests {
     fn an_adopted_epoch_records_the_build_it_serves_and_the_generation_it_runs_at() {
         let options = Config::default();
         let earlier = "1.0.0+0123456789abcdef";
-        let (record, process) =
-            adopted_epoch(7, (12, Some(14), Some(earlier)), Some(4321), &options)
-                .expect("the configuration resolves");
+        let served = crate::config::engine_config(&options).expect("the configuration resolves");
+        let (record, process) = adopted_epoch(
+            7,
+            (12, Some(14), Some(earlier)),
+            Some(4321),
+            (&options, &served),
+        )
+        .expect("the configuration resolves");
         assert_eq!(record.config.executable, earlier);
         assert_eq!(process.build, earlier);
         assert_eq!(record.status, proto::admin::EpochState::Serving);
