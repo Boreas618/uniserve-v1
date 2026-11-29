@@ -231,6 +231,13 @@ impl Leader {
         }
     }
 
+    /// Resumes admissions on every replica.
+    pub(crate) fn resume_all(&self) {
+        for replica in self.replicas() {
+            replica.resume();
+        }
+    }
+
     /// Applies adopted configuration, pause/sleep state, and unavailable marks to replica 0.
     pub(crate) fn adopt_first(
         &self,
@@ -302,6 +309,32 @@ impl Leader {
             replica.shutdown().await?;
         }
         Ok(())
+    }
+
+    /// Whether any serving replica has an engine process running on `host` (`Handover.tla::Moved`).
+    pub(crate) fn has_engines_on(&self, host: &str) -> bool {
+        self.replicas().iter().any(|replica| {
+            replica.client().is_some_and(|client| {
+                client
+                    .processes()
+                    .iter()
+                    .any(|process| process.host == host)
+            })
+        })
+    }
+
+    /// Detaches every serving replica's engine links without shutting the engines down and closes
+    /// the local request listener (used by the old leader after a planned leader handover).
+    pub(crate) fn detach_all(&self) {
+        for replica in self.replicas() {
+            replica.close_requests();
+            if let Some(client) = replica.client() {
+                client.detach_world();
+            }
+        }
+        if let Some(control) = self.control() {
+            control.close();
+        }
     }
 
     /// Quiesces updates and replica recovery for an exec handoff.

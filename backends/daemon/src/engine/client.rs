@@ -1732,25 +1732,37 @@ impl EngineClient {
     /// the reader may already be gone — so the write states its own result, at the level an
     /// exec's failure deserves.
     pub fn attach(&self, requests: &str) {
+        self.attach_to(requests, None);
+    }
+
+    /// Asks this engine (and any peer engines of its multi-host world) to attach to `requests`,
+    /// and when `process` is `Some`, also re-attach its process link to the new leader's process
+    /// socket before attaching its request front.
+    pub fn attach_to(&self, requests: &str, process: Option<&str>) {
         let command = to_engine::Kind::Engine(wire::EngineCommand {
             kind: Some(wire::engine_command::Kind::Attach(wire::Attach {
                 requests: requests.to_owned(),
+                process: process.unwrap_or_default().to_owned(),
             })),
         });
         match self.shared.write(command) {
             Ok(()) => tracing::info!(
                 engine = self.engine,
                 daemon = requests,
-                "asked the engine to dial the request socket again"
+                process = process.unwrap_or(""),
+                "asked the engine to dial the attaching daemon"
             ),
             Err(error) => tracing::warn!(
                 engine = self.engine,
                 daemon = requests,
                 %error,
-                "the engine was not asked to dial the request socket again: the request \
-                 connection refused the command, so the next image waits for a front that will \
+                "the engine was not asked to dial the attaching daemon: the request \
+                 connection refused the command, so the successor waits for a front that will \
                  not come"
             ),
+        }
+        for peer in &self.peers {
+            peer.attach_to(requests, process);
         }
     }
 
@@ -1758,6 +1770,16 @@ impl EngineClient {
     /// keep across an exec; this client reports no exit afterwards.
     pub fn take_control(&self) -> Option<Connection> {
         lock(&self.control).take()
+    }
+
+    /// Drops control ownership of this engine and all its multi-host peers without terminating
+    /// them, then closes their request links (used after a planned leader handover).
+    pub fn detach_world(&self) {
+        let _ = lock(&self.control).take();
+        for peer in &self.peers {
+            peer.detach_world();
+        }
+        self.detach();
     }
 
     /// Gives back the connection [`Self::take_control`] took for an exec that did not replace

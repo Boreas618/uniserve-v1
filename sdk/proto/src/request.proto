@@ -1247,8 +1247,12 @@ enum CacheChange {
 
 // Where the daemon an engine attaches to listens.
 message Attach {
-  // The daemon's request socket, `unix:<path>`.
+  // The daemon's request socket, `unix:<path>` or `tcp://<addr>:<port>`.
   string requests = 1;
+  // The new leader daemon's process socket (`unix:<path>` or `tcp://<addr>:<port>`).
+  // When non-empty (a cross-host leader handover), the engine connects its process link
+  // there before attaching its request link, without claiming storage anew.
+  string process = 2;
 }
 
 message Shutdown {}
