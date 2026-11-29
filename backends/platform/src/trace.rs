@@ -79,7 +79,7 @@ impl fmt::Display for Range {
 /// A rank whose batches are numbered: the process's numbering of its batches (`instance`, one
 /// per worker group's sequences), its worker group and its place in it. Named
 /// `<instance>:<group>.<rank>`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Rank {
     pub instance: u32,
     pub group: u32,
@@ -108,27 +108,32 @@ enum Held {
 }
 
 struct Trace {
-    file: LineWriter<File>,
-    /// The directly addressed ranges stated mapped and not unmapped.
+    file: Option<LineWriter<File>>,
+    /// The directly addressed ranges stated mapped and not unmapped, for the trace file.
     mapped: HashMap<u64, Held>,
+    /// Optional live device-interface ledger checked under the same lock as the trace file so the
+    /// ledger and the trace observe the exact same cross-thread total order.
+    ledger: Option<crate::ledger::DeviceLedger>,
 }
 
-/// The process's trace, opened at its first record: `None` for an untraced process, or when the
-/// file could not be opened.
-fn trace() -> Option<&'static Mutex<Trace>> {
-    static TRACE: OnceLock<Option<Mutex<Trace>>> = OnceLock::new();
-    TRACE
-        .get_or_init(|| {
-            let directory = PathBuf::from(std::env::var_os(DIRECTORY)?);
+struct ProcessTrace {
+    file_enabled: bool,
+    ledger_enabled: bool,
+    state: Option<Mutex<Trace>>,
+}
+
+/// The process's trace and/or live ledger, initialized once at first use.
+fn process() -> &'static ProcessTrace {
+    static PROCESS: OnceLock<ProcessTrace> = OnceLock::new();
+    PROCESS.get_or_init(|| {
+        let file = std::env::var_os(DIRECTORY).and_then(|dir| {
+            let directory = PathBuf::from(dir);
             let start = now();
             let path = directory.join(format!("memory-{}-{start}.trace", std::process::id()));
             let opened = std::fs::create_dir_all(&directory)
                 .and_then(|()| OpenOptions::new().create(true).append(true).open(&path));
             match opened {
-                Ok(file) => Some(Mutex::new(Trace {
-                    file: LineWriter::new(file),
-                    mapped: HashMap::new(),
-                })),
+                Ok(file) => Some(LineWriter::new(file)),
                 Err(error) => {
                     // A trace that cannot be written stops the trace, not the run.
                     eprintln!(
@@ -138,8 +143,27 @@ fn trace() -> Option<&'static Mutex<Trace>> {
                     None
                 }
             }
-        })
-        .as_ref()
+        });
+        let ledger = crate::ledger::configured_enabled().then(crate::ledger::DeviceLedger::new);
+        let file_enabled = file.is_some();
+        let ledger_enabled = ledger.is_some();
+        let state = (file_enabled || ledger_enabled).then(|| {
+            Mutex::new(Trace {
+                file,
+                mapped: HashMap::new(),
+                ledger,
+            })
+        });
+        ProcessTrace {
+            file_enabled,
+            ledger_enabled,
+            state,
+        }
+    })
+}
+
+fn trace() -> Option<&'static Mutex<Trace>> {
+    process().state.as_ref()
 }
 
 fn now() -> u64 {
@@ -150,13 +174,38 @@ fn now() -> u64 {
         })
 }
 
-/// Whether this process traces.
-pub fn enabled() -> bool {
-    trace().is_some()
+/// Whether `kind` is checked by the live [`crate::ledger::DeviceLedger`] (everything except
+/// diagnostic layout-only records `arena`/`spare`/`capture`/`captured`/`view`).
+fn is_model_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "issue"
+            | "record"
+            | "wait"
+            | "observe"
+            | "report"
+            | "grant"
+            | "return"
+            | "map"
+            | "release"
+            | "unmap"
+            | "place"
+            | "entry"
+    )
 }
 
-/// Whether this process traces records of `kind` ([`RECORDS`]).
-pub fn wants(kind: &str) -> bool {
+/// Whether this process writes a memory trace file (`EVOSERVE_MEMORY_TRACE`).
+pub fn enabled() -> bool {
+    process().file_enabled
+}
+
+/// Whether the process-wide live [`crate::ledger::DeviceLedger`] is active.
+pub(crate) fn ledger_enabled() -> bool {
+    process().ledger_enabled
+}
+
+/// Whether this process writes file records of `kind` ([`RECORDS`]).
+fn file_wants(kind: &str) -> bool {
     static KINDS: OnceLock<Option<Vec<String>>> = OnceLock::new();
     enabled()
         && KINDS
@@ -173,10 +222,24 @@ pub fn wants(kind: &str) -> bool {
             .is_none_or(|kinds| kinds.iter().any(|named| named == kind))
 }
 
-/// Appends one record of `kind`, whose fields `fields` writes, under the trace's lock, which
-/// also guards the ranges' state a mapping's record keeps.
+/// Whether this process traces records of `kind` ([`RECORDS`]) or checks them in the live ledger.
+pub fn wants(kind: &str) -> bool {
+    file_wants(kind) || (ledger_enabled() && is_model_kind(kind))
+}
+
+fn write_record(file: &mut LineWriter<File>, kind: &str, fields: impl FnOnce(&mut String)) {
+    let mut line = String::with_capacity(96);
+    let _ = write!(line, "{kind} t={}", now());
+    fields(&mut line);
+    line.push('\n');
+    if let Err(error) = file.write_all(line.as_bytes()) {
+        eprintln!("the memory trace stopped: {error}");
+    }
+}
+
+/// Appends one file-only record of `kind` (diagnostic layout records ignored by the ledger).
 fn append(kind: &str, fields: impl FnOnce(&mut Trace, &mut String)) {
-    if !wants(kind) {
+    if !file_wants(kind) {
         return;
     }
     let Some(trace) = trace() else {
@@ -187,9 +250,109 @@ fn append(kind: &str, fields: impl FnOnce(&mut Trace, &mut String)) {
     let _ = write!(line, "{kind} t={}", now());
     fields(&mut trace, &mut line);
     line.push('\n');
-    if let Err(error) = trace.file.write_all(line.as_bytes()) {
+    if let Some(file) = trace.file.as_mut()
+        && let Err(error) = file.write_all(line.as_bytes())
+    {
         eprintln!("the memory trace stopped: {error}");
     }
+}
+
+/// Records `kind` in the trace file (if active for `kind`) and applies `op` to the live ledger
+/// (if active), under one shared lock. Surfaces any pending refusal from an earlier `Drop` site
+/// or any refusal from `op`.
+fn apply_model(
+    kind: &str,
+    fields: impl FnOnce(&mut String),
+    op: impl FnOnce(&mut crate::ledger::DeviceLedger) -> std::result::Result<(), crate::ledger::Refusal>,
+) -> crate::Result<()> {
+    let write_file = file_wants(kind);
+    let run_ledger = ledger_enabled();
+    if !write_file && !run_ledger {
+        return Ok(());
+    }
+    let Some(trace) = trace() else {
+        return Ok(());
+    };
+    let mut trace = lock(trace);
+    if write_file && let Some(file) = trace.file.as_mut() {
+        write_record(file, kind, fields);
+    }
+    if let Some(ledger) = trace.ledger.as_mut() {
+        let pending = ledger.take_pending_refusal();
+        let result = op(ledger);
+        if let Some(refusal) = pending {
+            return Err(crate::Error::Ledger(refusal));
+        }
+        result?;
+    }
+    Ok(())
+}
+
+/// Infallible counterpart to [`apply_model`]: records any refusal in the ledger's pending slot so
+/// the next fallible device operation surfaces it.
+fn apply_model_infallible(
+    kind: &str,
+    fields: impl FnOnce(&mut String),
+    op: impl FnOnce(&mut crate::ledger::DeviceLedger) -> std::result::Result<(), crate::ledger::Refusal>,
+) {
+    let write_file = file_wants(kind);
+    let run_ledger = ledger_enabled();
+    if !write_file && !run_ledger {
+        return;
+    }
+    let Some(trace) = trace() else {
+        return;
+    };
+    let mut trace = lock(trace);
+    if write_file && let Some(file) = trace.file.as_mut() {
+        write_record(file, kind, fields);
+    }
+    if let Some(ledger) = trace.ledger.as_mut() {
+        let result = op(ledger);
+        ledger.note_infallible(result);
+    }
+}
+
+pub(crate) fn check_ledger_pending() -> crate::Result<()> {
+    if !ledger_enabled() {
+        return Ok(());
+    }
+    let Some(trace) = trace() else {
+        return Ok(());
+    };
+    let mut trace = lock(trace);
+    if let Some(ledger) = trace.ledger.as_mut()
+        && let Some(refusal) = ledger.take_pending_refusal()
+    {
+        return Err(crate::Error::Ledger(refusal));
+    }
+    Ok(())
+}
+
+pub(crate) fn take_ledger_refusals() -> Vec<crate::ledger::Refusal> {
+    if !ledger_enabled() {
+        return Vec::new();
+    }
+    let Some(trace) = trace() else {
+        return Vec::new();
+    };
+    let mut trace = lock(trace);
+    trace
+        .ledger
+        .as_mut()
+        .map_or_else(Vec::new, crate::ledger::DeviceLedger::clear_refusals)
+}
+
+pub(crate) fn ledger_stats() -> Option<crate::ledger::LedgerStats> {
+    if !ledger_enabled() {
+        return None;
+    }
+    let trace = trace()?;
+    let trace = lock(trace);
+    trace
+        .ledger
+        .as_ref()
+        .map(crate::ledger::DeviceLedger::stats)
 }
 
 /// Fresh numbers of points and leases, never reused in a process.
@@ -317,19 +480,51 @@ pub fn arena(
 /// worker group's (a draft cache's included) that the arena holds.
 pub fn entry(stream: usize, arena: u64, entry: (u8, u32, u32), unit: Option<u64>) {
     let (class, slot, position) = entry;
-    append("entry", |_, line| {
-        let _ = write!(
-            line,
-            " s={stream:#x} arena={} e={class}.{slot}.{position} unit=",
-            Range::Address(arena)
-        );
-        match unit {
-            Some(unit) => {
-                let _ = write!(line, "{}", Range::Address(unit));
+    apply_model_infallible(
+        "entry",
+        |line| {
+            let _ = write!(
+                line,
+                " s={stream:#x} arena={} e={class}.{slot}.{position} unit=",
+                Range::Address(arena)
+            );
+            match unit {
+                Some(unit) => {
+                    let _ = write!(line, "{}", Range::Address(unit));
+                }
+                None => line.push('-'),
             }
-            None => line.push('-'),
-        }
-    });
+        },
+        |ledger| ledger.entry(stream, arena, entry, unit),
+    );
+}
+
+/// Fallible counterpart to [`entry`]: returns [`crate::Error::Ledger`] when the live ledger
+/// refuses the device-table write.
+pub fn try_entry(
+    stream: usize,
+    arena: u64,
+    entry: (u8, u32, u32),
+    unit: Option<u64>,
+) -> crate::Result<()> {
+    let (class, slot, position) = entry;
+    apply_model(
+        "entry",
+        |line| {
+            let _ = write!(
+                line,
+                " s={stream:#x} arena={} e={class}.{slot}.{position} unit=",
+                Range::Address(arena)
+            );
+            match unit {
+                Some(unit) => {
+                    let _ = write!(line, "{}", Range::Address(unit));
+                }
+                None => line.push('-'),
+            }
+        },
+        |ledger| ledger.entry(stream, arena, entry, unit),
+    )
 }
 
 /// States a step enqueued on `stream` that reads the device tables written on it (a forward of
@@ -339,21 +534,54 @@ pub fn step(stream: usize, range: Range, lease: u64) {
         return;
     }
     let batch = BATCH.with(Cell::get);
-    append("issue", |_, line| {
-        let _ = write!(line, " s={stream:#x}");
-        match batch {
-            Some((rank, number)) => {
-                let _ = write!(line, " rank={rank} batch={number}");
+    let lease_opt = (lease != 0).then_some(lease);
+    apply_model_infallible(
+        "issue",
+        |line| {
+            let _ = write!(line, " s={stream:#x}");
+            match batch {
+                Some((rank, number)) => {
+                    let _ = write!(line, " rank={rank} batch={number}");
+                }
+                None => line.push_str(" rank=- batch=0"),
             }
-            None => line.push_str(" rank=- batch=0"),
-        }
-        let _ = write!(line, " range={range} w=1 fill=0 move=0 tables=1");
-        if lease == 0 {
-            line.push_str(" lease=-");
-        } else {
-            let _ = write!(line, " lease={lease}");
-        }
-    });
+            let _ = write!(line, " range={range} w=1 fill=0 move=0 tables=1");
+            if lease == 0 {
+                line.push_str(" lease=-");
+            } else {
+                let _ = write!(line, " lease={lease}");
+            }
+        },
+        |ledger| ledger.issue(stream, batch, range, (true, false), false, lease_opt, true),
+    );
+}
+
+/// Fallible counterpart to [`step`].
+pub fn try_step(stream: usize, range: Range, lease: u64) -> crate::Result<()> {
+    if !wants("issue") {
+        return Ok(());
+    }
+    let batch = BATCH.with(Cell::get);
+    let lease_opt = (lease != 0).then_some(lease);
+    apply_model(
+        "issue",
+        |line| {
+            let _ = write!(line, " s={stream:#x}");
+            match batch {
+                Some((rank, number)) => {
+                    let _ = write!(line, " rank={rank} batch={number}");
+                }
+                None => line.push_str(" rank=- batch=0"),
+            }
+            let _ = write!(line, " range={range} w=1 fill=0 move=0 tables=1");
+            if lease == 0 {
+                line.push_str(" lease=-");
+            } else {
+                let _ = write!(line, " lease={lease}");
+            }
+        },
+        |ledger| ledger.issue(stream, batch, range, (true, false), false, lease_opt, true),
+    )
 }
 
 /// While the returned guard lives, the uses this thread issues belong to batch `batch` of
@@ -378,43 +606,109 @@ impl Drop for BatchScope {
 /// when `fill`), a page move's copy when `moved`, holding `lease` (0 for none), for the thread's
 /// batch.
 pub fn issue(stream: usize, range: Range, (write, fill): (bool, bool), moved: bool, lease: u64) {
-    if !enabled() {
+    if !wants("issue") {
         return;
     }
     let batch = BATCH.with(Cell::get);
-    append("issue", |_, line| {
-        let _ = write!(line, " s={stream:#x}");
-        match batch {
-            Some((rank, number)) => {
-                let _ = write!(line, " rank={rank} batch={number}");
+    let lease_opt = (lease != 0).then_some(lease);
+    apply_model_infallible(
+        "issue",
+        |line| {
+            let _ = write!(line, " s={stream:#x}");
+            match batch {
+                Some((rank, number)) => {
+                    let _ = write!(line, " rank={rank} batch={number}");
+                }
+                None => line.push_str(" rank=- batch=0"),
             }
-            None => line.push_str(" rank=- batch=0"),
-        }
-        let _ = write!(
-            line,
-            " range={range} w={} fill={} move={}",
-            u8::from(write),
-            u8::from(fill),
-            u8::from(moved)
-        );
-        if lease == 0 {
-            line.push_str(" lease=-");
-        } else {
-            let _ = write!(line, " lease={lease}");
-        }
-    });
+            let _ = write!(
+                line,
+                " range={range} w={} fill={} move={}",
+                u8::from(write),
+                u8::from(fill),
+                u8::from(moved)
+            );
+            if lease == 0 {
+                line.push_str(" lease=-");
+            } else {
+                let _ = write!(line, " lease={lease}");
+            }
+        },
+        |ledger| ledger.issue(stream, batch, range, (write, fill), moved, lease_opt, false),
+    );
 }
 
-/// States a point recorded on `stream`; returns its number (0 in an untraced process).
+/// Fallible counterpart to [`issue`].
+pub fn try_issue(
+    stream: usize,
+    range: Range,
+    (write, fill): (bool, bool),
+    moved: bool,
+    lease: u64,
+) -> crate::Result<()> {
+    if !wants("issue") {
+        return Ok(());
+    }
+    let batch = BATCH.with(Cell::get);
+    let lease_opt = (lease != 0).then_some(lease);
+    apply_model(
+        "issue",
+        |line| {
+            let _ = write!(line, " s={stream:#x}");
+            match batch {
+                Some((rank, number)) => {
+                    let _ = write!(line, " rank={rank} batch={number}");
+                }
+                None => line.push_str(" rank=- batch=0"),
+            }
+            let _ = write!(
+                line,
+                " range={range} w={} fill={} move={}",
+                u8::from(write),
+                u8::from(fill),
+                u8::from(moved)
+            );
+            if lease == 0 {
+                line.push_str(" lease=-");
+            } else {
+                let _ = write!(line, " lease={lease}");
+            }
+        },
+        |ledger| ledger.issue(stream, batch, range, (write, fill), moved, lease_opt, false),
+    )
+}
+
+/// States a point recorded on `stream`; returns its number (0 when neither trace nor ledger is
+/// active).
 pub fn record(stream: usize) -> u64 {
-    if !enabled() {
+    if !wants("record") {
         return 0;
     }
     let point = fresh();
-    append("record", |_, line| {
-        let _ = write!(line, " s={stream:#x} p={point}");
-    });
+    apply_model_infallible(
+        "record",
+        |line| {
+            let _ = write!(line, " s={stream:#x} p={point}");
+        },
+        |ledger| ledger.record(stream, point),
+    );
     point
+}
+
+/// Fallible counterpart to [`record`].
+pub fn try_record(stream: usize) -> crate::Result<u64> {
+    if !wants("record") {
+        return Ok(0);
+    }
+    let point = fresh();
+    apply_model(
+        "record",
+        |line| {
+            let _ = write!(line, " s={stream:#x} p={point}");
+        },
+        |ledger| ledger.record(stream, point),
+    )?;
+    Ok(point)
 }
 
 /// States that `stream` waits `point` (none for 0).
@@ -422,9 +716,27 @@ pub fn wait(stream: usize, point: u64) {
     if point == 0 {
         return;
     }
-    append("wait", |_, line| {
-        let _ = write!(line, " s={stream:#x} p={point}");
-    });
+    apply_model_infallible(
+        "wait",
+        |line| {
+            let _ = write!(line, " s={stream:#x} p={point}");
+        },
+        |ledger| ledger.wait(stream, point),
+    );
+}
+
+/// Fallible counterpart to [`wait`].
+pub fn try_wait(stream: usize, point: u64) -> crate::Result<()> {
+    if point == 0 {
+        return Ok(());
+    }
+    apply_model(
+        "wait",
+        |line| {
+            let _ = write!(line, " s={stream:#x} p={point}");
+        },
+        |ledger| ledger.wait(stream, point),
+    )
 }
 
 /// States that the host saw the device pass `point` (none for 0).
@@ -432,16 +744,77 @@ pub fn observe(point: u64) {
     if point == 0 {
         return;
     }
-    append("observe", |_, line| {
-        let _ = write!(line, " p={point}");
-    });
+    apply_model_infallible(
+        "observe",
+        |line| {
+            let _ = write!(line, " p={point}");
+        },
+        |ledger| ledger.observe(point),
+    );
+}
+
+/// Fallible counterpart to [`observe`].
+pub fn try_observe(point: u64) -> crate::Result<()> {
+    if point == 0 {
+        return Ok(());
+    }
+    apply_model(
+        "observe",
+        |line| {
+            let _ = write!(line, " p={point}");
+        },
+        |ledger| ledger.observe(point),
+    )
+}
+
+/// Forgets `point` in the live ledger once no handle can ever wait on or observe it again.
+pub fn forget(point: u64) {
+    if point == 0 || !ledger_enabled() {
+        return;
+    }
+    let Some(trace) = trace() else {
+        return;
+    };
+    let mut trace = lock(trace);
+    if let Some(ledger) = trace.ledger.as_mut() {
+        ledger.forget_point(point);
+    }
+}
+
+/// Retires `point` in the live ledger when a reused `Event` overwrites its recorded point.
+pub fn retire(point: u64) {
+    if point == 0 || !ledger_enabled() {
+        return;
+    }
+    let Some(trace) = trace() else {
+        return;
+    };
+    let mut trace = lock(trace);
+    if let Some(ledger) = trace.ledger.as_mut() {
+        ledger.retire_point(point);
+    }
 }
 
 /// States that `rank` ended every batch up to `batch`.
 pub fn report(rank: Rank, batch: u64) {
-    append("report", |_, line| {
-        let _ = write!(line, " rank={rank} batch={batch}");
-    });
+    apply_model_infallible(
+        "report",
+        |line| {
+            let _ = write!(line, " rank={rank} batch={batch}");
+        },
+        |ledger| ledger.report(rank, batch),
+    );
+}
+
+/// Fallible counterpart to [`report`].
+pub fn try_report(rank: Rank, batch: u64) -> crate::Result<()> {
+    apply_model(
+        "report",
+        |line| {
+            let _ = write!(line, " rank={rank} batch={batch}");
+        },
+        |ledger| ledger.report(rank, batch),
+    )
 }
 
 /// States that `range` was mapped for a new holder. A range a pool gave out before and took back
@@ -454,22 +827,50 @@ pub fn map(range: Range) {
     let Some(trace) = trace() else {
         return;
     };
-    let retiring = lock(trace).mapped.get(&address) == Some(&Held::Retiring);
-    if retiring {
-        unmap(range);
+    let write_unmap = file_wants("unmap");
+    let write_map = file_wants("map");
+    let mut trace = lock(trace);
+    if trace.mapped.get(&address) == Some(&Held::Retiring) {
+        trace.mapped.insert(address, Held::Unmapped);
+        if write_unmap && let Some(file) = trace.file.as_mut() {
+            write_record(file, "unmap", |line| {
+                let _ = write!(line, " range={range}");
+            });
+        }
     }
-    append("map", |trace, line| {
-        trace.mapped.insert(address, Held::Owned);
-        let _ = write!(line, " range={range}");
-    });
+    trace.mapped.insert(address, Held::Owned);
+    if write_map && let Some(file) = trace.file.as_mut() {
+        write_record(file, "map", |line| {
+            let _ = write!(line, " range={range}");
+        });
+    }
+    if let Some(ledger) = trace.ledger.as_mut() {
+        let result = ledger.map(range);
+        ledger.note_infallible(result);
+    }
 }
 
 /// States that page `range` was given to a new holder: its bytes are the previous holder's
 /// until the new one writes them.
 pub fn place(range: Range) {
-    append("place", |_, line| {
-        let _ = write!(line, " range={range}");
-    });
+    apply_model_infallible(
+        "place",
+        |line| {
+            let _ = write!(line, " range={range}");
+        },
+        |ledger| ledger.place(range),
+    );
+}
+
+/// Fallible counterpart to [`place`].
+pub fn try_place(range: Range) -> crate::Result<()> {
+    apply_model(
+        "place",
+        |line| {
+            let _ = write!(line, " range={range}");
+        },
+        |ledger| ledger.place(range),
+    )
 }
 
 /// States that `range`'s owner gave it up; it stays mapped until [`unmap`]. A range given up
@@ -481,14 +882,24 @@ pub fn release(range: Range) {
     let Some(trace) = trace() else {
         return;
     };
-    let held = lock(trace).mapped.get(&address).copied();
-    if matches!(held, Some(Held::Retiring | Held::Unmapped)) {
+    let write_release = file_wants("release");
+    let mut trace = lock(trace);
+    if matches!(
+        trace.mapped.get(&address),
+        Some(Held::Retiring | Held::Unmapped)
+    ) {
         return;
     }
-    append("release", |trace, line| {
-        trace.mapped.insert(address, Held::Retiring);
-        let _ = write!(line, " range={range}");
-    });
+    trace.mapped.insert(address, Held::Retiring);
+    if write_release && let Some(file) = trace.file.as_mut() {
+        write_record(file, "release", |line| {
+            let _ = write!(line, " range={range}");
+        });
+    }
+    if let Some(ledger) = trace.ledger.as_mut() {
+        let result = ledger.release(range);
+        ledger.note_infallible(result);
+    }
 }
 
 /// States that `range` was unmapped because its owner dropped (a pool or a segmented mapping
@@ -504,6 +915,11 @@ pub fn unmap(range: Range) {
     unmapped(range, false);
 }
 
+/// Fallible counterpart to [`unmap`].
+pub fn try_unmap(range: Range) -> crate::Result<()> {
+    try_unmapped(range, false)
+}
+
 fn unmapped(range: Range, dropped: bool) {
     let Range::Address(address) = range else {
         return;
@@ -511,16 +927,56 @@ fn unmapped(range: Range, dropped: bool) {
     let Some(trace) = trace() else {
         return;
     };
-    if lock(trace).mapped.get(&address) == Some(&Held::Unmapped) {
+    let write_unmap = file_wants("unmap");
+    let mut trace = lock(trace);
+    if trace.mapped.get(&address) == Some(&Held::Unmapped) {
         return;
     }
-    append("unmap", |trace, line| {
-        trace.mapped.insert(address, Held::Unmapped);
-        let _ = write!(line, " range={range}");
-        if dropped {
-            line.push_str(" drop=1");
+    trace.mapped.insert(address, Held::Unmapped);
+    if write_unmap && let Some(file) = trace.file.as_mut() {
+        write_record(file, "unmap", |line| {
+            let _ = write!(line, " range={range}");
+            if dropped {
+                line.push_str(" drop=1");
+            }
+        });
+    }
+    if let Some(ledger) = trace.ledger.as_mut() {
+        let result = ledger.unmap(range, dropped);
+        ledger.note_infallible(result);
+    }
+}
+
+fn try_unmapped(range: Range, dropped: bool) -> crate::Result<()> {
+    let Range::Address(address) = range else {
+        return Ok(());
+    };
+    let Some(trace) = trace() else {
+        return Ok(());
+    };
+    let write_unmap = file_wants("unmap");
+    let mut trace = lock(trace);
+    if trace.mapped.get(&address) == Some(&Held::Unmapped) {
+        return Ok(());
+    }
+    trace.mapped.insert(address, Held::Unmapped);
+    if write_unmap && let Some(file) = trace.file.as_mut() {
+        write_record(file, "unmap", |line| {
+            let _ = write!(line, " range={range}");
+            if dropped {
+                line.push_str(" drop=1");
+            }
+        });
+    }
+    if let Some(ledger) = trace.ledger.as_mut() {
+        let pending = ledger.take_pending_refusal();
+        let result = ledger.unmap(range, dropped);
+        if let Some(refusal) = pending {
+            return Err(crate::Error::Ledger(refusal));
         }
-    });
+        result?;
+    }
+    Ok(())
 }
 
 /// A lease of a directly addressed range's mapping, given back when dropped: what a holder of
@@ -533,18 +989,22 @@ pub struct Lease {
 }
 
 impl Lease {
-    /// Takes a lease of `range` (none in an untraced process).
+    /// Takes a lease of `range` (none when neither trace nor ledger is active).
     pub fn grant(range: Range) -> Self {
-        if !enabled() {
+        if !wants("grant") {
             return Self {
                 id: 0,
                 behind: None,
             };
         }
         let id = fresh();
-        append("grant", |_, line| {
-            let _ = write!(line, " l={id} range={range}");
-        });
+        apply_model_infallible(
+            "grant",
+            |line| {
+                let _ = write!(line, " l={id} range={range}");
+            },
+            |ledger| ledger.grant(id, range),
+        );
         Self { id, behind: None }
     }
 
@@ -573,9 +1033,13 @@ impl Drop for Lease {
         }
         let id = self.id;
         let give_back = move || {
-            append("return", |_, line| {
-                let _ = write!(line, " l={id}");
-            });
+            apply_model_infallible(
+                "return",
+                |line| {
+                    let _ = write!(line, " l={id}");
+                },
+                |ledger| ledger.return_lease(id),
+            );
         };
         let Some(stream) = self.behind.take() else {
             return give_back();
