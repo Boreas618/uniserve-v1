@@ -17,7 +17,7 @@
 //!   generation form, inside the serving engines;
 //! - step options: in place, at the engines' next step or immediately in the daemon.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -341,6 +341,52 @@ pub(crate) fn weight_peers_for(
     peers.sort();
     peers.dedup();
     peers
+}
+
+/// Returns `{ gpu -> 1 }` for every GPU of `deployment` on a host in `peer_hosts` whose quota
+/// usage plus Transfer Server headroom (unheld `transfer_context` plus `transfer_staging`)
+/// exceeds its quota `limit`.
+///
+/// A deployment that started single-node (`peer_hosts = 0`) filled its KV cache with
+/// `transfer_staging = 0`; once grown to multi-node, `transfer_staging` adds 512 MiB of headroom,
+/// creating a quota deficit until `EngineOp::ReserveStorage` shrinks the serving KV cache tail.
+/// Asking for `1` byte on each affected GPU causes `Room::holds` to release the fewest tail KV
+/// segments covering `quota_deficit + 1` so remote weight exposures do not fail on
+/// `Item::TransferContext` or `Item::Staging`.
+pub(crate) fn transfer_deficit_devices(
+    reports: &[proto::admin::NodeUsage],
+    deployment: &str,
+    peer_hosts: &BTreeSet<String>,
+) -> BTreeMap<storage::manifest::Gpu, u64> {
+    let mut devices = BTreeMap::new();
+    for report in reports {
+        if !peer_hosts.contains(&report.host) {
+            continue;
+        }
+        for quota in report
+            .quotas
+            .iter()
+            .filter(|q| q.deployment.as_deref() == Some(deployment))
+        {
+            let Some(limit) = quota.limit else {
+                continue;
+            };
+            let held_context = quota
+                .reservations
+                .iter()
+                .any(|r| r.item == storage::Item::TransferContext);
+            let transfer_headroom = (if held_context {
+                0
+            } else {
+                quota.transfer_context
+            })
+            .saturating_add(quota.transfer_staging);
+            if quota.usage().saturating_add(transfer_headroom) > limit {
+                devices.insert(quota.gpu, 1);
+            }
+        }
+    }
+    devices
 }
 
 /// Each of `replicas` as an epoch change sides it ([`Sides::of`]): the launch its engine serves
@@ -1177,6 +1223,7 @@ impl Leader {
         let target_layouts: Vec<_> = configs.iter().map(EngineConfig::layout).collect();
         let mut launches = Vec::new();
         let mut targets = Vec::with_capacity(worlds.len());
+        let mut weight_peer_hosts = BTreeSet::new();
         for ((args, _, numbers), predecessor) in worlds.into_iter().zip(&predecessors) {
             let mut parked = args.clone();
             parked.predecessor = Some(proto::request::wire::Predecessor {
@@ -1192,6 +1239,15 @@ impl Leader {
                 launch.weight_peers =
                     weight_peers_for(&launch.host, &serving_hosts, &storage_endpoints);
                 if !launch.weight_peers.is_empty() {
+                    for serving_host in &serving_hosts {
+                        if serving_host != &launch.host
+                            && storage_endpoints
+                                .get(serving_host.as_str())
+                                .is_some_and(|tcp| !tcp.is_empty())
+                        {
+                            weight_peer_hosts.insert(serving_host.clone());
+                        }
+                    }
                     info!(
                         host = %launch.host,
                         epoch = target_epoch,
@@ -1275,6 +1331,56 @@ impl Leader {
                     "raised serving replica GPU quota fraction ahead of epoch update"
                 );
                 raised_fractions.push((index, prev_dep, prev_groups));
+            }
+        }
+
+        // Before launching cross-host targets that will pull weights from serving hosts' Storage
+        // Servers, clear any transfer-headroom quota deficit on those serving hosts (for example,
+        // a server that started single-node with `transfer_staging = 0` and grew to multi-node).
+        if !weight_peer_hosts.is_empty() {
+            let query = Arc::clone(&control);
+            match tokio::task::spawn_blocking(move || query.node_op(NodeOp::StorageReports)).await {
+                Ok(Ok(crate::engine::control::NodeReply::StorageReports(reports))) => {
+                    let deficit_devices = transfer_deficit_devices(
+                        &reports,
+                        control.deployment(),
+                        &weight_peer_hosts,
+                    );
+                    if !deficit_devices.is_empty() {
+                        info!(
+                            hosts = ?weight_peer_hosts,
+                            gpus = deficit_devices.len(),
+                            "clearing transfer headroom quota deficit on serving GPUs before \
+                             cross-host weight transfer"
+                        );
+                        self.reserve_storage_on_serving(deficit_devices)
+                            .await
+                            .map_err(|reason| {
+                                UpdateError::Failed(anyhow::anyhow!(
+                                    "making transfer headroom on serving hosts before cross-host \
+                                     epoch: {reason}"
+                                ))
+                            })?;
+                    }
+                }
+                Ok(Ok(_)) => {
+                    warn!(
+                        "StorageReports returned an unexpected reply while checking transfer \
+                         headroom"
+                    );
+                }
+                Ok(Err(error)) => {
+                    warn!(
+                        error = format!("{error:#}"),
+                        "could not read StorageReports while checking transfer headroom"
+                    );
+                }
+                Err(error) => {
+                    warn!(
+                        %error,
+                        "StorageReports task panicked while checking transfer headroom"
+                    );
+                }
             }
         }
 
@@ -1499,6 +1605,14 @@ impl Leader {
         }
         let devices: BTreeMap<storage::manifest::Gpu, u64> =
             wanted.devices().iter().copied().collect();
+        self.reserve_storage_on_serving(devices).await
+    }
+
+    /// Fans out `EngineOp::ReserveStorage(devices)` across every distinct serving engine client.
+    async fn reserve_storage_on_serving(
+        &self,
+        devices: BTreeMap<storage::manifest::Gpu, u64>,
+    ) -> Result<(), String> {
         let mut clients: Vec<Arc<EngineClient>> = Vec::new();
         for replica in self.replicas() {
             if let Some(client) = replica.client()
@@ -2989,5 +3103,134 @@ mod tests {
         assert_eq!(hosts.len(), 1);
         assert_eq!(hosts[0].host, "10.0.0.2");
         assert_eq!(hosts[0].devices, vec![0, 1, 2, 3]);
+    }
+
+    /// `transfer_deficit_devices` selects only GPUs of the deployment on weight-peer hosts whose
+    /// usage plus Transfer Server headroom (unheld `transfer_context` + `transfer_staging`)
+    /// exceeds their quota limit, requesting `1` byte so `MakeRoom` clears `quota_deficit`.
+    #[test]
+    fn transfer_deficit_devices_flags_only_peer_host_gpus_with_transfer_headroom_deficit() {
+        let gib = 1_u64 << 30;
+        let mib = 1_u64 << 20;
+        let quota = |gpu: [u8; 16],
+                     deployment: Option<&str>,
+                     limit: Option<u64>,
+                     kv_bytes: u64,
+                     held_ctx: Option<u64>,
+                     transfer_context: u64,
+                     transfer_staging: u64| {
+            let mut reservations = vec![storage::protocol::Reservation {
+                item: storage::Item::CacheSegment,
+                scope: None,
+                epochs: vec![1],
+                segment: None,
+                bytes: kv_bytes,
+            }];
+            if let Some(bytes) = held_ctx {
+                reservations.push(storage::protocol::Reservation {
+                    item: storage::Item::TransferContext,
+                    scope: None,
+                    epochs: Vec::new(),
+                    segment: None,
+                    bytes,
+                });
+            }
+            storage::protocol::Quota {
+                gpu,
+                deployment: deployment.map(str::to_owned),
+                total: 100 * gib,
+                limit,
+                reservations,
+                host_link_bytes_per_second: None,
+                transfer_context,
+                transfer_staging,
+            }
+        };
+
+        let gpu_deficit = [1; 16];
+        let gpu_held_ctx_fits = [2; 16];
+        let gpu_slack = [3; 16];
+        let gpu_other_dep = [4; 16];
+        let gpu_no_limit = [5; 16];
+        let gpu_non_peer = [6; 16];
+
+        let reports = vec![
+            proto::admin::NodeUsage {
+                host: "host-a".to_owned(),
+                quotas: vec![
+                    // Grown single-node server: filled to limit - transfer_context, now
+                    // transfer_staging (512 MiB) creates a 512 MiB deficit.
+                    quota(
+                        gpu_deficit,
+                        Some("dep"),
+                        Some(90 * gib),
+                        90 * gib - 300 * mib,
+                        None,
+                        300 * mib,
+                        512 * mib,
+                    ),
+                    // Context already reserved in `reservations`: must not be double-counted.
+                    quota(
+                        gpu_held_ctx_fits,
+                        Some("dep"),
+                        Some(90 * gib),
+                        89 * gib,
+                        Some(300 * mib),
+                        300 * mib,
+                        512 * mib,
+                    ),
+                    // Fits with unheld context + staging.
+                    quota(
+                        gpu_slack,
+                        Some("dep"),
+                        Some(90 * gib),
+                        88 * gib,
+                        None,
+                        300 * mib,
+                        512 * mib,
+                    ),
+                    // Another deployment on the same host: ignored.
+                    quota(
+                        gpu_other_dep,
+                        Some("other"),
+                        Some(90 * gib),
+                        90 * gib,
+                        None,
+                        300 * mib,
+                        512 * mib,
+                    ),
+                    // No quota limit: ignored.
+                    quota(
+                        gpu_no_limit,
+                        Some("dep"),
+                        None,
+                        90 * gib,
+                        None,
+                        300 * mib,
+                        512 * mib,
+                    ),
+                ],
+                host_storage: storage::protocol::HostStorage::default(),
+                tasks: Vec::new(),
+            },
+            proto::admin::NodeUsage {
+                host: "host-b".to_owned(),
+                quotas: vec![quota(
+                    gpu_non_peer,
+                    Some("dep"),
+                    Some(90 * gib),
+                    90 * gib,
+                    None,
+                    300 * mib,
+                    512 * mib,
+                )],
+                host_storage: storage::protocol::HostStorage::default(),
+                tasks: Vec::new(),
+            },
+        ];
+
+        let peers = BTreeSet::from(["host-a".to_owned()]);
+        let devices = transfer_deficit_devices(&reports, "dep", &peers);
+        assert_eq!(devices, BTreeMap::from([(gpu_deficit, 1)]));
     }
 }
