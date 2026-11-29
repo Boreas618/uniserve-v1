@@ -16,8 +16,9 @@ const MOE_SM100: Source = Source::Cuda {
     module: "moe_sm100_build",
 };
 
-/// Standalone zero-VRAM 1D-TMA `ExpertDownAccum` module, kept separate from [`MOE_SM100`] so a
-/// change of one compiles the other's module again neither.
+/// Standalone 1D-TMA [`ExpertDownAccum`] and [`CombineRoutes`] module (`mode = 0` and `1` of its
+/// call), kept separate from [`MOE_SM100`] so a change of one compiles the other's module again
+/// neither.
 const MOE_DN_SM100: Source = Source::Cuda {
     files: &[
         evoserve::kernel_file!("moe_dn_sm100_build.py", "moe_dn_sm100_build.py"),
@@ -219,7 +220,12 @@ operator! {
     /// The first expert product of every route and its fused gated activation + E4M3 quantization:
     /// reads pre-quantized `(codes, scales)` `[tokens, depth]`, computes `up_gate` FP4 products,
     /// applies bounded weighted SwiGLU and writes quantized `(h_codes, h_scales)` `[capacity,
-    /// width]` directly for [`ExpertDown`].
+    /// width]` directly for [`ExpertDown`]. `scale` holds `up_gate`'s UE8M0 scales, `[held, 2 ·
+    /// width, depth / 32]` in its row order or, for the native `sm_100a` kernel only, as its
+    /// `[held, tiles, depth / 128, 512]` slabs (`moe::up_gate_scales`). `work_ctr` is either the
+    /// `[64]` U32 counter buffer already zeroed by [`RouterOverlap`] (enabling dynamic
+    /// work-stealing on `counters[32]` in the packed `N_TILE = 64` decode kernels) or a 1-element
+    /// sentinel (selecting static scheduling).
     ExpertUp, ExpertUpArgs = "expert_up" {
         codes: read,
         scales: read,
@@ -230,6 +236,7 @@ operator! {
         limit: float,
         h_codes: write,
         h_scales: write,
+        work_ctr: write,
     }
 }
 
@@ -301,15 +308,22 @@ fn expert_gemm(a: ExpertGemm<'_>) -> Result<()> {
 }
 
 /// Launches the Blackwell `sm_100a` native `tcgen05` `ExpertUp` library (`cuda.native`,
-/// host-encoded `__grid_constant__ CUtensorMap`, per-device 1D-TMA pre-packed UE8M0 scale cache
-/// with automatic raw-scale fallback):
-/// - Mode 1 (`tile == 16`, `tokens <= 32`, divisible `depth / 128`): 3-CTA/SM `S2C3` 7-warp
-///   direct-A-load depth-split (`split_k = 8` when `base_ctas * 8 <= max_ctas`, else `split_k = 4`
-///   matching L2-cold GB200 sweeps at BS=1..8) + persistent SwiGLU-quant reduce.
-/// - Mode 0 (`tile == 16` and `tokens * depth <= 4 MiB`): 3-CTA/SM `S2C3` 7-warp direct-A-load
-///   `SPLIT_K=1` with 1-thread 1D-TMA weight scales and pre-wait L1-pinned `x_codes`.
+/// host-encoded `__grid_constant__ CUtensorMap`). Its weight scales `ws` are either the
+/// checkpoint's rows `[held, 2 · width, depth / 32]`, read per row, or the 512-byte slabs
+/// `[held, width / 64, depth / 128, 512]` the model's load arranged (`moe::up_gate_scales`), each
+/// the 64 gate rows and the matching 64 up rows of 64 output columns, which one thread copies per
+/// k-slab with a 1D TMA; the rank of `ws` states which, and the module is built for that layout
+/// (`packed_scales`). With packed scales:
+/// - Modes 0 and 1 (`tile == 16`, `tokens * depth <= 4 MiB`): the 7-warp fused `N_TILE = 64`
+///   kernel at 3 CTAs/SM (`MaxShared` carveout), one tile per 64 output columns; up to 32 tokens
+///   the depth is split by 8, 4 or 2 exactly as the 128-column kernels split it (so the outputs
+///   keep their bits), plus the SwiGLU-quant reduce.
 /// - Mode 2 (`tokens * depth > 4 MiB` or prefill `tile == 32`): fused host launch of
-///   `gather_a_sm100` + 6-warp persistent `expert_up_sm100` (1D-TMA packed weight scales).
+///   `gather_a_sm100` + 6-warp persistent `expert_up_sm100` over 128-column tiles (and a
+///   64-column tail), each full tile the two fused slabs of its columns in its two MMAs.
+///
+/// With checkpoint-order scales, mode 1 (`tokens <= 32`) splits the depth by 8, 4 or 2 over
+/// 128-column tiles, and modes 0 and 2 run the 128-column kernels at 2 CTAs/SM.
 #[allow(clippy::too_many_arguments)]
 fn launch_sm100_expert_up(
     codes: &Tensor,
@@ -321,6 +335,7 @@ fn launch_sm100_expert_up(
     limit: f32,
     h_codes: &mut Tensor,
     h_scales: &mut Tensor,
+    work_ctr: &mut Tensor,
     grouping: Grouping,
     top: usize,
 ) -> Result<()> {
@@ -328,7 +343,17 @@ fn launch_sm100_expert_up(
     let width = h_codes.width();
     let depth = codes.width();
     let held = up_gate.len();
-    let n_tiles = width.div_ceil(128);
+    let packed = ws_raw.shape().len() == 4;
+    // Output-column tiles per live block of the decode kernels (modes 0 and 1), which set the
+    // depth split and their grid: with the load's packed scales the fused 64-column tiles (64
+    // gate rows and the matching 64 up rows in one 128-row MMA), else 128-column tiles and a
+    // 64-column tail. Mode 2 always runs 128-column tiles (`wide_tiles`).
+    let decode_tiles = if packed {
+        width / 64
+    } else {
+        width.div_ceil(128)
+    };
+    let wide_tiles = width.div_ceil(128);
     let sms = device_sms()?;
     let max_ctas = if grouping.tile == 32 {
         sms
@@ -342,7 +367,7 @@ fn launch_sm100_expert_up(
     } else {
         3 * sms
     };
-    let base_ctas = grouping.tiles * n_tiles;
+    let base_ctas = grouping.tiles * decode_tiles;
     let k_slabs = depth / 128;
     let limit_bits = i64::from(limit.to_bits());
     let module = compute::module(
@@ -350,9 +375,14 @@ fn launch_sm100_expert_up(
         &[
             ("kernel", Value::Text("expert_up_native")),
             ("top", Value::from(top)),
+            ("packed_scales", Value::Bool(packed)),
         ],
     )?;
 
+    // The depth split, the same for the fused 64-column and the 128-column kernels: it decides how
+    // the partial sums over the depth associate, so keeping the 128-column kernels' choice (made
+    // on their tile count) keeps every output bit; the fused kernel's grid covers its own tiles.
+    let base_ctas_128 = grouping.tiles * width.div_ceil(128);
     let split_k = if grouping.tile == 16 && tokens <= 32 && k_slabs >= 2 {
         // At 3 CTAs/SM (`max_ctas = 3 * sms = 444` on GB200), low-to-mid batch sizes (`tokens <=
         // 32`, i.e. BS=1..8) have `< 2` full waves of `N`-tiles (`120..775` live tasks), creating
@@ -360,7 +390,7 @@ fn launch_sm100_expert_up(
         // (`<= 3.5 MiB` at BS=8 because empty padding slots are skipped). `split_k = 8` fills 1
         // wave on DSpark BS=1 (`tokens = 3`); `split_k = 4` matches L2-cold GB200 sweeps across
         // BS=1..8.
-        if base_ctas * 8 <= max_ctas && k_slabs.is_multiple_of(8) {
+        if base_ctas_128 * 8 <= max_ctas && k_slabs.is_multiple_of(8) {
             8usize
         } else if k_slabs.is_multiple_of(4) {
             4usize
@@ -372,6 +402,8 @@ fn launch_sm100_expert_up(
     } else {
         1usize
     };
+
+    let has_work_ctr = packed && work_ctr.dtype() == DType::U32 && work_ctr.len() >= 64;
 
     if split_k > 1 {
         let grid_blocks = (base_ctas * split_k).clamp(1, max_ctas);
@@ -386,7 +418,11 @@ fn launch_sm100_expert_up(
             Arg::Write(h_codes),
             Arg::Write(h_scales),
             Arg::Write(&mut part),
-            Arg::from(0i64),
+            if has_work_ctr {
+                Arg::Write(work_ctr)
+            } else {
+                Arg::from(0i64)
+            },
             Arg::from(width),
             Arg::from(depth),
             Arg::from(limit_bits),
@@ -401,8 +437,8 @@ fn launch_sm100_expert_up(
         return compute::launch(&module, Grid::linear(1), &mut args);
     }
 
-    let grid_blocks = base_ctas.clamp(1, max_ctas);
     if grouping.tile == 16 && tokens * depth <= 4 * 1024 * 1024 {
+        let grid_blocks = base_ctas.clamp(1, max_ctas);
         let mut args = [
             Arg::Read(codes),
             Arg::Read(scales),
@@ -413,7 +449,11 @@ fn launch_sm100_expert_up(
             Arg::Write(h_codes),
             Arg::Write(h_scales),
             Arg::from(0i64),
-            Arg::from(0i64),
+            if has_work_ctr {
+                Arg::Write(work_ctr)
+            } else {
+                Arg::from(0i64)
+            },
             Arg::from(width),
             Arg::from(depth),
             Arg::from(limit_bits),
@@ -428,6 +468,7 @@ fn launch_sm100_expert_up(
         return compute::launch(&module, Grid::linear(1), &mut args);
     }
 
+    let grid_blocks = (grouping.tiles * wide_tiles).clamp(1, max_ctas);
     let mut g_codes = Tensor::temporary(&[grouping.capacity, depth], DType::Fp8);
     let mut g_scales = Tensor::temporary(&[grouping.capacity, depth / 32], DType::U8);
     let mut args = [
@@ -508,10 +549,16 @@ impl Kernel<ExpertUp> for ExpertUpKernel {
         if supports_sm100_moe(held, depth, width, grouping.tile) {
             return launch_sm100_expert_up(
                 a.codes, a.scales, a.aligned, a.routes, a.up_gate, a.scale, a.limit, a.h_codes,
-                a.h_scales, grouping, top,
+                a.h_scales, a.work_ctr, grouping, top,
             );
         }
 
+        if a.scale.shape().len() != 3 {
+            return Err(Error::new(
+                "the portable expert GEMM reads the up/gate scales in the checkpoint's row order, \
+                 not as the native kernel's slabs",
+            ));
+        }
         let swap_grid = routes > DECODE_ROUTES;
         let mut products = Tensor::temporary(&[grouping.capacity, 2 * width], DType::Bf16);
         expert_gemm(ExpertGemm {
@@ -601,10 +648,12 @@ impl Kernel<ExpertDown> for ExpertDownKernel {
 }
 
 operator! {
-    /// Hardware `REDG.E.ADD.F32x4` variant of [`ExpertDown`]: runs 5-stage 2-CTA/SM `S5C2` `N=128`
-    /// `tcgen05` routed down projection directly into L2-hot FP32 `accum` `[tokens, width]`
-    /// (seeded with shared-expert output), then converts `accum` into BF16 `out` — eliminating
-    /// `[tokens * top, width]` BF16 `products` and standalone combine at high BS.
+    /// The routed down projection of the shared-expert accumulation path: Blackwell `tcgen05`
+    /// FP4 `w2` over pre-quantized `(h_codes, h_scales)` `[capacity, depth]` from [`ExpertUp`],
+    /// storing each route's FP32 row once into `routes` `[tokens * top, width]` (route
+    /// `token * top + k`). Nothing is accumulated: the rows are added to the shared expert's
+    /// output in route order by [`CombineRoutes`] or by the fused HC all-reduce's FP32 input
+    /// load, which give the same bits, so the sum does not depend on CTA timing.
     ExpertDownAccum, ExpertDownAccumArgs = "expert_down_accum" {
         h_codes: read,
         h_scales: read,
@@ -612,8 +661,7 @@ operator! {
         down: read,
         scale: read,
         top: integer,
-        accum: write,
-        out: write,
+        routes: write,
     }
 }
 
@@ -621,17 +669,20 @@ struct ExpertDownAccumKernel;
 
 impl Kernel<ExpertDownAccum> for ExpertDownAccumKernel {
     fn launch(&self, a: ExpertDownAccumArgs<'_>) -> Result<()> {
-        let tokens = a.accum.len();
-        if tokens == 0 {
+        let routes = a.routes.len();
+        if routes == 0 {
             return Ok(());
         }
-        let (width, depth) = (a.accum.width(), a.h_codes.width());
-        // A 1-element `out` sentinel selects native `mode = 2` (skip `cast_f32_to_bf16_kernel`),
-        // leaving the accumulated FP32 `[tokens, width]` tensor in `accum` for direct F32
-        // `AllReduceHcPost*` (`kFlagInputF32`).
-        let skip_cast = a.out.shape().len() == 1 && a.out.len() == 1;
+        if a.top == 0 || !routes.is_multiple_of(a.top) {
+            return Err(Error::new(format!(
+                "expert_down_accum: {routes} route rows are no whole tokens of top {}",
+                a.top
+            )));
+        }
+        let (width, depth) = (a.routes.width(), a.h_codes.width());
+        let tokens = routes / a.top;
         let held = a.down.len();
-        let grouping = Grouping::new(tokens * a.top, held);
+        let grouping = Grouping::new(routes, held);
         let sms = device_sms()?;
         let grid_blocks = (grouping.tiles * (width / 128)).clamp(1, 3 * sms);
         let module = compute::module(
@@ -644,12 +695,9 @@ impl Kernel<ExpertDownAccum> for ExpertDownAccumKernel {
             Arg::Read(a.aligned),
             Arg::Read(a.down),
             Arg::Read(a.scale),
-            Arg::Write(&mut *a.accum),
-            if skip_cast {
-                Arg::from(0i64)
-            } else {
-                Arg::Write(a.out)
-            },
+            Arg::from(0usize),
+            Arg::from(0usize),
+            Arg::Write(a.routes),
             Arg::from(width),
             Arg::from(depth),
             Arg::from(held),
@@ -659,7 +707,79 @@ impl Kernel<ExpertDownAccum> for ExpertDownAccumKernel {
             Arg::from(grid_blocks),
             Arg::from(a.top),
             Arg::from(tokens),
-            Arg::from(if skip_cast { 2i64 } else { 1i64 }),
+            Arg::from(0usize),
+        ];
+        compute::launch(&module, Grid::linear(1), &mut args)
+    }
+}
+
+operator! {
+    /// The route-order combine of [`ExpertDownAccum`]'s rows: `out[t] = bf16(accum[t] +
+    /// routes[t · top + 0] + … + routes[t · top + top − 1])`, FP32 adds rounded to nearest in
+    /// exactly this order, then one round-to-nearest-even to BF16. `accum` `[tokens, width]` FP32
+    /// holds the shared expert's output and `routes` `[tokens · top, width]` FP32 the routed rows;
+    /// `out` is `[tokens, width]` BF16. The fused HC all-reduce computes the same bits from the
+    /// same operands (`ld_f32x8_as_bf16_u4` in `hc_allreduce_lamport_sm100.cu`).
+    CombineRoutes, CombineRoutesArgs = "combine_routes" {
+        accum: read,
+        routes: read,
+        top: integer,
+        out: write,
+    }
+}
+
+struct CombineRoutesKernel;
+
+impl Kernel<CombineRoutes> for CombineRoutesKernel {
+    fn launch(&self, a: CombineRoutesArgs<'_>) -> Result<()> {
+        let (tokens, width) = (a.accum.len(), a.accum.width());
+        if tokens == 0 {
+            return Ok(());
+        }
+        if a.top == 0
+            || a.accum.dtype() != DType::F32
+            || a.routes.dtype() != DType::F32
+            || a.routes.len() != tokens * a.top
+            || a.routes.width() != width
+            || a.out.dtype() != DType::Bf16
+            || a.out.len() != tokens
+            || a.out.width() != width
+        {
+            return Err(Error::new(format!(
+                "combine_routes: accum {:?} {}, routes {:?} {} over top {}, out {:?} {}",
+                a.accum.shape(),
+                a.accum.dtype().name(),
+                a.routes.shape(),
+                a.routes.dtype().name(),
+                a.top,
+                a.out.shape(),
+                a.out.dtype().name(),
+            )));
+        }
+        let module = compute::module(
+            MOE_DN_SM100,
+            &[("kernel", Value::Text("expert_dn_accum_native"))],
+        )?;
+        // The module's call with only the combine's operands set (`mode = 1`).
+        let mut args = [
+            Arg::from(0usize),
+            Arg::from(0usize),
+            Arg::from(0usize),
+            Arg::from(0usize),
+            Arg::from(0usize),
+            Arg::Read(a.accum),
+            Arg::Write(a.out),
+            Arg::Read(a.routes),
+            Arg::from(width),
+            Arg::from(0usize),
+            Arg::from(0usize),
+            Arg::from(0usize),
+            Arg::from(0usize),
+            Arg::from(0usize),
+            Arg::from(0usize),
+            Arg::from(a.top),
+            Arg::from(tokens),
+            Arg::from(1usize),
         ];
         compute::launch(&module, Grid::linear(1), &mut args)
     }
@@ -884,6 +1004,7 @@ pub(super) fn register() {
     register::kernel::<ExpertUp>("", ExpertUpKernel);
     register::kernel::<ExpertDown>("", ExpertDownKernel);
     register::kernel::<ExpertDownAccum>("", ExpertDownAccumKernel);
+    register::kernel::<CombineRoutes>("", CombineRoutesKernel);
     register::kernel::<SharedUpSwigluQuant>("", SharedUpSwigluQuantKernel);
     register::kernel::<SharedDownCombine>("", SharedDownCombineKernel);
     register::kernel::<Combine>("", CombineKernel);

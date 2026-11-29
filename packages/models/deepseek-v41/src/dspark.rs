@@ -25,7 +25,7 @@ use layers::prelude::*;
 
 use crate::attention::{Rope, WIN_STRIDE_BF16};
 use crate::config::Config;
-use crate::hyper::{Connection, NormQuant, Spread, Streams, lamport_reduce_argmax};
+use crate::hyper::{Connection, NormQuant, Partial, Spread, Streams, lamport_reduce_argmax};
 use crate::kernels::{
     DsparkAttend, DsparkAttendArgs, DsparkAttendInvQuant, DsparkAttendInvQuantArgs,
     DsparkBuildBlock, DsparkBuildBlockArgs, DsparkMarkovLocalArgmax, DsparkMarkovLocalArgmaxArgs,
@@ -148,7 +148,7 @@ impl DraftAttention {
         draft_plane: &Tensor,
         rope: &Rope,
         before_out: F,
-    ) -> Result<Tensor>
+    ) -> Result<(Tensor, bool)>
     where
         F: FnOnce() -> Result<()>,
     {
@@ -195,17 +195,12 @@ impl DraftAttention {
             .forward_quantized(&qr_codes, &qr_scales, 1, DType::Bf16)?
             .reshape(&[tokens, heads, dim])?;
         drop((qr_codes, qr_scales));
-        call::<RopeHeads>(RopeHeadsArgs {
-            x: &mut query,
-            positions: block_pos,
-            rotation,
-            quantize: false,
-            inverse: false,
-        })?;
 
         let mut att_codes = Tensor::temporary(&[tokens, heads * dim], DType::Fp8);
         let mut att_scales = Tensor::temporary(&[tokens, heads * dim / 32], DType::U8);
         if heads.is_multiple_of(16) && dim == 512 && DRAFT_TOKENS <= 64 {
+            // `dspark_attend_inv_quant_sm100` fuses forward partial Q-RoPE into its Q load,
+            // eliminating standalone `RopeHeads` launches across all 3 DSpark stages.
             call::<DsparkAttendInvQuant>(DsparkAttendInvQuantArgs {
                 query: &query,
                 block_k_codes: &block_k_codes,
@@ -225,6 +220,13 @@ impl DraftAttention {
             })?;
             drop((query, block_k_codes, block_k_scales));
         } else {
+            call::<RopeHeads>(RopeHeadsArgs {
+                x: &mut query,
+                positions: block_pos,
+                rotation,
+                quantize: false,
+                inverse: false,
+            })?;
             let mut attended = query.like();
             call::<DsparkAttend>(DsparkAttendArgs {
                 query: &query,
@@ -259,14 +261,14 @@ impl DraftAttention {
             before_out()?;
             return self
                 .wo_b
-                .local_quantized_input(&grp_codes, &grp_scales, 1, DType::Bf16);
+                .local_quantized_publish(Axis::Tensor, &grp_codes, &grp_scales);
         }
         let grouped =
             self.wo_a
                 .forward_quantized(&att_codes, &att_scales, self.groups, DType::Bf16)?;
         drop((att_codes, att_scales));
         before_out()?;
-        self.wo_b.local(&grouped, 1, DType::Bf16)
+        Ok((self.wo_b.local(&grouped, 1, DType::Bf16)?, false))
     }
 }
 
@@ -326,8 +328,7 @@ impl DraftBlock {
         let swizzle_wq_kv =
             sm100 && h.len() > 16 && h.width().is_multiple_of(32) && self.attn.wq_kv.is_fp8();
         let mut attn_spread = streams.spread(&self.attn_connection, &h)?;
-        let attn_started =
-            streams.start_spread(&self.attn_connection, &h, &mut attn_spread)?;
+        let attn_started = streams.start_spread(&self.attn_connection, &h, &mut attn_spread)?;
         let (x, x_codes, x_scales) = match pre_input {
             Some(inp) => inp,
             None => streams.read_norm_quant_opts(
@@ -339,7 +340,7 @@ impl DraftBlock {
             )?,
         };
         drop((pre, x));
-        let mut f = self.attn.forward_quantized_local(
+        let (f, published) = self.attn.forward_quantized_local(
             &x_codes,
             &x_scales,
             block_pos,
@@ -351,17 +352,20 @@ impl DraftBlock {
         )?;
         drop((x_codes, x_scales));
         let (h, x, x_codes, x_scales) = streams.all_reduce_write_and_read_norm_quant(
-            &mut f,
+            Partial::Rows(f),
             &h,
             &attn_spread,
             &self.ffn_norm,
             self.attn.reduces(),
+            false,
+            false,
+            published,
         )?;
-        drop((f, attn_spread));
+        drop(attn_spread);
 
         let mut ffn_spread = streams.spread(&self.ffn_connection, &h)?;
         let ffn_started = streams.start_spread(&self.ffn_connection, &h, &mut ffn_spread)?;
-        let mut f = self
+        let f = self
             .ffn
             .forward_quantized_local(&x, &x_codes, &x_scales, move || {
                 ffn_started.map_or(Ok(()), Started::wait)
@@ -369,20 +373,25 @@ impl DraftBlock {
         drop((x, x_codes, x_scales));
         match tail {
             DraftTail::NextNormQuant(next_norm) => {
-                let (h_next, nx, nc, ns) = streams.all_reduce_write_and_read_norm_quant_opts(
-                    &mut f,
+                let (h_next, nx, nc, ns) = streams.all_reduce_write_and_read_norm_quant(
+                    f,
                     &h,
                     &ffn_spread,
                     next_norm,
                     self.ffn.reduces(),
                     sm100,
                     swizzle_wq_kv,
+                    false,
                 )?;
-                Ok(DraftOut::Streams(Box::new((h_next, ffn_spread, (nx, nc, ns)))))
+                Ok(DraftOut::Streams(Box::new((
+                    h_next,
+                    ffn_spread,
+                    (nx, nc, ns),
+                ))))
             }
             DraftTail::FinalNorm(final_norm) => {
                 let normalized = streams.all_reduce_write_and_read_norm(
-                    &mut f,
+                    f,
                     &h,
                     &ffn_spread,
                     final_norm,
@@ -669,18 +678,21 @@ impl Dspark {
         //    keys for all 3 stages in a single PDL CUDA launch (hot-update safe: reuses exact
         //    boot-opened `wkv` and `kv_norm` tensors without new `Weights::concat`).
         let (main_codes, main_scales) = quantize_swizzled(main_x)?;
-        let kv0 = self.blocks[0]
-            .attn
-            .wkv
-            .forward_quantized(&main_codes, &main_scales, 1, DType::Bf16)?;
-        let kv1 = self.blocks[1]
-            .attn
-            .wkv
-            .forward_quantized(&main_codes, &main_scales, 1, DType::Bf16)?;
-        let kv2 = self.blocks[2]
-            .attn
-            .wkv
-            .forward_quantized(&main_codes, &main_scales, 1, DType::Bf16)?;
+        let kv0 =
+            self.blocks[0]
+                .attn
+                .wkv
+                .forward_quantized(&main_codes, &main_scales, 1, DType::Bf16)?;
+        let kv1 =
+            self.blocks[1]
+                .attn
+                .wkv
+                .forward_quantized(&main_codes, &main_scales, 1, DType::Bf16)?;
+        let kv2 =
+            self.blocks[2]
+                .attn
+                .wkv
+                .forward_quantized(&main_codes, &main_scales, 1, DType::Bf16)?;
         drop((main_codes, main_scales));
         call::<DsparkWriteContextAll>(DsparkWriteContextAllArgs {
             kv0: &kv0,

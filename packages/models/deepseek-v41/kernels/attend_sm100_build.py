@@ -178,10 +178,11 @@ def compile(request):
         prededup = bool(request.fields.get("PREDEDUP", False))
         cluster_reduce = bool(request.fields.get("CLUSTER_REDUCE", False))
         parts = base_defs["DSV41_PARTS"]
-        if cluster_reduce and (not fuse_quant or parts != 2):
+        if cluster_reduce and (not fuse_quant or parts not in (2, 4, 8)):
             raise SystemExit(
                 "attend_g4_k64_cuda CLUSTER_REDUCE requires FUSE_QUANT=True "
-                f"and PARTS=2, got FUSE_QUANT={fuse_quant}, PARTS={parts}"
+                "and PARTS in (2, 4, 8), "
+                f"got FUSE_QUANT={fuse_quant}, PARTS={parts}"
             )
         unit = cuda.Unit(
             source=source,
@@ -199,7 +200,7 @@ def compile(request):
             unit,
             cuda.Kernel(
                 "dsv41_attend_g4_k64_cuda",
-                12,
+                13,
                 signature,
                 shared=231936,
                 pdl=True,

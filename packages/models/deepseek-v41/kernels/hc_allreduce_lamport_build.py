@@ -6,6 +6,9 @@ Compiles `hc_allreduce_lamport_sm100.cu` into one native module
     MXFP8 quant`
   - op 1: standalone in-place `AllReduce(BF16 [count])`
   - op 2: distributed `ReduceArgmax` over `[rows, 2]` I32 -> `[rows]` U32
+  - op 3: fused all-reduce + hc_post + hc_reduce + norm (the final norm)
+  - op 4: fused all-reduce + hc_post
+  - op 5: `AllGather` of I32 shards
 """
 
 import json
@@ -32,15 +35,23 @@ def compile(request):
             "scales": "*u8",
             "unicast": "*u8",
             "multicast": "*u8",
+            "peers": "*u8",
             "local": "*u8",
             "region_bytes": "i64",
             "local_bytes": "i64",
+            "two_shot_unicast": "*u8",
+            "two_shot_multicast": "*u8",
+            "two_shot_local": "*u8",
+            "two_shot_bytes": "i64",
+            "two_shot_local_bytes": "i64",
             "rank": "i64",
             "ranks": "i64",
             "rows_or_count": "i64",
             "vocab": "i64",
             "eps": "fp32",
             "op": "i64",
+            "routes": "*u8",
+            "top": "i64",
         },
         "error_bytes": 512,
     }

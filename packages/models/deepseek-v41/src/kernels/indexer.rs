@@ -587,11 +587,11 @@ fn launch_index_score_full_blkmax(
             .div_ceil(tokens.max(1))
             .clamp(1, total_groups)
     };
-    // High-BS (`active_groups >= 8`: BS=32/64 sharded) uses 22-warp 1-CTA/SM double-buffered
-    // TMEM (`512` cols, `STAGES=8`, 0 spills); low-BS (`active_groups < 8`: BS=1..16) keeps
-    // 14-warp 2-CTAs/SM (`256` cols, `STAGES=4`, `2 * sms` split-K parallelism).
-    let cons_warps = if active_groups >= 8 { 16usize } else { 8usize };
-    let wave = if cons_warps == 16 { sms } else { 2 * sms };
+    // 14-warp 2-CTAs/SM (`256` TMEM cols, `STAGES=3`, `69,632 B` SMEM, <= 64 regs, 0 spills,
+    // `2 * sms` split-K parallelism) beats 22-warp 1-CTA/SM across all BS=1..64 (-37% at BS=64,
+    // -36% at BS=32 on GB200).
+    let cons_warps = 8usize;
+    let wave = 2 * sms;
     let splits = (wave / active_groups).clamp(1, wave);
     let work_groups = if q_count >= tokens {
         total_groups
@@ -1164,12 +1164,14 @@ fn launch_index_score_candidates(
     let sms = device_sms()?;
     let sm100 = is_sm100()?;
 
-    // Dispatch Blackwell `sm_100a` 22-warp 1-CTA/SM 2D-TMA page-strided 16-consumer 4-token
-    // request-grouped Level-2 candidate indexer (`dsv41_index_score_cand_g4_sm100`, 512 TMEM cols,
-    // double-buffered `acc[0..1]`, `STAGES=6`, `4` scale warps, 0 spills). Targeting `wave = sms`
-    // (1 CTA/SM) halves per-CTA `candidates` scan & `s_slot` overhead while staying 1 wave.
-    let min_g4_q = if sharded { 16usize } else { 48usize };
-    let max_g4_splits = if sharded { 32usize } else { 16usize };
+    // Dispatch Blackwell `sm_100a` 14-warp 2-CTAs/SM 2D-TMA page-strided 8-consumer 4-token
+    // request-grouped Level-2 candidate indexer (`dsv41_index_score_cand_g4_sm100`, 256 TMEM cols,
+    // `STAGES=3`, `CHUNK_BLKS=1024`, `79,872 B` SMEM, <= 64 regs, `4` scale warps, 0 spills).
+    // Targeting `wave = 2 * sms` doubles TMA/scale issue rate and page-strided split-K parallelism.
+    // The query-count bounds (8 sharded, 48 unsharded) are fitted on the 128K Pareto points (1,
+    // 8, 16, 32 and 64 requests of 4 tokens); no general rule is derived.
+    let min_g4_q = if sharded { 8usize } else { 48usize };
+    let max_g4_splits = if sharded { 64usize } else { 16usize };
     if sm100
         && heads == 32
         && index == 128
@@ -1195,13 +1197,14 @@ fn launch_index_score_candidates(
                 .div_ceil(total_tokens.max(1))
                 .clamp(1, total_groups)
         };
-        let splits = (sms / active_groups).clamp(1, max_g4_splits);
+        let wave = 2 * sms;
+        let splits = (wave / active_groups).clamp(1, max_g4_splits);
         let work_groups = if active_groups >= total_groups {
             total_groups
         } else {
             (active_groups + 2).min(total_groups)
         };
-        let grid_blocks = (work_groups * splits).clamp(1, sms);
+        let grid_blocks = (work_groups * splits).clamp(1, wave);
         let total_pages = src_plane.len();
         let mut tmap_ws = Tensor::temporary(&[(grid_blocks + 1) * 128], DType::U8);
         let module = compute::module(

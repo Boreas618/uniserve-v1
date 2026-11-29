@@ -1,51 +1,165 @@
 //! Sinkhorn hyper-connection kernels: stream expansion, mix/Sinkhorn weights, reduce, post, and
 //! fused post/reduce/RMSNorm/MXFP8 quantization.
 
-use layers::nn::HyperStreams;
-use layers::ops::{AllReduce, AllReduceArgs, RmsNorm as RmsNormOp, RmsNormArgs, TensorExt};
 use evoserve::compute::{self, Arg, Grid, Started, Value, collective};
 use evoserve::kernel::{Kernel, call};
 use evoserve::mesh::Axis;
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, register};
+use layers::nn::HyperStreams;
+use layers::ops::{AllReduce, AllReduceArgs, RmsNorm as RmsNormOp, RmsNormArgs, TensorExt};
 
 use super::{
     DsparkReduceArgmax, DsparkReduceArgmaxArgs, HC_ALLREDUCE_LAMPORT_SM100, HC_ROPE_QUANT_SM100,
     HC_SPREAD_OVERLAP_SM100, Param, device_sms, is_sm100, launch, warps,
 };
 
-const LAMPORT_TWOSHOT_BYTES: usize = 24 * 1024 * 1024;
-const LAMPORT_DATA_SLOT_BYTES: usize = 8 * 1024 * 1024;
-const LAMPORT_ARGMAX_SLOT_BYTES: usize = 128 * 1024;
+const MIB: usize = 1024 * 1024;
 
-/// `hc_allreduce_lamport_sm100.cu`'s symmetric buffer: the 24 MiB two-shot window, three 8 MiB
-/// Lamport data rings, three 128 KiB argmax rings and the barrier flags (`kRegionBytes`), and the
-/// local state of the module's four protocols (`kLocalBytes`), zero-filled.
-const LAMPORT_BUFFER: &str = "deepseek-v41/hc_allreduce_lamport";
-const LAMPORT_BUFFER_BYTES: usize = 2 * LAMPORT_TWOSHOT_BYTES + 3 * LAMPORT_ARGMAX_SLOT_BYTES + 512;
-const LAMPORT_BUFFER_LOCAL_BYTES: usize = 1024;
+/// One data ring slot of `hc_allreduce_lamport_sm100.cu` (`kDataSlotBytes`); its first half
+/// holds one input lane per rank (`kBtInBytes`).
+const LAMPORT_DATA_SLOT_BYTES: usize = 8 * MIB;
+const LAMPORT_DATA_IN_BYTES: usize = 4 * MIB;
+const LAMPORT_ARGMAX_SLOT_BYTES: usize = 128 * 1024;
+/// The two-shot window (`kTwoShotBytes`): the largest fused HC payload.
+const LAMPORT_TWO_SHOT_WINDOW_BYTES: usize = 24 * MIB;
+
+/// The Lamport rings' symmetric buffer: three data ring slots and three argmax ring slots
+/// (`kRingsBytes`), and each ring's state (`kRingsLocalBytes`). It is filled with the rings'
+/// empty value, `0x8000` in every BF16 word, when the communicator makes it, so no launch
+/// initializes the rings. The name is the ring protocol's (entries self-cleaned to the empty
+/// value, a published sequence word for producers that store into the ring): a module whose
+/// protocol differs names another buffer.
+const LAMPORT_RINGS: &str = "deepseek-v41/lamport_rings";
+const LAMPORT_RINGS_BYTES: usize = 3 * LAMPORT_DATA_SLOT_BYTES + 3 * LAMPORT_ARGMAX_SLOT_BYTES;
+const LAMPORT_RINGS_LOCAL_BYTES: usize = 512;
+const LAMPORT_EMPTY: u16 = 0x8000;
+
+/// The fused two-shot's symmetric buffer: the window and its barrier flag
+/// (`kTwoShotRegionBytes`), and the barrier's state (`kTwoShotLocalBytes`), zero-filled.
+const LAMPORT_TWO_SHOT: &str = "deepseek-v41/lamport_two_shot";
+const LAMPORT_TWO_SHOT_BYTES: usize = LAMPORT_TWO_SHOT_WINDOW_BYTES + 128;
+const LAMPORT_TWO_SHOT_LOCAL_BYTES: usize = 256;
 
 // Upper-bit op flags packed into `evoserve_dsv41_lamport_call::op` (matching
 // `hc_allreduce_lamport_sm100.cu`).
 const LAMPORT_FLAG_SWIZZLE_SCALES: usize = 1 << 8;
 const LAMPORT_FLAG_INPUT_F32: usize = 1 << 9;
+const LAMPORT_FLAG_SKIP_PUBLISH: usize = 1 << 10;
+/// The most routed rows the fused HC collectives add to a row of an FP32 input (`kMaxRoutes`).
+const LAMPORT_MAX_ROUTES: usize = 6;
 
-/// The Lamport module's symmetric buffer on `axis` ([`LAMPORT_BUFFER`]), `None` unless the device
+/// The Lamport rings' symmetric buffer on `axis` ([`LAMPORT_RINGS`]), `None` unless the device
 /// is Blackwell (`sm_100`) and the axis has symmetric buffers over 2, 4 or 8 ranks, the ranks the
-/// module's kernels are instantiated for. Each call that could take the module reserves it,
-/// whatever its operands, so every forward of the model reserves alike.
-fn lamport_buffer(axis: Axis) -> Result<Option<collective::Symmetric>> {
+/// module's kernels are instantiated for. A producer that stores its output straight into the
+/// data ring (BlockLinear `op = 6`) reserves it as the Lamport module does.
+pub(crate) fn lamport_rings(axis: Axis) -> Result<Option<collective::Symmetric>> {
     if !is_sm100()? {
         return Ok(None);
     }
-    let buffer = collective::symmetric(
+    let rings = collective::symmetric(
         axis,
-        LAMPORT_BUFFER,
-        LAMPORT_BUFFER_BYTES,
-        LAMPORT_BUFFER_LOCAL_BYTES,
-        collective::Fill::Zero,
+        LAMPORT_RINGS,
+        LAMPORT_RINGS_BYTES,
+        LAMPORT_RINGS_LOCAL_BYTES,
+        collective::Fill::Bits16(LAMPORT_EMPTY),
     )?;
-    Ok(buffer.filter(|buffer| matches!(buffer.ranks, 2 | 4 | 8)))
+    Ok(rings.filter(|rings| matches!(rings.ranks, 2 | 4 | 8)))
+}
+
+/// The Lamport module's two symmetric buffers on `axis`.
+struct LamportBuffers {
+    rings: collective::Symmetric,
+    two_shot: collective::Symmetric,
+}
+
+impl LamportBuffers {
+    /// Both buffers, `None` when the axis has no Lamport rings ([`lamport_rings`]). Each call that
+    /// could take the module reserves them, whatever its operands, so every forward of the model
+    /// reserves alike.
+    fn reserve(axis: Axis) -> Result<Option<Self>> {
+        let Some(rings) = lamport_rings(axis)? else {
+            return Ok(None);
+        };
+        let two_shot = collective::symmetric(
+            axis,
+            LAMPORT_TWO_SHOT,
+            LAMPORT_TWO_SHOT_BYTES,
+            LAMPORT_TWO_SHOT_LOCAL_BYTES,
+            collective::Fill::Zero,
+        )?
+        .ok_or_else(|| {
+            Error::new("an axis with the Lamport ring buffer has no two-shot symmetric buffer")
+        })?;
+
+        Ok(Some(Self { rings, two_shot }))
+    }
+
+    fn ranks(&self) -> usize {
+        self.rings.ranks as usize
+    }
+
+    /// The module's buffer operands, in `evoserve_dsv41_lamport_call` order from `unicast` to
+    /// `ranks`.
+    fn args(&mut self) -> [Arg<'_>; 13] {
+        let (region, local) = (self.rings.unicast.len(), self.rings.local.len());
+        let (two_shot, two_shot_local) = (self.two_shot.unicast.len(), self.two_shot.local.len());
+        let (rank, ranks) = (self.rings.rank, self.rings.ranks);
+        [
+            Arg::Write(&mut self.rings.unicast),
+            Arg::Write(&mut self.rings.multicast),
+            Arg::Write(&mut self.rings.peers),
+            Arg::Write(&mut self.rings.local),
+            Arg::from(region),
+            Arg::from(local),
+            Arg::Write(&mut self.two_shot.unicast),
+            Arg::Write(&mut self.two_shot.multicast),
+            Arg::Write(&mut self.two_shot.local),
+            Arg::from(two_shot),
+            Arg::from(two_shot_local),
+            Arg::from(rank),
+            Arg::from(ranks),
+        ]
+    }
+}
+
+/// The `routes` and `top` operands of the module's call: an MoE's routed rows `routes`
+/// `[tokens · top, 5120]` FP32 that a fused HC collective adds, in route order, to its FP32 input
+/// `f` `[tokens, 5120]` (the shared expert's output) before the BF16 rounding, or none (null, 0)
+/// for an unbound `routes`.
+fn routed_args<'a>(
+    operator: &str,
+    f: &Tensor,
+    routes: &'a Tensor,
+    top: usize,
+) -> Result<[Arg<'a>; 2]> {
+    if !routes.is_bound() {
+        return Ok([Arg::from(0usize), Arg::from(0usize)]);
+    }
+    if f.dtype() != DType::F32
+        || routes.dtype() != DType::F32
+        || !(1..=LAMPORT_MAX_ROUTES).contains(&top)
+        || routes.len() != f.len() * top
+        || routes.width() != f.width()
+    {
+        return Err(Error::new(format!(
+            "{operator}: routed rows {:?} {} over top {top} for FP32 input {:?} {}",
+            routes.shape(),
+            routes.dtype().name(),
+            f.shape(),
+            f.dtype().name(),
+        )));
+    }
+    Ok([Arg::Read(routes), Arg::from(top)])
+}
+
+/// The error of a fused HC collective whose batch it cannot take although `f` comes with routed
+/// rows, which only the fused collective adds ([`routed_args`]).
+fn unfused_routes(operator: &str) -> Error {
+    Error::new(format!(
+        "{operator}: `f` comes with routed rows, which only the fused collective adds, and this \
+         batch cannot take it"
+    ))
 }
 
 operator! {
@@ -67,7 +181,6 @@ operator! {
 struct HcSpreadKernel;
 
 const MIX_DEPTH: usize = 32;
-
 
 impl Kernel<HcSpread> for HcSpreadKernel {
     fn launch(&self, a: HcSpreadArgs<'_>) -> Result<()> {
@@ -419,7 +532,11 @@ struct HcPostKernel;
 
 impl Kernel<HcPost> for HcPostKernel {
     fn launch(&self, a: HcPostArgs<'_>) -> Result<()> {
-        let (tokens, dim, hc) = (a.f.len(), a.f.width(), HyperStreams::from_sinkhorn_mixes(a.weights.width()));
+        let (tokens, dim, hc) = (
+            a.f.len(),
+            a.f.width(),
+            HyperStreams::from_sinkhorn_mixes(a.weights.width()),
+        );
         if tokens == 0 {
             return Ok(());
         }
@@ -547,7 +664,9 @@ impl Kernel<HcPostReduceNormQuant> for HcPostReduceNormQuantKernel {
         }
         // For large batches (`tokens >= 256`), the 160-thread streaming kernel fits 8 CTAs/SM
         // (1,216 resident CTAs -> 1 wave at M=512) with `ld/st.global.cs` (+0.40 ms across 82L);
-        // below 256 tokens, keep the 320-thread 4-CTA/SM low-latency kernel.
+        // below 256 tokens, keep the 320-thread 4-CTA/SM low-latency kernel. The bound is fitted
+        // on the 128K Pareto points (it splits 64 requests of 4 tokens from 32); no general rule
+        // is derived.
         let kernel = if tokens >= 256 {
             "hc_post_reduce_norm_quant_stream_sm100"
         } else {
@@ -631,14 +750,18 @@ impl Kernel<HcExpand> for HcExpandKernel {
 operator! {
     /// Fused NVSwitch Multimem `AllReduce(BF16 [rows, 5120]) + hc_post(hc=4) + hc_reduce +
     /// rms_norm + MXFP8 quant` (`op = 0`): zero-barrier 3-ring Lamport for small payloads and
-    /// single-launch fused 2-shot up to 24 MiB (`<= 2457` rows).
+    /// single-launch fused 2-shot up to 24 MiB (`<= 2457` rows). A bound `routes` `[rows · top,
+    /// 5120]` FP32 is added to FP32 `f` in route order before the rounding ([`routed_args`]).
     AllReduceHcPostReduceNormQuant, AllReduceHcPostReduceNormQuantArgs = "all_reduce_hc_post_reduce_norm_quant" {
         axis: integer,
         f: read,
+        routes: bound,
+        top: integer,
         residual: read,
         weights: read,
         gamma: read,
         eps: float,
+        published: integer,
         h_out: write,
         x_out: write,
         codes: write,
@@ -679,7 +802,7 @@ impl Kernel<AllReduceHcPostReduceNormQuant> for AllReduceHcPostReduceNormQuantKe
         let bytes = tokens.saturating_mul(width * 2);
         let shape_ok = is_sm100()?
             && width == 5120
-            && bytes <= LAMPORT_TWOSHOT_BYTES
+            && bytes <= LAMPORT_TWO_SHOT_WINDOW_BYTES
             && matches!(a.f.dtype(), DType::Bf16 | DType::F32)
             && a.residual.dtype() == DType::Bf16
             && a.weights.dtype() == DType::F32
@@ -689,10 +812,10 @@ impl Kernel<AllReduceHcPostReduceNormQuant> for AllReduceHcPostReduceNormQuantKe
             && a.codes.dtype() == DType::Fp8
             && a.scales.dtype() == DType::U8;
 
-        let buffer = lamport_buffer(axis)?;
-        if shape_ok && let Some(mut buffer) = buffer {
+        let routed = routed_args("all_reduce_hc_post_reduce_norm_quant", a.f, a.routes, a.top)?;
+        let buffers = LamportBuffers::reserve(axis)?;
+        if shape_ok && let Some(mut buffers) = buffers {
             let module = compute::module(HC_ALLREDUCE_LAMPORT_SM100, &[])?;
-            let (region, local) = (buffer.unicast.len(), buffer.local.len());
             let mut op_word = 0usize;
             if swizzle_scales {
                 op_word |= LAMPORT_FLAG_SWIZZLE_SCALES;
@@ -700,37 +823,43 @@ impl Kernel<AllReduceHcPostReduceNormQuant> for AllReduceHcPostReduceNormQuantKe
             if f_is_f32 {
                 op_word |= LAMPORT_FLAG_INPUT_F32;
             }
+            if a.published != 0 {
+                op_word |= LAMPORT_FLAG_SKIP_PUBLISH;
+            }
             let x_out_arg = if skip_x_out {
                 Arg::from(0usize)
             } else {
                 Arg::Write(a.x_out)
             };
-            return collective::launch(
-                axis,
-                &module,
-                Grid::linear(1),
-                &mut [
-                    Arg::Read(a.f),
-                    Arg::Read(a.residual),
-                    Arg::Read(a.weights),
-                    Arg::Read(a.gamma),
-                    Arg::Write(a.h_out),
-                    x_out_arg,
-                    Arg::Write(a.codes),
-                    Arg::Write(a.scales),
-                    Arg::Write(&mut buffer.unicast),
-                    Arg::Write(&mut buffer.multicast),
-                    Arg::Write(&mut buffer.local),
-                    Arg::from(region),
-                    Arg::from(local),
-                    Arg::from(buffer.rank),
-                    Arg::from(buffer.ranks),
-                    Arg::from(tokens),
-                    Arg::from(0usize),
-                    Arg::from(a.eps),
-                    Arg::from(op_word),
-                ],
-            );
+            let mut args = vec![
+                Arg::Read(a.f),
+                Arg::Read(a.residual),
+                Arg::Read(a.weights),
+                Arg::Read(a.gamma),
+                Arg::Write(a.h_out),
+                x_out_arg,
+                Arg::Write(a.codes),
+                Arg::Write(a.scales),
+            ];
+            args.extend(buffers.args());
+            args.extend([
+                Arg::from(tokens),
+                Arg::from(0usize),
+                Arg::from(a.eps),
+                Arg::from(op_word),
+            ]);
+            args.extend(routed);
+            return collective::launch(axis, &module, Grid::linear(1), &mut args);
+        }
+
+        if a.routes.is_bound() {
+            return Err(unfused_routes("all_reduce_hc_post_reduce_norm_quant"));
+        }
+        if a.published != 0 {
+            return Err(Error::new(
+                "all_reduce_hc_post_reduce_norm_quant: `f` was stored into the Lamport data ring, \
+                 which only the fused collective consumes, and this batch cannot take it",
+            ));
         }
 
         let mut reduced = if f_is_f32 {
@@ -759,9 +888,12 @@ impl Kernel<AllReduceHcPostReduceNormQuant> for AllReduceHcPostReduceNormQuantKe
 operator! {
     /// Fused NVSwitch Multimem `AllReduce(BF16/F32 [rows, 5120]) + hc_post(hc=4) + hc_reduce +
     /// rms_norm` skipping dead `h_out` writes (`op = 3`; target final block and DSpark final block).
+    /// A bound `routes` is added to FP32 `f` as in [`AllReduceHcPostReduceNormQuant`].
     AllReduceHcPostReduceNorm, AllReduceHcPostReduceNormArgs = "all_reduce_hc_post_reduce_norm" {
         axis: integer,
         f: read,
+        routes: bound,
+        top: integer,
         residual: read,
         weights: read,
         gamma: read,
@@ -789,46 +921,42 @@ impl Kernel<AllReduceHcPostReduceNorm> for AllReduceHcPostReduceNormKernel {
         let bytes = tokens.saturating_mul(width * 2);
         let shape_ok = is_sm100()?
             && width == 5120
-            && bytes <= LAMPORT_TWOSHOT_BYTES
+            && bytes <= LAMPORT_TWO_SHOT_WINDOW_BYTES
             && matches!(a.f.dtype(), DType::Bf16 | DType::F32)
             && a.residual.dtype() == DType::Bf16
             && a.weights.dtype() == DType::F32
             && a.gamma.dtype() == DType::Bf16
             && a.x_out.dtype() == DType::Bf16;
 
-        let buffer = lamport_buffer(axis)?;
-        if shape_ok && let Some(mut buffer) = buffer {
+        let routed = routed_args("all_reduce_hc_post_reduce_norm", a.f, a.routes, a.top)?;
+        let buffers = LamportBuffers::reserve(axis)?;
+        if shape_ok && let Some(mut buffers) = buffers {
             let module = compute::module(HC_ALLREDUCE_LAMPORT_SM100, &[])?;
-            let (region, local) = (buffer.unicast.len(), buffer.local.len());
             let op_word = 3usize | if f_is_f32 { LAMPORT_FLAG_INPUT_F32 } else { 0 };
-            return collective::launch(
-                axis,
-                &module,
-                Grid::linear(1),
-                &mut [
-                    Arg::Read(a.f),
-                    Arg::Read(a.residual),
-                    Arg::Read(a.weights),
-                    Arg::Read(a.gamma),
-                    Arg::from(0usize),
-                    Arg::Write(a.x_out),
-                    Arg::from(0usize),
-                    Arg::from(0usize),
-                    Arg::Write(&mut buffer.unicast),
-                    Arg::Write(&mut buffer.multicast),
-                    Arg::Write(&mut buffer.local),
-                    Arg::from(region),
-                    Arg::from(local),
-                    Arg::from(buffer.rank),
-                    Arg::from(buffer.ranks),
-                    Arg::from(tokens),
-                    Arg::from(0usize),
-                    Arg::from(a.eps),
-                    Arg::from(op_word),
-                ],
-            );
+            let mut args = vec![
+                Arg::Read(a.f),
+                Arg::Read(a.residual),
+                Arg::Read(a.weights),
+                Arg::Read(a.gamma),
+                Arg::from(0usize),
+                Arg::Write(a.x_out),
+                Arg::from(0usize),
+                Arg::from(0usize),
+            ];
+            args.extend(buffers.args());
+            args.extend([
+                Arg::from(tokens),
+                Arg::from(0usize),
+                Arg::from(a.eps),
+                Arg::from(op_word),
+            ]);
+            args.extend(routed);
+            return collective::launch(axis, &module, Grid::linear(1), &mut args);
         }
 
+        if a.routes.is_bound() {
+            return Err(unfused_routes("all_reduce_hc_post_reduce_norm"));
+        }
         let mut reduced = if f_is_f32 {
             a.f.to_dtype(DType::Bf16)?
         } else {
@@ -864,10 +992,13 @@ impl Kernel<AllReduceHcPostReduceNorm> for AllReduceHcPostReduceNormKernel {
 
 operator! {
     /// Fused NVSwitch Multimem `AllReduce(BF16/F32 [rows, 5120]) + hc_post(hc=4)` (`op = 4`;
-    /// blocks immediately preceding an Engram layer).
+    /// blocks immediately preceding an Engram layer). A bound `routes` is added to FP32 `f` as in
+    /// [`AllReduceHcPostReduceNormQuant`].
     AllReduceHcPost, AllReduceHcPostArgs = "all_reduce_hc_post" {
         axis: integer,
         f: read,
+        routes: bound,
+        top: integer,
         residual: read,
         weights: read,
         h_out: write,
@@ -889,45 +1020,41 @@ impl Kernel<AllReduceHcPost> for AllReduceHcPostKernel {
         let bytes = tokens.saturating_mul(width * 2);
         let shape_ok = is_sm100()?
             && width == 5120
-            && bytes <= LAMPORT_TWOSHOT_BYTES
+            && bytes <= LAMPORT_TWO_SHOT_WINDOW_BYTES
             && matches!(a.f.dtype(), DType::Bf16 | DType::F32)
             && a.residual.dtype() == DType::Bf16
             && a.weights.dtype() == DType::F32
             && a.h_out.dtype() == DType::Bf16;
 
-        let buffer = lamport_buffer(axis)?;
-        if shape_ok && let Some(mut buffer) = buffer {
+        let routed = routed_args("all_reduce_hc_post", a.f, a.routes, a.top)?;
+        let buffers = LamportBuffers::reserve(axis)?;
+        if shape_ok && let Some(mut buffers) = buffers {
             let module = compute::module(HC_ALLREDUCE_LAMPORT_SM100, &[])?;
-            let (region, local) = (buffer.unicast.len(), buffer.local.len());
             let op_word = 4usize | if f_is_f32 { LAMPORT_FLAG_INPUT_F32 } else { 0 };
-            return collective::launch(
-                axis,
-                &module,
-                Grid::linear(1),
-                &mut [
-                    Arg::Read(a.f),
-                    Arg::Read(a.residual),
-                    Arg::Read(a.weights),
-                    Arg::from(0usize),
-                    Arg::Write(a.h_out),
-                    Arg::from(0usize),
-                    Arg::from(0usize),
-                    Arg::from(0usize),
-                    Arg::Write(&mut buffer.unicast),
-                    Arg::Write(&mut buffer.multicast),
-                    Arg::Write(&mut buffer.local),
-                    Arg::from(region),
-                    Arg::from(local),
-                    Arg::from(buffer.rank),
-                    Arg::from(buffer.ranks),
-                    Arg::from(tokens),
-                    Arg::from(0usize),
-                    Arg::from(0.0f32),
-                    Arg::from(op_word),
-                ],
-            );
+            let mut args = vec![
+                Arg::Read(a.f),
+                Arg::Read(a.residual),
+                Arg::Read(a.weights),
+                Arg::from(0usize),
+                Arg::Write(a.h_out),
+                Arg::from(0usize),
+                Arg::from(0usize),
+                Arg::from(0usize),
+            ];
+            args.extend(buffers.args());
+            args.extend([
+                Arg::from(tokens),
+                Arg::from(0usize),
+                Arg::from(0.0f32),
+                Arg::from(op_word),
+            ]);
+            args.extend(routed);
+            return collective::launch(axis, &module, Grid::linear(1), &mut args);
         }
 
+        if a.routes.is_bound() {
+            return Err(unfused_routes("all_reduce_hc_post"));
+        }
         let mut reduced = if f_is_f32 {
             a.f.to_dtype(DType::Bf16)?
         } else {
@@ -968,39 +1095,33 @@ impl Kernel<LamportAllReduce> for LamportAllReduceKernel {
         let bytes = count.saturating_mul(2);
         let shape_ok = is_sm100()? && a.x.dtype() == DType::Bf16 && count.is_multiple_of(8);
 
-        let buffer = lamport_buffer(axis)?;
+        let buffers = LamportBuffers::reserve(axis)?;
         if shape_ok
-            && let Some(mut buffer) =
-                buffer.filter(|w| bytes.saturating_mul(w.ranks as usize) <= LAMPORT_DATA_SLOT_BYTES)
+            && let Some(mut buffers) =
+                buffers.filter(|b| bytes.saturating_mul(b.ranks()) <= LAMPORT_DATA_SLOT_BYTES)
         {
             let module = compute::module(HC_ALLREDUCE_LAMPORT_SM100, &[])?;
-            let (region, local) = (buffer.unicast.len(), buffer.local.len());
-            return collective::launch(
-                axis,
-                &module,
-                Grid::linear(1),
-                &mut [
-                    Arg::from(0usize),
-                    Arg::from(0usize),
-                    Arg::from(0usize),
-                    Arg::from(0usize),
-                    Arg::Write(a.x),
-                    Arg::from(0usize),
-                    Arg::from(0usize),
-                    Arg::from(0usize),
-                    Arg::Write(&mut buffer.unicast),
-                    Arg::Write(&mut buffer.multicast),
-                    Arg::Write(&mut buffer.local),
-                    Arg::from(region),
-                    Arg::from(local),
-                    Arg::from(buffer.rank),
-                    Arg::from(buffer.ranks),
-                    Arg::from(count),
-                    Arg::from(0usize),
-                    Arg::from(0.0f32),
-                    Arg::from(1usize),
-                ],
-            );
+            let mut args = vec![
+                Arg::from(0usize),
+                Arg::from(0usize),
+                Arg::from(0usize),
+                Arg::from(0usize),
+                Arg::Write(a.x),
+                Arg::from(0usize),
+                Arg::from(0usize),
+                Arg::from(0usize),
+            ];
+            args.extend(buffers.args());
+            args.extend([
+                Arg::from(count),
+                Arg::from(0usize),
+                Arg::from(0.0f32),
+                Arg::from(1usize),
+                // No routed rows (`routes`, `top`).
+                Arg::from(0usize),
+                Arg::from(0usize),
+            ]);
+            return collective::launch(axis, &module, Grid::linear(1), &mut args);
         }
 
         call::<AllReduce>(AllReduceArgs {
@@ -1036,41 +1157,34 @@ impl Kernel<LamportReduceArgmax> for LamportReduceArgmaxKernel {
         let shape_ok =
             is_sm100()? && a.local_best.dtype() == DType::I32 && a.out_tok.dtype() == DType::U32;
 
-        let buffer = lamport_buffer(axis)?;
+        let buffers = LamportBuffers::reserve(axis)?;
         if shape_ok
-            && let Some(mut buffer) = buffer.filter(|w| {
-                rows.saturating_mul(16).saturating_mul(w.ranks as usize)
-                    <= LAMPORT_ARGMAX_SLOT_BYTES
+            && let Some(mut buffers) = buffers.filter(|b| {
+                rows.saturating_mul(16).saturating_mul(b.ranks()) <= LAMPORT_ARGMAX_SLOT_BYTES
             })
         {
             let module = compute::module(HC_ALLREDUCE_LAMPORT_SM100, &[])?;
-            let (region, local) = (buffer.unicast.len(), buffer.local.len());
-            return collective::launch(
-                axis,
-                &module,
-                Grid::linear(1),
-                &mut [
-                    Arg::Read(a.local_best),
-                    Arg::from(0usize),
-                    Arg::from(0usize),
-                    Arg::from(0usize),
-                    Arg::Write(a.out_tok),
-                    Arg::from(0usize),
-                    Arg::from(0usize),
-                    Arg::from(0usize),
-                    Arg::Write(&mut buffer.unicast),
-                    Arg::Write(&mut buffer.multicast),
-                    Arg::Write(&mut buffer.local),
-                    Arg::from(region),
-                    Arg::from(local),
-                    Arg::from(buffer.rank),
-                    Arg::from(buffer.ranks),
-                    Arg::from(rows),
-                    Arg::from(a.vocab),
-                    Arg::from(0.0f32),
-                    Arg::from(2usize),
-                ],
-            );
+            let mut args = vec![
+                Arg::Read(a.local_best),
+                Arg::from(0usize),
+                Arg::from(0usize),
+                Arg::from(0usize),
+                Arg::Write(a.out_tok),
+                Arg::from(0usize),
+                Arg::from(0usize),
+                Arg::from(0usize),
+            ];
+            args.extend(buffers.args());
+            args.extend([
+                Arg::from(rows),
+                Arg::from(a.vocab),
+                Arg::from(0.0f32),
+                Arg::from(2usize),
+                // No routed rows (`routes`, `top`).
+                Arg::from(0usize),
+                Arg::from(0usize),
+            ]);
+            return collective::launch(axis, &module, Grid::linear(1), &mut args);
         }
 
         if a.ranks <= 1 {
@@ -1095,7 +1209,7 @@ impl Kernel<LamportReduceArgmax> for LamportReduceArgmaxKernel {
 
 operator! {
     /// Zero-barrier 3-ring NVSwitch Multimem Lamport `AllGather` for `I32` index tensors (`op = 5`,
-    /// sharing the `[32 MiB, 56 MiB)` 3 x 8 MiB data ring; valid indices `>= -1` never collide with
+    /// sharing the 3 x 8 MiB data ring; valid indices `>= -1` never collide with
     /// sentinel `0x80008000`), falling back to `collective::all_gather` when out of range.
     LamportAllGatherI32, LamportAllGatherI32Args = "lamport_all_gather_i32" {
         axis: integer,
@@ -1112,8 +1226,9 @@ impl Kernel<LamportAllGatherI32> for LamportAllGatherI32Kernel {
         if local_elems == 0 {
             return Ok(());
         }
-        let axis = Axis::of(a.axis as u32)
-            .ok_or_else(|| Error::new(format!("lamport_all_gather_i32: unknown axis {}", a.axis)))?;
+        let axis = Axis::of(a.axis as u32).ok_or_else(|| {
+            Error::new(format!("lamport_all_gather_i32: unknown axis {}", a.axis))
+        })?;
         let out_elems: usize = a.out.shape().iter().product();
         let shard_bytes = local_elems.saturating_mul(4);
         let shape_ok = is_sm100()?
@@ -1121,41 +1236,35 @@ impl Kernel<LamportAllGatherI32> for LamportAllGatherI32Kernel {
             && a.out.dtype() == DType::I32
             && local_elems.is_multiple_of(4);
 
-        let buffer = lamport_buffer(axis)?;
+        let buffers = LamportBuffers::reserve(axis)?;
         if shape_ok
-            && let Some(mut buffer) = buffer.filter(|w| {
-                out_elems == local_elems.saturating_mul(w.ranks as usize)
-                    && shard_bytes.saturating_mul(w.ranks as usize) <= LAMPORT_DATA_SLOT_BYTES
+            && let Some(mut buffers) = buffers.filter(|b| {
+                out_elems == local_elems.saturating_mul(b.ranks())
+                    && shard_bytes.saturating_mul(b.ranks()) <= LAMPORT_DATA_IN_BYTES
             })
         {
             let module = compute::module(HC_ALLREDUCE_LAMPORT_SM100, &[])?;
-            let (region, local) = (buffer.unicast.len(), buffer.local.len());
-            return collective::launch(
-                axis,
-                &module,
-                Grid::linear(1),
-                &mut [
-                    Arg::Read(a.local),
-                    Arg::from(0usize),
-                    Arg::from(0usize),
-                    Arg::from(0usize),
-                    Arg::Write(a.out),
-                    Arg::from(0usize),
-                    Arg::from(0usize),
-                    Arg::from(0usize),
-                    Arg::Write(&mut buffer.unicast),
-                    Arg::Write(&mut buffer.multicast),
-                    Arg::Write(&mut buffer.local),
-                    Arg::from(region),
-                    Arg::from(local),
-                    Arg::from(buffer.rank),
-                    Arg::from(buffer.ranks),
-                    Arg::from(local_elems),
-                    Arg::from(0usize),
-                    Arg::from(0.0f32),
-                    Arg::from(5usize),
-                ],
-            );
+            let mut args = vec![
+                Arg::Read(a.local),
+                Arg::from(0usize),
+                Arg::from(0usize),
+                Arg::from(0usize),
+                Arg::Write(a.out),
+                Arg::from(0usize),
+                Arg::from(0usize),
+                Arg::from(0usize),
+            ];
+            args.extend(buffers.args());
+            args.extend([
+                Arg::from(local_elems),
+                Arg::from(0usize),
+                Arg::from(0.0f32),
+                Arg::from(5usize),
+                // No routed rows (`routes`, `top`).
+                Arg::from(0usize),
+                Arg::from(0usize),
+            ]);
+            return collective::launch(axis, &module, Grid::linear(1), &mut args);
         }
 
         collective::all_gather(axis, a.local, a.out)
@@ -1167,10 +1276,33 @@ impl Kernel<LamportAllGatherI32> for LamportAllGatherI32Kernel {
 /// up to 24 MiB / `2457` rows) on `axis`.
 pub(crate) fn lamport_hc_fits(axis: Axis, tokens: usize, width: usize) -> Result<bool> {
     let bytes = tokens.saturating_mul(width * 2);
-    if tokens == 0 || width != 5120 || bytes > LAMPORT_TWOSHOT_BYTES || !is_sm100()? {
+    if tokens == 0 || width != 5120 || bytes > LAMPORT_TWO_SHOT_WINDOW_BYTES || !is_sm100()? {
         return Ok(false);
     }
-    Ok(lamport_buffer(axis)?.is_some())
+    Ok(LamportBuffers::reserve(axis)?.is_some())
+}
+
+/// Whether `rows` rows of `wo_b` (`width = 5120`) take a 1-shot Lamport cluster tier
+/// (`ClusterY in {5, 4, 2}`) that consumes pre-published ring data (`skip_publish = true`).
+pub(crate) fn lamport_publish_fits(axis: Axis, rows: usize) -> Result<bool> {
+    if rows == 0 || rows > 76 || !is_sm100()? {
+        return Ok(false);
+    }
+    let Some(buffers) = LamportBuffers::reserve(axis)? else {
+        return Ok(false);
+    };
+    let ranks = buffers.rings.ranks as usize;
+    if !matches!(ranks, 2 | 4 | 8) {
+        return Ok(false);
+    }
+    let ll_max_rows = (4 * 1024 * 1024 / ranks) / (5120 * 2);
+    if rows > ll_max_rows {
+        return Ok(false);
+    }
+    let limit = device_sms()?.min(256);
+    Ok((rows <= 30 && rows * 5 <= limit)
+        || (rows <= 38 && rows * 4 <= limit)
+        || (rows <= 76 && rows * 2 <= limit))
 }
 
 pub(super) fn register() {

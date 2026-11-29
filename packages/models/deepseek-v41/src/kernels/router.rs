@@ -21,7 +21,7 @@ const ROUTER_OVERLAP_SM100: Source = Source::Cuda {
 /// The FP32 elements of the router's split-K partials (`kMaxPartialFloats` of
 /// `router_overlap_sm100.cu`): a step whose `tokens · experts` (experts padded to 128) exceed it
 /// takes no split-K gate (`phase = 4`).
-pub const ROUTER_PARTIALS: usize = 524_288;
+pub const ROUTER_PARTIALS: usize = 1_048_576;
 
 /// The U32 arrival counters of the router's split-K kernels (`kCounters`).
 pub const ROUTER_COUNTERS: usize = 64;

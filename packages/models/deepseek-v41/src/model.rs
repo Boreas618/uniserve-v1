@@ -14,7 +14,7 @@ use crate::attention::{Attention, Layout, Lent, PLANES, Rope};
 use crate::config::Config;
 use crate::dspark::{Dspark, TARGET_LAYERS};
 use crate::engram::{Engram, Hashing};
-use crate::hyper::{Connection, NormQuant, Spread, Streams};
+use crate::hyper::{Connection, NormQuant, Partial, Spread, Streams};
 use crate::kernels::{DsparkReduceArgmax, DsparkReduceArgmaxArgs, LocalArgmax, LocalArgmaxArgs};
 use crate::linear::BlockScaled;
 use crate::moe::Experts;
@@ -114,8 +114,7 @@ impl Block {
         let h_in = engram_h.as_ref().unwrap_or(h);
 
         let mut attn_spread = streams.spread(&self.attn_connection, h_in)?;
-        let attn_started =
-            streams.start_spread(&self.attn_connection, h_in, &mut attn_spread)?;
+        let attn_started = streams.start_spread(&self.attn_connection, h_in, &mut attn_spread)?;
         let (x, x_codes, x_scales) = match (engram_h.is_none(), pre_input) {
             (true, Some(inp)) => inp,
             _ => {
@@ -131,7 +130,7 @@ impl Block {
             }
         };
         drop(pre);
-        let mut f = self.attn.forward_quantized_local(
+        let (f, published) = self.attn.forward_quantized_local(
             &x,
             &x_codes,
             &x_scales,
@@ -141,21 +140,24 @@ impl Block {
             &mut step.candidates,
             &mut step.dedup,
             move || attn_started.map_or(Ok(()), Started::wait),
+            true,
         )?;
         drop((x, x_codes, x_scales));
         let (h_mid, x, x_codes, x_scales) = streams.all_reduce_write_and_read_norm_quant(
-            &mut f,
+            Partial::Rows(f),
             h_in,
             &attn_spread,
             &self.ffn_norm,
             self.attn.reduces(),
+            false,
+            false,
+            published,
         )?;
-        drop((f, engram_h, attn_spread));
+        drop((engram_h, attn_spread));
 
         let mut ffn_spread = streams.spread(&self.ffn_connection, &h_mid)?;
-        let ffn_started =
-            streams.start_spread(&self.ffn_connection, &h_mid, &mut ffn_spread)?;
-        let mut f = self
+        let ffn_started = streams.start_spread(&self.ffn_connection, &h_mid, &mut ffn_spread)?;
+        let f = self
             .ffn
             .forward_quantized_local(&x, &x_codes, &x_scales, move || {
                 ffn_started.map_or(Ok(()), Started::wait)
@@ -168,20 +170,25 @@ impl Block {
             } => {
                 let swizzle = preswizzle_wq_kv(h_mid.len(), h_mid.width(), sm100);
                 let skip_x_out = sm100 && !needs_bf16_x;
-                let (h_next, nx, nc, ns) = streams.all_reduce_write_and_read_norm_quant_opts(
-                    &mut f,
+                let (h_next, nx, nc, ns) = streams.all_reduce_write_and_read_norm_quant(
+                    f,
                     &h_mid,
                     &ffn_spread,
                     next_norm,
                     self.ffn.reduces(),
                     skip_x_out,
                     swizzle,
+                    false,
                 )?;
-                Ok(BlockOut::Streams(Box::new((h_next, ffn_spread, Some((nx, nc, ns))))))
+                Ok(BlockOut::Streams(Box::new((
+                    h_next,
+                    ffn_spread,
+                    Some((nx, nc, ns)),
+                ))))
             }
             BlockTail::FinalNorm(final_norm) => {
                 let normalized = streams.all_reduce_write_and_read_norm(
-                    &mut f,
+                    f,
                     &h_mid,
                     &ffn_spread,
                     final_norm,
@@ -191,7 +198,7 @@ impl Block {
             }
             BlockTail::PostOnly => {
                 let h_next =
-                    streams.all_reduce_write(&mut f, &h_mid, &ffn_spread, self.ffn.reduces())?;
+                    streams.all_reduce_write(f, &h_mid, &ffn_spread, self.ffn.reduces())?;
                 Ok(BlockOut::Streams(Box::new((h_next, ffn_spread, None))))
             }
         }

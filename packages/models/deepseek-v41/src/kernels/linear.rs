@@ -1,10 +1,12 @@
 //! Quantization, block-scaled MXFP8 and BF16 linear projections, and bounded SwiGLU kernels.
 
-use evoserve::compute::{self, Arg, Grid, Source, Value};
+use evoserve::compute::{self, Arg, Grid, Source, Value, collective};
 use evoserve::kernel::Kernel;
+use evoserve::mesh::Axis;
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, register};
 
+use super::hyper::lamport_rings;
 use super::{HC_ROPE_QUANT_SM100, Param, device_sms, is_sm100, launch, warps};
 
 /// Self-authored Blackwell `sm_100a` native CUDA `tcgen05` MXFP8 dense/grouped linear library
@@ -13,6 +15,8 @@ const BLOCK_LINEAR_SM100: Source = Source::Cuda {
     files: &[
         evoserve::kernel_file!("block_linear_sm100_build.py", "block_linear_sm100_build.py"),
         evoserve::kernel_file!("block_linear_sm100.cu", "block_linear_sm100.cu"),
+        // The Lamport data ring's layout, which op 6 stores into.
+        evoserve::kernel_file!("lamport_rings.cuh", "lamport_rings.cuh"),
     ],
     module: "block_linear_sm100_build",
 };
@@ -172,6 +176,149 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
                 a.a_scale.width()
             };
 
+            // Small-batch (`rows <= 16`, BS=1..4) shallow-K (`depth <= 2048`: `wq_b`, `wo_b`,
+            // `indexer.wq_b`): zero-TMEM 0-reuse single-launch `CpAsyncMxFp8WarpSplitK` (`op=3`)
+            // eliminates all TMEM alloc/dealloc and `linear_sum_sm100` split-K launches while
+            // letting deep `wq_kv` (`K=5120`) keep 8-split TMA `tcgen05`.
+            if a.groups == 1
+                && rows <= 16
+                && !a_scale_swizzled
+                && depth <= 2048
+                && depth.is_multiple_of(256)
+                && a_pitch.is_multiple_of(16)
+                && s_pitch.is_multiple_of(4)
+            {
+                let out_pitch = a.out.width();
+                let module = compute::module(BLOCK_LINEAR_SM100, &[])?;
+                let mut args = vec![
+                    Arg::Read(a.codes),
+                    Arg::Read(a.a_scale),
+                    Arg::Read(a.weight),
+                    Arg::Read(a.scale),
+                    Arg::Write(&mut *a.out),
+                    Arg::from(0i64),
+                    Arg::from(0i64),
+                    Arg::from(rows),
+                    Arg::from(columns),
+                    Arg::from(depth),
+                    Arg::from(a_pitch),
+                    Arg::from(s_pitch),
+                    Arg::from(out_pitch),
+                    Arg::from(1i64),
+                    Arg::from(1i64),
+                    Arg::from(depth),
+                    Arg::from(if rows <= 8 { 8i64 } else { 16i64 }),
+                    Arg::from(0i64),
+                    Arg::from(3i64),
+                ];
+                return compute::launch(&module, Grid::linear(1), &mut args);
+            }
+
+            // Small-batch (`rows <= 16`, BS=1..4) deep-K (`depth % 1024 == 0`, e.g. `wq_kv`
+            // `K=5120, N=1792` and `dspark.wkv`): single-kernel full-PDL `cluster=(1,1,8)` DSMEM
+            // split-K=8 `tcgen05` (`op=13`), eliminating 46 `linear_sum_sm100` launches/step with
+            // 0-ULP bit-exact left-to-right FP32 reduction.
+            if a.groups == 1
+                && rows <= 16
+                && !a_scale_swizzled
+                && depth >= 1024
+                && depth.is_multiple_of(1024)
+                && a_pitch.is_multiple_of(128)
+                && (columns / 128) * 8 <= sms
+            {
+                let bm = if rows <= 8 { 8i64 } else { 16i64 };
+                let out_pitch = a.out.width();
+                let module = compute::module(BLOCK_LINEAR_SM100, &[])?;
+                let mut args = vec![
+                    Arg::Read(a.codes),
+                    Arg::Read(a.a_scale),
+                    Arg::Read(a.weight),
+                    Arg::Read(a.scale),
+                    Arg::Write(&mut *a.out),
+                    Arg::from(0i64),
+                    Arg::from(0i64),
+                    Arg::from(rows),
+                    Arg::from(columns),
+                    Arg::from(depth),
+                    Arg::from(a_pitch),
+                    Arg::from(s_pitch),
+                    Arg::from(out_pitch),
+                    Arg::from(1i64),
+                    Arg::from(8i64),
+                    Arg::from(depth / 8),
+                    Arg::from(bm),
+                    Arg::from(0i64),
+                    Arg::from(13i64),
+                ];
+                return compute::launch(&module, Grid::linear(1), &mut args);
+            }
+
+            // Mid/High-BS single-kernel full-PDL `cluster=(1,1,4)` DSMEM split-K=4 `tcgen05`
+            // (`op=7`, `0 B` partial buffer, `0` `linear_sum_sm100` launch). Strictly cap cluster
+            // count at `<= 28` (`112` CTAs across 8 GPCs on GB200) so `1`-CTA/SM clusters never
+            // spill into a 2nd GPC wave or starve concurrent `attn_aux`/`hc_spread_overlap` work:
+            //   - Deep wide `wq_kv` (`K=5120, N=1792`, `n_tiles=14`): `rows in 17..=256` (`14..28`
+            //     clusters = `56..112` CTAs, `10` K-slabs/CTA).
+            //   - Medium-K `wq_b` (`K=1536, N=2048`, `n_tiles=16`): `rows in 17..=128` with
+            //     `tiles_m == 1` (`16` clusters = `64` CTAs, `3` K-slabs/CTA).
+            if a.groups == 1
+                && (17..=256).contains(&rows)
+                && depth >= 1536
+                && depth.is_multiple_of(512)
+                && columns >= 1024
+                && columns.is_multiple_of(128)
+            {
+                let n_tiles = columns / 128;
+                let max_c4_clusters = (sms / 4).min(28);
+                let c4_bm = if depth > 2048 {
+                    let bm = if rows <= 64 {
+                        32usize
+                    } else if rows <= 128 {
+                        64usize
+                    } else {
+                        128usize
+                    };
+                    (n_tiles * rows.div_ceil(bm) <= max_c4_clusters).then_some(bm)
+                } else if rows <= 128 {
+                    let bm = if rows <= 32 {
+                        32usize
+                    } else if rows <= 64 {
+                        64usize
+                    } else {
+                        128usize
+                    };
+                    (rows <= bm && n_tiles <= max_c4_clusters).then_some(bm)
+                } else {
+                    None
+                };
+                if let Some(bm) = c4_bm {
+                    let out_pitch = a.out.width();
+                    let module = compute::module(BLOCK_LINEAR_SM100, &[])?;
+                    let mut args = vec![
+                        Arg::Read(a.codes),
+                        Arg::Read(a.a_scale),
+                        Arg::Read(a.weight),
+                        Arg::Read(a.scale),
+                        Arg::Write(&mut *a.out),
+                        Arg::from(0i64),
+                        Arg::from(0i64),
+                        Arg::from(rows),
+                        Arg::from(columns),
+                        Arg::from(depth),
+                        Arg::from(a_pitch),
+                        Arg::from(s_pitch),
+                        Arg::from(out_pitch),
+                        Arg::from(1i64),
+                        Arg::from(4i64),
+                        Arg::from(depth / 4),
+                        Arg::from(bm),
+                        Arg::from(if a_scale_swizzled { 1i64 } else { 0i64 }),
+                        Arg::from(7i64),
+                    ];
+                    return compute::launch(&module, Grid::linear(1), &mut args);
+                }
+            }
+
             let (bm, splits_req) = if rows <= 16 && !a_scale_swizzled {
                 // Keep small-batch (`rows <= 16`) 2D dispatch identical to protect BS=1..4 latency.
                 let bm = if rows <= 8 { 8usize } else { 16usize };
@@ -206,14 +353,14 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
                 if depth <= 2048 {
                     if bm == 128
                         && rows > 64
-                        && n_tiles * rows.div_ceil(128) < 64
+                        && (n_tiles * rows.div_ceil(128) < 64 || rows <= 192)
                         && n_tiles * rows.div_ceil(64) <= sms
                     {
                         bm = 64;
                     }
                     if bm == 64
                         && rows > 32
-                        && n_tiles * rows.div_ceil(64) < 64
+                        && n_tiles * rows.div_ceil(64) <= 64
                         && n_tiles * rows.div_ceil(32) <= sms
                     {
                         bm = 32;
@@ -221,6 +368,9 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
                 }
                 let base_tiles = n_tiles * rows.div_ceil(bm);
                 let k_slabs = depth / 128;
+                // No split from 64 tiles (or 40 at shallow depth and 48 rows): bounds fitted on
+                // the 128K Pareto points; no general rule is derived. Below them the split fills
+                // the SMs: at most `sms / tiles`, keeping 4 k-slabs a split, up to 10.
                 let sp = if base_tiles >= 64 || (depth <= 2048 && base_tiles >= 40 && rows >= 48) {
                     1usize
                 } else {
@@ -245,8 +395,7 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
             let grid_blocks = (base_tiles * splits).clamp(1, (if bm >= 64 { 2 } else { 3 }) * sms);
             let out_pitch = a.out.width();
             let count = rows * out_pitch;
-            let mut partial =
-                (splits > 1).then(|| Tensor::temporary(&[splits, count], DType::F32));
+            let mut partial = (splits > 1).then(|| Tensor::temporary(&[splits, count], DType::F32));
             let op = if a_scale_swizzled { 4i64 } else { 0i64 };
 
             let module = compute::module(BLOCK_LINEAR_SM100, &[])?;
@@ -261,8 +410,6 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
                     Some(p) => Arg::Write(p),
                     None => Arg::from(0i64),
                 },
-                // No stream split-K (op 3): no tile counters.
-                Arg::from(0i64),
                 Arg::from(rows),
                 Arg::from(columns),
                 Arg::from(depth),
@@ -473,6 +620,44 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
             });
         }
 
+        // Small-batch (`rows <= 16`, BS=1..4) grouped `wo_a` (`groups=2, N=1024, K=4096`):
+        // zero-TMEM single-launch `CpAsyncMxFp8WarpSplitK` (`op=5`, `OUTPUT_TILE=32`, inline
+        // 32-col warp MXFP8 quant) eliminates 16-way FP32 partials and `linear_sum_quant_sm100`.
+        let a_pitch = a.codes.width();
+        let s_pitch = a.a_scale.width();
+        if rows <= 16
+            && !swizzle_scales
+            && depth.is_multiple_of(512)
+            && columns.is_multiple_of(32)
+            && a_pitch.is_multiple_of(16)
+            && s_pitch.is_multiple_of(4)
+        {
+            let module = compute::module(BLOCK_LINEAR_SM100, &[])?;
+            let mut args = vec![
+                Arg::Read(a.codes),
+                Arg::Read(a.a_scale),
+                Arg::Read(a.weight),
+                Arg::Read(a.scale),
+                Arg::Write(a.out_codes),
+                Arg::Write(a.out_scales),
+                Arg::from(0i64),
+                Arg::from(rows),
+                Arg::from(columns),
+                Arg::from(depth),
+                Arg::from(a_pitch),
+                Arg::from(s_pitch),
+                Arg::from(out_pitch),
+                Arg::from(a.groups),
+                Arg::from(1i64),
+                Arg::from(depth),
+                Arg::from(if rows <= 8 { 8i64 } else { 16i64 }),
+                Arg::from(0i64),
+                Arg::from(5i64),
+            ];
+            return compute::launch(&module, Grid::linear(1), &mut args);
+        }
+
+        let sms = device_sms()?;
         let bm = if rows <= 8 {
             8usize
         } else if rows <= 16 {
@@ -482,17 +667,14 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
         } else {
             64usize
         };
-        let sms = device_sms()?;
         let base_tiles = a.groups * (columns / 128) * rows.div_ceil(bm);
-        // Target 2 CTAs/SM (`2 * sms`) so grouped `wo_a` saturates all 148 SMs in one wave across
-        // BS=1..64 and 512-token prefill (`256` CTAs, `part <= 8 MiB` L2-resident, STAGES=4),
-        // switching to single-pass (`splits = 1`, `0 B` partials) once `base_tiles >= sms`.
-        let max_sp = (depth / 256).clamp(1, 16);
+        // Cap `max_sp` at 8: `splits=8` beats `splits=16` by `-2.02 us` at `rows=64` (`BS=16`) and
+        // halves FP32 partial traffic at `rows <= 64`, while switching to single-pass (`splits=1`)
+        // once `base_tiles >= sms`.
+        let max_sp = (depth / 256).clamp(1, 8);
         let raw_sp = (2 * sms) / base_tiles.max(1);
         let splits_req = if base_tiles >= sms {
             1usize
-        } else if raw_sp >= 16 && max_sp >= 16 {
-            16usize
         } else if raw_sp >= 8 && max_sp >= 8 {
             8usize
         } else if raw_sp >= 4 && max_sp >= 4 {
@@ -508,8 +690,6 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
         };
         let splits = depth.div_ceil(chunk_k);
         let grid_blocks = (base_tiles * splits).clamp(1, (if bm >= 64 { 2 } else { 3 }) * sms);
-        let a_pitch = a.codes.width();
-        let s_pitch = a.a_scale.width();
         let count = rows * out_pitch;
         let mut partial = (splits > 1).then(|| Tensor::temporary(&[splits, count], DType::F32));
 
@@ -526,8 +706,6 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
                 Some(p) => Arg::Write(p),
                 None => Arg::from(0i64),
             },
-            // No stream split-K (op 3): no tile counters.
-            Arg::from(0i64),
             Arg::from(rows),
             Arg::from(columns),
             Arg::from(depth),
@@ -689,10 +867,7 @@ impl Kernel<SwigluQuant> for SwigluQuantKernel {
                     a.scales.dtype().name()
                 )));
             }
-            if !is_sm100()?
-                || a.x.dtype() != DType::Bf16
-                || a.codes.dtype() != DType::Fp8
-            {
+            if !is_sm100()? || a.x.dtype() != DType::Bf16 || a.codes.dtype() != DType::Fp8 {
                 return Err(Error::new(
                     "swiglu_quant pre-swizzled 1D scales require sm_100+ bf16 -> fp8",
                 ));
@@ -739,9 +914,186 @@ impl Kernel<SwigluQuant> for SwigluQuantKernel {
     }
 }
 
+operator! {
+    /// Small-batch (`rows <= 16`) `wo_b` (`width == 5120, depth == 2048`) MXFP8 WarpSplitK linear
+    /// fused with NVSwitch Lamport `multimem.st` publish (`op = 6`), eliminating `dsv41_ll_publish`.
+    BlockLinearPublish, BlockLinearPublishArgs = "block_linear_publish" {
+        axis: integer,
+        codes: read,
+        a_scale: read,
+        weight: read,
+        scale: read,
+        out: write,
+    }
+}
+
+struct BlockLinearPublishKernel;
+
+impl Kernel<BlockLinearPublish> for BlockLinearPublishKernel {
+    fn launch(&self, a: BlockLinearPublishArgs<'_>) -> Result<()> {
+        let rows = a.codes.len();
+        if rows == 0 {
+            return Ok(());
+        }
+        let axis = Axis::of(a.axis as u32)
+            .ok_or_else(|| Error::new(format!("block_linear_publish: unknown axis {}", a.axis)))?;
+        // The Lamport data ring the following fused HC all-reduce reads: the same named buffer
+        // the Lamport module reserves ([`lamport_rings`]), shared on purpose. The store follows
+        // the ring's protocol (this rank's input lane of slot `seq % 3`, `lstate[8] = seq`), and the
+        // all-reduce launched with `published` consumes it.
+        let mut window = lamport_rings(axis)?.ok_or_else(|| {
+            Error::new("block_linear_publish: the axis has no Lamport ring buffer")
+        })?;
+        let (columns, depth) = (a.weight.len(), a.codes.width());
+        let a_pitch = a.codes.width();
+        let out_pitch = a.out.width();
+        let module = compute::module(BLOCK_LINEAR_SM100, &[])?;
+
+        if rows <= 16 {
+            let s_pitch = a.a_scale.width();
+            let mut args = vec![
+                Arg::Read(a.codes),
+                Arg::Read(a.a_scale),
+                Arg::Read(a.weight),
+                Arg::Read(a.scale),
+                Arg::Write(&mut *a.out),
+                Arg::Write(&mut window.multicast),
+                Arg::Write(&mut window.local),
+                Arg::from(rows),
+                Arg::from(columns),
+                Arg::from(depth),
+                Arg::from(a_pitch),
+                Arg::from(s_pitch),
+                Arg::from(out_pitch),
+                Arg::from(1i64),
+                Arg::from(window.ranks),
+                Arg::from(depth),
+                Arg::from(window.rank),
+                Arg::from(0i64),
+                Arg::from(6i64),
+            ];
+            return collective::launch(axis, &module, Grid::linear(1), &mut args);
+        }
+
+        // `17 <= rows <= 76` (BS=8/16): 1D 128x4 pre-swizzled `a_scale`. Match `BlockLinear`'s
+        // exact `(bm, splits, chunk_k)` for 0-ULP bit identity, fusing NVSwitch `multimem.st`
+        // publish directly into `op=8` (single-pass `tcgen05`) or `op=9+10` (split-K + publish).
+        let k_sf = a_pitch / 32;
+        let expected = rows.next_multiple_of(128) * k_sf.next_multiple_of(4);
+        if a.a_scale.shape() != [expected] {
+            return Err(Error::new(format!(
+                "block_linear_publish pre-swizzled 1D a_scale mismatch: got {:?}, expected [{expected}]",
+                a.a_scale.shape()
+            )));
+        }
+        let s_pitch = k_sf / 4;
+        let sms = device_sms()?;
+        let n_tiles = columns / 128;
+        let mut bm = if rows <= 32 { 32usize } else { 64usize };
+        if bm == 64 && n_tiles * rows.div_ceil(64) < 64 && n_tiles * rows.div_ceil(32) <= sms {
+            bm = 32;
+        }
+        let base_tiles = n_tiles * rows.div_ceil(bm);
+        let k_slabs = depth / 128;
+        let splits_req = if base_tiles >= 64 || (base_tiles >= 40 && rows >= 48) {
+            1usize
+        } else {
+            let max_sp = (sms / base_tiles.max(1)).min(k_slabs / 4).min(10);
+            if max_sp <= 1 {
+                1usize
+            } else {
+                (2..=max_sp)
+                    .rev()
+                    .find(|&s| k_slabs.is_multiple_of(s))
+                    .unwrap_or(max_sp)
+            }
+        };
+        let chunk_k = match splits_req {
+            1 => depth,
+            _ => depth.div_ceil(splits_req).div_ceil(128) * 128,
+        };
+        let splits = depth.div_ceil(chunk_k);
+        let grid_blocks = (base_tiles * splits).clamp(1, (if bm >= 64 { 2 } else { 3 }) * sms);
+
+        if splits == 1 {
+            let mut args = vec![
+                Arg::Read(a.codes),
+                Arg::Read(a.a_scale),
+                Arg::Read(a.weight),
+                Arg::Read(a.scale),
+                Arg::Write(&mut *a.out),
+                Arg::Write(&mut window.multicast),
+                Arg::Write(&mut window.local),
+                Arg::from(rows),
+                Arg::from(columns),
+                Arg::from(depth),
+                Arg::from(a_pitch),
+                Arg::from(s_pitch),
+                Arg::from(out_pitch),
+                Arg::from(1i64),
+                Arg::from(window.ranks),
+                Arg::from(bm),
+                Arg::from(window.rank),
+                Arg::from(grid_blocks),
+                Arg::from(8i64),
+            ];
+            return collective::launch(axis, &module, Grid::linear(1), &mut args);
+        }
+
+        let count = rows * out_pitch;
+        let mut partial = Tensor::temporary(&[splits, count], DType::F32);
+        let mut gemm_args = vec![
+            Arg::Read(a.codes),
+            Arg::Read(a.a_scale),
+            Arg::Read(a.weight),
+            Arg::Read(a.scale),
+            Arg::Write(&mut *a.out),
+            Arg::from(0i64),
+            Arg::Write(&mut partial),
+            Arg::from(rows),
+            Arg::from(columns),
+            Arg::from(depth),
+            Arg::from(a_pitch),
+            Arg::from(s_pitch),
+            Arg::from(out_pitch),
+            Arg::from(1i64),
+            Arg::from(splits),
+            Arg::from(chunk_k),
+            Arg::from(bm),
+            Arg::from(grid_blocks),
+            Arg::from(9i64),
+        ];
+        compute::launch(&module, Grid::linear(1), &mut gemm_args)?;
+
+        let mut pub_args = vec![
+            Arg::Read(&partial),
+            Arg::from(0i64),
+            Arg::from(0i64),
+            Arg::from(0i64),
+            Arg::Write(&mut *a.out),
+            Arg::Write(&mut window.multicast),
+            Arg::Write(&mut window.local),
+            Arg::from(rows),
+            Arg::from(columns),
+            Arg::from(depth),
+            Arg::from(a_pitch),
+            Arg::from(s_pitch),
+            Arg::from(out_pitch),
+            Arg::from(1i64),
+            Arg::from(window.ranks),
+            Arg::from(splits),
+            Arg::from(window.rank),
+            Arg::from(0i64),
+            Arg::from(10i64),
+        ];
+        collective::launch(axis, &module, Grid::linear(1), &mut pub_args)
+    }
+}
+
 pub(super) fn register() {
     register::kernel::<Quantize>("", QuantizeKernel);
     register::kernel::<BlockLinear>("", BlockLinearKernel);
+    register::kernel::<BlockLinearPublish>("", BlockLinearPublishKernel);
     register::kernel::<BlockLinearQuant>("", BlockLinearQuantKernel);
     register::kernel::<Bf16Linear>("", Bf16LinearKernel);
     register::kernel::<SwigluQuant>("", SwigluQuantKernel);

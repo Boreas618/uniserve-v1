@@ -97,13 +97,16 @@ namespace {
 #define ROUTER_PDL_RELEASE()
 #endif
 
-constexpr size_t kMaxPartialFloats = 524288;  // 2.0 MiB L2-resident split-K partial scratch.
-constexpr size_t kCounters = 64;              // The counters' words (256 B).
+constexpr size_t kMaxPartialFloats = 1048576;  // 4.0 MiB L2-resident split-K partial scratch.
+constexpr size_t kCounters = 64;               // The counters' words (256 B).
 
 // The split-K scratch of one launch: the launching forward's memory (the call's `partials` and
 // `counters`), so two forwards computing at once (serving and a rehearsal, a paired forward)
-// never share partials or arrival counters. The counters are zeroed on the launch's stream
-// before its kernels; the kernels reset the ones they use when they finish.
+// never share partials or arrival counters. The split-K gate kernels zero all `kCounters` words
+// on CTA `(0,0,0)` right after `griddepcontrol.wait` (keeping the Blackwell PDL chain unbroken
+// and also providing `counters[32]` pre-zeroed for downstream dynamic `ExpertUp`); paths that do
+// not run a split-K gate (`phase == 3`, 1-kernel `m <= 8`, fallback `launch_gate`) zero them with
+// `cudaMemsetAsync` on the launch's stream before their kernel.
 struct RouterDeviceScratch {
   float* partials = nullptr;     // [kMaxPartialFloats] FP32 split-K partials
   uint32_t* done_cnt = nullptr;  // [kCounters] U32 CTA arrival counters
@@ -255,6 +258,43 @@ __device__ __forceinline__ int32_t ld_relaxed_gpu_i32(const int32_t* ptr) {
   return v;
 }
 
+__device__ __forceinline__ uint4 ld_relaxed_gpu_u4(const void* ptr) {
+  uint4 v;
+  asm volatile("ld.relaxed.gpu.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(ptr));
+  return v;
+}
+
+__device__ __forceinline__ uint2 ld_relaxed_gpu_u2(const void* ptr) {
+  uint2 v;
+  asm volatile("ld.relaxed.gpu.global.v2.u32 {%0, %1}, [%2];"
+               : "=r"(v.x), "=r"(v.y)
+               : "l"(ptr));
+  return v;
+}
+
+__device__ __forceinline__ void st_relaxed_gpu_i4(void* ptr, int4 v) {
+  asm volatile("st.relaxed.gpu.global.v4.s32 [%0], {%1, %2, %3, %4};"
+               :
+               : "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+               : "memory");
+}
+
+__device__ __forceinline__ uint32_t router_redux_max_u32(uint32_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  uint32_t r;
+  asm volatile("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(r) : "r"(v));
+  return r;
+#else
+#pragma unroll
+  for (int d = 16; d >= 1; d >>= 1) {
+    v = max(v, __shfl_xor_sync(0xFFFFFFFFu, v, d));
+  }
+  return v;
+#endif
+}
+
 __device__ __forceinline__ void st_relaxed_gpu_u32(uint32_t* ptr, uint32_t v) {
   asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" : : "l"(ptr), "r"(v) : "memory");
 }
@@ -278,6 +318,12 @@ __device__ __forceinline__ void fence_acq_rel_gpu() {
 __device__ __forceinline__ uint32_t f32_to_ordered_u32(float f) {
   const uint32_t u = __float_as_uint(f + 0.0f);
   return u ^ ((u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u);
+}
+
+// Non-zero monotonic IEEE FP32 -> uint32 order key (`0u` reserved strictly as empty sentinel).
+__device__ __forceinline__ uint32_t f32_to_ordered_u32_nz(float f) {
+  const uint32_t u = f32_to_ordered_u32(f);
+  return u ? u : 1u;
 }
 
 __device__ __forceinline__ uint64_t pack_route_key(float biased, int32_t expert) {
@@ -2002,6 +2048,7 @@ __device__ __forceinline__ void router_gate_mma_sk_impl(
     const __nv_bfloat16* __restrict__ input,
     const __nv_bfloat16* __restrict__ weight,
     float* __restrict__ partials,
+    uint32_t* __restrict__ counters,
     int32_t m,
     int32_t n,
     int32_t k,
@@ -2095,6 +2142,11 @@ __device__ __forceinline__ void router_gate_mma_sk_impl(
 
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   ROUTER_PDL_WAIT();
+
+  if (counters != nullptr && blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 &&
+      tid < static_cast<int32_t>(kCounters)) {
+    st_relaxed_gpu_u32(counters + tid, 0u);
+  }
 
   if (n_slabs > 0) {
     load_x(0, k_start);
@@ -2931,6 +2983,722 @@ __device__ __forceinline__ void router_route_align_multi_sk_16w_1w_impl(
   ROUTER_PDL_RELEASE();
 }
 
+// ============================================================================
+// 7b. Hardware `redux.sync.max.u32` + ILP-4 `float4` + Cooperative `order=-1`
+//     Route & Align (`16B`-aligned `data_ptr`/`bias_ptr` and `stride_n % 4 == 0`)
+// ============================================================================
+// Replaces 64-bit `SHFL.BFLY` warp reductions with single-instruction hardware
+// `redux.sync.max.u32` + `__ffs(__ballot_sync(...)) - 1` (preserving exact ascending
+// lowest-index tie-break), preloads `bias4` into registers before `griddepcontrol.wait`
+// (zero bias SMEM), uses 4-way unrolled `ld.relaxed.gpu.global.v4.f32` split-K loads,
+// cooperatively fills `order_ptr[0..capacity-1] = -1` across all CTAs before the atomic
+// arrival barrier, and eliminates integer division (`at / kTop`) in the scatter loop.
+
+template <int kTop, int kBlockM, int kThreads, int kMaxWords, bool kFillOrder>
+__device__ __forceinline__ void align_from_bitmask_coop(
+    uint32_t (&s_mask)[kMaxWords][512],
+    const uint16_t* __restrict__ s_route_local,
+    int32_t* __restrict__ s_start,
+    int32_t* __restrict__ s_wsum,
+    int32_t* __restrict__ s_total_padded,
+    int32_t* __restrict__ aligned_ptr,
+    int32_t tokens,
+    int32_t capacity,
+    int32_t block_count,
+    int32_t held) {
+  static_assert(kBlockM == 16, "align_from_bitmask_coop requires kBlockM == 16");
+  static_assert(kThreads == 128 || kThreads == 256 || kThreads == 512,
+                "kThreads must be 128, 256, or 512");
+  constexpr int kWarps = kThreads >> 5;
+  constexpr int kPasses = 512 / kThreads;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int n_warps = (held + 31) >> 5;
+
+  int local_c[kPasses];
+  int local_exc[kPasses];
+
+#pragma unroll
+  for (int p = 0; p < kPasses; ++p) {
+    const int w_idx = p * kWarps + warp;
+    const int e = w_idx * 32 + lane;
+    int c = 0;
+    if (e < held) {
+#pragma unroll
+      for (int w = 0; w < kMaxWords; ++w) {
+        c += __popc(s_mask[w][e]);
+      }
+      st_relaxed_gpu_i32(aligned_ptr + e, c);
+    }
+    local_c[p] = c;
+
+    const int padded = (e < held) ? ((c + 15) & ~15) : 0;
+    int inc = padded;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+      const int u = __shfl_up_sync(0xFFFFFFFFu, inc, d);
+      if (lane >= d) inc += u;
+    }
+    local_exc[p] = inc - padded;
+    if (lane == 31 && w_idx < n_warps) {
+      s_wsum[w_idx] = inc;
+    }
+  }
+  __syncthreads();
+
+  if (warp == 0) {
+    const int wv = (lane < n_warps) ? s_wsum[lane] : 0;
+    int inc = wv;
+#pragma unroll
+    for (int d = 1; d < 16; d <<= 1) {
+      const int u = __shfl_up_sync(0xFFFFFFFFu, inc, d);
+      if (lane >= d) inc += u;
+    }
+    if (lane < n_warps) {
+      s_wsum[lane] = inc - wv;
+    }
+    if (lane == n_warps - 1) {
+      *s_total_padded = inc;
+    }
+  }
+  __syncthreads();
+
+  int32_t* order_ptr = aligned_ptr + held;
+  int32_t* blocks_ptr = aligned_ptr + held + capacity;
+  const int live_blocks = (*s_total_padded) >> 4;
+
+#pragma unroll
+  for (int p = 0; p < kPasses; ++p) {
+    const int w_idx = p * kWarps + warp;
+    const int e = w_idx * 32 + lane;
+    if (e < held) {
+      const int start = local_exc[p] + s_wsum[w_idx];
+      s_start[e] = start;
+      const int n_blk = (local_c[p] + 15) >> 4;
+      const int b0 = start >> 4;
+      for (int b = 0; b < n_blk; ++b) {
+        st_relaxed_gpu_i32(blocks_ptr + b0 + b, e);
+      }
+    }
+  }
+  for (int b = live_blocks + tid; b < block_count; b += kThreads) {
+    st_relaxed_gpu_i32(blocks_ptr + b, -1);
+  }
+
+  if constexpr (kFillOrder) {
+    if ((reinterpret_cast<uintptr_t>(order_ptr) & 15u) == 0u && (capacity & 3) == 0) {
+      int4* order4 = reinterpret_cast<int4*>(order_ptr);
+      const int cap4 = capacity >> 2;
+      const int4 neg1 = make_int4(-1, -1, -1, -1);
+      for (int i = tid; i < cap4; i += kThreads) {
+        st_relaxed_gpu_i4(order4 + i, neg1);
+      }
+    } else {
+      for (int i = tid; i < capacity; i += kThreads) {
+        st_relaxed_gpu_i32(order_ptr + i, -1);
+      }
+    }
+  }
+  __syncthreads();
+
+  // Division-free token-major scatter using L2-coherent stores (matching cooperative fill scope).
+  if constexpr (kThreads == 512 && kTop == 6) {
+    const int t = tid >> 1;
+    const int s0 = (tid & 1) * 3;
+    if (t < tokens) {
+      const int word = t >> 5;
+      const uint32_t low_mask = (1u << (t & 31)) - 1u;
+#pragma unroll
+      for (int s = 0; s < 3; ++s) {
+        const int at = t * 6 + s0 + s;
+        const uint16_t local = s_route_local[at];
+        if (local != 0xFFFFu) {
+          int rank = 0;
+          for (int w = 0; w < word; ++w) {
+            rank += __popc(s_mask[w][local]);
+          }
+          rank += __popc(s_mask[word][local] & low_mask);
+          st_relaxed_gpu_i32(order_ptr + s_start[local] + rank, at);
+        }
+      }
+    }
+  } else {
+    for (int t = tid; t < tokens; t += kThreads) {
+      const int word = t >> 5;
+      const uint32_t low_mask = (1u << (t & 31)) - 1u;
+#pragma unroll
+      for (int s = 0; s < kTop; ++s) {
+        const int at = t * kTop + s;
+        const uint16_t local = s_route_local[at];
+        if (local != 0xFFFFu) {
+          int rank = 0;
+          for (int w = 0; w < word; ++w) {
+            rank += __popc(s_mask[w][local]);
+          }
+          rank += __popc(s_mask[word][local] & low_mask);
+          st_relaxed_gpu_i32(order_ptr + s_start[local] + rank, at);
+        }
+      }
+    }
+  }
+}
+
+__device__ __forceinline__ float4 router_reduce_splits_f4(
+    const float* __restrict__ row_base,
+    int64_t sp_stride,
+    int32_t splits) {
+  if (splits == 1) {
+    return ld_relaxed_gpu_f4(row_base);
+  }
+  float4 s0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  float4 s1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  float4 s2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  float4 s3 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  int sp_i = 0;
+  for (; sp_i + 3 < splits; sp_i += 4) {
+    const float4 p0 = ld_relaxed_gpu_f4(row_base + static_cast<int64_t>(sp_i + 0) * sp_stride);
+    const float4 p1 = ld_relaxed_gpu_f4(row_base + static_cast<int64_t>(sp_i + 1) * sp_stride);
+    const float4 p2 = ld_relaxed_gpu_f4(row_base + static_cast<int64_t>(sp_i + 2) * sp_stride);
+    const float4 p3 = ld_relaxed_gpu_f4(row_base + static_cast<int64_t>(sp_i + 3) * sp_stride);
+    s0.x += p0.x; s0.y += p0.y; s0.z += p0.z; s0.w += p0.w;
+    s1.x += p1.x; s1.y += p1.y; s1.z += p1.z; s1.w += p1.w;
+    s2.x += p2.x; s2.y += p2.y; s2.z += p2.z; s2.w += p2.w;
+    s3.x += p3.x; s3.y += p3.y; s3.z += p3.z; s3.w += p3.w;
+  }
+  float4 sum = make_float4(
+      (s0.x + s1.x) + (s2.x + s3.x),
+      (s0.y + s1.y) + (s2.y + s3.y),
+      (s0.z + s1.z) + (s2.z + s3.z),
+      (s0.w + s1.w) + (s2.w + s3.w));
+  for (; sp_i < splits; ++sp_i) {
+    const float4 p = ld_relaxed_gpu_f4(row_base + static_cast<int64_t>(sp_i) * sp_stride);
+    sum.x += p.x; sum.y += p.y; sum.z += p.z; sum.w += p.w;
+  }
+  return sum;
+}
+
+// Single-CTA 512-thread `redux.sync.max.u32` split-K `route_align` for `tokens <= 8, E > 128`:
+// zero `atomicAdd`, zero global `routes` re-read, bias + `s_mask=0` preloaded before PDL wait.
+template <int kTop, bool kE384>
+__device__ __forceinline__ void router_route_align_redux_1cta_m8_impl(
+    const float* __restrict__ data_ptr,
+    const float* __restrict__ bias_ptr,
+    uint32_t* __restrict__ /*done_cnt*/,
+    int32_t* __restrict__ routes_ptr,
+    int32_t* __restrict__ aligned_ptr,
+    int32_t tokens,
+    int32_t experts,
+    int32_t stride_n,
+    int32_t splits,
+    int32_t first,
+    int32_t held,
+    int32_t capacity,
+    int32_t block_count,
+    float scale) {
+  constexpr int kThreads = 512;
+  constexpr int kCand = (kE384 ? 3 : 4) * kTop;
+  __shared__ uint32_t s_cand_val[4][kCand];
+  __shared__ int32_t s_cand_e[4][kCand];
+  __shared__ float s_cand_sc[4][kCand];
+  __shared__ uint32_t s_mask[1][512];
+  __shared__ uint16_t s_route_local[32 * kTop];
+  __shared__ int32_t s_start[512];
+  __shared__ int32_t s_wsum[16];
+  __shared__ int32_t s_total_padded;
+
+  const int tid = threadIdx.x;
+  const int sub_tok = tid >> 7;
+  const int sub_tid = tid & 127;
+  const int sub_warp = sub_tid >> 5;
+  const int lane = tid & 31;
+  const int e0 = sub_tid * 4;
+
+  const float4 bv = (e0 < experts)
+                        ? __ldg(reinterpret_cast<const float4*>(bias_ptr) + sub_tid)
+                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  s_mask[0][tid] = 0u;
+  __syncthreads();
+
+  ROUTER_PDL_WAIT();
+
+  const int64_t sp_stride = static_cast<int64_t>(tokens) * stride_n;
+  for (int base_t = 0; base_t < tokens; base_t += 4) {
+    const int tok = base_t + sub_tok;
+    if (tok < tokens && (!kE384 || sub_warp < 3)) {
+      float sc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      uint32_t val[4] = {0u, 0u, 0u, 0u};
+      if (e0 < experts) {
+        const float* row_base = data_ptr + static_cast<int64_t>(tok) * stride_n + e0;
+        const float4 sum = router_reduce_splits_f4(row_base, sp_stride, splits);
+        sc[0] = router_softplus_sqrt(sum.x);
+        sc[1] = router_softplus_sqrt(sum.y);
+        sc[2] = router_softplus_sqrt(sum.z);
+        sc[3] = router_softplus_sqrt(sum.w);
+        val[0] = f32_to_ordered_u32_nz(sc[0] + bv.x);
+        val[1] = f32_to_ordered_u32_nz(sc[1] + bv.y);
+        val[2] = f32_to_ordered_u32_nz(sc[2] + bv.z);
+        val[3] = f32_to_ordered_u32_nz(sc[3] + bv.w);
+      }
+#pragma unroll
+      for (int s = 0; s < kTop; ++s) {
+        const uint32_t lmax = max(max(val[0], val[1]), max(val[2], val[3]));
+        const uint32_t best = router_redux_max_u32(lmax);
+        const uint32_t wmask = __ballot_sync(0xFFFFFFFFu, lmax == best);
+        const int wl = __ffs(static_cast<int>(wmask)) - 1;
+        int32_t win_e = 0;
+        float win_sc = 0.0f;
+        if (lane == wl) {
+          if (val[0] == best)      { win_e = e0 + 0; win_sc = sc[0]; val[0] = 0u; }
+          else if (val[1] == best) { win_e = e0 + 1; win_sc = sc[1]; val[1] = 0u; }
+          else if (val[2] == best) { win_e = e0 + 2; win_sc = sc[2]; val[2] = 0u; }
+          else                     { win_e = e0 + 3; win_sc = sc[3]; val[3] = 0u; }
+        }
+        win_e = __shfl_sync(0xFFFFFFFFu, win_e, wl);
+        win_sc = __shfl_sync(0xFFFFFFFFu, win_sc, wl);
+        if (lane == s) {
+          s_cand_val[sub_tok][sub_warp * kTop + s] = best;
+          s_cand_e[sub_tok][sub_warp * kTop + s] = win_e;
+          s_cand_sc[sub_tok][sub_warp * kTop + s] = win_sc;
+        }
+      }
+    }
+    __syncthreads();
+    if (tok < tokens && sub_warp == 0) {
+      uint32_t my_val = (lane < kCand) ? s_cand_val[sub_tok][lane] : 0u;
+      int32_t my_ce = (lane < kCand) ? s_cand_e[sub_tok][lane] : 0;
+      float my_csc = (lane < kCand) ? s_cand_sc[sub_tok][lane] : 0.0f;
+      int32_t my_chosen = 0;
+      float my_sc = 0.0f;
+      float wsum = 0.0f;
+#pragma unroll
+      for (int s = 0; s < kTop; ++s) {
+        const uint32_t best = router_redux_max_u32(my_val);
+        const uint32_t wmask = __ballot_sync(0xFFFFFFFFu, my_val == best);
+        const int wl = __ffs(static_cast<int>(wmask)) - 1;
+        const int32_t we = __shfl_sync(0xFFFFFFFFu, my_ce, wl);
+        const float ws = __shfl_sync(0xFFFFFFFFu, my_csc, wl);
+        if (lane == wl) my_val = 0u;
+        if (lane == s) { my_chosen = we; my_sc = ws; }
+        wsum += ws;
+      }
+      if (lane < kTop) {
+        const float inv_scale = scale / (wsum + 1e-20f);
+        st_relaxed_gpu_i32(routes_ptr + static_cast<int64_t>(tok) * (2 * kTop) + lane, my_chosen);
+        st_relaxed_gpu_i32(routes_ptr + static_cast<int64_t>(tok) * (2 * kTop) + kTop + lane,
+                           __float_as_int(my_sc * inv_scale));
+        const int local = my_chosen - first;
+        const int at = tok * kTop + lane;
+        if (static_cast<unsigned>(local) < static_cast<unsigned>(held)) {
+          s_route_local[at] = static_cast<uint16_t>(local);
+          atomicOr(&s_mask[0][local], 1u << tok);
+        } else {
+          s_route_local[at] = 0xFFFFu;
+        }
+      }
+    }
+    if (base_t + 4 < tokens) {
+      __syncthreads();
+    }
+  }
+  __syncthreads();
+
+  align_from_bitmask_coop<kTop, 16, kThreads, 1, true>(
+      s_mask, s_route_local, s_start, s_wsum, &s_total_padded,
+      aligned_ptr, tokens, capacity, block_count, held);
+  __syncthreads();
+  ROUTER_PDL_RELEASE();
+}
+
+// Multi-CTA `redux.sync.max.u32` + ILP-4 `float4` + cooperative `order=-1` for `E > 128`.
+// `kTokPerCta = 1` (128T) for `9 <= tokens <= 128`, `kTokPerCta = 2` (256T) for `129 <= tokens <= 256`.
+template <int kTop, int kTokPerCta, int kMaxWords, bool kE384>
+__device__ __forceinline__ void router_route_align_redux_4w_coop_impl(
+    const float* __restrict__ data_ptr,
+    const float* __restrict__ bias_ptr,
+    uint32_t* __restrict__ done_cnt,
+    int32_t* __restrict__ routes_ptr,
+    int32_t* __restrict__ aligned_ptr,
+    int32_t tokens,
+    int32_t experts,
+    int32_t stride_n,
+    int32_t splits,
+    int32_t first,
+    int32_t held,
+    int32_t capacity,
+    int32_t block_count,
+    float scale) {
+  constexpr int kThreads = kTokPerCta * 128;
+  constexpr int kCand = (kE384 ? 3 : 4) * kTop;
+
+  union alignas(16) SharedBuf {
+    struct {
+      uint32_t cand_val[kTokPerCta][kCand];
+      int32_t cand_e[kTokPerCta][kCand];
+      float cand_sc[kTokPerCta][kCand];
+    } route;
+    struct {
+      uint32_t mask[kMaxWords][512];
+      uint16_t route_local[kMaxWords * 32 * kTop];
+      int32_t start[512];
+      int32_t wsum[16];
+      int32_t total_padded;
+    } align;
+  };
+  __shared__ SharedBuf sh;
+  __shared__ uint32_t s_is_last;
+
+  const int tid = threadIdx.x;
+  const int sub_tok = tid >> 7;
+  const int sub_tid = tid & 127;
+  const int sub_warp = sub_tid >> 5;
+  const int lane = tid & 31;
+  const int tok = static_cast<int>(blockIdx.x) * kTokPerCta + sub_tok;
+  const int e0 = sub_tid * 4;
+
+  const float4 bv = (e0 < experts)
+                        ? __ldg(reinterpret_cast<const float4*>(bias_ptr) + sub_tid)
+                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+  ROUTER_PDL_WAIT();
+
+  // Cooperatively fill `order_ptr[0..capacity-1] = -1` across ALL CTAs before the atomic barrier.
+  {
+    int32_t* order_ptr = aligned_ptr + held;
+    const int gid = static_cast<int>(blockIdx.x) * kThreads + tid;
+    const int gstr = static_cast<int>(gridDim.x) * kThreads;
+    if ((reinterpret_cast<uintptr_t>(order_ptr) & 15u) == 0u && (capacity & 3) == 0) {
+      int4* order4 = reinterpret_cast<int4*>(order_ptr);
+      const int cap4 = capacity >> 2;
+      const int4 neg1 = make_int4(-1, -1, -1, -1);
+      for (int i = gid; i < cap4; i += gstr) {
+        st_relaxed_gpu_i4(order4 + i, neg1);
+      }
+    } else {
+      for (int i = gid; i < capacity; i += gstr) {
+        st_relaxed_gpu_i32(order_ptr + i, -1);
+      }
+    }
+  }
+
+  if (tok < tokens && (!kE384 || sub_warp < 3)) {
+    float sc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint32_t val[4] = {0u, 0u, 0u, 0u};
+    if (e0 < experts) {
+      const int64_t sp_stride = static_cast<int64_t>(tokens) * stride_n;
+      const float* row_base = data_ptr + static_cast<int64_t>(tok) * stride_n + e0;
+      const float4 sum = router_reduce_splits_f4(row_base, sp_stride, splits);
+      sc[0] = router_softplus_sqrt(sum.x);
+      sc[1] = router_softplus_sqrt(sum.y);
+      sc[2] = router_softplus_sqrt(sum.z);
+      sc[3] = router_softplus_sqrt(sum.w);
+      val[0] = f32_to_ordered_u32_nz(sc[0] + bv.x);
+      val[1] = f32_to_ordered_u32_nz(sc[1] + bv.y);
+      val[2] = f32_to_ordered_u32_nz(sc[2] + bv.z);
+      val[3] = f32_to_ordered_u32_nz(sc[3] + bv.w);
+    }
+#pragma unroll
+    for (int s = 0; s < kTop; ++s) {
+      const uint32_t lmax = max(max(val[0], val[1]), max(val[2], val[3]));
+      const uint32_t best = router_redux_max_u32(lmax);
+      const uint32_t wmask = __ballot_sync(0xFFFFFFFFu, lmax == best);
+      const int wl = __ffs(static_cast<int>(wmask)) - 1;
+      int32_t win_e = 0;
+      float win_sc = 0.0f;
+      if (lane == wl) {
+        if (val[0] == best)      { win_e = e0 + 0; win_sc = sc[0]; val[0] = 0u; }
+        else if (val[1] == best) { win_e = e0 + 1; win_sc = sc[1]; val[1] = 0u; }
+        else if (val[2] == best) { win_e = e0 + 2; win_sc = sc[2]; val[2] = 0u; }
+        else                     { win_e = e0 + 3; win_sc = sc[3]; val[3] = 0u; }
+      }
+      win_e = __shfl_sync(0xFFFFFFFFu, win_e, wl);
+      win_sc = __shfl_sync(0xFFFFFFFFu, win_sc, wl);
+      if (lane == s) {
+        sh.route.cand_val[sub_tok][sub_warp * kTop + s] = best;
+        sh.route.cand_e[sub_tok][sub_warp * kTop + s] = win_e;
+        sh.route.cand_sc[sub_tok][sub_warp * kTop + s] = win_sc;
+      }
+    }
+  }
+  __syncthreads();
+
+  if (tok < tokens && sub_warp == 0) {
+    uint32_t my_val = (lane < kCand) ? sh.route.cand_val[sub_tok][lane] : 0u;
+    int32_t my_ce = (lane < kCand) ? sh.route.cand_e[sub_tok][lane] : 0;
+    float my_csc = (lane < kCand) ? sh.route.cand_sc[sub_tok][lane] : 0.0f;
+    int32_t my_chosen = 0;
+    float my_sc = 0.0f;
+    float wsum = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kTop; ++s) {
+      const uint32_t best = router_redux_max_u32(my_val);
+      const uint32_t wmask = __ballot_sync(0xFFFFFFFFu, my_val == best);
+      const int wl = __ffs(static_cast<int>(wmask)) - 1;
+      const int32_t we = __shfl_sync(0xFFFFFFFFu, my_ce, wl);
+      const float ws = __shfl_sync(0xFFFFFFFFu, my_csc, wl);
+      if (lane == wl) my_val = 0u;
+      if (lane == s) { my_chosen = we; my_sc = ws; }
+      wsum += ws;
+    }
+    if (lane < kTop) {
+      const float inv_scale = scale / (wsum + 1e-20f);
+      st_relaxed_gpu_i32(routes_ptr + static_cast<int64_t>(tok) * (2 * kTop) + lane, my_chosen);
+      st_relaxed_gpu_i32(routes_ptr + static_cast<int64_t>(tok) * (2 * kTop) + kTop + lane,
+                         __float_as_int(my_sc * inv_scale));
+    }
+  }
+
+  fence_acq_rel_gpu();
+  __syncthreads();
+  if (tid == 0) {
+    const uint32_t prev = atom_acq_rel_gpu_add_u32(done_cnt, 1u);
+    const uint32_t last = (prev + 1u == static_cast<uint32_t>(gridDim.x)) ? 1u : 0u;
+    if (last) st_relaxed_gpu_u32(done_cnt, 0u);
+    s_is_last = last;
+  }
+  __syncthreads();
+  if (!s_is_last) {
+    return;
+  }
+
+  uint4* mask4 = reinterpret_cast<uint4*>(&sh.align.mask[0][0]);
+  const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+  for (int i = tid; i < (kMaxWords * 512) / 4; i += kThreads) {
+    mask4[i] = z4;
+  }
+  __syncthreads();
+
+  if constexpr (kTop == 6) {
+    for (int t = tid; t < tokens; t += kThreads) {
+      const int32_t* row = routes_ptr + static_cast<int64_t>(t) * 12;
+      const uint4 r0 = ld_relaxed_gpu_u4(row);
+      const uint2 r1 = ld_relaxed_gpu_u2(row + 4);
+      const int eids[6] = {
+          static_cast<int>(r0.x), static_cast<int>(r0.y), static_cast<int>(r0.z),
+          static_cast<int>(r0.w), static_cast<int>(r1.x), static_cast<int>(r1.y)};
+      const int word = t >> 5;
+      const uint32_t bit = 1u << (t & 31);
+#pragma unroll
+      for (int s = 0; s < 6; ++s) {
+        const int local = eids[s] - first;
+        const int at = t * 6 + s;
+        if (static_cast<unsigned>(local) < static_cast<unsigned>(held)) {
+          sh.align.route_local[at] = static_cast<uint16_t>(local);
+          atomicOr(&sh.align.mask[word][local], bit);
+        } else {
+          sh.align.route_local[at] = 0xFFFFu;
+        }
+      }
+    }
+  } else {
+    for (int t = tid; t < tokens; t += kThreads) {
+      const int32_t* row = routes_ptr + static_cast<int64_t>(t) * 6;
+      const int word = t >> 5;
+      const uint32_t bit = 1u << (t & 31);
+#pragma unroll
+      for (int s = 0; s < 3; ++s) {
+        const int local = ld_relaxed_gpu_i32(row + s) - first;
+        const int at = t * 3 + s;
+        if (static_cast<unsigned>(local) < static_cast<unsigned>(held)) {
+          sh.align.route_local[at] = static_cast<uint16_t>(local);
+          atomicOr(&sh.align.mask[word][local], bit);
+        } else {
+          sh.align.route_local[at] = 0xFFFFu;
+        }
+      }
+    }
+  }
+  __syncthreads();
+
+  align_from_bitmask_coop<kTop, 16, kThreads, kMaxWords, false>(
+      sh.align.mask, sh.align.route_local, sh.align.start, sh.align.wsum, &sh.align.total_padded,
+      aligned_ptr, tokens, capacity, block_count, held);
+  __syncthreads();
+  ROUTER_PDL_RELEASE();
+}
+
+// Narrow-expert (`experts <= 128`, DSpark) 1-warp/token (`kTokPerCta` in {4 (128T), 16 (512T)})
+// `redux.sync.max.u32` + ILP-4 `float4` + cooperative `order=-1` (zero Stage 2, zero cand SMEM).
+template <int kTop, int kTokPerCta, int kMaxWords>
+__device__ __forceinline__ void router_route_align_redux_1w_e128_coop_impl(
+    const float* __restrict__ data_ptr,
+    const float* __restrict__ bias_ptr,
+    uint32_t* __restrict__ done_cnt,
+    int32_t* __restrict__ routes_ptr,
+    int32_t* __restrict__ aligned_ptr,
+    int32_t tokens,
+    int32_t experts,
+    int32_t stride_n,
+    int32_t splits,
+    int32_t first,
+    int32_t held,
+    int32_t capacity,
+    int32_t block_count,
+    float scale) {
+  constexpr int kThreads = kTokPerCta * 32;
+  struct AlignBuf {
+    uint32_t mask[kMaxWords][512];
+    uint16_t route_local[kMaxWords * 32 * kTop];
+    int32_t start[512];
+    int32_t wsum[16];
+    int32_t total_padded;
+  };
+  __shared__ AlignBuf al;
+  __shared__ uint32_t s_is_last;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int tok = static_cast<int>(blockIdx.x) * kTokPerCta + warp;
+  const int e0 = lane * 4;
+
+  const float4 bv = (e0 < experts)
+                        ? __ldg(reinterpret_cast<const float4*>(bias_ptr) + lane)
+                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+  ROUTER_PDL_WAIT();
+
+  {
+    int32_t* order_ptr = aligned_ptr + held;
+    const int gid = static_cast<int>(blockIdx.x) * kThreads + tid;
+    const int gstr = static_cast<int>(gridDim.x) * kThreads;
+    if ((reinterpret_cast<uintptr_t>(order_ptr) & 15u) == 0u && (capacity & 3) == 0) {
+      int4* order4 = reinterpret_cast<int4*>(order_ptr);
+      const int cap4 = capacity >> 2;
+      const int4 neg1 = make_int4(-1, -1, -1, -1);
+      for (int i = gid; i < cap4; i += gstr) {
+        st_relaxed_gpu_i4(order4 + i, neg1);
+      }
+    } else {
+      for (int i = gid; i < capacity; i += gstr) {
+        st_relaxed_gpu_i32(order_ptr + i, -1);
+      }
+    }
+  }
+
+  if (tok < tokens) {
+    float sc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint32_t val[4] = {0u, 0u, 0u, 0u};
+    if (e0 < experts) {
+      const int64_t sp_stride = static_cast<int64_t>(tokens) * stride_n;
+      const float* row_base = data_ptr + static_cast<int64_t>(tok) * stride_n + e0;
+      const float4 sum = router_reduce_splits_f4(row_base, sp_stride, splits);
+      sc[0] = router_softplus_sqrt(sum.x);
+      sc[1] = router_softplus_sqrt(sum.y);
+      sc[2] = router_softplus_sqrt(sum.z);
+      sc[3] = router_softplus_sqrt(sum.w);
+      val[0] = f32_to_ordered_u32_nz(sc[0] + bv.x);
+      val[1] = f32_to_ordered_u32_nz(sc[1] + bv.y);
+      val[2] = f32_to_ordered_u32_nz(sc[2] + bv.z);
+      val[3] = f32_to_ordered_u32_nz(sc[3] + bv.w);
+    }
+
+    int32_t my_chosen = 0;
+    float my_sc = 0.0f;
+    float wsum = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kTop; ++s) {
+      const uint32_t lmax = max(max(val[0], val[1]), max(val[2], val[3]));
+      const uint32_t best = router_redux_max_u32(lmax);
+      const uint32_t wmask = __ballot_sync(0xFFFFFFFFu, lmax == best);
+      const int wl = __ffs(static_cast<int>(wmask)) - 1;
+      int32_t win_e = 0;
+      float win_sc = 0.0f;
+      if (lane == wl) {
+        if (val[0] == best)      { win_e = e0 + 0; win_sc = sc[0]; val[0] = 0u; }
+        else if (val[1] == best) { win_e = e0 + 1; win_sc = sc[1]; val[1] = 0u; }
+        else if (val[2] == best) { win_e = e0 + 2; win_sc = sc[2]; val[2] = 0u; }
+        else                     { win_e = e0 + 3; win_sc = sc[3]; val[3] = 0u; }
+      }
+      win_e = __shfl_sync(0xFFFFFFFFu, win_e, wl);
+      win_sc = __shfl_sync(0xFFFFFFFFu, win_sc, wl);
+      if (lane == s) {
+        my_chosen = win_e;
+        my_sc = win_sc;
+      }
+      wsum += win_sc;
+    }
+
+    if (lane < kTop) {
+      const float inv_scale = scale / (wsum + 1e-20f);
+      st_relaxed_gpu_i32(routes_ptr + static_cast<int64_t>(tok) * (2 * kTop) + lane, my_chosen);
+      st_relaxed_gpu_i32(routes_ptr + static_cast<int64_t>(tok) * (2 * kTop) + kTop + lane,
+                         __float_as_int(my_sc * inv_scale));
+    }
+  }
+
+  fence_acq_rel_gpu();
+  __syncthreads();
+  if (tid == 0) {
+    const uint32_t prev = atom_acq_rel_gpu_add_u32(done_cnt, 1u);
+    const uint32_t last = (prev + 1u == static_cast<uint32_t>(gridDim.x)) ? 1u : 0u;
+    if (last) st_relaxed_gpu_u32(done_cnt, 0u);
+    s_is_last = last;
+  }
+  __syncthreads();
+  if (!s_is_last) {
+    return;
+  }
+
+  uint4* mask4 = reinterpret_cast<uint4*>(&al.mask[0][0]);
+  const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+  for (int i = tid; i < (kMaxWords * 512) / 4; i += kThreads) {
+    mask4[i] = z4;
+  }
+  __syncthreads();
+
+  if constexpr (kTop == 6) {
+    for (int t = tid; t < tokens; t += kThreads) {
+      const int32_t* row = routes_ptr + static_cast<int64_t>(t) * 12;
+      const uint4 r0 = ld_relaxed_gpu_u4(row);
+      const uint2 r1 = ld_relaxed_gpu_u2(row + 4);
+      const int eids[6] = {
+          static_cast<int>(r0.x), static_cast<int>(r0.y), static_cast<int>(r0.z),
+          static_cast<int>(r0.w), static_cast<int>(r1.x), static_cast<int>(r1.y)};
+      const int word = t >> 5;
+      const uint32_t bit = 1u << (t & 31);
+#pragma unroll
+      for (int s = 0; s < 6; ++s) {
+        const int local = eids[s] - first;
+        const int at = t * 6 + s;
+        if (static_cast<unsigned>(local) < static_cast<unsigned>(held)) {
+          al.route_local[at] = static_cast<uint16_t>(local);
+          atomicOr(&al.mask[word][local], bit);
+        } else {
+          al.route_local[at] = 0xFFFFu;
+        }
+      }
+    }
+  } else {
+    for (int t = tid; t < tokens; t += kThreads) {
+      const int32_t* row = routes_ptr + static_cast<int64_t>(t) * 6;
+      const int word = t >> 5;
+      const uint32_t bit = 1u << (t & 31);
+#pragma unroll
+      for (int s = 0; s < 3; ++s) {
+        const int local = ld_relaxed_gpu_i32(row + s) - first;
+        const int at = t * 3 + s;
+        if (static_cast<unsigned>(local) < static_cast<unsigned>(held)) {
+          al.route_local[at] = static_cast<uint16_t>(local);
+          atomicOr(&al.mask[word][local], bit);
+        } else {
+          al.route_local[at] = 0xFFFFu;
+        }
+      }
+    }
+  }
+  __syncthreads();
+
+  align_from_bitmask_coop<kTop, 16, kThreads, kMaxWords, false>(
+      al.mask, al.route_local, al.start, al.wsum, &al.total_padded,
+      aligned_ptr, tokens, capacity, block_count, held);
+  __syncthreads();
+  ROUTER_PDL_RELEASE();
+}
+
 #define DEFINE_GATE_GEMV(NAME, KM, KROWS)                                     \
   extern "C" __global__ void __launch_bounds__(128, 4) NAME(                  \
       const __nv_bfloat16* __restrict__ input,                                \
@@ -3123,36 +3891,39 @@ extern "C" __global__ void __launch_bounds__(128, 4) router_gate_mma_m32n32_sk_f
     const __nv_bfloat16* __restrict__ input,
     const __nv_bfloat16* __restrict__ weight,
     float* __restrict__ partials,
+    uint32_t* __restrict__ counters,
     int32_t m,
     int32_t n,
     int32_t k,
     int32_t n_pad,
     int32_t slabs_per_split) {
-  router_gate_mma_sk_impl<32, 32>(input, weight, partials, m, n, k, n_pad, slabs_per_split);
+  router_gate_mma_sk_impl<32, 32>(input, weight, partials, counters, m, n, k, n_pad, slabs_per_split);
 }
 
 extern "C" __global__ void __launch_bounds__(256, 3) router_gate_mma_m64n32_sk_f32(
     const __nv_bfloat16* __restrict__ input,
     const __nv_bfloat16* __restrict__ weight,
     float* __restrict__ partials,
+    uint32_t* __restrict__ counters,
     int32_t m,
     int32_t n,
     int32_t k,
     int32_t n_pad,
     int32_t slabs_per_split) {
-  router_gate_mma_sk_impl<64, 32>(input, weight, partials, m, n, k, n_pad, slabs_per_split);
+  router_gate_mma_sk_impl<64, 32>(input, weight, partials, counters, m, n, k, n_pad, slabs_per_split);
 }
 
 extern "C" __global__ void __launch_bounds__(256, 2) router_gate_mma_m64n64_sk_f32(
     const __nv_bfloat16* __restrict__ input,
     const __nv_bfloat16* __restrict__ weight,
     float* __restrict__ partials,
+    uint32_t* __restrict__ counters,
     int32_t m,
     int32_t n,
     int32_t k,
     int32_t n_pad,
     int32_t slabs_per_split) {
-  router_gate_mma_sk_impl<64, 64>(input, weight, partials, m, n, k, n_pad, slabs_per_split);
+  router_gate_mma_sk_impl<64, 64>(input, weight, partials, counters, m, n, k, n_pad, slabs_per_split);
 }
 
 #define DEFINE_ROUTE_ALIGN_MULTI_SK_4W(NAME, KTOP, KPT, KMW)                                      \
@@ -3259,6 +4030,97 @@ DEFINE_ROUTE_ALIGN_MULTI_SK_16W_1W(router_route_align_sk_16w_t6_e128_mw8, 6)
 DEFINE_ROUTE_ALIGN_MULTI_SK_16W_1W(router_route_align_sk_16w_t3_e128_mw8, 3)
 #undef DEFINE_ROUTE_ALIGN_MULTI_SK_16W_1W
 
+#define DEFINE_ROUTE_ALIGN_REDUX_1CTA_M8(NAME, KTOP, KE384)                                       \
+  extern "C" __global__ void __launch_bounds__(512, 1) NAME(                                      \
+      const float* __restrict__ data_ptr,                                                         \
+      const float* __restrict__ bias_ptr,                                                         \
+      uint32_t* __restrict__ done_cnt,                                                            \
+      int32_t* __restrict__ routes_ptr,                                                           \
+      int32_t* __restrict__ aligned_ptr,                                                          \
+      int32_t tokens,                                                                             \
+      int32_t experts,                                                                            \
+      int32_t stride_n,                                                                           \
+      int32_t splits,                                                                             \
+      int32_t first,                                                                              \
+      int32_t held,                                                                               \
+      int32_t capacity,                                                                           \
+      int32_t block_count,                                                                        \
+      float scale) {                                                                              \
+    router_route_align_redux_1cta_m8_impl<KTOP, KE384>(                                           \
+        data_ptr, bias_ptr, done_cnt, routes_ptr, aligned_ptr, tokens, experts, stride_n, splits, \
+        first, held, capacity, block_count, scale);                                               \
+  }
+
+DEFINE_ROUTE_ALIGN_REDUX_1CTA_M8(router_route_align_sk_redux_1cta_t6_e384, 6, true)
+DEFINE_ROUTE_ALIGN_REDUX_1CTA_M8(router_route_align_sk_redux_1cta_t6_e512, 6, false)
+DEFINE_ROUTE_ALIGN_REDUX_1CTA_M8(router_route_align_sk_redux_1cta_t3_e384, 3, true)
+DEFINE_ROUTE_ALIGN_REDUX_1CTA_M8(router_route_align_sk_redux_1cta_t3_e512, 3, false)
+#undef DEFINE_ROUTE_ALIGN_REDUX_1CTA_M8
+
+#define DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(NAME, KTOP, KTPC, KMW, KE384)                            \
+  extern "C" __global__ void __launch_bounds__((KTPC) * 128, ((KTPC) == 1 ? 4 : 1)) NAME(         \
+      const float* __restrict__ data_ptr,                                                         \
+      const float* __restrict__ bias_ptr,                                                         \
+      uint32_t* __restrict__ done_cnt,                                                            \
+      int32_t* __restrict__ routes_ptr,                                                           \
+      int32_t* __restrict__ aligned_ptr,                                                          \
+      int32_t tokens,                                                                             \
+      int32_t experts,                                                                            \
+      int32_t stride_n,                                                                           \
+      int32_t splits,                                                                             \
+      int32_t first,                                                                              \
+      int32_t held,                                                                               \
+      int32_t capacity,                                                                           \
+      int32_t block_count,                                                                        \
+      float scale) {                                                                              \
+    router_route_align_redux_4w_coop_impl<KTOP, KTPC, KMW, KE384>(                                \
+        data_ptr, bias_ptr, done_cnt, routes_ptr, aligned_ptr, tokens, experts, stride_n, splits, \
+        first, held, capacity, block_count, scale);                                               \
+  }
+
+DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_1t_t6_e384_mw2, 6, 1, 2, true)
+DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_1t_t6_e512_mw2, 6, 1, 2, false)
+DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_1t_t3_e384_mw2, 3, 1, 2, true)
+DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_1t_t3_e512_mw2, 3, 1, 2, false)
+DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_1t_t6_e384_mw8, 6, 1, 8, true)
+DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_1t_t6_e512_mw8, 6, 1, 8, false)
+DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_1t_t3_e384_mw8, 3, 1, 8, true)
+DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_1t_t3_e512_mw8, 3, 1, 8, false)
+DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_4t_t6_e384_mw8, 6, 4, 8, true)
+DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_4t_t6_e512_mw8, 6, 4, 8, false)
+DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_4t_t3_e384_mw8, 3, 4, 8, true)
+DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_4t_t3_e512_mw8, 3, 4, 8, false)
+#undef DEFINE_ROUTE_ALIGN_REDUX_4W_COOP
+
+#define DEFINE_ROUTE_ALIGN_REDUX_1W_E128(NAME, KTOP, KTPC, KMW)                                   \
+  extern "C" __global__ void __launch_bounds__((KTPC) * 32, ((KTPC) == 4 ? 4 : 1)) NAME(          \
+      const float* __restrict__ data_ptr,                                                         \
+      const float* __restrict__ bias_ptr,                                                         \
+      uint32_t* __restrict__ done_cnt,                                                            \
+      int32_t* __restrict__ routes_ptr,                                                           \
+      int32_t* __restrict__ aligned_ptr,                                                          \
+      int32_t tokens,                                                                             \
+      int32_t experts,                                                                            \
+      int32_t stride_n,                                                                           \
+      int32_t splits,                                                                             \
+      int32_t first,                                                                              \
+      int32_t held,                                                                               \
+      int32_t capacity,                                                                           \
+      int32_t block_count,                                                                        \
+      float scale) {                                                                              \
+    router_route_align_redux_1w_e128_coop_impl<KTOP, KTPC, KMW>(                                  \
+        data_ptr, bias_ptr, done_cnt, routes_ptr, aligned_ptr, tokens, experts, stride_n, splits, \
+        first, held, capacity, block_count, scale);                                               \
+  }
+
+DEFINE_ROUTE_ALIGN_REDUX_1W_E128(router_route_align_sk_redux_1w_e128_4t_t6_mw2, 6, 4, 2)
+DEFINE_ROUTE_ALIGN_REDUX_1W_E128(router_route_align_sk_redux_1w_e128_4t_t3_mw2, 3, 4, 2)
+DEFINE_ROUTE_ALIGN_REDUX_1W_E128(router_route_align_sk_redux_1w_e128_4t_t6_mw8, 6, 4, 8)
+DEFINE_ROUTE_ALIGN_REDUX_1W_E128(router_route_align_sk_redux_1w_e128_4t_t3_mw8, 3, 4, 8)
+DEFINE_ROUTE_ALIGN_REDUX_1W_E128(router_route_align_sk_redux_1w_e128_16t_t6_mw8, 6, 16, 8)
+DEFINE_ROUTE_ALIGN_REDUX_1W_E128(router_route_align_sk_redux_1w_e128_16t_t3_mw8, 3, 16, 8)
+#undef DEFINE_ROUTE_ALIGN_REDUX_1W_E128
+
 // ============================================================================
 // 8. Main-Stream 2D-TMA `tcgen05` BF16->FP32 Split-K Gate (`65 <= M <= 256`)
 // ============================================================================
@@ -3353,6 +4215,28 @@ void ensure_route_align_max_shared(int device) {
       reinterpret_cast<const void*>(router_route_align_sk_16w_t3_e512_mw8),
       reinterpret_cast<const void*>(router_route_align_sk_16w_t6_e128_mw8),
       reinterpret_cast<const void*>(router_route_align_sk_16w_t3_e128_mw8),
+      reinterpret_cast<const void*>(router_route_align_sk_redux_1cta_t6_e384),
+      reinterpret_cast<const void*>(router_route_align_sk_redux_1cta_t6_e512),
+      reinterpret_cast<const void*>(router_route_align_sk_redux_1cta_t3_e384),
+      reinterpret_cast<const void*>(router_route_align_sk_redux_1cta_t3_e512),
+      reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t6_e384_mw2),
+      reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t6_e512_mw2),
+      reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t3_e384_mw2),
+      reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t3_e512_mw2),
+      reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t6_e384_mw8),
+      reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t6_e512_mw8),
+      reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t3_e384_mw8),
+      reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t3_e512_mw8),
+      reinterpret_cast<const void*>(router_route_align_sk_redux_4w_4t_t6_e384_mw8),
+      reinterpret_cast<const void*>(router_route_align_sk_redux_4w_4t_t6_e512_mw8),
+      reinterpret_cast<const void*>(router_route_align_sk_redux_4w_4t_t3_e384_mw8),
+      reinterpret_cast<const void*>(router_route_align_sk_redux_4w_4t_t3_e512_mw8),
+      reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_4t_t6_mw2),
+      reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_4t_t3_mw2),
+      reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_4t_t6_mw8),
+      reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_4t_t3_mw8),
+      reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_16t_t6_mw8),
+      reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_16t_t3_mw8),
   };
   bool all_ok = true;
   for (const void* fn : kFns) {
@@ -3510,6 +4394,7 @@ extern "C" __global__ void __launch_bounds__(192, 2) router_gate_tcgen05_w128x32
     const __grid_constant__ CUtensorMap w_tmap,
     const __grid_constant__ CUtensorMap x_tmap,
     float* __restrict__ partials,
+    uint32_t* __restrict__ counters,
     int32_t m,
     int32_t k,
     int32_t n_pad,
@@ -3592,6 +4477,11 @@ extern "C" __global__ void __launch_bounds__(192, 2) router_gate_tcgen05_w128x32
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   // `tcgen05.alloc` and every `x_tmap` load also stay below it.
   ROUTER_PDL_WAIT();
+
+  if (counters != nullptr && blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 &&
+      tid < static_cast<int32_t>(kCounters)) {
+    st_relaxed_gpu_u32(counters + tid, 0u);
+  }
 
   if (n_slabs <= 0) {
     ROUTER_PDL_RELEASE();
@@ -3701,6 +4591,7 @@ extern "C" __global__ void __launch_bounds__(192, 2) router_gate_tcgen05_w128x32
   (void)w_tmap;
   (void)x_tmap;
   (void)partials;
+  (void)counters;
   (void)m;
   (void)k;
   (void)n_pad;
@@ -3735,12 +4626,22 @@ bool gate_sk_split(const evoserve_router_overlap_call* call,
     return false;
   }
 
-  // Fill one single SM wave (`120` CTAs across 148 GB200 SMs), capping splits at 20 so
-  // BS=32 Target (`m=128, n=384`) hits `(3,4,10)=120` CTAs (`8` slabs), BS=64 Target
-  // (`m=256, n=384`) hits `(3,8,5)=120` CTAs (`16` slabs), and BS=64 DSpark (`m=192, n=128`)
-  // hits `(1,6,20)=120` CTAs (`4` slabs) — all exact divisors of `k_slabs = 80` (`K = 5120`).
-  int32_t splits = (120 + base_ctas - 1) / base_ctas;
-  if (splits > 20) splits = 20;
+  // Choose split-K so every decode BS fills the optimal single-wave or low-slab regime for
+  // `k_slabs = 80` (`K = 5120`):
+  // - `m <= 64` (BS=1/8/16): `splits = 20` (`4` slabs/CTA = 100% of `W` preloaded into SMEM
+  //   before `ACQBULK`, `60` CTAs BS=1/8 & `120` CTAs BS=16 -> ample SM headroom for `shared_aux`);
+  // - `65 <= m <= 128` (BS=32): `splits = 16` (`5` slabs/CTA, `192` CTAs) for wide `n > 128`
+  //   and `splits = 20` (`4` slabs/CTA, `60-80` CTAs) for narrow `n <= 128` (DSpark);
+  // - `m > 128` (BS=64): 1-wave `120` CTAs (`splits = 5` Target, `splits = 20` DSpark).
+  int32_t splits = 0;
+  if (m <= 64) {
+    splits = 20;
+  } else if (m <= 128) {
+    splits = (n <= 128) ? 20 : 16;
+  } else {
+    splits = (120 + base_ctas - 1) / base_ctas;
+    if (splits > 20) splits = 20;
+  }
   if (splits > k_slabs) splits = k_slabs;
   if (splits > max_splits_mem) splits = max_splits_mem;
   if (splits < 1) splits = 1;
@@ -3810,6 +4711,7 @@ bool launch_gate_tcgen05_sk(const evoserve_router_overlap_call* call,
       w_tmap,
       x_tmap,
       scratch->partials,
+      scratch->done_cnt,
       m,
       k,
       n_pad,
@@ -3840,6 +4742,10 @@ cudaError_t launch_route_align_multi_sk(const evoserve_router_overlap_call* call
   const int32_t block_count = static_cast<int32_t>(call->block_count);
   const float scale = call->scale;
   const bool mw2 = (tokens <= 64);
+  const bool aligned_f4 =
+      ((stride_n & 3) == 0) &&
+      ((reinterpret_cast<uintptr_t>(data_ptr) & 15u) == 0u) &&
+      ((reinterpret_cast<uintptr_t>(bias) & 15u) == 0u);
 
   using MultiSkFn = void (*)(const float*, const float*, uint32_t*, int32_t*, int32_t*,
                              int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
@@ -3847,6 +4753,79 @@ cudaError_t launch_route_align_multi_sk(const evoserve_router_overlap_call* call
   MultiSkFn fn = nullptr;
   dim3 grid(1, 1, 1);
   int threads = 128;
+
+  if (aligned_f4) {
+    // Hardware `redux.sync.max.u32` + ILP-4 `float4` + register-preloaded bias + cooperative
+    // `order_ptr = -1` on uniform `MaxShared` (`228 KiB`) carveout (zero SM carveout drain across
+    // `SharedOverlapFork -> router_gate_tcgen05 -> route_align_sk -> ExpertUp`).
+    ensure_route_align_max_shared(device);
+    if (experts <= 128) {
+      if (mw2) {
+        threads = 128;
+        grid = dim3(static_cast<unsigned>((tokens + 3) / 4), 1, 1);
+        fn = (top == 6) ? router_route_align_sk_redux_1w_e128_4t_t6_mw2
+                        : router_route_align_sk_redux_1w_e128_4t_t3_mw2;
+      } else if (tokens <= 128) {
+        threads = 128;
+        grid = dim3(static_cast<unsigned>((tokens + 3) / 4), 1, 1);
+        fn = (top == 6) ? router_route_align_sk_redux_1w_e128_4t_t6_mw8
+                        : router_route_align_sk_redux_1w_e128_4t_t3_mw8;
+      } else {
+        // BS=64 DSpark (`tokens > 128`): 16 tokens/CTA (`12` CTAs, `512T`) avoids stealing SMs
+        // from concurrent main-stream `SharedUpSwigluQuant` during `phase = 4`.
+        threads = 512;
+        grid = dim3(static_cast<unsigned>((tokens + 15) / 16), 1, 1);
+        fn = (top == 6) ? router_route_align_sk_redux_1w_e128_16t_t6_mw8
+                        : router_route_align_sk_redux_1w_e128_16t_t3_mw8;
+      }
+    } else if (tokens <= 8) {
+      threads = 512;
+      grid = dim3(1, 1, 1);
+      if (top == 6) {
+        fn = (experts <= 384) ? router_route_align_sk_redux_1cta_t6_e384
+                              : router_route_align_sk_redux_1cta_t6_e512;
+      } else {
+        fn = (experts <= 384) ? router_route_align_sk_redux_1cta_t3_e384
+                              : router_route_align_sk_redux_1cta_t3_e512;
+      }
+    } else if (tokens <= 64) {
+      threads = 128;
+      grid = dim3(static_cast<unsigned>(tokens), 1, 1);
+      if (top == 6) {
+        fn = (experts <= 384) ? router_route_align_sk_redux_4w_1t_t6_e384_mw2
+                              : router_route_align_sk_redux_4w_1t_t6_e512_mw2;
+      } else {
+        fn = (experts <= 384) ? router_route_align_sk_redux_4w_1t_t3_e384_mw2
+                              : router_route_align_sk_redux_4w_1t_t3_e512_mw2;
+      }
+    } else if (tokens <= 128) {
+      threads = 128;
+      grid = dim3(static_cast<unsigned>(tokens), 1, 1);
+      if (top == 6) {
+        fn = (experts <= 384) ? router_route_align_sk_redux_4w_1t_t6_e384_mw8
+                              : router_route_align_sk_redux_4w_1t_t6_e512_mw8;
+      } else {
+        fn = (experts <= 384) ? router_route_align_sk_redux_4w_1t_t3_e384_mw8
+                              : router_route_align_sk_redux_4w_1t_t3_e512_mw8;
+      }
+    } else {
+      // BS=64 Target (`tokens > 128`): 4 tokens/CTA (`64` CTAs, `512T`) keeps `router_aux`
+      // lightweight alongside concurrent main-stream `SharedUpSwigluQuant` (`144` CTAs).
+      threads = 512;
+      grid = dim3(static_cast<unsigned>((tokens + 3) / 4), 1, 1);
+      if (top == 6) {
+        fn = (experts <= 384) ? router_route_align_sk_redux_4w_4t_t6_e384_mw8
+                              : router_route_align_sk_redux_4w_4t_t6_e512_mw8;
+      } else {
+        fn = (experts <= 384) ? router_route_align_sk_redux_4w_4t_t3_e384_mw8
+                              : router_route_align_sk_redux_4w_4t_t3_e512_mw8;
+      }
+    }
+    return launch_pdl(
+        fn, grid, threads, 0, stream,
+        data_ptr, bias, done_cnt, routes, aligned,
+        tokens, experts, stride_n, splits, first, held, capacity, block_count, scale);
+  }
 
   if (mw2) {
     // BS=1..16 (`tokens <= 64`): unchanged 128-thread multi-CTA route + align.
@@ -4068,10 +5047,11 @@ cudaError_t launch_router_pipeline(const evoserve_router_overlap_call* call,
     const int32_t k_slabs = k / 64;
 
     // 1) Small-token single-launch deterministic `gate + route + align` (`m <= 8`):
-    //    all 8 warps reduce <= 1 token each in a single pass with zero 2nd launch (preserving
-    //    BS=1 `m=4`, BS=2 `m=8`, and DSpark BS=1/2 `m=3,6`), while BS=4 (`m=16`, 2 serial passes)
-    //    routes to lightweight parallel `m32n32_sk` (`splits=10`) + multi-CTA `route_align_sk`.
-    if (m <= 8 && ((reinterpret_cast<uintptr_t>(bias) & 15u) == 0u)) {
+    //    keep on non-TMEM auxiliary stream (`!allow_tcgen05`) and tiny narrow-expert DSpark
+    //    (`n <= 128`, already `~8.1 us`); main-stream wide-expert BS=1 (`n > 128`, `m <= 8`)
+    //    routes to main-stream 2D-TMA `tcgen05` `W128xX32` (`60` CTAs) + 1-CTA `redux` below.
+    if (m <= 8 && (!allow_tcgen05 || n <= 128) &&
+        ((reinterpret_cast<uintptr_t>(bias) & 15u) == 0u)) {
       const int32_t n_tiles = (n + 63) / 64;
       const int32_t n_pad = n_tiles * 64;
       const int32_t max_splits_mem =
@@ -4107,16 +5087,25 @@ cudaError_t launch_router_pipeline(const evoserve_router_overlap_call* call,
         }
       }
       const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(splits), 1);
+      const cudaError_t zero_err =
+          cudaMemsetAsync(scratch->done_cnt, 0, kCounters * sizeof(uint32_t), stream);
+      if (zero_err != cudaSuccess) {
+        return zero_err;
+      }
       return launch_pdl(
           fn, grid, 256, 0, stream,
           x, w, bias, scratch->partials, scratch->done_cnt, routes, aligned,
           m, n, k, first, held, capacity, block_count, n_pad, slabs_per_split, splits, scale);
     }
 
-    // 2) High-BS (`65 <= m <= 256`) main-stream 2D-TMA `tcgen05` (`W128xX32`) split-K `gate` ->
-    //    same-stream PDL -> multi-CTA `route_align_sk` (strictly `main_stream` `phase = 2` when
-    //    the started non-TMEM shared expert runs concurrently, zero TMEM beside the forward).
-    if (allow_tcgen05 && m > 64) {
+    // 2) Above 32 tokens: main-stream 2D-TMA `tcgen05` (`W128xX32`) split-K `gate` ->
+    //    same-stream PDL -> hardware `redux` `route_align_sk` on the forward's stream
+    //    (`phase = 2`). At 32 tokens and fewer (8 requests' verification and their drafts) the
+    //    split-K tcgen05 gate measured faster per call but slowed the fused all-reduce before
+    //    it and the step as a whole, so those batches keep the paths below. The bound (32 tokens)
+    //    is fitted on the 128K Pareto points (two fresh-server samples at 8 and 16 requests); no
+    //    general rule is derived.
+    if (allow_tcgen05 && m > 32) {
       int32_t splits = 0;
       int32_t n_pad = 0;
       cudaError_t tc_err = cudaSuccess;
@@ -4132,7 +5121,7 @@ cudaError_t launch_router_pipeline(const evoserve_router_overlap_call* call,
     // 3) Lightweight non-TMEM cooperative split-K `gate` -> PDL -> multi-CTA `route_align_sk`
     //    (BS=4..16 `phase = 2` with `splits = 10` and `24-36 KiB` SMEM, plus `phase = 0` / TMA
     //    fallback).
-    using GateSkFn = void (*)(const __nv_bfloat16*, const __nv_bfloat16*, float*,
+    using GateSkFn = void (*)(const __nv_bfloat16*, const __nv_bfloat16*, float*, uint32_t*,
                               int32_t, int32_t, int32_t, int32_t, int32_t);
     GateSkFn gate_fn = nullptr;
     int32_t bm = 32;
@@ -4184,7 +5173,7 @@ cudaError_t launch_router_pipeline(const evoserve_router_overlap_call* call,
         static_cast<unsigned>(splits));
     cudaError_t status = launch_pdl(
         gate_fn, gate_grid, threads, 0, stream,
-        x, w, scratch->partials, m, n, k, n_pad, slabs_per_split);
+        x, w, scratch->partials, scratch->done_cnt, m, n, k, n_pad, slabs_per_split);
     if (status != cudaSuccess) {
       return status;
     }
@@ -4192,7 +5181,12 @@ cudaError_t launch_router_pipeline(const evoserve_router_overlap_call* call,
         call, scratch->partials, n_pad, splits, scratch->done_cnt + 1, device, stream);
   }
 
-  cudaError_t status = launch_gate(call, stream);
+  cudaError_t status =
+      cudaMemsetAsync(scratch->done_cnt, 0, kCounters * sizeof(uint32_t), stream);
+  if (status != cudaSuccess) {
+    return status;
+  }
+  status = launch_gate(call, stream);
   if (status != cudaSuccess) {
     return status;
   }
@@ -4233,9 +5227,10 @@ extern "C" int32_t evoserve_launch(evoserve_router_overlap_call* call, void* raw
   }
   RouterDeviceScratch scratch{call->partials, call->counters};
   const RouterDeviceScratch* scratch_ptr = &scratch;
-  // Every phase but the gate (4), whose reduce (5) zeroes them on its own stream, may arrive
-  // on the counters.
-  if (call->phase != 4 &&
+  // Only `phase == 3` (standalone route+align after a cuBLAS gate) lacks an in-module split-K
+  // gate kernel to zero `counters`; phases 0, 2 and 4 zero `counters` inside the gate kernel
+  // (or via memset in the `m <= 8` 1-kernel / fallback paths), keeping the PDL chain unbroken.
+  if (call->phase == 3 &&
       cudaMemsetAsync(call->counters, 0, kCounters * sizeof(uint32_t), stream) != cudaSuccess) {
     return fail(call->error, sizeof(call->error), "router_overlap_sm100 cannot zero its counters");
   }
