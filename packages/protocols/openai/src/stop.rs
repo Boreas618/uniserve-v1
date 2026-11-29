@@ -6,11 +6,96 @@ use std::collections::BTreeMap;
 
 use evoserve::handler::{Failure, Output, Response, Stop, Usage, http};
 use evoserve::request::Request;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::{failure, refusal};
-use crate::response::{continuing, failed, kept, stream_head};
+use crate::response::{accepted, continuing, failed, immediate_reply, kept, stream_head, wire};
+
+/// Shared HTTP/SSE/stop-criteria dispatch contract implemented by each OpenAI generation
+/// endpoint's persisted request fields ([`crate::chat`] and [`crate::completions`]).
+pub(crate) trait GenerationFields: Sized + DeserializeOwned {
+    /// Request extra-field key holding these serialized fields across steps.
+    const EXTRA: &'static str;
+    /// Whether stop-criteria filtering keeps each choice's original choice index.
+    const PRESERVE_CHOICE: bool;
+
+    /// Whether the client explicitly asked for SSE streaming (`stream: true`).
+    fn stream(&self) -> bool;
+    /// Protocol-side stop criteria parsed from the request body.
+    fn stop(&self) -> &StopCriteria;
+    /// Expected choice count for stop-criteria completion tracking.
+    fn total_choices(&self) -> u32;
+    /// Formats a non-streaming HTTP JSON document from `outputs`.
+    fn completion(&self, outputs: &[Output]) -> http::Response;
+    /// Formats one step's SSE payload body from `outputs`.
+    fn render_sse(&self, outputs: &[Output]) -> Vec<u8>;
+
+    /// Reads these fields from `request`'s persisted [`Self::EXTRA`] entry.
+    fn read(request: &Request) -> Result<Self, Failure> {
+        accepted(request, Self::EXTRA)
+    }
+
+    /// Whether the outbound wire format is SSE chunks rather than a single JSON document.
+    fn is_sse(&self, request: &Request) -> bool {
+        self.stream() || (request.is_streamed() && !self.stop().is_active())
+    }
+}
+
+fn format_http<F: GenerationFields>(
+    fields: &F,
+    request: &Request,
+    outputs: &[Output],
+) -> http::Response {
+    if !fields.is_sse(request) {
+        return fields.completion(outputs);
+    }
+    // A streamed response's head goes out before any output.
+    if outputs.is_empty() {
+        return stream_head();
+    }
+    http::Response::new(200).body(fields.render_sse(outputs))
+}
+
+/// Formats `outputs` for a generation `request` as an HTTP response (head/chunk for SSE, or full
+/// JSON document otherwise).
+pub(crate) fn respond_http<F: GenerationFields>(
+    request: &Request,
+    outputs: &[Output],
+) -> http::Response {
+    let fields = match F::read(request) {
+        Ok(fields) => fields,
+        Err(refused) => return failure(&refused),
+    };
+    format_http(&fields, request, outputs)
+}
+
+/// Dispatches one generation [`evoserve::handler::Handler::respond`] step: immediate
+/// [`Action::Reply`] passthrough, protocol-side stop filtering when active, or standard HTTP/SSE
+/// wire framing.
+pub(crate) fn respond<F: GenerationFields>(request: &Request, outputs: &[Output]) -> Response {
+    if let Some(reply) = immediate_reply(request) {
+        return reply;
+    }
+    let fields = match F::read(request) {
+        Ok(fields) => fields,
+        Err(refused) => return failed(&refused, request.is_streamed() && !outputs.is_empty()),
+    };
+    if fields.stop().is_active() {
+        let is_sse = fields.is_sse(request);
+        return fields.stop().respond(
+            request,
+            outputs,
+            is_sse,
+            fields.total_choices(),
+            F::PRESERVE_CHOICE,
+            |out| fields.completion(out),
+            |out| fields.render_sse(out),
+        );
+    }
+    wire(request, outputs, &format_http(&fields, request, outputs))
+}
 
 /// Stop criteria parsed from an OpenAI chat or completion request body.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

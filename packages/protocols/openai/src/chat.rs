@@ -26,10 +26,10 @@ use serde_json::Value;
 use crate::error::{document, failure, refusal};
 use crate::generate;
 use crate::response::{
-    CompletionUsage, DONE, UNLIKELY_LOGPROB, accepted, event, failed, now_nanos, parse_post_json,
-    response_id, stop_reason, stored, stream_head, wire,
+    CompletionUsage, DONE, UNLIKELY_LOGPROB, accept_http_bytes, build_generate_request, event,
+    now_nanos, parse_post_json, response_id, stop_reason,
 };
-use crate::stop::{StopCriteria, merge_generation_defaults};
+use crate::stop::{self, GenerationFields, StopCriteria, merge_generation_defaults};
 
 /// The chat completion endpoint.
 pub struct ChatCompletions;
@@ -97,34 +97,30 @@ impl Fields {
             stop,
         }
     }
+}
 
-    /// The fields `request` was accepted with.
-    fn read(request: &Request) -> Result<Self, Failure> {
-        accepted(request, FIELDS)
+impl GenerationFields for Fields {
+    const EXTRA: &'static str = FIELDS;
+    const PRESERVE_CHOICE: bool = false;
+
+    fn stream(&self) -> bool {
+        self.stream
     }
 
-    /// Whether the outbound wire format is SSE chunks rather than a single JSON document.
-    fn is_sse(&self, request: &Request) -> bool {
-        self.stream || (request.is_streamed() && !self.stop.is_active())
+    fn stop(&self) -> &StopCriteria {
+        &self.stop
     }
 
-    /// Whether the request declared protocol-side stop criteria.
-    fn has_stop(&self) -> bool {
-        self.stop.is_active()
+    fn total_choices(&self) -> u32 {
+        1
     }
 
-    /// Responds to one step of a request with active stop criteria through the shared stop filter.
-    fn respond_with_stop(&self, request: &Request, outputs: &[Output]) -> Response {
-        let is_sse = self.is_sse(request);
-        self.stop.respond(
-            request,
-            outputs,
-            is_sse,
-            1,
-            false,
-            |out| completion(self, out),
-            |out| render_sse(self, out),
-        )
+    fn completion(&self, outputs: &[Output]) -> http::Response {
+        completion(self, outputs)
+    }
+
+    fn render_sse(&self, outputs: &[Output]) -> Vec<u8> {
+        render_sse(self, outputs)
     }
 }
 
@@ -186,62 +182,23 @@ impl ChatCompletions {
         let fields = Fields::of(&body, id, created, stream, stop);
 
         let generate = generate::chat(&body).map_err(|refused| failure(&refused))?;
-        let request = Request::generate(generate).with_extra(
-            FIELDS,
-            stored(&fields).map_err(|refused| failure(&refused))?,
-        );
-        Ok(if incremental {
-            request.streamed()
-        } else {
-            request
-        })
+        build_generate_request(generate, FIELDS, &fields, incremental)
     }
 
     /// Formats `outputs` for `request` as an HTTP response (head/chunk for streamed, full document
     /// otherwise).
     pub fn respond_http(&self, request: &Request, outputs: &[Output]) -> http::Response {
-        let fields = match Fields::read(request) {
-            Ok(fields) => fields,
-            Err(refused) => return failure(&refused),
-        };
-
-        if !fields.is_sse(request) {
-            return completion(&fields, outputs);
-        }
-
-        // A streamed response's head goes out before any output.
-        if outputs.is_empty() {
-            return stream_head();
-        }
-
-        http::Response::new(200).body(render_sse(&fields, outputs))
+        stop::respond_http::<Fields>(request, outputs)
     }
 }
 
 impl Handler for ChatCompletions {
     fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
-        let Some((consumed, http)) = http::parse_request(bytes)? else {
-            return Ok(None);
-        };
-        let request = match self.accept_http(&http) {
-            Ok(request) => request,
-            Err(response) => Request::reply(response.to_http1_bytes()),
-        };
-        Ok(Some((consumed, request)))
+        accept_http_bytes(bytes, |http| self.accept_http(http))
     }
 
     fn respond(&self, request: &Request, outputs: &[Output]) -> Response {
-        if let Some(evoserve::request::Action::Reply(bytes)) = request.action() {
-            return Response::finished(bytes.clone());
-        }
-        let fields = match Fields::read(request) {
-            Ok(fields) => fields,
-            Err(refused) => return failed(&refused, request.is_streamed() && !outputs.is_empty()),
-        };
-        if fields.has_stop() {
-            return fields.respond_with_stop(request, outputs);
-        }
-        wire(request, outputs, &self.respond_http(request, outputs))
+        stop::respond::<Fields>(request, outputs)
     }
 }
 
