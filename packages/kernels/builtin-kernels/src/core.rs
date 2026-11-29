@@ -513,7 +513,21 @@ impl Kernel<Mxfp8Gemm> for BuiltinMxfp8Gemm {
         let n = total_n / a.groups;
         let k_sf = k / 32;
         let w_scale_rows = a.w_scale.len();
-        let w_scale_block_n = if w_scale_rows == total_n {
+        // Weight scales either as the checkpoint states them (one row per weight row, or per
+        // block of 32), which every call expands and swizzles, or already in cuBLASLt's 128x4
+        // layout one row per weight row (`Mxfp8Gemm::WEIGHT_SCALES`, 1D), which it reads as they
+        // are (`w_scale_block_n == 0`).
+        let arranged = a.groups * n.next_multiple_of(128) * k_sf.next_multiple_of(4);
+        let w_scale_block_n = if a.w_scale.shape().len() == 1 {
+            if w_scale_rows != arranged || a.w_scale.dtype() != DType::U8 {
+                return Err(Error::new(format!(
+                    "mxfp8_gemm arranged 1D w_scale mismatch: got [{w_scale_rows}] ({}), expected \
+                     [{arranged}] (u8)",
+                    a.w_scale.dtype().name()
+                )));
+            }
+            0usize
+        } else if w_scale_rows == total_n {
             1usize
         } else if n.is_multiple_of(32) && w_scale_rows == a.groups * (n / 32) {
             32usize
@@ -574,7 +588,10 @@ impl Kernel<Mxfp8Gemm> for BuiltinMxfp8Gemm {
             DType::U8,
         );
         let mut swizzled_w_scale = Tensor::temporary(
-            &[a.groups * n.next_multiple_of(128) * scale_columns],
+            &[match w_scale_block_n {
+                0 => 1,
+                _ => a.groups * n.next_multiple_of(128) * scale_columns,
+            }],
             DType::U8,
         );
         let mut workspace = Tensor::temporary(&[CUBLAS_WORKSPACE], DType::U8);

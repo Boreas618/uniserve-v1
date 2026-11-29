@@ -996,6 +996,12 @@ pub fn check_arrange(tensor: &str, shape: &[usize], layout: Layout) -> Result<()
             format!("layout `{layout}` requires rows ({rows}) % 32 == 0"),
         ));
     }
+    if let Rows::Expanded { block: 0 } = layout.rows {
+        return Err(Error::weight(
+            tensor,
+            format!("layout `{layout}` states each row zero times"),
+        ));
+    }
     // The tiles arrange the padded matrix.
     let (_, padded_cols) = layout.padding.whole((rows, cols));
     if layout.tiles == Tiles::BlockMajorK && !padded_cols.is_multiple_of(64) {
@@ -1019,7 +1025,7 @@ pub fn arrange(bytes: &[u8], shape: &[usize], element: usize, layout: Layout) ->
     }
     check_arrange("", shape, layout)?;
 
-    let &[ref leading @ .., rows, cols] = shape else {
+    let &[ref leading @ .., stored_rows, cols] = shape else {
         unreachable!("check_arrange verified rank >= 2");
     };
     let matrices = leading.iter().try_fold(1usize, |acc, &dim| {
@@ -1027,7 +1033,7 @@ pub fn arrange(bytes: &[u8], shape: &[usize], element: usize, layout: Layout) ->
             .ok_or_else(|| Error::weight("", "arrange leading extent overflow"))
     })?;
     let expected = matrices
-        .checked_mul(rows)
+        .checked_mul(stored_rows)
         .and_then(|v| v.checked_mul(cols))
         .and_then(|v| v.checked_mul(element))
         .ok_or_else(|| Error::weight("", "arrange byte length overflow"))?;
@@ -1040,6 +1046,24 @@ pub fn arrange(bytes: &[u8], shape: &[usize], element: usize, layout: Layout) ->
             ),
         ));
     }
+
+    // Expanded rows state each stored row `block` times in turn; every later step reads the
+    // expanded matrices as if they were stored so.
+    let (expanded, rows) = match layout.rows {
+        Rows::Expanded { block } => {
+            let block = block as usize;
+            let row_bytes = (cols * element).max(1);
+            let mut out = Vec::with_capacity(bytes.len() * block);
+            for row in bytes.chunks_exact(row_bytes) {
+                for _ in 0..block {
+                    out.extend_from_slice(row);
+                }
+            }
+            (Some(out), stored_rows * block)
+        }
+        _ => (None, stored_rows),
+    };
+    let bytes = expanded.as_deref().unwrap_or(bytes);
 
     let held_shape = layout.extents(shape);
     let held_elems = held_shape.iter().try_fold(1usize, |acc, &dim| {
@@ -1055,7 +1079,7 @@ pub fn arrange(bytes: &[u8], shape: &[usize], element: usize, layout: Layout) ->
 
     // Step 1: compute row destination permutation table for each matrix.
     let dest_rows: Vec<usize> = match layout.rows {
-        Rows::Stored => (0..rows).collect(),
+        Rows::Stored | Rows::Expanded { .. } => (0..rows).collect(),
         Rows::Shuffled { gated } => {
             let half = rows / 2;
             (0..rows)
