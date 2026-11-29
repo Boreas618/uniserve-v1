@@ -265,7 +265,7 @@ __global__ __launch_bounds__(352) void prepare_kernel(const Prepare p, int rows)
                 p.key[row * HD + d] = __float2bfloat16_rn(0.f);
                 p.value[row * HD + d] = __float2bfloat16_rn(0.f);
             }
-        else
+        else if (warp >= 7)
             for (int d = lane; d < ID; d += 32) p.index_query[(row * 4 + warp - 7) * ID + d] = __float2bfloat16_rn(0.f);
         return;
     }
