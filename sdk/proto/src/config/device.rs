@@ -319,21 +319,21 @@ pub struct PeakMemory {
     #[serde(with = "values::bytes")]
     pub cute_dsl: u64,
     /// A CUDA job: nvcc, cicc and ptxas over its translation units, `max_jobs` of them at once.
-    /// The heaviest, trtllm-gen's FMHA launch code with its entry (two units of 1.3 GiB each in
-    /// the CUDA front end), holds 2.8 GiB at its peak on GB200 with CUDA 13.0; the routed MoE
-    /// products hold 1.9 GiB.
+    /// Multi-unit CUTLASS Blackwell packages (such as `fused-layers/qsa`, four translation units
+    /// compiled in parallel under the default `max_jobs = 4`) exceed 4 GiB in the CUDA front end
+    /// on GB200 with CUDA 13; 8 GiB leaves comfortable headroom for four concurrent units.
     #[serde(with = "values::bytes")]
     pub cuda: u64,
 }
 
 impl Default for PeakMemory {
-    /// 8 GiB for Triton, 10 GiB for the CuTe DSL, 4 GiB for CUDA.
+    /// 8 GiB for Triton, 10 GiB for the CuTe DSL, 8 GiB for CUDA.
     fn default() -> Self {
         const GIB: u64 = 1 << 30;
         Self {
             triton: 8 * GIB,
             cute_dsl: 10 * GIB,
-            cuda: 4 * GIB,
+            cuda: 8 * GIB,
         }
     }
 }
