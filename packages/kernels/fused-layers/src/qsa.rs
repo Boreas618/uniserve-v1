@@ -93,6 +93,9 @@ const SELECTION: usize = 2052;
 const HISTOGRAM_COLUMNS: usize = 20480;
 const RADIX_COLUMNS: usize = 262_144;
 
+/// The selection width above which the radix selector ranks its boundary bin exactly.
+const TIE_COLUMNS: usize = 100_000;
+
 /// The module's stages (`evoserve_sparse_layer_stage`, `sparse_layer.h`).
 #[derive(Clone, Copy)]
 enum Stage {
@@ -730,9 +733,16 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
             false => (Tensor::unbound(), Tensor::unbound()),
         };
         // The radix selector's exchange: 16 blocks of a token's row, 4096 bins and two counters
-        // each.
+        // each, and over more than 100 000 groups the tie pass's words: a row's member count,
+        // a word of padding and 2048 members of two words, then an arrival count a row.
         let mut select_scratch = match radix {
-            true => Tensor::temporary(&[rows * 16 * (4096 + 2)], DType::U32),
+            true => {
+                let ties = match columns > TIE_COLUMNS {
+                    true => rows * (2 + 2 * 2048 + 1),
+                    false => 0,
+                };
+                Tensor::temporary(&[rows * 16 * (4096 + 2) + ties], DType::U32)
+            }
             false => Tensor::unbound(),
         };
         let mut chosen = Tensor::temporary(&[rows, SELECTION], DType::I32);

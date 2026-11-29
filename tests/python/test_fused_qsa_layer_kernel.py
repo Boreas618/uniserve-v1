@@ -747,13 +747,14 @@ def reference(step: Step) -> dict:
             position = first + t
             ring_keys[b, position % RING] = raw[b * step.span + t]
             ring_positions[b, position % RING, :3] = position
-    selected = []
+    selected, token_scores = [], []
     for i in range(tokens):
         b, position = i // step.span, int(positions[i])
         visible = (position + 1) // COMPRESS
         group_blocks = step.tables[b].long()
         keys = index_keys[group_blocks].flatten(0, 1)[:visible].float()
         scores = torch.relu(q_index[i] @ keys.T).sum(0)
+        token_scores.append(scores)
         chosen = scores.topk(min(BLOCK_TOPK, visible)).indices
         groups = (
             chosen[:, None] * COMPRESS + torch.arange(COMPRESS, device=x.device)
@@ -855,6 +856,7 @@ def reference(step: Step) -> dict:
         "written_groups": written_groups,
         "ring_keys": ring_keys,
         "ring_positions": ring_positions,
+        "scores": token_scores,
     }
 
 
@@ -1288,8 +1290,11 @@ def run(
         top_indices = torch.empty(
             2, rows, top_width, dtype=torch.int32, device=dev
         )
+        # The radix selector's exchange, and its tie pass's members (as the
+        # package sizes them, `src/qsa.rs`).
+        ties = rows * (2 * 2048 + 3) if columns > 100_000 else 0
         scratch = torch.empty(
-            rows * 16 * (4096 + 2), dtype=torch.int32, device=dev
+            rows * 16 * (4096 + 2) + ties, dtype=torch.int32, device=dev
         )
         chosen = torch.empty(rows, SELECTION, dtype=torch.int32, device=dev)
         splits = splits_of(rows)
@@ -1486,6 +1491,7 @@ def run(
             "hidden": s["moe"]["next"][:tokens],
             "block_output": s["block_out"][:tokens],
             "injection": s["moe"]["injection"][:tokens],
+            "chosen": s["chosen"][:tokens],
         }
         for s in states
     ]
@@ -1671,3 +1677,26 @@ def test_mixed_order_in_one_process(module, ranks, buffer):
             for f in run_case(module, ranks, buffer, *case, seed=seed)
         ]
     assert failures == []
+
+
+def test_selection_ranks_the_boundary_exactly(module, ranks, buffer):
+    """Over more than 100 000 visible groups the 512th group's bin is ranked.
+
+    The radix selector's bin of the 512th best score holds on the order of a
+    thousand groups there for a few hundred slots. Each token's selected groups
+    must be its best 512 by score up to the selector's sub-bin resolution
+    (twelve more key bits, 2^-15 of a score), not the first members of the bin.
+    """
+    step = make_step(1, 600_000, 4, "bf16", seed=5)
+    bound = [bind(step, r) for r in range(WORLD)]
+    outputs = run(module, ranks, buffer, step, bound)
+    expect = reference(step)
+    chosen = outputs[0]["chosen"].to("cuda:0")
+    for token, scores in enumerate(expect["scores"]):
+        groups = chosen[token, : BLOCK_TOPK * COMPRESS : COMPRESS] // COMPRESS
+        picked = scores[groups.long()].sort(descending=True).values
+        best = scores.topk(BLOCK_TOPK).values
+        gap = float(((best - picked) / best.abs().clamp(min=1e-12)).max())
+        assert gap <= 2.0**-14, (
+            f"token {token}: a selected group {gap:.2e} below"
+        )
