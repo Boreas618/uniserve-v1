@@ -43,37 +43,22 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import dataclasses
-import importlib.util
 import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
-import sys as _tp_sys
-import pathlib as _tp_pathlib
-_tp_dir = str(_tp_pathlib.Path(__file__).resolve().parents[2])
-if _tp_dir not in _tp_sys.path:
-    _tp_sys.path.insert(0, _tp_dir)
-import tool_paths as _tool_paths
-
-from typing import Any
 
 HERE = Path(__file__).resolve().parent
 MODEL_DIR = HERE.parent
 VERIF_DIR = MODEL_DIR.parent
 REPO = VERIF_DIR.parents[1]
 
+if str(VERIF_DIR) not in sys.path:
+    sys.path.insert(0, str(VERIF_DIR))
+import tool_paths as _tool_paths  # noqa: E402
 
-def _load_module(name: str, path: Path) -> Any:
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-shared_hazards = _load_module("_shared_rust_hazards", VERIF_DIR / "rust_hazards.py")
+shared_hazards = _tool_paths.load_module("_shared_rust_hazards", VERIF_DIR / "rust_hazards.py")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -633,70 +618,6 @@ def verify_shipped_guards(guards: tuple[VerbatimGuard, ...]) -> None:
             )
 
 
-def compile_core_rlib(
-    src_dir: Path,
-    core_rlib: Path,
-    deps_tuple: tuple[Path, Path, Path, Path],
-) -> subprocess.CompletedProcess[str]:
-    deps, vstd_rlib, builtin_rlib, macros_so = deps_tuple
-    rustc = _tool_paths.find_rustc()
-    return subprocess.run(
-        [
-            rustc,
-            "--edition=2024",
-            "-C",
-            "panic=abort",
-            "--crate-type=rlib",
-            "--crate-name=evoserve_core",
-            "-Awarnings",
-            "-L",
-            f"dependency={deps}",
-            "--extern",
-            f"vstd={vstd_rlib}",
-            "--extern",
-            f"verus_builtin={builtin_rlib}",
-            "--extern",
-            f"verus_builtin_macros={macros_so}",
-            str(src_dir / "lib.rs"),
-            "-o",
-            str(core_rlib),
-        ],
-        capture_output=True,
-        text=True,
-    )
-
-
-def compile_harness_bin(
-    harness_src: Path,
-    harness_bin: Path,
-    core_rlib: Path,
-    deps_tuple: tuple[Path, Path, Path, Path],
-) -> subprocess.CompletedProcess[str]:
-    deps, _, _, _ = deps_tuple
-    rustc = _tool_paths.find_rustc()
-    return subprocess.run(
-        [
-            rustc,
-            "--edition=2024",
-            "-C",
-            "panic=abort",
-            "--crate-type=bin",
-            "-Awarnings",
-            "-L",
-            f"dependency={deps}",
-            "-L",
-            f"dependency={core_rlib.parent}",
-            "--extern",
-            f"evoserve_core={core_rlib}",
-            str(harness_src),
-            "-o",
-            str(harness_bin),
-        ],
-        capture_output=True,
-        text=True,
-    )
-
-
 def run_case(
     hazard: ConvergenceHazard | None,
     base_core_rlib: Path,
@@ -727,7 +648,7 @@ def run_case(
                             )
                         target_file.write_text(cur.replace(mut.old, mut.new, mut.count))
                     core_rlib = tmp_path / "libevoserve_core.rlib"
-                    res_lib = compile_core_rlib(src_dir, core_rlib, deps_tuple)
+                    res_lib = shared_hazards.compile_core_rlib(src_dir, core_rlib, deps_tuple)
                     if res_lib.returncode != 0:
                         return (
                             False,
@@ -746,7 +667,7 @@ def run_case(
         harness_src = tmp_path / "harness.rs"
         harness_src.write_text(harness_code)
         harness_bin = tmp_path / "harness"
-        res_bin = compile_harness_bin(harness_src, harness_bin, core_rlib, deps_tuple)
+        res_bin = shared_hazards.compile_core_bin(harness_src, harness_bin, core_rlib, deps_tuple)
         if res_bin.returncode != 0:
             return (
                 False,
@@ -802,7 +723,7 @@ def main() -> int:
         base_src = base_path / "src"
         shared_hazards.copy_core_subset(("updater",), base_src)
         base_rlib = base_path / "libevoserve_core.rlib"
-        res_base_lib = compile_core_rlib(base_src, base_rlib, deps_tuple)
+        res_base_lib = shared_hazards.compile_core_rlib(base_src, base_rlib, deps_tuple)
         if res_base_lib.returncode != 0:
             print(
                 f"FAIL  rust-baseline convergence: core compile failed:\n{res_base_lib.stderr[-1500:]}",

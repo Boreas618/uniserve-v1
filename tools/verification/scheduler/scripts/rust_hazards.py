@@ -530,8 +530,6 @@ def run_verus_law_case(
     mutated: bool,
     deps_tuple: tuple[Path, Path, Path, Path],
 ) -> tuple[bool, str]:
-    deps, vstd_rlib, builtin_rlib, macros_so = deps_tuple
-    rustc = _tool_paths.find_rustc()
     env = _tool_paths.cargo_env()
     label = f"scheduler {haz.name}"
 
@@ -550,30 +548,7 @@ def run_verus_law_case(
 
         # Confirm the copy compiles cleanly with rustc.
         core_rlib = tmp_path / "libevoserve_core.rlib"
-        res_lib = subprocess.run(
-            [
-                rustc,
-                "--edition=2024",
-                "-C",
-                "panic=abort",
-                "--crate-type=rlib",
-                "--crate-name=evoserve_core",
-                "-Awarnings",
-                "-L",
-                f"dependency={deps}",
-                "--extern",
-                f"vstd={vstd_rlib}",
-                "--extern",
-                f"verus_builtin={builtin_rlib}",
-                "--extern",
-                f"verus_builtin_macros={macros_so}",
-                str(src_dir / "lib.rs"),
-                "-o",
-                str(core_rlib),
-            ],
-            capture_output=True,
-            text=True,
-        )
+        res_lib = shared_hazards.compile_core_rlib(src_dir, core_rlib, deps_tuple)
         if res_lib.returncode != 0:
             return (
                 False,
