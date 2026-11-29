@@ -15,11 +15,11 @@ LEMMA DesignOff ==
   /\ ~EarlyEnd /\ ~ShrinkingLimit /\ ~UnadmittedReplace /\ ~StaleAccess
   /\ ~ForeignRead /\ ~KeptChildReservation /\ ~UnheldEpoch /\ ~BlindPromote
   /\ ~NoAdmission /\ ~UnfencedWriter /\ ~PriorityBlind /\ ~TrialVisible /\ ~BusyHandover
-  /\ ~StatedAdmission /\ ~ForeignMerge /\ ~UnclaimedSession
+  /\ ~StatedAdmission /\ ~ForeignMerge /\ ~UnclaimedSession /\ ~EarlyPublish
   BY Assumptions DEF Design, H, EarlyEnd, ShrinkingLimit, UnadmittedReplace, StaleAccess,
                      ForeignRead, KeptChildReservation, UnheldEpoch, BlindPromote,
                      NoAdmission, UnfencedWriter, PriorityBlind, TrialVisible, BusyHandover,
-                     StatedAdmission, ForeignMerge, UnclaimedSession
+                     StatedAdmission, ForeignMerge, UnclaimedSession, EarlyPublish
 
 LEMMA HeldIffHolds == \A p \in Procs : Held(p) <=> Holds(p)
   BY DesignOff DEF Held, Holds
@@ -703,6 +703,90 @@ LEMMA OutInv ==
     BY <1>2, <1>3, <1>4, <1>5
 
 
+(* The derivations' invariant across a step that keeps the tasks and the   *)
+(* storages.                                                                *)
+LEMMA DeriveKept ==
+  ASSUME DeriveInv, UNCHANGED <<task, sto>>
+  PROVE  DeriveInv'
+  BY DEF DeriveInv
+
+(* The derivations' invariant across a step that keeps every copying        *)
+(* derivation's task fields and in-use state, starts none, keeps every      *)
+(* storage held for a derivation and holds no new one for a derivation.     *)
+LEMMA DeriveFrame ==
+  ASSUME DeriveInv,
+         \A t \in Tasks : task[t].dst = "copying" =>
+            /\ task'[t].dst = "copying" /\ task'[t].dsto = task[t].dsto /\ task'[t].dkey = task[t].dkey
+            /\ task'[t].owner = task[t].owner /\ task'[t].st # "free",
+         \A t \in Tasks : task[t].dst # "copying" => task'[t].dst # "copying",
+         \A s \in Storages : (sto[s].on /\ sto[s].holder = "derive") => sto'[s] = sto[s],
+         \A s \in Storages : (sto'[s].on /\ sto'[s].holder = "derive") => (sto[s].on /\ sto[s].holder = "derive")
+  PROVE  DeriveInv'
+  <1>1. \A t \in Tasks : task'[t].dst = "copying" =>
+          /\ task'[t].dsto \in Storages /\ sto'[task'[t].dsto].on
+          /\ sto'[task'[t].dsto].holder = "derive" /\ sto'[task'[t].dsto].st = "allocating"
+          /\ task'[t].owner \in Procs /\ sto'[task'[t].dsto].dep = Dep(task'[t].owner)
+          /\ task'[t].dkey \in Keys
+          /\ task'[t].st # "free"
+    <2> SUFFICES ASSUME NEW t \in Tasks, task'[t].dst = "copying"
+                 PROVE  /\ task'[t].dsto \in Storages /\ sto'[task'[t].dsto].on
+                        /\ sto'[task'[t].dsto].holder = "derive" /\ sto'[task'[t].dsto].st = "allocating"
+                        /\ task'[t].owner \in Procs /\ sto'[task'[t].dsto].dep = Dep(task'[t].owner)
+                        /\ task'[t].dkey \in Keys
+                        /\ task'[t].st # "free"
+      OBVIOUS
+    <2>1. task[t].dst = "copying"
+      OBVIOUS
+    <2>2. /\ task[t].dsto \in Storages /\ sto[task[t].dsto].on
+          /\ sto[task[t].dsto].holder = "derive" /\ sto[task[t].dsto].st = "allocating"
+          /\ task[t].owner \in Procs /\ sto[task[t].dsto].dep = Dep(task[t].owner)
+          /\ task[t].dkey \in Keys
+      BY <2>1 DEF DeriveInv
+    <2>3. sto'[task[t].dsto] = sto[task[t].dsto]
+      BY <2>2
+    <2> QED
+      BY <2>1, <2>2, <2>3
+  <1>2. \A t, u \in Tasks : (task'[t].dst = "copying" /\ task'[u].dst = "copying" /\ task'[t].dsto = task'[u].dsto)
+                          => t = u
+    BY DEF DeriveInv
+  <1>3. \A s \in Storages : (sto'[s].on /\ sto'[s].holder = "derive") => sto'[s].st = "allocating"
+    BY DEF DeriveInv
+  <1> QED
+    BY <1>1, <1>2, <1>3 DEF DeriveInv
+
+(* A step whose tasks change only in fields other than their derivation's,  *)
+(* none of them back to free, and that keeps the storages.                  *)
+LEMMA DeriveTaskFields ==
+  ASSUME DeriveInv, UNCHANGED sto,
+         \A t \in Tasks : /\ task'[t].dst = task[t].dst /\ task'[t].dsto = task[t].dsto
+                         /\ task'[t].dkey = task[t].dkey /\ task'[t].owner = task[t].owner
+                         /\ (task[t].st # "free" => task'[t].st # "free")
+  PROVE  DeriveInv'
+  <1>1. \A t \in Tasks : task[t].dst = "copying" => task[t].st # "free"
+    BY DEF DeriveInv
+  <1> QED
+    BY <1>1, DeriveFrame
+
+(* A step that keeps the tasks and only frees, adds or changes storages     *)
+(* other than those held for derivations, holding none for one.            *)
+LEMMA DeriveStorages ==
+  ASSUME DeriveInv, UNCHANGED task,
+         \A s \in Storages : (sto[s].on /\ sto[s].holder = "derive") => sto'[s] = sto[s],
+         \A s \in Storages : (sto'[s].on /\ sto'[s].holder = "derive") => (sto[s].on /\ sto[s].holder = "derive")
+  PROVE  DeriveInv'
+  BY DeriveFrame DEF DeriveInv
+
+(* `Settle` keeps every storage held for a derivation: none is retained.    *)
+LEMMA DeriveSettle ==
+  ASSUME DeriveInv, NEW tens, Settle(tens), UNCHANGED task
+  PROVE  DeriveInv'
+  <1>1. \A s \in Storages : (sto[s].on /\ sto[s].holder = "derive") => sto'[s] = sto[s]
+    BY DEF DeriveInv, Settle
+  <1>2. \A s \in Storages : (sto'[s].on /\ sto'[s].holder = "derive") => (sto[s].on /\ sto[s].holder = "derive")
+    BY DEF Settle, NoStorage
+  <1> QED
+    BY <1>1, <1>2, DeriveStorages
+
 LEMMA SessKept ==
   ASSUME SessType, UNCHANGED sess
   PROVE  SessType'
@@ -856,44 +940,52 @@ THEOREM InitInv == Init => IndInv
     BY DEF ReservedLive
   <1>6. QuotaBound
     BY DEF QuotaBound, Fits, HasLimit, Stated
+  <1>7. DeriveInv
+    BY DEF DeriveInv, NoTask, NoStorage
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6 DEF IndInv
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
-(* Safety from IndInv: TypeOK and the invariants of S1 to S4 and S8         *)
-(* (QuotaBound, OneWriter, ReservedLive, TaskEnd, Layout).                  *)
+(* Safety from IndInv: TypeOK and the invariants of S1 to S4, S8 and S9    *)
+(* (QuotaBound, OneWriter, ReservedLive, TaskEnd, Layout, DeriveHidden).    *)
 THEOREM InvSafe == IndInv => TypeOK /\ Safety
   <1> SUFFICES ASSUME IndInv PROVE TypeOK /\ Safety
     OBVIOUS
   <1>1. TypeOK
     <2>1. rs.st \in {"none", "pending", "agreed"}
-      BY DEF IndInv, TypeInv, RsType, RsRec
+      BY DEF IndInv, CoreInv, TypeInv, RsType, RsRec
     <2>2. ts.st \in {"down", "up"}
-      BY DEF IndInv, TypeInv, TsType, TsRec
+      BY DEF IndInv, CoreInv, TypeInv, TsType, TsRec
     <2>3. \A p \in Procs : proc[p].st \in {"idle", "launched", "connected", "closed", "gone"}
-      BY DEF IndInv, TypeInv, ProcType, ProcRec
+      BY DEF IndInv, CoreInv, TypeInv, ProcType, ProcRec
     <2>4. \A p \in Procs : shot[p] \in {"none", "killing", "done", "failed"}
-      BY DEF IndInv, TypeInv, ShotType
+      BY DEF IndInv, CoreInv, TypeInv, ShotType
     <2>5. \A s \in Storages : sto[s].st \in {"none", "allocating", "allocated", "retained"}
-      BY DEF IndInv, TypeInv, StoType, StoRec
+      BY DEF IndInv, CoreInv, TypeInv, StoType, StoRec
     <2>6. \A t \in Tasks : task[t].st \in {"free", "run", "lost", "done", "orphan"}
-      BY DEF IndInv, TypeInv, TaskType, TaskRec
+      BY DEF IndInv, CoreInv, TypeInv, TaskType, TaskRec
+    <2>7. \A t \in Tasks : task[t].dst \in {"none", "copying", "published", "failed"}
+      BY DEF IndInv, CoreInv, TypeInv, TaskType, TaskRec
     <2> QED
-      BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6 DEF TypeOK
+      BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7 DEF TypeOK
   <1>2. QuotaBound /\ ReservedLive
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>3. TaskEnd
-    BY DEF IndInv, TaskInv, TaskEnd
+    BY DEF IndInv, CoreInv, TaskInv, TaskEnd
   <1>4. OneWriter
     <2> SUFFICES ASSUME NEW id \in Ids, Exists(id)
                  PROVE  Cardinality({q \in ten[id].wrote : proc[q].alive}) <= 1
       BY DEF OneWriter
     <2>1. \A q1, q2 \in {q \in ten[id].wrote : proc[q].alive} : q1 = q2
-      BY DEF IndInv, TensorInv, Exists
+      BY DEF IndInv, CoreInv, TensorInv, Exists
     <2> QED
       BY <2>1, AtMostOne
   <1>5. Layout
-    BY DEF IndInv, TensorInv, Layout, WithinStorage, OwnStorage, ExclusiveAlone, StorageHeld, Exists
+    BY DEF IndInv, CoreInv, TensorInv, Layout, WithinStorage, OwnStorage, ExclusiveAlone, StorageHeld, Exists
+  (* A tensor lies in a retained storage; a derivation's storage is still   *)
+  (* allocating.                                                            *)
+  <1>6. DeriveHidden
+    BY DEF IndInv, CoreInv, TensorInv, DeriveInv, DeriveHidden, Exists
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5 DEF Safety
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6 DEF Safety
 =============================================================================

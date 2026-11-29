@@ -409,6 +409,8 @@ pub enum Stats {
     /// The main process's allocators: each device's budget and the bytes each
     /// of its pools has mapped now.
     Memory(Vec<wire::DeviceMemory>),
+    /// Where each of the main process's ranks took its weights from since it started.
+    Weights(Vec<wire::WeightLoad>),
     /// The routing answers of the deployment's schedule the main process
     /// refused since its previous report.
     RoutingRefusals(u64),
@@ -2046,6 +2048,7 @@ fn handle_frame(
         }
         Some(from_engine::Kind::Metrics(metrics)) => {
             stats(Stats::Memory(metrics.memory));
+            stats(Stats::Weights(metrics.weights));
             if metrics.schedule_refusals > 0 {
                 stats(Stats::RoutingRefusals(metrics.schedule_refusals));
             }
@@ -3064,13 +3067,16 @@ mod tests {
         .unwrap();
         drop(link);
 
+        // The metrics' reports (each of its statistics), then the end, which comes last.
         let within = std::time::Duration::from_secs(10);
-        let ended: Vec<bool> = [
-            reported.recv_timeout(within).unwrap(),
-            reported.recv_timeout(within).unwrap(),
-        ]
-        .into();
-        assert_eq!(ended, [false, true]);
+        let mut ended = Vec::new();
+        while ended.last() != Some(&true) {
+            ended.push(reported.recv_timeout(within).unwrap());
+        }
+        assert!(
+            ended.len() > 1,
+            "the metrics reported nothing before the end"
+        );
         assert!(
             reported
                 .recv_timeout(std::time::Duration::from_millis(100))

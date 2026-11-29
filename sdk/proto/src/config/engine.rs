@@ -891,9 +891,10 @@ pub struct EngineArgs {
     /// The number of the deployment's ranks, every worker group's on every host: this process's
     /// ranks and those of its peers, the members of the host group they meet in.
     pub world_size: u32,
-    /// TCP endpoints (`host:port`) of the Storage Servers of the deployment's other hosts holding
-    /// retained weights that this target epoch may derive weights from; empty for an in-place
-    /// update on the same host.
+    /// The TCP endpoints of the Storage Servers of the deployment's other hosts whose epochs
+    /// retain weights this engine may derive from (at a host move, the serving epoch's hosts):
+    /// each rank reads their retained weights and manifests through its own Storage Server
+    /// (`Request::PeerWeights`) and copies from them over the NVLink fabric or NIXL.
     #[serde(default)]
     pub weight_peers: Vec<String>,
 }

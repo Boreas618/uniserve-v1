@@ -495,7 +495,7 @@ fn a_region_is_converted_once_and_reused_by_its_key() {
     let file = checkpoint.identity("weight").unwrap();
     assert_eq!(
         store.keys()[0].to_string(),
-        format!("{file}|f32|row_major|weight[0..8][2, 4]")
+        format!("{file}|f32|row_major|weight|weight[2, 4]{{0+2;0+4}}[2, 4]")
     );
 
     // A window of its rows is another region, and a pin another element type.
@@ -508,6 +508,54 @@ fn a_region_is_converted_once_and_reused_by_its_key() {
         .unwrap();
     assert_eq!(pinned.dtype(), DType::BF16);
     assert_eq!(store.keys().len(), 3);
+}
+
+/// A weight is keyed by the logical indices it holds, not by how a read named them: the rows of
+/// a tensor read as a flat range, as one block, or as a block a row are one weight, and other
+/// rows are another.
+#[test]
+fn reads_of_the_same_rows_are_one_weight() {
+    let directory = tempfile::tempdir().unwrap();
+    let numbers: Vec<f32> = (0..12).map(|index| index as f32).collect();
+    write_checkpoint(
+        directory.path(),
+        &[&stored(DType::BF16, &[("w", vec![3, 4], numbers.clone())])],
+    );
+    let checkpoint = Checkpoint::open(directory.path()).unwrap();
+    let store = CpuWeights::new();
+    let loader = WeightLoader::new(&checkpoint, &store, None);
+
+    // Rows 1 and 2 as elements 4..12.
+    let flat = WeightSource::Region {
+        tensor: "w".to_owned(),
+        start: 4,
+        shape: Shape::from((2, 4)),
+    };
+    // The same rows as one block, and as a block of one row each.
+    let block = |rows: &[(u64, u64)]| WeightSource::Blocks {
+        parts: rows
+            .iter()
+            .map(|(first, count)| {
+                let block = PartBlock {
+                    start: first * 4,
+                    rows: *count,
+                    columns: 4,
+                    row_stride: 4,
+                };
+                ("w".to_owned(), block)
+            })
+            .collect(),
+        shape: Shape::from((2, 4)),
+    };
+    for source in [flat, block(&[(1, 2)]), block(&[(1, 1), (2, 1)])] {
+        assert_eq!(values(&load(&loader, &source, (2, 4))), numbers[4..]);
+    }
+    assert_eq!(store.keys().len(), 1);
+
+    // The same two rows in the other order hold other bytes: another weight.
+    let swapped = load(&loader, &block(&[(2, 1), (1, 1)]), (2, 4));
+    assert_eq!(values(&swapped), [&numbers[8..], &numbers[4..8]].concat());
+    assert_eq!(store.keys().len(), 2);
 }
 
 #[test]
@@ -549,7 +597,10 @@ fn fused_parts_are_joined_in_the_order_the_operator_reads() {
     assert_eq!(weight.dims(), [4, 2]);
     assert_eq!(values(&weight), [up.clone(), gate.clone()].concat());
     let key = store.keys()[0].to_string();
-    assert!(key.contains("|row_major|up+gate[0..8][4, 2]"), "{key}");
+    assert!(
+        key.contains("|row_major|up+gate|up[2, 2]{0+2;0+2}+gate[2, 2]{0+2;0+2}[4, 2]"),
+        "{key}"
+    );
 
     // A rank's block of each part: the second column of both, under a key of its own.
     let block = WeightSource::Parts {
@@ -573,12 +624,10 @@ fn fused_parts_are_joined_in_the_order_the_operator_reads() {
         )
         .unwrap();
     assert_eq!(values(&shard), [21.0, 23.0, 11.0, 13.0]);
-    assert!(
-        store
-            .keys()
-            .iter()
-            .any(|key| key.to_string().ends_with("up+gate[1..5][4, 1]|stride_2"))
-    );
+    assert!(store.keys().iter().any(|key| {
+        key.to_string()
+            .ends_with("up[2, 2]{0+2;1+1}+gate[2, 2]{0+2;1+1}[4, 1]")
+    }));
     assert_eq!(store.keys().len(), 2);
 }
 
@@ -816,7 +865,7 @@ fn a_builder_names_its_constants_by_its_module_path_and_encodes_their_type() {
         // The producer of a module's constants is part of every stored key of one.
         assert!(
             key.to_string()
-                .starts_with(&format!("|{dtype}|row_major|model.rotary_emb.{name}[")),
+                .starts_with(&format!("|{dtype}|row_major|model.rotary_emb.{name}|")),
             "{key}"
         );
         assert!(

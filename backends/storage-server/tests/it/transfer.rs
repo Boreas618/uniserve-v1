@@ -961,8 +961,8 @@ pub(crate) mod device {
     use std::time::{Duration, Instant};
 
     use ::storage::protocol::{
-        Event, Link, LinkEnd, Location, Priority, Region, StorageRecord, TaskFailure, TaskStatus,
-        Throttle,
+        ErrorKind, Event, Link, LinkEnd, Location, Priority, Region, StorageRecord, TaskFailure,
+        TaskStatus, Throttle,
     };
     use ::storage::{Claimant, Sharing};
     use platform::{
@@ -975,6 +975,192 @@ pub(crate) mod device {
         Running, epoch_worker, head, host, key, memfd, publish_whole, scope, tensor,
         transfer_child, worker,
     };
+
+    /// The derivation of `key(9)` at `target`, two rows of `ROW` bytes from read-only `key(1)`
+    /// at `source`, 1 KiB apart there and packed in the derived tensor: its record and its span.
+    fn derivation(
+        source: Location,
+        target: Location,
+    ) -> (::storage::TensorRecord, Vec<::storage::protocol::Span>) {
+        const ROW: u64 = 256;
+        let mut derived = tensor(key(9), "derived", 0, 0, Sharing::Shared);
+        derived.bytes = 2 * ROW;
+        let rows = super::rows_span(
+            (
+                Region::Tensor {
+                    key: key(1),
+                    at: Some(source),
+                },
+                0,
+                1024,
+            ),
+            (
+                Region::Tensor {
+                    key: key(9),
+                    at: Some(target),
+                },
+                0,
+                ROW,
+            ),
+            ROW,
+            2,
+        );
+        (derived, vec![rows])
+    }
+
+    /// The bytes of `key`'s copy at `at`, as `worker` maps it read-only, and its access.
+    pub(crate) fn mapped(
+        worker: &mut ::storage::Client,
+        key: ::storage::Key,
+        at: Location,
+    ) -> (Vec<u8>, Sharing) {
+        let (found, descriptors) = worker
+            .get(vec![key], ::storage::Mode::Read, vec![at])
+            .unwrap();
+        let [tensor] = &found.tensors[..] else {
+            panic!("one copy of {key:?} at {at:?}: {found:?}")
+        };
+        let storage = &found.storages[tensor.storage as usize];
+        let Location::Device { gpu } = storage.location else {
+            panic!("a derived tensor lies in device storage")
+        };
+        let devices: Vec<DeviceId> = (0..DeviceId::count().unwrap()).map(DeviceId).collect();
+        let mapping = PeerMapping::import_retained(
+            device_of(gpu),
+            &descriptors[tensor.storage as usize],
+            usize::try_from(storage.bytes).unwrap(),
+            &devices,
+            Protection::ReadWrite,
+        )
+        .unwrap();
+        let bytes = device_bytes(&mapping);
+        let start = usize::try_from(tensor.offset).unwrap();
+        let end = start + usize::try_from(tensor.bytes).unwrap();
+        (bytes[start..end].to_vec(), tensor.access)
+    }
+
+    /// A worker derives a read-only tensor on one GPU from strided rows of a read-only tensor
+    /// its epoch retains on another (the same GPU on a host with one): the tensor lies in
+    /// storage of its own once every copy landed, holds the rows, and maps read-only like any
+    /// published tensor. The key with a copy there already, and a source the worker's epoch
+    /// does not retain, are refused.
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn a_derived_tensor_holds_its_rows_once_its_copies_landed() {
+        let server = serving(Gpus::Visible);
+        let [first] = gpus::<1>();
+        let last = DeviceId(DeviceId::count().unwrap() - 1);
+        let granularity = DeviceAllocation::granularity(first).unwrap();
+        let contents = pattern(granularity, 3);
+        let mut head = head(&server.socket);
+        let claim = head
+            .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+            .unwrap();
+        let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+        let _source = publish_device_whole(
+            &mut worker,
+            vec![tensor(key(1), "source", 0, 0, Sharing::Shared)],
+            &[(record(first, granularity), &contents)],
+        );
+        let (source, target) = (
+            Location::Device {
+                gpu: first.uuid().unwrap().0,
+            },
+            Location::Device {
+                gpu: last.uuid().unwrap().0,
+            },
+        );
+
+        let (derived, spans) = derivation(source, target);
+        let bytes = worker
+            .derive(target, derived.clone(), spans.clone())
+            .unwrap();
+        assert!(bytes >= derived.bytes, "{bytes}");
+        let (held, access) = mapped(&mut worker, key(9), target);
+        assert_eq!(access, Sharing::Shared);
+        assert_eq!(held, [&contents[..256], &contents[1024..1280]].concat());
+
+        // The key has a copy at the location now.
+        match worker.derive(target, derived.clone(), spans) {
+            Err(::storage::Error::Server {
+                kind: ErrorKind::Invalid,
+                message,
+            }) => {
+                assert!(message.contains("exists"), "{message}")
+            }
+            other => panic!("a second derivation of the key was not refused: {other:?}"),
+        }
+        // A source no epoch retains.
+        let mut elsewhere = derived;
+        elsewhere.key = key(8);
+        let (_, mut unretained) = derivation(source, target);
+        unretained[0].source = Region::Tensor {
+            key: key(7),
+            at: Some(source),
+        };
+        unretained[0].destination = Region::Tensor {
+            key: key(8),
+            at: Some(target),
+        };
+        match worker.derive(target, elsewhere, unretained) {
+            Err(::storage::Error::Server {
+                kind: ErrorKind::Invalid,
+                message,
+            }) => {
+                assert!(message.contains("source"), "{message}")
+            }
+            other => panic!("a derivation from an unretained source was not refused: {other:?}"),
+        }
+    }
+
+    /// A server whose settings name no transfer calibration copies within each of its GPUs:
+    /// a worker derives a tensor on the GPU its source lies on.
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn a_server_without_a_calibration_derives_within_a_gpu() {
+        let settings = ::storage::Settings::default();
+        assert_eq!(settings.server.transfer_calibration, None);
+        let server = Running::with_children(Some(
+            storage_server::Children::of(crate::server::helper(), crate::server::NODE, &settings)
+                .unwrap(),
+        ));
+        let [gpu] = gpus::<1>();
+        let granularity = DeviceAllocation::granularity(gpu).unwrap();
+        let contents = pattern(granularity, 11);
+        let mut head = head(&server.socket);
+        // Its Transfer Server, the allocator of its device storage, connects and lists the GPU's
+        // link to itself.
+        let uuid = gpu.uuid().unwrap().0;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !head.list().unwrap().transfer.is_some_and(|transfer| {
+            transfer.links.iter().any(|listed| {
+                listed.link.source == LinkEnd::Device { gpu: uuid }
+                    && listed.link.destination == LinkEnd::Device { gpu: uuid }
+            })
+        }) {
+            assert!(
+                Instant::now() < deadline,
+                "no Transfer Server listed {gpu}'s link to itself"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let claim = head
+            .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+            .unwrap();
+        let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+        let _source = publish_device_whole(
+            &mut worker,
+            vec![tensor(key(1), "source", 0, 0, Sharing::Shared)],
+            &[(record(gpu, granularity), &contents)],
+        );
+        let here = Location::Device {
+            gpu: gpu.uuid().unwrap().0,
+        };
+        let (derived, spans) = derivation(here, here);
+        worker.derive(here, derived, spans).unwrap();
+        let (held, _) = mapped(&mut worker, key(9), here);
+        assert_eq!(held, [&contents[..256], &contents[1024..1280]].concat());
+    }
 
     /// The first `N` GPUs the driver shows, which the case states it requires.
     pub(crate) fn gpus<const N: usize>() -> [DeviceId; N] {

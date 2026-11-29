@@ -177,9 +177,18 @@ mod tests {
         );
         assert!(value["engine_config"].is_object());
 
-        // The engine reads back what the writer wrote.
+        // The engine reads back what the writer wrote, and an older launch without `weight_peers`
+        // defaults to none.
         let read: EngineArgs = serde_json::from_str(&text).expect("the launch reads back");
         assert_eq!(read, launch());
+        let mut without_peers = value.clone();
+        without_peers
+            .as_object_mut()
+            .expect("an object")
+            .remove("weight_peers");
+        let defaulted: EngineArgs =
+            serde_json::from_value(without_peers).expect("weight_peers defaults to empty");
+        assert_eq!(defaulted, launch());
 
         // A key this build does not know is refused.
         let mut extra = value;
