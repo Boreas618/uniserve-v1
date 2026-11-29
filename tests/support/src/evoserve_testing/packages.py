@@ -130,6 +130,16 @@ def package_dir(repository: Path, name: str) -> Path:
     raise FileNotFoundError(f"package {name!r} not found under {repository}")
 
 
+def path_dependencies(repository: Path, *names: str) -> dict[str, Any]:
+    """The ``[dependencies]`` of a deployment package pointing at the
+    interface crate (``evoserve``) and every workspace package in `names`.
+    """  # noqa: D205
+    return {
+        name: {"path": str(package_dir(repository, name))}
+        for name in ("evoserve", *names)
+    }
+
+
 def minimax_h3(repository: Path) -> dict[str, Any]:
     """What a deployment of MiniMax-H3 is composed of, as :func:`write` and
     ``Deployments.serve`` take it: the interface crate and the tree's
@@ -139,10 +149,7 @@ def minimax_h3(repository: Path) -> dict[str, Any]:
     resolve offline at the versions the tree builds with.
     """  # noqa: D205
     return {
-        "dependencies": {
-            "minimax-h3": {"path": str(package_dir(repository, "minimax-h3"))},
-            "evoserve": {"path": str(package_dir(repository, "evoserve"))},
-        },
+        "dependencies": path_dependencies(repository, "minimax-h3"),
         "main": MINIMAX_H3_MAIN,
         "lock": repository / LOCK,
     }

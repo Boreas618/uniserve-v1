@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::device::{
     CompileConfig, CudaGraphConfig, DEFAULT_REPORT_PERIOD, DeviceConfig, DeviceKind, GraphOptions,
-    MoeConfig, Package, ShadowBounds, WorkerConfig, positive,
+    MoeConfig, Package, ShadowBounds, WorkerConfig,
 };
 use super::media::{MediaConfig, VideoConfig};
 use super::serving::{
@@ -16,7 +16,7 @@ use super::serving::{
     DEFAULT_PREFETCH_TIMEOUT_BASE, DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN, KvCacheConfig,
     KvEventsConfig, LoadConfig, ProfilingConfig, SpeculativeConfig,
 };
-use super::values;
+use super::values::{self, positive};
 use super::worker_group::{WorkerGroupConfig, WorkerGroupRole};
 use crate::request::wire::Predecessor;
 use crate::request::{PrefixCacheDtype, StandbyStorage};

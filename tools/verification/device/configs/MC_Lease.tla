@@ -8,6 +8,7 @@ MCStreams == {s1, s2}
 MCRanks == {r1}
 MCRanges == {d1}
 MCDirect == {d1}
+MCEntryStream == <<>>
 
 Sym == Permutations(MCStreams)
 =============================================================================

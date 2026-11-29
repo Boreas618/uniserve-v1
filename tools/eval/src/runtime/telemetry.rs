@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
+use service::lock;
 
 /// The rows of `sql` over the store at `socket`, within `within`.
 ///
@@ -218,14 +219,6 @@ pub async fn buckets(socket: &Path, from_ns: i64, within: Duration) -> Result<Ve
          WHERE histogram IS NULL AND CAST(time AS BIGINT) >= {from_ns} ORDER BY time, name"
     );
     read(socket, &sql, within).await
-}
-
-#[expect(
-    clippy::expect_used,
-    reason = "a poisoned lock means a panic elsewhere, which ends the run"
-)]
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().expect("the telemetry's lock")
 }
 
 /// One GPU's reading.

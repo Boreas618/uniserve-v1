@@ -49,7 +49,7 @@ pub struct ValidationError(String);
 
 impl ValidationError {
     /// Constructs a validation error from contextual text.
-    fn message(message: impl Into<String>) -> Self {
+    pub(super) fn message(message: impl Into<String>) -> Self {
         Self(message.into())
     }
 

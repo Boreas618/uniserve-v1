@@ -282,3 +282,79 @@ pub fn inherit<'a>(command: &mut Command, descriptors: impl IntoIterator<Item = 
         });
     }
 }
+
+/// Marks an inherited descriptor close-on-exec and takes ownership of it as an [`OwnedFd`].
+///
+/// This is the child-process counterpart to [`inherit`]: marking the descriptor `FD_CLOEXEC`
+/// ensures no further subprocess started by this process inherits it unintentionally.
+///
+/// # Errors
+///
+/// Returns `InvalidInput` when `descriptor` is negative, or the OS error if `fcntl` fails
+/// (for example `EBADF` when the descriptor is not open).
+pub fn take_inherited_fd(descriptor: RawFd) -> io::Result<OwnedFd> {
+    if descriptor < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("inherited descriptor {descriptor} is negative"),
+        ));
+    }
+    // SAFETY: `fcntl(F_SETFD, FD_CLOEXEC)` only inspects the integer fd table entry and fails
+    // with EBADF if the descriptor is not open.
+    if unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the supervisor passed ownership of this open descriptor to the child process.
+    Ok(unsafe { OwnedFd::from_raw_fd(descriptor) })
+}
+
+/// Spawns a background watcher thread that terminates this process immediately once `lifeline`
+/// reaches EOF (when its supervising parent closes the write end or exits).
+///
+/// # Errors
+///
+/// Fails when the background watcher thread cannot be spawned.
+pub fn follow_lifeline(lifeline: OwnedFd) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("lifeline".to_owned())
+        .spawn(move || {
+            let fd = lifeline.as_raw_fd();
+            let mut byte = [0_u8; 1];
+            loop {
+                // SAFETY: reads one byte from the owned lifeline pipe descriptor into a stack
+                // buffer.
+                let read = unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) };
+                if read == 0 {
+                    // SAFETY: terminates immediately when the supervisor is gone, matching
+                    // signal termination.
+                    unsafe { libc::_exit(1) };
+                }
+                if read < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    return;
+                }
+            }
+        })
+        .map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn take_inherited_fd_rejects_negative_and_sets_cloexec() {
+        let err = take_inherited_fd(-1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let mut ends = [0; 2];
+        // SAFETY: `pipe` writes two new descriptors into `ends`.
+        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+        // SAFETY: `pipe` returned an open descriptor; `ends[1]` is owned and closed below.
+        let _writer = unsafe { OwnedFd::from_raw_fd(ends[1]) };
+        let reader = take_inherited_fd(ends[0]).expect("valid pipe fd");
+        // SAFETY: `fcntl(F_GETFD)` reads flags on the live owned descriptor.
+        let flags = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(flags, -1);
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+    }
+}

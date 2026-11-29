@@ -639,6 +639,10 @@ pub(crate) fn load_with_format(
     let entered = ops::packages::enter(Arc::clone(&kernels) as Arc<dyn ops::Packages>);
     let checkpoint = lend_checkpoint(&mut registry, architecture)?;
     let model = registry.call::<_, u64>(MODEL, architecture, OPEN, &(checkpoint, mesh));
+    let finalized = match &model {
+        Ok(_) => lock(&tensor_host).finalize_open(),
+        Err(_) => Ok(()),
+    };
     drop(entered);
     drop(_fallback_guard);
     let open_keys: crate::modules::kernels::Keys = fallback_ctx
@@ -654,6 +658,7 @@ pub(crate) fn load_with_format(
     // Every tensor created during `open` is published read-only from here on.
     registry.downgrade_owned(Objects::TENSOR_INTERFACE);
 
+    finalized.map_err(refused)?;
     let model = model.map_err(refused)?;
     #[derive(Debug)]
     enum BackingKind {

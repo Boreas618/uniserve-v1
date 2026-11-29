@@ -705,6 +705,77 @@ class Composer:
         self.phase[q] = "done"
         self.step(f"{label} (abort)", ("Abort", q), None)
 
+    def window_count(self):
+        """Number of recorded state transitions."""
+        return len(self.steps) - 1
+
+    def step_at(self, index):
+        """Recorded `(label, action, state)` tuple at `index`."""
+        return self.steps[index]
+
+    def step_label(self, index):
+        """Log label for the step at `index`."""
+        return self.steps[index][0]
+
+    def write_steps(self, path):
+        """Writes each step index, label, and action to `path`."""
+        with path.open("w") as written:
+            for index, (label, action, _) in enumerate(self.steps):
+                written.write(f"{index} {label} -> {action_text(action) if index else ''}\n")
+
+    def action_counts(self, real_transitions):
+        """Counts actions across the `real_transitions` observed transitions."""
+        return collections.Counter(
+            action[0] if action else "other"
+            for _, action, _ in self.steps[1:real_transitions + 1]
+        )
+
+    def stale_directory_states(self, count):
+        """Counts states among the first `count` where any node's directory lags its pages."""
+        stale = 0
+        for _, _, state in self.steps[:count]:
+            for node in {f.split("/")[0] for f in state["fkey"]} | set(state["dir"]):
+                entries = {
+                    Rec(tier="device", k=k, at=f)
+                    for f, k in state["fkey"].items()
+                    if f.startswith(node + "/")
+                }
+                entries |= {
+                    Rec(tier="host", k=k, at=h)
+                    for h, k in state["hkey"].items()
+                    if h.startswith(node + "/")
+                }
+                if state["dir"].get(node, frozenset()) != entries:
+                    stale += 1
+                    break
+        return stale
+
+    def forge_push(self):
+        """Appends a transition made by hand that the model forbids: the run's first push, its
+        destination written with another request's content. Returns its window."""
+        found = next(
+            (
+                (index, action)
+                for index, (_, action, _) in enumerate(self.steps)
+                if action and action[0] == "FinishPush"
+            ),
+            None,
+        )
+        if found is None:
+            raise SystemExit("FAIL  the run has no push to forge")
+        index, action = found
+        q, item = action[1], action[2]
+        before = self.steps[index - 2]          # the state before the push's span
+        span_label, span_action, spanned = self.steps[index - 1]
+        wrong = dict(spanned)
+        wrong["content"] = dict(spanned["content"])
+        frame = spanned["df"][q][item]
+        other = next(name for name in self.requests if name != q)
+        wrong["content"][frame] = content(s=SEED, q=other, u=TAIL)
+        self.steps.append((before[0] + " (copy)", before[1], before[2]))
+        self.steps.append((span_label + " (forged)", span_action, wrong))
+        return len(self.steps) - 2
+
 
 # ---------------------------------------------------------------------------
 # The check.
@@ -867,8 +938,9 @@ def write_check(out, composer, constants, windows):
         # they write).
         witnesses = set()
         for index in indices:
+            _, _, step_state = composer.step_at(index)
             for part in ("pf", "df"):
-                for assigned in composer.steps[index][2][part].values():
+                for assigned in step_state[part].values():
                     if assigned:
                         filler = next(iter(assigned.values()))
                         witnesses.add(tla({i: assigned.get(i, filler) for i in constants["Items"]}))
@@ -876,7 +948,7 @@ def write_check(out, composer, constants, windows):
         # through a hit. Any other request's reservation may pin any of its held items.
         pinned = {}
         for index in batch:
-            _, action, after = composer.steps[index + 1]
+            _, action, after = composer.step_at(index + 1)
             if action and action[0] == "Reserve":
                 q = action[1]
                 pinned[q] = frozenset(i for i, way in after["via"].get(q, {}).items() if way == "hit")
@@ -887,7 +959,8 @@ def write_check(out, composer, constants, windows):
         lines += constant_lines
         lines += ["", "VARIABLE w", ""]
         for index in indices:
-            lines.append(f"S{index} == {tla(Rec(**full_state(composer.steps[index][2], composer, constants)))}")
+            _, _, step_state = composer.step_at(index)
+            lines.append(f"S{index} == {tla(Rec(**full_state(step_state, composer, constants)))}")
         lines.append("(* The run's states, by their number.                                   *)")
         lines.append("States == " + " @@ ".join(f"({index} :> S{index})" for index in indices))
         lines.append(f"Windows == {tla(frozenset(batch))}")
@@ -901,7 +974,7 @@ def write_check(out, composer, constants, windows):
         lines.append("Step(i) ==")
         for index in batch:
             # Window i goes from state i to state i + 1, by the step that made the latter.
-            _, action, _ = composer.steps[index + 1]
+            _, action, _ = composer.step_at(index + 1)
             lines.append(f"    IF i = {index} THEN {action_text(action)} ELSE")
         lines.append("    FALSE")
         lines.append("(* A step that reaches its window's next state is printed: the windows    *)")
@@ -939,27 +1012,6 @@ def run_tlc(directory, workers):
     return log.read_text()
 
 
-def forge(composer):
-    """Appends a transition made by hand that the model forbids: the run's first push, its
-    destination written with another request's content. Returns its window."""
-    for index, (label, action, state) in enumerate(composer.steps):
-        if action and action[0] == "FinishPush":
-            break
-    else:
-        raise SystemExit("FAIL  the run has no push to forge")
-    q, item = action[1], action[2]
-    before = composer.steps[index - 2]          # the state before the push's span
-    span_label, span_action, spanned = composer.steps[index - 1]
-    wrong = dict(spanned)
-    wrong["content"] = dict(spanned["content"])
-    frame = spanned["df"][q][item]
-    other = next(name for name in composer.requests if name != q)
-    wrong["content"][frame] = content(s=SEED, q=other, u=TAIL)
-    composer.steps.append((before[0] + " (copy)", before[1], before[2]))
-    composer.steps.append((span_label + " (forged)", span_action, wrong))
-    return len(composer.steps) - 2
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("out")
@@ -992,14 +1044,12 @@ def main():
         composer.advance(host, line)
 
     constants = constants_of(composer, roles)
-    windows = list(range(len(composer.steps) - 1))
+    windows = list(range(composer.window_count()))
     forged = None
     if args.forge:
-        forged = forge(composer)
+        forged = composer.forge_push()
         windows.append(forged)
-    with (out / "steps.txt").open("w") as written:
-        for index, (label, action, _) in enumerate(composer.steps):
-            written.write(f"{index} {label} -> {action_text(action) if index else ''}\n")
+    composer.write_steps(out / "steps.txt")
     batches = write_check(out, composer, constants, windows)
     # The batches' TLC runs, a few side by side, the workers shared among them: a batch's
     # windows are independent initial states, which TLC's workers take in parallel.
@@ -1010,22 +1060,12 @@ def main():
     reached = {int(match) for match in re.findall(r'<<"reached", (\d+)>>', output)}
     errors = [line for line in output.splitlines() if line.startswith("Error:")]
     missing = [index for index in windows if index not in reached and index != forged]
-    actions = collections.Counter(action[0] if action else "other" for _, action, _ in composer.steps[1:])
-    if forged is not None:
-        # The forged window's two states are not the run's.
-        actions.subtract(action[0] if action else "other" for _, action, _ in composer.steps[forged:])
-    counted = ", ".join(f"{count} {name}" for name, count in sorted(actions.items()) if count)
     real = len(windows) - (forged is not None)
+    actions = composer.action_counts(real)
+    counted = ", ".join(f"{count} {name}" for name, count in sorted(actions.items()) if count)
     summary = f"{len(requests)} requests, {real} transitions ({counted})"
     # How stale the directory ran: the states in which some node's entries differ from its pages.
-    stale = 0
-    for _, _, state in composer.steps[:real + 1]:
-        for node in {f.split("/")[0] for f in state["fkey"]} | set(state["dir"]):
-            entries = {Rec(tier="device", k=k, at=f) for f, k in state["fkey"].items() if f.startswith(node + "/")}
-            entries |= {Rec(tier="host", k=k, at=h) for h, k in state["hkey"].items() if h.startswith(node + "/")}
-            if state["dir"].get(node, frozenset()) != entries:
-                stale += 1
-                break
+    stale = composer.stale_directory_states(real + 1)
     summary += f"; the directory differs from its nodes' pages in {stale} of {real + 1} states"
     if forged is not None:
         if forged in reached:
@@ -1034,7 +1074,7 @@ def main():
         summary += "; the forged transition (a push that wrote another request's content) is reported"
     if missing or errors:
         first = missing[0] if missing else None
-        detail = composer.steps[first + 1][0] if first is not None else errors[0]
+        detail = composer.step_label(first + 1) if first is not None else errors[0]
         differs = sorted(set(re.findall(rf'<<"differs", {first}, ([^>]*)>>', output)))
         (out / "failure.txt").write_text(f"transition {first} -> {first + 1 if first is not None else ''}: {detail}\n"
                                          + "".join(f"a step of it differs from the next state in {d}\n" for d in differs)

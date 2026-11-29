@@ -43,7 +43,7 @@ from typing import Any
 
 import httpx
 import pytest
-from evoserve_testing import admin, chat
+from evoserve_testing import admin, chat, packages
 from evoserve_testing.assets import CHECKPOINTS
 from evoserve_testing.deployments import Deployments
 
@@ -118,16 +118,6 @@ LOOP_TOKENS = 48
 LOOP_TOP = 5
 
 
-def dependencies(repository: Path) -> dict[str, Any]:
-    """The ``[dependencies]`` of a deployment of the interface crate and the
-    Qwen3 package.
-    """  # noqa: D205
-    return {
-        "evoserve": {"path": str(repository / "sdk" / "evoserve")},
-        "qwen3": {"path": str(repository / "packages" / "models" / "qwen3")},
-    }
-
-
 def scored(base_url: str, prompt: str) -> str:
     """The response to `prompt`, greedy, with the logprobs of every generated
     and every prompt position, as the server sent it.
@@ -179,7 +169,7 @@ def test_the_package_computes_the_built_in_package_s_logits(
     with deployments.serve(
         OPTIONS,
         name="package",
-        dependencies=dependencies(repository),
+        dependencies=packages.path_dependencies(repository, "qwen3"),
         main=MAIN,
     ) as server:
         package = [scored(server.base_url, prompt) for prompt in PROMPTS]
@@ -267,7 +257,7 @@ def test_a_package_is_replaced_at_a_step_boundary_under_load(
     with deployments.serve(
         {**OPTIONS, **UPDATES},
         name="replaced",
-        dependencies=dependencies(repository),
+        dependencies=packages.path_dependencies(repository, "qwen3"),
         main=MAIN,
     ) as server:
         traffic = Traffic(server.base_url)

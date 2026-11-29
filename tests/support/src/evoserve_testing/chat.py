@@ -102,6 +102,21 @@ def ranked_tokens(response: dict[str, Any]) -> list[tuple[str, set[str]]]:
     ]
 
 
+def ranked_prompt_tokens(
+    response: dict[str, Any],
+) -> list[tuple[str, set[str]]]:
+    """Each scored prompt position's most likely token with the tokens
+    ranked beside it.
+    """  # noqa: D205
+    ranked = []
+    for position in response["prompt_logprobs"]:
+        if not position:
+            continue
+        likeliest = max(position, key=position.__getitem__)
+        ranked.append((likeliest, set(position)))
+    return ranked
+
+
 def assert_logprobs_close(
     expected: Sequence[tuple[str, set[str]]],
     actual: Sequence[tuple[str, set[str]]],

@@ -13,10 +13,28 @@
 //! A list is a TOML array (`[1024, 10240]`), in a file and in a `--set` value
 //! alike; it has no other form.
 
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use serde::de;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// A positive count of a `u32` option's default; a zero count fails the constant's evaluation, so
+/// the build refuses it.
+pub(super) const fn nonzero(count: u32) -> NonZeroU32 {
+    match NonZeroU32::new(count) {
+        Some(count) => count,
+        None => panic!("the default of a positive option is zero"),
+    }
+}
+
+/// A positive count, for the defaults of non-zero options.
+pub const fn positive(count: usize) -> NonZeroUsize {
+    match NonZeroUsize::new(count) {
+        Some(count) => count,
+        None => NonZeroUsize::MIN,
+    }
+}
 
 /// Parses a duration: whole seconds or a value with units.
 pub fn parse_duration(text: &str) -> Result<Duration, String> {

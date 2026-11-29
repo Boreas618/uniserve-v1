@@ -11,16 +11,12 @@ use serde::de::DeserializeOwned;
 use wasmtime::Store;
 
 use crate::instance::{
-    Budget, Entry, Module, Origin, Span, StoreState, arm_budget, classify_trap, exchange,
-    instantiate_and_run_main, new_store, observe, respond, shared_linker,
+    Budget, Entry, KERNEL, Module, Origin, Span, StoreState, arm_budget, classify_trap, exchange,
+    new_store, observe, respond, shared_linker,
 };
 use crate::mount_table::MountTable;
 use crate::objects::Objects;
 use crate::{Error, Result};
-
-/// The interface of kernels, whose faults the registry takes down itself: a kernel runs inside
-/// another registration's call or the base's, neither of which can attribute its fault.
-pub(crate) const KERNEL: &str = "Kernel";
 
 /// The unified package registry of one host thread: `evoserve-builtins` layered underneath an
 /// optional deployment module in a single wasmtime `Store`.
@@ -88,11 +84,11 @@ impl Registry {
         let mut store = new_store(objects, budget)?;
 
         if let Some(builtins) = builtins {
-            instantiate_and_run_main(&mut store, linker, builtins, Origin::Builtin, budget)?;
+            builtins.run_main(&mut store, linker, Origin::Builtin, budget)?;
         }
         let builtins_registered = std::mem::take(&mut store.data_mut().registered);
         if let Some(deployment) = deployment {
-            instantiate_and_run_main(&mut store, linker, deployment, Origin::Deployment, budget)?;
+            deployment.run_main(&mut store, linker, Origin::Deployment, budget)?;
         }
         store.data_mut().table.seal();
         let deployment_registered = std::mem::take(&mut store.data_mut().registered);
@@ -388,13 +384,7 @@ impl Registry {
         let previous = self.store.data().deployment_exports.clone();
         let table = std::mem::replace(&mut self.store.data_mut().table, CoreRegistry::new());
         self.store.data_mut().registered.clear();
-        let loaded = instantiate_and_run_main(
-            &mut self.store,
-            linker,
-            &module,
-            Origin::Deployment,
-            self.budget,
-        );
+        let loaded = module.run_main(&mut self.store, linker, Origin::Deployment, self.budget);
         let state = self.store.data_mut();
         state.table = table;
         let registered = std::mem::take(&mut state.registered);

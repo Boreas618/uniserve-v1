@@ -10,7 +10,7 @@ use std::os::fd::AsRawFd as _;
 use std::ptr;
 
 use crate::limits::CALL_DEADLINE;
-use crate::probe::readable;
+use crate::types::readable;
 use crate::{Error, Result};
 
 /// The deadline, in milliseconds, of every shim call that reads media but states none of its
