@@ -197,6 +197,14 @@ pub fn symmetric(name: &str, reservation: Reservation) -> Result<Option<Symmetri
     }
 }
 
+/// The ranks of the current axis's heap of symmetric buffers, without reserving any: `None` where
+/// no context is installed or its communicator has no heap, as [`symmetric`] answers.
+pub fn symmetric_ranks() -> Option<u64> {
+    let context = context::installed()?;
+    let heap = context.state().symmetric.clone()?;
+    Some(heap.ranks() as u64)
+}
+
 /// Issues `launch`, a kernel that meets the other ranks of the current axis on the device, as
 /// the axis's collectives are issued: under a launching context after the group's members on
 /// the host meet (outside a capture), the stream then waited for unless it is being captured,

@@ -1,5 +1,6 @@
 //! The model: open, declare, next, forward.
 
+use evoserve::compute::collective;
 use evoserve::context;
 use layers::nn::{
     Embedding, ExpertShape, FUSED_SPAN, FUSED_STEP_TOKENS, GatedDeltaMoeLayer, GatedDeltaNet, Head,
@@ -414,14 +415,17 @@ impl Qwen4Exp {
         &self.rotary
     }
 
-    /// Whether the step of `tokens` tokens is one the layers' fused operators serve: a stride of
-    /// at most [`FUSED_SPAN`] tokens a request (a decode, a verification), at most
-    /// [`FUSED_STEP_TOKENS`] tokens, read from the span the base lends the gated delta state's
-    /// field. A packed step (a prompt, chunked or not) has no span and takes the modules.
+    /// Whether the step of `tokens` tokens is one the layers' fused operators serve: a forward
+    /// whose tensor axis has symmetric buffers over its four ranks, which the operators reduce
+    /// through, and a stride of at most [`FUSED_SPAN`] tokens a request (a decode, a
+    /// verification) of at most [`FUSED_STEP_TOKENS`] tokens, read from the span the base lends
+    /// the gated delta state's field. A packed step (a prompt, chunked or not), and a forward
+    /// that meets no other rank, take the modules.
     fn fused_step(&self, state: &mut Qwen4ExpState, tokens: usize) -> Result<bool> {
         if !self.layers.iter().any(DecoderLayer::is_fused)
             || self.config.layers_of(LayerType::LinearAttention) == 0
             || tokens > FUSED_STEP_TOKENS
+            || collective::symmetric_ranks(Axis::Tensor)? != Some(4)
         {
             return Ok(false);
         }

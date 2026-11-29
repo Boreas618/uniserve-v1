@@ -1647,6 +1647,18 @@ impl TensorHost {
         issued.map_err(|error| format!("a collective launch along {axis:?}: {error}"))
     }
 
+    /// The ranks the symmetric buffers of axis `axis` span (`collective::symmetric_ranks`),
+    /// reserving none; `None` when the axis's communicator has no heap of symmetric buffers.
+    fn symmetric_ranks(&self, axis: u32) -> Result<Option<u64>, String> {
+        let axis = axis_of(axis)?;
+        let mut ranks = None;
+        self.along(axis, || {
+            ranks = ops::collective::symmetric_ranks();
+            Ok(())
+        })?;
+        Ok(ranks)
+    }
+
     /// The symmetric buffer `name` of axis `axis` (`collective::symmetric`), reserved with
     /// `bytes` of every rank's memory filled as `fill` states and `local_bytes` of the rank's own
     /// ([`ops::collective::symmetric`]): its unicast and multicast ranges, every rank's memory
@@ -2354,6 +2366,10 @@ impl InterfaceBackend for DeviceBackend {
             13 => {
                 let (started,): (u32,) = evoserve::abi::decode(input)?;
                 reply(host.finish(started))
+            }
+            14 => {
+                let (axis,): (u32,) = evoserve::abi::decode(input)?;
+                reply(host.symmetric_ranks(axis))
             }
             other => Err(evoserve::interface::unknown(self.interface(), other)),
         }

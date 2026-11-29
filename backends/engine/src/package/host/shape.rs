@@ -1250,6 +1250,8 @@ impl InterfaceBackend for ShapeDeviceBackend {
             }
             // A meta forward starts nothing, so it finishes nothing.
             13 => ok_reply(&()),
+            // It meets no other rank, so no axis has symmetric buffers.
+            14 => ok_reply(&Option::<u64>::None),
             other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }
