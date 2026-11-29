@@ -158,7 +158,7 @@ impl Communicator {
         let status =
             unsafe { (api.comm_init_rank_config)(&mut raw, size, id.raw(), rank, &mut config) };
         let nccl_init_ms = nccl_began.elapsed().as_millis() as u64;
-        if let Err(error) = api.check(status, "ncclCommInitRankConfig") {
+        if let Err(error) = api.check_comm(status, "ncclCommInitRankConfig", raw) {
             if !raw.is_null() {
                 // SAFETY: a partially initialized communicator is owned here.
                 let _ = unsafe { (api.comm_abort)(raw) };
@@ -258,7 +258,7 @@ impl Communicator {
                 stream.handle(),
             )
         };
-        api.check(status, "ncclAllReduce")
+        api.check_comm(status, "ncclAllReduce", self.raw)
     }
 
     /// The multicast memory this communicator lends the kernels that meet its ranks through
@@ -300,7 +300,7 @@ impl Communicator {
                 stream.handle(),
             )
         };
-        api.check(status, "ncclAllGather")
+        api.check_comm(status, "ncclAllGather", self.raw)
     }
 
     /// Sends block `j` (`count` elements) of `send` to rank `j` and receives
@@ -337,7 +337,7 @@ impl Communicator {
                 stream.handle(),
             )
         };
-        api.check(status, "ncclAlltoAll")
+        api.check_comm(status, "ncclAlltoAll", self.raw)
     }
 
     /// Copies `count` elements of `root`'s `send` into every rank's `recv`.
@@ -377,7 +377,7 @@ impl Communicator {
                 stream.handle(),
             )
         };
-        api.check(status, "ncclBroadcast")
+        api.check_comm(status, "ncclBroadcast", self.raw)
     }
 
     /// Sends `count` elements to `peer`, which posts a matching
@@ -413,7 +413,7 @@ impl Communicator {
                 stream.handle(),
             )
         };
-        api.check(status, "ncclSend")
+        api.check_comm(status, "ncclSend", self.raw)
     }
 
     /// Receives `count` elements from `peer`.
@@ -448,7 +448,7 @@ impl Communicator {
                 stream.handle(),
             )
         };
-        api.check(status, "ncclRecv")
+        api.check_comm(status, "ncclRecv", self.raw)
     }
 
     /// Fails unless `stream` belongs to this communicator's device.
@@ -510,7 +510,7 @@ impl Communicator {
         // this rank does not join) and reads no config because none is given.
         let status =
             unsafe { (api.comm_split)(self.raw, color, key, &mut raw, std::ptr::null_mut()) };
-        api.check(status, "ncclCommSplit")?;
+        api.check_comm(status, "ncclCommSplit", self.raw)?;
         if raw.is_null() {
             return Ok(None);
         }
@@ -541,7 +541,11 @@ impl Communicator {
         let _guard = self.context.enter()?;
 
         // SAFETY: the communicator is owned and destroyed once.
-        api.check(unsafe { (api.comm_destroy)(self.raw) }, "ncclCommDestroy")
+        api.check_comm(
+            unsafe { (api.comm_destroy)(self.raw) },
+            "ncclCommDestroy",
+            self.raw,
+        )
     }
 }
 

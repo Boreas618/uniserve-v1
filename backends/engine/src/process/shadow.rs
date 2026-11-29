@@ -3088,7 +3088,10 @@ fn run_steps(
 
     let mut steps = Vec::with_capacity(plan.steps.len());
     for index in 0..plan.steps.len() {
-        let Some(outputs) = side.step(plan, index)? else {
+        let Some(outputs) = side
+            .step(plan, index)
+            .with_context(|| format!("probe step {index} ({})", plan.steps[index].label))?
+        else {
             return Ok(None);
         };
 
