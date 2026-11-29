@@ -771,7 +771,63 @@ impl MainProcess {
     }
 
     /// An attach ended: the daemon at `address` is a further front, told what this engine is.
-    pub(super) fn attached(&mut self, address: &str, attached: Result<(Connection, NonZeroU32)>) {
+    /// When `process` is present (cross-host leader handover), the new leader's process link
+    /// replaces the previous one before announcing `State` on the new request front.
+    pub(super) fn attached(
+        &mut self,
+        address: &str,
+        attached: Result<(Connection, NonZeroU32)>,
+        process: Option<Result<Connection>>,
+    ) {
+        if let Some(process) = process {
+            match process {
+                Ok(connection) => {
+                    let next_link = self.process_link + 1;
+                    let started =
+                        connection
+                            .writer()
+                            .map_err(anyhow::Error::from)
+                            .and_then(|writer| {
+                                daemon::read_commands(
+                                    next_link,
+                                    connection,
+                                    self.inbox.0.clone(),
+                                    Arc::clone(&self.egress_relay),
+                                )?;
+                                Ok(writer)
+                            });
+                    match started {
+                        Ok(writer) => {
+                            self.process_link = next_link;
+                            let previous = service::lock(&self.process).replace(writer);
+                            if let Some(previous) = previous {
+                                previous.shutdown();
+                            }
+                            tracing::info!(
+                                link = next_link,
+                                "switched this engine's process interface to the attaching daemon"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                daemon = address,
+                                error = %format!("{error:#}"),
+                                "attaching the new process interface failed"
+                            );
+                            return;
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        daemon = address,
+                        error = %format!("{error:#}"),
+                        "attaching the new process interface failed"
+                    );
+                    return;
+                }
+            }
+        }
         let (connection, window) = match attached {
             Ok(attached) => attached,
             Err(error) => {

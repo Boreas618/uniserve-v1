@@ -8,16 +8,36 @@
 //!
 //! The file holds one slot of [`SLOT`] bytes per GPU, at the GPU's node ordinal: a claim is an
 //! open file description lock (`F_OFD_SETLK`) on the GPU's slot, and the slot's bytes name the
-//! holder, which they do only while its lock is held. A daemon that stops releases its claims
-//! itself once its processes ended (dropping its [`Gpus`] unlocks each slot it holds), so the
-//! GPUs are free when its stop returns, and a daemon started next in the same process (the
-//! current revision a failed start rolls back to) claims them again. Closing the descriptor
-//! would not do: a child that any thread of the process forks holds a duplicate of every
-//! descriptor of the process until its exec closes them, and the open file description and its
-//! locks last until the last duplicate closes. The kernel releases the locks when the process
-//! ends, however it ends, so a claim never outlives its daemon's process. An exec hands
+//! holder, which they do only while its lock is held. The kernel releases the locks when the
+//! process ends, however it ends, so a claim never outlives its daemon's process. An exec hands
 //! the file's descriptor to the daemon's next image, which goes on holding the claims
-//! ([`Gpus::hand_over`], [`Gpus::adopt`]) and releases them at its own stop.
+//! ([`Gpus::hand_over`], [`Gpus::adopt`]).
+//!
+//! A daemon holds a GPU for as long as its deployment uses it on the node, and releases it once
+//! nothing of the deployment is left there ([`Gpus::release`]), so a deployment that an update
+//! moved to other GPUs or hosts leaves the GPUs it left free for other deployments. Two things
+//! keep a GPU: a process of the deployment that the daemon supervises on it (until it was
+//! reaped), and storage of an epoch on it ([`Retention`]): the GPUs the ranks of each epoch
+//! were launched on, by the Storage Server scope each rank retains its storage under, for as long
+//! as some claimant of the epoch names the scope at the node's Storage Server. An epoch's
+//! retirement, a claimant's later claim without the scope and the release of a scope end that
+//! (the claims of `super::claims`, which this daemon makes itself), so the epochs a deployment
+//! keeps (the serving one, a target on trial, a previous epoch parked or kept as its weights on
+//! the GPUs or in host storage, a standby, the storage a lost rank left for its relaunch) keep
+//! their GPUs, and a rollback that starts a previous epoch again finds them still held. A GPU
+//! that was released and is needed again (a later epoch placed on it) is claimed again by the
+//! spawn that needs it, which another deployment's claim meanwhile refuses: the spawn fails, and
+//! the GPU is never shared. The deployment's quota of a released GPU needs no release of its own:
+//! the Storage Server counts it from the storages and reservations of the deployment's epochs
+//! there, which ended with them.
+//!
+//! A daemon that stops releases its claims itself once its processes ended (dropping its
+//! [`Gpus`] unlocks each slot it holds), so the GPUs are free when its stop returns, and a daemon
+//! started next in the same process (the current revision a failed start rolls back to) claims
+//! them again. Closing the descriptor would not do, for a release or a stop: a child that any
+//! thread of the process forks holds a duplicate of every descriptor of the process until its
+//! exec closes them, and the open file description and its locks last until the last duplicate
+//! closes; an unlock acts on the open file description itself.
 //!
 //! A GPU is named by its ordinal among the node's GPUs: the CUDA ordinal a launch states, read
 //! through `CUDA_VISIBLE_DEVICES` when the daemon's environment narrows the devices it sees, so
@@ -54,6 +74,8 @@ pub(crate) struct Gpus {
     holder: String,
     /// The GPUs this daemon holds, by node ordinal: those its drop releases.
     held: BTreeSet<u32>,
+    /// The GPUs the deployment's epochs keep storage on.
+    retention: Retention,
 }
 
 /// A GPU another deployment holds.
@@ -66,12 +88,120 @@ pub(crate) struct Held {
     pub(crate) holder: String,
 }
 
-/// What an exec hands the next image of the claims: the GPUs held. The file's descriptor
-/// travels beside it.
+/// A rank of the deployment as the node's Storage Server retains its storage: its worker group,
+/// and its number among the ranks of the deployment's worker groups in their order (the scope of
+/// `proto::process::Claim`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Scope {
+    pub(crate) group: String,
+    pub(crate) rank: u32,
+}
+
+impl From<&proto::process::Scope> for Scope {
+    fn from(scope: &proto::process::Scope) -> Self {
+        Self {
+            group: scope.group.clone(),
+            rank: scope.rank,
+        }
+    }
+}
+
+/// A claim of the deployment's storage that the node's Storage Server took, as it bears on the
+/// GPUs the deployment's epochs keep ([`Gpus::claimed`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StorageClaim<'a> {
+    /// Whose claim it is: the scopes it names replace the ones it named of the epoch before.
+    pub(crate) claimant: storage::Claimant,
+    pub(crate) epoch: u64,
+    /// The scopes the claimant names of the epoch from now on.
+    pub(crate) scopes: &'a [Scope],
+    /// The epochs whose storage on the node ended.
+    pub(crate) retire: &'a [u64],
+    /// The scopes of the epoch that every claimant of it stopped naming.
+    pub(crate) release: &'a [Scope],
+}
+
+/// The GPUs the deployment's epochs keep storage on, as the claims this daemon made at the
+/// node's Storage Server leave them: a scope of an epoch retains its storage while some claimant
+/// of the epoch names it (`storage::Claimant`), and that storage lies on the GPU the scope's rank
+/// was launched on. Only the claims this daemon makes end a retention here; whatever the server
+/// ended without one stating it (an epoch on trial that a new head's claim rolls back) stays
+/// kept, so a GPU may be kept longer than storage lies on it, never shorter.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Retention {
+    /// Each rank of each epoch launched on the node, with the GPU it was launched on.
+    placed: BTreeSet<Placed>,
+    /// Each scope each claimant of each epoch names at the node's Storage Server.
+    named: BTreeSet<Named>,
+    /// The GPUs a previous image of the daemon held without stating what keeps them (one that
+    /// predates releases): they are kept until the daemon stops.
+    unaccounted: BTreeSet<u32>,
+}
+
+/// A rank of an epoch, launched on a GPU of the node.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+struct Placed {
+    epoch: u64,
+    scope: Scope,
+    gpu: u32,
+}
+
+/// A scope a claimant of an epoch names at the node's Storage Server.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+struct Named {
+    epoch: u64,
+    claimant: storage::Claimant,
+    scope: Scope,
+}
+
+impl Retention {
+    /// The GPUs storage of an epoch may lie on: each GPU a rank was launched on whose scope a
+    /// claimant of its epoch names, and every GPU held without a record of what keeps it.
+    fn kept(&self) -> BTreeSet<u32> {
+        let named: BTreeSet<(u64, &Scope)> = self
+            .named
+            .iter()
+            .map(|named| (named.epoch, &named.scope))
+            .collect();
+        self.placed
+            .iter()
+            .filter(|placed| named.contains(&(placed.epoch, &placed.scope)))
+            .map(|placed| placed.gpu)
+            .chain(self.unaccounted.iter().copied())
+            .collect()
+    }
+
+    /// Takes `claim`: the retired epochs keep nothing, the claimant names the claim's scopes of
+    /// its epoch in place of the ones it named, and no claimant names a released one. The
+    /// retirement is taken first, so a claim that names an epoch it also retires keeps what it
+    /// names.
+    fn claimed(&mut self, claim: StorageClaim<'_>) {
+        self.named
+            .retain(|named| !claim.retire.contains(&named.epoch));
+        self.placed
+            .retain(|placed| !claim.retire.contains(&placed.epoch));
+        self.named
+            .retain(|named| named.epoch != claim.epoch || named.claimant != claim.claimant);
+        self.named.extend(claim.scopes.iter().map(|scope| Named {
+            epoch: claim.epoch,
+            claimant: claim.claimant,
+            scope: scope.clone(),
+        }));
+        self.named
+            .retain(|named| named.epoch != claim.epoch || !claim.release.contains(&named.scope));
+    }
+}
+
+/// What an exec hands the next image of the claims: the GPUs held, and what keeps them. The
+/// file's descriptor travels beside it.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Handoff {
     holder: String,
     held: BTreeSet<u32>,
+    /// Absent from a previous image that predates releases: the next image then keeps every GPU
+    /// held until it stops ([`Retention::unaccounted`]).
+    #[serde(default)]
+    retention: Option<Retention>,
 }
 
 impl Gpus {
@@ -105,6 +235,7 @@ impl Gpus {
                 std::process::id()
             ),
             held: BTreeSet::new(),
+            retention: Retention::default(),
         })
     }
 
@@ -114,7 +245,8 @@ impl Gpus {
     /// # Errors
     ///
     /// [`Held`] for the first GPU another deployment holds; the GPUs claimed before it stay
-    /// claimed. Another failure of the file as [`io::Error`] in [`Refusal::Io`].
+    /// claimed until the next [`Gpus::release`]. Another failure of the file as [`io::Error`] in
+    /// [`Refusal::Io`].
     pub(crate) fn claim(&mut self, gpus: &[u32]) -> Result<(), Refusal> {
         for &gpu in gpus {
             if self.held.contains(&gpu) {
@@ -135,10 +267,109 @@ impl Gpus {
         Ok(())
     }
 
+    /// Records that the ranks `ranks` of `epoch`, each by its scope and the GPU it runs on, were
+    /// launched on the node: the GPU keeps the epoch's storage of the scope for as long as some
+    /// claimant of the epoch names the scope.
+    pub(crate) fn place(&mut self, epoch: u64, ranks: impl IntoIterator<Item = (Scope, u32)>) {
+        self.retention
+            .placed
+            .extend(
+                ranks
+                    .into_iter()
+                    .map(|(scope, gpu)| Placed { epoch, scope, gpu }),
+            );
+    }
+
+    /// Records the claim `claim`, which the node's Storage Server took: what it retires or stops
+    /// naming no longer keeps a GPU from here on ([`Gpus::release`]).
+    pub(crate) fn claimed(&mut self, claim: StorageClaim<'_>) {
+        self.retention.claimed(claim);
+    }
+
+    /// Releases every GPU this daemon holds that no process of `running` uses (the GPUs of the
+    /// deployment's processes this daemon supervises, those ending among them) and no epoch keeps
+    /// storage on, and returns them: another deployment claims each from here on. A GPU whose
+    /// unlock fails stays held, and is released again by the next call or the daemon's stop.
+    pub(crate) fn release(&mut self, running: &BTreeSet<u32>) -> Vec<u32> {
+        let kept = self.retention.kept();
+        let unused: Vec<u32> = self
+            .held
+            .iter()
+            .copied()
+            .filter(|gpu| !running.contains(gpu) && !kept.contains(gpu))
+            .collect();
+        let mut released = Vec::with_capacity(unused.len());
+        for gpu in unused {
+            match unlock(&self.file, gpu) {
+                Ok(()) => {
+                    self.held.remove(&gpu);
+                    released.push(gpu);
+                    tracing::info!(
+                        gpu,
+                        "released a GPU the deployment no longer uses: no process of it runs \
+                         there and no epoch keeps storage there"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        gpu,
+                        %error,
+                        "a GPU's claim could not be released; it stays held"
+                    );
+                }
+            }
+        }
+        released
+    }
+
     /// The GPUs this daemon holds, by node ordinal.
-    #[cfg(test)]
     pub(crate) fn held(&self) -> &BTreeSet<u32> {
         &self.held
+    }
+
+    /// Whether this daemon holds GPUs inherited from an older image without a retention record.
+    pub(crate) fn has_unaccounted(&self) -> bool {
+        !self.retention.unaccounted.is_empty()
+    }
+
+    /// Reconstructs retention records after adopting claims from an older image that predates
+    /// per-GPU release (`handoff.retention == None`).
+    ///
+    /// Each entry in `placements` supplies `(epoch, claimant, ranks)` from an adopted launch on
+    /// this node. `retained_epochs` lists every epoch currently retaining device storage at this
+    /// node's Storage Server (empty when no Storage Server is running; `None` if the server could
+    /// not be queried). Unaccounted GPUs are cleared only once every retained device epoch is
+    /// covered by the reconstructed placements; otherwise unaccounted GPUs stay conservatively
+    /// pinned until the daemon stops.
+    pub(crate) fn reconstruct(
+        &mut self,
+        placements: impl IntoIterator<Item = (u64, storage::Claimant, Vec<(Scope, u32)>)>,
+        retained_epochs: Option<&BTreeSet<u64>>,
+    ) {
+        if self.retention.unaccounted.is_empty() {
+            return;
+        }
+        let mut accounted_epochs = BTreeSet::new();
+        for (epoch, claimant, ranks) in placements {
+            accounted_epochs.insert(epoch);
+            for (scope, gpu) in ranks {
+                self.retention.placed.insert(Placed {
+                    epoch,
+                    scope: scope.clone(),
+                    gpu,
+                });
+                self.retention.named.insert(Named {
+                    epoch,
+                    claimant,
+                    scope,
+                });
+            }
+        }
+        if let Some(retained) = retained_epochs
+            && retained.is_subset(&accounted_epochs)
+        {
+            self.retention.unaccounted.clear();
+        }
     }
 
     /// The holder `gpu`'s slot names.
@@ -150,9 +381,9 @@ impl Gpus {
         Ok(String::from_utf8_lossy(named).into_owned())
     }
 
-    /// The claims for the next image to go on holding ([`Gpus::adopt`]), and the file's descriptor,
-    /// whose open file description holds the locks. The claims are the next image's from here on:
-    /// this daemon holds none of them, so its drop leaves them held.
+    /// The claims for the next image to go on holding ([`Gpus::adopt`]), with what keeps them,
+    /// and the file's descriptor, whose open file description holds the locks. The claims are the
+    /// next image's from here on: this daemon holds none of them, so its drop leaves them held.
     ///
     /// # Errors
     ///
@@ -163,6 +394,7 @@ impl Gpus {
             Handoff {
                 holder: self.holder.clone(),
                 held: std::mem::take(&mut self.held),
+                retention: Some(std::mem::take(&mut self.retention)),
             },
             descriptor,
         ))
@@ -171,10 +403,15 @@ impl Gpus {
     /// Goes on with the claims the previous image passed on, held by the open file description of
     /// `descriptor`, which this daemon's drop releases.
     pub(crate) fn adopt(handoff: Handoff, descriptor: OwnedFd) -> Self {
+        let retention = handoff.retention.unwrap_or_else(|| Retention {
+            unaccounted: handoff.held.clone(),
+            ..Retention::default()
+        });
         Self {
             file: File::from(descriptor),
             holder: handoff.holder,
             held: handoff.held,
+            retention,
         }
     }
 }
@@ -444,6 +681,254 @@ mod tests {
 
         drop(next);
         other.claim(&[0]).unwrap();
+    }
+
+    /// The scope of rank `rank` of worker group `group`.
+    fn scope(group: &str, rank: u32) -> Scope {
+        Scope {
+            group: group.to_owned(),
+            rank,
+        }
+    }
+
+    /// Places epoch `epoch` on `gpus` as an engine does, one rank of group `engine` per GPU in
+    /// order, and has the engine, claimant `engine`, claim its scopes: what a spawn of the epoch
+    /// and its engine's claim leave.
+    fn serve(gpus: &mut Gpus, epoch: u64, engine: u64, devices: &[u32]) -> Vec<Scope> {
+        gpus.claim(devices).unwrap();
+        let scopes: Vec<Scope> = (0..)
+            .map(|rank| scope("engine", rank))
+            .take(devices.len())
+            .collect();
+        gpus.place(epoch, scopes.iter().cloned().zip(devices.iter().copied()));
+        gpus.claimed(StorageClaim {
+            claimant: storage::Claimant::Engine(engine),
+            epoch,
+            scopes: &scopes,
+            retire: &[],
+            release: &[],
+        });
+        scopes
+    }
+
+    /// An epoch update that moves a deployment from GPUs 0 and 1 to GPUs 2 and 3 leaves 0 and 1
+    /// to other deployments once the previous epoch's processes ended and its commit retired its
+    /// storage, and not before: its processes running, or its storage retained, keep them.
+    #[test]
+    fn the_gpus_an_epoch_update_left_are_released_once_the_previous_epoch_retired() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(NODE);
+        let mut first = Gpus::open(&path, "first").unwrap();
+        let mut second = Gpus::open(&path, "second").unwrap();
+
+        serve(&mut first, 1, 1, &[0, 1]);
+        let target = serve(&mut first, 2, 2, &[2, 3]);
+        // Both epochs' processes run.
+        assert!(first.release(&BTreeSet::from([0, 1, 2, 3])).is_empty());
+
+        // The previous epoch's processes ended; its storage is retained until the commit.
+        assert!(first.release(&BTreeSet::from([2, 3])).is_empty());
+        assert!(matches!(second.claim(&[0]), Err(Refusal::Held(_))));
+
+        // The commit's claim of the target retires the previous epoch.
+        first.claimed(StorageClaim {
+            claimant: storage::Claimant::Head,
+            epoch: 2,
+            scopes: &target,
+            retire: &[1],
+            release: &[],
+        });
+        assert_eq!(first.release(&BTreeSet::from([2, 3])), vec![0, 1]);
+        assert_eq!(first.held(), &BTreeSet::from([2, 3]));
+        second.claim(&[0, 1]).unwrap();
+        assert!(matches!(second.claim(&[2]), Err(Refusal::Held(_))));
+    }
+
+    /// A previous epoch kept as its weights while its successor is on trial keeps its GPUs once
+    /// its processes exited: a rollback starts it again on them, which finds them still held,
+    /// and the target's GPUs, which the rollback retires, are released.
+    #[test]
+    fn a_previous_epoch_kept_as_its_weights_keeps_its_gpus_for_a_rollback() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(NODE);
+        let mut first = Gpus::open(&path, "first").unwrap();
+        let mut second = Gpus::open(&path, "second").unwrap();
+
+        let previous = serve(&mut first, 1, 1, &[0, 1]);
+        serve(&mut first, 2, 2, &[2, 3]);
+        // The previous epoch's processes exited as the trial began, its weights retained.
+        assert!(first.release(&BTreeSet::from([2, 3])).is_empty());
+        assert!(matches!(second.claim(&[1]), Err(Refusal::Held(_))));
+
+        // The rollback stops the target and retires its storage with a claim of the previous
+        // epoch, then starts the previous epoch again on its GPUs.
+        first.claimed(StorageClaim {
+            claimant: storage::Claimant::Head,
+            epoch: 1,
+            scopes: &previous,
+            retire: &[2],
+            release: &[],
+        });
+        assert_eq!(first.release(&BTreeSet::new()), vec![2, 3]);
+        first.claim(&[0, 1]).unwrap();
+        second.claim(&[2, 3]).unwrap();
+    }
+
+    /// A GPU released and needed again is claimed again, unless another deployment took it
+    /// meanwhile: the claim is refused naming the holder, so the GPU is never shared.
+    #[test]
+    fn a_released_gpu_is_claimed_again_unless_another_deployment_took_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(NODE);
+        let mut first = Gpus::open(&path, "first").unwrap();
+        let mut second = Gpus::open(&path, "second").unwrap();
+
+        serve(&mut first, 1, 1, &[0, 1]);
+        first.claimed(StorageClaim {
+            claimant: storage::Claimant::Head,
+            epoch: 2,
+            scopes: &[],
+            retire: &[1],
+            release: &[],
+        });
+        assert_eq!(first.release(&BTreeSet::new()), vec![0, 1]);
+
+        first.claim(&[0]).unwrap();
+        second.claim(&[1]).unwrap();
+        let Err(Refusal::Held(held)) = first.claim(&[1]) else {
+            panic!("a GPU another deployment took was claimed again");
+        };
+        assert_eq!(held.gpu, 1);
+        assert!(held.holder.contains("deployment second"), "{}", held.holder);
+    }
+
+    /// The scopes an update moved to another epoch end the retention of their GPUs alone: the
+    /// epoch keeps the GPUs of the scopes it still serves. A claimant that stops naming a scope
+    /// leaves it retained while another claimant of the epoch names it.
+    #[test]
+    fn a_scope_keeps_its_gpu_while_some_claimant_names_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(NODE);
+        let mut first = Gpus::open(&path, "first").unwrap();
+
+        let scopes = serve(&mut first, 1, 1, &[0, 1]);
+        first.claimed(StorageClaim {
+            claimant: storage::Claimant::Head,
+            epoch: 1,
+            scopes: &scopes,
+            retire: &[],
+            release: &[],
+        });
+        // The engine claims again without its second rank: the head still names it.
+        first.claimed(StorageClaim {
+            claimant: storage::Claimant::Engine(1),
+            epoch: 1,
+            scopes: &scopes[..1],
+            retire: &[],
+            release: &[],
+        });
+        assert!(first.release(&BTreeSet::new()).is_empty());
+
+        // An update moved the second rank's replica to another epoch: the epoch's retention of
+        // its scope ends, whichever claimant named it.
+        first.claimed(StorageClaim {
+            claimant: storage::Claimant::Head,
+            epoch: 1,
+            scopes: &scopes[..1],
+            retire: &[],
+            release: &scopes[1..],
+        });
+        assert_eq!(first.release(&BTreeSet::new()), vec![1]);
+        assert_eq!(first.held(), &BTreeSet::from([0]));
+    }
+
+    /// The next image of an exec releases what the previous image would have: what keeps each
+    /// GPU crosses the exec with the claims. A previous image that predates releases states
+    /// nothing of it, and the next image keeps every GPU it held until it stops.
+    #[test]
+    fn what_keeps_a_gpu_crosses_the_exec() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(NODE);
+        let mut previous = Gpus::open(&path, "first").unwrap();
+        serve(&mut previous, 1, 1, &[0]);
+        serve(&mut previous, 2, 2, &[1]);
+        let (handoff, descriptor) = previous.hand_over().unwrap();
+        drop(previous);
+        let mut next = Gpus::adopt(handoff, descriptor);
+        next.claimed(StorageClaim {
+            claimant: storage::Claimant::Head,
+            epoch: 2,
+            scopes: &[scope("engine", 0)],
+            retire: &[1],
+            release: &[],
+        });
+        assert_eq!(next.release(&BTreeSet::new()), vec![0]);
+        let (handoff, descriptor) = next.hand_over().unwrap();
+        drop(next);
+
+        // The same handoff as an image that predates releases writes it.
+        let mut stated = serde_json::to_value(&handoff).unwrap();
+        stated.as_object_mut().unwrap().remove("retention");
+        let older: Handoff = serde_json::from_value(stated).unwrap();
+        let mut next = Gpus::adopt(older, descriptor);
+        assert!(next.release(&BTreeSet::new()).is_empty());
+        assert_eq!(next.held(), &BTreeSet::from([1]));
+    }
+
+    /// Adopting from an older image without a retention record reconstructs GPU retention from
+    /// the adopted launches once every epoch retaining device storage at the Storage Server is
+    /// accounted for, allowing GPUs to be released when that epoch later retires. If the Storage
+    /// Server retains an unaccounted epoch (or cannot be queried), GPUs stay conservatively held.
+    #[test]
+    fn an_older_images_claims_are_reconstructed_and_released_on_retirement() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(NODE);
+        let mut previous = Gpus::open(&path, "first").unwrap();
+        serve(&mut previous, 1, 1, &[0, 1]);
+        let (handoff, descriptor) = previous.hand_over().unwrap();
+        drop(previous);
+
+        // Strip `retention` to simulate an older daemon image.
+        let mut stated = serde_json::to_value(&handoff).unwrap();
+        stated.as_object_mut().unwrap().remove("retention");
+        let older: Handoff = serde_json::from_value(stated).unwrap();
+        let mut next = Gpus::adopt(older.clone(), descriptor);
+        assert!(next.has_unaccounted());
+
+        let ranks = vec![(scope("engine", 0), 0), (scope("engine", 1), 1)];
+
+        // Unknown extra retained epoch at the Storage Server keeps GPUs conservatively pinned.
+        next.reconstruct(
+            [
+                (1, storage::Claimant::Head, ranks.clone()),
+                (1, storage::Claimant::Engine(1), ranks.clone()),
+            ],
+            Some(&BTreeSet::from([1, 99])),
+        );
+        assert!(next.has_unaccounted());
+        assert!(next.release(&BTreeSet::new()).is_empty());
+
+        // Once every retained device epoch is accounted for, unaccounted clears; epoch 1 still
+        // keeps GPUs 0 and 1 until retired, then releases both.
+        next.reconstruct(
+            [
+                (1, storage::Claimant::Head, ranks.clone()),
+                (1, storage::Claimant::Engine(1), ranks),
+            ],
+            Some(&BTreeSet::from([1])),
+        );
+        assert!(!next.has_unaccounted());
+        assert!(next.release(&BTreeSet::new()).is_empty());
+
+        next.claimed(StorageClaim {
+            claimant: storage::Claimant::Head,
+            epoch: 2,
+            scopes: &[],
+            retire: &[1],
+            release: &[],
+        });
+        assert_eq!(next.release(&BTreeSet::new()), vec![0, 1]);
+        assert!(next.held().is_empty());
     }
 
     /// A launch's ordinal names the device the daemon's visible devices list at it.

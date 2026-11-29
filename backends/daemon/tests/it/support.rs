@@ -50,6 +50,7 @@ pub(crate) fn single_node(
         dist_init_addr: None,
         socket,
         join_timeout: daemon::JOIN_TIMEOUT,
+        join_wait: daemon::JOIN_WAIT,
         node_lease: daemon::DEFAULT_NODE_LEASE,
         storage: storage::Settings::default(),
         // Every engine the node starts is the stand-in engine, which the test crate built.
