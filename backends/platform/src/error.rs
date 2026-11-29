@@ -141,6 +141,11 @@ pub enum Error {
     /// completing a [`crate::reclaim::flush`].
     #[error("the cuda-reclaim background thread exited unexpectedly")]
     ReclaimThreadExited,
+
+    /// A device operation violated a rule of the verified device interface
+    /// (`evoserve_core::device::DeviceModel`, `crate::ledger`).
+    #[error("device ledger refused {0}")]
+    Ledger(#[from] crate::ledger::Refusal),
 }
 
 /// Driver results after which the process cannot continue using CUDA.

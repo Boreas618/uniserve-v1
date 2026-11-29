@@ -60,6 +60,7 @@ mod error;
 mod graph;
 pub mod host;
 mod kernel;
+pub mod ledger;
 mod memory;
 pub mod nccl;
 mod nvml;
