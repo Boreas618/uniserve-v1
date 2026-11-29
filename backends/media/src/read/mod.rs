@@ -59,39 +59,7 @@ pub struct ImageTransform {
     pub window: (u32, u32, u32, u32),
 }
 
-/// Which samples of an audio track are kept and where they are resampled to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AudioTransform {
-    /// The rate the track was probed at; a track that decodes at another rate
-    /// fails the request.
-    pub native_rate: u32,
-    /// The first kept native sample.
-    pub start: usize,
-    /// Kept native samples.
-    pub source_samples: usize,
-    /// Samples at the model's rate: the extent of the product rows.
-    pub samples: usize,
-    /// The model's rate.
-    pub rate: u32,
-}
-
-/// The frames and resolution of a reference video's kept clip.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VideoClip {
-    /// The model's frame rate the video is resampled to.
-    pub frame_rate: u32,
-    /// The clip's `(width, height)` resolution.
-    pub resolution: (u32, u32),
-    /// Kept frames, starting at `start_frame`, that the decode produces.
-    pub frames: u32,
-    /// The leading decoded frames the condition's pixel rows cover (the
-    /// reference's `vae_frames`): at most `frames`. The frames past this
-    /// prefix are still decoded and returned, because the vision packer reads
-    /// them.
-    pub vae_frames: u32,
-    /// First kept frame in the video's own rate.
-    pub start_frame: u32,
-}
+pub use crate::types::{AudioTransform, VideoClip};
 
 /// A reference video's decoded frames and the clip they were decoded for.
 #[derive(Clone, Debug, PartialEq, Eq)]
