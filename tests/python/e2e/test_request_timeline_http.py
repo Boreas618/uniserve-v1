@@ -12,8 +12,8 @@ read back from the observation store by SQL:
 - **Its spans name the same id, in every process of its path.** The
   daemon's ``receive``, ``route``, ``submit`` and ``send``; the handler's
   ``parse``, ``template``, ``tokenize``, ``detokenize`` and ``assemble``;
-  the scheduler's ``enqueue``, ``admit`` and the membership records of its
-  batches (``batch``), each naming a batch.
+  the scheduler's ``enqueue``, ``admit``, ``grow`` and the membership records
+  of its batches (``batch``), each naming a batch.
 - **Its batches reach the workers.** Each batch it was a member of has the
   worker's ``launch`` span.
 """
@@ -44,6 +44,7 @@ STAGES = {
     ("handler", "assemble"),
     ("scheduler", "enqueue"),
     ("scheduler", "admit"),
+    ("scheduler", "grow"),
     ("scheduler", "batch"),
 }
 
