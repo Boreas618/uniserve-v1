@@ -1158,6 +1158,10 @@ impl Attention {
             past,
             present,
             layer,
+            lengths: &unbound,
+            offsets: &unbound,
+            queries: &unbound,
+            slots: &unbound,
         })
     }
 

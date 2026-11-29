@@ -420,13 +420,13 @@ impl Held {
         let up = |leaf: &str, per: usize, layout: Layout| -> Result<Tensor> {
             let field = block.at(leaf).with_dtype(DType::U8).layout(layout);
             let shape = [self.experts.len(), halves * columns.len(), hidden / per];
-            self.stacked(&field, (1, &up_rows), &shape)
+            self.stacked_field(&field, (1, &up_rows), &shape)
         };
         let down = |leaf: &str, per: usize, layout: Layout| -> Result<Tensor> {
             let field = block.at(leaf).with_dtype(DType::U8).layout(layout);
             let share = columns.start / per..columns.end / per;
             let shape = [self.experts.len(), hidden, share.len()];
-            self.stacked(&field, (2, std::slice::from_ref(&share)), &shape)
+            self.stacked_field(&field, (2, std::slice::from_ref(&share)), &shape)
         };
 
         Ok(Stacks::Mxfp4 {
@@ -451,7 +451,7 @@ impl Held {
     /// The load's.
     pub fn rows(&self, field: &Weights<'_>, width: usize) -> Result<Tensor> {
         let whole = 0..width;
-        self.stacked(
+        self.stacked_field(
             field,
             (1, std::slice::from_ref(&whole)),
             &[self.experts.len(), width],
@@ -460,7 +460,7 @@ impl Held {
 
     /// The held experts' entries of the stacked tensor `field`, in slot order, each its `runs`
     /// along `axis`, concatenated into `shape`.
-    fn stacked(
+    fn stacked_field(
         &self,
         field: &Weights<'_>,
         (axis, runs): Run<'_>,

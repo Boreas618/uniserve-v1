@@ -251,6 +251,7 @@ def prepare(
         "refused": u32([0]),
         "following": u32([0] * tokens),
         "drawn": torch.zeros(tokens, dtype=torch.int32).cuda(),
+        "draft_rows": torch.zeros(tokens, dtype=torch.int32).cuda(),
     }
     pages = i64(token_pages).reshape(1, tokens)
     step_pages = torch.zeros_like(pages)
@@ -288,6 +289,7 @@ def prepare(
         page_tokens=PAGE,
         block=4,
         FIELD_BLOCK=4,
+        DRAFT_DRAWS=0,
     )
     out["step_pages"] = step_pages
     return out
