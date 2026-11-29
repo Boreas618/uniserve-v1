@@ -1806,9 +1806,10 @@ fn remodel_rank(
                 .map(|(operator, key, ..)| (operator, key))
                 .collect();
 
+            let width = stated.num_draft_tokens.saturating_add(1);
             let profile = rank
                 .runner
-                .profile_shadow_model(&meta, &unserved, buckets)
+                .profile_shadow_model(&meta, &unserved, buckets, width)
                 .map_err(|error| Failure::clean(format!("profiling the candidate: {error}")))?;
             let mut keys = profile.keys.clone();
             keys.extend(open_keys);
@@ -1881,6 +1882,7 @@ fn remodel_rank(
             (Some(region.lease()), Some((region, bytes)))
         }
     };
+    let width = stated.num_draft_tokens.saturating_add(1);
     let runner = rank
         .runner
         .remodel_shadow(
@@ -1888,6 +1890,7 @@ fn remodel_rank(
             Arc::clone(&kernels),
             (range, profile.inputs.max(1024 * 1024)),
             &profile.profiles,
+            width,
         )
         .map_err(|error| Failure::poisoned(format!("opening the candidate's runner: {error}")))?;
 

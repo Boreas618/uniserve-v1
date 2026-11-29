@@ -192,11 +192,15 @@ impl StepRunner {
         model: &Arc<crate::package::PackageModel>,
         kernels: &Arc<ops::Generation>,
         buckets: &[Bucket],
+        width: u32,
     ) -> Result<ShadowProfile> {
         let graphs = self
             .graphs
             .measuring(Arc::clone(kernels), self.graphs.inputs_bytes())?;
-        let profiled = self.remodeled(model, graphs)?;
+        let mut profiled = self.remodeled(model, graphs)?;
+        if width > profiled.slots.width() {
+            profiled.slots = profiled.slots.with_width(width)?;
+        }
         let graphs = Forward::graphs(profiled.as_ref());
         for bucket in buckets {
             graphs.profile_with(bucket, || profiled.shadow_forward(bucket).map(drop))?;
@@ -225,6 +229,7 @@ impl StepRunner {
         kernels: Arc<ops::Generation>,
         (region, values): (Option<platform::Lease>, u64),
         profiles: &Profiles,
+        width: u32,
     ) -> Result<Box<Self>> {
         let graphs = self
             .graphs
@@ -232,8 +237,13 @@ impl StepRunner {
         graphs.adopt_profiles(profiles);
         let mut runner = self.remodeled(model, graphs)?;
         // A remodeled instance reads the slot state and writes none of it from the host; the
-        // candidate starts its own probe slots, so it holds the means to.
-        runner.slots = self.slots.with_rows(self.slots.rows())?;
+        // candidate starts its own probe slots, so it holds the means to. When the candidate
+        // speculates over more drafts than the serving slots hold, widen its future/parents tables.
+        let slots = self.slots.with_rows(self.slots.rows())?;
+        runner.slots = match width > slots.width() {
+            true => slots.with_width(width)?,
+            false => slots,
+        };
         runner.stream = self.stream.clone();
         Ok(runner)
     }
