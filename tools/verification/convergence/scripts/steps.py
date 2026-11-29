@@ -40,7 +40,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 TLA = str(_tool_paths.find_tla_tools())
-JAVA = os.path.join(TLA, "jdk-21.0.13+9", "bin", "java")
+JAVA = _tool_paths.find_java()
 JAR = os.path.join(TLA, "tla2tools.jar")
 CHUNK = int(os.environ.get("STEPS_CHUNK", "1500"))
 

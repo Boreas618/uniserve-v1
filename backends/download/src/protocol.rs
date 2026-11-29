@@ -9,7 +9,7 @@
 
 use std::future::Future;
 use std::io;
-use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
+use std::os::fd::{AsFd as _, BorrowedFd};
 use std::time::Duration;
 
 use service::Connection;
@@ -185,50 +185,6 @@ fn recv_request(
             None => connection.wait(Duration::MAX)?,
         }
     }
-}
-
-/// Marks an inherited descriptor close-on-exec and wraps it as an [`OwnedFd`].
-///
-/// # Errors
-///
-/// Returns `InvalidInput` when `descriptor` is negative or `fcntl` fails.
-pub fn take_inherited_fd(descriptor: RawFd) -> io::Result<OwnedFd> {
-    if descriptor < 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("inherited descriptor {descriptor} is negative"),
-        ));
-    }
-    // SAFETY: `fcntl(F_SETFD, FD_CLOEXEC)` only inspects the integer fd table entry and fails
-    // with EBADF if the descriptor is not open.
-    if unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the supervisor passed ownership of this open descriptor to the child process.
-    Ok(unsafe { OwnedFd::from_raw_fd(descriptor) })
-}
-
-/// Spawns a background watcher thread that terminates this process immediately once `lifeline`
-/// reaches EOF (when the supervising parent closes its write end or dies).
-pub fn follow_lifeline(lifeline: OwnedFd) -> io::Result<()> {
-    std::thread::Builder::new()
-        .name("lifeline".to_owned())
-        .spawn(move || {
-            let fd = lifeline.as_raw_fd();
-            let mut byte = [0_u8; 1];
-            loop {
-                // SAFETY: reads one byte from the owned lifeline pipe descriptor into a stack buffer.
-                let read = unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) };
-                if read == 0 {
-                    // SAFETY: terminates immediately when the supervisor is gone, matching engine supervision.
-                    unsafe { libc::_exit(1) };
-                }
-                if read < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                    return;
-                }
-            }
-        })
-        .map(drop)
 }
 
 #[cfg(test)]

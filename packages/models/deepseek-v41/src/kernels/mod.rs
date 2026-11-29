@@ -16,7 +16,8 @@ use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result};
 
 /// Declares an operator of named fields, in the order its kernel reads them: `read`
-/// (`&Tensor`), `write` (`&mut Tensor`), `float` (`f32`) and `integer` (`usize`).
+/// (`&Tensor`), `bound` (`&Tensor` that may be [`Tensor::unbound`] for an operand the call does
+/// not have), `write` (`&mut Tensor`), `float` (`f32`) and `integer` (`usize`).
 macro_rules! operator {
     (
         $(#[$meta:meta])*
@@ -50,16 +51,19 @@ macro_rules! operator {
     };
 
     (@type $lifetime:lifetime, read) => { &$lifetime evoserve::tensor::Tensor };
+    (@type $lifetime:lifetime, bound) => { &$lifetime evoserve::tensor::Tensor };
     (@type $lifetime:lifetime, write) => { &$lifetime mut evoserve::tensor::Tensor };
     (@type $lifetime:lifetime, float) => { f32 };
     (@type $lifetime:lifetime, integer) => { usize };
 
     (@arg read, $value:expr) => { evoserve::compute::Arg::Read($value) };
+    (@arg bound, $value:expr) => { evoserve::compute::Arg::read_bound($value) };
     (@arg write, $value:expr) => { evoserve::compute::Arg::Write(&mut *$value) };
     (@arg float, $value:expr) => { evoserve::compute::Arg::from($value) };
     (@arg integer, $value:expr) => { evoserve::compute::Arg::from($value) };
 
     (@from read, $value:ident) => { $value.read()? };
+    (@from bound, $value:ident) => { $value.bound()? };
     (@from write, $value:ident) => { $value.write()? };
     (@from float, $value:ident) => { $value.float()? };
     (@from integer, $value:ident) => { $value.integer()? };
@@ -133,6 +137,7 @@ pub(super) const HC_ALLREDUCE_LAMPORT_SM100: Source = Source::Cuda {
             "hc_allreduce_lamport_sm100.cu",
             "hc_allreduce_lamport_sm100.cu"
         ),
+        evoserve::kernel_file!("lamport_rings.cuh", "lamport_rings.cuh"),
     ],
     module: "hc_allreduce_lamport_build",
 };

@@ -17,7 +17,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import re
 import subprocess
@@ -36,20 +35,9 @@ sys.path.append(str(HERE))
 import core_rs  # noqa: E402
 import rust_hazards  # noqa: E402
 import tlc_sim  # noqa: E402
+import tool_paths  # noqa: E402
 
-
-def _load_shared_tlc_drive():
-    spec = importlib.util.spec_from_file_location(
-        "shared_tlc_drive", VERIF_DIR / "tlc_drive.py"
-    )
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["shared_tlc_drive"] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-shared_tlc_drive = _load_shared_tlc_drive()
+shared_tlc_drive = tool_paths.load_module("shared_tlc_drive", VERIF_DIR / "tlc_drive.py")
 
 # ---------------------------------------------------------------------------
 # `Scheduler.tla` behaviours as the scheduler's inputs
@@ -152,105 +140,119 @@ class State:
             "ready": ready,
         }
 
+    def as_input(
+        self, action: str, post: State, ids: dict[str, int]
+    ) -> dict[str, Any]:
+        """The scheduler's input a step of `action` from `self` to `post` takes.
 
-def as_input(
-    action: str, pre: State, post: State, ids: dict[str, int]
-) -> dict[str, Any]:
-    """The scheduler's input a step of `action` from `pre` to `post` takes.
-
-    The input carries the outputs the scheduler must give for it.
-    """
-    names = pre.meta["requests"]
-    if action == "Demand":
-        changed = [
-            r
-            for r in names
-            if (r in pre.known) != (r in post.known)
-            or pre.pending[r] != post.pending[r]
-            or pre.fresh[r] != post.fresh[r]
-        ]
-        # A restatement of what a held request already has changes nothing.
-        r = changed[0] if changed else sorted(post.known)[0]
-        assert len(changed) <= 1, changed
-        return {"kind": "demand", "request": ids[r], "pending": post.pending[r]}
-    if action == "Dropped":
-        gone = [r for r in names if r in pre.known and r not in post.known]
-        # A drop of a request the scheduler does not hold changes nothing.
-        r = gone[0] if gone else next(r for r in names if r not in pre.known)
-        return {"kind": "dropped", "request": ids[r]}
-    if action == "Answer":
-        mentioned = [
-            r for r in names if post.inflight[r] == pre.inflight[r] + 1
-        ]
-        batches = {}
-        for r in mentioned:
-            batches.setdefault(post.group[r], []).append([ids[r], 1])
-        batches = [[g, batches[g]] for g in sorted(batches)]
-        stalled = [
-            r
-            for r in names
-            if pre.ready(r)
-            and r not in mentioned
-            and min(pre.idle[r] + 1, pre.meta["stall"] + 1) > pre.meta["stall"]
-        ]
-        return {
-            "kind": "decide",
-            "batches": batches,
-            "step": pre.step,
-            "stalled": ids[min(stalled, key=ids.get)] if stalled else None,
-        }
-    if action == "PickRefused":
-        # A lent answer the decision refuses: a request whose steps run on one group placed on
-        # another (`Pinned`), else one token more than its statement (`BeyondPending`).
-        ready = [r for r in names if pre.ready(r)]
-        for r in ready:
-            others = [
-                g
-                for g in pre.meta["groups"]
-                if g != pre.group[r] and pre.free(g)
+        The input carries the outputs the scheduler must give for it.
+        """
+        names = self.meta["requests"]
+        if action == "Demand":
+            changed = [
+                r
+                for r in names
+                if (r in self.known) != (r in post.known)
+                or self.pending[r] != post.pending[r]
+                or self.fresh[r] != post.fresh[r]
             ]
-            if pre.group[r] != -1 and others:
-                return {
-                    "kind": "refuse",
-                    "batches": [[others[0], [[ids[r], 1]]]],
-                    "fault": {
-                        "name": "Pinned",
-                        "request": ids[r],
-                        "group": others[0],
-                    },
-                }
-        r = ready[0]
-        g = (
-            pre.group[r]
-            if pre.group[r] != -1
-            else next(g for g in pre.meta["groups"] if pre.free(g))
-        )
-        tokens = pre.pending[r] + 1
-        return {
-            "kind": "refuse",
-            "batches": [[g, [[ids[r], tokens]]]],
-            "fault": {
-                "name": "BeyondPending",
+            # A restatement of what a held request already has changes nothing.
+            r = changed[0] if changed else sorted(post.known)[0]
+            assert len(changed) <= 1, changed
+            return {
+                "kind": "demand",
                 "request": ids[r],
-                "tokens": tokens,
-                "pending": pre.pending[r],
-            },
-        }
-    if action == "Finish":
-        g = next(
-            g
-            for g in pre.meta["groups"]
-            if len(post.queue[g]) == len(pre.queue[g]) - 1
-        )
-        return {"kind": "finish", "group": g, "step": pre.queue[g][0]["step"]}
-    if action == "FinishStale":
-        # A report of the step the next decision launches under: no batch of it is in flight.
-        return {
-            "kind": "stale",
-            "group": pre.meta["groups"][0],
-            "step": pre.step,
-        }
-    raise ValueError(f"unhandled Scheduler.tla action {action}")
+                "pending": post.pending[r],
+            }
+        if action == "Dropped":
+            gone = [
+                r for r in names if r in self.known and r not in post.known
+            ]
+            # A drop of a request the scheduler does not hold changes nothing.
+            r = (
+                gone[0]
+                if gone
+                else next(r for r in names if r not in self.known)
+            )
+            return {"kind": "dropped", "request": ids[r]}
+        if action == "Answer":
+            mentioned = [
+                r for r in names if post.inflight[r] == self.inflight[r] + 1
+            ]
+            batches = {}
+            for r in mentioned:
+                batches.setdefault(post.group[r], []).append([ids[r], 1])
+            batches = [[g, batches[g]] for g in sorted(batches)]
+            stalled = [
+                r
+                for r in names
+                if self.ready(r)
+                and r not in mentioned
+                and min(self.idle[r] + 1, self.meta["stall"] + 1)
+                > self.meta["stall"]
+            ]
+            return {
+                "kind": "decide",
+                "batches": batches,
+                "step": self.step,
+                "stalled": ids[min(stalled, key=ids.get)] if stalled else None,
+            }
+        if action == "PickRefused":
+            # A lent answer the decision refuses: a request whose steps run on one group placed on
+            # another (`Pinned`), else one token more than its statement (`BeyondPending`).
+            ready = [r for r in names if self.ready(r)]
+            for r in ready:
+                others = [
+                    g
+                    for g in self.meta["groups"]
+                    if g != self.group[r] and self.free(g)
+                ]
+                if self.group[r] != -1 and others:
+                    return {
+                        "kind": "refuse",
+                        "batches": [[others[0], [[ids[r], 1]]]],
+                        "fault": {
+                            "name": "Pinned",
+                            "request": ids[r],
+                            "group": others[0],
+                        },
+                    }
+            r = ready[0]
+            g = (
+                self.group[r]
+                if self.group[r] != -1
+                else next(g for g in self.meta["groups"] if self.free(g))
+            )
+            tokens = self.pending[r] + 1
+            return {
+                "kind": "refuse",
+                "batches": [[g, [[ids[r], tokens]]]],
+                "fault": {
+                    "name": "BeyondPending",
+                    "request": ids[r],
+                    "tokens": tokens,
+                    "pending": self.pending[r],
+                },
+            }
+        if action == "Finish":
+            g = next(
+                g
+                for g in self.meta["groups"]
+                if len(post.queue[g]) == len(self.queue[g]) - 1
+            )
+            return {
+                "kind": "finish",
+                "group": g,
+                "step": self.queue[g][0]["step"],
+            }
+        if action == "FinishStale":
+            # A report of the step the next decision launches under: no batch of it is in flight.
+            return {
+                "kind": "stale",
+                "group": self.meta["groups"][0],
+                "step": self.step,
+            }
+        raise ValueError(f"unhandled Scheduler.tla action {action}")
 
 
 ACTIONS = (
@@ -299,7 +301,7 @@ def as_inputs(
         steps.append(
             {
                 "action": action,
-                "input": as_input(action, states[i - 1], states[i], ids),
+                "input": states[i - 1].as_input(action, states[i], ids),
                 "expect": states[i].expect(ids),
             }
         )

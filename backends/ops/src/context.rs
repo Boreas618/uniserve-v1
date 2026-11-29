@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use compile::{Build, Key};
-use platform::nccl::{Communicator, MulticastWindow};
+use platform::nccl::{Communicator, SymmetricHeap};
 use platform::{
     Capture, CaptureMode, CaptureStatus, DeviceRange, Event, EventFlags, Function, Graph,
     GraphExec, GraphNodeKind, Issued, Keeper, Lease, Point, Retarget, Stream,
@@ -864,83 +864,122 @@ impl Group {
 // Started launches
 // ---------------------------------------------------------------------------
 
-/// The priority of a context's branch stream: the forward's own, so a started launch shares the
+/// The priority of a context's branch streams: the forward's own, so a started launch shares the
 /// device with the forward's kernels as any of them does.
 const BRANCH_PRIORITY: i32 = 0;
 
-/// The stream a launching context's started launches run on beside its own
-/// ([`crate::compute::start`]), with the events that order it.
+/// How many streams a branch spreads its started launches over: as many as a forward has
+/// outstanding at once (a layer's hyper-connection spread beside its router or its attention's
+/// projections, a shared expert beside the routing), so started launches that are outstanding
+/// together never queue behind one another.
+pub const BRANCH_STREAMS: usize = 4;
+
+/// The streams a launching context's started launches run on beside its own
+/// ([`crate::compute::start`]), with the events that order them.
 ///
-/// A started launch is issued on the branch after everything the context's stream issued so far
-/// (`fork`), and the stream waits for its end (one of `ends`) when the launch is finished
-/// ([`crate::compute::finish`]). Under a capture the two events make the launch a branch of the
-/// captured graph that joins it again where it is finished; outside one they order the two
-/// streams on the device. The branch is the context's alone: a context beside it or a rehearsal
-/// of it makes its own, so two forwards computing at once never share one.
+/// A started launch is issued on one of the branch's streams after everything the context's
+/// stream issued so far (`fork`), and the stream waits for its end when the launch is finished
+/// ([`crate::compute::finish`]). A launch reads only what the context's stream issued before it
+/// started, never what another started launch writes before that one is finished, so launches
+/// that are outstanding together are independent: each goes to the stream with the fewest
+/// outstanding launches, and they run at once beside the forward rather than one after another.
+/// Under a capture the events make each launch a branch of the captured graph that joins it again
+/// where it is finished; outside one they order the streams on the device. The branch is the
+/// context's alone: a context beside it or a rehearsal of it makes its own, so two forwards
+/// computing at once never share one.
 pub(crate) struct Branch {
-    side: Stream,
+    sides: Vec<Stream>,
     fork: Event,
     ends: Vec<Event>,
-    next: AtomicUsize,
-    /// The started launches not yet finished: a graph break refuses to end a captured segment
-    /// that has one, whose branch would not be joined.
-    outstanding: AtomicUsize,
+    /// Which end events are taken and by which side, and each side's outstanding launches.
+    held: Mutex<Held>,
+}
+
+/// The started launches a branch has not finished yet.
+struct Held {
+    /// For each end event, the side of the outstanding launch that took it.
+    ends: Vec<Option<usize>>,
+    /// For each side, its outstanding launches.
+    sides: Vec<usize>,
 }
 
 impl Branch {
-    /// A branch on a stream of `device`, taken from the idle streams the worker reserved
-    /// ([`Context::reserve_branch_streams`]) when one is left.
+    /// A branch of [`BRANCH_STREAMS`] streams on `device`, taken from the idle streams the worker
+    /// reserved ([`Context::reserve_branch_streams`]) while any are left.
     fn new(device: platform::DeviceId) -> Result<Self> {
         Ok(Self {
-            side: Stream::with_priority(device, BRANCH_PRIORITY)?,
+            sides: (0..BRANCH_STREAMS)
+                .map(|_| Stream::with_priority(device, BRANCH_PRIORITY))
+                .collect::<std::result::Result<_, _>>()?,
             fork: Event::new(EventFlags::default()),
             ends: (0..ENDS)
                 .map(|_| Event::new(EventFlags::default()))
                 .collect(),
-            next: AtomicUsize::new(0),
-            outstanding: AtomicUsize::new(0),
+            held: Mutex::new(Held {
+                ends: vec![None; ENDS],
+                sides: vec![0; BRANCH_STREAMS],
+            }),
         })
     }
 
-    /// Runs `issue` on the branch, ordered after everything `stream` issued so far, and returns
-    /// the index of the event that marks its end. The ends are taken in turn as a group's are
-    /// ([`ENDS`]): finishing a launch whose event a later one took waits for that later one,
-    /// which is later on the same branch, so the order still holds.
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `issue` on the side with the fewest outstanding launches, ordered after everything
+    /// `stream` issued so far, and returns the index of the event that marks its end.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] when [`ENDS`] launches are outstanding already; the driver's
+    /// failure to order or issue.
     pub(crate) fn start(
         &self,
         stream: &Stream,
         issue: impl FnOnce(&Stream) -> Result<()>,
     ) -> Result<usize> {
+        let mut held = self.held();
+        let end = held
+            .ends
+            .iter()
+            .position(Option::is_none)
+            .ok_or_else(|| Error::Unsupported {
+                operation: "starting a launch",
+                reason: format!("{ENDS} started launches are outstanding"),
+            })?;
+        let side = (0..BRANCH_STREAMS)
+            .min_by_key(|&side| held.sides[side])
+            .unwrap_or_default();
+
         self.fork.record(stream)?;
-        self.side.wait_event(&self.fork)?;
+        self.sides[side].wait_event(&self.fork)?;
+        issue(&self.sides[side])?;
+        self.ends[end].record(&self.sides[side])?;
 
-        issue(&self.side)?;
-
-        let end = self.next.fetch_add(1, Ordering::Relaxed) % ENDS;
-        self.ends[end].record(&self.side)?;
-        self.outstanding.fetch_add(1, Ordering::AcqRel);
+        held.ends[end] = Some(side);
+        held.sides[side] += 1;
         Ok(end)
     }
 
     /// Orders `stream` after the started launch whose end is `started`.
     pub(crate) fn finish(&self, stream: &Stream, started: usize) -> Result<()> {
-        let end = self.ends.get(started).ok_or_else(|| Error::Unsupported {
+        let unstarted = || Error::Unsupported {
             operation: "finishing a started launch",
             reason: format!("{started} names no started launch"),
-        })?;
-        stream.wait_event(end)?;
-        // A launch finished twice leaves the count at zero rather than below it.
-        let _ = self
-            .outstanding
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
-                held.checked_sub(1)
-            });
-        Ok(())
+        };
+        let event = self.ends.get(started).ok_or_else(unstarted)?;
+        let mut held = self.held();
+        // A launch finished twice was ordered already the first time.
+        let Some(side) = held.ends.get_mut(started).and_then(Option::take) else {
+            return Ok(());
+        };
+        held.sides[side] -= 1;
+        Ok(stream.wait_event(event)?)
     }
 
     /// Whether a started launch is not finished yet.
     pub(crate) fn outstanding(&self) -> bool {
-        self.outstanding.load(Ordering::Acquire) > 0
+        self.held().ends.iter().any(Option::is_some)
     }
 }
 
@@ -1000,8 +1039,8 @@ pub(crate) struct State {
     /// This rank's index in that group and the group's member count, when the forward is
     /// partitioned along it.
     pub(crate) split: Option<(u64, u64)>,
-    /// The multicast memory the current axis's communicator lends ([`Member::multicast`]).
-    pub(crate) multicast: Option<MulticastWindow>,
+    /// The heap of symmetric buffers of the current axis's communicator ([`Member::symmetric`]).
+    pub(crate) symmetric: Option<SymmetricHeap>,
     /// Every axis of a forward partitioned along several ([`Context::set_axes`]), in the order
     /// the forward addresses them by.
     pub(crate) axes: Vec<Axis>,
@@ -1074,34 +1113,36 @@ pub(crate) type Site = (Arc<dyn Profiler>, platform::Stream, u32);
 pub(crate) type Axis = (
     Option<Arc<Group>>,
     Option<(u64, u64)>,
-    Option<MulticastWindow>,
+    Option<SymmetricHeap>,
 );
 
 /// This rank's place on one axis of a forward's partition, as [`Context::set_axes`] takes it:
 /// the group the axis's collectives go through (none under a context that issues none), the
-/// rank's index and the axis's ranks, and the multicast memory the group's communicator lends
-/// the kernels that meet the ranks through it ([`crate::collective::multicast`]). The memory is
-/// the communicator's capability, decided when it was created: a meta context and a rehearsal
-/// keep it beside the rank's place, so every context of a forward answers alike.
+/// rank's index and the axis's ranks, and the heap of symmetric buffers the group's communicator
+/// has, which the kernels that meet the ranks through memory reserve their buffers in
+/// ([`crate::collective::symmetric`]). The heap is the communicator's capability, decided when it
+/// was created: a meta context and a rehearsal keep it beside the rank's place, so every context
+/// of a forward answers alike.
 #[derive(Clone)]
 pub struct Member {
     pub group: Option<Arc<Group>>,
     pub rank: u64,
     pub ranks: u64,
-    pub multicast: Option<MulticastWindow>,
+    pub symmetric: Option<SymmetricHeap>,
 }
 
 impl Member {
-    /// Member `rank` of `ranks` of `group`, with the multicast memory its communicator lends.
+    /// Member `rank` of `ranks` of `group`, with the heap of symmetric buffers its communicator
+    /// has.
     pub fn new(group: Option<Arc<Group>>, rank: u64, ranks: u64) -> Self {
-        let multicast = group
+        let symmetric = group
             .as_ref()
-            .and_then(|group| group.communicator().multicast());
+            .and_then(|group| group.communicator().symmetric());
         Self {
             group,
             rank,
             ranks,
-            multicast,
+            symmetric,
         }
     }
 
@@ -1173,16 +1214,16 @@ impl Context {
             let held = self.state();
             let mut state = State::new(held.kernels.clone());
             let mut beside = Vec::with_capacity(held.axes.len());
-            for (group, split, multicast) in &held.axes {
+            for (group, split, symmetric) in &held.axes {
                 let group = match group {
                     Some(group) => Some(Arc::new(group.beside()?)),
                     None => None,
                 };
-                beside.push((group, *split, multicast.clone()));
+                beside.push((group, *split, symmetric.clone()));
             }
 
             // The first axis is the one a forward's collectives go along outside any other.
-            (state.group, state.split, state.multicast) =
+            (state.group, state.split, state.symmetric) =
                 beside.first().cloned().unwrap_or((None, None, None));
             state.axes = beside;
             state.exchange = held.exchange;
@@ -1230,7 +1271,7 @@ impl Context {
             let mut state = State::new(held.kernels.clone());
             state.group = held.group.clone();
             state.split = held.split;
-            state.multicast = held.multicast.clone();
+            state.symmetric = held.symmetric.clone();
             state.axes = held.axes.clone();
             state.exchange = held.exchange;
             state.meet = held.meet.clone();
@@ -1275,13 +1316,13 @@ impl Context {
             state.axes = held
                 .axes
                 .iter()
-                .map(|(_, split, multicast)| (None, *split, multicast.clone()))
+                .map(|(_, split, symmetric)| (None, *split, symmetric.clone()))
                 .collect();
             state.split = state.axes.first().and_then(|(_, split, _)| *split);
-            state.multicast = state
+            state.symmetric = state
                 .axes
                 .first()
-                .and_then(|(_, _, multicast)| multicast.clone());
+                .and_then(|(_, _, symmetric)| symmetric.clone());
             state
         };
 
@@ -1518,10 +1559,10 @@ impl Context {
         }
 
         let mut state = self.state();
-        let (group, split, multicast) = checked.first().cloned().unwrap_or((None, None, None));
+        let (group, split, symmetric) = checked.first().cloned().unwrap_or((None, None, None));
         state.group = group;
         state.split = split;
-        state.multicast = multicast;
+        state.symmetric = symmetric;
         state.axes = checked;
         Ok(())
     }
@@ -1533,7 +1574,7 @@ impl Context {
             group,
             rank,
             ranks,
-            multicast,
+            symmetric,
         }: Member,
     ) -> Result<Axis> {
         let refused = |problem: String| Error::Collective {
@@ -1574,7 +1615,7 @@ impl Context {
             }
             None => {}
         }
-        Ok((group, Some((rank, ranks)), multicast))
+        Ok((group, Some((rank, ranks)), symmetric))
     }
 
     /// This rank's place on each axis of the forward's partition ([`Context::set_axes`]), in
@@ -1595,13 +1636,13 @@ impl Context {
         self.state()
             .axes
             .iter()
-            .map(|(_, split, multicast)| {
+            .map(|(_, split, symmetric)| {
                 let (rank, ranks) = split.unwrap_or((0, 0));
                 Member {
                     group: None,
                     rank,
                     ranks,
-                    multicast: multicast.clone(),
+                    symmetric: symmetric.clone(),
                 }
             })
             .collect()
@@ -1756,7 +1797,7 @@ impl State {
             uncompared: 0,
             group: None,
             split: None,
-            multicast: None,
+            symmetric: None,
             axes: Vec::new(),
             exchange: None,
             meet: None,
@@ -1847,6 +1888,12 @@ fn merged_rank(dims: &[usize], strides: &[usize]) -> usize {
 /// The context installed on this thread, when one is.
 pub(crate) fn installed() -> Option<Arc<Context>> {
     INSTALLED.with(|slot| slot.borrow().clone())
+}
+
+/// The active CUDA stream of the context installed on the calling thread, or `None` outside a
+/// CUDA context (such as a meta profile run or CPU test).
+pub fn current_stream() -> Option<Stream> {
+    installed().and_then(|context| context.stream().cloned())
 }
 
 /// What a call folds into its fingerprint ([`fold_installed`]).

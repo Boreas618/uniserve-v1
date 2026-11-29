@@ -28,7 +28,7 @@ WRITE = {
 #: kernel before it.
 KERNELS = {
     "evoserve_shared_expert_write_f32_32": (4, WRITE, False),
-    "evoserve_shared_expert_write_f32_64": (4, WRITE, False),
+    "evoserve_shared_expert_write_f32_64": (8, WRITE, False),
     "evoserve_combine_add_f32_bf16": (
         2,
         {

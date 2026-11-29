@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use evoserve::mesh::Split;
 use nn::WeightLoader;
-use nn::weights::{Layout, PartBlock, WeightSource};
+use nn::weights::{Layout, PartBlock, WeightKey, WeightSource};
 use tensor::{DType, Shape, Tensor};
 
 /// Where a model reads its checkpoint's files from: the checkpoint's own directory, each
@@ -143,7 +143,7 @@ pub(super) fn read_tensor(
     name: &str,
     pinned: Option<DType>,
     layout: Layout,
-) -> Result<Tensor, String> {
+) -> Result<(Tensor, WeightKey), String> {
     let checkpoint = loader.checkpoint();
     if holds_own(checkpoint, name) {
         return read_stored(loader, name, pinned, layout)
@@ -247,7 +247,7 @@ pub(super) fn read_stored(
     name: &str,
     pinned: Option<DType>,
     layout: Layout,
-) -> Result<Tensor, nn::Error> {
+) -> Result<(Tensor, WeightKey), nn::Error> {
     if let Some(stored) = loader.checkpoint().tensor(name) {
         let shape = stored.shape.clone();
         let source = WeightSource::Region {
@@ -255,7 +255,7 @@ pub(super) fn read_stored(
             start: 0,
             shape: shape.clone(),
         };
-        return pin(loader.root(), pinned).load(name, &source, layout, &shape, false);
+        return pin(loader.root(), pinned).load_with_key(name, &source, layout, &shape, false);
     }
 
     if layout != Layout::ROW_MAJOR {
@@ -265,7 +265,7 @@ pub(super) fn read_stored(
         });
     }
     let (direction, gain) = weight_normalized(name);
-    loader.weight_norm(name, &direction, &gain, Some(pinned.unwrap_or(DType::F32)))
+    loader.weight_norm_with_key(name, &direction, &gain, Some(pinned.unwrap_or(DType::F32)))
 }
 
 /// `root` with every tensor read as `pinned`, when that states a type.
@@ -310,7 +310,7 @@ pub(super) fn read_shard(
     part: (u32, Split),
     pinned: Option<DType>,
     layout: Layout,
-) -> Result<Tensor, String> {
+) -> Result<(Tensor, WeightKey), String> {
     let (stage, named) = staged(loader.checkpoint(), &[(name.to_owned(), Vec::new())])?;
     let (tensor, _) = named.first().ok_or("a read of no parts")?;
     let dims = stage
@@ -325,7 +325,7 @@ pub(super) fn read_shard(
         .map_err(|error| format!("reading a component's tensor: {error}"))?;
 
     pin(loader.root(), pinned)
-        .load(
+        .load_with_key(
             tensor,
             &WeightSource::Blocks {
                 parts: blocks,
@@ -346,7 +346,7 @@ pub(super) fn read_select(
     parts: &[evoserve::base::Part],
     pinned: Option<DType>,
     (shape, layout): (&[usize], Layout),
-) -> Result<Tensor, String> {
+) -> Result<(Tensor, WeightKey), String> {
     // A pipeline's tensor names its component first, whose stage holds it.
     let (stage, parts) = staged(loader.checkpoint(), parts)?;
     let loader = loader
@@ -361,7 +361,7 @@ pub(super) fn read_select(
     let name = parts.first().map_or("", |(name, _)| name.as_str());
 
     pin(loader.root(), pinned)
-        .load(
+        .load_with_key(
             name,
             &WeightSource::Blocks {
                 parts: blocks,

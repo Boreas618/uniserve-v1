@@ -19,16 +19,16 @@ use layers::ops::{AllReduce, AllReduceArgs};
 use layers::prelude::*;
 
 use crate::kernels::{
-    AllReduceHcPost, AllReduceHcPostArgs, AllReduceHcPostReduceNorm,
-    AllReduceHcPostReduceNormArgs, AllReduceHcPostReduceNormQuant,
-    AllReduceHcPostReduceNormQuantArgs, DsparkReduceArgmax, DsparkReduceArgmaxArgs, HcExpand,
-    HcExpandArgs, HcPost, HcPostArgs, HcPostReduceNormQuant, HcPostReduceNormQuantArgs, HcReduce,
-    HcReduceArgs, HcReduceNormQuant, HcReduceNormQuantArgs, HcSpread, HcSpreadArgs,
-    HcSpreadOverlapArgs, LamportAllGatherI32, LamportAllGatherI32Args,
+    AllReduceHcPost, AllReduceHcPostArgs, AllReduceHcPostReduceNorm, AllReduceHcPostReduceNormArgs,
+    AllReduceHcPostReduceNormQuant, AllReduceHcPostReduceNormQuantArgs, DsparkReduceArgmax,
+    DsparkReduceArgmaxArgs, HcExpand, HcExpandArgs, HcPost, HcPostArgs, HcPostReduceNormQuant,
+    HcPostReduceNormQuantArgs, HcReduce, HcReduceArgs, HcReduceNormQuant, HcReduceNormQuantArgs,
+    HcSpread, HcSpreadArgs, HcSpreadOverlapArgs, LamportAllGatherI32, LamportAllGatherI32Args,
     LamportAllReduce, LamportAllReduceArgs, LamportReduceArgmax, LamportReduceArgmaxArgs,
     lamport_hc_fits, narrow_spread_split, spread_is_overlapped, start_hc_spread,
 };
 use crate::linear::quantize;
+use crate::moe::RoutedSum;
 
 /// The weights of one hyper-connection: its mixing projection, scales and biases.
 pub struct Connection {
@@ -70,6 +70,37 @@ pub struct Spread {
 
 /// Pre-normalized BF16 sublayer input alongside its per-32 MXFP8 `(codes, scales)`.
 pub type NormQuant = (Tensor, Tensor, Tensor);
+
+/// A sublayer's rank-local output `f` before the tensor-parallel reduction the streams' fused
+/// collectives perform ([`Streams::all_reduce_write_and_read_norm_quant`]).
+pub enum Partial {
+    /// `[tokens, hidden]` BF16 or FP32 rows.
+    Rows(Tensor),
+    /// An MoE block's shared-expert accumulator and its routed rows: the fused HC collective adds
+    /// them in route order at its FP32 input load, every other consumer sums them first
+    /// ([`Partial::into_rows`]), and both give the same bits.
+    Routed(RoutedSum),
+}
+
+impl Partial {
+    /// The summed `[tokens, hidden]` rows: the rows themselves, or a routed sum's BF16 rows
+    /// ([`RoutedSum::sum`]).
+    pub fn into_rows(self) -> Result<Tensor> {
+        match self {
+            Self::Rows(rows) => Ok(rows),
+            Self::Routed(sum) => sum.sum(),
+        }
+    }
+
+    /// The fused HC collective's operands: its input `f`, then the routed rows it adds to `f` and
+    /// their count per row, or `none` (an unbound tensor) and 0 for plain rows.
+    fn operands<'a>(&'a self, none: &'a Tensor) -> (&'a Tensor, &'a Tensor, usize) {
+        match self {
+            Self::Rows(rows) => (rows, none, 0),
+            Self::Routed(sum) => (&sum.accum, &sum.routes, sum.top),
+        }
+    }
+}
 
 /// DeepSeek-V4.1's Sinkhorn hyper-connection stream executor over [`SinkhornConfig`].
 #[derive(Clone, Copy)]
@@ -317,42 +348,36 @@ impl Streams {
     }
 
     /// Fused `AllReduce + hc_post + hc_reduce + rms_norm + quantize` over a rank-local sublayer
-    /// output `f` `[tokens, hidden]` BF16 or FP32:
-    /// - When `reduces` is true and the batch fits the NVSwitch Multimem fused HC window
-    ///   (`hc == 4`, `hidden == 5120`, BF16 multicast payload `<= 24 MiB`), launches
-    ///   [`AllReduceHcPostReduceNormQuant`] (0-barrier 3-ring Lamport for small payloads,
-    ///   single-launch fused 2-shot for large batches and prefill).
-    /// - Otherwise reduces `f` in place via `layers::ops::AllReduce` and runs
-    ///   [`Self::write_and_read_norm_quant`].
+    /// output `f` `[tokens, hidden]`: BF16 or FP32 rows, or an MoE's [`RoutedSum`]:
+    /// - When `reduces` is true, the tensor axis has the Lamport module's symmetric buffers and the
+    ///   batch fits them (`hc == 4`, `hidden == 5120`, BF16 payload `<= 24 MiB`), launches
+    ///   [`AllReduceHcPostReduceNormQuant`] (zero-barrier Lamport rings for decode batches,
+    ///   single-launch fused two-shot for prefill), which adds a routed sum's rows at its input
+    ///   load.
+    /// - Otherwise sums a routed sum's rows ([`Partial::into_rows`]), reduces `f` in place via
+    ///   `layers::ops::AllReduce` and runs [`Self::write_and_read_norm_quant`].
+    ///
+    /// `skip_x_out` is for callers that do not consume BF16 `x_out`; `swizzle_scales` for callers
+    /// that feed `codes`/`scales` straight into single-group `Mxfp8Gemm` (1D NVIDIA `128x4`
+    /// `VEC32_UE8M0` scales with `127u` padding rows). `published` states that the producer of
+    /// `f` (`wo_b`, [`crate::linear::BlockScaled::local_quantized_publish`]) already stored it
+    /// into the Lamport data ring, which only the fused collective consumes: the launch fails
+    /// rather than reduce `f` another way.
+    #[allow(clippy::too_many_arguments)]
     pub fn all_reduce_write_and_read_norm_quant(
         &self,
-        f: &mut Tensor,
-        h: &Tensor,
-        spread: &Spread,
-        norm: &RmsNorm,
-        reduces: bool,
-    ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
-        self.all_reduce_write_and_read_norm_quant_opts(f, h, spread, norm, reduces, false, false)
-    }
-
-    /// Variant of [`Self::all_reduce_write_and_read_norm_quant`] with optional output layout flags
-    /// for callers that do not consume BF16 `x_out` (`skip_x_out = true`) or feed `codes`/`scales`
-    /// straight into single-group `Mxfp8Gemm` (`swizzle_scales = true`, emitting 1D NVIDIA `128x4`
-    /// `VEC32_UE8M0` scales with `127u` padding rows).
-    #[allow(clippy::too_many_arguments)]
-    pub fn all_reduce_write_and_read_norm_quant_opts(
-        &self,
-        f: &mut Tensor,
+        f: Partial,
         h: &Tensor,
         spread: &Spread,
         norm: &RmsNorm,
         reduces: bool,
         skip_x_out: bool,
         swizzle_scales: bool,
+        published: bool,
     ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
         if !reduces {
             return self.write_and_read_norm_quant_opts(
-                f,
+                &f.into_rows()?,
                 h,
                 spread,
                 norm,
@@ -361,9 +386,11 @@ impl Streams {
             );
         }
         let (tokens, width) = (h.len(), h.width());
+        let none = Tensor::unbound();
+        let (rows, routes, top) = f.operands(&none);
         if self.config.streams.streams == 4
             && width == 5120
-            && matches!(f.dtype(), DType::Bf16 | DType::F32)
+            && matches!(rows.dtype(), DType::Bf16 | DType::F32)
             && h.dtype() == DType::Bf16
             && lamport_hc_fits(Axis::Tensor, tokens, width)?
         {
@@ -384,11 +411,14 @@ impl Streams {
             };
             call::<AllReduceHcPostReduceNormQuant>(AllReduceHcPostReduceNormQuantArgs {
                 axis: Axis::Tensor.code() as usize,
-                f,
+                f: rows,
+                routes,
+                top,
                 residual: h,
                 weights: &spread.weights,
                 gamma: norm.weight(),
                 eps: norm.eps(),
+                published: usize::from(published),
                 h_out: &mut h_out,
                 x_out: &mut x_out,
                 codes: &mut codes,
@@ -396,7 +426,14 @@ impl Streams {
             })?;
             return Ok((h_out, x_out, codes, scales));
         }
+        if published {
+            return Err(Error::new(
+                "the producer stored its output into the Lamport data ring, and only the fused \
+                 HC all-reduce consumes it, which this batch cannot take",
+            ));
+        }
 
+        let mut f = f.into_rows()?;
         if f.dtype() == DType::F32 {
             let mut bf16 = f.to_dtype(DType::Bf16)?;
             call::<AllReduce>(AllReduceArgs {
@@ -414,35 +451,39 @@ impl Streams {
         }
         call::<AllReduce>(AllReduceArgs {
             axis: Axis::Tensor.code() as usize,
-            x: f,
+            x: &mut f,
         })?;
-        self.write_and_read_norm_quant_opts(f, h, spread, norm, skip_x_out, swizzle_scales)
+        self.write_and_read_norm_quant_opts(&f, h, spread, norm, skip_x_out, swizzle_scales)
     }
 
-    /// Fused `AllReduce + hc_post` over a rank-local sublayer output `f` `[tokens, hidden]` BF16
-    /// or FP32 (used immediately before Engram layers that consume `h_out` directly without
-    /// norm+quant).
+    /// Fused `AllReduce + hc_post` over a rank-local sublayer output `f` `[tokens, hidden]` (used
+    /// immediately before Engram layers that consume `h_out` directly without norm+quant), a
+    /// routed sum's rows added or summed as in [`Self::all_reduce_write_and_read_norm_quant`].
     pub fn all_reduce_write(
         &self,
-        f: &mut Tensor,
+        f: Partial,
         h: &Tensor,
         spread: &Spread,
         reduces: bool,
     ) -> Result<Tensor> {
         if !reduces {
-            return self.write(f, h, spread);
+            return self.write(&f.into_rows()?, h, spread);
         }
         let (tokens, width) = (h.len(), h.width());
+        let none = Tensor::unbound();
+        let (rows, routes, top) = f.operands(&none);
         if self.config.streams.streams == 4
             && width == 5120
-            && matches!(f.dtype(), DType::Bf16 | DType::F32)
+            && matches!(rows.dtype(), DType::Bf16 | DType::F32)
             && h.dtype() == DType::Bf16
             && lamport_hc_fits(Axis::Tensor, tokens, width)?
         {
             let mut h_out = h.like();
             call::<AllReduceHcPost>(AllReduceHcPostArgs {
                 axis: Axis::Tensor.code() as usize,
-                f,
+                f: rows,
+                routes,
+                top,
                 residual: h,
                 weights: &spread.weights,
                 h_out: &mut h_out,
@@ -450,42 +491,47 @@ impl Streams {
             return Ok(h_out);
         }
 
+        let mut f = f.into_rows()?;
         if f.dtype() == DType::F32 {
             let mut bf16 = f.to_dtype(DType::Bf16)?;
             lamport_all_reduce(&mut bf16)?;
             return self.write(&bf16, h, spread);
         }
-        lamport_all_reduce(f)?;
-        self.write(f, h, spread)
+        lamport_all_reduce(&mut f)?;
+        self.write(&f, h, spread)
     }
 
     /// Fused `AllReduce + hc_post + hc_reduce + rms_norm` over the final block's rank-local FFN
-    /// output `f` `[tokens, hidden]` BF16 or FP32, skipping the dead `[tokens, hc, hidden]` `h_out`
-    /// write.
+    /// output `f` `[tokens, hidden]`, skipping the dead `[tokens, hc, hidden]` `h_out` write; a
+    /// routed sum's rows are added or summed as in [`Self::all_reduce_write_and_read_norm_quant`].
     pub fn all_reduce_write_and_read_norm(
         &self,
-        f: &mut Tensor,
+        f: Partial,
         h: &Tensor,
         spread: &Spread,
         norm: &RmsNorm,
         reduces: bool,
     ) -> Result<Tensor> {
         if !reduces {
-            let h_out = self.write(f, h, spread)?;
+            let h_out = self.write(&f.into_rows()?, h, spread)?;
             let x = self.read(&h_out, Some(spread))?;
             return norm.forward(&x);
         }
         let (tokens, width) = (h.len(), h.width());
+        let none = Tensor::unbound();
+        let (rows, routes, top) = f.operands(&none);
         if self.config.streams.streams == 4
             && width == 5120
-            && matches!(f.dtype(), DType::Bf16 | DType::F32)
+            && matches!(rows.dtype(), DType::Bf16 | DType::F32)
             && h.dtype() == DType::Bf16
             && lamport_hc_fits(Axis::Tensor, tokens, width)?
         {
             let mut x_out = Tensor::temporary(&[tokens, width], DType::Bf16);
             call::<AllReduceHcPostReduceNorm>(AllReduceHcPostReduceNormArgs {
                 axis: Axis::Tensor.code() as usize,
-                f,
+                f: rows,
+                routes,
+                top,
                 residual: h,
                 weights: &spread.weights,
                 gamma: norm.weight(),
@@ -495,13 +541,14 @@ impl Streams {
             return Ok(x_out);
         }
 
+        let mut f = f.into_rows()?;
         let h_out = if f.dtype() == DType::F32 {
             let mut bf16 = f.to_dtype(DType::Bf16)?;
             lamport_all_reduce(&mut bf16)?;
             self.write(&bf16, h, spread)?
         } else {
-            lamport_all_reduce(f)?;
-            self.write(f, h, spread)?
+            lamport_all_reduce(&mut f)?;
+            self.write(&f, h, spread)?
         };
         let x = self.read(&h_out, Some(spread))?;
         norm.forward(&x)
@@ -509,7 +556,8 @@ impl Streams {
 }
 
 /// In-place BF16 tensor-parallel all-reduce through the zero-barrier 3-ring NVSwitch Multimem
-/// Lamport data ring when the multicast window fits, falling back to `layers::ops::AllReduce`.
+/// Lamport data ring when the tensor axis has the Lamport module's symmetric buffer and the
+/// tensor fits a ring slot, falling back to `layers::ops::AllReduce`.
 pub fn lamport_all_reduce(x: &mut Tensor) -> Result<()> {
     call::<LamportAllReduce>(LamportAllReduceArgs {
         axis: Axis::Tensor.code() as usize,
@@ -519,7 +567,8 @@ pub fn lamport_all_reduce(x: &mut Tensor) -> Result<()> {
 
 /// Zero-barrier 3-ring NVSwitch Multimem Lamport tensor-parallel all-gather for `I32` index
 /// tensors (valid indices `>= -1` never collide with data-ring sentinel `0x80008000`), falling
-/// back to `collective::all_gather` when the multicast window does not fit.
+/// back to `collective::all_gather` when the tensor axis has no Lamport symmetric buffer or the
+/// shards do not fit a ring slot.
 pub fn lamport_all_gather_i32(local: &Tensor, out: &mut Tensor) -> Result<()> {
     call::<LamportAllGatherI32>(LamportAllGatherI32Args {
         axis: Axis::Tensor.code() as usize,
@@ -530,7 +579,8 @@ pub fn lamport_all_gather_i32(local: &Tensor, out: &mut Tensor) -> Result<()> {
 
 /// Distributed greedy argmax reduction over rank-local `[rows, 2]` I32 `(f32_bits, global_idx)`
 /// pairs through the dedicated zero-barrier 3-ring NVSwitch Multimem Lamport argmax ring when
-/// `ranks > 1` and the multicast window fits, falling back to `all_gather` + `DsparkReduceArgmax`.
+/// `ranks > 1` and the tensor axis has the Lamport module's symmetric buffer and the rows fit a
+/// ring slot, falling back to `all_gather` + `DsparkReduceArgmax`.
 pub fn lamport_reduce_argmax(local_best: &Tensor, ranks: usize, vocab: usize) -> Result<Tensor> {
     let rows = local_best.len();
     let mut out_tok = Tensor::temporary(&[rows], DType::U32);

@@ -88,6 +88,17 @@ impl ImportClock {
         }
     }
 
+    /// The helper borrowed the lend of another host.
+    fn mark_borrowed(&mut self) {
+        self.borrowed = Some(self.started.elapsed());
+    }
+
+    /// The import's spans were planned in `duration`.
+    fn mark_planned(&mut self, duration: Duration, spans: usize) {
+        self.planned = Some(duration);
+        self.spans = spans;
+    }
+
     /// The spans were submitted: logs the stages so far of the import `number` of
     /// `deployment`.
     pub(super) fn submitted(&mut self, deployment: &str, number: u64) {
@@ -250,7 +261,7 @@ impl Sessions {
         let running = self.running.get_mut(&number)?;
         let session = running.session.clone();
         if let Some(clock) = running.import.as_mut() {
-            clock.borrowed = Some(clock.started.elapsed());
+            clock.mark_borrowed();
         }
         let started = lent.and_then(|lent| {
             if work.pages.is_empty() {
@@ -335,8 +346,7 @@ impl Sessions {
             .get_mut(&number)
             .and_then(|running| running.import.as_mut())
         {
-            clock.planned = Some(planning.elapsed());
-            clock.spans = tasks.values().map(Vec::len).sum();
+            clock.mark_planned(planning.elapsed(), tasks.values().map(Vec::len).sum());
         }
         Ok(tasks)
     }
@@ -445,7 +455,7 @@ impl Sessions {
             let fielded = from_ranks
                 .values()
                 .chain(to_ranks.values())
-                .any(|rank| sole_field(rank).is_err());
+                .any(|rank| rank.sole_field().is_err());
             let transport = storage::runtime::transport_from_code(work.transport);
             if fielded {
                 for (class, _, destination, source) in whole {
@@ -613,7 +623,7 @@ fn page_spans(
     let mut placed = Vec::new();
     for (part, to_rank) in to {
         let from_rank = &from[part];
-        let (source_field, destination_field) = (sole_field(from_rank)?, sole_field(to_rank)?);
+        let (source_field, destination_field) = (from_rank.sole_field()?, to_rank.sole_field()?);
         let from_runs = handoff::RunIndex::new(&from_rank.runs);
         let to_runs = handoff::RunIndex::new(&to_rank.runs);
         for (source, destination) in pages {
@@ -633,9 +643,9 @@ fn page_spans(
                 }
                 let mut done = 0;
                 while done < *bytes {
-                    let (source_at, source_left) = byte_at(&from_runs, source_field, read + done)?;
+                    let (source_at, source_left) = from_runs.byte_at(source_field, read + done)?;
                     let (destination_at, destination_left) =
-                        byte_at(&to_runs, destination_field, write + done)?;
+                        to_runs.byte_at(destination_field, write + done)?;
                     let stretch = (bytes - done).min(source_left).min(destination_left);
                     placed.push(Span {
                         source: handoff::region_at(
@@ -729,48 +739,6 @@ fn unit_spans(
         }
     }
     Ok(placed)
-}
-
-/// The one field a rank's units of an arena region hold, which its pages lie in.
-pub(super) fn sole_field(rank: &Rank) -> std::result::Result<&str, String> {
-    let mut fields = rank.runs.iter().map(|run| run.field.as_str());
-    let first = fields
-        .next()
-        .ok_or("a rank of the handoff placed no unit of its region")?;
-    if fields.any(|field| field != first) {
-        return Err(format!(
-            "a rank holds its units in fields {first} and others with no layout of its pages: a \
-             page's bytes name no one of them"
-        ));
-    }
-    Ok(first)
-}
-
-/// Where byte `byte` of a rank's part of a region lies in `runs`' field `field`: the storage
-/// and the byte's offset in it, and the bytes left of its run from there, which lie one after
-/// another in that storage (consecutive units of a run are consecutive bytes of its storage).
-pub(super) fn byte_at(
-    runs: &handoff::RunIndex<'_>,
-    field: &str,
-    byte: u64,
-) -> std::result::Result<((Region, u64), u64), String> {
-    let unit_bytes = runs
-        .unit_bytes(field)
-        .filter(|bytes| *bytes > 0)
-        .ok_or_else(|| format!("no run of the rank holds {field}"))?;
-    let unit = u32::try_from(byte / unit_bytes)
-        .map_err(|_| format!("byte {byte} lies past every unit of the rank"))?;
-    let run = runs
-        .find(field, unit)
-        .ok_or_else(|| format!("unit {unit}'s {field} lies in no run of its rank"))?;
-    let within = byte % unit_bytes;
-    let storage = Region::Tensor {
-        key: run.key,
-        at: Some(run.location),
-    };
-    let offset = run.offset + u64::from(unit - run.first) * run.bytes + within;
-    let left = u64::from(run.first + run.count - unit) * run.bytes - within;
-    Ok(((storage, offset), left))
 }
 
 /// The one region the pages of a block lie in.

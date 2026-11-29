@@ -14,26 +14,22 @@
 //! the metadata of a step whose tokens belong to the reasoning is left out with the reasoning,
 //! and a document with reasoning carries no token metadata at all.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use evoserve::handler::{
-    Failure, Handler, Logprob, Output, Response, Stop, Usage, generation_config, http, models,
+    Failure, Handler, Logprob, Output, Response, generation_config, http, models,
 };
 use evoserve::request::Request;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::error::{document, failure, refusal};
 use crate::generate;
 use crate::response::{
-    CompletionUsage, DONE, UNLIKELY_LOGPROB, accepted, continuing, event, failed, kept, now_nanos,
+    CompletionUsage, DONE, UNLIKELY_LOGPROB, accepted, event, failed, now_nanos, parse_post_json,
     response_id, stop_reason, stored, stream_head, wire,
 };
-use crate::stop::{
-    StopCriteria, TextStopBuffer, cut_at_stop, find_stop_string, match_stop_token,
-    merge_generation_defaults,
-};
+use crate::stop::{StopCriteria, merge_generation_defaults};
 
 /// The chat completion endpoint.
 pub struct ChatCompletions;
@@ -111,25 +107,43 @@ impl Fields {
     fn is_sse(&self, request: &Request) -> bool {
         self.stream || (request.is_streamed() && !self.stop.is_active())
     }
+
+    /// Whether the request declared protocol-side stop criteria.
+    fn has_stop(&self) -> bool {
+        self.stop.is_active()
+    }
+
+    /// Responds to one step of a request with active stop criteria through the shared stop filter.
+    fn respond_with_stop(&self, request: &Request, outputs: &[Output]) -> Response {
+        let is_sse = self.is_sse(request);
+        self.stop.respond(
+            request,
+            outputs,
+            is_sse,
+            1,
+            false,
+            |out| completion(self, out),
+            |out| render_sse(self, out),
+        )
+    }
 }
 
-/// Per-request incremental state for requests with active protocol stop conditions: the
-/// request's protocol state, which each response keeps ([`Response::state`]) and the next reads
-/// back ([`Request::state`]), so the base, not this handler's instance, holds it between steps.
-#[derive(Default, Serialize, Deserialize)]
-struct ChatStopState {
-    prompt_tokens: u32,
-    cached_tokens: u32,
-    generated_tokens: u32,
-    tool_calls: u32,
-    content_buf: TextStopBuffer,
-    reasoning_buf: TextStopBuffer,
-    /// Accumulated raw outputs for non-streaming requests that check stop criteria step-by-step.
-    outputs: Vec<Output>,
-    /// Accumulated visible text for non-streaming stop-string matching.
-    content: String,
-    /// Accumulated reasoning text for non-streaming stop-string matching.
-    reasoning: String,
+/// Renders one step's chat outputs into an SSE payload body.
+fn render_sse(fields: &Fields, outputs: &[Output]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for chunk in chunks(fields, outputs) {
+        match chunk {
+            Event::Chunk(chunk) => {
+                event(&mut body, &serde_json::to_vec(&chunk).unwrap_or_default())
+            }
+            Event::Failed(failed) => {
+                event(&mut body, &document(&failed));
+                body.extend_from_slice(DONE);
+            }
+            Event::Done => body.extend_from_slice(DONE),
+        }
+    }
+    body
 }
 
 impl ChatCompletions {
@@ -157,36 +171,10 @@ impl ChatCompletions {
         generation_defaults: &[u8],
         now_ns: u64,
     ) -> Result<Request, http::Response> {
-        if http.method() != "POST" {
-            return Err(failure(&refusal(
-                405,
-                "method_not_allowed",
-                format!("{} {} is not served", http.method(), http.path()),
-            )));
-        }
-
         // A body that is not JSON, or not a chat completion request, is refused here; a request
         // the model cannot compute (its context, its vocabulary, the candidates its workers
         // compute) is refused by the base.
-        let mut body: Value = serde_json::from_slice(http.body()).map_err(|error| {
-            failure(&refusal(
-                400,
-                "json_parse_error",
-                format!("Failed to parse the request body as JSON: {error}"),
-            ))
-        })?;
-
-        // A request names the served model or a LoRA adapter the workers hold.
-        if let Some(model) = body.get("model").and_then(Value::as_str)
-            && !served_models.iter().any(|name| name == model)
-        {
-            return Err(failure(&Failure {
-                status: 404,
-                code: "model_not_found".to_owned(),
-                message: format!("The model `{model}` does not exist."),
-                param: Some("model".to_owned()),
-            }));
-        }
+        let mut body = parse_post_json(http, served_models)?;
 
         let stop = StopCriteria::parse(&body)?;
         merge_generation_defaults(&mut body, generation_defaults, true);
@@ -226,303 +214,7 @@ impl ChatCompletions {
             return stream_head();
         }
 
-        let mut body = Vec::new();
-        for chunk in chunks(&fields, outputs) {
-            match chunk {
-                Event::Chunk(chunk) => {
-                    event(&mut body, &serde_json::to_vec(&chunk).unwrap_or_default())
-                }
-                Event::Failed(failed) => {
-                    event(&mut body, &document(&failed));
-                    body.extend_from_slice(DONE);
-                }
-                Event::Done => body.extend_from_slice(DONE),
-            }
-        }
-        http::Response::new(200).body(body)
-    }
-
-    /// Responds to one step of a request with active stop criteria, continuing from the
-    /// [`ChatStopState`] its last response kept and keeping the updated state until the
-    /// response finishes.
-    fn respond_with_stop(
-        &self,
-        request: &Request,
-        fields: &Fields,
-        outputs: &[Output],
-    ) -> Response {
-        let is_sse = fields.is_sse(request);
-        if outputs.is_empty() {
-            let head = if is_sse {
-                Response::more(stream_head().to_http1_stream_head())
-            } else {
-                Response::more(Vec::new())
-            };
-            return head.keeping(request.state().to_vec());
-        }
-
-        // A state this handler cannot read fails the request as a failed step would.
-        let (mut state, outputs) = match kept::<ChatStopState>(request) {
-            Ok(state) => (state, Cow::Borrowed(outputs)),
-            Err(failure) => (
-                ChatStopState::default(),
-                Cow::Owned(vec![Output::Failed(failure)]),
-            ),
-        };
-        let outputs = outputs.as_ref();
-
-        if !is_sse {
-            let mut matched: Option<Stop> = None;
-            let mut terminal = false;
-
-            for output in outputs {
-                match output {
-                    Output::Prompt {
-                        token_ids,
-                        prompt_tokens,
-                        cached_tokens,
-                        ..
-                    } => {
-                        state.prompt_tokens = (*prompt_tokens)
-                            .max(u32::try_from(token_ids.len()).unwrap_or(u32::MAX));
-                        state.cached_tokens = *cached_tokens;
-                        state.outputs.push(output.clone());
-                    }
-                    Output::Text(delta) => {
-                        state.content.push_str(delta);
-                        state.outputs.push(output.clone());
-                    }
-                    Output::Reasoning(delta) => {
-                        state.reasoning.push_str(delta);
-                        state.outputs.push(output.clone());
-                    }
-                    Output::ToolCall { .. } => {
-                        state.tool_calls = state.tool_calls.saturating_add(1);
-                        state.outputs.push(output.clone());
-                    }
-                    Output::Tokens { ids, .. } => {
-                        let step_before = state.generated_tokens;
-                        if matched.is_none()
-                            && let Some((stop, kept)) =
-                                match_stop_token(step_before, ids, &fields.stop)
-                        {
-                            state.generated_tokens =
-                                step_before.saturating_add(u32::try_from(kept).unwrap_or(u32::MAX));
-                            matched = Some(stop);
-                        } else {
-                            state.generated_tokens = state
-                                .generated_tokens
-                                .saturating_add(u32::try_from(ids.len()).unwrap_or(u32::MAX));
-                        }
-                        state.outputs.push(output.clone());
-                    }
-                    Output::Done(_) | Output::Failed(_) => {
-                        terminal = true;
-                        state.outputs.push(output.clone());
-                    }
-                    other => state.outputs.push(other.clone()),
-                }
-            }
-
-            if matched.is_none()
-                && state.generated_tokens > fields.stop.min_tokens
-                && !fields.stop.strings.is_empty()
-            {
-                if let Some((stop, offset)) = find_stop_string(&state.content, &fields.stop.strings)
-                {
-                    cut_at_stop(&mut state.content, &stop, offset, fields.stop.include_stop);
-                    matched = Some(Stop::Text(stop));
-                } else if let Some((stop, offset)) =
-                    find_stop_string(&state.reasoning, &fields.stop.strings)
-                {
-                    cut_at_stop(
-                        &mut state.reasoning,
-                        &stop,
-                        offset,
-                        fields.stop.include_stop,
-                    );
-                    matched = Some(Stop::Text(stop));
-                }
-            }
-
-            if let Some(stop) = matched {
-                let mut acc = state;
-                let mut rebuilt = Vec::new();
-                for output in acc.outputs {
-                    match output {
-                        Output::Text(_)
-                        | Output::Reasoning(_)
-                        | Output::Finished { .. }
-                        | Output::Done(_) => {}
-                        other => rebuilt.push(other),
-                    }
-                }
-                if !acc.reasoning.is_empty() {
-                    rebuilt.push(Output::Reasoning(std::mem::take(&mut acc.reasoning)));
-                }
-                if !acc.content.is_empty() {
-                    rebuilt.push(Output::Text(std::mem::take(&mut acc.content)));
-                }
-                let usage = Usage {
-                    prompt_tokens: acc.prompt_tokens,
-                    completion_tokens: acc.generated_tokens,
-                    cached_tokens: acc.cached_tokens,
-                };
-                rebuilt.push(Output::Finished {
-                    reason: "stop".to_owned(),
-                    stop: Some(stop),
-                    tool_calls: acc.tool_calls,
-                    usage: usage.clone(),
-                });
-                rebuilt.push(Output::Done(usage));
-                return Response::finished(completion(fields, &rebuilt).to_http1_bytes());
-            }
-
-            if terminal {
-                return Response::finished(completion(fields, &state.outputs).to_http1_bytes());
-            }
-            return continuing(Response::more(Vec::new()), &state, is_sse);
-        }
-
-        // SSE streaming with active stop criteria.
-        let step_tokens: u32 = outputs
-            .iter()
-            .filter_map(|o| match o {
-                Output::Tokens { ids, .. } => Some(u32::try_from(ids.len()).unwrap_or(u32::MAX)),
-                _ => None,
-            })
-            .fold(0u32, u32::saturating_add);
-        let projected_total = state.generated_tokens.saturating_add(step_tokens);
-
-        let mut filtered = Vec::with_capacity(outputs.len());
-        let mut matched: Option<Stop> = None;
-        let mut ended = false;
-
-        for output in outputs {
-            match output {
-                Output::Prompt {
-                    token_ids,
-                    prompt_tokens,
-                    cached_tokens,
-                    ..
-                } => {
-                    state.prompt_tokens = (*prompt_tokens)
-                        .max(u32::try_from(token_ids.len()).unwrap_or(u32::MAX));
-                    state.cached_tokens = *cached_tokens;
-                    filtered.push(output.clone());
-                }
-                Output::Text(delta) => {
-                    if matched.is_none() {
-                        let (safe, hit) =
-                            state
-                                .content_buf
-                                .push(delta, projected_total, &fields.stop);
-                        if !safe.is_empty() {
-                            filtered.push(Output::Text(safe));
-                        }
-                        if hit.is_some() {
-                            matched = hit;
-                        }
-                    }
-                }
-                Output::Reasoning(delta) => {
-                    if matched.is_none() {
-                        let (safe, hit) =
-                            state
-                                .reasoning_buf
-                                .push(delta, projected_total, &fields.stop);
-                        if !safe.is_empty() {
-                            filtered.push(Output::Reasoning(safe));
-                        }
-                        if hit.is_some() {
-                            matched = hit;
-                        }
-                    }
-                }
-                Output::ToolCall { .. } => {
-                    state.tool_calls = state.tool_calls.saturating_add(1);
-                    filtered.push(output.clone());
-                }
-                Output::Tokens { ids, .. } => {
-                    let before = state.generated_tokens;
-                    if matched.is_none()
-                        && let Some((stop, kept)) = match_stop_token(before, ids, &fields.stop)
-                    {
-                        state.generated_tokens =
-                            before.saturating_add(u32::try_from(kept).unwrap_or(u32::MAX));
-                        if !fields.stop.include_stop {
-                            state.content_buf.clear();
-                            state.reasoning_buf.clear();
-                        }
-                        matched = Some(stop);
-                    } else {
-                        state.generated_tokens = before
-                            .saturating_add(u32::try_from(ids.len()).unwrap_or(u32::MAX));
-                    }
-                    filtered.push(output.clone());
-                }
-                Output::Finished { .. } => {
-                    if matched.is_none() {
-                        let tail_r = state.reasoning_buf.flush();
-                        if !tail_r.is_empty() {
-                            filtered.push(Output::Reasoning(tail_r));
-                        }
-                        let tail_c = state.content_buf.flush();
-                        if !tail_c.is_empty() {
-                            filtered.push(Output::Text(tail_c));
-                        }
-                        filtered.push(output.clone());
-                    }
-                }
-                Output::Done(_) => {
-                    ended = true;
-                    if matched.is_none() {
-                        filtered.push(output.clone());
-                    }
-                }
-                Output::Failed(_) => {
-                    ended = true;
-                    filtered.push(output.clone());
-                }
-                other => filtered.push(other.clone()),
-            }
-        }
-
-        if let Some(stop) = matched {
-            let usage = Usage {
-                prompt_tokens: state.prompt_tokens,
-                completion_tokens: state.generated_tokens,
-                cached_tokens: state.cached_tokens,
-            };
-            filtered.push(Output::Finished {
-                reason: "stop".to_owned(),
-                stop: Some(stop),
-                tool_calls: state.tool_calls,
-                usage: usage.clone(),
-            });
-            filtered.push(Output::Done(usage));
-            ended = true;
-        }
-
-        let mut body = Vec::new();
-        for chunk in chunks(fields, &filtered) {
-            match chunk {
-                Event::Chunk(chunk) => {
-                    event(&mut body, &serde_json::to_vec(&chunk).unwrap_or_default())
-                }
-                Event::Failed(failed) => {
-                    event(&mut body, &document(&failed));
-                    body.extend_from_slice(DONE);
-                }
-                Event::Done => body.extend_from_slice(DONE),
-            }
-        }
-        let mut bytes = http::encode_chunk(&body);
-        if ended {
-            bytes.extend_from_slice(http::FINAL_CHUNK);
-            return Response::finished(bytes);
-        }
-        continuing(Response::more(bytes), &state, is_sse)
+        http::Response::new(200).body(render_sse(&fields, outputs))
     }
 }
 
@@ -546,8 +238,8 @@ impl Handler for ChatCompletions {
             Ok(fields) => fields,
             Err(refused) => return failed(&refused, request.is_streamed() && !outputs.is_empty()),
         };
-        if fields.stop.is_active() {
-            return self.respond_with_stop(request, &fields, outputs);
+        if fields.has_stop() {
+            return fields.respond_with_stop(request, outputs);
         }
         wire(request, outputs, &self.respond_http(request, outputs))
     }
@@ -1185,8 +877,16 @@ mod tests {
             )
             .expect("accept with blank x-request-id");
 
-        let body1 = http_json_body(&ChatCompletions.respond(&req1, &finished_outputs("one")).bytes);
-        let body2 = http_json_body(&ChatCompletions.respond(&req2, &finished_outputs("two")).bytes);
+        let body1 = http_json_body(
+            &ChatCompletions
+                .respond(&req1, &finished_outputs("one"))
+                .bytes,
+        );
+        let body2 = http_json_body(
+            &ChatCompletions
+                .respond(&req2, &finished_outputs("two"))
+                .bytes,
+        );
 
         let id1 = body1["id"].as_str().expect("string completion id");
         let id2 = body2["id"].as_str().expect("string completion id");

@@ -853,6 +853,8 @@ fn weight_layout_arrange_covers_all_rows_and_tiles_combinations() {
                 };
                 (inter / 32) * 32 + (inter % 4) * 8 + (inter % 32) / 4
             }
+            // A stored row lands on several rows: its own cases follow the swizzle cases.
+            Rows::Expanded { .. } => unreachable!("not one of `all_rows`"),
         }
     };
 
@@ -952,6 +954,19 @@ fn weight_layout_arrange_covers_all_rows_and_tiles_combinations() {
     }
     assert_eq!(swizzled.iter().filter(|&&b| b != 0).count(), 16);
 
+    // Expanded rows state each stored row `block` times before the tiles: two scale rows of a
+    // weight scaled in blocks of 32 rows hold the 64 rows of one 128x4 atom.
+    let expanded_layout = Layout::new(Rows::Expanded { block: 32 }, Tiles::Swizzled);
+    assert_eq!(expanded_layout.extents(&[2, 4]), vec![128, 4]);
+    let expanded = arrange(&small_src[..8], &[2, 4], 1, expanded_layout).unwrap();
+    assert_eq!(expanded.len(), 128 * 4);
+    for r in 0..64 {
+        for c in 0..4 {
+            assert_eq!(expanded[c + (r % 32) * 16 + (r / 32) * 4], small_src[(r / 32) * 4 + c]);
+        }
+    }
+    assert_eq!(expanded.iter().filter(|&&b| b != 0).count(), 64 * 4);
+
     // Invalid rank and divisibility are refused by `check_arrange`.
     assert!(check_arrange("w", &[64], Layout::new(Rows::Stored, Tiles::Swizzled)).is_err());
     assert!(
@@ -967,6 +982,14 @@ fn weight_layout_arrange_covers_all_rows_and_tiles_combinations() {
             "w",
             &[32, 32],
             Layout::new(Rows::Stored, Tiles::BlockMajorK)
+        )
+        .is_err()
+    );
+    assert!(
+        check_arrange(
+            "w",
+            &[4, 4],
+            Layout::new(Rows::Expanded { block: 0 }, Tiles::Swizzled)
         )
         .is_err()
     );

@@ -716,6 +716,82 @@ def test_grouped_attention_reads_keys_and_entries_through_the_page_stride(
     assert same_bits(contiguous[1], strided[1])
 
 
+def test_grouped_attention_attends_each_request_over_its_own_pages(
+    program,
+) -> None:
+    # Two forked requests, one token each at consecutive positions, whose
+    # tables agree on their first pages, their last two and their middle one
+    # but name other pages in between: each token attends over its own
+    # request's pages wherever it falls in the batch, so its output is the
+    # same when it leads the batch and when it follows the other request.
+    heads, ratio, dim, topk = 16, 4, 512, 512
+    kernel = program(
+        "attend_sm100_build",
+        kernel="attend_g4_k64_cuda",
+        HEADS=heads,
+        DIM=dim,
+        WINDOW=128,
+        TOPK=topk,
+        RATIO=ratio,
+        PARTS=1,
+        PAGE=PAGE,
+        FUSE_QUANT=False,
+    )
+    planes = Planes.build(count=2, pages=8, seed=97)
+    for p, plane in enumerate(planes.contiguous):
+        plane.view(torch.uint8).reshape(8, PAGE, 2 * WIDTH)[:, :, 512:528] = 127
+        for j, index in enumerate(planes.indices):
+            planes.views[p][index] = plane[j]
+    pitch = 6
+    first = [0, 1, 2, 3, 4, 5]
+    forked = [0, 6, 2, 7, 4, 5]
+    generator = torch.Generator(device="cuda").manual_seed(98)
+    query = torch.randn(2, heads, dim, device="cuda", generator=generator).to(
+        torch.bfloat16
+    )
+    sink = torch.zeros(heads, dtype=torch.float32, device="cuda")
+
+    def launch(order: list[int]) -> torch.Tensor:
+        # Request `r` of `order`: the first request (position 330) or the fork
+        # (position 331), each a request of its own.
+        rows = [first if r == 0 else forked for r in order]
+        _, tables = planes.tables(rows, pitch)
+        place = [(330 + r, 1) for r in order]
+        positions, slots, offsets, _ = step(place, pitch)
+        visible = [(p + 1) // ratio for p in positions.tolist()]
+        out = torch.zeros(2, heads, dim, device="cuda").to(torch.bfloat16)
+        kernel(
+            (1, 1, 1),
+            q_ptr=query[order].contiguous(),
+            list_ptr=selections(visible, topk),
+            win_plane_ptr=planes.views[0],
+            src_plane_ptr=planes.views[1],
+            tables_ptr=tables,
+            slots_ptr=slots,
+            sink_ptr=sink,
+            positions_ptr=positions,
+            offsets_ptr=offsets,
+            out_ptr=out,
+            partial_ptr=torch.zeros(1, device="cuda"),
+            requests=2,
+            tokens=2,
+            width=WIDTH,
+            pitch=pitch,
+            page_stride=planes.views[0].stride(0),
+            window_off=0,
+            entry_off=1024,
+            scale=0.04,
+        )
+        return out
+
+    leading = launch([0, 1])
+    following = launch([1, 0])
+
+    assert leading.float().abs().sum() > 0, "the requests attended"
+    assert same_bits(leading[0], following[1])
+    assert same_bits(leading[1], following[0])
+
+
 def test_cuda_compression_writes_its_entries_through_the_page_stride(
     program,
 ) -> None:

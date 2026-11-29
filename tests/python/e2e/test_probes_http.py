@@ -151,18 +151,6 @@ def mains(*registered: str) -> str:
     return f"fn main() {{\n{''.join(lines)}}}\n"
 
 
-def dependencies(repository: Path, *names: str) -> dict[str, Any]:
-    """The ``[dependencies]`` of a deployment of the interface crate and the
-    packages `names` of the tree's ``packages`` directory.
-    """  # noqa: D205
-    stated: dict[str, Any] = {
-        "evoserve": {"path": str(repository / "sdk" / "evoserve")}
-    }
-    for name in names:
-        stated[name] = {"path": str(packages.package_dir(repository, name))}
-    return stated
-
-
 def deployment() -> dict[str, Any]:
     """The options of the dense Qwen3 deployment."""
     return {
@@ -186,7 +174,7 @@ def compose(
     """  # noqa: D205
     assert server.package is not None
     current = admin.current(server).config
-    stated = dependencies(repository, *names)
+    stated = packages.path_dependencies(repository, *names)
     for name, path in (extra or {}).items():
         stated[name] = {"path": str(path)}
     registered = [*names, *(extra or {})]
@@ -255,7 +243,7 @@ def served(deployments: Deployments, repository: Path) -> Iterator[Server]:
     """The deployment of the model package alone, serving."""
     with deployments.serve(
         deployment(),
-        dependencies=dependencies(repository, "qwen3"),
+        dependencies=packages.path_dependencies(repository, "qwen3"),
         main=mains("qwen3"),
     ) as server:
         yield server

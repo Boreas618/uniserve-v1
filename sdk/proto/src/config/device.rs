@@ -10,25 +10,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::RejectionSampleMethod;
-use super::values;
+use super::values::{self, nonzero, positive};
 use crate::request::StandbyStorage;
-
-/// A positive count of a `u32` option's default; a zero count fails the constant's evaluation, so
-/// the build refuses it.
-pub(super) const fn nonzero(count: u32) -> NonZeroU32 {
-    match NonZeroU32::new(count) {
-        Some(count) => count,
-        None => panic!("the default of a positive option is zero"),
-    }
-}
-
-/// A positive count, for the defaults of non-zero options.
-pub const fn positive(count: usize) -> NonZeroUsize {
-    match NonZeroUsize::new(count) {
-        Some(count) => count,
-        None => NonZeroUsize::MIN,
-    }
-}
 
 /// The kind of device the command line's shorthand places every rank on (`device_config.device`).
 #[derive(

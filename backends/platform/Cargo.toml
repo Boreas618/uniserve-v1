@@ -7,6 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+evoserve-core.workspace = true
 libc.workspace = true
 libloading.workspace = true
 # The ELF reader of `NativeLibrary::defined_functions`, `NativeLibrary::section` and

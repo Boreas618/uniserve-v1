@@ -29,6 +29,11 @@
 //! while the forward's stream goes on computing, and what it received is readable once the
 //! forward's stream finished it.
 //!
+//! A kernel that meets the other ranks through memory rather than through NCCL (a Lamport
+//! all-reduce, a `multimem` reduction) reserves the **symmetric buffers** it meets them in by
+//! name ([`symmetric`]): the axis's communicator makes each once, for every rank, and keeps it
+//! for its life. Such a kernel is issued as the axis's collectives are ([`issue`]).
+//!
 //! The ranks of an expert group meet through the **expert exchange** ([`expert_exchange`]): the
 //! group's transport moves each route to the rank that holds its expert (the expert axis's
 //! dispatch) and each token's sums back (its combine). The transport is the context's, beside the group
@@ -36,7 +41,7 @@
 
 use std::sync::Arc;
 
-use platform::nccl::{DataType, MulticastWindow, ReduceOp, group as nccl_group};
+use platform::nccl::{DataType, ReduceOp, Reservation, SymmetricWindow, group as nccl_group};
 use platform::{CaptureStatus, DeviceRange, Stream};
 use tensor::{DType, Tensor};
 
@@ -124,7 +129,7 @@ pub fn along<T>(axis: usize, operation: impl FnOnce() -> T) -> Result<T> {
     let context = context::current("a collective")?;
     let previous = {
         let mut state = context.state();
-        let (group, split, multicast) = state.axes.get(axis).cloned().ok_or_else(|| {
+        let (group, split, symmetric) = state.axes.get(axis).cloned().ok_or_else(|| {
             misuse(
                 "along",
                 format!(
@@ -136,22 +141,60 @@ pub fn along<T>(axis: usize, operation: impl FnOnce() -> T) -> Result<T> {
         (
             std::mem::replace(&mut state.group, group),
             std::mem::replace(&mut state.split, split),
-            std::mem::replace(&mut state.multicast, multicast),
+            std::mem::replace(&mut state.symmetric, symmetric),
         )
     };
 
     let result = operation();
 
     let mut state = context.state();
-    (state.group, state.split, state.multicast) = previous;
+    (state.group, state.split, state.symmetric) = previous;
     Ok(result)
 }
 
-/// The multicast memory the current axis's communicator lends the kernels that meet its ranks
-/// through it ([`crate::context::Member::multicast`]), the same under every context of a forward:
-/// `None` without one, or outside any context.
-pub fn multicast() -> Option<MulticastWindow> {
-    context::installed()?.state().multicast.clone()
+/// The symmetric buffer `name` of the current axis's communicator as this rank reaches it
+/// ([`platform::SymmetricHeap::reserve`]): `None` when the communicator has no heap of symmetric
+/// buffers ([`crate::context::Member::symmetric`]), the same answer under every context of a
+/// forward, or outside any context.
+///
+/// The first reservation of a name, under any context but one whose stream is being captured,
+/// makes the buffer for every rank of the axis, filled as `reservation` states; every later
+/// reservation of the name returns the same buffer. A meta context reserves as a launching one
+/// does, so the start's profile run, which runs every bucket's forward before any capture, makes
+/// every buffer the forwards reserve. A forward being captured only finds its buffers: making one
+/// allocates and fills memory of every rank and waits for it, host work a graph cannot record.
+///
+/// # Errors
+///
+/// [`Error::Collective`] for a reservation under a capture that finds no buffer of its name;
+/// [`Error::Platform`] for a reservation that states another buffer than the one its name made
+/// (the message names both), or a buffer the driver cannot make.
+pub fn symmetric(name: &str, reservation: Reservation) -> Result<Option<SymmetricWindow>> {
+    let Some(context) = context::installed() else {
+        return Ok(None);
+    };
+    let heap = context.state().symmetric.clone();
+    let Some(heap) = heap else {
+        return Ok(None);
+    };
+
+    let capturing = match context.stream() {
+        Some(stream) => stream.capture_status()? != CaptureStatus::None,
+        None => false,
+    };
+    if !capturing {
+        return Ok(Some(heap.reserve(name, reservation)?));
+    }
+    match heap.reserved(name, reservation)? {
+        Some(window) => Ok(Some(window)),
+        None => Err(misuse(
+            "symmetric",
+            format!(
+                "symmetric buffer `{name}` ({reservation}) is reserved first under a capture, \
+                 which cannot make it; a forward reserves its buffers before it is captured"
+            ),
+        )),
+    }
 }
 
 /// Issues `launch`, a kernel that meets the other ranks of the current axis on the device, as

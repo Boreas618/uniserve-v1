@@ -314,19 +314,6 @@ DEGREES = [
 ]
 
 
-def dependencies(repository: Path, *names: str) -> dict[str, Any]:
-    """The ``[dependencies]`` of a deployment of the interface crate and the
-    packages `names` of the tree's ``packages`` directory.
-    """  # noqa: D205
-    stated: dict[str, Any] = {
-        "evoserve": {"path": str(repository / "sdk" / "evoserve")},
-        "layers": {"path": str(repository / "packages" / "layers")},
-    }
-    for name in names:
-        stated[name] = {"path": str(packages.package_dir(repository, name))}
-    return stated
-
-
 def deployment(degree: int = 1) -> dict[str, Any]:
     """The options of the dense Qwen3 deployment, over `degree` GPUs of a
     tensor-parallel group when `degree` is above one.
@@ -350,8 +337,9 @@ def write_kernels(server: Server, repository: Path, main: str) -> None:
     packages.write(
         server.package,
         admin.current(server).config,
-        dependencies=dependencies(
+        dependencies=packages.path_dependencies(
             repository,
+            "layers",
             "qwen3",
             "chunked-rms-norm",
             *(("builtin-kernels",) if "builtin_kernels::" in main else ()),
@@ -384,7 +372,7 @@ def served(
     names = ("qwen3",) if main == MODEL else ("qwen3", "chunked-rms-norm")
     with deployments.serve(
         deployment(degree),
-        dependencies=dependencies(repository, *names),
+        dependencies=packages.path_dependencies(repository, "layers", *names),
         main=main,
         log=log,
     ) as server:

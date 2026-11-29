@@ -3557,6 +3557,7 @@ name = "platform"
 version = "2.0.0"
 dependencies = [
  "bindgen",
+ "evoserve-core",
  "libc",
  "libloading",
  "object",

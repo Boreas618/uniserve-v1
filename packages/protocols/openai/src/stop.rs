@@ -1,27 +1,32 @@
 //! Protocol-side stop conditions (`stop`, `stop_token_ids`, `include_stop_str_in_output`,
-//! `min_tokens`) and checkpoint `generation_config.json` sampling defaults for OpenAI endpoints.
+//! `min_tokens`), their incremental per-request response filter, and checkpoint
+//! `generation_config.json` sampling defaults for OpenAI endpoints.
 
+use std::collections::BTreeMap;
+
+use evoserve::handler::{Failure, Output, Response, Stop, Usage, http};
+use evoserve::request::Request;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use evoserve::handler::{Failure, Stop};
 
 use crate::error::{failure, refusal};
+use crate::response::{continuing, failed, kept, stream_head};
 
 /// Stop criteria parsed from an OpenAI chat or completion request body.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct StopCriteria {
     /// Stop strings (`stop`: string or array of non-empty strings).
     #[serde(default)]
-    pub(crate) strings: Vec<String>,
+    strings: Vec<String>,
     /// Stop token identifiers (`stop_token_ids`).
     #[serde(default)]
-    pub(crate) token_ids: Vec<u32>,
+    token_ids: Vec<u32>,
     /// Whether the matched stop string or stop token is kept in the returned text.
     #[serde(default)]
-    pub(crate) include_stop: bool,
+    include_stop: bool,
     /// Minimum generated tokens before stop strings or stop token identifiers may trigger.
     #[serde(default)]
-    pub(crate) min_tokens: u32,
+    min_tokens: u32,
 }
 
 impl StopCriteria {
@@ -112,6 +117,439 @@ impl StopCriteria {
     pub(crate) fn is_active(&self) -> bool {
         !self.strings.is_empty() || !self.token_ids.is_empty()
     }
+
+    /// Responds to one step of a request with active stop criteria, continuing from the
+    /// [`StopState`] kept on `request` and keeping updated state until the response finishes.
+    ///
+    /// Both `/v1/chat/completions` (`total_choices = 1`, `emit_choices = false`) and
+    /// `/v1/completions` (`total_choices = prompts * n`, `emit_choices = true`) route step-by-step
+    /// stop filtering through this single state machine so stop-string cutting, stop-token
+    /// counting, usage accumulation, and streaming prefix holdback stay uniform across endpoints.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "endpoint formatters plus choice configuration"
+    )]
+    pub(crate) fn respond(
+        &self,
+        request: &Request,
+        outputs: &[Output],
+        is_sse: bool,
+        total_choices: u32,
+        emit_choices: bool,
+        format_document: impl FnOnce(&[Output]) -> http::Response,
+        format_stream_chunk: impl FnOnce(&[Output]) -> Vec<u8>,
+    ) -> Response {
+        if outputs.is_empty() {
+            let head = if is_sse {
+                Response::more(stream_head().to_http1_stream_head())
+            } else {
+                Response::more(Vec::new())
+            };
+            return head.keeping(request.state().to_vec());
+        }
+
+        let mut state = match kept::<StopState>(request) {
+            Ok(state) => state,
+            Err(err) => return failed(&err, is_sse),
+        };
+        let expected_choices = total_choices.max(1) as usize;
+
+        if !is_sse {
+            return self.respond_document(
+                &mut state,
+                outputs,
+                expected_choices,
+                emit_choices,
+                format_document,
+            );
+        }
+
+        self.respond_stream(&mut state, outputs, expected_choices, format_stream_chunk)
+    }
+
+    fn respond_document(
+        &self,
+        state: &mut StopState,
+        outputs: &[Output],
+        expected_choices: usize,
+        emit_choices: bool,
+        format_document: impl FnOnce(&[Output]) -> http::Response,
+    ) -> Response {
+        let mut engine_done: Option<Usage> = None;
+
+        // Check accumulated text/reasoning for stop strings once all deltas and token counts for
+        // the current choice segment have been applied, so a stop string completing in this step
+        // still counts the step's tokens toward `completion_tokens` and `min_tokens`.
+        let check_stop_strings = |choice: &mut ChoiceStopState| {
+            if choice.stopped
+                || choice.generated_tokens <= self.min_tokens
+                || self.strings.is_empty()
+            {
+                return;
+            }
+            if let Some((stop, offset)) = find_stop_string(&choice.text, &self.strings) {
+                cut_at_stop(&mut choice.text, &stop, offset, self.include_stop);
+                choice.matched = Some(Stop::Text(stop));
+                choice.stopped = true;
+            } else if let Some((stop, offset)) = find_stop_string(&choice.reasoning, &self.strings)
+            {
+                cut_at_stop(&mut choice.reasoning, &stop, offset, self.include_stop);
+                choice.matched = Some(Stop::Text(stop));
+                choice.stopped = true;
+            }
+        };
+
+        for output in outputs {
+            match output {
+                Output::Choice(idx) => {
+                    if let Some(choice) = state.choices.get_mut(&state.current_choice) {
+                        check_stop_strings(choice);
+                    }
+                    state.current_choice = *idx;
+                }
+                Output::Done(usage) => {
+                    if let Some(choice) = state.choices.get_mut(&state.current_choice) {
+                        check_stop_strings(choice);
+                    }
+                    engine_done = Some(usage.clone());
+                }
+                Output::Failed(err) => {
+                    return failed(err, false);
+                }
+                other => {
+                    let choice = state.choices.entry(state.current_choice).or_default();
+                    if choice.stopped {
+                        continue;
+                    }
+                    match other {
+                        Output::Prompt {
+                            token_ids,
+                            prompt_tokens,
+                            cached_tokens,
+                            ..
+                        } => {
+                            choice.record_prompt(token_ids.len(), *prompt_tokens, *cached_tokens);
+                            choice.outputs.push(other.clone());
+                        }
+                        Output::Text(delta) => {
+                            choice.text.push_str(delta);
+                            choice.outputs.push(other.clone());
+                        }
+                        Output::Reasoning(delta) => {
+                            choice.reasoning.push_str(delta);
+                            choice.outputs.push(other.clone());
+                        }
+                        Output::ToolCall { .. } => {
+                            choice.tool_calls = choice.tool_calls.saturating_add(1);
+                            choice.outputs.push(other.clone());
+                        }
+                        Output::Tokens { ids, .. } => {
+                            let before = choice.generated_tokens;
+                            if let Some((stop, count)) = match_stop_token(before, ids, self) {
+                                choice.generated_tokens =
+                                    before.saturating_add(u32::try_from(count).unwrap_or(u32::MAX));
+                                choice.matched = Some(stop);
+                                choice.stopped = true;
+                            } else {
+                                choice.generated_tokens = before
+                                    .saturating_add(u32::try_from(ids.len()).unwrap_or(u32::MAX));
+                            }
+                            choice.outputs.push(other.clone());
+                        }
+                        Output::Finished { .. } => {
+                            check_stop_strings(choice);
+                            if !choice.stopped {
+                                choice.stopped = true;
+                                choice.outputs.push(other.clone());
+                            }
+                        }
+                        _ => choice.outputs.push(other.clone()),
+                    }
+                }
+            }
+        }
+        if let Some(choice) = state.choices.get_mut(&state.current_choice) {
+            check_stop_strings(choice);
+        }
+
+        let any_matched = state.any_matched();
+        if engine_done.is_some() || (any_matched && state.all_stopped(expected_choices)) {
+            let acc = std::mem::take(state);
+            let done_usage = if !any_matched && let Some(usage) = engine_done {
+                usage
+            } else {
+                acc.total_usage()
+            };
+            let mut rebuilt = Vec::new();
+            for (index, mut choice) in acc.choices {
+                if emit_choices {
+                    rebuilt.push(Output::Choice(index));
+                }
+                if let Some(stop) = choice.matched.take() {
+                    let usage = choice.usage();
+                    for output in choice.outputs {
+                        match output {
+                            Output::Text(_)
+                            | Output::Reasoning(_)
+                            | Output::Finished { .. }
+                            | Output::Done(_) => {}
+                            other => rebuilt.push(other),
+                        }
+                    }
+                    if !choice.reasoning.is_empty() {
+                        rebuilt.push(Output::Reasoning(choice.reasoning));
+                    }
+                    if !choice.text.is_empty() {
+                        rebuilt.push(Output::Text(choice.text));
+                    }
+                    rebuilt.push(Output::Finished {
+                        reason: "stop".to_owned(),
+                        stop: Some(stop),
+                        tool_calls: choice.tool_calls,
+                        usage,
+                    });
+                } else {
+                    rebuilt.extend(choice.outputs);
+                }
+            }
+            rebuilt.push(Output::Done(done_usage));
+            return Response::finished(format_document(&rebuilt).to_http1_bytes());
+        }
+
+        continuing(Response::more(Vec::new()), state, false)
+    }
+
+    fn respond_stream(
+        &self,
+        state: &mut StopState,
+        outputs: &[Output],
+        expected_choices: usize,
+        format_stream_chunk: impl FnOnce(&[Output]) -> Vec<u8>,
+    ) -> Response {
+        let mut filtered = Vec::with_capacity(outputs.len());
+        let mut engine_done: Option<Usage> = None;
+        let mut saw_failure = false;
+
+        // Pre-count tokens delivered in this step per choice so TextStopBuffer knows the
+        // post-step token count when checking `min_tokens` on text deltas that precede `Tokens`.
+        let step_tokens_by_choice: BTreeMap<u32, u32> = {
+            let mut counts = BTreeMap::new();
+            let mut cur = state.current_choice;
+            for output in outputs {
+                match output {
+                    Output::Choice(idx) => cur = *idx,
+                    Output::Tokens { ids, .. } => {
+                        let entry = counts.entry(cur).or_insert(0u32);
+                        *entry = entry.saturating_add(u32::try_from(ids.len()).unwrap_or(u32::MAX));
+                    }
+                    _ => {}
+                }
+            }
+            counts
+        };
+
+        let flush_newly_matched = |state: &mut StopState, filtered: &mut Vec<Output>| {
+            if let Some(choice) = state.choices.get_mut(&state.current_choice)
+                && !choice.stopped
+                && let Some(stop) = choice.matched.clone()
+            {
+                choice.stopped = true;
+                filtered.push(Output::Finished {
+                    reason: "stop".to_owned(),
+                    stop: Some(stop),
+                    tool_calls: choice.tool_calls,
+                    usage: choice.usage(),
+                });
+            }
+        };
+
+        for output in outputs {
+            match output {
+                Output::Choice(idx) => {
+                    flush_newly_matched(state, &mut filtered);
+                    state.current_choice = *idx;
+                    filtered.push(Output::Choice(*idx));
+                }
+                Output::Done(usage) => {
+                    flush_newly_matched(state, &mut filtered);
+                    engine_done = Some(usage.clone());
+                }
+                Output::Failed(_) => {
+                    saw_failure = true;
+                    filtered.push(output.clone());
+                }
+                other => {
+                    let cur = state.current_choice;
+                    let choice = state.choices.entry(cur).or_default();
+                    if choice.stopped {
+                        continue;
+                    }
+                    let projected = choice
+                        .generated_tokens
+                        .saturating_add(step_tokens_by_choice.get(&cur).copied().unwrap_or(0));
+
+                    match other {
+                        Output::Prompt {
+                            token_ids,
+                            prompt_tokens,
+                            cached_tokens,
+                            ..
+                        } => {
+                            choice.record_prompt(token_ids.len(), *prompt_tokens, *cached_tokens);
+                            filtered.push(other.clone());
+                        }
+                        Output::Text(delta) => {
+                            if choice.matched.is_none() {
+                                let (safe, hit) = choice.text_buf.push(delta, projected, self);
+                                if !safe.is_empty() {
+                                    filtered.push(Output::Text(safe));
+                                }
+                                if hit.is_some() {
+                                    choice.matched = hit;
+                                }
+                            }
+                        }
+                        Output::Reasoning(delta) => {
+                            if choice.matched.is_none() {
+                                let (safe, hit) = choice.reasoning_buf.push(delta, projected, self);
+                                if !safe.is_empty() {
+                                    filtered.push(Output::Reasoning(safe));
+                                }
+                                if hit.is_some() {
+                                    choice.matched = hit;
+                                }
+                            }
+                        }
+                        Output::ToolCall { .. } => {
+                            choice.tool_calls = choice.tool_calls.saturating_add(1);
+                            filtered.push(other.clone());
+                        }
+                        Output::Tokens { ids, .. } => {
+                            let before = choice.generated_tokens;
+                            if choice.matched.is_none()
+                                && let Some((stop, count)) = match_stop_token(before, ids, self)
+                            {
+                                choice.generated_tokens =
+                                    before.saturating_add(u32::try_from(count).unwrap_or(u32::MAX));
+                                if !self.include_stop {
+                                    choice.text_buf.clear();
+                                    choice.reasoning_buf.clear();
+                                }
+                                choice.matched = Some(stop);
+                            } else {
+                                choice.generated_tokens = before
+                                    .saturating_add(u32::try_from(ids.len()).unwrap_or(u32::MAX));
+                            }
+                            filtered.push(other.clone());
+                        }
+                        Output::Finished { .. } => {
+                            if choice.matched.is_none() {
+                                let tail_r = choice.reasoning_buf.flush();
+                                if !tail_r.is_empty() {
+                                    filtered.push(Output::Reasoning(tail_r));
+                                }
+                                let tail_c = choice.text_buf.flush();
+                                if !tail_c.is_empty() {
+                                    filtered.push(Output::Text(tail_c));
+                                }
+                                choice.stopped = true;
+                                filtered.push(other.clone());
+                            }
+                        }
+                        _ => filtered.push(other.clone()),
+                    }
+                }
+            }
+        }
+
+        flush_newly_matched(state, &mut filtered);
+
+        let any_matched = state.any_matched();
+        let ended = saw_failure
+            || engine_done.is_some()
+            || (any_matched && state.all_stopped(expected_choices));
+        if !saw_failure && ended {
+            let done_usage = if !any_matched && let Some(usage) = engine_done {
+                usage
+            } else {
+                state.total_usage()
+            };
+            filtered.push(Output::Done(done_usage));
+        }
+
+        let body = format_stream_chunk(&filtered);
+        let mut bytes = http::encode_chunk(&body);
+        if ended {
+            bytes.extend_from_slice(http::FINAL_CHUNK);
+            return Response::finished(bytes);
+        }
+        continuing(Response::more(bytes), state, true)
+    }
+}
+
+/// Per-choice incremental state for requests with active protocol stop conditions.
+#[derive(Default, Serialize, Deserialize)]
+struct ChoiceStopState {
+    prompt_tokens: u32,
+    cached_tokens: u32,
+    generated_tokens: u32,
+    tool_calls: u32,
+    text_buf: TextStopBuffer,
+    reasoning_buf: TextStopBuffer,
+    stopped: bool,
+    /// Accumulated raw outputs for non-streaming requests checked step by step.
+    outputs: Vec<Output>,
+    /// Accumulated visible text for non-streaming stop-string matching.
+    text: String,
+    /// Accumulated reasoning text for non-streaming stop-string matching.
+    reasoning: String,
+    /// Stop criterion matched by this choice, if any.
+    matched: Option<Stop>,
+}
+
+impl ChoiceStopState {
+    fn record_prompt(&mut self, token_count: usize, prompt_tokens: u32, cached_tokens: u32) {
+        self.prompt_tokens = prompt_tokens.max(u32::try_from(token_count).unwrap_or(u32::MAX));
+        self.cached_tokens = cached_tokens;
+    }
+
+    fn usage(&self) -> Usage {
+        Usage {
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.generated_tokens,
+            cached_tokens: self.cached_tokens,
+        }
+    }
+}
+
+/// Per-request incremental stop state persisted across steps through [`Response::state`] and read
+/// back through [`Request::state`].
+#[derive(Default, Serialize, Deserialize)]
+struct StopState {
+    choices: BTreeMap<u32, ChoiceStopState>,
+    current_choice: u32,
+}
+
+impl StopState {
+    fn all_stopped(&self, expected_choices: usize) -> bool {
+        self.choices.len() >= expected_choices && self.choices.values().all(|c| c.stopped)
+    }
+
+    fn any_matched(&self) -> bool {
+        self.choices.values().any(|c| c.matched.is_some())
+    }
+
+    fn total_usage(&self) -> Usage {
+        let mut usage = Usage::default();
+        for choice in self.choices.values() {
+            usage.prompt_tokens = usage.prompt_tokens.saturating_add(choice.prompt_tokens);
+            usage.cached_tokens = usage.cached_tokens.saturating_add(choice.cached_tokens);
+            usage.completion_tokens = usage
+                .completion_tokens
+                .saturating_add(choice.generated_tokens);
+        }
+        usage
+    }
 }
 
 /// Merges unstated sampling defaults from `generation_config.json` into a JSON request object.
@@ -186,20 +624,23 @@ fn is_unset(map: &Map<String, Value>, key: &str) -> bool {
 }
 
 /// Finds the earliest occurrence of any stop string in `text`.
-pub(crate) fn find_stop_string(text: &str, stops: &[String]) -> Option<(String, usize)> {
+fn find_stop_string(text: &str, stops: &[String]) -> Option<(String, usize)> {
     if stops.is_empty() {
         return None;
     }
     stops
         .iter()
-        .filter_map(|stop| text.find(stop.as_str()).map(|offset| (stop.clone(), offset)))
+        .filter_map(|stop| {
+            text.find(stop.as_str())
+                .map(|offset| (stop.clone(), offset))
+        })
         .min_by_key(|(_, offset)| *offset)
 }
 
 /// Byte length of the longest trailing suffix of `text` that is a proper prefix of any stop
 /// string in `stops` (so streaming holds it back until later tokens either complete or rule out
 /// the match).
-pub(crate) fn partial_stop_suffix(text: &str, stops: &[String]) -> usize {
+fn partial_stop_suffix(text: &str, stops: &[String]) -> usize {
     let mut hold = 0usize;
     for stop in stops {
         let max_prefix = stop.len().saturating_sub(1).min(text.len());
@@ -214,7 +655,7 @@ pub(crate) fn partial_stop_suffix(text: &str, stops: &[String]) -> usize {
 }
 
 /// Cuts `text` at `(stop, offset)`, keeping or dropping `stop` according to `include_stop`.
-pub(crate) fn cut_at_stop(text: &mut String, stop: &str, offset: usize, include_stop: bool) {
+fn cut_at_stop(text: &mut String, stop: &str, offset: usize, include_stop: bool) {
     let keep = if include_stop {
         offset.saturating_add(stop.len())
     } else {
@@ -226,7 +667,7 @@ pub(crate) fn cut_at_stop(text: &mut String, stop: &str, offset: usize, include_
 
 /// Checks whether any token in `step_ids` (starting at `before_tokens` already generated) triggers
 /// `criteria.token_ids` above `criteria.min_tokens`, returning `(stop, tokens_count_at_match)`.
-pub(crate) fn match_stop_token(
+fn match_stop_token(
     before_tokens: u32,
     step_ids: &[u32],
     criteria: &StopCriteria,
@@ -247,14 +688,14 @@ pub(crate) fn match_stop_token(
 /// trailing partial stop-string prefixes until a stop matches, is ruled out, or the choice ends.
 /// It is part of a request's protocol state, which the base holds between the handler's calls.
 #[derive(Default, Serialize, Deserialize)]
-pub(crate) struct TextStopBuffer {
+struct TextStopBuffer {
     pending: String,
 }
 
 impl TextStopBuffer {
     /// Feeds `delta` into the buffer given the total generated tokens after this step.
     /// Returns `(emitted_safe_text, matched_stop)`.
-    pub(crate) fn push(
+    fn push(
         &mut self,
         delta: &str,
         total_tokens: u32,
@@ -285,13 +726,13 @@ impl TextStopBuffer {
     }
 
     /// Flushes any held-back suffix when generation finishes without matching a stop string.
-    pub(crate) fn flush(&mut self) -> String {
+    fn flush(&mut self) -> String {
         std::mem::take(&mut self.pending)
     }
 
     /// Discards held-back bytes (used when a stop token ended the choice without
     /// `include_stop_str_in_output`).
-    pub(crate) fn clear(&mut self) {
+    fn clear(&mut self) {
         self.pending.clear();
     }
 }

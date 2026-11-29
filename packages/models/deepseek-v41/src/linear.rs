@@ -9,7 +9,8 @@ use layers::ops::{Gemm, GemmArgs, Mxfp8Gemm, Mxfp8GemmArgs};
 use layers::prelude::*;
 
 use crate::kernels::{
-    BlockLinear, BlockLinearArgs, BlockLinearQuant, BlockLinearQuantArgs, Quantize, QuantizeArgs,
+    BlockLinear, BlockLinearArgs, BlockLinearPublish, BlockLinearPublishArgs, BlockLinearQuant,
+    BlockLinearQuantArgs, Quantize, QuantizeArgs, is_sm100, lamport_publish_fits,
 };
 
 /// Quantizes `x` `[rows, width]` BF16 to E4M3 codes `[rows, width]` and E8M0 exponent scales
@@ -59,6 +60,11 @@ pub struct BlockScaled {
     weight: Tensor,
     /// `[out / 32, in / 32]` E8M0 for an E4M3 weight.
     scale: Option<Tensor>,
+    /// `scale` as the MXFP8 product reads it without arranging it per call, one row per weight
+    /// row in the 128x4 scale atom ([`Mxfp8Gemm::WEIGHT_SCALES`], `[ceil128(out) · ceil4(in /
+    /// 32)]` U8), arranged once as the weight loads: the single-group products of more rows than
+    /// `BlockLinear` serves read it. `None` for a map read by its caller (`from_parts`).
+    product_scale: Option<Tensor>,
     /// Whether the output is this rank's partial sum, which the group adds.
     reduces: bool,
 }
@@ -72,19 +78,23 @@ impl BlockScaled {
         parallel: Parallel,
     ) -> Result<Self> {
         let weight = weights.at("weight").tensor(&[output, input], parallel)?;
-        let scale = match weight.dtype() {
-            DType::Fp8 => Some(
-                weights
-                    .with_dtype(DType::U8)
-                    .at("scale")
-                    .tensor(&[output / 32, input / 32], parallel)?,
-            ),
-            _ => None,
+        let scales = weights.with_dtype(DType::U8).at("scale");
+        let (scale, product_scale) = match weight.dtype() {
+            DType::Fp8 => {
+                let scale = scales.tensor(&[output / 32, input / 32], parallel)?;
+                let arranged = scales
+                    .layout(Mxfp8Gemm::WEIGHT_SCALES)
+                    .tensor(&[output / 32, input / 32], parallel)?;
+                let elements = arranged.shape().iter().product();
+                (Some(scale), Some(arranged.reshape(&[elements])?))
+            }
+            _ => (None, None),
         };
 
         Ok(Self {
             weight,
             scale,
+            product_scale,
             reduces: matches!(parallel, Parallel::Row(split) if split.parts > 1),
         })
     }
@@ -94,6 +104,7 @@ impl BlockScaled {
         Ok(Self {
             weight,
             scale,
+            product_scale: None,
             reduces: false,
         })
     }
@@ -193,6 +204,53 @@ impl BlockScaled {
         Ok(out)
     }
 
+    /// Local E4M3 `codes · weightᵀ` over 1 group for `wo_b` (`width == 5120, depth == 2048`),
+    /// fusing NVSwitch Lamport `multimem.st` publish directly into the epilogue across BS=1..16
+    /// (`rows <= 16` WarpSplitK `op=6` with 2D scales; `17 <= rows <= 76` `tcgen05` `op=8` or
+    /// split-K `op=9+10` with 1D swizzled scales) on Blackwell `sm_100+` (`returns (out, true)`),
+    /// or falling back to standard local linear (`returns (out, false)`).
+    pub fn local_quantized_publish(
+        &self,
+        axis: Axis,
+        codes: &Tensor,
+        a_scale: &Tensor,
+    ) -> Result<(Tensor, bool)> {
+        let Some(scale) = &self.scale else {
+            return Err(Error::new(
+                "local_quantized_publish called on a non-FP8 BlockScaled linear",
+            ));
+        };
+        let rows = codes.len();
+        let depth = codes.width();
+        let scale_layout_ok = (rows <= 16 && a_scale.shape().len() == 2)
+            || ((17..=76).contains(&rows) && a_scale.shape().len() == 1);
+        if self.reduces
+            && rows > 0
+            && rows <= 76
+            && self.features() == 5120
+            && depth == 2048
+            && scale_layout_ok
+            && codes.dtype() == DType::Fp8
+            && a_scale.dtype() == DType::U8
+            && scale.len() == self.features() / 32
+            && is_sm100()?
+            && lamport_publish_fits(axis, rows)?
+        {
+            let mut out = Tensor::temporary(&[rows, self.features()], DType::Bf16);
+            call::<BlockLinearPublish>(BlockLinearPublishArgs {
+                axis: axis.code() as usize,
+                codes,
+                a_scale,
+                weight: &self.weight,
+                scale,
+                out: &mut out,
+            })?;
+            return Ok((out, true));
+        }
+        let out = self.local_quantized(codes, a_scale, scale, 1, DType::Bf16)?;
+        Ok((out, false))
+    }
+
     /// Local E4M3 `codes · weightᵀ` over `groups` groups using pre-quantized activations,
     /// without tensor-parallel reduction.
     pub fn local_quantized_input(
@@ -244,14 +302,23 @@ impl BlockScaled {
         let rows = codes.len();
         let mut out = Tensor::temporary(&[rows, self.features()], dtype);
         let depth = codes.width() / groups.max(1);
-        // On Blackwell sm_100+, route dense 128-aligned BF16 MXFP8 projections up to `rows <= 64`
-        // (BS=1..16 target/DSpark plus TP4-sharded BS=32/64 `indexer.wq_b`) through native
+        // On Blackwell sm_100+, route dense 128-aligned BF16 MXFP8 projections through native
         // full-PDL `BlockLinear` (consuming 1D 128x4 pre-swizzled `a_scale` natively with zero
-        // transpose), reserving 2SM cuBLASLt `Mxfp8Gemm` for `rows > 64` (BS=32/64/prefill),
-        // non-128-aligned shapes (e.g. `shared_down` K=576), and F32.
+        // transpose) up to `rows <= 256` for shallow single-pass shapes (`depth <= 2048`: `wq_b`,
+        // `wo_b`, `indexer.wq_b` -> 0 splits, 0 partials, full PDL across BS=1..64) and for wide
+        // deep `wq_kv` (`depth > 2048`, `features >= 1024`, `depth % 512 == 0` -> 4-CTA DSMEM
+        // cluster split-K=4 `BM=32/64/128` across BS=16..64 with 0 partials and full PDL),
+        // keeping `rows <= 64` for narrow deep shapes (`indexer.wk`) and reserving 2SM cuBLASLt
+        // `Mxfp8Gemm` for prefill.
         let max_block_linear_rows =
             if evoserve::compute::properties().is_ok_and(|p| p.capability >= (10, 0)) {
-                64usize
+                let shallow = depth <= 2048;
+                let wide_deep = self.features() >= 1024 && depth.is_multiple_of(512);
+                if shallow || wide_deep {
+                    256usize
+                } else {
+                    64usize
+                }
             } else {
                 16usize
             };
@@ -265,11 +332,17 @@ impl BlockScaled {
                 && dtype == DType::Bf16
                 && scale.len() == self.features() / 32)
         {
+            // A single-group product reads the scales the load arranged; a grouped one arranges
+            // the checkpoint's per call, per group.
+            let w_scale = match (&self.product_scale, groups) {
+                (Some(arranged), 1) => arranged,
+                _ => scale,
+            };
             call::<Mxfp8Gemm>(Mxfp8GemmArgs {
                 codes,
                 a_scale,
                 weight: &self.weight,
-                w_scale: scale,
+                w_scale,
                 groups,
                 out: &mut out,
             })?;

@@ -239,7 +239,8 @@ struct Stated<'a> {
     /// recurrent state: what the state after each row's last standing token is copied into.
     state_pages: Option<&'a Tensor>,
     /// `[fields, tokens]` I64: at a stride above one, the step page each token kept each layer
-    /// field's state in, as `prepare_inputs` checked it: what that state is copied from.
+    /// field's state in, as `prepare_inputs` checked it, with each live row's last token aliased
+    /// to its live page so `copy_pages` skips rows whose drafts all stand.
     step_pages: Option<&'a Tensor>,
 }
 
@@ -456,13 +457,15 @@ impl StepRunner {
             drawn,
         } = prepared;
 
+        let queries = self.column(Column::Queries, rows)?;
         // The state the step's overwritten contexts read and write: the rows' live pages, with
-        // their checkpoints and, at a stride above one, the step's token pages.
+        // their checkpoints and, at a stride above one, the step's token pages with each live
+        // row's final token aliased to its live page.
         let lent_state = match (self.state.as_ref(), state_pages.as_ref()) {
             (Some(state), Some(live)) => Some(self.state_columns(
                 state,
-                (live, &checkpoints, &checkpoint_pages),
-                (step_pages.as_ref(), stride),
+                (live, &checkpoints, &checkpoint_pages, &queries),
+                (step_pages.as_ref(), rows, tokens, stride),
             )?),
             _ => None,
         };
@@ -497,7 +500,7 @@ impl StepRunner {
             page_size: self.config.page_size,
             num_tokens: bucket.tokens,
             max_kv_len: self.config.max_kv_len,
-            queries: self.column(Column::Queries, rows)?,
+            queries,
             live_tokens: Some(self.column(Column::LiveTokens, 1)?),
             state_pages: lent_state.as_ref().map(|lent| lent.pages.clone()),
             checkpoints: lent_state.as_ref().map(|lent| lent.checkpoints.clone()),

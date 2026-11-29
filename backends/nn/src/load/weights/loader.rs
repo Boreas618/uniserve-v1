@@ -112,6 +112,21 @@ impl<'a> WeightLoader<'a> {
         pinned: Option<DType>,
         nonzero: bool,
     ) -> Result<Tensor> {
+        self.load_with_key(name, source, layout, shape, pinned, nonzero)
+            .map(|(tensor, _)| tensor)
+    }
+
+    /// As [`Self::load`], also returning the retained [`WeightKey`] the tensor was loaded under so
+    /// downstream open-time derivations can incorporate its exact identity into their provenance.
+    pub fn load_with_key(
+        &self,
+        name: &str,
+        source: &WeightSource,
+        layout: Layout,
+        shape: &Shape,
+        pinned: Option<DType>,
+        nonzero: bool,
+    ) -> Result<(Tensor, WeightKey)> {
         let names = source_names(source);
         let (start, source_shape, stride) = source_region(source);
         if let WeightSource::Parts { shape: fused, .. } | WeightSource::Blocks { shape: fused, .. } =
@@ -204,9 +219,9 @@ impl<'a> WeightLoader<'a> {
         let held_shape = Shape::from(layout.extents(shape.dims()));
 
         if let Some(weight) = self.retained(&key, &held_shape)? {
-            return Ok(weight);
+            return Ok((weight, key));
         }
-        self.publish_with(&key, &held_shape, |loader| {
+        let weight = self.publish_with(&key, &held_shape, |loader| {
             let bytes = loader.gather(&spans)?;
 
             // The region's own bytes, before any conversion: one read, which this load was
@@ -237,7 +252,8 @@ impl<'a> WeightLoader<'a> {
                     layout,
                 )?))
             }
-        })
+        })?;
+        Ok((weight, key))
     }
 
     /// Publishes the weight-normalized form of `v` and `g` as one weight.
@@ -264,6 +280,18 @@ impl<'a> WeightLoader<'a> {
         g: &str,
         pinned: Option<DType>,
     ) -> Result<Tensor> {
+        self.weight_norm_with_key(name, v, g, pinned)
+            .map(|(tensor, _)| tensor)
+    }
+
+    /// As [`Self::weight_norm`], also returning the retained [`WeightKey`].
+    pub fn weight_norm_with_key(
+        &self,
+        name: &str,
+        v: &str,
+        g: &str,
+        pinned: Option<DType>,
+    ) -> Result<(Tensor, WeightKey)> {
         let value = self.checkpoint.locate(v)?;
         let gain = self.checkpoint.locate(g)?;
         if value.shape.rank() == 0 {
@@ -315,12 +343,12 @@ impl<'a> WeightLoader<'a> {
             provenance: None,
         };
         if let Some(weight) = self.retained(&key, &value.shape)? {
-            return Ok(weight);
+            return Ok((weight, key));
         }
 
         let (value_dtype, gain_dtype) = (value.dtype, gain.dtype);
         let elements = numel(&value.shape);
-        self.publish_with(&key, &value.shape, |loader| {
+        let weight = self.publish_with(&key, &value.shape, |loader| {
             let values = to_f32(value_dtype, &loader.checkpoint.read(v)?, v)?;
             let gains = to_f32(gain_dtype, &loader.checkpoint.read(g)?, g)?;
             let per_channel = usize::try_from(elements / channels.max(1))
@@ -334,7 +362,8 @@ impl<'a> WeightLoader<'a> {
                 normalized.extend(rows.iter().map(|value| value * scale));
             }
             Ok(Cow::Owned(from_f32(dtype, &normalized, name)?))
-        })
+        })?;
+        Ok((weight, key))
     }
 
     /// This loader over another checkpoint: the same store, the same element type, a different
@@ -496,6 +525,53 @@ impl<'a> WeightLoader<'a> {
         let key = computed_key(name, dtype, shape);
         let tensor = self.store.writable(&key, shape)?;
         held(&key, shape, tensor)
+    }
+
+    /// Retains a group of device-computed weights (`outputs`), each naming `(logical_name, dtype,
+    /// shape, provenance)`, through [`RetainedWeights::derive`].
+    ///
+    /// When the store already retains every output under its key, `write` is not called and the
+    /// retained read-only tensors are returned directly; otherwise `write` populates zeroed
+    /// writable device tensors in output order and the store publishes them read-only.
+    ///
+    /// # Errors
+    ///
+    /// When an output's element type has no whole-byte width, its bytes overflow, `write` fails,
+    /// or the store refuses allocation or publication.
+    pub fn derive(
+        &self,
+        outputs: &[(&str, DType, &Shape, Provenance)],
+        write: &mut dyn FnMut(&[Tensor]) -> Result<()>,
+    ) -> Result<Vec<(Tensor, WeightKey)>> {
+        let mut keys = Vec::with_capacity(outputs.len());
+        for (name, dtype, shape, provenance) in outputs {
+            constant_bytes(name, *dtype, shape)?;
+            keys.push(WeightKey {
+                provenance: Some(*provenance),
+                ..computed_key(name, *dtype, shape)
+            });
+        }
+        let pairs: Vec<(&WeightKey, &Shape)> = keys
+            .iter()
+            .zip(outputs.iter().map(|(_, _, shape, _)| *shape))
+            .collect();
+        let tensors = self.store.derive(&pairs, write)?;
+        if tensors.len() != keys.len() {
+            return Err(Error::weight(
+                outputs.first().map_or("derived", |(name, ..)| *name),
+                format!(
+                    "derived store returned {} tensors for {} requested outputs",
+                    tensors.len(),
+                    keys.len()
+                ),
+            ));
+        }
+        tensors
+            .into_iter()
+            .zip(keys)
+            .zip(outputs.iter().map(|(_, _, shape, _)| *shape))
+            .map(|((tensor, key), shape)| Ok((held(&key, shape, tensor)?, key)))
+            .collect()
     }
 
     /// The identity of each of `names`' files, in order.
@@ -920,6 +996,12 @@ pub fn check_arrange(tensor: &str, shape: &[usize], layout: Layout) -> Result<()
             format!("layout `{layout}` requires rows ({rows}) % 32 == 0"),
         ));
     }
+    if let Rows::Expanded { block: 0 } = layout.rows {
+        return Err(Error::weight(
+            tensor,
+            format!("layout `{layout}` states each row zero times"),
+        ));
+    }
     // The tiles arrange the padded matrix.
     let (_, padded_cols) = layout.padding.whole((rows, cols));
     if layout.tiles == Tiles::BlockMajorK && !padded_cols.is_multiple_of(64) {
@@ -943,7 +1025,7 @@ pub fn arrange(bytes: &[u8], shape: &[usize], element: usize, layout: Layout) ->
     }
     check_arrange("", shape, layout)?;
 
-    let &[ref leading @ .., rows, cols] = shape else {
+    let &[ref leading @ .., stored_rows, cols] = shape else {
         unreachable!("check_arrange verified rank >= 2");
     };
     let matrices = leading.iter().try_fold(1usize, |acc, &dim| {
@@ -951,7 +1033,7 @@ pub fn arrange(bytes: &[u8], shape: &[usize], element: usize, layout: Layout) ->
             .ok_or_else(|| Error::weight("", "arrange leading extent overflow"))
     })?;
     let expected = matrices
-        .checked_mul(rows)
+        .checked_mul(stored_rows)
         .and_then(|v| v.checked_mul(cols))
         .and_then(|v| v.checked_mul(element))
         .ok_or_else(|| Error::weight("", "arrange byte length overflow"))?;
@@ -964,6 +1046,24 @@ pub fn arrange(bytes: &[u8], shape: &[usize], element: usize, layout: Layout) ->
             ),
         ));
     }
+
+    // Expanded rows state each stored row `block` times in turn; every later step reads the
+    // expanded matrices as if they were stored so.
+    let (expanded, rows) = match layout.rows {
+        Rows::Expanded { block } => {
+            let block = block as usize;
+            let row_bytes = (cols * element).max(1);
+            let mut out = Vec::with_capacity(bytes.len() * block);
+            for row in bytes.chunks_exact(row_bytes) {
+                for _ in 0..block {
+                    out.extend_from_slice(row);
+                }
+            }
+            (Some(out), stored_rows * block)
+        }
+        _ => (None, stored_rows),
+    };
+    let bytes = expanded.as_deref().unwrap_or(bytes);
 
     let held_shape = layout.extents(shape);
     let held_elems = held_shape.iter().try_fold(1usize, |acc, &dim| {
@@ -979,17 +1079,13 @@ pub fn arrange(bytes: &[u8], shape: &[usize], element: usize, layout: Layout) ->
 
     // Step 1: compute row destination permutation table for each matrix.
     let dest_rows: Vec<usize> = match layout.rows {
-        Rows::Stored => (0..rows).collect(),
+        Rows::Stored | Rows::Expanded { .. } => (0..rows).collect(),
         Rows::Shuffled { gated } => {
             let half = rows / 2;
             (0..rows)
                 .map(|r| {
                     let interleaved = if gated {
-                        if r < half {
-                            2 * r
-                        } else {
-                            2 * (r - half) + 1
-                        }
+                        if r < half { 2 * r } else { 2 * (r - half) + 1 }
                     } else {
                         r
                     };
@@ -1058,8 +1154,9 @@ pub fn arrange(bytes: &[u8], shape: &[usize], element: usize, layout: Layout) ->
         let chunk_matrices = matrices.div_ceil(workers);
         let arrange_ref = &arrange_matrix;
         std::thread::scope(|scope| {
-            for (chunk_idx, dst_chunk) in
-                out.chunks_mut(chunk_matrices * dst_matrix_bytes).enumerate()
+            for (chunk_idx, dst_chunk) in out
+                .chunks_mut(chunk_matrices * dst_matrix_bytes)
+                .enumerate()
             {
                 let start_m = chunk_idx * chunk_matrices;
                 let count = dst_chunk.len() / dst_matrix_bytes;
@@ -1067,8 +1164,8 @@ pub fn arrange(bytes: &[u8], shape: &[usize], element: usize, layout: Layout) ->
                     &bytes[start_m * src_matrix_bytes..(start_m + count) * src_matrix_bytes];
                 scope.spawn(move || {
                     for local_m in 0..count {
-                        let src_m =
-                            &src_chunk[local_m * src_matrix_bytes..(local_m + 1) * src_matrix_bytes];
+                        let src_m = &src_chunk
+                            [local_m * src_matrix_bytes..(local_m + 1) * src_matrix_bytes];
                         let dst_m = &mut dst_chunk
                             [local_m * dst_matrix_bytes..(local_m + 1) * dst_matrix_bytes];
                         arrange_ref(src_m, dst_m);
@@ -1538,6 +1635,19 @@ impl<'l, 'a> VarBuilder<'l, 'a> {
     ) -> Result<Tensor> {
         self.loader
             .load(name, source, layout, shape, self.dtype, nonzero)
+    }
+
+    /// As [`Self::load`], also returning the retained [`WeightKey`].
+    pub fn load_with_key(
+        &self,
+        name: &str,
+        source: &WeightSource,
+        layout: Layout,
+        shape: &Shape,
+        nonzero: bool,
+    ) -> Result<(Tensor, WeightKey)> {
+        self.loader
+            .load_with_key(name, source, layout, shape, self.dtype, nonzero)
     }
 
     /// This module's weight-normalized `name`, stored as `<name>_v` and `<name>_g`, as one

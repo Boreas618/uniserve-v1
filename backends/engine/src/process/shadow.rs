@@ -4,8 +4,8 @@
 //! An engine whose ranks all lie on its host starts the sandbox once it serves
 //! ([`ShadowSandbox::spawn`]): the same executable, as `evoserve engine --shadow-worker`, which
 //! loads every rank of the engine through the engine's own start ([`super::ranks::load_ranks`]
-//! onto `Backing::Shadow`, then [`super::ranks::open_shadow_ranks`]), so its communicators, its
-//! multicast memory, its expert union and its content context are the engine's, whatever the
+//! onto `Backing::Shadow`, then [`super::ranks::open_shadow_ranks`]), so its communicators, their
+//! symmetric buffers, its expert union and its content context are the engine's, whatever the
 //! deployment's parallel shape. What it holds of its own is small: the serving epoch's weights
 //! mapped read-only from the Storage Server, an arena in its own memory that holds the blocks of
 //! its probe slots, which it places itself as the buffer pool would ([`probe_placement`]), one
@@ -2310,13 +2310,18 @@ impl Session {
             crate::modules::sources(&stated.builtins, stated.package.as_ref(), None)
                 .map_err(|error| Failure::clean(format!("reading the kernel sources: {error}")))?,
         );
-        let kernels_only = same_modules(stated, serving)
-            .map_err(|error| Failure::clean(format!("comparing the modules: {error:#}")))?;
+        let kernels_only = same_model_options(stated, serving)
+            && same_modules(stated, serving)
+                .map_err(|error| Failure::clean(format!("comparing the modules: {error:#}")))?;
 
         let candidates = match kernels_only {
             true => self.replaced(generation, &sources)?,
             false => self.remodeled(generation, (&sources, stated))?,
         };
+        let require_operator = kernels_only
+            && candidates
+                .iter()
+                .any(|candidate| !candidate.changed.is_empty());
 
         write_frame(ipc, &ShadowFrame::Executing)
             .map_err(|error| Failure::poisoned(format!("telling the engine: {error:#}")))?;
@@ -2330,7 +2335,7 @@ impl Session {
         });
 
         let (mut metrics, mut operator) = self.compare_staged(bounds)?;
-        let mut judgement = judge(&metrics, operator.as_ref(), bounds, kernels_only);
+        let mut judgement = judge(&metrics, operator.as_ref(), bounds, require_operator);
         let rechecked = judgement.marginal;
         if rechecked {
             tracing::info!(
@@ -2339,7 +2344,7 @@ impl Session {
                 "the candidate was refused marginally: its probe suite runs once more"
             );
             (metrics, operator) = self.compare_staged(bounds)?;
-            judgement = judge(&metrics, operator.as_ref(), bounds, kernels_only);
+            judgement = judge(&metrics, operator.as_ref(), bounds, require_operator);
         }
         let forward_ms = began.elapsed().as_millis() as u64;
 
@@ -2793,15 +2798,18 @@ impl Session {
     }
 
     /// Unloads every module no generation the sandbox holds references any more (a dropped
-    /// candidate's, or the generation a commit replaced), and waits for the release of what the
-    /// dropped generations held: the sandbox keeps only what its next verification needs.
+    /// candidate's, or the generation a commit replaced), its GPU module images and its package
+    /// modules alike, and waits for the release of what the dropped generations held: the
+    /// sandbox keeps only what its next verification needs.
     fn release_unused(&self) {
         let unloaded = self.compiler.release_unused_images();
+        let released_modules = crate::modules::release_unused_modules();
         if let Err(error) = platform::reclaim::flush() {
             tracing::warn!(%error, "the shadow sandbox's released modules were not reclaimed");
         }
         tracing::info!(
             unloaded,
+            released_modules,
             "the shadow sandbox released the modules it no longer uses"
         );
     }
@@ -3741,6 +3749,15 @@ fn changed_paths(serving: &Keys, candidate: &Keys) -> Vec<String> {
         .collect()
 }
 
+/// Whether `stated` opens the same model target options as `serving` (draft count and
+/// acceptance rule, which `Model::open` reads alongside the modules). A change in any of
+/// these must remodel the sandbox rather than take the kernel-source-only path.
+fn same_model_options(stated: &GraphOptions, serving: &GraphOptions) -> bool {
+    stated.num_draft_tokens == serving.num_draft_tokens
+        && stated.rejection_sample_method == serving.rejection_sample_method
+        && stated.synthetic_acceptance_length == serving.synthetic_acceptance_length
+}
+
 /// What a rank of `model_runner` loads for a candidate of graph options `options`.
 fn target(model_runner: &ModelRunner, options: &GraphOptions) -> Target {
     let mut target = Target::of(model_runner.engine_config(), model_runner.experts());
@@ -4535,6 +4552,29 @@ mod tests {
             ..near
         };
         assert!(!judge(&unsound, Some(&operators(0.01)), &bounds, true).marginal);
+    }
+
+    #[test]
+    fn changing_speculative_options_remodels_the_shadow_candidate() {
+        let base = testkit::serving::launch().engine_config.graph_options();
+        assert!(same_model_options(&base, &base));
+
+        let mut buckets_only = base.clone();
+        buckets_only.max_logprobs = base.max_logprobs.saturating_add(1);
+        assert!(same_model_options(&buckets_only, &base));
+
+        let mut with_drafts = base.clone();
+        with_drafts.num_draft_tokens = 3;
+        assert!(!same_model_options(&with_drafts, &base));
+
+        let mut synthetic = with_drafts.clone();
+        synthetic.rejection_sample_method = proto::config::RejectionSampleMethod::Synthetic;
+        synthetic.synthetic_acceptance_length = Some(3.25);
+        assert!(!same_model_options(&synthetic, &with_drafts));
+
+        let mut other_tau = synthetic.clone();
+        other_tau.synthetic_acceptance_length = Some(3.0);
+        assert!(!same_model_options(&other_tau, &synthetic));
     }
 
     /// An engine's sandbox handle in `slot`, whose sandboxes run `program` and state their NCCL

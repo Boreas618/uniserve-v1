@@ -1963,8 +1963,9 @@ fn renumber(schedulers: &[Sender<Message>], numerics: Numerics) -> Result<()> {
 }
 
 /// Reclaims what superseded generations left on this process's workers: retired page-locked
-/// buffers, unreferenced GPU module images ([`Compiler::reclaim_unused_images`]), deferred CUDA
-/// graph and buffer releases (`platform::reclaim::flush()`) and unused CUDA graph memory pools
+/// buffers, unreferenced GPU module images ([`Compiler::reclaim_unused_images`]), package modules
+/// no generation holds any more (`crate::modules::release_unused_modules`), deferred CUDA graph
+/// and buffer releases (`platform::reclaim::flush()`) and unused CUDA graph memory pools
 /// (`cuDeviceGraphMemTrim`).
 ///
 /// Unreferenced images are kept for a re-attach within a count, and only while the process holds
@@ -1989,6 +1990,10 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) ->
     }
     let compiler = crate::modules::kernels::compiler();
     let mut unloaded_images = compiler.map_or(0, |compiler| compiler.reclaim_unused_images(false));
+
+    // The package modules (wasm) of the superseded generations: their schedulers, handlers and
+    // runtimes released them before this boundary.
+    let released_modules = crate::modules::release_unused_modules();
 
     // Always flush deferred `cuGraphExecDestroy` / `cuGraphDestroy` / `cuMemFree` / `cuMemFreeHost`
     // / `cuLibraryUnload` queued during generation commit or rollback, then trim each device's
@@ -2052,6 +2057,7 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) ->
             %device,
             drained_buffers,
             unloaded_images,
+            released_modules,
             graph_used_before = before_graph.map(|(u, _)| u),
             graph_reserved_before = before_graph.map(|(_, r)| r),
             graph_used_after = after_graph.map(|(u, _)| u),

@@ -143,17 +143,6 @@ def two_replicas() -> dict[str, Any]:
     }
 
 
-def dependencies(repository: Path, *names: str) -> dict[str, Any]:
-    """The interface crate and the packages `names` as path dependencies."""
-    return {
-        "evoserve": {"path": str(repository / "sdk" / "evoserve")},
-        **{
-            name: {"path": str(packages.package_dir(repository, name))}
-            for name in names
-        },
-    }
-
-
 class Loop:
     """A closed loop of greedy requests, one client per prompt, that records
     every completion and every failure as it happens.
@@ -240,7 +229,7 @@ def test_two_schedules_composed_by_role_divide_prefill_and_decode_under_load(
     with deployments.serve(
         config,
         name="hierarchical",
-        dependencies=dependencies(
+        dependencies=packages.path_dependencies(
             repository, "hierarchical", "shortest-first", "arrival"
         ),
         main=(main / "main.rs").read_text(),
@@ -376,7 +365,7 @@ def test_a_mounted_schedule_is_replaced_and_rolled_back_under_load(
     with deployments.serve(
         config,
         name="replaced",
-        dependencies=dependencies(
+        dependencies=packages.path_dependencies(
             repository,
             "qwen3",
             "chunked-rms-norm",
