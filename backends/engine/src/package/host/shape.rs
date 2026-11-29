@@ -463,7 +463,7 @@ impl ShapeHost {
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         contexts: &[(String, evoserve::context::Context)],
-    ) -> ([u32; 10], Vec<(String, u32, u32)>) {
+    ) -> (evoserve::model::BatchHandles, Vec<(String, u32, u32)>) {
         self.opening = false;
         // The one token's draws, and a draw of each draft after it for a drafter that draws its
         // drafts (`PrepareArgs::draws`).

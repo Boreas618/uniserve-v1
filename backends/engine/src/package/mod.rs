@@ -1433,7 +1433,7 @@ impl PackageModel {
                     handle,
                     ENCODE,
                     0u32,
-                    [0u32; 10],
+                    evoserve::model::BatchHandles::default(),
                     contexts,
                     &requests[..],
                     NO_WORKSPACE,
@@ -1561,11 +1561,13 @@ impl PackageModel {
                     Some(tensor) => host.lend(handles, tensor.clone(), access),
                     None => 0,
                 };
-                let inputs = [
+                let inputs: evoserve::model::BatchHandles = [
                     lent(&call.ids, Access::Read),
                     0,
                     0,
                     lent(&call.offsets, Access::Read),
+                    0,
+                    0,
                     0,
                     0,
                     0,
@@ -1769,7 +1771,7 @@ impl PackageModel {
                 Some(rows) => host.lend(handles, rows.clone(), Access::Read),
                 None => 0,
             };
-            let inputs = [
+            let inputs: evoserve::model::BatchHandles = [
                 host.lend(handles, ids.clone(), Access::Read),
                 parents,
                 host.lend(handles, positions.clone(), Access::Read),
