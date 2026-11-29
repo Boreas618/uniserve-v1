@@ -10,12 +10,21 @@
 //! | `bias` | F32 `[slots, vocabulary]` | the request's logit bias, `-inf` outside its allowed set |
 //! | `future` | U32 `[slots + 1, width]` | the tokens the slot's next step holds: column 0 the token it continues from, the others the tokens a function proposed after it |
 //! | `parents` | I32 `[slots + 1, width]` | each future token's parent among the slot's future tokens, −1 for column 0 |
+//! | `distributions` | F32 `[slots + 1, width − 1, vocabulary]` | the distribution each proposed future token (columns `1..`) was drawn from |
 //! | `logical`, `sampling`, `lengths` | I32 `[slots + 1]` | the rotary and draw positions of the slot's first future token, and the slot's length: the cache positions it committed |
 //! | `bans` | U32 `[rows, ceil(vocabulary / 32)]` | the ban masks of the step being issued |
 //! | `context` | U32 `[slots + 1, width]` | the `width` token ids before the slot's next row, the oldest first (`evoserve::base::token_history`) |
 //!
-//! The last is held only where a forward reads it: for a model whose layers read token ids
-//! (`crate::runner::model::TextModel::token_history`).
+//! The context table is held only where a forward reads it: for a model whose layers read token
+//! ids (`crate::runner::model::TextModel::token_history`). The distributions table is held only
+//! where a verification reads it, for a deployment whose drafter draws its drafts under a rule that
+//! judges them by their distributions (`evoserve::progress::Acceptance::keeps_distributions`), and
+//! a step of more than one next input token a slot. It belongs to the proposals beside it: the
+//! commit installs a row's distributions wherever it installs the row's proposal, and a
+//! verification reads them in place by the rows `prepare_inputs` names
+//! (`evoserve::progress::PrepareArgs::draft_rows`). A slot's distributions are read only for the
+//! proposed tokens its future holds, so a request's start, which drops its slot's proposal, leaves
+//! them as they are.
 //!
 //! The tables a forward gathers by a row's slot hold one row more than the request slots: the
 //! **padding row**, which a row without a slot gathers. It stays as the state starts it (zero),
@@ -37,10 +46,12 @@
 //! - a batch whose rows ban tokens copies its masks to the head of `bans`
 //!   ([`Slots::ban`]);
 //! - a shape of the runner whose rows continue from more next input tokens than `future`
-//!   holds keeps `future` and `parents` of its own width ([`Slots::with_width`]): they start
-//!   with every slot holding no proposal and a chain of parents, and the switch to that shape,
-//!   or a rollback from it, hands each slot's next token (column 0) from one future to the other
-//!   on the device ([`Slots::carry`]).
+//!   holds, or whose verifications read distributions these tables keep none of, keeps
+//!   `future`, `parents` and, where it reads them, `distributions` of its own
+//!   ([`Slots::with_future`]): they start with every slot holding no proposal and a chain of
+//!   parents, and the switch to that shape, or a rollback from it, hands each slot's next token
+//!   (column 0) from one future to the other on the device ([`Slots::carry`]), dropping the
+//!   proposals with their distributions.
 //!
 //! The copies read page-locked memory this module keeps until the stream has passed them: a
 //! step's writes take a staging turn no copy in flight reads ([`Slots::begin`]). The commit
@@ -78,14 +89,16 @@ const WRITE_BLOCK: usize = 1 << 16;
 
 /// One table of the slot memory, declared in the order the tables lie in it: [`Table::iter`]
 /// traverses them in that order, and a table's discriminant is its place among them. Every runner
-/// holds the tables up to the ban masks ([`Held`]); the context table is held where a forward
-/// reads it (module documentation).
+/// holds the tables up to the ban masks ([`Held`]) but the distributions, which are held where a
+/// verification reads them; the context table is held where a forward reads it (module
+/// documentation).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, EnumCount, EnumIter)]
 enum Table {
     Counts,
     Bias,
     Future,
     Parents,
+    Distributions,
     Logical,
     Sampling,
     Lengths,
@@ -96,12 +109,13 @@ enum Table {
 impl Table {
     /// The shape and the element type of the table, for `slots` request slots over a
     /// `vocabulary`-wide logit row, buckets of at most `rows` rows and `width` next input tokens
-    /// a slot. `context` states the token history of a model whose layers read token ids; a
-    /// table the runner does not hold has no row.
+    /// a slot. `context` states the token history of a model whose layers read token ids, and
+    /// `distributions` whether the slots keep their proposals' distributions; a table the runner
+    /// does not hold has no row.
     fn shape(
         self,
         (slots, vocabulary, rows, width): (usize, usize, usize, usize),
-        context: Option<TokenHistory>,
+        (context, distributions): (Option<TokenHistory>, bool),
     ) -> (Shape, DType) {
         let held = |held: bool| if held { slots + 1 } else { 0 };
         match self {
@@ -109,6 +123,11 @@ impl Table {
             Self::Bias => ((slots, vocabulary).into(), DType::F32),
             Self::Future => ((slots + 1, width).into(), DType::U32),
             Self::Parents => ((slots + 1, width).into(), DType::I32),
+            Self::Distributions => {
+                let proposed = width.saturating_sub(1);
+                let rows = held(distributions && proposed > 0);
+                ((rows, proposed, vocabulary).into(), DType::F32)
+            }
             Self::Logical | Self::Sampling | Self::Lengths => ((slots + 1).into(), DType::I32),
             Self::Bans => {
                 let words = ban_words(vocabulary as u32) as usize;
@@ -122,13 +141,15 @@ impl Table {
     }
 }
 
-/// The tables every runner holds, each over its part of the slot memory.
+/// The tables every runner holds, each over its part of the slot memory, and the distributions
+/// where its verifications read them.
 #[derive(Clone)]
 struct Held {
     counts: Tensor,
     bias: Tensor,
     future: Tensor,
     parents: Tensor,
+    distributions: Option<Tensor>,
     logical: Tensor,
     sampling: Tensor,
     lengths: Tensor,
@@ -164,10 +185,10 @@ struct Device {
     /// The ban masks' memory, when they lie apart from the other tables: those of a shape of the
     /// runner whose buckets hold other rows than the tables were made for ([`Slots::with_rows`]).
     bans: Option<Arc<Storage>>,
-    /// The future tokens' and their parents' memory, when they lie apart from the other tables:
-    /// those of a shape of the runner whose rows continue from more next input tokens than the
-    /// tables were made for ([`Slots::with_width`]), with the parents' offset in it.
-    future: Option<(Arc<Storage>, u64)>,
+    /// The future tokens', their parents' and their distributions' memory, when they lie apart
+    /// from the other tables: those of a shape of the runner whose future holds more than the
+    /// tables were made for ([`Slots::with_future`]).
+    future: Option<Future>,
     /// Each table's offset in `storage`, by the table's discriminant.
     offsets: [u64; Table::COUNT],
     /// The page-locked staging turns the steps' copies read, as `Readback` keeps its turns: a
@@ -217,6 +238,15 @@ impl Turn {
     }
 }
 
+/// The memory of a future that lies apart from the other tables ([`Slots::with_future`]): the
+/// future tokens at its start, then their parents and their distributions at these offsets.
+#[derive(Clone)]
+struct Future {
+    storage: Arc<Storage>,
+    parents: u64,
+    distributions: u64,
+}
+
 impl Device {
     /// A lease of the `bytes` from byte `offset` of `table`.
     ///
@@ -226,8 +256,9 @@ impl Device {
     fn table(&self, table: Table, offset: u64, bytes: u64) -> Result<Lease> {
         let (storage, start) = match (&self.bans, &self.future, table) {
             (Some(bans), _, Table::Bans) => (bans, 0),
-            (_, Some((future, _)), Table::Future) => (future, 0),
-            (_, Some((future, parents)), Table::Parents) => (future, *parents),
+            (_, Some(future), Table::Future) => (&future.storage, 0),
+            (_, Some(future), Table::Parents) => (&future.storage, future.parents),
+            (_, Some(future), Table::Distributions) => (&future.storage, future.distributions),
             _ => (&self.storage, self.offsets[table as usize]),
         };
         Ok(storage.lease().slice(start + offset, bytes)?)
@@ -241,7 +272,7 @@ fn shapes(
     vocabulary: u32,
     rows: u32,
     width: u32,
-    context: Option<TokenHistory>,
+    held: (Option<TokenHistory>, bool),
 ) -> Vec<(Shape, DType)> {
     let extents = (
         slots as usize,
@@ -250,7 +281,7 @@ fn shapes(
         width as usize,
     );
     Table::iter()
-        .map(|table| table.shape(extents, context))
+        .map(|table| table.shape(extents, held))
         .collect()
 }
 
@@ -358,38 +389,88 @@ impl Slots {
         ((u64::from(slots) + 1) * u64::from(width) * 4).next_multiple_of(ALIGNMENT)
     }
 
-    /// The bytes of device memory the future and parents tables of `width` next input tokens a
-    /// slot take: what a shape of a wider stride allocates ([`Slots::with_width`]).
-    pub(crate) fn future_bytes(&self, width: u32) -> u64 {
-        2 * Self::future_table_bytes(self.slots, width)
+    /// The bytes the distributions table of `slots` request slots takes at `width` next input
+    /// tokens a slot over a `vocabulary`-wide distribution, its padding row included, aligned as
+    /// the slot memory's tables are; none where `distributions` states that it is not held.
+    fn distribution_bytes(slots: u32, vocabulary: u32, width: u32, distributions: bool) -> u64 {
+        let proposed = u64::from(width.saturating_sub(1));
+        match distributions {
+            true => ((u64::from(slots) + 1) * proposed * u64::from(vocabulary) * 4)
+                .next_multiple_of(ALIGNMENT),
+            false => 0,
+        }
     }
 
-    /// The tables for a shape of the runner whose rows continue from `width` next input tokens,
-    /// more than these tables hold (`Runner::reshape` of a generation that starts speculating,
-    /// or speculates over more drafts): every table is shared but the future tokens and their
-    /// parents, which the wider shape holds in memory of its own, on the same stream, made
-    /// beside the serving tables while those serve. The new tables start as the state starts
-    /// (zero) with every slot's row holding no proposal and a chain of parents; a slot's next
-    /// token reaches them at the switch ([`Slots::carry`]).
+    /// Whether a shape whose rows continue from `width` next input tokens, whose verifications
+    /// read draft distributions where `distributions` states it, needs a future of its own
+    /// ([`Slots::with_future`]): it is wider than these tables, or it reads distributions of
+    /// proposals these tables keep none of.
+    pub(crate) fn holds_less(&self, width: u32, distributions: bool) -> bool {
+        let reads = distributions && width.max(self.width) > 1;
+        width > self.width || (reads && self.tables.distributions.is_none())
+    }
+
+    /// The bytes of device memory the future of a shape of `width` next input tokens takes, its
+    /// distributions held where `distributions` states it: what a shape that holds more than
+    /// these tables allocates ([`Slots::with_future`]).
+    pub(crate) fn future_bytes(&self, width: u32, distributions: bool) -> u64 {
+        let width = width.max(self.width);
+        2 * Self::future_table_bytes(self.slots, width)
+            + Self::distribution_bytes(self.slots, self.vocabulary, width, distributions)
+    }
+
+    /// The same tables, for a shape over them whose verifications read no draft distribution
+    /// where `distributions` states it: it neither reads nor installs the distributions these
+    /// tables keep. A shape that reads them reads them as these tables hold them.
+    pub(crate) fn keeping(mut self, distributions: bool) -> Self {
+        if !distributions {
+            self.tables.distributions = None;
+        }
+        self
+    }
+
+    /// The tables for a shape of the runner whose future holds more than these tables'
+    /// ([`Slots::holds_less`]): its rows continue from `width` next input tokens, more than these
+    /// tables hold (`Runner::reshape` of a generation that starts speculating, or speculates
+    /// over more drafts), or its verifications read the distributions of the drafts, which these
+    /// tables keep none of (`distributions`). Every table is shared but the future tokens, their
+    /// parents and their distributions, which the shape holds in memory of its own at the wider
+    /// of the two widths, on the same stream, made beside the serving tables while those serve.
+    /// The new tables start as the state starts (zero) with every slot's row holding no proposal
+    /// and a chain of parents; a slot's next token reaches them at the switch ([`Slots::carry`]).
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] for a width no wider than these tables'; the driver's refusal of the
-    /// allocation or of the fills.
-    pub(crate) fn with_width(&self, width: u32) -> Result<Self> {
-        if width <= self.width {
+    /// [`Error::Invalid`] for a shape that holds nothing more than these tables; the driver's
+    /// refusal of the allocation or of the fills.
+    pub(crate) fn with_future(&self, width: u32, distributions: bool) -> Result<Self> {
+        if !self.holds_less(width, distributions) {
             return Err(Error::Invalid(format!(
-                "slot state of {} next input tokens a slot widened to {width}",
-                self.width
+                "slot state of {} next input tokens a slot, {} distributions, holds what a \
+                 shape of {width} needs",
+                self.width,
+                match self.tables.distributions.is_some() {
+                    true => "with",
+                    false => "without",
+                }
             )));
         }
+        let width = width.max(self.width);
         let shape: Shape = (self.slots as usize + 1, width as usize).into();
         let table_bytes = Self::future_table_bytes(self.slots, width);
+        let distributions = distributions && width > 1;
+        let distributed: Shape = (
+            self.slots as usize + 1,
+            width as usize - 1,
+            self.vocabulary as usize,
+        )
+            .into();
+        let bytes = self.future_bytes(width, distributions);
 
         let mut tables = self.tables.clone();
         let device = match &self.device {
             Some(device) => {
-                let bytes = usize::try_from(2 * table_bytes)
+                let bytes = usize::try_from(bytes)
                     .map_err(|_| Error::Invalid("the slot state is larger than memory".into()))?;
                 let storage = Storage::linear(device.stream.device(), bytes)?;
                 drop(platform::fill_u8(
@@ -397,17 +478,29 @@ impl Slots {
                     0,
                     &device.stream,
                 )?);
-                // SAFETY: both tensors lie inside the allocation, which the value keeps for as
-                // long as the graphs captured over them exist.
+                // SAFETY: every tensor lies inside the allocation, which the value keeps for as
+                // long as the graphs captured over them exist: the future tokens, then their
+                // parents, then their distributions.
                 tables.future = unsafe { storage.external(0, shape.clone(), DType::U32) }?;
                 // SAFETY: as above, past the future table.
                 tables.parents =
                     unsafe { storage.external(table_bytes as usize, shape, DType::I32) }?;
+                tables.distributions = match distributions {
+                    // SAFETY: as above, past the parents table.
+                    true => Some(unsafe {
+                        storage.external(2 * table_bytes as usize, distributed, DType::F32)
+                    }?),
+                    false => None,
+                };
                 Some(Device {
                     stream: device.stream.clone(),
                     storage: Arc::clone(&device.storage),
                     bans: device.bans.clone(),
-                    future: Some((storage, table_bytes)),
+                    future: Some(Future {
+                        storage,
+                        parents: table_bytes,
+                        distributions: 2 * table_bytes,
+                    }),
                     offsets: device.offsets,
                     turns: Vec::new(),
                     current: None,
@@ -420,6 +513,11 @@ impl Slots {
                 tables.future = ops::meta_at(0, shape.clone(), DType::U32)?;
                 // SAFETY: as above.
                 tables.parents = ops::meta_at(0, shape, DType::I32)?;
+                tables.distributions = if distributions {
+                    Some(ops::meta_at(0, distributed, DType::F32)?)
+                } else {
+                    None
+                };
                 None
             }
         };
@@ -439,12 +537,14 @@ impl Slots {
 
     /// Hands the slots' next tokens from these tables to `into`, the tables of the shape that
     /// serves from the next step on (`Runner::switch_shape`, `Runner::rollback_shape`), when
-    /// the two hold their future tokens apart ([`Slots::with_width`]): each slot's row of
+    /// the two hold their future tokens apart ([`Slots::with_future`]): each slot's row of
     /// `into` then holds the token its slot continues from, as these tables hold it once the
     /// stream passed every step launched before, and no proposal, its parents a chain. A
-    /// proposal these tables hold is dropped, so the slot's next step verifies no drafts. Two
-    /// values over the same future tokens hand nothing over. The copies are ordered on the
-    /// stream behind the steps launched before and ahead of the next.
+    /// proposal these tables hold is dropped with its distributions, so the slot's next step
+    /// verifies no drafts. Two values over the same future tokens hand nothing over and keep
+    /// the proposals, but where `into` reads distributions these tables did not install
+    /// ([`Slots::keeping`]): those proposals are dropped. The copies and fills are ordered on
+    /// the stream behind the steps launched before and ahead of the next.
     ///
     /// # Errors
     ///
@@ -459,7 +559,11 @@ impl Slots {
         let from = device.table(Table::Future, 0, span(self.width))?;
         let to = target.table(Table::Future, 0, span(into.width))?;
         if from.address() == to.address() {
-            return Ok(());
+            let installed = self.tables.distributions.is_some();
+            return match into.tables.distributions.is_some() && !installed {
+                true => into.unproposed(),
+                false => Ok(()),
+            };
         }
         if self.slots != into.slots {
             return Err(Error::Invalid(format!(
@@ -528,28 +632,23 @@ impl Slots {
         Ok(())
     }
 
-    /// The next input tokens a slot's row holds: the widest stride a shape over these tables
-    /// continues from.
-    pub(crate) const fn width(&self) -> u32 {
-        self.width
-    }
-
     /// The bytes of device memory the state of `slots` request slots takes, over a
     /// `vocabulary`-wide logit row, for buckets of at most `rows` rows and `width` next input
-    /// tokens a slot, with the context table of a model that reads the token history
-    /// `context`.
+    /// tokens a slot, with the context table of a model that reads the token history `context`
+    /// and the distributions table where `distributions` states that the slots keep it.
     pub(crate) fn bytes(
         slots: u32,
         vocabulary: u32,
         rows: u32,
         width: u32,
-        context: Option<TokenHistory>,
+        held: (Option<TokenHistory>, bool),
     ) -> u64 {
-        offsets(&shapes(slots, vocabulary, rows, width, context)).1
+        offsets(&shapes(slots, vocabulary, rows, width, held)).1
     }
 
     /// The state of `slots` request slots as a runner starts it: every table zeroed. The context
-    /// table is held for a model whose layers read the token history `context`.
+    /// table is held for a model whose layers read the token history `context`, and the
+    /// distributions table where `distributions` states that the slots keep it.
     ///
     /// `stream` is the stream the runner's graphs replay on, and `None` for graphs that hold
     /// no device: the tables are then meta tensors.
@@ -564,7 +663,7 @@ impl Slots {
         vocabulary: u32,
         rows: u32,
         width: u32,
-        context: Option<TokenHistory>,
+        (context, distributions): (Option<TokenHistory>, bool),
     ) -> Result<Self> {
         if slots == 0 || vocabulary == 0 || rows == 0 || width == 0 {
             return Err(Error::Invalid(format!(
@@ -573,7 +672,8 @@ impl Slots {
             )));
         }
 
-        let shapes = shapes(slots, vocabulary, rows, width, context);
+        let distributions = distributions && width > 1;
+        let shapes = shapes(slots, vocabulary, rows, width, (context, distributions));
         let (offsets, bytes) = offsets(&shapes);
 
         let device = match stream {
@@ -629,6 +729,9 @@ impl Slots {
             bias: table(Table::Bias)?,
             future: table(Table::Future)?,
             parents: table(Table::Parents)?,
+            distributions: distributions
+                .then(|| table(Table::Distributions))
+                .transpose()?,
             logical: table(Table::Logical)?,
             sampling: table(Table::Sampling)?,
             lengths: table(Table::Lengths)?,
@@ -700,6 +803,14 @@ impl Slots {
     /// `prepare_inputs` walks for each future token's depth.
     pub(crate) const fn parents(&self) -> &Tensor {
         &self.tables.parents
+    }
+
+    /// The distributions the slots' proposed future tokens were drawn from, `[slots + 1, width −
+    /// 1, vocabulary]` F32, the padding row included: what a verification reads its drafts'
+    /// distributions from and the commit installs a proposal's into. `None` for slots that keep
+    /// none.
+    pub(crate) fn distributions(&self) -> Option<&Tensor> {
+        self.tables.distributions.as_ref()
     }
 
     /// The logical positions, `[slots + 1]` I32, the padding row included.
@@ -1066,6 +1177,45 @@ mod tests {
         (rows(Table::Future), parents)
     }
 
+    /// The slot memory counts the draft distributions, `[slots + 1, width − 1, vocabulary]` F32,
+    /// exactly where the slots keep them and a slot's next step holds proposed tokens, so they
+    /// come out of what the cache is given.
+    #[test]
+    fn the_slot_memory_holds_draft_distributions_only_where_verifications_read_them() {
+        let (slots, vocabulary, rows) = (3, 40, 4);
+        let bytes = |width, distributions| {
+            Slots::bytes(slots, vocabulary, rows, width, (None, distributions))
+        };
+
+        let table = (4 * 3 * 40 * 4_u64).next_multiple_of(ALIGNMENT);
+        assert_eq!(bytes(4, true) - bytes(4, false), table);
+        assert_eq!(bytes(1, true), bytes(1, false));
+    }
+
+    /// A shape whose verifications read draft distributions the serving slots keep none of holds
+    /// a future of its own at the serving width, its distributions with it; a shape over slots
+    /// that keep them reads them in place, and one that reads none leaves them alone.
+    #[test]
+    fn a_shape_that_reads_draft_distributions_holds_a_future_that_keeps_them() {
+        let serving = Slots::new(None, 3, 40, 4, 4, (None, false)).unwrap();
+        assert!(serving.distributions().is_none());
+        assert!(!serving.holds_less(4, false));
+        assert!(serving.holds_less(2, true));
+
+        let reading = serving.with_future(2, true).unwrap();
+        assert_eq!(reading.future().dims()[1], 4);
+        assert_eq!(reading.distributions().unwrap().dims(), [4, 3, 40]);
+        assert_eq!(
+            serving.future_bytes(2, true) - serving.future_bytes(2, false),
+            (4 * 3 * 40 * 4_u64).next_multiple_of(ALIGNMENT)
+        );
+
+        assert!(!reading.holds_less(4, true));
+        assert!(reading.with_future(4, true).is_err());
+        assert!(reading.shared().keeping(false).distributions().is_none());
+        assert!(reading.shared().keeping(true).distributions().is_some());
+    }
+
     /// A shape of a wider stride holds a future of its own, which starts as a request's start
     /// leaves a slot (no proposal, a chain of parents) and leaves the serving tables as they
     /// were; the switch hands it each slot's next token, as the steps launched before left it,
@@ -1076,14 +1226,21 @@ mod tests {
     fn a_wider_shape_takes_the_slots_next_tokens_at_the_switch_and_hands_them_back() {
         let stream = Stream::new(DeviceId(0)).unwrap();
         let (slots, vocabulary, rows) = (3, 40, 4);
-        let mut serving =
-            Slots::new(Some(stream.clone()), slots, vocabulary, rows, 1, None).unwrap();
+        let mut serving = Slots::new(
+            Some(stream.clone()),
+            slots,
+            vocabulary,
+            rows,
+            1,
+            (None, false),
+        )
+        .unwrap();
 
         // Each slot's next token, as a step's commit leaves it.
         serving.begin().unwrap();
         serving.write(Table::Future, 0, &[11_u32, 12, 13]).unwrap();
-        let wider = serving.with_width(4).unwrap();
-        assert_eq!(wider.width(), 4);
+        let wider = serving.with_future(4, false).unwrap();
+        assert_eq!(wider.future().dims()[1], 4);
         let address = |slots: &Slots, table: Table| {
             let device = slots.device.as_ref().unwrap();
             device.table(table, 0, 4).unwrap().address()
@@ -1142,6 +1299,6 @@ mod tests {
 
         // Two values over one future hand nothing over, and a width no wider is refused.
         serving.carry(&serving.with_rows(2).unwrap()).unwrap();
-        assert!(wider.with_width(4).is_err());
+        assert!(wider.with_future(4, false).is_err());
     }
 }

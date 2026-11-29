@@ -71,7 +71,7 @@ pub use self::arena::View;
 pub(crate) use self::arena::{Extent, SplitRelease, SplitRestore};
 pub use self::blocks::Blocks;
 use self::host::HostTier;
-pub use self::layout::CacheLayout;
+pub use self::layout::{CacheLayout, Stored};
 pub(crate) use self::segments::PlaneSegment;
 pub use self::step::StepCounts;
 use self::step::StepPages;

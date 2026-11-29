@@ -1,6 +1,6 @@
-//! DSpark 3-layer speculative drafter and distributed local-top-1 argmax kernels.
+//! DSpark 3-layer speculative drafter and distributed local-top-1 argmax kernels; the drafter's
+//! Markov chain is the shared `layers::nn::dspark::Markov`'s.
 
-use layers::ops::{Gemm, GemmArgs, IndexSelect, IndexSelectArgs};
 use evoserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
 use evoserve::kernel::{Kernel, call};
 use evoserve::tensor::{DType, Tensor};
@@ -46,17 +46,6 @@ const DSPARK_CUDA: Source = Source::Cuda {
         evoserve::kernel_file!("dspark_cuda_build.py", "dspark_cuda_build.py"),
     ],
     module: "dspark_cuda_build",
-};
-
-/// Standalone zero-VRAM 2D-TMA `tcgen05` fused DSpark Markov local argmax native module (`1..=64`
-/// rows, `K = 256` BF16 -> FP32), streaming immutable `markov_weight` via host-encoded `SW128` 2D
-/// TMA with pre-`ACQBULK` tile-0 preload.
-const DSPARK_MARKOV_SM100: Source = Source::Cuda {
-    files: &[
-        evoserve::kernel_file!("dspark_markov_sm100_build.py", "dspark_markov_sm100_build.py"),
-        evoserve::kernel_file!("dspark_markov_sm100.cu", "dspark_markov_sm100.cu"),
-    ],
-    module: "dspark_markov_sm100_build",
 };
 
 /// Physical split-N factor for local vocab argmax: fills idle SMs when `rows <= sms / 4` while
@@ -433,82 +422,6 @@ impl Kernel<DsparkAttendInvQuant> for DsparkAttendInvQuantKernel {
             },
             &mut args,
         )
-    }
-}
-
-operator! {
-    /// Rank-local top-1 `(max_val_bits, global_idx)` over sharded `local_base + local_mk`.
-    DsparkLocalArgmax, DsparkLocalArgmaxArgs = "dspark_local_argmax" {
-        local_base: read,
-        local_mk: read,
-        out_best: write,
-        valid_cols: integer,
-        rank_base: integer,
-        step: integer,
-        drafts: integer,
-    }
-}
-
-struct DsparkLocalArgmaxKernel;
-
-impl Kernel<DsparkLocalArgmax> for DsparkLocalArgmaxKernel {
-    fn launch(&self, a: DsparkLocalArgmaxArgs<'_>) -> Result<()> {
-        let rows = a.local_mk.len();
-        let shard_stride = a.local_mk.width();
-        if rows == 0 {
-            return Ok(());
-        }
-        let parts = argmax_parts(rows, a.valid_cols)?;
-        if parts > 1 {
-            let mut partial = Tensor::temporary(&[rows, parts, 2], DType::I32);
-            let part_mod = compute::module(
-                DSPARK_CUDA,
-                &[("KERNEL", Value::Text("dsv41_dspark_local_argmax_part"))],
-            )?;
-            let mut part_args = vec![
-                Arg::Read(a.local_base),
-                Arg::Read(a.local_mk),
-                Arg::Write(&mut partial),
-                Arg::from(shard_stride),
-                Arg::from(a.valid_cols),
-                Arg::from(a.rank_base),
-                Arg::from(a.step),
-                Arg::from(a.drafts),
-                Arg::from(parts),
-            ];
-            compute::launch(
-                &part_mod,
-                Grid {
-                    blocks: [rows, parts, 1],
-                },
-                &mut part_args,
-            )?;
-            let red_mod = compute::module(
-                DSPARK_CUDA,
-                &[("KERNEL", Value::Text("dsv41_argmax_reduce_parts"))],
-            )?;
-            let mut red_args = vec![
-                Arg::Read(&partial),
-                Arg::Write(a.out_best),
-                Arg::from(parts),
-            ];
-            return compute::launch(&red_mod, Grid::linear(rows), &mut red_args);
-        }
-        let module = compute::module(
-            DSPARK_CUDA,
-            &[("KERNEL", Value::Text("dsv41_dspark_local_argmax"))],
-        )?;
-        let mut args = vec![
-            Arg::Read(a.local_base),
-            Arg::Read(a.local_mk),
-            Arg::Write(a.out_best),
-            Arg::from(shard_stride),
-            Arg::from(a.valid_cols),
-            Arg::from(a.rank_base),
-            Arg::from(a.step),
-            Arg::from(a.drafts),
-        ];
-        compute::launch(&module, Grid::linear(rows), &mut args)
     }
 }
 
@@ -1094,101 +1007,6 @@ impl Kernel<DsparkPackProposal3> for DsparkPackProposal3Kernel {
     }
 }
 
-operator! {
-    /// Fused Markov embed lookup + BF16->FP32 shard GEMM/GEMV + `local_base` add + local top-1
-    /// argmax (`[rows, 2]` I32), eliminating `IndexSelect`, cuBLASLt `Gemm`, and `[rows, shard]`
-    /// FP32 HBM round-trips.
-    DsparkMarkovLocalArgmax, DsparkMarkovLocalArgmaxArgs = "dspark_markov_local_argmax" {
-        markov_embed: read,
-        prev_ids: read,
-        markov_weight: read,
-        local_base: read,
-        out_best: write,
-        valid_cols: integer,
-        rank_base: integer,
-        step: integer,
-        drafts: integer,
-    }
-}
-
-struct DsparkMarkovLocalArgmaxKernel;
-
-impl Kernel<DsparkMarkovLocalArgmax> for DsparkMarkovLocalArgmaxKernel {
-    fn launch(&self, a: DsparkMarkovLocalArgmaxArgs<'_>) -> Result<()> {
-        let rows = a.prev_ids.len();
-        if rows == 0 {
-            return Ok(());
-        }
-        let shard_stride = a.local_base.width();
-        let k = a.markov_embed.width();
-        let vocab = a.markov_embed.len();
-        if is_sm100()?
-            && rows <= 64
-            && k == 256
-            && a.markov_weight.width() == 256
-            && a.valid_cols > 0
-            && a.valid_cols <= shard_stride
-            && a.valid_cols <= a.markov_weight.len()
-            && vocab > 0
-            && a.drafts > 0
-            && a.step < a.drafts
-            && a.markov_embed.dtype() == DType::Bf16
-            && a.prev_ids.dtype() == DType::U32
-            && a.markov_weight.dtype() == DType::Bf16
-            && a.local_base.dtype() == DType::F32
-            && a.out_best.dtype() == DType::I32
-        {
-            let sms = device_sms()?;
-            let n_tiles = a.valid_cols.div_ceil(128);
-            // Every BM in {8, 16, 32, 64} fits >= 2 CTAs/SM (`<= 100 KiB` incl. 1 KiB reserved
-            // SMEM, `<= 64` TMEM cols in single-tile mode), so capping `parts` at `2 * sms` lets
-            // TP4 (`n_tiles = 253 <= 296`) execute in one single-tile 5-warp wave (`1` tile/CTA).
-            let parts = n_tiles.min(sms.saturating_mul(2)).clamp(1, 512);
-            let mut partial = Tensor::temporary(&[rows, parts, 2], DType::I32);
-            let module = compute::module(
-                DSPARK_MARKOV_SM100,
-                &[("kernel", Value::Text("dspark_markov_argmax_native"))],
-            )?;
-            let mut args = [
-                Arg::Read(a.markov_embed),
-                Arg::Read(a.prev_ids),
-                Arg::Read(a.markov_weight),
-                Arg::Read(a.local_base),
-                Arg::Write(&mut partial),
-                Arg::Write(a.out_best),
-                Arg::from(rows),
-                Arg::from(shard_stride),
-                Arg::from(a.valid_cols),
-                Arg::from(a.rank_base),
-                Arg::from(a.step),
-                Arg::from(a.drafts),
-                Arg::from(vocab),
-                Arg::from(parts),
-            ];
-            return compute::launch(&module, Grid::linear(1), &mut args);
-        }
-
-        let mut mk_emb = Tensor::temporary(&[rows, k], a.markov_embed.dtype());
-        call::<IndexSelect>(IndexSelectArgs {
-            x: a.markov_embed,
-            indices: a.prev_ids,
-            out: &mut mk_emb,
-        })?;
-        let mut local_mk = Tensor::temporary(&[rows, a.markov_weight.len()], DType::F32);
-        call::<Gemm>(GemmArgs::nxk(&mk_emb, a.markov_weight, &mut local_mk))?;
-        drop(mk_emb);
-        call::<DsparkLocalArgmax>(DsparkLocalArgmaxArgs {
-            local_base: a.local_base,
-            local_mk: &local_mk,
-            out_best: a.out_best,
-            valid_cols: a.valid_cols,
-            rank_base: a.rank_base,
-            step: a.step,
-            drafts: a.drafts,
-        })
-    }
-}
-
 pub(super) fn register() {
     register::kernel::<StreamMeanCat>("", StreamMeanCatKernel);
     register::kernel::<StreamMeanCatQuant>("", StreamMeanCatQuantKernel);
@@ -1199,8 +1017,6 @@ pub(super) fn register() {
     register::kernel::<DsparkPackProposal3>("", DsparkPackProposal3Kernel);
     register::kernel::<DsparkAttend>("", DsparkAttendKernel);
     register::kernel::<DsparkAttendInvQuant>("", DsparkAttendInvQuantKernel);
-    register::kernel::<DsparkLocalArgmax>("", DsparkLocalArgmaxKernel);
-    register::kernel::<DsparkMarkovLocalArgmax>("", DsparkMarkovLocalArgmaxKernel);
     register::kernel::<DsparkReduceArgmax>("", DsparkReduceArgmaxKernel);
     register::kernel::<DsparkPackDrafts>("", DsparkPackDraftsKernel);
     register::kernel::<DsparkPopDraft>("", DsparkPopDraftKernel);

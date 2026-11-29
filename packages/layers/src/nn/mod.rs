@@ -1,6 +1,7 @@
 //! Neural network layers built over [`crate::ops`] and [`evoserve`].
 
 mod diffusion;
+pub mod dspark;
 mod experts;
 mod gated_delta;
 mod hyper;
@@ -11,7 +12,7 @@ mod quantized;
 pub mod ulysses;
 
 pub use diffusion::*;
-pub use experts::{Encoded, Routes, Stacks};
+pub use experts::{Encoded, Routes, StackedNames, Stacks};
 pub use gated_delta::*;
 pub use hyper::*;
 pub use layers::*;

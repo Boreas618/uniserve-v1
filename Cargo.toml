@@ -53,6 +53,7 @@ members = [
     "packages/kernels/accept",
     "packages/models/deepseek-v41",
     "packages/models/minimax-h3",
+    "packages/models/ergo",
     "packages/models/qwen3",
     "packages/models/qwen3-vl",
     "packages/models/qwen36",
@@ -145,6 +146,7 @@ slab = { path = "packages/allocators/slab" }
 chat = { path = "packages/chat" }
 accept = { path = "packages/kernels/accept" }
 builtin-kernels = { path = "packages/kernels/builtin-kernels" }
+ergo = { path = "packages/models/ergo" }
 qwen3 = { path = "packages/models/qwen3" }
 qwen36 = { path = "packages/models/qwen36" }
 qwen4-exp = { path = "packages/models/qwen4-exp" }
@@ -374,6 +376,7 @@ plugin = [
     "accept",
     "builtin-kernels",
     "deepseek-v41",
+    "ergo",
     "minimax-h3",
     "qwen3",
     "qwen3-vl",

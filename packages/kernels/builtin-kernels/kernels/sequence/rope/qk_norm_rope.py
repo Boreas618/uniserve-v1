@@ -20,7 +20,10 @@ The arithmetic is an FP32 sum of squares over the head,
 element, one rounding to the output. A call without a learned
 scale (the video VAE's per-head normalization) compiles a program with no
 weight ports at all, so the two forms are two kernels rather than one with a
-null pointer.
+null pointer. A call without rotary factors (a layer with no position
+encoding, NoPE) is likewise its own program, ``_qk_norm_inplace_kernel``,
+which has no factor ports and turns no channel: every channel of a head keeps
+its normalized, weighted value.
 """
 
 import triton
@@ -525,6 +528,94 @@ def _qk_norm_rope_narrowed_inplace_kernel(
         AFFINE,
         CENTRED,
     )
+
+
+@triton.jit
+def _normed_rows(
+    rows_ptr,
+    weight,
+    first,
+    rows,
+    token_stride,
+    HEADS: tl.constexpr,  # noqa: N803
+    DIM: tl.constexpr,
+    ROWS: tl.constexpr,
+    CENTRED: tl.constexpr,  # noqa: N803
+    epsilon,
+):
+    """Normalize in place the ``ROWS`` head rows from ``first`` of ``rows``.
+
+    The rows are laid out as ``_turned_rows`` states; the arithmetic is
+    ``_turned_head``'s without its rotation: FP32 statistics over the head,
+    ``x · rsqrt(mean + eps) · weight`` per channel, one rounding at the store.
+    """
+    row = first + tl.arange(0, ROWS)
+    live = row < rows
+    token = row // HEADS
+    head = row - token * HEADS
+    columns = tl.arange(0, DIM)
+    offsets = (token * token_stride + head * DIM)[:, None] + columns[None, :]
+
+    values = tl.load(rows_ptr + offsets, mask=live[:, None], other=0.0).to(
+        tl.float32
+    )
+    inverse = tl.rsqrt(tl.sum(values * values, axis=1) / DIM + epsilon)
+    values = values * inverse[:, None] * _gain(weight, columns, CENTRED)[None, :]
+    tl.store(rows_ptr + offsets, values, mask=live[:, None])
+
+
+@triton.jit
+def _qk_norm_inplace_kernel(
+    query_ptr,
+    key_ptr,
+    q_weight_ptr,
+    k_weight_ptr,
+    tokens,
+    q_token_stride,
+    k_token_stride,
+    epsilon,
+    Q_HEADS: tl.constexpr,
+    K_HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    ROWS: tl.constexpr,
+    CENTRED: tl.constexpr,
+    PDL: tl.constexpr,
+):
+    """In-place weighted normalization with no rotation (NoPE).
+
+    The grid is ``_norm_rope``'s: the first programs take ``ROWS`` query head
+    rows each and the rest ``ROWS`` key head rows each.
+    """
+    dependent_launch.prologue(PDL)
+    program = tl.program_id(0).to(tl.int64)
+    query_rows = tokens * Q_HEADS
+    query_programs = tl.cdiv(query_rows, ROWS)
+    if program < query_programs:
+        _normed_rows(
+            query_ptr,
+            q_weight_ptr,
+            program * ROWS,
+            query_rows,
+            q_token_stride,
+            Q_HEADS,
+            DIM,
+            ROWS,
+            CENTRED,
+            epsilon,
+        )
+    else:
+        _normed_rows(
+            key_ptr,
+            k_weight_ptr,
+            (program - query_programs) * ROWS,
+            tokens * K_HEADS,
+            k_token_stride,
+            K_HEADS,
+            DIM,
+            ROWS,
+            CENTRED,
+            epsilon,
+        )
 
 
 @triton.jit

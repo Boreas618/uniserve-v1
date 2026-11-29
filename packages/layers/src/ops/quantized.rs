@@ -32,6 +32,9 @@ use evoserve::tensor::Tensor;
 /// Elements one NVFP4 block scale covers.
 pub const NVFP4_BLOCK: usize = 16;
 
+/// Elements one MXFP4 or MXFP8 block scale (UE8M0, a power of two) covers.
+pub const MX_BLOCK: usize = 32;
+
 /// The largest finite magnitude of E4M3: the range of a per-tensor FP8 encoding.
 pub const FP8_RANGE: f32 = 448.0;
 
@@ -416,4 +419,83 @@ impl Op for DequantFusedMoe {
             out: out.write()?,
         })
     }
+}
+
+operator! {
+    /// The routed experts' sum ([`super::FusedMoe`]) over MXFP4 stacks with MXFP8-encoded
+    /// activations (an `mxfp4` checkpoint's experts, FlashInfer's trtllm-gen MXFP4 MoE): E2M1
+    /// weight codes under UE8M0 scales of [`MX_BLOCK`] elements, every token's hidden row encoded
+    /// once to E4M3 under UE8M0 block scales and the first product's output encoded the same way
+    /// for the second. The encoding (`mx8`) is FlashInfer's (`cvt_warp_fp16_to_mxfp8`): for each
+    /// block of 32 elements the scale `s` is `max |x| · (1 / 448)` rounded up to a power of two,
+    /// and each code `e4m3(clamp(x / s, -448, 448))`, rounded to nearest even. The first
+    /// product's epilogue encodes its rows by the same rule, except that it gives a block of zeros
+    /// the scale 1 rather than 2^-127, which decodes to the same zeros:
+    ///
+    /// ```text
+    /// h        = mx8(hidden[t])
+    /// a        = act(up_e · h)                        non-gated (relu2), or act(gate_e · h) ⊙ (up_e · h)
+    /// route_k  = down_e · mx8(a)                      rounded to BF16
+    /// route_k  = bf16(rmsnorm(route_k) · norm[e])     when `norm` is bound
+    /// out[t]   = Σ_k weights[t, k] · route_k           summed in FP32, rounded to BF16
+    /// ```
+    ///
+    /// over the routes `k` of token `t` whose slot `e + first` this rank holds; a route whose
+    /// slot it does not hold adds nothing. The stacks are the held experts' in slot order: `up`
+    /// `[held, rows, hidden / 2]` U8 (a gated activation's up rows then gate rows, `rows = 2 ·
+    /// width`; a non-gated one's `rows = width`) in [`Mxfp4FusedMoe::up`]'s layout, its UE8M0
+    /// scales `[held, rows, hidden / 32]` in [`Mxfp4FusedMoe::up_scales`]'s, `down`
+    /// `[held, hidden, width / 2]` U8 in [`Mxfp4FusedMoe::DOWN`] and its scales in
+    /// [`Mxfp4FusedMoe::DOWN_SCALES`].
+    ///
+    /// `norm` is unbound or `[held, hidden]` F32: each held expert's RMSNorm weight of its routes'
+    /// outputs (`rmsnorm(x) = x / sqrt(mean(x²) + eps)` in FP32), which a block whose experts
+    /// normalize their outputs before the routes' weighted sum states; the norm needs each
+    /// route's whole output, so the stacks hold whole experts. `hidden`, `ids`, `weights`,
+    /// `live`, `experts`, `first`, `activation` and `out` are [`super::FusedMoe`]'s.
+    Mxfp4FusedMoe, Mxfp4FusedMoeArgs = "mxfp4_fused_moe" {
+        hidden: read,
+        up: read,
+        up_scales: read,
+        down: read,
+        down_scales: read,
+        ids: read,
+        weights: read,
+        live: read,
+        norm: read,
+        eps: float,
+        experts: integer,
+        first: integer,
+        activation: integer,
+        out: write,
+    }
+}
+
+impl Mxfp4FusedMoe {
+    /// The arrangement of the `up` stack's packed rows for `activation`: trtllm-gen's first
+    /// product, its rows interleaved by pairs for a gated activation.
+    pub const fn up(activation: usize) -> Layout {
+        Layout::new(
+            Rows::Shuffled {
+                gated: super::activation::gated(activation),
+            },
+            Tiles::RowMajor,
+        )
+    }
+
+    /// The arrangement of the `up` stack's block scales for `activation`.
+    pub const fn up_scales(activation: usize) -> Layout {
+        Layout::new(
+            Rows::Shuffled {
+                gated: super::activation::gated(activation),
+            },
+            Tiles::Swizzled,
+        )
+    }
+
+    /// The arrangement of the `down` stack's packed rows.
+    pub const DOWN: Layout = Layout::new(Rows::Shuffled { gated: false }, Tiles::RowMajor);
+
+    /// The arrangement of the `down` stack's block scales.
+    pub const DOWN_SCALES: Layout = Layout::new(Rows::Shuffled { gated: false }, Tiles::Swizzled);
 }

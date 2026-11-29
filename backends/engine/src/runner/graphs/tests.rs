@@ -220,6 +220,8 @@ impl Forward for TinyRunner {
             parents: None,
             draws: None,
             following: None,
+            draft: None,
+            draft_rows: None,
         };
         batch.check()?;
 

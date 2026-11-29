@@ -238,12 +238,37 @@ pub const HANDLER_SPANS: u32 = 34;
 /// references are read.
 pub const MEDIA_URLS: u32 = 35;
 
+/// The version of the engine interface in which the graph options state block verification
+/// (`GraphOptions::rejection_sample_method` 2) and how the drafter chooses its drafts
+/// (`GraphOptions::draft_sample_method`). An engine of an earlier version refuses a generation
+/// that states block verification, which rolls the update back, and reads no draft sample
+/// method, so its drafter proposes its argmax, whose verification keeps the target's
+/// distribution.
+pub const SAMPLED_DRAFTS: u32 = 36;
+
+/// The version of the engine interface in which the request slots keep the distributions their
+/// proposed drafts were drawn from, where the deployment's drafter draws its drafts
+/// (`GraphOptions::draft_sample_method` probabilistic) under a rule that judges them by those
+/// distributions: a model states them with its proposal (`evoserve::model::Proposal::drawn_from`),
+/// the commit installs them beside the proposal in the slot, and the next verification's forward
+/// is lent them in place with each token's row of them (`evoserve::model::Batch::draft`,
+/// `draft_rows`). They come out of the memory the engine gives its cache. A model package built
+/// for an engine of an earlier version is lent neither and states none.
+pub const DRAFT_DISTRIBUTIONS: u32 = 37;
+
+/// The version of the engine interface in which the graph options name the drafter released as a
+/// checkpoint of its own (`GraphOptions::drafter`, `speculative_config.model` and `model_dir`),
+/// which a kernel generation's model opens as its checkpoint's `drafter` component. A leader
+/// sends a generation only to engines of its own build, which speak this version; an engine of
+/// an earlier version reads no drafter and drafts with the one its checkpoint carries.
+pub const DRAFTER_CHECKPOINTS: u32 = 38;
+
 /// The version of the engine interface in which a leader hands leadership of a deployment over to
 /// another joined node (`process::ToMember::handover_part`, `process::ToMember::redirect`,
 /// `process::FromMember::handover_reply`, `process::FromMember::handover_done`,
 /// `process::Hello::handover_query`, `process::Welcome::handover_status`) and an engine re-attaches
 /// its process interface alongside its request interface (`request::wire::Attach::process`).
-pub const HANDOVER: u32 = 36;
+pub const HANDOVER: u32 = 39;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the

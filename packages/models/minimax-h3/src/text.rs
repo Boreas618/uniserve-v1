@@ -285,6 +285,7 @@ impl TextEncoder {
             sin,
             eps: attention.query_norm.eps(),
             centred: attention.query_norm.is_centred(),
+            interleaved: false,
         })?;
         let mut attended = Tensor::unbound();
         call::<DenseAttentionVarlen>(DenseAttentionVarlenArgs {

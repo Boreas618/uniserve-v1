@@ -12,9 +12,9 @@ use super::device::{
 };
 use super::media::{MediaConfig, VideoConfig};
 use super::serving::{
-    DEFAULT_BLOCK_SIZE, DEFAULT_BOUNDARY_INTERVAL, DEFAULT_LEASE, DEFAULT_PREFETCH_TIMEOUT_BASE,
-    DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN, KvCacheConfig, KvEventsConfig, LoadConfig,
-    ProfilingConfig, SpeculativeConfig,
+    ContextKind, DEFAULT_BLOCK_SIZE, DEFAULT_BOUNDARY_INTERVAL, DEFAULT_LEASE,
+    DEFAULT_PREFETCH_TIMEOUT_BASE, DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN, KvCacheConfig,
+    KvEventsConfig, LoadConfig, ProfilingConfig, SpeculativeConfig,
 };
 use super::values::{self, positive};
 use super::worker_group::{WorkerGroupConfig, WorkerGroupRole};
@@ -348,7 +348,9 @@ pub struct ModelConfig {
     pub root: Option<crate::checkpoint::RootFile>,
     /// The sources the checkpoint, its adapter and its base were resolved to, each locked at the
     /// commit the resolution read ([`crate::checkpoint::Locks`]): the identity of the weights the
-    /// launch serves.
+    /// launch serves. A drafter released as a checkpoint of its own is a kernel generation's
+    /// option, which an epoch's generations change, so its lock is the revision's alone and its
+    /// directory is `speculative.model_dir`.
     #[serde(default)]
     pub locks: crate::checkpoint::Locks,
     /// The local snapshot of the base release the checkpoint continues, whose directories it
@@ -587,6 +589,7 @@ impl EngineConfig {
             arena_bytes,
             block_size,
             dtype,
+            dtypes,
             prefix_caching,
             host_tier,
             host_ratio,
@@ -606,7 +609,11 @@ impl EngineConfig {
         let SpeculativeConfig {
             num_draft_tokens: _,
             rejection_sample_method: _,
+            draft_sample_method: _,
             synthetic_acceptance_length: _,
+            // The drafter's checkpoint: a generation loads the model again with its weights.
+            model: _,
+            model_dir: _,
         } = speculative;
         let ProfilingConfig {
             nvtx_ranges: _,
@@ -626,6 +633,7 @@ impl EngineConfig {
                 arena_bytes: *arena_bytes,
                 block_size: *block_size,
                 dtype: *dtype,
+                dtypes,
                 prefix_caching: *prefix_caching,
                 host_tier: *host_tier,
                 host_ratio: *host_ratio,
@@ -645,7 +653,8 @@ impl EngineConfig {
     }
 
     /// Takes from `target` the values a kernel generation moves the serving engines to (the graph
-    /// options: the buckets, `max_logprobs`, `speculative_config`'s drafts and acceptance rule,
+    /// options: the buckets, `max_logprobs`, `speculative_config`'s drafts, acceptance rule and
+    /// drafter,
     /// `package` and `builtins`): what a relaunch and a standby start from once the generation
     /// committed.
     pub fn take_generation(&mut self, target: &EngineConfig) {
@@ -664,7 +673,9 @@ impl EngineConfig {
             max_logprobs: self.max_logprobs,
             num_draft_tokens: self.speculative.num_draft_tokens,
             rejection_sample_method: self.speculative.rejection_sample_method,
+            draft_sample_method: self.speculative.draft_sample_method,
             synthetic_acceptance_length: self.speculative.synthetic_acceptance_length,
+            drafter: self.speculative.drafter_source(),
             package: self.package.clone(),
             builtins: self.builtins.clone(),
         }
@@ -677,6 +688,7 @@ impl EngineConfig {
             max_running_requests: self.max_running_requests,
             block_size: self.kv_cache.block_size,
             dtype: self.kv_cache.dtype,
+            dtypes: self.kv_cache.dtypes.clone(),
         }
     }
 }
@@ -690,6 +702,10 @@ pub struct KvCacheBuildPart<'a> {
     pub arena_bytes: Option<NonZeroU64>,
     pub block_size: Option<NonZeroU32>,
     pub dtype: Option<PrefixCacheDtype>,
+    /// Empty unless stated, and then not serialized, so a deployment that states no kind keeps
+    /// the identity it had before the option existed.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub dtypes: &'a BTreeMap<ContextKind, PrefixCacheDtype>,
     pub prefix_caching: bool,
     pub host_tier: bool,
     pub host_ratio: f64,
@@ -799,6 +815,10 @@ pub struct Layout {
     pub max_running_requests: NonZeroUsize,
     pub block_size: Option<NonZeroU32>,
     pub dtype: Option<PrefixCacheDtype>,
+    /// The element types stated per context kind (`kv_cache_config.dtypes`), not serialized when
+    /// empty, so a layout that states none keeps the identity it had before the option existed.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub dtypes: BTreeMap<ContextKind, PrefixCacheDtype>,
 }
 
 impl Layout {

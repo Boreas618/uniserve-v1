@@ -305,6 +305,9 @@ struct Coords<'a> {
     span: usize,
     /// The bound of every row's key length in `lengths`, in positions.
     max_kv_len: usize,
+    /// The keys each query sees, its own included (`[p − window + 1, p]` for a query at `p`);
+    /// zero for every key up to its own.
+    window: usize,
 }
 
 /// The rows of a lent field and the width of their block tables, its columns checked against
@@ -810,6 +813,8 @@ fn extents(
             "{operator}: a {max_kv_len}-key bound is shorter than a {page}-position block"
         )));
     }
+    // The programs read the window as an `i32` word, and trtllm-gen as its `int` reach.
+    word(operator, "a window", coords.window)?;
     for (name, tensor) in [
         ("queries", query),
         ("output", out),
@@ -1011,6 +1016,14 @@ fn launch_trtllm(
     // token per row sees the same keys under either. Power-of-two pages >= 128 share the
     // dynamic-page cubins keyed by `mNumTokensPerPage = 128` while passing the actual `extents.page`
     // at runtime.
+    //
+    // A window selects the library's sliding-window kernels (`SlidingOrChunkedCausal`), a
+    // module of its own, and reaches them at run time as their left reach, the keys before a
+    // query's own it sees (`window - 1`; -1 for none). Those kernels skip every key tile wholly
+    // before a query tile's earliest window, so the window bounds what they read; a tile they
+    // read that begins before the window (in a block the context released, whose entry names
+    // no page) is masked whole.
+    let windowed = coords.window > 0;
     let module = compute::module(
         TRTLLM,
         &[
@@ -1019,8 +1032,14 @@ fn launch_trtllm(
             ("head_dim", Value::from(extents.head_dim)),
             ("page", Value::from(extents.page.min(128))),
             ("causal", Value::Bool(true)),
+            ("windowed", Value::Bool(windowed)),
         ],
     )?;
+    let window_left = if windowed {
+        coords.window as i64 - 1
+    } else {
+        -1
+    };
 
     // A decode's rows hold `span` queries each at one stride and pass no offsets; a prefill's
     // longest row is known only from its offsets on the device, which the packed token count
@@ -1066,6 +1085,7 @@ fn launch_trtllm(
             Arg::from(out_strides[0]),
             Arg::from(out_strides[1]),
             Arg::from(scale),
+            Arg::from(window_left),
             Arg::from(1),
             Arg::from(workspace),
             Arg::from(codes[0]),
@@ -1199,6 +1219,9 @@ fn launch_triton<'p>(
         ("GROUP", Value::from(group)),
         ("QUANTIZED", Value::Bool(quantized)),
         ("OUT_BF16", Value::Bool(out_bf16)),
+        // A compile-time window: each window a module of its own, and the unbounded one (zero)
+        // free of the window's bounds and masks.
+        ("WINDOW", Value::from(coords.window)),
     ]);
 
     let grid = if decode {
@@ -1372,6 +1395,7 @@ impl Kernel<PagedAttention> for BuiltinPagedAttention {
                 a.span
             },
             max_kv_len: a.max_kv_len,
+            window: a.window,
         };
         attend(
             NAME,
@@ -1422,6 +1446,8 @@ impl Kernel<StagedAttention> for BuiltinStagedAttention {
                 a.span
             },
             max_kv_len: a.max_kv_len,
+            // `staged_attention` states no window: every key up to a query's own.
+            window: 0,
         };
         // The caller staged the queries for trtllm-gen's kernels, so the selection is the
         // default's whatever tactic paged attention takes.
@@ -1648,6 +1674,8 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             sin: a.sin,
             eps: a.eps,
             centred: a.centred,
+            // `rope_kv_stage` turns split halves, as its fused kernel does.
+            interleaved: false,
         })?;
         write(NAME, (&k_tmp, a.value), &mut keys, &mut values, &slots)?;
         if stage_span > 1 {

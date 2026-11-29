@@ -613,7 +613,10 @@ impl Leader {
                 .apply_in_place(target, stated, checkpoints, revision)
                 .await;
         }
-        let next = deployment(&target)?;
+        // The target as its engines open it: with the directory its drafter resolved to, which
+        // a generation's graph options name and the epoch's record keeps.
+        let mut next = deployment(&target)?;
+        checkpoints.resolve_drafter(&mut next.engine);
         let Some((serving, record)) = self.epochs.serving() else {
             return self
                 .apply_in_place(target, stated, checkpoints, revision)
@@ -1074,11 +1077,11 @@ impl Leader {
         let built: Built = Arc::default();
         for replica in self.replicas() {
             let (follower, updater) = (Arc::clone(&replica), Arc::clone(&self.updates));
-            let (config, kept) = (next.config.clone(), options.clone());
+            let (target, kept) = (next.clone(), options.clone());
             let built = Arc::clone(&built);
             tokio::spawn(async move {
                 follower
-                    .follow_generation(&updater, number, &kept, config, revision, built)
+                    .follow_generation(&updater, number, &kept, target, revision, built)
                     .await;
             });
         }
@@ -1970,10 +1973,16 @@ impl Replica {
         updater: &Arc<crate::updates::Updater>,
         number: u64,
         options: &crate::config::UpdateConfig,
-        config: Config,
+        target: Epoch,
         revision: u64,
         built: Built,
     ) {
+        // The engine configuration is the leader's resolved target, whose drafter names the
+        // directory the engines opened, which a relaunch and a standby open again.
+        let Epoch {
+            config,
+            engine: target,
+        } = target;
         let mut phases = updater.watch();
         let mut began = false;
         let mut phase = updater.phase_of(number);
@@ -2007,12 +2016,9 @@ impl Replica {
                     began = began_trial;
                 }
                 Some(Phase::Committed) => {
-                    let target = crate::config::engine_config(&config);
                     *service::lock(&self.config) = config;
-                    if let Some(args) = service::lock(&self.served).as_mut()
-                        && let Ok(target) = &target
-                    {
-                        args.engine_config.take_generation(target);
+                    if let Some(args) = service::lock(&self.served).as_mut() {
+                        args.engine_config.take_generation(&target);
                         args.revision = revision;
                     }
                     // A program the serving engines took, the updater has the parked standby
