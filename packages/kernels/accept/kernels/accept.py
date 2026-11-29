@@ -212,10 +212,12 @@ def _residual_draw(
     )
     bound = tl.minimum(tl.maximum(draw, 0.0), 1.0) * total
     running = 0.0
-    found = vocabulary
-    last = 0
+    zero = tl.full([], 0, dtype=tl.int64)
+    vocab_i64 = vocabulary.to(tl.int64)
+    found = vocab_i64
+    last = zero
     for first in range(0, vocabulary, TILE):
-        columns = first + tl.arange(0, TILE)
+        columns = first.to(tl.int64) + tl.arange(0, TILE).to(tl.int64)
         mass = _residual_tile(
             target_ptr,
             target_stride,
@@ -226,20 +228,20 @@ def _residual_draw(
             scale,
             onehot,
             columns,
-            vocabulary,
+            vocab_i64,
             WITH_DRAFT,
             HAS_DRAFT,
         )
         cumulative = tl.cumsum(mass, axis=0) + running
         crossing = (cumulative > bound) & (mass > 0.0)
         found = tl.minimum(
-            found, tl.min(tl.where(crossing, columns, vocabulary), axis=0)
+            found, tl.min(tl.where(crossing, columns, vocab_i64), axis=0)
         )
         last = tl.maximum(
-            last, tl.max(tl.where(mass > 0.0, columns, 0), axis=0)
+            last, tl.max(tl.where(mass > 0.0, columns, zero), axis=0)
         )
         running += tl.sum(mass, axis=0)
-    return tl.where(found < vocabulary, found, last)
+    return tl.where(found < vocab_i64, found, last)
 
 
 @triton.jit
@@ -379,7 +381,7 @@ def _distribution_row(
             draft_ptr,
             draft_stride,
             position,
-            0,
+            tl.full([], 0, dtype=tl.int64),
             1.0,
             following,
             draw,
