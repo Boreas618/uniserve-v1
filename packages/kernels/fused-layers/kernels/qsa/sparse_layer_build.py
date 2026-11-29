@@ -1,0 +1,160 @@
+"""The build module of the sparse layer's native module (`sparse_layer.cu`).
+
+Four units, the layer's kernels and their C entry (`sparse_layer.cu`) and the
+routed experts' NVFP4 products (`fp4_smalln.cu`, `fp4_first.cu`,
+`fp4_fused.cu`), compiled against CUTLASS's C++ headers, which the locked
+`flashinfer-python` distribution installs, and linked into one native module.
+The module takes no constant: one object serves every call and every stage.
+"""
+
+import json
+
+from evoserve_compile import cuda, fetch
+
+#: The fields of `evoserve_sparse_layer_call` in declaration order
+#: (`sparse_layer.h`), by which the compile base packs a launch's arguments, the
+#: error buffer trailing them.
+FIELDS = [
+    ("stage", "i64"),
+    ("rows", "i64"),
+    ("tokens", "i64"),
+    ("multiprocessors", "i64"),
+    ("hc_hidden", "*u8"),
+    ("hc_block", "*u8"),
+    ("hc_logits", "*u8"),
+    ("hc_logits_stride", "i64"),
+    ("hc_norm", "*u8"),
+    ("hc_down", "*u8"),
+    ("hc_up_tiles", "*u8"),
+    ("hc_next", "*u8"),
+    ("hc_normed", "*u8"),
+    ("hc_product", "*u8"),
+    ("hc_low", "*u8"),
+    ("hc_injection", "*u8"),
+    ("hc_gates", "*u8"),
+    ("hc_mixed", "*u8"),
+    ("block_input", "*u8"),
+    ("projected", "*u8"),
+    ("qkv_tiles", "*u8"),
+    ("q_norm", "*u8"),
+    ("k_norm", "*u8"),
+    ("index_q_norm", "*u8"),
+    ("index_k_norm", "*u8"),
+    ("inv_freq", "*u8"),
+    ("position", "*u8"),
+    ("entry", "*u8"),
+    ("state_entry", "*u8"),
+    ("live", "*u8"),
+    ("leading", "*u8"),
+    ("trailing", "*u8"),
+    ("query", "*u8"),
+    ("index_query", "*u8"),
+    ("key", "*u8"),
+    ("value", "*u8"),
+    ("index_keys", "*u8"),
+    ("index_stride", "i64"),
+    ("groups_per_block", "i64"),
+    ("index_tables", "*u8"),
+    ("index_width", "i64"),
+    ("index_written", "*u8"),
+    ("slots", "*u8"),
+    ("ring_keys", "*u8"),
+    ("ring_positions", "*u8"),
+    ("ring_key_pages", "*u8"),
+    ("ring_position_pages", "*u8"),
+    ("token_key_pages", "*u8"),
+    ("token_position_pages", "*u8"),
+    ("capacity", "i64"),
+    ("lanes", "i64"),
+    ("axes", "i64"),
+    ("scores", "*u8"),
+    ("columns", "i64"),
+    ("top_scores", "*u8"),
+    ("top_indices", "*u8"),
+    ("top_width", "i64"),
+    ("chosen", "*u8"),
+    ("select_scratch", "*u8"),
+    ("kv_keys", "*u8"),
+    ("kv_values", "*u8"),
+    ("key_scales", "*u8"),
+    ("value_scales", "*u8"),
+    ("kv_stride", "i64"),
+    ("page", "i64"),
+    ("kv_tables", "*u8"),
+    ("kv_width", "i64"),
+    ("kv_dtype", "i64"),
+    ("partial", "*u8"),
+    ("lse", "*u8"),
+    ("attended", "*u8"),
+    ("o_tiles", "*u8"),
+    ("reduce_input", "*u8"),
+    ("reduce_output", "*u8"),
+    ("unicast", "*u8"),
+    ("multicast", "*u8"),
+    ("local", "*u8"),
+    ("region_bytes", "i64"),
+    ("rank", "i64"),
+    ("ranks", "i64"),
+    ("gate_tiles", "*u8"),
+    ("logits", "*u8"),
+    ("counts", "*u8"),
+    ("active", "*u8"),
+    ("route_rows", "*u8"),
+    ("route_slots", "*u8"),
+    ("slot_experts", "*u8"),
+    ("slot_indices", "*u8"),
+    ("route_weights", "*u8"),
+    ("route_scales", "*u8"),
+    ("shared_mid", "*u8"),
+    ("quantized", "*u8"),
+    ("quantized_scales", "*u8"),
+    ("first_tiles", "*u8"),
+    ("first_stream", "*u8"),
+    ("second_tiles", "*u8"),
+    ("first_scales", "*u8"),
+    ("second_scales", "*u8"),
+    ("expert_partials", "*u8"),
+    ("activation", "*u8"),
+    ("activation_scales", "*u8"),
+    ("routed", "*u8"),
+    ("shared_down", "*u8"),
+    ("shared_product", "*u8"),
+    ("combined", "*u8"),
+    ("pack_source", "*u8"),
+    ("pack_scales", "*u8"),
+    ("pack_output", "*u8"),
+    ("pack_output_scales", "*u8"),
+    ("pack_tiles", "*u8"),
+    ("pack_stream", "*u8"),
+    ("pack_input_scale", "*u8"),
+    ("pack_intermediate_scale", "*u8"),
+    ("pack_rows", "i64"),
+    ("pack_columns", "i64"),
+]
+
+#: The translation units of the module.
+UNITS = ("sparse_layer.cu", "fp4_smalln.cu", "fp4_first.cu", "fp4_fused.cu")
+
+
+def compile(request):
+    cutlass = fetch.installed(
+        "flashinfer-python", "flashinfer/data/cutlass/include"
+    )
+    units = [
+        cuda.Unit(
+            source=request.package / name,
+            standard="c++17",
+            includes=[request.package, cutlass],
+            relaxed_constexpr=True,
+        )
+        for name in UNITS
+    ]
+    cuda.native(request, units)
+    metadata = {
+        "name": "evoserve_launch",
+        "signature": dict(FIELDS),
+        "error_bytes": 512,
+    }
+    (request.output / "metadata.json").write_text(
+        json.dumps(metadata, indent=2)
+    )

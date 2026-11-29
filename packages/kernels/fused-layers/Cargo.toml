@@ -1,0 +1,14 @@
+[package]
+name = "fused-layers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "A kernel package of whole decoder-layer steps as native CUDA modules: the sparse layer (indexed sparse attention and a sparse MoE over hyper-connected streams at four tensor-parallel ranks) and the packs of its weights."
+
+[dependencies]
+layers.workspace = true
+evoserve.workspace = true
+
+[lints]
+workspace = true
