@@ -36,9 +36,9 @@ pub const FUSED_SPAN: usize = 4;
 
 /// Whether the device and the rank's place in `mesh` serve the fused decoder layers: compute
 /// capability 10.0 (their modules are built for `sm_100a`), a tensor axis of four ranks, and each
-/// rank a block of every routed expert's columns. The axis's symmetric buffers (multicast memory
-/// of one host's ranks) are the kernels' to reserve; an axis without them is refused at the
-/// start's profile run, naming the buffer.
+/// rank a block of every routed expert's columns. Whether a forward's axis has the symmetric
+/// buffers the operators reduce through (multicast memory of one host's ranks) is the forward's
+/// to ask (`collective::symmetric_ranks`).
 pub(super) fn fused_device(mesh: &DeviceMesh) -> Result<bool> {
     let expert_tensor = mesh.expert_tensor();
     Ok(evoserve::compute::properties()?.capability == (10, 0)

@@ -156,6 +156,10 @@ pub trait DeviceObject: Send {
     /// Orders the forward after the launch `Module::start` returned `started` for
     /// (`compute::Started::wait`): what it wrote is readable from here on.
     fn finish(&mut self, started: u32) -> Result<()>;
+    /// The ranks the symmetric buffers of axis `axis` span (`collective::symmetric_ranks`),
+    /// without reserving any; `None` when the axis's communicator has none, as `symmetric`
+    /// would answer under the same forward.
+    fn symmetric_ranks(&self, axis: u32) -> Result<Option<u64>>;
 }
 
 /// A compiled kernel module (`compute::module`), launched over tensor handles.

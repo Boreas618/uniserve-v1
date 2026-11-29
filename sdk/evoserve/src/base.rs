@@ -564,6 +564,12 @@ pub fn symmetric(
     )
 }
 
+/// The ranks `axis`'s symmetric buffers span, without reserving any; `None` when the axis has no
+/// symmetric buffers.
+pub fn symmetric_ranks(axis: Axis) -> Result<Option<u64>> {
+    Proxy::<dyn DeviceObject>::startup()?.symmetric_ranks(axis.code())
+}
+
 /// The handles of the step's sampling record, in its field order, `None` where the step lends
 /// none (`sampling::lent`).
 pub fn sampling() -> Result<Option<Vec<u32>>> {
