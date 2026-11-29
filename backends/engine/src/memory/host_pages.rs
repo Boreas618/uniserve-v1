@@ -99,6 +99,11 @@ impl HostPart {
         })
     }
 
+    /// The base host address of this part's mapping, used to qualify host-tier pages in traces.
+    pub(crate) fn base(&self) -> u64 {
+        self.storage.address()
+    }
+
     /// The host address of the `bytes` from byte `offset` of the part, which a device copy reads
     /// or writes.
     ///

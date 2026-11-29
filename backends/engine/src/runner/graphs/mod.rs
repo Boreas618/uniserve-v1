@@ -1478,7 +1478,7 @@ impl Graphs {
         let launched = bracket(&cuda.stream, step, || executable.launch(&*backend));
         drop(held);
         launched??;
-        cuda.traced_forward();
+        cuda.traced_forward()?;
         cuda.done.record(&cuda.stream)?;
         *launches += executable.kernel_nodes();
         *replays += 1;
@@ -1564,7 +1564,7 @@ impl Graphs {
         let launched = bracket(&cuda.stream, step, || executable.launch(&*backend));
         drop(held);
         launched??;
-        cuda.traced_forward();
+        cuda.traced_forward()?;
         cuda.done.record(&cuda.stream)?;
         *launches += executable.kernel_nodes();
         *replays += 1;
@@ -1619,7 +1619,7 @@ impl Graphs {
 
         // The forward's own copies read the slot, so the slot is free only behind them.
         self.with_buffer(|buffer| buffer.release(slot, &cuda.stream))?;
-        cuda.traced_forward();
+        cuda.traced_forward()?;
         cuda.done.record(&cuda.stream)?;
 
         // A forward that ran launched what the bucket's profile run did.
@@ -1647,7 +1647,11 @@ impl Graphs {
         // made once, at the first forward that stages, and grown only for a larger peak. The
         // stream is synchronized before this returns, so the next forward reuses it whole.
         let mut staging = self.eager_staging.borrow_mut();
-        if staging_bytes > 0 && staging.as_ref().is_none_or(|held| held.len() < staging_bytes) {
+        if staging_bytes > 0
+            && staging
+                .as_ref()
+                .is_none_or(|held| held.len() < staging_bytes)
+        {
             *staging = None;
             *staging = Some(Arc::new(platform::PinnedBuffer::new(
                 cuda.stream.device(),
@@ -1672,7 +1676,7 @@ impl Graphs {
         };
         drop(held);
         // The forward is stated before the synchronize below, which observes it.
-        cuda.traced_forward();
+        cuda.traced_forward()?;
         if pinned.is_some() {
             let synced = cuda.stream.synchronize();
             // SAFETY: null withdraws the staging buffer once all copies completed.
@@ -2168,7 +2172,7 @@ impl Graphs {
         cuda.launching.set_expert_load(load);
 
         let released = self.with_buffer(|buffer| buffer.release(slot, &cuda.stream));
-        cuda.traced_forward();
+        cuda.traced_forward()?;
         let recorded = cuda.done.record(&cuda.stream);
         let synced = cuda.stream.synchronize();
         let value = result?;
@@ -2237,7 +2241,7 @@ impl Graphs {
         cuda.launching.set_expert_load(load);
 
         let released = self.with_buffer(|buffer| buffer.release(slot, &cuda.stream));
-        cuda.traced_forward();
+        cuda.traced_forward()?;
         let recorded = cuda.done.record(&cuda.stream);
         // The comparison reads every compared call's differences once, behind the forward.
         let compared =

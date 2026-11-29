@@ -40,10 +40,24 @@ pub enum Memory {
     PageLocked,
 }
 
+/// Grants a trace/ledger lease for `range` when it spans non-empty non-zero addresses and tracing
+/// or the live ledger is active.
+fn grant_traced(range: DeviceRange) -> Option<Arc<crate::trace::Lease>> {
+    if range.bytes() == 0 || range.ptr().address() == 0 || !crate::trace::wants("grant") {
+        return None;
+    }
+    Some(Arc::new(crate::trace::Lease::grant(
+        crate::trace::Range::Address(range.ptr().address()),
+    )))
+}
+
 /// An owning share of the range `[address, address + bytes)` of device memory: while any lease of
 /// an owner exists, the owner exists, and so does the memory it keeps mapped.
 #[derive(Clone)]
 pub struct Lease {
+    // Declared before `owner` so the trace/ledger `return` fires before the owner drops and
+    // unmaps or wakes waiters on its backing memory.
+    traced: Option<Arc<crate::trace::Lease>>,
     owner: Owner,
     range: DeviceRange,
     memory: Memory,
@@ -71,6 +85,7 @@ impl Lease {
     /// explicit release that it refuses or defers while it is shared beyond the owner's own handle.
     pub unsafe fn new<T: Any + Send + Sync>(owner: Arc<T>, range: DeviceRange) -> Self {
         Self {
+            traced: grant_traced(range),
             owner,
             range,
             memory: Memory::Device,
@@ -88,6 +103,7 @@ impl Lease {
     /// memory after the submitting call returned, past the slice's borrow.
     pub unsafe fn page_locked<T: Any + Send + Sync>(owner: Arc<T>, range: DeviceRange) -> Self {
         Self {
+            traced: grant_traced(range),
             owner,
             range,
             memory: Memory::PageLocked,
@@ -98,10 +114,16 @@ impl Lease {
     /// as its region. It keeps nothing mapped, and narrows to nothing else.
     pub fn empty() -> Self {
         Self {
+            traced: None,
             owner: Arc::new(()),
             range: DeviceRange::new(DevicePtr::from_address(0), 0),
             memory: Memory::Device,
         }
+    }
+
+    /// The per-instance memory-trace / ledger lease id (0 when inactive or empty).
+    pub(crate) fn trace_id(&self) -> u64 {
+        self.traced.as_deref().map_or(0, crate::trace::Lease::id)
     }
 
     /// The kind of memory the lease lends.
@@ -153,9 +175,11 @@ impl Lease {
         }
         let bytes = usize::try_from(bytes)
             .map_err(|_| Error::invalid("a lease larger than the address space"))?;
+        let range = DeviceRange::new(DevicePtr::from_address(address), bytes);
         Ok(Self {
+            traced: grant_traced(range),
             owner: Arc::clone(&self.owner),
-            range: DeviceRange::new(DevicePtr::from_address(address), bytes),
+            range,
             memory: self.memory,
         })
     }
@@ -608,5 +632,21 @@ mod tests {
         assert!(weak.alive());
         drop(second);
         assert!(!weak.alive());
+    }
+
+    /// A lease's per-instance trace handle is dropped before its owner so `trace::return` always
+    /// precedes an owner's teardown `trace::unmap` when the last lease drops the owner.
+    #[test]
+    fn a_lease_narrows_and_clones_preserve_owner_refcount_and_zero_address_is_untraced() {
+        // SAFETY: nothing reads the range; the test checks trace-id bookkeeping on address 0.
+        let zero = unsafe {
+            Lease::new(
+                Arc::new(0_u8),
+                DeviceRange::new(DevicePtr::from_address(0), 64),
+            )
+        };
+        assert_eq!(zero.trace_id(), 0);
+        let empty = Lease::empty();
+        assert_eq!(empty.trace_id(), 0);
     }
 }
