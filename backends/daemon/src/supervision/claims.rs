@@ -638,14 +638,28 @@ impl ClaimHolder {
     /// The quotas this node's Storage Server keeps for `deployment`, one
     /// per GPU of the node it uses, what the host admits of new host
     /// storage, and what the deployment's tasks copied on the host by
-    /// priority, read over the claim this daemon holds.
+    /// priority, read over the claim this daemon holds. A freshly joined
+    /// node that has never launched an engine of `deployment` holds no claim
+    /// yet and reports empty usage instead of failing cluster-wide queries.
     ///
     /// # Errors
     ///
-    /// Fails when this daemon holds no claim of the deployment, or the
+    /// Fails when `deployment` is not this daemon's, or when a held claim's
     /// server cannot be reached.
     pub(crate) fn usage(&mut self, deployment: &str) -> anyhow::Result<storage::protocol::Usage> {
-        self.held(deployment)?
+        anyhow::ensure!(
+            deployment == self.deployment,
+            "this node's daemon serves deployment {}, not {deployment}",
+            self.deployment
+        );
+        let Some((client, _)) = self.claim.as_mut() else {
+            return Ok(storage::protocol::Usage {
+                quotas: Vec::new(),
+                host: storage::protocol::HostStorage::default(),
+                tasks: Vec::new(),
+            });
+        };
+        client
             .usage()
             .with_context(|| format!("reading the quotas of deployment {deployment}"))
     }
@@ -773,4 +787,27 @@ fn restore(client: &mut storage::ClaimClient, epoch: u64) -> anyhow::Result<()> 
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_returns_empty_for_unclaimed_deployment_and_refuses_other_deployment() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = service::RuntimeDirectory::within(dir.path()).unwrap();
+        let mut holder = ClaimHolder::new(
+            runtime,
+            "dep".to_owned(),
+            "member".to_owned(),
+            true,
+            None,
+            storage::Settings::default(),
+        );
+        let usage = holder.usage("dep").unwrap();
+        assert!(usage.quotas.is_empty());
+        assert!(usage.tasks.is_empty());
+        assert!(holder.usage("other").is_err());
+    }
 }
