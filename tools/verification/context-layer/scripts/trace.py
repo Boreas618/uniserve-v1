@@ -21,17 +21,11 @@ WORK/exported. Environment:
     EVOSERVE_TOOLS_DIR, TLA_TOOLS  where `tlc.sh` finds the TLA+ tools
 """
 
-import argparse
-import concurrent.futures
-import json
-import os
-import re
-import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-import tool_paths  # noqa: E402  (the verification tools' shared discovery)
+from tla_trace import Fn, render_trace_module, run_cli, tla  # noqa: E402
 
 # The configuration of every run: the model's invariants, action properties
 # and the postcondition that the whole run is a behaviour of the model.
@@ -46,39 +40,6 @@ NEXT_TOKEN = (
     "TNextToken(s) == "
     "((Len(s) + (IF Len(s) = 0 THEN 0 ELSE s[Len(s)])) % 4) + 1"
 )
-
-
-class Fn:
-    """A TLA+ function given by its pairs (`k1 :> v1 @@ k2 :> v2`)."""
-
-    def __init__(self, pairs):
-        self.pairs = list(pairs)
-
-    def tla(self):
-        if not self.pairs:
-            return "<<>>"
-        body = " @@ ".join(f"{tla(k)} :> {tla(v)}" for k, v in self.pairs)
-        return f"({body})"
-
-
-def tla(value):
-    """The TLA+ expression of a Python value."""
-    if isinstance(value, bool):
-        return "TRUE" if value else "FALSE"
-    if isinstance(value, int):
-        return str(value)
-    if isinstance(value, str):
-        return json.dumps(value)
-    if isinstance(value, (set, frozenset)):
-        return "{" + ", ".join(sorted(tla(item) for item in value)) + "}"
-    if isinstance(value, tuple):
-        return "<<" + ", ".join(tla(item) for item in value) + ">>"
-    if isinstance(value, Fn):
-        return value.tla()
-    if isinstance(value, dict):
-        fields = ", ".join(f"{k} |-> {tla(v)}" for k, v in value.items())
-        return f"[{fields}]"
-    raise TypeError(f"no TLA+ form for {value!r}")
 
 
 def req_name(r):
@@ -255,25 +216,6 @@ def build_module(cfg, lines):
         "TStart": tla(view(cfg, lines[0]["state"])),
         "TRunLength": str(len(steps)),
     }
-    for index, step in enumerate(steps, 1):
-        defs[f"TStep{index}"] = tla(step)
-
-    # `RunAt(i)` as a balanced tree of comparisons, so TLC looks a record up
-    # in logarithmic depth.
-    def tree(low, high):
-        if low == high:
-            return f"TStep{low}"
-        mid = (low + high) // 2
-        return f"IF i <= {mid} THEN {tree(low, mid)} ELSE {tree(mid + 1, high)}"
-
-    body = "\n".join(f"{name} == {value}" for name, value in defs.items())
-    run_at = tree(1, len(steps)) if steps else '[act |-> "Refused"]'
-    text = (
-        "---- MODULE TraceRun ----\n"
-        "EXTENDS ContextsTrace\n"
-        f"{body}\n{NEXT_TOKEN}\nTRunAt(i) == {run_at}\n====\n"
-    )
-
     constants = [
         (c, f"T{c}")
         for c in (
@@ -288,178 +230,37 @@ def build_module(cfg, lines):
         ("RunAt", "TRunAt"),
         ("TraceStart", "TStart"),
     ]
-    config = "\n".join(
-        [
-            "SPECIFICATION TraceSpec",
-            "CONSTANTS",
-            *[f"    {k} <- {v}" for k, v in constants],
-            "INVARIANTS",
-            f"    {INVARIANTS}",
-            "PROPERTIES",
-            f"    {PROPERTIES}",
-            "POSTCONDITION TraceAccepted",
-            "CHECK_DEADLOCK FALSE",
-        ]
+    text, config = render_trace_module(
+        extends="ContextsTrace",
+        defs=defs,
+        steps=steps,
+        constants=constants,
+        invariants=INVARIANTS.split(),
+        properties=PROPERTIES.split(),
+        postcondition="TraceAccepted",
+        empty_step='[act |-> "Refused"]',
+        extra_defs=(NEXT_TOKEN,),
     )
-    return text, config + "\n", steps
+    return text, config, steps
 
 
-def check_file(path, work_root, tlc):
-    """Checks one recorded run with TLC and reports its verdict."""
-    lines = [json.loads(line) for line in path.read_text().splitlines() if line]
-    header = lines[0]
-    if header.get("kind") != "init" or header.get("machine") != "contexts":
-        raise SystemExit(f"{path}: not a Contexts run")
-    expect_accept = bool(header.get("expect_accept", True))
-    scenario = header.get("scenario", path.stem)
-
-    text, config, steps = build_module(header["config"], lines)
-    work = work_root / scenario
-    work.mkdir(parents=True, exist_ok=True)
-    (work / "TraceRun.tla").write_text(text)
-    (work / "TraceRun.cfg").write_text(config)
-
-    env = dict(
-        os.environ,
-        TLC_CONFIGS=str(work),
-        TLC_LOGS=str(work),
-        TLC_STATES=str(work),
-        TLC_WORKERS=os.environ.get("TLC_WORKERS", "1"),
-        TLC_HEAP=os.environ.get("TLC_HEAP", "4g"),
-    )
-    proc = subprocess.run(
-        [tlc, "TraceRun"], env=env, capture_output=True, text=True
-    )
-    log_path = work / "TraceRun.log"
-    log = (
-        log_path.read_text() if log_path.exists() else proc.stdout + proc.stderr
-    )
-
-    accepted = (
-        proc.returncode == 0
-        and "Model checking completed. No error has been found." in log
-    )
-    # A rejection is TLC finding the run is no behaviour of the model (the
-    # postcondition) or one that breaks a property; anything else is an error
-    # of the check itself.
-    rejected = not accepted and bool(
-        re.search(r"postcondition|is violated", log, re.IGNORECASE)
-    )
-    depth_match = re.search(
-        r"The depth of the complete state graph search is (\d+)", log
-    )
-    depth = int(depth_match.group(1)) if depth_match else 0
-
-    detail = ""
-    if not accepted:
-        errors = [ln for ln in log.splitlines() if ln.startswith("Error:")]
-        first = errors[0] if errors else f"exit {proc.returncode}"
-        if 0 < depth <= len(steps):
-            detail = f"stopped after input {depth - 1}; {first}"
-        else:
-            detail = first
-
-    ok = accepted if expect_accept else rejected
-    verdict = "ACCEPTED" if accepted else "REJECTED" if rejected else "ERROR"
-    kind = "pos" if expect_accept else "neg"
-    print(
-        f"{'ok  ' if ok else 'FAIL'} [{kind}] {scenario}: {verdict} "
-        f"({len(steps)} inputs, depth {depth}) {detail}".rstrip(),
-        flush=True,
-    )
-    return {
-        "scenario": scenario,
-        "kind": kind,
-        "expect_accept": expect_accept,
-        "accepted": accepted,
-        "ok": ok,
-        "steps": len(steps),
-        "depth": depth,
-        "detail": detail,
-        "log": str(log_path),
-    }
-
-
-def export_traces(repo_root, trace_root):
-    """Records the runs of `export_contexts_traces` into `trace_root`."""
-    target = trace_root / "context-layer"
-    if target.is_dir():
-        for stale in target.glob("*.jsonl"):
-            stale.unlink()
-    env = tool_paths.cargo_env()
-    env.setdefault(
-        "CARGO_TARGET_DIR", str(repo_root / "target" / "trace-align")
-    )
-    env["EVOSERVE_TRACE_OUT"] = str(trace_root)
-    cmd = [
-        "cargo",
-        "test",
-        "-p",
-        "evoserve-core",
-        "--test",
-        "trace_alignment",
-        "export_contexts_traces",
-        "--",
-        "--exact",
-    ]
-    res = subprocess.run(
-        cmd, cwd=repo_root, env=env, capture_output=True, text=True
-    )
-    if res.returncode != 0:
-        sys.stderr.write(res.stdout + res.stderr)
-        raise SystemExit(f"exporting the runs failed (exit {res.returncode})")
-    return target
+def format_failure(depth, _steps, _lines, first_err):
+    return f"stopped after input {depth - 1}; {first_err}"
 
 
 def main():
-    here = Path(__file__).resolve().parent
-    repo_root = here.parents[3]
-    default_work = (
-        repo_root
-        / "artifacts"
-        / "verification"
-        / "context-layer"
-        / "trace-alignment"
+    run_cli(
+        script_path=Path(__file__),
+        machine="contexts",
+        artifact_subdir="context-layer",
+        export_test="export_contexts_traces",
+        display_name="Contexts",
+        build_run=build_module,
+        default_heap="4g",
+        default_jobs=8,
+        count_label="inputs",
+        format_failure=format_failure,
     )
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument("target", nargs="?", default=None)
-    parser.add_argument("--work", default=str(default_work))
-    parser.add_argument("--tlc", default=str(here / "tlc.sh"))
-    parser.add_argument(
-        "--jobs", type=int, default=8, help="runs TLC checks at once"
-    )
-    parser.add_argument("--export", action="store_true")
-    args = parser.parse_args()
-
-    work_root = Path(args.work).resolve()
-    if args.export or args.target is None:
-        target = export_traces(repo_root, work_root / "exported")
-    else:
-        target = Path(args.target)
-
-    files = [target] if target.is_file() else sorted(target.glob("*.jsonl"))
-    if not files:
-        raise SystemExit(f"no .jsonl runs in {target}")
-
-    # Each run is an independent TLC process with its own work directory.
-    runs = work_root / "runs"
-    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-        results = list(pool.map(lambda f: check_file(f, runs, args.tlc), files))
-
-    pos = [r for r in results if r["expect_accept"]]
-    neg = [r for r in results if not r["expect_accept"]]
-    summary = (
-        f"Contexts trace alignment: "
-        f"{sum(r['ok'] for r in pos)}/{len(pos)} positive accepted "
-        f"({sum(r['steps'] for r in pos)} inputs), "
-        f"{sum(r['ok'] for r in neg)}/{len(neg)} negative rejected"
-    )
-    print(summary)
-    (work_root / "summary.json").write_text(
-        json.dumps({"summary": summary, "results": results}, indent=2) + "\n"
-    )
-    sys.exit(0 if all(r["ok"] for r in results) else 1)
 
 
 if __name__ == "__main__":
