@@ -1083,31 +1083,6 @@ impl Scheduler {
     pub(super) fn perform(&mut self) {
         let mut grows = Vec::new();
         while let Some(output) = self.serving.next() {
-            // An output that may follow a change of its request's table: the step's rows, its
-            // answers and its tokens change positions only, never which blocks are shared.
-            match &output {
-                Output::Admit(admit) => self.holding.get_mut().touch(RequestId(admit.request())),
-                Output::Map(map) => self.holding.get_mut().touch(RequestId(map.request())),
-                Output::Publish(publish) => {
-                    self.holding.get_mut().touch(RequestId(publish.request()));
-                }
-                Output::Release(release) => {
-                    self.holding.get_mut().touch(RequestId(release.request()));
-                }
-                // A request's end, a reclaim of a block no request holds, a host-tier copy and
-                // a listing change no running request's table.
-                Output::Next(_)
-                | Output::Grow(_)
-                | Output::Launch(_)
-                | Output::Emit(_)
-                | Output::Forget(_)
-                | Output::Reclaim(_)
-                | Output::Store(_)
-                | Output::Prefetch(_)
-                | Output::List(_)
-                | Output::Fault(_) => {}
-                _ => self.holding.get_mut().touch_all(),
-            }
             match output {
                 Output::Admit(admit) => {
                     let id = RequestId(admit.request());
@@ -2563,6 +2538,16 @@ impl Scheduler {
         }
     }
 
+    /// Submits any granted reclaim keys queued by [`Scheduler::reclaimed`] in ring-sized `Evict`
+    /// batches.
+    pub(super) fn flush_evicts(&mut self) {
+        if self.pending_evicts.is_empty() {
+            return;
+        }
+        let keys = std::mem::take(&mut self.pending_evicts);
+        self.pair.submit_evicts(keys);
+    }
+
     /// Asks the pool again to evict the blocks it kept ([`Scheduler::kept`]); a key still
     /// retained is kept again and waits for the next completed batch or freed places.
     pub(super) fn evict_kept(&mut self) {
@@ -2571,10 +2556,10 @@ impl Scheduler {
         }
         let mut keys = std::mem::take(&mut self.kept);
         keys.append(&mut self.aside);
-        self.pair.submit(runtime::Request::Evict { keys });
+        self.pair.submit_evicts(keys);
     }
 
-    /// `Reclaim`: a granted block is evicted under its key.
+    /// `Reclaim`: a granted block is queued for batched eviction under its key.
     fn reclaimed(&mut self, reclaim: &Reclaim) {
         let vanished = self.vanished.remove(&reclaim.block());
         if !reclaim.granted() {
@@ -2599,8 +2584,7 @@ impl Scheduler {
                 self.behind_stores.push(key);
                 return;
             }
-            self.pair
-                .submit(runtime::Request::Evict { keys: vec![key] });
+            self.pending_evicts.push(key);
         }
     }
 
@@ -3372,6 +3356,7 @@ impl Scheduler {
                 (false, _) => past = true,
             }
         }
+        let mut evicts = Vec::with_capacity(stray.len());
         for (class, at, key) in &stray {
             self.pair.submit(runtime::Request::Release {
                 owner: loading.owner,
@@ -3380,9 +3365,9 @@ impl Scheduler {
                 count: 1,
                 after: Vec::new(),
             });
-            self.pair
-                .submit(runtime::Request::Evict { keys: vec![*key] });
+            evicts.push(*key);
         }
+        self.pair.submit_evicts(evicts);
         // The prompt's tokens the loads cover, each once: a block of every appended context
         // covers the same positions, so the context that loaded the most blocks counts them.
         // A request's host hit is counted once, as its hit is: a request preempted and
@@ -3419,6 +3404,7 @@ impl Scheduler {
     /// admitted once with the whole of what the host holds for it.
     fn withdraw_load(&mut self, position: usize) {
         let loading = self.loading.remove(position);
+        let mut evicts = Vec::new();
         for (index, (class, at, key, ok)) in loading.blocks.iter().enumerate() {
             if *ok != Some(true) || loading.unfilled.contains(&index) {
                 continue;
@@ -3430,9 +3416,9 @@ impl Scheduler {
                 count: 1,
                 after: Vec::new(),
             });
-            self.pair
-                .submit(runtime::Request::Evict { keys: vec![*key] });
+            evicts.push(*key);
         }
+        self.pair.submit_evicts(evicts);
         self.loads_waiting.push_front(loading.load);
     }
 
@@ -3761,7 +3747,7 @@ impl Scheduler {
                 .partition(|key| storing.iter().any(|store| store.digest().0 == key.0));
         self.behind_stores = waiting;
         if !ended.is_empty() {
-            self.pair.submit(runtime::Request::Evict { keys: ended });
+            self.pair.submit_evicts(ended);
         }
         self.perform();
         self.reply_to_demote();
@@ -4227,9 +4213,10 @@ impl Scheduler {
                 // The machine forgot every key it granted. A key the pool kept is still retained
                 // by a release that waits for the batches it was stamped behind: it is evicted
                 // again once they complete, so that its pages return to the grows.
+                let evicted: HashSet<storage::Key> = keys.iter().copied().collect();
                 let kept: Vec<storage::Key> = asked
                     .iter()
-                    .filter(|key| !keys.contains(key))
+                    .filter(|key| !evicted.contains(key))
                     .copied()
                     .collect();
                 self.count_evicted(keys.len());
@@ -4257,7 +4244,7 @@ impl Scheduler {
                         }
                         if !again.is_empty() {
                             self.asked_idle.extend(again.iter().copied());
-                            self.pair.submit(runtime::Request::Evict { keys: again });
+                            self.pair.submit_evicts(again);
                         }
                     } else {
                         self.kept.extend(kept);
@@ -4475,6 +4462,7 @@ impl Scheduler {
             freed = Self::summed(&freed, placed);
         }
         if Self::covers(&freed, &lack) {
+            self.adjust_credited(index, id, &HashMap::new(), &lack);
             return;
         }
         // Every running request of the group can give way, the short one too unless it runs
@@ -4511,14 +4499,16 @@ impl Scheduler {
                 .map(|(request, (placed, _))| (*request, placed.clone())),
         );
         lent.sort_unstable_by_key(|(request, _)| request.0);
-        let holders = self.holders(index);
+        let contexts = self.serving.contexts();
         let blocks: Vec<(usize, Block)> = self
             .blocks
             .keys
             .iter()
             .filter_map(|(&id, (key, published))| {
                 let at = evoserve::time::Instant::from_nanos(registry::clock::at(*published));
-                let holders = holders.get(&key.0).copied().unwrap_or(0);
+                let holders =
+                    u32::try_from(contexts.holder_count(index, &evoserve_core::key::Key(key.0)))
+                        .unwrap_or(u32::MAX);
                 if growing && holders > 0 {
                     return None;
                 }
@@ -4593,6 +4583,9 @@ impl Scheduler {
         let mut evicted = false;
         let mut preempted = false;
         let mut yielding = false;
+        let mut self_gave_way = false;
+        let mut evicted_bytes: HashMap<u32, u64> = HashMap::new();
+        let mut preempted_bytes: HashMap<u32, u64> = HashMap::new();
         for victim in victims {
             if Self::covers(&freed, &target) {
                 break;
@@ -4611,6 +4604,7 @@ impl Scheduler {
                         evicted = true;
                         if let Some((arena, bytes)) = pages {
                             *freed.entry(arena).or_default() += bytes;
+                            *evicted_bytes.entry(arena).or_default() += bytes;
                         }
                     }
                 }
@@ -4627,7 +4621,7 @@ impl Scheduler {
                             yielding = true;
                         } else if self.serving.preemptible().contains(&request.0) {
                             self.preempt(request);
-                            self.credit_given_way(index, request, bytes);
+                            preempted_bytes = Self::summed(&preempted_bytes, bytes);
                             preempted = true;
                         } else {
                             self.yielding.insert(request);
@@ -4635,12 +4629,22 @@ impl Scheduler {
                         }
                         // The short request giving way itself needs no room any more.
                         if request == id {
+                            self_gave_way = true;
                             break;
                         }
                         freed = Self::summed(&freed, bytes);
                     }
                 }
             }
+        }
+        // Share the bytes reclaimed or preempted in this wave with concurrent unanswered `Grow`s on
+        // the same group, deducting what `id` itself needs to retry so concurrent shortages neither
+        // cascade-evict nor double-count a small eviction.
+        let newly_freed = Self::summed(&evicted_bytes, &preempted_bytes);
+        if !newly_freed.is_empty() || Self::covers(&freed, &lack) {
+            let empty = HashMap::new();
+            let consumed = if self_gave_way { &empty } else { &lack };
+            self.adjust_credited(index, id, &newly_freed, consumed);
         }
         if !evicted && !preempted && !yielding {
             // What holds the group's memory when nothing gives way: the arenas' bytes held
@@ -4673,6 +4677,7 @@ impl Scheduler {
             self.reclaim_unheld(index);
         }
         self.perform();
+        self.flush_evicts();
     }
 
     /// The arena class `class`'s pages lie in on group `index`, and the bytes of one block of
@@ -4792,18 +4797,14 @@ impl Scheduler {
     /// (`proto::report::Pages::reclaimable`). A page is a part of its arena, as the report's
     /// used pages count it; a block takes the parts its class's page shapes fill.
     pub(super) fn reclaimable_pages(&self, arenas: &[u32]) -> u64 {
+        let contexts = self.serving.contexts();
         let mut pages: u64 = 0;
         for (index, group) in self.groups.iter().enumerate() {
-            let holders = self.holders(index);
-            for (digest, shared) in self.serving.contexts().shared_blocks(index) {
-                // A block the pool has not named is still being published; one a running
-                // request maps is no room.
-                if shared.id.is_none() || holders.contains_key(&digest.0) {
+            for (ctx, &class) in self.contexts.iter().enumerate() {
+                let unheld = contexts.unheld_named_count(index, ctx) as u64;
+                if unheld == 0 {
                     continue;
                 }
-                let Some(&class) = self.contexts.get(shared.ctx) else {
-                    continue;
-                };
                 let Some(&region) = group.regions(class).first() else {
                     continue;
                 };
@@ -4816,7 +4817,7 @@ impl Scheduler {
                 };
                 let bytes: u64 = shape.pages.iter().map(|(bytes, _)| *bytes).sum();
                 let part = self.part_bytes.get(&arena).copied().unwrap_or(0).max(1);
-                pages = pages.saturating_add(bytes.div_ceil(part));
+                pages = pages.saturating_add(unheld.saturating_mul(bytes.div_ceil(part)));
             }
         }
         pages
@@ -4826,12 +4827,14 @@ impl Scheduler {
     /// request's blocks give way too, so that its resumption finds the room the shortage took
     /// rather than its own blocks.
     fn reclaim_unheld(&mut self, index: usize) {
-        let holders = self.holders(index);
+        let contexts = self.serving.contexts();
         let unheld: Vec<usize> = self
             .blocks
             .keys
             .iter()
-            .filter(|(_, (key, _))| !holders.contains_key(&key.0))
+            .filter(|(_, (key, _))| {
+                contexts.holder_count(index, &evoserve_core::key::Key(key.0)) == 0
+            })
             .map(|(&id, _)| id)
             .collect();
         for block in unheld {
@@ -4869,29 +4872,43 @@ impl Scheduler {
             });
             self.preempt(request);
             if let (Some(home), Some(bytes)) = (home, bytes) {
-                self.credit_given_way(home, request, &bytes);
+                self.adjust_credited(home, request, &bytes, &HashMap::new());
                 self.shortages.insert(home);
                 self.reclaim_unheld(home);
             }
         }
         self.perform();
+        self.flush_evicts();
     }
 
-    /// Request `request` of group `index` gave way to a shortage, giving back the `bytes` per
-    /// arena its pages held: every reservation of another request of the group the pool has not answered yet
-    /// was asked before that room returned, and is credited with it ([`Scheduler::credited`]),
-    /// so a shortage the pool answers it with waits for the room rather than name a further
-    /// victim. The credit ends with the reservation's answer.
-    fn credit_given_way(&mut self, index: usize, request: RequestId, bytes: &HashMap<u32, u64>) {
+    /// Updates the pending-relief credit ([`Scheduler::credited`]) of every unanswered reservation
+    /// of another request on group `index` after a shortage or yielding preemption freed `added`
+    /// bytes per arena and claimed `consumed` bytes for its own retry: each waiting reservation
+    /// receives `(credit + added).saturating_sub(consumed)` per arena.
+    fn adjust_credited(
+        &mut self,
+        index: usize,
+        exclude: RequestId,
+        added: &HashMap<u32, u64>,
+        consumed: &HashMap<u32, u64>,
+    ) {
         let waiting: Vec<OwnerId> = self
             .growing
             .iter()
-            .filter(|(_, grow)| grow.group() as usize == index && grow.request() != request.0)
+            .filter(|(_, grow)| grow.group() as usize == index && grow.request() != exclude.0)
             .map(|(owner, _)| *owner)
             .collect();
         for owner in waiting {
             let credit = self.credited.entry(owner).or_default();
-            *credit = Self::summed(credit, bytes);
+            for (&arena, &bytes) in added {
+                let entry = credit.entry(arena).or_default();
+                *entry = entry.saturating_add(bytes);
+            }
+            for (&arena, &bytes) in consumed {
+                if let Some(entry) = credit.get_mut(&arena) {
+                    *entry = entry.saturating_sub(bytes);
+                }
+            }
         }
     }
 
@@ -4906,55 +4923,12 @@ impl Scheduler {
     }
 
     /// Offers published block `block` to the machine for reclaim; whether it was granted (no
-    /// request of its group holds it), and evicted.
+    /// request of its group holds it), and queued for batched eviction.
     fn reclaim(&mut self, block: usize) -> bool {
         let granted = self.granted;
         self.take(Input::Reclaim { block });
         self.perform();
         self.granted > granted
-    }
-
-    /// The requests of group `index` holding each shared block, by the block's digest: the
-    /// counts the scheduler keeps of the machine's tables of its running requests, reading again
-    /// those that may have changed ([`super::holding::Holding`]).
-    fn holders(&self, index: usize) -> HashMap<[u8; 32], u32> {
-        self.with_holders(index, Clone::clone)
-    }
-
-    /// `read` of the counts [`Scheduler::holders`] returns, without copying them.
-    fn with_holders<T>(&self, index: usize, read: impl FnOnce(&HashMap<[u8; 32], u32>) -> T) -> T {
-        let mut holding = self.holding.borrow_mut();
-        holding.settle(&self.serving);
-        let empty = HashMap::new();
-        let counts = holding.counts(index).unwrap_or(&empty);
-        debug_assert_eq!(
-            *counts,
-            self.scanned_holders(index),
-            "the holders kept of group {index} differ from the machine's tables"
-        );
-        read(counts)
-    }
-
-    /// The requests of group `index` holding each shared block, counted from the machine's
-    /// tables of its running requests: what [`Scheduler::holders`] keeps, checked against it in
-    /// debug builds.
-    fn scanned_holders(&self, index: usize) -> HashMap<[u8; 32], u32> {
-        let mut holders: HashMap<[u8; 32], u32> = HashMap::new();
-        for request in self.serving.contexts().requests() {
-            if request.group != index
-                || request.state != evoserve_core::contexts::RequestState::Running
-            {
-                continue;
-            }
-            for cells in &request.tab {
-                for cell in cells {
-                    if let evoserve_core::contexts::Cell::Shared(key) = cell {
-                        *holders.entry(key.0).or_default() += 1;
-                    }
-                }
-            }
-        }
-        holders
     }
 
     /// Records a shortage of request `id` for a `top`-position context on group `index`, of a
@@ -4977,12 +4951,12 @@ impl Scheduler {
                 (arena, need, held, bytes)
             })
             .collect();
-        let holders = self.holders(index);
+        let contexts = self.serving.contexts();
         let held_blocks = self
             .blocks
             .keys
             .values()
-            .filter(|(key, _)| holders.get(&key.0).is_some_and(|holders| *holders > 0))
+            .filter(|(key, _)| contexts.holder_count(index, &evoserve_core::key::Key(key.0)) > 0)
             .count();
         tracing::warn!(
             request = id.0,
@@ -5207,18 +5181,14 @@ impl Scheduler {
         let Some((class, positions, _)) = self.first_class() else {
             return 0;
         };
-        let unheld = self.with_holders(index, |holders| {
-            self.serving
-                .contexts()
-                .shared_blocks(index)
-                .into_iter()
-                .filter(|(digest, shared)| {
-                    shared.id.is_some()
-                        && self.contexts.get(shared.ctx) == Some(&class)
-                        && !holders.contains_key(&digest.0)
-                })
-                .count()
-        });
+        let contexts = self.serving.contexts();
+        let unheld: usize = self
+            .contexts
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| **c == class)
+            .map(|(ctx, _)| contexts.unheld_named_count(index, ctx))
+            .fold(0usize, usize::saturating_add);
         unheld.saturating_mul(positions as usize)
     }
 

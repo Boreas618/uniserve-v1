@@ -676,3 +676,74 @@ fn a_mutual_shortage_gives_up_one_request_and_the_other_runs_on() {
     assert!(!restarted(high), "the priority-0 request ran on");
     assert_eq!(resumed(&mut harness), 1);
 }
+
+/// Multiple running requests that cross a block boundary together into an arena filled with
+/// unheld published blocks credit the blocks the first shortage reclaims across the other
+/// concurrent shortages from that step: they do not each drain another reserve wave, they do not
+/// preempt a running request while unheld blocks cover their lack, and the reclaimed keys leave in
+/// batched `Evict` requests rather than one `Evict` per block.
+#[test]
+fn concurrent_shortages_over_unheld_blocks_evict_once_in_batch_without_preempting() {
+    // 80 blocks of four positions: eight ended requests of 7 blocks each leave 56 unheld blocks
+    // (24 free). Eight running requests of prompt length 5 (2 blocks each = 16 blocks initially)
+    // grow across their 3rd block together (24 blocks total -> 0 free), then cross their 4th block
+    // together on the same batched `Grow` -> all eight are short together while 56 unheld blocks
+    // exist! With step_reserve = 64/4 + 1*8 = 24 blocks, one relief evicts 25 blocks (plenty for
+    // all 8 requests' +1 block each). Without crediting reclaimed blocks, the 8 concurrent
+    // shortages drain all 56 unheld blocks (25 + 25 + 6) and preempt running requests!
+    let mut harness = Deployment::tokens().kv_units(80).build();
+    fill_with_unheld_blocks(&mut harness, 8);
+    assert_eq!(shortages(&harness), 0);
+
+    let mut ids = Vec::new();
+    for i in 0..8u32 {
+        let mut req = token(100 + u64::from(i), 5, 16);
+        req.prompt_token_ids = (0..5).map(|k| 10_000 + i * 100 + k).collect();
+        ids.push(harness.submit(req));
+    }
+    harness.settle(1200);
+
+    for &id in &ids {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(id).len(), 16);
+    }
+
+    // No running request should be preempted when 56 unheld blocks easily cover the 8 requests.
+    assert_eq!(
+        resumed(&mut harness),
+        0,
+        "concurrent shortages over unheld blocks must not preempt running requests: {}",
+        harness.summary()
+    );
+
+    let evict_requests: Vec<Vec<Key>> = harness
+        .taken()
+        .into_iter()
+        .filter_map(|request| match request {
+            Request::Evict { keys } => Some(keys),
+            _ => None,
+        })
+        .collect();
+    let total_evicted: usize = evict_requests.iter().map(Vec::len).sum();
+    eprintln!(
+        "concurrent shortage benchmark: shortages={}, evict_requests={}, total_evicted={}, resumed={}",
+        shortages(&harness),
+        evict_requests.len(),
+        total_evicted,
+        resumed(&mut harness),
+    );
+    assert!(
+        total_evicted > 0 && total_evicted < 56,
+        "concurrent shortages should reclaim only what the wave needs, not drain all 56 unheld blocks (evicted {total_evicted})"
+    );
+    assert!(
+        evict_requests.len() < total_evicted,
+        "reclaimed blocks should be submitted in batched Evict requests, not one per block ({} requests for {} keys)",
+        evict_requests.len(),
+        total_evicted
+    );
+}
