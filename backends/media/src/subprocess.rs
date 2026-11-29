@@ -26,10 +26,7 @@ pub(crate) use self::client::expect_media;
 #[cfg(not(feature = "ffmpeg"))]
 pub(crate) use self::client::shared_client;
 pub use self::client::{Client, SupervisedClient};
-pub use self::protocol::{
-    CHANNEL_OPTION, ErrorKind, LIFELINE_OPTION, Request, Response, follow_lifeline,
-    take_inherited_fd,
-};
+pub use self::protocol::{CHANNEL_OPTION, ErrorKind, LIFELINE_OPTION, Request, Response};
 #[cfg(feature = "ffmpeg")]
 pub(crate) use self::protocol::{
     ensure_no_descriptors, error_response, map_optional_payload, seal_to_memfd,

@@ -13,8 +13,7 @@ use std::process::ExitCode;
 use clap::Parser as _;
 use media::limits::CALL_CPU;
 use media::service::Service;
-use media::subprocess::{follow_lifeline, take_inherited_fd};
-use service::{Connection, exit_reason, logging};
+use service::{Connection, exit_reason, follow_lifeline, logging, take_inherited_fd};
 use tracing::level_filters::LevelFilter;
 
 #[derive(Debug, clap::Parser)]

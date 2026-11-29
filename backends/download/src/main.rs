@@ -11,8 +11,8 @@ use std::process::ExitCode;
 
 use anyhow::Context as _;
 use clap::Parser as _;
-use download::protocol::{Service, follow_lifeline, take_inherited_fd};
-use service::{Connection, exit_reason, logging};
+use download::protocol::Service;
+use service::{Connection, exit_reason, follow_lifeline, logging, take_inherited_fd};
 use tracing::level_filters::LevelFilter;
 
 #[derive(Debug, clap::Parser)]
