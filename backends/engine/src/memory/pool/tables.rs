@@ -19,16 +19,23 @@
 //! the device of an arena that holds one; a change writes the entries it touches, once, on the
 //! stream of the batch that reads them next.
 //!
-//! The words a write touches are staged in page-locked host memory and copied in stream order
+//! The words a write touches are staged in page-locked host memory and applied in stream order
 //! ([`Staging`]): the write returns at once, whatever the batch the stream still runs, so a step
-//! whose placement changed many rows (a block crossing, where every request gains a checkpoint
-//! column) launches behind the batch before it rather than after it ends. Each run of consecutive
-//! touched words is one copy; a column of the state table is one run.
+//! whose placement changed many rows (a block crossing, where every request gains a new block and
+//! checkpoint column) launches behind the batch before it rather than after it ends. A single
+//! contiguous run copies directly in one `cuMemcpyAsync`; multi-run updates copy one contiguous
+//! `(word_offset, value)` list to a mirrored device staging ring and scatter on the GPU in one
+//! launch, avoiding both the hundreds of per-range `cuMemcpyAsync` calls and host-ended
+//! `cuMemcpyBatchAsync_v2`.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
+use std::ffi::c_void;
 use std::sync::Arc;
 
-use platform::{Behind, CopyBatch, DeviceId, Lease, PinnedBuffer, Stream};
+use platform::{
+    Behind, CopyBatch, Device, DeviceAllocation, DeviceId, Function, LaunchConfig, Lease, Library,
+    PinnedBuffer, Stream,
+};
 use storage::runtime::Page;
 use tensor::{DType, Tensor};
 
@@ -40,31 +47,95 @@ use crate::memory::tables::Change;
 /// A table entry that names no page (`evoserve` kernels read `u32::MAX` as none).
 pub(crate) const NO_PAGE: u32 = u32::MAX;
 
-/// The page-locked bytes a rank's tables stage their writes in: a block crossing of 128 request
-/// slots touches about 128 runs of a few hundred bytes, far within it; a write larger than the ring
-/// is staged in parts, each waiting for room.
+/// The page-locked and device-staging bytes a rank's tables stage their writes in: a block
+/// crossing of 128 request slots touches ~9,344 words (~75 KiB of `(offset, value)` pairs), far
+/// within it; a write larger than the ring is staged in parts, each waiting for room.
 pub(crate) const STAGING_BYTES: usize = 4 << 20;
 
-/// Page-locked host memory the device tables' writes are staged in and the device reads in stream
-/// order, a ring of regions. A write holds the region it stages its words in from the moment it
-/// fills it; the region returns only once the stream is observed past the point recorded after
-/// the region's copies, and a region is filled only where no write holds a byte. A write that
-/// finds no room waits for the oldest write's point. The copies hold the ring's and the tables'
-/// leases until the same point.
+/// One 32-bit word update at a word offset from the start of [`PageTables::device`].
+#[repr(C, align(8))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WordWrite {
+    offset: u32,
+    value: u32,
+}
+
+/// Minimal PTX kernel scattering `(word_offset: u32, value: u32)` pairs from the device staging
+/// ring into the page-table storage in one stream-ordered launch.
+const SCATTER_U32_PTX: &[u8] = br#"
+.version 7.0
+.target sm_80
+.address_size 64
+
+.visible .entry scatter_u32(
+    .param .u64 param_dst,
+    .param .u64 param_pairs,
+    .param .u32 param_count
+)
+{
+    .reg .pred %p<2>;
+    .reg .b32  %r<6>;
+    .reg .b64  %rd<8>;
+
+    mov.u32        %r0, %ctaid.x;
+    mov.u32        %r1, %ntid.x;
+    mov.u32        %r2, %tid.x;
+    mad.lo.u32     %r3, %r0, %r1, %r2;
+    ld.param.u32   %r4, [param_count];
+    setp.ge.u32    %p0, %r3, %r4;
+    @%p0 bra       DONE;
+
+    ld.param.u64   %rd0, [param_dst];
+    ld.param.u64   %rd1, [param_pairs];
+
+    mul.wide.u32   %rd2, %r3, 8;
+    add.u64        %rd3, %rd1, %rd2;
+    ld.global.v2.u32 {%r5, %r2}, [%rd3];
+
+    mul.wide.u32   %rd4, %r5, 4;
+    add.u64        %rd5, %rd0, %rd4;
+    st.global.u32  [%rd5], %r2;
+
+DONE:
+    ret;
+}
+"#;
+
+/// Page-locked host ring and mirrored device staging ring that apply table writes in stream order
+/// without issuing hundreds of per-range `cuMemcpyAsync` calls or host-ended `cuMemcpyBatchAsync_v2`.
+///
+/// Both buffers share the same `[start, end)` ring offsets and [`held`]: a region returns only
+/// once the stream is observed past the point recorded after its copy (and scatter launch), and
+/// the held [`Behind`] keeps the host ring, device ring, and tables' [`Lease`]s alive until that
+/// point. A write that finds no free region waits for the oldest held point.
 struct Staging {
     memory: Arc<PinnedBuffer>,
-    /// Where the next region begins.
+    device: Arc<DeviceAllocation>,
+    scatter: Function,
+    /// Where the next region begins (rounded up to 8-byte alignment before allocation).
     head: usize,
-    /// The regions held, oldest first: their bytes `[start, end)` and their copies behind the
-    /// point recorded after them.
+    /// The regions held, oldest first: their bytes `[start, end)` and their copy/scatter work
+    /// behind the point recorded after it.
     held: VecDeque<(usize, usize, Behind)>,
 }
 
 impl Staging {
-    /// A ring of `bytes` page-locked bytes, allocated through `device`'s primary context.
+    /// A mirrored host/device ring of `bytes` bytes on `device`, with the `scatter_u32` kernel
+    /// loaded in `device`'s primary context.
     fn new(device: DeviceId, bytes: usize) -> Result<Self> {
+        if bytes < std::mem::size_of::<WordWrite>() {
+            return Err(Error::Invalid(format!(
+                "a table staging ring needs at least {} bytes, got {bytes}",
+                std::mem::size_of::<WordWrite>()
+            )));
+        }
+        let handle = Device::new(device)?;
+        let library = Library::load(&handle, SCATTER_U32_PTX)?;
+        let scatter = library.kernel("scatter_u32")?;
         Ok(Self {
             memory: Arc::new(PinnedBuffer::new(device, bytes)?),
+            device: Arc::new(DeviceAllocation::linear(device, bytes)?),
+            scatter,
             head: 0,
             held: VecDeque::new(),
         })
@@ -75,9 +146,10 @@ impl Staging {
         self.memory.len()
     }
 
-    /// The start of a region of `bytes` (at most the ring's) that no write holds: returns every
-    /// region whose point the device passed, then waits for the oldest one until the region at
-    /// the head, or at the ring's start once the head leaves too few bytes, is free.
+    /// The start of an 8-byte-aligned region of `bytes` (at most the ring's) that no write holds:
+    /// returns every region whose point the device passed, then waits for the oldest one until the
+    /// aligned region at the head, or at the ring's start once the head leaves too few bytes, is
+    /// free.
     fn region(&mut self, bytes: usize) -> Result<usize> {
         loop {
             while let Some((_, _, copies)) = self.held.front_mut() {
@@ -86,16 +158,18 @@ impl Staging {
                 }
                 self.held.pop_front();
             }
-            let start = if self.head + bytes <= self.capacity() {
-                self.head
+            let aligned = self.head.next_multiple_of(8);
+            let start = if aligned + bytes <= self.capacity() {
+                aligned
             } else {
                 0
             };
             let end = start + bytes;
-            if self
-                .held
-                .iter()
-                .all(|&(leased, until, _)| until <= start || leased >= end)
+            if end <= self.capacity()
+                && self
+                    .held
+                    .iter()
+                    .all(|&(leased, until, _)| until <= start || leased >= end)
             {
                 self.head = end;
                 return Ok(start);
@@ -112,37 +186,83 @@ impl Staging {
         }
     }
 
-    /// Copies `runs`, each `(byte offset in the tables' storage, words)`, through one region of
-    /// the ring into `tables`, the lease of the tables' storage, on `stream` in stream order, and
-    /// holds the region until the stream passes them. The runs' bytes fit the ring.
-    fn copy(&mut self, tables: &Lease, runs: &[(u64, &[u32])], stream: &Stream) -> Result<()> {
-        let bytes: usize = runs.iter().map(|(_, words)| words.len() * 4).sum();
+    /// Copies one contiguous run of 32-bit words directly to `tables` at `offset` via the pinned
+    /// ring in one `CopyBatch`, holding the ring and tables leases until `stream` passes the copy.
+    fn copy_contiguous(
+        &mut self,
+        tables: &Lease,
+        offset: u64,
+        words: &[u32],
+        stream: &Stream,
+    ) -> Result<()> {
+        let bytes = words.len() * 4;
         let start = self.region(bytes)?;
         let ring = self.memory.lease();
-
-        let mut batch = CopyBatch::new();
-        let mut at = start;
-        for &(offset, words) in runs {
-            let length = words.len() * 4;
-            // SAFETY: `[at, at + length)` lies inside the region `region` returned, which no
-            // lease holds: no copy the device has not passed reads it.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    words.as_ptr().cast::<u8>(),
-                    self.memory.as_ptr().add(at),
-                    length,
-                );
-            }
-            batch.push(
-                tables.slice(offset, length as u64)?,
-                ring.slice(at as u64, length as u64)?,
-            )?;
-            at += length;
+        // SAFETY: `[start, start + bytes)` lies inside the unleased region returned by `region`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                words.as_ptr().cast::<u8>(),
+                self.memory.as_ptr().add(start),
+                bytes,
+            );
         }
-        // The sources lie in the held region, which is not filled again before the point
-        // recorded next is observed passed.
+        let mut batch = CopyBatch::new();
+        batch.push(
+            tables.slice(offset, bytes as u64)?,
+            ring.slice(start as u64, bytes as u64)?,
+        )?;
         let copies = batch.submit(stream)?.behind()?;
         self.held.push_back((start, start + bytes, copies));
+        Ok(())
+    }
+
+    /// Scatters `writes` into `tables` on `stream` with one contiguous `CopyBatch` into the
+    /// mirrored device staging ring followed by one `scatter_u32` launch. `writes.len() * 8` must
+    /// fit the ring and every `offset` in `writes` must be unique.
+    fn scatter(&mut self, tables: &Lease, writes: &[WordWrite], stream: &Stream) -> Result<()> {
+        let bytes = std::mem::size_of_val(writes);
+        let start = self.region(bytes)?;
+        let ring = self.memory.lease();
+        let dev_ring = self.device.lease();
+        // SAFETY: `[start, start + bytes)` lies inside the unleased region returned by `region`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                writes.as_ptr().cast::<u8>(),
+                self.memory.as_ptr().add(start),
+                bytes,
+            );
+        }
+        let mut batch = CopyBatch::new();
+        batch.push(
+            dev_ring.slice(start as u64, bytes as u64)?,
+            ring.slice(start as u64, bytes as u64)?,
+        )?;
+        let mut issued = batch.submit(stream)?;
+        // Hold `tables`'s lease alongside the host and device staging leases until the scatter
+        // kernel below passes the stream point.
+        issued.hold(tables.clone());
+
+        let count = u32::try_from(writes.len())
+            .map_err(|_| Error::Invalid("table scatter count exceeds u32".into()))?;
+        let threads = 256_u32;
+        let grid = count.div_ceil(threads);
+        let mut dst = tables.address();
+        let mut pairs = self.device.address() + start as u64;
+        let mut n = count;
+        let mut params: [*mut c_void; 3] = [
+            std::ptr::from_mut(&mut dst).cast(),
+            std::ptr::from_mut(&mut pairs).cast(),
+            std::ptr::from_mut(&mut n).cast(),
+        ];
+        let config = LaunchConfig::new([grid, 1, 1], [threads, 1, 1]);
+        // SAFETY: `params` matches `scatter_u32(u64 dst, u64 pairs, u32 count)`, `dst` is the
+        // tables' device storage (leased above), `pairs` holds `count` valid unique `(offset,
+        // value)` entries in the leased device staging region, and the stream orders the launch
+        // after the copy above.
+        unsafe { self.scatter.launch_ex(stream, &config, &mut params) }?;
+
+        let done = issued.behind()?;
+        self.held.push_back((start, start + bytes, done));
         Ok(())
     }
 }
@@ -488,8 +608,28 @@ impl PageTables {
             }
         }
 
-        // The words each write touches, by table, written on the host.
-        let mut touched: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); 2 * count + 1];
+        // Apply every write to the host mirror, collecting `(storage_word_offset, value)` pairs
+        // only when a device mirror is present.
+        let device_present = self.device.is_some() && self.staging.is_some() && stream.is_some();
+        let mut table_word_offsets = Vec::new();
+        if device_present {
+            table_word_offsets.resize(2 * count + 1, 0_usize);
+            for index in 0..count {
+                let pages_at = pages_offset(&self.appended, self.slots, self.width, index);
+                let writable_at =
+                    pages_at + self.appended[index].layers * (self.slots + 1) * self.width * 4;
+                table_word_offsets[index] = pages_at / 4;
+                table_word_offsets[count + index] = writable_at / 4;
+            }
+            table_word_offsets[2 * count] =
+                pages_offset(&self.appended, self.slots, self.width, count) / 4;
+        }
+
+        let mut updates = if device_present {
+            Vec::with_capacity(writes.len())
+        } else {
+            Vec::new()
+        };
         for (table, word, value) in writes {
             let host = match table {
                 index if index < count => &mut self.appended[index].pages,
@@ -497,57 +637,53 @@ impl PageTables {
                 _ => &mut self.state,
             };
             host[word] = value;
-            touched[table].insert(word);
+            if device_present {
+                let offset = u32::try_from(table_word_offsets[table] + word).map_err(|_| {
+                    Error::Invalid("device table word offset exceeds 32-bit scatter range".into())
+                })?;
+                updates.push(WordWrite { offset, value });
+            }
         }
 
         if let (Some(storage), Some(staging), Some(stream)) =
             (&self.device, self.staging.as_mut(), stream)
         {
+            if updates.is_empty() {
+                return Ok(());
+            }
             let tables = storage.lease();
-            // Each run of consecutive touched words of a table is one copy, its device address
-            // and its host words, in parts that each fit the staging ring.
-            let mut runs: Vec<(u64, &[u32])> = Vec::new();
-            let limit = staging.capacity() / 4;
-            for (table, words) in touched.iter().enumerate() {
-                let (offset, host) = match table {
-                    index if index < count => (
-                        pages_offset(&self.appended, self.slots, self.width, index),
-                        &self.appended[index].pages,
-                    ),
-                    index if index < 2 * count => (
-                        pages_offset(&self.appended, self.slots, self.width, index - count)
-                            + self.appended[index - count].layers
-                                * (self.slots + 1)
-                                * self.width
-                                * 4,
-                        &self.appended[index - count].writable,
-                    ),
-                    _ => (
-                        pages_offset(&self.appended, self.slots, self.width, count),
-                        &self.state,
-                    ),
-                };
-                for (first, end) in consecutive(words) {
-                    let mut at = first;
-                    while at < end {
-                        let part = (end - at).min(limit);
-                        runs.push(((offset + at * 4) as u64, &host[at..at + part]));
-                        at += part;
-                    }
+            // Stable sort by word offset, then keep the last write for each duplicate offset so
+            // parallel GPU scatter stores never race on the same word.
+            updates.sort_by_key(|write| write.offset);
+            let mut unique = 0;
+            for i in 0..updates.len() {
+                if unique > 0 && updates[unique - 1].offset == updates[i].offset {
+                    updates[unique - 1] = updates[i];
+                } else {
+                    updates[unique] = updates[i];
+                    unique += 1;
                 }
             }
+            updates.truncate(unique);
 
-            // As many runs a copy as the ring holds at once.
-            let mut start = 0;
-            while start < runs.len() {
-                let mut end = start;
-                let mut words = 0;
-                while end < runs.len() && words + runs[end].1.len() <= limit {
-                    words += runs[end].1.len();
-                    end += 1;
+            let first = updates[0].offset;
+            let last = updates[updates.len() - 1].offset;
+            let contiguous = (last - first) as usize + 1 == updates.len();
+            if contiguous {
+                let words: Vec<u32> = updates.iter().map(|write| write.value).collect();
+                let limit = staging.capacity() / 4;
+                let mut at = 0;
+                while at < words.len() {
+                    let part = (words.len() - at).min(limit);
+                    let offset = (u64::from(first) + at as u64) * 4;
+                    staging.copy_contiguous(&tables, offset, &words[at..at + part], stream)?;
+                    at += part;
                 }
-                staging.copy(&tables, &runs[start..end], stream)?;
-                start = end;
+            } else {
+                let limit = staging.capacity() / std::mem::size_of::<WordWrite>();
+                for chunk in updates.chunks(limit) {
+                    staging.scatter(&tables, chunk, stream)?;
+                }
             }
         }
         Ok(())
@@ -563,18 +699,6 @@ fn pages_offset(appended: &[Appended], slots: usize, width: usize, index: usize)
         .iter()
         .map(|appended| (appended.layers + 1) * rows * width * 4)
         .sum()
-}
-
-/// The runs of consecutive numbers in `words`, each `[first, end)`, in order.
-fn consecutive(words: &BTreeSet<usize>) -> Vec<(usize, usize)> {
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    for &word in words {
-        match runs.last_mut() {
-            Some((_, end)) if *end == word => *end += 1,
-            _ => runs.push((word, word + 1)),
-        }
-    }
-    runs
 }
 
 /// The table entries of the pages of one block, `pages` as the buffer pool placed it: one range
@@ -953,6 +1077,38 @@ mod tests {
             tables.state[row + fields..row + 2 * fields]
                 .iter()
                 .all(|&entry| entry != NO_PAGE)
+        );
+        // Also verify duplicate writes to the same slot/position in one `apply` keep the final
+        // value on the device (no scatter race between earlier and later writes).
+        let pages_len = tables.appended[0].pages.len();
+        let final_kv = place(kv_bytes);
+        let final_state = place(state_bytes);
+        let duplicate = vec![
+            change(1, 0, 1, place(kv_bytes)),
+            change(1, 1, 1, place(state_bytes)),
+            change(1, 0, 1, final_kv),
+            change(1, 1, 1, final_state),
+        ];
+        tables.apply(&duplicate, Some(&stream)).unwrap();
+        stream.synchronize().unwrap();
+
+        let mut after_dup = vec![0_u32; words];
+        platform::copy_to_host(
+            bytemuck::cast_slice_mut(&mut after_dup),
+            &tables
+                .device
+                .as_ref()
+                .unwrap()
+                .lease()
+                .slice(0, (words * 4) as u64)
+                .unwrap(),
+            &stream,
+        )
+        .unwrap();
+        assert_eq!(&after_dup[..pages_len], &tables.appended[0].pages[..]);
+        assert_eq!(
+            &after_dup[state_at..state_at + tables.state.len()],
+            &tables.state[..]
         );
     }
 }
