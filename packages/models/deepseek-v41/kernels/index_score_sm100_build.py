@@ -161,8 +161,8 @@ def compile(request):
             "splits": "i64",
         }
         # CONS_WARPS=16 (22w, 1 CTA/SM, STAGES=8, ACC_BUFS=2): 152,736 B.
-        # CONS_WARPS=8  (14w, 2 CTAs/SM, STAGES=4, ACC_BUFS=1): 85,072 B.
-        shared_bytes = 153600 if cons_warps == 16 else 86016
+        # CONS_WARPS=8  (14w, 2 CTAs/SM, STAGES=3, ACC_BUFS=1): 68,688 B.
+        shared_bytes = 153600 if cons_warps == 16 else 69632
         cuda.cubin(
             request,
             unit,
@@ -255,18 +255,18 @@ def compile(request):
             "scale": "fp32",
             "splits": "i64",
         }
-        # STAGES=6, CHUNK_BLKS=2048, ACC_BUFS=2 (22w, 1 CTA/SM, 512 TMEM cols):
-        # 98,304 (s_k) + 16,384 (s_q) + 16,384 (s_slot) + 4,096 (s_ublk)
-        # + 3,072 (s_sfa) + 512 (s_sfb) + 512 (s_w) + 512 (s_present)
-        # + 640 (s_wcnt) + 128 (mbars) = 140,544 B <= 141,312 B.
+        # STAGES=3, CHUNK_BLKS=1024, ACC_BUFS=1 (14w, 2 CTAs/SM, 256 TMEM):
+        # 49,152 (s_k) + 16,384 (s_q) + 8,192 (s_slot) + 2,048 (s_ublk)
+        # + 1,536 (s_sfa) + 512 (s_sfb) + 512 (s_w) + 128 (s_present)
+        # + 192 (s_wcnt) + 64 (mbars) = 78,720 B <= 79,872 B.
         cuda.cubin(
             request,
             unit,
             cuda.Kernel(
                 "dsv41_index_score_cand_g4_sm100",
-                22,
+                14,
                 signature,
-                shared=141312,
+                shared=79872,
                 pdl=True,
             ),
         )

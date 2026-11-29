@@ -1,4 +1,4 @@
-"""Build module for DeepSeek-V4.1's hyper-connection spread on an auxiliary stream.
+"""Build module for DeepSeek-V4.1's hyper-connection spread on an aux stream.
 
 One native module: `hc_mix_sm100` (width-split exact-FP32 mix projection),
 `hc_mix_weights_sm100` (Sinkhorn weights), and their C entry, which forks a
@@ -37,4 +37,6 @@ def compile(request):
         },
         "error_bytes": 512,
     }
-    (request.output / "metadata.json").write_text(json.dumps(metadata, indent=2))
+    (request.output / "metadata.json").write_text(
+        json.dumps(metadata, indent=2)
+    )

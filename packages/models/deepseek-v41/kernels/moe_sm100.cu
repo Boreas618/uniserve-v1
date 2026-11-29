@@ -41,7 +41,7 @@ namespace {
 #ifdef EVOSERVE_MOE_NATIVE
 
 static constexpr int kMaxDevices = 16;
-static constexpr int kNumKernelSlots = 16;
+static constexpr int kNumKernelSlots = 24;
 
 struct DeviceState {
   std::mutex init_mu;
@@ -60,8 +60,9 @@ DeviceState& device_state(int device) {
 }
 
 template <typename KernelFn>
-cudaError_t ensure_smem(DeviceState& state, int kid, KernelFn kernel, size_t smem) {
-  if (smem <= 40u * 1024u) {
+cudaError_t ensure_smem(
+    DeviceState& state, int kid, KernelFn kernel, size_t smem, bool max_shared = false) {
+  if (smem <= 40u * 1024u && !max_shared) {
     return cudaSuccess;
   }
   if (state.smem_ready[kid].load(std::memory_order_acquire)) {
@@ -75,10 +76,18 @@ cudaError_t ensure_smem(DeviceState& state, int kid, KernelFn kernel, size_t sme
   // mode to `Relaxed` and unconditionally restore before returning.
   cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
   const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
-  const cudaError_t err = cudaFuncSetAttribute(
+  cudaError_t err = cudaFuncSetAttribute(
       reinterpret_cast<const void*>(kernel),
       cudaFuncAttributeMaxDynamicSharedMemorySize,
       static_cast<int>(smem));
+  // A kernel that needs every CTA's shared memory resident (the N64 ExpertUp kernels: 3 CTAs/SM
+  // at about 61 KiB each) asks for the largest carveout; the default leaves room for 2.
+  if (err == cudaSuccess && max_shared) {
+    err = cudaFuncSetAttribute(
+        reinterpret_cast<const void*>(kernel),
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        static_cast<int>(cudaSharedmemCarveoutMaxShared));
+  }
   if (swapped) {
     cudaStreamCaptureMode restore_mode = prev_mode;
     (void)cudaThreadExchangeStreamCaptureMode(&restore_mode);
@@ -145,7 +154,8 @@ bool encode_tmap_u4_2d(
     uint64_t dim1,
     uint64_t row_stride_bytes,
     uint32_t box0,
-    uint32_t box1) {
+    uint32_t box1,
+    CUtensorMapL2promotion l2_promo = CU_TENSOR_MAP_L2_PROMOTION_L2_128B) {
   const cuuint64_t global_dim[2] = {dim0, dim1};
   const cuuint64_t global_strides[1] = {row_stride_bytes};
   const cuuint32_t box_dim[2] = {box0, box1};
@@ -161,7 +171,7 @@ bool encode_tmap_u4_2d(
              elem_strides,
              CU_TENSOR_MAP_INTERLEAVE_NONE,
              CU_TENSOR_MAP_SWIZZLE_128B,
-             CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+             l2_promo,
              CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 #endif
@@ -353,6 +363,23 @@ __device__ __forceinline__ void tcgen05_commit(uint32_t mbar_smem) {
       "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];"
       :
       : "r"(mbar_smem));
+}
+
+// Zero-filling 16-byte `cp.async` (`src_bytes < 16` fills the rest with zeros) and its arrival on
+// an mbarrier once this thread's outstanding copies land (the N64 kernels' activation loads).
+[[maybe_unused]] __device__ __forceinline__ void cp_async_cg16_zfill(
+    uint32_t dst_smem, const void* src_gmem, int src_bytes) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+               :
+               : "r"(dst_smem), "l"(src_gmem), "r"(src_bytes)
+               : "memory");
+}
+
+[[maybe_unused]] __device__ __forceinline__ void cp_async_mbar_arrive(uint32_t mbar_smem) {
+  asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];"
+               :
+               : "r"(mbar_smem)
+               : "memory");
 }
 
 [[maybe_unused]] __device__ __forceinline__ void prefetch_l2(const void* ptr) {
@@ -708,6 +735,12 @@ extern "C" __global__ void __launch_bounds__(256) align_sm100(
 // ============================================================================
 #ifdef EVOSERVE_NATIVE_EXPERT_UP
 
+// The layout of the weight scales the launch reads (`moe_sm100_build.py`, `packed_scales`):
+// `0` the checkpoint's rows, `1` the model's 512-byte `tcgen05.cp` slabs.
+#ifndef EVOSERVE_UP_PACKED_SCALES
+#define EVOSERVE_UP_PACKED_SCALES 0
+#endif
+
 typedef struct evoserve_expert_up_call {
   const void* codes_ptr;
   const void* scales_ptr;
@@ -864,6 +897,11 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_up_kernel(
   const int64_t full_width = 2 * inter;
   const int full_n = static_cast<int>(inter >> 7);
   const int has_half = static_cast<int>((inter >> 6) & 1);
+  // Packed scales come in the load's fused order (`moe::up_gate_scales`): per expert, one 128-row
+  // slab per 64 output columns (`pack_tiles = inter / 64` of them), its 64 gate rows then the 64
+  // matching up rows. A full 128-column tile `p` reads slabs `2p` and `2p + 1`, the tail tile
+  // (`p = full_n`) slab `2 * full_n`; the schedule is the same `full_n` full tiles plus the tail
+  // as with checkpoint-order scales.
   const int pack_tiles = 2 * full_n + has_half;
 
   // Programmatic dependent launch: initialize mbarriers before `griddepcontrol.wait` with zero
@@ -934,14 +972,22 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_up_kernel(
       const uint8_t* gs_row = g_scales_ptr + static_cast<int64_t>(slot_base + lane) * depth_s;
 
       if constexpr (PACKED) {
-        const uint8_t* ws_gate =
-            ws_ptr +
-            (static_cast<int64_t>(expert) * pack_tiles + (is_half ? (2 * full_n) : pid_n)) *
-                static_cast<int64_t>(k_slabs) * 512;
-        const uint8_t* ws_up =
-            ws_ptr + (static_cast<int64_t>(expert) * pack_tiles + full_n + pid_n) *
+        // Fused slab `2 * pid_n` (both the full tile's first slab and the tail tile's only one),
+        // then slab `2 * pid_n + 1` (the full tile's second); each is `k_slabs` 512-byte slabs.
+        const uint8_t* ws_lo =
+            ws_ptr + (static_cast<int64_t>(expert) * pack_tiles + 2 * pid_n) *
                          static_cast<int64_t>(k_slabs) * 512;
+        const uint8_t* ws_hi = ws_lo + static_cast<int64_t>(k_slabs) * 512;
 
+        // A packed full tile is two fused 128-row operand tiles, each loaded as two 64-row boxes
+        // into the slots of the checkpoint order's 128-row gate and up tiles (a 64-row box of the
+        // 128B-swizzled 16U4 rows fills 8192 bytes of shared memory, 4096 bytes of transfer):
+        //   +0     gate rows 128p..128p+63         | operand tile 0 (scales: slab 2p) -> gate MMA
+        //   +8192  up rows 128p..128p+63           |
+        //   +16384 gate rows 128p+64..128p+127     | operand tile 1 (scales: slab 2p+1) -> up MMA
+        //   +24576 up rows 128p+64..128p+127       |
+        // The transaction bytes equal the two 128-row loads'. The tail tile is operand tile 0
+        // alone over rows 128 * full_n.. (slab 2 * full_n).
         auto issue_tma_packed = [&](int ks) -> uint32_t {
           if (issued >= STAGES) {
             if (lane == 0) {
@@ -956,20 +1002,22 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_up_kernel(
             uint32_t sfa_dst = smem_u32(s_sfa_base + stage * SFA_STAGE_BYTES);
             if (!is_half) {
               mbar_expect_tx(fb, 2u * (8192u + 512u) + static_cast<uint32_t>(A_STAGE_BYTES));
-              tma_load_2d_hint(w_dst + 0, &w128_tmap, ks * 128, gate_row, fb, w_hint);
-              tma_load_2d_hint(w_dst + 16384, &w128_tmap, ks * 128, up_row, fb, w_hint);
+              tma_load_2d_hint(w_dst + 0, &w64_tmap, ks * 128, gate_row, fb, w_hint);
+              tma_load_2d_hint(w_dst + 8192, &w64_tmap, ks * 128, up_row, fb, w_hint);
+              tma_load_2d_hint(w_dst + 16384, &w64_tmap, ks * 128, gate_row + 64, fb, w_hint);
+              tma_load_2d_hint(w_dst + 24576, &w64_tmap, ks * 128, up_row + 64, fb, w_hint);
               tma_load_2d_hint(a_dst, &a_tmap, ks * 128, slot_base, fb, L2_EVICT_LAST);
               tma_load_1d_hint(
-                  sfa_dst + 0, ws_gate + static_cast<int64_t>(ks) * 512, 512u, fb, w_hint);
+                  sfa_dst + 0, ws_lo + static_cast<int64_t>(ks) * 512, 512u, fb, w_hint);
               tma_load_1d_hint(
-                  sfa_dst + 512, ws_up + static_cast<int64_t>(ks) * 512, 512u, fb, w_hint);
+                  sfa_dst + 512, ws_hi + static_cast<int64_t>(ks) * 512, 512u, fb, w_hint);
             } else {
               mbar_expect_tx(fb, (8192u + 512u) + static_cast<uint32_t>(A_STAGE_BYTES));
               tma_load_2d_hint(w_dst + 0, &w64_tmap, ks * 128, gate_row, fb, w_hint);
               tma_load_2d_hint(w_dst + 8192, &w64_tmap, ks * 128, up_row, fb, w_hint);
               tma_load_2d_hint(a_dst, &a_tmap, ks * 128, slot_base, fb, L2_EVICT_LAST);
               tma_load_1d_hint(
-                  sfa_dst + 0, ws_gate + static_cast<int64_t>(ks) * 512, 512u, fb, w_hint);
+                  sfa_dst + 0, ws_lo + static_cast<int64_t>(ks) * 512, 512u, fb, w_hint);
             }
           }
           return fb;
@@ -1187,6 +1235,10 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_up_kernel(
       for (int task = 0; task < total_tasks; ++task) {
         int block, pid_n;
         s_sched->get(task, block, pid_n);
+        // A full tile issues two M = 128 MMAs per k-slab, operand tile 0 into the gate accumulator
+        // and operand tile 1 into the up accumulator. With checkpoint-order scales those are the
+        // 128 gate rows and the 128 up rows; with packed scales each is a fused tile (64 gate rows
+        // then their 64 up rows, see the producer), so the same instructions serve both orders.
         bool is_half = (has_half != 0) && (pid_n == full_n);
         if (tiles_done >= 2) {
           mbar_wait(mb_ae + static_cast<uint32_t>(acc_buf) * 8u, acc_empty_phase);
@@ -1297,7 +1349,82 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_up_kernel(
         if (half == HALVES - 1 && lane == 0) {
           mbar_arrive(mb_ae + static_cast<uint32_t>(acc_buf) * 8u);
         }
-        if (!is_half) {
+        if (PACKED && !is_half) {
+          // Packed full tile `p`: TMEM lane `r` of accumulator 0 (`g`) holds gate row `128p + r`
+          // for `r < 64` and up row `128p + r - 64` above; accumulator 1 (`u`) holds the next 64
+          // columns the same way. Thread `tid` finishes column `128p + tid`, the column the
+          // gate/up full-tile path below gives it: warps 0-1 own that column's gate (in `g`) and
+          // take its up from warps 2-3's `g`; warps 2-3 own its up (in `u`) and take its gate from
+          // warps 0-1's `u`. The exchange goes through `s_epi_c` as BF16, 8 tokens at a time
+          // (`[0, 512)` up values for warps 0-1, `[512, 1024)` gate values for warps 2-3).
+          //
+          // Bit identity with the gate/up full-tile path: each gate and up value is the same dot
+          // product (the same weight rows, scale bytes, activations and MMA sequence; only its
+          // TMEM lane differs). Both paths round it to BF16 before any use (a BF16 store here,
+          // `__float2bfloat16` there), then apply the same clamps, SiLU, products, BF16 rounding
+          // and E4M3 quantization in the same order. The per-32 scale is the maximum over the
+          // same 32 columns (warp `w` holds columns `128p + 32w ..`, scale column `4p + w`), and
+          // empty rows get the same zero code and `ZERO_ROW_SCALE`.
+          __nv_bfloat16* s_x = reinterpret_cast<__nv_bfloat16*>(s_epi_c);
+          const bool owns_gate = warp < 2;
+          const int c64 = (warp & 1) * 32 + lane;
+          const int scale_col = pid_n * 4 + warp;
+          const int64_t col = static_cast<int64_t>(pid_n) * 128 + tid;
+#pragma unroll
+          for (int m0 = 0; m0 < 16; m0 += 8) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+              if (((half_mask >> (m0 + j)) & 1u) != 0u) {
+                if (owns_gate) {
+                  s_x[512 + j * 64 + c64] = __float2bfloat16(u[m0 + j]);
+                } else {
+                  s_x[j * 64 + c64] = __float2bfloat16(g[m0 + j]);
+                }
+              }
+            }
+            asm volatile("bar.sync 1, 128;");
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+              const int m = m0 + j;
+              if (((half_mask >> m) & 1u) == 0u) {
+                h_codes_ptr[static_cast<int64_t>(hsb + m) * inter + col] = 0u;
+                if (lane == 0) {
+                  h_scales_ptr[static_cast<int64_t>(hsb + m) * inter_s + scale_col] =
+                      ZERO_ROW_SCALE;
+                }
+              } else {
+                float wm = __shfl_sync(0xFFFFFFFFu, route_w, half * 16 + m);
+                float gate, up;
+                if (owns_gate) {
+                  gate = __bfloat162float(__float2bfloat16(g[m]));
+                  up = __bfloat162float(s_x[j * 64 + c64]);
+                } else {
+                  gate = __bfloat162float(s_x[512 + j * 64 + c64]);
+                  up = __bfloat162float(__float2bfloat16(u[m]));
+                }
+                float gm = fminf(gate, limit);
+                float um = fmaxf(fminf(up, limit), -limit);
+                float hv = __bfloat162float(__float2bfloat16(silu_fast(gm) * um * wm));
+                float am = fabsf(hv);
+#pragma unroll
+                for (int d = 16; d > 0; d >>= 1) {
+                  am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, d));
+                }
+                am = fmaxf(am, 1e-4f);
+                uint8_t eb = pow2_ceil_exp(am * (1.0f / 448.0f));
+                float inv = __uint_as_float(static_cast<uint32_t>(254u - eb) << 23);
+                __nv_fp8_e4m3 f8(fmaxf(fminf(hv * inv, 448.0f), -448.0f));
+                h_codes_ptr[static_cast<int64_t>(hsb + m) * inter + col] =
+                    *reinterpret_cast<uint8_t*>(&f8);
+                if (lane == 0) {
+                  h_scales_ptr[static_cast<int64_t>(hsb + m) * inter_s + scale_col] = eb;
+                }
+              }
+            }
+            // `s_epi_c` is rewritten by the next 8 tokens (or the next half's exchange).
+            asm volatile("bar.sync 1, 128;");
+          }
+        } else if (!is_half) {
           int scale_col = pid_n * 4 + warp;
 #pragma unroll
           for (int m = 0; m < 16; ++m) {
@@ -2412,6 +2539,716 @@ cudaError_t launch_gather_up_pair(
       call->num_tiles);
 }
 
+template <int STAGES, int ACC_BUFS, int SPLIT_K, bool DYN>
+constexpr size_t expert_up_n64_smem_bytes() {
+  constexpr int kWidRing = 4;
+  constexpr int kNumMbars = 2 * STAGES + 2 * ACC_BUFS + (DYN ? (2 * kWidRing) : 0);
+  constexpr size_t kEpiBytes = (SPLIT_K == 1) ? 2048u : 0u;
+  return static_cast<size_t>(STAGES) * (16384u + 2048u + 512u + 512u) + kEpiBytes +
+         static_cast<size_t>(kNumMbars) * 8u + 128u;
+}
+
+// Unified fused `N_TILE = 64` (64 gate rows `M=0..63` + 64 up rows `M=64..127` in one `M=128`
+// `tcgen05` tile) `ExpertUp` for both direct decode (`SPLIT_K == 1`) and low-BS split-K decode
+// (`SPLIT_K in {2, 4, 8}`), reading the weight scales the model's load packed in this tile order
+// (`[held, inter / 64, depth / 128, 512]`, `moe::up_gate_scales`):
+// - Exact `inter / 64` identical tiles (9 tiles for `inter = 576`), zero half-tile imbalance;
+// - `W_STAGE = 16 KiB` fits `STAGES = 3` + `ACC_BUFS = 2` (`<= 60,672 B` SMEM, `<= 64` regs, `0`
+//   spills) at `3 CTAs/SM` with `cudaSharedmemCarveoutMaxShared`, strictly bounded to `<= 3` CTAs/SM
+//   (`<= 384/512` TMEM cols) alongside concurrent `SharedOverlap` (`59,392 B` SMEM);
+// - 100% async `cp.async.cg.shared.global` + `cp.async.mbarrier.arrive.noinc` in Warp 6;
+// - `L2_PROMOTION_L2_256B` + burst-aligned L2 cache policy (`(ks & 3) != 3 ? normal : evict_first`);
+// - Self-resetting `atomicAdd` dynamic work-stealing (`DYN = true`, `SPLIT_K == 1`) with static
+//   `step = 0` cold start and zero atomics when `total_work <= gridDim.x`.
+template <int TOP, int STAGES, int ACC_BUFS, int MIN_CTAS, int SPLIT_K, bool DYN>
+__global__ void __launch_bounds__(224, MIN_CTAS) expert_up_n64_dyn_kernel(
+    const __grid_constant__ CUtensorMap w64_tmap,
+    const uint8_t* __restrict__ x_codes_ptr,
+    const uint8_t* __restrict__ x_scales_ptr,
+    const int32_t* __restrict__ aligned_ptr,
+    const int32_t* __restrict__ routes_ptr,
+    const uint8_t* __restrict__ ws64_ptr,
+    uint32_t* __restrict__ work_ctr,
+    uint8_t* __restrict__ h_codes_ptr,
+    uint8_t* __restrict__ h_scales_ptr,
+    float* __restrict__ part_ptr,
+    int64_t inter,
+    int64_t depth,
+    float limit,
+    int64_t held,
+    int64_t capacity,
+    int64_t num_tiles) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  static constexpr int BLOCK_M = 16;
+  static constexpr int W_STAGE_BYTES = 16384;
+  static constexpr int A_STAGE_BYTES = BLOCK_M * 128;
+  static constexpr int SFA_STAGE_BYTES = 512;
+  static constexpr int SFB_STAGE_BYTES = 512;
+  static constexpr uint32_t ACC_STRIDE = static_cast<uint32_t>(BLOCK_M);
+  static constexpr uint32_t TMEM_SF_BASE = static_cast<uint32_t>(ACC_BUFS * BLOCK_M);
+  static constexpr int TMEM_COLS = 128;
+  static constexpr int WID_RING = 4;
+  static constexpr int NUM_MBARS = 2 * STAGES + 2 * ACC_BUFS + (DYN ? (2 * WID_RING) : 0);
+  static constexpr int EPI_BYTES = (SPLIT_K == 1) ? 2048 : 0;
+  static constexpr uint32_t IDESC[4] = {
+      0x08840280u,
+      0x28840290u,
+      0x488402a0u,
+      0x688402b0u,
+  };
+
+  extern __shared__ __align__(1024) uint8_t smem_raw[];
+  uint8_t* s_w_base = smem_raw;
+  uint8_t* s_a_base = s_w_base + STAGES * W_STAGE_BYTES;
+  uint8_t* s_sfa_base = s_a_base + STAGES * A_STAGE_BYTES;
+  uint8_t* s_sfb_base = s_sfa_base + STAGES * SFA_STAGE_BYTES;
+  uint8_t* s_epi = s_sfb_base + STAGES * SFB_STAGE_BYTES;
+  uint64_t* s_mbars = reinterpret_cast<uint64_t*>(s_epi + EPI_BYTES);
+  uint32_t* s_tmem_addr = reinterpret_cast<uint32_t*>(s_mbars + NUM_MBARS);
+  int32_t* s_wid_ring = reinterpret_cast<int32_t*>(s_tmem_addr + 4);
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int64_t full_width = 2 * inter;
+  const int n_tiles64 = static_cast<int>(inter >> 6);
+  const int work_per_block = n_tiles64 * SPLIT_K;
+
+  const uint32_t mb_full = smem_u32(&s_mbars[0 * STAGES]);
+  const uint32_t mb_emp = smem_u32(&s_mbars[1 * STAGES]);
+  const uint32_t mb_af = smem_u32(&s_mbars[2 * STAGES + 0]);
+  const uint32_t mb_ae = smem_u32(&s_mbars[2 * STAGES + ACC_BUFS]);
+  const uint32_t mb_wr = DYN ? smem_u32(&s_mbars[2 * STAGES + 2 * ACC_BUFS]) : 0u;
+  const uint32_t mb_wf = DYN ? smem_u32(&s_mbars[2 * STAGES + 2 * ACC_BUFS + WID_RING]) : 0u;
+
+  if (tid == 32) {
+#pragma unroll
+    for (int s = 0; s < STAGES; ++s) {
+      // 1 TMA `expect_tx` arrival + 32 Warp-6 `cp.async.mbarrier.arrive.noinc` arrivals.
+      mbar_init(mb_full + static_cast<uint32_t>(s) * 8u, 33u);
+      mbar_init(mb_emp + static_cast<uint32_t>(s) * 8u, 1u);
+    }
+#pragma unroll
+    for (int b = 0; b < ACC_BUFS; ++b) {
+      mbar_init(mb_af + static_cast<uint32_t>(b) * 8u, 1u);
+      mbar_init(mb_ae + static_cast<uint32_t>(b) * 8u, 4u);
+    }
+    if constexpr (DYN) {
+#pragma unroll
+      for (int r = 0; r < WID_RING; ++r) {
+        mbar_init(mb_wr + static_cast<uint32_t>(r) * 8u, 1u);
+        mbar_init(mb_wf + static_cast<uint32_t>(r) * 8u, 6u);
+      }
+    }
+    asm volatile("fence.mbarrier_init.release.cluster;");
+  }
+  asm volatile("griddepcontrol.wait;" : : : "memory");
+
+  if (warp == 0) {
+    uint32_t addr_smem = smem_u32(s_tmem_addr);
+    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;"
+                 :
+                 : "r"(addr_smem), "n"(TMEM_COLS));
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+  } else if (tid == 32) {
+    const int live = find_live_blocks(aligned_ptr + held + capacity, static_cast<int>(num_tiles));
+    s_tmem_addr[1] = static_cast<uint32_t>(live);
+  }
+  __syncthreads();
+
+  const uint32_t tmem_base = s_tmem_addr[0];
+  const int live_blocks = static_cast<int>(s_tmem_addr[1]);
+  const int total_work = live_blocks * work_per_block;
+  const int32_t* order_ptr = aligned_ptr + held;
+  const int32_t* blocks_ptr = aligned_ptr + held + capacity;
+  const int k_slabs = static_cast<int>(depth >> 7);
+  const int slabs_per_split = k_slabs / SPLIT_K;
+  const int64_t depth_s = depth >> 5;
+  const int num_ctas = static_cast<int>(gridDim.x);
+  const int cta_id = static_cast<int>(blockIdx.x);
+
+  auto decode_wid = [&](int wid, int& block, int& nt, int& sp) {
+    if constexpr (SPLIT_K == 1) {
+      block = wid / n_tiles64;
+      nt = wid - block * n_tiles64;
+      sp = 0;
+    } else {
+      block = wid / work_per_block;
+      const int rem = wid - block * work_per_block;
+      nt = rem / SPLIT_K;
+      sp = rem - nt * SPLIT_K;
+    }
+  };
+
+  auto fetch_wid_consumer = [&](int step) -> int {
+    if constexpr (!DYN) {
+      if constexpr (SPLIT_K == 1) {
+        const int col = ((step & 1) == 0) ? cta_id : (num_ctas - 1 - cta_id);
+        return step * num_ctas + col;
+      } else {
+        return cta_id + step * num_ctas;
+      }
+    } else {
+      if (step == 0) {
+        return cta_id;
+      }
+      const int rseq = step - 1;
+      const int slot = rseq & (WID_RING - 1);
+      const uint32_t ph = static_cast<uint32_t>((rseq >> 2) & 1);
+      if (lane == 0) {
+        mbar_wait(mb_wr + static_cast<uint32_t>(slot) * 8u, ph);
+      }
+      __syncwarp();
+      const int w = s_wid_ring[slot];
+      __syncwarp();
+      if (lane == 0) {
+        mbar_arrive(mb_wf + static_cast<uint32_t>(slot) * 8u);
+      }
+      return w;
+    }
+  };
+
+  if (warp == 4) {
+    if (elect_one()) {
+      const uint64_t evict_norm = l2_evict_normal();
+      int stage = 0;
+      int issued = 0;
+      uint32_t empty_phase = 1u;
+      for (int step = 0;; ++step) {
+        int wid;
+        if constexpr (!DYN) {
+          if constexpr (SPLIT_K == 1) {
+            const int col = ((step & 1) == 0) ? cta_id : (num_ctas - 1 - cta_id);
+            wid = step * num_ctas + col;
+          } else {
+            wid = cta_id + step * num_ctas;
+          }
+        } else {
+          if (step == 0) {
+            wid = cta_id;
+          } else {
+            const int rseq = step - 1;
+            const int slot = rseq & (WID_RING - 1);
+            if (rseq >= WID_RING) {
+              const uint32_t fph = static_cast<uint32_t>(((rseq >> 2) - 1) & 1);
+              mbar_wait(mb_wf + static_cast<uint32_t>(slot) * 8u, fph);
+            }
+            wid = (total_work <= num_ctas)
+                      ? total_work
+                      : static_cast<int>(num_ctas + atomicAdd(&work_ctr[0], 1u));
+            s_wid_ring[slot] = wid;
+            mbar_arrive(mb_wr + static_cast<uint32_t>(slot) * 8u);
+          }
+        }
+        if (wid >= total_work) {
+          break;
+        }
+        int block, nt, sp;
+        decode_wid(wid, block, nt, sp);
+        const int expert = ld_global_i32(blocks_ptr + block);
+        const bool is_shared_expert =
+            (block + 1 < live_blocks && ld_global_i32(blocks_ptr + block + 1) == expert) ||
+            (block > 0 && ld_global_i32(blocks_ptr + block - 1) == expert);
+        const int gate_row = expert * static_cast<int>(full_width) + nt * 64;
+        const int up_row = gate_row + static_cast<int>(inter);
+        const uint8_t* ws =
+            ws64_ptr +
+            (static_cast<int64_t>(expert) * n_tiles64 + nt) * static_cast<int64_t>(k_slabs) * 512;
+        const int ks0 = (SPLIT_K > 1) ? (sp * slabs_per_split) : 0;
+        const int ks1 = (SPLIT_K > 1) ? (ks0 + slabs_per_split) : k_slabs;
+        for (int ks = ks0; ks < ks1; ++ks) {
+          if (issued >= STAGES) {
+            mbar_wait(mb_emp + static_cast<uint32_t>(stage) * 8u, empty_phase);
+          }
+          const uint32_t w_dst = smem_u32(s_w_base + stage * W_STAGE_BYTES);
+          const uint32_t sfa_dst = smem_u32(s_sfa_base + stage * SFA_STAGE_BYTES);
+          const uint32_t fb = mb_full + static_cast<uint32_t>(stage) * 8u;
+          // Retain 256B L2 bursts across the 4 consecutive `64 B` slabs (`ks & 3 = 0,1,2`), then
+          // mark the final slab (`ks & 3 == 3`) evict-first unless the expert spans peer blocks.
+          const uint64_t hint =
+              (is_shared_expert || ((ks & 3) != 3)) ? evict_norm : L2_EVICT_FIRST;
+          mbar_expect_tx(fb, 8192u + 512u);
+          tma_load_2d_hint(w_dst + 0, &w64_tmap, ks * 128, gate_row, fb, hint);
+          tma_load_2d_hint(w_dst + 8192, &w64_tmap, ks * 128, up_row, fb, hint);
+          tma_load_1d_hint(sfa_dst, ws + static_cast<int64_t>(ks) * 512, 512u, fb, hint);
+          ++issued;
+          if (++stage == STAGES) {
+            stage = 0;
+            empty_phase ^= 1u;
+          }
+        }
+      }
+    }
+  } else if (warp == 6) {
+    int stage = 0;
+    int issued = 0;
+    uint32_t empty_phase = 1u;
+    const int r_sub = lane >> 3;
+    const int c16 = lane & 7;
+    const uint8_t* const x_c16_base = x_codes_ptr + c16 * 16;
+    for (int step = 0;; ++step) {
+      const int wid = fetch_wid_consumer(step);
+      if (wid >= total_work) {
+        break;
+      }
+      int block, nt, sp;
+      decode_wid(wid, block, nt, sp);
+      const int slot_base = block * BLOCK_M;
+      int tok_lane = -1;
+      if (lane < BLOCK_M) {
+        const int rt = ld_global_i32(order_ptr + slot_base + lane);
+        tok_lane = (rt >= 0) ? (rt / TOP) : -1;
+      }
+      const uint8_t* xs_ptr =
+          (tok_lane >= 0) ? (x_scales_ptr + static_cast<int64_t>(tok_lane) * depth_s) : nullptr;
+      uint4 xsc_pack = make_uint4(0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu);
+
+      const int tk0 = __shfl_sync(0xFFFFFFFFu, tok_lane, 0 + r_sub);
+      const int tk1 = __shfl_sync(0xFFFFFFFFu, tok_lane, 4 + r_sub);
+      const int tk2 = __shfl_sync(0xFFFFFFFFu, tok_lane, 8 + r_sub);
+      const int tk3 = __shfl_sync(0xFFFFFFFFu, tok_lane, 12 + r_sub);
+      const int sb0 = (tk0 >= 0) ? 16 : 0;
+      const int sb1 = (tk1 >= 0) ? 16 : 0;
+      const int sb2 = (tk2 >= 0) ? 16 : 0;
+      const int sb3 = (tk3 >= 0) ? 16 : 0;
+      const uint8_t* xp0 = x_c16_base + static_cast<int64_t>(tk0 >= 0 ? tk0 : 0) * depth;
+      const uint8_t* xp1 = x_c16_base + static_cast<int64_t>(tk1 >= 0 ? tk1 : 0) * depth;
+      const uint8_t* xp2 = x_c16_base + static_cast<int64_t>(tk2 >= 0 ? tk2 : 0) * depth;
+      const uint8_t* xp3 = x_c16_base + static_cast<int64_t>(tk3 >= 0 ? tk3 : 0) * depth;
+
+      const int ks0 = (SPLIT_K > 1) ? (sp * slabs_per_split) : 0;
+      const int ks1 = (SPLIT_K > 1) ? (ks0 + slabs_per_split) : k_slabs;
+      for (int ks = ks0; ks < ks1; ++ks) {
+        if (issued >= STAGES) {
+          if (lane == 0) {
+            mbar_wait(mb_emp + static_cast<uint32_t>(stage) * 8u, empty_phase);
+          }
+          __syncwarp();
+        }
+        const int koff = ks * 128;
+        const uint32_t sad_u32 = smem_u32(s_a_base + stage * A_STAGE_BYTES);
+        cp_async_cg16_zfill(
+            sad_u32 + static_cast<uint32_t>((0 + r_sub) * 128 + ((c16 ^ (r_sub & 7)) << 4)),
+            xp0 + koff,
+            sb0);
+        cp_async_cg16_zfill(
+            sad_u32 + static_cast<uint32_t>((4 + r_sub) * 128 + ((c16 ^ ((4 + r_sub) & 7)) << 4)),
+            xp1 + koff,
+            sb1);
+        cp_async_cg16_zfill(
+            sad_u32 + static_cast<uint32_t>((8 + r_sub) * 128 + ((c16 ^ (r_sub & 7)) << 4)),
+            xp2 + koff,
+            sb2);
+        cp_async_cg16_zfill(
+            sad_u32 + static_cast<uint32_t>((12 + r_sub) * 128 + ((c16 ^ ((4 + r_sub) & 7)) << 4)),
+            xp3 + koff,
+            sb3);
+
+        const int sub = ks & 3;
+        uint32_t sc0;
+        if ((depth_s & 15) == 0 && (ks0 & 3) == 0) {
+          if (sub == 0) {
+            xsc_pack = (xs_ptr != nullptr)
+                           ? ld_global_u4_el256(xs_ptr + ks * 4)
+                           : make_uint4(0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu);
+          }
+          sc0 = (sub == 0)   ? xsc_pack.x
+                : (sub == 1) ? xsc_pack.y
+                : (sub == 2) ? xsc_pack.z
+                             : xsc_pack.w;
+        } else {
+          sc0 = (xs_ptr != nullptr) ? ld_global_u32_el256(xs_ptr + ks * 4) : 0x7F7F7F7Fu;
+        }
+        reinterpret_cast<uint4*>(s_sfb_base + stage * SFB_STAGE_BYTES)[lane] =
+            make_uint4(sc0, 0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu);
+        asm volatile("fence.proxy.async.shared::cta;" : : : "memory");
+        cp_async_mbar_arrive(mb_full + static_cast<uint32_t>(stage) * 8u);
+        ++issued;
+        if (++stage == STAGES) {
+          stage = 0;
+          empty_phase ^= 1u;
+        }
+      }
+    }
+  } else if (warp == 5) {
+    if (elect_one()) {
+      int stage = 0;
+      int acc_buf = 0;
+      int tiles_done = 0;
+      uint32_t full_phase = 0u;
+      uint32_t acc_empty_phase = (ACC_BUFS == 2) ? 1u : 0u;
+      for (int step = 0;; ++step) {
+        int wid;
+        if constexpr (!DYN) {
+          if constexpr (SPLIT_K == 1) {
+            const int col = ((step & 1) == 0) ? cta_id : (num_ctas - 1 - cta_id);
+            wid = step * num_ctas + col;
+          } else {
+            wid = cta_id + step * num_ctas;
+          }
+        } else {
+          if (step == 0) {
+            wid = cta_id;
+          } else {
+            const int rseq = step - 1;
+            const int slot = rseq & (WID_RING - 1);
+            const uint32_t ph = static_cast<uint32_t>((rseq >> 2) & 1);
+            mbar_wait(mb_wr + static_cast<uint32_t>(slot) * 8u, ph);
+            wid = s_wid_ring[slot];
+            mbar_arrive(mb_wf + static_cast<uint32_t>(slot) * 8u);
+          }
+        }
+        if (wid >= total_work) {
+          break;
+        }
+        if (tiles_done >= ACC_BUFS) {
+          mbar_wait(mb_ae + static_cast<uint32_t>(acc_buf) * 8u, acc_empty_phase);
+          if constexpr (ACC_BUFS == 1) {
+            acc_empty_phase ^= 1u;
+          }
+        }
+        const uint32_t td = tmem_base + static_cast<uint32_t>(acc_buf) * ACC_STRIDE;
+        const int n_slabs = (SPLIT_K > 1) ? slabs_per_split : k_slabs;
+        for (int s_i = 0; s_i < n_slabs; ++s_i) {
+          mbar_wait(mb_full + static_cast<uint32_t>(stage) * 8u, full_phase);
+          asm volatile("tcgen05.fence::after_thread_sync;" : : : "memory");
+          const uint32_t sf = TMEM_SF_BASE + static_cast<uint32_t>(stage) * 8u;
+          const uint32_t tmem_sfa = tmem_base + sf;
+          const uint32_t tmem_sfb = tmem_base + sf + 4u;
+          const uint32_t w_addr = smem_u32(s_w_base + stage * W_STAGE_BYTES);
+          const uint32_t a_addr = smem_u32(s_a_base + stage * A_STAGE_BYTES);
+          const uint32_t sfa_addr = smem_u32(s_sfa_base + stage * SFA_STAGE_BYTES);
+          const uint32_t sfb_addr = smem_u32(s_sfb_base + stage * SFB_STAGE_BYTES);
+          tcgen05_cp_sf(tmem_sfa, make_sf_smem_desc(sfa_addr));
+          tcgen05_cp_sf(tmem_sfb, make_sf_smem_desc(sfb_addr));
+          const uint64_t dw = make_smem_desc_sw128(w_addr);
+          const uint64_t db = make_smem_desc_sw128(a_addr);
+          const int acc_flag = (s_i > 0) ? 1 : 0;
+          tcgen05_mma_mxf4_f8(td, dw + 0, db + 0, IDESC[0], tmem_sfa, tmem_sfb, acc_flag);
+          tcgen05_mma_mxf4_f8(td, dw + 2, db + 2, IDESC[1], tmem_sfa, tmem_sfb, 1);
+          tcgen05_mma_mxf4_f8(td, dw + 4, db + 4, IDESC[2], tmem_sfa, tmem_sfb, 1);
+          tcgen05_mma_mxf4_f8(td, dw + 6, db + 6, IDESC[3], tmem_sfa, tmem_sfb, 1);
+          tcgen05_commit(mb_emp + static_cast<uint32_t>(stage) * 8u);
+          if (++stage == STAGES) {
+            stage = 0;
+            full_phase ^= 1u;
+          }
+        }
+        tcgen05_commit(mb_af + static_cast<uint32_t>(acc_buf) * 8u);
+        ++tiles_done;
+        if constexpr (ACC_BUFS == 2) {
+          if (++acc_buf == 2) {
+            acc_buf = 0;
+            acc_empty_phase ^= 1u;
+          }
+        }
+      }
+    }
+  } else {
+    int acc_buf = 0;
+    uint32_t acc_full_phase = 0u;
+    const uint32_t my_row_tmem = static_cast<uint32_t>(warp) << 21;
+    const int64_t inter_s = inter >> 5;
+    const int c64 = (warp & 1) * 32 + lane;
+    const int row_st = c64 >> 2;
+    const int vec_st = c64 & 3;
+    __nv_bfloat16* s_up = reinterpret_cast<__nv_bfloat16*>(s_epi);
+    uint8_t* s_epi_c = s_epi;
+    for (int step = 0;; ++step) {
+      const int wid = fetch_wid_consumer(step);
+      if (wid >= total_work) {
+        break;
+      }
+      int block, nt, sp;
+      decode_wid(wid, block, nt, sp);
+      const int slot_base = block * BLOCK_M;
+      float route_w = 0.0f;
+      int rt_valid = 0;
+      if (lane < BLOCK_M) {
+        const int rt = ld_global_i32(order_ptr + slot_base + lane);
+        if (rt >= 0) {
+          rt_valid = 1;
+          if constexpr (SPLIT_K == 1) {
+            route_w = __int_as_float(ld_global_i32(
+                routes_ptr + static_cast<int64_t>(rt / TOP) * (2 * TOP) + TOP + (rt % TOP)));
+          }
+        }
+      }
+      const uint32_t valid_mask = __ballot_sync(0xFFFFFFFFu, rt_valid != 0);
+      mbar_wait(mb_af + static_cast<uint32_t>(acc_buf) * 8u, acc_full_phase);
+      if constexpr (ACC_BUFS == 1) {
+        acc_full_phase ^= 1u;
+      }
+
+      const uint32_t td = tmem_base + my_row_tmem + static_cast<uint32_t>(acc_buf) * ACC_STRIDE;
+      float d[16];
+      if (valid_mask != 0u) {
+        asm volatile(
+            "tcgen05.ld.sync.aligned.32x32b.x16.b32 "
+            "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, [%16];\n"
+            "tcgen05.wait::ld.sync.aligned;\n"
+            : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]), "=f"(d[4]), "=f"(d[5]), "=f"(d[6]),
+              "=f"(d[7]), "=f"(d[8]), "=f"(d[9]), "=f"(d[10]), "=f"(d[11]), "=f"(d[12]),
+              "=f"(d[13]), "=f"(d[14]), "=f"(d[15])
+            : "r"(td));
+      }
+      if (lane == 0) {
+        mbar_arrive(mb_ae + static_cast<uint32_t>(acc_buf) * 8u);
+      }
+
+      if constexpr (SPLIT_K > 1) {
+        // Warps 0..1 hold gate columns `[nt*64 .. nt*64+64)`; warps 2..3 hold up columns
+        // `[inter + nt*64 .. inter + nt*64+64)`. Matches `expert_up_sk_reduce_kernel` layout.
+        float* pb = part_ptr + (static_cast<int64_t>(sp) * capacity + slot_base) * full_width;
+        const int col = (warp < 2) ? (nt * 64 + tid)
+                                   : (static_cast<int>(inter) + nt * 64 + (tid - 64));
+#pragma unroll
+        for (int m = 0; m < 16; ++m) {
+          if (((valid_mask >> m) & 1u) != 0u) {
+            pb[static_cast<int64_t>(m) * full_width + col] = d[m];
+          }
+        }
+      } else {
+        if (warp >= 2) {
+#pragma unroll
+          for (int m = 0; m < 16; ++m) {
+            if (((valid_mask >> m) & 1u) != 0u) {
+              s_up[m * 64 + c64] = __float2bfloat16(d[m]);
+            }
+          }
+        }
+        asm volatile("bar.sync 1, 128;");
+        if (warp < 2) {
+          const int scale_col = nt * 2 + warp;
+          uint8_t* const hs_base =
+              h_scales_ptr + static_cast<int64_t>(slot_base) * inter_s + scale_col;
+          uint8_t f8_local[16];
+#pragma unroll
+          for (int m = 0; m < 16; ++m) {
+            if (((valid_mask >> m) & 1u) == 0u) {
+              f8_local[m] = 0u;
+              if (lane == 0) {
+                hs_base[static_cast<int64_t>(m) * inter_s] = ZERO_ROW_SCALE;
+              }
+            } else {
+              const float wm = __shfl_sync(0xFFFFFFFFu, route_w, m);
+              const float gm = fminf(__bfloat162float(__float2bfloat16(d[m])), limit);
+              const float um = fmaxf(fminf(__bfloat162float(s_up[m * 64 + c64]), limit), -limit);
+              const float hv = __bfloat162float(__float2bfloat16(silu_fast(gm) * um * wm));
+              float am = fabsf(hv);
+#pragma unroll
+              for (int dd = 16; dd > 0; dd >>= 1) {
+                am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, dd));
+              }
+              am = fmaxf(am, 1e-4f);
+              const uint8_t eb = pow2_ceil_exp(am * (1.0f / 448.0f));
+              const float inv = __uint_as_float(static_cast<uint32_t>(254u - eb) << 23);
+              __nv_fp8_e4m3 f8(fmaxf(fminf(hv * inv, 448.0f), -448.0f));
+              f8_local[m] = *reinterpret_cast<uint8_t*>(&f8);
+              if (lane == 0) {
+                hs_base[static_cast<int64_t>(m) * inter_s] = eb;
+              }
+            }
+          }
+          asm volatile("bar.sync 2, 64;");
+#pragma unroll
+          for (int m = 0; m < 16; ++m) {
+            s_epi_c[m * 64 + c64] = f8_local[m];
+          }
+          asm volatile("bar.sync 2, 64;");
+          *reinterpret_cast<uint4*>(
+              h_codes_ptr + static_cast<int64_t>(slot_base + row_st) * inter + nt * 64 +
+              vec_st * 16) = *reinterpret_cast<const uint4*>(&s_epi_c[row_st * 64 + vec_st * 16]);
+        }
+        asm volatile("bar.sync 1, 128;");
+      }
+      if constexpr (ACC_BUFS == 2) {
+        if (++acc_buf == 2) {
+          acc_buf = 0;
+          acc_full_phase ^= 1u;
+        }
+      }
+    }
+  }
+  __syncthreads();
+  // Deallocate TMEM strictly before releasing dependents via PDL. When `DYN` is true, `work_ctr`
+  // is a per-layer temporary zeroed by the preceding router gate (`counters[32]`), so no exit
+  // self-reset atomic or GPU-wide fence is needed before `griddepcontrol.launch_dependents`.
+  if (warp == 0) {
+    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;"
+                 :
+                 : "r"(tmem_base), "n"(TMEM_COLS));
+  }
+  asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
+#else
+  __trap();
+#endif
+}
+
+// The fused `N_TILE = 64` kernel without a depth split (mode 0): each tile's SwiGLU and E4M3
+// quantization run in its own epilogue. When `call->scratch1_ptr` holds the caller's pre-zeroed
+// `counters` temporary (`[64] U32`), runs with `DYN = true` over `counters[32]` (slot `kid + 4`).
+cudaError_t launch_n64_direct(
+    DeviceState& state,
+    int kid,
+    const evoserve_expert_up_call* call,
+    const CUtensorMap& w64_tmap_256,
+    const uint8_t* ws64_ptr,
+    unsigned grid,
+    float limit,
+    cudaStream_t stream) {
+  if (call->scratch1_ptr != nullptr) {
+    constexpr size_t kSmem = expert_up_n64_smem_bytes<3, 2, 1, true>();
+    auto k_n64 = expert_up_n64_dyn_kernel<EVOSERVE_TOP, 3, 2, 3, 1, true>;
+    const cudaError_t err = ensure_smem(state, kid + 4, k_n64, kSmem, /*max_shared=*/true);
+    if (err != cudaSuccess) {
+      return err;
+    }
+    return launch_pdl(
+        k_n64,
+        dim3(grid, 1, 1),
+        224,
+        kSmem,
+        stream,
+        w64_tmap_256,
+        static_cast<const uint8_t*>(call->codes_ptr),
+        static_cast<const uint8_t*>(call->scales_ptr),
+        static_cast<const int32_t*>(call->aligned_ptr),
+        static_cast<const int32_t*>(call->routes_ptr),
+        ws64_ptr,
+        static_cast<uint32_t*>(call->scratch1_ptr) + 32,
+        static_cast<uint8_t*>(call->h_codes_ptr),
+        static_cast<uint8_t*>(call->h_scales_ptr),
+        static_cast<float*>(nullptr),
+        call->inter,
+        call->depth,
+        limit,
+        call->held,
+        call->capacity,
+        call->num_tiles);
+  }
+  constexpr size_t kSmem = expert_up_n64_smem_bytes<3, 2, 1, false>();
+  auto k_n64 = expert_up_n64_dyn_kernel<EVOSERVE_TOP, 3, 2, 3, 1, false>;
+  const cudaError_t err = ensure_smem(state, kid, k_n64, kSmem, /*max_shared=*/true);
+  if (err != cudaSuccess) {
+    return err;
+  }
+  return launch_pdl(
+      k_n64,
+      dim3(grid, 1, 1),
+      224,
+      kSmem,
+      stream,
+      w64_tmap_256,
+      static_cast<const uint8_t*>(call->codes_ptr),
+      static_cast<const uint8_t*>(call->scales_ptr),
+      static_cast<const int32_t*>(call->aligned_ptr),
+      static_cast<const int32_t*>(call->routes_ptr),
+      ws64_ptr,
+      static_cast<uint32_t*>(nullptr),
+      static_cast<uint8_t*>(call->h_codes_ptr),
+      static_cast<uint8_t*>(call->h_scales_ptr),
+      static_cast<float*>(nullptr),
+      call->inter,
+      call->depth,
+      limit,
+      call->held,
+      call->capacity,
+      call->num_tiles);
+}
+
+template <int SPLIT_K>
+cudaError_t launch_n64_sk_pair(
+    DeviceState& state,
+    int kid,
+    const evoserve_expert_up_call* call,
+    const CUtensorMap& w64_tmap_256,
+    const uint8_t* ws64_ptr,
+    unsigned gemm_grid,
+    unsigned red_grid,
+    float limit,
+    cudaStream_t stream) {
+  cudaError_t err = cudaSuccess;
+  if (call->scratch1_ptr != nullptr) {
+    constexpr size_t kSmem = expert_up_n64_smem_bytes<3, 2, SPLIT_K, true>();
+    auto k_sk = expert_up_n64_dyn_kernel<EVOSERVE_TOP, 3, 2, 3, SPLIT_K, true>;
+    err = ensure_smem(state, kid + 4, k_sk, kSmem, /*max_shared=*/true);
+    if (err != cudaSuccess) {
+      return err;
+    }
+    err = launch_pdl(
+        k_sk,
+        dim3(gemm_grid, 1, 1),
+        224,
+        kSmem,
+        stream,
+        w64_tmap_256,
+        static_cast<const uint8_t*>(call->codes_ptr),
+        static_cast<const uint8_t*>(call->scales_ptr),
+        static_cast<const int32_t*>(call->aligned_ptr),
+        static_cast<const int32_t*>(call->routes_ptr),
+        ws64_ptr,
+        static_cast<uint32_t*>(call->scratch1_ptr) + 32,
+        static_cast<uint8_t*>(call->h_codes_ptr),
+        static_cast<uint8_t*>(call->h_scales_ptr),
+        static_cast<float*>(call->scratch0_ptr),
+        call->inter,
+        call->depth,
+        limit,
+        call->held,
+        call->capacity,
+        call->num_tiles);
+  } else {
+    constexpr size_t kSmem = expert_up_n64_smem_bytes<3, 2, SPLIT_K, false>();
+    auto k_sk = expert_up_n64_dyn_kernel<EVOSERVE_TOP, 3, 2, 3, SPLIT_K, false>;
+    err = ensure_smem(state, kid, k_sk, kSmem, /*max_shared=*/true);
+    if (err != cudaSuccess) {
+      return err;
+    }
+    err = launch_pdl(
+        k_sk,
+        dim3(gemm_grid, 1, 1),
+        224,
+        kSmem,
+        stream,
+        w64_tmap_256,
+        static_cast<const uint8_t*>(call->codes_ptr),
+        static_cast<const uint8_t*>(call->scales_ptr),
+        static_cast<const int32_t*>(call->aligned_ptr),
+        static_cast<const int32_t*>(call->routes_ptr),
+        ws64_ptr,
+        static_cast<uint32_t*>(nullptr),
+        static_cast<uint8_t*>(call->h_codes_ptr),
+        static_cast<uint8_t*>(call->h_scales_ptr),
+        static_cast<float*>(call->scratch0_ptr),
+        call->inter,
+        call->depth,
+        limit,
+        call->held,
+        call->capacity,
+        call->num_tiles);
+  }
+  if (err != cudaSuccess) {
+    return err;
+  }
+  auto k_red = expert_up_sk_reduce_kernel<EVOSERVE_TOP, 16, SPLIT_K>;
+  return launch_pdl(
+      k_red,
+      dim3(red_grid, 1, 1),
+      256,
+      0,
+      stream,
+      static_cast<const float*>(call->scratch0_ptr),
+      static_cast<const int32_t*>(call->aligned_ptr),
+      static_cast<const int32_t*>(call->routes_ptr),
+      static_cast<uint8_t*>(call->h_codes_ptr),
+      static_cast<uint8_t*>(call->h_scales_ptr),
+      call->inter,
+      limit,
+      call->held,
+      call->capacity);
+}
+
 }  // namespace
 
 extern "C" int32_t evoserve_launch(evoserve_expert_up_call* call, void* raw_stream) {
@@ -2469,23 +3306,90 @@ extern "C" int32_t evoserve_launch(evoserve_expert_up_call* call, void* raw_stre
     }
   }
 
-  // The raw UE8M0 up/gate scales `[held, 2*inter, depth/32]` of the checkpoint, read in place:
-  // the module keeps no device memory of its own (a 1D-TMA pre-packed copy would be a layout of
-  // the weights the loader produces).
+  // The UE8M0 up/gate scales, in the layout this module is built for
+  // (`EVOSERVE_UP_PACKED_SCALES`): the checkpoint's rows `[held, 2*inter, depth/32]`, which each
+  // CTA gathers per row, or the 512-byte slabs `[held, inter/64, depth/128, 512]` the model's
+  // load arranged (`moe::up_gate_scales`: per 64 output columns, those gate rows then the
+  // matching up rows), which one thread copies per k-slab with a 1D TMA. The packed decode
+  // kernels run one tile per slab; the gather kernel's 128-column tiles take two slabs each. The
+  // packed kernels hold fewer stage arrivals and run 3 CTAs/SM over the whole grid (the gather
+  // kernel at `block_m == 16`; `block_m == 32` runs 1 CTA/SM); the raw ones, which spend
+  // registers on the gathers, are capped at 2 CTAs/SM.
+  constexpr bool packed = EVOSERVE_UP_PACKED_SCALES != 0;
   const uint8_t* ws_ptr = static_cast<const uint8_t*>(call->ws_raw_ptr);
   const int sms = up_device_sms(device);
   const int64_t raw_cap_16 = static_cast<int64_t>(2 * sms);
   const unsigned gemm_grid_16 = static_cast<unsigned>(
-      (call->grid_blocks < raw_cap_16) ? call->grid_blocks : raw_cap_16);
+      (packed || call->grid_blocks < raw_cap_16) ? call->grid_blocks : raw_cap_16);
 
   const float limit = bits_to_f32(call->limit_bits);
   cudaError_t err = cudaSuccess;
+
+  // Packed decode (modes 0 and 1, `block_m == 16`): the fused `N_TILE = 64` kernels, each tile one
+  // 128-row MMA over 64 gate rows and the 64 matching up rows, whose scales are one 512-byte slab
+  // per k-slab in the load's order (`[held, inter / 64, depth / 128, 512]`). 3 CTAs/SM need the
+  // largest shared-memory carveout. Mode 0 runs `SPLIT_K = 1`; mode 1 splits the depth
+  // (`split_k` in {2, 4, 8}, chosen by the caller from the N64 tile count) and reduces after.
+  if constexpr (packed) {
+    if ((call->mode == 0 || call->mode == 1) && call->block_m == 16) {
+      CUtensorMap w64_tmap_256{};
+      if (!encode_tmap_u4_2d(
+              &w64_tmap_256,
+              call->w_ptr,
+              static_cast<uint64_t>(call->depth),
+              total_w_rows,
+              w_stride,
+              128u,
+              64u,
+              CU_TENSOR_MAP_L2_PROMOTION_L2_256B)) {
+        return fail_up(call, "expert_up_native: cuTensorMapEncodeTiled failed for w64_256");
+      }
+      const unsigned grid = static_cast<unsigned>(call->grid_blocks);
+      if (call->mode == 0) {
+        err = launch_n64_direct(state, 12, call, w64_tmap_256, ws_ptr, grid, limit, stream);
+      } else {
+        if (call->scratch0_ptr == nullptr) {
+          return fail_up(call, "expert_up_native: split-K mode requires a part buffer");
+        }
+        if (call->split_k <= 0 || ((call->depth >> 7) % call->split_k) != 0) {
+          return fail_up(call, "expert_up_native: split_k must evenly divide depth / 128");
+        }
+        const int64_t red_cap = static_cast<int64_t>(6 * sms);
+        const unsigned red_grid =
+            static_cast<unsigned>((call->capacity < red_cap) ? call->capacity : red_cap);
+        switch (call->split_k) {
+          case 2:
+            err = launch_n64_sk_pair<2>(
+                state, 13, call, w64_tmap_256, ws_ptr, grid, red_grid, limit, stream);
+            break;
+          case 4:
+            err = launch_n64_sk_pair<4>(
+                state, 14, call, w64_tmap_256, ws_ptr, grid, red_grid, limit, stream);
+            break;
+          case 8:
+            err = launch_n64_sk_pair<8>(
+                state, 15, call, w64_tmap_256, ws_ptr, grid, red_grid, limit, stream);
+            break;
+          default:
+            return fail_up(call, "expert_up_native: unsupported split_k (expected 2, 4 or 8)");
+        }
+      }
+      if (err != cudaSuccess) {
+        return fail_up(call, cudaGetErrorString(err));
+      }
+      return 0;
+    }
+  }
+
   if (call->mode == 0) {
     if (call->block_m != 16) {
       return fail_up(call, "expert_up_native: direct mode requires block_m == 16");
     }
-    constexpr size_t kSmem = expert_up_smem_bytes<3, 16>();
-    auto k_dir = expert_up_direct_kernel<EVOSERVE_TOP, 16, 3, 2, 1, false>;
+    // Checkpoint-order scales (packed decode returned above): 3 stages at 2 CTAs/SM.
+    constexpr int kStages = 3;
+    constexpr int kMinCtas = 2;
+    constexpr size_t kSmem = expert_up_smem_bytes<kStages, 16>();
+    auto k_dir = expert_up_direct_kernel<EVOSERVE_TOP, 16, kStages, kMinCtas, 1, false>;
     err = ensure_smem(state, 0, k_dir, kSmem);
     if (err == cudaSuccess) {
       err = launch_pdl(
@@ -2521,18 +3425,23 @@ extern "C" int32_t evoserve_launch(evoserve_expert_up_call* call, void* raw_stre
     const int64_t red_cap = static_cast<int64_t>(6 * sms);
     const unsigned red_grid = static_cast<unsigned>(
         (call->capacity < red_cap) ? call->capacity : red_cap);
+    constexpr int kStages = 3;
+    constexpr int kMinCtas = 2;
     switch (call->split_k) {
       case 2:
-        err = launch_direct_sk_pair<3, 2, 2, false>(
-            state, 1, call, w128_tmap, w64_tmap, ws_ptr, gemm_grid_16, red_grid, limit, stream);
+        err = launch_direct_sk_pair<kStages, kMinCtas, 2, false>(
+            state, 1, call, w128_tmap, w64_tmap, ws_ptr, gemm_grid_16, red_grid,
+            limit, stream);
         break;
       case 4:
-        err = launch_direct_sk_pair<3, 2, 4, false>(
-            state, 2, call, w128_tmap, w64_tmap, ws_ptr, gemm_grid_16, red_grid, limit, stream);
+        err = launch_direct_sk_pair<kStages, kMinCtas, 4, false>(
+            state, 2, call, w128_tmap, w64_tmap, ws_ptr, gemm_grid_16, red_grid,
+            limit, stream);
         break;
       case 8:
-        err = launch_direct_sk_pair<3, 2, 8, false>(
-            state, 3, call, w128_tmap, w64_tmap, ws_ptr, gemm_grid_16, red_grid, limit, stream);
+        err = launch_direct_sk_pair<kStages, kMinCtas, 8, false>(
+            state, 3, call, w128_tmap, w64_tmap, ws_ptr, gemm_grid_16, red_grid,
+            limit, stream);
         break;
       default:
         return fail_up(call, "expert_up_native: unsupported split_k (expected 2, 4, or 8)");
@@ -2559,12 +3468,18 @@ extern "C" int32_t evoserve_launch(evoserve_expert_up_call* call, void* raw_stre
       return fail_up(call, "expert_up_native: cuTensorMapEncodeTiled failed for g_codes");
     }
     if (call->block_m == 16) {
-      err = launch_gather_up_pair<16, 3, 2, false>(
-          state, 4, call, w128_tmap, w64_tmap, a_tmap, ws_ptr, gemm_grid_16, limit, stream);
+      // Packed: 2 pipeline stages at 3 CTAs/SM over the caller's whole grid; raw: 3 stages at
+      // 2 CTAs/SM (`gemm_grid_16` caps the raw grid at two CTAs per SM).
+      constexpr int kStages = packed ? 2 : 3;
+      constexpr int kMinCtas = packed ? 3 : 2;
+      err = launch_gather_up_pair<16, kStages, kMinCtas, packed>(
+          state, packed ? 10 : 4, call, w128_tmap, w64_tmap, a_tmap, ws_ptr, gemm_grid_16, limit,
+          stream);
     } else {
       const unsigned up_grid_32 = static_cast<unsigned>(call->grid_blocks);
-      err = launch_gather_up_pair<32, 4, 1, false>(
-          state, 5, call, w128_tmap, w64_tmap, a_tmap, ws_ptr, up_grid_32, limit, stream);
+      err = launch_gather_up_pair<32, 4, 1, packed>(
+          state, packed ? 11 : 5, call, w128_tmap, w64_tmap, a_tmap, ws_ptr, up_grid_32, limit,
+          stream);
     }
   } else {
     return fail_up(call, "expert_up_native: mode must be 0, 1, or 2");

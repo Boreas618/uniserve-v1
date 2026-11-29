@@ -64,12 +64,16 @@ def compile(request):
 
     if kernel == "expert_up_native":
         top = request.field("top")
+        # The weight scales the launch reads: checkpoint rows, or the 512-byte
+        # `tcgen05.cp` slabs arranged at model load (`moe::up_gate_scales`).
+        packed_scales = bool(request.fields.get("packed_scales", False))
         unit = cuda.Unit(
             source=source,
             standard="c++20",
             definitions={
                 "EVOSERVE_NATIVE_EXPERT_UP": 1,
                 "EVOSERVE_TOP": top,
+                "EVOSERVE_UP_PACKED_SCALES": 1 if packed_scales else 0,
             },
         )
         cuda.native(request, [unit], libraries=["cuda"])

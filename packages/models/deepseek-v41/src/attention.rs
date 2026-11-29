@@ -20,22 +20,6 @@ use layers::ops::{Gemm, GemmArgs, InvFreq, InvFreqArgs};
 use layers::prelude::*;
 
 use crate::config::Config;
-use crate::kernels::{
-    AttendInvQuant, AttendInvQuantArgs, AttendRopeInvQuant, AttendRopeInvQuantDedup,
-    AttendRopeInvQuantDedupArgs, AttnOverlapCompressArgs, AttnOverlapSelectCandidateBlocksBlkmaxArgs,
-    AttnOverlapSelectTopkCandidatesArgs, AttnOverlapSelectTopkFullBlkmaxArgs,
-    AttnOverlapWeightsProj, AttnOverlapWeightsProjArgs, Compress, CompressArgs, DedupSelectionG4, DedupSelectionG4Args,
-    IndexScoreCandidates, IndexScoreCandidatesArgs, IndexScoreFull, IndexScoreFullArgs,
-    IndexScoreFullBlkmax, IndexScoreFullBlkmaxArgs, Place, RopeHeads, RopeHeadsArgs,
-    RopeHeadsIndex, RopeHeadsIndexArgs, Rotation, SelectCandidateBlocks,
-    SelectCandidateBlocksArgs, SelectCandidateBlocksBlkmax, SelectCandidateBlocksBlkmaxArgs,
-    SelectTopkAndBlocks, SelectTopkAndBlocksArgs, SelectTopkCandidates, SelectTopkCandidatesArgs,
-    SelectTopkFull, SelectTopkFullArgs, SelectTopkFullBlkmax, SelectTopkFullBlkmaxArgs,
-    SourceRows, SplitQKvNormCommit, SplitQKvNormCommitArgs,
-    start_compress, start_select_candidate_blocks_blkmax, start_select_topk_candidates,
-    start_select_topk_full_blkmax, start_weights_proj,
-};
-use crate::linear::BlockScaled;
 use crate::kernels::indexer::{
     IndexScoreCandidatesSharded, IndexScoreCandidatesShardedArgs, IndexScoreFullBlkmaxSharded,
     IndexScoreFullBlkmaxShardedArgs, SelectCandidateBlocksBlkmaxSharded,
@@ -43,6 +27,22 @@ use crate::kernels::indexer::{
     SelectTopkCandidatesShardedArgs, SelectTopkFullBlkmaxSharded, SelectTopkFullBlkmaxShardedArgs,
     SliceSwizzledScales, SliceSwizzledScalesArgs,
 };
+use crate::kernels::{
+    AttendInvQuant, AttendInvQuantArgs, AttendRopeInvQuant, AttendRopeInvQuantDedup,
+    AttendRopeInvQuantDedupArgs, AttnOverlapCompressArgs,
+    AttnOverlapSelectCandidateBlocksBlkmaxArgs, AttnOverlapSelectTopkCandidatesArgs,
+    AttnOverlapSelectTopkFullBlkmaxArgs, AttnOverlapWeightsProj, AttnOverlapWeightsProjArgs,
+    Compress, CompressArgs, DedupSelectionG4, DedupSelectionG4Args, IndexScoreCandidates,
+    IndexScoreCandidatesArgs, IndexScoreFull, IndexScoreFullArgs, IndexScoreFullBlkmax,
+    IndexScoreFullBlkmaxArgs, Place, RopeHeads, RopeHeadsArgs, RopeHeadsIndex, RopeHeadsIndexArgs,
+    Rotation, SelectCandidateBlocks, SelectCandidateBlocksArgs, SelectCandidateBlocksBlkmax,
+    SelectCandidateBlocksBlkmaxArgs, SelectTopkAndBlocks, SelectTopkAndBlocksArgs,
+    SelectTopkCandidates, SelectTopkCandidatesArgs, SelectTopkFull, SelectTopkFullArgs,
+    SelectTopkFullBlkmax, SelectTopkFullBlkmaxArgs, SourceRows, SplitQKvNormCommit,
+    SplitQKvNormCommitArgs, start_compress, start_select_candidate_blocks_blkmax,
+    start_select_topk_candidates, start_select_topk_full_blkmax, start_weights_proj,
+};
+use crate::linear::BlockScaled;
 
 /// The planes of the target appended context: fields of its one layer, so a page of the device
 /// arena holds every plane of a block (`model::PLANE_FIELDS`).
@@ -446,7 +446,8 @@ impl Attention {
         candidates: &mut Option<Tensor>,
     ) -> Result<Tensor> {
         let mut dedup = None;
-        let mut out = self.forward_quantized_local(
+        // The all-reduce below is not the fused HC one, so `wo_b` stores nothing into the ring.
+        let (mut out, _) = self.forward_quantized_local(
             x,
             x_codes,
             x_scales,
@@ -456,6 +457,7 @@ impl Attention {
             candidates,
             &mut dedup,
             || Ok(()),
+            false,
         )?;
         if self.wo_b.reduces() {
             call::<layers::ops::AllReduce>(layers::ops::AllReduceArgs {
@@ -471,6 +473,11 @@ impl Attention {
     /// post+reduce+norm+quant. Invokes `before_out` right before `wo_b` (after `wo_a`) so a
     /// spread started beside the forward is waited for before `wo_b` without breaking the
     /// `wo_b` -> Lamport PDL dependency edge.
+    ///
+    /// With `publish`, a small batch's `wo_b` (`rows <= 16` on Blackwell) also stores its output
+    /// into the Lamport data ring of the tensor axis ([`BlockScaled::local_quantized_publish`]);
+    /// the returned flag says whether it did, and then the caller's fused HC all-reduce must
+    /// consume it ([`crate::hyper::Streams::all_reduce_write_and_read_norm_quant`]).
     #[allow(clippy::too_many_arguments)]
     pub fn forward_quantized_local<F>(
         &self,
@@ -483,7 +490,8 @@ impl Attention {
         candidates: &mut Option<Tensor>,
         dedup: &mut Option<(usize, usize, Tensor, Tensor)>,
         before_out: F,
-    ) -> Result<Tensor>
+        publish: bool,
+    ) -> Result<(Tensor, bool)>
     where
         F: FnOnce() -> Result<()>,
     {
@@ -590,7 +598,7 @@ impl Attention {
             drop(projections);
             if sm100
                 && dim == 512
-                && tokens >= 256
+                && tokens >= 128
                 && heads == 16
                 && sel.width() == 512
                 && rotation.freq.len() == 32
@@ -673,7 +681,7 @@ impl Attention {
             };
             let prededup = match (fuse_rope_q, source, dedup.as_ref()) {
                 (true, Some(s), Some((d_ratio, d_window, meta, upack)))
-                    if tokens >= 256
+                    if tokens >= 128
                         && heads == 16
                         && list.width() == 512
                         && *d_ratio == s.ratio
@@ -702,23 +710,27 @@ impl Attention {
                     .forward_quantized_to_mxfp8(&att_codes, &att_scales, self.groups)?;
             drop((att_codes, att_scales));
             before_out()?;
-            return self
-                .wo_b
-                .local_quantized_input(&grp_codes, &grp_scales, 1, DType::Bf16);
+            if publish {
+                return self
+                    .wo_b
+                    .local_quantized_publish(Axis::Tensor, &grp_codes, &grp_scales);
+            }
+            return Ok((
+                self.wo_b
+                    .local_quantized_input(&grp_codes, &grp_scales, 1, DType::Bf16)?,
+                false,
+            ));
         }
         let grouped =
             self.wo_a
                 .forward_quantized(&att_codes, &att_scales, self.groups, DType::Bf16)?;
         drop((att_codes, att_scales));
         before_out()?;
-        self.wo_b.local(&grouped, 1, DType::Bf16)
+        Ok((self.wo_b.local(&grouped, 1, DType::Bf16)?, false))
     }
 }
 
-fn split_compress_planes(
-    planes: &mut [Tensor],
-    s: SourceRows,
-) -> (&mut Tensor, &Tensor, &Tensor) {
+fn split_compress_planes(planes: &mut [Tensor], s: SourceRows) -> (&mut Tensor, &Tensor, &Tensor) {
     // `src_plane`, `pool_kv_plane`, and `pool_sc_plane` are guaranteed pairwise distinct by
     // `Layout::new`, so split the slice safely into disjoint borrows.
     if s.src_plane > s.pool_sc_plane {
@@ -845,7 +857,7 @@ impl Indexer {
         let sharded = can_shard_path
             && self.ranks > 1
             && tokens.is_multiple_of(4 * self.ranks)
-            && tokens >= 32 * self.ranks
+            && tokens >= 8 * self.ranks
             && tokens <= 4 * requests;
         let shard_len = if sharded { tokens / self.ranks } else { tokens };
         let shard_off = if sharded { self.rank * shard_len } else { 0 };
@@ -871,9 +883,8 @@ impl Indexer {
             && x_s.width().is_multiple_of(32)
             && x_s.dtype() == DType::Bf16
             && self.weights_proj.dtype() == DType::Bf16;
-        let aux_comp = comp_proj.filter(|(c, p)| {
-            can_fast_wproj && can_aux_compress(sm100, c, p, batch, rotation)
-        });
+        let aux_comp = comp_proj
+            .filter(|(c, p)| can_fast_wproj && can_aux_compress(sm100, c, p, batch, rotation));
         if let Some((compressor, projections)) = comp_proj
             && aux_comp.is_none()
         {
@@ -885,7 +896,7 @@ impl Indexer {
         // RopeHeadsIndex` (0 concurrent TMEM). The started launches hold `weights` and the planes
         // they write until they are waited for, after `RopeHeadsIndex`.
         let mut weights = Tensor::temporary(&[shard_len, self.heads], DType::Bf16);
-        let window1_on_aux = aux_comp.is_some() || (can_fast_wproj && shard_len > 16);
+        let window1_on_aux = aux_comp.is_some() || (can_fast_wproj && shard_len >= 8);
         let mut compress_planes = aux_comp
             .filter(|_| window1_on_aux)
             .map(|_| batch.planes.borrow_mut());
