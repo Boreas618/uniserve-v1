@@ -208,12 +208,12 @@ impl Directory {
 
     /// This node's report of what it holds of each deployment (`holdings`): recorded in this
     /// server's own directory, and sent to the leader's server when this node is not the
-    /// leader's, over a connection that proves the deployment's peer secret (`secrets`); a
+    /// leader's, over a connection that proves each deployment's peer secret (`secret_of`); a
     /// deployment whose secret no head stated yet is reported once one does.
     pub(crate) fn report(
         &mut self,
         holdings: Vec<(String, Vec<Holding>)>,
-        secrets: &crate::server::Secrets,
+        mut secret_of: impl FnMut(&str) -> Option<storage::protocol::PeerSecret>,
     ) {
         if let Some(leader) = &self.leader {
             let reports = holdings
@@ -223,7 +223,7 @@ impl Directory {
                         deployment: deployment.clone(),
                         node: self.node.clone(),
                         tiers: tiers.clone(),
-                        secret: secrets.get(deployment)?,
+                        secret: secret_of(deployment)?,
                     })
                 })
                 .collect();
@@ -371,11 +371,9 @@ mod tests {
             vec![holding(Medium::Host, &[1, 2])],
         );
         directory.record("d", "a".into(), Some(7), vec![holding(Medium::Host, &[9])]);
-        let secrets =
-            crate::server::Secrets::of(vec![("d".into(), storage::protocol::PeerSecret([1; 32]))]);
         directory.report(
             vec![("d".into(), vec![holding(Medium::Device, &[1])])],
-            &secrets,
+            |deployment| (deployment == "d").then_some(storage::protocol::PeerSecret([1; 32])),
         );
         let chain = vec![key(1), key(2)];
         let hit = |directory: &Directory| {
