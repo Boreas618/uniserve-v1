@@ -33,8 +33,8 @@ pub(crate) mod processor;
 mod profile;
 
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use evoserve::context::Context;
 use evoserve::mesh::{DeviceMesh, Split};
@@ -54,6 +54,7 @@ use tensor::{DType, Tensor};
 use crate::memory::context::{self, ContextLayout, StateField};
 use crate::memory::pool::Blocks;
 use crate::memory::pool::View;
+use crate::modules::kernels::StageCache;
 use crate::runner::model::Sampling;
 pub(crate) use host::element;
 use host::{Files, Overwritten, Paged, Replaced, ShapeHost, TensorHost};
@@ -300,19 +301,44 @@ pub(crate) fn loader<'a>(
     Ok(WeightLoader::new(checkpoint, weights, None))
 }
 
-/// The checkpoint at `root` as a model package reads it, by the root file it is classified by
-/// (`proto::checkpoint::RootFile::of`, the rule the leader classified the launch by): the shard
-/// set of a transformers checkpoint, or the pipeline a diffusers modular pipeline's
-/// `modular_model_index.json` declares, each of its components from its own directory with its
-/// own shards (`nn::PipelineIndex::open`): under `root`, or under `base`, the snapshot of the base
-/// release an export continues (`proto::config::ModelConfig::base`), for a component the export
-/// omits. A pipeline holds no shard set at its root.
-///
-/// # Errors
-///
-/// A directory that states neither, a pipeline component neither holds, or shards that do not
-/// parse.
-pub(crate) fn open_checkpoint(root: &Path, base: Option<&Path>) -> nn::Result<nn::Checkpoint> {
+/// Maximum number of open checkpoints kept in [`CHECKPOINT_CACHE`] to bound open file descriptors.
+const MAX_CACHED_CHECKPOINTS: usize = 8;
+
+/// Maximum number of probed model layouts kept in [`SHAPE_CACHE`] across generations.
+const MAX_CACHED_SHAPES: usize = 64;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CheckpointCacheKey {
+    root: PathBuf,
+    base: Option<PathBuf>,
+    root_files: [Option<nn::FileIdentity>; 4],
+}
+
+impl CheckpointCacheKey {
+    fn of(root: &Path, base: Option<&Path>) -> Self {
+        let canonical =
+            |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let root_path = canonical(root);
+        let root_files = [
+            nn::FileIdentity::of(&root_path.join("config.json")).ok(),
+            nn::FileIdentity::of(&root_path.join("modular_model_index.json")).ok(),
+            nn::FileIdentity::of(&root_path.join("model.safetensors.index.json")).ok(),
+            nn::FileIdentity::of(&root_path.join("model.safetensors")).ok(),
+        ];
+        Self {
+            root: root_path,
+            base: base.map(canonical),
+            root_files,
+        }
+    }
+}
+
+fn checkpoint_cache() -> &'static StageCache<CheckpointCacheKey, nn::Checkpoint> {
+    static CACHE: OnceLock<StageCache<CheckpointCacheKey, nn::Checkpoint>> = OnceLock::new();
+    CACHE.get_or_init(StageCache::new)
+}
+
+fn open_checkpoint_uncached(root: &Path, base: Option<&Path>) -> nn::Result<nn::Checkpoint> {
     match RootFile::of(root).map_err(unstated)? {
         RootFile::Config => nn::Checkpoint::open(root),
         RootFile::ModularIndex => {
@@ -321,6 +347,74 @@ pub(crate) fn open_checkpoint(root: &Path, base: Option<&Path>) -> nn::Result<nn
             nn::PipelineIndex::read(&source, RootFile::ModularIndex)?.open(&source, base.as_ref())
         }
     }
+}
+
+/// The checkpoint at `root` as a model package reads it, by the root file it is classified by
+/// (`proto::checkpoint::RootFile::of`, the rule the leader classified the launch by): the shard
+/// set of a transformers checkpoint, or the pipeline a diffusers modular pipeline's
+/// `modular_model_index.json` declares, each of its components from its own directory with its
+/// own shards (`nn::PipelineIndex::open`): under `root`, or under `base`, the snapshot of the base
+/// release an export continues (`proto::config::ModelConfig::base`), for a component the export
+/// omits. A pipeline holds no shard set at its root.
+///
+/// Shares open immutable shard handles and parsed headers across concurrent rank and profile loads
+/// via a process-local single-flight cache, validating shard file identities so modified files are
+/// never served stale.
+///
+/// # Errors
+///
+/// A directory that states neither, a pipeline component neither holds, or shards that do not
+/// parse.
+pub(crate) fn open_checkpoint(root: &Path, base: Option<&Path>) -> nn::Result<nn::Checkpoint> {
+    let cache = checkpoint_cache();
+    let key = CheckpointCacheKey::of(root, base);
+    if cache.len() >= MAX_CACHED_CHECKPOINTS {
+        cache.clear_ready();
+    }
+    let mut own_error: Option<nn::Error> = None;
+    let resolve = |cache: &StageCache<CheckpointCacheKey, nn::Checkpoint>,
+                   key: CheckpointCacheKey,
+                   own_error: &mut Option<nn::Error>| {
+        cache.resolve_one(key, || match open_checkpoint_uncached(root, base) {
+            Ok(checkpoint) => Ok(checkpoint),
+            Err(error) => {
+                let message = error.to_string();
+                *own_error = Some(error);
+                Err(anyhow::anyhow!("{message}"))
+            }
+        })
+    };
+
+    let cached = match resolve(cache, key.clone(), &mut own_error) {
+        Ok(checkpoint) => checkpoint,
+        Err(error) => {
+            return Err(own_error.unwrap_or_else(|| nn::Error::Checkpoint {
+                path: root.to_path_buf(),
+                problem: format!("{error:#}"),
+            }));
+        }
+    };
+    if cached.is_current()
+        && let Some(fresh) = cached.fresh()
+    {
+        return Ok(fresh);
+    }
+    // A shard changed on disk without altering the root/index files: evict and reopen cleanly.
+    cache.evict(std::slice::from_ref(&key));
+    own_error = None;
+    let reopened = match resolve(cache, key, &mut own_error) {
+        Ok(checkpoint) => checkpoint,
+        Err(error) => {
+            return Err(own_error.unwrap_or_else(|| nn::Error::Checkpoint {
+                path: root.to_path_buf(),
+                problem: format!("{error:#}"),
+            }));
+        }
+    };
+    reopened.fresh().ok_or_else(|| nn::Error::Checkpoint {
+        path: root.to_path_buf(),
+        problem: "cached checkpoint cannot produce an unadapted view".to_owned(),
+    })
 }
 
 /// The architecture the checkpoint at `checkpoint` states, read from the root file it is
@@ -428,36 +522,54 @@ type Placement<'a> = (
     &'a ExpertOrder,
 );
 
-/// The model the deployment's `module` or the built-in packages' module `builtins` registers
-/// for `architecture`, opened over `checkpoint` at the rank's place `mesh` and read through
-/// `loader` in `load_format`; `bracketed` names the module functions the generation's probes
-/// attach to, `drafts` states how many speculative draft tokens the deployment proposes per
-/// step (`0` without speculation) and `acceptance_rates` the conditional rate its verifications
-/// accept each draft depth at under synthetic rejection sampling (none under the standard
-/// method), which the model reads when it opens, on the meta device and on the rank alike
-/// (`Checkpoint::drafts`, `Checkpoint::acceptance`). Both modules are the ones of one
-/// generation's configuration (`proto::config::EngineConfig::builtins` and `package`).
-///
-/// # Errors
-///
-/// No model registered for the architecture, a module whose `main` or the model's `open` fails,
-/// or a forward that lays out no context of every layer's keys and values.
-pub(crate) fn load_with_format(
-    (builtins, module): (&Module, Option<&Module>),
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ShapeCacheKey {
+    builtins: [u8; 32],
+    module: Option<[u8; 32]>,
+    checkpoint: [u8; 32],
+    architecture: String,
+    placement: Vec<u8>,
+    unread: Vec<String>,
+    order: ExpertOrder,
+    load_format: String,
+    drafts: u32,
+    acceptance_bits: Vec<u32>,
+}
+
+#[derive(Clone)]
+struct ProbedShapes {
+    width: usize,
+    dtype: DType,
+    vocabulary: usize,
+    backings: Vec<ContextLayout>,
+    history: Option<TokenHistory>,
+    routed: Option<ExpertShape>,
+    routed_blocks: BTreeMap<String, u32>,
+    model_from_deployment: bool,
+}
+
+fn shape_cache() -> &'static StageCache<ShapeCacheKey, ProbedShapes> {
+    static CACHE: OnceLock<StageCache<ShapeCacheKey, ProbedShapes>> = OnceLock::new();
+    CACHE.get_or_init(StageCache::new)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "probing shapes passes the exact model, placement, and speculation inputs of load_with_format"
+)]
+fn probe_shapes(
+    builtins: &Module,
+    module: Option<&Module>,
     architecture: &str,
-    (checkpoint, mesh, (blocks, unread), order): Placement<'_>,
-    loader: &WeightLoader<'_>,
-    bracketed: &[String],
+    checkpoint: &Arc<nn::Checkpoint>,
+    mesh: DeviceMesh,
+    blocks: &BTreeMap<String, DeviceMesh>,
+    unread: &[String],
+    order: &ExpertOrder,
     load_format: &str,
-    (drafts, acceptance_rates): (u32, &[f32]),
-) -> nn::Result<Arc<crate::package::PackageModel>> {
-    if !serves_architecture(builtins, module, architecture)? {
-        return Err(refused(format!(
-            "no model is registered for {architecture}"
-        )));
-    }
-    // The shapes are read over the checkpoint the caller opened, composed with the base it
-    // continues where it is an export of one.
+    drafts: u32,
+    acceptance_rates: &[f32],
+) -> nn::Result<ProbedShapes> {
     let opened = Arc::clone(checkpoint);
     let shape_host = ShapeHost::new(Arc::clone(&opened))
         .with_format(load_format)
@@ -523,6 +635,95 @@ pub(crate) fn load_with_format(
             "{stray} is not a routed expert layer of {architecture}"
         )));
     }
+
+    Ok(ProbedShapes {
+        width,
+        dtype,
+        vocabulary,
+        backings,
+        history,
+        routed,
+        routed_blocks,
+        model_from_deployment,
+    })
+}
+
+/// The model the deployment's `module` or the built-in packages' module `builtins` registers
+/// for `architecture`, opened over `checkpoint` at the rank's place `mesh` and read through
+/// `loader` in `load_format`; `bracketed` names the module functions the generation's probes
+/// attach to, `drafts` states how many speculative draft tokens the deployment proposes per
+/// step (`0` without speculation) and `acceptance_rates` the conditional rate its verifications
+/// accept each draft depth at under synthetic rejection sampling (none under the standard
+/// method), which the model reads when it opens, on the meta device and on the rank alike
+/// (`Checkpoint::drafts`, `Checkpoint::acceptance`). Both modules are the ones of one
+/// generation's configuration (`proto::config::EngineConfig::builtins` and `package`).
+///
+/// # Errors
+///
+/// No model registered for the architecture, a module whose `main` or the model's `open` fails,
+/// or a forward that lays out no context of every layer's keys and values.
+pub(crate) fn load_with_format(
+    (builtins, module): (&Module, Option<&Module>),
+    architecture: &str,
+    (checkpoint, mesh, (blocks, unread), order): Placement<'_>,
+    loader: &WeightLoader<'_>,
+    bracketed: &[String],
+    load_format: &str,
+    (drafts, acceptance_rates): (u32, &[f32]),
+) -> nn::Result<Arc<crate::package::PackageModel>> {
+    if !serves_architecture(builtins, module, architecture)? {
+        return Err(refused(format!(
+            "no model is registered for {architecture}"
+        )));
+    }
+    let placed_in_blocks = !blocks.is_empty();
+    let placement = service::msgpack::encode(&(mesh, blocks))
+        .map_err(|error| refused(format!("encoding placement key: {error}")))?;
+    let shape_key = ShapeCacheKey {
+        builtins: builtins.bytes_digest(),
+        module: module.map(Module::bytes_digest),
+        checkpoint: checkpoint.fingerprint(),
+        architecture: architecture.to_owned(),
+        placement,
+        unread: unread.to_vec(),
+        order: order.clone(),
+        load_format: load_format.to_owned(),
+        drafts,
+        acceptance_bits: acceptance_rates.iter().copied().map(f32::to_bits).collect(),
+    };
+    let cache = shape_cache();
+    if cache.len() >= MAX_CACHED_SHAPES {
+        cache.clear_ready();
+    }
+    let probed = cache
+        .resolve_one(shape_key, || {
+            probe_shapes(
+                builtins,
+                module,
+                architecture,
+                checkpoint,
+                mesh,
+                blocks,
+                unread,
+                order,
+                load_format,
+                drafts,
+                acceptance_rates,
+            )
+            .map_err(|error| anyhow::anyhow!("{error}"))
+        })
+        .map_err(|error| refused(format!("{error:#}")))?;
+
+    let ProbedShapes {
+        width,
+        dtype,
+        vocabulary,
+        backings,
+        history,
+        routed,
+        routed_blocks,
+        model_from_deployment,
+    } = probed.as_ref().clone();
 
     // A model of the deployment module serves in its probed copy when probes attach to its
     // functions; a deployment module that only overrides kernels still loads so cross-instance
@@ -2029,5 +2230,39 @@ mod tests {
         assert_eq!(multi[0].decl.window, 0);
         assert_eq!(multi[1].decl.window, 64);
         assert!(multi[2].is_content() && multi[3].is_content());
+    }
+
+    #[test]
+    fn open_checkpoint_caches_immutable_shards_and_reopens_on_disk_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_shard = |bytes: &[u8]| {
+            let mut tensors = std::collections::HashMap::new();
+            tensors.insert(
+                "w".to_owned(),
+                safetensors::tensor::TensorView::new(
+                    safetensors::Dtype::U8,
+                    vec![bytes.len()],
+                    bytes,
+                )
+                .unwrap(),
+            );
+            safetensors::serialize_to_file(&tensors, None, &dir.path().join("model.safetensors"))
+                .unwrap();
+        };
+        std::fs::write(dir.path().join("config.json"), r#"{"architectures":["M"]}"#).unwrap();
+        write_shard(&[1, 2, 3, 4]);
+
+        let first = open_checkpoint(dir.path(), None).unwrap();
+        let second = open_checkpoint(dir.path(), None).unwrap();
+        assert_eq!(first.fingerprint(), second.fingerprint());
+        assert_eq!(first.read("w").unwrap(), vec![1, 2, 3, 4]);
+        // Independent read tracking across cached views.
+        assert!(second.reading().0.is_empty());
+
+        // Replacing the shard invalidates the cache and reads the new bytes.
+        write_shard(&[9, 8, 7, 6, 5, 4]);
+        let third = open_checkpoint(dir.path(), None).unwrap();
+        assert_ne!(third.fingerprint(), first.fingerprint());
+        assert_eq!(third.read("w").unwrap(), vec![9, 8, 7, 6, 5, 4]);
     }
 }

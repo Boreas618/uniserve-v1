@@ -30,14 +30,18 @@ use crate::runner::step::{StepConfig, StepRunner};
 use crate::worker::Worker;
 
 /// How the weight binding loads this rank's model again: the rank's model runner, pointed at the
-/// target.
+/// target, along with its routed expert layers captured when the model opened.
 pub(crate) struct RankModel {
     model_runner: ModelRunner,
+    expert_layers: BTreeMap<String, u32>,
 }
 
 impl RankModel {
-    pub(crate) fn new(model_runner: ModelRunner) -> Self {
-        Self { model_runner }
+    pub(crate) fn new(model_runner: ModelRunner, expert_layers: BTreeMap<String, u32>) -> Self {
+        Self {
+            model_runner,
+            expert_layers,
+        }
     }
 }
 
@@ -70,7 +74,7 @@ impl crate::process::binding::ModelLoad for RankModel {
     }
 
     fn expert_layers(&self) -> BTreeMap<String, u32> {
-        self.model_runner.expert_layers()
+        self.expert_layers.clone()
     }
 }
 
@@ -387,7 +391,7 @@ impl LoadedRank {
             return Ok(None);
         };
         let device = self.device()?;
-        let (cache, min_cache_units) = match &self.loaded {
+        let (cache, min_cache_units, expert_layers) = match &self.loaded {
             Loaded::Text(text) => {
                 let min_units = {
                     let cache = service::lock(&text.cache);
@@ -396,7 +400,11 @@ impl LoadedRank {
                     super::memory::fewest_units(layout, unit)
                         .saturating_add(u32::try_from(state).unwrap_or(u32::MAX))
                 };
-                (Some(Arc::clone(&text.cache)), min_units)
+                (
+                    Some(Arc::clone(&text.cache)),
+                    min_units,
+                    text.model.expert_layers(),
+                )
             }
         };
 
@@ -419,7 +427,7 @@ impl LoadedRank {
             // rest once the ranks are bound, and states the room of every graph then
             // (`WeightBinding::instantiate_graphs`).
             update_reserve: worker.update_bytes(crate::worker::Recaptured::Every, Vec::new())?,
-            model: Arc::new(RankModel::new(self.model_runner.clone())),
+            model: Arc::new(RankModel::new(self.model_runner.clone(), expert_layers)),
             serving: self.weights.clone(),
             encodes: self.encodes(),
         }))

@@ -266,6 +266,22 @@ impl CheckpointFile {
     pub fn metadata(&self) -> &BTreeMap<String, String> {
         &self.metadata
     }
+
+    /// Duplicates this open shard handle for an independent mutable copy (such as attaching an
+    /// adapter onto a shared checkpoint).
+    pub(crate) fn try_clone(&self) -> Result<Self> {
+        let file = self.file.try_clone().map_err(|source| Error::Io {
+            path: self.path.clone(),
+            source,
+        })?;
+        Ok(Self {
+            path: self.path.clone(),
+            identity: self.identity.clone(),
+            header: self.header,
+            metadata: self.metadata.clone(),
+            file,
+        })
+    }
 }
 
 /// Where one tensor lives: which shard, which element type and extents, and which bytes.
@@ -390,62 +406,91 @@ impl Shards {
     }
 
     /// Open the shard set `paths`, files of the directory `source`.
+    ///
+    /// Opens, stats, and parses each shard's safetensors header concurrently via
+    /// [`service::fork_join`] so multi-shard checkpoints on network filesystems avoid serial open
+    /// and metadata latency, then merges tensor indices in deterministic shard order.
     pub(crate) fn from_shards(source: &Source, paths: Vec<PathBuf>) -> Result<Self> {
-        let mut files = Vec::with_capacity(paths.len());
-        let mut locations = BTreeMap::new();
-        for path in paths {
-            let file_index = files.len();
-            let file = File::open(&path).map_err(|source| Error::Io {
-                path: path.clone(),
-                source,
-            })?;
-            // The format's crate checks the header against the whole file's length, so it parses
-            // a mapping of the file; the parse touches the header's pages alone, and the mapping
-            // ends with it. A checkpoint is not rewritten while it is open (`Mapping::file`).
-            let map = Mapping::file(&file).map_err(|source| Error::Io {
-                path: path.clone(),
-                source,
-            })?;
-            let identity = source.identity(&path)?;
-            let (length, stated) =
-                SafeTensors::read_metadata(&map).map_err(|problem| Error::Checkpoint {
+        let indexed: Vec<(usize, PathBuf)> = paths.into_iter().enumerate().collect();
+        let opened: Vec<Result<(CheckpointFile, Vec<TensorLocation>)>> =
+            service::fork_join(&indexed, |(file_index, path)| {
+                let file = File::open(path).map_err(|source| Error::Io {
                     path: path.clone(),
-                    problem: format!("the safetensors header does not parse: {problem}"),
+                    source,
                 })?;
+                // The format's crate checks the header against the whole file's length, so it
+                // parses a mapping of the file; the parse touches the header's pages alone, and
+                // the mapping ends with it. A checkpoint is not rewritten while it is open
+                // (`Mapping::file`).
+                let map = Mapping::file(&file).map_err(|source| Error::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+                let identity = source.identity(path)?;
+                let (length, stated) =
+                    SafeTensors::read_metadata(&map).map_err(|problem| Error::Checkpoint {
+                        path: path.clone(),
+                        problem: format!("the safetensors header does not parse: {problem}"),
+                    })?;
 
-            let header = HEADER_PREFIX + length as u64;
-            let payload = map.len() as u64 - header;
-            drop(map);
+                let header = HEADER_PREFIX + length as u64;
+                let payload = map.len() as u64 - header;
+                drop(map);
 
-            let metadata = stated
-                .metadata()
-                .as_ref()
-                .map(|block| block.clone().into_iter().collect())
-                .unwrap_or_default();
-            for location in header_tensors(&path, &stated, file_index, payload)? {
+                let metadata = stated
+                    .metadata()
+                    .as_ref()
+                    .map(|block| block.clone().into_iter().collect())
+                    .unwrap_or_default();
+                let tensor_locations = header_tensors(path, &stated, *file_index, payload)?;
+                Ok((
+                    CheckpointFile {
+                        path: path.clone(),
+                        identity,
+                        header,
+                        metadata,
+                        file,
+                    },
+                    tensor_locations,
+                ))
+            });
+
+        let mut files = Vec::with_capacity(opened.len());
+        let mut locations = BTreeMap::new();
+        for shard in opened {
+            let (file, shard_locations) = shard?;
+            for location in shard_locations {
                 if locations
                     .insert(location.tensor.clone(), location)
                     .is_some()
                 {
                     return Err(Error::Checkpoint {
-                        path: path.clone(),
+                        path: file.path,
                         problem: "two shards hold a tensor of the same name".to_owned(),
                     });
                 }
             }
-            files.push(CheckpointFile {
-                path,
-                identity,
-                header,
-                metadata,
-                file,
-            });
+            files.push(file);
         }
 
         Ok(Self {
             source: source.clone(),
             files,
             tensors: locations,
+        })
+    }
+
+    /// Duplicates every open shard handle to obtain a uniquely owned [`Shards`].
+    pub(crate) fn try_clone(&self) -> Result<Self> {
+        let files = self
+            .files
+            .iter()
+            .map(CheckpointFile::try_clone)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            source: self.source.clone(),
+            files,
+            tensors: self.tensors.clone(),
         })
     }
 
