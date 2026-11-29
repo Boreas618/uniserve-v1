@@ -41,6 +41,8 @@ impl Contexts {
             assert(self.snap_inv()) by {
                 reveal(Contexts::snap_inv);
             };
+            lemma_id_index_frame(*old(self), *self);
+            lemma_held_inv_same_reqs(*old(self), *self);
         }
     }
 }
@@ -72,6 +74,8 @@ impl Contexts {
             assert(self.snap_inv()) by {
                 reveal(Contexts::snap_inv);
             };
+            lemma_id_index_frame(*old(self), *self);
+            lemma_held_inv_same_reqs(*old(self), *self);
         }
         out
     }
@@ -240,6 +244,35 @@ impl Contexts {
             Some(map) => map.iter().map(|(k, v)| (*k, v)).collect(),
             None => Vec::new(),
         }
+    }
+
+    /// Number of running-request table cells in `group` holding the shared block under `digest`
+    /// (O(1) lookup against the verified holder index).
+    pub fn holder_count(&self, group: usize, digest: &crate::key::Key) -> usize {
+        let Some(map) = self.held.get(group) else {
+            return 0;
+        };
+        match map.get(digest) {
+            None => 0,
+            Some(&cnt) if cnt < usize::MAX => cnt,
+            // Saturated counter (unreachable in practice): fall back to counting cells directly.
+            Some(_) => self
+                .reqs
+                .iter()
+                .filter(|req| req.state == RequestState::Running && req.group == group)
+                .flat_map(|req| req.tab.iter().flatten())
+                .filter(|cell| matches!(cell, Cell::Shared(k) if k == digest))
+                .count(),
+        }
+    }
+
+    /// Number of named (`id.is_some()`) shared blocks of context `ctx` in `group` with zero
+    /// running-request holders (O(1) lookup).
+    pub fn unheld_named_count(&self, group: usize, ctx: usize) -> usize {
+        self.unheld_named
+            .get(group)
+            .and_then(|map| map.get(&ctx).copied())
+            .unwrap_or(0)
     }
 
     /// The blocks the host tier holds, by digest.
@@ -474,6 +507,73 @@ impl Contexts {
                             return Err(format!("request {r} context {c} lost position {i} (C2)"));
                         }
                     }
+                }
+            }
+        }
+
+        // Cross-check the O(1) reverse block-id, holder-count, and unheld-named indices against
+        // the authoritative tables.
+        if self.by_id.len() != ids.len() {
+            return Err(format!(
+                "by_id index len {} != named shared blocks {}",
+                self.by_id.len(),
+                ids.len()
+            ));
+        }
+        for (g, map) in self.shared.iter().enumerate() {
+            for (digest, entry) in map.iter() {
+                if let Some(id) = entry.id
+                    && self.by_id.get(&id) != Some(&(g, *digest))
+                {
+                    return Err(format!("by_id mismatch for block {id} in group {g}"));
+                }
+            }
+        }
+        let mut expected_held: Vec<std::collections::HashMap<crate::key::Key, usize>> =
+            vec![std::collections::HashMap::new(); self.shared.len()];
+        for req in &self.reqs {
+            if req.state != RequestState::Running {
+                continue;
+            }
+            for row in &req.tab {
+                for cell in row {
+                    if let Cell::Shared(d) = cell {
+                        *expected_held[req.group].entry(*d).or_default() += 1;
+                    }
+                }
+            }
+        }
+        for (g, expected) in expected_held.iter().enumerate() {
+            if self.held[g].len() != expected.len() {
+                return Err(format!(
+                    "group {g} held len {} != expected {}",
+                    self.held[g].len(),
+                    expected.len()
+                ));
+            }
+            for (d, &cnt) in expected {
+                if self.held[g].get(d).copied() != Some(cnt) {
+                    return Err(format!("group {g} holder count mismatch for {d:?}"));
+                }
+            }
+            let mut expected_unheld: std::collections::HashMap<usize, usize> =
+                std::collections::HashMap::new();
+            for (d, entry) in self.shared[g].iter() {
+                if entry.id.is_some() && !expected.contains_key(d) {
+                    *expected_unheld.entry(entry.ctx).or_default() += 1;
+                }
+            }
+            for (ctx, &cnt) in &expected_unheld {
+                if self.unheld_named_count(g, *ctx) != cnt {
+                    return Err(format!(
+                        "group {g} ctx {ctx} unheld_named {} != expected {cnt}",
+                        self.unheld_named_count(g, *ctx)
+                    ));
+                }
+            }
+            for (ctx, &cnt) in self.unheld_named[g].iter() {
+                if cnt != expected_unheld.get(ctx).copied().unwrap_or(0) {
+                    return Err(format!("group {g} ctx {ctx} extra unheld_named {cnt}"));
                 }
             }
         }

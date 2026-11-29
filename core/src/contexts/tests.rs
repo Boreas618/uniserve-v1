@@ -1496,3 +1496,157 @@ fn a_continuation_clones_the_tail_its_predecessor_kept() {
     step(&mut hybrid, h, 6, vec![7]);
     assert!(refused(&take(&mut hybrid, Input::KeepTail { request: h })));
 }
+
+/// Reclaiming unheld blocks and learning new block identities with a full 128K prefix cache and
+/// 64 running requests stays bounded per operation instead of scanning every shared block and
+/// every running request's table.
+#[test]
+#[expect(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "times full-cache learn and reclaim to catch O(N^2) regressions"
+)]
+fn reclaim_and_learned_stay_fast_at_full_prefix_cache_scale() {
+    let block_size = 64usize;
+    let max_len = 131_072usize;
+    let decls = vec![
+        ContextDecl::new("rows", Kind::Append, 0, false),
+        ContextDecl::new("drafter", Kind::Append, 0, false),
+    ];
+    let mut m = Contexts::new(block_size, max_len, 16_384, 2, decls, 1);
+
+    // Helper calling the machine directly without running the O(R * L) `check()` invariant scan
+    // after each of the 20,000+ setup transitions (we check once before and after the timed pass).
+    let take_raw = |m: &mut Contexts, input: Input| -> Vec<Output> {
+        m.take(input);
+        let mut out = Vec::new();
+        while let Some(o) = m.next() {
+            out.push(o);
+        }
+        out
+    };
+
+    // Populate a shared 124,928-token prefix (1,952 full blocks x 2 contexts = 3,904 shared
+    // blocks) by committing one prompt in 16,384-token chunks and learning its block identities.
+    let shared_blocks = 1_952usize;
+    let shared_len = shared_blocks * block_size;
+    let mut prefix: Vec<Token> = (1..=(shared_len as Token)).collect();
+    prefix.push(999_999);
+    let seed = add(&mut m, 0, prefix.clone());
+    admit_request(&mut m, seed);
+    let mut next_block_id = 1usize;
+    let mut first_held_block_id = None;
+    let mut remaining = shared_len;
+    while remaining > 0 {
+        let chunk = remaining.min(16_384);
+        let landed = step(&mut m, seed, chunk, Vec::new());
+        remaining -= chunk;
+        for (_, _, key) in landed.published {
+            let id = next_block_id;
+            next_block_id += 1;
+            first_held_block_id.get_or_insert(id);
+            let out = take_raw(
+                &mut m,
+                Input::Learned {
+                    group: 0,
+                    block: id,
+                    key,
+                },
+            );
+            assert!(matches!(out.as_slice(), [Output::Learned { .. }]));
+        }
+    }
+    take_raw(&mut m, Input::Discard { request: seed });
+
+    // Admit 64 running requests that each hold all 3,904 shared prefix cells (64 x 3,904 =
+    // ~250k held cells).
+    for r in 0..64usize {
+        let mut prompt = prefix.clone();
+        prompt[shared_len] = 1_000_000 + r as Token;
+        let out = take_raw(
+            &mut m,
+            Input::AddRequest {
+                home: 0,
+                prompt,
+                inputs: Vec::new(),
+                salt: Vec::new(),
+                skip_reading_prefix_cache: false,
+                no_write: false,
+            },
+        );
+        let slot = match out.as_slice() {
+            [Output::Added { request }] => *request,
+            other => panic!("expected Added, got {other:?}"),
+        };
+        let out = take_raw(&mut m, Input::Admit { request: slot });
+        match out.as_slice() {
+            [Output::Admitted { prefix, mapped, .. }] => {
+                assert_eq!(*prefix, shared_len);
+                assert_eq!(mapped.len(), shared_blocks * 2);
+            }
+            other => panic!("expected Admitted, got {other:?}"),
+        }
+    }
+
+    // Add 16,918 additional named unheld blocks (total 20,822 shared blocks, matching a full
+    // 128K prefix-cache footprint) and measure Learned + Reclaim latency.
+    let extra_unheld = 16_918usize;
+    let mut unheld_ids = Vec::with_capacity(extra_unheld);
+    let t_learn = std::time::Instant::now();
+    for i in 0..extra_unheld {
+        let id = next_block_id;
+        next_block_id += 1;
+        let mut digest = [0u8; 32];
+        digest[..8].copy_from_slice(&(id as u64).to_le_bytes());
+        digest[8] = 0xAB;
+        let key = BlockKey::stated(1, i % 2, KeyForm::Prefix, Key(digest));
+        let out = take_raw(
+            &mut m,
+            Input::Learned {
+                group: 0,
+                block: id,
+                key,
+            },
+        );
+        assert!(matches!(out.as_slice(), [Output::Learned { .. }]));
+        unheld_ids.push(id);
+    }
+    let learn_elapsed = t_learn.elapsed();
+
+    assert_eq!(m.unheld_named_count(0, 0), extra_unheld / 2);
+    assert_eq!(m.unheld_named_count(0, 1), extra_unheld / 2);
+
+    // A held block must still be refused.
+    assert!(refused(&take_raw(
+        &mut m,
+        Input::Reclaim {
+            block: first_held_block_id.unwrap(),
+        },
+    )));
+
+    // Reclaim 644 unheld blocks (one shortage wave at 128K scale).
+    let reclaim_count = 644usize;
+    let t_reclaim = std::time::Instant::now();
+    for &id in &unheld_ids[..reclaim_count] {
+        let out = take_raw(&mut m, Input::Reclaim { block: id });
+        assert!(matches!(out.as_slice(), [Output::Reclaimed { block, .. }] if *block == id));
+    }
+    let reclaim_elapsed = t_reclaim.elapsed();
+    assert_eq!(
+        m.unheld_named_count(0, 0) + m.unheld_named_count(0, 1),
+        extra_unheld - reclaim_count
+    );
+    m.check().unwrap();
+
+    // O(1) reclaims and learns stay well under the prior O(K * (P + R * C * L)) quadratic cost.
+    let reclaim_limit = if cfg!(debug_assertions) { 500 } else { 50 };
+    let learn_limit = if cfg!(debug_assertions) { 2_000 } else { 200 };
+    assert!(
+        reclaim_elapsed < std::time::Duration::from_millis(reclaim_limit),
+        "reclaiming {reclaim_count} unheld blocks took {reclaim_elapsed:?}"
+    );
+    assert!(
+        learn_elapsed < std::time::Duration::from_millis(learn_limit),
+        "learning {extra_unheld} blocks took {learn_elapsed:?}"
+    );
+}

@@ -1029,8 +1029,94 @@ impl Contexts {
         &&& self.retained_inv()
     }
 
+    /// Reverse index invariant: `by_id` maps each named shared block's buffer-pool identity to
+    /// its unique `(group, digest)` entry in `shared`.
+    #[verifier::opaque]
+    pub open(crate) spec fn id_index_inv(&self) -> bool {
+        &&& self.by_id.wf()
+        &&& forall|id: usize| #[trigger] self.by_id.map_view().contains_key(id) ==> {
+            let pair = self.by_id.map_view()[id];
+            let g = pair.0 as int;
+            let d = pair.1;
+            &&& 0 <= g < self.shared@.len()
+            &&& self.has(g, d)
+            &&& self.entry(g, d).id == Some(id)
+        }
+        &&& forall|g: int, d: Key| #[trigger] self.has(g, d) && self.entry(g, d).id.is_some() ==> {
+            let id = self.entry(g, d).id.unwrap();
+            &&& self.by_id.map_view().contains_key(id)
+            &&& self.by_id.map_view()[id] == (g as usize, d)
+        }
+    }
+
+    /// Whether cell `(r, c, k)` of a running request in group `g` holds shared block `d`.
+    pub open(crate) spec fn cell_holds_shared(&self, g: int, d: Key, r: int, c: int, k: int) -> bool {
+        &&& 0 <= r < self.reqs@.len()
+        &&& self.reqs@[r].state == RequestState::Running
+        &&& self.reqs@[r].group as int == g
+        &&& 0 <= c < self.decls@.len()
+        &&& 0 <= k < self.num_indices as int
+        &&& self.reqs@[r].tab@[c]@[k] == Cell::Shared(d)
+    }
+
+    /// Per-group holder refcount invariant tying `held` (exec counts) to `holders` (ghost sets).
+    pub open(crate) spec fn group_held_ok(
+        held: DenseMap<Key, usize>,
+        holders: Map<Key, Set<(int, int, int)>>,
+    ) -> bool {
+        &&& held.wf()
+        &&& forall|d: Key| #[trigger] holders.dom().contains(d) ==> {
+            let s = holders[d];
+            &&& s.finite()
+            &&& held.map_view().contains_key(d)
+            &&& {
+                let cnt = held.map_view()[d];
+                &&& cnt >= 1
+                &&& (cnt < usize::MAX ==> s.len() > 0 && cnt as nat == s.len())
+            }
+        }
+        &&& forall|d: Key| #[trigger] held.map_view().contains_key(d) ==> holders.dom().contains(d)
+    }
+
+    /// Per-group agreement between the ghost holder sets and running requests' tables.
+    pub open(crate) spec fn group_holders_match(&self, g: int, holders: Map<Key, Set<(int, int, int)>>) -> bool {
+        &&& forall|r: int, c: int, k: int|
+            0 <= r < self.reqs@.len()
+            && self.reqs@[r].state == RequestState::Running
+            && self.reqs@[r].group as int == g
+            && 0 <= c < self.decls@.len()
+            && 0 <= k < self.num_indices as int ==>
+            match #[trigger] self.reqs@[r].tab@[c]@[k] {
+                Cell::Shared(d) => holders.dom().contains(d) && holders[d].contains((r, c, k)),
+                _ => true,
+            }
+        &&& forall|d: Key, cell: (int, int, int)|
+            holders.dom().contains(d) && #[trigger] holders[d].contains(cell) ==>
+            self.cell_holds_shared(g, d, cell.0, cell.1, cell.2)
+    }
+
+    /// Holder index invariant across all groups (`held`, `holders`, `unheld_named`).
+    #[verifier::opaque]
+    pub open(crate) spec fn held_inv(&self) -> bool {
+        &&& self.held@.len() == self.shared@.len()
+        &&& self.holders@.len() == self.shared@.len()
+        &&& self.unheld_named@.len() == self.shared@.len()
+        &&& forall|g: int| 0 <= g < self.shared@.len() ==> {
+            &&& Self::group_held_ok(#[trigger] self.held@[g], self.holders@[g])
+            &&& self.group_holders_match(g, self.holders@[g])
+        }
+        &&& forall|g: int| 0 <= g < self.shared@.len() ==> (#[trigger] self.unheld_named@[g]).wf()
+    }
+
+    /// Combined O(1) index invariants kept alongside `state_wf`.
+    pub open(crate) spec fn index_wf(&self) -> bool {
+        &&& self.id_index_inv()
+        &&& self.held_inv()
+    }
+
     pub open(crate) spec fn wf(&self) -> bool {
         &&& self.state_wf()
+        &&& self.index_wf()
         &&& self.outputs.wf()
     }
 
