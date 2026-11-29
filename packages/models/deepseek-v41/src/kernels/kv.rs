@@ -1,11 +1,12 @@
-//! Compact 16-plane KV context descriptors (`SourceRows`, `Place`), key commit, and compression.
+//! Compact 16-plane KV context descriptors (`SourceRows`, `Place`), key commit, fused Q/KV commit,
+//! and compression.
 
 use evoserve::compute::{self, Arg, Constant, Grid, Value};
 use evoserve::kernel::{Kernel, Op, listed};
 use evoserve::tensor::{DType, Tensor};
-use evoserve::{Result, register};
+use evoserve::{Error, Result, register};
 
-use super::rope::Rotation;
+use super::rope::{Rotation, SplitQKvNormArgs, SplitQKvNormKernel};
 use super::{HC_ROPE_QUANT_SM100, Param, is_sm100, launch, request_lanes, warps};
 
 /// Where a compressing source's values lie across the 16-plane compact context layout.
@@ -225,7 +226,7 @@ impl Op for Commit {
     }
 }
 
-pub(super) struct CommitKernel;
+struct CommitKernel;
 
 impl Kernel<Commit> for CommitKernel {
     fn launch(&self, a: CommitArgs<'_>) -> Result<()> {
@@ -462,9 +463,196 @@ impl Kernel<Compress> for CompressKernel {
     }
 }
 
-/// Registers the compression kernel. [`CommitKernel`] is launched directly by the fused commit's
-/// fallback (`SplitQKvNormCommit`) and registered at no path: `commit` is the base's own
+/// The arguments of [`SplitQKvNormCommit`].
+pub struct SplitQKvNormCommitArgs<'a> {
+    pub q_kv: &'a Tensor,
+    pub q_norm: &'a Tensor,
+    pub kv_norm: &'a Tensor,
+    pub projections: &'a Tensor,
+    pub rotation: Rotation<'a>,
+    pub place: Place<'a>,
+    pub window: usize,
+    pub ratio: usize,
+    pub eps: f32,
+    pub qr_codes: &'a mut Tensor,
+    pub qr_scales: &'a mut Tensor,
+    pub win_plane: &'a mut Tensor,
+    pub pool_kv_plane: &'a mut Tensor,
+    pub pool_sc_plane: &'a mut Tensor,
+}
+
+/// Fused `split_q_kv_norm` + `commit`: outputs MXFP8 `qr` and writes packed MXFP8 window keys
+/// (and optional ratio-2 FP32 pool projections) directly into `win_plane` in one launch.
+pub struct SplitQKvNormCommit;
+
+impl Op for SplitQKvNormCommit {
+    const NAME: &'static str = "split_q_kv_norm_commit";
+    type Args<'a> = SplitQKvNormCommitArgs<'a>;
+
+    fn arguments<'a>(a: &'a mut SplitQKvNormCommitArgs<'_>) -> Vec<Arg<'a>> {
+        let mut arguments = vec![
+            Arg::Read(a.q_kv),
+            Arg::Read(a.q_norm),
+            Arg::Read(a.kv_norm),
+            Arg::Read(a.projections),
+        ];
+        arguments.extend(a.rotation.arguments());
+        arguments.extend(a.place.arguments());
+        arguments.extend([
+            Arg::from(a.window),
+            Arg::from(a.ratio),
+            Arg::from(a.eps),
+            Arg::Write(a.qr_codes),
+            Arg::Write(a.qr_scales),
+            Arg::Write(a.win_plane),
+            Arg::Write(a.pool_kv_plane),
+            Arg::Write(a.pool_sc_plane),
+        ]);
+        arguments
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<SplitQKvNormCommitArgs<'a>> {
+        let [
+            q_kv,
+            q_norm,
+            kv_norm,
+            projections,
+            freq,
+            has_yarn,
+            factor,
+            low,
+            high,
+            tables,
+            slots,
+            positions,
+            offsets,
+            window,
+            ratio,
+            eps,
+            qr_codes,
+            qr_scales,
+            win_plane,
+            pool_kv_plane,
+            pool_sc_plane,
+        ] = listed(Self::NAME, arguments)?;
+        Ok(SplitQKvNormCommitArgs {
+            q_kv: q_kv.read()?,
+            q_norm: q_norm.read()?,
+            kv_norm: kv_norm.read()?,
+            projections: projections.read()?,
+            rotation: Rotation::from_arguments([freq, has_yarn, factor, low, high])?,
+            place: Place::from_arguments([tables, slots, positions, offsets])?,
+            window: window.integer()?,
+            ratio: ratio.integer()?,
+            eps: eps.float()?,
+            qr_codes: qr_codes.write()?,
+            qr_scales: qr_scales.write()?,
+            win_plane: win_plane.write()?,
+            pool_kv_plane: pool_kv_plane.write()?,
+            pool_sc_plane: pool_sc_plane.write()?,
+        })
+    }
+}
+
+struct SplitQKvNormCommitKernel;
+
+impl Kernel<SplitQKvNormCommit> for SplitQKvNormCommitKernel {
+    fn launch(&self, a: SplitQKvNormCommitArgs<'_>) -> Result<()> {
+        let tokens = a.q_kv.len();
+        if tokens == 0 {
+            return Ok(());
+        }
+        let q_dim = a.qr_codes.width();
+        let kv_dim = a.q_kv.width().saturating_sub(q_dim);
+        let swizzle_scales = a.qr_scales.shape().len() == 1;
+        if swizzle_scales {
+            let expected = tokens.next_multiple_of(128) * (q_dim / 32).next_multiple_of(4);
+            if a.qr_scales.len() != expected {
+                return Err(Error::new(format!(
+                    "split_q_kv_norm_commit 1D qr_scales len {} != expected {expected}",
+                    a.qr_scales.len()
+                )));
+            }
+        }
+        if is_sm100()?
+            && q_dim == 1280
+            && kv_dim == 512
+            && a.rotation.freq.len() == 32
+            && a.q_kv.dtype() == DType::Bf16
+            && a.qr_codes.dtype() == DType::Fp8
+            && a.qr_scales.dtype() == DType::U8
+            && a.projections.dtype() == DType::F32
+        {
+            let width = a.win_plane.width();
+            let page_size = a.win_plane.shape()[1];
+            let page_stride = shared_stride(&[a.win_plane, a.pool_kv_plane, a.pool_sc_plane])?;
+            let (factor, low, high) = a.rotation.yarn.unwrap_or((1.0, 0.0, 1.0));
+            let module = compute::module(
+                HC_ROPE_QUANT_SM100,
+                &[
+                    ("kernel", Value::Text("split_q_kv_norm_commit_sm100")),
+                    ("yarn", Value::Bool(a.rotation.yarn.is_some())),
+                    ("ratio", Value::from(a.ratio)),
+                    ("swizzle_scales", Value::Bool(swizzle_scales)),
+                ],
+            )?;
+            let mut args = vec![
+                Arg::Read(a.q_kv),
+                Arg::Read(a.q_norm),
+                Arg::Read(a.kv_norm),
+                Arg::Read(a.place.positions),
+                Arg::Read(a.place.slots),
+                Arg::Read(a.rotation.freq),
+                Arg::Read(a.projections),
+                Arg::Write(a.qr_codes),
+                Arg::Write(a.qr_scales),
+                Arg::Write(a.win_plane),
+                Arg::Write(a.pool_kv_plane),
+                Arg::Write(a.pool_sc_plane),
+                Arg::from(width),
+                Arg::from(page_size),
+                Arg::from(page_stride),
+                Arg::from(a.window),
+                Arg::from(a.eps),
+                Arg::from(factor),
+                Arg::from(low),
+                Arg::from(high),
+            ];
+            return compute::launch(&module, Grid::linear(tokens), &mut args);
+        }
+
+        let mut key_codes = Tensor::temporary(&[tokens, kv_dim], DType::Fp8);
+        let mut key_scales = Tensor::temporary(&[tokens, kv_dim / 32], DType::U8);
+        SplitQKvNormKernel.launch(SplitQKvNormArgs {
+            q_kv: a.q_kv,
+            q_norm: a.q_norm,
+            kv_norm: a.kv_norm,
+            positions: a.place.positions,
+            rotation: a.rotation,
+            eps: a.eps,
+            qr_codes: a.qr_codes,
+            qr_scales: a.qr_scales,
+            key_codes: &mut key_codes,
+            key_scales: &mut key_scales,
+        })?;
+        CommitKernel.launch(CommitArgs {
+            key_codes: &key_codes,
+            key_scales: &key_scales,
+            projections: a.projections,
+            win_plane: a.win_plane,
+            pool_kv_plane: a.pool_kv_plane,
+            pool_sc_plane: a.pool_sc_plane,
+            place: a.place,
+            window: a.window,
+            ratio: a.ratio,
+        })
+    }
+}
+
+/// Registers the fused commit and compression kernels. [`CommitKernel`] is launched directly by
+/// [`SplitQKvNormCommitKernel`]'s fallback and registered at no path: `commit` is the base's own
 /// operator ([`evoserve::kernel::RESERVED`]), whose path no package registers at.
 pub(super) fn register() {
+    register::kernel::<SplitQKvNormCommit>("", SplitQKvNormCommitKernel);
     register::kernel::<Compress>("", CompressKernel);
 }
