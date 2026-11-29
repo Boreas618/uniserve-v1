@@ -83,7 +83,7 @@ WEIGHTS_SEED = 3838
 #: Bytes of one layer's packed weights and of a call's scratch (the
 #: modules' `kW.total` and `kL.total`, which they check).
 WEIGHT_BYTES = 454_136_064
-SCRATCH_BYTES = 45_928_448
+SCRATCH_BYTES = 72_667_136
 #: The symmetric buffer the layer reserves: two all-reduces of [4 ranks][256
 #: tokens][2560] bf16 and one MiB, every 16-bit word armed with -0.0.
 SYMMETRIC_BYTES = 2 * 4 * 256 * HIDDEN * 2 + (1 << 20)
