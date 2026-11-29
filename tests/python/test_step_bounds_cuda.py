@@ -19,7 +19,6 @@ never touches an address the arena does not map.
 from __future__ import annotations
 
 import ctypes
-import importlib.util
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
@@ -27,6 +26,8 @@ from types import ModuleType
 from typing import Any
 
 import pytest
+from evoserve_testing.devices import check_cuda as _checked
+from evoserve_testing.packages import load_module as _load
 
 torch = pytest.importorskip("torch")
 
@@ -62,14 +63,6 @@ KV_PART = PAGE * ROW_BYTES
 KV_PAGE = 2 * KV_PART
 #: One recurrent layer field of 512-byte pages.
 STATE_PAGE = 512
-
-
-def _load(name: str, path: Path) -> ModuleType:
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 @pytest.fixture(scope="module")
@@ -113,14 +106,6 @@ def kernels(
         }
     finally:
         _checked(driver.cuModuleUnload(module))
-
-
-def _checked(result: tuple) -> object:
-    from cuda.bindings import driver
-
-    error, *values = result
-    assert error == driver.CUresult.CUDA_SUCCESS, error
-    return values[0] if len(values) == 1 else values
 
 
 class Pointer:

@@ -15,6 +15,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from evoserve_testing.devices import check_cuda as _checked
 
 torch = pytest.importorskip("torch")
 
@@ -44,18 +45,6 @@ TOP = 8
 HIDDEN = 2048
 SHARED_K = 128
 FUSED_STRIDE = 520
-
-
-def _checked(result):
-    from cuda.bindings import driver
-
-    err = result[0] if isinstance(result, tuple) else result
-    assert err == driver.CUresult.CUDA_SUCCESS, f"CUDA driver error {err}"
-    return (
-        result[1]
-        if isinstance(result, tuple) and len(result) == 2
-        else result[1:]
-    )
 
 
 class _SortCall(ctypes.Structure):

@@ -13,7 +13,6 @@ warps and shared memory.
 from __future__ import annotations
 
 import ctypes
-import importlib.util
 import math
 import subprocess
 import sys
@@ -21,6 +20,8 @@ import types
 from pathlib import Path
 
 import pytest
+from evoserve_testing.devices import check_cuda as _checked
+from evoserve_testing.packages import load_module
 
 torch = pytest.importorskip("torch")
 
@@ -28,13 +29,7 @@ torch = pytest.importorskip("torch")
 def _sibling() -> types.ModuleType:
     """The Triton checks' module, whose layouts these checks share."""
     path = Path(__file__).with_name("test_deepseek_v41_pages_kernel.py")
-    spec = importlib.util.spec_from_file_location("deepseek_v41_pages", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    # A dataclass resolves its annotations through its module's entry.
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    return load_module("deepseek_v41_pages", path, register=True)
 
 
 _layouts = _sibling()
@@ -64,14 +59,6 @@ KERNELS = (
 
 #: The ctypes of a build signature's argument types.
 CTYPES = {"i64": ctypes.c_int64, "i32": ctypes.c_int32, "fp32": ctypes.c_float}
-
-
-def _checked(result: tuple) -> object:
-    from cuda.bindings import driver
-
-    error, *values = result
-    assert error == driver.CUresult.CUDA_SUCCESS, error
-    return values[0] if len(values) == 1 else values
 
 
 class Program:
@@ -113,12 +100,7 @@ class Program:
         saved = sys.modules.get("evoserve_compile")
         sys.modules["evoserve_compile"] = package
         try:
-            spec = importlib.util.spec_from_file_location(
-                build, KERNELS / f"{build}.py"
-            )
-            assert spec is not None and spec.loader is not None
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
+            module = load_module(build, KERNELS / f"{build}.py")
             module.compile(request)
         finally:
             if saved is None:

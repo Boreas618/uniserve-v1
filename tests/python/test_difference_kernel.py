@@ -10,12 +10,12 @@ being rank 1, and compare with that formula computed by torch.
 
 from __future__ import annotations
 
-import importlib.util
 import math
 from pathlib import Path
 from types import ModuleType
 
 import pytest
+from evoserve_testing.packages import load_module
 
 torch = pytest.importorskip("torch")
 
@@ -44,11 +44,7 @@ BLOCK = 1024
 @pytest.fixture(scope="module")
 def kernel() -> ModuleType:
     """The kernel's module, loaded from its file."""
-    spec = importlib.util.spec_from_file_location("difference", SOURCE)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_module("difference", SOURCE)
 
 
 def measured(kernel: ModuleType, reference: torch.Tensor, candidate: torch.Tensor) -> list[float]:

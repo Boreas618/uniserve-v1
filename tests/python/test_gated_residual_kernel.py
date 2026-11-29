@@ -10,12 +10,12 @@ its output bit for bit with those three operations as torch computes them.
 
 from __future__ import annotations
 
-import importlib.util
 import math
 from pathlib import Path
 from types import ModuleType
 
 import pytest
+from evoserve_testing.packages import load_module
 
 torch = pytest.importorskip("torch")
 
@@ -46,11 +46,7 @@ BLOCK = 2048
 @pytest.fixture(scope="module")
 def kernel() -> ModuleType:
     """The kernel's module, loaded from its file."""
-    spec = importlib.util.spec_from_file_location("gated_residual", SOURCE)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_module("gated_residual", SOURCE)
 
 
 @pytest.mark.parametrize("width", [5376, 1000])

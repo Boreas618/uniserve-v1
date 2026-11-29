@@ -20,7 +20,6 @@ permuted order at 256-byte-aligned offsets with gaps of noise between them.
 from __future__ import annotations
 
 import ctypes
-import importlib.util
 import random
 import subprocess
 from dataclasses import dataclass
@@ -28,6 +27,8 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+from evoserve_testing.devices import check_cuda as _checked
+from evoserve_testing.packages import load_module
 
 torch = pytest.importorskip("torch")
 
@@ -149,11 +150,7 @@ def place(
 @pytest.fixture(scope="module")
 def kernels() -> ModuleType:
     """The kernels' module, loaded from its file."""
-    spec = importlib.util.spec_from_file_location("gated_delta_rule", SOURCE)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_module("gated_delta_rule", SOURCE)
 
 
 @pytest.fixture(scope="module")
@@ -493,13 +490,6 @@ CUDA_TYPES = {torch.float32: 0, torch.bfloat16: 1}
 
 #: The value columns one CTA of `gdn_recurrent_kernel` owns.
 TILE_V = 32
-
-
-def _checked(result: tuple) -> object:
-    """The value of a driver call, which must succeed."""
-    error, *values = result
-    assert int(error) == 0, error
-    return values[0] if values else None
 
 
 @pytest.fixture(scope="module")
