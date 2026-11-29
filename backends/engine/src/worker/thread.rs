@@ -501,6 +501,10 @@ impl Thread {
                 operation, quiesce, ..
             } => {
                 if quiesce {
+                    // Flush pending host table changes (such as clearing writes queued by
+                    // Release/Detach before Sleep, MakeRoom, or Shrink) ahead of settling so no
+                    // GPU table entry keeps naming an arena unit that is about to be unmapped.
+                    self.write_tables()?;
                     self.settle()?;
                 }
                 operation(&mut self.runners)?;
