@@ -1373,9 +1373,15 @@ fn build_pieces(
             unreachable!("a READ's destination is this host's allocation");
         };
         // A span over the Transfer Engine is the engine's to carry.
-        let fabric = source.fabric.filter(|_| transport == Transport::Nixl);
-        if let (Some(fabric), Some(hold)) = (fabric, hold) {
-            match over_fabric(source, fabric, mapped, hold, calibration, &mut imports) {
+        let fabric = source
+            .fabric
+            .filter(|_| transport == Transport::Nixl && network.fabric_reachable(&source.endpoint));
+        if let (Some(fabric), Some(hold)) = (fabric, hold)
+            && calibration
+                .remote(RemotePath::Fabric, &mapped.link_end())
+                .is_some()
+        {
+            match over_fabric(source, fabric, mapped, hold, &mut imports) {
                 Ok((thread, import)) => {
                     let source_offset = fabric
                         .offset
@@ -1391,11 +1397,15 @@ fn build_pieces(
                     ));
                     continue;
                 }
-                Err(message) => tracing::debug!(
-                    message,
-                    endpoint = source.endpoint,
-                    "a source's fabric handle did not import: READ it"
-                ),
+                Err(message) => {
+                    network.mark_fabric_unreachable(&source.endpoint);
+                    tracing::warn!(
+                        message,
+                        endpoint = source.endpoint,
+                        "a source's fabric handle did not import; using READ for subsequent \
+                         transfers from this peer"
+                    );
+                }
             }
         }
         network
@@ -1420,29 +1430,18 @@ fn build_pieces(
 /// The copy thread and the source end of a move from `source`, which its host
 /// exposed with the fabric handle `fabric`, into `destination`, copied over
 /// the NVLink fabric by the copy engines of the destination's GPU, which
-/// `hold` holds. Refused, so that the caller READs instead, when `calibration`
-/// states no rate of copies over the fabric into the destination's GPU: a copy
-/// thread runs only on a link its host's calibration states.
+/// `hold` holds. Caller must confirm the host's calibration states a rate of
+/// copies over the fabric into `destination`.
 fn over_fabric(
     source: &Source,
     fabric: FabricExport,
     destination: &Mapping,
     hold: &Hold,
-    calibration: &Calibration,
     imports: &mut HashMap<([u8; 64], DeviceId), Arc<Fabric>>,
 ) -> Result<(ThreadKey, End), String> {
     let LinkEnd::Remote { gpu: Some(gpu), .. } = &source.end else {
         return Err("a fabric handle names device storage".into());
     };
-    if calibration
-        .remote(RemotePath::Fabric, &destination.link_end())
-        .is_none()
-    {
-        return Err(format!(
-            "the host's calibration states no rate of copies over the fabric into {}",
-            storage_name(&destination.link_end())
-        ));
-    }
     let device = destination.device()?;
     // The destination's GPU context, which the import lives in.
     hold.session()?;

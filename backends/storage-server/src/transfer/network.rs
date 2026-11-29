@@ -241,6 +241,10 @@ struct HostState {
     /// The bytes of this process's live exposures at the host, and of those it asked for:
     /// what its staging there holds for them ([`STAGING_BYTES`]).
     exposed: u64,
+    /// Set once importing an NVLink fabric handle from this peer failed (for example, when the
+    /// peer is in another NVLink fabric / IMEX domain and `cuMemImportFromShareableHandle` timed
+    /// out), so subsequent transfers go directly to NIXL READ instead of repeating the stall.
+    fabric_unreachable: bool,
 }
 
 struct HostGuard<'a> {
@@ -1013,6 +1017,20 @@ impl Network {
         }
     }
 
+    /// Whether importing an NVLink fabric handle from `endpoint` has not previously failed on
+    /// this peer's cached slot.
+    pub(super) fn fabric_reachable(&self, endpoint: &str) -> bool {
+        self.existing_host(endpoint)
+            .is_none_or(|slot| !::service::lock(&slot.state).fabric_unreachable)
+    }
+
+    /// Records that importing an NVLink fabric handle from `endpoint` failed so subsequent
+    /// transfers skip fabric import and use NIXL READ directly while this peer slot lives.
+    pub(super) fn mark_fabric_unreachable(&self, endpoint: &str) {
+        let slot = self.host(endpoint);
+        ::service::lock(&slot.state).fabric_unreachable = true;
+    }
+
     /// The host whose Storage Server listens at `endpoint`, evicting idle LRU entries when the
     /// bounded table exceeds capacity.
     fn host(&self, endpoint: &str) -> Arc<HostSlot> {
@@ -1521,5 +1539,22 @@ mod tests {
             assert!(!table.entries.contains_key("host-c:1"));
             assert!(table.entries.contains_key("host-d:1"));
         }
+    }
+
+    /// Once importing a fabric handle from a peer fails, subsequent checks report the peer's
+    /// fabric unreachable without blocking, while other peers stay reachable and pruning a
+    /// disconnected slot resets the cache.
+    #[test]
+    fn failed_fabric_import_is_cached_per_peer_until_pruned() {
+        let network = Network::new(Transports::Rdma, "node".to_owned());
+        assert!(network.fabric_reachable("peer-a:41001"));
+        assert!(network.fabric_reachable("peer-b:41001"));
+
+        network.mark_fabric_unreachable("peer-a:41001");
+        assert!(!network.fabric_reachable("peer-a:41001"));
+        assert!(network.fabric_reachable("peer-b:41001"));
+
+        network.prune_disconnected("peer-a:41001");
+        assert!(network.fabric_reachable("peer-a:41001"));
     }
 }
