@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 
-use crate::driver::{driver, in_context, reserve_addresses};
+use crate::driver::{Driver, driver, in_context, reserve_addresses};
 use crate::sys::cuda as sys;
 use crate::{DeviceGuard, DeviceId, Error, PrimaryContext, Result, lock, reclaim};
 
@@ -50,6 +50,45 @@ impl Drop for OwnedAllocationHandle {
             // SAFETY: this wrapper owns one `cuMemRelease` reference exclusively, and
             // `cuMemRelease` requires no current context.
             let _ = unsafe { (driver.mem_release)(raw) };
+        }
+    }
+}
+
+/// A reserved CUDA virtual address range (`cuMemAddressReserve`) owned until transferred via
+/// [`Self::into_raw`]. Dropping an uncommitted reservation calls `cuMemAddressFree`.
+pub(crate) struct ReservedAddress {
+    address: u64,
+    bytes: usize,
+}
+
+impl ReservedAddress {
+    pub(crate) fn reserve(driver: &Driver, bytes: usize, alignment: usize) -> Result<Self> {
+        let address = reserve_addresses(driver, bytes, alignment)?;
+        Ok(Self { address, bytes })
+    }
+
+    pub(crate) const fn address(&self) -> u64 {
+        self.address
+    }
+
+    /// Transfers ownership of the reservation out without freeing it.
+    pub(crate) fn into_raw(mut self) -> u64 {
+        let address = self.address;
+        self.address = 0;
+        address
+    }
+}
+
+impl Drop for ReservedAddress {
+    fn drop(&mut self) {
+        if self.address == 0 || reclaim::discarding() {
+            return;
+        }
+        let address = self.address;
+        self.address = 0;
+        if let Ok(driver) = driver() {
+            // SAFETY: this reservation was never mapped or was unmapped before dropping.
+            let _ = unsafe { (driver.mem_address_free)(address, self.bytes) };
         }
     }
 }

@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use super::UniqueId;
 use crate::driver::{CuResult, Driver, driver, in_context, reserve_addresses};
 use crate::memory::copy::{memset_d8, memset_d16, memset_d32};
+use crate::memory::vmm::{OwnedAllocationHandle, ReservedAddress};
 use crate::sys::cuda as sys;
 use crate::{
     DeviceAllocation, DeviceAttribute, DeviceId, DevicePtr, DeviceRange, Error, Lease, Lender,
@@ -325,87 +326,63 @@ impl MulticastBuffer {
 
         // Create per-device physical allocations in parallel across all devices, bind them onto
         // the shared multicast object, and map + fill each device's unicast/multicast views in
-        // parallel so setup latency scales as 1 GPU instead of N GPUs serially.
-        let created: Vec<Result<(PrimaryContext, i32, u64)>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = devices
-                .iter()
-                .zip(&dev_handles)
-                .map(|(&device, &dev_handle)| {
-                    scope.spawn(move || -> Result<(PrimaryContext, i32, u64)> {
-                        let context = PrimaryContext::retain(device)?;
-                        let _guard = context.enter()?;
-                        let alloc_prop = sys::CUmemAllocationProp::device(
-                            dev_handle,
-                            sys::CU_MEM_HANDLE_TYPE_NONE,
-                        );
-                        let mut phys_handle = 0u64;
-                        driver.check(
-                            // SAFETY: driver creates a `bytes`-sized physical allocation on `device`.
-                            unsafe { (driver.mem_create)(&mut phys_handle, bytes, &alloc_prop, 0) },
-                            "cuMemCreate",
-                        )?;
-                        Ok((context, dev_handle, phys_handle))
+        // parallel so setup latency scales as 1 GPU instead of N GPUs serially. Each physical
+        // allocation is wrapped in `OwnedAllocationHandle` at creation so any partial failure
+        // across devices releases every unbound allocation automatically on drop.
+        let created: Vec<Result<(PrimaryContext, i32, OwnedAllocationHandle)>> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = devices
+                    .iter()
+                    .zip(&dev_handles)
+                    .map(|(&device, &dev_handle)| {
+                        scope.spawn(
+                            move || -> Result<(PrimaryContext, i32, OwnedAllocationHandle)> {
+                                let context = PrimaryContext::retain(device)?;
+                                let _guard = context.enter()?;
+                                let alloc_prop = sys::CUmemAllocationProp::device(
+                                    dev_handle,
+                                    sys::CU_MEM_HANDLE_TYPE_NONE,
+                                );
+                                let mut phys_handle = 0u64;
+                                driver.check(
+                                    // SAFETY: driver creates a `bytes`-sized physical allocation on `device`.
+                                    unsafe {
+                                        (driver.mem_create)(&mut phys_handle, bytes, &alloc_prop, 0)
+                                    },
+                                    "cuMemCreate",
+                                )?;
+                                // SAFETY: `cuMemCreate` returned a fresh handle owned exclusively here.
+                                let owned = unsafe { OwnedAllocationHandle::from_raw(phys_handle) };
+                                Ok((context, dev_handle, owned))
+                            },
+                        )
                     })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .map_err(|_| Error::invalid("multicast allocation thread panicked"))?
-                })
-                .collect()
-        });
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .map_err(|_| Error::invalid("multicast allocation thread panicked"))?
+                    })
+                    .collect()
+            });
 
-        let mut phys_allocs = Vec::with_capacity(devices.len());
-        let mut first_err = None;
-        for outcome in created {
-            match outcome {
-                Ok(entry) => phys_allocs.push(entry),
-                Err(err) if first_err.is_none() => first_err = Some(err),
-                Err(_) => {}
-            }
-        }
-        if let Some(err) = first_err {
-            for (context, _, phys_handle) in phys_allocs {
-                let _ = in_context(context.raw(), |driver| {
-                    // SAFETY: `phys_handle` was never bound and belongs solely to this frame.
-                    let _ = unsafe { (driver.mem_release)(phys_handle) };
-                    Ok(())
-                });
-            }
-            return Err(err);
-        }
+        let phys_allocs: Vec<(PrimaryContext, i32, OwnedAllocationHandle)> =
+            created.into_iter().collect::<Result<Vec<_>>>()?;
 
-        let mut remaining = phys_allocs.into_iter();
-        while let Some((context, dev_handle, phys_handle)) = remaining.next() {
-            let bind_result = in_context(context.raw(), |driver| {
+        for (context, dev_handle, phys_handle) in phys_allocs {
+            in_context(context.raw(), |driver| {
                 driver.check(
                     // SAFETY: all devices were added above; `bytes` meets granularity.
-                    unsafe { (api.bind_mem)(buffer.mc_handle, 0, phys_handle, 0, bytes, 0) },
+                    unsafe { (api.bind_mem)(buffer.mc_handle, 0, phys_handle.raw(), 0, bytes, 0) },
                     "cuMulticastBindMem",
                 )
-            });
-            if let Err(err) = bind_result {
-                let _ = in_context(context.raw(), |driver| {
-                    // SAFETY: `phys_handle` was never bound and belongs solely to this frame.
-                    let _ = unsafe { (driver.mem_release)(phys_handle) };
-                    Ok(())
-                });
-                for (ctx, _, ph) in remaining {
-                    let _ = in_context(ctx.raw(), |driver| {
-                        // SAFETY: `ph` was never bound and belongs solely to this frame.
-                        let _ = unsafe { (driver.mem_release)(ph) };
-                        Ok(())
-                    });
-                }
-                return Err(err);
-            }
+            })?;
             buffer.slices.push(DeviceSlice {
                 context,
                 dev_handle,
-                phys_handle,
+                phys_handle: phys_handle.into_raw(),
                 uc_addr: 0,
                 mc_addr: 0,
             });
@@ -448,24 +425,21 @@ impl MulticastBuffer {
                         slice.uc_addr = uc_addr;
 
                         // The multicast mapping is this device's alone: a `multimem` access
-                        // from it reaches every rank.
+                        // from it reaches every rank. `ReservedAddress` frees the reservation
+                        // automatically if `map_and_grant` fails.
                         let access = sys::CUmemAccessDesc::device(
                             slice.dev_handle,
                             sys::CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
                         );
-                        let mc_addr = reserve_addresses(driver, bytes, gran)?;
-                        if let Err(err) = map_and_grant(
+                        let mc_addr = ReservedAddress::reserve(driver, bytes, gran)?;
+                        map_and_grant(
                             driver,
-                            mc_addr,
+                            mc_addr.address(),
                             bytes,
                             mc_handle,
                             std::slice::from_ref(&access),
-                        ) {
-                            // SAFETY: `mc_addr` was reserved above and is unmapped on failure.
-                            let _ = unsafe { (driver.mem_address_free)(mc_addr, bytes) };
-                            return Err(err);
-                        }
-                        slice.mc_addr = mc_addr;
+                        )?;
+                        slice.mc_addr = mc_addr.into_raw();
 
                         // The fill is the buffer's first state: complete on the device before
                         // the buffer is handed to any kernel, which the synchronization orders.
@@ -869,11 +843,11 @@ pub(super) fn rendezvous(
         RENDEZVOUS_TIMEOUT,
         Team::try_new,
         |team| {
-            Some(SymmetricHeap {
-                team,
-                rank,
-                lender: Arc::new(Lender::new()),
-            })
+            // Couple the lender to `Arc<Team>` so every minted `Lease` transitively keeps the
+            // multicast buffers mapped until the final lease drops, even if the communicator or
+            // heap drops while a lease is still live.
+            let lender = Arc::new(Lender::keeping(Arc::clone(&team)));
+            Some(SymmetricHeap { team, rank, lender })
         },
     )
 }
@@ -891,6 +865,38 @@ struct RendezvousState {
 struct RendezvousSlot {
     state: Mutex<RendezvousState>,
     ready: Condvar,
+}
+
+impl RendezvousSlot {
+    /// Waits under `state` until `condition` holds or `state.aborted` is set, aborting the slot
+    /// and waking all peers if `deadline` expires first.
+    fn wait_until<'a>(
+        &'a self,
+        mut state: std::sync::MutexGuard<'a, RendezvousState>,
+        deadline: Instant,
+        mut condition: impl FnMut(&RendezvousState) -> bool,
+    ) -> std::sync::MutexGuard<'a, RendezvousState> {
+        while !condition(&state) && !state.aborted {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|duration| !duration.is_zero());
+            let Some(remaining) = remaining else {
+                state.aborted = true;
+                state.all_ready = false;
+                self.ready.notify_all();
+                break;
+            };
+            let wait_result;
+            (state, wait_result) = wait_condvar_timeout(&self.ready, state, remaining);
+            if wait_result.timed_out() && !condition(&state) {
+                state.aborted = true;
+                state.all_ready = false;
+                self.ready.notify_all();
+                break;
+            }
+        }
+        state
+    }
 }
 
 type RendezvousTable = Mutex<HashMap<[u8; 128], Arc<RendezvousSlot>>>;
@@ -952,28 +958,7 @@ where
         if state.arrived == size {
             slot.ready.notify_all();
         } else {
-            while state.arrived < size && !state.aborted {
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    state.aborted = true;
-                    state.all_ready = false;
-                    slot.ready.notify_all();
-                    break;
-                };
-                if remaining.is_zero() {
-                    state.aborted = true;
-                    state.all_ready = false;
-                    slot.ready.notify_all();
-                    break;
-                }
-                let wait_result;
-                (state, wait_result) = wait_condvar_timeout(&slot.ready, state, remaining);
-                if wait_result.timed_out() && state.arrived < size {
-                    state.aborted = true;
-                    state.all_ready = false;
-                    slot.ready.notify_all();
-                    break;
-                }
-            }
+            state = slot.wait_until(state, deadline, |s| s.arrived >= size);
         }
         if state.aborted {
             drop(state);
@@ -1005,29 +990,7 @@ where
         created
     } else {
         let deadline = Instant::now() + timeout;
-        let mut state = lock(&slot.state);
-        while !state.group_done && !state.aborted {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                state.aborted = true;
-                state.all_ready = false;
-                slot.ready.notify_all();
-                break;
-            };
-            if remaining.is_zero() {
-                state.aborted = true;
-                state.all_ready = false;
-                slot.ready.notify_all();
-                break;
-            }
-            let wait_result;
-            (state, wait_result) = wait_condvar_timeout(&slot.ready, state, remaining);
-            if wait_result.timed_out() && !state.group_done {
-                state.aborted = true;
-                state.all_ready = false;
-                slot.ready.notify_all();
-                break;
-            }
-        }
+        let state = slot.wait_until(lock(&slot.state), deadline, |s| s.group_done);
         if state.aborted {
             drop(state);
             remove_rendezvous_slot(&key);
@@ -1054,28 +1017,7 @@ where
             slot.ready.notify_all();
             (state.all_ready && !state.aborted, true)
         } else {
-            while state.finished < size && !state.aborted {
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    state.aborted = true;
-                    state.all_ready = false;
-                    slot.ready.notify_all();
-                    break;
-                };
-                if remaining.is_zero() {
-                    state.aborted = true;
-                    state.all_ready = false;
-                    slot.ready.notify_all();
-                    break;
-                }
-                let wait_result;
-                (state, wait_result) = wait_condvar_timeout(&slot.ready, state, remaining);
-                if wait_result.timed_out() && state.finished < size {
-                    state.aborted = true;
-                    state.all_ready = false;
-                    slot.ready.notify_all();
-                    break;
-                }
-            }
+            state = slot.wait_until(state, deadline, |s| s.finished >= size);
             let ready = state.all_ready && !state.aborted && state.finished == size;
             (ready, !ready)
         }

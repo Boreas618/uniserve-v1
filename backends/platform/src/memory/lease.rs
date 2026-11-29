@@ -467,6 +467,15 @@ impl WeakLease {
     }
 }
 
+/// Type-erased backing value kept alive by a [`Lender`] and every [`Lease`] it mints.
+///
+/// Storing a boxed trait object inside a sized wrapper lets [`Lender`] pass `Arc<Backing>`
+/// directly through [`Lease::new`] and [`Lease::page_locked`] so every lease inherits full
+/// lease-tracking and trace hooks uniformly.
+struct Backing {
+    _value: Box<dyn Any + Send + Sync>,
+}
+
 /// What an owner whose release is an explicit call lends its memory from: every lease it makes
 /// shares it, and the owner's release completes only once none does ([`Lender::idle`]).
 ///
@@ -475,7 +484,12 @@ impl WeakLease {
 /// pool's region, an expert transport, a communicator's window) keeps a lender beside its memory:
 /// it asks the lender whether the memory is still leased before the call, and keeps the memory
 /// mapped, at its addresses and out of any other use, while it is.
-pub struct Lender(Arc<()>);
+///
+/// Use [`Lender::keeping`] when the backing storage itself is drop-released (such as a multicast
+/// team or pool allocator): every minted [`Lease`] then transitively keeps that backing alive
+/// even if the lender or its outer owner is dropped while leases are still live, making
+/// use-after-free unrepresentable without permanently leaking memory once the last lease drops.
+pub struct Lender(Arc<Backing>);
 
 impl fmt::Debug for Lender {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -495,7 +509,22 @@ impl Default for Lender {
 impl Lender {
     /// A lender of no lease yet.
     pub fn new() -> Self {
-        Self(Arc::new(()))
+        Self::keeping(())
+    }
+
+    /// A lender that keeps `backing` alive until both the lender itself and every [`Lease`]
+    /// minted from it have dropped.
+    ///
+    /// Because [`Lease`] is `Send + Sync`, non-thread-safe backings are rejected at compile time:
+    ///
+    /// ```compile_fail,E0277
+    /// use std::rc::Rc;
+    /// let _ = platform::Lender::keeping(Rc::new(0u8));
+    /// ```
+    pub fn keeping<T: Any + Send + Sync>(backing: T) -> Self {
+        Self(Arc::new(Backing {
+            _value: Box::new(backing),
+        }))
     }
 
     /// A lease of `range`, which this lender's owner lends.
@@ -623,6 +652,39 @@ mod tests {
         assert_eq!(lender.leases(), 1);
         drop(narrowed);
         assert!(lender.idle().unwrap());
+    }
+
+    /// A backing-coupled lender keeps its backing alive even if the lender itself drops while a
+    /// lease remains live, and drops the backing as soon as the final lease returns.
+    #[test]
+    fn a_keeping_lender_retains_its_backing_until_the_last_lease_drops() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let lender = Lender::keeping(DropFlag(Arc::clone(&dropped)));
+        let range = DeviceRange::new(DevicePtr::from_address(0x4000), 64);
+        // SAFETY: synthetic address; the test verifies backing retention across lender drop.
+        let first = unsafe { lender.lease(range) };
+        // SAFETY: as above.
+        let second = unsafe { lender.lease(range) };
+        assert!(first.same_owner(&second));
+        assert_eq!(lender.leases(), 2);
+
+        drop(lender);
+        assert!(!dropped.load(Ordering::Acquire));
+
+        drop(first);
+        assert!(!dropped.load(Ordering::Acquire));
+
+        drop(second);
+        assert!(dropped.load(Ordering::Acquire));
     }
 
     /// The owner lives while any lease of it does, and a weak handle tells when it is gone.
