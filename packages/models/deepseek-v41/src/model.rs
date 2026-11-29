@@ -658,12 +658,18 @@ impl DeepseekV41 {
         // The context's one layer: its mark raises the written flag of every page the step's
         // tokens write, and each plane is a field of those pages.
         let (past, present) = rows.split();
+        // The step's own slots: the base writes each token at its own position.
+        let unbound = Tensor::unbound();
         call::<KvWrite>(KvWriteArgs {
             key: &key,
             value: &key,
             past,
             present,
             layer: 0,
+            lengths: &unbound,
+            offsets: &unbound,
+            queries: &unbound,
+            slots: &unbound,
         })?;
 
         let (_, present) = rows.split();

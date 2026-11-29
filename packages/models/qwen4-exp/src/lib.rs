@@ -23,6 +23,7 @@ pub mod attention;
 pub mod config;
 pub mod hyper;
 mod model;
+pub mod mtp;
 pub mod ngram;
 pub mod step;
 

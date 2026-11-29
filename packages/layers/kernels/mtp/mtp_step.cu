@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// PDL-enabled CUDA kernels for Qwen3.6 MTP step preparation and proposal packing.
+// PDL-enabled CUDA kernels of the MTP drafting chain (`layers::nn::MtpChain`): step preparation
+// and proposal packing.
 //
 // - `evoserve_mtp_prepare`: builds entry-pass `next_ids`, `entry_slots`, `last_idx`,
 //   `chain_offsets`, `chain_queries`, AND precomputes all `drafts - 1` chained steps'

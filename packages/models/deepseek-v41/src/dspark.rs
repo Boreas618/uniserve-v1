@@ -643,12 +643,18 @@ impl Dspark {
             .contiguous()?
             .reshape(&[tokens, 1, MARK])?;
         let (past, present) = drafter.split();
+        // The step's own slots: the base writes each token at its own position.
+        let unbound = Tensor::unbound();
         call::<KvWrite>(KvWriteArgs {
             key: &key,
             value: &key,
             past,
             present,
             layer: 0,
+            lengths: &unbound,
+            offsets: &unbound,
+            queries: &unbound,
+            slots: &unbound,
         })?;
         drop(key);
 

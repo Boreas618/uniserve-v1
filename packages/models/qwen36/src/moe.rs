@@ -9,10 +9,7 @@
 //!
 //! The Hugging Face checkpoint stores a layer's experts as two stacks, `gate_up_proj` of
 //! `[experts, 2 · intermediate, hidden]` (each expert's gate rows, then its up rows) and
-//! `down_proj` of `[experts, hidden, intermediate]`. The first product reads each expert's up rows
-//! before its gate rows, so the stack is read with its halves in that order, of the held experts
-//! in slot order and in the layout the routed product reads (`FusedMoe::UP_GATE`,
-//! `FusedMoe::DOWN`): the base arranges the weights once as it reads them. A quantized export
+//! `down_proj` of `[experts, hidden, intermediate]`, read by `Held::stacked`. A quantized export
 //! (ModelOpt's) stores one module an expert, read in its representation by `Held::modules`.
 //!
 //! Over a tensor-parallel group a rank holds its block of every expert's intermediate width and
@@ -23,8 +20,7 @@
 
 use std::ops::Range;
 
-use layers::nn::{Held, Linear, Moe, Routing, RowLinear, SparseMoe, Stacks, expert_runs};
-use layers::ops::FusedMoe;
+use layers::nn::{Linear, Moe, Routing, RowLinear, SparseMoe};
 use layers::prelude::*;
 use layers::quantization::Quantization;
 
@@ -61,7 +57,11 @@ pub fn sparse_moe(
     let held = routing.held(mesh, width)?;
     let stacks = weights.at("experts");
     let stacks = match stacks.at("gate_up_proj").holds()? {
-        true => stacked(config, &stacks, &held, &columns)?,
+        true => held.stacked(
+            &stacks,
+            (config.hidden_size, config.moe_intermediate_size),
+            &columns,
+        )?,
         false => held.modules(
             &stacks,
             quantization,
@@ -108,35 +108,4 @@ pub fn sparse_moe(
         local_shared,
         shared_down,
     ))
-}
-
-/// The held experts' BF16 stacks from the Hugging Face checkpoint's own stacks, in the layout the
-/// routed product reads them in: each expert's up rows (`intermediate..2 · intermediate` of
-/// `gate_up_proj`) before its gate rows (`0..intermediate`), both of this rank's `columns`, and
-/// the same columns of `down_proj`'s contraction.
-fn stacked(
-    config: &TextConfig,
-    stacks: &Weights<'_>,
-    held: &Held,
-    columns: &Range<usize>,
-) -> Result<Stacks> {
-    let intermediate = config.moe_intermediate_size;
-    let width = columns.len();
-    let runs = expert_runs(held);
-    let halves = [
-        intermediate + columns.start..intermediate + columns.end,
-        columns.clone(),
-    ];
-    let up_gate = stacks
-        .at("gate_up_proj")
-        .layout(FusedMoe::UP_GATE)
-        .select(
-            &[runs.len(), 2 * width, config.hidden_size],
-            &[(0, runs.as_slice()), (1, halves.as_slice())],
-        )?;
-    let down = stacks.at("down_proj").layout(FusedMoe::DOWN).select(
-        &[runs.len(), config.hidden_size, width],
-        &[(0, runs.as_slice()), (2, std::slice::from_ref(columns))],
-    )?;
-    Ok(Stacks::Dense { up_gate, down })
 }

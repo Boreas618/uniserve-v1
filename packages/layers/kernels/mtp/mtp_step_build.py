@@ -1,4 +1,4 @@
-"""Build module for Qwen3.6 MTP PDL CUDA prepare and proposal-pack kernels."""
+"""Build module of the MTP drafting chain's PDL CUDA prepare and proposal-pack kernels."""
 
 from evoserve_compile import cuda
 

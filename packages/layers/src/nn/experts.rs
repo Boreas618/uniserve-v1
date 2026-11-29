@@ -187,6 +187,45 @@ impl Stacks {
 const UP_GATE: [&str; 2] = ["up_proj", "gate_proj"];
 
 impl Held {
+    /// The held experts' BF16 stacks from a Hugging Face checkpoint's own stacks at `experts`:
+    /// `gate_up_proj` of `[vocabulary, 2 · intermediate, hidden]` (each expert's gate rows, then
+    /// its up rows) and `down_proj` of `[vocabulary, hidden, intermediate]` (Qwen3.6's routed
+    /// experts, Qwen3.8 Flash Next's drafter's). The first product reads each expert's up rows
+    /// before its gate rows, so the stack is read with its halves in that order: the up rows
+    /// (`intermediate..2 · intermediate`) then the gate rows (`0..intermediate`), both of the
+    /// rank's `columns`, of the held experts in slot order and in the layout the routed product
+    /// reads (`FusedMoe::UP_GATE`, `FusedMoe::DOWN`); and the same columns of `down_proj`'s
+    /// contraction. The base arranges the weights once as it reads them.
+    ///
+    /// # Errors
+    ///
+    /// Stacks the checkpoint lacks, or of other extents.
+    pub fn stacked(
+        &self,
+        experts: &Weights<'_>,
+        (hidden, intermediate): (usize, usize),
+        columns: &Range<usize>,
+    ) -> Result<Stacks> {
+        let width = columns.len();
+        let runs = super::moe::expert_runs(self);
+        let halves = [
+            intermediate + columns.start..intermediate + columns.end,
+            columns.clone(),
+        ];
+        let up_gate = experts
+            .at("gate_up_proj")
+            .layout(FusedMoe::UP_GATE)
+            .select(
+                &[runs.len(), 2 * width, hidden],
+                &[(0, runs.as_slice()), (1, halves.as_slice())],
+            )?;
+        let down = experts.at("down_proj").layout(FusedMoe::DOWN).select(
+            &[runs.len(), hidden, width],
+            &[(0, runs.as_slice()), (2, std::slice::from_ref(columns))],
+        )?;
+        Ok(Stacks::Dense { up_gate, down })
+    }
+
     /// The held experts' stacks from a checkpoint that stores one module an expert at
     /// `experts` (`<experts>.<e>.{up,gate,down}_proj`, Mixtral's and Qwen3-MoE's `experts`
     /// modules), of `vocabulary` experts, in the representation `quantization` states for them:
@@ -482,7 +521,12 @@ impl Stack<'_, '_> {
             .experts
             .iter()
             .flat_map(|&expert| {
-                UP_GATE.map(|name| (self.field(expert, name, leaf, (dtype, layout)), &selection[..]))
+                UP_GATE.map(|name| {
+                    (
+                        self.field(expert, name, leaf, (dtype, layout)),
+                        &selection[..],
+                    )
+                })
             })
             .collect();
         let shape = [
@@ -552,7 +596,13 @@ impl Stack<'_, '_> {
     }
 
     /// The field `leaf` of expert `expert`'s projection `name`, read as `dtype` in `layout`.
-    fn field(&self, expert: usize, name: &str, leaf: &str, (dtype, layout): (DType, Layout)) -> Weights<'_> {
+    fn field(
+        &self,
+        expert: usize,
+        name: &str,
+        leaf: &str,
+        (dtype, layout): (DType, Layout),
+    ) -> Weights<'_> {
         self.experts
             .at(expert)
             .at(name)
