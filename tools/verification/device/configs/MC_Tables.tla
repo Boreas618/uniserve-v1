@@ -12,4 +12,5 @@ MCRanges == {g1}
 MCDirect == {}
 MCUnits == {u1}
 MCEntries == {e1}
+MCEntryStream == [e \in MCEntries |-> s1]
 =============================================================================

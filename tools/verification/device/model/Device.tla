@@ -71,12 +71,12 @@ CONSTANTS
     Units,      \* the arena's units, which the buffer pool gives back and grows
     Entries,    \* entries of the device tables, each naming a unit or none
     NoUnit,     \* what an entry that names no unit holds
-    TableStream,\* the stream table writes and the steps that read them run on
+    EntryStream,\* EntryStream[e]: the stream entry e's table writes and reading steps run on
     MaxGrow,    \* bound on the mappings of a unit
     Hazards     \* active hazard names ({} for the design)
 
 ASSUME Direct \subseteq Ranges /\ NoRank \notin Ranks /\ NoUnit \notin Units
-       /\ TableStream \in Streams
+       /\ EntryStream \in [Entries -> Streams]
 
 VARIABLES
     items,      \* items[s]: the items issued on s, in order
@@ -167,8 +167,8 @@ Init ==
 (***************************************************************************)
 Issue(s, r, b, x, w, f, m, l, E) ==
     /\ Len(uses) < MaxUses
-    \* A step that reads device-table entries runs on the stream the tables are written on.
-    /\ E # {} => s = TableStream
+    \* A step reads only device-table entries owned by its stream.
+    /\ \A e \in E : EntryStream[e] = s
     /\ Len(items[s]) < MaxItems
     /\ f => w
     /\ \/ r = NoRank /\ b = 0
@@ -338,10 +338,10 @@ Unmap(x) ==
 (* entry.                                                                  *)
 (***************************************************************************)
 SetEntry(e, u) ==
-    /\ Len(items[TableStream]) < MaxItems
+    /\ Len(items[EntryStream[e]]) < MaxItems
     /\ u # NoUnit => held[u]
     /\ twrites' = Append(twrites, [entry |-> e, unit |-> u, grown |-> IF u = NoUnit THEN 0 ELSE grown[u]])
-    /\ items' = [items EXCEPT ![TableStream] = Append(@, [kind |-> "table", id |-> Len(twrites) + 1])]
+    /\ items' = [items EXCEPT ![EntryStream[e]] = Append(@, [kind |-> "table", id |-> Len(twrites) + 1])]
     /\ tbl' = [tbl EXCEPT ![e] = [unit |-> u, grown |-> IF u = NoUnit THEN 0 ELSE grown[u]]]
     /\ stamp' = IF tbl[e].unit # NoUnit /\ tbl[e].unit # u
                     THEN [stamp EXCEPT ![tbl[e].unit] = Len(uses)] ELSE stamp
