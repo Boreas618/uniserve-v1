@@ -76,10 +76,8 @@ pub use graph::{
     Capture, CaptureMode, CaptureNode, Graph, GraphExec, GraphNode, GraphNodeKind, Retarget, fence,
     open_captures, resume,
 };
-pub use kernel::launch::{
-    Cluster, ClusterScheduling, Function, FunctionAttribute, LaunchConfig, ParamInfo,
-};
-pub use kernel::library::Library;
+pub use kernel::launch::{Cluster, ClusterScheduling, FunctionAttribute, LaunchConfig};
+pub use kernel::library::{Function, Library, ParamInfo};
 pub use kernel::native::NativeLibrary;
 pub use kernel::tensormap::{Interleave, L2Promotion, OobFill, Swizzle, TensorMap, TensorMapSpec};
 pub use memory::allocation::{DeviceAllocation, HostRegistration, PeerMapping, PinnedBuffer};
