@@ -73,6 +73,12 @@ __device__ __forceinline__ void tmem_alloc_keep(uint32_t* dst_smem, uint32_t nco
 // Stage hand-over. A kernel waits for its predecessor with griddepcontrol.wait: only warp 0 executes it, the other
 // warps park on the CTA barrier and are released together; warp 0 then gives up the tensor-memory allocation permit
 // (see above). An experimental alternative (Sync::prev set) polls a counter that the predecessor's CTAs add to.
+// Before its dependency wait a kernel reads only the packed weights and writes nothing to global memory: a kernel
+// launched with programmatic dependence may start while its predecessor, and kernels before that one, still run,
+// and their writes are visible only after the wait. Everything a kernel clears or reads of the step (the call's
+// inputs, the states and their pages, the scratch) follows its wait, with ordinary coherent loads. The one exception
+// is the call's first kernel, launched without programmatic dependence (`Runner::go`): it starts only once
+// everything before it on the stream is complete, so it may load the call's inputs first (`CombineP::early`).
 struct Sync { const uint32_t* prev; uint32_t* mine; uint32_t* next; uint32_t grid; };
 __device__ __forceinline__ void pdl_launch(const Sync& sy) {
   if (sy.next && blockIdx.x == 0 && threadIdx.x == 0) *sy.next = 0;
@@ -177,7 +183,8 @@ __device__ __forceinline__ void tmem_ld8u(uint32_t taddr, uint32_t* r) {
 
 // An accumulator slice to clear: `rows` floats from `base` for each of T tokens, `stride` floats apart. A kernel
 // clears the slices of kernels after it (their additions come after this kernel completes), each CTA its share,
-// in whole 16-byte stores: the lines are then in L2 for the additions, whatever else evicted them since.
+// in whole 16-byte stores: the lines are then in L2 for the additions, whatever else evicted them since. It clears
+// them after its dependency wait (see the stage hand-over).
 // Issue-loop forms. A lone thread runs about one scalar instruction every 4 ns while the tensor cores take 21 to
 // 35 ns for an MMA, so an issue loop must not rebuild descriptors: these take the low word of a no-swizzle
 // descriptor (dlo(): start address and leading byte offset, each >> 4) and supply the constant high word
@@ -207,11 +214,13 @@ __device__ __forceinline__ void tmem_st8u(uint32_t taddr, const uint32_t* r) {
 __device__ __forceinline__ void tmem_wait_st() { asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory"); }
 
 struct Zero { float* base; int rows, stride, T; };
-__device__ __forceinline__ void zero_slice(const Zero& z) {
+// The CTA's share, by `workers` of its threads (`worker` this thread's index among them): a kernel whose thread 0
+// issues the tensor-core work right after the wait leaves the clearing to its other warps.
+__device__ __forceinline__ void zero_slice(const Zero& z, int worker = threadIdx.x, int workers = blockDim.x) {
   if (!z.base) return;
   const int nv = z.rows / 4, total = z.T * nv;
   const int i0 = (int)((long long)blockIdx.x * total / gridDim.x), i1 = (int)((long long)(blockIdx.x + 1) * total / gridDim.x);
-  for (int i = i0 + threadIdx.x; i < i1; i += blockDim.x) {
+  for (int i = i0 + worker; i < i1; i += workers) {
     const int t = i / nv, v = i - t * nv;
     *reinterpret_cast<float4*>(z.base + (size_t)t * z.stride + v * 4) = make_float4(0.f, 0.f, 0.f, 0.f);
   }
@@ -219,9 +228,6 @@ __device__ __forceinline__ void zero_slice(const Zero& z) {
 
 // Per-kernel time stamps for development. Layout per kernel id (TRACE_KSTRIDE uint64):
 //   [cta][4] = {SM id + 1, start, past the dependency wait, end}, then 16 probes of CTA 0.
-// A kernel may clear buffers before its dependency wait only if a LATER kernel fills them, never its own outputs:
-// a CTA that is placed late (its SM was busy) runs its pre-wait code after other CTAs of the same kernel are
-// already past the wait and writing.
 struct Trace { uint64_t* p; int id; };
 constexpr int TRACE_CTAS = 256, TRACE_KSTRIDE = TRACE_CTAS * 4 + 16;
 #ifdef GDN_TRACE

@@ -48,7 +48,8 @@ struct Lamport {
     int rank;
 
     /// Issues the state's loads before the producer's arithmetic; their values are consumed by
-    /// the exchange once the payload is ready.
+    /// the exchange once the payload is ready. The state is the step's (the previous exchange's
+    /// `finish` writes it), so a programmatic dependent calls this after its dependency wait.
     __device__ __forceinline__ void initialize(uint8_t* mc, uint8_t* uc, uint32_t* words,
         uint64_t buffer_stride, int rk) {
         multicast = mc;

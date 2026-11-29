@@ -33,10 +33,19 @@ inline int64_t dense_four_bytes(int64_t columns, int64_t inner) {
     return (columns + 15) / 16 * 8 * ((inner + 127) / 128) * 32 * 16;
 }
 
+/// The `ready` of a `dense_four_body` caller that reads nothing of the step besides `x`.
+struct Unready {
+    __device__ __forceinline__ void operator()() const {}
+};
+
+/// The product of `x` (`TokenRows` token rows) by a packed weight. With `WaitDependency` the
+/// weight's loads are issued before `griddepcontrol.wait` and every read of the step after it:
+/// what `ready` reads (the caller's own step data, issued before the product's arithmetic), then
+/// `x`.
 template<int Inner, bool FP32 = false, bool WaitDependency = false, int TokenRows = 4,
-    bool TileOutput = false>
+    bool TileOutput = false, typename Ready = Unready>
 __device__ __forceinline__ void dense_four_body(const bf16* x,
-    const uint4* weight, void* out, int columns) {
+    const uint4* weight, void* out, int columns, Ready ready = {}) {
     constexpr int Steps = (Inner + 127) / 128;
     // The epilogue that follows reads this kernel's output only at its last step; let it start here.
     cudaTriggerProgrammaticLaunchCompletion();
@@ -58,6 +67,7 @@ __device__ __forceinline__ void dense_four_body(const bf16* x,
     }
     if constexpr (WaitDependency) {
         cudaGridDependencySynchronize();
+        ready();
         #pragma unroll
         for (int tile = 0; tile < Steps; ++tile) {
             int k = (warp * Steps + tile) * 8 + lane % 4;
@@ -101,9 +111,12 @@ __global__ __launch_bounds__(256, 2) void dense_four_collective_kernel(const bf1
     const uint4* weight, bf16* out, uint8_t* multicast, uint8_t* unicast,
     uint32_t* state, uint64_t stride, int rank, int rows) {
     LamportFour collective;
-    collective.initialize(multicast, unicast, state, stride, rank);
     __shared__ __align__(16) bf16 tile[4 * 16];
-    dense_four_body<1536, false, true, 4, true>(x, weight, tile, H);
+    // The Lamport state is read after the dependency wait: the previous exchange's last block
+    // rewrites it, and a rank that read it before that write would send into the wrong buffer
+    // while its peers wait in the right one.
+    dense_four_body<1536, false, true, 4, true>(x, weight, tile, H,
+        [&] { collective.initialize(multicast, unicast, state, stride, rank); });
     __syncthreads();
     if (threadIdx.x >= 32) return;
     int lane = threadIdx.x;
