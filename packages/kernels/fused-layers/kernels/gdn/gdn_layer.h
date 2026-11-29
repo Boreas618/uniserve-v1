@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// The call structure of the gated delta + routed experts layer modules' entry (`evoserve_launch`
+// of `chain.cu` and `persistent.cu`).
+//
+// The package launches the modules positionally (`src/gdn.rs`): the compile base packs the
+// launch's arguments into this structure by the signature the modules' `metadata.json` states
+// (`chain_build.py`, `persistent_build.py`), field after field in declaration order with C
+// alignment, and appends the error buffer.
+//
+// A step is `requests` requests of `span` consecutive tokens each (`tokens = requests * span`,
+// `span` 1 for a decode, 1 + drafts for a verification). A request's recurrent state is two fields
+// of the layer's overwritten context, each lent as a view of the device arena and byte offsets of
+// the request's pages in it (`evoserve::context::Field`): the convolution window (the last 3
+// inputs of the 2560 channels, bf16) and the rule's matrices (12 heads of [value 128][key 128],
+// f32). A request reads its live page (`*_pages`, or a zero state when it starts at position 0 or
+// names no page), writes the state after each token to its token page when the step keeps one
+// (`per_token`, a verification), the state at position `checkpoints[r]` to its checkpoint page,
+// and the state after its last token to its live page.
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#include "evoserve_abi.h"
+
+struct evoserve_gdn_layer_call {
+  /// The residual streams `[tokens][4 * 2560]` bf16, and the pending block's output
+  /// `[tokens][2560]` and combine logits `[tokens][4]`, both bf16.
+  const void *streams;
+  const void *output;
+  const void *logits;
+  /// The layer's packed weights (`weights.cuh`), `weight_bytes` bytes.
+  const void *weights;
+  /// The per-token-count work programs of the persistent kernel (`persistent.cu`), unread by the
+  /// chain.
+  const void *plan;
+  /// The window and matrices fields' views of the arena.
+  void *window;
+  void *matrices;
+  /// `[requests]` int64 byte offsets of each request's live, checkpoint pages of each field, and
+  /// `[tokens]` of the page after each token (read when `per_token`); negative names no page.
+  const void *window_pages;
+  const void *window_checkpoint_pages;
+  const void *window_token_pages;
+  const void *matrix_pages;
+  const void *matrix_checkpoint_pages;
+  const void *matrix_token_pages;
+  /// `[requests]` u32: the tokens each request has seen with this step's, the tokens it advances
+  /// by, and the position it keeps a checkpoint at (0 for none).
+  const void *lengths;
+  const void *queries;
+  const void *checkpoints;
+  /// The layer's symmetric buffer on the tensor axis: this rank's memory, the multicast range,
+  /// every rank's memory (rank r's at r * region_bytes), and this rank's own memory.
+  void *unicast;
+  void *multicast;
+  void *peers;
+  void *local;
+  /// The call's scratch, `scratch_bytes` bytes.
+  void *scratch;
+  /// The streams with the pending output folded in, the block's output and its combine logits.
+  void *streams_out;
+  void *output_out;
+  void *logits_out;
+  int64_t weight_bytes;
+  int64_t plan_bytes;
+  int64_t region_bytes;
+  int64_t local_bytes;
+  int64_t scratch_bytes;
+  int64_t rank;
+  int64_t ranks;
+  int64_t tokens;
+  int64_t requests;
+  int64_t span;
+  int64_t per_token;
+  /// The device's multiprocessors, which the kernels' grids cover.
+  int64_t multiprocessors;
+  /// Which of the chain's launches to issue (`chain.cu`): 0 the whole layer, 1 the stages up to the
+  /// routed block's combine, 2 the state writes (beside part 3), 3 the routed block.
+  int64_t part;
+  /// NUL-terminated refusal message on a nonzero return.
+  char error[EVOSERVE_MESSAGE];
+};
+
+static_assert(offsetof(evoserve_gdn_layer_call, streams) == 0, "the package's packing of evoserve_gdn_layer_call");
+static_assert(offsetof(evoserve_gdn_layer_call, plan) == 32, "the package's packing of evoserve_gdn_layer_call");
+static_assert(offsetof(evoserve_gdn_layer_call, lengths) == 104, "the package's packing of evoserve_gdn_layer_call");
+static_assert(offsetof(evoserve_gdn_layer_call, unicast) == 128, "the package's packing of evoserve_gdn_layer_call");
+static_assert(offsetof(evoserve_gdn_layer_call, scratch) == 160, "the package's packing of evoserve_gdn_layer_call");
+static_assert(offsetof(evoserve_gdn_layer_call, weight_bytes) == 192, "the package's packing of evoserve_gdn_layer_call");
+static_assert(offsetof(evoserve_gdn_layer_call, part) == 288, "the package's packing of evoserve_gdn_layer_call");
+static_assert(offsetof(evoserve_gdn_layer_call, error) == 296, "the package's packing of evoserve_gdn_layer_call");
+static_assert(sizeof(evoserve_gdn_layer_call) == 808, "the package's packing of evoserve_gdn_layer_call");

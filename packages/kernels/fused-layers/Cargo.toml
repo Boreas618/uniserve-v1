@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "A kernel package of whole decoder-layer steps as native CUDA modules: the sparse layer (indexed sparse attention and a sparse MoE over hyper-connected streams at four tensor-parallel ranks) and the packs of its weights."
+description = "A kernel package of whole decoder-layer steps as native CUDA modules over hyper-connected streams at four tensor-parallel ranks: the gated delta + routed experts layer and the sparse layer (indexed sparse attention and a sparse MoE), and the packs of their weights."
 
 [dependencies]
 layers.workspace = true
