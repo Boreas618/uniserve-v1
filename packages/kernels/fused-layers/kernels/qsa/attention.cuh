@@ -70,10 +70,9 @@ __device__ __forceinline__ void tile_addresses(const Attend& a, AttentionShared&
         int64_t address = -1;
         if (index < end) {
             int position = a.chosen[int64_t(row) * SELECTION + index];
-            if (position >= 0) {
-                uint32_t block = a.tables[int64_t(a.entry[row]) * a.width + position / a.page];
-                address = int64_t(block) * a.stride + int64_t(position % a.page) * HD;
-            }
+            uint32_t block = position >= 0
+                ? a.tables[int64_t(a.entry[row]) * a.width + position / a.page] : NO_BLOCK;
+            if (block != NO_BLOCK) address = int64_t(block) * a.stride + int64_t(position % a.page) * HD;
         }
         sm.addresses[threadIdx.x] = address;
     }
@@ -306,9 +305,11 @@ __global__ __launch_bounds__(128, MinCTAs) void sparse_attention_fp8_kernel(cons
         int64_t address = -1;
         if (index < end) {
             int position = a.chosen[int64_t(row) * SELECTION + index];
-            if (position >= 0) {
-                int first = position - position % COMPRESS;
-                block = a.tables[int64_t(a.entry[row]) * a.width + first / a.page];
+            int first = position - position % COMPRESS;
+            uint32_t named = position >= 0
+                ? a.tables[int64_t(a.entry[row]) * a.width + first / a.page] : NO_BLOCK;
+            if (named != NO_BLOCK) {
+                block = named;
                 address = block * a.stride + int64_t(first % a.page) * HD;
             }
         }
@@ -600,10 +601,12 @@ __global__ __launch_bounds__(128, 4) void sparse_attention_tcgen05_kernel(const 
         int first_row = -1;
         if (index < end) {
             int position = a.chosen[int64_t(row) * SELECTION + index];
-            if (position >= 0) {
-                // A group's four positions share a block: the page is a multiple of four.
-                int first = position - position % COMPRESS;
-                blocks[k] = int(a.tables[int64_t(a.entry[row]) * a.width + first / a.page]);
+            // A group's four positions share a block: the page is a multiple of four.
+            int first = position - position % COMPRESS;
+            uint32_t named = position >= 0
+                ? a.tables[int64_t(a.entry[row]) * a.width + first / a.page] : NO_BLOCK;
+            if (named != NO_BLOCK) {
+                blocks[k] = int(named);
                 first_row = blocks[k] * rows_per_block + first % a.page;
             }
         }
