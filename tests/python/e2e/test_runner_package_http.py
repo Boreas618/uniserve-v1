@@ -57,7 +57,7 @@ from typing import Any
 
 import httpx
 import pytest
-from evoserve_testing import admin, chat
+from evoserve_testing import admin, chat, packages
 from evoserve_testing.assets import CHECKPOINTS
 from evoserve_testing.deployments import Deployments
 from evoserve_testing.servers import Server
@@ -291,16 +291,6 @@ LOOP_TOKENS = 48
 LOOP_TOP = 5
 
 
-def dependencies(repository: Path) -> dict[str, Any]:
-    """The ``[dependencies]`` of a deployment of the interface crate and the
-    Qwen3 package.
-    """  # noqa: D205
-    return {
-        "evoserve": {"path": str(repository / "sdk" / "evoserve")},
-        "qwen3": {"path": str(repository / "packages" / "models" / "qwen3")},
-    }
-
-
 def scored(base_url: str, prompt: str) -> str:
     """The response to `prompt`, greedy, with the logprobs of every generated
     and every prompt position, as the server sent it.
@@ -359,7 +349,7 @@ def test_a_runner_that_executes_every_step_computes_the_graphs_logits(
         with deployments.serve(
             OPTIONS,
             name=name,
-            dependencies=dependencies(repository),
+            dependencies=packages.path_dependencies(repository, "qwen3"),
             main=main,
         ) as server:
             responses[name] = [
@@ -452,7 +442,7 @@ def test_a_runner_is_replaced_at_a_step_boundary_under_load(
     with deployments.serve(
         {**OPTIONS, **UPDATES},
         name="replaced",
-        dependencies=dependencies(repository),
+        dependencies=packages.path_dependencies(repository, "qwen3"),
         main=GRAPHS,
     ) as server:
         traffic = Traffic(server.base_url)
@@ -499,11 +489,14 @@ def test_a_decode_cut_into_microbatches_computes_the_whole_decodes_tokens(
     responses: dict[str, list[list[tuple[str, set[str]]]]] = {}
     logs: dict[str, str] = {}
     for name, main, needs in (
-        ("whole", GRAPHS, dependencies(repository)),
+        ("whole", GRAPHS, packages.path_dependencies(repository, "qwen3")),
         (
             "halves",
             HALVES,
-            {**dependencies(repository), **graph_runner(repository)},
+            {
+                **packages.path_dependencies(repository, "qwen3"),
+                **graph_runner(repository),
+            },
         ),
     ):
         with deployments.serve(

@@ -113,19 +113,6 @@ def _responses(base_url: str) -> tuple[list[Any], dict[str, Any]]:
     return ranked, scored
 
 
-def _prompt_ranked(response: dict[str, Any]) -> list[tuple[str, set[str]]]:
-    """Each scored prompt position's most likely token with the tokens
-    ranked beside it.
-    """  # noqa: D205
-    ranked = []
-    for position in response["prompt_logprobs"]:
-        if not position:
-            continue
-        likeliest = max(position, key=position.__getitem__)
-        ranked.append((likeliest, set(position)))
-    return ranked
-
-
 def _weights_bytes(server: Server) -> int:
     """The bytes the GPU's quota reserves for the deployment's weights."""
     samples = admin.gauge(server, "evoserve_gpu_reserved_bytes", item="weights")
@@ -191,7 +178,9 @@ def test_a_block_with_host_weights_responds_as_with_device_weights(
     for index, (expected, actual) in enumerate(zip(device, host, strict=True)):
         chat.assert_logprobs_close(expected, actual, f"prompt {index}")
     chat.assert_logprobs_close(
-        _prompt_ranked(device_scored), _prompt_ranked(host_scored), "the prompt"
+        chat.ranked_prompt_tokens(device_scored),
+        chat.ranked_prompt_tokens(host_scored),
+        "the prompt",
     )
 
     # The GPU holds the stack's matrices no more: the device deployment held

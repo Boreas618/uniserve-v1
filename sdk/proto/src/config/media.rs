@@ -240,7 +240,7 @@ mod media_defaults {
 
     /// 64 downloads at once.
     pub(super) fn max_concurrent_fetches() -> NonZeroUsize {
-        super::super::device::positive(64)
+        super::super::values::positive(64)
     }
 
     /// 30 seconds for a demuxer to read one medium's streams, which a crafted file could

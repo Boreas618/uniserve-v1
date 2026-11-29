@@ -13,60 +13,11 @@ positive and negative trace. Exits 0 iff every positive trace is accepted by
 TLC and every negative trace is rejected.
 """
 
-import argparse
-import json
-import os
-import sys as _tp_sys
-import pathlib as _tp_pathlib
-_tp_dir = str(_tp_pathlib.Path(__file__).resolve().parents[2])
-if _tp_dir not in _tp_sys.path:
-    _tp_sys.path.insert(0, _tp_dir)
-import tool_paths as _tool_paths
-
-import re
-import subprocess
 import sys
 from pathlib import Path
 
-
-class Fn:
-    """A TLA+ function rendered by explicit key-value pairs."""
-
-    def __init__(self, pairs):
-        self.pairs = list(pairs)
-
-    def tla(self):
-        if not self.pairs:
-            return "<<>>"
-        return (
-            "("
-            + " @@ ".join(f"{tla(k)} :> {tla(v)}" for k, v in self.pairs)
-            + ")"
-        )
-
-
-def tla(value):
-    if isinstance(value, bool):
-        return "TRUE" if value else "FALSE"
-    if isinstance(value, int):
-        return str(value)
-    if isinstance(value, str):
-        return json.dumps(value)
-    if isinstance(value, (set, frozenset)):
-        return "{" + ", ".join(sorted(tla(item) for item in value)) + "}"
-    if isinstance(value, tuple):
-        return "<<" + ", ".join(tla(item) for item in value) + ">>"
-    if isinstance(value, Fn):
-        return value.tla()
-    if isinstance(value, dict):
-        return (
-            "["
-            + ", ".join(
-                f"{name} |-> {tla(item)}" for name, item in value.items()
-            )
-            + "]"
-        )
-    raise TypeError(f"no TLA+ form for {value!r}")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tla_trace import Fn, render_trace_module, run_cli, tla  # noqa: E402
 
 
 def format_view(cfg, st):
@@ -237,7 +188,11 @@ def step_action(rec, view):
     raise ValueError(f"unknown Registry trace action: {act}")
 
 
-def build_module(cfg, start, steps):
+def build_module(cfg, lines):
+    start = format_view(cfg, lines[0]["state"])
+    steps = [
+        step_action(rec, format_view(cfg, rec["state"])) for rec in lines[1:]
+    ]
     paths = sorted(cfg["paths"])
     objects = sorted(cfg["objects"])
     depth = Fn((p, p.count("/") + 1) for p in paths)
@@ -272,20 +227,6 @@ def build_module(cfg, start, steps):
         "TStart": tla(start),
         "TRunLength": str(len(steps)),
     }
-    for idx, step in enumerate(steps, 1):
-        defs[f"TStep{idx}"] = tla(step)
-
-    def tree(low, high):
-        if low == high:
-            return f"TStep{low}"
-        mid = (low + high) // 2
-        return f"IF i <= {mid} THEN {tree(low, mid)} ELSE {tree(mid + 1, high)}"
-
-    empty_step = '[act |-> "Same", check |-> FALSE]'
-    body = "\n".join(f"{name} == {val}" for name, val in defs.items())
-    body += f"\nTRunAt(i) == {tree(1, len(steps)) if steps else empty_step}"
-    text = f"---- MODULE TraceRun ----\nEXTENDS RegistryTrace\n{body}\n====\n"
-
     constants = [
         ("Instances", "TInstances"),
         ("Objects", "TObjects"),
@@ -309,200 +250,27 @@ def build_module(cfg, start, steps):
         ("RunLength", "TRunLength"),
         ("Start", "TStart"),
     ]
-    cfg_lines = [
-        "SPECIFICATION TraceSpec",
-        "CONSTANTS",
-        *[f"    {k} <- {v}" for k, v in constants],
-        "INVARIANTS",
-        "    TypeOK",
-        "    Safety",
-        "PROPERTIES",
-        "    R5_UnregisterFallback",
-        "POSTCONDITION Accepted",
-        "CHECK_DEADLOCK FALSE",
-    ]
-    return text, "\n".join(cfg_lines) + "\n"
-
-
-def check_file(path, work_root, tlc):
-    lines = [
-        json.loads(line)
-        for line in path.read_text().splitlines()
-        if line.strip()
-    ]
-    header = lines[0]
-    assert header["kind"] == "init" and header["machine"] == "registry", (
-        f"bad header in {path}"
+    text, cfg_text = render_trace_module(
+        extends="RegistryTrace",
+        defs=defs,
+        steps=steps,
+        constants=constants,
+        invariants=("TypeOK", "Safety"),
+        properties=("R5_UnregisterFallback",),
     )
-    cfg = header["config"]
-    expect_accept = bool(header.get("expect_accept", True))
-    scenario = header.get("scenario", path.stem)
-    start = format_view(cfg, header["state"])
-    steps = [
-        step_action(rec, format_view(cfg, rec["state"])) for rec in lines[1:]
-    ]
-
-    work = work_root / scenario
-    work.mkdir(parents=True, exist_ok=True)
-    text, tlc_cfg = build_module(cfg, start, steps)
-    (work / "TraceRun.tla").write_text(text)
-    (work / "TraceRun.cfg").write_text(tlc_cfg)
-
-    env = dict(
-        os.environ,
-        TLC_CONFIGS=str(work),
-        TLC_LOGS=str(work),
-        TLC_STATES=str(work),
-        TLC_WORKERS=os.environ.get("TLC_WORKERS", "1"),
-        TLC_HEAP=os.environ.get("TLC_HEAP", "2g"),
-    )
-    proc = subprocess.run(
-        [tlc, "TraceRun"], env=env, capture_output=True, text=True
-    )
-    log_path = work / "TraceRun.log"
-    log_text = (
-        log_path.read_text() if log_path.exists() else proc.stdout + proc.stderr
-    )
-    accepted = (
-        proc.returncode == 0
-        and "Model checking completed. No error has been found." in log_text
-        and "postcondition" not in log_text.lower()
-    )
-    depth_m = re.search(
-        r"The depth of the complete state graph search is (\d+)", log_text
-    )
-    depth = int(depth_m.group(1)) if depth_m else 0
-    semantic_reject = (not accepted) and (
-        ("Postcondition" in log_text and "is false" in log_text)
-        or "is violated" in log_text
-    )
-    actions_covered = sorted(
-        {
-            rec["action"] + ("(refused)" if rec.get("refused") else "")
-            for rec in lines[1:]
-        }
-    )
-
-    ok = accepted if expect_accept else semantic_reject
-    verdict = (
-        "ACCEPTED" if accepted else ("REJECTED" if semantic_reject else "ERROR")
-    )
-    kind = "pos" if expect_accept else "neg"
-    detail = ""
-    if not accepted:
-        errs = [ln for ln in log_text.splitlines() if ln.startswith("Error:")]
-        first_err = errs[0] if errs else f"exit={proc.returncode}"
-        if depth > 0 and depth <= len(steps):
-            failed_rec = lines[depth]
-            detail = (
-                f"stopped at step {depth} ({failed_rec['action']}); {first_err}"
-            )
-        else:
-            detail = first_err
-    status = "ok  " if ok else "FAIL"
-    line = (
-        f"{status} [{kind}] {scenario}: {verdict} "
-        f"({len(steps)} steps, depth={depth}) {detail}"
-    )
-    print(line.rstrip())
-    return {
-        "scenario": scenario,
-        "kind": kind,
-        "expect_accept": expect_accept,
-        "accepted": accepted,
-        "ok": ok,
-        "steps": len(steps),
-        "depth": depth,
-        "actions": actions_covered,
-        "detail": detail,
-        "log": str(log_path),
-    }
-
-
-def export_traces(repo_root, trace_root):
-    env = dict(os.environ)
-    env = _tool_paths.cargo_env()
-    env["CARGO_TARGET_DIR"] = env.get(
-        "CARGO_TARGET_DIR", str(repo_root / "target" / "trace-align")
-    )
-    env["EVOSERVE_TRACE_OUT"] = str(trace_root)
-    cmd = [
-        "cargo",
-        "test",
-        "-p",
-        "evoserve-core",
-        "--test",
-        "trace_alignment",
-        "export_registry_traces",
-        "--",
-        "--exact",
-    ]
-    res = subprocess.run(
-        cmd, cwd=repo_root, env=env, capture_output=True, text=True
-    )
-    if res.returncode != 0:
-        sys.stderr.write(res.stdout + res.stderr)
-        raise SystemExit(
-            f"failed to export registry traces (exit {res.returncode})"
-        )
+    return text, cfg_text, steps
 
 
 def main():
-    here = Path(__file__).resolve().parent
-    repo_root = here.parents[3]
-    default_work = (
-        repo_root
-        / "artifacts"
-        / "verification"
-        / "registry"
-        / "trace-alignment"
+    run_cli(
+        script_path=Path(__file__),
+        machine="registry",
+        artifact_subdir="registry",
+        export_test="export_registry_traces",
+        display_name="Registry",
+        build_run=build_module,
+        include_actions=True,
     )
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "target",
-        nargs="?",
-        default=None,
-        help="JSONL file or directory of traces",
-    )
-    parser.add_argument("--work", default=str(default_work))
-    parser.add_argument("--tlc", default=str(here / "tlc.sh"))
-    parser.add_argument(
-        "--export",
-        action="store_true",
-        help="Export fresh traces from evoserve-core first",
-    )
-    args = parser.parse_args()
-
-    work_root = Path(args.work).resolve()
-    if args.export or args.target is None:
-        export_root = work_root / "exported"
-        export_root.mkdir(parents=True, exist_ok=True)
-        export_traces(repo_root, export_root)
-        target = export_root / "registry"
-    else:
-        target = Path(args.target)
-
-    files = [target] if target.is_file() else sorted(target.glob("*.jsonl"))
-    if not files:
-        raise SystemExit(f"no .jsonl traces found in {target}")
-
-    results = [check_file(f, work_root / "runs", args.tlc) for f in files]
-    pos = [r for r in results if r["expect_accept"]]
-    neg = [r for r in results if not r["expect_accept"]]
-    pos_ok = sum(1 for r in pos if r["ok"])
-    neg_ok = sum(1 for r in neg if r["ok"])
-    total_steps = sum(r["steps"] for r in pos)
-    summary = (
-        f"Registry trace alignment: {pos_ok}/{len(pos)} positive accepted "
-        f"({total_steps} steps), {neg_ok}/{len(neg)} negative rejected"
-    )
-    print(summary)
-    work_root.mkdir(parents=True, exist_ok=True)
-    (work_root / "summary.json").write_text(
-        json.dumps({"summary": summary, "results": results}, indent=2) + "\n"
-    )
-    sys.exit(0 if all(r["ok"] for r in results) else 1)
 
 
 if __name__ == "__main__":

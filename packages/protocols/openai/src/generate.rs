@@ -170,76 +170,7 @@ pub(crate) fn chat(body: &Value) -> Result<Generate, Failure> {
     let parsed: ChatBody = serde_json::from_value(body.clone()).map_err(|err| {
         invalid_request(None, format!("invalid chat completion request JSON: {err}"))
     })?;
-    let stream = parsed.fields.stream.unwrap_or(false);
-
-    let messages = parsed
-        .messages
-        .as_ref()
-        .ok_or_else(|| invalid_request(Some("messages"), "request must specify `messages`"))?;
-    if messages.is_empty() {
-        return Err(invalid_request(
-            Some("messages"),
-            "chat request must contain at least one message",
-        ));
-    }
-    let tools = callable_tools(&parsed)?;
-
-    // `max_tokens` and `max_completion_tokens` name one bound; neither states the checkpoint's
-    // default, which the room the context leaves caps.
-    if parsed.max_tokens.is_some() && parsed.max_completion_tokens.is_some() {
-        return Err(invalid_request(
-            Some("max_completion_tokens"),
-            "cannot specify both `max_tokens` and `max_completion_tokens`",
-        ));
-    }
-    let max_tokens = match (parsed.max_completion_tokens, parsed.max_tokens) {
-        (Some(0), _) => {
-            return Err(invalid_request(
-                Some("max_completion_tokens"),
-                "max_tokens must be at least 1",
-            ));
-        }
-        (None, Some(0)) => {
-            return Err(invalid_request(
-                Some("max_tokens"),
-                "max_tokens must be at least 1",
-            ));
-        }
-        (Some(tokens), _) | (None, Some(tokens)) => TokenBound::Stated(tokens),
-        (None, None) => TokenBound::Room {
-            cap: parsed.max_new_tokens.filter(|&tokens| tokens > 0),
-        },
-    };
-
-    // Generated logprobs: `top_logprobs` names the candidate count, and `logprobs` alone lists
-    // the sampled token.
-    let logprobs = match (parsed.logprobs, parsed.top_logprobs) {
-        (_, Some(count)) => Some(candidates(count, "top_logprobs")?),
-        (true, None) => Some(0),
-        (false, None) => None,
-    };
-    let prompt_logprobs = prompt_candidates(parsed.prompt_logprobs, stream)?;
-
-    let mut params = sampling(&parsed.fields)?;
-    params.max_tokens = max_tokens;
-    params.logprobs = logprobs;
-    params.prompt_logprobs = prompt_logprobs;
-
-    // The conversation as the processor renders it: the messages as the client sent them, the
-    // callable tools, the template arguments and reasoning effort, and how the prompt ends.
-    let mut conversation = serde_json::json!({
-        "messages": messages,
-        "chat_template_kwargs": parsed.chat_template_kwargs,
-        "reasoning_effort": parsed.reasoning_effort,
-        "add_generation_prompt": parsed.add_generation_prompt,
-        "continue_final_message": parsed.continue_final_message,
-    });
-    if let Some(tools) = tools {
-        conversation["tools"] = Value::Array(tools);
-    }
-    let prompt = Prompt::Chat(Messages::new(conversation.to_string().into_bytes()));
-
-    Ok(generation(vec![prompt], params, &parsed.fields, false))
+    parsed.into_generate()
 }
 
 /// The generation the completion request `body` asks for: each prompt, as text the tokenizer
@@ -251,87 +182,219 @@ pub(crate) fn chat(body: &Value) -> Result<Generate, Failure> {
 pub(crate) fn completion(body: &Value) -> Result<Generate, Failure> {
     let parsed: CompletionBody = serde_json::from_value(body.clone())
         .map_err(|err| invalid_request(None, format!("invalid completion request JSON: {err}")))?;
-    let stream = parsed.fields.stream.unwrap_or(false);
-    let echo = parsed.echo.unwrap_or(false);
-    parsed.refuse_unserved(stream)?;
+    parsed.into_generate()
+}
 
-    // A stated `max_tokens` must fit the context with the prompt; `null`, the completion takes
-    // the room the context leaves. 0 only for an echo of the prompt alone, which computes one
-    // token and responds with none of it.
-    let max_tokens = match parsed.max_tokens {
-        None => TokenBound::Room { cap: None },
-        Some(count) if count < 0 => {
+impl ChatBody {
+    fn into_generate(self) -> Result<Generate, Failure> {
+        let stream = self.fields.stream.unwrap_or(false);
+
+        let messages = self
+            .messages
+            .as_ref()
+            .ok_or_else(|| invalid_request(Some("messages"), "request must specify `messages`"))?;
+        if messages.is_empty() {
             return Err(invalid_request(
-                Some("max_tokens"),
-                format!("max_tokens must be at least 1, got {count}."),
+                Some("messages"),
+                "chat request must contain at least one message",
             ));
         }
-        Some(0) if !echo => {
+        let tools = self.callable_tools()?;
+
+        // `max_tokens` and `max_completion_tokens` name one bound; neither states the checkpoint's
+        // default, which the room the context leaves caps.
+        if self.max_tokens.is_some() && self.max_completion_tokens.is_some() {
             return Err(invalid_request(
-                Some("max_tokens"),
-                "max_tokens must be at least 1, got 0.",
+                Some("max_completion_tokens"),
+                "cannot specify both `max_tokens` and `max_completion_tokens`",
             ));
         }
-        Some(count) => TokenBound::Stated(u32::try_from(count).unwrap_or(u32::MAX).max(1)),
-    };
+        let max_tokens = match (self.max_completion_tokens, self.max_tokens) {
+            (Some(0), _) => {
+                return Err(invalid_request(
+                    Some("max_completion_tokens"),
+                    "max_tokens must be at least 1",
+                ));
+            }
+            (None, Some(0)) => {
+                return Err(invalid_request(
+                    Some("max_tokens"),
+                    "max_tokens must be at least 1",
+                ));
+            }
+            (Some(tokens), _) | (None, Some(tokens)) => TokenBound::Stated(tokens),
+            (None, None) => TokenBound::Room {
+                cap: self.max_new_tokens.filter(|&tokens| tokens > 0),
+            },
+        };
 
-    // `logprobs` lists that many candidates beside each sampled token; an echo scores the
-    // prompt's positions with as many, unless `prompt_logprobs` names its own count.
-    let logprobs = parsed
-        .logprobs
-        .map(|count| candidates(count, "logprobs"))
-        .transpose()?;
-    let prompt_logprobs = match parsed.prompt_logprobs {
-        Some(count) => prompt_candidates(Some(BoolOrInt::Int(count)), stream)?,
-        None if echo => logprobs,
-        None => None,
-    };
+        // Generated logprobs: `top_logprobs` names the candidate count, and `logprobs` alone lists
+        // the sampled token.
+        let logprobs = match (self.logprobs, self.top_logprobs) {
+            (_, Some(count)) => Some(candidates(count, "top_logprobs")?),
+            (true, None) => Some(0),
+            (false, None) => None,
+        };
+        let prompt_logprobs = prompt_candidates(self.prompt_logprobs, stream)?;
 
-    let samples = match parsed.n {
-        None => 1,
-        Some(n) if n >= 1 => u32::try_from(n)
-            .map_err(|_| invalid_request(Some("n"), format!("n of {n} is too large")))?,
-        Some(n) => {
+        let mut params = sampling(&self.fields)?;
+        params.max_tokens = max_tokens;
+        params.logprobs = logprobs;
+        params.prompt_logprobs = prompt_logprobs;
+
+        // The conversation as the processor renders it: the messages as the client sent them, the
+        // callable tools, the template arguments and reasoning effort, and how the prompt ends.
+        let mut conversation = serde_json::json!({
+            "messages": messages,
+            "chat_template_kwargs": self.chat_template_kwargs,
+            "reasoning_effort": self.reasoning_effort,
+            "add_generation_prompt": self.add_generation_prompt,
+            "continue_final_message": self.continue_final_message,
+        });
+        if let Some(tools) = tools {
+            conversation["tools"] = Value::Array(tools);
+        }
+        let prompt = Prompt::Chat(Messages::new(conversation.to_string().into_bytes()));
+
+        Ok(generation(vec![prompt], params, &self.fields, false))
+    }
+
+    /// The tools the model of this chat request may call, as the request states them: none
+    /// when `tool_choice` is `none` or the request states none. A choice that needs constrained
+    /// decoding is refused.
+    fn callable_tools(&self) -> Result<Option<Vec<Value>>, Failure> {
+        let auto = match &self.tool_choice {
+            Some(RawToolChoice::Mode(mode)) => match mode.as_str() {
+                "auto" => true,
+                "none" => return Ok(None),
+                "required" => {
+                    return Err(invalid_request(
+                        Some("tool_choice"),
+                        "tool_choice `required` is not served: it needs constrained decoding, \
+                         which this server does not provide. Use `auto` or `none`.",
+                    ));
+                }
+                other => {
+                    return Err(invalid_request(
+                        Some("tool_choice"),
+                        format!("invalid `tool_choice` {other:?}"),
+                    ));
+                }
+            },
+            Some(RawToolChoice::Named { kind, function }) => {
+                if kind != "function" {
+                    return Err(invalid_request(
+                        Some("tool_choice"),
+                        format!("invalid `tool_choice` type {kind:?}"),
+                    ));
+                }
+                return Err(invalid_request(
+                    Some("tool_choice"),
+                    format!(
+                        "tool_choice the function `{}` is not served: it needs constrained \
+                         decoding, which this server does not provide. Use `auto` or `none`.",
+                        function.name
+                    ),
+                ));
+            }
+            None => false,
+        };
+
+        let tools = self.tools.clone().filter(|list| !list.is_empty());
+        if auto && tools.is_none() {
             return Err(invalid_request(
-                Some("n"),
-                format!("n must be at least 1, got {n}."),
+                Some("tool_choice"),
+                "`tool_choice` requires non-empty `tools`",
             ));
         }
-    };
+        Ok(tools)
+    }
+}
 
-    let truncate_prompt_tokens = match parsed.truncate_prompt_tokens {
-        None => None,
-        Some(-1) => Some(Truncation::Context),
-        Some(limit) if limit < -1 => {
-            return Err(invalid_request(
-                Some("truncate_prompt_tokens"),
-                "truncate_prompt_tokens must be -1 or non-negative",
-            ));
-        }
-        Some(limit) => Some(Truncation::Tokens(u32::try_from(limit).unwrap_or(u32::MAX))),
-    };
-    let truncation_side = match parsed.truncation_side.as_deref() {
-        None => None,
-        Some("left") => Some(TruncationSide::Left),
-        Some("right") => Some(TruncationSide::Right),
-        Some(_) => {
-            return Err(invalid_request(
-                Some("truncation_side"),
-                "`truncation_side` must be either 'left' or 'right'.",
-            ));
-        }
-    };
+impl CompletionBody {
+    fn into_generate(self) -> Result<Generate, Failure> {
+        let stream = self.fields.stream.unwrap_or(false);
+        let echo = self.echo.unwrap_or(false);
+        self.refuse_unserved(stream)?;
 
-    let mut params = sampling(&parsed.fields)?;
-    params.n = samples;
-    params.max_tokens = max_tokens;
-    params.logprobs = logprobs;
-    params.prompt_logprobs = prompt_logprobs;
-    params.truncate_prompt_tokens = truncate_prompt_tokens;
-    params.truncation_side = truncation_side;
+        // A stated `max_tokens` must fit the context with the prompt; `null`, the completion takes
+        // the room the context leaves. 0 only for an echo of the prompt alone, which computes one
+        // token and responds with none of it.
+        let max_tokens = match self.max_tokens {
+            None => TokenBound::Room { cap: None },
+            Some(count) if count < 0 => {
+                return Err(invalid_request(
+                    Some("max_tokens"),
+                    format!("max_tokens must be at least 1, got {count}."),
+                ));
+            }
+            Some(0) if !echo => {
+                return Err(invalid_request(
+                    Some("max_tokens"),
+                    "max_tokens must be at least 1, got 0.",
+                ));
+            }
+            Some(count) => TokenBound::Stated(u32::try_from(count).unwrap_or(u32::MAX).max(1)),
+        };
 
-    let prompts = parsed.prompts()?;
-    Ok(generation(prompts, params, &parsed.fields, echo))
+        // `logprobs` lists that many candidates beside each sampled token; an echo scores the
+        // prompt's positions with as many, unless `prompt_logprobs` names its own count.
+        let logprobs = self
+            .logprobs
+            .map(|count| candidates(count, "logprobs"))
+            .transpose()?;
+        let prompt_logprobs = match self.prompt_logprobs {
+            Some(count) => prompt_candidates(Some(BoolOrInt::Int(count)), stream)?,
+            None if echo => logprobs,
+            None => None,
+        };
+
+        let samples = match self.n {
+            None => 1,
+            Some(n) if n >= 1 => u32::try_from(n)
+                .map_err(|_| invalid_request(Some("n"), format!("n of {n} is too large")))?,
+            Some(n) => {
+                return Err(invalid_request(
+                    Some("n"),
+                    format!("n must be at least 1, got {n}."),
+                ));
+            }
+        };
+
+        let truncate_prompt_tokens = match self.truncate_prompt_tokens {
+            None => None,
+            Some(-1) => Some(Truncation::Context),
+            Some(limit) if limit < -1 => {
+                return Err(invalid_request(
+                    Some("truncate_prompt_tokens"),
+                    "truncate_prompt_tokens must be -1 or non-negative",
+                ));
+            }
+            Some(limit) => Some(Truncation::Tokens(u32::try_from(limit).unwrap_or(u32::MAX))),
+        };
+        let truncation_side = match self.truncation_side.as_deref() {
+            None => None,
+            Some("left") => Some(TruncationSide::Left),
+            Some("right") => Some(TruncationSide::Right),
+            Some(_) => {
+                return Err(invalid_request(
+                    Some("truncation_side"),
+                    "`truncation_side` must be either 'left' or 'right'.",
+                ));
+            }
+        };
+
+        let mut params = sampling(&self.fields)?;
+        params.n = samples;
+        params.max_tokens = max_tokens;
+        params.logprobs = logprobs;
+        params.prompt_logprobs = prompt_logprobs;
+        params.truncate_prompt_tokens = truncate_prompt_tokens;
+        params.truncation_side = truncation_side;
+
+        let prompts = self.prompts()?;
+        Ok(generation(prompts, params, &self.fields, echo))
+    }
 }
 
 /// The generation of `prompts` under `params` with what `fields` state of its response and its
@@ -443,57 +506,6 @@ fn prompt_candidates(stated: Option<BoolOrInt>, stream: bool) -> Result<Option<u
         Some(BoolOrInt::Int(_)) if stream => Err(unavailable()),
         Some(BoolOrInt::Int(count)) => candidates(count, "prompt_logprobs").map(Some),
     }
-}
-
-/// The tools the model of the chat request `parsed` may call, as the request states them: none
-/// when `tool_choice` is `none` or the request states none. A choice that needs constrained
-/// decoding is refused.
-fn callable_tools(parsed: &ChatBody) -> Result<Option<Vec<Value>>, Failure> {
-    let auto = match &parsed.tool_choice {
-        Some(RawToolChoice::Mode(mode)) => match mode.as_str() {
-            "auto" => true,
-            "none" => return Ok(None),
-            "required" => {
-                return Err(invalid_request(
-                    Some("tool_choice"),
-                    "tool_choice `required` is not served: it needs constrained decoding, which \
-                     this server does not provide. Use `auto` or `none`.",
-                ));
-            }
-            other => {
-                return Err(invalid_request(
-                    Some("tool_choice"),
-                    format!("invalid `tool_choice` {other:?}"),
-                ));
-            }
-        },
-        Some(RawToolChoice::Named { kind, function }) => {
-            if kind != "function" {
-                return Err(invalid_request(
-                    Some("tool_choice"),
-                    format!("invalid `tool_choice` type {kind:?}"),
-                ));
-            }
-            return Err(invalid_request(
-                Some("tool_choice"),
-                format!(
-                    "tool_choice the function `{}` is not served: it needs constrained decoding, \
-                     which this server does not provide. Use `auto` or `none`.",
-                    function.name
-                ),
-            ));
-        }
-        None => false,
-    };
-
-    let tools = parsed.tools.clone().filter(|list| !list.is_empty());
-    if auto && tools.is_none() {
-        return Err(invalid_request(
-            Some("tool_choice"),
-            "`tool_choice` requires non-empty `tools`",
-        ));
-    }
-    Ok(tools)
 }
 
 impl CompletionBody {

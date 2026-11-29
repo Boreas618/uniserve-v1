@@ -63,11 +63,15 @@ def _server(tmp_path: Path, trial_s: float) -> Server:
 
     # A server whose command is the stand-in, as a daemon this process
     # started states it.
-    server = Server(subprocess.Popen([sys.executable, "-c", ""]), -1, None)
+    server = Server(
+        subprocess.Popen([sys.executable, "-c", ""]),
+        -1,
+        None,
+        executable=command,
+        environment={"XDG_STATE_HOME": str(tmp_path / "state")},
+        package=package,
+    )
     server.process.wait()
-    server.executable = command
-    server.environment = {"XDG_STATE_HOME": str(tmp_path / "state")}
-    server.package = package
     return server
 
 

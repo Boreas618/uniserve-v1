@@ -119,9 +119,7 @@ def state_directory(server: Server) -> Path:
     """The persistent state directory of `server`'s deployment
     (``XDG_STATE_HOME/evoserve/deployments/<name>``).
     """  # noqa: D205
-    assert server.package is not None, "the server serves no package"
-    state = Path(server.environment["XDG_STATE_HOME"])
-    return state / "evoserve" / "deployments" / server.package.name
+    return server.state_directory
 
 
 def current(server: Server, revision: int | None = None) -> Revision:

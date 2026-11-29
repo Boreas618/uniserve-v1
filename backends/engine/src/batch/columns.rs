@@ -6,25 +6,25 @@
 //! in the package registry (`packages/builtin-kernels`, `packages/mock`, `packages/accept`), never
 //! a hardcoded engine sampler.
 
-use nn::NO_SLOT;
 use evoserve::sampling::ban_words;
 use evoserve::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE, TOP_K};
+use nn::NO_SLOT;
 
-use crate::error::{Error, Result};
+use super::{ValidationError, ValidationResult};
 
 /// Builds a slot's initial token count row (`[vocabulary]` I32) from `history`.
 ///
 /// # Errors
 ///
-/// [`Error::Invalid`] when `slot >= slots`.
+/// [`ValidationError`] when `slot >= slots`.
 pub(crate) fn count_row(
     slots: u32,
     vocabulary: u32,
     slot: u32,
     history: &[u32],
-) -> Result<Vec<i32>> {
+) -> ValidationResult<Vec<i32>> {
     if slot >= slots {
-        return Err(Error::Invalid(format!(
+        return Err(ValidationError::message(format!(
             "a new slot names slot {slot} of tables of {slots} slots"
         )));
     }
@@ -42,16 +42,16 @@ pub(crate) fn count_row(
 ///
 /// # Errors
 ///
-/// [`Error::Invalid`] when `slot >= slots`.
+/// [`ValidationError`] when `slot >= slots`.
 pub(crate) fn bias_row(
     slots: u32,
     vocabulary: u32,
     slot: u32,
     bias: &[(u32, f32)],
     allowed: Option<&[u32]>,
-) -> Result<Vec<f32>> {
+) -> ValidationResult<Vec<f32>> {
     if slot >= slots {
-        return Err(Error::Invalid(format!(
+        return Err(ValidationError::message(format!(
             "a bias row names slot {slot} of tables of {slots} slots"
         )));
     }
@@ -85,12 +85,12 @@ pub(crate) fn bias_row(
 ///
 /// # Errors
 ///
-/// [`Error::Invalid`] when `columns` is not whole rows or exceeds `encoded`.
-pub(crate) fn write_parameters(columns: &[f32], encoded: &mut [f32]) -> Result<()> {
+/// [`ValidationError`] when `columns` is not whole rows or exceeds `encoded`.
+pub(crate) fn write_parameters(columns: &[f32], encoded: &mut [f32]) -> ValidationResult<()> {
     let width = PARAMETER_COLUMNS as usize;
     let bucket_rows = encoded.len() / width;
     if !columns.len().is_multiple_of(width) || columns.len() > encoded.len() {
-        return Err(Error::Invalid(format!(
+        return Err(ValidationError::message(format!(
             "{} sampling parameters for a bucket of {bucket_rows} rows of {width}",
             columns.len()
         )));
@@ -111,16 +111,16 @@ pub(crate) fn write_parameters(columns: &[f32], encoded: &mut [f32]) -> Result<(
 ///
 /// # Errors
 ///
-/// [`Error::Invalid`] when `biased` or `banned` exceeds `bucket_rows`.
+/// [`ValidationError`] when `biased` or `banned` exceeds `bucket_rows`.
 pub(crate) fn write_adjustments(
     biased: &[bool],
     banned: &[Vec<u32>],
     vocabulary: u32,
     rows: &mut [u32],
-) -> Result<Vec<u32>> {
+) -> ValidationResult<Vec<u32>> {
     let bucket_rows = rows.len() / 2;
     if biased.len() > bucket_rows || banned.len() > bucket_rows {
-        return Err(Error::Invalid(format!(
+        return Err(ValidationError::message(format!(
             "adjustments of {} flagged and {} banning rows for a bucket of {bucket_rows} rows",
             biased.len(),
             banned.len()

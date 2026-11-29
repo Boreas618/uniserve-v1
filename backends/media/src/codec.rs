@@ -58,32 +58,7 @@ pub const AUDIO_FRAME_SAMPLES: usize = 1024;
 /// stereo, which [`AUDIO_ENCODER`] codes as two planes.
 pub const PCM_CHANNELS: u32 = 2;
 
-/// A borrowed sequence of RGB24 frames, `[frames, height, width, 3]` uint8,
-/// frame-major and contiguous.
-#[derive(Clone, Copy, Debug)]
-pub struct Rgb24Frames<'a> {
-    /// `frames * height * width * 3` bytes.
-    pub pixels: &'a [u8],
-    /// Height of one frame.
-    pub height: u32,
-    /// Width of one frame.
-    pub width: u32,
-}
-
-impl Rgb24Frames<'_> {
-    /// Bytes of one frame.
-    pub fn frame_bytes(&self) -> usize {
-        self.height as usize * self.width as usize * 3
-    }
-
-    /// Number of frames the pixels hold.
-    pub fn frames(&self) -> usize {
-        self.pixels
-            .len()
-            .checked_div(self.frame_bytes())
-            .unwrap_or(0)
-    }
-}
+pub use crate::types::Rgb24Frames;
 
 #[cfg(feature = "ffmpeg")]
 fn encoder_spec(encoder: &Encoder) -> crate::ffi::EncoderSpec {

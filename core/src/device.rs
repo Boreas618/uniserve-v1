@@ -19,16 +19,24 @@
 //!   lease returns only once every use that held it ended, and an owner unmaps a range only
 //!   while no lease of it is live;
 //! - address: a range is mapped again only once it was unmapped;
-//! - truth: nothing but an observed point makes a use ended.
+//! - truth: nothing but an observed point makes a use ended;
+//! - contents: a use reads a range only once a write that fills it was issued since it was mapped
+//!   or placed;
+//! - tables: a device-table entry names only a held arena unit; a step reads the entries written on
+//!   its stream when it runs; a unit is given back only once no entry names it and every
+//!   table-reading step issued while one did ended; a unit is grown again only while no entry names
+//!   it.
 //!
 //! Index-addressed ranges (pages reached through device tables) take no lease: the stamps of the
-//! buffer pool protect them, which the order rule states.
+//! buffer pool protect them, which the order and tables rules state.
 //!
 //! The machine is `Device.tla` (`tools/verification/device/`), one `spec fn` per action, and
 //! Verus proves in place that every input keeps the inductive invariant ([`Machine::inv`]),
 //! which implies what the device then does: no use the device has not passed names an unmapped
-//! or remapped range, every use of a reported batch was passed, and of two conflicting uses on
-//! two streams the later passes only after the earlier ([`lemma_inv_implies_device`]).
+//! or remapped range, every use of a reported batch was passed, of two conflicting uses on two
+//! streams the later passes only after the earlier, every passed read reads a passed filling
+//! write, and no passed table-reading step sees an entry naming an unheld or regrown unit
+//! ([`lemma_inv_implies_device`]).
 //!
 //! A backend does not drive this machine while it serves: the engine writes a trace of its
 //! device operations, and a checker replays it here offline, refusing the first operation whose
@@ -36,7 +44,7 @@
 
 use vstd::prelude::*;
 
-use crate::collections::FifoQueue;
+use crate::collections::{DenseMap, FifoQueue};
 use crate::machine::Machine;
 
 verus! {
@@ -50,6 +58,8 @@ pub enum Item {
     Record(usize),
     /// A wait on another stream's point, by the point's number.
     Wait(usize),
+    /// A device-table write, by its number.
+    Table(usize),
 }
 
 /// The state of a mapping of a directly addressed range.
@@ -87,6 +97,37 @@ pub struct UseRecord {
     /// For a read, the write of the range since its mapping or placement that it reads after;
     /// `None` for a write.
     pub source: Option<usize>,
+    /// Whether this use reads the device-table entries owned by its stream (true only when the
+    /// stream owns at least one entry).
+    pub tables: bool,
+}
+
+/// What a device-table entry holds: the arena unit it names and that unit's mapping number, or
+/// `None` when cleared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableSlot {
+    pub unit: Option<usize>,
+    pub grown: u64,
+}
+
+/// One device-table write issued on an entry's stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableWrite {
+    pub entry: usize,
+    pub unit: Option<usize>,
+    pub grown: u64,
+}
+
+/// One arena unit that the buffer pool gives back and grows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnitRecord {
+    /// Whether the unit is mapped for the pool.
+    pub held: bool,
+    /// The number of the unit's current or last mapping.
+    pub grown: u64,
+    /// The count of uses issued when an entry last stopped naming this unit; every table-reading
+    /// use numbered below it may have read an entry naming this unit.
+    pub stamp: usize,
 }
 
 /// One point: a record of a fresh event at position `pos` of `stream`. It covers every item of
@@ -155,13 +196,20 @@ pub enum Rule {
     Page,
     /// A read that states it fills its range.
     Access,
+    /// A table write naming an unheld unit, a give-back of an unheld unit, or a grow of a held
+    /// unit.
+    Unit,
+    /// A give-back or a grow of a unit while a device-table entry still names it.
+    Table,
+    /// A give-back of a unit before every table-reading step issued while an entry named it ended.
+    Stamp,
 }
 
 /// An operation of the interface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceInput {
     /// A use of `range` on `stream`, for `batch` of `rank`, holding `lease`; `fill` for a write
-    /// of every byte of the range.
+    /// of every byte of the range; `tables` when the step reads the device tables of `stream`.
     Issue {
         stream: usize,
         rank: Option<usize>,
@@ -171,6 +219,7 @@ pub enum DeviceInput {
         fill: bool,
         moved: bool,
         lease: Option<usize>,
+        tables: bool,
     },
     /// A fresh point on `stream`; its number is the count of points before it.
     Record { stream: usize },
@@ -197,6 +246,12 @@ pub enum DeviceInput {
     Unmap { range: usize },
     /// Page `range` is given to a new holder: its bytes are unwritten for it.
     Place { range: usize },
+    /// The host writes device-table entry `entry` on its stream to name `unit` (`None` clears).
+    SetEntry { entry: usize, unit: Option<usize> },
+    /// The buffer pool gives arena unit `unit` back (unmaps it).
+    GiveBack { unit: usize },
+    /// The buffer pool maps arena unit `unit` again for a new holder.
+    Grow { unit: usize },
 }
 
 /// What the machine states: an input it refused, with the rule it broke.
@@ -205,11 +260,53 @@ pub enum DeviceOutput {
     Refused { rule: Rule },
 }
 
+/// An unpassed item queued on a stream, carrying the payloads `Pass` needs so passed items,
+/// historical table writes, and forgotten points need not stay in executable memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingItem {
+    Use(usize),
+    Record(usize),
+    /// `(point_id, point_stream, point_pos)`.
+    Wait(usize, usize, usize),
+    /// `(twrite_id, table_write)`.
+    Table(usize, TableWrite),
+}
+
+impl PendingItem {
+    spec fn spec_item(self) -> Item {
+        match self {
+            PendingItem::Use(u) => Item::Use(u),
+            PendingItem::Record(p) => Item::Record(p),
+            PendingItem::Wait(p, _, _) => Item::Wait(p),
+            PendingItem::Table(tw, _) => Item::Table(tw),
+        }
+    }
+
+    fn item(self) -> (res: Item)
+        ensures
+            res == self.spec_item(),
+    {
+        match self {
+            PendingItem::Use(u) => Item::Use(u),
+            PendingItem::Record(p) => Item::Record(p),
+            PendingItem::Wait(p, _, _) => Item::Wait(p),
+            PendingItem::Table(tw, _) => Item::Table(tw),
+        }
+    }
+}
+
 /// The device interface as a machine (module documentation).
-#[derive(Clone, Debug)]
+///
+/// Executable state retains only live data (unpassed stream items, unended uses, unforgotten
+/// points, live leases, and per-unit entry reference counts); the full `Device.tla` history stays
+/// as ghost state, and Verus proves that every check over live data equals the spec check over
+/// all history.
+#[derive(Clone)]
 pub struct DeviceModel {
-    /// Per stream, its items in the order issued.
-    items: Vec<Vec<Item>>,
+    /// Per stream, its unpassed items (`passed[s]..items_len[s]`).
+    pending_items: Vec<FifoQueue<PendingItem>>,
+    /// Per stream, total items issued (`spec_items()[s].len()`).
+    items_len: Vec<usize>,
     /// Per stream, how many of its items the device passed.
     passed: Vec<usize>,
     /// Per stream, whether its device met a sticky error.
@@ -219,13 +316,47 @@ pub struct DeviceModel {
     horizon: Vec<Vec<usize>>,
     /// Per stream: the positions below it ended, as the host knows.
     observed: Vec<usize>,
-    uses: Vec<UseRecord>,
-    points: Vec<PointRecord>,
+    /// Unended uses (compacted on `Observe`), each paired with its use number.
+    live_uses: Vec<(usize, UseRecord)>,
+    /// Total uses issued (`spec_uses().len()`).
+    uses_len: usize,
+    /// Unforgotten points (`PointRecord` dropped by `forget_point`).
+    live_points: DenseMap<usize, PointRecord>,
+    /// Total points recorded (`spec_points().len()`).
+    points_len: usize,
     /// Per rank: the last batch it reported ended.
     reported: Vec<u64>,
-    leases: Vec<LeaseRecord>,
+    /// Live leases (returned leases dropped on `Return`).
+    live_leases: DenseMap<usize, LeaseRecord>,
+    /// Total leases granted (`spec_leases().len()`).
+    leases_len: usize,
     ranges: Vec<RangeRecord>,
+    /// Per device-table entry, the stream its writes and the steps reading it run on.
+    entry_streams: Vec<usize>,
+    /// Per stream, whether at least one device-table entry belongs to it.
+    stream_has_entries: Vec<bool>,
+    /// Per arena unit: whether it is held, its mapping number, and its last unreferenced stamp.
+    units: Vec<UnitRecord>,
+    /// Per entry: the unit and mapping number the host last wrote.
+    tbl: Vec<TableSlot>,
+    /// Per entry: what the entry holds on the device as passed table writes applied.
+    dtbl: Vec<TableSlot>,
+    /// Per arena unit: number of host table entries currently naming it.
+    tbl_refs: Vec<usize>,
+    /// Per arena unit: number of device table entries currently naming it.
+    dtbl_refs: Vec<usize>,
+    /// Total device-table writes issued (`spec_twrites().len()`).
+    twrites_len: usize,
+    /// Whether the device passed a step over an entry naming an unheld or regrown unit.
+    fault: bool,
     outputs: FifoQueue<DeviceOutput>,
+    /// Full historical views, kept as ghost state for `Device.tla` specifications and proofs.
+    ghost_items: Ghost<Seq<Seq<Item>>>,
+    ghost_uses: Ghost<Seq<UseRecord>>,
+    ghost_points: Ghost<Seq<PointView>>,
+    ghost_forgotten: Ghost<Set<usize>>,
+    ghost_leases: Ghost<Seq<LeaseRecord>>,
+    ghost_twrites: Ghost<Seq<TableWrite>>,
 }
 
 /// The larger of two positions.
@@ -252,7 +383,7 @@ impl DeviceModel {
 
     /// `items`: per stream, its items.
     pub closed spec fn spec_items(&self) -> Seq<Seq<Item>> {
-        self.items@.map_values(|v: Vec<Item>| v@)
+        self.ghost_items@
     }
 
     /// `passed`.
@@ -277,12 +408,17 @@ impl DeviceModel {
 
     /// `uses`.
     pub closed spec fn spec_uses(&self) -> Seq<UseRecord> {
-        self.uses@
+        self.ghost_uses@
     }
 
     /// `points`: each one's stream, position and cover.
     pub closed spec fn spec_points(&self) -> Seq<(usize, usize, Seq<usize>)> {
-        self.points@.map_values(|p: PointRecord| (p.stream, p.pos, p.cover@))
+        self.ghost_points@
+    }
+
+    /// Points dropped from live executable state via [`DeviceModel::forget_point`].
+    pub closed spec fn spec_forgotten(&self) -> Set<usize> {
+        self.ghost_forgotten@
     }
 
     /// `reported`.
@@ -292,12 +428,47 @@ impl DeviceModel {
 
     /// `leases`.
     pub closed spec fn spec_leases(&self) -> Seq<LeaseRecord> {
-        self.leases@
+        self.ghost_leases@
     }
 
     /// `mapping` and `epoch`, with whether each range is directly addressed.
     pub closed spec fn spec_ranges(&self) -> Seq<RangeRecord> {
         self.ranges@
+    }
+
+    /// Per entry, its owning stream.
+    pub closed spec fn spec_entry_streams(&self) -> Seq<usize> {
+        self.entry_streams@
+    }
+
+    /// Per stream, whether any entry belongs to it.
+    pub closed spec fn spec_stream_has_entries(&self) -> Seq<bool> {
+        self.stream_has_entries@
+    }
+
+    /// `held`, `grown` and `stamp` per arena unit.
+    pub closed spec fn spec_units(&self) -> Seq<UnitRecord> {
+        self.units@
+    }
+
+    /// `tbl`: each entry as the host last wrote it.
+    pub closed spec fn spec_tbl(&self) -> Seq<TableSlot> {
+        self.tbl@
+    }
+
+    /// `dtbl`: each entry as the device holds it.
+    pub closed spec fn spec_dtbl(&self) -> Seq<TableSlot> {
+        self.dtbl@
+    }
+
+    /// `twrites`: every device-table write issued.
+    pub closed spec fn spec_twrites(&self) -> Seq<TableWrite> {
+        self.ghost_twrites@
+    }
+
+    /// `fault`: whether the device passed a step over a stale table entry.
+    pub closed spec fn spec_fault(&self) -> bool {
+        self.fault
     }
 
     /// The refusals not yet taken.
@@ -408,7 +579,7 @@ impl DeviceModel {
     }
 
     pub open spec fn spec_wait_refusal(&self, s: usize, p: usize) -> Option<Rule> {
-        if s >= self.spec_streams() || p >= self.spec_points().len() {
+        if s >= self.spec_streams() || p >= self.spec_points().len() || self.spec_forgotten().contains(p) {
             Some(Rule::Unknown)
         } else if self.spec_items()[s as int].len() >= usize::MAX - 1 {
             Some(Rule::Capacity)
@@ -447,7 +618,7 @@ impl DeviceModel {
     }
 
     pub open spec fn spec_observe_refusal(&self, p: usize) -> Option<Rule> {
-        if p >= self.spec_points().len() {
+        if p >= self.spec_points().len() || self.spec_forgotten().contains(p) {
             Some(Rule::Unknown)
         } else if !self.spec_point_passed(p as int) {
             Some(Rule::Passed)
@@ -542,9 +713,74 @@ impl DeviceModel {
         }
     }
 
+    pub open spec fn spec_set_entry_refusal(&self, e: usize, u: Option<usize>) -> Option<Rule> {
+        if e >= self.spec_entry_streams().len()
+            || match u {
+                Some(unit) => unit >= self.spec_units().len(),
+                None => false,
+            } {
+            Some(Rule::Unknown)
+        } else if self.spec_items()[self.spec_entry_streams()[e as int] as int].len() >= usize::MAX - 1
+            || self.spec_twrites().len() >= usize::MAX - 1 {
+            Some(Rule::Capacity)
+        } else if match u {
+            Some(unit) => !self.spec_units()[unit as int].held,
+            None => false,
+        } {
+            Some(Rule::Unit)
+        } else {
+            None
+        }
+    }
+
+    pub open spec fn spec_give_back_refusal(&self, u: usize) -> Option<Rule> {
+        if u >= self.spec_units().len() {
+            Some(Rule::Unknown)
+        } else if !self.spec_units()[u as int].held {
+            Some(Rule::Unit)
+        } else if !(forall|e: int|
+            0 <= e < self.spec_tbl().len() ==> self.spec_tbl()[e].unit != Some(u)) {
+            Some(Rule::Table)
+        } else if !(forall|a: int|
+            0 <= a < self.spec_uses().len()
+                && a < self.spec_units()[u as int].stamp
+                && self.spec_uses()[a].tables ==> self.spec_ended(a)) {
+            Some(Rule::Stamp)
+        } else {
+            None
+        }
+    }
+
+    pub open spec fn spec_grow_refusal(&self, u: usize) -> Option<Rule> {
+        if u >= self.spec_units().len() {
+            Some(Rule::Unknown)
+        } else if self.spec_units()[u as int].held {
+            Some(Rule::Unit)
+        } else if self.spec_units()[u as int].grown == u64::MAX {
+            Some(Rule::Capacity)
+        } else if !(forall|e: int|
+            0 <= e < self.spec_tbl().len() ==>
+                self.spec_tbl()[e].unit != Some(u) && self.spec_dtbl()[e].unit != Some(u)) {
+            Some(Rule::Table)
+        } else {
+            None
+        }
+    }
+
     // ------------------------------------------------------------------------------------------
     // The actions of `Device.tla`, each taken when its refusal is `None`.
     // ------------------------------------------------------------------------------------------
+
+    /// Every device-table variable is as in `pre` (`UNCHANGED tables`).
+    pub open spec fn spec_same_tables(pre: DeviceModel, post: DeviceModel) -> bool {
+        &&& post.spec_entry_streams() == pre.spec_entry_streams()
+        &&& post.spec_stream_has_entries() == pre.spec_stream_has_entries()
+        &&& post.spec_units() == pre.spec_units()
+        &&& post.spec_tbl() == pre.spec_tbl()
+        &&& post.spec_dtbl() == pre.spec_dtbl()
+        &&& post.spec_twrites() == pre.spec_twrites()
+        &&& post.spec_fault() == pre.spec_fault()
+    }
 
     /// Everything but the outputs is as in `pre`.
     pub open spec fn spec_same(pre: DeviceModel, post: DeviceModel) -> bool {
@@ -555,9 +791,11 @@ impl DeviceModel {
         &&& post.spec_observed() == pre.spec_observed()
         &&& post.spec_uses() == pre.spec_uses()
         &&& post.spec_points() == pre.spec_points()
+        &&& post.spec_forgotten() == pre.spec_forgotten()
         &&& post.spec_reported() == pre.spec_reported()
         &&& post.spec_leases() == pre.spec_leases()
         &&& post.spec_ranges() == pre.spec_ranges()
+        &&& Self::spec_same_tables(pre, post)
     }
 
     /// A refused input: the state is as it was, and the refusal is the next output.
@@ -566,7 +804,7 @@ impl DeviceModel {
         &&& post.spec_outputs() == pre.spec_outputs().push(DeviceOutput::Refused { rule })
     }
 
-    /// `Issue(s, r, b, x, w, m, l)`.
+    /// `Issue(s, r, b, x, w, f, m, l, E)` where `E` is the stream's entries when `tables` is true.
     pub open spec fn spec_issue(
         pre: DeviceModel,
         post: DeviceModel,
@@ -578,6 +816,7 @@ impl DeviceModel {
         f: bool,
         m: bool,
         l: Option<usize>,
+        tables: bool,
     ) -> bool {
         match pre.spec_issue_refusal(s, r, b, x, w, f, l) {
             Some(rule) => Self::spec_refused(pre, post, rule),
@@ -595,6 +834,7 @@ impl DeviceModel {
                     epoch: pre.spec_ranges()[x as int].epoch,
                     pos,
                     source: if w { None } else { pre.spec_ranges()[x as int].written },
+                    tables: tables && pre.spec_stream_has_entries()[s as int],
                 };
                 let range = pre.spec_ranges()[x as int];
                 &&& post.spec_uses() == pre.spec_uses().push(use_)
@@ -607,6 +847,7 @@ impl DeviceModel {
                 &&& post.spec_horizon() == pre.spec_horizon()
                 &&& post.spec_observed() == pre.spec_observed()
                 &&& post.spec_points() == pre.spec_points()
+                &&& post.spec_forgotten() == pre.spec_forgotten()
                 &&& post.spec_reported() == pre.spec_reported()
                 &&& post.spec_leases() == pre.spec_leases()
                 &&& post.spec_ranges() == if w && f {
@@ -617,6 +858,7 @@ impl DeviceModel {
                 } else {
                     pre.spec_ranges()
                 }
+                &&& Self::spec_same_tables(pre, post)
                 &&& post.spec_outputs() == pre.spec_outputs()
             },
         }
@@ -630,6 +872,7 @@ impl DeviceModel {
                 let pos = pre.spec_items()[s as int].len() as usize;
                 let cover = pre.spec_horizon()[s as int].update(s as int, pos);
                 &&& post.spec_points() == pre.spec_points().push((s, pos, cover))
+                &&& post.spec_forgotten() == pre.spec_forgotten()
                 &&& post.spec_items() == pre.spec_items().update(
                     s as int,
                     pre.spec_items()[s as int].push(Item::Record(pre.spec_points().len() as usize)),
@@ -642,6 +885,7 @@ impl DeviceModel {
                 &&& post.spec_reported() == pre.spec_reported()
                 &&& post.spec_leases() == pre.spec_leases()
                 &&& post.spec_ranges() == pre.spec_ranges()
+                &&& Self::spec_same_tables(pre, post)
                 &&& post.spec_outputs() == pre.spec_outputs()
             },
         }
@@ -667,9 +911,11 @@ impl DeviceModel {
                 &&& post.spec_observed() == pre.spec_observed()
                 &&& post.spec_uses() == pre.spec_uses()
                 &&& post.spec_points() == pre.spec_points()
+                &&& post.spec_forgotten() == pre.spec_forgotten()
                 &&& post.spec_reported() == pre.spec_reported()
                 &&& post.spec_leases() == pre.spec_leases()
                 &&& post.spec_ranges() == pre.spec_ranges()
+                &&& Self::spec_same_tables(pre, post)
                 &&& post.spec_outputs() == pre.spec_outputs()
             },
         }
@@ -680,19 +926,48 @@ impl DeviceModel {
         match pre.spec_pass_refusal(s) {
             Some(rule) => Self::spec_refused(pre, post, rule),
             None => {
+                let at = pre.spec_passed()[s as int] as int;
+                let item = pre.spec_items()[s as int][at];
+                let dtbl2 = match item {
+                    Item::Table(tw) => {
+                        let w = pre.spec_twrites()[tw as int];
+                        pre.spec_dtbl().update(w.entry as int, TableSlot { unit: w.unit, grown: w.grown })
+                    },
+                    _ => pre.spec_dtbl(),
+                };
+                let step_fault = match item {
+                    Item::Use(u) => pre.spec_uses()[u as int].tables
+                        && exists|e: int|
+                            0 <= e < pre.spec_entry_streams().len()
+                                && pre.spec_entry_streams()[e] == s
+                                && match pre.spec_dtbl()[e].unit {
+                                    Some(unit) => !pre.spec_units()[unit as int].held
+                                        || pre.spec_units()[unit as int].grown != pre.spec_dtbl()[e].grown,
+                                    None => false,
+                                },
+                    _ => false,
+                };
                 &&& post.spec_passed() == pre.spec_passed().update(
                     s as int,
                     (pre.spec_passed()[s as int] + 1) as usize,
                 )
+                &&& post.spec_dtbl() == dtbl2
+                &&& post.spec_fault() == (pre.spec_fault() || step_fault)
                 &&& post.spec_items() == pre.spec_items()
                 &&& post.spec_lost() == pre.spec_lost()
                 &&& post.spec_horizon() == pre.spec_horizon()
                 &&& post.spec_observed() == pre.spec_observed()
                 &&& post.spec_uses() == pre.spec_uses()
                 &&& post.spec_points() == pre.spec_points()
+                &&& post.spec_forgotten() == pre.spec_forgotten()
                 &&& post.spec_reported() == pre.spec_reported()
                 &&& post.spec_leases() == pre.spec_leases()
                 &&& post.spec_ranges() == pre.spec_ranges()
+                &&& post.spec_entry_streams() == pre.spec_entry_streams()
+                &&& post.spec_stream_has_entries() == pre.spec_stream_has_entries()
+                &&& post.spec_units() == pre.spec_units()
+                &&& post.spec_tbl() == pre.spec_tbl()
+                &&& post.spec_twrites() == pre.spec_twrites()
                 &&& post.spec_outputs() == pre.spec_outputs()
             },
         }
@@ -710,9 +985,11 @@ impl DeviceModel {
                 &&& post.spec_observed() == pre.spec_observed()
                 &&& post.spec_uses() == pre.spec_uses()
                 &&& post.spec_points() == pre.spec_points()
+                &&& post.spec_forgotten() == pre.spec_forgotten()
                 &&& post.spec_reported() == pre.spec_reported()
                 &&& post.spec_leases() == pre.spec_leases()
                 &&& post.spec_ranges() == pre.spec_ranges()
+                &&& Self::spec_same_tables(pre, post)
                 &&& post.spec_outputs() == pre.spec_outputs()
             },
         }
@@ -734,9 +1011,11 @@ impl DeviceModel {
                 &&& post.spec_horizon() == pre.spec_horizon()
                 &&& post.spec_uses() == pre.spec_uses()
                 &&& post.spec_points() == pre.spec_points()
+                &&& post.spec_forgotten() == pre.spec_forgotten()
                 &&& post.spec_reported() == pre.spec_reported()
                 &&& post.spec_leases() == pre.spec_leases()
                 &&& post.spec_ranges() == pre.spec_ranges()
+                &&& Self::spec_same_tables(pre, post)
                 &&& post.spec_outputs() == pre.spec_outputs()
             },
         }
@@ -755,8 +1034,10 @@ impl DeviceModel {
                 &&& post.spec_observed() == pre.spec_observed()
                 &&& post.spec_uses() == pre.spec_uses()
                 &&& post.spec_points() == pre.spec_points()
+                &&& post.spec_forgotten() == pre.spec_forgotten()
                 &&& post.spec_leases() == pre.spec_leases()
                 &&& post.spec_ranges() == pre.spec_ranges()
+                &&& Self::spec_same_tables(pre, post)
                 &&& post.spec_outputs() == pre.spec_outputs()
             },
         }
@@ -777,8 +1058,10 @@ impl DeviceModel {
                 &&& post.spec_observed() == pre.spec_observed()
                 &&& post.spec_uses() == pre.spec_uses()
                 &&& post.spec_points() == pre.spec_points()
+                &&& post.spec_forgotten() == pre.spec_forgotten()
                 &&& post.spec_reported() == pre.spec_reported()
                 &&& post.spec_ranges() == pre.spec_ranges()
+                &&& Self::spec_same_tables(pre, post)
                 &&& post.spec_outputs() == pre.spec_outputs()
             },
         }
@@ -800,8 +1083,10 @@ impl DeviceModel {
                 &&& post.spec_observed() == pre.spec_observed()
                 &&& post.spec_uses() == pre.spec_uses()
                 &&& post.spec_points() == pre.spec_points()
+                &&& post.spec_forgotten() == pre.spec_forgotten()
                 &&& post.spec_reported() == pre.spec_reported()
                 &&& post.spec_ranges() == pre.spec_ranges()
+                &&& Self::spec_same_tables(pre, post)
                 &&& post.spec_outputs() == pre.spec_outputs()
             },
         }
@@ -822,8 +1107,10 @@ impl DeviceModel {
         &&& post.spec_observed() == pre.spec_observed()
         &&& post.spec_uses() == pre.spec_uses()
         &&& post.spec_points() == pre.spec_points()
+        &&& post.spec_forgotten() == pre.spec_forgotten()
         &&& post.spec_reported() == pre.spec_reported()
         &&& post.spec_leases() == pre.spec_leases()
+        &&& Self::spec_same_tables(pre, post)
         &&& post.spec_outputs() == pre.spec_outputs()
     }
 
@@ -888,11 +1175,145 @@ impl DeviceModel {
         }
     }
 
+    /// `SetEntry(e, u)`.
+    pub open spec fn spec_set_entry(pre: DeviceModel, post: DeviceModel, e: usize, u: Option<usize>) -> bool {
+        match pre.spec_set_entry_refusal(e, u) {
+            Some(rule) => Self::spec_refused(pre, post, rule),
+            None => {
+                let s = pre.spec_entry_streams()[e as int];
+                let grown = match u {
+                    Some(unit) => pre.spec_units()[unit as int].grown,
+                    None => 0u64,
+                };
+                let tw = TableWrite { entry: e, unit: u, grown };
+                let slot = TableSlot { unit: u, grown };
+                let prev = pre.spec_tbl()[e as int].unit;
+                let units2 = match prev {
+                    Some(old_u) => if prev != u {
+                        pre.spec_units().update(
+                            old_u as int,
+                            UnitRecord { stamp: pre.spec_uses().len() as usize, ..pre.spec_units()[old_u as int] },
+                        )
+                    } else {
+                        pre.spec_units()
+                    },
+                    None => pre.spec_units(),
+                };
+                &&& post.spec_twrites() == pre.spec_twrites().push(tw)
+                &&& post.spec_items() == pre.spec_items().update(
+                    s as int,
+                    pre.spec_items()[s as int].push(Item::Table(pre.spec_twrites().len() as usize)),
+                )
+                &&& post.spec_tbl() == pre.spec_tbl().update(e as int, slot)
+                &&& post.spec_units() == units2
+                &&& post.spec_passed() == pre.spec_passed()
+                &&& post.spec_lost() == pre.spec_lost()
+                &&& post.spec_horizon() == pre.spec_horizon()
+                &&& post.spec_observed() == pre.spec_observed()
+                &&& post.spec_uses() == pre.spec_uses()
+                &&& post.spec_points() == pre.spec_points()
+                &&& post.spec_forgotten() == pre.spec_forgotten()
+                &&& post.spec_reported() == pre.spec_reported()
+                &&& post.spec_leases() == pre.spec_leases()
+                &&& post.spec_ranges() == pre.spec_ranges()
+                &&& post.spec_entry_streams() == pre.spec_entry_streams()
+                &&& post.spec_stream_has_entries() == pre.spec_stream_has_entries()
+                &&& post.spec_dtbl() == pre.spec_dtbl()
+                &&& post.spec_fault() == pre.spec_fault()
+                &&& post.spec_outputs() == pre.spec_outputs()
+            },
+        }
+    }
+
+    /// `GiveBack(u)`.
+    pub open spec fn spec_give_back(pre: DeviceModel, post: DeviceModel, u: usize) -> bool {
+        match pre.spec_give_back_refusal(u) {
+            Some(rule) => Self::spec_refused(pre, post, rule),
+            None => {
+                &&& post.spec_units() == pre.spec_units().update(
+                    u as int,
+                    UnitRecord { held: false, ..pre.spec_units()[u as int] },
+                )
+                &&& post.spec_items() == pre.spec_items()
+                &&& post.spec_passed() == pre.spec_passed()
+                &&& post.spec_lost() == pre.spec_lost()
+                &&& post.spec_horizon() == pre.spec_horizon()
+                &&& post.spec_observed() == pre.spec_observed()
+                &&& post.spec_uses() == pre.spec_uses()
+                &&& post.spec_points() == pre.spec_points()
+                &&& post.spec_forgotten() == pre.spec_forgotten()
+                &&& post.spec_reported() == pre.spec_reported()
+                &&& post.spec_leases() == pre.spec_leases()
+                &&& post.spec_ranges() == pre.spec_ranges()
+                &&& post.spec_entry_streams() == pre.spec_entry_streams()
+                &&& post.spec_stream_has_entries() == pre.spec_stream_has_entries()
+                &&& post.spec_tbl() == pre.spec_tbl()
+                &&& post.spec_dtbl() == pre.spec_dtbl()
+                &&& post.spec_twrites() == pre.spec_twrites()
+                &&& post.spec_fault() == pre.spec_fault()
+                &&& post.spec_outputs() == pre.spec_outputs()
+            },
+        }
+    }
+
+    /// `Grow(u)`.
+    pub open spec fn spec_grow(pre: DeviceModel, post: DeviceModel, u: usize) -> bool {
+        match pre.spec_grow_refusal(u) {
+            Some(rule) => Self::spec_refused(pre, post, rule),
+            None => {
+                let unit = pre.spec_units()[u as int];
+                &&& post.spec_units() == pre.spec_units().update(
+                    u as int,
+                    UnitRecord { held: true, grown: (unit.grown + 1) as u64, ..unit },
+                )
+                &&& post.spec_items() == pre.spec_items()
+                &&& post.spec_passed() == pre.spec_passed()
+                &&& post.spec_lost() == pre.spec_lost()
+                &&& post.spec_horizon() == pre.spec_horizon()
+                &&& post.spec_observed() == pre.spec_observed()
+                &&& post.spec_uses() == pre.spec_uses()
+                &&& post.spec_points() == pre.spec_points()
+                &&& post.spec_forgotten() == pre.spec_forgotten()
+                &&& post.spec_reported() == pre.spec_reported()
+                &&& post.spec_leases() == pre.spec_leases()
+                &&& post.spec_ranges() == pre.spec_ranges()
+                &&& post.spec_entry_streams() == pre.spec_entry_streams()
+                &&& post.spec_stream_has_entries() == pre.spec_stream_has_entries()
+                &&& post.spec_tbl() == pre.spec_tbl()
+                &&& post.spec_dtbl() == pre.spec_dtbl()
+                &&& post.spec_twrites() == pre.spec_twrites()
+                &&& post.spec_fault() == pre.spec_fault()
+                &&& post.spec_outputs() == pre.spec_outputs()
+            },
+        }
+    }
+
+    /// Drops point `p` from live executable state without changing any `Device.tla` variable.
+    pub open spec fn spec_forget_point(pre: DeviceModel, post: DeviceModel, p: usize) -> bool {
+        &&& post.spec_items() == pre.spec_items()
+        &&& post.spec_passed() == pre.spec_passed()
+        &&& post.spec_lost() == pre.spec_lost()
+        &&& post.spec_horizon() == pre.spec_horizon()
+        &&& post.spec_observed() == pre.spec_observed()
+        &&& post.spec_uses() == pre.spec_uses()
+        &&& post.spec_points() == pre.spec_points()
+        &&& post.spec_reported() == pre.spec_reported()
+        &&& post.spec_leases() == pre.spec_leases()
+        &&& post.spec_ranges() == pre.spec_ranges()
+        &&& Self::spec_same_tables(pre, post)
+        &&& post.spec_outputs() == pre.spec_outputs()
+        &&& post.spec_forgotten() == if p < pre.spec_points().len() {
+            pre.spec_forgotten().insert(p)
+        } else {
+            pre.spec_forgotten()
+        }
+    }
+
     /// `Next` of `Device.tla`, by input.
     pub open spec fn spec_device_next(pre: DeviceModel, post: DeviceModel, input: DeviceInput) -> bool {
         match input {
-            DeviceInput::Issue { stream, rank, batch, range, write, fill, moved, lease } =>
-                Self::spec_issue(pre, post, stream, rank, batch, range, write, fill, moved, lease),
+            DeviceInput::Issue { stream, rank, batch, range, write, fill, moved, lease, tables } =>
+                Self::spec_issue(pre, post, stream, rank, batch, range, write, fill, moved, lease, tables),
             DeviceInput::Record { stream } => Self::spec_record(pre, post, stream),
             DeviceInput::Wait { stream, point } => Self::spec_wait(pre, post, stream, point),
             DeviceInput::Pass { stream } => Self::spec_pass(pre, post, stream),
@@ -905,12 +1326,23 @@ impl DeviceModel {
             DeviceInput::Release { range } => Self::spec_release(pre, post, range),
             DeviceInput::Unmap { range } => Self::spec_unmap(pre, post, range),
             DeviceInput::Place { range } => Self::spec_place(pre, post, range),
+            DeviceInput::SetEntry { entry, unit } => Self::spec_set_entry(pre, post, entry, unit),
+            DeviceInput::GiveBack { unit } => Self::spec_give_back(pre, post, unit),
+            DeviceInput::Grow { unit } => Self::spec_grow(pre, post, unit),
         }
     }
 
-    /// `Init` of `Device.tla`: `streams` streams, `ranks` ranks, and one range per entry of
-    /// `direct`, directly addressed where it is true.
-    pub open spec fn spec_init(m: DeviceModel, streams: nat, ranks: nat, direct: Seq<bool>) -> bool {
+    /// `Init` of `Device.tla`: `streams` streams, `ranks` ranks, one range per entry of `direct`
+    /// (directly addressed where true), `units` arena units (all held), and one device-table entry
+    /// per element of `entry_streams`, owned by that stream.
+    pub open spec fn spec_init(
+        m: DeviceModel,
+        streams: nat,
+        ranks: nat,
+        direct: Seq<bool>,
+        units: nat,
+        entry_streams: Seq<usize>,
+    ) -> bool {
         &&& m.spec_items() == Seq::new(streams, |s: int| Seq::<Item>::empty())
         &&& m.spec_passed() == Seq::new(streams, |s: int| 0usize)
         &&& m.spec_lost() == Seq::new(streams, |s: int| false)
@@ -918,6 +1350,7 @@ impl DeviceModel {
         &&& m.spec_observed() == Seq::new(streams, |s: int| 0usize)
         &&& m.spec_uses() == Seq::<UseRecord>::empty()
         &&& m.spec_points() == Seq::<(usize, usize, Seq<usize>)>::empty()
+        &&& m.spec_forgotten() == Set::<usize>::empty()
         &&& m.spec_reported() == Seq::new(ranks, |r: int| 0u64)
         &&& m.spec_leases() == Seq::<LeaseRecord>::empty()
         &&& m.spec_ranges() == Seq::new(
@@ -929,6 +1362,15 @@ impl DeviceModel {
                 written: None,
             },
         )
+        &&& m.spec_entry_streams() == entry_streams
+        &&& m.spec_stream_has_entries().len() == streams
+        &&& forall|s: int| 0 <= s < streams ==>
+            m.spec_stream_has_entries()[s] == (exists|e: int| 0 <= e < entry_streams.len() && entry_streams[e] == s)
+        &&& m.spec_units() == Seq::new(units, |u: int| UnitRecord { held: true, grown: 0, stamp: 0 })
+        &&& m.spec_tbl() == Seq::new(entry_streams.len(), |e: int| TableSlot { unit: None, grown: 0 })
+        &&& m.spec_dtbl() == Seq::new(entry_streams.len(), |e: int| TableSlot { unit: None, grown: 0 })
+        &&& m.spec_twrites() == Seq::<TableWrite>::empty()
+        &&& !m.spec_fault()
         &&& m.spec_outputs() == Seq::<DeviceOutput>::empty()
     }
 
@@ -978,8 +1420,13 @@ impl DeviceModel {
                 }
     }
 
-    /// The inductive invariant: the parts below, over the machine's variables.
-    pub closed spec fn spec_inv(&self) -> bool {
+    /// `NoStaleEntry`.
+    pub open spec fn spec_no_stale_entry(&self) -> bool {
+        !self.spec_fault()
+    }
+
+    /// The `Device.tla` inductive invariant over the machine's logical history views.
+    pub closed spec fn spec_model_inv(&self) -> bool {
         let (items, passed, lost, horizon, observed) = (
             self.spec_items(),
             self.spec_passed(),
@@ -994,10 +1441,17 @@ impl DeviceModel {
             self.spec_leases(),
             self.spec_ranges(),
         );
-        &&& self.outputs.wf()
+        let (entry_streams, stream_has_entries, units, tbl, dtbl, twrites) = (
+            self.spec_entry_streams(),
+            self.spec_stream_has_entries(),
+            self.spec_units(),
+            self.spec_tbl(),
+            self.spec_dtbl(),
+            self.spec_twrites(),
+        );
         &&& shape(items, passed, lost, horizon, observed)
-        &&& bounded(items, uses.len(), points.len(), leases.len())
-        &&& items_named(items, uses, points)
+        &&& bounded(items, uses.len(), points.len(), leases.len(), twrites.len())
+        &&& items_named(items, uses, points, twrites, entry_streams)
         &&& uses_placed(uses, items)
         &&& uses_valid(uses, ranges, reported, leases)
         &&& points_placed(points, items)
@@ -1013,6 +1467,49 @@ impl DeviceModel {
         &&& leased(uses, ranges, leases, observed)
         &&& sourced(uses, ranges)
         &&& stream_ordered(uses)
+        &&& tables_shape(items, entry_streams, stream_has_entries, tbl, dtbl)
+        &&& uses_tables_valid(uses, stream_has_entries)
+        &&& twrites_valid(twrites, entry_streams, units)
+        &&& tbl_current(items, twrites, entry_streams, tbl)
+        &&& dtbl_passed(items, passed, twrites, entry_streams, dtbl)
+        &&& tbl_held(tbl, units)
+        &&& entries_safe(uses, items, twrites, entry_streams, tbl, units, observed)
+        &&& !self.spec_fault()
+    }
+
+    /// Concrete-to-ghost representation invariant linking compacted live containers to full
+    /// `Device.tla` history.
+    pub closed spec fn spec_rep_inv(&self) -> bool {
+        &&& self.outputs.wf()
+        &&& items_compacted(
+            self.pending_items@,
+            self.items_len@,
+            self.passed@,
+            self.twrites_len,
+            self.ghost_items@,
+            self.ghost_twrites@,
+        )
+        &&& pending_waits_valid(self.pending_items@, self.ghost_points@)
+        &&& uses_compacted(self.live_uses@, self.uses_len, self.ghost_uses@, self.observed@)
+        &&& points_compacted(
+            self.live_points,
+            self.points_len,
+            self.ghost_points@,
+            self.ghost_forgotten@,
+        )
+        &&& leases_compacted(self.live_leases, self.leases_len, self.ghost_leases@)
+        &&& table_refs_valid(
+            self.tbl@,
+            self.dtbl@,
+            self.tbl_refs@,
+            self.dtbl_refs@,
+            self.units@.len(),
+        )
+    }
+
+    /// The full inductive invariant: `Device.tla` safety invariant plus compacted representation.
+    pub closed spec fn spec_inv(&self) -> bool {
+        self.spec_model_inv() && self.spec_rep_inv()
     }
 }
 
@@ -1062,6 +1559,30 @@ pub open spec fn horizon_at(items: Seq<Seq<Item>>, points: Seq<PointView>, s: in
     }
 }
 
+/// What device-table entry `e` (owned by stream `s`) holds after the first `i` items of `s`.
+pub open spec fn tbl_at(
+    items: Seq<Seq<Item>>,
+    twrites: Seq<TableWrite>,
+    s: int,
+    e: int,
+    i: int,
+) -> TableSlot
+    decreases i,
+{
+    if i <= 0 {
+        TableSlot { unit: None, grown: 0 }
+    } else {
+        match items[s][i - 1] {
+            Item::Table(tw) => if twrites[tw as int].entry == e {
+                TableSlot { unit: twrites[tw as int].unit, grown: twrites[tw as int].grown }
+            } else {
+                tbl_at(items, twrites, s, e, i - 1)
+            },
+            _ => tbl_at(items, twrites, s, e, i - 1),
+        }
+    }
+}
+
 /// Every per-stream variable has one entry per stream, and a stream passed no more than it holds.
 #[verifier::opaque]
 spec fn shape(
@@ -1082,21 +1603,31 @@ spec fn shape(
 
 /// Every count stays below what a position or a number is stored in.
 #[verifier::opaque]
-spec fn bounded(items: Seq<Seq<Item>>, uses: nat, points: nat, leases: nat) -> bool {
+spec fn bounded(items: Seq<Seq<Item>>, uses: nat, points: nat, leases: nat, twrites: nat) -> bool {
     &&& forall|s: int| 0 <= s < items.len() ==> (#[trigger] items[s]).len() < usize::MAX
     &&& uses < usize::MAX
     &&& points < usize::MAX
     &&& leases < usize::MAX
+    &&& twrites < usize::MAX
 }
 
-/// Every item names the use or point at its position, or a point of another stream it waits.
+/// Every item names the use, point or table write at its position, or a point of another stream it waits.
 #[verifier::opaque]
-spec fn items_named(items: Seq<Seq<Item>>, uses: Seq<UseRecord>, points: Seq<PointView>) -> bool {
+spec fn items_named(
+    items: Seq<Seq<Item>>,
+    uses: Seq<UseRecord>,
+    points: Seq<PointView>,
+    twrites: Seq<TableWrite>,
+    entry_streams: Seq<usize>,
+) -> bool {
     forall|s: int, i: int| 0 <= s < items.len() && 0 <= i < items[s].len() ==>
         match (#[trigger] items[s][i]) {
             Item::Use(u) => u < uses.len() && uses[u as int].stream == s && uses[u as int].pos == i,
             Item::Record(p) => p < points.len() && points[p as int].0 == s && points[p as int].1 == i,
             Item::Wait(p) => p < points.len() && points[p as int].0 != s,
+            Item::Table(tw) => tw < twrites.len()
+                && twrites[tw as int].entry < entry_streams.len()
+                && entry_streams[twrites[tw as int].entry as int] == s,
         }
 }
 
@@ -1270,9 +1801,374 @@ spec fn stream_ordered(uses: Seq<UseRecord>) -> bool {
         0 <= a < b < uses.len() && uses[a].stream == uses[b].stream ==> uses[a].pos < uses[b].pos
 }
 
+/// Device-table sizes and stream ownership.
+#[verifier::opaque]
+spec fn tables_shape(
+    items: Seq<Seq<Item>>,
+    entry_streams: Seq<usize>,
+    stream_has_entries: Seq<bool>,
+    tbl: Seq<TableSlot>,
+    dtbl: Seq<TableSlot>,
+) -> bool {
+    &&& tbl.len() == entry_streams.len()
+    &&& dtbl.len() == entry_streams.len()
+    &&& stream_has_entries.len() == items.len()
+    &&& forall|e: int| 0 <= e < entry_streams.len() ==> #[trigger] entry_streams[e] < items.len()
+    &&& forall|s: int| 0 <= s < items.len() ==>
+        #[trigger] stream_has_entries[s] == (exists|e: int| 0 <= e < entry_streams.len() && entry_streams[e] == s)
+}
+
+/// Only a stream that owns at least one entry issues table-reading uses.
+#[verifier::opaque]
+spec fn uses_tables_valid(uses: Seq<UseRecord>, stream_has_entries: Seq<bool>) -> bool {
+    forall|u: int| #![trigger uses[u]] 0 <= u < uses.len() && uses[u].tables ==>
+        stream_has_entries[uses[u].stream as int]
+}
+
+/// Every table write names an entry and either a unit or none.
+#[verifier::opaque]
+spec fn twrites_valid(
+    twrites: Seq<TableWrite>,
+    entry_streams: Seq<usize>,
+    units: Seq<UnitRecord>,
+) -> bool {
+    forall|tw: int| #![trigger twrites[tw]] 0 <= tw < twrites.len() ==> {
+        &&& twrites[tw].entry < entry_streams.len()
+        &&& match twrites[tw].unit {
+            Some(u) => u < units.len(),
+            None => true,
+        }
+    }
+}
+
+/// `tbl[e]` is the result of every table write for `e` issued on its stream.
+#[verifier::opaque]
+spec fn tbl_current(
+    items: Seq<Seq<Item>>,
+    twrites: Seq<TableWrite>,
+    entry_streams: Seq<usize>,
+    tbl: Seq<TableSlot>,
+) -> bool {
+    forall|e: int| #![trigger tbl[e]] 0 <= e < entry_streams.len() ==>
+        tbl[e] == tbl_at(items, twrites, entry_streams[e] as int, e, items[entry_streams[e] as int].len() as int)
+}
+
+/// `dtbl[e]` is the result of every table write for `e` that the device has passed on its stream.
+#[verifier::opaque]
+spec fn dtbl_passed(
+    items: Seq<Seq<Item>>,
+    passed: Seq<usize>,
+    twrites: Seq<TableWrite>,
+    entry_streams: Seq<usize>,
+    dtbl: Seq<TableSlot>,
+) -> bool {
+    forall|e: int| #![trigger dtbl[e]] 0 <= e < entry_streams.len() ==>
+        dtbl[e] == tbl_at(items, twrites, entry_streams[e] as int, e, passed[entry_streams[e] as int] as int)
+}
+
+/// Every host table entry naming a unit names a held unit at that mapping count.
+#[verifier::opaque]
+spec fn tbl_held(tbl: Seq<TableSlot>, units: Seq<UnitRecord>) -> bool {
+    forall|e: int| #![trigger tbl[e]] 0 <= e < tbl.len() ==> match tbl[e].unit {
+        Some(u) => u < units.len() && units[u as int].held && units[u as int].grown == tbl[e].grown,
+        None => true,
+    }
+}
+
+/// Every unended table-reading step sees held, unregrown units in every entry of its stream at its
+/// position, and either the host entry still matches that slot or the unit was stamped past the
+/// step when replaced.
+#[verifier::opaque]
+spec fn entries_safe(
+    uses: Seq<UseRecord>,
+    items: Seq<Seq<Item>>,
+    twrites: Seq<TableWrite>,
+    entry_streams: Seq<usize>,
+    tbl: Seq<TableSlot>,
+    units: Seq<UnitRecord>,
+    observed: Seq<usize>,
+) -> bool {
+    forall|a: int, e: int| #![trigger uses[a], entry_streams[e]]
+        0 <= a < uses.len()
+            && uses[a].tables
+            && !ended(uses, observed, a)
+            && 0 <= e < entry_streams.len()
+            && entry_streams[e] == uses[a].stream ==> {
+            let slot = tbl_at(items, twrites, uses[a].stream as int, e, uses[a].pos as int);
+            match slot.unit {
+                Some(u) => u < units.len()
+                    && units[u as int].held
+                    && units[u as int].grown == slot.grown
+                    && (tbl[e] == slot || a < units[u as int].stamp),
+                None => true,
+            }
+        }
+}
+
+/// How many of the first `n` entries in `slots` name arena unit `u`.
+spec fn count_unit(slots: Seq<TableSlot>, u: usize, n: int) -> int
+    decreases n,
+{
+    if n <= 0 {
+        0
+    } else {
+        count_unit(slots, u, n - 1) + if slots[n - 1].unit == Some(u) { 1int } else { 0int }
+    }
+}
+
+/// Each stream's pending queue holds exactly its unpassed items `passed[s]..ghost_items[s].len()`,
+/// with `items_len[s]` tracking `ghost_items[s].len()` and every queued table write carrying its
+/// exact `TableWrite` payload.
+#[verifier::opaque]
+spec fn items_compacted(
+    pending_items: Seq<FifoQueue<PendingItem>>,
+    items_len: Seq<usize>,
+    passed: Seq<usize>,
+    twrites_len: usize,
+    ghost_items: Seq<Seq<Item>>,
+    ghost_twrites: Seq<TableWrite>,
+) -> bool {
+    let n = ghost_items.len();
+    &&& pending_items.len() == n
+    &&& items_len.len() == n
+    &&& passed.len() == n
+    &&& twrites_len as nat == ghost_twrites.len()
+    &&& forall|s: int| 0 <= s < n ==> {
+        &&& (#[trigger] pending_items[s]).wf()
+        &&& items_len[s] as nat == ghost_items[s].len()
+        &&& passed[s] <= items_len[s]
+        &&& pending_items[s].view().len() == ghost_items[s].len() - passed[s]
+        &&& forall|k: int| 0 <= k < pending_items[s].view().len() ==> {
+            let pitem = #[trigger] pending_items[s].view()[k];
+            &&& pitem.spec_item() == ghost_items[s][passed[s] as int + k]
+            &&& match pitem {
+                PendingItem::Table(tw, w) => tw < ghost_twrites.len() && ghost_twrites[tw as int] == w,
+                _ => true,
+            }
+        }
+    }
+}
+
+/// Every queued `PendingItem::Wait(p, ps, ppos)` carries point `p`'s stream and position.
+#[verifier::opaque]
+spec fn pending_waits_valid(
+    pending_items: Seq<FifoQueue<PendingItem>>,
+    ghost_points: Seq<PointView>,
+) -> bool {
+    forall|s: int, k: int|
+        0 <= s < pending_items.len() && 0 <= k < pending_items[s].view().len() ==>
+            match (#[trigger] pending_items[s].view()[k]) {
+                PendingItem::Wait(p, ps, ppos) =>
+                    p < ghost_points.len()
+                        && ghost_points[p as int].0 == ps
+                        && ghost_points[p as int].1 == ppos,
+                _ => true,
+            }
+}
+
+/// `live_uses` contains every unended use (paired with its use number), every stored entry matches
+/// `ghost_uses`, and `uses_len == ghost_uses.len()`.
+#[verifier::opaque]
+spec fn uses_compacted(
+    live_uses: Seq<(usize, UseRecord)>,
+    uses_len: usize,
+    ghost_uses: Seq<UseRecord>,
+    observed: Seq<usize>,
+) -> bool {
+    &&& uses_len as nat == ghost_uses.len()
+    &&& forall|i: int| #![trigger live_uses[i]] 0 <= i < live_uses.len() ==> {
+        &&& (live_uses[i].0 as int) < ghost_uses.len()
+        &&& live_uses[i].1 == ghost_uses[live_uses[i].0 as int]
+    }
+    &&& forall|a: int| #![trigger ghost_uses[a]]
+        0 <= a < ghost_uses.len() && !ended(ghost_uses, observed, a) ==>
+            exists|i: int| 0 <= i < live_uses.len() && (#[trigger] live_uses[i]).0 == a
+}
+
+/// `live_points` holds every unforgotten point in `0..points_len`, matching `ghost_points`, and
+/// every forgotten id is strictly below `points_len`.
+#[verifier::opaque]
+spec fn points_compacted(
+    live_points: DenseMap<usize, PointRecord>,
+    points_len: usize,
+    ghost_points: Seq<PointView>,
+    ghost_forgotten: Set<usize>,
+) -> bool {
+    &&& live_points.wf()
+    &&& points_len as nat == ghost_points.len()
+    &&& forall|p: usize| #[trigger] ghost_forgotten.contains(p) ==> (p as int) < ghost_points.len()
+    &&& forall|p: usize| #[trigger] live_points.dom_spec().contains(p) <==>
+        ((p as int) < ghost_points.len() && !ghost_forgotten.contains(p))
+    &&& forall|p: usize| #[trigger] live_points.dom_spec().contains(p) ==> {
+        let rec = live_points.map_view()[p];
+        ghost_points[p as int] == (rec.stream, rec.pos, rec.cover@)
+    }
+}
+
+/// `live_leases` holds every live lease in `0..leases_len`, matching `ghost_leases`.
+#[verifier::opaque]
+spec fn leases_compacted(
+    live_leases: DenseMap<usize, LeaseRecord>,
+    leases_len: usize,
+    ghost_leases: Seq<LeaseRecord>,
+) -> bool {
+    &&& live_leases.wf()
+    &&& leases_len as nat == ghost_leases.len()
+    &&& forall|l: usize| #[trigger] live_leases.dom_spec().contains(l) <==>
+        ((l as int) < ghost_leases.len() && ghost_leases[l as int].live)
+    &&& forall|l: usize| #[trigger] live_leases.dom_spec().contains(l) ==>
+        live_leases.map_view()[l] == ghost_leases[l as int]
+}
+
+/// Per-unit entry reference counts match `tbl` and `dtbl`.
+#[verifier::opaque]
+spec fn table_refs_valid(
+    tbl: Seq<TableSlot>,
+    dtbl: Seq<TableSlot>,
+    tbl_refs: Seq<usize>,
+    dtbl_refs: Seq<usize>,
+    units: nat,
+) -> bool {
+    &&& tbl_refs.len() == units
+    &&& dtbl_refs.len() == units
+    &&& forall|u: int| 0 <= u < units ==>
+        #[trigger] tbl_refs[u] as int == count_unit(tbl, u as usize, tbl.len() as int)
+    &&& forall|u: int| 0 <= u < units ==>
+        #[trigger] dtbl_refs[u] as int == count_unit(dtbl, u as usize, dtbl.len() as int)
+}
+
 // ----------------------------------------------------------------------------------------------
 // Lemmas.
 // ----------------------------------------------------------------------------------------------
+
+proof fn lemma_count_unit_bounds(slots: Seq<TableSlot>, u: usize, n: int)
+    requires
+        0 <= n <= slots.len(),
+    ensures
+        0 <= count_unit(slots, u, n) <= n,
+    decreases n,
+{
+    if n > 0 {
+        lemma_count_unit_bounds(slots, u, n - 1);
+    }
+}
+
+proof fn lemma_count_unit_eq(s1: Seq<TableSlot>, s2: Seq<TableSlot>, u: usize, n: int)
+    requires
+        0 <= n <= s1.len(),
+        n <= s2.len(),
+        forall|i: int| 0 <= i < n ==> s1[i] == s2[i],
+    ensures
+        count_unit(s1, u, n) == count_unit(s2, u, n),
+    decreases n,
+{
+    if n > 0 {
+        lemma_count_unit_eq(s1, s2, u, n - 1);
+        assert(s1[n - 1] == s2[n - 1]);
+    }
+}
+
+proof fn lemma_count_unit_zero(slots: Seq<TableSlot>, u: usize, n: int)
+    requires
+        0 <= n <= slots.len(),
+    ensures
+        (count_unit(slots, u, n) == 0) <==> (forall|e: int| 0 <= e < n ==> (#[trigger] slots[e]).unit != Some(u)),
+    decreases n,
+{
+    if n > 0 {
+        lemma_count_unit_bounds(slots, u, n - 1);
+        lemma_count_unit_zero(slots, u, n - 1);
+    }
+}
+
+proof fn lemma_count_unit_lt(slots: Seq<TableSlot>, u: usize, e: int, n: int)
+    requires
+        0 <= e < n <= slots.len(),
+        slots[e].unit != Some(u),
+    ensures
+        count_unit(slots, u, n) < n,
+    decreases n,
+{
+    lemma_count_unit_bounds(slots, u, n - 1);
+    if e < n - 1 {
+        lemma_count_unit_lt(slots, u, e, n - 1);
+    }
+}
+
+proof fn lemma_count_unit_gt_zero(slots: Seq<TableSlot>, u: usize, e: int, n: int)
+    requires
+        0 <= e < n <= slots.len(),
+        slots[e].unit == Some(u),
+    ensures
+        count_unit(slots, u, n) >= 1,
+    decreases n,
+{
+    lemma_count_unit_bounds(slots, u, n - 1);
+    if e < n - 1 {
+        lemma_count_unit_gt_zero(slots, u, e, n - 1);
+    }
+}
+
+proof fn lemma_count_unit_update(slots: Seq<TableSlot>, e: int, val: TableSlot, u: usize, n: int)
+    requires
+        0 <= e < n <= slots.len(),
+    ensures
+        count_unit(slots.update(e, val), u, n)
+            == count_unit(slots, u, n)
+                - (if slots[e].unit == Some(u) { 1int } else { 0int })
+                + (if val.unit == Some(u) { 1int } else { 0int }),
+    decreases n,
+{
+    let upd = slots.update(e, val);
+    if e == n - 1 {
+        assert forall|i: int| 0 <= i < n - 1 implies upd[i] == slots[i] by {};
+        lemma_count_unit_eq(upd, slots, u, n - 1);
+        assert(upd[n - 1] == val);
+    } else {
+        lemma_count_unit_update(slots, e, val, u, n - 1);
+        assert(upd[n - 1] == slots[n - 1]);
+    }
+}
+
+/// Every unit named by `tbl_at` is a valid arena unit index.
+proof fn lemma_tbl_at_unit_bound(
+    items: Seq<Seq<Item>>,
+    uses: Seq<UseRecord>,
+    points: Seq<PointView>,
+    twrites: Seq<TableWrite>,
+    entry_streams: Seq<usize>,
+    units: Seq<UnitRecord>,
+    s: int,
+    e: int,
+    i: int,
+)
+    requires
+        items_named(items, uses, points, twrites, entry_streams),
+        twrites_valid(twrites, entry_streams, units),
+        0 <= s < items.len(),
+        0 <= i <= items[s].len(),
+    ensures
+        match tbl_at(items, twrites, s, e, i).unit {
+            Some(u) => u < units.len(),
+            None => true,
+        },
+    decreases i,
+{
+    if i > 0 {
+        reveal(items_named);
+        reveal(twrites_valid);
+        match items[s][i - 1] {
+            Item::Table(tw) => {
+                if twrites[tw as int].entry == e {
+                    assert(tw < twrites.len());
+                } else {
+                    lemma_tbl_at_unit_bound(items, uses, points, twrites, entry_streams, units, s, e, i - 1);
+                }
+            },
+            _ => lemma_tbl_at_unit_bound(items, uses, points, twrites, entry_streams, units, s, e, i - 1),
+        }
+    }
+}
 
 /// `horizon_at` reads only the first `i` items of `s` and the covers of the points they wait: a
 /// state that keeps both keeps it.
@@ -1317,13 +2213,15 @@ proof fn lemma_horizon_append(
     items: Seq<Seq<Item>>,
     uses: Seq<UseRecord>,
     points: Seq<PointView>,
+    twrites: Seq<TableWrite>,
+    entry_streams: Seq<usize>,
     items2: Seq<Seq<Item>>,
     points2: Seq<PointView>,
     s: int,
     item: Item,
 )
     requires
-        items_named(items, uses, points),
+        items_named(items, uses, points, twrites, entry_streams),
         0 <= s < items.len(),
         items2 == items.update(s, items[s].push(item)),
         points.len() <= points2.len(),
@@ -1353,18 +2251,101 @@ proof fn lemma_horizon_append(
     };
 }
 
+/// `tbl_at` reads only the first `i` items of `s` and the table writes they name: a state that
+/// keeps both keeps it.
+proof fn lemma_tbl_extend(
+    items: Seq<Seq<Item>>,
+    twrites: Seq<TableWrite>,
+    items2: Seq<Seq<Item>>,
+    twrites2: Seq<TableWrite>,
+    s: int,
+    e: int,
+    i: int,
+)
+    requires
+        0 <= s < items.len(),
+        s < items2.len(),
+        0 <= i <= items[s].len(),
+        i <= items2[s].len(),
+        forall|j: int| 0 <= j < i ==> items2[s][j] == items[s][j],
+        forall|j: int| 0 <= j < i ==> match #[trigger] items[s][j] {
+            Item::Table(tw) => tw < twrites.len(),
+            _ => true,
+        },
+        twrites.len() <= twrites2.len(),
+        forall|tw: int| 0 <= tw < twrites.len() ==> twrites2[tw] == twrites[tw],
+    ensures
+        tbl_at(items2, twrites2, s, e, i) == tbl_at(items, twrites, s, e, i),
+    decreases i,
+{
+    if i > 0 {
+        lemma_tbl_extend(items, twrites, items2, twrites2, s, e, i - 1);
+        assert(items2[s][i - 1] == items[s][i - 1]);
+        match items[s][i - 1] {
+            Item::Table(tw) => assert(twrites2[tw as int] == twrites[tw as int]),
+            _ => {},
+        }
+    }
+}
+
+/// `tbl_at` of every stream and entry at every position up to the stream's old length is kept
+/// when an item is appended to one stream and `twrites` is extended.
+proof fn lemma_tbl_append(
+    items: Seq<Seq<Item>>,
+    uses: Seq<UseRecord>,
+    points: Seq<PointView>,
+    twrites: Seq<TableWrite>,
+    entry_streams: Seq<usize>,
+    items2: Seq<Seq<Item>>,
+    twrites2: Seq<TableWrite>,
+    s: int,
+    item: Item,
+)
+    requires
+        items_named(items, uses, points, twrites, entry_streams),
+        0 <= s < items.len(),
+        items2 == items.update(s, items[s].push(item)),
+        twrites.len() <= twrites2.len(),
+        forall|tw: int| 0 <= tw < twrites.len() ==> twrites2[tw] == twrites[tw],
+    ensures
+        forall|k: int, e: int, i: int| 0 <= k < items.len() && 0 <= i <= items[k].len() ==>
+            #[trigger] tbl_at(items2, twrites2, k, e, i) == tbl_at(items, twrites, k, e, i),
+{
+    reveal(items_named);
+    assert forall|k: int, e: int, i: int| 0 <= k < items.len() && 0 <= i <= items[k].len() implies
+        #[trigger] tbl_at(items2, twrites2, k, e, i) == tbl_at(items, twrites, k, e, i) by {
+        assert forall|j: int| 0 <= j < i implies items2[k][j] == items[k][j] by {
+            if k == s {
+                assert(items2[s] == items[s].push(item));
+            }
+        };
+        assert forall|j: int| 0 <= j < i implies match #[trigger] items[k][j] {
+            Item::Table(tw) => tw < twrites.len(),
+            _ => true,
+        } by {
+            match items[k][j] {
+                Item::Table(tw) => {},
+                _ => {},
+            }
+        };
+        lemma_tbl_extend(items, twrites, items2, twrites2, k, e, i);
+    };
+}
+
 /// Everything a stream waited for before a position it passed was passed.
 proof fn lemma_horizon_passed(
     items: Seq<Seq<Item>>,
     uses: Seq<UseRecord>,
     points: Seq<PointView>,
+    twrites: Seq<TableWrite>,
+    entry_streams: Seq<usize>,
     passed: Seq<usize>,
     s: int,
     i: int,
     t: int,
 )
     requires
-        items_named(items, uses, points),
+        items_named(items, uses, points, twrites, entry_streams),
         waits_passed(items, passed, points),
         covers_passed(points, passed),
         passed.len() == items.len(),
@@ -1377,7 +2358,7 @@ proof fn lemma_horizon_passed(
     decreases i,
 {
     if i > 0 {
-        lemma_horizon_passed(items, uses, points, passed, s, i - 1, t);
+        lemma_horizon_passed(items, uses, points, twrites, entry_streams, passed, s, i - 1, t);
         reveal(items_named);
         reveal(waits_passed);
         reveal(covers_passed);
@@ -1391,7 +2372,8 @@ proof fn lemma_horizon_passed(
     }
 }
 
-/// The invariant implies what the device does: `NoUnmappedUse`, `ReportCovers` and `NoRace`.
+/// The invariant implies what the device does: `NoUnmappedUse`, `ReportCovers`, `NoRace`,
+/// `NoUninitRead` and `NoStaleEntry`.
 pub proof fn lemma_inv_implies_device(m: DeviceModel)
     requires
         m.inv(),
@@ -1400,9 +2382,11 @@ pub proof fn lemma_inv_implies_device(m: DeviceModel)
         m.spec_report_covers(),
         m.spec_no_race(),
         m.spec_no_uninit_read(),
+        m.spec_no_stale_entry(),
 {
     let (items, passed, observed) = (m.spec_items(), m.spec_passed(), m.spec_observed());
     let (uses, points, ranges, leases) = (m.spec_uses(), m.spec_points(), m.spec_ranges(), m.spec_leases());
+    let (twrites, entry_streams) = (m.spec_twrites(), m.spec_entry_streams());
     reveal(shape);
     reveal(truth);
     reveal(uses_placed);
@@ -1428,7 +2412,10 @@ pub proof fn lemma_inv_implies_device(m: DeviceModel)
     };
     assert forall|a: int, b: int|
         0 <= a < b < uses.len() && m.spec_conflict(a, b) && m.spec_use_passed(b) implies m.spec_use_passed(a) by {
-        lemma_horizon_passed(items, uses, points, passed, uses[b].stream as int, uses[b].pos as int, uses[a].stream as int);
+        lemma_horizon_passed(
+            items, uses, points, twrites, entry_streams, passed,
+            uses[b].stream as int, uses[b].pos as int, uses[a].stream as int,
+        );
     };
     reveal(sourced);
     reveal(stream_ordered);
@@ -1453,49 +2440,145 @@ proof fn lemma_bounds(m: DeviceModel)
     requires
         m.inv(),
     ensures
-        m.passed@.len() == m.items@.len(),
-        m.lost@.len() == m.items@.len(),
-        m.horizon@.len() == m.items@.len(),
-        m.observed@.len() == m.items@.len(),
-        forall|s: int| 0 <= s < m.items@.len() ==> (#[trigger] m.horizon@[s])@.len() == m.items@.len(),
-        forall|s: int| 0 <= s < m.items@.len() ==> #[trigger] m.passed@[s] <= m.items@[s]@.len(),
-        forall|u: int| #![trigger m.uses@[u]] 0 <= u < m.uses@.len() ==> {
-            &&& m.uses@[u].stream < m.items@.len()
-            &&& m.uses@[u].range < m.ranges@.len()
-            &&& match m.uses@[u].rank {
+        m.pending_items@.len() == m.spec_items().len(),
+        m.items_len@.len() == m.spec_items().len(),
+        m.passed@.len() == m.spec_items().len(),
+        m.lost@.len() == m.spec_items().len(),
+        m.horizon@.len() == m.spec_items().len(),
+        m.observed@.len() == m.spec_items().len(),
+        m.stream_has_entries@.len() == m.spec_items().len(),
+        m.tbl@.len() == m.entry_streams@.len(),
+        m.dtbl@.len() == m.entry_streams@.len(),
+        m.tbl_refs@.len() == m.units@.len(),
+        m.dtbl_refs@.len() == m.units@.len(),
+        m.uses_len as nat == m.spec_uses().len(),
+        m.points_len as nat == m.spec_points().len(),
+        m.leases_len as nat == m.spec_leases().len(),
+        m.twrites_len as nat == m.spec_twrites().len(),
+        m.live_points.wf(),
+        m.live_leases.wf(),
+        forall|s: int| 0 <= s < m.spec_items().len() ==> (#[trigger] m.pending_items@[s]).wf(),
+        forall|s: int| 0 <= s < m.spec_items().len() ==> #[trigger] m.items_len@[s] as nat == m.spec_items()[s].len(),
+        forall|s: int| 0 <= s < m.spec_items().len() ==> (#[trigger] m.horizon@[s])@.len() == m.spec_items().len(),
+        forall|s: int| 0 <= s < m.spec_items().len() ==> #[trigger] m.passed@[s] <= m.items_len@[s],
+        forall|e: int| 0 <= e < m.entry_streams@.len() ==> #[trigger] m.entry_streams@[e] < m.spec_items().len(),
+        forall|i: int| #![trigger m.live_uses@[i]] 0 <= i < m.live_uses@.len() ==> {
+            &&& (m.live_uses@[i].0 as int) < m.spec_uses().len()
+            &&& m.live_uses@[i].1 == m.spec_uses()[m.live_uses@[i].0 as int]
+            &&& m.live_uses@[i].1.stream < m.spec_items().len()
+            &&& m.live_uses@[i].1.range < m.ranges@.len()
+            &&& match m.live_uses@[i].1.rank {
                 Some(r) => r < m.reported@.len(),
                 None => true,
             }
         },
-        forall|p: int| #![trigger m.points@[p]] 0 <= p < m.points@.len() ==>
-            m.points@[p].stream < m.items@.len() && m.points@[p].cover@.len() == m.items@.len(),
-        forall|l: int| #![trigger m.leases@[l]] 0 <= l < m.leases@.len() ==> m.leases@[l].range < m.ranges@.len(),
+        forall|p: usize| #[trigger] m.live_points.dom_spec().contains(p) ==> {
+            let rec = m.live_points.map_view()[p];
+            &&& (p as int) < m.spec_points().len()
+            &&& !m.spec_forgotten().contains(p)
+            &&& rec.stream < m.spec_items().len()
+            &&& rec.cover@.len() == m.spec_items().len()
+            &&& m.spec_points()[p as int] == (rec.stream, rec.pos, rec.cover@)
+        },
+        forall|l: usize| #[trigger] m.live_leases.dom_spec().contains(l) ==> {
+            let rec = m.live_leases.map_view()[l];
+            &&& (l as int) < m.spec_leases().len()
+            &&& rec.live
+            &&& rec.range < m.ranges@.len()
+            &&& m.spec_leases()[l as int] == rec
+        },
+        forall|e: int| #![trigger m.tbl@[e]] 0 <= e < m.tbl@.len() ==> match m.tbl@[e].unit {
+            Some(u) => u < m.units@.len(),
+            None => true,
+        },
+        forall|e: int| #![trigger m.dtbl@[e]] 0 <= e < m.dtbl@.len() ==> match m.dtbl@[e].unit {
+            Some(u) => u < m.units@.len(),
+            None => true,
+        },
 {
     reveal(shape);
     reveal(uses_placed);
     reveal(uses_valid);
     reveal(points_placed);
     reveal(leases_valid);
-    assert forall|s: int| 0 <= s < m.items@.len() implies (#[trigger] m.horizon@[s])@.len() == m.items@.len() by {
+    reveal(tables_shape);
+    reveal(twrites_valid);
+    reveal(tbl_held);
+    reveal(dtbl_passed);
+    reveal(items_compacted);
+    reveal(uses_compacted);
+    reveal(points_compacted);
+    reveal(leases_compacted);
+    reveal(table_refs_valid);
+    assert forall|s: int| 0 <= s < m.spec_items().len() implies {
+        &&& #[trigger] m.items_len@[s] as nat == m.spec_items()[s].len()
+        &&& m.passed@[s] <= m.items_len@[s]
+    } by {
+        assert(m.pending_items@[s].wf());
+    };
+    assert forall|s: int| 0 <= s < m.spec_items().len() implies (#[trigger] m.horizon@[s])@.len() == m.spec_items().len() by {
         assert(m.spec_horizon()[s] == m.horizon@[s]@);
     };
-    assert forall|s: int| 0 <= s < m.items@.len() implies #[trigger] m.passed@[s] <= m.items@[s]@.len() by {
-        assert(m.spec_items()[s] == m.items@[s]@);
+    assert forall|i: int| #![trigger m.live_uses@[i]] 0 <= i < m.live_uses@.len() implies {
+        &&& (m.live_uses@[i].0 as int) < m.spec_uses().len()
+        &&& m.live_uses@[i].1 == m.spec_uses()[m.live_uses@[i].0 as int]
+        &&& m.live_uses@[i].1.stream < m.spec_items().len()
+        &&& m.live_uses@[i].1.range < m.ranges@.len()
+        &&& match m.live_uses@[i].1.rank {
+            Some(r) => r < m.reported@.len(),
+            None => true,
+        }
+    } by {
+        let u = m.live_uses@[i].0 as int;
+        assert(m.spec_uses()[u] == m.live_uses@[i].1);
     };
-    assert forall|p: int| #![trigger m.points@[p]] 0 <= p < m.points@.len() implies
-        m.points@[p].stream < m.items@.len() && m.points@[p].cover@.len() == m.items@.len() by {
-        assert(m.spec_points()[p] == (m.points@[p].stream, m.points@[p].pos, m.points@[p].cover@));
+    assert forall|p: usize| #[trigger] m.live_points.dom_spec().contains(p) implies {
+        let rec = m.live_points.map_view()[p];
+        &&& (p as int) < m.spec_points().len()
+        &&& !m.spec_forgotten().contains(p)
+        &&& rec.stream < m.spec_items().len()
+        &&& rec.cover@.len() == m.spec_items().len()
+        &&& m.spec_points()[p as int] == (rec.stream, rec.pos, rec.cover@)
+    } by {
+        let rec = m.live_points.map_view()[p];
+        assert(m.spec_points()[p as int] == (rec.stream, rec.pos, rec.cover@));
+    };
+    assert forall|l: usize| #[trigger] m.live_leases.dom_spec().contains(l) implies {
+        let rec = m.live_leases.map_view()[l];
+        &&& (l as int) < m.spec_leases().len()
+        &&& rec.live
+        &&& rec.range < m.ranges@.len()
+        &&& m.spec_leases()[l as int] == rec
+    } by {
+        assert(m.spec_leases()[l as int] == m.live_leases.map_view()[l]);
+    };
+    assert forall|e: int| #![trigger m.dtbl@[e]] 0 <= e < m.dtbl@.len() implies match m.dtbl@[e].unit {
+        Some(u) => u < m.units@.len(),
+        None => true,
+    } by {
+        let s = m.entry_streams@[e] as int;
+        assert(m.dtbl@[e] == tbl_at(m.spec_items(), m.spec_twrites(), s, e, m.passed@[s] as int));
+        lemma_tbl_at_unit_bound(
+            m.spec_items(),
+            m.spec_uses(),
+            m.spec_points(),
+            m.spec_twrites(),
+            m.spec_entry_streams(),
+            m.spec_units(),
+            s,
+            e,
+            m.passed@[s] as int,
+        );
     };
 }
 
-/// The invariant after a refusal: the variables are as they were.
+/// The model invariant after a refusal or unchanged step: the `Device.tla` variables are as they were.
 proof fn lemma_same(pre: DeviceModel, post: DeviceModel)
     requires
-        pre.inv(),
-        post.outputs.wf(),
+        pre.spec_model_inv(),
         DeviceModel::spec_same(pre, post),
     ensures
-        post.inv(),
+        post.spec_model_inv(),
 {
 }
 
@@ -1514,17 +2597,25 @@ proof fn lemma_issue(
     f: bool,
     m: bool,
     l: Option<usize>,
+    tables: bool,
 )
     requires
-        pre.inv(),
-        post.outputs.wf(),
+        pre.spec_model_inv(),
         pre.spec_issue_refusal(s, r, b, x, w, f, l) is None,
-        DeviceModel::spec_issue(pre, post, s, r, b, x, w, f, m, l),
+        DeviceModel::spec_issue(pre, post, s, r, b, x, w, f, m, l, tables),
     ensures
-        post.inv(),
+        post.spec_model_inv(),
 {
     let (items, passed, horizon, observed) = (pre.spec_items(), pre.spec_passed(), pre.spec_horizon(), pre.spec_observed());
     let (uses, points, reported, leases, ranges) = (pre.spec_uses(), pre.spec_points(), pre.spec_reported(), pre.spec_leases(), pre.spec_ranges());
+    let (entry_streams, stream_has_entries, units, tbl, dtbl, twrites) = (
+        pre.spec_entry_streams(),
+        pre.spec_stream_has_entries(),
+        pre.spec_units(),
+        pre.spec_tbl(),
+        pre.spec_dtbl(),
+        pre.spec_twrites(),
+    );
     let (items2, uses2) = (post.spec_items(), post.spec_uses());
     let n = items.len();
     let u = uses.len() as int;
@@ -1544,8 +2635,9 @@ proof fn lemma_issue(
         &&& (y == x as int && w && f ==> ranges2[y].written == Some(u as usize))
     } by {};
 
-    lemma_horizon_append(items, uses, points, items2, points, s as int, Item::Use(u as usize));
-    assert(bounded(items2, uses2.len(), points.len(), leases.len())) by {
+    lemma_horizon_append(items, uses, points, twrites, entry_streams, items2, points, s as int, Item::Use(u as usize));
+    lemma_tbl_append(items, uses, points, twrites, entry_streams, items2, twrites, s as int, Item::Use(u as usize));
+    assert(bounded(items2, uses2.len(), points.len(), leases.len(), twrites.len())) by {
         assert forall|k: int| 0 <= k < n implies (#[trigger] items2[k]).len() < usize::MAX by {};
     };
 
@@ -1553,13 +2645,16 @@ proof fn lemma_issue(
         reveal(shape);
         assert forall|k: int| 0 <= k < n implies #[trigger] passed[k] <= items2[k].len() by {};
     };
-    assert(items_named(items2, uses2, points)) by {
+    assert(items_named(items2, uses2, points, twrites, entry_streams)) by {
         reveal(items_named);
         assert forall|k: int, i: int| 0 <= k < n && 0 <= i < items2[k].len() implies
             match (#[trigger] items2[k][i]) {
                 Item::Use(v) => v < uses2.len() && uses2[v as int].stream == k && uses2[v as int].pos == i,
                 Item::Record(p) => p < points.len() && points[p as int].0 == k && points[p as int].1 == i,
                 Item::Wait(p) => p < points.len() && points[p as int].0 != k,
+                Item::Table(tw) => tw < twrites.len()
+                    && twrites[tw as int].entry < entry_streams.len()
+                    && entry_streams[twrites[tw as int].entry as int] == k,
             } by {
             if !(k == s && i == len) {
                 assert(items2[k][i] == items[k][i]);
@@ -1791,27 +2886,106 @@ proof fn lemma_issue(
             reveal(leases_valid);
         };
     };
+    assert(tables_shape(items2, entry_streams, stream_has_entries, tbl, dtbl)) by {
+        reveal(tables_shape);
+    };
+    assert(uses_tables_valid(uses2, stream_has_entries)) by {
+        reveal(uses_tables_valid);
+        assert forall|v: int| #![trigger uses2[v]] 0 <= v < uses2.len() && uses2[v].tables implies
+            stream_has_entries[uses2[v].stream as int] by {
+            if v < u {
+                assert(uses2[v] == uses[v]);
+            }
+        };
+    };
+    assert(tbl_current(items2, twrites, entry_streams, tbl)) by {
+        reveal(tbl_current);
+        reveal(tables_shape);
+        assert forall|e: int| #![trigger tbl[e]] 0 <= e < entry_streams.len() implies
+            tbl[e] == tbl_at(items2, twrites, entry_streams[e] as int, e, items2[entry_streams[e] as int].len() as int) by {
+            let k = entry_streams[e] as int;
+            if k == s as int {
+                assert(items2[k][len] == Item::Use(u as usize));
+                assert(tbl_at(items2, twrites, k, e, len + 1) == tbl_at(items2, twrites, k, e, len));
+                assert(tbl_at(items2, twrites, k, e, len) == tbl_at(items, twrites, k, e, len));
+            } else {
+                assert(items2[k] == items[k]);
+                assert(tbl_at(items2, twrites, k, e, items[k].len() as int)
+                    == tbl_at(items, twrites, k, e, items[k].len() as int));
+            }
+        };
+    };
+    assert(dtbl_passed(items2, passed, twrites, entry_streams, dtbl)) by {
+        reveal(dtbl_passed);
+        reveal(tables_shape);
+        reveal(shape);
+        assert forall|e: int| #![trigger dtbl[e]] 0 <= e < entry_streams.len() implies
+            dtbl[e] == tbl_at(items2, twrites, entry_streams[e] as int, e, passed[entry_streams[e] as int] as int) by {
+            let k = entry_streams[e] as int;
+            assert(tbl_at(items2, twrites, k, e, passed[k] as int) == tbl_at(items, twrites, k, e, passed[k] as int));
+        };
+    };
+    assert(entries_safe(uses2, items2, twrites, entry_streams, tbl, units, observed)) by {
+        reveal(entries_safe);
+        reveal(uses_placed);
+        reveal(tables_shape);
+        reveal(tbl_current);
+        reveal(tbl_held);
+        assert forall|a: int, e: int| #![trigger uses2[a], entry_streams[e]]
+            0 <= a < uses2.len()
+                && uses2[a].tables
+                && !ended(uses2, observed, a)
+                && 0 <= e < entry_streams.len()
+                && entry_streams[e] == uses2[a].stream implies {
+                let slot = tbl_at(items2, twrites, uses2[a].stream as int, e, uses2[a].pos as int);
+                match slot.unit {
+                    Some(unit) => unit < units.len()
+                        && units[unit as int].held
+                        && units[unit as int].grown == slot.grown
+                        && (tbl[e] == slot || a < units[unit as int].stamp),
+                    None => true,
+                }
+            } by {
+            if a < u {
+                assert(uses2[a] == uses[a]);
+                assert(tbl_at(items2, twrites, uses[a].stream as int, e, uses[a].pos as int)
+                    == tbl_at(items, twrites, uses[a].stream as int, e, uses[a].pos as int));
+            } else {
+                assert(uses2[a] == use_);
+                assert(tbl_at(items2, twrites, s as int, e, len) == tbl_at(items, twrites, s as int, e, len));
+                assert(tbl_at(items, twrites, s as int, e, len) == tbl[e]);
+            }
+        };
+    };
 }
 
 proof fn lemma_record(pre: DeviceModel, post: DeviceModel, s: usize)
     requires
-        pre.inv(),
-        post.outputs.wf(),
+        pre.spec_model_inv(),
         pre.spec_record_refusal(s) is None,
         DeviceModel::spec_record(pre, post, s),
     ensures
-        post.inv(),
+        post.spec_model_inv(),
 {
     let (items, passed, horizon) = (pre.spec_items(), pre.spec_passed(), pre.spec_horizon());
     let (uses, points) = (pre.spec_uses(), pre.spec_points());
+    let (entry_streams, stream_has_entries, units, tbl, dtbl, twrites) = (
+        pre.spec_entry_streams(),
+        pre.spec_stream_has_entries(),
+        pre.spec_units(),
+        pre.spec_tbl(),
+        pre.spec_dtbl(),
+        pre.spec_twrites(),
+    );
     let (items2, points2) = (post.spec_items(), post.spec_points());
     let n = items.len();
     let p = points.len() as int;
     let len = items[s as int].len() as int;
     reveal(bounded);
 
-    lemma_horizon_append(items, uses, points, items2, points2, s as int, Item::Record(p as usize));
-    assert(bounded(items2, uses.len(), points2.len(), pre.spec_leases().len())) by {
+    lemma_horizon_append(items, uses, points, twrites, entry_streams, items2, points2, s as int, Item::Record(p as usize));
+    lemma_tbl_append(items, uses, points, twrites, entry_streams, items2, twrites, s as int, Item::Record(p as usize));
+    assert(bounded(items2, uses.len(), points2.len(), pre.spec_leases().len(), twrites.len())) by {
         assert forall|k: int| 0 <= k < n implies (#[trigger] items2[k]).len() < usize::MAX by {};
     };
 
@@ -1819,13 +2993,16 @@ proof fn lemma_record(pre: DeviceModel, post: DeviceModel, s: usize)
         reveal(shape);
         assert forall|k: int| 0 <= k < n implies #[trigger] passed[k] <= items2[k].len() by {};
     };
-    assert(items_named(items2, uses, points2)) by {
+    assert(items_named(items2, uses, points2, twrites, entry_streams)) by {
         reveal(items_named);
         assert forall|k: int, i: int| 0 <= k < n && 0 <= i < items2[k].len() implies
             match (#[trigger] items2[k][i]) {
                 Item::Use(v) => v < uses.len() && uses[v as int].stream == k && uses[v as int].pos == i,
                 Item::Record(q) => q < points2.len() && points2[q as int].0 == k && points2[q as int].1 == i,
                 Item::Wait(q) => q < points2.len() && points2[q as int].0 != k,
+                Item::Table(tw) => tw < twrites.len()
+                    && twrites[tw as int].entry < entry_streams.len()
+                    && entry_streams[twrites[tw as int].entry as int] == k,
             } by {
             if !(k == s && i == len) {
                 assert(items2[k][i] == items[k][i]);
@@ -1938,26 +3115,86 @@ proof fn lemma_record(pre: DeviceModel, post: DeviceModel, s: usize)
                 == horizon_at(items, points, uses[c].stream as int, uses[c].pos as int, uses[a].stream as int));
         };
     };
+    assert(tables_shape(items2, entry_streams, stream_has_entries, tbl, dtbl)) by {
+        reveal(tables_shape);
+    };
+    assert(tbl_current(items2, twrites, entry_streams, tbl)) by {
+        reveal(tbl_current);
+        reveal(tables_shape);
+        assert forall|e: int| #![trigger tbl[e]] 0 <= e < entry_streams.len() implies
+            tbl[e] == tbl_at(items2, twrites, entry_streams[e] as int, e, items2[entry_streams[e] as int].len() as int) by {
+            let k = entry_streams[e] as int;
+            if k == s as int {
+                assert(items2[k][len] == Item::Record(p as usize));
+                assert(tbl_at(items2, twrites, k, e, len + 1) == tbl_at(items2, twrites, k, e, len));
+                assert(tbl_at(items2, twrites, k, e, len) == tbl_at(items, twrites, k, e, len));
+            } else {
+                assert(items2[k] == items[k]);
+                assert(tbl_at(items2, twrites, k, e, items[k].len() as int)
+                    == tbl_at(items, twrites, k, e, items[k].len() as int));
+            }
+        };
+    };
+    assert(dtbl_passed(items2, passed, twrites, entry_streams, dtbl)) by {
+        reveal(dtbl_passed);
+        reveal(tables_shape);
+        reveal(shape);
+        assert forall|e: int| #![trigger dtbl[e]] 0 <= e < entry_streams.len() implies
+            dtbl[e] == tbl_at(items2, twrites, entry_streams[e] as int, e, passed[entry_streams[e] as int] as int) by {
+            let k = entry_streams[e] as int;
+            assert(tbl_at(items2, twrites, k, e, passed[k] as int) == tbl_at(items, twrites, k, e, passed[k] as int));
+        };
+    };
+    assert(entries_safe(uses, items2, twrites, entry_streams, tbl, units, pre.spec_observed())) by {
+        reveal(entries_safe);
+        reveal(uses_placed);
+        assert forall|a: int, e: int| #![trigger uses[a], entry_streams[e]]
+            0 <= a < uses.len()
+                && uses[a].tables
+                && !ended(uses, pre.spec_observed(), a)
+                && 0 <= e < entry_streams.len()
+                && entry_streams[e] == uses[a].stream implies {
+                let slot = tbl_at(items2, twrites, uses[a].stream as int, e, uses[a].pos as int);
+                match slot.unit {
+                    Some(unit) => unit < units.len()
+                        && units[unit as int].held
+                        && units[unit as int].grown == slot.grown
+                        && (tbl[e] == slot || a < units[unit as int].stamp),
+                    None => true,
+                }
+            } by {
+            assert(tbl_at(items2, twrites, uses[a].stream as int, e, uses[a].pos as int)
+                == tbl_at(items, twrites, uses[a].stream as int, e, uses[a].pos as int));
+        };
+    };
 }
 
 proof fn lemma_wait(pre: DeviceModel, post: DeviceModel, s: usize, p: usize)
     requires
-        pre.inv(),
-        post.outputs.wf(),
+        pre.spec_model_inv(),
         pre.spec_wait_refusal(s, p) is None,
         DeviceModel::spec_wait(pre, post, s, p),
     ensures
-        post.inv(),
+        post.spec_model_inv(),
 {
     let (items, passed, horizon) = (pre.spec_items(), pre.spec_passed(), pre.spec_horizon());
     let (uses, points) = (pre.spec_uses(), pre.spec_points());
+    let (entry_streams, stream_has_entries, units, tbl, dtbl, twrites) = (
+        pre.spec_entry_streams(),
+        pre.spec_stream_has_entries(),
+        pre.spec_units(),
+        pre.spec_tbl(),
+        pre.spec_dtbl(),
+        pre.spec_twrites(),
+    );
     let (items2, horizon2) = (post.spec_items(), post.spec_horizon());
     let n = items.len();
     let len = items[s as int].len() as int;
     reveal(bounded);
 
-    lemma_horizon_append(items, uses, points, items2, points, s as int, Item::Wait(p));
-    assert(bounded(items2, uses.len(), points.len(), pre.spec_leases().len())) by {
+    lemma_horizon_append(items, uses, points, twrites, entry_streams, items2, points, s as int, Item::Wait(p));
+    lemma_tbl_append(items, uses, points, twrites, entry_streams, items2, twrites, s as int, Item::Wait(p));
+    assert(bounded(items2, uses.len(), points.len(), pre.spec_leases().len(), twrites.len())) by {
         assert forall|k: int| 0 <= k < n implies (#[trigger] items2[k]).len() < usize::MAX by {};
     };
 
@@ -1966,13 +3203,16 @@ proof fn lemma_wait(pre: DeviceModel, post: DeviceModel, s: usize, p: usize)
         assert forall|k: int| 0 <= k < n implies #[trigger] passed[k] <= items2[k].len() by {};
         assert forall|k: int| 0 <= k < n implies (#[trigger] horizon2[k]).len() == n by {};
     };
-    assert(items_named(items2, uses, points)) by {
+    assert(items_named(items2, uses, points, twrites, entry_streams)) by {
         reveal(items_named);
         assert forall|k: int, i: int| 0 <= k < n && 0 <= i < items2[k].len() implies
             match (#[trigger] items2[k][i]) {
                 Item::Use(v) => v < uses.len() && uses[v as int].stream == k && uses[v as int].pos == i,
                 Item::Record(q) => q < points.len() && points[q as int].0 == k && points[q as int].1 == i,
                 Item::Wait(q) => q < points.len() && points[q as int].0 != k,
+                Item::Table(tw) => tw < twrites.len()
+                    && twrites[tw as int].entry < entry_streams.len()
+                    && entry_streams[twrites[tw as int].entry as int] == k,
             } by {
             if !(k == s && i == len) {
                 assert(items2[k][i] == items[k][i]);
@@ -2057,20 +3297,79 @@ proof fn lemma_wait(pre: DeviceModel, post: DeviceModel, s: usize, p: usize)
                 == horizon_at(items, points, uses[c].stream as int, uses[c].pos as int, uses[a].stream as int));
         };
     };
+    assert(tables_shape(items2, entry_streams, stream_has_entries, tbl, dtbl)) by {
+        reveal(tables_shape);
+    };
+    assert(tbl_current(items2, twrites, entry_streams, tbl)) by {
+        reveal(tbl_current);
+        reveal(tables_shape);
+        assert forall|e: int| #![trigger tbl[e]] 0 <= e < entry_streams.len() implies
+            tbl[e] == tbl_at(items2, twrites, entry_streams[e] as int, e, items2[entry_streams[e] as int].len() as int) by {
+            let k = entry_streams[e] as int;
+            if k == s as int {
+                assert(items2[k][len] == Item::Wait(p));
+                assert(tbl_at(items2, twrites, k, e, len + 1) == tbl_at(items2, twrites, k, e, len));
+                assert(tbl_at(items2, twrites, k, e, len) == tbl_at(items, twrites, k, e, len));
+            } else {
+                assert(items2[k] == items[k]);
+                assert(tbl_at(items2, twrites, k, e, items[k].len() as int)
+                    == tbl_at(items, twrites, k, e, items[k].len() as int));
+            }
+        };
+    };
+    assert(dtbl_passed(items2, passed, twrites, entry_streams, dtbl)) by {
+        reveal(dtbl_passed);
+        reveal(tables_shape);
+        reveal(shape);
+        assert forall|e: int| #![trigger dtbl[e]] 0 <= e < entry_streams.len() implies
+            dtbl[e] == tbl_at(items2, twrites, entry_streams[e] as int, e, passed[entry_streams[e] as int] as int) by {
+            let k = entry_streams[e] as int;
+            assert(tbl_at(items2, twrites, k, e, passed[k] as int) == tbl_at(items, twrites, k, e, passed[k] as int));
+        };
+    };
+    assert(entries_safe(uses, items2, twrites, entry_streams, tbl, units, pre.spec_observed())) by {
+        reveal(entries_safe);
+        reveal(uses_placed);
+        assert forall|a: int, e: int| #![trigger uses[a], entry_streams[e]]
+            0 <= a < uses.len()
+                && uses[a].tables
+                && !ended(uses, pre.spec_observed(), a)
+                && 0 <= e < entry_streams.len()
+                && entry_streams[e] == uses[a].stream implies {
+                let slot = tbl_at(items2, twrites, uses[a].stream as int, e, uses[a].pos as int);
+                match slot.unit {
+                    Some(unit) => unit < units.len()
+                        && units[unit as int].held
+                        && units[unit as int].grown == slot.grown
+                        && (tbl[e] == slot || a < units[unit as int].stamp),
+                    None => true,
+                }
+            } by {
+            assert(tbl_at(items2, twrites, uses[a].stream as int, e, uses[a].pos as int)
+                == tbl_at(items, twrites, uses[a].stream as int, e, uses[a].pos as int));
+        };
+    };
 }
 
 proof fn lemma_pass(pre: DeviceModel, post: DeviceModel, s: usize)
     requires
-        pre.inv(),
-        post.outputs.wf(),
+        pre.spec_model_inv(),
         pre.spec_pass_refusal(s) is None,
         DeviceModel::spec_pass(pre, post, s),
     ensures
-        post.inv(),
+        post.spec_model_inv(),
 {
     let (items, passed, observed) = (pre.spec_items(), pre.spec_passed(), pre.spec_observed());
     let (uses, points) = (pre.spec_uses(), pre.spec_points());
-    let passed2 = post.spec_passed();
+    let (entry_streams, stream_has_entries, units, tbl, dtbl, twrites) = (
+        pre.spec_entry_streams(),
+        pre.spec_stream_has_entries(),
+        pre.spec_units(),
+        pre.spec_tbl(),
+        pre.spec_dtbl(),
+        pre.spec_twrites(),
+    );
+    let (passed2, dtbl2) = (post.spec_passed(), post.spec_dtbl());
     let n = items.len();
     let at = passed[s as int] as int;
     reveal(bounded);
@@ -2112,7 +3411,7 @@ proof fn lemma_pass(pre: DeviceModel, post: DeviceModel, s: usize)
                 // The point passed now: it is the item at `at` of `s`.
                 assert(points[q].0 == s && points[q].1 == at);
                 if t != s as int {
-                    lemma_horizon_passed(items, uses, points, passed, s as int, at, t);
+                    lemma_horizon_passed(items, uses, points, twrites, entry_streams, passed, s as int, at, t);
                 }
             }
         };
@@ -2133,19 +3432,83 @@ proof fn lemma_pass(pre: DeviceModel, post: DeviceModel, s: usize)
             use_passed(uses, passed2, a) || (uses[a].pos as int) < horizon_at(
                 items, points, uses[c].stream as int, uses[c].pos as int, uses[a].stream as int) by {};
     };
+    assert(tables_shape(items, entry_streams, stream_has_entries, tbl, dtbl2)) by {
+        reveal(tables_shape);
+    };
+    assert(dtbl_passed(items, passed2, twrites, entry_streams, dtbl2)) by {
+        reveal(dtbl_passed);
+        reveal(tables_shape);
+        reveal(items_named);
+        assert forall|e: int| #![trigger dtbl2[e]] 0 <= e < entry_streams.len() implies
+            dtbl2[e] == tbl_at(items, twrites, entry_streams[e] as int, e, passed2[entry_streams[e] as int] as int) by {
+            let k = entry_streams[e] as int;
+            if k == s as int {
+                match items[s as int][at] {
+                    Item::Table(tw) => {
+                        let w = twrites[tw as int];
+                        assert(dtbl2 == dtbl.update(w.entry as int, TableSlot { unit: w.unit, grown: w.grown }));
+                        if w.entry as int == e {
+                            assert(dtbl2[e] == TableSlot { unit: w.unit, grown: w.grown });
+                        } else {
+                            assert(dtbl2[e] == dtbl[e]);
+                        }
+                    },
+                    _ => {
+                        assert(dtbl2[e] == dtbl[e]);
+                    },
+                }
+            } else {
+                match items[s as int][at] {
+                    Item::Table(tw) => {
+                        let w = twrites[tw as int];
+                        assert(entry_streams[w.entry as int] == s);
+                        assert(w.entry as int != e);
+                        assert(dtbl2[e] == dtbl[e]);
+                    },
+                    _ => {
+                        assert(dtbl2[e] == dtbl[e]);
+                    },
+                }
+            }
+        };
+    };
+    assert(!post.spec_fault()) by {
+        reveal(items_named);
+        reveal(truth);
+        reveal(dtbl_passed);
+        reveal(entries_safe);
+        match items[s as int][at] {
+            Item::Use(u) => {
+                if uses[u as int].tables {
+                    assert(uses[u as int].stream == s && uses[u as int].pos == at);
+                    assert(observed[s as int] <= passed[s as int]);
+                    assert(!ended(uses, observed, u as int));
+                    assert forall|e: int|
+                        0 <= e < entry_streams.len() && entry_streams[e] == s implies
+                        match dtbl[e].unit {
+                            Some(unit) => units[unit as int].held && units[unit as int].grown == dtbl[e].grown,
+                            None => true,
+                        } by {
+                        assert(dtbl[e] == tbl_at(items, twrites, s as int, e, at));
+                    };
+                }
+            },
+            _ => {},
+        }
+    };
 }
 
 proof fn lemma_observe(pre: DeviceModel, post: DeviceModel, p: usize)
     requires
-        pre.inv(),
-        post.outputs.wf(),
+        pre.spec_model_inv(),
         pre.spec_observe_refusal(p) is None,
         DeviceModel::spec_observe(pre, post, p),
     ensures
-        post.inv(),
+        post.spec_model_inv(),
 {
     let (items, passed, observed) = (pre.spec_items(), pre.spec_passed(), pre.spec_observed());
     let (uses, points, ranges, leases) = (pre.spec_uses(), pre.spec_points(), pre.spec_ranges(), pre.spec_leases());
+    let (entry_streams, units, tbl, twrites) = (pre.spec_entry_streams(), pre.spec_units(), pre.spec_tbl(), pre.spec_twrites());
     let observed2 = post.spec_observed();
     let n = items.len();
     reveal(shape);
@@ -2177,16 +3540,37 @@ proof fn lemma_observe(pre: DeviceModel, post: DeviceModel, p: usize)
             assert(observed2[uses[v].stream as int] >= observed[uses[v].stream as int]);
         };
     };
+    assert(entries_safe(uses, items, twrites, entry_streams, tbl, units, observed2)) by {
+        reveal(entries_safe);
+        reveal(uses_placed);
+        assert forall|a: int, e: int| #![trigger uses[a], entry_streams[e]]
+            0 <= a < uses.len()
+                && uses[a].tables
+                && !ended(uses, observed2, a)
+                && 0 <= e < entry_streams.len()
+                && entry_streams[e] == uses[a].stream implies {
+                let slot = tbl_at(items, twrites, uses[a].stream as int, e, uses[a].pos as int);
+                match slot.unit {
+                    Some(unit) => unit < units.len()
+                        && units[unit as int].held
+                        && units[unit as int].grown == slot.grown
+                        && (tbl[e] == slot || a < units[unit as int].stamp),
+                    None => true,
+                }
+            } by {
+            assert(observed2[uses[a].stream as int] >= observed[uses[a].stream as int]);
+            assert(!ended(uses, observed, a));
+        };
+    };
 }
 
 proof fn lemma_report(pre: DeviceModel, post: DeviceModel, r: usize, n: u64)
     requires
-        pre.inv(),
-        post.outputs.wf(),
+        pre.spec_model_inv(),
         pre.spec_report_refusal(r, n) is None,
         DeviceModel::spec_report(pre, post, r, n),
     ensures
-        post.inv(),
+        post.spec_model_inv(),
 {
     let (uses, observed, reported) = (pre.spec_uses(), pre.spec_observed(), pre.spec_reported());
     let reported2 = post.spec_reported();
@@ -2212,19 +3596,18 @@ proof fn lemma_report(pre: DeviceModel, post: DeviceModel, r: usize, n: u64)
 
 proof fn lemma_grant(pre: DeviceModel, post: DeviceModel, x: usize)
     requires
-        pre.inv(),
-        post.outputs.wf(),
+        pre.spec_model_inv(),
         pre.spec_grant_refusal(x) is None,
         DeviceModel::spec_grant(pre, post, x),
     ensures
-        post.inv(),
+        post.spec_model_inv(),
 {
     let (uses, ranges, leases, observed) = (pre.spec_uses(), pre.spec_ranges(), pre.spec_leases(), pre.spec_observed());
     let leases2 = post.spec_leases();
     reveal(uses_valid);
     reveal(leases_valid);
     reveal(leased);
-    assert(bounded(pre.spec_items(), uses.len(), pre.spec_points().len(), leases2.len())) by {
+    assert(bounded(pre.spec_items(), uses.len(), pre.spec_points().len(), leases2.len(), pre.spec_twrites().len())) by {
         reveal(bounded);
     };
     assert(uses_valid(uses, ranges, pre.spec_reported(), leases2)) by {
@@ -2266,12 +3649,11 @@ proof fn lemma_grant(pre: DeviceModel, post: DeviceModel, x: usize)
 
 proof fn lemma_return(pre: DeviceModel, post: DeviceModel, l: usize)
     requires
-        pre.inv(),
-        post.outputs.wf(),
+        pre.spec_model_inv(),
         pre.spec_return_refusal(l) is None,
         DeviceModel::spec_return(pre, post, l),
     ensures
-        post.inv(),
+        post.spec_model_inv(),
 {
     let (uses, ranges, leases, observed) = (pre.spec_uses(), pre.spec_ranges(), pre.spec_leases(), pre.spec_observed());
     let leases2 = post.spec_leases();
@@ -2316,8 +3698,7 @@ proof fn lemma_return(pre: DeviceModel, post: DeviceModel, l: usize)
 /// is unwritten for it.
 proof fn lemma_remap(pre: DeviceModel, post: DeviceModel, x: usize, range: RangeRecord)
     requires
-        pre.inv(),
-        post.outputs.wf(),
+        pre.spec_model_inv(),
         x < pre.spec_ranges().len(),
         range.direct == pre.spec_ranges()[x as int].direct,
         !range.direct ==> range.mapping == Mapping::Owned,
@@ -2328,7 +3709,7 @@ proof fn lemma_remap(pre: DeviceModel, post: DeviceModel, x: usize, range: Range
                 !pre.spec_leases()[l].live,
         DeviceModel::spec_remapped(pre, post, x, range),
     ensures
-        post.inv(),
+        post.spec_model_inv(),
 {
     let (uses, ranges, leases, observed) = (pre.spec_uses(), pre.spec_ranges(), pre.spec_leases(), pre.spec_observed());
     let ranges2 = post.spec_ranges();
@@ -2372,36 +3753,432 @@ proof fn lemma_remap(pre: DeviceModel, post: DeviceModel, x: usize, range: Range
     };
 }
 
+proof fn lemma_set_entry(pre: DeviceModel, post: DeviceModel, e: usize, u: Option<usize>)
+    requires
+        pre.spec_model_inv(),
+        pre.spec_set_entry_refusal(e, u) is None,
+        DeviceModel::spec_set_entry(pre, post, e, u),
+    ensures
+        post.spec_model_inv(),
+{
+    let (items, passed, horizon, observed) = (pre.spec_items(), pre.spec_passed(), pre.spec_horizon(), pre.spec_observed());
+    let (uses, points) = (pre.spec_uses(), pre.spec_points());
+    let (entry_streams, stream_has_entries, units, tbl, dtbl, twrites) = (
+        pre.spec_entry_streams(),
+        pre.spec_stream_has_entries(),
+        pre.spec_units(),
+        pre.spec_tbl(),
+        pre.spec_dtbl(),
+        pre.spec_twrites(),
+    );
+    let (items2, twrites2, tbl2, units2) = (post.spec_items(), post.spec_twrites(), post.spec_tbl(), post.spec_units());
+    let n = items.len();
+    reveal(tables_shape);
+    let s = entry_streams[e as int];
+    let len = items[s as int].len() as int;
+    let tw = twrites.len() as int;
+    reveal(bounded);
+
+    lemma_horizon_append(items, uses, points, twrites, entry_streams, items2, points, s as int, Item::Table(tw as usize));
+    lemma_tbl_append(items, uses, points, twrites, entry_streams, items2, twrites2, s as int, Item::Table(tw as usize));
+
+    assert(bounded(items2, uses.len(), points.len(), pre.spec_leases().len(), twrites2.len())) by {
+        assert forall|k: int| 0 <= k < n implies (#[trigger] items2[k]).len() < usize::MAX by {};
+    };
+    assert(shape(items2, passed, pre.spec_lost(), horizon, observed)) by {
+        reveal(shape);
+        assert forall|k: int| 0 <= k < n implies #[trigger] passed[k] <= items2[k].len() by {};
+    };
+    assert(items_named(items2, uses, points, twrites2, entry_streams)) by {
+        reveal(items_named);
+        assert forall|k: int, i: int| 0 <= k < n && 0 <= i < items2[k].len() implies
+            match (#[trigger] items2[k][i]) {
+                Item::Use(v) => v < uses.len() && uses[v as int].stream == k && uses[v as int].pos == i,
+                Item::Record(q) => q < points.len() && points[q as int].0 == k && points[q as int].1 == i,
+                Item::Wait(q) => q < points.len() && points[q as int].0 != k,
+                Item::Table(id) => id < twrites2.len()
+                    && twrites2[id as int].entry < entry_streams.len()
+                    && entry_streams[twrites2[id as int].entry as int] == k,
+            } by {
+            if !(k == s && i == len) {
+                assert(items2[k][i] == items[k][i]);
+                match items[k][i] {
+                    Item::Table(id) => assert(twrites2[id as int] == twrites[id as int]),
+                    _ => {},
+                }
+            }
+        };
+    };
+    assert(uses_placed(uses, items2)) by {
+        reveal(uses_placed);
+        assert forall|v: int| #![trigger uses[v]] 0 <= v < uses.len() implies
+            items2[uses[v].stream as int][uses[v].pos as int] == Item::Use(v as usize) by {
+            assert(items2[uses[v].stream as int][uses[v].pos as int] == items[uses[v].stream as int][uses[v].pos as int]);
+        };
+    };
+    assert(points_placed(points, items2)) by {
+        reveal(points_placed);
+        assert forall|q: int| #![trigger points[q]] 0 <= q < points.len() implies
+            items2[points[q].0 as int][points[q].1 as int] == Item::Record(q as usize) by {
+            assert(items2[points[q].0 as int][points[q].1 as int] == items[points[q].0 as int][points[q].1 as int]);
+        };
+    };
+    assert(covers_recorded(items2, points)) by {
+        reveal(covers_recorded);
+        reveal(points_placed);
+        assert forall|q: int, t: int| #![trigger points[q].2[t]]
+            0 <= q < points.len() && 0 <= t < n && t != points[q].0 implies
+            points[q].2[t] as int == horizon_at(items2, points, points[q].0 as int, points[q].1 as int, t) by {
+            assert(horizon_at(items2, points, points[q].0 as int, points[q].1 as int, t)
+                == horizon_at(items, points, points[q].0 as int, points[q].1 as int, t));
+        };
+    };
+    assert(horizons(items2, points, horizon)) by {
+        reveal(horizons);
+        assert forall|k: int, t: int| #![trigger horizon[k][t]] 0 <= k < n && 0 <= t < n implies
+            horizon[k][t] as int == horizon_at(items2, points, k, items2[k].len() as int, t) by {
+            if k == s as int {
+                assert(items2[k][len] == Item::Table(tw as usize));
+                assert(horizon_at(items2, points, k, len + 1, t) == horizon_at(items2, points, k, len, t));
+                assert(horizon_at(items2, points, k, len, t) == horizon_at(items, points, k, len, t));
+            } else {
+                assert(items2[k] == items[k]);
+                assert(horizon_at(items2, points, k, items[k].len() as int, t)
+                    == horizon_at(items, points, k, items[k].len() as int, t));
+            }
+        };
+    };
+    assert(waits_passed(items2, passed, points)) by {
+        reveal(waits_passed);
+        reveal(shape);
+        assert forall|k: int, i: int| 0 <= k < n && 0 <= i < passed[k] implies
+            match (#[trigger] items2[k][i]) {
+                Item::Wait(q) => point_passed(points, passed, q as int),
+                _ => true,
+            } by {
+            assert(items2[k][i] == items[k][i]);
+            match items[k][i] {
+                Item::Wait(q) => {},
+                _ => {},
+            }
+        };
+    };
+    assert(ordered(uses, passed, items2, points)) by {
+        reveal(ordered);
+        reveal(uses_placed);
+        assert forall|a: int, c: int| #![trigger uses[a], uses[c]]
+            0 <= a < c < uses.len() && conflict(uses, a, c) implies
+            use_passed(uses, passed, a) || (uses[a].pos as int) < horizon_at(
+                items2, points, uses[c].stream as int, uses[c].pos as int, uses[a].stream as int) by {
+            assert(horizon_at(items2, points, uses[c].stream as int, uses[c].pos as int, uses[a].stream as int)
+                == horizon_at(items, points, uses[c].stream as int, uses[c].pos as int, uses[a].stream as int));
+        };
+    };
+    assert(tables_shape(items2, entry_streams, stream_has_entries, tbl2, dtbl));
+    assert(twrites_valid(twrites2, entry_streams, units2)) by {
+        reveal(twrites_valid);
+        assert forall|id: int| #![trigger twrites2[id]] 0 <= id < twrites2.len() implies {
+            &&& twrites2[id].entry < entry_streams.len()
+            &&& match twrites2[id].unit {
+                Some(unit) => unit < units2.len(),
+                None => true,
+            }
+        } by {
+            if id < tw {
+                assert(twrites2[id] == twrites[id]);
+            }
+        };
+    };
+    assert(tbl_current(items2, twrites2, entry_streams, tbl2)) by {
+        reveal(tbl_current);
+        assert forall|e2: int| #![trigger tbl2[e2]] 0 <= e2 < entry_streams.len() implies
+            tbl2[e2] == tbl_at(items2, twrites2, entry_streams[e2] as int, e2, items2[entry_streams[e2] as int].len() as int) by {
+            let k = entry_streams[e2] as int;
+            if k == s as int {
+                assert(items2[k][len] == Item::Table(tw as usize));
+                assert(twrites2[tw].entry == e);
+                if e2 == e as int {
+                    assert(tbl2[e2] == TableSlot { unit: twrites2[tw].unit, grown: twrites2[tw].grown });
+                } else {
+                    assert(tbl2[e2] == tbl[e2]);
+                    assert(tbl_at(items2, twrites2, k, e2, len + 1) == tbl_at(items2, twrites2, k, e2, len));
+                    assert(tbl_at(items2, twrites2, k, e2, len) == tbl_at(items, twrites, k, e2, len));
+                }
+            } else {
+                assert(e2 != e as int);
+                assert(tbl2[e2] == tbl[e2]);
+                assert(items2[k] == items[k]);
+                assert(tbl_at(items2, twrites2, k, e2, items[k].len() as int)
+                    == tbl_at(items, twrites, k, e2, items[k].len() as int));
+            }
+        };
+    };
+    assert(dtbl_passed(items2, passed, twrites2, entry_streams, dtbl)) by {
+        reveal(dtbl_passed);
+        reveal(shape);
+        assert forall|e2: int| #![trigger dtbl[e2]] 0 <= e2 < entry_streams.len() implies
+            dtbl[e2] == tbl_at(items2, twrites2, entry_streams[e2] as int, e2, passed[entry_streams[e2] as int] as int) by {
+            let k = entry_streams[e2] as int;
+            assert(tbl_at(items2, twrites2, k, e2, passed[k] as int)
+                == tbl_at(items, twrites, k, e2, passed[k] as int));
+        };
+    };
+    assert(tbl_held(tbl2, units2)) by {
+        reveal(tbl_held);
+        assert forall|e2: int| #![trigger tbl2[e2]] 0 <= e2 < tbl2.len() implies match tbl2[e2].unit {
+            Some(unit) => unit < units2.len() && units2[unit as int].held && units2[unit as int].grown == tbl2[e2].grown,
+            None => true,
+        } by {
+            match tbl2[e2].unit {
+                Some(unit) => {
+                    assert(units2[unit as int].held == units[unit as int].held);
+                    assert(units2[unit as int].grown == units[unit as int].grown);
+                },
+                None => {},
+            }
+        };
+    };
+    assert(entries_safe(uses, items2, twrites2, entry_streams, tbl2, units2, observed)) by {
+        reveal(entries_safe);
+        reveal(uses_placed);
+        reveal(tbl_held);
+        assert forall|a: int, e2: int| #![trigger uses[a], entry_streams[e2]]
+            0 <= a < uses.len()
+                && uses[a].tables
+                && !ended(uses, observed, a)
+                && 0 <= e2 < entry_streams.len()
+                && entry_streams[e2] == uses[a].stream implies {
+                let slot = tbl_at(items2, twrites2, uses[a].stream as int, e2, uses[a].pos as int);
+                match slot.unit {
+                    Some(unit) => unit < units2.len()
+                        && units2[unit as int].held
+                        && units2[unit as int].grown == slot.grown
+                        && (tbl2[e2] == slot || a < units2[unit as int].stamp),
+                    None => true,
+                }
+            } by {
+            assert(tbl_at(items2, twrites2, uses[a].stream as int, e2, uses[a].pos as int)
+                == tbl_at(items, twrites, uses[a].stream as int, e2, uses[a].pos as int));
+            let slot = tbl_at(items, twrites, uses[a].stream as int, e2, uses[a].pos as int);
+            match slot.unit {
+                Some(unit) => {
+                    assert(units2[unit as int].held == units[unit as int].held);
+                    assert(units2[unit as int].grown == units[unit as int].grown);
+                    if e2 != e as int {
+                        assert(tbl2[e2] == tbl[e2]);
+                        if tbl[e2] != slot {
+                            assert(a < units[unit as int].stamp);
+                            if units2[unit as int].stamp != units[unit as int].stamp {
+                                assert(units2[unit as int].stamp == uses.len() as usize);
+                            }
+                        }
+                    } else if tbl[e as int] == slot {
+                        if u == Some(unit) {
+                            assert(tbl2[e as int] == TableSlot { unit: Some(unit), grown: units[unit as int].grown });
+                            assert(tbl2[e as int] == slot);
+                        } else {
+                            assert(tbl[e as int].unit == Some(unit));
+                            assert(units2[unit as int].stamp == uses.len() as usize);
+                        }
+                    } else {
+                        assert(a < units[unit as int].stamp);
+                        if units2[unit as int].stamp != units[unit as int].stamp {
+                            assert(units2[unit as int].stamp == uses.len() as usize);
+                        }
+                    }
+                },
+                None => {},
+            }
+        };
+    };
+}
+
+proof fn lemma_give_back(pre: DeviceModel, post: DeviceModel, u: usize)
+    requires
+        pre.spec_model_inv(),
+        pre.spec_give_back_refusal(u) is None,
+        DeviceModel::spec_give_back(pre, post, u),
+    ensures
+        post.spec_model_inv(),
+{
+    let (items, observed, uses) = (pre.spec_items(), pre.spec_observed(), pre.spec_uses());
+    let (entry_streams, units, tbl, twrites) = (
+        pre.spec_entry_streams(),
+        pre.spec_units(),
+        pre.spec_tbl(),
+        pre.spec_twrites(),
+    );
+    let units2 = post.spec_units();
+    assert(twrites_valid(twrites, entry_streams, units2)) by {
+        reveal(twrites_valid);
+        assert(units2.len() == units.len());
+    };
+    assert(tbl_held(tbl, units2)) by {
+        reveal(tbl_held);
+        assert forall|e: int| #![trigger tbl[e]] 0 <= e < tbl.len() implies match tbl[e].unit {
+            Some(unit) => unit < units2.len() && units2[unit as int].held && units2[unit as int].grown == tbl[e].grown,
+            None => true,
+        } by {
+            match tbl[e].unit {
+                Some(unit) => {
+                    assert(tbl[e].unit != Some(u));
+                    assert(unit != u);
+                    assert(units2[unit as int] == units[unit as int]);
+                },
+                None => {},
+            }
+        };
+    };
+    assert(entries_safe(uses, items, twrites, entry_streams, tbl, units2, observed)) by {
+        reveal(entries_safe);
+        reveal(tables_shape);
+        assert forall|a: int, e: int| #![trigger uses[a], entry_streams[e]]
+            0 <= a < uses.len()
+                && uses[a].tables
+                && !ended(uses, observed, a)
+                && 0 <= e < entry_streams.len()
+                && entry_streams[e] == uses[a].stream implies {
+                let slot = tbl_at(items, twrites, uses[a].stream as int, e, uses[a].pos as int);
+                match slot.unit {
+                    Some(unit) => unit < units2.len()
+                        && units2[unit as int].held
+                        && units2[unit as int].grown == slot.grown
+                        && (tbl[e] == slot || a < units2[unit as int].stamp),
+                    None => true,
+                }
+            } by {
+            let slot = tbl_at(items, twrites, uses[a].stream as int, e, uses[a].pos as int);
+            match slot.unit {
+                Some(unit) => {
+                    if unit == u {
+                        assert(tbl[e].unit != Some(u));
+                        assert(tbl[e] != slot);
+                        assert(a < units[u as int].stamp);
+                        assert(pre.spec_ended(a));
+                    }
+                    assert(unit != u);
+                    assert(units2[unit as int] == units[unit as int]);
+                },
+                None => {},
+            }
+        };
+    };
+}
+
+proof fn lemma_grow(pre: DeviceModel, post: DeviceModel, u: usize)
+    requires
+        pre.spec_model_inv(),
+        pre.spec_grow_refusal(u) is None,
+        DeviceModel::spec_grow(pre, post, u),
+    ensures
+        post.spec_model_inv(),
+{
+    let (items, observed, uses) = (pre.spec_items(), pre.spec_observed(), pre.spec_uses());
+    let (entry_streams, units, tbl, twrites) = (
+        pre.spec_entry_streams(),
+        pre.spec_units(),
+        pre.spec_tbl(),
+        pre.spec_twrites(),
+    );
+    let units2 = post.spec_units();
+    assert(twrites_valid(twrites, entry_streams, units2)) by {
+        reveal(twrites_valid);
+        assert(units2.len() == units.len());
+    };
+    assert(tbl_held(tbl, units2)) by {
+        reveal(tbl_held);
+        assert forall|e: int| #![trigger tbl[e]] 0 <= e < tbl.len() implies match tbl[e].unit {
+            Some(unit) => unit < units2.len() && units2[unit as int].held && units2[unit as int].grown == tbl[e].grown,
+            None => true,
+        } by {
+            match tbl[e].unit {
+                Some(unit) => {
+                    assert(units[unit as int].held);
+                    assert(!units[u as int].held);
+                    assert(unit != u);
+                    assert(units2[unit as int] == units[unit as int]);
+                },
+                None => {},
+            }
+        };
+    };
+    assert(entries_safe(uses, items, twrites, entry_streams, tbl, units2, observed)) by {
+        reveal(entries_safe);
+        assert forall|a: int, e: int| #![trigger uses[a], entry_streams[e]]
+            0 <= a < uses.len()
+                && uses[a].tables
+                && !ended(uses, observed, a)
+                && 0 <= e < entry_streams.len()
+                && entry_streams[e] == uses[a].stream implies {
+                let slot = tbl_at(items, twrites, uses[a].stream as int, e, uses[a].pos as int);
+                match slot.unit {
+                    Some(unit) => unit < units2.len()
+                        && units2[unit as int].held
+                        && units2[unit as int].grown == slot.grown
+                        && (tbl[e] == slot || a < units2[unit as int].stamp),
+                    None => true,
+                }
+            } by {
+            let slot = tbl_at(items, twrites, uses[a].stream as int, e, uses[a].pos as int);
+            match slot.unit {
+                Some(unit) => {
+                    assert(units[unit as int].held);
+                    assert(!units[u as int].held);
+                    assert(unit != u);
+                    assert(units2[unit as int] == units[unit as int]);
+                },
+                None => {},
+            }
+        };
+    };
+}
+
 // ----------------------------------------------------------------------------------------------
 // The executable machine.
 // ----------------------------------------------------------------------------------------------
 
 impl DeviceModel {
-    /// A machine with `streams` streams and `ranks` ranks, nothing issued, and one range per
-    /// entry of `direct`: directly addressed and unmapped where it is true, a page otherwise.
-    pub fn new(streams: usize, ranks: usize, direct: &Vec<bool>) -> (m: Self)
+    /// A machine with `streams` streams, `ranks` ranks, one range per entry of `direct` (directly
+    /// addressed and unmapped where it is true, a page otherwise), `units` held arena units, and
+    /// one device-table entry per element of `entry_streams` (naming the entry's owning stream).
+    pub fn new(
+        streams: usize,
+        ranks: usize,
+        direct: &Vec<bool>,
+        units: usize,
+        entry_streams: &Vec<usize>,
+    ) -> (m: Self)
+        requires
+            forall|e: int| 0 <= e < entry_streams@.len() ==> entry_streams@[e] < streams,
         ensures
             m.inv(),
-            Self::spec_init(m, streams as nat, ranks as nat, direct@),
+            Self::spec_init(m, streams as nat, ranks as nat, direct@, units as nat, entry_streams@),
     {
-        let mut items: Vec<Vec<Item>> = Vec::new();
+        let mut pending_items: Vec<FifoQueue<PendingItem>> = Vec::new();
+        let mut items_len: Vec<usize> = Vec::new();
         let mut passed: Vec<usize> = Vec::new();
         let mut lost: Vec<bool> = Vec::new();
         let mut horizon: Vec<Vec<usize>> = Vec::new();
         let mut observed: Vec<usize> = Vec::new();
+        let mut stream_has_entries: Vec<bool> = Vec::new();
         let mut s = 0;
         while s < streams
             invariant
                 s <= streams,
-                items@.len() == s,
+                pending_items@.len() == s,
+                items_len@.len() == s,
                 passed@.len() == s,
                 lost@.len() == s,
                 horizon@.len() == s,
                 observed@.len() == s,
-                forall|i: int| 0 <= i < s ==> (#[trigger] items@[i])@ == Seq::<Item>::empty(),
+                stream_has_entries@.len() == s,
+                forall|i: int| 0 <= i < s ==> (#[trigger] pending_items@[i]).wf()
+                    && pending_items@[i].view() == Seq::<PendingItem>::empty(),
+                forall|i: int| 0 <= i < s ==> #[trigger] items_len@[i] == 0,
                 forall|i: int| 0 <= i < s ==> #[trigger] passed@[i] == 0,
                 forall|i: int| 0 <= i < s ==> !(#[trigger] lost@[i]),
                 forall|i: int| 0 <= i < s ==> #[trigger] observed@[i] == 0,
+                forall|i: int| 0 <= i < s ==> !(#[trigger] stream_has_entries@[i]),
                 forall|i: int| 0 <= i < s ==> (#[trigger] horizon@[i])@ == Seq::new(streams as nat, |t: int| 0usize),
             decreases streams - s,
         {
@@ -2419,11 +4196,13 @@ impl DeviceModel {
                     assert(row@ =~= Seq::new(t as nat, |k: int| 0usize));
                 }
             }
-            items.push(Vec::new());
+            pending_items.push(FifoQueue::new());
+            items_len.push(0);
             passed.push(0);
             lost.push(false);
             horizon.push(row);
             observed.push(0);
+            stream_has_entries.push(false);
             s += 1;
         }
 
@@ -2479,18 +4258,101 @@ impl DeviceModel {
             }
         }
 
+        let mut unit_records: Vec<UnitRecord> = Vec::new();
+        let mut tbl_refs: Vec<usize> = Vec::new();
+        let mut dtbl_refs: Vec<usize> = Vec::new();
+        let mut u = 0;
+        while u < units
+            invariant
+                u <= units,
+                unit_records@ == Seq::new(u as nat, |k: int| UnitRecord { held: true, grown: 0, stamp: 0 }),
+                tbl_refs@ == Seq::new(u as nat, |k: int| 0usize),
+                dtbl_refs@ == Seq::new(u as nat, |k: int| 0usize),
+            decreases units - u,
+        {
+            unit_records.push(UnitRecord { held: true, grown: 0, stamp: 0 });
+            tbl_refs.push(0);
+            dtbl_refs.push(0);
+            u += 1;
+            proof {
+                assert(unit_records@ =~= Seq::new(u as nat, |k: int| UnitRecord { held: true, grown: 0, stamp: 0 }));
+                assert(tbl_refs@ =~= Seq::new(u as nat, |k: int| 0usize));
+                assert(dtbl_refs@ =~= Seq::new(u as nat, |k: int| 0usize));
+            }
+        }
+
+        let mut owned_entry_streams: Vec<usize> = Vec::new();
+        let mut tbl: Vec<TableSlot> = Vec::new();
+        let mut dtbl: Vec<TableSlot> = Vec::new();
+        let mut e = 0;
+        while e < entry_streams.len()
+            invariant
+                e <= entry_streams@.len(),
+                forall|k: int| 0 <= k < entry_streams@.len() ==> entry_streams@[k] < streams,
+                stream_has_entries@.len() == streams,
+                owned_entry_streams@ == entry_streams@.subrange(0, e as int),
+                tbl@ == Seq::new(e as nat, |k: int| TableSlot { unit: None, grown: 0 }),
+                dtbl@ == Seq::new(e as nat, |k: int| TableSlot { unit: None, grown: 0 }),
+                forall|k: int| 0 <= k < streams ==>
+                    #[trigger] stream_has_entries@[k] == (exists|j: int| 0 <= j < e && entry_streams@[j] == k),
+            decreases entry_streams@.len() - e,
+        {
+            let owner = entry_streams[e];
+            owned_entry_streams.push(owner);
+            tbl.push(TableSlot { unit: None, grown: 0 });
+            dtbl.push(TableSlot { unit: None, grown: 0 });
+            stream_has_entries.set(owner, true);
+            let ghost prev_e = e as int;
+            e += 1;
+            proof {
+                assert(owned_entry_streams@ =~= entry_streams@.subrange(0, e as int));
+                assert(tbl@ =~= Seq::new(e as nat, |k: int| TableSlot { unit: None, grown: 0 }));
+                assert(dtbl@ =~= Seq::new(e as nat, |k: int| TableSlot { unit: None, grown: 0 }));
+                assert forall|k: int| 0 <= k < streams implies
+                    #[trigger] stream_has_entries@[k] == (exists|j: int| 0 <= j < e && entry_streams@[j] == k) by {
+                    if k == owner as int {
+                        assert(0 <= prev_e < e && entry_streams@[prev_e] == k);
+                    } else if stream_has_entries@[k] {
+                        let j = choose|j: int| 0 <= j < prev_e && entry_streams@[j] == k;
+                        assert(0 <= j < e && entry_streams@[j] == k);
+                    } else {
+                        assert forall|j: int| 0 <= j < e implies entry_streams@[j] != k by {};
+                    }
+                };
+            }
+        }
+
         let m = DeviceModel {
-            items,
+            pending_items,
+            items_len,
             passed,
             lost,
             horizon,
             observed,
-            uses: Vec::new(),
-            points: Vec::new(),
+            live_uses: Vec::new(),
+            uses_len: 0,
+            live_points: DenseMap::new(),
+            points_len: 0,
             reported,
-            leases: Vec::new(),
+            live_leases: DenseMap::new(),
+            leases_len: 0,
             ranges,
+            entry_streams: owned_entry_streams,
+            stream_has_entries,
+            units: unit_records,
+            tbl,
+            dtbl,
+            tbl_refs,
+            dtbl_refs,
+            twrites_len: 0,
+            fault: false,
             outputs: FifoQueue::new(),
+            ghost_items: Ghost(Seq::new(streams as nat, |_s: int| Seq::<Item>::empty())),
+            ghost_uses: Ghost(Seq::<UseRecord>::empty()),
+            ghost_points: Ghost(Seq::<PointView>::empty()),
+            ghost_forgotten: Ghost(Set::<usize>::empty()),
+            ghost_leases: Ghost(Seq::<LeaseRecord>::empty()),
+            ghost_twrites: Ghost(Seq::<TableWrite>::empty()),
         };
         proof {
             let n = streams as nat;
@@ -2500,6 +4362,7 @@ impl DeviceModel {
             assert(m.spec_lost() =~= Seq::new(n, |s: int| false));
             assert(m.spec_observed() =~= Seq::new(n, |s: int| 0usize));
             assert(m.spec_points() =~= Seq::<PointView>::empty());
+            assert(m.spec_entry_streams() =~= entry_streams@);
             reveal(shape);
             reveal(bounded);
             reveal(items_named);
@@ -2518,10 +4381,41 @@ impl DeviceModel {
             reveal(leased);
             reveal(sourced);
             reveal(stream_ordered);
+            reveal(tables_shape);
+            reveal(uses_tables_valid);
+            reveal(twrites_valid);
+            reveal(tbl_current);
+            reveal(dtbl_passed);
+            reveal(tbl_held);
+            reveal(entries_safe);
+            reveal(items_compacted);
+            reveal(pending_waits_valid);
+            reveal(uses_compacted);
+            reveal(points_compacted);
+            reveal(leases_compacted);
+            reveal(table_refs_valid);
             assert forall|k: int, t: int| #![trigger m.spec_horizon()[k][t]] 0 <= k < n && 0 <= t < n implies
                 m.spec_horizon()[k][t] as int == horizon_at(m.spec_items(), m.spec_points(), k, m.spec_items()[k].len() as int, t) by {
                 assert(m.spec_items()[k].len() == 0);
             };
+            assert forall|idx: int| #![trigger m.spec_tbl()[idx]] 0 <= idx < m.spec_entry_streams().len() implies
+                m.spec_tbl()[idx] == tbl_at(m.spec_items(), m.spec_twrites(), m.spec_entry_streams()[idx] as int, idx, m.spec_items()[m.spec_entry_streams()[idx] as int].len() as int) by {
+                assert(m.spec_items()[m.spec_entry_streams()[idx] as int].len() == 0);
+            };
+            assert forall|idx: int| #![trigger m.spec_dtbl()[idx]] 0 <= idx < m.spec_entry_streams().len() implies
+                m.spec_dtbl()[idx] == tbl_at(m.spec_items(), m.spec_twrites(), m.spec_entry_streams()[idx] as int, idx, m.spec_passed()[m.spec_entry_streams()[idx] as int] as int) by {
+                assert(m.spec_passed()[m.spec_entry_streams()[idx] as int] == 0);
+            };
+            assert forall|k: int| 0 <= k < units implies
+                #[trigger] m.tbl_refs@[k] as int == count_unit(m.tbl@, k as usize, m.tbl@.len() as int) by {
+                lemma_count_unit_zero(m.tbl@, k as usize, m.tbl@.len() as int);
+            };
+            assert forall|k: int| 0 <= k < units implies
+                #[trigger] m.dtbl_refs@[k] as int == count_unit(m.dtbl@, k as usize, m.dtbl@.len() as int) by {
+                lemma_count_unit_zero(m.dtbl@, k as usize, m.dtbl@.len() as int);
+            };
+            assert(m.live_points.dom_spec() =~= Set::empty());
+            assert(m.live_leases.dom_spec() =~= Set::empty());
         }
         m
     }
@@ -2541,19 +4435,29 @@ impl DeviceModel {
         }
     }
 
-    /// Whether use `a` is ordered before the next item of stream `s` (`Known`).
-    fn known(&self, s: usize, a: usize) -> (known: bool)
+    /// Whether a use record is ordered before the next item of stream `s` (`Known`).
+    fn known(&self, s: usize, use_: UseRecord) -> (known: bool)
         requires
             self.inv(),
-            s < self.items@.len(),
-            a < self.uses@.len(),
+            s < self.spec_items().len(),
+            use_.stream < self.spec_items().len(),
+            match use_.rank {
+                Some(r) => r < self.reported@.len(),
+                None => true,
+            },
         ensures
-            known == self.spec_known(s as int, a as int),
+            known == (
+                use_.pos < self.spec_horizon()[s as int][use_.stream as int]
+                    || use_.pos < self.spec_observed()[use_.stream as int]
+                    || match use_.rank {
+                        Some(r) => use_.batch <= self.spec_reported()[r as int],
+                        None => false,
+                    }
+            ),
     {
         proof {
             lemma_bounds(*self);
         }
-        let use_ = self.uses[a];
         if use_.pos < self.horizon[s][use_.stream] || use_.pos < self.observed[use_.stream] {
             return true;
         }
@@ -2574,20 +4478,21 @@ impl DeviceModel {
         f: bool,
         m: bool,
         l: Option<usize>,
+        tables: bool,
     )
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
-            Self::spec_issue(*old(self), *final(self), s, r, b, x, w, f, m, l),
+            Self::spec_issue(*old(self), *final(self), s, r, b, x, w, f, m, l, tables),
     {
         proof {
             lemma_bounds(*self);
         }
-        if s >= self.items.len() || x >= self.ranges.len() {
+        if s >= self.items_len.len() || x >= self.ranges.len() {
             return self.refuse(Rule::Unknown);
         }
-        if self.items[s].len() >= usize::MAX - 1 || self.uses.len() >= usize::MAX - 1 {
+        if self.items_len[s] >= usize::MAX - 1 || self.uses_len >= usize::MAX - 1 {
             return self.refuse(Rule::Capacity);
         }
         if f && !w {
@@ -2603,11 +4508,16 @@ impl DeviceModel {
         let direct = self.ranges[x].direct;
         if direct {
             let leased = match l {
-                Some(lease) => lease < self.leases.len() && self.leases[lease].live
-                    && self.leases[lease].range == x,
+                Some(lease) => match self.live_leases.get(&lease) {
+                    Some(rec) => rec.range == x,
+                    None => false,
+                },
                 None => false,
             };
             if !leased {
+                proof {
+                    reveal(leases_compacted);
+                }
                 return self.refuse(Rule::Lease);
             }
         } else if l.is_some() {
@@ -2619,34 +4529,52 @@ impl DeviceModel {
         }
 
         let ghost before = *self;
-        let mut a = 0;
-        while a < self.uses.len()
+        let mut i = 0;
+        while i < self.live_uses.len()
             invariant
                 *self == before,
                 self.inv(),
-                s < self.items@.len(),
+                s < self.spec_items().len(),
                 x < self.ranges@.len(),
-                a <= self.uses@.len(),
+                i <= self.live_uses@.len(),
                 forall|k: int|
-                    0 <= k < a && (#[trigger] self.spec_uses()[k]).stream != s && self.spec_uses()[k].range == x
-                        && (self.spec_uses()[k].write || w) ==> self.spec_known(s as int, k),
-            decreases self.uses@.len() - a,
+                    0 <= k < i && (#[trigger] self.live_uses@[k]).1.stream != s && self.live_uses@[k].1.range == x
+                        && (self.live_uses@[k].1.write || w) ==> self.spec_known(s as int, self.live_uses@[k].0 as int),
+            decreases self.live_uses@.len() - i,
         {
-            let other = self.uses[a];
-            if other.stream != s && other.range == x && (other.write || w) && !self.known(s, a) {
+            proof {
+                lemma_bounds(*self);
+            }
+            let (_id, other) = self.live_uses[i];
+            if other.stream != s && other.range == x && (other.write || w) && !self.known(s, other) {
                 proof {
-                    assert(self.spec_uses()[a as int] == other);
+                    assert(self.spec_uses()[_id as int] == other);
+                    assert(!self.spec_known(s as int, _id as int));
                 }
                 return self.refuse(Rule::Order);
             }
-            a += 1;
+            i += 1;
+        }
+        proof {
+            reveal(uses_compacted);
+            assert forall|a: int|
+                0 <= a < self.spec_uses().len()
+                    && self.spec_uses()[a].stream != s
+                    && self.spec_uses()[a].range == x
+                    && (self.spec_uses()[a].write || w) implies self.spec_known(s as int, a) by {
+                if !self.spec_ended(a) {
+                    let k = choose|k: int| 0 <= k < self.live_uses@.len() && (#[trigger] self.live_uses@[k]).0 == a;
+                    assert(self.live_uses@[k].1 == self.spec_uses()[a]);
+                }
+            };
         }
 
         let ghost pre = *self;
-        let pos = self.items[s].len();
-        let number = self.uses.len();
+        let pos = self.items_len[s];
+        let number = self.uses_len;
         let epoch = self.ranges[x].epoch;
         let source = if w { None } else { last };
+        let reads_tables = tables && self.stream_has_entries[s];
         let use_ = UseRecord {
             stream: s,
             rank: r,
@@ -2659,17 +4587,23 @@ impl DeviceModel {
             epoch,
             pos,
             source,
+            tables: reads_tables,
         };
-        self.uses.push(use_);
+        self.live_uses.push((number, use_));
+        self.uses_len = number + 1;
+        self.ghost_uses = Ghost(self.ghost_uses@.push(use_));
         if w && f {
             let mut range = self.ranges[x];
             range.written = Some(number);
             self.ranges.set(x, range);
         }
-        let mut row = vec_replace(&mut self.items, s, Vec::new());
-        row.push(Item::Use(number));
-        self.items.set(s, row);
+        let mut row = vec_replace(&mut self.pending_items, s, FifoQueue::new());
+        row.push_back(PendingItem::Use(number));
+        self.pending_items.set(s, row);
+        self.items_len.set(s, pos + 1);
+        self.ghost_items = Ghost(self.ghost_items@.update(s as int, self.ghost_items@[s as int].push(Item::Use(number))));
         proof {
+            reveal(leases_compacted);
             assert(pre.spec_issue_refusal(s, r, b, x, w, f, l) is None);
             assert(self.spec_uses() == pre.spec_uses().push(use_));
             if w && f {
@@ -2682,7 +4616,78 @@ impl DeviceModel {
                 s as int,
                 pre.spec_items()[s as int].push(Item::Use(number)),
             ));
-            lemma_issue(pre, *self, s, r, b, x, w, f, m, l);
+            lemma_issue(pre, *self, s, r, b, x, w, f, m, l, tables);
+            reveal(items_compacted);
+            reveal(pending_waits_valid);
+            reveal(uses_compacted);
+            assert(items_compacted(
+                self.pending_items@,
+                self.items_len@,
+                self.passed@,
+                self.twrites_len,
+                self.ghost_items@,
+                self.ghost_twrites@,
+            )) by {
+                assert forall|st: int| 0 <= st < self.ghost_items@.len() implies {
+                    &&& (#[trigger] self.pending_items@[st]).wf()
+                    &&& self.items_len@[st] as nat == self.ghost_items@[st].len()
+                    &&& self.passed@[st] <= self.items_len@[st]
+                    &&& self.pending_items@[st].view().len() == self.ghost_items@[st].len() - self.passed@[st]
+                    &&& forall|k: int| 0 <= k < self.pending_items@[st].view().len() ==> {
+                        let pitem = #[trigger] self.pending_items@[st].view()[k];
+                        &&& pitem.spec_item() == self.ghost_items@[st][self.passed@[st] as int + k]
+                        &&& match pitem {
+                            PendingItem::Table(tw, wt) => tw < self.ghost_twrites@.len() && self.ghost_twrites@[tw as int] == wt,
+                            _ => true,
+                        }
+                    }
+                } by {
+                    if st == s as int {
+                        assert(self.pending_items@[st].view() =~= pre.pending_items@[st].view().push(PendingItem::Use(number)));
+                        assert forall|k: int| 0 <= k < self.pending_items@[st].view().len() implies {
+                            let pitem = #[trigger] self.pending_items@[st].view()[k];
+                            &&& pitem.spec_item() == self.ghost_items@[st][self.passed@[st] as int + k]
+                            &&& match pitem {
+                                PendingItem::Table(tw, wt) => tw < self.ghost_twrites@.len() && self.ghost_twrites@[tw as int] == wt,
+                                _ => true,
+                            }
+                        } by {
+                            if k < pre.pending_items@[st].view().len() {
+                                assert(self.pending_items@[st].view()[k] == pre.pending_items@[st].view()[k]);
+                            }
+                        };
+                    }
+                };
+            };
+            assert(pending_waits_valid(self.pending_items@, self.ghost_points@)) by {
+                assert forall|st: int, k: int|
+                    0 <= st < self.pending_items@.len() && 0 <= k < self.pending_items@[st].view().len() implies
+                    match (#[trigger] self.pending_items@[st].view()[k]) {
+                        PendingItem::Wait(p, ps, ppos) =>
+                            p < self.ghost_points@.len()
+                                && self.ghost_points@[p as int].0 == ps
+                                && self.ghost_points@[p as int].1 == ppos,
+                        _ => true,
+                    } by {
+                    if st == s as int && k < pre.pending_items@[st].view().len() {
+                        assert(self.pending_items@[st].view()[k] == pre.pending_items@[st].view()[k]);
+                    }
+                };
+            };
+            assert(uses_compacted(self.live_uses@, self.uses_len, self.ghost_uses@, self.observed@)) by {
+                assert forall|a: int| #![trigger self.ghost_uses@[a]]
+                    0 <= a < self.ghost_uses@.len() && !ended(self.ghost_uses@, self.observed@, a) implies
+                    exists|k: int| 0 <= k < self.live_uses@.len() && (#[trigger] self.live_uses@[k]).0 == a by {
+                    if a == number as int {
+                        let k = pre.live_uses@.len() as int;
+                        assert(self.live_uses@[k].0 == number);
+                    } else {
+                        assert(self.ghost_uses@[a] == pre.ghost_uses@[a]);
+                        let k = choose|k: int| 0 <= k < pre.live_uses@.len() && (#[trigger] pre.live_uses@[k]).0 == a;
+                        assert(self.live_uses@[k] == pre.live_uses@[k]);
+                    }
+                };
+            };
         }
     }
 
@@ -2696,30 +4701,118 @@ impl DeviceModel {
         proof {
             lemma_bounds(*self);
         }
-        if s >= self.items.len() {
+        if s >= self.items_len.len() {
             return self.refuse(Rule::Unknown);
         }
-        if self.items[s].len() >= usize::MAX - 1 || self.points.len() >= usize::MAX - 1 {
+        if self.items_len[s] >= usize::MAX - 1 || self.points_len >= usize::MAX - 1 {
             return self.refuse(Rule::Capacity);
         }
         let ghost pre = *self;
-        let pos = self.items[s].len();
-        let number = self.points.len();
+        let pos = self.items_len[s];
+        let number = self.points_len;
         let mut cover = self.horizon[s].clone();
         cover.set(s, pos);
+        let ghost cover_view = cover@;
         let point = PointRecord { stream: s, pos, cover };
-        self.points.push(point);
-        let mut row = vec_replace(&mut self.items, s, Vec::new());
-        row.push(Item::Record(number));
-        self.items.set(s, row);
+        let _ = self.live_points.insert(number, point);
+        self.points_len = number + 1;
+        self.ghost_points = Ghost(self.ghost_points@.push((s, pos, cover_view)));
+        let mut row = vec_replace(&mut self.pending_items, s, FifoQueue::new());
+        row.push_back(PendingItem::Record(number));
+        self.pending_items.set(s, row);
+        self.items_len.set(s, pos + 1);
+        self.ghost_items = Ghost(self.ghost_items@.update(s as int, self.ghost_items@[s as int].push(Item::Record(number))));
         proof {
-            assert(point.cover@ =~= pre.spec_horizon()[s as int].update(s as int, pos));
+            assert(cover_view =~= pre.spec_horizon()[s as int].update(s as int, pos));
             assert(self.spec_points() =~= pre.spec_points().push((s, pos, pre.spec_horizon()[s as int].update(s as int, pos))));
             assert(self.spec_items() =~= pre.spec_items().update(
                 s as int,
                 pre.spec_items()[s as int].push(Item::Record(number)),
             ));
             lemma_record(pre, *self, s);
+            reveal(items_compacted);
+            reveal(pending_waits_valid);
+            reveal(points_compacted);
+            assert(items_compacted(
+                self.pending_items@,
+                self.items_len@,
+                self.passed@,
+                self.twrites_len,
+                self.ghost_items@,
+                self.ghost_twrites@,
+            )) by {
+                assert forall|st: int| 0 <= st < self.ghost_items@.len() implies {
+                    &&& (#[trigger] self.pending_items@[st]).wf()
+                    &&& self.items_len@[st] as nat == self.ghost_items@[st].len()
+                    &&& self.passed@[st] <= self.items_len@[st]
+                    &&& self.pending_items@[st].view().len() == self.ghost_items@[st].len() - self.passed@[st]
+                    &&& forall|k: int| 0 <= k < self.pending_items@[st].view().len() ==> {
+                        let pitem = #[trigger] self.pending_items@[st].view()[k];
+                        &&& pitem.spec_item() == self.ghost_items@[st][self.passed@[st] as int + k]
+                        &&& match pitem {
+                            PendingItem::Table(tw, wt) => tw < self.ghost_twrites@.len() && self.ghost_twrites@[tw as int] == wt,
+                            _ => true,
+                        }
+                    }
+                } by {
+                    if st == s as int {
+                        assert(self.pending_items@[st].view() =~= pre.pending_items@[st].view().push(PendingItem::Record(number)));
+                        assert forall|k: int| 0 <= k < self.pending_items@[st].view().len() implies {
+                            let pitem = #[trigger] self.pending_items@[st].view()[k];
+                            &&& pitem.spec_item() == self.ghost_items@[st][self.passed@[st] as int + k]
+                            &&& match pitem {
+                                PendingItem::Table(tw, wt) => tw < self.ghost_twrites@.len() && self.ghost_twrites@[tw as int] == wt,
+                                _ => true,
+                            }
+                        } by {
+                            if k < pre.pending_items@[st].view().len() {
+                                assert(self.pending_items@[st].view()[k] == pre.pending_items@[st].view()[k]);
+                            }
+                        };
+                    }
+                };
+            };
+            assert(pending_waits_valid(self.pending_items@, self.ghost_points@)) by {
+                assert forall|st: int, k: int|
+                    0 <= st < self.pending_items@.len() && 0 <= k < self.pending_items@[st].view().len() implies
+                    match (#[trigger] self.pending_items@[st].view()[k]) {
+                        PendingItem::Wait(p, ps, ppos) =>
+                            p < self.ghost_points@.len()
+                                && self.ghost_points@[p as int].0 == ps
+                                && self.ghost_points@[p as int].1 == ppos,
+                        _ => true,
+                    } by {
+                    if st == s as int && k < pre.pending_items@[st].view().len() {
+                        assert(self.pending_items@[st].view()[k] == pre.pending_items@[st].view()[k]);
+                    }
+                };
+            };
+            assert(points_compacted(
+                self.live_points,
+                self.points_len,
+                self.ghost_points@,
+                self.ghost_forgotten@,
+            )) by {
+                assert(self.live_points.map_view().dom() == self.live_points.dom_spec());
+                assert(pre.live_points.map_view().dom() == pre.live_points.dom_spec());
+                assert(!self.ghost_forgotten@.contains(number));
+                assert forall|p: usize| #[trigger] self.live_points.dom_spec().contains(p) <==>
+                    ((p as int) < self.ghost_points@.len() && !self.ghost_forgotten@.contains(p)) by {
+                    assert(self.live_points.map_view().contains_key(p) <==> self.live_points.dom_spec().contains(p));
+                    assert(pre.live_points.map_view().contains_key(p) <==> pre.live_points.dom_spec().contains(p));
+                };
+                assert forall|p: usize| #[trigger] self.live_points.dom_spec().contains(p) implies {
+                    let rec = self.live_points.map_view()[p];
+                    self.ghost_points@[p as int] == (rec.stream, rec.pos, rec.cover@)
+                } by {
+                    if p == number {
+                        assert(self.live_points.map_view()[number] == point);
+                    } else {
+                        assert(pre.live_points.dom_spec().contains(p));
+                        assert(self.live_points.map_view()[p] == pre.live_points.map_view()[p]);
+                    }
+                };
+            };
         }
     }
 
@@ -2733,46 +4826,67 @@ impl DeviceModel {
         proof {
             lemma_bounds(*self);
         }
-        if s >= self.items.len() || p >= self.points.len() {
+        if s >= self.items_len.len() {
             return self.refuse(Rule::Unknown);
         }
-        if self.items[s].len() >= usize::MAX - 1 {
+        let idx = match self.live_points.find(&p) {
+            Some(i) => i,
+            None => {
+                proof {
+                    reveal(points_compacted);
+                }
+                return self.refuse(Rule::Unknown);
+            },
+        };
+        proof {
+            self.live_points.lemma_map_view_at(idx as int);
+        }
+        if self.items_len[s] >= usize::MAX - 1 {
             return self.refuse(Rule::Capacity);
         }
-        if self.points[p].stream == s {
+        let p_stream = self.live_points.val_at(idx).stream;
+        let p_pos = self.live_points.val_at(idx).pos;
+        if p_stream == s {
             return self.refuse(Rule::Wait);
         }
         let ghost pre = *self;
-        let n = self.items.len();
+        let n = self.items_len.len();
         let mut raised = vec_replace(&mut self.horizon, s, Vec::new());
         let mut t = 0;
         while t < n
             invariant
-                n == pre.items@.len(),
+                n == pre.spec_items().len(),
                 s < n,
-                p < pre.points@.len(),
-                self.points == pre.points,
-                pre.points@[p as int].cover@.len() == n,
+                self.live_points == pre.live_points,
+                self.live_points.wf(),
+                idx < self.live_points.keys_spec().len(),
+                self.live_points.keys_spec()[idx as int] == p,
+                self.live_points.dom_spec().contains(p),
+                self.live_points.vals_spec()[idx as int] == self.live_points.map_view()[p],
+                pre.live_points.map_view()[p].cover@.len() == n,
                 pre.horizon@[s as int]@.len() == n,
                 t <= n,
                 raised@.len() == n,
                 forall|k: int| 0 <= k < t ==> #[trigger] raised@[k] as int == spec_max(
                     pre.horizon@[s as int]@[k] as int,
-                    pre.points@[p as int].cover@[k] as int,
+                    pre.live_points.map_view()[p].cover@[k] as int,
                 ),
                 forall|k: int| t <= k < n ==> #[trigger] raised@[k] == pre.horizon@[s as int]@[k],
             decreases n - t,
         {
-            let covered = self.points[p].cover[t];
+            let covered = self.live_points.val_at(idx).cover[t];
             if covered > raised[t] {
                 raised.set(t, covered);
             }
             t += 1;
         }
         self.horizon.set(s, raised);
-        let mut row = vec_replace(&mut self.items, s, Vec::new());
-        row.push(Item::Wait(p));
-        self.items.set(s, row);
+        let pos = self.items_len[s];
+        let mut row = vec_replace(&mut self.pending_items, s, FifoQueue::new());
+        row.push_back(PendingItem::Wait(p, p_stream, p_pos));
+        self.pending_items.set(s, row);
+        self.items_len.set(s, pos + 1);
+        self.ghost_items = Ghost(self.ghost_items@.update(s as int, self.ghost_items@[s as int].push(Item::Wait(p))));
         proof {
             let raised_view = Seq::new(
                 pre.spec_streams() as nat,
@@ -2786,6 +4900,62 @@ impl DeviceModel {
             ));
             assert(self.spec_points() == pre.spec_points());
             lemma_wait(pre, *self, s, p);
+            reveal(items_compacted);
+            reveal(pending_waits_valid);
+            assert(items_compacted(
+                self.pending_items@,
+                self.items_len@,
+                self.passed@,
+                self.twrites_len,
+                self.ghost_items@,
+                self.ghost_twrites@,
+            )) by {
+                assert forall|st: int| 0 <= st < self.ghost_items@.len() implies {
+                    &&& (#[trigger] self.pending_items@[st]).wf()
+                    &&& self.items_len@[st] as nat == self.ghost_items@[st].len()
+                    &&& self.passed@[st] <= self.items_len@[st]
+                    &&& self.pending_items@[st].view().len() == self.ghost_items@[st].len() - self.passed@[st]
+                    &&& forall|k: int| 0 <= k < self.pending_items@[st].view().len() ==> {
+                        let pitem = #[trigger] self.pending_items@[st].view()[k];
+                        &&& pitem.spec_item() == self.ghost_items@[st][self.passed@[st] as int + k]
+                        &&& match pitem {
+                            PendingItem::Table(tw, wt) => tw < self.ghost_twrites@.len() && self.ghost_twrites@[tw as int] == wt,
+                            _ => true,
+                        }
+                    }
+                } by {
+                    if st == s as int {
+                        assert(self.pending_items@[st].view() =~= pre.pending_items@[st].view().push(PendingItem::Wait(p, p_stream, p_pos)));
+                        assert forall|k: int| 0 <= k < self.pending_items@[st].view().len() implies {
+                            let pitem = #[trigger] self.pending_items@[st].view()[k];
+                            &&& pitem.spec_item() == self.ghost_items@[st][self.passed@[st] as int + k]
+                            &&& match pitem {
+                                PendingItem::Table(tw, wt) => tw < self.ghost_twrites@.len() && self.ghost_twrites@[tw as int] == wt,
+                                _ => true,
+                            }
+                        } by {
+                            if k < pre.pending_items@[st].view().len() {
+                                assert(self.pending_items@[st].view()[k] == pre.pending_items@[st].view()[k]);
+                            }
+                        };
+                    }
+                };
+            };
+            assert(pending_waits_valid(self.pending_items@, self.ghost_points@)) by {
+                assert forall|st: int, k: int|
+                    0 <= st < self.pending_items@.len() && 0 <= k < self.pending_items@[st].view().len() implies
+                    match (#[trigger] self.pending_items@[st].view()[k]) {
+                        PendingItem::Wait(q, ps, ppos) =>
+                            q < self.ghost_points@.len()
+                                && self.ghost_points@[q as int].0 == ps
+                                && self.ghost_points@[q as int].1 == ppos,
+                        _ => true,
+                    } by {
+                    if st == s as int && k < pre.pending_items@[st].view().len() {
+                        assert(self.pending_items@[st].view()[k] == pre.pending_items@[st].view()[k]);
+                    }
+                };
+            };
         }
     }
 
@@ -2799,34 +4969,192 @@ impl DeviceModel {
         proof {
             lemma_bounds(*self);
             reveal(items_named);
+            reveal(items_compacted);
+            reveal(pending_waits_valid);
         }
-        if s >= self.items.len() {
+        if s >= self.items_len.len() {
             return self.refuse(Rule::Unknown);
         }
         if self.lost[s] {
             return self.refuse(Rule::Lost);
         }
         let at = self.passed[s];
-        if at >= self.items[s].len() {
+        if at >= self.items_len[s] {
             return self.refuse(Rule::Passed);
         }
-        match self.items[s][at] {
-            Item::Wait(q) => {
+        let front = match self.pending_items[s].peek_front() {
+            Some(it) => *it,
+            None => return self.refuse(Rule::Passed),
+        };
+        proof {
+            assert(self.pending_items@[s as int].view().len() > 0);
+            assert(front == self.pending_items@[s as int].view()[0]);
+            assert(front.spec_item() == self.spec_items()[s as int][at as int]);
+        }
+        match front {
+            PendingItem::Wait(_q, ps, ppos) => {
                 proof {
-                    assert(self.spec_items()[s as int][at as int] == Item::Wait(q));
+                    reveal(points_placed);
+                    assert(self.spec_items()[s as int][at as int] == Item::Wait(_q));
+                    assert(_q < self.spec_points().len());
+                    assert(self.spec_points()[_q as int].0 == ps && self.spec_points()[_q as int].1 == ppos);
+                    assert(ps < self.passed@.len());
                 }
-                let point = &self.points[q];
-                if point.pos >= self.passed[point.stream] {
+                if ppos >= self.passed[ps] {
                     return self.refuse(Rule::Passed);
                 }
             },
             _ => {},
         }
         let ghost pre = *self;
+        let mut row = vec_replace(&mut self.pending_items, s, FifoQueue::new());
+        let _ = row.pop_front();
+        self.pending_items.set(s, row);
         self.passed.set(s, at + 1);
+        match front {
+            PendingItem::Table(_tw, write) => {
+                proof {
+                    reveal(twrites_valid);
+                    reveal(table_refs_valid);
+                    assert(pre.spec_items()[s as int][at as int] == Item::Table(_tw));
+                    assert(_tw < pre.spec_twrites().len() && pre.spec_twrites()[_tw as int] == write);
+                    assert(write.entry < pre.dtbl@.len());
+                }
+                let prev = self.dtbl[write.entry].unit;
+                let same = match (prev, write.unit) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !same {
+                    match prev {
+                        Some(old_u) => {
+                            proof {
+                                reveal(table_refs_valid);
+                                lemma_count_unit_gt_zero(pre.dtbl@, old_u, write.entry as int, pre.dtbl@.len() as int);
+                            }
+                            let c = self.dtbl_refs[old_u];
+                            self.dtbl_refs.set(old_u, c - 1);
+                        },
+                        None => {},
+                    }
+                    match write.unit {
+                        Some(new_u) => {
+                            let _dtbl_len = self.dtbl.len();
+                            proof {
+                                reveal(table_refs_valid);
+                                assert(self.dtbl_refs@[new_u as int] == pre.dtbl_refs@[new_u as int]);
+                                lemma_count_unit_lt(pre.dtbl@, new_u, write.entry as int, pre.dtbl@.len() as int);
+                            }
+                            let c = self.dtbl_refs[new_u];
+                            self.dtbl_refs.set(new_u, c + 1);
+                        },
+                        None => {},
+                    }
+                }
+                let new_slot = TableSlot { unit: write.unit, grown: write.grown };
+                self.dtbl.set(write.entry, new_slot);
+                let _n_units = self.units.len();
+                proof {
+                    reveal(table_refs_valid);
+                    assert(self.dtbl@ =~= pre.dtbl@.update(write.entry as int, new_slot));
+                    assert forall|k: int| 0 <= k < _n_units implies
+                        #[trigger] self.tbl_refs@[k] as int == count_unit(self.tbl@, k as usize, self.tbl@.len() as int) by {};
+                    assert forall|k: int| 0 <= k < _n_units implies
+                        #[trigger] self.dtbl_refs@[k] as int == count_unit(self.dtbl@, k as usize, self.dtbl@.len() as int) by {
+                        lemma_count_unit_update(pre.dtbl@, write.entry as int, new_slot, k as usize, pre.dtbl@.len() as int);
+                    };
+                }
+            },
+            _ => {},
+        }
         proof {
             assert(self.spec_passed() == pre.spec_passed().update(s as int, (at + 1) as usize));
+            // Under `pre.inv()`, no table-reading step passing now can see a stale entry, so
+            // `step_fault` in `spec_pass` is false and `self.fault` stays false.
+            match front {
+                PendingItem::Use(u) => {
+                    reveal(truth);
+                    reveal(dtbl_passed);
+                    reveal(entries_safe);
+                    if pre.spec_uses()[u as int].tables {
+                        assert(pre.spec_uses()[u as int].stream == s && pre.spec_uses()[u as int].pos == at);
+                        assert(pre.spec_observed()[s as int] <= pre.spec_passed()[s as int]);
+                        assert(!ended(pre.spec_uses(), pre.spec_observed(), u as int));
+                        assert forall|e: int|
+                            0 <= e < pre.spec_entry_streams().len() && pre.spec_entry_streams()[e] == s implies
+                            match pre.spec_dtbl()[e].unit {
+                                Some(unit) => pre.spec_units()[unit as int].held
+                                    && pre.spec_units()[unit as int].grown == pre.spec_dtbl()[e].grown,
+                                None => true,
+                            } by {
+                            assert(pre.spec_dtbl()[e] == tbl_at(pre.spec_items(), pre.spec_twrites(), s as int, e, at as int));
+                        };
+                    }
+                },
+                PendingItem::Table(tw, write) => {
+                    let w = pre.spec_twrites()[tw as int];
+                    assert(w == write);
+                    assert(self.spec_dtbl() =~= pre.spec_dtbl().update(
+                        w.entry as int,
+                        TableSlot { unit: w.unit, grown: w.grown },
+                    ));
+                },
+                _ => {},
+            }
             lemma_pass(pre, *self, s);
+            assert(items_compacted(
+                self.pending_items@,
+                self.items_len@,
+                self.passed@,
+                self.twrites_len,
+                self.ghost_items@,
+                self.ghost_twrites@,
+            )) by {
+                assert forall|st: int| 0 <= st < self.ghost_items@.len() implies {
+                    &&& (#[trigger] self.pending_items@[st]).wf()
+                    &&& self.items_len@[st] as nat == self.ghost_items@[st].len()
+                    &&& self.passed@[st] <= self.items_len@[st]
+                    &&& self.pending_items@[st].view().len() == self.ghost_items@[st].len() - self.passed@[st]
+                    &&& forall|k: int| 0 <= k < self.pending_items@[st].view().len() ==> {
+                        let pitem = #[trigger] self.pending_items@[st].view()[k];
+                        &&& pitem.spec_item() == self.ghost_items@[st][self.passed@[st] as int + k]
+                        &&& match pitem {
+                            PendingItem::Table(tw, wt) => tw < self.ghost_twrites@.len() && self.ghost_twrites@[tw as int] == wt,
+                            _ => true,
+                        }
+                    }
+                } by {
+                    if st == s as int {
+                        assert(self.pending_items@[st].view() =~= pre.pending_items@[st].view().subrange(1, pre.pending_items@[st].view().len() as int));
+                        assert forall|k: int| 0 <= k < self.pending_items@[st].view().len() implies {
+                            let pitem = #[trigger] self.pending_items@[st].view()[k];
+                            &&& pitem.spec_item() == self.ghost_items@[st][self.passed@[st] as int + k]
+                            &&& match pitem {
+                                PendingItem::Table(tw, wt) => tw < self.ghost_twrites@.len() && self.ghost_twrites@[tw as int] == wt,
+                                _ => true,
+                            }
+                        } by {
+                            assert(self.pending_items@[st].view()[k] == pre.pending_items@[st].view()[k + 1]);
+                        };
+                    }
+                };
+            };
+            assert(pending_waits_valid(self.pending_items@, self.ghost_points@)) by {
+                assert forall|st: int, k: int|
+                    0 <= st < self.pending_items@.len() && 0 <= k < self.pending_items@[st].view().len() implies
+                    match (#[trigger] self.pending_items@[st].view()[k]) {
+                        PendingItem::Wait(q, ps, ppos) =>
+                            q < self.ghost_points@.len()
+                                && self.ghost_points@[q as int].0 == ps
+                                && self.ghost_points@[q as int].1 == ppos,
+                        _ => true,
+                    } by {
+                    if st == s as int {
+                        assert(self.pending_items@[st].view()[k] == pre.pending_items@[st].view()[k + 1]);
+                    }
+                };
+            };
         }
     }
 
@@ -2840,7 +5168,7 @@ impl DeviceModel {
         proof {
             lemma_bounds(*self);
         }
-        if s >= self.items.len() {
+        if s >= self.items_len.len() {
             return self.refuse(Rule::Unknown);
         }
         if self.lost[s] {
@@ -2855,6 +5183,7 @@ impl DeviceModel {
         }
     }
 
+    #[verifier::loop_isolation(false)]
     fn observe(&mut self, p: usize)
         requires
             old(self).inv(),
@@ -2865,10 +5194,21 @@ impl DeviceModel {
         proof {
             lemma_bounds(*self);
         }
-        if p >= self.points.len() {
-            return self.refuse(Rule::Unknown);
+        let idx = match self.live_points.find(&p) {
+            Some(i) => i,
+            None => {
+                proof {
+                    reveal(points_compacted);
+                }
+                return self.refuse(Rule::Unknown);
+            },
+        };
+        proof {
+            self.live_points.lemma_map_view_at(idx as int);
         }
-        if self.points[p].pos >= self.passed[self.points[p].stream] {
+        let pt_stream = self.live_points.val_at(idx).stream;
+        let pt_pos = self.live_points.val_at(idx).pos;
+        if pt_pos >= self.passed[pt_stream] {
             return self.refuse(Rule::Passed);
         }
         let ghost pre = *self;
@@ -2876,30 +5216,53 @@ impl DeviceModel {
         let mut t = 0;
         while t < n
             invariant
-                n == pre.items@.len(),
+                n == pre.spec_items().len(),
                 n == pre.observed@.len(),
-                p < pre.points@.len(),
-                pre.points@[p as int].cover@.len() == n,
                 self.observed@.len() == n,
-                self.items == pre.items,
+                self.pending_items == pre.pending_items,
+                self.items_len == pre.items_len,
                 self.passed == pre.passed,
                 self.lost == pre.lost,
                 self.horizon == pre.horizon,
-                self.uses == pre.uses,
-                self.points == pre.points,
+                self.live_uses == pre.live_uses,
+                self.uses_len == pre.uses_len,
+                self.live_points == pre.live_points,
+                self.points_len == pre.points_len,
                 self.reported == pre.reported,
-                self.leases == pre.leases,
+                self.live_leases == pre.live_leases,
+                self.leases_len == pre.leases_len,
                 self.ranges == pre.ranges,
+                self.entry_streams == pre.entry_streams,
+                self.stream_has_entries == pre.stream_has_entries,
+                self.units == pre.units,
+                self.tbl == pre.tbl,
+                self.dtbl == pre.dtbl,
+                self.tbl_refs == pre.tbl_refs,
+                self.dtbl_refs == pre.dtbl_refs,
+                self.twrites_len == pre.twrites_len,
+                self.fault == pre.fault,
                 self.outputs == pre.outputs,
+                self.ghost_items == pre.ghost_items,
+                self.ghost_uses == pre.ghost_uses,
+                self.ghost_points == pre.ghost_points,
+                self.ghost_forgotten == pre.ghost_forgotten,
+                self.ghost_leases == pre.ghost_leases,
+                self.ghost_twrites == pre.ghost_twrites,
+                self.live_points.wf(),
+                idx < self.live_points.keys_spec().len(),
+                self.live_points.keys_spec()[idx as int] == p,
+                self.live_points.dom_spec().contains(p),
+                self.live_points.vals_spec()[idx as int] == self.live_points.map_view()[p],
+                pre.live_points.map_view()[p].cover@.len() == n,
                 t <= n,
                 forall|k: int| 0 <= k < t ==> #[trigger] self.observed@[k] as int == spec_max(
                     pre.observed@[k] as int,
-                    pre.points@[p as int].cover@[k] as int,
+                    pre.live_points.map_view()[p].cover@[k] as int,
                 ),
                 forall|k: int| t <= k < n ==> #[trigger] self.observed@[k] == pre.observed@[k],
             decreases n - t,
         {
-            let covered = self.points[p].cover[t];
+            let covered = self.live_points.val_at(idx).cover[t];
             if covered > self.observed[t] {
                 self.observed.set(t, covered);
             }
@@ -2908,9 +5271,95 @@ impl DeviceModel {
         proof {
             assert(self.spec_observed() =~= Seq::new(
                 pre.spec_streams() as nat,
-                |t: int| spec_max(pre.spec_observed()[t] as int, pre.spec_points()[p as int].2[t] as int) as usize,
+                |k: int| spec_max(pre.spec_observed()[k] as int, pre.spec_points()[p as int].2[k] as int) as usize,
             ));
+            reveal(uses_compacted);
+            reveal(uses_placed);
+            assert forall|a: int| #![trigger self.ghost_uses@[a]]
+                0 <= a < self.ghost_uses@.len() && !ended(self.ghost_uses@, self.observed@, a) implies
+                exists|k: int| 0 <= k < self.live_uses@.len() && (#[trigger] self.live_uses@[k]).0 == a by {
+                assert(self.observed@[self.ghost_uses@[a].stream as int] >= pre.observed@[self.ghost_uses@[a].stream as int]);
+                assert(!ended(pre.ghost_uses@, pre.observed@, a));
+            };
+        }
+        // Compact out uses now known to have ended.
+        let ghost raised_obs = self.observed@;
+        let mut i: usize = 0;
+        while i < self.live_uses.len()
+            invariant
+                self.observed@ == raised_obs,
+                self.observed@.len() == n,
+                self.pending_items == pre.pending_items,
+                self.items_len == pre.items_len,
+                self.passed == pre.passed,
+                self.lost == pre.lost,
+                self.horizon == pre.horizon,
+                self.uses_len == pre.uses_len,
+                self.live_points == pre.live_points,
+                self.points_len == pre.points_len,
+                self.reported == pre.reported,
+                self.live_leases == pre.live_leases,
+                self.leases_len == pre.leases_len,
+                self.ranges == pre.ranges,
+                self.entry_streams == pre.entry_streams,
+                self.stream_has_entries == pre.stream_has_entries,
+                self.units == pre.units,
+                self.tbl == pre.tbl,
+                self.dtbl == pre.dtbl,
+                self.tbl_refs == pre.tbl_refs,
+                self.dtbl_refs == pre.dtbl_refs,
+                self.twrites_len == pre.twrites_len,
+                self.fault == pre.fault,
+                self.outputs == pre.outputs,
+                self.ghost_items == pre.ghost_items,
+                self.ghost_uses == pre.ghost_uses,
+                self.ghost_points == pre.ghost_points,
+                self.ghost_forgotten == pre.ghost_forgotten,
+                self.ghost_leases == pre.ghost_leases,
+                self.ghost_twrites == pre.ghost_twrites,
+                i <= self.live_uses@.len(),
+                forall|j: int| #![trigger self.live_uses@[j]] 0 <= j < self.live_uses@.len() ==> {
+                    &&& (self.live_uses@[j].0 as int) < self.ghost_uses@.len()
+                    &&& self.live_uses@[j].1 == self.ghost_uses@[self.live_uses@[j].0 as int]
+                    &&& self.live_uses@[j].1.stream < n
+                },
+                forall|a: int| #![trigger self.ghost_uses@[a]]
+                    0 <= a < self.ghost_uses@.len() && !ended(self.ghost_uses@, self.observed@, a) ==>
+                        exists|j: int| 0 <= j < self.live_uses@.len() && (#[trigger] self.live_uses@[j]).0 == a,
+            decreases self.live_uses@.len() - i,
+        {
+            let (_, rec) = self.live_uses[i];
+            if rec.pos < self.observed[rec.stream] {
+                let ghost old_live = self.live_uses@;
+                if let Some(last) = self.live_uses.pop() {
+                    if i < self.live_uses.len() {
+                        self.live_uses.set(i, last);
+                    }
+                    proof {
+                        assert(ended(self.ghost_uses@, self.observed@, old_live[i as int].0 as int));
+                        assert forall|a: int| #![trigger self.ghost_uses@[a]]
+                            0 <= a < self.ghost_uses@.len() && !ended(self.ghost_uses@, self.observed@, a) implies
+                            exists|j: int| 0 <= j < self.live_uses@.len() && (#[trigger] self.live_uses@[j]).0 == a by {
+                            let k = choose|k: int| 0 <= k < old_live.len() && (#[trigger] old_live[k]).0 == a;
+                            assert(k != i as int);
+                            if k == old_live.len() - 1 {
+                                assert(i < self.live_uses@.len());
+                                assert(self.live_uses@[i as int] == last);
+                                assert(self.live_uses@[i as int].0 == a);
+                            } else {
+                                assert(0 <= k < self.live_uses@.len());
+                                assert(self.live_uses@[k] == old_live[k]);
+                            }
+                        };
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+        proof {
             lemma_observe(pre, *self, p);
+            reveal(uses_compacted);
         }
     }
 
@@ -2933,35 +5382,48 @@ impl DeviceModel {
             return self.refuse(Rule::Batch);
         }
         let ghost before = *self;
-        let mut u = 0;
-        while u < self.uses.len()
+        let mut i = 0;
+        while i < self.live_uses.len()
             invariant
                 *self == before,
                 self.inv(),
                 r < self.reported@.len(),
                 last == self.reported@[r as int],
-                u <= self.uses@.len(),
+                i <= self.live_uses@.len(),
                 forall|k: int|
-                    0 <= k < u && (#[trigger] self.spec_uses()[k]).rank == Some(r) && last < self.spec_uses()[k].batch
-                        && self.spec_uses()[k].batch <= n ==> self.spec_ended(k),
-            decreases self.uses@.len() - u,
+                    0 <= k < i && (#[trigger] self.live_uses@[k]).1.rank == Some(r) && last < self.live_uses@[k].1.batch
+                        && self.live_uses@[k].1.batch <= n ==> self.spec_ended(self.live_uses@[k].0 as int),
+            decreases self.live_uses@.len() - i,
         {
             proof {
                 lemma_bounds(*self);
             }
-            let use_ = self.uses[u];
+            let (_id, use_) = self.live_uses[i];
             let ranked = match use_.rank {
                 Some(q) => q == r,
                 None => false,
             };
             if ranked && last < use_.batch && use_.batch <= n && use_.pos >= self.observed[use_.stream] {
                 proof {
-                    assert(self.spec_uses()[u as int] == use_);
-                    assert(!self.spec_ended(u as int));
+                    assert(self.spec_uses()[_id as int] == use_);
+                    assert(!self.spec_ended(_id as int));
                 }
                 return self.refuse(Rule::Completion);
             }
-            u += 1;
+            i += 1;
+        }
+        proof {
+            reveal(uses_compacted);
+            assert forall|u: int|
+                0 <= u < self.spec_uses().len()
+                    && self.spec_uses()[u].rank == Some(r)
+                    && last < self.spec_uses()[u].batch
+                    && self.spec_uses()[u].batch <= n implies self.spec_ended(u) by {
+                if !self.spec_ended(u) {
+                    let k = choose|k: int| 0 <= k < self.live_uses@.len() && (#[trigger] self.live_uses@[k]).0 == u;
+                    assert(self.live_uses@[k].1 == self.spec_uses()[u]);
+                }
+            };
         }
         let ghost pre = *self;
         self.reported.set(r, n);
@@ -2977,6 +5439,9 @@ impl DeviceModel {
             final(self).inv(),
             Self::spec_grant(*old(self), *final(self), x),
     {
+        proof {
+            lemma_bounds(*self);
+        }
         if x >= self.ranges.len() {
             return self.refuse(Rule::Unknown);
         }
@@ -2984,66 +5449,126 @@ impl DeviceModel {
         if !range.direct || !matches!(range.mapping, Mapping::Owned) {
             return self.refuse(Rule::Owner);
         }
-        if self.leases.len() >= usize::MAX - 1 {
+        if self.leases_len >= usize::MAX - 1 {
             return self.refuse(Rule::Capacity);
         }
         let ghost pre = *self;
-        self.leases.push(LeaseRecord { range: x, epoch: range.epoch, live: true });
+        let number = self.leases_len;
+        let lease = LeaseRecord { range: x, epoch: range.epoch, live: true };
+        let _ = self.live_leases.insert(number, lease);
+        self.leases_len = number + 1;
+        self.ghost_leases = Ghost(self.ghost_leases@.push(lease));
         proof {
             lemma_grant(pre, *self, x);
+            reveal(leases_compacted);
+            assert(leases_compacted(self.live_leases, self.leases_len, self.ghost_leases@)) by {
+                assert(self.live_leases.map_view().dom() == self.live_leases.dom_spec());
+                assert(pre.live_leases.map_view().dom() == pre.live_leases.dom_spec());
+                assert forall|l: usize| #[trigger] self.live_leases.dom_spec().contains(l) <==>
+                    ((l as int) < self.ghost_leases@.len() && self.ghost_leases@[l as int].live) by {
+                    assert(self.live_leases.map_view().contains_key(l) <==> self.live_leases.dom_spec().contains(l));
+                    assert(pre.live_leases.map_view().contains_key(l) <==> pre.live_leases.dom_spec().contains(l));
+                };
+                assert forall|l: usize| #[trigger] self.live_leases.dom_spec().contains(l) implies
+                    self.live_leases.map_view()[l] == self.ghost_leases@[l as int] by {
+                    if l == number {
+                        assert(self.live_leases.map_view()[number] == lease);
+                    } else {
+                        assert(pre.live_leases.dom_spec().contains(l));
+                        assert(self.live_leases.map_view()[l] == pre.live_leases.map_view()[l]);
+                    }
+                };
+            };
         }
     }
 
     #[verifier::loop_isolation(false)]
-    fn give_back(&mut self, l: usize)
+    fn return_lease(&mut self, l: usize)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
             Self::spec_return(*old(self), *final(self), l),
     {
-        if l >= self.leases.len() || !self.leases[l].live {
+        proof {
+            lemma_bounds(*self);
+        }
+        if !self.live_leases.contains_key(&l) {
+            proof {
+                reveal(leases_compacted);
+            }
             return self.refuse(Rule::Unknown);
         }
         let ghost before = *self;
-        let mut u = 0;
-        while u < self.uses.len()
+        let mut i = 0;
+        while i < self.live_uses.len()
             invariant
                 *self == before,
                 self.inv(),
-                l < self.leases@.len(),
+                self.live_leases.dom_spec().contains(l),
+                (l as int) < self.spec_leases().len(),
                 self.spec_leases()[l as int].live,
-                u <= self.uses@.len(),
-                forall|k: int| 0 <= k < u && (#[trigger] self.spec_uses()[k]).lease == Some(l) ==> self.spec_ended(k),
-            decreases self.uses@.len() - u,
+                i <= self.live_uses@.len(),
+                forall|k: int|
+                    0 <= k < i && (#[trigger] self.live_uses@[k]).1.lease == Some(l) ==>
+                        self.spec_ended(self.live_uses@[k].0 as int),
+            decreases self.live_uses@.len() - i,
         {
             proof {
                 lemma_bounds(*self);
             }
-            let use_ = self.uses[u];
+            let (_id, use_) = self.live_uses[i];
             let held = match use_.lease {
                 Some(k) => k == l,
                 None => false,
             };
             if held && use_.pos >= self.observed[use_.stream] {
                 proof {
-                    assert(self.spec_uses()[u as int] == use_);
-                    assert(!self.spec_ended(u as int));
+                    assert(self.spec_uses()[_id as int] == use_);
+                    assert(!self.spec_ended(_id as int));
                 }
                 return self.refuse(Rule::Return);
             }
-            u += 1;
+            i += 1;
+        }
+        proof {
+            reveal(uses_compacted);
+            assert forall|u: int|
+                0 <= u < self.spec_uses().len() && self.spec_uses()[u].lease == Some(l) implies self.spec_ended(u) by {
+                if !self.spec_ended(u) {
+                    let k = choose|k: int| 0 <= k < self.live_uses@.len() && (#[trigger] self.live_uses@[k]).0 == u;
+                    assert(self.live_uses@[k].1 == self.spec_uses()[u]);
+                }
+            };
         }
         let ghost pre = *self;
-        let mut lease = self.leases[l];
-        lease.live = false;
-        self.leases.set(l, lease);
+        let _ = self.live_leases.remove(&l);
+        self.ghost_leases = Ghost(self.ghost_leases@.update(
+            l as int,
+            LeaseRecord { live: false, ..self.ghost_leases@[l as int] },
+        ));
         proof {
             assert(self.spec_leases() =~= pre.spec_leases().update(
                 l as int,
                 LeaseRecord { live: false, ..pre.spec_leases()[l as int] },
             ));
             lemma_return(pre, *self, l);
+            reveal(leases_compacted);
+            assert(leases_compacted(self.live_leases, self.leases_len, self.ghost_leases@)) by {
+                assert(self.live_leases.map_view().dom() == self.live_leases.dom_spec());
+                assert(pre.live_leases.map_view().dom() == pre.live_leases.dom_spec());
+                assert forall|k: usize| #[trigger] self.live_leases.dom_spec().contains(k) <==>
+                    ((k as int) < self.ghost_leases@.len() && self.ghost_leases@[k as int].live) by {
+                    assert(self.live_leases.map_view().contains_key(k) <==> self.live_leases.dom_spec().contains(k));
+                    assert(pre.live_leases.map_view().contains_key(k) <==> pre.live_leases.dom_spec().contains(k));
+                };
+                assert forall|k: usize| #[trigger] self.live_leases.dom_spec().contains(k) implies
+                    self.live_leases.map_view()[k] == self.ghost_leases@[k as int] by {
+                    assert(k != l);
+                    assert(pre.live_leases.dom_spec().contains(k));
+                    assert(self.live_leases.map_view()[k] == pre.live_leases.map_view()[k]);
+                };
+            };
         }
     }
 
@@ -3120,6 +5645,9 @@ impl DeviceModel {
             final(self).inv(),
             Self::spec_unmap(*old(self), *final(self), x),
     {
+        proof {
+            lemma_bounds(*self);
+        }
         if x >= self.ranges.len() {
             return self.refuse(Rule::Unknown);
         }
@@ -3128,23 +5656,45 @@ impl DeviceModel {
             return self.refuse(Rule::Leased);
         }
         let ghost before = *self;
-        let mut l = 0;
-        while l < self.leases.len()
+        let mut idx = 0;
+        while idx < self.live_leases.len()
             invariant
                 *self == before,
                 self.inv(),
                 x < self.ranges@.len(),
-                l <= self.leases@.len(),
-                forall|k: int| 0 <= k < l && (#[trigger] self.spec_leases()[k]).range == x ==> !self.spec_leases()[k].live,
-            decreases self.leases@.len() - l,
+                self.live_leases.wf(),
+                idx <= self.live_leases.keys_spec().len(),
+                forall|k: int| 0 <= k < idx ==> (#[trigger] self.live_leases.vals_spec()[k]).range != x,
+            decreases self.live_leases.keys_spec().len() - idx,
         {
-            if self.leases[l].range == x && self.leases[l].live {
+            let rec = *self.live_leases.val_at(idx);
+            if rec.range == x {
                 proof {
-                    assert(self.spec_leases()[l as int] == self.leases@[l as int]);
+                    self.live_leases.lemma_map_view_at(idx as int);
+                    let l = self.live_leases.keys_spec()[idx as int];
+                    reveal(leases_compacted);
+                    assert((l as int) < self.spec_leases().len());
+                    assert(self.spec_leases()[l as int] == rec);
+                    assert(self.spec_leases()[l as int].live);
                 }
                 return self.refuse(Rule::Leased);
             }
-            l += 1;
+            idx += 1;
+        }
+        proof {
+            reveal(leases_compacted);
+            assert forall|l: int| 0 <= l < self.spec_leases().len() && self.spec_leases()[l].range == x implies
+                !self.spec_leases()[l].live by {
+                if self.spec_leases()[l].live {
+                    let lu = l as usize;
+                    assert(self.live_leases.dom_spec().contains(lu));
+                    assert(self.live_leases.keys_spec().contains(lu));
+                    let k = choose|k: int| 0 <= k < self.live_leases.keys_spec().len()
+                        && self.live_leases.keys_spec()[k] == lu;
+                    self.live_leases.lemma_map_view_at(k);
+                    assert(self.live_leases.vals_spec()[k] == self.spec_leases()[l]);
+                }
+            };
         }
         self.remap(x, RangeRecord { mapping: Mapping::Free, ..range });
     }
@@ -3172,9 +5722,480 @@ impl DeviceModel {
         self.remap(x, RangeRecord { epoch: range.epoch + 1, written: None, ..range });
     }
 
+    fn set_entry(&mut self, e: usize, u: Option<usize>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_set_entry(*old(self), *final(self), e, u),
+    {
+        proof {
+            lemma_bounds(*self);
+        }
+        if e >= self.entry_streams.len() {
+            return self.refuse(Rule::Unknown);
+        }
+        let unit_ok = match u {
+            Some(unit) => unit < self.units.len(),
+            None => true,
+        };
+        if !unit_ok {
+            return self.refuse(Rule::Unknown);
+        }
+        let s = self.entry_streams[e];
+        if self.items_len[s] >= usize::MAX - 1 || self.twrites_len >= usize::MAX - 1 {
+            return self.refuse(Rule::Capacity);
+        }
+        let grown = match u {
+            Some(unit) => {
+                if !self.units[unit].held {
+                    return self.refuse(Rule::Unit);
+                }
+                self.units[unit].grown
+            },
+            None => 0u64,
+        };
+        let ghost pre = *self;
+        let tw_id = self.twrites_len;
+        let tw = TableWrite { entry: e, unit: u, grown };
+        let slot = TableSlot { unit: u, grown };
+        let prev = self.tbl[e].unit;
+        let same = match (prev, u) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            match prev {
+                Some(old_u) => {
+                    proof {
+                        reveal(table_refs_valid);
+                        lemma_count_unit_gt_zero(pre.tbl@, old_u, e as int, pre.tbl@.len() as int);
+                    }
+                    let c = self.tbl_refs[old_u];
+                    self.tbl_refs.set(old_u, c - 1);
+                },
+                None => {},
+            }
+            match u {
+                Some(new_u) => {
+                    proof {
+                        reveal(table_refs_valid);
+                        lemma_count_unit_lt(pre.tbl@, new_u, e as int, pre.tbl@.len() as int);
+                    }
+                    let c = self.tbl_refs[new_u];
+                    self.tbl_refs.set(new_u, c + 1);
+                },
+                None => {},
+            }
+        }
+        self.twrites_len = tw_id + 1;
+        self.ghost_twrites = Ghost(self.ghost_twrites@.push(tw));
+        let pos = self.items_len[s];
+        let mut row = vec_replace(&mut self.pending_items, s, FifoQueue::new());
+        row.push_back(PendingItem::Table(tw_id, tw));
+        self.pending_items.set(s, row);
+        self.items_len.set(s, pos + 1);
+        self.ghost_items = Ghost(self.ghost_items@.update(s as int, self.ghost_items@[s as int].push(Item::Table(tw_id))));
+        self.tbl.set(e, slot);
+        match prev {
+            Some(old_u) => {
+                if !same {
+                    let mut record = self.units[old_u];
+                    record.stamp = self.uses_len;
+                    self.units.set(old_u, record);
+                }
+            },
+            None => {},
+        }
+        proof {
+            assert(pre.spec_set_entry_refusal(e, u) is None);
+            assert(self.spec_twrites() == pre.spec_twrites().push(tw));
+            assert(self.spec_items() =~= pre.spec_items().update(
+                s as int,
+                pre.spec_items()[s as int].push(Item::Table(tw_id)),
+            ));
+            assert(self.spec_tbl() =~= pre.spec_tbl().update(e as int, slot));
+            match prev {
+                Some(old_u) => {
+                    if prev != u {
+                        assert(self.spec_units() =~= pre.spec_units().update(
+                            old_u as int,
+                            UnitRecord { stamp: pre.spec_uses().len() as usize, ..pre.spec_units()[old_u as int] },
+                        ));
+                    } else {
+                        assert(self.spec_units() == pre.spec_units());
+                    }
+                },
+                None => {
+                    assert(self.spec_units() == pre.spec_units());
+                },
+            }
+            lemma_set_entry(pre, *self, e, u);
+            reveal(items_compacted);
+            reveal(pending_waits_valid);
+            reveal(table_refs_valid);
+            assert(items_compacted(
+                self.pending_items@,
+                self.items_len@,
+                self.passed@,
+                self.twrites_len,
+                self.ghost_items@,
+                self.ghost_twrites@,
+            )) by {
+                assert forall|st: int| 0 <= st < self.ghost_items@.len() implies {
+                    &&& (#[trigger] self.pending_items@[st]).wf()
+                    &&& self.items_len@[st] as nat == self.ghost_items@[st].len()
+                    &&& self.passed@[st] <= self.items_len@[st]
+                    &&& self.pending_items@[st].view().len() == self.ghost_items@[st].len() - self.passed@[st]
+                    &&& forall|k: int| 0 <= k < self.pending_items@[st].view().len() ==> {
+                        let pitem = #[trigger] self.pending_items@[st].view()[k];
+                        &&& pitem.spec_item() == self.ghost_items@[st][self.passed@[st] as int + k]
+                        &&& match pitem {
+                            PendingItem::Table(id, wt) => id < self.ghost_twrites@.len() && self.ghost_twrites@[id as int] == wt,
+                            _ => true,
+                        }
+                    }
+                } by {
+                    if st == s as int {
+                        assert(self.pending_items@[st].view() =~= pre.pending_items@[st].view().push(PendingItem::Table(tw_id, tw)));
+                        assert forall|k: int| 0 <= k < self.pending_items@[st].view().len() implies {
+                            let pitem = #[trigger] self.pending_items@[st].view()[k];
+                            &&& pitem.spec_item() == self.ghost_items@[st][self.passed@[st] as int + k]
+                            &&& match pitem {
+                                PendingItem::Table(id, wt) => id < self.ghost_twrites@.len() && self.ghost_twrites@[id as int] == wt,
+                                _ => true,
+                            }
+                        } by {
+                            if k < pre.pending_items@[st].view().len() {
+                                assert(self.pending_items@[st].view()[k] == pre.pending_items@[st].view()[k]);
+                            }
+                        };
+                    } else {
+                        assert forall|k: int| 0 <= k < self.pending_items@[st].view().len() implies {
+                            let pitem = #[trigger] self.pending_items@[st].view()[k];
+                            &&& pitem.spec_item() == self.ghost_items@[st][self.passed@[st] as int + k]
+                            &&& match pitem {
+                                PendingItem::Table(id, wt) => id < self.ghost_twrites@.len() && self.ghost_twrites@[id as int] == wt,
+                                _ => true,
+                            }
+                        } by {
+                            assert(self.pending_items@[st].view()[k] == pre.pending_items@[st].view()[k]);
+                        };
+                    }
+                };
+            };
+            assert(pending_waits_valid(self.pending_items@, self.ghost_points@)) by {
+                assert forall|st: int, k: int|
+                    0 <= st < self.pending_items@.len() && 0 <= k < self.pending_items@[st].view().len() implies
+                    match (#[trigger] self.pending_items@[st].view()[k]) {
+                        PendingItem::Wait(p, ps, ppos) =>
+                            p < self.ghost_points@.len()
+                                && self.ghost_points@[p as int].0 == ps
+                                && self.ghost_points@[p as int].1 == ppos,
+                        _ => true,
+                    } by {
+                    if st == s as int && k < pre.pending_items@[st].view().len() {
+                        assert(self.pending_items@[st].view()[k] == pre.pending_items@[st].view()[k]);
+                    }
+                };
+            };
+            assert(table_refs_valid(
+                self.tbl@,
+                self.dtbl@,
+                self.tbl_refs@,
+                self.dtbl_refs@,
+                self.units@.len(),
+            )) by {
+                assert forall|k: int| 0 <= k < self.units@.len() implies
+                    #[trigger] self.tbl_refs@[k] as int == count_unit(self.tbl@, k as usize, self.tbl@.len() as int) by {
+                    lemma_count_unit_update(pre.tbl@, e as int, slot, k as usize, pre.tbl@.len() as int);
+                };
+                assert forall|k: int| 0 <= k < self.units@.len() implies
+                    #[trigger] self.dtbl_refs@[k] as int == count_unit(self.dtbl@, k as usize, self.dtbl@.len() as int) by {};
+            };
+        }
+    }
+
+    #[verifier::loop_isolation(false)]
+    fn give_back(&mut self, u: usize)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_give_back(*old(self), *final(self), u),
+    {
+        proof {
+            lemma_bounds(*self);
+        }
+        if u >= self.units.len() {
+            return self.refuse(Rule::Unknown);
+        }
+        if !self.units[u].held {
+            return self.refuse(Rule::Unit);
+        }
+        if self.tbl_refs[u] != 0 {
+            proof {
+                reveal(table_refs_valid);
+                lemma_count_unit_zero(self.tbl@, u, self.tbl@.len() as int);
+            }
+            return self.refuse(Rule::Table);
+        }
+        proof {
+            reveal(table_refs_valid);
+            lemma_count_unit_zero(self.tbl@, u, self.tbl@.len() as int);
+        }
+        let ghost before = *self;
+        let stamp = self.units[u].stamp;
+        let mut i = 0;
+        while i < self.live_uses.len()
+            invariant
+                *self == before,
+                self.inv(),
+                u < self.units@.len(),
+                self.spec_units()[u as int].held,
+                forall|e: int| 0 <= e < self.spec_tbl().len() ==> (#[trigger] self.spec_tbl()[e]).unit != Some(u),
+                stamp == self.spec_units()[u as int].stamp,
+                i <= self.live_uses@.len(),
+                forall|k: int|
+                    0 <= k < i && (#[trigger] self.live_uses@[k]).0 < stamp && self.live_uses@[k].1.tables ==>
+                        self.spec_ended(self.live_uses@[k].0 as int),
+            decreases self.live_uses@.len() - i,
+        {
+            proof {
+                lemma_bounds(*self);
+            }
+            let (id, use_) = self.live_uses[i];
+            if id < stamp && use_.tables && use_.pos >= self.observed[use_.stream] {
+                proof {
+                    assert(self.spec_uses()[id as int] == use_);
+                    assert(!self.spec_ended(id as int));
+                }
+                return self.refuse(Rule::Stamp);
+            }
+            i += 1;
+        }
+        proof {
+            reveal(uses_compacted);
+            assert forall|a: int|
+                0 <= a < self.spec_uses().len()
+                    && a < stamp
+                    && self.spec_uses()[a].tables implies self.spec_ended(a) by {
+                if !self.spec_ended(a) {
+                    let k = choose|k: int| 0 <= k < self.live_uses@.len() && (#[trigger] self.live_uses@[k]).0 == a;
+                    assert(self.live_uses@[k].1 == self.spec_uses()[a]);
+                }
+            };
+        }
+        let ghost pre = *self;
+        let mut record = self.units[u];
+        record.held = false;
+        self.units.set(u, record);
+        proof {
+            assert(pre.spec_give_back_refusal(u) is None);
+            assert(self.spec_units() =~= pre.spec_units().update(
+                u as int,
+                UnitRecord { held: false, ..pre.spec_units()[u as int] },
+            ));
+            lemma_give_back(pre, *self, u);
+        }
+    }
+
+    fn grow(&mut self, u: usize)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_grow(*old(self), *final(self), u),
+    {
+        proof {
+            lemma_bounds(*self);
+        }
+        if u >= self.units.len() {
+            return self.refuse(Rule::Unknown);
+        }
+        let record = self.units[u];
+        if record.held {
+            return self.refuse(Rule::Unit);
+        }
+        if record.grown == u64::MAX {
+            return self.refuse(Rule::Capacity);
+        }
+        if self.tbl_refs[u] != 0 || self.dtbl_refs[u] != 0 {
+            proof {
+                reveal(table_refs_valid);
+                lemma_count_unit_zero(self.tbl@, u, self.tbl@.len() as int);
+                lemma_count_unit_zero(self.dtbl@, u, self.dtbl@.len() as int);
+            }
+            return self.refuse(Rule::Table);
+        }
+        proof {
+            reveal(table_refs_valid);
+            lemma_count_unit_zero(self.tbl@, u, self.tbl@.len() as int);
+            lemma_count_unit_zero(self.dtbl@, u, self.dtbl@.len() as int);
+        }
+        let ghost pre = *self;
+        self.units.set(u, UnitRecord { held: true, grown: record.grown + 1, ..record });
+        proof {
+            assert(pre.spec_grow_refusal(u) is None);
+            assert(self.spec_units() =~= pre.spec_units().update(
+                u as int,
+                UnitRecord { held: true, grown: (record.grown + 1) as u64, ..pre.spec_units()[u as int] },
+            ));
+            lemma_grow(pre, *self, u);
+        }
+    }
+
+    /// Drops point `p` from live executable state without altering any `Device.tla` variable.
+    ///
+    /// Safe to call as soon as the caller will emit no future `Wait(_, p)` or `Observe(p)`.
+    /// Any already-queued `Wait(_, p)` retains `(stream, pos)` inline so `Pass` does not need `p`.
+    pub fn forget_point(&mut self, p: usize)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_forget_point(*old(self), *final(self), p),
+    {
+        proof {
+            lemma_bounds(*self);
+        }
+        if p >= self.points_len {
+            return;
+        }
+        let ghost pre = *self;
+        let _ = self.live_points.remove(&p);
+        self.ghost_forgotten = Ghost(self.ghost_forgotten@.insert(p));
+        proof {
+            reveal(points_compacted);
+            assert(points_compacted(
+                self.live_points,
+                self.points_len,
+                self.ghost_points@,
+                self.ghost_forgotten@,
+            )) by {
+                assert(self.live_points.map_view().dom() == self.live_points.dom_spec());
+                assert(pre.live_points.map_view().dom() == pre.live_points.dom_spec());
+                assert forall|q: usize| #[trigger] self.live_points.dom_spec().contains(q) <==>
+                    ((q as int) < self.ghost_points@.len() && !self.ghost_forgotten@.contains(q)) by {
+                    assert(self.live_points.map_view().contains_key(q) <==> self.live_points.dom_spec().contains(q));
+                    assert(pre.live_points.map_view().contains_key(q) <==> pre.live_points.dom_spec().contains(q));
+                };
+                assert forall|q: usize| #[trigger] self.live_points.dom_spec().contains(q) implies {
+                    let rec = self.live_points.map_view()[q];
+                    self.ghost_points@[q as int] == (rec.stream, rec.pos, rec.cover@)
+                } by {
+                    assert(q != p);
+                    assert(pre.live_points.dom_spec().contains(q));
+                    assert(self.live_points.map_view()[q] == pre.live_points.map_view()[q]);
+                };
+            };
+        }
+    }
+
+    /// Whether arena unit `u` is currently held.
+    pub fn unit_held(&self, u: usize) -> (held: bool)
+        requires
+            self.inv(),
+        ensures
+            held == (u < self.spec_units().len() && self.spec_units()[u as int].held),
+    {
+        u < self.units.len() && self.units[u].held
+    }
+
+    /// The unit host device-table entry `e` currently names, if any.
+    pub fn tbl_unit(&self, e: usize) -> (unit: Option<usize>)
+        requires
+            self.inv(),
+        ensures
+            unit == if e < self.spec_tbl().len() { self.spec_tbl()[e as int].unit } else { None },
+    {
+        if e < self.tbl.len() {
+            self.tbl[e].unit
+        } else {
+            None
+        }
+    }
+
+    /// The unit device-side table entry `e` currently holds, if any.
+    pub fn dtbl_unit(&self, e: usize) -> (unit: Option<usize>)
+        requires
+            self.inv(),
+        ensures
+            unit == if e < self.spec_dtbl().len() { self.spec_dtbl()[e as int].unit } else { None },
+    {
+        if e < self.dtbl.len() {
+            self.dtbl[e].unit
+        } else {
+            None
+        }
+    }
+
+    /// Number of host device-table entries currently naming arena unit `u`, in O(1).
+    pub fn unit_tbl_refs(&self, u: usize) -> (refs: usize)
+        requires
+            self.inv(),
+        ensures
+            u < self.spec_units().len() ==>
+                (refs == 0 <==> forall|e: int| 0 <= e < self.spec_tbl().len() ==> (#[trigger] self.spec_tbl()[e]).unit != Some(u)),
+    {
+        proof {
+            lemma_bounds(*self);
+            if u < self.units@.len() {
+                reveal(table_refs_valid);
+                lemma_count_unit_zero(self.tbl@, u, self.tbl@.len() as int);
+            }
+        }
+        if u < self.tbl_refs.len() {
+            self.tbl_refs[u]
+        } else {
+            0
+        }
+    }
+
+    /// Number of device-side table entries currently naming arena unit `u`, in O(1).
+    pub fn unit_dtbl_refs(&self, u: usize) -> (refs: usize)
+        requires
+            self.inv(),
+        ensures
+            u < self.spec_units().len() ==>
+                (refs == 0 <==> forall|e: int| 0 <= e < self.spec_dtbl().len() ==> (#[trigger] self.spec_dtbl()[e]).unit != Some(u)),
+    {
+        proof {
+            lemma_bounds(*self);
+            if u < self.units@.len() {
+                reveal(table_refs_valid);
+                lemma_count_unit_zero(self.dtbl@, u, self.dtbl@.len() as int);
+            }
+        }
+        if u < self.dtbl_refs.len() {
+            self.dtbl_refs[u]
+        } else {
+            0
+        }
+    }
+
+    /// The number of device-table entries.
+    pub fn entries_len(&self) -> (len: usize)
+        ensures
+            len == self.spec_tbl().len(),
+    {
+        self.tbl.len()
+    }
+
+    /// Whether the device ever passed a table-reading step over a stale entry (`!NoStaleEntry`).
+    pub fn faulted(&self) -> (faulted: bool)
+        ensures
+            faulted == self.spec_fault(),
+    {
+        self.fault
+    }
+
     /// The number of streams, points, uses and leases: what the next `Record` and `Grant` are
     /// numbered by, for a replay that names them.
     pub fn counts(&self) -> (counts: (usize, usize, usize, usize))
+        requires
+            self.inv(),
         ensures
             counts == (
                 self.spec_items().len() as usize,
@@ -3183,24 +6204,103 @@ impl DeviceModel {
                 self.spec_leases().len() as usize,
             ),
     {
-        (self.items.len(), self.points.len(), self.uses.len(), self.leases.len())
+        proof {
+            lemma_bounds(*self);
+        }
+        (self.items_len.len(), self.points_len, self.uses_len, self.leases_len)
     }
 
-    /// The next item stream `s` has not passed, if any.
-    pub fn next_item(&self, s: usize) -> Option<Item>
+    /// Live executable container sizes: `(pending_items, live_points, live_uses, live_leases)`.
+    pub fn live_counts(&self) -> (usize, usize, usize, usize)
         requires
             self.inv(),
     {
         proof {
             lemma_bounds(*self);
         }
-        if s >= self.items.len() || self.passed[s] >= self.items[s].len() {
-            return None;
+        let mut pending: usize = 0;
+        let mut s = 0;
+        while s < self.pending_items.len()
+            invariant
+                self.inv(),
+                s <= self.pending_items@.len(),
+            decreases self.pending_items@.len() - s,
+        {
+            proof {
+                lemma_bounds(*self);
+            }
+            pending = pending.saturating_add(self.pending_items[s].len());
+            s += 1;
         }
-        Some(self.items[s][self.passed[s]])
+        (pending, self.live_points.len(), self.live_uses.len(), self.live_leases.len())
     }
 
-    /// The stream point `p` is on, and whether the device passed it.
+    /// The next item stream `s` has not passed, if any.
+    pub fn next_item(&self, s: usize) -> (res: Option<Item>)
+        requires
+            self.inv(),
+        ensures
+            res == if s < self.spec_items().len() && self.spec_passed()[s as int] < self.spec_items()[s as int].len() {
+                Some(self.spec_items()[s as int][self.spec_passed()[s as int] as int])
+            } else {
+                None
+            },
+    {
+        proof {
+            lemma_bounds(*self);
+            reveal(items_compacted);
+        }
+        if s >= self.pending_items.len() {
+            return None;
+        }
+        match self.pending_items[s].peek_front() {
+            Some(front) => Some(front.item()),
+            None => None,
+        }
+    }
+
+    /// When stream `s`'s next unpassed item is a `Wait` whose waited point has not yet passed,
+    /// returns that point's stream so a driver can advance it before `Pass(s)` without looking up
+    /// the waited point (which may already have been forgotten).
+    pub fn next_wait_blocker(&self, s: usize) -> (blocker: Option<usize>)
+        requires
+            self.inv(),
+        ensures
+            match blocker {
+                Some(ps) => ps < self.spec_items().len(),
+                None => true,
+            },
+    {
+        proof {
+            lemma_bounds(*self);
+            reveal(items_compacted);
+            reveal(pending_waits_valid);
+            reveal(points_placed);
+        }
+        if s >= self.pending_items.len() {
+            return None;
+        }
+        let front = match self.pending_items[s].peek_front() {
+            Some(it) => *it,
+            None => return None,
+        };
+        match front {
+            PendingItem::Wait(_, ps, ppos) => {
+                proof {
+                    assert(front == self.pending_items@[s as int].view()[0]);
+                }
+                if ppos >= self.passed[ps] {
+                    Some(ps)
+                } else {
+                    None
+                }
+            },
+            _ => None,
+        }
+    }
+
+    /// The stream point `p` is on, and whether the device passed it (or `None` if unknown or
+    /// forgotten).
     pub fn point(&self, p: usize) -> Option<(usize, bool)>
         requires
             self.inv(),
@@ -3208,11 +6308,10 @@ impl DeviceModel {
         proof {
             lemma_bounds(*self);
         }
-        if p >= self.points.len() {
-            return None;
+        match self.live_points.get(&p) {
+            Some(rec) => Some((rec.stream, rec.pos < self.passed[rec.stream])),
+            None => None,
         }
-        let stream = self.points[p].stream;
-        Some((stream, self.points[p].pos < self.passed[stream]))
     }
 
     /// Whether use `u` ended: the host observed a point that covers it.
@@ -3225,11 +6324,31 @@ impl DeviceModel {
         proof {
             lemma_bounds(*self);
         }
-        if u >= self.uses.len() {
+        if u >= self.uses_len {
             return false;
         }
-        let use_ = self.uses[u];
-        use_.pos < self.observed[use_.stream]
+        let mut i = 0;
+        while i < self.live_uses.len()
+            invariant
+                self.inv(),
+                u < self.uses_len,
+                i <= self.live_uses@.len(),
+                forall|k: int| 0 <= k < i ==> (#[trigger] self.live_uses@[k]).0 != u,
+            decreases self.live_uses@.len() - i,
+        {
+            proof {
+                lemma_bounds(*self);
+            }
+            let (id, use_) = self.live_uses[i];
+            if id == u {
+                return use_.pos < self.observed[use_.stream];
+            }
+            i += 1;
+        }
+        proof {
+            reveal(uses_compacted);
+        }
+        true
     }
 
     /// Whether stream `s` was lost.
@@ -3258,8 +6377,8 @@ impl Machine for DeviceModel {
 
     fn take(&mut self, input: DeviceInput) {
         match input {
-            DeviceInput::Issue { stream, rank, batch, range, write, fill, moved, lease } =>
-                self.issue(stream, rank, batch, range, write, fill, moved, lease),
+            DeviceInput::Issue { stream, rank, batch, range, write, fill, moved, lease, tables } =>
+                self.issue(stream, rank, batch, range, write, fill, moved, lease, tables),
             DeviceInput::Record { stream } => self.record(stream),
             DeviceInput::Wait { stream, point } => self.wait(stream, point),
             DeviceInput::Pass { stream } => self.pass(stream),
@@ -3267,11 +6386,14 @@ impl Machine for DeviceModel {
             DeviceInput::Observe { point } => self.observe(point),
             DeviceInput::Report { rank, batch } => self.report(rank, batch),
             DeviceInput::Grant { range } => self.grant(range),
-            DeviceInput::Return { lease } => self.give_back(lease),
+            DeviceInput::Return { lease } => self.return_lease(lease),
             DeviceInput::Map { range } => self.map(range),
             DeviceInput::Release { range } => self.release(range),
             DeviceInput::Unmap { range } => self.unmap(range),
             DeviceInput::Place { range } => self.place(range),
+            DeviceInput::SetEntry { entry, unit } => self.set_entry(entry, unit),
+            DeviceInput::GiveBack { unit } => self.give_back(unit),
+            DeviceInput::Grow { unit } => self.grow(unit),
         }
     }
 
@@ -3286,3 +6408,20 @@ impl Machine for DeviceModel {
 }
 
 } // verus!
+
+impl std::fmt::Debug for DeviceModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceModel")
+            .field("streams", &self.items_len.len())
+            .field("uses_len", &self.uses_len)
+            .field("live_uses", &self.live_uses.len())
+            .field("points_len", &self.points_len)
+            .field("live_points", &self.live_points.len())
+            .field("leases_len", &self.leases_len)
+            .field("live_leases", &self.live_leases.len())
+            .field("units", &self.units.len())
+            .field("entries", &self.tbl.len())
+            .field("fault", &self.fault)
+            .finish()
+    }
+}

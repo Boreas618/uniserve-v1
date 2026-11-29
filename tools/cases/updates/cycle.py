@@ -169,6 +169,14 @@ class Command:
         self.reader.join()
         return code, ended
 
+    def interrupt(self) -> int:
+        """Sends SIGINT to the running command and returns the timestamp in
+        nanoseconds.
+        """  # noqa: D205
+        interrupted = time.time_ns()
+        self.process.send_signal(signal.SIGINT)
+        return interrupted
+
     def revision(self) -> dict[str, Any] | None:
         """The revision line's number, result and effect."""
         for _, line in self.lines:
@@ -283,8 +291,7 @@ def kernel_cycle(evoserve: str, to: str, hold_s: float) -> dict[str, Any]:
     # The hold counts from the trial line; the interrupt is the operator's
     # rollback, which the daemon carries out once the command has ended.
     time.sleep(max(0.0, trial / 1e9 + hold_s - time.time_ns() / 1e9))
-    interrupted = time.time_ns()
-    command.process.send_signal(signal.SIGINT)
+    interrupted = command.interrupt()
     code, ended = command.wait()
     result["command"] = {
         **command.record(),

@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Map, Value, json};
+use service::lock;
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 
@@ -285,14 +286,6 @@ pub struct Deployment {
 /// `received_s` and, from its own time, `at_s`. Times ending in `_s` are
 /// seconds from t = 0.
 pub type Timeline = Arc<Mutex<Map<String, Value>>>;
-
-#[expect(
-    clippy::expect_used,
-    reason = "a poisoned lock means a panic elsewhere, which ends the run"
-)]
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().expect("the timeline's lock")
-}
 
 /// Runs the warm-up, then the timeline load and its changes.
 ///

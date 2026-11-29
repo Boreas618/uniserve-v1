@@ -24,26 +24,21 @@
 //! candidates (the token itself first), with each token's offset among the listed tokens' texts;
 //! an echoed prompt's first position, which nothing precedes, lists no log probability.
 
-use std::collections::BTreeMap;
-
-use serde::ser::SerializeMap;
-use serde::{Deserialize, Serialize, Serializer};
-use serde_json::{Map, Value, json};
 use evoserve::handler::{
     Echo, Failure, Handler, Logprob, Output, Response, Stop, Usage, generation_config, http, models,
 };
 use evoserve::request::Request;
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::{Map, Value, json};
 
 use crate::error::{document, failure, refusal};
 use crate::generate;
 use crate::response::{
-    CompletionUsage, DONE, UNLIKELY_LOGPROB, accepted, continuing, event, failed, kept, now_nanos,
+    CompletionUsage, DONE, UNLIKELY_LOGPROB, accepted, event, failed, now_nanos, parse_post_json,
     response_id, stop_reason, stored, stream_head, wire,
 };
-use crate::stop::{
-    StopCriteria, TextStopBuffer, cut_at_stop, find_stop_string, match_stop_token,
-    merge_generation_defaults, state_completion_max_tokens,
-};
+use crate::stop::{StopCriteria, merge_generation_defaults, state_completion_max_tokens};
 
 /// The text completion endpoint.
 pub struct Completions;
@@ -140,31 +135,85 @@ impl Fields {
     fn is_sse(&self, request: &Request) -> bool {
         self.stream || (request.is_streamed() && !self.stop.is_active())
     }
+
+    fn has_stop(&self) -> bool {
+        self.stop.is_active()
+    }
+
+    fn has_logprobs(&self) -> bool {
+        self.logprobs.is_some()
+    }
+
+    /// Responds to one step of a request with active stop criteria through the shared stop filter.
+    fn respond_with_stop(&self, request: &Request, outputs: &[Output]) -> Response {
+        let is_sse = self.is_sse(request);
+        self.stop.respond(
+            request,
+            outputs,
+            is_sse,
+            self.total_choices,
+            true,
+            |out| completion(self, out),
+            |out| render_sse(self, out),
+        )
+    }
 }
 
-/// Per-choice incremental state for completions with active stop criteria.
-#[derive(Default, Serialize, Deserialize)]
-struct ChoiceStopState {
-    prompt_tokens: u32,
-    cached_tokens: u32,
-    generated_tokens: u32,
-    text_buf: TextStopBuffer,
-    stopped: bool,
-    /// Accumulated raw outputs for non-streaming requests.
-    outputs: Vec<Output>,
-    /// Accumulated generated text for non-streaming stop-string matching.
-    text: String,
-    /// How this choice ended once stopped.
-    matched: Option<Stop>,
-}
+/// Renders one step's completion outputs into an SSE payload body.
+fn render_sse(fields: &Fields, outputs: &[Output]) -> Vec<u8> {
+    let split = Split::of(outputs);
+    let mut body = Vec::new();
+    if let Some(failed) = split.failed {
+        event(&mut body, &document(failed));
+        body.extend_from_slice(DONE);
+        return body;
+    }
 
-/// Per-request incremental state for completions with active stop criteria: the request's
-/// protocol state, which each response keeps ([`Response::state`]) and the next reads back
-/// ([`Request::state`]), so the base, not this handler's instance, holds it between steps.
-#[derive(Default, Serialize, Deserialize)]
-struct CompletionStopState {
-    choices: BTreeMap<u32, ChoiceStopState>,
-    current_choice: u32,
+    // Each choice's step is a chunk of its own, in the order the steps came.
+    for (index, gathered) in &split.choices {
+        if !gathered.states_anything() {
+            continue;
+        }
+        let chunk = CompletionStreamResponse {
+            id: &fields.id,
+            object: OBJECT,
+            created: fields.created,
+            model: &fields.model,
+            choices: vec![CompletionStreamChoice {
+                index: *index,
+                text: gathered.text(fields),
+                logprobs: gathered.logprobs(fields),
+                finish_reason: gathered.finished.map(|(reason, _)| reason),
+                stop_reason: gathered
+                    .finished
+                    .and_then(|(_, stop)| stop.map(stop_reason)),
+                prompt_token_ids: gathered
+                    .prompt_ids
+                    .filter(|_| fields.return_token_ids)
+                    .map(<[u32]>::to_vec),
+                token_ids: fields.return_token_ids.then(|| gathered.ids.clone()),
+            }],
+        };
+        event(&mut body, &serde_json::to_vec(&chunk).unwrap_or_default());
+    }
+
+    // The end, once every choice finished: the usage chunk
+    // (`stream_options.include_usage`), then `[DONE]`.
+    if let Some(usage) = split.done {
+        if fields.include_usage {
+            let chunk = json!({
+                "id": fields.id,
+                "object": OBJECT,
+                "created": fields.created,
+                "model": fields.model,
+                "choices": [],
+                "usage": CompletionUsage::of(usage),
+            });
+            event(&mut body, chunk.to_string().as_bytes());
+        }
+        body.extend_from_slice(DONE);
+    }
+    body
 }
 
 impl Completions {
@@ -192,35 +241,9 @@ impl Completions {
         generation_defaults: &[u8],
         now_ns: u64,
     ) -> Result<Request, http::Response> {
-        if http.method() != "POST" {
-            return Err(failure(&refusal(
-                405,
-                "method_not_allowed",
-                format!("{} {} is not served", http.method(), http.path()),
-            )));
-        }
-
         // A body that is not JSON is refused here; one that is JSON but not a completion
         // request is refused by the base, which parses the schema.
-        let mut body: Value = serde_json::from_slice(http.body()).map_err(|error| {
-            failure(&refusal(
-                400,
-                "json_parse_error",
-                format!("Failed to parse the request body as JSON: {error}"),
-            ))
-        })?;
-
-        // A request names the served model or a LoRA adapter the workers hold.
-        if let Some(model) = body.get("model").and_then(Value::as_str)
-            && !served_models.iter().any(|name| name == model)
-        {
-            return Err(failure(&Failure {
-                status: 404,
-                code: "model_not_found".to_owned(),
-                message: format!("The model `{model}` does not exist."),
-                param: Some("model".to_owned()),
-            }));
-        }
+        let mut body = parse_post_json(http, served_models)?;
 
         let stop = StopCriteria::parse(&body)?;
         state_completion_max_tokens(&mut body);
@@ -267,330 +290,7 @@ impl Completions {
             return stream_head();
         }
 
-        let split = Split::of(outputs);
-        let mut body = Vec::new();
-        if let Some(failed) = split.failed {
-            event(&mut body, &document(failed));
-            body.extend_from_slice(DONE);
-            return http::Response::new(200).body(body);
-        }
-
-        // Each choice's step is a chunk of its own, in the order the steps came.
-        for (index, gathered) in &split.choices {
-            if !gathered.states_anything() {
-                continue;
-            }
-            let chunk = CompletionStreamResponse {
-                id: &fields.id,
-                object: OBJECT,
-                created: fields.created,
-                model: &fields.model,
-                choices: vec![CompletionStreamChoice {
-                    index: *index,
-                    text: gathered.text(&fields),
-                    logprobs: gathered.logprobs(&fields),
-                    finish_reason: gathered.finished.map(|(reason, _)| reason),
-                    stop_reason: gathered
-                        .finished
-                        .and_then(|(_, stop)| stop.map(stop_reason)),
-                    prompt_token_ids: gathered
-                        .prompt_ids
-                        .filter(|_| fields.return_token_ids)
-                        .map(<[u32]>::to_vec),
-                    token_ids: fields.return_token_ids.then(|| gathered.ids.clone()),
-                }],
-            };
-            event(&mut body, &serde_json::to_vec(&chunk).unwrap_or_default());
-        }
-
-        // The end, once every choice finished: the usage chunk
-        // (`stream_options.include_usage`), then `[DONE]`.
-        if let Some(usage) = split.done {
-            if fields.include_usage {
-                let chunk = json!({
-                    "id": fields.id,
-                    "object": OBJECT,
-                    "created": fields.created,
-                    "model": fields.model,
-                    "choices": [],
-                    "usage": CompletionUsage::of(usage),
-                });
-                event(&mut body, chunk.to_string().as_bytes());
-            }
-            body.extend_from_slice(DONE);
-        }
-        http::Response::new(200).body(body)
-    }
-
-    /// Responds to one step of a request with active stop criteria, continuing from the
-    /// [`CompletionStopState`] its last response kept and keeping the updated state until the
-    /// response finishes.
-    fn respond_with_stop(
-        &self,
-        request: &Request,
-        fields: &Fields,
-        outputs: &[Output],
-    ) -> Response {
-        let is_sse = fields.is_sse(request);
-        if outputs.is_empty() {
-            let head = if is_sse {
-                Response::more(stream_head().to_http1_stream_head())
-            } else {
-                Response::more(Vec::new())
-            };
-            return head.keeping(request.state().to_vec());
-        }
-
-        if let Some(failure) = outputs.iter().find_map(|o| match o {
-            Output::Failed(f) => Some(f),
-            _ => None,
-        }) {
-            return failed(failure, is_sse);
-        }
-        let mut state = match kept::<CompletionStopState>(request) {
-            Ok(state) => state,
-            Err(failure) => return failed(&failure, is_sse),
-        };
-
-        let total_choices = fields.total_choices.max(1) as usize;
-        let all_stopped = |state: &CompletionStopState| {
-            state.choices.len() >= total_choices && state.choices.values().all(|c| c.stopped)
-        };
-        let total_usage = |state: &CompletionStopState| {
-            let mut usage = Usage::default();
-            for choice in state.choices.values() {
-                usage.prompt_tokens = usage.prompt_tokens.saturating_add(choice.prompt_tokens);
-                usage.cached_tokens = usage.cached_tokens.saturating_add(choice.cached_tokens);
-                usage.completion_tokens = usage
-                    .completion_tokens
-                    .saturating_add(choice.generated_tokens);
-            }
-            usage
-        };
-
-        if !is_sse {
-            let mut engine_done = false;
-            for output in outputs {
-                match output {
-                    Output::Choice(idx) => {
-                        state.current_choice = *idx;
-                    }
-                    Output::Done(_) => {
-                        engine_done = true;
-                    }
-                    other => {
-                        let choice = state.choices.entry(state.current_choice).or_default();
-                        if choice.stopped {
-                            continue;
-                        }
-                        match other {
-                            Output::Prompt {
-                                token_ids,
-                                prompt_tokens,
-                                cached_tokens,
-                                ..
-                            } => {
-                                choice.prompt_tokens = (*prompt_tokens)
-                                    .max(u32::try_from(token_ids.len()).unwrap_or(u32::MAX));
-                                choice.cached_tokens = *cached_tokens;
-                                choice.outputs.push(other.clone());
-                            }
-                            Output::Text(delta) => {
-                                choice.text.push_str(delta);
-                                choice.outputs.push(other.clone());
-                            }
-                            Output::Tokens { ids, .. } => {
-                                let before = choice.generated_tokens;
-                                if let Some((stop, kept)) =
-                                    match_stop_token(before, ids, &fields.stop)
-                                {
-                                    choice.generated_tokens = before
-                                        .saturating_add(u32::try_from(kept).unwrap_or(u32::MAX));
-                                    choice.matched = Some(stop);
-                                    choice.stopped = true;
-                                } else {
-                                    choice.generated_tokens = before.saturating_add(
-                                        u32::try_from(ids.len()).unwrap_or(u32::MAX),
-                                    );
-                                }
-                                choice.outputs.push(other.clone());
-                            }
-                            Output::Finished { .. } => {
-                                choice.stopped = true;
-                                choice.outputs.push(other.clone());
-                            }
-                            _ => choice.outputs.push(other.clone()),
-                        }
-
-                        if !choice.stopped
-                            && choice.generated_tokens > fields.stop.min_tokens
-                            && let Some((stop, offset)) =
-                                find_stop_string(&choice.text, &fields.stop.strings)
-                        {
-                            cut_at_stop(&mut choice.text, &stop, offset, fields.stop.include_stop);
-                            choice.matched = Some(Stop::Text(stop));
-                            choice.stopped = true;
-                        }
-                    }
-                }
-            }
-
-            if engine_done || all_stopped(&state) {
-                let acc = state;
-                let usage = total_usage(&acc);
-                let mut rebuilt = Vec::new();
-                for (index, mut choice) in acc.choices {
-                    rebuilt.push(Output::Choice(index));
-                    if let Some(stop) = choice.matched.take() {
-                        for output in choice.outputs {
-                            match output {
-                                Output::Text(_) | Output::Finished { .. } => {}
-                                other => rebuilt.push(other),
-                            }
-                        }
-                        if !choice.text.is_empty() {
-                            rebuilt.push(Output::Text(choice.text));
-                        }
-                        rebuilt.push(Output::Finished {
-                            reason: "stop".to_owned(),
-                            stop: Some(stop),
-                            tool_calls: 0,
-                            usage: Usage {
-                                prompt_tokens: choice.prompt_tokens,
-                                completion_tokens: choice.generated_tokens,
-                                cached_tokens: choice.cached_tokens,
-                            },
-                        });
-                    } else {
-                        rebuilt.extend(choice.outputs);
-                    }
-                }
-                rebuilt.push(Output::Done(usage));
-                return Response::finished(completion(fields, &rebuilt).to_http1_bytes());
-            }
-            return continuing(Response::more(Vec::new()), &state, is_sse);
-        }
-
-        // SSE streaming with active stop criteria.
-        let mut filtered = Vec::with_capacity(outputs.len());
-        let mut engine_done = false;
-        let step_tokens_by_choice: BTreeMap<u32, u32> = {
-            let mut counts = BTreeMap::new();
-            let mut cur = state.current_choice;
-            for o in outputs {
-                match o {
-                    Output::Choice(idx) => cur = *idx,
-                    Output::Tokens { ids, .. } => {
-                        *counts.entry(cur).or_insert(0u32) = counts
-                            .get(&cur)
-                            .copied()
-                            .unwrap_or(0)
-                            .saturating_add(u32::try_from(ids.len()).unwrap_or(u32::MAX));
-                    }
-                    _ => {}
-                }
-            }
-            counts
-        };
-
-        for output in outputs {
-            match output {
-                Output::Choice(idx) => {
-                    state.current_choice = *idx;
-                    filtered.push(Output::Choice(*idx));
-                }
-                Output::Done(_) => {
-                    engine_done = true;
-                }
-                other => {
-                    let cur = state.current_choice;
-                    let choice = state.choices.entry(cur).or_default();
-                    if choice.stopped {
-                        continue;
-                    }
-                    let projected = choice
-                        .generated_tokens
-                        .saturating_add(step_tokens_by_choice.get(&cur).copied().unwrap_or(0));
-                    match other {
-                        Output::Prompt {
-                            token_ids,
-                            prompt_tokens,
-                            cached_tokens,
-                            ..
-                        } => {
-                            choice.prompt_tokens = (*prompt_tokens)
-                                .max(u32::try_from(token_ids.len()).unwrap_or(u32::MAX));
-                            choice.cached_tokens = *cached_tokens;
-                            filtered.push(other.clone());
-                        }
-                        Output::Text(delta) => {
-                            let (safe, hit) = choice.text_buf.push(delta, projected, &fields.stop);
-                            if !safe.is_empty() {
-                                filtered.push(Output::Text(safe));
-                            }
-                            if let Some(stop) = hit {
-                                choice.matched = Some(stop);
-                                choice.stopped = true;
-                            }
-                        }
-                        Output::Tokens { ids, .. } => {
-                            let before = choice.generated_tokens;
-                            if let Some((stop, kept)) = match_stop_token(before, ids, &fields.stop)
-                            {
-                                choice.generated_tokens =
-                                    before.saturating_add(u32::try_from(kept).unwrap_or(u32::MAX));
-                                if !fields.stop.include_stop {
-                                    choice.text_buf.clear();
-                                }
-                                choice.matched = Some(stop);
-                                choice.stopped = true;
-                            } else {
-                                choice.generated_tokens = before
-                                    .saturating_add(u32::try_from(ids.len()).unwrap_or(u32::MAX));
-                            }
-                            filtered.push(other.clone());
-                        }
-                        Output::Finished { .. } => {
-                            let tail = choice.text_buf.flush();
-                            if !tail.is_empty() {
-                                filtered.push(Output::Text(tail));
-                            }
-                            choice.stopped = true;
-                            filtered.push(other.clone());
-                        }
-                        _ => filtered.push(other.clone()),
-                    }
-
-                    if choice.stopped
-                        && let Some(stop) = choice.matched.take()
-                    {
-                        filtered.push(Output::Finished {
-                            reason: "stop".to_owned(),
-                            stop: Some(stop),
-                            tool_calls: 0,
-                            usage: Usage {
-                                prompt_tokens: choice.prompt_tokens,
-                                completion_tokens: choice.generated_tokens,
-                                cached_tokens: choice.cached_tokens,
-                            },
-                        });
-                    }
-                }
-            }
-        }
-
-        let ended = engine_done || all_stopped(&state);
-        if ended {
-            filtered.push(Output::Done(total_usage(&state)));
-        }
-
-        let http_resp = self.respond_http(request, &filtered);
-        let mut bytes = http::encode_chunk(http_resp.bytes());
-        if ended {
-            bytes.extend_from_slice(http::FINAL_CHUNK);
-            return Response::finished(bytes);
-        }
-        continuing(Response::more(bytes), &state, is_sse)
+        http::Response::new(200).body(render_sse(&fields, outputs))
     }
 }
 
@@ -614,8 +314,8 @@ impl Handler for Completions {
             Ok(fields) => fields,
             Err(refused) => return failed(&refused, request.is_streamed() && !outputs.is_empty()),
         };
-        if fields.stop.is_active() {
-            return self.respond_with_stop(request, &fields, outputs);
+        if fields.has_stop() {
+            return fields.respond_with_stop(request, outputs);
         }
         wire(request, outputs, &self.respond_http(request, outputs))
     }
@@ -817,7 +517,7 @@ fn completion(fields: &Fields, outputs: &[Output]) -> http::Response {
         let Some((reason, stop)) = gathered.finished else {
             return ended("a choice of the completion ended before it finished");
         };
-        if fields.logprobs.is_some() && gathered.offset.is_none() && !gathered.ids.is_empty() {
+        if fields.has_logprobs() && gathered.offset.is_none() && !gathered.ids.is_empty() {
             return ended("the completion asked for logprobs and generation returned none");
         }
         choices.push(CompletionChoice {

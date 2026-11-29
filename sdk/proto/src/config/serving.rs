@@ -7,9 +7,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::device::nonzero;
 use super::media::MediaConfig;
-use super::values;
+use super::values::{self, nonzero};
 use crate::request::PrefixCacheDtype;
 
 /// The largest request head the HTTP server reads when the deployment states none
