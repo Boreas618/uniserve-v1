@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
+use service::lock;
 
 use super::bundle::{Bundle, Spool};
 use super::load::{self, Deployment};
@@ -31,14 +32,6 @@ use crate::transport::TaskRequest;
 pub struct Router {
     base_urls: Vec<String>,
     state: Mutex<(Vec<usize>, usize)>,
-}
-
-#[expect(
-    clippy::expect_used,
-    reason = "a poisoned lock means a panic elsewhere, which ends the run"
-)]
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().expect("the run's lock")
 }
 
 impl Router {
