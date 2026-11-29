@@ -26,10 +26,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from PIL import Image, ImageDraw
-from evoserve_testing import chat
+from evoserve_testing import chat, packages
 from evoserve_testing.assets import CHECKPOINTS
 from evoserve_testing.deployments import Deployments
+from PIL import Image, ImageDraw
 
 pytestmark = [
     pytest.mark.e2e,
@@ -168,16 +168,6 @@ def _responses(base_url: str) -> list[Ranked]:
     return responses
 
 
-def _dependencies(repository: Path) -> dict[str, Any]:
-    """The ``[dependencies]`` of a deployment of the interface crate and the
-    Qwen3.6 package.
-    """  # noqa: D205
-    return {
-        "evoserve": {"path": str(repository / "sdk" / "evoserve")},
-        "qwen36": {"path": str(repository / "packages" / "models" / "qwen36")},
-    }
-
-
 def test_the_qwen36_package_responds_images_as_the_built_in_package(
     deployments: Deployments, repository: Path
 ):
@@ -187,7 +177,7 @@ def test_the_qwen36_package_responds_images_as_the_built_in_package(
     with deployments.serve(
         OPTIONS,
         name="package",
-        dependencies=_dependencies(repository),
+        dependencies=packages.path_dependencies(repository, "qwen36"),
         main=MAIN,
     ) as server:
         responses = _responses(server.base_url)

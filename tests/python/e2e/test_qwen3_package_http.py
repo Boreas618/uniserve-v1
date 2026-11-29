@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from evoserve_testing import chat, client
+from evoserve_testing import chat, client, packages
 from evoserve_testing.assets import CHECKPOINTS
 from evoserve_testing.deployments import Deployments
 
@@ -76,16 +76,6 @@ def _options(checkpoint: str) -> dict[str, Any]:
     }
 
 
-def _dependencies(repository: Path) -> dict[str, Any]:
-    """The ``[dependencies]`` of a deployment of the interface crate and the
-    Qwen3 package.
-    """  # noqa: D205
-    return {
-        "evoserve": {"path": str(repository / "sdk" / "evoserve")},
-        "qwen3": {"path": str(repository / "packages" / "models" / "qwen3")},
-    }
-
-
 def _responses(base_url: str) -> tuple[Ranked, dict[str, Any]]:
     """Each prompt's greedy tokens with the tokens ranked beside them, and
     the response to :data:`SCORED_PROMPT` with its prompt positions scored.
@@ -123,20 +113,6 @@ def _responses(base_url: str) -> tuple[Ranked, dict[str, Any]]:
     return ranked, scored
 
 
-def _prompt_ranked(response: dict[str, Any]) -> list[tuple[str, set[str]]]:
-    """Each scored prompt position's most likely token with the tokens
-    ranked beside it: a position states its token's and its most likely
-    tokens' log-probabilities by token.
-    """  # noqa: D205
-    ranked = []
-    for position in response["prompt_logprobs"]:
-        if not position:
-            continue
-        likeliest = max(position, key=position.__getitem__)
-        ranked.append((likeliest, set(position)))
-    return ranked
-
-
 @pytest.mark.parametrize(
     "checkpoint",
     [
@@ -154,7 +130,7 @@ def test_the_qwen3_package_responds_as_the_built_in_package(
     with deployments.serve(
         options,
         name="package",
-        dependencies=_dependencies(repository),
+        dependencies=packages.path_dependencies(repository, "qwen3"),
         main=MAIN,
     ) as server:
         responses, scored = _responses(server.base_url)
@@ -177,7 +153,9 @@ def test_the_qwen3_package_responds_as_the_built_in_package(
     ):
         chat.assert_logprobs_close(expected, actual, f"prompt {index}")
     chat.assert_logprobs_close(
-        _prompt_ranked(builtin_scored), _prompt_ranked(scored), "the prompt"
+        chat.ranked_prompt_tokens(builtin_scored),
+        chat.ranked_prompt_tokens(scored),
+        "the prompt",
     )
     chat.assert_logprobs_close(
         chat.ranked_tokens(builtin_scored),
@@ -230,7 +208,7 @@ def test_the_qwen3_package_responds_as_the_built_in_package_in_a_split(
     with deployments.serve(
         options,
         name="package",
-        dependencies=_dependencies(repository),
+        dependencies=packages.path_dependencies(repository, "qwen3"),
         main=MAIN,
     ) as server:
         responses, scored = _responses(server.base_url)
@@ -253,7 +231,9 @@ def test_the_qwen3_package_responds_as_the_built_in_package_in_a_split(
     ):
         chat.assert_logprobs_close(expected, actual, f"prompt {index}")
     chat.assert_logprobs_close(
-        _prompt_ranked(builtin_scored), _prompt_ranked(scored), "the prompt"
+        chat.ranked_prompt_tokens(builtin_scored),
+        chat.ranked_prompt_tokens(scored),
+        "the prompt",
     )
     chat.assert_logprobs_close(
         chat.ranked_tokens(builtin_scored),

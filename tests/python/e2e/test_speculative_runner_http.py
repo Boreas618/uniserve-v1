@@ -46,10 +46,9 @@ from typing import Any
 
 import httpx
 import pytest
-from evoserve_testing import admin, chat
+from evoserve_testing import admin, chat, packages
 from evoserve_testing.assets import CHECKPOINTS
 from evoserve_testing.deployments import Deployments
-from evoserve_testing.packages import package_dir
 from evoserve_testing.servers import Server
 
 pytestmark = [
@@ -149,18 +148,6 @@ SAMPLE = re.compile(
 Ranked = list[list[tuple[str, set[str]]]]
 
 
-def dependencies(repository: Path, *packages: str) -> dict[str, Any]:
-    """The ``[dependencies]`` of a deployment of the interface crate and the
-    packages `packages` of the tree's ``packages`` directory.
-    """  # noqa: D205
-    found: dict[str, Any] = {
-        "evoserve": {"path": str(repository / "sdk" / "evoserve")}
-    }
-    for package in packages:
-        found[package] = {"path": str(package_dir(repository, package))}
-    return found
-
-
 def ranked(base_url: str, prompt: str) -> list[tuple[str, set[str]]]:
     """The greedy tokens of `prompt` with the tokens ranked beside them."""
     return chat.ranked_tokens(
@@ -228,7 +215,10 @@ def test_an_eager_runner_over_mtp_serves_the_tokens_the_graph_runner_serves(
         packaged = (
             {}
             if main is None
-            else {"dependencies": dependencies(repository), "main": main}
+            else {
+                "dependencies": packages.path_dependencies(repository),
+                "main": main,
+            }
         )
         with deployments.serve(OPTIONS, name=name, **packaged) as server:
             responses[name] = [
@@ -267,7 +257,7 @@ def test_a_schedule_reads_the_step_time_measured_at_each_served_shape(
     with deployments.serve(
         OPTIONS,
         name="scheduled",
-        dependencies=dependencies(repository, "speculation"),
+        dependencies=packages.path_dependencies(repository, "speculation"),
         main=SCHEDULED,
     ) as server:
 
