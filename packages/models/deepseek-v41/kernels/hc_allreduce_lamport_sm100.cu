@@ -28,20 +28,24 @@
 //   - Very large prefill (`bytes <= 24 MiB`, i.e. `rows = 513..2457`, prefill 2048): single-launch
 //     fused 2-shot NVSwitch `multimem.ld_reduce` + `multimem.st` (`<= 148` CTAs x `640` threads).
 //
-// Multicast window layout inside the 58 MiB lent multicast window and 4096 B local state:
-//   [6 MiB, 30 MiB)                    shared 24 MiB two-shot window (exit-barrier synced)
-//   [30 MiB + 1024, +1152)             one-time data-ring initialization barrier flag
-//   [30 MiB + 1152, +1280)             one-time argmax-ring initialization barrier flag
-//   [30 MiB + 1280, +1408)             fused two-shot barrier flag
-//   [30 MiB + 1408, +1536)             fused 1-barrier two-shot Lamport barrier flag
-//   [32 MiB, 56 MiB)                   3 x 8 MiB Lamport data rings, fixed per-rank lanes
-//   [57.5 MiB, 57.875 MiB)             3 x 128 KiB Lamport argmax rings, fixed per-rank lanes
-//   local [2048, 2304)                 data-ring state ([0] init, [1] seq, [2] arrivals,
+// The module's own symmetric buffer (`deepseek-v41/hc_allreduce_lamport`, which
+// `src/kernels/hyper.rs` reserves zero-filled with `kRegionBytes` of every rank's memory and
+// `kLocalBytes` of the rank's own), laid out as:
+//   [0, 24 MiB)                        24 MiB two-shot window (exit-barrier synced)
+//   [24 MiB, 48 MiB)                   3 x 8 MiB Lamport data rings, fixed per-rank lanes
+//   [48 MiB, 48.375 MiB)               3 x 128 KiB Lamport argmax rings, fixed per-rank lanes
+//   [48.375 MiB, +128)                 one-time data-ring initialization barrier flag
+//   [48.375 MiB + 128, +256)           one-time argmax-ring initialization barrier flag
+//   [48.375 MiB + 256, +384)           fused two-shot barrier flag
+//   [48.375 MiB + 384, +512)           fused 1-barrier two-shot Lamport barrier flag
+//   local [0, 256)                     data-ring state ([0] init, [1] seq, [2] arrivals,
 //                                      [3..4] init barrier, [5..7] clear_n_u4[3])
-//   local [2304, 2560)                 argmax-ring state
-//   local [2560, 2816)                 fused two-shot state ([0] seq, [1] gpu_done, [2] arrivals)
-//   local [2816, 3072)                 fused 1-barrier two-shot Lamport state
+//   local [256, 512)                   argmax-ring state
+//   local [512, 768)                   fused two-shot state ([0] seq, [1] gpu_done, [2] arrivals)
+//   local [768, 1024)                  fused 1-barrier two-shot Lamport state
 //                                      ([0] seq, [1] gpu_done, [2] arrivals)
+// The rings start zeroed; the first launch of each ring's protocol fills it with its empty value
+// on every rank behind that ring's one-time barrier (`init`).
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -95,41 +99,44 @@ namespace {
 constexpr int64_t kKiB = 1024LL;
 constexpr int64_t kMiB = 1024LL * 1024LL;
 
-// Shared two-shot window `[6 MiB, 30 MiB)` (24 MiB, exit-barrier synchronized).
-constexpr size_t kTwoShotOffset = 6u * 1024u * 1024u;
+// Two-shot window `[0, 24 MiB)` (exit-barrier synchronized).
+constexpr size_t kTwoShotOffset = 0u;
 constexpr int64_t kTwoShotBytes = 24 * kMiB;
-constexpr size_t kTwoShotFlagOffset = 30u * 1024u * 1024u + 1280u;
-constexpr size_t kTwoShotLocalOffset = 2560u;
-constexpr size_t kTwoShotLocalEnd = kTwoShotLocalOffset + 256u;
 
-// Dedicated barrier flag + local state for 1-barrier TwoShot + 3-ring Lamport broadcast
-// (`rows <= 512` at TP4: draft `rows=192`, BS=64 `rows=256`, and prefill `512`). Disjoint from
-// `kTwoShotFlagOffset` / `kTwoShotLocalOffset` so hot-update and paired Shadow comparison against
-// older generations never collide on barrier sequence counters.
-constexpr size_t kTwoShotLamportFlagOffset = 30u * 1024u * 1024u + 1408u;
-constexpr size_t kTwoShotLamportLocalOffset = 2816u;
-constexpr size_t kTwoShotLamportLocalEnd = kTwoShotLamportLocalOffset + 256u;
-
-// Data ring (op 0, 1, 3, 4, 5 small payloads): [32 MiB, 56 MiB), 3 x 8 MiB slots.
-constexpr size_t kDataLamportOffset = 32u * 1024u * 1024u;
+// Data ring (op 0, 1, 3, 4, 5 small payloads): [24 MiB, 48 MiB), 3 x 8 MiB slots.
+constexpr size_t kDataLamportOffset = kTwoShotOffset + static_cast<size_t>(kTwoShotBytes);
 constexpr int64_t kDataSlotBytes = 8 * kMiB;
 constexpr size_t kDataLamportEnd = kDataLamportOffset + 3u * static_cast<size_t>(kDataSlotBytes);
-constexpr size_t kDataInitFlagOffset = 30u * 1024u * 1024u + 1024u;
-constexpr size_t kDataLocalOffset = 2048u;
-constexpr size_t kDataLocalEnd = kDataLocalOffset + 256u;
+
+// Argmax ring (op 2): [48 MiB, 48.375 MiB), 3 x 128 KiB slots.
+constexpr size_t kArgmaxLamportOffset = kDataLamportEnd;
+constexpr int64_t kArgmaxSlotBytes = 128 * kKiB;
+constexpr size_t kArgmaxLamportEnd =
+    kArgmaxLamportOffset + 3u * static_cast<size_t>(kArgmaxSlotBytes);
+
+// Barrier flags, one 128-byte line each. The fused two-shot and the 1-barrier two-shot +
+// Lamport broadcast (`rows <= 512` at TP4: draft `rows=192`, BS=64 `rows=256`, and prefill
+// `512`) keep flags and local state of their own, so hot-update and paired Shadow comparison
+// against older generations never collide on barrier sequence counters.
+constexpr size_t kDataInitFlagOffset = kArgmaxLamportEnd;
+constexpr size_t kArgmaxInitFlagOffset = kDataInitFlagOffset + 128u;
+constexpr size_t kTwoShotFlagOffset = kDataInitFlagOffset + 256u;
+constexpr size_t kTwoShotLamportFlagOffset = kDataInitFlagOffset + 384u;
+// The bytes of every rank's memory the layout takes (`LAMPORT_BUFFER_BYTES` in `hyper.rs`).
+constexpr size_t kRegionBytes = kDataInitFlagOffset + 512u;
+
+// Local state, 256 bytes per protocol.
+constexpr size_t kDataLocalOffset = 0u;
+constexpr size_t kArgmaxLocalOffset = 256u;
+constexpr size_t kTwoShotLocalOffset = 512u;
+constexpr size_t kTwoShotLamportLocalOffset = 768u;
+// The bytes of the rank's own memory the layout takes (`LAMPORT_BUFFER_LOCAL_BYTES` in
+// `hyper.rs`).
+constexpr size_t kLocalBytes = 1024u;
 
 // Max CTAs for fused two-shot (clamped by `sms`, e.g. all 148 SMs on GB200, bounded by
 // `kArrivalStride = 256` for 1-wave barrier/ring arrivals).
 constexpr int kTwoShotMaxCtas = 256;
-
-// Argmax ring (op 2): [57.5 MiB, 57.875 MiB), 3 x 128 KiB slots.
-constexpr size_t kArgmaxLamportOffset = 57u * 1024u * 1024u + 512u * 1024u;
-constexpr int64_t kArgmaxSlotBytes = 128 * kKiB;
-constexpr size_t kArgmaxLamportEnd =
-    kArgmaxLamportOffset + 3u * static_cast<size_t>(kArgmaxSlotBytes);
-constexpr size_t kArgmaxInitFlagOffset = 30u * 1024u * 1024u + 1152u;
-constexpr size_t kArgmaxLocalOffset = 2304u;
-constexpr size_t kArgmaxLocalEnd = kArgmaxLocalOffset + 256u;
 
 // Optional upper-bit flags packed into `call->op` (low byte stays `0..4`).
 constexpr int64_t kOpMask = 0xFFLL;
@@ -2465,7 +2472,7 @@ __global__ void __launch_bounds__(256, 4) dsv41_lamport_reduce_argmax(
 }
 
 // Zero-barrier 3-ring NVSwitch Multimem Lamport `AllGather` for `I32` index tensors (`op = 5`,
-// sharing the `[32 MiB, 56 MiB)` 3 x 8 MiB data ring and `lstate[0..7]`):
+// sharing the `[24 MiB, 48 MiB)` 3 x 8 MiB data ring and `lstate[0..7]`):
 //   - Reuses the existing `kNegZero2 = 0x80008000u` (`-2,147,450,880` as signed I32) sentinel,
 //     which is impossible for any valid top-k index (`>= -1`), requiring 0 new multicast space,
 //     0 new local state, 0 cold-init cost, and 0 B extra VRAM.
@@ -2687,9 +2694,7 @@ cudaError_t dispatch_hc_mode(
   const int64_t max_r_rows = (call->rows_or_count + NRanks - 1) / NRanks;
   const int64_t max_r_u4 = max_r_rows * (5120 / 8);
   constexpr int64_t kLaneU4 = (kDataSlotBytes / NRanks) >> 4;
-  const bool tsl_fits_ring =
-      (call->local_bytes >= static_cast<int64_t>(kTwoShotLamportLocalEnd)) &&
-      (max_r_u4 <= kLaneU4);
+  const bool tsl_fits_ring = max_r_u4 <= kLaneU4;
 
   // 1-row/CTA `2 CTAs/SM` specialization (`rows = 149..256` on 148-SM GB200: BS=64 draft `192`
   // & target `256`). Queries `cudaOccupancyMaxActiveBlocksPerMultiprocessor` once per device
@@ -2850,7 +2855,13 @@ int32_t launch_impl(evoserve_dsv41_lamport_call* call, cudaStream_t stream) {
     return fail_msg(call->error, sizeof(call->error), "dsv41_lamport invalid rank");
   }
   if (call->unicast == nullptr || call->multicast == nullptr || call->local == nullptr) {
-    return fail_msg(call->error, sizeof(call->error), "dsv41_lamport null multicast window pointer");
+    return fail_msg(call->error, sizeof(call->error), "dsv41_lamport null symmetric buffer pointer");
+  }
+  if (call->region_bytes < static_cast<int64_t>(kRegionBytes) ||
+      call->local_bytes < static_cast<int64_t>(kLocalBytes)) {
+    return fail_msg(call->error, sizeof(call->error),
+                    "dsv41_lamport lays out 48.375 MiB + 512 bytes of its symmetric buffer and "
+                    "1024 bytes of the rank's own");
   }
   if (call->rows_or_count <= 0) return 0;
 
@@ -2865,12 +2876,6 @@ int32_t launch_impl(evoserve_dsv41_lamport_call* call, cudaStream_t stream) {
   cudaError_t st = cudaSuccess;
 
   if (base_op == 0 || base_op == 3 || base_op == 4) {
-    if (call->region_bytes < static_cast<int64_t>(kDataLamportEnd) ||
-        call->local_bytes < static_cast<int64_t>(kTwoShotLocalEnd)) {
-      return fail_msg(
-          call->error, sizeof(call->error),
-          "dsv41_lamport fused HC ops require >= 56 MiB multicast region and >= 2816 B local state");
-    }
     const int64_t bytes = call->rows_or_count * 5120 * 2;
     if (bytes > kTwoShotBytes) {
       return fail_msg(call->error, sizeof(call->error),
@@ -2923,11 +2928,6 @@ int32_t launch_impl(evoserve_dsv41_lamport_call* call, cudaStream_t stream) {
     if (flags != 0) {
       return fail_msg(call->error, sizeof(call->error), "dsv41_lamport op=1 rejects op flags");
     }
-    if (call->region_bytes < static_cast<int64_t>(kDataLamportEnd) ||
-        call->local_bytes < static_cast<int64_t>(kDataLocalEnd)) {
-      return fail_msg(call->error, sizeof(call->error),
-                      "dsv41_lamport op=1 requires >= 56 MiB multicast region and >= 2304 B local state");
-    }
     if (call->h_out == nullptr || !is_aligned_16(call->h_out)) {
       return fail_msg(call->error, sizeof(call->error),
                       "dsv41_lamport op=1 requires non-null 16-byte aligned buffer");
@@ -2967,12 +2967,6 @@ int32_t launch_impl(evoserve_dsv41_lamport_call* call, cudaStream_t stream) {
     if (flags != 0) {
       return fail_msg(call->error, sizeof(call->error), "dsv41_lamport op=2 rejects op flags");
     }
-    if (call->region_bytes < static_cast<int64_t>(kArgmaxLamportEnd) ||
-        call->local_bytes < static_cast<int64_t>(kArgmaxLocalEnd)) {
-      return fail_msg(
-          call->error, sizeof(call->error),
-          "dsv41_lamport op=2 requires >= 57.875 MiB multicast region and >= 2560 B local state");
-    }
     if (call->f == nullptr || call->h_out == nullptr) {
       return fail_msg(call->error, sizeof(call->error), "dsv41_lamport op=2 null operand pointer");
     }
@@ -3004,11 +2998,6 @@ int32_t launch_impl(evoserve_dsv41_lamport_call* call, cudaStream_t stream) {
   } else if (base_op == 5) {
     if (flags != 0) {
       return fail_msg(call->error, sizeof(call->error), "dsv41_lamport op=5 rejects op flags");
-    }
-    if (call->region_bytes < static_cast<int64_t>(kDataLamportEnd) ||
-        call->local_bytes < static_cast<int64_t>(kDataLocalEnd)) {
-      return fail_msg(call->error, sizeof(call->error),
-                      "dsv41_lamport op=5 requires >= 56 MiB multicast region and >= 2304 B local state");
     }
     if (call->f == nullptr || call->h_out == nullptr ||
         !is_aligned_16(call->f) || !is_aligned_16(call->h_out)) {

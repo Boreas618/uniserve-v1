@@ -3,7 +3,7 @@
 mod ffi;
 mod multicast;
 
-pub use multicast::MulticastWindow;
+pub use multicast::{Fill, Reservation, SymmetricHeap, SymmetricWindow};
 
 use std::ffi::c_void;
 
@@ -116,7 +116,7 @@ pub struct Communicator {
     context: PrimaryContext,
     rank: i32,
     size: i32,
-    multicast: Option<multicast::MulticastRank>,
+    symmetric: Option<SymmetricHeap>,
     init_timing: InitTiming,
 }
 
@@ -170,7 +170,7 @@ impl Communicator {
             context,
             rank,
             size,
-            multicast: None,
+            symmetric: None,
             init_timing: InitTiming {
                 primary_ctx_ms,
                 nccl_init_ms,
@@ -182,15 +182,15 @@ impl Communicator {
     /// Joins communicator `id` as `rank` of `size` on `device` when every rank
     /// of the communicator resides in this process.
     ///
-    /// Identical to [`Self::init`], and additionally enables Blackwell NVSwitch
-    /// `multimem` All-Reduce acceleration when every participating device
-    /// supports hardware multicast. Callers must only invoke this when all
-    /// `size` ranks call it concurrently in the same process.
+    /// Identical to [`Self::init`], and additionally gives the communicator a
+    /// heap of symmetric buffers ([`Self::symmetric`]) when every participating
+    /// device supports NVSwitch multicast. Callers must only invoke this when
+    /// all `size` ranks call it concurrently in the same process.
     pub fn init_local(device: DeviceId, size: i32, rank: i32, id: &UniqueId) -> Result<Self> {
         let mut comm = Self::init(device, size, rank, id)?;
         if size >= 2 {
             let began = std::time::Instant::now();
-            comm.multicast = multicast::MulticastRank::rendezvous(device, size, rank, id);
+            comm.symmetric = multicast::rendezvous(device, size, rank, id);
             comm.init_timing.multicast_ms = began.elapsed().as_millis() as u64;
         }
         Ok(comm)
@@ -261,11 +261,13 @@ impl Communicator {
         api.check_comm(status, "ncclAllReduce", self.raw)
     }
 
-    /// The multicast memory this communicator lends the kernels that meet its ranks through
-    /// it, or `None` when it has none: decided once, at [`Self::init_local`], for every rank
-    /// together (single-host Blackwell `sm_100a` devices with NVSwitch multicast).
-    pub fn multicast(&self) -> Option<multicast::MulticastWindow> {
-        self.multicast.as_ref().map(multicast::MulticastRank::window)
+    /// The heap of symmetric buffers this communicator's ranks share, which the kernels that
+    /// meet its ranks through memory reserve their buffers in, or `None` when it has none:
+    /// decided once, at [`Self::init_local`], for every rank together (ranks on one host whose
+    /// devices are joined by NVSwitch multicast). The heap's buffers live as long as the
+    /// communicator of any rank holds it.
+    pub fn symmetric(&self) -> Option<SymmetricHeap> {
+        self.symmetric.clone()
     }
 
     /// Gathers `count` elements from every rank into `recv`, rank-major.
@@ -521,7 +523,7 @@ impl Communicator {
                 Error::invalid("NCCL returned a communicator to a rank that did not join")
             })? as i32,
             size: ranks.len() as i32,
-            multicast: None,
+            symmetric: None,
             init_timing: InitTiming::default(),
         }))
     }
@@ -531,11 +533,9 @@ impl Communicator {
     /// graphs that captured it, has retired. On failure the communicator's
     /// remaining resources are leaked.
     pub fn destroy(self) -> Result<()> {
-        // The multicast memory goes with the communicator: not while a lease of it is held.
-        if let Some(multicast) = &self.multicast {
-            multicast
-                .lender
-                .require_idle("a communicator's multicast memory")?;
+        // The symmetric buffers go with the communicator: not while a lease of them is held.
+        if let Some(symmetric) = &self.symmetric {
+            symmetric.require_idle()?;
         }
         let api = api()?;
         let _guard = self.context.enter()?;

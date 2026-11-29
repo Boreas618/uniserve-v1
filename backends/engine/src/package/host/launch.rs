@@ -21,6 +21,7 @@ use evoserve::objects::{
     CheckpointObject, DeviceObject, GraphObject, ModuleObject, RequestStoreObject, TensorObject,
 };
 use nn::TokenBatch;
+use platform::nccl::{Fill, Reservation};
 use registry::{
     Access, Argument, Fault, Handle, Handles, InterfaceBackend, Koid, ObjectEntry, Objects,
     OperatorBackend, check_operator_arguments, decode_borrowed, koid, module_extra_borrows,
@@ -40,6 +41,16 @@ use super::{
 
 fn axis_of(code: u32) -> Result<Axis, String> {
     Axis::of(code).ok_or_else(|| format!("no mesh axis has the code {code}"))
+}
+
+/// The fill of a symmetric buffer whose code (`collective::Fill::code`) is `code`.
+fn fill_of(code: (u32, u32)) -> Result<Fill, String> {
+    match evoserve::compute::collective::Fill::of(code) {
+        Some(evoserve::compute::collective::Fill::Zero) => Ok(Fill::Zero),
+        Some(evoserve::compute::collective::Fill::Bits16(bits)) => Ok(Fill::Bits16(bits)),
+        Some(evoserve::compute::collective::Fill::Bits32(bits)) => Ok(Fill::Bits32(bits)),
+        None => Err(format!("no symmetric buffer fill has the code {code:?}")),
+    }
 }
 
 fn live_tokens<'a>(batch: &'a TokenBatch, mesh: &DeviceMesh) -> Option<&'a Tensor> {
@@ -1636,20 +1647,34 @@ impl TensorHost {
         issued.map_err(|error| format!("a collective launch along {axis:?}: {error}"))
     }
 
-    /// The multicast memory of axis `axis` (`collective::multicast`): its unicast and multicast
-    /// ranges, every rank's unicast memory side by side (`[ranks · bytes]`) and the rank's own
-    /// memory, lent writable as U8 tensors over the communicator's addresses (meta tensors under
-    /// a meta context), with the rank's place.
-    fn multicast(
+    /// The symmetric buffer `name` of axis `axis` (`collective::symmetric`), reserved with
+    /// `bytes` of every rank's memory filled as `fill` states and `local_bytes` of the rank's own
+    /// ([`ops::collective::symmetric`]): its unicast and multicast ranges, every rank's memory
+    /// side by side (`[ranks · bytes]`) and the rank's own memory, lent writable as U8 tensors
+    /// over the communicator's addresses (meta tensors under a meta context), with the rank's
+    /// place; `None` when the axis's communicator has no heap of symmetric buffers.
+    fn symmetric(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         axis: u32,
+        name: &str,
+        (bytes, local_bytes, fill): (u64, u64, (u32, u32)),
     ) -> Result<Option<(Vec<u32>, u64, u64)>, String> {
         let axis = axis_of(axis)?;
-        let mut found = None;
+        let reservation = Reservation {
+            bytes: usize::try_from(bytes).map_err(|_| format!("{bytes} bytes overflow"))?,
+            local_bytes: usize::try_from(local_bytes)
+                .map_err(|_| format!("{local_bytes} local bytes overflow"))?,
+            fill: fill_of(fill)?,
+        };
+        let mut found = Ok(None);
         self.along(axis, || {
-            found = ops::collective::multicast().zip(ops::collective::split());
+            found = ops::collective::symmetric(name, reservation)
+                .map(|window| window.zip(ops::collective::split()));
             Ok(())
+        })?;
+        let found = found.map_err(|error| {
+            format!("reserving symmetric buffer `{name}` along {axis:?}: {error}")
         })?;
         let Some((window, (rank, ranks))) = found else {
             return Ok(None);
@@ -1669,7 +1694,7 @@ impl TensorHost {
                     .and_then(|lease| ops::retained(&lease, bytes, DType::U8, device)),
                 None => ops::meta_at(address, bytes, DType::U8),
             };
-            lent.map_err(|error| format!("lending axis {axis:?}'s multicast memory: {error}"))
+            lent.map_err(|error| format!("lending symmetric buffer `{name}`: {error}"))
         };
         let tensors = [
             lend(&window.peers_lease, window.unicast, window.bytes)?,
@@ -2310,8 +2335,15 @@ impl InterfaceBackend for DeviceBackend {
                 ok_reply(&host.expert_load(handles, block))
             }
             9 => {
-                let (axis,): (u32,) = evoserve::abi::decode(input)?;
-                reply(host.multicast(handles, axis))
+                let (axis, name, bytes, local_bytes, fill, pattern): (
+                    u32,
+                    &str,
+                    u64,
+                    u64,
+                    u32,
+                    u32,
+                ) = decode_borrowed(input)?;
+                reply(host.symmetric(handles, axis, name, (bytes, local_bytes, (fill, pattern))))
             }
             10 => ok_reply(&host.sampling(handles)),
             11 => reply(host.token_history(handles)),

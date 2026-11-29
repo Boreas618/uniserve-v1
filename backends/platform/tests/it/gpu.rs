@@ -6,7 +6,7 @@ use std::ffi::{CString, c_char, c_int, c_void};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 
-use platform::nccl::{Communicator, ReduceOp, UniqueId};
+use platform::nccl::{Communicator, Fill, ReduceOp, Reservation, SymmetricHeap, UniqueId};
 use platform::{
     Capture, CaptureMode, CaptureStatus, Cluster, CopyBatch, Device, DeviceAllocation,
     DeviceAttribute, DeviceId, DevicePtr, DeviceRange, Error, Event, EventFlags, FunctionAttribute,
@@ -2733,19 +2733,36 @@ fn on_local_ranks(rank: fn(i32, i32, UniqueId, &Barrier) -> Result<(), String>) 
     reclaim::flush().unwrap();
 }
 
-/// A local communicator over `size` devices and the multicast memory it lends,
-/// which a host of NVSwitch-connected Blackwell devices always has.
-fn lent_window(
-    rank: i32,
-    size: i32,
-    id: UniqueId,
-) -> Result<(Communicator, platform::nccl::MulticastWindow), String> {
+/// A local communicator over `size` devices and the heap of symmetric buffers
+/// it has, which a host of NVSwitch-connected Blackwell devices always has.
+fn local_heap(rank: i32, size: i32, id: UniqueId) -> Result<(Communicator, SymmetricHeap), String> {
     let comm =
         Communicator::init_local(DeviceId(rank), size, rank, &id).map_err(|e| e.to_string())?;
-    let window = comm
-        .multicast()
-        .ok_or("the communicator lends no multicast memory on this host")?;
-    Ok((comm, window))
+    let heap = comm
+        .symmetric()
+        .ok_or("the communicator has no symmetric heap on this host")?;
+    Ok((comm, heap))
+}
+
+/// A zero-filled buffer of `bytes` with 4 KiB of local memory: what the peer
+/// kernels below address.
+const fn zeroed(bytes: usize) -> Reservation {
+    Reservation {
+        bytes,
+        local_bytes: 4096,
+        fill: Fill::Zero,
+    }
+}
+
+/// Copies `bytes` bytes at device address `address` into host memory through
+/// `stream`.
+fn download(_rank: i32, address: u64, bytes: usize, stream: &Stream) -> Result<Vec<u8>, String> {
+    let mut out = vec![0u8; bytes];
+    // SAFETY: the copy reads `bytes` bytes of mapped device memory into `out`,
+    // synchronized before `copy_to_host` returns.
+    platform::copy_to_host(&mut out, &unsafe { at(address, bytes) }, stream)
+        .map_err(|e| e.to_string())?;
+    Ok(out)
 }
 
 /// Launches `function` as one grid of `blocks` blocks of `threads` threads over
@@ -2771,7 +2788,10 @@ fn launch(
 fn peer_store_rank(rank: i32, size: i32, id: UniqueId, barrier: &Barrier) -> Result<(), String> {
     const OFFSET: u64 = 1 << 20;
 
-    let (comm, window) = lent_window(rank, size, id)?;
+    let (comm, heap) = local_heap(rank, size, id)?;
+    let window = heap
+        .reserve("peer-store", zeroed(2 << 20))
+        .map_err(|e| e.to_string())?;
     let ranks = size as usize;
     if window.ranks != ranks || window.unicast != window.peers + rank as u64 * window.bytes as u64 {
         return Err(format!(
@@ -2838,12 +2858,12 @@ fn peer_store_rank(rank: i32, size: i32, id: UniqueId, barrier: &Barrier) -> Res
     comm.destroy().map_err(|e| e.to_string())
 }
 
-/// The multicast memory a local communicator lends maps every rank's memory
-/// side by side at `peers`, this rank's own at `unicast`, and a kernel of each
-/// rank stores into every peer's memory through it.
+/// A symmetric buffer maps every rank's memory side by side at `peers`, this
+/// rank's own at `unicast`, and a kernel of each rank stores into every peer's
+/// memory through it.
 #[test]
 #[ignore = "requires at least two NVSwitch-connected CUDA devices and NCCL"]
-fn every_rank_stores_into_every_peer_through_the_lent_window() {
+fn every_rank_stores_into_every_peer_through_a_symmetric_buffer() {
     on_local_ranks(peer_store_rank);
 }
 
@@ -2862,7 +2882,10 @@ fn two_shot_rank(rank: i32, size: i32, id: UniqueId, barrier: &Barrier) -> Resul
     /// Every launch takes the same grid, as the kernel's call counter requires.
     const GRID: (u32, u32) = (8, 256);
 
-    let (comm, window) = lent_window(rank, size, id)?;
+    let (comm, heap) = local_heap(rank, size, id)?;
+    let window = heap
+        .reserve("two-shot", zeroed(3 * SLOT_BYTES as usize))
+        .map_err(|e| e.to_string())?;
     let ranks = size as usize;
     let device = Device::new(DeviceId(rank)).map_err(|e| e.to_string())?;
     let library = Library::load(&device, &cubin(&device, PEER_REDUCE, c"peer_reduce.cu"))
@@ -2974,11 +2997,12 @@ fn two_shot_rank(rank: i32, size: i32, id: UniqueId, barrier: &Barrier) -> Resul
 
 /// A barrier-free two-shot sum (the Lamport protocol: every rank stores its part
 /// of a shard straight into the memory of the rank that reduces it, through the
-/// lent `peers`, and that rank broadcasts the shard's sum through `multicast`)
-/// reduces exactly across eager calls and replays of a captured graph.
+/// buffer's `peers`, and that rank broadcasts the shard's sum through
+/// `multicast`) reduces exactly across eager calls and replays of a captured
+/// graph.
 #[test]
 #[ignore = "requires at least two NVSwitch-connected CUDA devices and NCCL"]
-fn a_barrier_free_two_shot_sum_reduces_through_the_lent_peers() {
+fn a_barrier_free_two_shot_sum_reduces_through_a_symmetric_buffer() {
     on_local_ranks(two_shot_rank);
 }
 
@@ -3024,4 +3048,165 @@ fn a_lease_returned_behind_a_stream_is_held_until_the_stream_passes() {
         0,
         "the lease returns once the stream passed"
     );
+}
+
+fn filled_buffers_rank(
+    rank: i32,
+    size: i32,
+    id: UniqueId,
+    barrier: &Barrier,
+) -> Result<(), String> {
+    /// The byte of every rank's memory the multicast stores land at.
+    const OFFSET: u64 = 4096;
+
+    let (comm, heap) = local_heap(rank, size, id)?;
+    let ranks = size as usize;
+    let halves = Reservation {
+        bytes: 3 << 20,
+        local_bytes: 256,
+        fill: Fill::Bits16(0x8000),
+    };
+    let words = Reservation {
+        bytes: 1 << 20,
+        local_bytes: 0,
+        fill: Fill::Bits32(0x8000_0000),
+    };
+
+    // Every rank reserves both names at once; each name is one buffer, the
+    // same on a second reservation, of the reservation's bytes in whole
+    // granules.
+    let half = heap.reserve("halves", halves).map_err(|e| e.to_string())?;
+    let word = heap.reserve("words", words).map_err(|e| e.to_string())?;
+    let again = heap.reserve("halves", halves).map_err(|e| e.to_string())?;
+    let found = heap.reserved("halves", halves).map_err(|e| e.to_string())?;
+    let same = |a: &platform::SymmetricWindow, b: &platform::SymmetricWindow| {
+        a.unicast == b.unicast
+            && a.multicast == b.multicast
+            && a.peers == b.peers
+            && a.rank == b.rank
+            && a.ranks == b.ranks
+            && a.bytes == b.bytes
+            && a.local == b.local
+            && a.local_bytes == b.local_bytes
+    };
+    if !same(&again, &half)
+        || !found.as_ref().is_some_and(|w| same(w, &half))
+        || half.unicast == word.unicast
+    {
+        return Err(format!(
+            "rank {rank}: `halves` is {half:?}, then {again:?}, found {found:?}; `words` is {word:?}"
+        ));
+    }
+    let extent = heap.extent(halves.bytes).map_err(|e| e.to_string())?;
+    if half.bytes != extent
+        || extent < halves.bytes
+        || half.ranks != ranks
+        || half.rank != rank as usize
+    {
+        return Err(format!(
+            "rank {rank}: `halves` maps {half:?} for an extent of {extent}"
+        ));
+    }
+    if word.local != 0 || word.local_bytes != 0 || half.local_bytes != 256 {
+        return Err(format!("rank {rank}: local memory {half:?} and {word:?}"));
+    }
+
+    // A reservation of a made name that states another buffer is refused, and
+    // the refusal names the buffer and both reservations.
+    let other = Reservation {
+        fill: Fill::Zero,
+        ..halves
+    };
+    match heap.reserve("halves", other) {
+        Ok(window) => {
+            return Err(format!(
+                "rank {rank}: a mismatched reservation made {window:?}"
+            ));
+        }
+        Err(error) => {
+            let message = error.to_string();
+            if !message.contains("`halves`")
+                || !message.contains(&halves.to_string())
+                || !message.contains(&other.to_string())
+            {
+                return Err(format!("rank {rank}: the refusal reads {message:?}"));
+            }
+        }
+    }
+
+    // The fill is visible in every rank's memory through `peers`, from its
+    // first and last words, and the local memory is zeroed.
+    let stream = Stream::new(DeviceId(rank)).map_err(|e| e.to_string())?;
+    for peer in 0..ranks as u64 {
+        for (window, pattern) in [
+            (&half, [0x00, 0x80, 0x00, 0x80]),
+            (&word, [0x00, 0x00, 0x00, 0x80]),
+        ] {
+            let base = window.peers + peer * window.bytes as u64;
+            for at in [base, base + window.bytes as u64 - 64] {
+                let got = download(rank, at, 64, &stream)?;
+                if got.as_chunks::<4>().0.iter().any(|bytes| *bytes != pattern) {
+                    return Err(format!(
+                        "rank {rank} reads {got:x?} of rank {peer} at {at:#x}"
+                    ));
+                }
+            }
+        }
+    }
+    let local = download(rank, half.local, half.local_bytes, &stream)?;
+    if local.iter().any(|&byte| byte != 0) {
+        return Err(format!("rank {rank}'s local memory holds {local:x?}"));
+    }
+    // Every rank read the fill before any rank stores over it.
+    barrier.wait();
+
+    // A store through `multicast` lands in every rank's memory.
+    let device = Device::new(DeviceId(rank)).map_err(|e| e.to_string())?;
+    let library = Library::load(&device, &cubin(&device, PEER_REDUCE, c"peer_reduce.cu"))
+        .map_err(|e| e.to_string())?;
+    let store = library
+        .kernel("store_through_multicast")
+        .map_err(|e| e.to_string())?;
+    let marker = |from: u64| 0x0dd5_0000_0000_0000 | (from << 8) | 0x3c;
+    let (mut multicast, mut offset) = (word.multicast, OFFSET);
+    let (mut own, mut value) = (rank as u32, marker(rank as u64));
+    launch(
+        &store,
+        &stream,
+        (1, 32),
+        &mut [
+            (&raw mut multicast).cast(),
+            (&raw mut offset).cast(),
+            (&raw mut own).cast(),
+            (&raw mut value).cast(),
+        ],
+    )?;
+    stream.synchronize().map_err(|e| e.to_string())?;
+    // Every rank's store reached every rank's memory.
+    barrier.wait();
+
+    let got: Vec<u64> = download(rank, word.unicast + OFFSET, ranks * 8, &stream)?
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|bytes| u64::from_le_bytes(*bytes))
+        .collect();
+    let expected: Vec<u64> = (0..ranks as u64).map(marker).collect();
+    if got != expected {
+        return Err(format!("rank {rank} holds {got:#x?}, not {expected:#x?}"));
+    }
+
+    drop((half, word, again, found));
+    barrier.wait();
+    comm.destroy().map_err(|e| e.to_string())
+}
+
+/// Every rank reserves the same named buffers: each name is made once, filled
+/// with its reservation's pattern in every rank's memory, its local memory
+/// zeroed, and a store through its multicast mapping lands in every rank's
+/// memory; a reservation of a made name that states another buffer is refused.
+#[test]
+#[ignore = "requires at least two NVSwitch-connected CUDA devices and NCCL"]
+fn every_rank_reaches_one_filled_buffer_per_name() {
+    on_local_ranks(filled_buffers_rank);
 }

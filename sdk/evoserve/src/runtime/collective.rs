@@ -139,19 +139,56 @@ pub fn broadcast(axis: Axis, tensor: &Tensor, root: usize) -> Result<Tensor> {
     base::broadcast(axis, tensor.id, root).map(Tensor::from_handle)
 }
 
-/// The multicast memory of the ranks of an axis (NVSwitch multicast: one CUDA multicast object
-/// every rank of the axis's communicator binds its own device memory to), lent to the kernels
-/// that meet the axis's ranks through it ([`launch`]).
+/// How a symmetric buffer's memory is filled once, when it is reserved: the state the protocol of
+/// the kernel that reserves it starts from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fill {
+    /// Every byte zero (a barrier's flags, a sequence counter).
+    Zero,
+    /// Every 16-bit word this pattern (`0x8000`: every BF16 element `-0.0`, a Lamport buffer's
+    /// empty slots).
+    Bits16(u16),
+    /// Every 32-bit word this pattern (`0x8000_0000`: every FP32 element `-0.0`).
+    Bits32(u32),
+}
+
+impl Fill {
+    /// The fill's code at the module boundary: the word width in bits (0 for zeros) and the
+    /// pattern.
+    pub const fn code(self) -> (u32, u32) {
+        match self {
+            Self::Zero => (0, 0),
+            Self::Bits16(bits) => (16, bits as u32),
+            Self::Bits32(bits) => (32, bits),
+        }
+    }
+
+    /// The fill of the code `code` ([`Self::code`]), `None` for a code no fill has.
+    pub const fn of((width, bits): (u32, u32)) -> Option<Self> {
+        match width {
+            0 if bits == 0 => Some(Self::Zero),
+            16 if bits <= u16::MAX as u32 => Some(Self::Bits16(bits as u16)),
+            32 => Some(Self::Bits32(bits)),
+            _ => None,
+        }
+    }
+}
+
+/// A symmetric buffer of the ranks of an axis: a buffer of the same bytes on every rank of the
+/// axis, bound to one NVSwitch multicast object, which the kernels that meet the axis's ranks
+/// through memory (a Lamport all-reduce, a `multimem` reduction) read and write ([`launch`]).
 ///
-/// The base creates it with the communicator and decides there, once, whether the axis has
-/// one; it keeps it for the communicator's life and lends it to every step. It is the kernels'
-/// alone: the base's own collectives keep memory of their own, so a kernel owns how it divides
-/// this memory and the protocol of its barriers, and a model generation that changes the kernel
-/// changes no collective of the base.
+/// The base owns it: it makes the buffer for every rank at the first reservation of its name
+/// ([`symmetric`]), fills it once as that reservation states, keeps it for the life of the
+/// axis's communicator and lends the same buffer to every later reservation and every step. The
+/// base's own collectives keep memory of their own, so a kernel owns its buffers' protocol and
+/// how it lays them out; a kernel reserves a buffer of its own for each protocol rather than
+/// dividing another's.
 #[derive(Debug)]
-pub struct Multicast {
+pub struct Symmetric {
     /// `[bytes]` U8: this rank's own memory bound to the object, which loads and stores of the
-    /// rank alone reach.
+    /// rank alone reach. `bytes` is the reservation's bytes rounded up to the multicast
+    /// granularity (2 MiB on current devices).
     pub unicast: Tensor,
     /// `[bytes]` U8: the object's multicast address range on this rank. A `multimem` store or
     /// reduction through it reaches the same offset of every rank's unicast memory, a
@@ -163,46 +200,67 @@ pub struct Multicast {
     /// rank that reduces it (a two-shot reduce-scatter, a Lamport slot) with no `multimem`
     /// barrier. What a store to a peer's memory orders is the kernel's protocol.
     pub peers: Tensor,
-    /// `[bytes]` U8 of this rank alone, zeroed when the communicator was created and never by
-    /// the base again: the counters a kernel's barriers keep across its launches.
+    /// `[local_bytes]` U8 of this rank alone, zeroed when the buffer was made and never by the
+    /// base again: the counters a kernel's barriers keep across its launches.
     pub local: Tensor,
     /// This rank's index among the axis's ranks.
-    pub rank: usize,
+    pub rank: u64,
     /// The ranks of the axis.
-    pub ranks: usize,
+    pub ranks: u64,
 }
 
-/// The multicast memory of `axis`'s ranks, or `None` when the axis's communicator has none (a
-/// device without NVSwitch multicast, ranks on several hosts, an axis of one rank). The answer
-/// is the communicator's, fixed when it was created, and every forward of a model, profiled or
-/// launched, reads the same one.
+/// The symmetric buffer `name` of `axis`'s ranks: `bytes` of every rank's memory bound to one
+/// multicast object and filled with `fill`, and `local_bytes` of the rank's own memory, zeroed.
+///
+/// The first reservation of `name` on the axis makes the buffer, on every rank at once; every
+/// later one, by any rank, returns the same buffer, which lives as long as the axis's
+/// communicator. Every reservation of a name states the same `bytes`, `local_bytes` and `fill`;
+/// one that states another is refused, naming both. Every rank of the axis reserves the same
+/// buffers, in the order its collectives are issued, under every context: under the meta context
+/// of a profile run the reservation makes the buffer too and lends meta tensors, so a start's
+/// profile run makes every buffer its forwards reserve before any of them is captured, and a
+/// forward being captured only finds them. A kernel names its buffers so that no other package's
+/// collide (its package's name first).
+///
+/// `None` when the axis's communicator has no symmetric buffers: a device without NVSwitch
+/// multicast, ranks on several hosts, an axis of one rank. The answer is the communicator's,
+/// fixed when it was created, and every forward of a model, profiled or launched, reads the
+/// same one.
 ///
 /// # Errors
 ///
-/// The base's refusal of the lending.
-pub fn multicast(axis: Axis) -> Result<Option<Multicast>> {
-    let Some((handles, rank, ranks)) = base::multicast(axis)? else {
+/// A reservation of `name` that states another buffer than the one its name made, a first
+/// reservation under a capture, a reservation of no bytes, or a buffer the driver cannot make.
+pub fn symmetric(
+    axis: Axis,
+    name: &str,
+    bytes: usize,
+    local_bytes: usize,
+    fill: Fill,
+) -> Result<Option<Symmetric>> {
+    let Some((handles, rank, ranks)) = base::symmetric(axis, name, bytes, local_bytes, fill)?
+    else {
         return Ok(None);
     };
     let [unicast, multicast, peers, local] = handles.try_into().map_err(|handles: Vec<u32>| {
         crate::Error::new(format!(
-            "an axis's multicast memory is four tensors, and the base lent {}",
+            "a symmetric buffer is four tensors, and the base lent {}",
             handles.len()
         ))
     })?;
 
-    Ok(Some(Multicast {
+    Ok(Some(Symmetric {
         unicast: Tensor::from_handle(unicast),
         multicast: Tensor::from_handle(multicast),
         peers: Tensor::from_handle(peers),
         local: Tensor::from_handle(local),
-        rank: rank as usize,
-        ranks: ranks as usize,
+        rank,
+        ranks,
     }))
 }
 
 /// Launches `module` over `grid` as a collective of the ranks of `axis`: a kernel that meets
-/// the other ranks on the device, through the axis's [`Multicast`] memory, and waits there for
+/// the other ranks on the device, through the axis's [`Symmetric`] buffers, and waits there for
 /// their launch of it. Every rank launches it in the same order as the axis's other
 /// collectives, and the base issues it as it issues them: where it lets each collective of the
 /// axis meet the other ranks, and not at all where it issues none (a profile run records it, a

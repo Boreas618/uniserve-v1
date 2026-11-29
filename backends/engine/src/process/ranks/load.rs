@@ -615,7 +615,9 @@ pub(crate) fn load_ranks(
 /// its peer ranks to avoid duplicating identical meta-profile work across every GPU.
 #[derive(Clone)]
 struct SharedProfile {
-    multicast: bool,
+    /// Whether the lead's group has symmetric buffers: a peer adopts a profile whose forwards
+    /// chose their collectives' kernels as its own would.
+    symmetric: bool,
     profiles: Profiles,
     keys: Keys,
     peaks: Peaks,
@@ -943,17 +945,17 @@ fn load_rank(
         None => None,
     };
 
-    let has_multicast = group
+    let has_symmetric = group
         .as_ref()
-        .is_some_and(|g| g.communicator().multicast().is_some());
+        .is_some_and(|g| g.communicator().symmetric().is_some());
     let images = model_runner.image_rows(meta.as_ref());
 
     // When a peer rank already ran the identical profile pass for this symmetric TP group with the
-    // same multicast capability, adopt its result directly instead of duplicating the pass.
+    // same symmetric buffer capability, adopt its result directly instead of duplicating the pass.
     let adopted = match &profile_role {
         ProfileRole::Follower(share) => {
             let shared = share.wait()?;
-            (shared.multicast == has_multicast).then_some(shared)
+            (shared.symmetric == has_symmetric).then_some(shared)
         }
         ProfileRole::Lead(_) | ProfileRole::Solo => None,
     };
@@ -995,7 +997,7 @@ fn load_rank(
         let profiles = Profiles::default();
         if let Some(guard) = lead_guard {
             guard.complete(SharedProfile {
-                multicast: has_multicast,
+                symmetric: has_symmetric,
                 profiles: profiles.clone(),
                 keys: keys.clone(),
                 peaks,
@@ -1088,7 +1090,7 @@ fn load_rank(
         }
         if let Some(guard) = lead_guard {
             guard.complete(SharedProfile {
-                multicast: has_multicast,
+                symmetric: has_symmetric,
                 profiles: profiles.clone(),
                 keys: keys.clone(),
                 peaks,
@@ -1791,7 +1793,7 @@ fn communicator_over(
         rank = member,
         size,
         all_local,
-        multicast = communicator.multicast().is_some(),
+        symmetric = communicator.symmetric().is_some(),
         primary_ctx_ms = timing.primary_ctx_ms,
         nccl_init_ms = timing.nccl_init_ms,
         multicast_ms = timing.multicast_ms,

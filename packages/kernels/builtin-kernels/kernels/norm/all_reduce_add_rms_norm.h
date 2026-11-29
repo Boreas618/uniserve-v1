@@ -24,12 +24,12 @@ struct evoserve_all_reduce_add_rms_norm_call {
   const void *weight;
   /// `[rows, hidden]` BF16: the normalized stream.
   void *out;
-  /// The rank's unicast and multicast addresses of the axis's lent multicast memory.
+  /// The rank's unicast and multicast addresses of the module's symmetric buffer.
   void *unicast;
   void *multicast;
-  /// The rank's own zeroed memory lent beside it.
+  /// The rank's own memory of the buffer, zeroed when it was reserved.
   void *local;
-  /// The bytes of the region and of the rank's own memory.
+  /// The bytes of the buffer's region and of the rank's own memory.
   int64_t region_bytes;
   int64_t local_bytes;
   /// This rank's place among the axis's ranks.

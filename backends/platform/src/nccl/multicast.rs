@@ -1,39 +1,37 @@
-//! Single-process NVSwitch multicast memory windows for [`super::Communicator`].
+//! Symmetric buffers of a single-process communicator over NVSwitch multicast memory.
 //!
-//! Allocates one shared `cuMulticastCreate` object backed by memory of every
-//! GPU of the team, maps every rank's memory into one team range every device
-//! of the team can load from and store to, plus a per-rank zeroed local counter
-//! buffer (`4 KiB`), and lends them to collective kernels via
-//! [`MulticastWindow`]. Kernel packages own their multicast protocols and
-//! barrier layouts inside the lent region.
+//! A communicator whose ranks are devices of this process, each capable of NVSwitch multicast
+//! and a peer of every other, has a [`SymmetricHeap`]: the named buffers the kernels that meet
+//! the ranks through memory reserve (a Lamport all-reduce, a multimem barrier). Each buffer is
+//! one `cuMulticastCreate` object backed by memory of every rank's device, every rank's memory
+//! also mapped side by side into one team range every device of the team loads from and stores
+//! to, and memory of each rank alone beside it ([`SymmetricWindow`]). The first reservation of a
+//! name makes the buffer for every rank at once, fills it once as the reservation states
+//! ([`Fill`]) and keeps it for the communicator's life; every later reservation of the name, by
+//! any rank, returns the same buffer. The heap owns the memory and its lifetime; a kernel owns
+//! the protocol of the buffers it reserves.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::UniqueId;
 use crate::driver::{CuResult, Driver, driver, in_context, reserve_addresses};
-use crate::memory::copy::memset_d8;
+use crate::memory::copy::{memset_d8, memset_d16, memset_d32};
 use crate::sys::cuda as sys;
 use crate::{
     DeviceAllocation, DeviceAttribute, DeviceId, DevicePtr, DeviceRange, Error, Lease, Lender,
     PrimaryContext, Result, Stream, lock, reclaim,
 };
 
-/// Upper bound a rank waits for peers in [`MulticastRank::rendezvous`] before
-/// falling back to standard NCCL collectives.
+/// Upper bound a rank waits for peers in [`rendezvous`] before the communicator goes without a
+/// heap (its collectives then take NCCL's paths).
 const RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The multicast memory a communicator lends collective kernels
-/// ([`MulticastWindow`]): 58 MiB, 2 MiB-aligned to satisfy NVSwitch multicast
-/// granularity (32 MiB shared one-shot/two-shot/flags region, 24 MiB for
-/// `all_reduce_add_rms_norm`'s 3-ring 8 MiB Lamport slots covering up to BS=128,
-/// and 2 MiB for `all_reduce_argmax`'s 3-ring Lamport slots).
-/// Kernels own how they divide it; the base never reads it.
-const LENT_BYTES: usize = 58 * 1024 * 1024;
-/// The rank's own zeroed memory lent beside it: per-kernel barrier counters,
-/// 128-byte cache-line separated.
-const LOCAL_BYTES: usize = 4096;
+/// The size stated to `cuMulticastGetGranularity` when the team's granularity is read: one
+/// granule of current devices. The granularity depends on the team's devices, not on the size.
+const NOMINAL_BYTES: usize = 2 * 1024 * 1024;
 
 /// `CU_MULTICAST_GRANULARITY_MINIMUM`.
 const CU_MULTICAST_GRANULARITY_MINIMUM: u32 = 0;
@@ -92,6 +90,107 @@ impl MulticastApi {
     }
 }
 
+/// How a symmetric buffer's memory is filled once, when the buffer is made: the state a kernel's
+/// protocol starts from (a Lamport buffer's empty slots, a barrier's zeroed flags).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fill {
+    /// Every byte zero.
+    Zero,
+    /// Every 16-bit word this pattern (`0x8000`: BF16 `-0.0` in every element).
+    Bits16(u16),
+    /// Every 32-bit word this pattern (`0x8000_0000`: FP32 `-0.0` in every element).
+    Bits32(u32),
+}
+
+impl fmt::Display for Fill {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Zero => formatter.write_str("zeros"),
+            Self::Bits16(bits) => write!(formatter, "the 16-bit word {bits:#06x}"),
+            Self::Bits32(bits) => write!(formatter, "the 32-bit word {bits:#010x}"),
+        }
+    }
+}
+
+/// What a reservation of a symmetric buffer asks: `bytes` of every rank's memory bound to the
+/// multicast object, filled with `fill`, and `local_bytes` of each rank's memory alone, zeroed.
+///
+/// Every reservation of one name states the same, on every rank: a name is one buffer of one
+/// protocol, so a reservation that states otherwise is refused ([`SymmetricHeap::reserve`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reservation {
+    pub bytes: usize,
+    pub local_bytes: usize,
+    pub fill: Fill,
+}
+
+impl fmt::Display for Reservation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{} bytes filled with {} and {} local bytes",
+            self.bytes, self.fill, self.local_bytes
+        )
+    }
+}
+
+impl Reservation {
+    /// Checks that `asked`, a reservation of the buffer `name` this reservation made, states the
+    /// same buffer.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] naming the buffer and both reservations when they differ.
+    fn admits(&self, name: &str, asked: &Self) -> Result<()> {
+        if self == asked {
+            return Ok(());
+        }
+        Err(Error::invalid(format!(
+            "symmetric buffer `{name}` is reserved as {self}, and a reservation asks {asked}"
+        )))
+    }
+}
+
+/// One symmetric buffer as one rank reaches it: addresses in the rank's device's view of the
+/// process's address space.
+///
+/// A store or a reduction through `multicast` with a `multimem` instruction reaches the same
+/// offset of every rank's memory, and a `multimem` load reduction reads them all. An ordinary
+/// load or store through `peers` reaches one rank's memory: rank `r`'s lies at
+/// `peers + r * bytes`, this rank's own (`unicast`) among them, so a kernel can store a shard
+/// straight into the rank that reduces it. `local` is memory of this rank alone (a kernel's
+/// sequence counters). The heap filled the memory once when it made the buffer and never touches
+/// it again.
+/// Each range comes with its lease, which a tensor lent over it and a graph captured over that
+/// tensor hold; the communicator is destroyed only once none is held.
+#[derive(Clone, Debug)]
+pub struct SymmetricWindow {
+    /// This rank's own memory bound to the object: `peers + rank * bytes`.
+    pub unicast: u64,
+    /// The object's multicast address range on this rank.
+    pub multicast: u64,
+    /// Every rank's memory bound to the object, rank by rank, `ranks * bytes` bytes, which this
+    /// rank's device loads from and stores to directly (over NVLink for a peer's).
+    pub peers: u64,
+    /// This rank's index in the communicator.
+    pub rank: usize,
+    /// The ranks whose memory `peers` holds: the communicator's size.
+    pub ranks: usize,
+    /// The bytes of each rank's memory and of `multicast`: the reservation's bytes rounded up to
+    /// the multicast granularity ([`SymmetricHeap::extent`]), the stride of `peers`.
+    pub bytes: usize,
+    /// This rank's own memory, zeroed when the buffer was made; 0 when the reservation asked none.
+    pub local: u64,
+    /// The bytes of `local`.
+    pub local_bytes: usize,
+    /// The lease of `multicast`'s `bytes`.
+    pub multicast_lease: Lease,
+    /// The lease of `peers`' `ranks * bytes`, `unicast`'s among them.
+    pub peers_lease: Lease,
+    /// The lease of `local`'s `local_bytes` (empty when `local_bytes == 0`).
+    pub local_lease: Lease,
+}
+
 /// One rank's memory of a [`MulticastBuffer`] and its mappings.
 struct DeviceSlice {
     context: PrimaryContext,
@@ -122,17 +221,19 @@ struct MulticastBuffer {
 }
 
 impl MulticastBuffer {
-    fn create(
+    /// The granularity every extent of a team's buffers is a multiple of: the multicast
+    /// object's minimum granularity and every device's physical allocation granularity, so
+    /// `cuMulticastCreate`, `cuMemCreate` and `cuMulticastBindMem` all accept the same extent.
+    fn granularity(
         api: &'static MulticastApi,
         driver: &'static Driver,
         devices: &[DeviceId],
-        requested_bytes: usize,
-    ) -> Result<Self> {
-        let mut prop = CuMulticastObjectProp {
+    ) -> Result<usize> {
+        let prop = CuMulticastObjectProp {
             num_devices: u32::try_from(devices.len())
                 .map_err(|_| Error::invalid("multicast team exceeds u32 device count"))?,
             _pad: 0,
-            size: requested_bytes,
+            size: NOMINAL_BYTES,
             handle_types: 0,
             flags: 0,
         };
@@ -146,15 +247,10 @@ impl MulticastBuffer {
             return Err(Error::invalid("zero multicast granularity"));
         }
 
-        // Round size to a multiple of both multicast and per-device physical allocation
-        // granularities so `cuMulticastCreate`, `cuMemCreate`, and `cuMulticastBindMem`
-        // all accept the exact same byte extent.
         let mut gran = mc_gran;
-        let mut dev_handles = Vec::with_capacity(devices.len());
         for &device in devices {
-            let handle = device.handle()?;
-            dev_handles.push(handle);
-            let alloc_prop = sys::CUmemAllocationProp::device(handle, sys::CU_MEM_HANDLE_TYPE_NONE);
+            let alloc_prop =
+                sys::CUmemAllocationProp::device(device.handle()?, sys::CU_MEM_HANDLE_TYPE_NONE);
             let mut phys_gran = 0usize;
             driver.check(
                 // SAFETY: driver reads `alloc_prop` and writes allocation granularity.
@@ -171,10 +267,37 @@ impl MulticastBuffer {
                 gran = lcm(gran, phys_gran);
             }
         }
-        let bytes = requested_bytes
-            .checked_next_multiple_of(gran)
-            .ok_or_else(|| Error::invalid("multicast buffer size overflow"))?;
-        prop.size = bytes;
+        Ok(gran)
+    }
+
+    /// A multicast object of `bytes` (a multiple of `gran`, [`Self::granularity`]) over
+    /// `devices`, every rank's memory mapped into the team range and filled with `fill`; the
+    /// fill completed on every device when this returns.
+    fn create(
+        api: &'static MulticastApi,
+        driver: &'static Driver,
+        devices: &[DeviceId],
+        gran: usize,
+        bytes: usize,
+        fill: Fill,
+    ) -> Result<Self> {
+        if bytes == 0 || !bytes.is_multiple_of(gran) {
+            return Err(Error::invalid(format!(
+                "a multicast object of {bytes} bytes is no whole number of {gran}-byte granules"
+            )));
+        }
+        let prop = CuMulticastObjectProp {
+            num_devices: u32::try_from(devices.len())
+                .map_err(|_| Error::invalid("multicast team exceeds u32 device count"))?,
+            _pad: 0,
+            size: bytes,
+            handle_types: 0,
+            flags: 0,
+        };
+        let dev_handles = devices
+            .iter()
+            .map(|device| device.handle())
+            .collect::<Result<Vec<_>>>()?;
 
         let mut mc_handle = 0u64;
         driver.check(
@@ -201,7 +324,7 @@ impl MulticastBuffer {
         }
 
         // Create per-device physical allocations in parallel across all devices, bind them onto
-        // the shared multicast object, and map + zero each device's unicast/multicast views in
+        // the shared multicast object, and map + fill each device's unicast/multicast views in
         // parallel so setup latency scales as 1 GPU instead of N GPUs serially.
         let created: Vec<Result<(PrimaryContext, i32, u64)>> = std::thread::scope(|scope| {
             let handles: Vec<_> = devices
@@ -218,9 +341,7 @@ impl MulticastBuffer {
                         let mut phys_handle = 0u64;
                         driver.check(
                             // SAFETY: driver creates a `bytes`-sized physical allocation on `device`.
-                            unsafe {
-                                (driver.mem_create)(&mut phys_handle, bytes, &alloc_prop, 0)
-                            },
+                            unsafe { (driver.mem_create)(&mut phys_handle, bytes, &alloc_prop, 0) },
                             "cuMemCreate",
                         )?;
                         Ok((context, dev_handle, phys_handle))
@@ -300,7 +421,7 @@ impl MulticastBuffer {
         })?;
 
         // Every device of the team may load from and store to every rank's memory; the
-        // team passed the peer-access check in `MulticastGroup::try_new`.
+        // team passed the peer-access check in `Team::try_new`.
         let team_access: Vec<sys::CUmemAccessDesc> = dev_handles
             .iter()
             .map(|&handle| {
@@ -346,9 +467,23 @@ impl MulticastBuffer {
                         }
                         slice.mc_addr = mc_addr;
 
+                        // The fill is the buffer's first state: complete on the device before
+                        // the buffer is handed to any kernel, which the synchronization orders.
                         let stream = Stream::new(device)?;
-                        // SAFETY: `uc_addr` is mapped read-write for `bytes` bytes on `device`.
-                        unsafe { memset_d8(uc_addr, 0, bytes, &stream)? };
+                        // SAFETY: `uc_addr` is mapped read-write for `bytes` bytes on `device`,
+                        // and `bytes`, a whole number of granules, holds whole words of either
+                        // width.
+                        unsafe {
+                            match fill {
+                                Fill::Zero => memset_d8(uc_addr, 0, bytes, &stream)?,
+                                Fill::Bits16(bits) => {
+                                    memset_d16(uc_addr, bits, bytes / 2, &stream)?
+                                }
+                                Fill::Bits32(bits) => {
+                                    memset_d32(uc_addr, bits, bytes / 4, &stream)?
+                                }
+                            }
+                        }
                         stream.synchronize()?;
                         Ok(())
                     })
@@ -459,13 +594,35 @@ impl Drop for MulticastBuffer {
     }
 }
 
-/// Shared NVSwitch multicast backing region for one local communicator: one
-/// `cuMulticastCreate` object lent to collective kernels via [`MulticastWindow`].
-struct MulticastGroup {
+/// A made symmetric buffer: the reservation that made it, its multicast object and each rank's
+/// own memory, by rank.
+struct Made {
+    reservation: Reservation,
     region: MulticastBuffer,
+    /// Each rank's zeroed local memory, `None` where the reservation asked none.
+    locals: Vec<Option<DeviceAllocation>>,
 }
 
-impl MulticastGroup {
+/// The devices of one single-process communicator that NVSwitch multicast joins, and the
+/// symmetric buffers made over them, by name. Every rank's [`SymmetricHeap`] holds it; the last
+/// one's drop releases every buffer.
+struct Team {
+    api: &'static MulticastApi,
+    /// The communicator's devices, by rank.
+    devices: Vec<DeviceId>,
+    /// What every buffer's extent is a multiple of ([`MulticastBuffer::granularity`]).
+    granularity: usize,
+    /// The buffers made so far. A reservation that makes one holds the lock until the buffer is
+    /// filled on every device, so a rank that reserves the same name meanwhile waits and then
+    /// finds it made.
+    buffers: Mutex<BTreeMap<String, Made>>,
+}
+
+impl Team {
+    /// The team of `devices`, or `None` when they cannot share multicast memory: fewer than two,
+    /// a device twice, a device without NVSwitch multicast or peer access to every other, a
+    /// driver without the multicast entry points, or a multicast object of one granule that
+    /// cannot be made over them.
     fn try_new(devices: &[DeviceId]) -> Option<Arc<Self>> {
         if devices.len() < 2 {
             return None;
@@ -488,119 +645,175 @@ impl MulticastGroup {
 
         let api = MulticastApi::get()?;
         let driver = driver().ok()?;
-        let region = MulticastBuffer::create(api, driver, devices, LENT_BYTES).ok()?;
-        Some(Arc::new(Self { region }))
-    }
-}
+        let granularity = MulticastBuffer::granularity(api, driver, devices).ok()?;
 
-/// Per-rank state for an NVSwitch multicast communicator window.
-pub(super) struct MulticastRank {
-    group: Arc<MulticastGroup>,
-    rank: usize,
-    /// The rank's own zeroed memory lent beside the multicast window.
-    local: DeviceAllocation,
-    /// What the window's ranges are leased from ([`MulticastRank::window`]): the communicator's
-    /// destruction waits for and refuses while a lease of them is held.
-    pub(super) lender: Lender,
-}
+        // The attributes say the devices could; one granule made and released says the fabric
+        // does, so every buffer the heap makes later is made the same way (a host whose fabric
+        // manager refuses multicast objects has no heap, and its collectives take NCCL's paths).
+        let probe =
+            MulticastBuffer::create(api, driver, devices, granularity, granularity, Fill::Zero)
+                .ok()?;
+        drop(probe);
 
-/// The multicast memory a communicator lends the kernels that meet its ranks through it: one
-/// multicast object of the communicator's devices, this rank's mappings of it, and memory of
-/// this rank alone, zeroed when the communicator was created.
-///
-/// A store or a reduction through `multicast` with a `multimem` instruction reaches the same
-/// offset of every rank's `unicast` memory, and a `multimem` load reduction reads them all. An
-/// ordinary load or store through `peers` reaches one rank's memory: rank `r`'s lies at
-/// `peers + r * bytes`, this rank's own (`unicast`) among them, so a kernel can store a shard
-/// straight into the rank that reduces it. The memory lives as long as the communicator and the
-/// base never reads or resets it: the kernels own how they divide it and the protocol of their
-/// barriers.
-///
-/// Each range comes with its lease, which a tensor lent over it and a graph captured over that
-/// tensor hold; the communicator is destroyed only once none is held.
-#[derive(Clone, Debug)]
-pub struct MulticastWindow {
-    /// This rank's own memory bound to the object: `peers + rank * bytes`.
-    pub unicast: u64,
-    /// The object's multicast address range on this rank.
-    pub multicast: u64,
-    /// Every rank's memory bound to the object, rank by rank, `ranks * bytes` bytes, which this
-    /// rank's device loads from and stores to directly (over NVLink for a peer's).
-    pub peers: u64,
-    /// The ranks whose memory `peers` holds: the communicator's size.
-    pub ranks: usize,
-    /// The bytes of each rank's memory, and of `multicast`.
-    pub bytes: usize,
-    /// The rank's own zeroed memory.
-    pub local: u64,
-    /// The bytes of `local`.
-    pub local_bytes: usize,
-    /// The lease of `multicast`'s `bytes`.
-    pub multicast_lease: Lease,
-    /// The lease of `peers`' `ranks * bytes`, `unicast`'s among them.
-    pub peers_lease: Lease,
-    /// The lease of `local`'s `local_bytes`.
-    pub local_lease: Lease,
-}
-
-// SAFETY: every field is `Send`; `Communicator` enforces single-thread use.
-unsafe impl Send for MulticastRank {}
-
-impl MulticastRank {
-    /// Two-phase in-process rendezvous keyed by the communicator's `UniqueId`.
-    ///
-    /// Guarantees all-or-nothing consensus across all `size` local threads:
-    /// either every rank receives `Some(Self)` backed by the same
-    /// [`MulticastGroup`], or every rank receives `None` and falls back to NCCL.
-    /// Waits are bounded by [`RENDEZVOUS_TIMEOUT`] so a hung or crashed peer
-    /// never wedges the process.
-    pub(super) fn rendezvous(
-        device: DeviceId,
-        size: i32,
-        rank: i32,
-        id: &UniqueId,
-    ) -> Option<Self> {
-        let size = usize::try_from(size).ok()?;
-        let rank = usize::try_from(rank).ok()?;
-        if size < 2 || rank >= size {
-            return None;
-        }
-
-        rendezvous_consensus(
-            id.0,
-            device,
-            size,
-            rank,
-            RENDEZVOUS_TIMEOUT,
-            MulticastGroup::try_new,
-            |group| Self::build(device, rank, group).ok(),
-        )
+        Some(Arc::new(Self {
+            api,
+            devices: devices.to_vec(),
+            granularity,
+            buffers: Mutex::new(BTreeMap::new()),
+        }))
     }
 
-    fn build(device: DeviceId, rank: usize, group: Arc<MulticastGroup>) -> Result<Self> {
-        let local = DeviceAllocation::linear(device, LOCAL_BYTES)?;
-        let stream = Stream::new(device)?;
-        // SAFETY: the allocation belongs exclusively to this rank and is not yet in use.
-        unsafe {
-            memset_d8(local.address(), 0, LOCAL_BYTES, &stream)?;
+    /// The extent a buffer of `bytes` takes on every rank: `bytes` rounded up to whole granules.
+    fn extent(&self, bytes: usize) -> Result<usize> {
+        if bytes == 0 {
+            return Err(Error::invalid("a symmetric buffer of no bytes"));
         }
-        stream.synchronize()?;
+        bytes
+            .checked_next_multiple_of(self.granularity)
+            .ok_or_else(|| Error::invalid(format!("a symmetric buffer of {bytes} bytes overflows")))
+    }
 
-        Ok(Self {
-            group,
-            rank,
-            local,
-            lender: Lender::new(),
+    /// Makes the buffer `reservation` asks on every device of the team, filled and zeroed.
+    fn make(&self, reservation: Reservation) -> Result<Made> {
+        let driver = driver()?;
+        let bytes = self.extent(reservation.bytes)?;
+        let region = MulticastBuffer::create(
+            self.api,
+            driver,
+            &self.devices,
+            self.granularity,
+            bytes,
+            reservation.fill,
+        )?;
+
+        let mut locals = Vec::with_capacity(self.devices.len());
+        for &device in &self.devices {
+            if reservation.local_bytes == 0 {
+                locals.push(None);
+                continue;
+            }
+            let local = DeviceAllocation::linear(device, reservation.local_bytes)?;
+            let stream = Stream::new(device)?;
+            // SAFETY: the allocation belongs to this buffer alone and no kernel addresses it yet.
+            unsafe { memset_d8(local.address(), 0, reservation.local_bytes, &stream)? };
+            stream.synchronize()?;
+            locals.push(Some(local));
+        }
+
+        Ok(Made {
+            reservation,
+            region,
+            locals,
         })
     }
+}
 
-    /// The multicast memory this rank lends ([`MulticastWindow`]).
-    pub(super) fn window(&self) -> MulticastWindow {
-        let region = &self.group.region;
+/// The symmetric buffers of a communicator's ranks, as one rank reaches them: the heap every rank
+/// of a single-process NVSwitch multicast communicator shares ([`super::Communicator::symmetric`]).
+///
+/// A buffer is reserved by name. The first reservation of a name, by whichever rank comes
+/// first, makes it for every rank (one multicast object of the reservation's extent, each rank's
+/// memory bound to it and filled, each rank's local memory zeroed) and every later reservation of
+/// the name returns the same buffer, as long as the communicator lives. Making a buffer
+/// allocates, maps and fills device memory of every rank and waits for the fill: it is host work
+/// no CUDA graph can record, so the engine reserves every buffer in its profile run, before any
+/// capture, and a capture only finds buffers ([`Self::reserved`]).
+#[derive(Clone)]
+pub struct SymmetricHeap {
+    team: Arc<Team>,
+    rank: usize,
+    /// What every window's ranges are leased from: the communicator's destruction waits for and
+    /// refuses while a lease of any symmetric buffer is held.
+    lender: Arc<Lender>,
+}
+
+impl fmt::Debug for SymmetricHeap {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SymmetricHeap")
+            .field("rank", &self.rank)
+            .field("ranks", &self.team.devices.len())
+            .field("granularity", &self.team.granularity)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SymmetricHeap {
+    /// This rank's index in the communicator.
+    pub fn rank(&self) -> usize {
+        self.rank
+    }
+
+    /// The communicator's ranks.
+    pub fn ranks(&self) -> usize {
+        self.team.devices.len()
+    }
+
+    /// The bytes of each rank's memory a reservation of `bytes` takes: `bytes` rounded up to the
+    /// multicast granularity of the team's devices (2 MiB on current devices).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] for no bytes, or an extent that overflows.
+    pub fn extent(&self, bytes: usize) -> Result<usize> {
+        self.team.extent(bytes)
+    }
+
+    /// The buffer `name` as this rank reaches it, made by this reservation when no earlier one
+    /// of the name made it (on every rank, filled and zeroed before this returns).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `name` was reserved with another [`Reservation`] (the
+    /// message names the buffer and both), or `reservation` asks no bytes; the driver's error
+    /// when the buffer cannot be made, in which case no part of it stays.
+    pub fn reserve(&self, name: &str, reservation: Reservation) -> Result<SymmetricWindow> {
+        let mut buffers = lock(&self.team.buffers);
+        if let Some(made) = buffers.get(name) {
+            made.reservation.admits(name, &reservation)?;
+            return Ok(self.window(made));
+        }
+
+        let made = self.team.make(reservation)?;
+        let window = self.window(&made);
+        buffers.insert(name.to_owned(), made);
+        Ok(window)
+    }
+
+    /// Refuses while any lease lent from this rank's symmetric buffers is still held.
+    pub(super) fn require_idle(&self) -> Result<()> {
+        self.lender
+            .require_idle("a communicator's symmetric buffers")
+    }
+
+    /// The buffer `name` as this rank reaches it when a reservation made it, `None` otherwise:
+    /// what a reservation finds without making anything.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `name` was reserved with another [`Reservation`].
+    pub fn reserved(
+        &self,
+        name: &str,
+        reservation: Reservation,
+    ) -> Result<Option<SymmetricWindow>> {
+        let buffers = lock(&self.team.buffers);
+        let Some(made) = buffers.get(name) else {
+            return Ok(None);
+        };
+        made.reservation.admits(name, &reservation)?;
+        Ok(Some(self.window(made)))
+    }
+
+    fn window(&self, made: &Made) -> SymmetricWindow {
+        let region = &made.region;
         let slice = &region.slices[self.rank];
         let ranks = region.slices.len();
+        let local = made.locals[self.rank].as_ref();
+        let local_addr = local.map_or(0, DeviceAllocation::address);
+        let local_bytes = made.reservation.local_bytes;
         let lease = |address: u64, bytes: usize| {
-            // SAFETY: the ranges are the group's mappings and this rank's allocation, which live
+            // SAFETY: the ranges are the buffer's mappings and this rank's allocation, which live
             // as long as the communicator; its destruction asks the lender first
             // (`Communicator::destroy`).
             unsafe {
@@ -608,21 +821,61 @@ impl MulticastRank {
                     .lease(DeviceRange::new(DevicePtr::from_address(address), bytes))
             }
         };
-        MulticastWindow {
+        let local_lease = if local_bytes == 0 {
+            Lease::empty()
+        } else {
+            lease(local_addr, local_bytes)
+        };
+        SymmetricWindow {
             unicast: slice.uc_addr,
             multicast: slice.mc_addr,
             peers: region.team,
+            rank: self.rank,
             ranks,
-            // The mapped extent, `LENT_BYTES` rounded up to the allocation granularity: the
-            // stride of `peers`.
             bytes: region.bytes,
-            local: self.local.address(),
-            local_bytes: LOCAL_BYTES,
+            local: local_addr,
+            local_bytes,
             multicast_lease: lease(slice.mc_addr, region.bytes),
             peers_lease: lease(region.team, ranks * region.bytes),
-            local_lease: lease(self.local.address(), LOCAL_BYTES),
+            local_lease,
         }
     }
+}
+
+/// This rank's heap of a single-process communicator: a two-phase in-process rendezvous keyed by
+/// the communicator's `UniqueId`.
+///
+/// Guarantees all-or-nothing consensus across all `size` local threads: either every rank
+/// receives a heap over the same team, or every rank receives `None` and the communicator goes
+/// without one. Waits are bounded by [`RENDEZVOUS_TIMEOUT`] so a hung or crashed peer never
+/// wedges the process.
+pub(super) fn rendezvous(
+    device: DeviceId,
+    size: i32,
+    rank: i32,
+    id: &UniqueId,
+) -> Option<SymmetricHeap> {
+    let size = usize::try_from(size).ok()?;
+    let rank = usize::try_from(rank).ok()?;
+    if size < 2 || rank >= size {
+        return None;
+    }
+
+    rendezvous_consensus(
+        id.0,
+        device,
+        size,
+        rank,
+        RENDEZVOUS_TIMEOUT,
+        Team::try_new,
+        |team| {
+            Some(SymmetricHeap {
+                team,
+                rank,
+                lender: Arc::new(Lender::new()),
+            })
+        },
+    )
 }
 
 struct RendezvousState {
