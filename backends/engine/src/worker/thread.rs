@@ -375,10 +375,16 @@ impl Thread {
             self.launch(sequence);
         }
 
-        // The device work this turn issues belongs to the job's number, in the memory trace.
-        let _traced = sequence
-            .map(|sequence| platform::trace::batch(self.sequences.trace_rank(self.rank), sequence));
-        let turn = self.perform(job, queued);
+        let is_batch = matches!(job, Job::Execute { .. } | Job::Resume { .. });
+        let turn = {
+            // The device work this turn issues belongs to the job's number, in the memory trace.
+            // Drop the scope as soon as `perform` finishes so `end`, `end_failed`, and
+            // between-batches counter reads run outside any batch scope.
+            let _traced = sequence.map(|sequence| {
+                platform::trace::batch(self.sequences.trace_rank(self.rank), sequence)
+            });
+            self.perform(job, queued)
+        };
         if turn.is_err() {
             // A failure may be the first symptom of a sticky error.
             self.check_sticky();
@@ -386,10 +392,18 @@ impl Thread {
 
         match (turn, sequence) {
             (Ok(ControlFlow::Continue(job)), _) => Ok(ControlFlow::Continue(job)),
-            (Ok(ControlFlow::Break(ended)), None) => Ok(ControlFlow::Break(ended.value)),
-            (Ok(ControlFlow::Break(Ended { value, end })), Some(sequence)) => match end {
+            (Ok(ControlFlow::Break(mut ended)), None) => {
+                if is_batch {
+                    self.collect_counts(&mut ended.value.0);
+                }
+                Ok(ControlFlow::Break(ended.value))
+            }
+            (Ok(ControlFlow::Break(Ended { mut value, end })), Some(sequence)) => match end {
                 Some(end) => {
                     self.end(end);
+                    if is_batch {
+                        self.collect_counts(&mut value.0);
+                    }
                     Ok(ControlFlow::Break(value))
                 }
                 None => {
@@ -597,13 +611,23 @@ impl Thread {
             self.carry_moves(index, (sequence, batch.copy_budget));
         }
         let writing = service::span::now();
-        self.write_tables()?;
+        let wrote_tables = self.write_tables()?;
         service::span::interval(
             service::span::Stage::Tables,
             step,
             writing,
             service::span::now(),
         );
+        if wrote_tables && forwards(&batch) && self.runners.len() > 1 {
+            // Sibling runners received table writes on their own streams inside this batch's
+            // scope and will not run a forward for it; observe their streams before the batch can
+            // end.
+            for (other, runner) in self.runners.iter().enumerate() {
+                if other != index {
+                    runner.graphs().wait()?;
+                }
+            }
+        }
         let mut copies = if sequence.is_some() && !is_alone {
             self.start_copies(index, batch.copy_budget)
         } else {
@@ -649,7 +673,18 @@ impl Thread {
             }
         }
 
-        let output = self.runners[index].execute(&batch, &self.tables);
+        let mut output = self.runners[index].execute(&batch, &self.tables);
+        if wrote_tables && !forwards(&batch) {
+            // A batch that runs no forward on any runner's stream (for example, a rowless copy or
+            // release batch, or a host/media batch) still issued table writes and unit resets on
+            // the runners' streams; observe them before the batch ends.
+            output = output.and_then(|out| {
+                for runner in &self.runners {
+                    runner.graphs().wait()?;
+                }
+                Ok(out)
+            });
+        }
         let result = self.ended(
             &batch,
             sequence.unwrap_or(self.launched),
@@ -733,35 +768,6 @@ impl Thread {
                 .saturating_add(output.timing.host_us);
             output.forward_stats =
                 profiling::forward_stats(device, &mut self.blocking, ran, step_us);
-            // The operator launches and the expert tokens go with a result about once a second:
-            // expanding the steps' forwards through their launch tables costs a map entry per
-            // launch of a table, and the experts' counters are read from the device behind the
-            // stream.
-            if self.counts_stated.elapsed() >= COUNT_PERIOD {
-                self.counts_stated = std::time::Instant::now();
-                let mut counted = proto::report::ForwardStats::default();
-                for runner in &self.runners {
-                    for (launch, count) in runner.graphs().take_kernels() {
-                        *counted.kernel_launches.entry(launch).or_default() += count;
-                    }
-                    // A read the driver refused leaves the counters on the device, whose next
-                    // read states them; the batch's own work is not the read's.
-                    match runner.graphs().take_expert_tokens() {
-                        Ok(tokens) => counted.add_expert_tokens(&tokens),
-                        Err(error) => tracing::warn!(
-                            device = ?self.device,
-                            %error,
-                            "the expert load could not be read"
-                        ),
-                    }
-                }
-                if !counted.is_empty() {
-                    output
-                        .forward_stats
-                        .get_or_insert_with(Default::default)
-                        .merge(&counted);
-                }
-            }
         }
         self.counters.steps.fetch_add(1, Ordering::Relaxed);
 
@@ -781,6 +787,41 @@ impl Thread {
             value: (output, finished),
             end: Some(end),
         })
+    }
+
+    /// Collects the runners' operator launch counts and expert-load counter reads every
+    /// [`COUNT_PERIOD`], merging them into `output`.
+    ///
+    /// Called between batches (after the batch's trace scope has dropped and its end has been
+    /// reported): [`Graphs::take_expert_tokens`] issues an asynchronous cross-batch device-to-host
+    /// read that is polled on a later period rather than awaited by the finished batch.
+    fn collect_counts(&mut self, output: &mut BatchOutput) {
+        if self.device.is_none() || self.counts_stated.elapsed() < COUNT_PERIOD {
+            return;
+        }
+        self.counts_stated = Instant::now();
+        let mut counted = proto::report::ForwardStats::default();
+        for runner in &self.runners {
+            for (launch, count) in runner.graphs().take_kernels() {
+                *counted.kernel_launches.entry(launch).or_default() += count;
+            }
+            // A read the driver refused leaves the counters on the device, whose next read states
+            // them; the batch's own work is not the read's.
+            match runner.graphs().take_expert_tokens() {
+                Ok(tokens) => counted.add_expert_tokens(&tokens),
+                Err(error) => tracing::warn!(
+                    device = ?self.device,
+                    %error,
+                    "the expert load could not be read"
+                ),
+            }
+        }
+        if !counted.is_empty() {
+            output
+                .forward_stats
+                .get_or_insert_with(Default::default)
+                .merge(&counted);
+        }
     }
 
     /// The `Finish` of each of `copies`, which started with the batch numbered `sequence` that
@@ -868,17 +909,17 @@ impl Thread {
     /// # Errors
     ///
     /// What a runner's table write fails with.
-    fn write_tables(&mut self) -> Result<()> {
+    fn write_tables(&mut self) -> Result<bool> {
         let changes = self.tables.changes();
         if changes.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
 
         for runner in &mut self.runners {
             runner.write_tables(&changes)?;
         }
         self.tables.written();
-        Ok(())
+        Ok(true)
     }
 
     /// Carries out, with the batch numbered `sequence` that runner `index` runs next, the oldest

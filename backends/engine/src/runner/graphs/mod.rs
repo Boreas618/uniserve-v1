@@ -2264,10 +2264,11 @@ impl Graphs {
             .ok_or(Error::State("these graphs hold no device"))
     }
 
-    /// Waits for the device to pass everything these graphs issued, before graphs are released.
+    /// Waits for the device to pass everything issued on these graphs' stream (forwards, device
+    /// table writes, and counter reads), before graphs or backing memory are released.
     fn settle(&self) -> Result<()> {
         match &self.device {
-            Some(cuda) => Ok(cuda.done.synchronize()?),
+            Some(cuda) => Ok(cuda.stream.synchronize()?),
             None => Ok(()),
         }
     }

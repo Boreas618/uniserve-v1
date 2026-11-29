@@ -1139,4 +1139,74 @@ mod tests {
         assert_eq!(ledger.return_lease(2), Ok(()));
         assert_eq!(ledger.map(va), Ok(()));
     }
+
+    #[test]
+    fn between_batches_copy_after_report_is_allowed_while_batched_copy_before_report_refuses() {
+        let mut ledger = DeviceLedger::new();
+        let s0 = 0x10;
+        let host = Range::Address(0x7000_0000);
+        let dev = Range::Address(0x7100_0000);
+
+        assert_eq!(ledger.grant(1, host), Ok(()));
+        assert_eq!(ledger.grant(2, dev), Ok(()));
+        // An unawaited copy tagged with batch 1 prevents reporting batch 1 completed.
+        assert_eq!(
+            ledger.issue(
+                s0,
+                Some((rank(0), 1)),
+                dev,
+                (false, false),
+                false,
+                Some(2),
+                false
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            ledger.issue(
+                s0,
+                Some((rank(0), 1)),
+                host,
+                (true, true),
+                false,
+                Some(1),
+                false
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            ledger.report(rank(0), 1),
+            Err(Refusal {
+                op: "report",
+                rule: Rule::Completion,
+            })
+        );
+
+        // Once the point behind batch 1 is observed, batch 1 reports cleanly and a subsequent
+        // between-batches (`None`) async copy may remain in flight while batch 2 runs and ends.
+        assert_eq!(ledger.record(s0, 1), Ok(()));
+        assert_eq!(ledger.observe(1), Ok(()));
+        assert_eq!(ledger.return_lease(1), Ok(()));
+        assert_eq!(ledger.return_lease(2), Ok(()));
+        assert_eq!(ledger.report(rank(0), 1), Ok(()));
+
+        assert_eq!(ledger.grant(3, host), Ok(()));
+        assert_eq!(ledger.grant(4, dev), Ok(()));
+        assert_eq!(
+            ledger.issue(s0, None, dev, (false, false), false, Some(4), false),
+            Ok(())
+        );
+        assert_eq!(
+            ledger.issue(s0, None, host, (true, true), false, Some(3), false),
+            Ok(())
+        );
+        // Batch 2 can report completed without waiting for the unbatched background copy.
+        assert_eq!(ledger.report(rank(0), 2), Ok(()));
+
+        // Observing the background copy's point lets its leases return cleanly.
+        assert_eq!(ledger.record(s0, 2), Ok(()));
+        assert_eq!(ledger.observe(2), Ok(()));
+        assert_eq!(ledger.return_lease(3), Ok(()));
+        assert_eq!(ledger.return_lease(4), Ok(()));
+    }
 }
