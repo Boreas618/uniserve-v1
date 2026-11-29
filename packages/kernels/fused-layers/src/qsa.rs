@@ -729,12 +729,18 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
         drop((keys, values));
 
         if encoded {
+            // The step's own slots: the base writes each token at its own position.
+            let unbound = Tensor::unbound();
             call::<KvWrite>(KvWriteArgs {
                 key: &key.narrow(0, 0, tokens)?,
                 value: &value.narrow(0, 0, tokens)?,
                 past: a.kv_past,
                 present: a.kv_present,
                 layer: a.layer,
+                lengths: &unbound,
+                offsets: &unbound,
+                queries: &unbound,
+                slots: &unbound,
             })?;
         }
         drop((key, value));
