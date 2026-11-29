@@ -1387,6 +1387,52 @@ fn changes_a_failed_write_did_not_write_are_written_by_the_next_batch() {
     );
 }
 
+/// A quiescing control operation (such as releasing KV cache segments on sleep or shrink) must
+/// flush pending table-clearing changes to the device tables before settling and running, so no
+/// GPU table entry keeps naming a unit that is about to be unmapped.
+#[test]
+fn a_quiescing_control_operation_flushes_pending_table_clears_before_running() {
+    let log = Log::default();
+    let (mut runners, kernels) = ranks(1, &log);
+    runners[0].writes = Some(0);
+    let (route, workers, _) = group((runners, kernels), Vec::new());
+    attach_and_allocate(&route);
+
+    output_of(&route.submit(reading(1, 2)).unwrap());
+    let detach = Request::Detach {
+        owner: OwnerId(1),
+        after: Vec::new(),
+    };
+    returned_by(&route.stamp(GROUP, vec![detach]).unwrap());
+
+    let control_log = Arc::clone(&log);
+    output_of(
+        &workers[0]
+            .control(
+                "detaching the cache's segments",
+                Box::new(move |_| {
+                    control_log
+                        .lock()
+                        .unwrap()
+                        .push("control: detach_release".to_owned());
+                    Ok(())
+                }),
+            )
+            .unwrap(),
+    );
+
+    let cleared = "rank-0: write [(2, 0, None), (2, 1, None)]";
+    let recorded = entries(&log);
+    let clear_pos = recorded.iter().position(|entry| entry == cleared);
+    let control_pos = recorded
+        .iter()
+        .position(|entry| entry == "control: detach_release");
+    assert!(
+        clear_pos.is_some() && clear_pos < control_pos,
+        "expected pending clearing table writes before quiescing control op; got {recorded:?}"
+    );
+}
+
 #[test]
 fn a_stamped_release_removes_its_entries_and_carries_the_last_batch_launched_before_it() {
     let log = Log::default();
