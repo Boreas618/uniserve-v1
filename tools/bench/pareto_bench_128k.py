@@ -1,0 +1,702 @@
+#!/usr/bin/env python3
+"""DeepInfer-aligned 128K + DSpark Decode Pareto benchmark with server /metrics verification.
+
+Protocol (aligned with deepinfer/examples/sweep/run_sweep.sh decode ce-128k 131072 3 0.75):
+  - Context length: 131,072 tokens (shared cached prefix + 4,096 unique non-cached suffix per request)
+  - Batch sizes: BS = {1, 8, 16, 32, 64, 128}
+  - Speculative decoding: nextn = 3, synthetic acceptance length tau = 3.25 (a = 0.75)
+  - Ground-truth steady-state concurrency measurement (identical on vLLM 0.34.0 & UniServe):
+      1. Pre-populate shared prefix + all BS unique 4,096-token suffixes (max_tokens=1).
+      2. Fire all BS requests simultaneously with enough output_tokens to sustain a >=2s
+         steady-state decode plateau where `running_requests == BS` on the server.
+      3. Sample server `/metrics` at 10 Hz throughout the wave and measure the strict interior
+         of the `running_requests == BS` plateau (trimming first & last sample so zero prefill
+         or drain leaks in):
+           - total_tok_s    = d(generation_tokens_total) / dt
+           - per_gpu_tok_s  = total_tok_s / num_gpus
+           - per_user_tok_s = total_tok_s / BS
+           - decode_avg_sps = d(verify_rows) / BS / dt
+           - step_ms        = 1000.0 / decode_avg_sps
+           - realized_tau   = d(committed_tokens) / d(verify_rows)
+      4. Also record client-side ok/errors, TTFT, and overlap diagnostics in raw/bs<N>.jsonl.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import re
+import statistics
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+
+VOCAB_WORDS = [
+    "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
+    "india", "juliet", "kilo", "lima", "mike", "november", "oscar", "papa",
+    "quebec", "romeo", "sierra", "tango", "uniform", "victor", "whiskey", "xray",
+    "yankee", "zulu", "amber", "basalt", "cedar", "dune", "ember", "flint",
+    "granite", "harbor", "ivory", "jasper", "kelp", "larch", "marble", "nebula",
+    "onyx", "pebble", "quartz", "ridge", "slate", "timber", "umber", "velvet",
+    "willow", "xenon", "yarrow", "zenith", "acorn", "birch", "coral", "drift",
+    "elm", "fern", "glacier", "heath", "inlet", "juniper", "knoll", "lagoon",
+]
+
+_METRIC_LINE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+([-+0-9.eE]+)$")
+
+
+def parse_prometheus_metrics(text: str) -> dict[str, float]:
+    """Sum Prometheus metric values by metric name (ignoring per-position/label breakdowns)."""
+    sums: dict[str, float] = {}
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        m = _METRIC_LINE.match(line.strip())
+        if not m:
+            continue
+        name, val = m.group(1), float(m.group(2))
+        sums[name] = sums.get(name, 0.0) + val
+    return sums
+
+
+def extract_engine_sample(t: float, m: dict[str, float]) -> dict[str, float]:
+    """Normalize vLLM and UniServe Prometheus metrics into a single common schema."""
+    if "vllm:generation_tokens_total" in m or "vllm:num_requests_running" in m:
+        running = m.get("vllm:num_requests_running", 0.0)
+        gen_toks = m.get("vllm:generation_tokens_total", 0.0)
+        verify_rows = m.get("vllm:spec_decode_num_drafts_total", 0.0)
+        accepted = m.get("vllm:spec_decode_num_accepted_tokens_total", 0.0)
+        committed = verify_rows + accepted
+        return {
+            "t": t,
+            "engine": 1.0,  # vllm
+            "running": running,
+            "gen_toks": gen_toks,
+            "verify_rows": verify_rows,
+            "accepted": accepted,
+            "committed": committed,
+        }
+    # UniServe Prometheus metrics: `uniserve_spec_verify_committed_tokens_total` increments
+    # every verification step in real time (whereas `generation_tokens_total` flushes on
+    # request completion), giving exact live step-level token counts inside the running==BS plateau.
+    running = max(
+        m.get("uniserve_scheduler_running_requests", 0.0),
+        m.get("num_requests_running", 0.0),
+    )
+    verify_rows = m.get("uniserve_spec_verify_rows_total", 0.0)
+    accepted = m.get("uniserve_spec_verify_accepted_tokens_total", 0.0)
+    committed = m.get(
+        "uniserve_spec_verify_committed_tokens_total",
+        verify_rows + accepted,
+    )
+    gen_toks = (
+        committed
+        if committed > 0.0
+        else m.get("generation_tokens_total", m.get("uniserve_generation_tokens_total", 0.0))
+    )
+    return {
+        "t": t,
+        "engine": 2.0,  # uniserve
+        "running": running,
+        "gen_toks": gen_toks,
+        "verify_rows": verify_rows,
+        "accepted": accepted,
+        "committed": committed,
+    }
+
+
+def build_exact_prompts_text(
+    tokenizer_path: Path,
+    prompt_target: int,
+    non_cached_tokens: int,
+    max_bs: int,
+    template_overhead: int,
+) -> tuple[str, list[str], int, int]:
+    """Build deterministic shared prefix + max_bs unique suffixes in text for /v1/chat/completions."""
+    from transformers import PreTrainedTokenizerFast
+
+    tok = PreTrainedTokenizerFast(tokenizer_file=str(tokenizer_path))
+
+    unit_words: list[str] = []
+    for w in VOCAB_WORDS:
+        ids = tok.encode(" " + w, add_special_tokens=False)
+        if len(ids) == 1:
+            unit_words.append(w)
+    if len(unit_words) < 32:
+        raise RuntimeError(f"Expected >=32 1-token words, got {len(unit_words)}")
+
+    target_prefix_toks = prompt_target - non_cached_tokens - template_overhead
+    target_suffix_toks = non_cached_tokens
+
+    def make_exact_text(seed: int, target_tokens: int) -> tuple[str, int]:
+        n = target_tokens
+        words = [unit_words[(seed * 131 + i * 17 + (i // 31) * 7) % len(unit_words)] for i in range(n)]
+        text = " ".join(words)
+        ids = tok.encode(text, add_special_tokens=False)
+        while len(ids) > target_tokens:
+            excess = len(ids) - target_tokens
+            words = words[:-max(1, excess)]
+            text = " ".join(words)
+            ids = tok.encode(text, add_special_tokens=False)
+        idx = n
+        while len(ids) < target_tokens:
+            need = target_tokens - len(ids)
+            for _ in range(need):
+                words.append(unit_words[(seed * 131 + idx * 17 + (idx // 31) * 7) % len(unit_words)])
+                idx += 1
+            text = " ".join(words)
+            ids = tok.encode(text, add_special_tokens=False)
+        return text, len(ids)
+
+    prefix_text, prefix_toks = make_exact_text(seed=0, target_tokens=target_prefix_toks)
+    suffixes: list[str] = []
+    for r in range(max_bs):
+        s_text, _ = make_exact_text(seed=1000 + r * 37, target_tokens=target_suffix_toks)
+        suffixes.append(s_text)
+
+    combined_len = len(tok.encode(prefix_text + "\n" + suffixes[0], add_special_tokens=False))
+    return prefix_text, suffixes, prefix_toks, combined_len
+
+
+def build_exact_prompts_ids(
+    prompt_target: int,
+    non_cached_tokens: int,
+    max_bs: int,
+) -> tuple[list[int], list[list[int]]]:
+    """Build exact deterministic integer token IDs for /v1/completions (zero tokenizer overhead)."""
+    prefix_len = prompt_target - non_cached_tokens
+    prefix_ids = [1000 + ((i * 131 + (i // 37) * 19) % 30000) for i in range(prefix_len)]
+    suffix_list: list[list[int]] = []
+    for r in range(max_bs):
+        seed = 50000 + r * 173
+        s_ids = [1000 + ((seed + i * 97 + r * 31) % 30000) for i in range(non_cached_tokens)]
+        s_ids[0] = 35000 + r
+        s_ids[1] = 36000 + r
+        suffix_list.append(s_ids)
+    return prefix_ids, suffix_list
+
+
+async def send_request(
+    client: httpx.AsyncClient,
+    url: str,
+    endpoint: str,
+    model: str,
+    prompt_payload: Any,
+    max_tokens: int,
+    req_id: str,
+    stream: bool = True,
+) -> dict[str, Any]:
+    if endpoint == "completions-ids":
+        payload: dict[str, Any] = {
+            "model": model,
+            "prompt": prompt_payload,
+            "max_tokens": max_tokens,
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "ignore_eos": True,
+            "stream": stream,
+        }
+    else:
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt_payload}],
+            "max_tokens": max_tokens,
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "ignore_eos": True,
+            "stream": stream,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+    if stream:
+        payload["stream_options"] = {"include_usage": True}
+
+    t0 = time.perf_counter()
+    events: list[float] = []
+    prompt_tokens = 0
+    completion_tokens = 0
+    saw_done = False
+    err: str | None = None
+
+    try:
+        if not stream:
+            resp = await client.post(url, json=payload)
+            t1 = time.perf_counter()
+            if resp.status_code != 200:
+                err = f"HTTP {resp.status_code}: {resp.text[:300]}"
+            else:
+                data = resp.json()
+                usage = data.get("usage") or {}
+                prompt_tokens = int(usage.get("prompt_tokens") or 0)
+                completion_tokens = int(usage.get("completion_tokens") or 0)
+                saw_done = True
+                events.append(t1)
+        else:
+            async with client.stream("POST", url, json=payload) as resp:
+                if resp.status_code != 200:
+                    body = await resp.aread()
+                    err = f"HTTP {resp.status_code}: {body.decode(errors='replace')[:300]}"
+                else:
+                    async for line in resp.aiter_lines():
+                        if not line or not line.startswith("data:"):
+                            continue
+                        raw = line[5:].strip()
+                        if raw == "[DONE]":
+                            saw_done = True
+                            break
+                        now = time.perf_counter()
+                        obj = json.loads(raw)
+                        if obj.get("error"):
+                            err = f"SSE error: {obj['error']}"
+                            break
+                        usage = obj.get("usage")
+                        if usage:
+                            prompt_tokens = int(usage.get("prompt_tokens") or prompt_tokens)
+                            completion_tokens = int(usage.get("completion_tokens") or completion_tokens)
+                        choices = obj.get("choices") or []
+                        if choices:
+                            # Record every SSE choice chunk (even empty text) so timestamps are complete.
+                            events.append(now)
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {exc}"
+
+    t_end = time.perf_counter()
+    min_expected = max(1, int(max_tokens * 0.9))
+    complete = (
+        err is None
+        and saw_done
+        and (completion_tokens >= min_expected or (not stream and completion_tokens >= 1))
+    )
+    if err is None and not complete:
+        err = f"Incomplete stream: saw_done={saw_done}, completion_tokens={completion_tokens}/{max_tokens}, events={len(events)}"
+    return {
+        "req_id": req_id,
+        "ok": complete,
+        "error": err,
+        "t0": t0,
+        "t_end": t_end,
+        "ttft_ms": (events[0] - t0) * 1000.0 if events else None,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "num_events": len(events),
+        "first_ev": events[0] if events else None,
+        "last_ev": events[-1] if events else None,
+    }
+
+
+async def sample_metrics_loop(
+    client: httpx.AsyncClient,
+    metrics_url: str,
+    stop_evt: asyncio.Event,
+    samples: list[dict[str, float]],
+    interval_s: float = 0.1,
+) -> None:
+    while not stop_evt.is_set():
+        t_mid = time.perf_counter()
+        try:
+            r = await client.get(metrics_url)
+            if r.status_code == 200:
+                t_after = time.perf_counter()
+                parsed = parse_prometheus_metrics(r.text)
+                samples.append(extract_engine_sample(0.5 * (t_mid + t_after), parsed))
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(stop_evt.wait(), timeout=interval_s)
+        except asyncio.TimeoutError:
+            pass
+
+
+def analyze_metrics_plateau(
+    samples: list[dict[str, float]],
+    results: list[dict[str, Any]],
+    bs: int,
+    num_gpus: int,
+) -> dict[str, Any]:
+    """Compute exact steady-state throughput & step latency over the running==BS /metrics plateau."""
+    ok_reqs = [r for r in results if r["ok"]]
+    failed = len(results) - len(ok_reqs)
+    if len(ok_reqs) < bs:
+        errs = [r.get("error") for r in results if not r["ok"]][:3]
+        return {"ok": len(ok_reqs), "errors": failed, "failed": failed, "sample_errors": errs}
+
+    # Find longest contiguous run where `running == bs` AND generation counter is advancing.
+    best_run: list[int] = []
+    cur_run: list[int] = []
+    for i, s in enumerate(samples):
+        if int(round(s["running"])) == bs:
+            cur_run.append(i)
+            if len(cur_run) > len(best_run):
+                best_run = list(cur_run)
+        else:
+            cur_run = []
+
+    # Also compute client-side overlap [max(first_ev), min(last_ev)] for cross-check!
+    first_evs = [r["first_ev"] for r in ok_reqs if r["first_ev"] is not None]
+    last_evs = [r["last_ev"] for r in ok_reqs if r["last_ev"] is not None]
+    client_overlap_s = max(0.0, (min(last_evs) - max(first_evs))) if (first_evs and last_evs) else 0.0
+    ttfts = sorted(r["ttft_ms"] for r in ok_reqs if r["ttft_ms"] is not None)
+    ttft_p50_ms = statistics.median(ttfts) if ttfts else 0.0
+    ttft_spread_ms = (max(ttfts) - min(ttfts)) if ttfts else 0.0
+
+    # Keep only samples inside the `running == bs` plateau where `gen_toks` strictly advanced.
+    # For engines whose `/metrics` counters flush periodically (e.g. UniServe `report_period`),
+    # measuring strictly between counter-jump ticks `[active_run[1], active_run[-1]]` eliminates
+    # both startup/prefill contamination (skipped via active_run[0]) and flush-period aliasing.
+    active_run = [
+        idx for idx in best_run
+        if idx > 0 and (samples[idx]["gen_toks"] > samples[idx - 1]["gen_toks"])
+    ]
+    if len(active_run) >= 6:
+        # High-frequency counter updates (e.g. vLLM per-step or 250ms flushes): trim leading & trailing.
+        i0, i1 = active_run[2], active_run[-2]
+    elif len(active_run) >= 3:
+        # Periodic counter updates (e.g. 1s flush): skip first jump (may include startup) and span
+        # exact jump-to-jump interval through the last in-plateau jump.
+        i0, i1 = active_run[1], active_run[-1]
+    else:
+        return {
+            "ok": len(ok_reqs),
+            "errors": failed,
+            "plateau_s": 0.0,
+            "plateau_samples": len(active_run),
+            "max_running_observed": int(max((s["running"] for s in samples), default=0)),
+            "client_overlap_s": round(client_overlap_s, 3),
+            "ttft_spread_ms": round(ttft_spread_ms, 1),
+        }
+
+    s0, s1 = samples[i0], samples[i1]
+    dt = s1["t"] - s0["t"]
+    d_gen = s1["gen_toks"] - s0["gen_toks"]
+    d_rows = s1["verify_rows"] - s0["verify_rows"]
+    d_comm = s1["committed"] - s0["committed"]
+
+    if dt <= 0.0 or d_gen <= 0.0:
+        return {
+            "ok": len(ok_reqs),
+            "errors": failed,
+            "plateau_s": round(dt, 3),
+            "plateau_samples": len(active_run),
+            "max_running_observed": int(max((s["running"] for s in samples), default=0)),
+            "client_overlap_s": round(client_overlap_s, 3),
+            "ttft_spread_ms": round(ttft_spread_ms, 1),
+        }
+
+    total_tok_s = d_gen / dt
+    per_gpu_tok_s = total_tok_s / num_gpus
+    per_user_tok_s = total_tok_s / bs
+    if d_rows > 0:
+        realized_tau = d_comm / d_rows
+        decode_avg_sps = (d_rows / bs) / dt
+        window_steps = d_rows / bs
+    else:
+        realized_tau = 1.0
+        decode_avg_sps = per_user_tok_s
+        window_steps = (d_gen / bs)
+    step_ms = 1000.0 / decode_avg_sps if decode_avg_sps > 0 else 0.0
+    tpot_ms = 1000.0 / per_user_tok_s if per_user_tok_s > 0 else 0.0
+
+    # Per-interval stability check (p50 vs p99 step rate across 100 ms ticks inside plateau)
+    tick_rates = []
+    for k in range(i0, i1):
+        dk_t = samples[k + 1]["t"] - samples[k]["t"]
+        dk_g = samples[k + 1]["gen_toks"] - samples[k]["gen_toks"]
+        if dk_t > 0.02 and dk_g > 0:
+            tick_rates.append((dk_g / dk_t) / bs)
+    tpot_p99_ms = (
+        1000.0 / sorted(tick_rates)[max(0, int(0.05 * len(tick_rates)))]
+        if tick_rates
+        else tpot_ms
+    )
+
+    return {
+        "bs": bs,
+        "ok": len(ok_reqs),
+        "errors": failed,
+        "steady_mode": "server_metrics_plateau",
+        "plateau_s": round(dt, 3),
+        "overlap_s": round(dt, 3),
+        "client_overlap_s": round(client_overlap_s, 3),
+        "plateau_samples": i1 - i0,
+        "max_running_observed": int(max((s["running"] for s in samples), default=0)),
+        "ttft_spread_ms": round(ttft_spread_ms, 1),
+        "window_steps_mean": round(window_steps, 1),
+        "delta_gen_tokens": int(round(d_gen)),
+        "delta_verify_rows": int(round(d_rows)),
+        "prompt_tokens_p50": int(statistics.median(r["prompt_tokens"] for r in ok_reqs)),
+        "completion_tokens_p50": int(statistics.median(r["completion_tokens"] for r in ok_reqs)),
+        "per_user_tok_s": round(per_user_tok_s, 2),
+        "per_gpu_tok_s": round(per_gpu_tok_s, 2),
+        "throughput_per_gpu": round(per_gpu_tok_s, 2),
+        "total_tok_s": round(total_tok_s, 2),
+        "decode_avg_sps": round(decode_avg_sps, 3),
+        "realized_tau": round(realized_tau, 3),
+        "step_ms": round(step_ms, 3),
+        "tpot_ms": round(tpot_ms, 3),
+        "tpot_p50_ms": round(tpot_ms, 3),
+        "tpot_p99_ms": round(tpot_p99_ms, 3),
+        "ttft_p50_ms": round(ttft_p50_ms, 2),
+        "itl_p50_ms": round(tpot_ms, 3),
+    }
+
+
+async def run_sweep(args: argparse.Namespace) -> None:
+    out_dir = Path(args.out_dir)
+    raw_dir = out_dir / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    endpoint = args.endpoint
+    base = args.base_url.rstrip("/")
+    url = base + ("/v1/completions" if endpoint == "completions-ids" else "/v1/chat/completions")
+    metrics_url = base + "/metrics"
+
+    bs_list = [int(x) for x in args.bs.split(",") if x.strip()]
+    max_bs = max(bs_list)
+    max_output_headroom = max(args.output_tokens, 2048)
+    # Align prompt_target to `1024 * k + 12` (129,036 for 128K context) so both shared prefix
+    # (~124,936 -> 124,928) and full prompt (129,036 -> 129,024) fall in `[1024*m, 1024*m+63)`
+    # and 64-token target KV pages + 1,024-token draft KV pages share the exact same boundary.
+    aligned_base = ((args.context_length - max_output_headroom) // 1024) * 1024
+    prompt_target = aligned_base + 12
+    # Keep prompt + completion + DSpark draft tokens strictly within context_length (2048 pages).
+    safe_output_cap = max(args.output_tokens, args.context_length - prompt_target - 64)
+
+    limits = httpx.Limits(max_connections=max_bs + 32, max_keepalive_connections=max_bs + 32)
+    timeout = httpx.Timeout(connect=30.0, read=1800.0, write=180.0, pool=180.0)
+
+    async with httpx.AsyncClient(limits=limits, timeout=timeout) as client:
+        if endpoint == "completions-ids":
+            prefix_ids, suffix_ids = build_exact_prompts_ids(
+                prompt_target, args.non_cached_tokens, max_bs
+            )
+            prompts: list[Any] = [prefix_ids + suffix_ids[i] for i in range(max_bs)]
+            print(
+                f"[{args.label}] endpoint=/v1/completions (pre-tokenized IDs) | "
+                f"prefix={len(prefix_ids)} + suffix={args.non_cached_tokens} = {len(prompts[0])} prompt toks "
+                f"(context_length={args.context_length})",
+                flush=True,
+            )
+        else:
+            probe_text = "alpha bravo charlie delta echo foxtrot golf hotel india juliet"
+            probe = await send_request(
+                client, url, endpoint, args.model,
+                probe_text,
+                max_tokens=1, req_id="probe_tpl", stream=False,
+            )
+            if not probe["ok"]:
+                raise RuntimeError(f"Template probe failed: {probe}")
+            from transformers import PreTrainedTokenizerFast
+            _tok = PreTrainedTokenizerFast(tokenizer_file=str(args.tokenizer))
+            probe_body = len(_tok.encode(probe_text, add_special_tokens=False))
+            tpl_overhead = max(0, probe["prompt_tokens"] - probe_body)
+            prefix_text, suffixes, prefix_toks, combined_toks = build_exact_prompts_text(
+                Path(args.tokenizer), prompt_target, args.non_cached_tokens, max_bs, tpl_overhead
+            )
+            prompts = [prefix_text + "\n" + suffixes[i] for i in range(max_bs)]
+            print(
+                f"[{args.label}] endpoint=/v1/chat/completions | template_overhead={tpl_overhead} | "
+                f"prefix={prefix_toks} + suffix={args.non_cached_tokens} = {combined_toks} body toks "
+                f"(prompt_target={prompt_target}, context_length={args.context_length})",
+                flush=True,
+            )
+
+        # Step 1: Cold-warm shared prefix once using prompt[0].
+        t_cold0 = time.perf_counter()
+        cold = await send_request(
+            client, url, endpoint, args.model, prompts[0],
+            max_tokens=1, req_id="warm_prefix_0", stream=False,
+        )
+        t_cold = time.perf_counter() - t_cold0
+        if not cold["ok"]:
+            raise RuntimeError(f"Cold 128K prefix warmup failed: {cold}")
+        print(
+            f"[{args.label}] cold 128K prefix warmup OK in {t_cold:.2f}s | prompt_tokens={cold['prompt_tokens']} "
+            f"({cold['prompt_tokens'] / t_cold:,.0f} tok/s)",
+            flush=True,
+        )
+
+        populated = 1
+        points: list[dict[str, Any]] = []
+        pareto_jsonl = out_dir / "pareto.jsonl"
+        pareto_jsonl.write_text("")
+
+        for bs in bs_list:
+            prefill_tok_s = None
+            if bs > populated:
+                t_pf0 = time.perf_counter()
+                new_indices = list(range(populated, bs))
+                for chunk_start in range(0, len(new_indices), 16):
+                    chunk = new_indices[chunk_start : chunk_start + 16]
+                    pf_res = await asyncio.gather(*[
+                        send_request(
+                            client, url, endpoint, args.model, prompts[idx],
+                            max_tokens=1, req_id=f"pop_bs{bs}_{idx}", stream=False,
+                        )
+                        for idx in chunk
+                    ])
+                    bad = [r for r in pf_res if not r["ok"]]
+                    if bad:
+                        raise RuntimeError(f"Suffix populate failed at BS={bs}: {bad[0]}")
+                t_pf = time.perf_counter() - t_pf0
+                new_toks = len(new_indices) * args.non_cached_tokens
+                prefill_tok_s = new_toks / max(t_pf, 1e-6)
+                populated = bs
+                print(
+                    f"[{args.label}] BS={bs:3d} populated {len(new_indices)} new 4K suffixes in {t_pf:.2f}s "
+                    f"({prefill_tok_s:,.0f} non-cached tok/s)",
+                    flush=True,
+                )
+
+            # Start at requested output_tokens; the retry loop below automatically scales ×1.5
+            # whenever plateau_s < 1.0s so fast engines and slow baselines both get clean plateaus.
+            out_toks = min(args.output_tokens, safe_output_cap)
+
+            pt: dict[str, Any] | None = None
+            raw_rows: list[dict[str, Any]] = []
+            for attempt in range(5):
+                samples: list[dict[str, float]] = []
+                stop_evt = asyncio.Event()
+                sampler = asyncio.create_task(
+                    sample_metrics_loop(client, metrics_url, stop_evt, samples, interval_s=0.1)
+                )
+                try:
+                    res = await asyncio.gather(*[
+                        send_request(
+                            client, url, endpoint, args.model, prompts[idx],
+                            max_tokens=out_toks, req_id=f"bs{bs}_a{attempt}_r{idx}", stream=True,
+                        )
+                        for idx in range(bs)
+                    ])
+                finally:
+                    stop_evt.set()
+                    await sampler
+
+                cand = analyze_metrics_plateau(samples, res, bs=bs, num_gpus=args.num_gpus)
+                cand["attempt"] = attempt
+                cand["requested_output_tokens"] = out_toks
+                raw_rows = res
+                if cand.get("errors", 0) > 0:
+                    raise RuntimeError(f"Errors at BS={bs}: {cand}")
+                if cand.get("per_user_tok_s") and cand.get("plateau_s", 0.0) >= 1.8:
+                    pt = cand
+                    break
+                next_out = min(safe_output_cap, int(out_toks * 1.6))
+                if next_out == out_toks or attempt == 4:
+                    if not cand.get("per_user_tok_s"):
+                        raise RuntimeError(f"Could not establish running=={bs} plateau: {cand}")
+                    pt = cand
+                    break
+                print(
+                    f"[{args.label}] BS={bs:3d} plateau_s={cand.get('plateau_s', 0)}s < 1.8s "
+                    f"(max_running={cand.get('max_running_observed')}, spread={cand.get('ttft_spread_ms')}ms), "
+                    f"retrying with output_tokens={next_out}...",
+                    flush=True,
+                )
+                out_toks = next_out
+
+            assert pt is not None
+            pt["context_length"] = args.context_length
+            pt["non_cached_tokens"] = args.non_cached_tokens
+            pt["nextn"] = args.nextn
+            pt["acceptance_rate"] = args.acceptance_rate
+            pt["tau_target"] = args.tau
+            if prefill_tok_s is not None:
+                pt["non_cached_prefill_tok_s"] = round(prefill_tok_s, 1)
+            pt["ts"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            points.append(pt)
+
+            with (raw_dir / f"bs{bs}.jsonl").open("w") as f:
+                for row in raw_rows:
+                    f.write(json.dumps(row) + "\n")
+            with pareto_jsonl.open("a") as f:
+                f.write(json.dumps(pt) + "\n")
+
+            if args.live_pareto_jsonl:
+                rev_val = args.revision
+                if rev_val is None:
+                    try:
+                        mr = await client.get(metrics_url)
+                        if mr.status_code == 200:
+                            mp = parse_prometheus_metrics(mr.text)
+                            if "uniserve_replica_revision" in mp:
+                                rev_val = int(round(mp["uniserve_replica_revision"]))
+                    except Exception:
+                        pass
+                live_pt = {
+                    "ts": pt["ts"],
+                    "revision": rev_val if rev_val is not None else 0,
+                    "iter": args.iter or args.label,
+                    "label": args.label,
+                    "bs": pt["bs"],
+                    "per_user_tok_s": pt["per_user_tok_s"],
+                    "per_gpu_tok_s": pt["per_gpu_tok_s"],
+                    "step_ms": pt["step_ms"],
+                    "realized_tau": pt["realized_tau"],
+                    "errors": pt["errors"],
+                }
+                live_path = Path(args.live_pareto_jsonl)
+                live_path.parent.mkdir(parents=True, exist_ok=True)
+                with live_path.open("a", encoding="utf-8") as lf:
+                    lf.write(json.dumps(live_pt) + "\n")
+
+            print(
+                f"[{args.label}] BS={bs:3d} ok={pt['ok']}/{bs} pt={pt['prompt_tokens_p50']} "
+                f"out={pt['completion_tokens_p50']} plateau={pt['plateau_s']:.2f}s (running=={bs}, "
+                f"steps={pt['window_steps_mean']:.0f}, d_toks={pt['delta_gen_tokens']}) | "
+                f"sps={pt['decode_avg_sps']:.2f} step={pt['step_ms']:.2f}ms tau={pt['realized_tau']:.2f} | "
+                f"X={pt['per_user_tok_s']:.1f} tok/s/u  Y={pt['per_gpu_tok_s']:.1f} tok/s/GPU "
+                f"(total={pt['total_tok_s']:.1f} tok/s) | TTFT={pt['ttft_p50_ms']:.0f}ms",
+                flush=True,
+            )
+
+    summary = {
+        "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "measured_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "label": args.label,
+        "system": args.system,
+        "model": args.model,
+        "endpoint": endpoint,
+        "num_gpus": args.num_gpus,
+        "context_length": args.context_length,
+        "non_cached_tokens": args.non_cached_tokens,
+        "input_tokens": args.context_length,
+        "output_tokens": args.output_tokens,
+        "nextn": args.nextn,
+        "acceptance_rate": args.acceptance_rate,
+        "tau": args.tau,
+        "cold_128k_prefill_s": round(t_cold, 2),
+        "points": points,
+    }
+    (out_dir / "pareto_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(f"[{args.label}] Saved summary -> {out_dir / 'pareto_summary.json'}", flush=True)
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--base-url", required=True)
+    p.add_argument("--endpoint", choices=["chat", "completions-ids"], default="chat")
+    p.add_argument("--model", default="DeepSeek-V4.1-Flash")
+    p.add_argument("--tokenizer", default="/workspace/models/DeepSeek-V4.1-Flash-1017/tokenizer.json")
+    p.add_argument("--label", required=True)
+    p.add_argument("--system", required=True)
+    p.add_argument("--out-dir", required=True)
+    p.add_argument("--bs", default="1,8,16,32,64,128")
+    p.add_argument("--context-length", type=int, default=131072)
+    p.add_argument("--non-cached-tokens", type=int, default=4096)
+    p.add_argument("--output-tokens", type=int, default=768)
+    p.add_argument("--nextn", type=int, default=3)
+    p.add_argument("--acceptance-rate", type=float, default=0.75)
+    p.add_argument("--tau", type=float, default=3.25)
+    p.add_argument("--num-gpus", type=int, default=4)
+    p.add_argument("--iter", default=None)
+    p.add_argument("--revision", type=int, default=None)
+    p.add_argument("--live-pareto-jsonl", default=None)
+    args = p.parse_args()
+    asyncio.run(run_sweep(args))
+
+
+if __name__ == "__main__":
+    main()
