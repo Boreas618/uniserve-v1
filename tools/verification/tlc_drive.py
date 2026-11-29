@@ -20,7 +20,6 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-import tool_paths as _tool_paths
 
 
 HERE = Path(__file__).resolve().parent
@@ -962,37 +961,11 @@ def compile_driver(
     deps_tuple: tuple[Path, Path, Path, Path],
     tmp_path: Path,
 ) -> Path:
-    deps, vstd_rlib, builtin_rlib, macros_so = deps_tuple
-    rustc = _tool_paths.find_rustc()
     src_dir = tmp_path / "src"
     rust_hazards.copy_core_subset(spec.roots, src_dir, spec.driver_rs)
     core_rlib = tmp_path / "libevoserve_core.rlib"
-    res_lib = subprocess.run(
-        [
-            rustc,
-            "--edition=2024",
-            "-C",
-            "panic=abort",
-            "--crate-type=rlib",
-            "--crate-name=evoserve_core",
-            # The verification build: a trace states responses the machine did not hand out.
-            "--cfg",
-            'feature="verification"',
-            "-Awarnings",
-            "-L",
-            f"dependency={deps}",
-            "--extern",
-            f"vstd={vstd_rlib}",
-            "--extern",
-            f"verus_builtin={builtin_rlib}",
-            "--extern",
-            f"verus_builtin_macros={macros_so}",
-            str(src_dir / "lib.rs"),
-            "-o",
-            str(core_rlib),
-        ],
-        capture_output=True,
-        text=True,
+    res_lib = rust_hazards.compile_core_rlib(
+        src_dir, core_rlib, deps_tuple, verification=True
     )
     if res_lib.returncode != 0:
         raise RuntimeError(f"failed to compile core for {spec.name}:\n{res_lib.stderr}")
@@ -1000,27 +973,7 @@ def compile_driver(
     drv_rs = tmp_path / "driver.rs"
     drv_rs.write_text(spec.driver_rs)
     drv_bin = tmp_path / "driver"
-    res_bin = subprocess.run(
-        [
-            rustc,
-            "--edition=2024",
-            "-C",
-            "panic=abort",
-            "--crate-type=bin",
-            "-Awarnings",
-            "-L",
-            f"dependency={deps}",
-            "-L",
-            f"dependency={tmp_path}",
-            "--extern",
-            f"evoserve_core={core_rlib}",
-            str(drv_rs),
-            "-o",
-            str(drv_bin),
-        ],
-        capture_output=True,
-        text=True,
-    )
+    res_bin = rust_hazards.compile_core_bin(drv_rs, drv_bin, core_rlib, deps_tuple)
     if res_bin.returncode != 0:
         raise RuntimeError(f"failed to compile driver for {spec.name}:\n{res_bin.stderr}")
     return drv_bin

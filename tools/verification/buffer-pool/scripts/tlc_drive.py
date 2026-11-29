@@ -31,13 +31,6 @@ import argparse
 import concurrent.futures
 import json
 import os
-import sys as _tp_sys
-import pathlib as _tp_pathlib
-_tp_dir = str(_tp_pathlib.Path(__file__).resolve().parents[2])
-if _tp_dir not in _tp_sys.path:
-    _tp_sys.path.insert(0, _tp_dir)
-import tool_paths as _tool_paths
-
 import subprocess
 import sys
 import tempfile
@@ -3664,36 +3657,11 @@ def compile_driver(
     tmp_path: Path,
 ) -> Path:
     """Compile minimal `evoserve_core` (`--cfg feature="verification"`, NO `serde`) + driver binary."""
-    deps, vstd_rlib, builtin_rlib, macros_so = deps_tuple
-    rustc = _tool_paths.find_rustc()
     src_dir = tmp_path / "src"
     shared_hazards.copy_core_subset(("buffer_pool",), src_dir, BUFFER_POOL_DRIVER_RS)
     core_rlib = tmp_path / "libevoserve_core.rlib"
-    res_lib = subprocess.run(
-        [
-            rustc,
-            "--edition=2024",
-            "-C",
-            "panic=abort",
-            "--cfg",
-            'feature="verification"',
-            "--crate-type=rlib",
-            "--crate-name=evoserve_core",
-            "-Awarnings",
-            "-L",
-            f"dependency={deps}",
-            "--extern",
-            f"vstd={vstd_rlib}",
-            "--extern",
-            f"verus_builtin={builtin_rlib}",
-            "--extern",
-            f"verus_builtin_macros={macros_so}",
-            str(src_dir / "lib.rs"),
-            "-o",
-            str(core_rlib),
-        ],
-        capture_output=True,
-        text=True,
+    res_lib = shared_hazards.compile_core_rlib(
+        src_dir, core_rlib, deps_tuple, verification=True
     )
     if res_lib.returncode != 0:
         raise RuntimeError(f"failed to compile evoserve_core for buffer-pool:\n{res_lib.stderr}")
@@ -3701,27 +3669,7 @@ def compile_driver(
     drv_rs = tmp_path / "driver.rs"
     drv_rs.write_text(BUFFER_POOL_DRIVER_RS)
     drv_bin = tmp_path / "driver"
-    res_bin = subprocess.run(
-        [
-            rustc,
-            "--edition=2024",
-            "-C",
-            "panic=abort",
-            "--crate-type=bin",
-            "-Awarnings",
-            "-L",
-            f"dependency={deps}",
-            "-L",
-            f"dependency={tmp_path}",
-            "--extern",
-            f"evoserve_core={core_rlib}",
-            str(drv_rs),
-            "-o",
-            str(drv_bin),
-        ],
-        capture_output=True,
-        text=True,
-    )
+    res_bin = shared_hazards.compile_core_bin(drv_rs, drv_bin, core_rlib, deps_tuple)
     if res_bin.returncode != 0:
         raise RuntimeError(f"failed to compile buffer-pool driver:\n{res_bin.stderr}")
     return drv_bin
