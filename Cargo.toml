@@ -377,6 +377,7 @@ plugin = [
     "trial",
     "accept",
     "builtin-kernels",
+    "fused-layers",
     "deepseek-v41",
     "ergo",
     "minimax-h3",

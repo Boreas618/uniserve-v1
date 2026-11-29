@@ -3,6 +3,7 @@
 #[macro_use]
 mod core;
 mod functional;
+mod gated_delta_moe;
 mod indexed;
 mod moe;
 mod quantized;
@@ -13,6 +14,7 @@ mod tensor;
 
 pub use core::*;
 pub use functional::*;
+pub use gated_delta_moe::*;
 pub use indexed::*;
 pub use moe::*;
 pub use quantized::*;
