@@ -9,8 +9,9 @@ use nn::weights::{Layout, PartBlock, WeightKey, WeightSource};
 use tensor::{DType, Shape, Tensor};
 
 /// Where a model reads its checkpoint's files from: the checkpoint's own directory, each
-/// pipeline component's directory wherever its source put it (an export reads the components it
-/// omits from the base release it continues), and the directory of an adapter fused into it,
+/// component's directory wherever its source put it (an export reads the components it omits
+/// from the base release it continues; a drafter released apart is read from its own
+/// directory), and the directory of an adapter fused into it,
 /// whose statements of the student it is (its contract) are read before the checkpoint's own.
 /// A component no block of the deployment reads, such as a network of a release the deployment
 /// does not place, holds no file the model reads.
@@ -124,6 +125,15 @@ impl Files {
             }
             if let Some(directory) = self.components.get(component) {
                 return read(directory.join(file));
+            }
+            // The drafter's component exists only as the deployment composes it: a model that
+            // reads one of a deployment that states none, from a checkpoint that does not hold
+            // the file either, is told which options state it.
+            if component == evoserve::checkpoint::DRAFTER && !self.root.join(path).is_file() {
+                return Err(format!(
+                    "reading {name}: the deployment states no drafter checkpoint \
+                     (`speculative_config.model` or `speculative_config.model_dir`)"
+                ));
             }
         }
         if let Some(adapter) = &self.adapter

@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use evoserve::interface::Interface;
 use evoserve::objects::{CheckpointObject, MediaObject, VocabularyObject};
@@ -29,6 +29,7 @@ const MUX: u32 = 3;
 const PROCESS: u32 = 4;
 const CAPABILITIES: u32 = 5;
 const DUMMY_REQUESTS: u32 = 6;
+const DELIMITERS: u32 = 7;
 
 /// The generations whose pools stay open: the serving one and those requests in flight still
 /// name, as an update leaves at most one generation on trial beside the kept one.
@@ -167,6 +168,43 @@ impl Processors {
             .ok()
     }
 
+    /// The identifiers of the special tokens the processor `modules` register parses as
+    /// delimiters (`Processor::delimiters`), each declared text named by `resolve`: the
+    /// identifiers the checkpoint's tokenizer drops for it when a request skips special tokens,
+    /// none for a text that is no special token. Sorted, without repeats.
+    ///
+    /// The processor is asked once per generation: its pool keeps what `resolve` named, since
+    /// every caller resolves through the one tokenizer of the checkpoint these processors serve
+    /// (`process::chat::ChatEngine`). A module built before the method answers that it declares
+    /// no such method, an application error, which declares none.
+    ///
+    /// # Errors
+    ///
+    /// A processor that does not open, or an instance that faults.
+    pub(crate) fn delimiters(
+        &self,
+        modules: &Modules,
+        resolve: impl Fn(&str) -> Vec<u32>,
+    ) -> Result<Arc<[u32]>, String> {
+        let pool = self.pool(modules)?;
+        if let Some(kept) = pool.delimiters.get() {
+            return Ok(Arc::clone(kept));
+        }
+
+        let declared: Vec<String> = match pool.outcome(DELIMITERS, &())? {
+            Ok(declared) => declared,
+            // The method's implementations fail only where the module lacks it.
+            Err(registry::Error::Call(_)) => Vec::new(),
+            Err(error) => return Err(error.to_string()),
+        };
+        let mut kept: Vec<u32> = declared.iter().flat_map(|text| resolve(text)).collect();
+        kept.sort_unstable();
+        kept.dedup();
+
+        // Two first callers resolve the same identifiers; the first one set is kept.
+        Ok(Arc::clone(pool.delimiters.get_or_init(|| kept.into())))
+    }
+
     /// The records of the largest requests the deployment `served` admits, as the processor
     /// `modules` register states them (`Processor::dummy_requests`): what a media model's profile
     /// run computes over.
@@ -263,6 +301,7 @@ impl Processors {
             base: self.base.clone(),
             vocabulary: self.vocabulary.clone(),
             idle: Mutex::new(Vec::new()),
+            delimiters: OnceLock::new(),
         }))
     }
 }
@@ -278,6 +317,9 @@ struct Pool {
     /// The vocabulary each instance is lent, shared by all of them ([`Processors::new`]).
     vocabulary: Option<Vocabulary>,
     idle: Mutex<Vec<Instance>>,
+    /// The identifiers of the processor's delimiter tokens, once a caller resolved them
+    /// ([`Processors::delimiters`]).
+    delimiters: OnceLock<Arc<[u32]>>,
 }
 
 struct Instance {
@@ -291,6 +333,21 @@ impl Pool {
         method: u32,
         arguments: &A,
     ) -> Result<R, String> {
+        self.outcome(method, arguments)?
+            .map_err(|error| error.to_string())
+    }
+
+    /// [`Self::call`] with the call's own outcome, whose error tells a failure the processor
+    /// returned ([`registry::Error::Call`]) from a fault.
+    ///
+    /// # Errors
+    ///
+    /// An instance that does not open.
+    fn outcome<A: Serialize, R: serde::de::DeserializeOwned>(
+        &self,
+        method: u32,
+        arguments: &A,
+    ) -> Result<registry::Result<R>, String> {
         let taken = lock(&self.idle).pop();
         let mut instance = match taken {
             Some(instance) => instance,
@@ -304,18 +361,11 @@ impl Pool {
             &(instance.processor, arguments),
         );
         instance.registry.end_call();
-        match called {
-            Ok(result) => {
-                lock(&self.idle).push(instance);
-                Ok(result)
-            }
-            // A failure the processor returned leaves the instance as it was; a fault ends it.
-            Err(error @ registry::Error::Call(_)) => {
-                lock(&self.idle).push(instance);
-                Err(error.to_string())
-            }
-            Err(error) => Err(error.to_string()),
+        // A failure the processor returned leaves the instance as it was; a fault ends it.
+        if matches!(called, Ok(_) | Err(registry::Error::Call(_))) {
+            lock(&self.idle).push(instance);
         }
+        Ok(called)
     }
 
     fn open(&self) -> Result<Instance, String> {

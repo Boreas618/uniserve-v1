@@ -3,7 +3,7 @@
 //! in the model's formats.
 
 use serde_json::{Value, json};
-use evoserve::processor::{Completion, Messages};
+use evoserve::processor::{Completion, Messages, Piece, Prompt};
 
 use super::{Chat, Formats, ImageMarkup, ReasoningFormat, ToolCallFormat};
 
@@ -48,6 +48,14 @@ fn messages(document: Value) -> Messages {
     Messages::new(document.to_string().into_bytes())
 }
 
+/// The text of a template's prompt: its one piece, which the base tokenizes as markup.
+fn markup(prompt: &Prompt) -> &str {
+    let [Piece::Markup(text)] = &prompt.pieces[..] else {
+        panic!("one markup piece, not {:?}", prompt.pieces);
+    };
+    text
+}
+
 fn parsed(chat: &Chat, completion: &Completion) -> Value {
     serde_json::from_slice(&chat.parse(completion).unwrap()).unwrap()
 }
@@ -60,7 +68,7 @@ fn the_prompt_states_the_region_its_completion_begins_in() {
     let thinking = chat
         .render(&messages(json!({"messages": [{"role": "user", "content": "hi"}]})))
         .unwrap();
-    assert!(thinking.text.ends_with("<|im_start|>assistant\n<think>\n"));
+    assert!(markup(&thinking).ends_with("<|im_start|>assistant\n<think>\n"));
     assert!(thinking.reasoning);
 
     let direct = chat
@@ -110,6 +118,59 @@ fn a_completion_parses_into_its_tool_calls() {
     assert_eq!(reasoning["reasoning_content"], "plan");
 }
 
+/// A processor declares the tokens its formats' delimiters are written with, a tool-call
+/// format's tags without the newlines around them, and its parse consumes every one of them.
+#[test]
+fn the_formats_declare_the_delimiter_tokens_their_parse_consumes() {
+    let control = Formats {
+        reasoning: Some(crate::output::CONTROL),
+        tool_calls: Some(ToolCallFormat::ControlJson),
+        images: None,
+    };
+    assert_eq!(
+        control.delimiters(),
+        ["<ctrl1>", "<ctrl2>", "<ctrl3>", "<ctrl4>"]
+    );
+    let json = Formats {
+        tool_calls: Some(ToolCallFormat::Json),
+        ..FORMATS
+    };
+    assert_eq!(
+        json.delimiters(),
+        ["<think>", "</think>", "<tool_call>", "</tool_call>"]
+    );
+    assert_eq!(chat().delimiters(), FORMATS.delimiters());
+    let plain = Formats {
+        reasoning: None,
+        tool_calls: None,
+        images: None,
+    };
+    assert!(plain.delimiters().is_empty());
+
+    let chat = Chat::new(control, Some(TEMPLATE.to_owned()), None).unwrap();
+    let tools = json!([{"type": "function", "function": {"name": "f", "parameters": {
+        "type": "object", "properties": {"x": {"type": "integer"}}}}}]);
+    let text = r#"plan<ctrl2>answer<ctrl3>{"name":"f","arguments":{"x":1}}<ctrl4>"#;
+    let completion = Completion::new(text, true, true).with_tools(Some(tools.to_string()));
+    let message = parsed(&chat, &completion);
+    assert_eq!(message["reasoning_content"], "plan");
+    assert_eq!(message["content"], "answer");
+    assert_eq!(message["tool_calls"][0]["function"]["name"], "f");
+    assert_eq!(
+        message["tool_calls"][0]["function"]["arguments"],
+        r#"{"x": 1}"#
+    );
+    assert!(!message.to_string().contains("<ctrl"), "{message}");
+
+    // Control pieces outside the grammar are no text, as the model's reference parses them: an
+    // opening piece inside the reasoning, a closing one in the content, and a call's pieces when
+    // the request names no tools (its payload is content).
+    let text = r#"pl<ctrl1>an<ctrl2>ans<ctrl2>wer<ctrl3>{"name":"f","arguments":{}}<ctrl4>"#;
+    let message = parsed(&chat, &Completion::new(text, true, true));
+    assert_eq!(message["reasoning_content"], "plan");
+    assert_eq!(message["content"], r#"answer{"name":"f","arguments":{}}"#);
+}
+
 /// An image part is an input of the model's `encode`, standing at its placeholder; a model that
 /// takes no image refuses one.
 #[test]
@@ -123,7 +184,12 @@ fn an_image_is_an_input_at_its_placeholder() {
     assert_eq!(prompt.inputs[0].function, "encode");
     assert_eq!(prompt.inputs[0].mime, "image/png");
     assert_eq!(prompt.inputs[0].bytes, [0x89, b'P', b'N', b'G', b'\r', b'\n']);
-    assert_eq!(prompt.text.matches(prompt.inputs[0].placeholder.as_str()).count(), 1);
+    assert_eq!(
+        markup(&prompt)
+            .matches(prompt.inputs[0].placeholder.as_str())
+            .count(),
+        1
+    );
 
     let text = Chat::new(
         Formats { images: None, ..FORMATS },

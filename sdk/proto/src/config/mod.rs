@@ -35,11 +35,12 @@ pub use media::{
     MediaConfig, MediaDefaults, MediaSources, ReasoningParser, VideoConfig,
 };
 pub use serving::{
-    DEFAULT_BLOCK_SIZE, DEFAULT_BOUNDARY_INTERVAL, DEFAULT_HOST_RATIO, DEFAULT_LEASE,
+    ContextKind, DEFAULT_BLOCK_SIZE, DEFAULT_BOUNDARY_INTERVAL, DEFAULT_HOST_RATIO, DEFAULT_LEASE,
     DEFAULT_LOAD_FORMAT, DEFAULT_MAX_MIGRATIONS, DEFAULT_PREFETCH_TIMEOUT_BASE,
     DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN, DEFAULT_REPLAY_BATCHES, DEFAULT_SPAN_WINDOW,
     KvCacheConfig, KvEventsConfig, LoadConfig, LoggingConfig, MigrationConfig, ProfilingConfig,
     REQUEST_BODY_BYTES, REQUEST_HEAD_BYTES, REQUEST_ID_BYTES, RETRY_AFTER, RejectionSampleMethod,
+    DraftSampleMethod,
     STATS_LOG_INTERVAL, STREAM_KEEP_ALIVE, ServerConfig, SpeculativeConfig, VIDEO_JOBS, VideoJobs,
     chunked_body_bytes, dialable, request_buffer_bytes, switched_off, video_body_bytes,
 };

@@ -160,7 +160,7 @@ pub(super) fn is_sm100() -> Result<bool> {
 
 /// The programs, each the function of its operator's name in a module of that name: one source,
 /// the file named for each.
-const PROGRAMS: [&str; 37] = [
+const PROGRAMS: [&str; 36] = [
     "block_linear",
     "bf16_linear",
     "linear_sum",
@@ -195,14 +195,13 @@ const PROGRAMS: [&str; 37] = [
     "dspark_write_context",
     "dspark_build_block",
     "dspark_attend",
-    "dspark_markov_argmax",
     "dspark_pack_drafts",
     "dspark_pop_draft",
 ];
 
 /// The file of every program's module, `<program>.py`, each the package's kernel source
 /// `deepseek_v41.py`, which holds every program.
-const FILES: [File; 37] = [
+const FILES: [File; 36] = [
     evoserve::kernel_file!("block_linear.py", "deepseek_v41.py"),
     evoserve::kernel_file!("bf16_linear.py", "deepseek_v41.py"),
     evoserve::kernel_file!("linear_sum.py", "deepseek_v41.py"),
@@ -237,7 +236,6 @@ const FILES: [File; 37] = [
     evoserve::kernel_file!("dspark_write_context.py", "deepseek_v41.py"),
     evoserve::kernel_file!("dspark_build_block.py", "deepseek_v41.py"),
     evoserve::kernel_file!("dspark_attend.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("dspark_markov_argmax.py", "deepseek_v41.py"),
     evoserve::kernel_file!("dspark_pack_drafts.py", "deepseek_v41.py"),
     evoserve::kernel_file!("dspark_pop_draft.py", "deepseek_v41.py"),
 ];
