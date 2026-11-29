@@ -67,10 +67,13 @@ __device__ __forceinline__ void ldmatrix_x4(
                : "r"(addr));
 }
 
-// 4-warp double-buffered `cp.async` + `ldmatrix` + `mma.sync.m16n8k16` shared-expert writer:
-// writes unrounded FP32 `sigmoid(router_gate[m]) * ((silu(gate[m]) * up[m]) · weight[n])` into
-// `shared_out[m, n]` so the subsequent routed combine matches fused FP32 precision bit-for-bit.
-template <int kBM, int kBN>
+// `kWarpsM x kWarpsN`-warp double-buffered `cp.async` + `ldmatrix` + `mma.sync.m16n8k16`
+// shared-expert writer: writes unrounded FP32
+// `sigmoid(router_gate[m]) * ((silu(gate[m]) * up[m]) · weight[n])` into `shared_out[m, n]`
+// so the subsequent routed combine matches fused FP32 precision bit-for-bit. When
+// `kCoalescedEpilogue` is enabled (the 8-warp 64x64 tile), the FP32 epilogue reuses the mainloop
+// shared memory buffer to emit 128-bit coalesced `float4` stores instead of strided `float2`.
+template <int kBM, int kBN, int kWarpsM = 2, int kWarpsN = 2, bool kCoalescedEpilogue = false>
 __device__ __forceinline__ void shared_expert_write_f32(
     const __nv_bfloat16* __restrict__ gate,
     const __nv_bfloat16* __restrict__ up,
@@ -85,16 +88,25 @@ __device__ __forceinline__ void shared_expert_write_f32(
     int64_t router_gate_stride) {
   constexpr int kBK = 64;
   constexpr int kSmemStride = kBK + 8;
-  constexpr int kThreads = 128;
-  constexpr int kWarpM = kBM / 2;
-  constexpr int kWarpN = kBN / 2;
+  constexpr int kThreads = kWarpsM * kWarpsN * 32;
+  constexpr int kWarpM = kBM / kWarpsM;
+  constexpr int kWarpN = kBN / kWarpsN;
   constexpr int kMmaM = kWarpM / 16;
   constexpr int kMmaN = kWarpN / 8;
   constexpr int kVecA = (kBM * (kBK / 8)) / kThreads;
   constexpr int kVecB = (kBN * (kBK / 8)) / kThreads;
+  constexpr int kEpiStride = kBN + 4;
 
-  __shared__ alignas(16) __nv_bfloat16 s_a[2][kBM][kSmemStride];
-  __shared__ alignas(16) __nv_bfloat16 s_b[2][kBN][kSmemStride];
+  union SmemUnion {
+    struct {
+      alignas(16) __nv_bfloat16 a[2][kBM][kSmemStride];
+      alignas(16) __nv_bfloat16 b[2][kBN][kSmemStride];
+    } main;
+    alignas(16) float epi[kBM][kEpiStride];
+  };
+  __shared__ SmemUnion smem;
+  auto& s_a = smem.main.a;
+  auto& s_b = smem.main.b;
   __shared__ float s_sig[kBM];
 
   const int32_t tid = threadIdx.x;
@@ -110,8 +122,8 @@ __device__ __forceinline__ void shared_expert_write_f32(
 
   const int32_t warp_id = tid >> 5;
   const int32_t lane = tid & 31;
-  const int32_t warp_m = (warp_id >> 1) * kWarpM;
-  const int32_t warp_n = (warp_id & 1) * kWarpN;
+  const int32_t warp_m = (warp_id / kWarpsN) * kWarpM;
+  const int32_t warp_n = (warp_id % kWarpsN) * kWarpN;
   const int32_t group_id = lane >> 2;
   const int32_t tid4 = lane & 3;
 
@@ -271,26 +283,67 @@ __device__ __forceinline__ void shared_expert_write_f32(
     }
   }
 
-  // Write scaled FP32 outputs directly with `float2` stores (zero smem epilogue or extra barrier).
+  if constexpr (kCoalescedEpilogue) {
+    // Stage scaled FP32 tile into reused mainloop smem and emit coalesced 128-bit `float4` stores.
+    __syncthreads();
 #pragma unroll
-  for (int mi = 0; mi < kMmaM; ++mi) {
-    const int32_t row0 = warp_m + mi * 16 + group_id;
-    const int32_t row1 = row0 + 8;
-    const int32_t gm0 = m_base + row0;
-    const int32_t gm1 = m_base + row1;
-    const float sig0 = s_sig[row0];
-    const float sig1 = s_sig[row1];
+    for (int mi = 0; mi < kMmaM; ++mi) {
+      const int32_t row0 = warp_m + mi * 16 + group_id;
+      const int32_t row1 = row0 + 8;
+      const float sig0 = s_sig[row0];
+      const float sig1 = s_sig[row1];
 #pragma unroll
-    for (int ni = 0; ni < kMmaN; ++ni) {
-      const int32_t gn = n_base + warp_n + ni * 8 + tid4 * 2;
-      if (gn + 1 < n) {
-        if (gm0 < tokens) {
-          *reinterpret_cast<float2*>(&shared_out[static_cast<int64_t>(gm0) * n + gn]) =
-              make_float2(sig0 * d[mi][ni][0], sig0 * d[mi][ni][1]);
+      for (int ni = 0; ni < kMmaN; ++ni) {
+        const int32_t col = warp_n + ni * 8 + tid4 * 2;
+        smem.epi[row0][col] = sig0 * d[mi][ni][0];
+        smem.epi[row0][col + 1] = sig0 * d[mi][ni][1];
+        smem.epi[row1][col] = sig1 * d[mi][ni][2];
+        smem.epi[row1][col + 1] = sig1 * d[mi][ni][3];
+      }
+    }
+    __syncthreads();
+
+    constexpr int kVecPerRow = kBN / 4;
+    constexpr int kTotalVecs = kBM * kVecPerRow;
+#pragma unroll
+    for (int idx = tid; idx < kTotalVecs; idx += kThreads) {
+      const int32_t r = idx / kVecPerRow;
+      const int32_t c4 = (idx % kVecPerRow) * 4;
+      const int32_t gm = m_base + r;
+      const int32_t gn = n_base + c4;
+      if (gm < tokens && gn + 3 < n) {
+        *reinterpret_cast<float4*>(&shared_out[static_cast<int64_t>(gm) * n + gn]) =
+            *reinterpret_cast<const float4*>(&smem.epi[r][c4]);
+      } else if (gm < tokens) {
+        for (int j = 0; j < 4; ++j) {
+          if (gn + j < n) {
+            shared_out[static_cast<int64_t>(gm) * n + gn + j] = smem.epi[r][c4 + j];
+          }
         }
-        if (gm1 < tokens) {
-          *reinterpret_cast<float2*>(&shared_out[static_cast<int64_t>(gm1) * n + gn]) =
-              make_float2(sig1 * d[mi][ni][2], sig1 * d[mi][ni][3]);
+      }
+    }
+  } else {
+    // Write scaled FP32 outputs directly with `float2` stores (zero smem epilogue or extra barrier).
+#pragma unroll
+    for (int mi = 0; mi < kMmaM; ++mi) {
+      const int32_t row0 = warp_m + mi * 16 + group_id;
+      const int32_t row1 = row0 + 8;
+      const int32_t gm0 = m_base + row0;
+      const int32_t gm1 = m_base + row1;
+      const float sig0 = s_sig[row0];
+      const float sig1 = s_sig[row1];
+#pragma unroll
+      for (int ni = 0; ni < kMmaN; ++ni) {
+        const int32_t gn = n_base + warp_n + ni * 8 + tid4 * 2;
+        if (gn + 1 < n) {
+          if (gm0 < tokens) {
+            *reinterpret_cast<float2*>(&shared_out[static_cast<int64_t>(gm0) * n + gn]) =
+                make_float2(sig0 * d[mi][ni][0], sig0 * d[mi][ni][1]);
+          }
+          if (gm1 < tokens) {
+            *reinterpret_cast<float2*>(&shared_out[static_cast<int64_t>(gm1) * n + gn]) =
+                make_float2(sig1 * d[mi][ni][2], sig1 * d[mi][ni][3]);
+          }
         }
       }
     }
@@ -337,7 +390,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_write_f
                                   gate_stride, up_stride, router_gate_stride);
 }
 
-extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_write_f32_64(
+extern "C" __global__ void __launch_bounds__(256) evoserve_shared_expert_write_f32_64(
     const __nv_bfloat16* __restrict__ gate,
     const __nv_bfloat16* __restrict__ up,
     const __nv_bfloat16* __restrict__ router_gate,
@@ -349,8 +402,8 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_write_f
     int64_t gate_stride,
     int64_t up_stride,
     int64_t router_gate_stride) {
-  shared_expert_write_f32<64, 64>(gate, up, router_gate, weight, shared_out, tokens, k, n,
-                                  gate_stride, up_stride, router_gate_stride);
+  shared_expert_write_f32<64, 64, 4, 2, true>(gate, up, router_gate, weight, shared_out, tokens,
+                                              k, n, gate_stride, up_stride, router_gate_stride);
 }
 
 // Zero-smem, zero-barrier, 1-token-per-CTA Blackwell PDL routed-MoE combine + shared-expert add:

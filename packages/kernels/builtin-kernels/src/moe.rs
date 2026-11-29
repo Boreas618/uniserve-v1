@@ -16,15 +16,15 @@
 //! its tile ([`token_tile`]) and of the products' cluster ([`cluster`]), and the weighted
 //! combine ([`combine`]).
 
+use evoserve::compute::{self, Arg, Constant, Grid, Source, Value};
+use evoserve::kernel::Kernel;
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result, register};
 use layers::ops::{
     FusedMoe, FusedMoeArgs, SharedExpertAdd, SharedExpertAddArgs, SigmoidGatedAdd,
     SigmoidGatedAddArgs, SparseExperts, SparseExpertsArgs, TopkSoftmax, TopkSoftmaxArgs,
     activation,
 };
-use evoserve::compute::{self, Arg, Constant, Grid, Source, Value};
-use evoserve::kernel::Kernel;
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result, register};
 
 use crate::triton::{I64_ARG, bound, native_dtype_code, numel, ptr, ptr_name, row_stride};
 
@@ -945,9 +945,10 @@ impl Kernel<SparseExperts> for SparseExpertsKernel {
     }
 }
 
-/// Fused BF16 `topk_softmax` + `sort_routing` for decode/verify batches (`tokens <= 128`,
-/// `experts == 256`, `top == 8`, `renormalize == true`), returning `(weights, sorted)` in one
-/// PDL CUDA launch without materializing an intermediate `ids` tensor in HBM.
+/// Fused 8-CTA cluster BF16 `topk_softmax` + `sort_routing` for decode/verify batches
+/// (`tokens <= 256`, `experts == 256`, `top == 8`, `renormalize == true`), returning
+/// `(weights, sorted)` in one PDL cluster launch without materializing an intermediate `ids`
+/// tensor in HBM.
 fn topk_sort_bf16(
     a: &SparseExpertsArgs<'_>,
     (tokens, top, held): (usize, usize, usize),
@@ -971,15 +972,16 @@ fn topk_sort_bf16(
         0 => Arg::from(0),
         _ => Arg::Write(&mut load),
     };
-    let kernel = if tokens <= 32 {
-        "evoserve_topk_sort_32_bf16"
-    } else {
-        "evoserve_topk_sort_64_bf16"
+    let kernel = match tokens {
+        0..=32 => "evoserve_topk_sort_32_bf16",
+        33..=64 => "evoserve_topk_sort_64_bf16",
+        65..=128 => "evoserve_topk_sort_128_bf16",
+        _ => "evoserve_topk_sort_256_bf16",
     };
     let program = compute::module(TOPK_SORT, &[("KERNEL", Value::Text(kernel))])?;
     compute::launch(
         &program,
-        Grid::linear(1),
+        Grid::linear(8),
         &mut [
             Arg::Read(a.scores),
             bound(a.slots),
@@ -1051,7 +1053,7 @@ fn tiles_combine_shared(
         None => None,
     };
 
-    let (weights, sorted) = if tokens <= 64
+    let (weights, sorted) = if tokens <= 256
         && top == 8
         && a.experts == 256
         && held <= 256
