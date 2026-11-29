@@ -751,7 +751,7 @@ impl Transfer {
         expected: std::time::Instant,
         timeout: std::time::Duration,
     ) -> Result<()> {
-        crate::transfer::transport::wait_poll(expected, timeout, || self.poll())
+        crate::timer::wait_poll(expected, timeout, || self.poll())
     }
 }
 
