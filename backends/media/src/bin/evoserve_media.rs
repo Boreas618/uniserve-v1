@@ -12,7 +12,8 @@ use std::process::ExitCode;
 
 use clap::Parser as _;
 use media::limits::CALL_CPU;
-use media::subprocess::{Service, follow_lifeline, take_inherited_fd};
+use media::service::Service;
+use media::subprocess::{follow_lifeline, take_inherited_fd};
 use service::{Connection, exit_reason, logging};
 use tracing::level_filters::LevelFilter;
 
