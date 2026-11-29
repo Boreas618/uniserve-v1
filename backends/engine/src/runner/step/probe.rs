@@ -198,9 +198,11 @@ impl StepRunner {
             .graphs
             .measuring(Arc::clone(kernels), self.graphs.inputs_bytes())?;
         let mut profiled = self.remodeled(model, graphs)?;
-        if width > profiled.slots.width() {
-            profiled.slots = profiled.slots.with_width(width)?;
-        }
+        let distributed = model.keeps_distributions();
+        profiled.slots = match profiled.slots.holds_less(width, distributed) {
+            true => profiled.slots.with_future(width, distributed)?,
+            false => profiled.slots.keeping(distributed),
+        };
         let graphs = Forward::graphs(profiled.as_ref());
         for bucket in buckets {
             graphs.profile_with(bucket, || profiled.shadow_forward(bucket).map(drop))?;
@@ -240,9 +242,10 @@ impl StepRunner {
         // candidate starts its own probe slots, so it holds the means to. When the candidate
         // speculates over more drafts than the serving slots hold, widen its future/parents tables.
         let slots = self.slots.with_rows(self.slots.rows())?;
-        runner.slots = match width > slots.width() {
-            true => slots.with_width(width)?,
-            false => slots,
+        let distributed = model.keeps_distributions();
+        runner.slots = match slots.holds_less(width, distributed) {
+            true => slots.with_future(width, distributed)?,
+            false => slots.keeping(distributed),
         };
         runner.stream = self.stream.clone();
         Ok(runner)
