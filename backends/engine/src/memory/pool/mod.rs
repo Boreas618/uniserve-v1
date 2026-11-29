@@ -63,7 +63,9 @@ mod tables;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use platform::{Behind, CopyBatch, DeviceId, DevicePtr, DeviceRange, Issued, Lease, Stream};
+use platform::{
+    Behind, CopyBatch, DeviceId, DevicePtr, DeviceRange, Issued, Lease, Pending, Stream,
+};
 use storage::runtime::Page;
 use tensor::{DType, Tensor};
 
@@ -923,12 +925,12 @@ impl KvCacheMemory {
     /// Copies each page of `moves` to its new place, `(from, to)` in the arena's region, with the
     /// per-page state of every page in an appended class's block, on `stream`, the batch's:
     /// behind every batch that read the page before, ahead of the table write that repoints it
-    /// and of every batch that reads it after. Returns the copies behind the point recorded on
-    /// `stream` after them: the moves' own completion, which the device reaches once every copy
-    /// read its source and wrote its destination. Nothing else marks that point: a batch that
-    /// carries the moves may run no device work behind them, so a source may be given out again
-    /// only once this point was passed. An arena of no device checks them, issues nothing and
-    /// returns `None`.
+    /// and of every batch that reads it after. Returns pending work over the copies' leases and
+    /// the point recorded on `stream` after them: the moves' own completion, which the device
+    /// reaches once every copy read its source and wrote its destination. Nothing else marks that
+    /// point: a batch that carries the moves may run no device work behind them, so a source may
+    /// be given out again only once this pending work was observed. An arena of no device checks
+    /// them, issues nothing and returns `None`.
     ///
     /// # Errors
     ///
@@ -937,7 +939,7 @@ impl KvCacheMemory {
         &self,
         moves: &[(Page, Page)],
         stream: Option<&Stream>,
-    ) -> Result<Option<Behind>> {
+    ) -> Result<Option<Pending<()>>> {
         let region = self.arena.region_bytes();
         for (from, to) in moves {
             if from.bytes != to.bytes
@@ -1005,9 +1007,9 @@ impl KvCacheMemory {
             }
         }
         // The stream orders the copies after the batches that read the sources and before those
-        // that read the destinations; the point recorded after them marks their end, which a
-        // source's return waits for.
-        Ok(Some(batch.submit(stream)?.behind()?))
+        // that read the destinations; the pending work holds the copies' leases and the point
+        // recorded after them, which a source's return waits for.
+        Ok(Some(batch.submit(stream)?.behind()?.into_pending(())))
     }
 
     /// Issues `restores`, a batch's state restores, each the pages of a checkpoint and the live

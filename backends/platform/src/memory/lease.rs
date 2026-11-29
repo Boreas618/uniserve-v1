@@ -380,6 +380,16 @@ impl Behind {
         drop(leases);
         waited
     }
+
+    /// Converts these issued copies into [`crate::Pending`] work carrying `value`: the returned
+    /// pending value owns both the copies' leases and the point recorded behind them, so
+    /// observing it produces a [`crate::Done`] and dropping it unfinished parks its leases on
+    /// the reclaimer behind the point.
+    pub fn into_pending<T>(mut self, value: T) -> crate::Pending<T> {
+        let leases = std::mem::take(&mut self.leases);
+        let points = self.point.take().into_iter().collect();
+        crate::Pending::new(value, leases, points)
+    }
 }
 
 impl Drop for Behind {
@@ -388,12 +398,7 @@ impl Drop for Behind {
         let Some(point) = self.point.take() else {
             return;
         };
-        crate::reclaim::defer(move || {
-            let waited = point.wait().map(drop);
-            // The leases go whatever the wait reported, as in `Behind::wait`.
-            drop(leases);
-            waited
-        });
+        crate::reclaim::park(vec![point], leases);
     }
 }
 

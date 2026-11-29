@@ -195,7 +195,7 @@ use self::completion::{Status, Submission, Waker};
 /// its context, and never otherwise. Its subscribers are told when it settles.
 pub(super) type Fault = self::completion::Completion<Waker, (), platform::Error>;
 pub(crate) use self::queue::Queue;
-pub use self::sequences::Sequences;
+pub use self::sequences::{BatchEnd, Sequences};
 use crate::memory::tables::BlockTables;
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::{Graph, Launches};
@@ -605,7 +605,9 @@ impl std::fmt::Display for Job {
 ///
 /// As [`Graphs::rehearsal`](crate::runner::graphs::Graphs::rehearsal) and
 /// [`Graphs::beside`](crate::runner::graphs::Graphs::beside).
-pub(crate) fn rehearsal(runner: &dyn Runner) -> crate::error::Result<crate::runner::graphs::Graphs> {
+pub(crate) fn rehearsal(
+    runner: &dyn Runner,
+) -> crate::error::Result<crate::runner::graphs::Graphs> {
     match runner.buckets().is_empty() {
         true => runner.graphs().beside(),
         false => runner.graphs().rehearsal(),

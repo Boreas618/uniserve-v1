@@ -10,10 +10,10 @@ use platform::nccl::{Communicator, Fill, ReduceOp, Reservation, SymmetricHeap, U
 use platform::{
     Capture, CaptureMode, CaptureStatus, Cluster, CopyBatch, Device, DeviceAllocation,
     DeviceAttribute, DeviceId, DevicePtr, DeviceRange, Error, Event, EventFlags, FunctionAttribute,
-    HandleType, Interleave, L2Promotion, LaunchConfig, Library, Nvml, OobFill, PeerMapping,
-    PhysicalAllocation, PinnedBuffer, Pitched, PitchedBatch, PrimaryContext, Protection,
-    SegmentedMapping, ShareableHandle, Stream, Swizzle, TensorMap, TensorMapSpec, WaitValue, fence,
-    reclaim, resume,
+    HandleType, Interleave, L2Promotion, LaunchConfig, Lender, Library, Nvml, OobFill, PeerMapping,
+    Pending, PhysicalAllocation, PinnedBuffer, Pitched, PitchedBatch, Point, PrimaryContext,
+    Protection, SegmentedMapping, ShareableHandle, Stream, Swizzle, TensorMap, TensorMapSpec,
+    WaitValue, fence, reclaim, resume,
 };
 
 use crate::{Kept, at, locked};
@@ -3209,4 +3209,49 @@ fn filled_buffers_rank(
 #[ignore = "requires at least two NVSwitch-connected CUDA devices and NCCL"]
 fn every_rank_reaches_one_filled_buffer_per_name() {
     on_local_ranks(filled_buffers_rank);
+}
+
+/// Unfinished device work that is dropped returns the leases of its memory only once the device
+/// passed the point recorded behind it: until then the owner stays leased, whatever the dropping
+/// thread does next.
+#[test]
+#[ignore = "requires a CUDA device"]
+fn a_dropped_pending_parks_its_leases_until_its_point_is_passed() {
+    let _driver = exclusive_driver();
+    let held = Stream::new(DEVICE).unwrap();
+    let writing = Stream::new(DEVICE).unwrap();
+    let flag = DeviceAllocation::linear(DEVICE, 4).unwrap();
+    let flag_address = DevicePtr::from_address(flag.address());
+
+    // The held stream runs nothing past its wait until the flag is written.
+    // SAFETY: the flag lies inside `flag`, which outlives every use of it below.
+    unsafe { platform::fill_u32(&at(flag.address(), 4), 0, &held).map(drop) }.unwrap();
+    held.synchronize().unwrap();
+    held.wait_value32(flag_address, 1, WaitValue::Equal)
+        .unwrap();
+
+    // Work that uses leased memory, its point recorded behind the wait, is dropped unfinished.
+    let lender = Lender::new();
+    let range = DeviceRange::new(flag_address, 4);
+    // SAFETY: the lender's owner, the test, keeps `flag` mapped until the lender is idle.
+    let lease = unsafe { lender.lease(range) };
+    let point = Point::record(&held).unwrap();
+    drop(Pending::new((), vec![lease], vec![point]));
+
+    // The device has not passed the point: the lease stays held.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    while std::time::Instant::now() < deadline {
+        assert_eq!(
+            lender.leases(),
+            1,
+            "a lease returned before its point was passed"
+        );
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // Once the device passed it, the reclaimer returns the lease.
+    writing.write_value32(flag_address, 1).unwrap();
+    writing.synchronize().unwrap();
+    held.synchronize().unwrap();
+    assert!(lender.idle().unwrap(), "the lease never returned");
 }

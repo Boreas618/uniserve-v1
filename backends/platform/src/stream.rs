@@ -761,6 +761,30 @@ mod tests {
         assert!(!event.query()?);
         Ok(())
     }
+
+    #[test]
+    fn pending_work_with_no_points_returns_its_leases_when_observed_or_joined() -> Result<()> {
+        let lender = crate::Lender::new();
+        let range = crate::DeviceRange::new(DevicePtr::from_address(0x1000), 64);
+        // SAFETY: no GPU work addresses this synthetic range; the test observes the pending work
+        // before dropping the lender.
+        let lease_a = unsafe { lender.lease(range) };
+        // SAFETY: as above.
+        let lease_b = unsafe { lender.lease(range) };
+
+        let mut outer = Pending::new(7u64, vec![lease_a], Vec::new());
+        let inner = Pending::new((), vec![lease_b], Vec::new());
+        outer.join(inner);
+        assert_eq!(lender.leases(), 2);
+
+        let done = match outer.poll()? {
+            Ok(done) => done,
+            Err(_) => panic!("pending work with no points should complete immediately on poll"),
+        };
+        assert_eq!(lender.leases(), 0);
+        assert_eq!(done.map(|v| v + 1).into_value(), 8);
+        Ok(())
+    }
 }
 
 /// A device this process uses: its ordinal, its compute capability and a
@@ -945,6 +969,154 @@ impl Point {
         match self.event.query()? {
             true => Ok(Ok(Observed(self))),
             false => Ok(Err(self)),
+        }
+    }
+}
+
+/// Device work issued and not yet known to have ended: its `value`, the leases of the memory it
+/// uses, and the points recorded behind it on each stream it was issued on.
+///
+/// The host learns that the work ended only by observing every point ([`Pending::wait`],
+/// [`Pending::poll`]), which alone make a [`Done`] and return the leases. Dropped unfinished, it
+/// parks its leases on the reclaimer behind its points ([`crate::reclaim::park`]): dropping or
+/// leaking pending work can delay a release, never make one early.
+#[must_use = "work whose end is not observed keeps its leases parked until the device passes it"]
+pub struct Pending<T> {
+    /// `None` only once [`Pending::wait`] or [`Pending::poll`] took it into a [`Done`].
+    value: Option<T>,
+    leases: Vec<crate::Lease>,
+    points: Vec<Point>,
+}
+
+impl<T> std::fmt::Debug for Pending<T> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Pending")
+            .field("leases", &self.leases.len())
+            .field("points", &self.points.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T> Pending<T> {
+    /// The work of `value`, which uses the memory of `leases` and ends at `points`: one point
+    /// recorded behind its last use on each stream it was issued on. Work issued on no stream has
+    /// no point, and ends when it is made.
+    pub fn new(value: T, leases: Vec<crate::Lease>, points: Vec<Point>) -> Self {
+        Self {
+            value: Some(value),
+            leases,
+            points,
+        }
+    }
+
+    /// Takes over the leases and points of `other`: this work ends only once the device has
+    /// passed every point of both, and returns both sets of leases then.
+    pub fn join<U>(&mut self, mut other: Pending<U>) {
+        self.leases.append(&mut other.leases);
+        self.points.append(&mut other.points);
+    }
+
+    /// Blocks until the device passed every point, and returns the work's end; its leases return
+    /// then.
+    ///
+    /// # Errors
+    ///
+    /// A device fault, which the driver reports for the work a point covers. The work's end is
+    /// unknowable then: its leases, and the points not observed, are quarantined for the
+    /// process's life ([`crate::reclaim::quarantine`]).
+    pub fn wait(mut self) -> Result<Done<T>> {
+        let mut points = std::mem::take(&mut self.points).into_iter();
+        while let Some(point) = points.next() {
+            if let Err(error) = point.wait() {
+                let held = (std::mem::take(&mut self.leases), points.collect::<Vec<_>>());
+                crate::reclaim::quarantine(held);
+                return Err(error);
+            }
+        }
+        Ok(self.end())
+    }
+
+    /// The work's end when the device passed every point, the work again when it has not. The
+    /// points it passed are not asked again.
+    ///
+    /// # Errors
+    ///
+    /// A device fault, as [`Pending::wait`].
+    pub fn poll(mut self) -> Result<std::result::Result<Done<T>, Self>> {
+        let mut unpassed = Vec::new();
+        let mut points = std::mem::take(&mut self.points).into_iter();
+        while let Some(point) = points.next() {
+            match point.poll() {
+                Ok(Ok(_observed)) => {}
+                Ok(Err(point)) => unpassed.push(point),
+                Err(error) => {
+                    unpassed.extend(points);
+                    let held = (std::mem::take(&mut self.leases), unpassed);
+                    crate::reclaim::quarantine(held);
+                    return Err(error);
+                }
+            }
+        }
+        if unpassed.is_empty() {
+            return Ok(Ok(self.end()));
+        }
+        self.points = unpassed;
+        Ok(Err(self))
+    }
+
+    /// The end of work whose every point was observed: its leases return, and its value is the
+    /// end's.
+    fn end(mut self) -> Done<T> {
+        drop(std::mem::take(&mut self.leases));
+        let value = self.value.take();
+        Done {
+            // `value` is taken only here, from a pending value this call consumes.
+            value: value.unwrap_or_else(|| unreachable!("a pending value ends once")),
+        }
+    }
+}
+
+impl<T> Drop for Pending<T> {
+    fn drop(&mut self) {
+        let points = std::mem::take(&mut self.points);
+        let leases = std::mem::take(&mut self.leases);
+        // Work with no point left either ended or was issued on no stream: its leases return.
+        if points.is_empty() {
+            return;
+        }
+        crate::reclaim::park(points, leases);
+    }
+}
+
+/// The observed end of device work: every point of a [`Pending`] was passed, and its leases
+/// returned. Only [`Pending::wait`] and [`Pending::poll`] make one, so code outside this crate
+/// cannot state that work ended without observing it:
+///
+/// ```compile_fail,E0451
+/// let claimed = platform::Done { value: 7_u64 };
+/// ```
+#[derive(Debug)]
+pub struct Done<T> {
+    value: T,
+}
+
+impl<T> Done<T> {
+    /// What the work was for.
+    pub fn value(&self) -> &T {
+        &self.value
+    }
+
+    /// What the work was for, taken out of its end.
+    pub fn into_value(self) -> T {
+        self.value
+    }
+
+    /// The same observed end, its value mapped by `f`: what the host derives from work it knows
+    /// ended.
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Done<U> {
+        Done {
+            value: f(self.value),
         }
     }
 }
