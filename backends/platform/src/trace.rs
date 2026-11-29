@@ -284,16 +284,19 @@ fn apply_model(
         return Ok(());
     };
     let mut trace = lock(trace);
-    if write_file && let Some(file) = trace.file.as_mut() {
-        write_record(file, kind, fields);
-    }
+    let trace = &mut *trace;
     if let Some(ledger) = trace.ledger.as_mut() {
-        let pending = ledger.take_pending_refusal();
-        let result = op(ledger);
-        if let Some(refusal) = pending {
+        // Surface any prior infallible refusal before applying or recording `op`, so the caller
+        // aborts cleanly without leaving a phantom live use in the model.
+        if let Some(refusal) = ledger.take_pending_refusal() {
             return Err(crate::Error::Ledger(refusal));
         }
-        result?;
+        if write_file && let Some(file) = trace.file.as_mut() {
+            write_record(file, kind, fields);
+        }
+        op(ledger)?;
+    } else if write_file && let Some(file) = trace.file.as_mut() {
+        write_record(file, kind, fields);
     }
     Ok(())
 }
