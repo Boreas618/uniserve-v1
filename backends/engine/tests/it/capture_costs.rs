@@ -28,7 +28,7 @@ use engine::runner::{Forward, Runner};
 use engine::worker::{Error, Result};
 use nn::functional::WeightOrder;
 use ops::Generation;
-use platform::{DeviceAllocation, DeviceRange, Stream};
+use platform::{DeviceAllocation, Stream};
 use storage::runtime::GroupId;
 use tensor::{DType, Tensor};
 
@@ -68,13 +68,13 @@ struct Layered {
     table: Tensor,
     layers: Vec<Layer>,
     head: Tensor,
-    _memory: Vec<DeviceAllocation>,
+    _memory: Vec<std::sync::Arc<DeviceAllocation>>,
 }
 
 impl Layered {
     /// The model over meta weights: what a profile run loads.
     fn meta() -> Self {
-        let weight = |dims: &[usize]| ops::retained(0x1_0000, dims, DType::F32, &ops::meta());
+        let weight = |dims: &[usize]| ops::meta_at(0x1_0000, dims, DType::F32);
 
         Self {
             table: weight(&[VOCABULARY, HIDDEN]).unwrap(),
@@ -322,11 +322,11 @@ fn capture_costs_beside_serving_steps() -> TestResult {
     let serving = kernels.generation(1, &keys)?;
 
     let stream = Stream::new(DEVICE)?;
-    let region = DeviceAllocation::linear(DEVICE, profiled.graphs.peak() as usize)?;
-    let range = DeviceRange::new(
-        platform::DevicePtr::from_address(region.address()),
-        region.len(),
-    );
+    let region = std::sync::Arc::new(DeviceAllocation::linear(
+        DEVICE,
+        profiled.graphs.peak() as usize,
+    )?);
+    let range = region.lease();
     let mut runner = LayeredRunner {
         model: Arc::new(Layered::on_device(&stream)?),
         graphs: Graphs::new(
@@ -509,11 +509,8 @@ fn a_runner_s_rehearsals_share_one_region_made_with_the_first() -> TestResult {
 
     let stream = Stream::new(DEVICE)?;
     let bytes = profiled.graphs.peak() as usize;
-    let region = DeviceAllocation::linear(DEVICE, bytes)?;
-    let range = DeviceRange::new(
-        platform::DevicePtr::from_address(region.address()),
-        region.len(),
-    );
+    let region = std::sync::Arc::new(DeviceAllocation::linear(DEVICE, bytes)?);
+    let range = region.lease();
     let runner = LayeredRunner {
         model: Arc::new(Layered::on_device(&stream)?),
         graphs: Graphs::new(

@@ -24,6 +24,9 @@ use crate::{Result, abi, base};
 pub enum Arg<'a> {
     Read(&'a Tensor),
     Write(&'a mut Tensor),
+    /// A tensor the kernel may overwrite as scratch: an input the call consumes, whose content
+    /// after it is no part of its result ([`crate::abi::Argument::Clobber`]).
+    Clobber(&'a mut Tensor),
     Float(f64),
     Integer(i128),
     /// A tensor the kernel creates and binds into this unbound handle.
@@ -107,6 +110,15 @@ impl<'a> Arg<'a> {
             _ => Self::Read(tensor),
         }
     }
+
+    /// A tensor written that the caller may lend none of: the tensor, or the integer 0 for
+    /// none, which names no handle. [`Arg::bound_mut`] reads it back.
+    pub fn write_bound(tensor: Option<&'a mut Tensor>) -> Self {
+        match tensor {
+            Some(tensor) => Self::Write(tensor),
+            None => Self::Integer(0),
+        }
+    }
 }
 
 /// The unbound tensor an [`Arg::read_bound`] of an unbound one reads back as.
@@ -123,6 +135,14 @@ impl<'a> Arg<'a> {
         }
     }
 
+    /// The tensor an [`Arg::write_bound`] names: the tensor written, or `None` for the integer 0.
+    pub fn bound_mut(self) -> Result<Option<&'a mut Tensor>> {
+        match self {
+            Self::Integer(0) => Ok(None),
+            other => other.write().map(Some),
+        }
+    }
+
     /// The tensor an [`Arg::Read`] names.
     pub fn read(self) -> Result<&'a Tensor> {
         match self {
@@ -136,6 +156,14 @@ impl<'a> Arg<'a> {
         match self {
             Self::Write(tensor) => Ok(tensor),
             other => Err(expected_arg("a tensor written", &other)),
+        }
+    }
+
+    /// The tensor an [`Arg::Clobber`] names.
+    pub fn clobbered(self) -> Result<&'a mut Tensor> {
+        match self {
+            Self::Clobber(tensor) => Ok(tensor),
+            other => Err(expected_arg("a tensor clobbered", &other)),
         }
     }
 
@@ -217,6 +245,7 @@ pub fn entries(arguments: &mut [Arg<'_>]) -> (Vec<u8>, usize) {
         let (kind, value): (ArgKind, u128) = match argument {
             Arg::Read(tensor) => (ArgKind::Read, u128::from(tensor.id)),
             Arg::Write(tensor) => (ArgKind::Write, u128::from(tensor.id)),
+            Arg::Clobber(tensor) => (ArgKind::Clobber, u128::from(tensor.id)),
             Arg::Borrow(handle) => (ArgKind::Borrow, u128::from(*handle)),
             Arg::Float(value) => (ArgKind::Float, u128::from(value.to_bits())),
             Arg::Integer(value) => (ArgKind::Integer, *value as u128),
@@ -297,6 +326,31 @@ pub trait Op: 'static {
     }
 }
 
+/// The operators whose kernels compute the base's own accounts on the device: a step's inputs
+/// and cache slots from the requests' progress ([`crate::progress::PrepareInputs`]), the commit
+/// of a step's results into that progress ([`crate::progress::Commit`]), the moves of the
+/// entries a commit compacts ([`crate::progress::CompactEntries`]) and the copies of the
+/// recurrent state a commit keeps ([`crate::context::CopyPages`]).
+///
+/// The base lends these kernels every request slot's progress and the whole arena writable, so
+/// what they compute is trusted as the base's own: only the built-in packages' module registers
+/// a kernel at one of these paths, once, and no registration covers it, at the path or below it.
+pub const RESERVED: [&str; 4] = [
+    crate::progress::PrepareInputs::NAME,
+    crate::progress::Commit::NAME,
+    crate::progress::CompactEntries::NAME,
+    crate::context::CopyPages::NAME,
+];
+
+/// The operator of [`RESERVED`] whose kernels' paths hold `key` (the operator's name, or a path
+/// below it), or `None` for a key of another operator.
+pub fn reserved(key: &str) -> Option<&'static str> {
+    RESERVED.into_iter().find(|operator| {
+        key.strip_prefix(operator)
+            .is_some_and(|below| below.is_empty() || below.starts_with('/'))
+    })
+}
+
 /// Checks and unpacks `N` arguments from a cross-instance [`Op::from_arguments`] list.
 pub fn listed<'a, const N: usize>(operator: &str, arguments: Vec<Arg<'a>>) -> Result<[Arg<'a>; N]> {
     let count = arguments.len();
@@ -352,7 +406,7 @@ fn default_launch_listed<O: Op>(kernel: &dyn Kernel<O>, listed: &[Argument]) -> 
     let mut tensors: Vec<ManuallyDrop<Tensor>> = listed
         .iter()
         .filter_map(|argument| match argument {
-            Argument::Read(handle) | Argument::Write(handle) => {
+            Argument::Read(handle) | Argument::Write(handle) | Argument::Clobber(handle) => {
                 Some(ManuallyDrop::new(Tensor::from_handle(*handle)))
             }
             Argument::Output => Some(ManuallyDrop::new(Tensor::unbound())),
@@ -378,6 +432,7 @@ fn default_launch_listed<O: Op>(kernel: &dyn Kernel<O>, listed: &[Argument]) -> 
                     match tensor {
                         Argument::Read(_) => Arg::Read(held),
                         Argument::Write(_) => Arg::Write(held),
+                        Argument::Clobber(_) => Arg::Clobber(held),
                         _ => Arg::Output(held),
                     }
                 }
@@ -394,7 +449,7 @@ fn default_launch_listed<O: Op>(kernel: &dyn Kernel<O>, listed: &[Argument]) -> 
         .filter(|argument| {
             matches!(
                 argument,
-                Argument::Read(_) | Argument::Write(_) | Argument::Output
+                Argument::Read(_) | Argument::Write(_) | Argument::Clobber(_) | Argument::Output
             )
         })
         .zip(tensors)

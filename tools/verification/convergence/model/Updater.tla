@@ -67,7 +67,9 @@ Sorted(S) ==
                 LET m == CHOOSE x \in st.rem : \A y \in st.rem : x <= y
                 IN [seq |-> Append(st.seq, m), rem |-> st.rem \ {m}]).seq
 
-Range(s) == {s[i] : i \in DOMAIN s}
+\* The elements of a sequence as a set (`ToSet` of the community module `SequencesExt`; the
+\* standard `Functions` module's `Range`, which the proofs extend, is the same set).
+ToSet(s) == {s[i] : i \in DOMAIN s}
 
 \* The first index of `s` whose element satisfies `P`, 0 when none does.
 FirstIndex(s, P(_)) == IF \E i \in DOMAIN s : P(s[i])
@@ -199,7 +201,7 @@ GrowsAcross(u, t) == ~\E i \in DOMAIN u.nodes : SharesRegions(u.nodes[i], t, u.t
 \* of `hosts`, once per world, in the order the engines are listed.
 Heads(engines, hosts, acc) ==
     Fold(engines, acc, LAMBDA a, e :
-           IF e.host \in hosts /\ e.head \notin Range(a) THEN Append(a, e.head) ELSE a)
+           IF e.host \in hosts /\ e.head \notin ToSet(a) THEN Append(a, e.head) ELSE a)
 
 GrowHeads(w, heads, engines) ==
     Fold(heads, w, LAMBDA x, h :
@@ -477,9 +479,11 @@ ProgressRollback(w) ==
                                         {u.targets[j].launch : j \in DOMAIN u.targets})
 
 (***************************************************************************)
-(* A program update (`UpdateForm::Program`): the first replica's engine   *)
-(* builds the target's modules and takes its program (`Program` effect),  *)
-(* every other replica then installs them; the update commits once every  *)
+(* A program update (`UpdateForm::Program`): once every host of its       *)
+(* engines holds the deployment package's source (`PrepareGeneration`),   *)
+(* the first replica's engine builds the target's modules and takes its   *)
+(* program (`Program` effect), every other replica then installs them     *)
+(* from its node's copy; the update commits once every                    *)
 (* replica took it, and its parked standbys install it then (effects whose *)
 (* ends no update awaits). A replica that does not take it takes the      *)
 (* update back by restoring every replica that did; a first replica that  *)
@@ -543,17 +547,30 @@ ProgramBuilt(w, i, rest) ==
 PrepareCmd(w, node) == Send(w, [k |-> "prepare", to |-> node.launch, n |-> U(w).n, g |-> U(w).n + 1])
 PrepareEach(w, ns) == Fold(ns, w, LAMBDA x, n : PrepareCmd(x, n))
 
-\* `prepare_generation`: with the deployment package's source the update copies it to every
-\* host of its engines first, one copy at a time, then has them prepare.
+\* `sources_copied`: every host of the update's engines holds the deployment package's source; a
+\* program update has its first replica build the target's modules, a generation update has its
+\* engines prepare.
+SourcesCopied(w) == IF U(w).program.on THEN StartProgram(w) ELSE PrepareEach(w, U(w).nodes)
+
+\* `source_hosts`: the hosts of the update's engines, its nodes' and its parked standbys'.
+SourceHosts(u) == NodeHosts(u.nodes) \cup NodeHosts(u.program.standbys)
+
+\* `prepare_generation`: with the deployment package's source a generation or program update
+\* copies it to every host of its engines first, one copy at a time, then goes on: an engine
+\* builds or installs a module of the source's digest from its own node's copy.
 PrepareGeneration(w) ==
     LET u == U(w)
-        hosts == IF u.source THEN Sorted(NodeHosts(u.nodes)) ELSE << >>
+        hosts == IF u.source THEN Sorted(SourceHosts(u)) ELSE << >>
     IN IF hosts # << >>
        THEN Ask(SetCont(w, [NoCont EXCEPT !.k = "copies", !.hosts = hosts, !.next = 2, !.ticket = Ticket(w)]),
                 [k |-> "copy", ticket |-> Ticket(w), host |-> hosts[1]])
-       ELSE PrepareEach(w, u.nodes)
+       ELSE SourcesCopied(w)
 
-ProgramDeclined(w) == PrepareGeneration(SetU(SetCont(w, NoCont), "program", NoProgram))
+\* `program_declined`: the update goes on as a generation's; the source was copied to every host
+\* of its engines before the first replica built, so its engines prepare at once.
+ProgramDeclined(w) ==
+    LET w1 == SetU(SetCont(w, NoCont), "program", NoProgram)
+    IN PrepareEach(w1, U(w1).nodes)
 
 ProgramUnbuilt(w, rest) == Abandon(SetCont(w, IF rest # << >> THEN ProgramsCont(rest) ELSE NoCont))
 
@@ -721,6 +738,15 @@ UpdateReports == {"prepared", "prepare_failed", "switched", "rolled_back"}
 RefuseRoom(w, launch, r) ==
     IF r.k = "room_wanted" THEN Send(w, [k |-> "room", to |-> launch, id |-> r.id, refused |-> TRUE]) ELSE w
 
+\* `recovery_room_wanted`: an engine's ask for room while a recovery starts its replicas is asked
+\* of the leader, which makes it from the storage of the closed epochs the recovery retained; once
+\* the recovery no longer starts them, an ask is refused.
+RecoveryRoom(w, e) ==
+    IF e.r.k = "room_wanted" /\ U(w).phase = "preparing"
+    THEN Ask(w, [k |-> "ask_room", ticket |-> Ticket(w), update |-> U(w).n, host |-> e.host,
+                 launch |-> e.launch, id |-> e.r.id])
+    ELSE RefuseRoom(w, e.launch, e.r)
+
 \* Hazard `UntaggedReports`: a report of another update is taken as this update's.
 GenerationReport(w, i, r) ==
     LET u == U(w)
@@ -796,7 +822,7 @@ Hello(w, host, launch, build) ==
 KeepWeights(w, i) ==
     LET u == U(w)
         n == u.nodes[i]
-        shared == \E b \in Range(BystandersOf(u, n.epoch)) : b.host = n.host
+        shared == \E b \in ToSet(BystandersOf(u, n.epoch)) : b.host = n.host
         exited == u.prevExited \cup {i}
         all == \A m \in DOMAIN u.nodes : u.nodes[m].epoch = n.epoch /\ u.nodes[m].host = n.host => m \in exited
         asked == \E k \in u.weightsKept : u.nodes[k].host = n.host
@@ -911,8 +937,9 @@ Undelivered(w, host, launch, n) ==
 (***************************************************************************)
 (* `Update::advance`: each event while the update has not left, an ended  *)
 (* update awaiting only the proof that the engines it stopped ended, then *)
-(* `progress`. With no update, or a recovery, in flight, an engine's ask  *)
-(* for room is refused and nothing else moves.                            *)
+(* `progress`. With no update in flight, an engine's ask for room is      *)
+(* refused and nothing else moves; with a recovery in flight, an ask for  *)
+(* room is the recovery's (`RecoveryRoom`) and nothing else moves.        *)
 (***************************************************************************)
 Events(w, es) ==
     Fold(es, w, LAMBDA x, e :
@@ -923,8 +950,10 @@ Events(w, es) ==
                   [] e.k = "exit" -> Exit(x, e.host, e.launch))
 
 AdvanceUpdater(w, es) ==
-    IF ~w.d.active \/ U(w).form = "recovery"
+    IF ~w.d.active
     THEN Fold(es, w, LAMBDA x, e : IF e.k = "report" THEN RefuseRoom(x, e.launch, e.r) ELSE x)
+    ELSE IF U(w).form = "recovery"
+    THEN Fold(es, w, LAMBDA x, e : IF e.k = "report" THEN RecoveryRoom(x, e) ELSE x)
     ELSE Settle(Progress(ResolveStops(Events(w, es), 0)))
 
 (***************************************************************************)
@@ -1033,7 +1062,10 @@ ApplyUpdate(w, input) ==
              w2 == IF input.form = "epoch"
                    THEN Record(w1, input.te, [status |-> "preparing", mods |-> input.tmods, prev |-> "none", gen |-> 0])
                    ELSE w1
-         IN IF U(w2).program.on THEN StartProgram(w2)
+         \* A program update, as a generation update, copies the source first (`PrepareGeneration`).
+         \* Hazard `ProgramUncopied`: a program update's first replica builds at once, before any
+         \* node was given the source.
+         IN IF U(w2).program.on /\ "ProgramUncopied" \in Hazards THEN StartProgram(w2)
             ELSE IF input.form = "epoch" THEN PrepareEpoch(w2)
             ELSE PrepareGeneration(w2)
 
@@ -1047,7 +1079,7 @@ ApplyUpdate(w, input) ==
 (***************************************************************************)
 Retains(w, ticket) ==
     w.d.retention.on /\ (\/ \E i \in DOMAIN w.d.retention.stopping : w.d.retention.stopping[i].ticket = ticket
-                         \/ ticket \in Range(w.d.retention.keeping))
+                         \/ ticket \in ToSet(w.d.retention.keeping))
 
 Retained(w, kept) == Send([w EXCEPT !.d.retention = NoRetention], [k |-> "retained", kept |-> kept])
 
@@ -1085,15 +1117,15 @@ RetentionKept(w, ticket, outcome) ==
 (***************************************************************************)
 (* The ends of the effects (`handle_done`).                               *)
 (***************************************************************************)
-\* `reply_source_copied`: the next host's copy, then the preparation; a copy that failed
-\* abandons the update.
+\* `reply_source_copied`: the next host's copy, then the preparation or the program update's first
+\* program; a copy that failed abandons the update before any engine was asked anything.
 SourceCopied(w, c, ok) ==
     IF Ended(U(w).phase) THEN Settle(w)
     ELSE IF ~ok THEN Settle(Enter(SetU(w, "failed", TRUE), "abandoned"))
     ELSE IF c.next <= Len(c.hosts)
     THEN Ask(SetCont(w, [c EXCEPT !.next = c.next + 1, !.ticket = Ticket(w)]),
              [k |-> "copy", ticket |-> Ticket(w), host |-> c.hosts[c.next]])
-    ELSE PrepareEach(w, U(w).nodes)
+    ELSE SourcesCopied(w)
 
 \* `reply_spawned`: a spawn that started an engine, or may have, makes it a target; one the
 \* node refused abandons the update. An update abandoned meanwhile stops what the spawn started.
@@ -1189,15 +1221,22 @@ RoomMade(w, e, outcome) ==
        ELSE LET w1 == Send(w, [k |-> "room", to |-> e.launch, id |-> e.id, refused |-> ~made])
             IN Settle(IF made THEN w1 ELSE Abandon(w1))
 
+\* `recovery_room_made`: the engine a recovery starts is answered while the recovery starts its
+\* replicas; a room not made fails that start alone, which its restart's end reports.
+RecoveryRoomMade(w, e, outcome) ==
+    IF U(w).n # e.update \/ U(w).phase # "preparing" THEN w
+    ELSE Send(w, [k |-> "room", to |-> e.launch, id |-> e.id, refused |-> outcome.k # "done"])
+
 HandleDone(w, input) ==
     LET t == input.ticket
         e == input.effect
         o == input.outcome
         w0 == IF e.k # "command" THEN [w EXCEPT !.d.asked = @ \ {t}] ELSE w
-    \* A recovery takes the ends of its own restarts and publications, the retention in flight
-    \* its own; any other end is of an effect nothing of the recovery depends on.
+    \* A recovery takes the ends of its own restarts, rooms and publications, the retention in
+    \* flight its own; any other end is of an effect nothing of the recovery depends on.
     IN IF w0.d.active /\ U(w0).form = "recovery"
        THEN CASE e.k = "restart" -> RecoveryRestartDone(w0, t, e.replica, o)
+              [] e.k = "room" -> RecoveryRoomMade(w0, e, o)
               [] e.k = "publish" -> RecoveryPublished(w0, t)
               [] e.k = "keep" /\ Retains(w0, t) -> RetentionKept(w0, t, o)
               [] e.k = "stop" /\ Retains(w0, t) -> RetentionStopped(w0, t, o)
@@ -1341,7 +1380,6 @@ Act(d, input) ==
          [] input.k = "promote" ->
                LET w1 == PromoteCmd(w, [launch |-> input.launch], FALSE, FALSE)
                IN IF input.program THEN ProgramAsk(w1, input.launch, FALSE, TRUE) ELSE w1
-         [] input.k = "stop_engine" -> Stop(w, input.launch)
          [] input.k = "retain" -> Retain(w, input)
          [] input.k \in RevisionInputs -> [w EXCEPT !.d = RevisionStep(d, input)]
 

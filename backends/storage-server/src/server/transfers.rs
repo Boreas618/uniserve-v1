@@ -150,6 +150,14 @@ pub(super) enum Owner {
     Pool { number: u64 },
 }
 
+/// A buffer pool transfer held while the Transfer Server starts up after server launch or exec.
+pub(super) struct PendingPoolTransfer {
+    pub(super) session: (String, u64),
+    pub(super) number: u64,
+    pub(super) local: Vec<Span>,
+    pub(super) remote: super::sessions::RemoteTransfers,
+}
+
 /// The Transfer Server process, its connection and its tasks.
 pub(super) struct Transfers {
     pub(super) process: Process,
@@ -165,6 +173,11 @@ pub(super) struct Transfers {
     /// links from other hosts it timed since.
     links: Vec<LinkBandwidth>,
     contexts: Vec<ContextBytes>,
+    /// Whether the connected Transfer Server has reported its initial [`Request::Measured`].
+    measured: bool,
+    /// Buffer pool transfers that arrived while the Transfer Server was still starting up after
+    /// server launch or exec, dispatched once it connects or fails to start.
+    pub(super) pending_pool_transfers: Vec<PendingPoolTransfer>,
     /// Peers' exposures waiting for the Transfer Server's registrations, by
     /// the number of their [`Event::Register`].
     exposures: BTreeMap<u64, Exposure>,
@@ -185,12 +198,44 @@ pub(super) struct Transfers {
     lingering: BTreeMap<u64, (u32, String, Vec<Bytes>)>,
     /// The revocations of borrows whose connections closed, until nothing reads their blocks.
     revocations: Vec<Revocation>,
+    /// The fabric-exportable storages the request being handled freed ([`Event::StorageReleased`]),
+    /// whose creating handles the Transfer Server still holds: the request's response waits
+    /// for their release ([`Server::respond_once_released`]). `None` while no request is
+    /// handled, when a storage freed (a closed connection's, say) has no response to hold.
+    pub(super) freeing: Option<Vec<StorageId>>,
+    /// The fabric-exportable storages the server freed and has not named to the Transfer
+    /// Server yet ([`Server::send_releases`]).
+    unsent: Vec<StorageId>,
+    /// The fabric-exportable storages the server freed whose creating handles the connected
+    /// Transfer Server has not reported released yet ([`Request::Released`]).
+    ///
+    /// [`Request::Released`]: ::storage::protocol::Request::Released
+    releasing: BTreeSet<StorageId>,
+    /// The responses that wait for the Transfer Server to release the creating handles of the
+    /// storages their requests freed.
+    unreleased: Vec<Unreleased>,
     /// What each deployment's tasks copied since the server started, by
     /// priority (indexed by [`Priority::rank`]): the bytes of the tasks
     /// submitted, and the bytes copied of them as the Transfer Server
     /// reported its progress. An exec of the process passes them over, so an
     /// epoch change's head reads how much its update moved across execs.
     totals: BTreeMap<String, [Total; Priority::COUNT]>,
+}
+
+/// A response held until the storages its request freed have left their GPU: the Transfer
+/// Server that created them holds each one's creating handle, and with it the storage's device
+/// memory, until it released the handle ([`Request::Released`]) or its process exited.
+///
+/// [`Request::Released`]: ::storage::protocol::Request::Released
+struct Unreleased {
+    client: ClientId,
+    request: u64,
+    reply: Response,
+    attachments: Vec<Attachment>,
+    /// The storages whose creating handles are not released yet.
+    storages: BTreeSet<StorageId>,
+    /// The Transfer Server process that holds them.
+    pid: Option<u32>,
 }
 
 /// The bytes one deployment's tasks of one priority submitted and copied.
@@ -235,6 +280,8 @@ impl Transfers {
             given: BTreeSet::new(),
             links: Vec::new(),
             contexts: Vec::new(),
+            measured: false,
+            pending_pool_transfers: Vec::new(),
             exposures: BTreeMap::new(),
             next_registration: 1,
             live: BTreeMap::new(),
@@ -243,8 +290,25 @@ impl Transfers {
             dying: BTreeMap::new(),
             lingering: BTreeMap::new(),
             revocations: Vec::new(),
+            freeing: None,
+            unsent: Vec::new(),
+            releasing: BTreeSet::new(),
+            unreleased: Vec::new(),
             totals: BTreeMap::new(),
         }
+    }
+
+    /// Whether a Transfer Server is configured and still in its initial startup after launch or
+    /// exec: client requests that need it wait instead of failing with `Unavailable`.
+    pub(super) fn starting(&self) -> bool {
+        self.client.is_none() && self.process.starting()
+    }
+
+    /// Whether the Transfer Server is starting or has connected but not yet reported its initial
+    /// measured contexts (which `OpenSession` validates GPUs against).
+    pub(super) fn awaiting_measurement(&self) -> bool {
+        self.starting()
+            || (self.client.is_some() && !self.measured && self.process.child().is_some())
     }
 
     /// What `deployment`'s tasks copied, by priority, highest first; the
@@ -432,11 +496,17 @@ impl Server {
                 priority,
                 update,
             } => {
+                if self.transfers.starting() {
+                    return Ok(Handling::Wait);
+                }
                 let owner = Owner::Client(id);
                 let task = self.submit_for(owner, &deployment, spans, *priority, Some(*update))?;
                 Ok(Handling::Response(Response::Submitted { task }, Vec::new()))
             }
             Request::OpenSession { gpus } => {
+                if self.transfers.awaiting_measurement() {
+                    return Ok(Handling::Wait);
+                }
                 let transfer = self.transfers.client.ok_or_else(unavailable)?;
                 if gpus.iter().any(|gpu| {
                     !self
@@ -486,6 +556,9 @@ impl Server {
                 if !matches!(role, Role::Head { .. }) {
                     return Err(invalid("a head throttles links"));
                 }
+                if self.transfers.starting() {
+                    return Ok(Handling::Wait);
+                }
                 self.throttle(&deployment, links, *throttle)?;
                 Ok(Handling::Response(Response::Throttled, Vec::new()))
             }
@@ -502,6 +575,7 @@ impl Server {
 
         match request {
             Request::Measured { links, contexts } => {
+                self.transfers.measured = true;
                 // A later report adds links from other hosts as copies
                 // timed them; the latest measurement of a link stands.
                 let known = &mut self.transfers.links;
@@ -570,6 +644,9 @@ impl Server {
         write: bool,
     ) -> Result<Handling, (ErrorKind, String)> {
         let Some(transfer_server) = self.transfers.client else {
+            if self.transfers.starting() {
+                return Ok(Handling::Wait);
+            }
             return Err(unavailable());
         };
         if ranges.is_empty() {
@@ -930,7 +1007,7 @@ impl Server {
             // Every reader the server knows of whose bytes the borrowed blocks share: when it
             // knows no place of the blocks (their ranks' places went), every reader of the
             // deployment's storage.
-            let unplaced = bytes.is_empty() && !revoke.runs().is_empty();
+            let unplaced = bytes.is_empty() && !revoke.pages().is_empty();
             let reached = |of: &str, ranges: &[Bytes]| {
                 of == deployment && (unplaced || overlap(&bytes, ranges))
             };
@@ -1038,11 +1115,11 @@ impl Server {
         }
     }
 
-    /// The bytes of the blocks a revocation asks about, on this host: each run's units, in
+    /// The bytes of the blocks a revocation asks about, on this host: the units of each page, in
     /// every tensor a rank of this host placed them in, as bytes of the tensor's allocation.
     fn lent_bytes(&self, deployment: &str, revoke: &Revoke) -> Vec<Bytes> {
         self.sessions
-            .run_bytes(deployment, revoke.memories(), revoke.runs())
+            .run_bytes(deployment, revoke.memories(), revoke.pages())
             .into_iter()
             .filter_map(|(key, location, start, end)| {
                 let region = Region::Tensor {
@@ -1621,8 +1698,13 @@ impl Server {
         tracing::warn!("the Transfer Server disconnected");
         self.transfers.client = None;
         self.transfers.given.clear();
+        // No report of a release comes any more: the creating handles it held go with its
+        // process, which the held responses wait for ([`Self::settle_lost_tasks`]).
+        self.transfers.unsent.clear();
+        self.transfers.releasing.clear();
         self.transfers.links.clear();
         self.transfers.contexts.clear();
+        self.transfers.measured = false;
         self.transfers.sessions.clear();
         // The process may still copy until it has exited: it is ended, and its tasks end
         // once it has, so no submitter reads a destination or reuses a source a copy of
@@ -1731,6 +1813,8 @@ impl Server {
             self.transfers.lingering.remove(task);
         }
         self.transfers.dying.retain(|_, (_, pid)| !exited(*pid));
+        // The creating handles an exited Transfer Server held went with its process.
+        self.respond_released(|held| held.pid.is_none_or(exited));
         let mut changed = !ended.is_empty() || !lingering.is_empty();
         for revocation in &mut self.transfers.revocations {
             for task in ended.iter().chain(&lingering) {
@@ -1777,13 +1861,115 @@ impl Server {
     /// Transfer Server created with a fabric handle: it releases the creating handle, after
     /// which the fabric handle imports no more. An exposure that handed the handle out ended
     /// with the storage's release, and a reader's import holds a reference of its own.
+    ///
+    /// The storage's device memory stays with that creating handle until the Transfer Server
+    /// releases it, so the request being handled, if any, is responded only once it reports the
+    /// release ([`Self::respond_once_released`]): a worker whose give-back is responded finds
+    /// the memory free on its GPU. The storages freed until the server next sends its events
+    /// go in one event ([`Self::send_releases`]): a sleeping engine frees tens of thousands at
+    /// once, and an event of each took the Transfer Server seconds to take. A Transfer Server of
+    /// a version before 43 is sent an event of each, reports nothing, and nothing waits for it.
     pub(super) fn storage_released(&mut self, storage: u64) {
-        if let Some(transfer_server) = self.transfers.client {
+        let Some(transfer_server) = self.transfers.client else {
+            return;
+        };
+        let reports = self
+            .clients
+            .get(&transfer_server)
+            .is_some_and(|client| client.version >= 43);
+        if !reports {
             self.events.push((
                 transfer_server,
                 Event::StorageReleased { storage },
                 Vec::new(),
             ));
+            return;
+        }
+
+        self.transfers.unsent.push(storage);
+        self.transfers.releasing.insert(storage);
+        if let Some(freeing) = &mut self.transfers.freeing {
+            freeing.push(storage);
+        }
+    }
+
+    /// Queues the storages freed since the last events were sent to the connected Transfer
+    /// Server as one [`Event::StoragesReleased`], ahead of the events that are sent now.
+    pub(super) fn send_releases(&mut self) {
+        let storages = std::mem::take(&mut self.transfers.unsent);
+        if storages.is_empty() {
+            return;
+        }
+        if let Some(transfer_server) = self.transfers.client {
+            self.events.push((
+                transfer_server,
+                Event::StoragesReleased { storages },
+                Vec::new(),
+            ));
+        }
+    }
+
+    /// Responds to `client`'s request `request` with `reply` once the Transfer Server has
+    /// released the creating handles of `freeing`, the storages the request freed: until then
+    /// their memory is still on their GPU, which the client would read as taken. The client's
+    /// queue is held meanwhile, as for a device allocation; a request whose storages are all
+    /// released already is responded at once.
+    pub(super) fn respond_once_released(
+        &mut self,
+        (client, request): (ClientId, u64),
+        (reply, attachments): (Response, Vec<Attachment>),
+        freeing: Vec<StorageId>,
+    ) {
+        let storages: BTreeSet<StorageId> = freeing
+            .into_iter()
+            .filter(|storage| self.transfers.releasing.contains(storage))
+            .collect();
+        if let Some(entry) = self.clients.get_mut(&client) {
+            entry.held = true;
+        }
+        self.transfers.unreleased.push(Unreleased {
+            client,
+            request,
+            reply,
+            attachments,
+            storages,
+            pid: self.transfers.process.pid(),
+        });
+        self.respond_released(|held| held.storages.is_empty());
+    }
+
+    /// The Transfer Server released the creating handles of `storages` ([`Request::Released`]):
+    /// every held response none of whose storages it still holds is sent, and its client's
+    /// queue served again.
+    ///
+    /// [`Request::Released`]: ::storage::protocol::Request::Released
+    pub(super) fn released(&mut self, storages: &[StorageId]) {
+        for storage in storages {
+            self.transfers.releasing.remove(storage);
+        }
+        for held in &mut self.transfers.unreleased {
+            for storage in storages {
+                held.storages.remove(storage);
+            }
+        }
+        self.respond_released(|held| held.storages.is_empty());
+    }
+
+    /// Sends every held response `done` says may go, in the order they were held, and serves
+    /// their clients' queues again.
+    fn respond_released(&mut self, done: impl Fn(&Unreleased) -> bool) {
+        let (ready, waiting): (Vec<Unreleased>, Vec<Unreleased>) =
+            std::mem::take(&mut self.transfers.unreleased)
+                .into_iter()
+                .partition(|held| done(held));
+        self.transfers.unreleased = waiting;
+
+        for held in ready {
+            self.respond(held.client, held.request, held.reply, &held.attachments);
+            if let Some(entry) = self.clients.get_mut(&held.client) {
+                entry.held = false;
+            }
+            self.serve_queue(held.client);
         }
     }
 

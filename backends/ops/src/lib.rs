@@ -2,6 +2,13 @@
 //! its path, the generations of kernels a runner serves, and the CUDA and meta devices the tensor
 //! library computes on.
 
+// The device boundary makes device addresses, which the backends past it reach only through
+// leases (`clippy.toml`).
+#![allow(
+    clippy::disallowed_methods,
+    reason = "ops is the device boundary's tensor side, where addresses are made"
+)]
+
 // The derives name `::ops`, which the operator crate's own structures reach as this crate.
 extern crate self as ops;
 
@@ -35,8 +42,8 @@ pub mod breaks {
 pub mod compute {
     pub use crate::dispatch::{
         Arg, Constant, File, LAUNCH_ENTRY, LOAD_ENTRY, Module, Named, NamedFile, Source,
-        StagedModule, Value, device, launch, load, load_staged, module, module_named, request,
-        stage, target,
+        StagedModule, Value, device, finish, launch, load, load_staged, module, module_message,
+        module_named, request, stage, start, target,
     };
     pub use crate::sources::{Sources, Text};
 }
@@ -56,19 +63,20 @@ pub mod tolerance {
     };
 }
 
-pub use element::{cast, difference, elementwise, fill, reduce};
+pub use element::{arange, cast, difference, elementwise, fill, reduce};
 pub use linear::gemm;
 pub use media::{conv, pcm, rgb};
 pub use sequence::{copy_strided, index, progress, rows, sampler, values};
 
 pub use backend::{
-    GENERIC_OPERATORS, cuda, empty, external, lent, meta, meta_tensor, operand, retained,
+    GENERIC_OPERATORS, cuda, empty, external, external_strided, lent, meta, meta_at,
+    meta_strided_at, meta_tensor, operand, retained, unread,
 };
 pub use base::{Allocator, Error, Profiler, Result, Tolerance};
-pub use comparison::Comparison;
+pub use comparison::{Compared, Comparison};
 pub use context::{
-    Context, ContextGuard, Generation, Group, Member, StepBarrier, clone_templates, has_build,
-    retarget, set_build, set_sources,
+    Context, ContextGuard, Generation, Group, InputCopy, Member, StepBarrier, clone_templates,
+    has_build, retarget, set_build, set_sources,
 };
 pub use dispatch::{begin_call, call, end_call};
 pub use kernel::{

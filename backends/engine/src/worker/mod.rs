@@ -232,7 +232,7 @@ pub(crate) struct Reshape {
     /// loaded or released, or opened in another deployment module; `None` for shapes of the
     /// serving model.
     pub(crate) model: Option<crate::runner::model::Model>,
-    pub(crate) regions: Vec<(Option<platform::DeviceRange>, u64)>,
+    pub(crate) regions: Vec<(Option<platform::Lease>, u64)>,
     /// Whether every bucket of the runners the options shape nothing of is captured again as
     /// well: CUPTI samples the graphs' program counters otherwise than for the serving ones.
     pub(crate) recapture: bool,
@@ -452,7 +452,7 @@ pub(crate) enum Job {
     Map {
         slot: u32,
         id: RequestId,
-        request: Request,
+        request: Option<Request>,
         completion: Completion,
     },
     /// Apply requests to the rank's device block tables ([`BlockTables::apply`]) and return them
@@ -593,6 +593,22 @@ impl std::fmt::Display for Job {
             Self::Rollback(number) => write!(formatter, "rolling back generation {number}"),
             Self::Control { label, .. } => formatter.write_str(label),
         }
+    }
+}
+
+/// The graphs `runner`'s rehearsal instance runs over: a rehearsal's, whose region of its own its
+/// captures' first uses run in (`Graphs::rehearsal`), for a runner that captures buckets; graphs
+/// beside the runner's, which hold no memory of their own, for one that captures none (a media
+/// runner, whose calls run eagerly), which rehearses nothing.
+///
+/// # Errors
+///
+/// As [`Graphs::rehearsal`](crate::runner::graphs::Graphs::rehearsal) and
+/// [`Graphs::beside`](crate::runner::graphs::Graphs::beside).
+pub(crate) fn rehearsal(runner: &dyn Runner) -> crate::error::Result<crate::runner::graphs::Graphs> {
+    match runner.buckets().is_empty() {
+        true => runner.graphs().beside(),
+        false => runner.graphs().rehearsal(),
     }
 }
 
@@ -737,7 +753,7 @@ impl Worker {
                 index,
                 (
                     runner.capturer(graphs.beside()?)?,
-                    runner.capturer(graphs.rehearsal()?)?,
+                    runner.capturer(rehearsal(runner.as_ref())?)?,
                 ),
             );
         }
@@ -752,10 +768,11 @@ impl Worker {
             }
         }
 
-        // The streams an update makes beside serving (the graphs of its instances and their
-        // groups' side streams) are taken from streams made here, before serving, and each is
-        // kept for reuse when its graphs are released (`platform::Stream::reserve`), so no
-        // thread of the worker waits for the driver to make one beside serving.
+        // The streams an update makes beside serving (the graphs of its instances, their groups'
+        // side streams and the branches their started launches run on) are taken from streams
+        // made here, before serving, and each is kept for reuse when its graphs are released
+        // (`platform::Stream::reserve`), so no thread of the worker waits for the driver to make
+        // one beside serving.
         if let Some(device) = device {
             platform::Stream::reserve(device, 0, STREAMS_RESERVED * runners.len()).map_err(
                 |error| Error::transport_source("reserving the update's streams", error),
@@ -763,6 +780,10 @@ impl Worker {
             ops::Group::reserve_side_streams(device, STREAMS_RESERVED * groups.len()).map_err(
                 |error| Error::transport_source("reserving the update's streams", error),
             )?;
+            ops::Context::reserve_branch_streams(device, STREAMS_RESERVED * runners.len())
+                .map_err(|error| {
+                    Error::transport_source("reserving the update's streams", error)
+                })?;
         }
 
         let readiness = Arc::new(Readiness::default());
@@ -909,7 +930,7 @@ impl Worker {
         &self,
         slot: u32,
         id: RequestId,
-        request: Request,
+        request: Option<Request>,
         completion: Completion,
     ) -> Result<Submission> {
         self.queue.submit(Job::Map {
@@ -944,20 +965,27 @@ impl Worker {
         Ok(self.readiness.wait(self.first, None).joined(vec![capture]))
     }
 
-    /// Instantiates every graph of the worker's runners that is not instantiated, each
-    /// measuring the device bytes its instantiation takes (`Graphs::instantiate`): what a start
-    /// does once the warm-up installed every graph, before the rank serves. Returns once the
-    /// worker thread instantiated them.
+    /// Probes the instantiation of the worker's runners' graphs (`Graphs::probe`): instantiates
+    /// the largest of them, both executables of each, until the device's free memory fell by
+    /// the probe's bytes, and returns what that took with the kernel nodes it covered, for each
+    /// runner that holds a device. What a start does once the warm-up installed every graph, so
+    /// that it can make room for the rest before the rank instantiates them
+    /// (`WeightBinding::instantiate_graphs`).
     ///
     /// # Errors
     ///
     /// The driver's refusal of an instantiation, or the close of the queue.
-    pub(crate) fn instantiate(&self) -> Result<()> {
-        self.call("instantiating the warm-up's graphs", |runners| {
-            runners
-                .iter()
-                .try_for_each(|runner| runner.graphs().instantiate())
-        })
+    pub(crate) fn probe(&self) -> Result<Vec<crate::runner::graphs::Probed>> {
+        self.call(
+            "probing the instantiation of the warm-up's graphs",
+            |runners| {
+                let mut probed = Vec::new();
+                for runner in runners.iter() {
+                    probed.extend(runner.graphs().probe()?);
+                }
+                Ok(probed)
+            },
+        )
     }
 
     /// Submits the preparation of generation `next` ([`Job::Prepare`]): it begins on every
@@ -1131,7 +1159,7 @@ impl Worker {
     /// The close of the queue.
     pub(crate) fn update_bytes(&self, recaptured: Recaptured, shaped: Vec<bool>) -> Result<u64> {
         self.call("reading what a generation update takes", move |runners| {
-            Ok(runners
+            runners
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| !shaped.get(*index).copied().unwrap_or(false))
@@ -1150,7 +1178,7 @@ impl Worker {
                     };
                     Ok(runner.graphs().update_bytes(buckets.as_ref()))
                 })
-                .sum::<crate::error::Result<u64>>()?)
+                .sum::<crate::error::Result<u64>>()
         })
     }
 
@@ -1353,6 +1381,38 @@ impl Drop for Worker {
     fn drop(&mut self) {
         if self.join_thread().is_err() {
             tracing::error!(device = ?self.device, "a worker thread panicked");
+        }
+    }
+}
+
+/// The queues of a set of workers, all closed when this is dropped unless it was released: what a
+/// start holds beside the workers it spawned until the engine takes them.
+///
+/// A worker's drop closes its own queue and joins its thread, and the thread's end releases the
+/// transports of its runners' members of an expert union, a release that meets the union's other
+/// members (`thread::retire`). A union's workers dropped one at a time would wait in the first
+/// worker's join for members whose queues are still open, so a start that fails after its
+/// workers spawned would never return its error. Closing every queue first lets every worker's
+/// thread end on its own, whatever order the workers are then dropped in, as the engine's
+/// orderly close does (`Engine::close`).
+pub(crate) struct Closing(Vec<Arc<Worker>>);
+
+impl Closing {
+    /// Closes the queues of `workers` when it is dropped.
+    pub(crate) fn new(workers: &[Arc<Worker>]) -> Self {
+        Self(workers.to_vec())
+    }
+
+    /// Lets go of the workers without closing their queues: their holder ends them in order.
+    pub(crate) fn release(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        for worker in &self.0 {
+            worker.close_queue();
         }
     }
 }

@@ -461,6 +461,17 @@ pub(crate) const SCALED_ADD_SOURCE: Source = Source::Triton {
     kernel: "_scaled_add_kernel",
 };
 
+/// Embedded `scaled_add.py`'s Euler step (`out <- sample + velocity * (sigma - sigma_next)` in
+/// FP32, the two levels read on the device).
+pub(crate) const EULER_STEP_SOURCE: Source = Source::Triton {
+    files: &[evoserve::kernel_file!(
+        "scaled_add.py",
+        "element/residual/scaled_add.py"
+    )],
+    module: "scaled_add",
+    kernel: "_euler_step_kernel",
+};
+
 /// Shared rotary-factor Triton source files (`_rotary_factors_kernel` and `_rotary_factors_sectioned_kernel`).
 pub(crate) const ROTARY_FACTORS_FILES: &[File] = &[evoserve::kernel_file!(
     "rotary_factors.py",

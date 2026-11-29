@@ -14,7 +14,7 @@ use crate::interface::{self, Interface, output, unknown};
 use crate::kernel::{Kernel, Op};
 use crate::kv::KvPolicy;
 use crate::mesh::DeviceMesh;
-use crate::model::{Batch, Block, Contexts, Forward, Model, Outputs};
+use crate::model::{Batch, Block, Contexts, Forward, Model, Outputs, Workspace};
 use crate::probe::Probe;
 #[cfg(not(evoserve_slice = "device"))]
 use crate::processor::{self, Processing};
@@ -51,13 +51,24 @@ pub trait Architecture {
 
     /// `Model::compute_logits` of the opened model, of the hidden rows the base lent.
     fn compute_logits(&self, model: u64, hidden: &Tensor) -> Result<Tensor>;
+
+    /// `Model::workspace` of the opened model, for the media request the base lent.
+    fn workspace(&self, model: u64, request: &Request) -> Result<Vec<Workspace>>;
 }
 
 impl Interface for dyn Architecture {
     const NAME: &'static str = "Model";
-    const METHODS: &'static [&'static str] =
-        &["open", "contexts", "next", "forward", "compute_logits", "blocks"];
+    const METHODS: &'static [&'static str] = &[
+        "open",
+        "contexts",
+        "next",
+        "forward",
+        "compute_logits",
+        "blocks",
+        "workspace",
+    ];
     const ACCESS: &'static [interface::Access] = &[
+        interface::Access::Read,
         interface::Access::Read,
         interface::Access::Read,
         interface::Access::Read,
@@ -92,8 +103,8 @@ impl Interface for dyn Architecture {
             }
 
             // forward(model, function, batch, [ids, parents, positions, offsets, logits, draws,
-            // sampling, following], contexts, requests) -> the outputs, whose tensors the base
-            // holds from here on.
+            // sampling, following], contexts, requests, workspace) -> the outputs, whose tensors
+            // the base holds from here on.
             3 => {
                 type Lent = (
                     u64,
@@ -102,8 +113,14 @@ impl Interface for dyn Architecture {
                     [u32; 8],
                     Vec<(String, u32, u32)>,
                     Vec<Request>,
+                    Vec<(String, u32)>,
                 );
-                let (model, function, id, inputs, contexts, requests): Lent = abi::decode(input)?;
+                let (model, function, id, inputs, contexts, requests, workspace): Lent =
+                    abi::decode(input)?;
+                let workspace: Vec<(String, Tensor)> = workspace
+                    .into_iter()
+                    .map(|(name, handle)| (name, Tensor::from_handle(handle)))
+                    .collect();
                 let [
                     ids,
                     parents,
@@ -138,6 +155,7 @@ impl Interface for dyn Architecture {
                         following: &following,
                         requests: &requests,
                         contexts: &mut (),
+                        workspace: &workspace,
                         function: &function,
                         // Non-token forwards (vision encoding, video stages) lend an unbound `ids`
                         // handle (0); querying its shape would fault across the boundary.
@@ -173,6 +191,13 @@ impl Interface for dyn Architecture {
                 let checkpoint: u32 = abi::decode(input)?;
 
                 output(&architecture.blocks(&Checkpoint { id: checkpoint })?)
+            }
+
+            // workspace(model, request) -> the buffers of the media request's calls.
+            6 => {
+                let (model, request): (u64, Request) = abi::decode(input)?;
+
+                output(&architecture.workspace(model, &request)?)
             }
 
             other => Err(unknown(Self::NAME, other)),
@@ -264,6 +289,7 @@ impl<M: Model> Architecture for Typed<M> {
             following: batch.following,
             requests: batch.requests,
             contexts: &mut declared,
+            workspace: batch.workspace,
             function: batch.function,
             tokens: batch.tokens,
             id: batch.id,
@@ -272,6 +298,10 @@ impl<M: Model> Architecture for Typed<M> {
 
     fn compute_logits(&self, model: u64, hidden: &Tensor) -> Result<Tensor> {
         Self::model(model)?.compute_logits(hidden)
+    }
+
+    fn workspace(&self, model: u64, request: &Request) -> Result<Vec<Workspace>> {
+        Ok(Self::model(model)?.workspace(request))
     }
 }
 
@@ -431,6 +461,7 @@ mod tests {
             [0u32; 8],
             Vec::<(String, u32, u32)>::new(),
             Vec::<Request>::new(),
+            Vec::<(String, u32)>::new(),
         ))
         .unwrap();
         let forward_reply =

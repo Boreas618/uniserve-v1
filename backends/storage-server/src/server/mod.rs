@@ -26,16 +26,16 @@ use std::sync::{Arc, Mutex};
 use rustix::event::{PollFd, PollFlags, poll};
 
 use ::storage::protocol::{
-    Child, Claim, ClientMessage, ErrorKind, Event, Hello, Key, Location, Priority, Refusal,
-    Request, Response, Role, Scope, ServerMessage, StorageRecord, TaskStatus, Usage, VERSIONS,
-    Welcome,
+    Allocation, Child, Claim, ClientMessage, ErrorKind, Event, Hello, Key, Location, Priority,
+    Refusal, Request, Response, Role, Scope, ServerMessage, StorageRecord, TaskStatus, Usage,
+    VERSIONS, Welcome,
 };
 use evoserve_core::device_storage::{ProcIdentity, Refusal as LedgerRefusal};
 use service::{Connection, Endpoint, Endpoints, State};
 
 use crate::ClientId;
 use crate::child::{Children, Program};
-use crate::{child, directory, host_name, memory};
+use crate::{child, directory, memory};
 pub use exec::Handoff;
 use kv_storage::{KvStorage, Task};
 use ledger::{Answer, Backing, DeviceStorage, GPUS, Input, Names, PARTS, refused};
@@ -211,11 +211,15 @@ pub struct Server {
     directory: directory::Directory,
     /// The server's trace, while `storage_config.server_trace` names its directory ([`trace`]).
     trace: trace::Trace,
+    /// The node the server serves, by its name in the deployment (an entry of its `hosts`, or
+    /// this host's name for a deployment of one node): the cluster directory knows the node's
+    /// reports by it, and the node's buffer-pool traces are recorded under it.
+    node: String,
 }
 
 impl Server {
-    /// Serve on `listener`, which the caller bound with mode 0600, with `settings`, running
-    /// `children` when given.
+    /// Serve the node `node` on `listener`, which the caller bound with mode 0600, with
+    /// `settings`, running `children` when given.
     ///
     /// # Errors
     ///
@@ -223,6 +227,7 @@ impl Server {
     /// start.
     pub fn new(
         listener: UnixListener,
+        node: String,
         settings: ::storage::Settings,
         children: Option<Children>,
     ) -> io::Result<Self> {
@@ -251,9 +256,10 @@ impl Server {
             exec: None,
             sessions: sessions::Sessions::new(&settings.server)?,
             readiness: None,
-            directory: directory::Directory::new(host_name()?, &settings)?,
+            directory: directory::Directory::new(node.clone(), &settings)?,
             trace: trace::Trace::open(settings.server.server_trace.as_deref()),
             settings,
+            node,
         };
         let trace = server.settings.server.buffer_pool_trace.clone();
         server.watch_pools(trace);
@@ -295,10 +301,12 @@ impl Server {
             .map(|(_, address)| Endpoint::tcp(*address))
     }
 
-    /// From now on, records the trace of every buffer pool's inputs in the
-    /// directory `trace` (the architecture documentation;
+    /// From now on, records the trace of every buffer pool's inputs in the node's directory
+    /// under `trace` (`buffer_pool::trace::node_directory`; the architecture documentation;
     /// `buffer_pool::replay` replays it and checks the pool's tables after every input).
     pub fn watch_pools(&mut self, trace: Option<std::path::PathBuf>) {
+        let trace = trace
+            .map(|directory| crate::buffer_pool::trace::node_directory(&directory, &self.node));
         self.sessions.watch_pools(trace);
     }
 
@@ -470,6 +478,7 @@ impl Server {
         self.start_children();
         self.step_directory();
         self.take_notices();
+        self.drain_pending_pool_transfers();
         self.settle_lost();
         self.send_events();
         self.serve_queues();
@@ -827,13 +836,27 @@ impl Server {
                 return;
             };
             let started = std::time::Instant::now();
+            // The storages this request frees are collected apart from those of a request whose
+            // handling serves this one's queue (a device allocation's end serves the worker's).
+            let outer = self.transfers.freeing.replace(Vec::new());
             let result = self.handle((id, request_id), &request, descriptors);
+            let freeing = std::mem::replace(&mut self.transfers.freeing, outer).unwrap_or_default();
             let handled = started.elapsed();
             if self.trace.on() {
                 let status = self.trace.status(&result);
                 self.trace_request(id, &request, status);
             }
             match result {
+                // A request that freed storage whose creating handle the Transfer Server holds is
+                // responded once that storage left its GPU. The Transfer Server's own reports
+                // are never held: its report of the release would queue behind them.
+                Ok(Handling::Response(reply, storages))
+                    if !freeing.is_empty() && self.transfers.client != Some(id) =>
+                {
+                    self.respond_once_released((id, request_id), (reply, storages), freeing);
+                    self.send_events();
+                    return;
+                }
                 Ok(Handling::Response(reply, storages)) => {
                     self.respond(id, request_id, reply, &storages);
                     self.send_events();
@@ -1120,6 +1143,12 @@ impl Server {
             ) => {
                 let (handling, rolled_back) =
                     self.claim(id, &deployment, (*claimant, scopes), *epoch, retire)?;
+                // A claim that waits for fences has retired nothing yet: it is taken again.
+                if !matches!(handling, Handling::Wait) {
+                    let mut retired = retire.clone();
+                    retired.extend(rolled_back.iter().filter(|old| !retire.contains(old)));
+                    self.retire_segments(&deployment, &retired);
+                }
                 for old in rolled_back {
                     self.sessions.roll_back(&deployment, old);
                 }
@@ -1155,6 +1184,10 @@ impl Server {
             ) => {
                 let descriptor = descriptors.into_iter().next();
                 self.allocated(*request, (*bytes, *fabric), failure.as_deref(), descriptor);
+                Ok(Handling::Response(Response::Noted, Vec::new()))
+            }
+            (Request::Released { storages }, Role::Transfer) => {
+                self.released(storages);
                 Ok(Handling::Response(Response::Noted, Vec::new()))
             }
             (Request::Usage { gpus }, role) => {
@@ -1214,9 +1247,7 @@ impl Server {
                     Response::Programmed { start: None },
                     Vec::new(),
                 )),
-                Some(_) => Err(invalid(
-                    "Storage Server executes no KV program packages",
-                )),
+                Some(_) => Err(invalid("Storage Server executes no KV program packages")),
             },
             (Request::ProgramRecords, Role::Head { .. }) => Ok(Handling::Response(
                 Response::ProgramRecords {
@@ -1353,9 +1384,16 @@ impl Server {
                 ));
             }
             Answer::Refused(reason) => {
-                return Err(refused(reason, &format!("opening a session of {deployment}")));
+                return Err(refused(
+                    reason,
+                    &format!("opening a session of {deployment}"),
+                ));
             }
-            _ => return Err(invalid("opening a session: the server's ledger gave no answer")),
+            _ => {
+                return Err(invalid(
+                    "opening a session: the server's ledger gave no answer",
+                ));
+            }
         };
         match self
             .sessions
@@ -1497,6 +1535,8 @@ impl Server {
             Err(limit) => limit,
         };
         let total = u64::from(limit) * bytes;
+        // The host tiers make room for the part within their share of the host's memory.
+        self.fit_host_tiers(total);
         self.admit_host(total)?;
         let (descriptor, _) =
             memory::shared_memory("evoserve-host-region", total, numa_node, false)
@@ -1529,6 +1569,69 @@ impl Server {
             Response::HostPart { units: limit },
             vec![Attachment::Storage(storage)],
         ))
+    }
+
+    /// Keeps the host tiers within their share of the host's memory before `adding` more bytes
+    /// of parts ([`sessions::Sessions::fit_host_tiers`]), and releases the parts of the host
+    /// regions that retired at once.
+    fn fit_host_tiers(&mut self, adding: u64) {
+        let available = match platform::host::available_memory() {
+            Ok(available) => available,
+            Err(error) => {
+                tracing::error!(%error, "the host's available memory cannot be read; no host region retires");
+                return;
+            }
+        };
+        // What the parts already take was taken from what the host has available.
+        let resident: u64 = self
+            .sessions
+            .part_storages()
+            .iter()
+            .filter_map(|storage| self.storages.get(storage))
+            .map(|storage| {
+                rustix::fs::fstat(&storage.descriptor)
+                    .map_or(0, |stat| (stat.st_blocks as u64).saturating_mul(512))
+            })
+            .sum();
+        let released = self
+            .sessions
+            .fit_host_tiers(adding, available.saturating_add(resident));
+        self.release_host_parts(released);
+    }
+
+    /// Releases the parts of a retired host region, each `(storage, pool)`: the server closes its
+    /// storage, the Transfer Server unmaps it once no task copies it, and the connector unmaps its
+    /// pool of pages once it runs no task on it. The memory returns to the host once the
+    /// engines that mapped a part have let go of it too.
+    fn release_host_parts(&mut self, parts: Vec<(StorageId, u64)>) {
+        for (storage, pool) in parts {
+            self.storages.remove(&storage);
+            self.allocation_released(Allocation::Storage { storage });
+            if let Some((connector, event)) = self.kv_storage.release(pool) {
+                self.events.push((connector, event, Vec::new()));
+            }
+        }
+    }
+
+    /// The session of `engine` closes in its buffer pool ([`sessions::Sessions::close_engine`]);
+    /// the host regions it alone named become unnamed, and retire if the host tiers outgrow
+    /// their share of the host's memory.
+    fn close_engine(&mut self, engine: &sessions::Engine) {
+        self.sessions.close_engine(engine);
+        if self.sessions.retiring_segments(&engine.0) {
+            self.retire_segments(&engine.0, &[]);
+        }
+        self.fit_host_tiers(0);
+    }
+
+    /// The epochs `epochs` of `deployment` were retired: their segments that none of the
+    /// deployment's storages backs any more leave its buffer pool's memory spaces once their
+    /// last session closed ([`sessions::Sessions::retire_segments`]), so a later session of
+    /// their layout finds only the segments an epoch retains in its regions' tables. With no
+    /// `epochs`, those retired earlier whose last session closed since leave theirs.
+    fn retire_segments(&mut self, deployment: &str, epochs: &[u64]) {
+        let retained = self.retained_segments(deployment);
+        self.sessions.retire_segments(deployment, epochs, retained);
     }
 
     /// Gives the connector every part of a host region it does not map yet.
@@ -1592,6 +1695,7 @@ impl Server {
                 Some(sessions::Dispatch::CancelTransfer(number)) => {
                     self.cancel_pool_transfer(number);
                 }
+                Some(sessions::Dispatch::Release(parts)) => self.release_host_parts(parts),
                 Some(sessions::Dispatch::Pages {
                     number,
                     upload,
@@ -1613,25 +1717,67 @@ impl Server {
                     local,
                     remote,
                 }) => {
-                    let local_ok = match local {
-                        Some(spans) => self
-                            .submit_for(
-                                transfers::Owner::Pool { number },
-                                &session.0,
-                                &spans,
-                                Priority::Request,
-                                None,
-                            )
-                            .map(|_| ())
-                            .map_err(|(_, message)| message),
-                        None => Ok(()),
-                    };
-                    let port = self.tcp.as_ref().map(|(_, address)| address.port());
-                    self.sessions
-                        .finish_transfer_start(session, number, local_ok, remote, port);
+                    if let Some(spans) = local {
+                        if self.transfers.starting() {
+                            self.transfers.pending_pool_transfers.push(
+                                transfers::PendingPoolTransfer {
+                                    session,
+                                    number,
+                                    local: spans,
+                                    remote,
+                                },
+                            );
+                            continue;
+                        }
+                        self.finish_pool_transfer(session, number, Some(spans), remote);
+                    } else {
+                        self.finish_pool_transfer(session, number, None, remote);
+                    }
                 }
             }
         }
+    }
+
+    /// Dispatches buffer pool transfers that arrived while the Transfer Server was starting up,
+    /// once it has either connected or failed to start.
+    fn drain_pending_pool_transfers(&mut self) {
+        if self.transfers.starting() || self.transfers.pending_pool_transfers.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.transfers.pending_pool_transfers);
+        for transfer in pending {
+            self.finish_pool_transfer(
+                transfer.session,
+                transfer.number,
+                Some(transfer.local),
+                transfer.remote,
+            );
+        }
+    }
+
+    fn finish_pool_transfer(
+        &mut self,
+        session: (String, u64),
+        number: u64,
+        local: Option<Vec<::storage::protocol::Span>>,
+        remote: sessions::RemoteTransfers,
+    ) {
+        let local_ok = match local {
+            Some(spans) => self
+                .submit_for(
+                    transfers::Owner::Pool { number },
+                    &session.0,
+                    &spans,
+                    Priority::Request,
+                    None,
+                )
+                .map(|_| ())
+                .map_err(|(_, message)| message),
+            None => Ok(()),
+        };
+        let port = self.tcp.as_ref().map(|(_, address)| address.port());
+        self.sessions
+            .finish_transfer_start(session, number, local_ok, remote, port);
     }
 
     /// Ends the lost tasks whose child process has exited: the pools' tasks and the connector
@@ -1661,6 +1807,11 @@ impl Server {
                 self.transfer_allocations_lost();
                 // The Transfer Server's reservations end with its connection.
                 self.report(Input::TransferServerReset);
+            }
+            None if client.child == Some(Child::TransferServer) => {
+                // The child closed its channel before saying hello: kill it so `reap()` ends the
+                // initial startup window promptly and releases waiting requests with `Unavailable`.
+                self.transfers.process.kill();
             }
             _ => {}
         }
@@ -1718,6 +1869,7 @@ impl Server {
 
     /// Send the events queued while handling requests.
     fn send_events(&mut self) {
+        self.send_releases();
         for (id, event, attachments) in std::mem::take(&mut self.events) {
             let descriptors: Vec<BorrowedFd<'_>> = attachments
                 .iter()
@@ -1760,6 +1912,10 @@ impl Server {
         let Some(entry) = self.kv_storage.finish(task) else {
             return;
         };
+        // A released part's pool is unmapped once its last task ended.
+        if let Some((connector, event)) = self.kv_storage.release_due(entry.pool) {
+            self.events.push((connector, event, Vec::new()));
+        }
         self.complete(task, entry, results);
     }
 

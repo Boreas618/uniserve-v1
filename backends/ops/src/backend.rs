@@ -4,7 +4,7 @@ use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use platform::{CaptureStatus, DevicePtr, Stream};
+use platform::{CaptureStatus, DevicePtr, Lease, Stream};
 use tensor::backend::{BackendDevice, BackendStorage, Recording};
 use tensor::conv::{ParamsConv1D, ParamsConv2D, ParamsConvTranspose1D, ParamsConvTranspose2D};
 use tensor::nditer::MAX_DIMS;
@@ -12,6 +12,7 @@ use tensor::op::{BinaryOp, CmpOp, ReduceOp, UnaryOp};
 use tensor::scalar::Scalar;
 use tensor::{CpuStorage, DType, Device, DeviceLocation, Layout, Shape, Storage, Tensor};
 
+use crate::arange::Arange;
 use crate::base::{ALIGNMENT, Allocation};
 use crate::cast::Cast;
 use crate::context::{self, CudaRecording, MetaRecording};
@@ -192,10 +193,9 @@ fn from_host(storage: &CpuStorage, asked: Option<usize>) -> Result<CudaStorage> 
     let bytes = host_bytes(storage);
     let device = CudaStorage::allocate_unused(bytes.len() as u64, storage.dtype(), asked)?;
 
-    // SAFETY: the address is the block just allocated for exactly these bytes. The storage that
-    // owns it is returned to the caller's tensor, which the forward keeps for as long as a
-    // kernel or a recorded input copy reads it.
-    unsafe { context::copy_to_device(device.address(), bytes)? };
+    // The block was just allocated for exactly these bytes; the copy reaches it through the
+    // block's lease.
+    context::copy_to_device(&device, bytes)?;
     Ok(device)
 }
 
@@ -251,10 +251,22 @@ pub(crate) struct CudaStorage {
     /// The GPU the bytes are on, or `None` for a meta storage, which has no data and reports the
     /// meta device.
     gpu: Option<usize>,
-    /// The block an allocated storage is over, shared with every storage that reads the same
-    /// bytes as another element type. `None` for retained and external storage, which this
-    /// type never frees.
-    block: Option<Arc<Allocation>>,
+    /// What the bytes are: a block of the context's allocator, memory an owner lent by its
+    /// lease, or none for a meta storage.
+    backing: Backing,
+}
+
+/// What a [`CudaStorage`]'s bytes are.
+#[derive(Clone, Debug)]
+enum Backing {
+    /// A block of the context's allocator, shared with every storage that reads the same bytes
+    /// as another element type; it lies in the allocator's leased region.
+    Allocated(Arc<Allocation>),
+    /// Memory an owner lent: a weight, a published constant, a lent operand, a graph's inputs.
+    /// This type frees none of it; the lease keeps it mapped.
+    Leased(Lease),
+    /// No bytes: a meta storage, whose address is only stated.
+    Meta,
 }
 
 impl CudaStorage {
@@ -301,7 +313,7 @@ impl CudaStorage {
             bytes,
             dtype,
             gpu,
-            block: Some(Arc::new(block)),
+            backing: Backing::Allocated(Arc::new(block)),
         })
     }
 
@@ -312,16 +324,49 @@ impl CudaStorage {
         Self::allocate(bytes, dtype, asked)
     }
 
-    /// A storage over `elements` elements of `dtype` at `address` that this type never frees:
-    /// on GPU `gpu`, or a meta storage for `None`.
-    fn borrowed(address: u64, elements: usize, dtype: DType, gpu: Option<usize>) -> Result<Self> {
+    /// A storage over `elements` elements of `dtype` at the start of `lease`'s range on GPU
+    /// `gpu`, which this type never frees.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLarge`]; [`Error::Shape`] when the elements do not lie inside the range.
+    fn leased(lease: &Lease, elements: usize, dtype: DType, gpu: usize) -> Result<Self> {
+        let bytes = byte_length(dtype, elements as u64)?;
+        if !lease.covers(lease.address(), bytes) {
+            return Err(Error::Shape(format!(
+                "{elements} {} elements take {bytes} bytes, past the {} their lease lends",
+                crate::abi::name(dtype),
+                lease.bytes()
+            )));
+        }
+        Ok(Self {
+            address: lease.address(),
+            bytes,
+            dtype,
+            gpu: Some(gpu),
+            backing: Backing::Leased(lease.clone()),
+        })
+    }
+
+    /// A meta storage of `elements` elements of `dtype` stated at `address`.
+    pub(crate) fn meta_at(address: u64, elements: usize, dtype: DType) -> Result<Self> {
         Ok(Self {
             address,
             bytes: byte_length(dtype, elements as u64)?,
             dtype,
-            gpu,
-            block: None,
+            gpu: None,
+            backing: Backing::Meta,
         })
+    }
+
+    /// The lease of the memory the storage lies in: its allocator's region or its owner's;
+    /// `None` for a meta storage and a block of an allocator that backs no memory.
+    pub(crate) fn lease(&self) -> Option<&Lease> {
+        match &self.backing {
+            Backing::Allocated(block) => block.lease(),
+            Backing::Leased(lease) => Some(lease),
+            Backing::Meta => None,
+        }
     }
 
     /// The storage of a backend tensor as this backend's storage.
@@ -368,7 +413,7 @@ impl CudaStorage {
             bytes: self.bytes,
             dtype,
             gpu: self.gpu,
-            block: self.block.clone(),
+            backing: self.backing.clone(),
         })
     }
 
@@ -436,7 +481,13 @@ impl CudaStorage {
             Some(size) => self.address + offset * size as u64,
         };
 
-        let operand = Operand::with_layout(DevicePtr::from_address(address), self.dtype, layout);
+        // A device operand carries its memory's lease, and a capture in progress holds it.
+        let lease = self.lease().cloned();
+        if let Some(lease) = &lease {
+            context::hold(lease);
+        }
+        let operand =
+            Operand::with_layout(lease, DevicePtr::from_address(address), self.dtype, layout);
         // A kernel's operand is what its launch reads or writes, whether it reaches the launch
         // as an argument or inside a native call's structure: it folds into the fingerprint of
         // the call recorded (`crate::fingerprint`).
@@ -506,26 +557,29 @@ impl CudaStorage {
     ///
     /// # Safety
     ///
-    /// Any bit pattern is a value of `T`, and the storage's address holds its bytes on the
-    /// stream's device.
+    /// Any bit pattern is a value of `T`.
     unsafe fn read_as<T: Copy>(&self, stream: &Stream) -> Result<Vec<T>> {
         let count = self.bytes as usize / size_of::<T>();
+        let source = self
+            .lease()
+            .ok_or(Error::Unleased {
+                address: self.address,
+            })?
+            .narrow(self.address, (count * size_of::<T>()) as u64)?;
+
         let mut values = Vec::<T>::with_capacity(count);
-
-        // SAFETY: the vector's buffer holds `count` elements of `T`, which are the bytes copied,
-        // and it is not read before the stream has finished the copy.
+        // SAFETY: the buffer holds `count` elements of `T`; zeroing them first makes each a value
+        // of `T` (any bit pattern is one, as the caller states) and its bytes initialized.
         unsafe {
-            platform::memcpy_async(
-                values.as_mut_ptr() as u64,
-                self.address,
-                count * size_of::<T>(),
-                stream,
-            )?;
+            std::ptr::write_bytes(values.as_mut_ptr(), 0, count);
+            values.set_len(count);
         }
-        stream.synchronize()?;
-
-        // SAFETY: the copy wrote every one of the `count` elements.
-        unsafe { values.set_len(count) };
+        // SAFETY: the vector's elements are `count * size_of::<T>()` initialized bytes, borrowed
+        // mutably for the copy, which completes before `copy_to_host` returns.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(values.as_mut_ptr().cast::<u8>(), size_of_val(&*values))
+        };
+        platform::copy_to_host(bytes, &source, stream)?;
         Ok(values)
     }
 }
@@ -565,37 +619,63 @@ pub fn empty(shape: impl Into<Shape>, dtype: DType) -> Result<Tensor> {
     ))
 }
 
-/// A tensor over memory the caller owns and lends for the duration of a call: KV pages, state
-/// buffers, latents, a graph's inputs. Dropping the tensor frees nothing.
-///
-/// `device` is the CUDA device the memory is on. Over the meta device the tensor is a meta
-/// tensor that takes no block of any allocator and whose `address` is never read, which is how
-/// execution states the inputs of a profile run and of a `prepare_inputs` forward.
+/// A tensor over device memory an owner lends: KV pages, state buffers, latents, a graph's
+/// inputs, of `shape` elements of `dtype` at the start of `lease`'s range on `device`. The tensor
+/// holds the lease, so the memory stays mapped while it, any operand made from it, or any graph
+/// captured over it exists; dropping it frees nothing.
 ///
 /// # Errors
 ///
 /// [`Error::ForeignTensor`] when `device` is not a device of this backend;
-/// [`Error::TooLarge`].
+/// [`Error::Unsupported`] for the meta device, whose tensors [`meta_at`] states;
+/// [`Error::TooLarge`]; [`Error::Shape`] when the elements do not lie inside the range.
 ///
 /// # Safety
 ///
-/// `address` is the first of `shape.elem_count()` elements of `dtype` on `device` that stay
-/// valid, and that nothing else writes while a kernel launched on the tensor may read them,
-/// until every tensor over the storage is dropped and the stream work issued on them, including
-/// the replays of a graph captured over them, has completed.
+/// Nothing but the kernels launched on the tensor writes its elements while a kernel launched on
+/// it may read them, until the stream work issued on it, the replays of a graph captured over it
+/// included, has completed.
 pub unsafe fn external(
-    address: u64,
+    lease: &Lease,
     shape: impl Into<Shape>,
     dtype: DType,
     device: &Device,
 ) -> Result<Tensor> {
-    borrowed(address, shape.into(), dtype, device)
+    over(lease, shape.into(), dtype, device)
 }
 
-/// The tensor `operand` views, over memory it borrows for the duration of a call: what the base
-/// lends a package's kernel for an operand of a call it computes ([`crate::Packages`]), with the
-/// operand's extents and strides, so a kernel reads a broadcast, a slice or a permutation as the
-/// view it is.
+/// The tensor of `shape` elements of `dtype` at `strides` elements apart from the start of
+/// `lease`'s range: a view of lent memory whose elements are not contiguous, such as one field of
+/// every page of a device arena, whose pages lie at the stride of their alignment.
+///
+/// # Errors
+///
+/// As [`external`], and for `strides` of another rank than `shape`.
+///
+/// # Safety
+///
+/// As [`external`], for every element the strides address.
+pub unsafe fn external_strided(
+    lease: &Lease,
+    shape: impl Into<Shape>,
+    strides: &[usize],
+    dtype: DType,
+    device: &Device,
+) -> Result<Tensor> {
+    let shape = shape.into();
+    let span = strided_span(&shape, strides)?;
+    let gpu = launching(device, "a strided tensor over lent memory")?;
+    let storage = CudaStorage::leased(lease, span, dtype, gpu)?;
+
+    Ok(Tensor::from_layout(
+        Storage::Backend(Box::new(storage)),
+        Layout::new(shape, strides.to_vec(), 0),
+    ))
+}
+
+/// The tensor `operand` views, over the memory its lease lends: what the base lends a package's
+/// kernel for an operand of a call it computes ([`crate::Packages`]), with the operand's extents
+/// and strides, so a kernel reads a broadcast, a slice or a permutation as the view it is.
 ///
 /// `device` is the device of the context the call computes under; over the meta device the
 /// tensor is a meta tensor at the operand's address, which a profile run's kernel folds into its
@@ -603,23 +683,29 @@ pub unsafe fn external(
 ///
 /// # Errors
 ///
-/// As [`external`].
+/// As [`external`]; [`Error::Unleased`] for an operand of no lease over a GPU.
 ///
 /// # Safety
 ///
 /// As [`external`], for every element the operand's layout addresses.
 pub unsafe fn lent(operand: &Operand, device: &Device) -> Result<Tensor> {
     let layout = operand.layout();
-    // The storage spans every element the view reaches: the last element's offset plus one.
-    let span = layout
-        .dims()
-        .iter()
-        .zip(layout.stride())
-        .map(|(&extent, &stride)| extent.saturating_sub(1) * stride)
-        .sum::<usize>()
-        + usize::from(layout.shape().elem_count() > 0);
-    let gpu = gpu(device, "a tensor over a lent operand")?;
-    let storage = CudaStorage::borrowed(operand.ptr.address(), span, operand.dtype, gpu)?;
+    let span = strided_span(layout.shape(), layout.stride())?;
+    let storage = match gpu(device, "a tensor over a lent operand")? {
+        None => CudaStorage::meta_at(operand.ptr().address(), span, operand.dtype)?,
+        Some(gpu) => {
+            let lease = operand.lease().ok_or(Error::Unleased {
+                address: operand.ptr().address(),
+            })?;
+            let bytes = byte_length(operand.dtype, span as u64)?;
+            CudaStorage::leased(
+                &lease.narrow(operand.ptr().address(), bytes)?,
+                span,
+                operand.dtype,
+                gpu,
+            )?
+        }
+    };
 
     Ok(Tensor::from_layout(
         Storage::Backend(Box::new(storage)),
@@ -627,22 +713,131 @@ pub unsafe fn lent(operand: &Operand, device: &Device) -> Result<Tensor> {
     ))
 }
 
-/// A tensor over retained storage: a weight or a published constant, which stays mapped at
-/// `address` for as long as the process serves and which no allocator takes back.
+/// A tensor over retained storage: a weight or a published constant, which its owner keeps
+/// mapped and no allocator takes back, of `shape` elements of `dtype` at the start of `lease`'s
+/// range. The tensor holds the lease.
 ///
-/// Over the meta device the tensor is a meta tensor: a weight of a profile run, which has a
-/// shape and an element type and no bytes.
+/// A tensor of a device is made over a lease, never over a bare address, so no tensor reaches a
+/// kernel, a copy or a capture without the memory it views being kept:
+///
+/// ```compile_fail
+/// let weight = ops::retained(0x1000_u64, 4_usize, tensor::DType::U8, &ops::cuda(0));
+/// ```
 ///
 /// # Errors
 ///
 /// As [`external`].
 pub fn retained(
-    address: u64,
+    lease: &Lease,
     shape: impl Into<Shape>,
     dtype: DType,
     device: &Device,
 ) -> Result<Tensor> {
-    borrowed(address, shape.into(), dtype, device)
+    over(lease, shape.into(), dtype, device)
+}
+
+/// A tensor of no elements of `dtype` on `device` at address zero, which reads and writes no
+/// memory and so holds no lease: what names an argument no kernel dereferences, as
+/// [`Operand::unread`] does for a call.
+///
+/// # Errors
+///
+/// [`Error::ForeignTensor`] when `device` is not a device of this backend.
+pub fn unread(dtype: DType, device: &Device) -> Result<Tensor> {
+    let storage = CudaStorage {
+        address: 0,
+        bytes: 0,
+        dtype,
+        gpu: gpu(device, "a tensor of no elements")?,
+        backing: Backing::Meta,
+    };
+    Ok(Tensor::from_storage(
+        Storage::Backend(Box::new(storage)),
+        Shape::from(0usize),
+    ))
+}
+
+/// A meta tensor of `shape` elements of `dtype` stated at `address`: an input or a weight of a
+/// profile run, which has a shape, an element type and an address its launches fold
+/// (`crate::fingerprint`), and no bytes.
+///
+/// # Errors
+///
+/// [`Error::TooLarge`].
+pub fn meta_at(address: u64, shape: impl Into<Shape>, dtype: DType) -> Result<Tensor> {
+    let shape = shape.into();
+    let storage = CudaStorage::meta_at(address, shape.elem_count(), dtype)?;
+    Ok(Tensor::from_storage(
+        Storage::Backend(Box::new(storage)),
+        shape,
+    ))
+}
+
+/// As [`meta_at`], `strides` elements apart along each axis: the meta view of a strided view
+/// of lent memory ([`external_strided`]).
+///
+/// # Errors
+///
+/// [`Error::TooLarge`]; [`Error::Shape`] for `strides` of another rank than `shape`.
+pub fn meta_strided_at(
+    address: u64,
+    shape: impl Into<Shape>,
+    strides: &[usize],
+    dtype: DType,
+) -> Result<Tensor> {
+    let shape = shape.into();
+    let span = strided_span(&shape, strides)?;
+    let storage = CudaStorage::meta_at(address, span, dtype)?;
+    Ok(Tensor::from_layout(
+        Storage::Backend(Box::new(storage)),
+        Layout::new(shape, strides.to_vec(), 0),
+    ))
+}
+
+/// The elements a view of `shape` at `strides` reaches: the last element's offset plus one.
+///
+/// # Errors
+///
+/// [`Error::Shape`] for `strides` of another rank than `shape`.
+fn strided_span(shape: &Shape, strides: &[usize]) -> Result<usize> {
+    if strides.len() != shape.rank() {
+        return Err(Error::Shape(format!(
+            "a view of {:?} elements at strides {strides:?}",
+            shape.dims()
+        )));
+    }
+    Ok(shape
+        .dims()
+        .iter()
+        .zip(strides)
+        .map(|(&extent, &stride)| extent.saturating_sub(1) * stride)
+        .sum::<usize>()
+        + usize::from(shape.elem_count() > 0))
+}
+
+/// The GPU of `device`, which a tensor over lent memory is on.
+///
+/// # Errors
+///
+/// As [`gpu`]; [`Error::Unsupported`] for the meta device, whose tensors have no memory to lend.
+fn launching(device: &Device, operation: &'static str) -> Result<usize> {
+    gpu(device, operation)?.ok_or_else(|| Error::Unsupported {
+        operation,
+        reason: "the meta device holds no memory; a meta tensor is stated at an address \
+                 (`meta_at`)"
+            .to_owned(),
+    })
+}
+
+/// The tensor of `shape` elements of `dtype` at the start of `lease`'s range on `device`.
+fn over(lease: &Lease, shape: Shape, dtype: DType, device: &Device) -> Result<Tensor> {
+    let gpu = launching(device, "a tensor over lent memory")?;
+    let storage = CudaStorage::leased(lease, shape.elem_count(), dtype, gpu)?;
+
+    Ok(Tensor::from_storage(
+        Storage::Backend(Box::new(storage)),
+        shape,
+    ))
 }
 
 /// The first address [`meta_tensor`] states a tensor at: far above any region an execution
@@ -685,18 +880,7 @@ pub fn meta_tensor(shape: impl Into<Shape>, dtype: DType) -> Result<Tensor> {
             "the meta device's address range is exhausted".to_owned(),
         ));
     }
-    retained(address, shape, dtype, &meta())
-}
-
-/// The tensor of `shape` elements of `dtype` at `address` on `device`, which nothing frees.
-fn borrowed(address: u64, shape: Shape, dtype: DType, device: &Device) -> Result<Tensor> {
-    let gpu = gpu(device, "a tensor over lent memory")?;
-    let storage = CudaStorage::borrowed(address, shape.elem_count(), dtype, gpu)?;
-
-    Ok(Tensor::from_storage(
-        Storage::Backend(Box::new(storage)),
-        shape,
-    ))
+    meta_at(address, shape, dtype)
 }
 
 /// The kernel argument of `tensor`: the address of its first element, its element type, and
@@ -728,10 +912,11 @@ pub fn operand(tensor: &Tensor) -> Result<Operand> {
 // ---------------------------------------------------------------------------
 
 /// The operators only the primitives launch: the generic elementwise, conversion, copy, fill,
-/// gather and reduction operators of the module's table. A product and a convolution are
+/// position, gather and reduction operators of the module's table. A product and a convolution are
 /// primitives too, and their operators (`gemm`, the convolutions) are also the fused operators a
 /// layer launches itself.
-pub const GENERIC_OPERATORS: [&str; 8] = [
+pub const GENERIC_OPERATORS: [&str; 9] = [
+    Arange::NAME,
     Cast::NAME,
     CopyStrided::NAME,
     ElementwiseBinary::NAME,
@@ -889,7 +1074,10 @@ impl CudaStorage {
     ) -> Result<Self> {
         let lhs = self.operand(lhs_layout)?;
         let rhs = Self::of(rhs)?.operand(rhs_layout)?;
-        let (storage, out) = output(lhs_layout.shape(), crate::elementwise::output(function, self.dtype()))?;
+        let (storage, out) = output(
+            lhs_layout.shape(),
+            crate::elementwise::output(function, self.dtype()),
+        )?;
 
         if out.numel() > 0 {
             call::<ElementwiseBinary>(BinaryArgs {
@@ -937,7 +1125,10 @@ impl CudaStorage {
         }
 
         let x = self.operand(layout)?;
-        let (storage, out) = output(&Shape::from_dims(&dims), reduce::output(function, self.dtype()))?;
+        let (storage, out) = output(
+            &Shape::from_dims(&dims),
+            reduce::output(function, self.dtype()),
+        )?;
 
         // A sum over an axis of no element still has outputs to write, which are zero.
         if out.numel() > 0 {
@@ -1274,27 +1465,15 @@ impl BackendStorage for CudaStorage {
         mul: f64,
         add: f64,
     ) -> tensor::Result<Box<dyn BackendStorage>> {
-        Ok(Box::new(self.map(
-            Unary::Affine,
-            [mul, add],
-            layout,
-        )?))
+        Ok(Box::new(self.map(Unary::Affine, [mul, add], layout)?))
     }
 
     fn powf(&self, layout: &Layout, exponent: f64) -> tensor::Result<Box<dyn BackendStorage>> {
-        Ok(Box::new(self.map(
-            Unary::Powf,
-            [exponent, 0.0],
-            layout,
-        )?))
+        Ok(Box::new(self.map(Unary::Powf, [exponent, 0.0], layout)?))
     }
 
     fn elu(&self, layout: &Layout, alpha: f64) -> tensor::Result<Box<dyn BackendStorage>> {
-        Ok(Box::new(self.map(
-            Unary::Elu,
-            [alpha, 0.0],
-            layout,
-        )?))
+        Ok(Box::new(self.map(Unary::Elu, [alpha, 0.0], layout)?))
     }
 
     fn unary(&self, op: UnaryOp, layout: &Layout) -> tensor::Result<Box<dyn BackendStorage>> {
@@ -1480,13 +1659,7 @@ impl BackendStorage for CudaStorage {
             let source = Self::of(src)?.operand(src_layout)?;
             let indices = Self::of(ids)?.along(ids_layout, src_layout.dims(), dim)?;
 
-            Self::scatter(
-                Indexing::ScatterAdd,
-                source,
-                indices,
-                destination,
-                dim,
-            )?;
+            Self::scatter(Indexing::ScatterAdd, source, indices, destination, dim)?;
         }
         Ok(Box::new(result))
     }

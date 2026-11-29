@@ -1,0 +1,114 @@
+The following module implements a least-recently-used cache with a fixed capacity, followed by a short explanation of its design and its tests.
+
+```python
+from collections import OrderedDict
+from typing import Generic, Hashable, Optional, TypeVar
+
+K = TypeVar("K", bound=Hashable)
+V = TypeVar("V")
+
+
+class LruCache(Generic[K, V]):
+    """A mapping that holds at most `capacity` entries and evicts the least
+    recently used one when a new key would exceed the capacity."""
+
+    def __init__(self, capacity: int) -> None:
+        if capacity <= 0:
+            raise ValueError(f"capacity must be positive, got {capacity}")
+        self.capacity = capacity
+        self._entries: "OrderedDict[K, V]" = OrderedDict()
+        self.hits = 0
+        self.misses = 0
+
+    def get(self, key: K) -> Optional[V]:
+        if key not in self._entries:
+            self.misses += 1
+            return None
+        self._entries.move_to_end(key)
+        self.hits += 1
+        return self._entries[key]
+
+    def put(self, key: K, value: V) -> None:
+        if key in self._entries:
+            self._entries.move_to_end(key)
+        self._entries[key] = value
+        if len(self._entries) > self.capacity:
+            self._entries.popitem(last=False)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def hit_rate(self) -> float:
+        total = self.hits + self.misses
+        return self.hits / total if total else 0.0
+```
+
+An `OrderedDict` keeps its keys in insertion order and can move a key to either end in constant time, so both `get` and `put` run in O(1). Moving a key to the end on every access keeps the most recently used entries at the end and the least recently used one at the front, which is the entry `popitem(last=False)` removes.
+
+The same structure in Rust uses a hash map from keys to indices into a vector of nodes that form a doubly linked list:
+
+```rust
+use std::collections::HashMap;
+use std::hash::Hash;
+
+pub struct LruCache<K, V> {
+    capacity: usize,
+    map: HashMap<K, usize>,
+    nodes: Vec<Node<K, V>>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+struct Node<K, V> {
+    key: K,
+    value: V,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+impl<K: Hash + Eq + Clone, V> LruCache<K, V> {
+    pub fn new(capacity: usize) -> Self {
+        assert!(capacity > 0, "capacity must be positive");
+        Self {
+            capacity,
+            map: HashMap::with_capacity(capacity),
+            nodes: Vec::with_capacity(capacity),
+            head: None,
+            tail: None,
+        }
+    }
+
+    pub fn get(&mut self, key: &K) -> Option<&V> {
+        let index = *self.map.get(key)?;
+        self.detach(index);
+        self.push_front(index);
+        Some(&self.nodes[index].value)
+    }
+
+    fn detach(&mut self, index: usize) {
+        let (prev, next) = (self.nodes[index].prev, self.nodes[index].next);
+        match prev {
+            Some(prev) => self.nodes[prev].next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(next) => self.nodes[next].prev = prev,
+            None => self.tail = prev,
+        }
+    }
+
+    fn push_front(&mut self, index: usize) {
+        self.nodes[index].prev = None;
+        self.nodes[index].next = self.head;
+        if let Some(head) = self.head {
+            self.nodes[head].prev = Some(index);
+        }
+        self.head = Some(index);
+        if self.tail.is_none() {
+            self.tail = Some(index);
+        }
+    }
+}
+```
+
+The tests check the eviction order directly: with a capacity of two, inserting keys a and b, reading a, and inserting c must evict b, because a was used more recently. A second test fills the cache, reads every key once, and verifies that the hit rate after one hundred random reads of present keys is exactly one, while reads of absent keys count as misses and leave the entries unchanged. Edge cases deserve their own tests: a capacity of one, a `put` that overwrites an existing key without evicting anything, and a constructor called with zero, which must raise an error instead of building a cache that silently stores nothing.

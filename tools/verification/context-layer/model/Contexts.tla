@@ -20,7 +20,10 @@
 (* references when it ends, is preempted, its declaration changes, or the  *)
 (* step it was computing is lost. A request a decode host admits imports  *)
 (* the positions a prefill host computed as one step of its own, which     *)
-(* the ordinary commit lands (P/D disaggregation).                         *)
+(* the ordinary commit lands (P/D disaggregation). A request that leaves   *)
+(* keeps the partial last block of its committed positions as a tail,      *)
+(* which a request that continues the same tokens copies into a private    *)
+(* block of its own and computes past (`KeepTail`, `Admit`).               *)
 (*                                                                         *)
 (* The layer speaks positions only. The buffer pool below it owns pages,   *)
 (* frames, capacity and the identities of the blocks it names; the layer   *)
@@ -81,6 +84,10 @@ CONSTANTS
     MaxForgets,  \* slots of ended requests made reusable (a bound)
     MaxTier,     \* blocks the host tier holds at most (a bound; 0 for no tier)
     Imports,     \* the requests a decode host admits with a prompt a prefill host computed
+    SkipReading, \* the requests that skip reading the prefix cache (vLLM's
+                 \* `skip_reading_prefix_cache`: a policy that reads nothing, a scored prompt)
+    NoWrite,     \* the requests whose commits publish nothing (a cache policy that writes
+                 \* nothing): their filled blocks stay their own
     Hazards      \* the hazards switched on
 
 \* A position cell: no position, a private one of the request, or one of the
@@ -109,6 +116,10 @@ Indices == 1 .. ((MaxLen + MaxAhead + B - 1) \div B)
 Slots == 1 .. B
 Appended == {c \in Contexts : Kind[c] = "append"}
 Overwritten == {c \in Contexts : Kind[c] = "overwrite"}
+\* The contexts whose partial last block can be kept as a tail: an appended
+\* context whose positions depend on the prefix through them alone (neither
+\* `content` nor `after`). A model with any other context takes no tail hit.
+TailContexts == {c \in Appended : ~ByContent[c] /\ After[c] = 0}
 
 (***************************************************************************)
 (* Contents and keys.                                                      *)
@@ -151,6 +162,12 @@ BlockKey(v, c, x, s, k) ==
 \* The key of the snapshot of an overwritten context at depth d.
 SnapKey(v, c, x, s, d) == <<KeyVersion(v), c, "snapshot", Prefix(s, d), KeySalt(x)>>
 
+\* The key of a tail: the partial last block of a tail context of a request
+\* that holds e positions, e not a multiple of B, named by the prefix through
+\* its last position. Its form is no block key's, so it never names a full
+\* block of the same prefix, and no key is chained from it: a tail is a leaf.
+TailKey(v, c, x, s, e) == <<KeyVersion(v), c, "tail", Prefix(s, e), KeySalt(x)>>
+
 \* The isolation key a key carries.
 SaltOf(key) == key[5]
 
@@ -164,6 +181,11 @@ KeyContent(key) ==
             [j \in Slots |-> <<v, c, Prefix(x, Len(x) - B + j)>>]
       [] form = "snapshot" ->
             [j \in Slots |-> IF j = 1 THEN <<v, c, x>> ELSE Nothing]
+      \* A tail holds the R positions of its partial block, R the positions
+      \* past the last block boundary of its prefix; its other slots nothing.
+      [] form = "tail" ->
+            LET R == ((Len(x) - 1) % B) + 1 IN
+            [j \in Slots |-> IF j <= R THEN <<v, c, Prefix(x, Len(x) - R + j)>> ELSE Nothing]
 
 Blank == [j \in Slots |-> Nothing]
 
@@ -228,9 +250,14 @@ NoVal == [c \in Contexts |-> Nothing]
 \* A step the schedule gave: its bound, whether the pool placed its
 \* reservation, and what the device fills in when it runs: the positions it
 \* computed from `base`, through `top`, over `inputs`, the positions `m` that
-\* stood and the record `out` they leave.
-Picked(k) == [bound |-> k, placed |-> FALSE, fwd |-> FALSE, base |-> 0,
-              top |-> 0, inputs |-> <<>>, m |-> 0, out |-> <<>>]
+\* stood and the record `out` they leave. Its reservation is stated per
+\* context: `watermark` is the context's reach before the step reserved
+\* (`UpperC`), below which the pool held every private block of the request;
+\* `grew` the blocks the reservation itself made private, which the pool's
+\* placement of it grows and gives up when it cannot place it.
+Picked(k, w, g) == [bound |-> k, placed |-> FALSE, fwd |-> FALSE, base |-> 0,
+                    top |-> 0, inputs |-> <<>>, m |-> 0, out |-> <<>>,
+                    watermark |-> w, grew |-> g]
 
 \* Sum of the bounds of a sequence of steps (written as a recursive function
 \* rather than a `RECURSIVE` operator so TLC and TLAPS check the same module).
@@ -286,44 +313,80 @@ Deepest(r, g, c) == Max({d \in Depths(r) : Reaches(r, g, c, d)})
 
 \* With several contexts the request starts from the deepest position every
 \* one of them reaches. `MapDeepest` starts it where the deepest one reaches.
+\* A request that skips reading the prefix cache starts at 0, mapping nothing;
+\* it still publishes what it commits.
 Start(r, g) ==
     IF "MapDeepest" \in Hazards
     THEN Max({Deepest(r, g, c) : c \in Contexts})
+    ELSE IF r \in SkipReading
+    THEN 0
     ELSE Max({d \in Depths(r) : \A c \in Contexts : Reaches(r, g, c, d)})
 
+\* Past the deepest block boundary d every context reaches, the positions a
+\* tail every context holds extends the start to: the ends inside the block
+\* after d, within the record but short of its last token, at which the
+\* group knows a tail of every context under the request's own keys. None
+\* when a context takes no tail, or for a request that skips reading.
+TailEnds(r, g, d) ==
+    IF r \in SkipReading \/ TailContexts # Contexts \/ "MapDeepest" \in Hazards
+    THEN {}
+    ELSE {e \in (d + 1) .. Min(d + B - 1, Len(rec[r]) - 1) :
+             \A c \in Contexts : Found(g, TailKey(ver, c, Salt[r], rec[r], e))}
+
 \* Each overwritten context's value is copied from its snapshot into a
-\* private value of the request: copy-on-write.
+\* private value of the request: copy-on-write. Past the block boundary the
+\* request starts at, it continues from the deepest tail every context holds:
+\* the block after the boundary becomes a private block of the request into
+\* which each context's tail is copied (a clone), so the request writes its
+\* copy and never the shared tail. The window keeps the blocks it reads from
+\* where the request starts. `TailHeld` maps the tail itself instead.
 Admit(r) ==
     LET g == grp[r]
         d == Start(r, g)
+        ends == TailEnds(r, g, d)
+        at == IF ends = {} THEN d ELSE Max(ends)
+        k0 == d \div B + 1
         \* The depth each overwritten context's value is copied from.
         from(c) == IF "MapDeepest" \in Hazards THEN Deepest(r, g, c) ELSE d
         mapped(c, k) ==
             IF Kind[c] = "append"
             THEN IF k * B <= d
-                    /\ (Window[c] = 0 \/ k * B > d - Window[c])
+                    /\ (Window[c] = 0 \/ k * B > at - Window[c])
                     /\ Found(g, BlockKey(ver, c, Salt[r], rec[r], k))
-                 THEN Ref(BlockKey(ver, c, Salt[r], rec[r], k)) ELSE None
+                 THEN Ref(BlockKey(ver, c, Salt[r], rec[r], k))
+                 ELSE IF at > d /\ k = k0
+                 THEN IF "TailHeld" \in Hazards THEN Ref(TailKey(ver, c, Salt[r], rec[r], at)) ELSE Own
+                 ELSE None
             ELSE IF from(c) > 0 /\ k * B = from(c)
                  THEN Ref(SnapKey(ver, c, Salt[r], rec[r], from(c))) ELSE None
     IN
     /\ phase[r] = "waiting"
     /\ steps[r] = <<>>
     /\ phase' = [phase EXCEPT ![r] = "running"]
-    /\ n' = [n EXCEPT ![r] = d]
+    /\ n' = [n EXCEPT ![r] = at]
     /\ tab' = [tab EXCEPT ![r] = [c \in Contexts |-> [k \in Indices |-> mapped(c, k)]]]
+    /\ pval' = IF at > d /\ "TailHeld" \notin Hazards
+               THEN [pval EXCEPT ![r] = [c \in Contexts |-> [k \in Indices |->
+                        IF k = k0 THEN ValOf(g, TailKey(ver, c, Salt[r], rec[r], at)) ELSE pval[r][c][k]]]]
+               ELSE pval
     /\ live' = [live EXCEPT ![r] = [c \in Contexts |-> c \in Overwritten]]
     /\ lval' = [lval EXCEPT ![r] = [c \in Contexts |->
                    IF c \in Overwritten THEN StateAt(ver, c, rec[r], from(c)) ELSE Nothing]]
     \* A hit that maps a block the tier holds, once the pool loaded a block of
     \* the tier (`tierHit`, a witness of the tier's path).
     /\ seen' = seen \cup (IF d > 0 THEN {"hit"} \cup (IF Overwritten # {} THEN {"snapshotHit"} ELSE {}) ELSE {})
+                     \cup (IF at > d THEN {"tailHit"} ELSE {})
                      \cup (IF ("replaced" \o r) \in seen THEN {"replacedAdmitted"} ELSE {})
+                     \* A request that skips reading starts at 0 where every context
+                     \* reaches deeper (`skipped`).
+                     \cup (IF r \in SkipReading
+                              /\ \E e \in Depths(r) : e > 0 /\ \A c \in Contexts : Reaches(r, g, c, e)
+                           THEN {"skipped"} ELSE {})
                      \cup (IF d > 0 /\ "loaded" \in seen
                               /\ \E c \in Contexts, k \in Indices :
-                                    mapped(c, k) # None /\ InTier(KeyOf(mapped(c, k)))
+                                    IsRef(mapped(c, k)) /\ InTier(KeyOf(mapped(c, k)))
                            THEN {"tierHit"} ELSE {})
-    /\ UNCHANGED <<rec, grp, pval, steps, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
+    /\ UNCHANGED <<rec, grp, steps, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
 
 (***************************************************************************)
 (* A step: the schedule gives a request a bound; the base reserves private *)
@@ -354,7 +417,10 @@ Reserve(r, k) ==
     /\ tab' = [tab EXCEPT ![r] = [c \in Contexts |-> [i \in Indices |->
                  IF c \in Appended /\ i \in StepIndices(from, reach(c)) /\ tab[r][c][i] = None
                  THEN Own ELSE tab[r][c][i]]]]
-    /\ steps' = [steps EXCEPT ![r] = Append(steps[r], Picked(k))]
+    /\ steps' = [steps EXCEPT ![r] = Append(steps[r], Picked(k,
+                   [c \in Contexts |-> UpperC(r, c)],
+                   [c \in Contexts |-> {i \in Indices :
+                       c \in Appended /\ i \in StepIndices(from, reach(c)) /\ tab[r][c][i] = None}]))]
 
 \* The schedule gives a running request a step of at most `MaxBound` positions.
 Pick(r) ==
@@ -469,7 +535,8 @@ Forward(r) ==
 
 \* The oldest step's result lands: the request commits the positions that
 \* stood and records the tokens they leave; it publishes the blocks they
-\* filled, keeps a snapshot at the deepest block boundary they crossed, drops
+\* filled, keeps a snapshot at the deepest block boundary they crossed in
+\* place of the one the request held before, drops
 \* what left a window, and releases the private positions no step in flight
 \* still has reserved, the landed step's `ahead` among them. The positions the
 \* step computed past them are cleared where no later step that ran wrote
@@ -498,19 +565,29 @@ Commit(r) ==
             /\ tab[r][c][k] = Own
             /\ ((k - 1) * B >= reserved(c) \/ passed(c, k))
         unheld(c, k) == c \in Appended /\ IsRef(tab[r][c][k]) /\ passed(c, k)
-        \* A private block the kept positions fill. `KeepFilled` leaves it
-        \* private instead of publishing it.
+        \* A private block the kept positions fill, which the committed
+        \* positions did not fill before. `KeepFilled` leaves it private instead
+        \* of publishing it. A request of `NoWrite` publishes nothing: its filled
+        \* blocks stay its own. `PublishNoWrite` publishes them all the same.
         full(c, k) ==
             /\ c \in Appended
             /\ tab[r][c][k] = Own
+            /\ k * B > n[r]
             /\ k * B <= kept
             /\ ~passed(c, k)
             /\ "KeepFilled" \notin Hazards
+            /\ r \notin NoWrite \/ "PublishNoWrite" \in Hazards
         pubKey(c, k) == BlockKey(ver, c, Salt[r], r2, k)
         \* A filled block whose key a shared block of the group holds already
-        \* maps that block, and its own positions are released.
+        \* stays the request's own: it holds what the group's block holds. The
+        \* commit hands it to the pool all the same, which keeps whichever copy
+        \* it still holds under the key (the request's own when another session
+        \* evicted the group's), so its key is one the commit published. It
+        \* stays private until the request ends or its window passes it: no
+        \* later commit hands it to the pool again.
         dup(c, k) == full(c, k) /\ Found(g, pubKey(c, k))
         fresh == {x \in Appended \X Indices : full(x[1], x[2]) /\ ~dup(x[1], x[2])}
+        filled == {x \in Appended \X Indices : full(x[1], x[2])}
         \* Positions the step computed past what was kept, which no later step
         \* that ran wrote again, are dropped from the positions that stay.
         clear(c, k, j) ==
@@ -522,7 +599,7 @@ Commit(r) ==
         boundary == IF (reach \div B) * B > s.base THEN (reach \div B) * B ELSE 0
         newTab(c, k) ==
             IF dropped(c, k) \/ unheld(c, k) THEN None
-            ELSE IF full(c, k) THEN Ref(pubKey(c, k))
+            ELSE IF full(c, k) /\ ~dup(c, k) THEN Ref(pubKey(c, k))
             ELSE tab[r][c][k]
         \* A request that reaches its length ends, and the steps still in
         \* flight behind it are discarded.
@@ -532,23 +609,34 @@ Commit(r) ==
     /\ phase[r] = "running"
     /\ steps[r] # <<>>
     /\ s.fwd
-    \* The snapshots the base asks the pool for; one under a key the group
-    \* holds is mapped.
-    /\ \E snaps \in SUBSET Overwritten :
-        LET snapKey(c) == SnapKey(ver, c, Salt[r], s.inputs, boundary)
+    \* The overwritten contexts the base lists for snapshots, on any commit; a
+    \* request of `NoWrite` lists none. They are taken only when the kept
+    \* positions cross a block boundary: a step that crosses none (a decode
+    \* step inside a block, or one whose drafts past the boundary were all
+    \* rejected) takes none. One under a key the group holds is mapped.
+    /\ \E listed \in SUBSET Overwritten :
+        LET snaps == IF boundary > 0 THEN listed ELSE {}
+            snapKey(c) == SnapKey(ver, c, Salt[r], s.inputs, boundary)
             newSnaps == {c \in snaps : ~Found(g, snapKey(c))}
+            \* A context that takes a snapshot holds it alone: the snapshot it
+            \* held before (its admission's, or an earlier commit's) is released
+            \* and stays in the group for later requests. `SnapshotsHeld` keeps
+            \* holding every snapshot the request took.
             t == [c \in Contexts |-> [k \in Indices |->
                     IF c \in snaps /\ k * B = boundary THEN Ref(snapKey(c))
+                    ELSE IF c \in snaps /\ "SnapshotsHeld" \notin Hazards THEN None
                     ELSE IF c \in Appended THEN newTab(c, k)
                     ELSE tab[r][c][k]]]
         IN
-        /\ boundary > 0 \/ snaps = {}
+        /\ r \notin NoWrite \/ "PublishNoWrite" \in Hazards \/ listed = {}
         /\ shared' = shared
               \cup {<<g, pubKey(x[1], x[2]), pval[r][x[1]][x[2]]>> : x \in fresh}
               \cup {<<g, snapKey(c),
                       [j \in Slots |-> IF j = 1 THEN StateAt(ver, c, s.inputs, boundary) ELSE Nothing]>> :
                       c \in newSnaps}
-        /\ pubs' = pubs \cup {pubKey(x[1], x[2]) : x \in fresh} \cup {snapKey(c) : c \in newSnaps}
+        \* Every block and snapshot the commit takes goes to the pool's commit
+        \* under its key, a duplicate's too.
+        /\ pubs' = pubs \cup {pubKey(x[1], x[2]) : x \in filled} \cup {snapKey(c) : c \in snaps}
         /\ tab' = [tab EXCEPT ![r] = IF done THEN Empty ELSE t]
         /\ pval' = [pval EXCEPT ![r] =
               IF done THEN BlankTab
@@ -570,10 +658,19 @@ Commit(r) ==
               \cup (IF rest # <<>> /\ Head(rest).fwd THEN {"landedBehind"} ELSE {})
               \cup (IF \E c \in Appended, k \in Indices : unheld(c, k) THEN {"window"} ELSE {})
               \cup (IF \E c \in Appended, k \in Indices : dup(c, k) THEN {"deduplicated"} ELSE {})
+              \* A commit that snapshots released a snapshot the request held.
+              \cup (IF ~done /\ \E c \in Overwritten, k \in Indices :
+                        IsRef(tab[r][c][k]) /\ tab'[r][c][k] = None
+                     THEN {"snapshotReleased"} ELSE {})
               \cup (IF ("moved" \o r) \in seen THEN {"movedCommit"} ELSE {})
               \cup (IF ("faultKept" \o r) \in seen THEN {"faultCommit"} ELSE {})
               \* A step past the bound the schedule gives: an import's.
               \cup (IF s.bound > MaxBound THEN {"importCommit"} ELSE {})
+              \* A request of `NoWrite` reaches its length holding a block its
+              \* committed positions filled as its own (`unwritten`).
+              \cup (IF r \in NoWrite /\ done
+                       /\ \E c \in Appended, k \in Indices : tab[r][c][k] = Own /\ k * B <= kept
+                    THEN {"unwritten"} ELSE {})
     /\ UNCHANGED <<grp, ver, faults, moves, preempts, forgets, tier>>
 
 \* A waiting or running request ends, whatever steps it has in flight (a stop
@@ -588,6 +685,34 @@ Discard(r) ==
     /\ steps' = [steps EXCEPT ![r] = <<>>]
     /\ seen' = seen \cup {"discarded"}
     /\ UNCHANGED <<rec, grp, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
+
+\* A running request keeps the partial last block of its committed positions
+\* as a tail of each context, before it leaves as migratable: a request that
+\* continues the same tokens clones it and computes only past it. Tails are
+\* kept only when every context takes one, as only then can a request start
+\* from them. The tail holds the committed positions of the block and nothing
+\* past them, whatever steps in flight wrote there; one the group knows
+\* already is not published again. A request of `NoWrite` keeps no tail.
+\* `TailAhead` keeps the block through the device's progress instead,
+\* positions steps computed that have not landed.
+KeepTail(r) ==
+    LET ahead == "TailAhead" \in Hazards /\ Ran(r) # {}
+        e == IF ahead THEN DevN(r) ELSE n[r]
+        s == IF ahead THEN DevRec(r) ELSE rec[r]
+        k == e \div B + 1
+        g == grp[r]
+        key(c) == TailKey(ver, c, Salt[r], s, e)
+        new == {c \in Contexts : tab[r][c][k] = Own /\ ~Found(g, key(c))}
+    IN
+    /\ phase[r] = "running"
+    /\ r \notin NoWrite
+    /\ TailContexts = Contexts
+    /\ e % B # 0
+    /\ shared' = shared \cup {<<g, key(c), [j \in Slots |-> IF j <= e % B THEN pval[r][c][k][j] ELSE Nothing]>> :
+                               c \in new}
+    /\ pubs' = pubs \cup {key(c) : c \in new}
+    /\ seen' = seen \cup (IF new # {} THEN {"tailed"} ELSE {})
+    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver, faults, moves, preempts, forgets, ever, tier>>
 
 \* The steps `keep` stay in flight and the others are dropped: the private
 \* positions past the reservation of the steps that stay are released.
@@ -620,6 +745,47 @@ Short(r) ==
     /\ Trim(r, IF "ShortPlaced" \in Hazards THEN <<>> ELSE SubSeq(steps[r], 1, Least(Placing(r)) - 1))
     /\ seen' = seen \cup {"short"}
     /\ UNCHANGED <<phase, rec, n, grp, live, lval, shared, ver, faults, moves, preempts, forgets, ever, pubs, tier>>
+
+\* What a trim that keeps the steps `keep` hands back to the pool. The pool
+\* holds the blocks of a reservation from the moment it takes it until it
+\* answers, and gives them up when it answers short; every other private block
+\* it holds whatever it answers. Below the lowest watermark of the unplaced
+\* steps (a commit between two reservations can lower a later one's) the base
+\* releases the private blocks past the kept reservation; at or past it, the
+\* blocks only an unplaced reservation made private, which it drops without a
+\* release (the caller releases them once the pool states them placed, and
+\* forgets them if it states them short). With every step placed, it releases
+\* every one. `loose` releases every block past the kept reservation, those
+\* only an unplaced reservation made private included.
+TrimGone(r, keep, c, k) ==
+    /\ c \in Appended
+    /\ tab[r][c][k] = Own
+    /\ (k - 1) * B >= n[r] + SumBounds(keep) + (IF keep # <<>> THEN Ahead[c] ELSE 0)
+ShortMark(r, c) == Least({steps[r][i].watermark[c] : i \in Placing(r)})
+PoolHolds(r, c, k) == Placing(r) = {} \/ (k - 1) * B < ShortMark(r, c)
+TrimReleased(r, keep, loose) ==
+    {x \in Contexts \X Indices :
+        /\ TrimGone(r, keep, x[1], x[2])
+        /\ PoolHolds(r, x[1], x[2]) \/ loose}
+TrimDropped(r, keep, loose) ==
+    {x \in Contexts \X Indices :
+        /\ TrimGone(r, keep, x[1], x[2])
+        /\ ~PoolHolds(r, x[1], x[2])
+        /\ ~loose}
+
+\* What `Short(r)` hands back: the pool answered short, so it gave up what it
+\* dropped. `ShortReleasesUnplaced` releases those blocks too.
+ShortKept(r) == SubSeq(steps[r], 1, Least(Placing(r)) - 1)
+ShortReleased(r) == TrimReleased(r, ShortKept(r), "ShortReleasesUnplaced" \in Hazards)
+ShortDropped(r) == TrimDropped(r, ShortKept(r), "ShortReleasesUnplaced" \in Hazards)
+
+\* What `Withdraw(r)` hands back: the pool has not answered an unplaced
+\* reservation, so what it dropped waits for that answer.
+\* `WithdrawReleasesUnplaced` releases those blocks at once, which the pool
+\* refuses when it already answered short.
+WithdrawKept(r) == SubSeq(steps[r], 1, Len(steps[r]) - 1)
+WithdrawReleased(r) == TrimReleased(r, WithdrawKept(r), "WithdrawReleasesUnplaced" \in Hazards)
+WithdrawDropped(r) == TrimDropped(r, WithdrawKept(r), "WithdrawReleasesUnplaced" \in Hazards)
 
 (***************************************************************************)
 (* What else happens to a request's contexts.                              *)
@@ -660,11 +826,12 @@ Learned(g, key) ==
 (***************************************************************************)
 (* The host tier. The pool copies a shared block of a group to host memory *)
 (* (`Store`), or evicts a block no request holds keeping that copy         *)
-(* (`Demote`); a block of the tier counts in a group only once the pool    *)
-(* loaded it there and states it (`Load`): admission looks prefixes up in  *)
-(* the group's shared blocks alone, so it maps a tier block only after its *)
-(* load completed, and starts from the deepest position every context      *)
-(* reaches there.                                                          *)
+(* (`Demote`), or states a block its tier holds that another scheduler     *)
+(* stored (`TierLearned`); a block of the tier counts in a group only once *)
+(* the pool loaded it there and states it (`Load`): admission looks        *)
+(* prefixes up in the group's shared blocks alone, so it maps a tier block *)
+(* only after its load completed, and starts from the deepest position     *)
+(* every context reaches there.                                            *)
 (***************************************************************************)
 
 \* The pool's copy of a shared block the group knows to the tier completed.
@@ -695,6 +862,20 @@ Demote(g, key) ==
     /\ tier' = IF InTier(key) THEN tier ELSE tier \cup {<<key, ValOf(g, key)>>}
     /\ seen' = seen \cup {"demoted"}
     /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver, faults, moves, preempts, forgets, ever, pubs>>
+
+\* The pool states that its tier holds a block under a key some request
+\* published, one another scheduler stored: the tier holds the content the
+\* key names, and it counts in a group only once loaded there, as a block
+\* the layer stored does. A tail, which only the group that kept it clones,
+\* is never stated.
+TierLearned(key) ==
+    /\ key \in pubs
+    /\ key[3] # "tail"
+    /\ ~InTier(key)
+    /\ Cardinality(tier) < MaxTier
+    /\ tier' = tier \cup {<<key, KeyContent(key)>>}
+    /\ seen' = seen \cup {"tierLearned"}
+    /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, shared, ver, faults, moves, preempts, forgets, ever, pubs>>
 
 \* Admission that takes a host hit wrongly. `LoadUncompleted` counts a block
 \* the tier holds as found in the group though its load never completed;
@@ -869,7 +1050,7 @@ Init ==
 Next ==
     \/ \E r \in Requests :
           \/ Admit(r) \/ Pick(r) \/ Placed(r) \/ Forward(r) \/ Commit(r) \/ Discard(r)
-          \/ Withdraw(r) \/ Short(r) \/ Preempt(r) \/ Forget(r) \/ AddRequest(r)
+          \/ Withdraw(r) \/ Short(r) \/ Preempt(r) \/ Forget(r) \/ AddRequest(r) \/ KeepTail(r)
           \/ \E g \in Groups : Move(r, g)
     \/ \E s \in shared : Reclaim(s[1], s[2])
     \/ \E g \in Groups, key \in pubs : Learned(g, key)
@@ -877,6 +1058,7 @@ Next ==
     \/ Replace
     \/ \E s \in shared : Store(s[1], s[2]) \/ Demote(s[1], s[2])
     \/ \E g \in Groups, t \in tier : Load(g, t[1])
+    \/ \E key \in pubs : TierLearned(key)
     \/ \E r \in Requests : AdmitHit(r)
     \/ \E r \in Requests, d \in 1 .. MaxLen : Import(r, d) \/ ImportStated(r, d)
 

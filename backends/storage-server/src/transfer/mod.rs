@@ -74,9 +74,12 @@
 //! exports and which imports on another host of the fabric only while the
 //! creator holds the creating handle: it reports the handle with the
 //! descriptor and keeps the creating handle until the server frees the
-//! storage ([`Event::StorageReleased`]), so another host's Transfer Server
+//! storage ([`Event::StoragesReleased`]), so another host's Transfer Server
 //! copies the storage over the fabric rather than READ it. The creating
-//! handle holds no GPU context: the driver keeps the allocation and its
+//! handle holds the storage's device memory, so it is released as soon as
+//! the server frees the storage and the release reported
+//! ([`Request::Released`]): the request that freed the storage is responded
+//! only then. The creating handle holds no GPU context: the driver keeps the allocation and its
 //! fabric export while this process holds no context on the GPU, and NVML
 //! lists it on no GPU meanwhile. Its fabric handles end with the process,
 //! and the server records none of them after it ended.
@@ -142,6 +145,9 @@ pub struct Options {
     /// `handoff_transports`): a server that serves other hosts then starts its engine with the
     /// process, as it starts its NIXL agent.
     pub mooncake: bool,
+    /// The node the server serves, by its name in the deployment (an entry of its `hosts`, which
+    /// every node resolves): the other nodes' Transfer Engines reach this one there.
+    pub node: String,
     /// The host's calibration: the GPUs to copy on (the CUDA driver loads only when it states
     /// one), the device storage the context takes on each, and the cost of every path. `None`
     /// for a server whose settings name no calibration: the Transfer Server then serves every
@@ -159,7 +165,11 @@ pub struct Options {
 impl Options {
     /// The options of a server serving with `settings` and the host's `calibration`, none when
     /// its settings name none.
-    pub fn of(settings: &::storage::ServerSettings, calibration: Option<Calibration>) -> Self {
+    pub fn of(
+        settings: &::storage::ServerSettings,
+        node: &str,
+        calibration: Option<Calibration>,
+    ) -> Self {
         Self {
             chunk: settings.transfer_chunk(),
             progress: settings.transfer_progress(),
@@ -168,6 +178,7 @@ impl Options {
             mooncake: settings
                 .handoff_transports
                 .contains(&evoserve::kv::Transport::Mooncake),
+            node: node.to_owned(),
             calibration,
             contexts: None,
         }
@@ -218,7 +229,7 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
             wake: Arc::clone(&wake),
         },
     )?);
-    let network = Arc::new(Network::new(options.transports));
+    let network = Arc::new(Network::new(options.transports, options.node.clone()));
     let mut warmup_handles = Vec::new();
     // A server that serves other hosts starts its agent now, beside the first tasks, so the first
     // READ from or of this host does not wait for UCX to come up (several seconds) inside a
@@ -425,6 +436,9 @@ enum Done {
         request: u64,
         allocated: Result<(OwnedFd, u64, Option<PhysicalAllocation>), String>,
     },
+    /// The creating handles of the storages the server freed are released
+    /// ([`TransferServer::release`]).
+    Released { storages: Vec<u64> },
 }
 
 /// Runs work that waits on another host, on a GPU's context or on
@@ -650,9 +664,11 @@ impl TransferServer {
             Event::StorageReleased { storage } => {
                 // Its fabric handle imports no more once the creating handle is released; an
                 // import another host made holds its own reference, which the server's
-                // exposure of the storage answers for.
+                // exposure of the storage answers for. A server of a version before 43 waits
+                // for no report of it.
                 self.created.remove(&storage);
             }
+            Event::StoragesReleased { storages } => self.release(storages),
             Event::Task {
                 task,
                 priority,
@@ -751,6 +767,9 @@ impl TransferServer {
     /// cannot run here. A task with moves from other hosts queues once a
     /// helper had those hosts expose their sources.
     fn transfer(&mut self, task: u64, priority: Priority, moves: &[Move]) {
+        // How long this host's pieces take to prepare: mapping the given allocations and holding
+        // the GPUs that copy them, whose first hold of a GPU retains its context.
+        let preparing = std::time::Instant::now();
         let mut pieces = Vec::with_capacity(moves.len());
         let mut inbound = Vec::new();
         // Another host's allocation of the fabric is imported once per task
@@ -834,6 +853,13 @@ impl TransferServer {
                 return;
             }
         }
+        tracing::info!(
+            task,
+            pieces = pieces.len(),
+            inbound = inbound.len(),
+            prepare_ms = preparing.elapsed().as_millis() as u64,
+            "a transfer task's pieces of this host are prepared"
+        );
         if inbound.is_empty() {
             self.threads.submit(task, priority, pieces);
             return;
@@ -1022,6 +1048,28 @@ impl TransferServer {
         });
     }
 
+    /// Releases the creating handles of `storages`, which the server freed, on a helper, and
+    /// reports them once released ([`Request::Released`]): the request that freed them is
+    /// responded only then. The helper releases them itself rather than through the reclaimer, so
+    /// the report states storage that has left the GPU, and off the main thread, which a release
+    /// of tens of thousands would hold for seconds. A storage whose
+    /// handle this process does not hold (it created it without a fabric handle, or an earlier
+    /// Transfer Server created it) is reported as released.
+    fn release(&mut self, storages: Vec<u64>) {
+        let created: Vec<(u64, PhysicalAllocation)> = storages
+            .iter()
+            .filter_map(|storage| Some((*storage, self.created.remove(storage)?)))
+            .collect();
+        self.helpers.spawn(move || {
+            for (storage, allocation) in created {
+                if let Err(error) = allocation.release() {
+                    tracing::warn!(storage, %error, "releasing a freed storage's creating handle failed");
+                }
+            }
+            Some(Done::Released { storages })
+        });
+    }
+
     /// Take what a helper finished; returns the report it makes to the
     /// server, with the descriptor that travels beside it.
     fn finish(&mut self, done: Done) -> Option<(Request, Option<OwnedFd>)> {
@@ -1086,6 +1134,7 @@ impl TransferServer {
                     )
                 }
             }),
+            Done::Released { storages } => Some((Request::Released { storages }, None)),
             Done::Deregistered { request, failure } => {
                 Some((Request::Deregistered { request, failure }, None))
             }

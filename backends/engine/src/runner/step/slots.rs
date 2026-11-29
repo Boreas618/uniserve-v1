@@ -25,7 +25,7 @@
 //! ## Writes
 //!
 //! The forwards read the tables and the commit kernel advances them. The host writes them at
-//! three moments, each as a copy on the runner's stream, ordered before the replay that reads
+//! four moments, each as a copy on the runner's stream, ordered before the replay that reads
 //! the row:
 //!
 //! - at construction every table is zeroed;
@@ -35,12 +35,17 @@
 //!   id standing for those before the request's first token, and, when the request's first step
 //!   here is a decode, the state the engine that sampled its last token committed;
 //! - a batch whose rows ban tokens copies its masks to the head of `bans`
-//!   ([`Slots::ban`]).
+//!   ([`Slots::ban`]);
+//! - a shape of the runner whose rows continue from more next input tokens than `future`
+//!   holds keeps `future` and `parents` of its own width ([`Slots::with_width`]): they start
+//!   with every slot holding no proposal and a chain of parents, and the switch to that shape,
+//!   or a rollback from it, hands each slot's next token (column 0) from one future to the other
+//!   on the device ([`Slots::carry`]).
 //!
 //! The copies read page-locked memory this module keeps until the stream has passed them: a
-//! step's writes take a staging turn no copy in flight reads ([`Slots::begin`]). The forwards
-//! advance `context` themselves, as the commit advances the other tables (`super` module
-//! documentation, the forward).
+//! step's writes take a staging turn no copy in flight reads ([`Slots::begin`]). The commit
+//! advances `context` with the other tables, by the ids of the positions each row commits
+//! (`super` module documentation, the forward).
 //!
 //! ## Without a device
 //!
@@ -53,11 +58,11 @@ use std::sync::Arc;
 use nn::family::TokenHistory;
 
 use crate::batch::{Columns, NewSlot};
+use evoserve::sampling::ban_words;
 use ops::allocator::ALIGNMENT;
-use platform::{Event, EventFlags, PinnedBuffer, Stream};
+use platform::{Behind, Issued, Lease, PinnedBuffer, Stream};
 use strum::{EnumCount, EnumIter, IntoEnumIterator as _};
 use tensor::{DType, Shape, Tensor};
-use evoserve::sampling::ban_words;
 
 use super::columns::slot_row;
 use crate::error::{Error, Result};
@@ -159,11 +164,15 @@ struct Device {
     /// The ban masks' memory, when they lie apart from the other tables: those of a shape of the
     /// runner whose buckets hold other rows than the tables were made for ([`Slots::with_rows`]).
     bans: Option<Arc<Storage>>,
+    /// The future tokens' and their parents' memory, when they lie apart from the other tables:
+    /// those of a shape of the runner whose rows continue from more next input tokens than the
+    /// tables were made for ([`Slots::with_width`]), with the parents' offset in it.
+    future: Option<(Arc<Storage>, u64)>,
     /// Each table's offset in `storage`, by the table's discriminant.
     offsets: [u64; Table::COUNT],
     /// The page-locked staging turns the steps' copies read, as `Readback` keeps its turns: a
-    /// step writes into one turn, and a turn is written again only once the event recorded
-    /// behind the copies that read it completed. A step never waits for an earlier step's
+    /// step writes into one turn, and a turn is written again only once the point recorded
+    /// behind the copies that read it was passed. A step never waits for an earlier step's
     /// replay: a step that finds every turn still read takes a new one.
     turns: Vec<Turn>,
     /// The turn the step in progress writes into, from [`Slots::begin`] on.
@@ -171,20 +180,21 @@ struct Device {
     /// Folded page-locked blocks retained until the next quiescent generation boundary
     /// ([`Slots::drain_retired`] + `platform::reclaim::flush()`) or shutdown so serving never
     /// calls `cuMemFreeHost` on `cuda-reclaim` while TP ranks are in an NCCL collective.
-    retired: Vec<PinnedBuffer>,
+    retired: Vec<Arc<PinnedBuffer>>,
 }
 
-/// One staging turn: the page-locked blocks one step's copies read, and the event recorded on
-/// the stream behind them.
+/// One staging turn: the page-locked blocks one step's copies read, and those copies.
 struct Turn {
     /// The blocks the turn's step wrote. A step that needs more than the blocks hold adds one;
     /// the blocks are folded into one when a later step takes the turn.
-    blocks: Vec<PinnedBuffer>,
+    blocks: Vec<Arc<PinnedBuffer>>,
     /// The bytes of the last block the turn's step has written.
     used: usize,
-    /// Complete once the stream passed every copy that reads the turn; recorded when the next
-    /// step begins, behind everything the turn's step enqueued.
-    event: Event,
+    /// The copies and fills the turn's step issued so far, holding their leases.
+    copies: Option<Issued>,
+    /// Those copies behind the point recorded when the next step began, behind everything the
+    /// turn's step enqueued: the turn is free once it was passed. `None` for a turn never used.
+    passed: Option<Behind>,
 }
 
 impl Turn {
@@ -192,18 +202,35 @@ impl Turn {
         Self {
             blocks: Vec::new(),
             used: 0,
-            event: Event::new(EventFlags::default()),
+            copies: None,
+            passed: None,
         }
+    }
+
+    /// Adds `issued` to the turn's step's copies.
+    fn hold(&mut self, issued: Issued) -> Result<()> {
+        match &mut self.copies {
+            Some(copies) => copies.join(issued)?,
+            None => self.copies = Some(issued),
+        }
+        Ok(())
     }
 }
 
 impl Device {
-    /// The device address of `table`'s first byte.
-    fn address(&self, table: Table) -> u64 {
-        match (&self.bans, table) {
-            (Some(bans), Table::Bans) => bans.address(),
-            _ => self.storage.address() + self.offsets[table as usize],
-        }
+    /// A lease of the `bytes` from byte `offset` of `table`.
+    ///
+    /// # Errors
+    ///
+    /// Bytes past the table's storage.
+    fn table(&self, table: Table, offset: u64, bytes: u64) -> Result<Lease> {
+        let (storage, start) = match (&self.bans, &self.future, table) {
+            (Some(bans), _, Table::Bans) => (bans, 0),
+            (_, Some((future, _)), Table::Future) => (future, 0),
+            (_, Some((future, parents)), Table::Parents) => (future, *parents),
+            _ => (&self.storage, self.offsets[table as usize]),
+        };
+        Ok(storage.lease().slice(start + offset, bytes)?)
     }
 }
 
@@ -292,6 +319,7 @@ impl Slots {
                     stream: device.stream.clone(),
                     storage: Arc::clone(&device.storage),
                     bans,
+                    future: device.future.clone(),
                     offsets: device.offsets,
                     turns: Vec::new(),
                     current: None,
@@ -301,7 +329,7 @@ impl Slots {
             None => {
                 // SAFETY: a tensor over the meta device has no memory: its address is never
                 // read or written.
-                tables.bans = unsafe { ops::external(0, shape, DType::U32, &ops::meta()) }?;
+                tables.bans = ops::meta_at(0, shape, DType::U32)?;
                 None
             }
         };
@@ -321,6 +349,189 @@ impl Slots {
     /// `vocabulary`-wide logit row: what a shape of other rows allocates ([`Slots::with_rows`]).
     pub(crate) fn ban_bytes(vocabulary: u32, rows: u32) -> u64 {
         u64::from(rows) * u64::from(ban_words(vocabulary)) * 4
+    }
+
+    /// The bytes one of the future and parents tables of `slots` request slots takes at
+    /// `width` next input tokens a slot, its padding row included, aligned as the slot memory's
+    /// tables are.
+    fn future_table_bytes(slots: u32, width: u32) -> u64 {
+        ((u64::from(slots) + 1) * u64::from(width) * 4).next_multiple_of(ALIGNMENT)
+    }
+
+    /// The bytes of device memory the future and parents tables of `width` next input tokens a
+    /// slot take: what a shape of a wider stride allocates ([`Slots::with_width`]).
+    pub(crate) fn future_bytes(&self, width: u32) -> u64 {
+        2 * Self::future_table_bytes(self.slots, width)
+    }
+
+    /// The tables for a shape of the runner whose rows continue from `width` next input tokens,
+    /// more than these tables hold (`Runner::reshape` of a generation that starts speculating,
+    /// or speculates over more drafts): every table is shared but the future tokens and their
+    /// parents, which the wider shape holds in memory of its own, on the same stream, made
+    /// beside the serving tables while those serve. The new tables start as the state starts
+    /// (zero) with every slot's row holding no proposal and a chain of parents; a slot's next
+    /// token reaches them at the switch ([`Slots::carry`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a width no wider than these tables'; the driver's refusal of the
+    /// allocation or of the fills.
+    pub(crate) fn with_width(&self, width: u32) -> Result<Self> {
+        if width <= self.width {
+            return Err(Error::Invalid(format!(
+                "slot state of {} next input tokens a slot widened to {width}",
+                self.width
+            )));
+        }
+        let shape: Shape = (self.slots as usize + 1, width as usize).into();
+        let table_bytes = Self::future_table_bytes(self.slots, width);
+
+        let mut tables = self.tables.clone();
+        let device = match &self.device {
+            Some(device) => {
+                let bytes = usize::try_from(2 * table_bytes)
+                    .map_err(|_| Error::Invalid("the slot state is larger than memory".into()))?;
+                let storage = Storage::linear(device.stream.device(), bytes)?;
+                drop(platform::fill_u8(
+                    &storage.lease().slice(0, bytes as u64)?,
+                    0,
+                    &device.stream,
+                )?);
+                // SAFETY: both tensors lie inside the allocation, which the value keeps for as
+                // long as the graphs captured over them exist.
+                tables.future = unsafe { storage.external(0, shape.clone(), DType::U32) }?;
+                // SAFETY: as above, past the future table.
+                tables.parents =
+                    unsafe { storage.external(table_bytes as usize, shape, DType::I32) }?;
+                Some(Device {
+                    stream: device.stream.clone(),
+                    storage: Arc::clone(&device.storage),
+                    bans: device.bans.clone(),
+                    future: Some((storage, table_bytes)),
+                    offsets: device.offsets,
+                    turns: Vec::new(),
+                    current: None,
+                    retired: Vec::new(),
+                })
+            }
+            None => {
+                // SAFETY: a tensor over the meta device has no memory: its address is never
+                // read or written.
+                tables.future = ops::meta_at(0, shape.clone(), DType::U32)?;
+                // SAFETY: as above.
+                tables.parents = ops::meta_at(0, shape, DType::I32)?;
+                None
+            }
+        };
+
+        let widened = Self {
+            slots: self.slots,
+            vocabulary: self.vocabulary,
+            rows: self.rows,
+            width,
+            tables,
+            context: self.context.clone(),
+            device,
+        };
+        widened.unproposed()?;
+        Ok(widened)
+    }
+
+    /// Hands the slots' next tokens from these tables to `into`, the tables of the shape that
+    /// serves from the next step on (`Runner::switch_shape`, `Runner::rollback_shape`), when
+    /// the two hold their future tokens apart ([`Slots::with_width`]): each slot's row of
+    /// `into` then holds the token its slot continues from, as these tables hold it once the
+    /// stream passed every step launched before, and no proposal, its parents a chain. A
+    /// proposal these tables hold is dropped, so the slot's next step verifies no drafts. Two
+    /// values over the same future tokens hand nothing over. The copies are ordered on the
+    /// stream behind the steps launched before and ahead of the next.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for tables of other slots; the driver's refusal of the copies.
+    pub(crate) fn carry(&self, into: &Self) -> Result<()> {
+        let (Some(device), Some(target)) = (&self.device, &into.device) else {
+            return Ok(());
+        };
+        let rows = self.slots as usize + 1;
+        // Column 0 of every row, the padding row's zero included: rows `width` words apart.
+        let span = |width: u32| ((rows - 1) * width as usize * 4 + 4) as u64;
+        let from = device.table(Table::Future, 0, span(self.width))?;
+        let to = target.table(Table::Future, 0, span(into.width))?;
+        if from.address() == to.address() {
+            return Ok(());
+        }
+        if self.slots != into.slots {
+            return Err(Error::Invalid(format!(
+                "slot state of {} slots handed to tables of {}",
+                self.slots, into.slots
+            )));
+        }
+
+        let mut batch = platform::PitchedBatch::new();
+        batch.push(platform::Pitched {
+            destination: to,
+            destination_pitch: into.width as usize * 4,
+            destination_layer: 0,
+            source: from,
+            source_pitch: self.width as usize * 4,
+            source_layer: 0,
+            width: 4,
+            height: rows,
+            depth: 1,
+        })?;
+        // The source is read in stream order; the copy holds both tables until the device
+        // passed it.
+        drop(batch.submit(&target.stream)?);
+        into.unproposed()
+    }
+
+    /// Writes, on the stream, every slot's row of the future tokens past column 0 to no
+    /// proposal and of their parents to a chain, as a request's start does ([`Slots::start`]);
+    /// the padding row stays as it is.
+    fn unproposed(&self) -> Result<()> {
+        let Some(device) = &self.device else {
+            return Ok(());
+        };
+        let (rows, pitch) = (self.slots as usize, self.width as usize * 4);
+        // `rows` rows of `words` words from byte `column * 4` of a row span this many bytes.
+        let span = |words: usize| ((rows - 1) * pitch + words * 4) as u64;
+
+        // Every fill is `rows` rows of a table of `slots + 1` rows of `width` words; column 0
+        // and the padding row are not written.
+        let mut filled = Issued::new(&device.stream);
+        if self.width > 1 {
+            let words = self.width as usize - 1;
+            let future = device.table(Table::Future, 4, span(words))?;
+            filled.join(platform::fill_rows_u32(
+                &future,
+                pitch,
+                words,
+                rows,
+                NO_PROPOSAL,
+                &device.stream,
+            )?)?;
+        }
+        for column in 0..self.width {
+            let parent = (column as i32 - 1) as u32;
+            let parents = device.table(Table::Parents, u64::from(column) * 4, span(1))?;
+            filled.join(platform::fill_rows_u32(
+                &parents,
+                pitch,
+                1,
+                rows,
+                parent,
+                &device.stream,
+            )?)?;
+        }
+        drop(filled);
+        Ok(())
+    }
+
+    /// The next input tokens a slot's row holds: the widest stride a shape over these tables
+    /// continues from.
+    pub(crate) const fn width(&self) -> u32 {
+        self.width
     }
 
     /// The bytes of device memory the state of `slots` request slots takes, over a
@@ -374,15 +585,17 @@ impl Slots {
                 // A slot has seen no token and holds no bias before its first request, and a
                 // fresh allocation holds what its pages held last: the zeros are written on the
                 // stream, ahead of the first forward that reads a table.
-                //
-                // SAFETY: the range is the whole allocation, which this value keeps for as long
-                // as the tensors over it exist.
-                unsafe { platform::memset_d8(storage.address(), 0, bytes, &stream) }?;
+                drop(platform::fill_u8(
+                    &storage.lease().slice(0, bytes as u64)?,
+                    0,
+                    &stream,
+                )?);
 
                 Some(Device {
                     stream,
                     storage,
                     bans: None,
+                    future: None,
                     offsets,
                     turns: Vec::new(),
                     current: None,
@@ -407,7 +620,7 @@ impl Slots {
                 },
                 // SAFETY: a tensor over the meta device has no memory: its address is never
                 // read or written.
-                None => Ok(unsafe { ops::external(0, shape, dtype, &ops::meta()) }?),
+                None => Ok(ops::meta_at(0, shape, dtype)?),
             }
         };
 
@@ -454,16 +667,13 @@ impl Slots {
                 "a shared view of slot state writes nothing from the host".into(),
             ));
         };
-        // SAFETY: the range is the whole allocation `device.storage` owns, ordered on its stream
-        // ahead of every later write and forward that reads it.
-        unsafe {
-            platform::memset_d8(
-                device.storage.address(),
-                0,
-                device.storage.bytes(),
-                &device.stream,
-            )
-        }?;
+        // The whole allocation, ordered on its stream ahead of every later write and forward
+        // that reads it.
+        drop(platform::fill_u8(
+            &device.storage.lease(),
+            0,
+            &device.stream,
+        )?);
         Ok(())
     }
 
@@ -534,11 +744,21 @@ impl Slots {
         };
 
         if let Some(previous) = device.current.take() {
-            device.turns[previous].event.record(&device.stream)?;
+            let turn = &mut device.turns[previous];
+            let copies = turn
+                .copies
+                .take()
+                .unwrap_or_else(|| Issued::new(&device.stream));
+            turn.passed = Some(copies.behind()?);
         }
         let mut free = None;
-        for (index, turn) in device.turns.iter().enumerate() {
-            if turn.event.query()? {
+        for (index, turn) in device.turns.iter_mut().enumerate() {
+            let passed = match &mut turn.passed {
+                Some(passed) => passed.poll()?,
+                None => true,
+            };
+            if passed {
+                turn.passed = None;
                 free = Some(index);
                 break;
             }
@@ -553,12 +773,12 @@ impl Slots {
 
         let turn = &mut device.turns[index];
         if turn.blocks.len() > 1 {
-            let bytes: usize = turn.blocks.iter().map(PinnedBuffer::len).sum();
+            let bytes: usize = turn.blocks.iter().map(|block| block.len()).sum();
             // Grow geometrically and retain old blocks until the next quiescent generation
             // boundary (`drain_retired` + `platform::reclaim::flush()`) so `cuMemFreeHost` never
             // runs on `cuda-reclaim` concurrently with TP NCCL collectives and `cuMemHostAlloc`.
             let grown = PinnedBuffer::new(device.stream.device(), bytes.next_power_of_two())?;
-            let old = std::mem::replace(&mut turn.blocks, vec![grown]);
+            let old = std::mem::replace(&mut turn.blocks, vec![Arc::new(grown)]);
             device.retired.extend(old);
         }
         turn.used = 0;
@@ -757,8 +977,8 @@ impl Slots {
         let index = device
             .current
             .ok_or(Error::State("slot state was written before its step began"))?;
-        let destination = device.address(table) + offset;
-        let stream_device = device.stream.device();
+        let destination = device.table(table, offset, source.len() as u64)?;
+        let stream = device.stream.clone();
         let turn = &mut device.turns[index];
 
         // The bytes take the next free bytes of the turn's last block, or a block of their own.
@@ -768,7 +988,8 @@ impl Slots {
             .map_or(0, |block| block.len() - turn.used);
         if source.len() > free {
             let bytes = source.len().max(WRITE_BLOCK);
-            turn.blocks.push(PinnedBuffer::new(stream_device, bytes)?);
+            turn.blocks
+                .push(Arc::new(PinnedBuffer::new(stream.device(), bytes)?));
             turn.used = 0;
         }
         let Some(block) = turn.blocks.last() else {
@@ -784,18 +1005,12 @@ impl Slots {
             std::ptr::copy_nonoverlapping(source.as_ptr(), block.as_ptr().add(at), source.len());
         }
 
-        // SAFETY: the destination is `source.len()` bytes of a table of this value's storage,
-        // which the callers address by a slot or a row the table holds; the source stays as
-        // written until the turn's event, recorded behind the copy, completed (`begin`).
-        unsafe {
-            platform::memcpy_async(
-                destination,
-                block.address() + at as u64,
-                source.len(),
-                &device.stream,
-            )
-        }?;
-        Ok(())
+        // The destination is `source.len()` bytes of a table, which the callers address by a slot
+        // or a row the table holds; the source stays as written until the point recorded behind
+        // the turn's copies was passed (`begin`).
+        let staged = block.lease().slice(at as u64, source.len() as u64)?;
+        let copied = platform::copy(&destination, &staged, &stream)?;
+        turn.hold(copied)
     }
 
     /// Zeroes `words` 32-bit words at byte `offset` of `table`, on the stream.
@@ -803,11 +1018,127 @@ impl Slots {
         let Some(device) = &mut self.device else {
             return Ok(());
         };
-        let destination = device.address(table) + offset;
+        // The destination is a row of a table, which the caller addresses by a slot the table
+        // holds.
+        let destination = device.table(table, offset, u64::from(words) * 4)?;
+        let filled = platform::fill_u32(&destination, 0, &device.stream)?;
+        match device.current {
+            Some(index) => device.turns[index].hold(filled),
+            None => Ok(()),
+        }
+    }
+}
 
-        // SAFETY: the destination is a row of a table of this value's storage, which the
-        // caller addresses by a slot the table holds.
-        unsafe { platform::memset_d32(destination, 0, words as usize, &device.stream) }?;
-        Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use platform::DeviceId;
+
+    /// `bytes` bytes at `address` of the stream's device, once the stream passed what it was
+    /// given before.
+    fn read(stream: &Stream, from: &Lease) -> Vec<u8> {
+        let mut host = vec![0_u8; from.bytes() as usize];
+        platform::copy_to_host(&mut host, from, stream).unwrap();
+        host
+    }
+
+    /// The future tokens and their parents of `slots`, `(future, parents)` row by row, as the
+    /// stream left them.
+    fn futures(slots: &Slots) -> (Vec<Vec<u32>>, Vec<Vec<i32>>) {
+        let device = slots.device.as_ref().unwrap();
+        let width = slots.width as usize;
+        let bytes = (slots.slots as usize + 1) * width * 4;
+        let rows = |table: Table| -> Vec<Vec<u32>> {
+            let held = read(
+                &device.stream,
+                &device.table(table, 0, bytes as u64).unwrap(),
+            );
+            let words: &[u32] = bytemuck::cast_slice(&held);
+            words.chunks(width).map(<[u32]>::to_vec).collect()
+        };
+        let parents = rows(Table::Parents)
+            .into_iter()
+            .map(|row| row.into_iter().map(|word| word as i32).collect())
+            .collect();
+        (rows(Table::Future), parents)
+    }
+
+    /// A shape of a wider stride holds a future of its own, which starts as a request's start
+    /// leaves a slot (no proposal, a chain of parents) and leaves the serving tables as they
+    /// were; the switch hands it each slot's next token, as the steps launched before left it,
+    /// and a rollback hands the token back, dropping the wider future's proposals. Every other
+    /// table stays the one both shapes read, and each padding row stays zero.
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn a_wider_shape_takes_the_slots_next_tokens_at_the_switch_and_hands_them_back() {
+        let stream = Stream::new(DeviceId(0)).unwrap();
+        let (slots, vocabulary, rows) = (3, 40, 4);
+        let mut serving =
+            Slots::new(Some(stream.clone()), slots, vocabulary, rows, 1, None).unwrap();
+
+        // Each slot's next token, as a step's commit leaves it.
+        serving.begin().unwrap();
+        serving.write(Table::Future, 0, &[11_u32, 12, 13]).unwrap();
+        let wider = serving.with_width(4).unwrap();
+        assert_eq!(wider.width(), 4);
+        let address = |slots: &Slots, table: Table| {
+            let device = slots.device.as_ref().unwrap();
+            device.table(table, 0, 4).unwrap().address()
+        };
+        assert_eq!(
+            address(&serving, Table::Counts),
+            address(&wider, Table::Counts)
+        );
+        assert_ne!(
+            address(&serving, Table::Future),
+            address(&wider, Table::Future)
+        );
+        assert_eq!(
+            futures(&wider),
+            (
+                vec![vec![0, NO_PROPOSAL, NO_PROPOSAL, NO_PROPOSAL]; 3]
+                    .into_iter()
+                    .chain([vec![0; 4]])
+                    .collect(),
+                vec![vec![-1, 0, 1, 2]; 3]
+                    .into_iter()
+                    .chain([vec![0; 4]])
+                    .collect(),
+            )
+        );
+
+        serving.carry(&wider).unwrap();
+        let (future, parents) = futures(&wider);
+        assert_eq!(
+            future,
+            [
+                vec![11, NO_PROPOSAL, NO_PROPOSAL, NO_PROPOSAL],
+                vec![12, NO_PROPOSAL, NO_PROPOSAL, NO_PROPOSAL],
+                vec![13, NO_PROPOSAL, NO_PROPOSAL, NO_PROPOSAL],
+                vec![0; 4],
+            ]
+        );
+        assert_eq!(parents[0], [-1, 0, 1, 2]);
+        assert_eq!(futures(&serving).0, [vec![11], vec![12], vec![13], vec![0]]);
+
+        // The wider shape serves: its steps advance the slots and propose drafts; a rollback
+        // hands the next tokens back alone.
+        let device = wider.device.as_ref().unwrap();
+        let advanced: [u32; 8] = [21, 5, 22, 6, 23, 7, 0, 0];
+        let staged: &[u8] = bytemuck::cast_slice(&advanced);
+        // Rows 0 and 1 hold a next token and one draft each in their first two columns.
+        for row in 0..2_u64 {
+            let to = device.table(Table::Future, row * 16, 8).unwrap();
+            let from = &staged[row as usize * 8..][..8];
+            drop(platform::copy_from_host(&to, from, &stream).unwrap());
+        }
+        wider.carry(&serving).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(futures(&serving).0, [vec![21], vec![22], vec![13], vec![0]]);
+        assert_eq!(futures(&serving).1, [vec![-1], vec![-1], vec![-1], vec![0]]);
+
+        // Two values over one future hand nothing over, and a width no wider is refused.
+        serving.carry(&serving.with_rows(2).unwrap()).unwrap();
+        assert!(wider.with_width(4).is_err());
     }
 }

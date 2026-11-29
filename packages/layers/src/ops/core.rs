@@ -326,8 +326,10 @@ impl Op for AllReduce {
     }
 }
 
-/// `x = all_reduce(x)` along `axis`, `residual = x + residual`, then
-/// `out = rms_norm(residual) · weight` (or `· (1 + weight)`).
+/// `residual = all_reduce(x) + residual` along `axis`, then `out = rms_norm(residual) · weight`
+/// (or `· (1 + weight)`). `x`, the partial sum, is consumed: a kernel may reduce it in place or
+/// leave it as it was, so its content after the call is no part of the result
+/// ([`Arg::Clobber`]).
 pub struct AllReduceAddRmsNorm;
 
 pub struct AllReduceAddRmsNormArgs<'a> {
@@ -347,7 +349,7 @@ impl Op for AllReduceAddRmsNorm {
     fn arguments<'a>(arguments: &'a mut AllReduceAddRmsNormArgs<'_>) -> Vec<Arg<'a>> {
         vec![
             Arg::from(arguments.axis),
-            Arg::Write(arguments.x),
+            Arg::Clobber(arguments.x),
             Arg::Write(arguments.residual),
             Arg::Read(arguments.weight),
             Arg::from(arguments.eps),
@@ -362,7 +364,7 @@ impl Op for AllReduceAddRmsNorm {
         let [axis, x, residual, weight, eps, centred, out] = listed(Self::NAME, arguments)?;
         Ok(AllReduceAddRmsNormArgs {
             axis: axis.integer()?,
-            x: x.write()?,
+            x: x.clobbered()?,
             residual: residual.write()?,
             weight: weight.read()?,
             eps: eps.float()?,
@@ -582,7 +584,9 @@ pub struct PagedAttentionArgs<'a> {
     /// context's default.
     pub queries: &'a Tensor,
     /// Optional override for each token's cache write slot (`[tokens]` U32); unbound uses the
-    /// lent context's default.
+    /// lent context's default. The base writes a stated slot only where it is the slot the
+    /// token's row's table gives the token's position (`lengths`, `offsets`, `queries`), in a
+    /// block the step may write; any other writes nothing.
     pub slots: &'a Tensor,
     /// Step span override (`0` packed/prefill, `>= 1` strided decode/verify, [`DEFAULT_SPAN`]
     /// for the lent context's default).
@@ -737,7 +741,15 @@ pub struct RopeKvStageArgs<'a> {
     pub past: &'a Tensor,
     pub present: &'a mut Tensor,
     pub layer: usize,
+    /// Optional override for each row's visible KV length (`[rows]` U32), as
+    /// [`PagedAttentionArgs::lengths`]: with `offsets` and `queries`, what places each token at
+    /// its row's position, the position whose slot of the row's table a stated slot must be.
+    pub lengths: &'a Tensor,
+    /// Optional override for packed row query offsets (`[rows + 1]` U32).
+    pub offsets: &'a Tensor,
     pub queries: &'a Tensor,
+    /// Optional override for each token's cache write slot (`[tokens]` U32); the base writes a
+    /// stated slot only where it is the token's own in a block the step may write.
     pub slots: &'a Tensor,
     pub span: usize,
     pub out: &'a mut Tensor,
@@ -761,6 +773,8 @@ impl Op for RopeKvStage {
             Arg::Read(arguments.past),
             Arg::Write(arguments.present),
             Arg::from(arguments.layer),
+            Arg::read_bound(arguments.lengths),
+            Arg::read_bound(arguments.offsets),
             Arg::read_bound(arguments.queries),
             Arg::read_bound(arguments.slots),
             Arg::from(arguments.span),
@@ -782,6 +796,8 @@ impl Op for RopeKvStage {
             past,
             present,
             layer,
+            lengths,
+            offsets,
             queries,
             slots,
             span,
@@ -800,6 +816,8 @@ impl Op for RopeKvStage {
             past: past.read()?,
             present: present.write()?,
             layer: layer.integer()?,
+            lengths: lengths.bound()?,
+            offsets: offsets.bound()?,
             queries: queries.bound()?,
             slots: slots.bound()?,
             span: span.integer()?,

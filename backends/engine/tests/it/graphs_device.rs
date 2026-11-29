@@ -15,7 +15,7 @@
 use super::device;
 
 use engine::memory::pool::Blocks;
-use engine::runner::model::StateViews;
+use engine::memory::pool::View;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::sync::Arc;
@@ -29,7 +29,7 @@ use engine::worker::{Error, Result};
 use nn::functional::WeightOrder;
 use nn::{ExpertExchange, TokenBatch};
 use ops::Generation;
-use platform::{DeviceAllocation, DeviceRange, Stream};
+use platform::{DeviceAllocation, Stream};
 use storage::runtime::GroupId;
 use tensor::{DType, Device, Tensor};
 
@@ -72,15 +72,14 @@ struct Tiny {
     gain: Tensor,
     head: Tensor,
     /// The device memory the weights are over, when they are on a device.
-    _memory: Vec<DeviceAllocation>,
+    _memory: Vec<std::sync::Arc<DeviceAllocation>>,
 }
 
 impl Tiny {
     /// The model over meta weights: what a profile run loads.
     fn meta() -> Self {
-        let weight = |address: u64, dims: &[usize]| {
-            ops::retained(address, dims, DType::F32, &ops::meta()).unwrap()
-        };
+        let weight =
+            |address: u64, dims: &[usize]| ops::meta_at(address, dims, DType::F32).unwrap();
 
         Self {
             table: weight(0x1_0000, &[VOCABULARY, HIDDEN]),
@@ -117,25 +116,22 @@ impl Tiny {
     }
 }
 
-/// An appended context the test model attends over none of: one meta block of one layer.
+/// An appended context the test model attends over none of: one layer of one head of 8 F32
+/// elements, over an arena of no device.
 fn unread() -> Blocks {
-    let meta = |dims: &[usize], dtype| ops::meta_tensor(dims, dtype).expect("a meta tensor");
-    Blocks {
-        tables: meta(&[1, 1], DType::U32),
-        writable: meta(&[1, 1], DType::U32),
-        block_size: 1,
-        planes: [
-            meta(&[1, 1, 1, 1, 1], DType::F32),
-            meta(&[1, 1, 1, 1, 1], DType::F32),
-        ],
-        flags: [
-            meta(&[1, 1, 1, 1, 1], DType::U8),
-            meta(&[1, 1, 1, 1, 1], DType::U8),
-        ],
-        scales: None,
-        index_keys: None,
-        workspace: meta(&[1], DType::U8),
-    }
+    use engine::memory::context::{ContextLayout, StateField};
+
+    let field = |name: &str| StateField {
+        name: name.to_owned(),
+        dtype: DType::F32,
+        dims: vec![1, 8],
+    };
+    let keys =
+        ContextLayout::appended_planes("kv", (0, 0), 1, vec![field("keys"), field("values")]);
+    let arena =
+        engine::memory::pool::meta_arena(&[keys], (16, DType::F32), (1, 1), Default::default())
+            .expect("an arena of no device");
+    arena.blocks(0).expect("its context")
 }
 
 impl Tiny {
@@ -147,7 +143,7 @@ impl Tiny {
         &self,
         batch: &TokenBatch,
         _pages: &Blocks,
-        _state: Option<&StateViews>,
+        _state: Option<&View>,
         _exchange: Option<&ExpertExchange>,
         hidden: &Tensor,
     ) -> nn::Result<Tensor> {
@@ -167,13 +163,12 @@ impl Tiny {
 
 /// The model's batch over five index columns of `rows` rows.
 fn token_batch(columns: [Tensor; 5], rows: usize, bound: u32) -> TokenBatch {
-    let [ids, positions, slot_mapping, seq_lens, query_offsets] = columns;
+    let [ids, positions, _, seq_lens, query_offsets] = columns;
 
     TokenBatch {
         token_ids: None,
         token_history: None,
         positions,
-        slot_mapping,
         seq_lens,
         queries: nn::spans(&query_offsets).expect("the rows' spans"),
         query_offsets,
@@ -186,10 +181,10 @@ fn token_batch(columns: [Tensor; 5], rows: usize, bound: u32) -> TokenBatch {
         live_tokens: None,
         state_offsets: None,
         state_lens: None,
-        state_blocks: None,
+        state_pages: None,
         checkpoints: None,
-        checkpoint_blocks: None,
-        token_blocks: None,
+        checkpoint_pages: None,
+        token_pages: None,
         parents: None,
         draws: None,
         following: None,
@@ -248,7 +243,12 @@ impl TinyRunner {
 impl Forward for TinyRunner {
     fn buckets(&self) -> Vec<Bucket> {
         vec![
-            Bucket::step("decode", engine::batch::StepMode::DECODE_GREEDY, ROWS as u32, ROWS as u32),
+            Bucket::step(
+                "decode",
+                engine::batch::StepMode::DECODE_GREEDY,
+                ROWS as u32,
+                ROWS as u32,
+            ),
             Bucket::step("decode", engine::batch::StepMode::DECODE_GREEDY, 2, 2),
         ]
     }
@@ -362,7 +362,10 @@ struct Bench {
     kernels: Kernels,
     /// The native kernels whose first use the bench's rehearsals ran on the device.
     used: FirstUses,
-    _region: DeviceAllocation,
+    /// The runner's region, which its graphs and tensors lease.
+    region: std::sync::Arc<DeviceAllocation>,
+    /// The stream the runner's graphs replay on.
+    stream: Stream,
 }
 
 impl Bench {
@@ -380,11 +383,11 @@ impl Bench {
         let serving = kernels.generation(1, &profiled.graphs.keys())?;
 
         let stream = Stream::new(DEVICE)?;
-        let region = DeviceAllocation::linear(DEVICE, profiled.graphs.peak() as usize)?;
-        let range = DeviceRange::new(
-            platform::DevicePtr::from_address(region.address()),
-            region.len(),
-        );
+        let region = std::sync::Arc::new(DeviceAllocation::linear(
+            DEVICE,
+            profiled.graphs.peak() as usize,
+        )?);
+        let range = region.lease();
 
         let runner = TinyRunner {
             model: Arc::new(Tiny::on_device(&stream)?),
@@ -411,7 +414,8 @@ impl Bench {
             serving,
             kernels,
             used,
-            _region: region,
+            region,
+            stream,
         })
     }
 
@@ -484,9 +488,7 @@ fn capture_examined(
         return Ok(None);
     }
     if rehearse {
-        rehearsal
-            .graphs()
-            .rehearse(rehearsal, bucket, kernels)?;
+        rehearsal.graphs().rehearse(rehearsal, bucket, kernels)?;
     }
     let graph = capture.graphs().capture(capture, bucket, kernels)?;
     Ok(Some(graph))
@@ -511,7 +513,12 @@ struct Copies {
 
 impl Forward for Copies {
     fn buckets(&self) -> Vec<Bucket> {
-        vec![Bucket::step("decode", engine::batch::StepMode::DECODE_GREEDY, ROWS as u32, ROWS as u32)]
+        vec![Bucket::step(
+            "decode",
+            engine::batch::StepMode::DECODE_GREEDY,
+            ROWS as u32,
+            ROWS as u32,
+        )]
     }
 
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
@@ -548,7 +555,12 @@ impl Runner for Copies {
     }
 
     fn prepare_inputs(&mut self, batch: &Batch, _tables: &BlockTables) -> Result<Bucket> {
-        let bucket = Bucket::step("decode", engine::batch::StepMode::DECODE_GREEDY, ROWS as u32, ROWS as u32);
+        let bucket = Bucket::step(
+            "decode",
+            engine::batch::StepMode::DECODE_GREEDY,
+            ROWS as u32,
+            ROWS as u32,
+        );
 
         self.value.set(batch.columns.max_kv_len as f32);
         self.graphs.prepare_inputs(&*self, &bucket, |columns| {
@@ -569,11 +581,8 @@ impl Runner for Copies {
 #[ignore = "requires a GPU"]
 fn a_replay_copies_its_columns_and_its_host_values_to_the_device() -> TestResult {
     let stream = Stream::new(DEVICE)?;
-    let region = DeviceAllocation::linear(DEVICE, 1 << 20)?;
-    let range = DeviceRange::new(
-        platform::DevicePtr::from_address(region.address()),
-        region.len(),
-    );
+    let region = std::sync::Arc::new(DeviceAllocation::linear(DEVICE, 1 << 20)?);
+    let range = region.lease();
 
     // Three slots and five replays: a slot is taken again once the stream passed its copies.
     let mut runner = Copies {
@@ -659,6 +668,44 @@ fn a_replay_computes_what_the_eager_forward_and_the_host_formula_compute() -> Te
     Ok(())
 }
 
+/// A graph keeps the memory it captured: once its owner let go of the runner's region, the
+/// region stays allocated while the graphs captured over it exist, and is freed after they are
+/// dropped and the device passed their last replay.
+#[test]
+#[ignore = "requires a GPU"]
+fn a_region_outlives_its_graphs() -> TestResult {
+    let bench = Bench::open()?;
+    let Bench {
+        mut runner,
+        region,
+        stream,
+        ..
+    } = bench;
+    let ids = [3_u32, 7, 11, 2];
+    let bucket = runner.prepare_inputs(&batch(&ids, 32), &tables())?;
+    runner.graphs.replay(&bucket)?;
+    stream.synchronize()?;
+
+    // The owner lets go of the region; the graphs and the tensors over it hold its lease.
+    let weak = std::sync::Arc::downgrade(&region);
+    drop(region);
+    platform::reclaim::flush()?;
+    assert!(weak.upgrade().is_some());
+
+    // The graphs are dropped: once the device passed their last replay, their leases return
+    // and the region is freed. (That the return waits for the replay is the recording's own
+    // test, `ops/tests/lease.rs`.)
+    let bucket = runner.prepare_inputs(&batch(&ids, 32), &tables())?;
+    runner.graphs.replay(&bucket)?;
+    drop(runner);
+
+    // Once the device passed the replay, the graphs' leases return and the region is freed.
+    stream.synchronize()?;
+    platform::reclaim::flush()?;
+    assert!(weak.upgrade().is_none());
+    Ok(())
+}
+
 /// A generation of the same modules loaded again holds other kernels under every key: every
 /// bucket is captured again on a thread beside the one that replays, the first rehearsed before
 /// its capture (the product, a native entry of the generation, runs its first use there) and the
@@ -725,7 +772,12 @@ fn a_generation_is_captured_beside_the_steps_switched_bucket_by_bucket_and_rolle
 
     // One bucket switches ahead of the other: a step stamped with the new generation replays
     // its new graph, and computes what the kept one computed.
-    let large = Bucket::step("decode", engine::batch::StepMode::DECODE_GREEDY, ROWS as u32, ROWS as u32);
+    let large = Bucket::step(
+        "decode",
+        engine::batch::StepMode::DECODE_GREEDY,
+        ROWS as u32,
+        ROWS as u32,
+    );
     bench.runner.graphs.switch_buckets(2, &[large])?;
     bench.runner.graphs.stamp(2);
     assert_eq!(bench.step(&ids, 24)?, served);
@@ -788,7 +840,12 @@ fn a_generation_captures_a_bucket_it_adds_without_a_rehearsal() -> TestResult {
     assert!(graph.is_some());
 
     // A bucket the serving generation captured, of unchanged launches and kernels, is kept.
-    let kept = Bucket::step("decode", engine::batch::StepMode::DECODE_GREEDY, ROWS as u32, ROWS as u32);
+    let kept = Bucket::step(
+        "decode",
+        engine::batch::StepMode::DECODE_GREEDY,
+        ROWS as u32,
+        ROWS as u32,
+    );
     let held = bench.runner.graphs.served_launches(&kept);
     let examination = examined(
         &*capture,

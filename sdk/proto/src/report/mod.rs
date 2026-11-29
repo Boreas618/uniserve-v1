@@ -145,7 +145,9 @@ pub struct SchedulerStats {
     /// Per-domain accounting, in `prefill`, `decode`, `flow` order.
     pub domain_stats: Vec<DomainSchedulerStats>,
     /// Calls left out of a step in the interval because blocks they write had not arrived from
-    /// the buffer pool: the request's `Allocate` was still outstanding when the call was due.
+    /// the buffer pool: the step's other rows were placed, and the call's `Grow` was still
+    /// unanswered a step's device time (at least 1 ms) after the step asked it, so the step
+    /// launched without it and a later step carries it.
     pub calls_without_blocks: u64,
     /// Imports of a handoff's lend that the buffer pool responded to with `Imported` in the interval: the
     /// prompts this replica continues from what a prefill replica computed.
@@ -221,4 +223,22 @@ pub struct Pages {
     pub used: u64,
     /// Pages the tier's regions hold.
     pub capacity: u64,
+    /// Of `used`, the pages of cached blocks no running request holds: a shortage gives them
+    /// up before any request gives way, so they are room for a request the scheduler admits.
+    pub reclaimable: u64,
+}
+
+impl Pages {
+    /// The pages a request admitted now can take: those no allocation holds and those of the
+    /// cached blocks a shortage gives up ([`Pages::reclaimable`]), within the capacity. A cache
+    /// full of blocks no request holds is room, not a full cache: counting only unheld pages
+    /// would keep a request out until a shortage freed them, and no shortage comes while no
+    /// request is admitted.
+    #[must_use]
+    pub fn available(&self) -> u64 {
+        self.capacity
+            .saturating_sub(self.used)
+            .saturating_add(self.reclaimable)
+            .min(self.capacity)
+    }
 }

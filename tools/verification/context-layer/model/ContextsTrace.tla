@@ -9,12 +9,13 @@
 (* holds outside its proofs (request phases, records, committed positions, *)
 (* groups, cells with the keys of the shared blocks they map, private      *)
 (* overwritten values held, steps in flight with their placement, the      *)
-(* shared blocks each group knows, the keys the host tier holds, the       *)
-(* declaration's version and the counts of faults, moves, preemptions and  *)
-(* forgotten slots). TLC tracks the contents the implementation keeps as   *)
-(* ghost state itself (`pval`, `lval`, block and tier contents, a step's   *)
-(* proposals, `ever`, `pubs`) and checks                                   *)
-(* every invariant and action property of `ContextSafety` along the run.   *)
+(* shared blocks each group knows (tails among them, by their tail keys),  *)
+(* the keys the host tier holds, the declaration's version and the counts  *)
+(* of faults, moves, preemptions and forgotten slots). TLC tracks the      *)
+(* contents the implementation keeps as ghost state itself (`pval`,        *)
+(* `lval`, block and tier contents, a step's proposals, `ever`, `pubs`)    *)
+(* and checks every invariant and action property of `ContextSafety`       *)
+(* along the run.                                                          *)
 (*                                                                         *)
 (* An input the implementation refused changed nothing, and the model      *)
 (* could not take it either, unless the refusal rests on what the model    *)
@@ -73,14 +74,9 @@ Fits(r, t) ==
         L == Len(DevRec(r))
     IN IF top < L THEN t = 0 ELSE 1 <= t /\ t <= top + 1 - L
 
-\* The block boundary the oldest step of `r` crossed and committed.
-Boundary(r) ==
-    LET s == Head(steps[r])
-        d == (s.m \div B) * B
-    IN IF d > s.base THEN d ELSE 0
-
-\* Snapshots can be taken of overwritten contexts at a crossed boundary only.
-SnapsFit(r, snaps) == snaps \subseteq Overwritten /\ (snaps = {} \/ Boundary(r) > 0)
+\* The base lists overwritten contexts only, and none for a request of
+\* `NoWrite`; a commit that crosses no boundary takes none of them.
+SnapsFit(r, snaps) == snaps \subseteq Overwritten /\ (r \notin NoWrite \/ snaps = {})
 
 \* Whether the model could not take the refused input `m`.
 Refused(m) ==
@@ -97,6 +93,7 @@ Refused(m) ==
       [] m.input = "Commit" -> ~ENABLED Commit(m.r) \/ ~SnapsFit(m.r, m.snaps)
       [] m.input = "Discard" -> ~ENABLED Discard(m.r)
       [] m.input = "Withdraw" -> ~ENABLED Withdraw(m.r)
+      [] m.input = "KeepTail" -> ~ENABLED KeepTail(m.r)
       [] m.input = "Preempt" -> ~ENABLED Preempt(m.r)
       [] m.input = "Reclaim" -> ~m.known \/ ~ENABLED Reclaim(m.g, m.key)
       [] m.input = "Learned" -> m.named
@@ -107,6 +104,7 @@ Refused(m) ==
       [] m.input = "Store" -> ~m.known \/ ~ENABLED Store(m.g, m.key)
       [] m.input = "Load" -> m.named \/ ~ENABLED Load(m.g, m.key)
       [] m.input = "Demote" -> ~m.known \/ ~ENABLED Demote(m.g, m.key)
+      [] m.input = "TierLearned" -> ~ENABLED TierLearned(m.key)
 
 \* The model action an accepted input takes. `Named` is the pool naming a
 \* shared block the layer already knows: the identity is the pool's, so the
@@ -121,6 +119,7 @@ Act(m) ==
       [] m.act = "Commit" -> Commit(m.r)
       [] m.act = "Discard" -> Discard(m.r)
       [] m.act = "Withdraw" -> Withdraw(m.r)
+      [] m.act = "KeepTail" -> KeepTail(m.r)
       [] m.act = "Preempt" -> Preempt(m.r)
       [] m.act = "Reclaim" -> Reclaim(m.g, m.key)
       [] m.act = "Learned" -> Learned(m.g, m.key)
@@ -133,6 +132,7 @@ Act(m) ==
       [] m.act = "Store" -> Store(m.g, m.key)
       [] m.act = "Load" -> Load(m.g, m.key)
       [] m.act = "Demote" -> Demote(m.g, m.key)
+      [] m.act = "TierLearned" -> TierLearned(m.key)
       [] m.act = "Refused" -> Refused(m) /\ Same
 
 TraceNext ==

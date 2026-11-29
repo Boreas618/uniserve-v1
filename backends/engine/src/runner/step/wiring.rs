@@ -1,49 +1,87 @@
-//! A causal runner over the rank's owner: the KV cache, the recurrent state's blocks included.
+//! A causal runner over the rank's arena: the pages of every context a request keeps.
 //!
-//! The cache belongs to the rank ([`KvCacheMemory`]). This module is the one place its tensors
+//! The arena belongs to the rank ([`KvCacheMemory`]). This module is the one place its tensors
 //! and its per-batch work are joined to a runner, so an engine states neither the tensors a
 //! forward is lent nor the order of a batch's page work:
 //!
-//! - [`StepRunner::over`] builds a runner from the cache: each attention group's planes,
-//!   pooled page table and workspace, the views of the recurrent state's fields over the pool
-//!   (`KvCacheMemory::state_views`);
+//! - [`StepRunner::over`] builds a runner from the arena: each appended context's page tables,
+//!   per-page state and workspace, and what a model that keeps a recurrent state is lent
+//!   ([`State`]);
 //! - [`page_work`] builds the hook that issues a batch's page work on the runner's stream, in
-//!   the order the cache module documents.
+//!   the order the arena module documents.
 //!
-//! Both work over a cache that holds no device (`KvCacheMemory::meta`): the runner then computes
-//! over meta tensors, and the hook keeps the cache's host copy of the pooled tables and issues
-//! nothing.
+//! Both work over an arena that holds no device (`KvCacheMemory::meta`): the runner then
+//! computes over meta tensors, and the hook keeps the arena's host tables and issues nothing.
 
 use std::sync::{Arc, Mutex};
 
-use crate::batch::Batch;
-use crate::batch::cache::LIVE;
-use crate::memory::context::state_layers;
 use platform::Stream;
-use storage::runtime::Run;
+use storage::runtime::Page;
+use tensor::{DType, Tensor};
 
-use super::{PageWork, PageWorkHook, StepConfig, StepRunner};
+use super::{PageWork, PageWorkHook, State, StepConfig, StepRunner};
+use crate::batch::Batch;
 use crate::error::{Error, Result};
-use crate::memory::pool::KvCacheMemory;
+use crate::memory::allocation::Storage;
+use crate::memory::pool::{KvCacheMemory, ShapePages};
 use crate::memory::tables::BlockTables;
 use crate::runner::CopyWait;
 use crate::runner::graphs::Graphs;
 use service::lock;
 
+/// The I64 constants a captured forward reads at fixed addresses, each `(values, shape)`, laid
+/// one after another in one storage on `stream`'s device, which the returned storage holds and
+/// the stream has written when this returns; meta tensors of their shapes for a runner that
+/// holds no device. The runner is built with no execution context installed, so the storage is
+/// the runner's own rather than the context's.
+///
+/// # Errors
+///
+/// The device's refusal of the storage or of the copy.
+fn constants(
+    values: &[(&[i64], &[usize])],
+    stream: Option<&Stream>,
+) -> Result<(Vec<Tensor>, Option<Arc<Storage>>)> {
+    let Some(stream) = stream else {
+        let tensors = values
+            .iter()
+            .map(|(_, shape)| ops::meta_tensor(shape.to_vec(), DType::I64))
+            .collect::<ops::Result<_>>()?;
+        return Ok((tensors, None));
+    };
+
+    let all: Vec<i64> = values
+        .iter()
+        .flat_map(|(values, _)| values.iter().copied())
+        .collect();
+    let storage = Storage::linear(stream.device(), (all.len() * 8).max(8))?;
+    let bytes: &[u8] = bytemuck::cast_slice(&all);
+    let to = storage.lease().slice(0, bytes.len() as u64)?;
+    platform::copy_from_host(&to, bytes, stream)?.wait()?;
+
+    let mut offset = 0;
+    let mut tensors = Vec::with_capacity(values.len());
+    for (values, shape) in values {
+        // SAFETY: the range lies in the storage, which the runner's state keeps.
+        tensors.push(unsafe { storage.external(offset, shape.to_vec(), DType::I64) }?);
+        offset += values.len() * 8;
+    }
+    Ok((tensors, Some(storage)))
+}
+
 impl StepRunner {
     /// A runner of `model` under `config` over the rank's `cache`.
     ///
-    /// The runner is lent every attention group of the cache in the cache's order, with the
-    /// group's pooled page table, and the views of the model's state fields over the pool for a
-    /// model that keeps a recurrent state; `graphs` and `stream` are as [`StepRunner::new`] takes
-    /// them.
+    /// The runner is lent every appended context of the arena in class order, with its page
+    /// tables, and for a model that keeps a recurrent state the arena's view, the state table and
+    /// its token pages; `graphs` and `stream` are as [`StepRunner::new`] takes them.
     ///
     /// The owners outlive the runner, and their memory is written only on `stream`.
     ///
     /// # Errors
     ///
-    /// As [`StepRunner::new`]: a cache of other request slots or pages than the config's,
-    /// or one whose state cells are not the model's fields.
+    /// As [`StepRunner::new`]: an arena of other request slots or pages than the config's, or
+    /// of fewer step pages than the config's buckets need.
     pub(crate) fn over(
         model: Arc<crate::package::PackageModel>,
         config: StepConfig,
@@ -53,32 +91,30 @@ impl StepRunner {
     ) -> Result<Self> {
         if cache.slots() != config.slots {
             return Err(Error::Invalid(format!(
-                "a runner of {} request slots over a cache of {}",
+                "a runner of {} request slots over an arena of {}",
                 config.slots,
                 cache.slots()
             )));
         }
 
-        let mut groups = Vec::new();
-        for group in attention_groups(cache) {
-            groups.push(cache.lend(group, cache.page_table(group)?)?);
+        let layout = Arc::clone(cache.layout());
+        let mut contexts = Vec::new();
+        for (class, _) in layout.appended() {
+            contexts.push(cache.blocks(class)?);
         }
-        let fields = state_layers(&model.contexts());
-        let views = match fields.is_empty() {
-            true => None,
-            false => Some(cache.state_views(&fields)?),
-        };
+        let state = state(cache, &config, stream.as_ref(), None)?;
 
-        let mut runner = Self::new(model, config, graphs, stream, groups, views)?;
-        runner.state_table = cache.state_table()?;
-        // The first attention group is the one a step's device-placed cache slots address.
-        if let Some(group) = attention_groups(cache).next() {
-            runner.writable = Some(cache.writable_table(group)?);
-        }
+        let runner = Self::new(
+            model,
+            config,
+            graphs,
+            stream,
+            (contexts, state, cache.extent()),
+        )?;
         Ok(runner)
     }
 
-    /// A runner of `model` under `config` over the shared rank `cache`, wiring both the cache's
+    /// A runner of `model` under `config` over the shared rank `cache`, wiring both the arena's
     /// lent views and its per-batch page-work hook on `stream`.
     pub(crate) fn over_cache(
         model: Arc<crate::package::PackageModel>,
@@ -92,31 +128,191 @@ impl StepRunner {
             Self::over(model, config, graphs, stream.clone(), &cache)?
         };
         runner.page_work = Some(page_work(Arc::clone(cache), stream));
+        runner.arena = Some(Arc::clone(cache));
         Ok(runner)
+    }
+
+    /// What a shape of the runner under `config` addresses a recurrent state through: the
+    /// arena's step pages when they hold what its steps step through (`StepRunner::step_counts`),
+    /// or step pages of its own past them (`KvCacheMemory::shape_pages`), mapped on the device
+    /// when `device` and laid out alone for a shape measured over meta tensors. `None` for a model
+    /// that keeps no recurrent state.
+    ///
+    /// A runner built over an arena it does not share ([`StepRunner::over`]) has no arena to take
+    /// pages from: its shapes step through what it was lent.
+    ///
+    /// # Errors
+    ///
+    /// The arena's refusal of step pages past its own (no spare segment free, or a device
+    /// without the room), the device's refusal of the constants; for a runner over an arena it
+    /// does not share, a shape that steps through more than it was lent.
+    pub(super) fn shape_state(&self, config: &StepConfig, device: bool) -> Result<Option<State>> {
+        let stream = if device { self.stream.as_ref() } else { None };
+        let Some(arena) = &self.arena else {
+            let needed = Self::step_counts(config, true);
+            return match &self.state {
+                Some(state) if !state.holds(needed) => Err(Error::Unsupported(format!(
+                    "a shape whose steps keep the recurrent state after {} tokens, over a runner \
+                     lent fewer step pages and no arena to take more from",
+                    needed.tokens
+                ))),
+                state => Ok(state.clone()),
+            };
+        };
+
+        let cache = lock(arena);
+        let needed = Self::step_counts(config, true);
+        let laid = cache.step_counts();
+        let pages = match cache.state_table()?.is_some() && needed.tokens > laid.tokens {
+            true => Some(cache.shape_pages(needed, device)?),
+            false => None,
+        };
+        state(&cache, config, stream, pages)
     }
 }
 
-/// The indices of the attention groups of `cache`, in the order a model's layers index them.
-fn attention_groups(cache: &KvCacheMemory) -> impl Iterator<Item = usize> + '_ {
+/// What `cache` lends a runner of `config` of a model that keeps a recurrent state ([`State`]),
+/// its constants written on `stream` ([`constants`]); `None` for a model of no overwritten
+/// context. The token pages are `pages`, step pages a shape holds of its own past the arena's,
+/// which the state then holds and addresses through their view, or the arena's for `None`.
+///
+/// # Errors
+///
+/// Step pages of fewer token pages than the config's buckets need.
+fn state(
+    cache: &KvCacheMemory,
+    config: &StepConfig,
+    stream: Option<&Stream>,
+    pages: Option<ShapePages>,
+) -> Result<Option<State>> {
+    let Some((table, aligns)) = cache.state_table()? else {
+        return Ok(None);
+    };
     let layout = cache.layout();
+    let fields = layout.fields.len();
+    let counts = StepRunner::step_counts(config, true);
 
-    (0..layout.group_count()).filter(|&group| layout.group(group).is_some_and(|g| g.attention()))
+    let bytes: Vec<i64> = layout.fields.iter().map(|page| page.bytes as i64).collect();
+    // The mapped step pages the token pages lie in: the shape's spare segment's, or the arena's.
+    let steps = match &pages {
+        Some(pages) => pages.steps(),
+        None => cache.steps(),
+    };
+    let tokens = match counts.tokens {
+        0 => None,
+        count => {
+            let held = match &pages {
+                Some(pages) => pages.token_pages(count),
+                None => cache.token_pages(count),
+            };
+            let held = held.ok_or_else(|| {
+                Error::Invalid(format!(
+                    "the step pages keep fewer token pages than a strided step of {count} \
+                     tokens takes"
+                ))
+            })?;
+            check_token_pages(&held, &bytes, steps)?;
+            Some(held)
+        }
+    };
+
+    // The constants in one storage: the page bytes, then the token pages.
+    let field_shape = [fields];
+    let token_shape = [fields, counts.tokens as usize];
+    let mut stated: Vec<(&[i64], &[usize])> = vec![(&bytes, &field_shape)];
+    if let Some(tokens) = &tokens {
+        stated.push((tokens, &token_shape));
+    }
+    let (mut tensors, storage) = constants(&stated, stream)?;
+    let mut tensors = tensors.drain(..);
+    let mut next = || {
+        tensors
+            .next()
+            .ok_or(Error::Invariant("a constant of the state".into()))
+    };
+
+    let bytes = next()?;
+    let tokens = tokens.map(|_| next()).transpose()?;
+    Ok(Some(State {
+        arena: pages
+            .as_ref()
+            .map_or_else(|| cache.view(), ShapePages::view),
+        table,
+        aligns,
+        bytes,
+        tokens,
+        steps,
+        constants: storage,
+        pages,
+    }))
+}
+
+/// Checks that every token page of `pages`, `[fields, tokens]` byte offsets, lies whole inside
+/// the mapped step pages `steps` (first byte, end), each field's page of `bytes[f]` bytes: the
+/// host never lends a token page the device would refuse (`evoserve::progress::PrepareArgs::
+/// step_pages`).
+///
+/// # Errors
+///
+/// [`Error::Invariant`] naming the first page outside them.
+fn check_token_pages(pages: &[i64], bytes: &[i64], (first, end): (u64, u64)) -> Result<()> {
+    let tokens = pages.len().checked_div(bytes.len()).unwrap_or(0);
+    for (index, page) in pages.iter().enumerate() {
+        let span = bytes[index / tokens.max(1)];
+        let inside = u64::try_from(*page).is_ok_and(|page| {
+            page >= first
+                && page
+                    .checked_add(span as u64)
+                    .is_some_and(|last| last <= end)
+        });
+        if !inside {
+            return Err(Error::Invariant(format!(
+                "token page {index} at byte {page} of {span} bytes lies outside the mapped step \
+                 pages [{first}, {end})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+impl State {
+    /// Whether the state's step pages hold what steps of `counts` step through: the token pages
+    /// of its largest strided step.
+    fn holds(&self, counts: crate::memory::pool::StepCounts) -> bool {
+        // `[fields, tokens]`: the count is the second extent.
+        let tokens = self.tokens.as_ref().map_or(0, |tokens| tokens.dims()[1]);
+        counts.tokens as usize <= tokens
+    }
+
+    /// The device bytes the state holds beside the arena's: its constants, and the step pages it
+    /// holds of its own.
+    pub(super) fn bytes(&self) -> u64 {
+        let constants: usize = [Some(&self.bytes), self.tokens.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|tensor| tensor.dims().iter().product::<usize>() * 8)
+            .sum();
+        let pages = self.pages.as_ref().map_or(0, ShapePages::bytes);
+        constants as u64 + pages
+    }
 }
 
 /// The hook that issues a batch's page work for a runner over `cache`
-/// ([`StepRunner::set_page_work`]), on `stream`, the runner's; `None` for a cache that holds
-/// no device, whose work is checked, kept in the cache's host copy of the pooled tables and not
-/// issued.
+/// ([`StepRunner::set_page_work`]), on `stream`, the runner's; `None` for an arena that holds
+/// no device, whose work is checked, kept in the arena's host tables and not issued.
 ///
-/// - [`PageWork::Tables`]: the cache applies the device block table's changes: the units the
-///   buffer pool allocated are reset, and the pooled rows that changed are written.
-/// - [`PageWork::Copies`]: the cache issues the copies of the blocks the batch takes; their
+/// - [`PageWork::Tables`]: the arena applies the tables' changes: the per-page state of the pages
+///   placed since is reset and the table rows that changed are written.
+/// - [`PageWork::Moves`]: the arena copies each moved page to its new place, and the wait on the
+///   event behind the copies is handed back: the moves' completion, which the worker's end of
+///   the carrying batch waits for.
+/// - [`PageWork::Copies`]: the arena issues the copies of the pages the batch takes; their
 ///   events are kept for [`PageWork::Ended`].
-/// - [`PageWork::BeforeReplay`]: the batch's state copies are resolved through the tables
-///   ([`state_copies`]), each a checkpoint's block and the live block of the request that
-///   continues from it, and issued, ahead of the forward that reads the live blocks.
+/// - [`PageWork::BeforeReplay`]: the batch's state restores are resolved through the tables
+///   ([`state_copies`]), each a checkpoint's pages and the live pages of the request that
+///   continues from it, and issued, ahead of the forward that reads the live pages.
 /// - [`PageWork::Ended`]: the copies issued since the last end are waited for.
-/// - [`PageWork::Holds`]: the flag is set when the region is the cache's
+/// - [`PageWork::Holds`]: the flag is set when the region is the arena's
 ///   (`KvCacheMemory::holds`).
 pub(crate) fn page_work(cache: Arc<Mutex<KvCacheMemory>>, stream: Option<Stream>) -> PageWorkHook {
     // In-flight copy waits kept for `settle()` barriers; overlapping batches await their own
@@ -128,38 +324,34 @@ pub(crate) fn page_work(cache: Arc<Mutex<KvCacheMemory>>, stream: Option<Stream>
 
         match work {
             PageWork::Tables(changes) => cache.apply(changes, stream.as_ref())?,
-            PageWork::NeedsWritableProtection(transitions, changes) => {
-                changes.set(cache.needs_writable_protections(transitions));
+            PageWork::Moves(moves, completion) => {
+                *completion = cache.move_pages(moves, stream.as_ref())?.map(CopyWait::new);
             }
-            PageWork::Protect(transitions, apply_readonly) => {
-                cache.apply_protections(transitions, apply_readonly)?;
-            }
-            PageWork::FlushReadOnly => cache.flush_readonly_protections()?,
             PageWork::Copies(copies, waits) => {
-                // The cache copies a unit's bytes as its own layout holds them: a copy of another
+                // The arena copies a page's bytes as its own layout holds them: a copy of another
                 // encoding is refused, and the worker reports it failed.
                 if let Some(copy) = copies.iter().find(|copy| copy.encodings.is_some()) {
                     return Err(Error::Unsupported(format!(
                         "the copies of request {} read a block of another encoding, which the \
-                         cache does not convert",
+                         arena does not convert",
                         copy.request.0
                     )));
                 }
                 copied.retain(|wait| !wait.is_done());
-                let runs: Vec<(Run, Run)> = copies
+                let pages: Vec<(Page, Page)> = copies
                     .iter()
-                    .flat_map(|copy| copy.runs.iter().copied())
+                    .flat_map(|copy| copy.pages.iter().copied())
                     .collect();
-                for event in cache.copy(&runs, stream.as_ref())? {
+                for event in cache.copy(&pages, stream.as_ref())? {
                     let wait = Arc::new(CopyWait::new(event));
                     copied.push(Arc::clone(&wait));
                     waits.push(wait);
                 }
             }
             PageWork::BeforeReplay(batch, tables) => {
-                let copies = state_copies(&cache, batch, tables)?;
-                if !copies.is_empty() {
-                    cache.copy_states(&copies, stream.as_ref())?;
+                let restores = state_copies(&cache, batch, tables)?;
+                if !restores.is_empty() {
+                    cache.copy_states(&restores, stream.as_ref())?;
                 }
             }
             PageWork::Ended => {
@@ -173,56 +365,84 @@ pub(crate) fn page_work(cache: Arc<Mutex<KvCacheMemory>>, stream: Option<Stream>
     })
 }
 
-/// The state copies of `batch` resolved through `tables`: each the first unit of the checkpoint
-/// block its position names in the request slot's table of the state group's class, and the
-/// first unit of the slot's live block, at [`LIVE`], which the copy writes before the forward
+/// The state restores of `batch` resolved through `tables`: each the pages of the checkpoint at
+/// the table position its copy names in the request slot's table of each overwritten class, and
+/// the pages of the slot's live block, at position 0, which the restore writes before the forward
 /// reads it.
 ///
 /// # Errors
 ///
-/// [`Error::Invalid`] for a batch that copies state over a cache without a state group, a
-/// checkpoint whose position holds no entry, or a live block that is missing or that a batch may
+/// [`Error::Invalid`] for a batch that restores state over an arena of no overwritten class, a
+/// checkpoint whose position holds no entry, or live pages that are missing or that a batch may
 /// not write: the batch is refused before anything of it is launched.
 pub(crate) fn state_copies(
     cache: &KvCacheMemory,
     batch: &Batch,
     tables: &BlockTables,
-) -> Result<Vec<(u32, u32)>> {
+) -> Result<Vec<(Vec<Page>, Vec<Page>)>> {
     let copies = &batch.columns.state_copies;
     if copies.is_empty() {
         return Ok(Vec::new());
     }
 
-    let class = cache
-        .layout()
-        .state_group()
-        .and_then(|group| u8::try_from(group).ok())
-        .ok_or_else(|| {
-            Error::Invalid(format!(
-                "batch {} copies recurrent state, and the cache keeps no state group",
-                batch.id.0
-            ))
-        })?;
+    let layout = cache.layout();
+    let classes: Vec<u8> = layout.overwritten().map(|(class, _)| class).collect();
+    if classes.is_empty() {
+        return Err(Error::Invalid(format!(
+            "batch {} restores recurrent state, and the arena keeps no overwritten context",
+            batch.id.0
+        )));
+    }
 
-    let mut resolved = Vec::with_capacity(copies.len());
+    let mut resolved = Vec::with_capacity(copies.len() * classes.len());
     for copy in copies {
-        let (_, from, _) = tables.run(copy.slot, class, copy.position).ok_or_else(|| {
-            Error::Invalid(format!(
-                "batch {} copies the state of slot {} at position {} of class {class}, which \
-                 holds no entry",
-                batch.id.0, copy.slot, copy.position
-            ))
-        })?;
-        let live = tables
-            .run(copy.slot, class, LIVE)
-            .filter(|_| tables.writable(copy.slot, class, LIVE));
-        let Some((_, to, _)) = live else {
-            return Err(Error::Invalid(format!(
-                "batch {} restores the state of slot {}, which holds no writable live block",
-                batch.id.0, copy.slot
-            )));
-        };
-        resolved.push((from, to));
+        for &class in &classes {
+            let from = tables.own(copy.slot, class, copy.position).ok_or_else(|| {
+                Error::Invalid(format!(
+                    "batch {} restores the state of slot {} from position {} of class {class}, \
+                     which holds no entry",
+                    batch.id.0, copy.slot, copy.position
+                ))
+            })?;
+            let live = tables
+                .own(copy.slot, class, 0)
+                .filter(|_| tables.writable(copy.slot, class, 0));
+            let Some(to) = live else {
+                return Err(Error::Invalid(format!(
+                    "batch {} restores the state of slot {}, which holds no writable live page of \
+                     class {class}",
+                    batch.id.0, copy.slot
+                )));
+            };
+            resolved.push((from, to));
+        }
     }
     Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_token_pages;
+
+    /// A token page is lent only whole inside the mapped step pages: one that starts before
+    /// them, ends past them, or lies in a spare segment past them is refused.
+    #[test]
+    fn a_token_page_outside_the_mapped_step_pages_is_refused() {
+        // Two fields of 512 and 1024 bytes, two tokens each, step pages at [8192, 12288).
+        let bytes = [512, 1024];
+        let steps = (8192, 12288);
+        assert!(check_token_pages(&[8192, 8704, 10240, 11264], &bytes, steps).is_ok());
+
+        for pages in [
+            [8192, 8704, 10240, 11265],
+            [7680, 8704, 10240, 11264],
+            [8192, 8704, 10240, 12288 + (150 << 30)],
+            [8192, -1, 10240, 11264],
+        ] {
+            assert!(
+                check_token_pages(&pages, &bytes, steps).is_err(),
+                "{pages:?}"
+            );
+        }
+    }
 }

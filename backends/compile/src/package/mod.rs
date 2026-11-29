@@ -35,8 +35,9 @@ pub const LOCKFILE: &str = "Cargo.lock";
 /// The key of the manifest's `[package.metadata]` that holds the deployment's options.
 pub const METADATA: &str = "evoserve";
 
-/// The interface crate: a package that depends on it registers implementations of interfaces,
-/// so it has a module the engines build and load.
+/// The interface crate: a package whose normal dependencies reach it, directly or through another
+/// package (a probe package's `register`, say), registers implementations of interfaces, so it
+/// has a module the engines build and load.
 pub const INTERFACE: &str = "evoserve";
 
 /// The built-in packages the engines serve (`evoserve-builtins`): `packages/builtins` of the
@@ -61,6 +62,7 @@ pub fn builtins(sysroot: &Path) -> anyhow::Result<proto::config::Package> {
         digest,
         files,
         kernels,
+        ..
     } = source(&directory, sysroot)
         .with_context(|| format!("reading the built-in packages at {}", directory.display()))?;
     // Every engine builds the built-in packages' module from the copy of what was digested here,
@@ -214,29 +216,53 @@ fn read_manifest(bytes: &[u8]) -> anyhow::Result<index::Manifest> {
             .and_then(|package| package.get("name"))
             .and_then(toml::Value::as_str)
             .map(str::to_owned),
-        interface: table
-            .get("dependencies")
-            .and_then(toml::Value::as_table)
-            .is_some_and(|dependencies| dependencies.contains_key(INTERFACE)),
+        dependencies: Some(states_dependencies(&table)),
         include: patterns("include")?,
         exclude: patterns("exclude")?,
         confirmed: 0,
     })
 }
 
-/// Resolves the workspace root and sorted transitive path-package directories for `directory`,
-/// returning `(workspace_root, directories)`.
+/// Whether the manifest `table` states a dependency its package is built with: an entry of
+/// `[dependencies]` or of a target's `[target.<cfg>.dependencies]`. Development and build
+/// dependencies are not linked into the module, so they reach no interface for it.
+fn states_dependencies(table: &toml::Table) -> bool {
+    let nonempty = |table: Option<&toml::Value>| {
+        table
+            .and_then(toml::Value::as_table)
+            .is_some_and(|dependencies| !dependencies.is_empty())
+    };
+    nonempty(table.get("dependencies"))
+        || table
+            .get("target")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|targets| {
+                targets.values().any(|target| {
+                    nonempty(
+                        target
+                            .as_table()
+                            .and_then(|target| target.get("dependencies")),
+                    )
+                })
+            })
+}
+
+/// The path graph of the root package in `directory`: its workspace's root, the sorted
+/// directories of every path package it depends on transitively, and whether its normal
+/// dependencies reach the interface crate ([`INTERFACE`]), which decides whether it has a module.
 ///
-/// Packages that do not depend on the `evoserve` interface crate build no wasm module and skip
-/// `cargo metadata` completely. Packages that depend on `evoserve` validate and reuse the cached
-/// path-dependency graph when `Cargo.lock` and every resolved `Cargo.toml` (ignoring
-/// `[package.metadata.evoserve]` on the root) are unchanged, and are resolved offline otherwise,
-/// their lockfile seeded with the versions the lockfile of `sysroot` holds ([`seed_lock`]).
+/// A package that states no dependency ([`states_dependencies`]) cannot reach the interface
+/// crate: it has no module and skips `cargo metadata` completely. Any other package, whether it
+/// names the interface crate itself or reaches it through another package (a probe package whose
+/// `main` calls a reference probe's `register`), validates and reuses the cached graph when
+/// `Cargo.lock` and every resolved `Cargo.toml` (ignoring `[package.metadata.evoserve]` on the
+/// root) are unchanged, and is resolved offline otherwise, its lockfile seeded with the versions
+/// the lockfile of `sysroot` holds ([`seed_lock`]).
 fn resolve_path_graph(
     directory: &Path,
     base: &Path,
     sysroot: &Path,
-) -> anyhow::Result<(PathBuf, Vec<PathBuf>)> {
+) -> anyhow::Result<(PathBuf, Vec<PathBuf>, bool)> {
     #[derive(Deserialize)]
     struct Metadata {
         packages: Vec<MetadataPackage>,
@@ -246,6 +272,7 @@ fn resolve_path_graph(
     #[derive(Deserialize)]
     struct MetadataPackage {
         id: String,
+        name: String,
         source: Option<String>,
         manifest_path: PathBuf,
     }
@@ -258,6 +285,17 @@ fn resolve_path_graph(
     struct Node {
         id: String,
         dependencies: Vec<String>,
+        deps: Vec<NodeDep>,
+    }
+    #[derive(Deserialize)]
+    struct NodeDep {
+        pkg: String,
+        dep_kinds: Vec<DepKind>,
+    }
+    #[derive(Deserialize)]
+    struct DepKind {
+        /// `None` for a normal dependency, `"dev"` or `"build"` otherwise.
+        kind: Option<String>,
     }
 
     let root_manifest_path = base.join(MANIFEST);
@@ -267,8 +305,8 @@ fn resolve_path_graph(
         root_manifest.package,
         "the manifest is a virtual workspace, not a package"
     );
-    if !root_manifest.interface {
-        return Ok((workspace_root(base), vec![base.to_path_buf()]));
+    if root_manifest.dependencies != Some(true) {
+        return Ok((workspace_root(base), vec![base.to_path_buf()], false));
     }
 
     // The graph resolved before stands while the lockfile and every manifest it read hold what
@@ -286,7 +324,7 @@ fn resolve_path_graph(
         .into_iter()
         .all(|stands| stands)
     {
-        return Ok((entry.workspace_root, entry.directories));
+        return Ok((entry.workspace_root, entry.directories, entry.interface));
     }
 
     let root = workspace_root(base);
@@ -326,6 +364,35 @@ fn resolve_path_graph(
     directories.sort_unstable();
     directories.dedup();
 
+    // The module is built from the root package and what its normal dependencies link into it,
+    // transitively: it registers implementations when the interface crate is among them.
+    let normal: BTreeMap<&str, Vec<&str>> = resolve
+        .nodes
+        .iter()
+        .map(|node| {
+            let linked = node
+                .deps
+                .iter()
+                .filter(|dep| dep.dep_kinds.iter().any(|kind| kind.kind.is_none()))
+                .map(|dep| dep.pkg.as_str())
+                .collect();
+            (node.id.as_str(), linked)
+        })
+        .collect();
+    let mut linked = BTreeSet::from([root.as_str()]);
+    let mut queue = VecDeque::from([root.as_str()]);
+    while let Some(id) = queue.pop_front() {
+        for &dependency in normal.get(id).map(Vec::as_slice).unwrap_or_default() {
+            if linked.insert(dependency) {
+                queue.push_back(dependency);
+            }
+        }
+    }
+    let interface = metadata
+        .packages
+        .iter()
+        .any(|package| package.name == INTERFACE && linked.contains(package.id.as_str()));
+
     let manifests = directories
         .iter()
         .map(|directory| {
@@ -343,9 +410,10 @@ fn resolve_path_graph(
             lockfile_hash,
             manifests,
             directories: directories.clone(),
+            interface,
         },
     );
-    Ok((metadata.workspace_root, directories))
+    Ok((metadata.workspace_root, directories, interface))
 }
 
 /// The root of the workspace the package in `base` belongs to: the directory of the nearest
@@ -515,6 +583,9 @@ pub struct Read {
     /// Each path package's kernel sources by its name, each file of its `kernels` directory by
     /// its path there to its digest.
     pub kernels: proto::config::Kernels,
+    /// Whether the root package has a module: its normal dependencies reach the interface crate
+    /// ([`INTERFACE`]), directly or through another package.
+    pub module: bool,
 }
 
 /// A file of a module's source as a copy of the source holds it ([`copy`]), its bytes read only
@@ -603,7 +674,7 @@ pub fn source(directory: &Path, sysroot: &Path) -> anyhow::Result<Read> {
     let base = directory
         .canonicalize()
         .unwrap_or_else(|_| directory.to_path_buf());
-    let (workspace_root, directories) =
+    let (workspace_root, directories, module) =
         service::logging::timed("resolve", || resolve_path_graph(directory, &base, sysroot))?;
     let placed = |file: &Path| match file.strip_prefix(&base) {
         Ok(inside) => directory.join(inside),
@@ -755,6 +826,7 @@ pub fn source(directory: &Path, sysroot: &Path) -> anyhow::Result<Read> {
         digest: covering(&covered),
         files: source,
         kernels,
+        module,
     })
 }
 
@@ -963,7 +1035,7 @@ mod tests {
     #[test]
     fn the_digest_of_a_source_is_the_digest_of_its_copy() {
         let builtins = builtins(checkout()).unwrap();
-        let files = copy::read(&builtins.digest).unwrap();
+        let files = copy::read(&builtins.digest, Path::new(&builtins.directory)).unwrap();
         let (digest, objects) = digest_of(Path::new(&builtins.directory), &files).unwrap();
         assert_eq!(digest, builtins.digest);
         assert_eq!(objects.len(), files.len());
@@ -976,7 +1048,8 @@ mod tests {
     fn the_copy_of_the_built_in_packages_loads_as_a_workspace() {
         let builtins = builtins(checkout()).unwrap();
         let placed = tempfile::tempdir().unwrap();
-        for (path, bytes) in copy::read(&builtins.digest).unwrap() {
+        let directory = Path::new(&builtins.directory);
+        for (path, bytes) in copy::read(&builtins.digest, directory).unwrap() {
             let file = placed.path().join(copy::relative(&path).unwrap());
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, bytes).unwrap();

@@ -5,8 +5,15 @@ use std::sync::Arc;
 
 use crate::worker::completion::Status;
 
-use super::{commit, reclaim_at_boundary, reclaim_local, rollback, switch};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::{
+    Plan, commit, reclaim_at_boundary, reclaim_local, relaunched, rollback, superseded, switch,
+    unreached,
+};
 use crate::batch::Numerics;
+use crate::modules::kernels::Keys;
 use crate::process::epoch::ask;
 use crate::process::operations::tests::Node;
 use crate::scheduler::Message;
@@ -188,8 +195,71 @@ fn a_schedule_a_scheduler_refuses_rolls_the_switch_back() {
 #[test]
 fn boundary_reclamation_succeeds_on_meta_workers_without_blocking() {
     let node = Node::start();
-    reclaim_local(&node.workers).unwrap();
+    reclaim_local(&node.workers, &node.binding).unwrap();
     reclaim_at_boundary(&node.schedulers, &node.workers, &node.binding).unwrap();
     // Empty schedulers (peer process) is a no-op outside the scheduler node's boundary.
     reclaim_at_boundary(&[], &node.workers, &node.binding).unwrap();
+}
+
+/// The module key `index` names, as a launch entry writes it.
+fn module(index: u8) -> compile::Key {
+    compile::Key::parse(&format!("{index:064x}")).unwrap()
+}
+
+/// A runner's launch table entries: one call of `operator` per module, each reaching it.
+fn entries(modules: &[u8]) -> Keys {
+    modules
+        .iter()
+        .map(|&index| {
+            (
+                Cow::Borrowed("gemm"),
+                format!("gemm/{index} package {}", module(index)),
+            )
+        })
+        .collect()
+}
+
+fn keys(modules: &[u8]) -> BTreeSet<compile::Key> {
+    modules.iter().copied().map(module).collect()
+}
+
+/// A generation of other kernel sources holds none of the modules whose keys it replaces, so the
+/// serving generation's release leaves them unreferenced; a module it maps another key to is
+/// still launched, and a generation that only adds modules supersedes none.
+#[test]
+fn a_generation_of_other_sources_supersedes_the_replaced_modules() {
+    // One worker of two runners: the second launches module 3 as well.
+    let launched = vec![vec![entries(&[1, 2, 3]), entries(&[3])]];
+
+    let replaced = BTreeMap::from([(module(3), module(4))]);
+    let sourced = superseded(&launched, &Plan::Sources(Arc::new(replaced))).unwrap();
+    assert_eq!(sourced, [keys(&[3])]);
+
+    // Exchanging two modules' keys keeps both launched.
+    let swapped = BTreeMap::from([(module(1), module(2)), (module(2), module(1))]);
+    let sourced = superseded(&launched, &Plan::Sources(Arc::new(swapped))).unwrap();
+    assert_eq!(sourced, [BTreeSet::new()]);
+
+    assert_eq!(
+        superseded(&launched, &Plan::Kernels).unwrap(),
+        [BTreeSet::new()]
+    );
+}
+
+/// Under a generation that profiles or measures some runners, a module is superseded once no
+/// runner launches it: a runner the generation states nothing of launches what it serves, and so
+/// keeps its modules.
+#[test]
+fn a_module_another_runner_still_launches_is_not_superseded() {
+    let serving = vec![keys(&[1, 2]), keys(&[2, 5])];
+
+    // The first runner relaunches with module 3 in place of 1 and 2; the second keeps serving.
+    let profiled = vec![Some(entries(&[3])), None];
+    let next = relaunched(&serving, Some(&profiled), |keys| keys).unwrap();
+    assert_eq!(next, [keys(&[3]), keys(&[2, 5])]);
+    assert_eq!(unreached(&serving, &next), keys(&[1]));
+
+    // A worker the generation states nothing of supersedes nothing.
+    let next = relaunched::<Keys>(&serving, None, |keys| keys).unwrap();
+    assert!(unreached(&serving, &next).is_empty());
 }

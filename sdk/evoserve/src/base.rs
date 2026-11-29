@@ -479,11 +479,6 @@ pub fn checkpoint_format(checkpoint: u32) -> String {
     Proxy::<dyn CheckpointObject>::new(checkpoint).format()
 }
 
-/// The deployment's quantization policy (`model_config.quantization`).
-pub fn checkpoint_quantization(checkpoint: u32) -> crate::options::Quantization {
-    Proxy::<dyn CheckpointObject>::new(checkpoint).quantization()
-}
-
 /// The deployment's configured speculative draft token count (`0` when disabled).
 pub fn checkpoint_drafts(checkpoint: u32) -> u32 {
     Proxy::<dyn CheckpointObject>::new(checkpoint).drafts()
@@ -545,7 +540,7 @@ pub fn expert_load(block: &str) -> Result<u32> {
     Proxy::<dyn DeviceObject>::startup()?.expert_load(block)
 }
 
-/// The handles of `axis`'s multicast memory (unicast, multicast, local) and this rank's place,
+/// The handles of `axis`'s multicast memory (unicast, multicast, peers, local) and this rank's place,
 /// `None` when the axis has none.
 pub fn multicast(axis: Axis) -> Result<Option<(Vec<u32>, u64, u64)>> {
     Proxy::<dyn DeviceObject>::startup()?.multicast(axis.code())
@@ -648,6 +643,13 @@ pub fn tensor_host(bytes: &[u8], shape: &[usize], dtype: DType) -> Result<u32> {
     Proxy::<dyn DeviceObject>::startup()?.tensor_host(&shape, crate::abi::dtype_code(dtype), bytes)
 }
 
+/// A tensor on the host F32 of each of `shapes`, holding in turn the normal draws of one
+/// generator seeded with `seed`, which the base draws natively (`noise`).
+pub fn tensor_normal(shapes: &[&[usize]], seed: u64) -> Result<Vec<u32>> {
+    let shapes: Vec<Vec<u64>> = shapes.iter().map(|shape| extents(shape)).collect();
+    Proxy::<dyn DeviceObject>::startup()?.tensor_normal(&shapes, seed)
+}
+
 /// Ends the package's hold of the tensor `id`.
 pub fn tensor_release(id: u32) {
     Proxy::<dyn TensorObject>::new(id).release();
@@ -732,6 +734,17 @@ pub fn module(message: &[u8]) -> Result<u32> {
 /// Launches `module` over `grid` with `arguments`.
 pub fn launch(module: u32, grid: [u64; 3], arguments: &[Argument]) -> Result<()> {
     Proxy::<dyn ModuleObject>::new(module).launch(grid, arguments)
+}
+
+/// Starts `module` over `grid` with `arguments` beside the forward; the value names it to
+/// [`finish`].
+pub fn start(module: u32, grid: [u64; 3], arguments: &[Argument]) -> Result<u32> {
+    Proxy::<dyn ModuleObject>::new(module).start(grid, arguments)
+}
+
+/// Orders the forward after the launch [`start`] returned `started` for.
+pub fn finish(started: u32) -> Result<()> {
+    Proxy::<dyn DeviceObject>::startup()?.finish(started)
 }
 
 /// Launches `module` over `grid` with `arguments` as a collective of the ranks of `axis`.
@@ -827,9 +840,10 @@ pub fn allocator_arenas() -> Vec<crate::allocator::Arena> {
     service::<dyn AllocatorHostObject>().arenas()
 }
 
-/// The pages the base holds in arena `arena` ([`crate::allocator::held`]).
-pub fn allocator_held(arena: u32) -> Vec<crate::allocator::Page> {
-    service::<dyn AllocatorHostObject>().held(arena)
+/// The next batch of the pages the base holds in arena `arena`, from byte `from` on
+/// ([`crate::allocator::held`]).
+pub fn allocator_held(arena: u32, from: u64) -> Vec<crate::allocator::Page> {
+    service::<dyn AllocatorHostObject>().held(arena, from)
 }
 
 /// What the base serves a video model with, as JSON; empty for any other model.

@@ -14,6 +14,7 @@ pub mod connections;
 pub mod engine;
 pub mod epoch;
 mod leader;
+pub mod media;
 pub(crate) mod node;
 pub mod observation;
 pub mod package;

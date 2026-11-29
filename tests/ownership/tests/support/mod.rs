@@ -1,10 +1,11 @@
 //! The machines of the core as a defect meets them: one buffer pool with a session admitted the
-//! way an engine admits it, driven only through its queue pair; one context machine; and one
-//! serving machine, driven as the engine's scheduler drives it, only through its effect tokens.
+//! way an engine admits it, driven only through its queue pair and its allocator's questions;
+//! one context machine; and one serving machine, driven as the engine's scheduler drives it, only
+//! through its effect tokens.
 
 #![allow(dead_code, unreachable_pub)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
 use evoserve_core::Machine;
@@ -21,26 +22,33 @@ use evoserve_core::serving::{
     Arrival, Input as ServingInput, Launch, Output as ServingOutput, RowOutcome, Serving,
 };
 use evoserve_core::storage::{
-    BufferPoolListing, Class, Completion, Group, GroupId, Medium, Open, OwnerId, Region, Request,
-    RequestId, VERSIONS,
+    BufferPoolListing, Class, Completion, Context, Group, GroupId, Medium, Open, OwnerId, Region,
+    Request, RequestId, VERSIONS,
 };
 
 /// The session's one queue pair.
 pub const QUEUE: (u32, u16) = (1, 0);
-/// The KV class: one unit a block, with host copies of one unit.
+/// The KV class: a context appended to, one page of [`PAGE`] bytes every [`POSITIONS`]
+/// positions, with host copies of one unit.
 pub const KV: u8 = 0;
-/// The device KV region, as the pool numbers the session's regions: the KV units, the slot rows,
+/// The device KV arena, as the pool numbers the session's regions: the KV arena, the slot rows,
 /// the host pool.
 pub const UNITS: u8 = 0;
 /// The one worker group.
 pub const GROUP: GroupId = GroupId(0);
+/// The bytes of a KV page.
+pub const PAGE: u64 = 64;
+/// The positions of a KV block.
+pub const POSITIONS: u32 = 64;
+/// The pages the KV arena holds.
+pub const PAGES: u64 = 4;
 
 pub fn key(byte: u8) -> Key {
     Key([byte; 32])
 }
 
-/// A session of four KV units, four slot rows and four host units: one worker group on one
-/// device, copying to the host pool through one host part.
+/// A session of a KV arena of four pages, four slot rows and four host units: one worker group
+/// on one device, copying to the host pool through one host part.
 fn layout() -> Open {
     let region = |name: &str, tier, unit_bytes, reserved, units| Region {
         name: name.to_owned(),
@@ -60,7 +68,7 @@ fn layout() -> Open {
         epoch: 1,
         trial: false,
         regions: vec![
-            region("units", Medium::Device, 64, 1, 4),
+            region("units", Medium::Device, PAGE, 0, PAGES as u32),
             region("rows", Medium::Device, 8, 1, 4),
             region("host", Medium::Host, 64, 0, 4),
         ],
@@ -69,6 +77,10 @@ fn layout() -> Open {
             host: Some((2, 1)),
             tensors: [1; 32],
             encoding: [0; 32],
+            context: Some(Context::Appended {
+                positions: POSITIONS,
+            }),
+            pages: vec![(PAGE, PAGE)],
         }],
         trajectory: KV,
         groups: vec![Group {
@@ -83,11 +95,30 @@ fn layout() -> Open {
     }
 }
 
-/// A buffer pool with the session of [`layout`] admitted, and the number of the last request
-/// its queue pair carried.
+/// What [`Pool::observed`] sees.
+pub type Observed = (BufferPoolListing, BTreeSet<u64>);
+
+/// How the session's allocator answers `allocate`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answering {
+    /// Each page set at the lowest free pages, whole or not at all.
+    Lowest,
+    /// Each page at the offset of a page the arena already holds, as an allocator that maps one
+    /// physical page twice answers.
+    Alias,
+}
+
+/// A buffer pool with the session of [`layout`] admitted, the number of the last request its
+/// queue pair carried, the group's last completed batch, and the session's allocator: how it
+/// answers, the pages of the KV arena it was told are free, and the values the pool refused of
+/// it.
 pub struct Pool {
     pub pool: BufferPool,
     number: u64,
+    completed: u64,
+    free: BTreeSet<u64>,
+    pub answering: Answering,
+    pub refused: u64,
 }
 
 impl Pool {
@@ -105,7 +136,14 @@ impl Pool {
             matches!(admitted.as_slice(), [Output::Admitted(Ok(_))]),
             "the session was not admitted: {admitted:?}"
         );
-        Self { pool, number: 0 }
+        Self {
+            pool,
+            number: 0,
+            completed: 0,
+            free: (0..PAGES).map(|page| page * PAGE).collect(),
+            answering: Answering::Lowest,
+            refused: 0,
+        }
     }
 
     /// Submits `request` on the session's queue pair and returns its number.
@@ -129,18 +167,87 @@ impl Pool {
         self.completion(id)
     }
 
-    /// The completion of request `id` among those the pool queued.
+    /// The completion of request `id` among those the pool queued, once the allocator answered
+    /// every question the pool put to it; other outputs are carried out ([`Self::carry_out`]).
     pub fn completion(&mut self, id: RequestId) -> Option<Completion> {
-        drain(&mut self.pool)
-            .into_iter()
-            .find_map(|output| match output {
-                Output::Completion {
-                    id: answered,
-                    completion,
-                    ..
-                } if answered == id => Some(completion),
-                _ => None,
-            })
+        let mut found = None;
+        loop {
+            let outputs = drain(&mut self.pool);
+            if outputs.is_empty() {
+                return found;
+            }
+            for output in outputs {
+                match output {
+                    Output::Completion {
+                        id: answered,
+                        completion,
+                        ..
+                    } if answered == id => found = Some(completion),
+                    output => self.carry_out(output),
+                }
+            }
+        }
+    }
+
+    /// Carries out what the pool asks of the session's allocator: a question is answered as
+    /// [`Self::answering`] says, with no move asked for; a move ends; freed pages return; refused
+    /// values are counted.
+    fn carry_out(&mut self, output: Output) {
+        let input = match output {
+            Output::Allocate(question) => {
+                let offsets = self.offsets(question.demands().iter().map(|demand| demand.block));
+                question.answer(offsets)
+            }
+            Output::Migrate(question) => question.answer(Vec::new()),
+            Output::Move(moved) => moved.finished(true, Vec::new()),
+            Output::Freed { pages, .. } => {
+                for page in pages {
+                    assert!(self.free.insert(page.offset), "a page is freed once");
+                }
+                return;
+            }
+            Output::Refused { count, .. } => {
+                self.refused += count;
+                return;
+            }
+            _ => return,
+        };
+        Machine::take(&mut self.pool, input);
+    }
+
+    /// The allocator's offsets for demands of the page sets `blocks`, in order: the demands of a
+    /// set are listed one after another.
+    fn offsets(&mut self, blocks: impl Iterator<Item = usize>) -> Vec<Option<u64>> {
+        let blocks: Vec<usize> = blocks.collect();
+        let mut offsets = Vec::with_capacity(blocks.len());
+        let mut d = 0;
+        while d < blocks.len() {
+            let size = blocks[d..]
+                .iter()
+                .take_while(|&&block| block == blocks[d])
+                .count();
+            let held = (0..PAGES)
+                .map(|page| page * PAGE)
+                .find(|offset| !self.free.contains(offset));
+            match (self.answering, held) {
+                (Answering::Alias, Some(held)) => {
+                    offsets.extend(std::iter::repeat_n(Some(held), size));
+                }
+                _ => {
+                    let taken: Vec<u64> = self.free.iter().copied().take(size).collect();
+                    if taken.len() == size {
+                        for offset in &taken {
+                            self.free.remove(offset);
+                        }
+                        offsets.extend(taken.into_iter().map(Some));
+                    } else {
+                        offsets.extend(std::iter::repeat_n(None, size));
+                    }
+                }
+            }
+            d += size;
+        }
+        offsets
     }
 
     pub fn attach(&mut self, owner: u64) {
@@ -154,29 +261,53 @@ impl Pool {
         );
     }
 
-    /// Allocates `count` KV blocks of `owner` at position `at`.
-    pub fn allocate(&mut self, owner: u64, at: u32, count: u32) {
-        let allocated = self.ask(Request::Allocate {
-            owner: OwnerId(owner),
-            class: KV,
-            at,
-            count,
-            units: 0,
+    /// The group's next batch grows `owner`'s KV through its first `blocks` blocks: the
+    /// completion of the step's item, after which the batch completes.
+    pub fn grow(&mut self, owner: u64, blocks: u32) -> Option<Completion> {
+        let stamp = self.completed + 1;
+        let grown = self.ask(Request::Grow {
+            group: GROUP,
+            stamp,
+            items: vec![(OwnerId(owner), vec![(KV, blocks * POSITIONS)])],
         });
+        self.advance(stamp);
+        grown
+    }
+
+    /// The group's `completed` word reads `completed`: pages a release left with no batch
+    /// reading them return to the allocator.
+    pub fn advance(&mut self, completed: u64) {
+        self.completed = completed;
+        Machine::take(
+            &mut self.pool,
+            Input::Advance {
+                client: QUEUE.0,
+                group: GROUP,
+                completed,
+            },
+        );
+        let _ = self.completion(RequestId(0));
+    }
+
+    /// Places `owner`'s first `count` KV blocks.
+    pub fn allocate(&mut self, owner: u64, count: u32) {
+        let placed = self.grow(owner, count);
         assert!(
-            matches!(allocated, Some(Completion::Allocated { .. })),
-            "{allocated:?}"
+            matches!(placed, Some(Completion::Place { .. })),
+            "{placed:?}"
         );
     }
 
     pub fn release(&mut self, owner: u64, at: u32, count: u32) -> Option<Completion> {
-        self.ask(Request::Release {
+        let released = self.ask(Request::Release {
             owner: OwnerId(owner),
             class: KV,
             at,
             count,
             after: Vec::new(),
-        })
+        });
+        self.advance(self.completed);
+        released
     }
 
     /// Commits `owner`'s block at `at` under `key(name)`: its content is shared from now on.
@@ -191,16 +322,19 @@ impl Pool {
         })
     }
 
-    /// What an operator sees of the pool, with the device region's capacity words: equal before
-    /// and after a refused request when the refusal changed nothing.
-    pub fn observed(&self) -> (BufferPoolListing, (u32, u32, u32)) {
+    /// What an operator sees of the pool's blocks, copies and deferred work, with the pages of
+    /// the KV arena its allocator was told are free: equal before and after a refused request
+    /// when the refusal changed nothing. The groups' `completed` words are left out: the group
+    /// runs batches meanwhile ([`Self::grow`]).
+    pub fn observed(&self) -> Observed {
         if let Err(inconsistency) = self.pool.check() {
             panic!("{inconsistency}");
         }
-        (
-            self.pool.listing("deployment"),
-            self.pool.capacity(QUEUE, UNITS),
-        )
+        let mut listing = self.pool.listing("deployment");
+        for group in &mut listing.groups {
+            group.completed = 0;
+        }
+        (listing, self.free.clone())
     }
 }
 
@@ -227,6 +361,8 @@ pub fn landed(machine: &mut Contexts, prompt: Vec<u32>) -> usize {
         prompt,
         inputs: Vec::new(),
         salt: Vec::new(),
+        skip_reading_prefix_cache: false,
+        no_write: false,
     };
     step(machine, input);
     step(machine, ContextInput::Admit { request });
@@ -317,7 +453,11 @@ pub fn arrive(
         params: Vec::new(),
         inputs: Vec::new(),
         salt: Vec::new(),
+        skip_reading_prefix_cache: false,
+        no_write: false,
         import: None,
+        // A fresh arrival: it continues no request another engine generated for.
+        continues: false,
     }));
     settled(machine)
 }

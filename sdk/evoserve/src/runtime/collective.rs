@@ -157,6 +157,12 @@ pub struct Multicast {
     /// reduction through it reaches the same offset of every rank's unicast memory, a
     /// `multimem` load reduction reads them all; ordinary loads and stores do not address it.
     pub multicast: Tensor,
+    /// `[ranks · bytes]` U8: every rank's unicast memory, rank by rank, rank `r`'s at byte
+    /// `r · bytes` (this rank's own is `unicast`). Ordinary loads and stores through it reach
+    /// that rank's memory, a peer's over NVLink: how a kernel stores a shard straight into the
+    /// rank that reduces it (a two-shot reduce-scatter, a Lamport slot) with no `multimem`
+    /// barrier. What a store to a peer's memory orders is the kernel's protocol.
+    pub peers: Tensor,
     /// `[bytes]` U8 of this rank alone, zeroed when the communicator was created and never by
     /// the base again: the counters a kernel's barriers keep across its launches.
     pub local: Tensor,
@@ -178,9 +184,9 @@ pub fn multicast(axis: Axis) -> Result<Option<Multicast>> {
     let Some((handles, rank, ranks)) = base::multicast(axis)? else {
         return Ok(None);
     };
-    let [unicast, multicast, local] = handles.try_into().map_err(|handles: Vec<u32>| {
+    let [unicast, multicast, peers, local] = handles.try_into().map_err(|handles: Vec<u32>| {
         crate::Error::new(format!(
-            "an axis's multicast memory is three tensors, and the base lent {}",
+            "an axis's multicast memory is four tensors, and the base lent {}",
             handles.len()
         ))
     })?;
@@ -188,6 +194,7 @@ pub fn multicast(axis: Axis) -> Result<Option<Multicast>> {
     Ok(Some(Multicast {
         unicast: Tensor::from_handle(unicast),
         multicast: Tensor::from_handle(multicast),
+        peers: Tensor::from_handle(peers),
         local: Tensor::from_handle(local),
         rank: rank as usize,
         ranks: ranks as usize,

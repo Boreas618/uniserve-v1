@@ -90,7 +90,8 @@ impl Machine for Contexts {
     /// changes nothing but the output queue).
     open spec fn spec_step(pre: Self, post: Self, input: Input) -> bool {
         spec_stutter(pre, post) || match input {
-            Input::AddRequest { home, prompt, inputs, salt } => spec_add_request(pre, post, home, prompt@, inputs@, salt@),
+            Input::AddRequest { home, prompt, inputs, salt, skip_reading_prefix_cache, no_write } =>
+                spec_add_request(pre, post, home, prompt@, inputs@, salt@, skip_reading_prefix_cache, no_write),
             Input::Admit { request } => spec_admit(pre, post, request),
             Input::Pick { request, bound } => spec_pick(pre, post, request, bound),
             Input::Import { request, through } => spec_import(pre, post, request, through),
@@ -100,6 +101,7 @@ impl Machine for Contexts {
             Input::Commit { request, snapshots } => spec_commit(pre, post, request, snapshots@),
             Input::Discard { request } => spec_discard(pre, post, request),
             Input::Withdraw { request } => spec_withdraw(pre, post, request),
+            Input::KeepTail { request } => spec_keep_tail(pre, post, request),
             Input::Preempt { request } => spec_preempt(pre, post, request),
             Input::Reclaim { block } => spec_reclaim(pre, post, block),
             Input::Learned { group, block, key } =>
@@ -111,6 +113,7 @@ impl Machine for Contexts {
             Input::Store { group, block } => spec_store(pre, post, group, block),
             Input::Load { group, block, digest } => spec_load(pre, post, group, block, digest),
             Input::Demote { block } => spec_demote(pre, post, block),
+            Input::TierLearned { key } => spec_tier_learned(pre, post, key.spec_view(), key.spec_digest()),
         }
     }
 
@@ -119,7 +122,8 @@ impl Machine for Contexts {
     {
         let ghost input_spec = input;
         match input {
-            Input::AddRequest { home, prompt, inputs, salt } => self.add_request(home, prompt, inputs, salt),
+            Input::AddRequest { home, prompt, inputs, salt, skip_reading_prefix_cache, no_write } =>
+                self.add_request(home, prompt, inputs, salt, skip_reading_prefix_cache, no_write),
             Input::Admit { request } => self.admit(request),
             Input::Pick { request, bound } => self.pick(request, bound),
             Input::Import { request, through } => self.import(request, through),
@@ -129,6 +133,7 @@ impl Machine for Contexts {
             Input::Commit { request, snapshots } => self.commit(request, snapshots),
             Input::Discard { request } => self.discard(request),
             Input::Withdraw { request } => self.withdraw(request),
+            Input::KeepTail { request } => self.keep_tail(request),
             Input::Preempt { request } => self.preempt(request),
             Input::Reclaim { block } => self.reclaim(block),
             Input::Learned { group, block, key } => self.learned(group, block, key),
@@ -139,6 +144,7 @@ impl Machine for Contexts {
             Input::Store { group, block } => self.store(group, block),
             Input::Load { group, block, digest } => self.load(group, block, digest),
             Input::Demote { block } => self.demote(block),
+            Input::TierLearned { key } => self.tier_learned(key),
         }
     }
 
@@ -310,9 +316,9 @@ impl Contexts {
 
     /// Checks the executable part of the invariant against the current state: the shape of
     /// every request, C2 (Retained), C5 (a held shared block is one its group knows), C6
-    /// (Placement), C9 (Reserved), C12 (Released), C13 (Filled), C14 (Windowed), the chain of
-    /// every step that ran, and the uniqueness of the identities the buffer pool named. The
-    /// ghost parts (contents and `ever`) are Verus's to prove.
+    /// (Placement), C9 (Reserved), C12 (Released), C13 (Filled) but for its published key,
+    /// C14 (Windowed), the chain of every step that ran, and the uniqueness of the identities the
+    /// buffer pool named. The ghost parts (contents, `ever` and `pubs`) are Verus's to prove.
     ///
     /// # Errors
     ///
@@ -429,9 +435,14 @@ impl Contexts {
                                     "request {r} ({c}, {k}) private past its reservation (C12)"
                                 ));
                             }
-                            if (k + 1) * b <= req.n {
+                            // A private block within the committed positions (a duplicate a
+                            // commit kept, or a block of a request that writes nothing) is one
+                            // the window still reads (C13, C14). That a duplicate's key is
+                            // published is the ghost part (`pubs`), Verus's to prove.
+                            let w = decl.window;
+                            if (k + 1) * b <= req.n && w > 0 && (k + 1) * b + w <= req.n {
                                 return Err(format!(
-                                    "request {r} ({c}, {k}) private and filled (C13)"
+                                    "request {r} ({c}, {k}) private and passed by its window (C13)"
                                 ));
                             }
                         }

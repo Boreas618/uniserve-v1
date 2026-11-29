@@ -6,7 +6,8 @@
 //! forms nothing; on trial the kept schedule serves again. A waiting request the schedule's
 //! `reject` names ends rejected before the step's `pick`, and a rejection the interface refuses
 //! rejects nothing. A prompt the schedule names behind pipelined decodes in every step is computed
-//! between them, where the group's queue holds one more batch only.
+//! between them, where the group's queue holds one more batch only. Requests that wait together
+//! for a slot enter it in the order the schedule's answer names them.
 //!
 //! The deployment's module is `tests/deployment` (`Ranked`): requests by priority, faulting on
 //! and rejecting the priorities its cases name.
@@ -14,6 +15,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use engine::scheduler::{Message, Output};
 use proto::request::{Event, FinishReason, RejectionKind, RequestId};
@@ -29,7 +31,7 @@ const EXCESS: i32 = -2;
 const REJECTED: i32 = -3;
 
 /// The suite's deployment module, built once for wasm32 with the cargo that runs the suite.
-fn ranked() -> registry::Module {
+pub(crate) fn ranked() -> registry::Module {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
 
     let bytes = BYTES.get_or_init(|| {
@@ -54,24 +56,54 @@ fn ranked() -> registry::Module {
     registry::Module::new(bytes).expect("the module compiles")
 }
 
-/// Which of `low` (priority 5) and `high` (priority 1), submitted in that order behind a request
-/// that holds the deployment's one slot, the serving schedule serves first: `low` by arrival,
-/// `high` by priority.
-fn served_first(harness: &mut Harness, ids: (u64, u64, u64)) -> RequestId {
-    let (holding, low, high) = ids;
-    let running = harness.submit(token(holding, 6, 4));
-    harness.run_until(10, |harness| !harness.tokens(running).is_empty());
+/// The module of the deployment `tests/deployments/reclaim`, whose schedule is the package
+/// `reclaim` (`packages/schedules/reclaim`), built once for wasm32 with the cargo that runs the
+/// suite.
+pub(crate) fn reclaim() -> registry::Module {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+
+    let bytes = BYTES.get_or_init(|| {
+        let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("deployments");
+        // The test deployments are a workspace of their own beside this suite's crate.
+        let manifest =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../deployments/Cargo.toml");
+        let build = Command::new(env!("CARGO"))
+            .args(["build", "--release", "--offline", "--quiet"])
+            .args(["--target", "wasm32-unknown-unknown"])
+            .args(["--package", "deployment-reclaim"])
+            .arg("--manifest-path")
+            .arg(&manifest)
+            .arg("--target-dir")
+            .arg(&target)
+            .output()
+            .expect("cargo runs");
+        assert!(
+            build.status.success(),
+            "building the deployment: {}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+
+        std::fs::read(target.join("wasm32-unknown-unknown/release/deployment-reclaim.wasm"))
+            .expect("the build wrote the module")
+    });
+    registry::Module::new(bytes).expect("the module compiles")
+}
+
+/// Which of `low` (priority 5) and `high` (priority 1), submitted together in that order to a
+/// deployment whose steps hold one request, the serving schedule's `pick` serves first: `low` by
+/// arrival, `high` by priority.
+fn served_first(harness: &mut Harness, (low, high): (u64, u64)) -> RequestId {
     let mut low = token(low, 6, 2);
     low.priority = 5;
     let mut high = token(high, 6, 2);
     high.priority = 1;
+    let skip = harness.batches().len();
     let (low, high) = (harness.submit(low), harness.submit(high));
     harness.settle(300);
-    let first = harness
-        .sent()
-        .map(|(id, _)| *id)
-        .find(|id| *id == low || *id == high);
-    first.expect("both waiting requests are served")
+    let batches = harness.batches().into_iter().skip(skip);
+    let mut carried = batches.flat_map(|batch| batch.requests);
+    let first = carried.find(|id| *id == low || *id == high);
+    first.expect("both requests are served")
 }
 
 /// Switches to the schedule of `module` over the built-in packages as a generation's switch does:
@@ -117,15 +149,54 @@ fn rolled_back(harness: &Harness) -> Vec<String> {
         .collect()
 }
 
-/// The built-in schedule serves the waiting queue by arrival; a deployment's module that
-/// registers a schedule covers it, here one that serves by priority.
+/// The built-in schedule picks the ready requests by arrival; a deployment's module that
+/// registers a schedule covers it, here one that picks by priority.
 #[test]
 fn a_deployments_schedule_covers_the_built_in_one() {
+    let mut built_in = Deployment::tokens().batch(1, 64).build();
+    assert_eq!(served_first(&mut built_in, (1, 2)), RequestId(1));
+
+    let mut deployed = Deployment::tokens().batch(1, 64).schedule(ranked()).build();
+    assert_eq!(served_first(&mut deployed, (1, 2)), RequestId(2));
+    assert_eq!(deployed.failure(), None);
+}
+
+/// Which of `low` (priority 5) and `high` (priority 1) the serving schedule admits first when
+/// both arrive, in that order, while a request of priority 0 holds the deployment's one slot:
+/// `low` by arrival, `high` by priority.
+fn admitted_first(harness: &mut Harness, (holder, low, high): (u64, u64, u64)) -> RequestId {
+    let holder = harness.submit(token(holder, 6, 8));
+    harness.run_until(100, |harness| !harness.tokens(holder).is_empty());
+    assert!(!harness.tokens(holder).is_empty(), "{}", harness.summary());
+
+    let mut low = token(low, 6, 2);
+    low.priority = 5;
+    let mut high = token(high, 6, 2);
+    high.priority = 1;
+    let skip = harness.batches().len();
+    let (low, high) = (harness.submit(low), harness.submit(high));
+    harness.settle(300);
+
+    assert_eq!(harness.tokens(low).len(), 2, "{}", harness.summary());
+    assert_eq!(harness.tokens(high).len(), 2, "{}", harness.summary());
+    let batches = harness.batches().into_iter().skip(skip);
+    let mut carried = batches.flat_map(|batch| batch.requests);
+    let first = carried.find(|id| *id == low || *id == high);
+    first.expect("both requests are served")
+}
+
+/// Requests that wait together for a slot enter it in the order the serving schedule's answer
+/// names them, as any waiting request's admission is the schedule's: with the one slot held, the
+/// built-in schedule admits the earlier arrival first and a deployment's schedule that ranks by
+/// priority the higher priority, whatever the arrival order.
+#[test]
+fn requests_waiting_for_a_slot_enter_in_the_schedules_order() {
     let mut built_in = Deployment::tokens().slots(1).build();
-    assert_eq!(served_first(&mut built_in, (1, 2, 3)), RequestId(2));
+    assert_eq!(admitted_first(&mut built_in, (1, 2, 3)), RequestId(2));
+    assert_eq!(built_in.failure(), None);
 
     let mut deployed = Deployment::tokens().slots(1).schedule(ranked()).build();
-    assert_eq!(served_first(&mut deployed, (1, 2, 3)), RequestId(3));
+    assert_eq!(admitted_first(&mut deployed, (1, 2, 3)), RequestId(3));
     assert_eq!(deployed.failure(), None);
 }
 
@@ -133,12 +204,12 @@ fn a_deployments_schedule_covers_the_built_in_one() {
 /// replaced; a rollback serves that one again, and keeps nothing to roll back to after it.
 #[test]
 fn a_switch_serves_the_new_schedule_and_a_rollback_the_one_it_replaced() {
-    let mut harness = Deployment::tokens().slots(1).build();
+    let mut harness = Deployment::tokens().batch(1, 64).build();
     switch(&mut harness, Some(ranked())).unwrap();
-    assert_eq!(served_first(&mut harness, (1, 2, 3)), RequestId(3));
+    assert_eq!(served_first(&mut harness, (1, 2)), RequestId(2));
 
     rollback(&mut harness).unwrap();
-    assert_eq!(served_first(&mut harness, (4, 5, 6)), RequestId(5));
+    assert_eq!(served_first(&mut harness, (3, 4)), RequestId(3));
     assert!(rollback(&mut harness).is_err(), "nothing is kept");
 }
 
@@ -184,6 +255,34 @@ fn an_illegal_value_is_refused_and_the_serving_schedule_is_asked_again() {
     assert!(rolled_back(&harness).is_empty());
     assert_eq!(harness.failure(), None);
     assert!(harness.tokens(id).is_empty());
+}
+
+/// A schedule whose every answer names a request it is refused for passes that request over in
+/// every step: once the request has been passed over for longer than the starvation bound while
+/// its group had room, the serving schedule is unregistered for the fault (the stall is named),
+/// and the built-in schedule it covered serves the request to its end.
+#[test]
+fn a_request_every_answer_passes_over_is_served_by_the_covered_schedule_past_the_bound() {
+    let mut harness = Deployment::tokens().schedule(ranked()).build();
+    harness.tune(|tuning| tuning.starvation_timeout = Duration::from_millis(50));
+    let mut excess = token(1, 6, 3);
+    excess.priority = EXCESS;
+    let id = harness.submit(excess);
+
+    let started = Instant::now();
+    while harness.terminal(id).is_none() && started.elapsed() < Duration::from_secs(10) {
+        harness.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    assert_eq!(harness.tokens(id).len(), 3, "{}", harness.summary());
+    let faults = rolled_back(&harness);
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert!(
+        faults[0].contains("stalled ready request 1 past starvation_timeout"),
+        "{faults:?}"
+    );
+    assert_eq!(harness.failure(), None);
 }
 
 /// Request `id` of `priority`, a prompt of six tokens that generates three.
@@ -266,55 +365,6 @@ fn a_prompt_named_behind_pipelined_decodes_is_computed_between_them() {
     harness.settle(200);
     assert_eq!(harness.tokens(decoding).len(), 40);
     assert_eq!(harness.tokens(prompt).len(), 2);
-    assert_eq!(harness.failure(), None);
-}
-
-/// A waiting request whose prompt the group's free positions do not hold while another request
-/// decodes, which the schedule therefore leaves out, waits past the starvation bound without
-/// faulting the schedule: the bound counts only the time the scheduler had room to admit it.
-/// Once the running request ends and frees its positions, the schedule admits it and it runs to
-/// its end (SD §7.2 "Starvation bound").
-#[test]
-fn a_waiting_request_the_cache_cannot_hold_does_not_fault_the_schedule() {
-    let timeout = std::time::Duration::from_millis(200);
-    let mut harness = Deployment::tokens()
-        .kv_units(32)
-        .starving_after(timeout)
-        .schedule(ranked())
-        .build();
-
-    // Sixteen of the region's 32 units of four positions hold the running request's prompt, and
-    // its decodes take more of them.
-    let running = harness.submit(token(1, 64, 48));
-    harness.run_until(20, |harness| !harness.tokens(running).is_empty());
-    // Eighteen units' worth of prompt: more than the positions left free beside it.
-    let waiting = harness.submit(token(2, 72, 2));
-
-    // Steps 20 ms apart: the running request decodes well past the starvation bound.
-    let started = std::time::Instant::now();
-    harness.run_until(200, |harness| {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        started.elapsed() > timeout * 3 || harness.terminal(running).is_some()
-    });
-    assert!(started.elapsed() > timeout * 3, "{}", harness.summary());
-    assert!(
-        harness.tokens(waiting).is_empty(),
-        "the cache cannot hold it"
-    );
-    assert!(
-        rolled_back(&harness).is_empty(),
-        "{:?}",
-        rolled_back(&harness)
-    );
-
-    harness.settle(400);
-    assert_eq!(harness.tokens(running).len(), 48);
-    assert_eq!(harness.tokens(waiting).len(), 2);
-    assert!(
-        rolled_back(&harness).is_empty(),
-        "{:?}",
-        rolled_back(&harness)
-    );
     assert_eq!(harness.failure(), None);
 }
 

@@ -9,35 +9,16 @@ fn an_owner_gets_the_lowest_slot_row_and_then_the_one_given_up_last() {
         owner: OwnerId(3),
         group: PREFILL,
     });
-    assert_eq!(full, Some(Completion::Full { region: 1 }));
+    assert_eq!(
+        full,
+        Some(Completion::Shortage {
+            owner: Some(OwnerId(3))
+        })
+    );
 
     assert_eq!(fixture.detach(1, Vec::new()), Some(Completion::Done));
     assert_eq!(fixture.attach(4, PREFILL), 1);
     assert_eq!(fixture.attach(5, DECODE), 1);
-}
-
-/// A `Listing` states first the keys an installed eviction order names, as
-/// that order names them (least recently used first), and the others after
-/// them by key: a scheduler that starts beside a warm cache, as an epoch's
-/// target of the same layout does, takes its eviction order from it.
-#[test]
-fn a_listing_states_the_installed_eviction_order_first() {
-    let mut fixture = Fixture::new();
-    for name in [1, 2, 3] {
-        fixture.cached(u64::from(name), name);
-    }
-    let order = Request::Victims {
-        region: UNITS,
-        keys: vec![key(3), key(1)],
-    };
-    assert_eq!(fixture.ask(order), Some(Completion::Done));
-
-    let listed: Vec<Key> = fixture
-        .listing()
-        .into_iter()
-        .map(|listed| listed.0)
-        .collect();
-    assert_eq!(listed, [key(3), key(1), key(2)]);
 }
 
 #[test]
@@ -70,16 +51,16 @@ fn a_request_that_names_what_does_not_fit_is_refused_and_changes_nothing() {
     );
     assert_eq!(fixture.detach(9, Vec::new()), refused(Cause::Owner));
 
-    // A position is occupied from the request that fills it.
+    // A context grows past the positions its owner holds: a `Grow` through them places nothing.
     fixture.allocate(5, 0, 2);
-    let again = Request::Allocate {
-        owner: OwnerId(5),
-        class: KV,
-        at: 1,
-        count: 1,
-        units: 0,
-    };
-    assert_eq!(fixture.ask(again), refused(Cause::Position));
+    assert_eq!(
+        fixture.grow(5, 2),
+        Some(Completion::Place {
+            owner: OwnerId(5),
+            through: 2,
+            blocks: Vec::new()
+        })
+    );
     assert_eq!(
         fixture.release(5, 1, 2, Vec::new()),
         refused(Cause::Position)
@@ -89,23 +70,15 @@ fn a_request_that_names_what_does_not_fit_is_refused_and_changes_nothing() {
         refused(Cause::Position)
     );
 
-    // A class, a size, a group of a stamp and a copy that do not fit.
-    let class = Request::Allocate {
-        owner: OwnerId(5),
-        class: 9,
-        at: 5,
-        count: 1,
-        units: 0,
+    // A group of an owner, a size, a group of a stamp and a copy that do not fit: an owner grows
+    // on its own group, by no more than its arena holds.
+    let elsewhere = Request::Grow {
+        group: DECODE,
+        stamp: 1,
+        items: vec![(OwnerId(5), vec![(KV, 3)])],
     };
-    assert_eq!(fixture.ask(class), refused(Cause::Class));
-    let sized = Request::Allocate {
-        owner: OwnerId(5),
-        class: KV,
-        at: 5,
-        count: 1,
-        units: 3,
-    };
-    assert_eq!(fixture.ask(sized), refused(Cause::Size));
+    assert_eq!(fixture.ask(elsewhere), refused(Cause::Group));
+    assert_eq!(fixture.grow(5, 8), refused(Cause::Size));
     assert_eq!(
         fixture.release(5, 0, 1, vec![(GroupId(9), 1)]),
         refused(Cause::Group)
@@ -118,22 +91,19 @@ fn a_request_that_names_what_does_not_fit_is_refused_and_changes_nothing() {
     assert_eq!(fixture.free(UNITS), 2);
 }
 
+/// A `Grow` item's pages are placed whole or not at all: an item the allocator finds no room for,
+/// and moves nothing for, is short, and the owner's context keeps the positions it held.
 #[test]
-fn an_allocation_is_all_or_none() {
+fn a_grow_item_is_placed_whole_or_short() {
     let mut fixture = Fixture::new();
     fixture.attach(1, PREFILL);
     assert_eq!(fixture.allocate(1, 0, 3), [1, 2, 3]);
 
-    let request = Request::Allocate {
-        owner: OwnerId(1),
-        class: KV,
-        at: 3,
-        count: 2,
-        units: 0,
-    };
     assert_eq!(
-        fixture.ask(request),
-        Some(Completion::Full { region: UNITS })
+        fixture.grow(1, 5),
+        Some(Completion::Shortage {
+            owner: Some(OwnerId(1))
+        })
     );
     assert_eq!(fixture.free(UNITS), 1);
     assert_eq!(fixture.allocate(1, 3, 1), [4]);
@@ -149,17 +119,15 @@ fn a_released_block_is_reclaimed_when_completed_reaches_every_stamp() {
     let after = vec![(PREFILL, 3), (DECODE, 2)];
     assert_eq!(fixture.release(1, 0, 2, after), Some(Completion::Done));
     assert_eq!(fixture.free(UNITS), 2);
-    assert_eq!(fixture.pool.capacity(QUEUE, UNITS), (2, 2, 0));
 
-    fixture.pool.advance(SERVING, PREFILL, 3);
+    fixture.advance(PREFILL, 3);
     fixture.checked();
     assert_eq!(fixture.free(UNITS), 2);
-    fixture.pool.advance(SERVING, DECODE, 1);
+    fixture.advance(DECODE, 1);
     assert_eq!(fixture.free(UNITS), 2);
-    fixture.pool.advance(SERVING, DECODE, 2);
+    fixture.advance(DECODE, 2);
     fixture.checked();
     assert_eq!(fixture.free(UNITS), 4);
-    assert_eq!(fixture.pool.capacity(QUEUE, UNITS), (4, 0, 0));
 
     // The positions were free from the moment the release was taken.
     assert_eq!(fixture.allocate(1, 0, 1), [1]);
@@ -199,13 +167,13 @@ fn a_commit_takes_effect_at_its_stamp_and_shares_the_block() {
         })
     );
 
-    fixture.pool.advance(SERVING, PREFILL, 5);
+    fixture.advance(PREFILL, 5);
     fixture.checked();
     assert_eq!(fixture.response(id), Some(Completion::Committed));
     assert_eq!(
         fixture.pin(2, 0, &[7]),
         Some(Completion::Pinned {
-            blocks: vec![vec![(UNITS, unit, 1)]],
+            blocks: vec![vec![page(unit)]],
             host: 0
         })
     );
@@ -236,7 +204,7 @@ fn a_key_that_is_cached_keeps_its_block() {
     assert_eq!(
         fixture.pin(3, 0, &[7]),
         Some(Completion::Pinned {
-            blocks: vec![vec![(UNITS, first, 1)]],
+            blocks: vec![vec![page(first)]],
             host: 0
         })
     );
@@ -266,71 +234,17 @@ fn a_commit_outlives_the_release_of_its_block() {
         fixture.detach(1, vec![(PREFILL, 2)]),
         Some(Completion::Done)
     );
-    fixture.pool.advance(SERVING, PREFILL, 2);
+    fixture.advance(PREFILL, 2);
     fixture.checked();
     assert_eq!(fixture.response(id), Some(Completion::Committed));
-    assert_eq!(fixture.pool.capacity(QUEUE, UNITS), (3, 0, 1));
 
     fixture.attach(2, PREFILL);
     assert_eq!(
         fixture.pin(2, 0, &[7]),
         Some(Completion::Pinned {
-            blocks: vec![vec![(UNITS, unit, 1)]],
+            blocks: vec![vec![page(unit)]],
             host: 0
         })
-    );
-}
-
-#[test]
-fn an_allocation_evicts_unpinned_blocks_in_the_installed_order() {
-    let mut fixture = Fixture::new();
-    let units: Vec<u32> = (1..=4)
-        .map(|name| fixture.cached(u64::from(name), name))
-        .collect();
-    fixture.attach(5, PREFILL);
-    assert_eq!(
-        fixture.pin(5, 0, &[2]),
-        Some(Completion::Pinned {
-            blocks: vec![vec![(UNITS, units[1], 1)]],
-            host: 0
-        })
-    );
-
-    // Without an order nothing is evicted.
-    let request = Request::Allocate {
-        owner: OwnerId(5),
-        class: KV,
-        at: 1,
-        count: 2,
-        units: 0,
-    };
-    assert_eq!(
-        fixture.ask(request.clone()),
-        Some(Completion::Full { region: UNITS })
-    );
-
-    // R7: the pinned block is skipped; the order decides among the others.
-    let order = vec![key(2), key(4), key(9), key(1), key(3)];
-    assert_eq!(
-        fixture.ask(Request::Victims {
-            region: UNITS,
-            keys: order
-        }),
-        Some(Completion::Done)
-    );
-    assert_eq!(fixture.pool.capacity(QUEUE, UNITS), (3, 0, 3));
-    let Some(Completion::Allocated { runs, evicted }) = fixture.ask(request) else {
-        panic!("not allocated")
-    };
-    assert_eq!(evicted, [key(4), key(1)]);
-    assert_eq!(runs, [(UNITS, units[0], 1), (UNITS, units[3], 1)]);
-    assert_eq!(
-        fixture
-            .listing()
-            .iter()
-            .map(|listed| listed.0)
-            .collect::<Vec<_>>(),
-        [key(2), key(3)]
     );
 }
 
@@ -359,12 +273,135 @@ fn evict_reclaims_only_shared_blocks_that_nothing_else_holds() {
         fixture.ask(Request::Evict { keys: keys.clone() }),
         Some(Completion::Evicted { keys: Vec::new() })
     );
-    fixture.pool.advance(SERVING, PREFILL, 4);
+    fixture.advance(PREFILL, 4);
     assert_eq!(
         fixture.ask(Request::Evict { keys }),
         Some(Completion::Evicted { keys: vec![key(2)] })
     );
     assert_eq!(fixture.free(UNITS), 4);
+}
+
+/// One key cached in the arenas of two schedulers of a session (each placing its own group's
+/// pages through its own queue pair) is two copies: one scheduler's eviction of the key, which it
+/// asks once its machine reclaimed its own block, takes only the copy in the arena it places, and
+/// the other scheduler, whose machine still holds its copy as cached, pins it.
+#[test]
+fn an_eviction_takes_only_the_copy_in_the_asking_schedulers_arena() {
+    let mut fixture = Fixture::apart(4);
+    fixture.cached(1, 9);
+
+    // The decode scheduler caches the same key in its own arena.
+    let on_apart = |fixture: &mut Fixture, request: Request| {
+        let id = fixture.submit(APART_QUEUE, request);
+        fixture.response(id)
+    };
+    assert!(matches!(
+        on_apart(
+            &mut fixture,
+            Request::Attach {
+                owner: OwnerId(2),
+                group: DECODE
+            }
+        ),
+        Some(Completion::Attached { .. })
+    ));
+    let stamp = fixture.pool.group_completed(SERVING, DECODE).unwrap() + 1;
+    assert!(matches!(
+        on_apart(
+            &mut fixture,
+            Request::Grow {
+                group: DECODE,
+                stamp,
+                items: vec![(OwnerId(2), vec![(KV, 1)])],
+            }
+        ),
+        Some(Completion::Place { .. })
+    ));
+    let commit = Request::Commit {
+        owner: OwnerId(2),
+        class: KV,
+        at: 0,
+        key: key(9),
+        tokens: 64,
+        after: Vec::new(),
+    };
+    assert_eq!(on_apart(&mut fixture, commit), Some(Completion::Committed));
+    assert_eq!(
+        on_apart(
+            &mut fixture,
+            Request::Detach {
+                owner: OwnerId(2),
+                after: Vec::new()
+            }
+        ),
+        Some(Completion::Done)
+    );
+
+    // The prefill scheduler reclaims its block and evicts the key.
+    assert_eq!(
+        fixture.ask(Request::Evict { keys: vec![key(9)] }),
+        Some(Completion::Evicted { keys: vec![key(9)] })
+    );
+    assert_eq!(fixture.free(UNITS), 4);
+
+    // The decode scheduler's next request maps its own copy.
+    assert!(matches!(
+        on_apart(
+            &mut fixture,
+            Request::Attach {
+                owner: OwnerId(3),
+                group: DECODE
+            }
+        ),
+        Some(Completion::Attached { .. })
+    ));
+    let pinned = on_apart(
+        &mut fixture,
+        Request::Pin {
+            owner: OwnerId(3),
+            class: KV,
+            at: 0,
+            keys: vec![key(9)],
+        },
+    );
+    assert!(
+        matches!(&pinned, Some(Completion::Pinned { blocks, .. }) if blocks.len() == 1),
+        "the decode scheduler's own copy was taken by the prefill scheduler's eviction: {pinned:?}"
+    );
+    assert_eq!(fixture.free(APART), 3);
+}
+
+/// A shortage that an eviction relieves while no batch runs: the blocks a detached owner left
+/// cached fill the arena, another owner's grow is short, and once one key is evicted the same
+/// grow is placed with no `completed` word moving in between: the evicted block's page returns
+/// to the allocator with the eviction itself, not with the end of a batch the short owner waits
+/// to start.
+#[test]
+fn an_eviction_while_no_batch_runs_gives_its_page_to_the_short_grow() {
+    let mut fixture = Fixture::new();
+    fixture.attach(1, PREFILL);
+    fixture.allocate(1, 0, 4);
+    for (at, name) in (0..4).zip(1..) {
+        assert_eq!(
+            fixture.commit(1, at, name, Vec::new()),
+            Some(Completion::Committed)
+        );
+    }
+    assert_eq!(fixture.detach(1, Vec::new()), Some(Completion::Done));
+    fixture.attach(2, PREFILL);
+    assert_eq!(
+        fixture.grow(2, 1),
+        Some(Completion::Shortage {
+            owner: Some(OwnerId(2))
+        })
+    );
+
+    assert_eq!(
+        fixture.ask(Request::Evict { keys: vec![key(1)] }),
+        Some(Completion::Evicted { keys: vec![key(1)] })
+    );
+    assert_eq!(fixture.free(UNITS), 1);
+    assert_eq!(fixture.allocate(2, 0, 1).len(), 1);
 }
 
 #[test]
@@ -387,7 +424,6 @@ fn a_clone_is_a_new_private_block_filled_by_the_worker() {
         keys,
         from,
         to,
-        evicted,
         encodings,
         ..
     }) = fixture.response(id)
@@ -395,28 +431,15 @@ fn a_clone_is_a_new_private_block_filled_by_the_worker() {
         panic!("no copy")
     };
     assert_eq!(
-        (group, keys, from, evicted, encodings),
-        (
-            PREFILL,
-            vec![key(7)],
-            vec![(UNITS, cached, 1)],
-            Vec::new(),
-            None
-        )
+        (group, keys, from, encodings),
+        (PREFILL, vec![key(7)], vec![page(cached)], None)
     );
     // R5: the destination is another block than the cached one.
-    assert_ne!(to, [(UNITS, cached, 1)]);
+    assert_ne!(to, [page(cached)]);
 
     // The position is occupied while the copy writes for it, and the source is held.
-    let request = Request::Allocate {
-        owner: OwnerId(2),
-        class: KV,
-        at: 0,
-        count: 1,
-        units: 0,
-    };
     assert_eq!(
-        fixture.ask(request),
+        fixture.grow(2, 1),
         Some(Completion::Refused {
             cause: Cause::Position
         })
@@ -474,7 +497,7 @@ fn a_failed_copy_retires_its_destination_and_frees_its_position() {
     );
     assert_eq!(fixture.response(finish), None);
     assert_eq!(fixture.free(UNITS), 2);
-    fixture.pool.advance(SERVING, PREFILL, 1);
+    fixture.advance(PREFILL, 1);
     fixture.checked();
     assert_eq!(fixture.response(finish), Some(Completion::Done));
     assert_eq!(fixture.free(UNITS), 3);
@@ -500,7 +523,7 @@ fn a_store_and_a_load_move_a_key_between_the_device_and_the_host() {
     };
     assert_eq!(
         (keys, from, to),
-        (vec![key(7)], vec![(UNITS, unit, 1)], vec![(HOST, 0, 1)])
+        (vec![key(7)], vec![page(unit)], vec![run(HOST, 0, 1)])
     );
     assert_eq!(fixture.listing(), [(key(7), KV, 64, 0b001, 0b01, 0)]);
     assert_eq!(
@@ -536,7 +559,7 @@ fn a_store_and_a_load_move_a_key_between_the_device_and_the_host() {
     let Some(Completion::Copy { keys, from, to, .. }) = fixture.response(load) else {
         panic!("no copy")
     };
-    assert_eq!((keys, from), (vec![key(7)], vec![(HOST, 0, 1)]));
+    assert_eq!((keys, from), (vec![key(7)], vec![run(HOST, 0, 1)]));
     assert_eq!(fixture.finish(load, true), Some(Completion::Loaded));
     assert_eq!(
         fixture.pin(2, 1, &[7]),
@@ -600,27 +623,27 @@ fn a_store_reads_no_block_of_another_layout_s_region() {
     let Some(Completion::Copy { from, .. }) = fixture.response(same) else {
         panic!("no copy")
     };
-    assert_eq!(from, vec![(UNITS, unit, 1)]);
+    assert_eq!(from, vec![page(unit)]);
 }
 
-/// A `Listing` states a group as holding a key's device copy only when the group may pin it: in
-/// the group's own region, valid in the memory the group reads it in. Two epochs of different
-/// layouts on one device each keep blocks in a region of their own, valid in the same memory;
-/// neither session's listing states the other's block as a device copy of its groups, which
-/// could neither pin it nor evict it by their orders.
+/// A `Listing` states a group as holding a key's device copy when the group may pin it: valid in
+/// the memory the group reads it in and visible to its session. A context class's pages lie in
+/// arenas that one mapping of the device addresses, so a block another epoch wrote in its own
+/// arena of the same memory is a device copy of the group's as well: each session's listing
+/// states both blocks as held by its group.
 #[test]
-fn a_listing_states_no_group_holding_a_block_of_another_layout_s_region() {
+fn a_listing_states_a_group_holding_a_block_of_another_epoch_s_arena_on_its_memory() {
     let mut fixture = Fixture::new();
     fixture.cached(1, 7);
-    // The other layout's KV units, over a memory space of its own on the same device.
+    // The other epoch's KV arena, a range of its own on the same device.
     fixture.pool.grant(8, 0, 1 << 20);
     let other = fixture.pool.open_region(
-        "units of another layout",
+        "units of another epoch",
         Medium::Device,
         8,
-        (64, 64),
-        1,
-        4,
+        (PAGE, PAGE),
+        0,
+        5,
         5,
     );
     let regions = vec![vec![other], Vec::new(), vec![5, 6], vec![5]];
@@ -631,6 +654,7 @@ fn a_listing_states_no_group_holding_a_block_of_another_layout_s_region() {
         classes(),
         vec![(GroupId(0), group(0, 2, regions, Memories::one(0)))],
     );
+    fixture.arena((2, 0), other, 4);
 
     // The other epoch commits a block of its own in its region, on the prefill group's memory.
     let queue = (2, 0);
@@ -640,12 +664,10 @@ fn a_listing_states_no_group_holding_a_block_of_another_layout_s_region() {
             owner,
             group: GroupId(0),
         },
-        Request::Allocate {
-            owner,
-            class: KV,
-            at: 0,
-            count: 1,
-            units: 0,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(owner, vec![(KV, 1)])],
         },
         Request::Commit {
             owner,
@@ -663,20 +685,20 @@ fn a_listing_states_no_group_holding_a_block_of_another_layout_s_region() {
     let committed = numbers.last().copied().unwrap();
     assert_eq!(fixture.response(committed), Some(Completion::Committed));
 
-    // Each session lists its own block as held by its group and the other's as no device copy:
-    // with no host copy, not at all.
+    // Each session lists both blocks as held by its group on that memory.
     let held = |listing: Vec<(Key, u8, u16, u8, Groups, Groups)>| -> Vec<(Key, u8, Groups)> {
         let listed = listing.into_iter();
         listed
             .map(|(key, _, _, tiers, held, _)| (key, tiers, held))
             .collect()
     };
-    assert_eq!(held(fixture.listing()), [(key(7), 1, PREFILL.bit())]);
+    let both = [(key(7), 1, PREFILL.bit()), (key(8), 1, PREFILL.bit())];
+    assert_eq!(held(fixture.listing()), both);
     let listed = fixture.submit(queue, Request::List);
     let Some(Completion::Listing { keys }) = fixture.response(listed) else {
         panic!("no listing")
     };
-    assert_eq!(held(keys), [(key(8), 1, 1)]);
+    assert_eq!(held(keys), both);
 }
 
 #[test]
@@ -731,7 +753,6 @@ fn a_key_that_gained_a_copy_before_the_finish_keeps_it() {
     );
     assert_eq!(fixture.finish(one, true), Some(Completion::Loaded));
     assert_eq!(fixture.finish(two, true), Some(Completion::Duplicate));
-    assert_eq!(fixture.pool.capacity(QUEUE, UNITS), (2, 0, 0));
     assert_eq!(fixture.detach(3, Vec::new()), Some(Completion::Done));
     assert_eq!(fixture.free(UNITS), 3);
 }
@@ -753,7 +774,7 @@ fn a_trajectory_is_saved_from_the_slot_and_restored_into_it() {
     };
     assert_eq!(
         (from, to.clone()),
-        (vec![(1, slot, 1)], vec![(LATENTS, 0, 3)])
+        (vec![run(1, slot, 1)], vec![run(LATENTS, 0, 3)])
     );
 
     // R1: one save or restore of a slot at a time. The owner may leave meanwhile.
@@ -780,7 +801,7 @@ fn a_trajectory_is_saved_from_the_slot_and_restored_into_it() {
     let Some(Completion::Copy { from, to: into, .. }) = fixture.response(restore) else {
         panic!("no copy")
     };
-    assert_eq!((from, into), (to, vec![(2, slot, 1)]));
+    assert_eq!((from, into), (to, vec![run(2, slot, 1)]));
     assert_eq!(fixture.finish(restore, true), Some(Completion::Restored));
     assert_eq!(
         fixture.ask(Request::Restore {
@@ -789,102 +810,6 @@ fn a_trajectory_is_saved_from_the_slot_and_restored_into_it() {
         }),
         Some(Completion::Refused { cause: Cause::Key })
     );
-}
-
-#[test]
-fn a_product_is_one_run_on_every_backing_rank() {
-    let mut fixture = Fixture::new();
-    fixture.attach(1, PREFILL);
-    let request = Request::Allocate {
-        owner: OwnerId(1),
-        class: PRODUCT,
-        at: 0,
-        count: 1,
-        units: 3,
-    };
-    let allocated = Completion::Allocated {
-        runs: vec![(5, 0, 3), (6, 0, 3)],
-        evicted: Vec::new(),
-    };
-    assert_eq!(fixture.ask(request), Some(allocated));
-
-    // All or none across the ranks.
-    let more = Request::Allocate {
-        owner: OwnerId(1),
-        class: PRODUCT,
-        at: 1,
-        count: 1,
-        units: 2,
-    };
-    assert_eq!(fixture.ask(more), Some(Completion::Full { region: 5 }));
-    assert_eq!((fixture.free(5), fixture.free(6)), (1, 1));
-    assert_eq!(fixture.detach(1, Vec::new()), Some(Completion::Done));
-    assert_eq!((fixture.free(5), fixture.free(6)), (4, 4));
-}
-
-#[test]
-fn an_encoder_output_is_stored_whole_onto_one_rank_s_part() {
-    let mut fixture = Fixture::new();
-    fixture.attach(1, PREFILL);
-
-    // An output of three units of the first rank's product buffer: 768 bytes, committed.
-    let allocate = Request::Allocate {
-        owner: OwnerId(1),
-        class: ENCODER,
-        at: 0,
-        count: 1,
-        units: 3,
-    };
-    assert!(matches!(
-        fixture.ask(allocate),
-        Some(Completion::Allocated { runs, .. }) if runs == [(5, 0, 3)]
-    ));
-    let commit = Request::Commit {
-        owner: OwnerId(1),
-        class: ENCODER,
-        at: 0,
-        key: key(8),
-        tokens: 0,
-        after: Vec::new(),
-    };
-    assert_eq!(fixture.ask(commit), Some(Completion::Committed));
-
-    // Its host copy takes the six host units whose part on the rank holds 768 bytes, not the
-    // three whose bytes over both ranks do.
-    let store = fixture.submit(
-        QUEUE,
-        Request::Store {
-            group: PREFILL,
-            keys: vec![key(8)],
-            tier: Medium::Host,
-        },
-    );
-    let Some(Completion::Copy { from, to, .. }) = fixture.response(store) else {
-        panic!("no copy")
-    };
-    assert_eq!((from, to), (vec![(5, 0, 3)], vec![(ENCODERS, 0, 6)]));
-    assert_eq!(
-        fixture.finish(store, true),
-        Some(Completion::Stored { keys: Vec::new() })
-    );
-
-    // Loaded back, the device block holds what the rank's part holds: three product units.
-    assert_eq!(fixture.detach(1, Vec::new()), Some(Completion::Done));
-    assert_eq!(
-        fixture.ask(Request::Evict { keys: vec![key(8)] }),
-        Some(Completion::Evicted { keys: vec![key(8)] })
-    );
-    fixture.attach(2, PREFILL);
-    let load = Request::Load {
-        owner: OwnerId(2),
-        class: ENCODER,
-        at: 0,
-        keys: vec![key(8)],
-    };
-    let Some(Completion::Copy { from, to, .. }) = fixture.ask(load) else {
-        panic!("no copy")
-    };
-    assert_eq!((from, to), (vec![(ENCODERS, 0, 6)], vec![(5, 0, 3)]));
 }
 
 #[test]
@@ -949,7 +874,7 @@ fn a_trajectory_saved_under_one_layout_is_restored_under_another_through_the_man
     };
     assert_eq!(
         (from, encodings),
-        (vec![(LATENTS, 0, 3)], Some(([0; 32], [9; 32])))
+        (vec![run(LATENTS, 0, 3)], Some(([0; 32], [9; 32])))
     );
     let id = fixture.submit(
         other,
@@ -974,7 +899,18 @@ fn a_trajectory_saved_under_one_layout_is_restored_under_another_through_the_man
 #[test]
 fn a_load_names_the_encoding_of_the_host_copies_it_reads() {
     let mut fixture = Fixture::new();
-    let regions = vec![vec![UNITS], Vec::new(), vec![5, 6], vec![5]];
+    // The other layout's KV arena, over a memory space of its own on the prefill group's device.
+    fixture.pool.grant(8, 0, 1 << 20);
+    let arena = fixture.pool.open_region(
+        "units of another layout",
+        Medium::Device,
+        8,
+        (PAGE, PAGE),
+        0,
+        5,
+        5,
+    );
+    let regions = vec![vec![arena], Vec::new(), vec![5, 6], vec![5]];
     fixture.pool.open(
         2,
         2,
@@ -983,6 +919,7 @@ fn a_load_names_the_encoding_of_the_host_copies_it_reads() {
         vec![(GroupId(0), group(0, 1, regions, PART))],
     );
     let other = (2, 0);
+    fixture.arena(other, arena, 4);
 
     // Key 7 stored by the serving layout, key 8 by the other one, each from a block it committed.
     fixture.cached(1, 7);
@@ -991,12 +928,10 @@ fn a_load_names_the_encoding_of_the_host_copies_it_reads() {
             owner: OwnerId(1),
             group: GroupId(0),
         },
-        Request::Allocate {
-            owner: OwnerId(1),
-            class: KV,
-            at: 0,
-            count: 1,
-            units: 0,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 1)])],
         },
         Request::Commit {
             owner: OwnerId(1),
@@ -1033,14 +968,22 @@ fn a_load_names_the_encoding_of_the_host_copies_it_reads() {
         );
         fixture.response(id);
     }
-    assert_eq!(
-        fixture.ask(Request::Evict {
-            keys: vec![key(7), key(8)]
-        }),
-        Some(Completion::Evicted {
-            keys: vec![key(7), key(8)]
-        })
-    );
+    // Each key's device block leaves by its own session's eviction: the other layout's block lies
+    // in an arena of its own.
+    for (queue, name) in [(QUEUE, 7), (other, 8)] {
+        let evict = fixture.submit(
+            queue,
+            Request::Evict {
+                keys: vec![key(name)],
+            },
+        );
+        assert_eq!(
+            fixture.response(evict),
+            Some(Completion::Evicted {
+                keys: vec![key(name)]
+            })
+        );
+    }
 
     // One copy names one pair of encodings: the leading keys written in the first one's.
     fixture.attach(2, PREFILL);
@@ -1070,4 +1013,185 @@ fn a_load_names_the_encoding_of_the_host_copies_it_reads() {
         panic!("no copy")
     };
     assert_eq!((keys, encodings), (vec![key(8)], Some(([9; 32], [0; 32]))));
+}
+
+/// A `Grow` item reaches each context class by its own bound: a class grows the blocks up to the
+/// position the item reaches in it, and a class it names no reach of grows none. An item that
+/// names a class of no context, or one class twice, is refused and changes nothing.
+#[test]
+fn a_grow_item_grows_each_context_class_to_its_own_reach() {
+    let mut fixture = Fixture::new();
+
+    // A session whose products are a second appended context, of two positions a block, in the
+    // same arena as its KV.
+    fixture.pool.grant(8, 0, 1 << 20);
+    let arena = fixture.pool.open_region(
+        "units of two contexts",
+        Medium::Device,
+        8,
+        (PAGE, PAGE),
+        0,
+        9,
+        9,
+    );
+    let (mut classes, trajectory) = classes();
+    classes[PRODUCT as usize].context = Some(Context::Appended { positions: 2 });
+    classes[PRODUCT as usize].pages = vec![(PAGE, PAGE)];
+    let regions = vec![vec![arena], Vec::new(), vec![arena], Vec::new()];
+    fixture.pool.open(
+        2,
+        2,
+        false,
+        (classes, trajectory),
+        vec![(GroupId(0), group(0, 2, regions, Memories::one(0)))],
+    );
+    fixture.arena((2, 0), arena, 8);
+
+    let queue = (2, 0);
+    let owner = OwnerId(1);
+    let attach = fixture.submit(
+        queue,
+        Request::Attach {
+            owner,
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(
+        fixture.response(attach),
+        Some(Completion::Attached { .. })
+    ));
+    let grow = |stamp, reaches: Vec<(u8, u32)>| Request::Grow {
+        group: GroupId(0),
+        stamp,
+        items: vec![(owner, reaches)],
+    };
+    // The furthest reach and the `(class, position)` of each block a `Place` states.
+    let placed = |completion: Option<Completion>| match completion {
+        Some(Completion::Place {
+            through, blocks, ..
+        }) => {
+            let blocks: Vec<(u8, u32)> = blocks.into_iter().map(|(c, at, _)| (c, at)).collect();
+            (through, blocks)
+        }
+        other => panic!("a grow responded {other:?}"),
+    };
+
+    // KV reaches position 3 (three blocks of one position), products position 2 (one block).
+    let first = fixture.submit(queue, grow(1, vec![(KV, 3), (PRODUCT, 2)]));
+    assert_eq!(
+        placed(fixture.response(first)),
+        (3, vec![(KV, 0), (KV, 1), (KV, 2), (PRODUCT, 0)])
+    );
+
+    // Products alone reach further: KV grows nothing.
+    let second = fixture.submit(queue, grow(2, vec![(PRODUCT, 4)]));
+    assert_eq!(placed(fixture.response(second)), (4, vec![(PRODUCT, 1)]));
+
+    // A class of no context, or a class named twice, is refused and takes no page.
+    let refused = |cause| Some(Completion::Refused { cause });
+    let free = fixture.free(arena);
+    let stray = fixture.submit(queue, grow(3, vec![(KV, 5), (TRAJECTORY, 5)]));
+    assert_eq!(fixture.response(stray), refused(Cause::Class));
+    let twice = fixture.submit(queue, grow(3, vec![(KV, 5), (KV, 6)]));
+    assert_eq!(fixture.response(twice), refused(Cause::Class));
+    assert_eq!(fixture.free(arena), free);
+}
+
+/// A `Grow` item places an overwritten context's live page and the checkpoint its reach names,
+/// each only where the owner holds none, as required pages of the item's set: the `Commit` of the
+/// checkpoint the step wrote finds its block, and an item that reaches a checkpoint the owner
+/// holds places nothing more.
+#[test]
+fn a_grow_item_places_the_checkpoint_an_overwritten_context_s_reach_names() {
+    let mut fixture = Fixture::new();
+
+    // A session whose products are an overwritten context (a recurrent state), in the same arena
+    // as its KV.
+    fixture.pool.grant(8, 0, 1 << 20);
+    let arena = fixture.pool.open_region(
+        "units of two contexts",
+        Medium::Device,
+        8,
+        (PAGE, PAGE),
+        0,
+        9,
+        9,
+    );
+    let (mut classes, trajectory) = classes();
+    classes[PRODUCT as usize].context = Some(Context::Overwritten);
+    classes[PRODUCT as usize].pages = vec![(PAGE, PAGE)];
+    let regions = vec![vec![arena], Vec::new(), vec![arena], Vec::new()];
+    fixture.pool.open(
+        2,
+        2,
+        false,
+        (classes, trajectory),
+        vec![(GroupId(0), group(0, 2, regions, Memories::one(0)))],
+    );
+    fixture.arena((2, 0), arena, 8);
+
+    let queue = (2, 0);
+    let owner = OwnerId(1);
+    let attach = fixture.submit(
+        queue,
+        Request::Attach {
+            owner,
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(
+        fixture.response(attach),
+        Some(Completion::Attached { .. })
+    ));
+    let grow = |stamp, reaches: Vec<(u8, u32)>| Request::Grow {
+        group: GroupId(0),
+        stamp,
+        items: vec![(owner, reaches)],
+    };
+    // The furthest appended reach and the `(class, position)` of each block a `Place` states.
+    let placed = |completion: Option<Completion>| match completion {
+        Some(Completion::Place {
+            through, blocks, ..
+        }) => {
+            let blocks: Vec<(u8, u32)> = blocks.into_iter().map(|(c, at, _)| (c, at)).collect();
+            (through, blocks)
+        }
+        other => panic!("a grow responded {other:?}"),
+    };
+
+    // The first step crosses no block's end: the live page alone.
+    let first = fixture.submit(queue, grow(1, vec![(KV, 1), (PRODUCT, 0)]));
+    assert_eq!(
+        placed(fixture.response(first)),
+        (1, vec![(KV, 0), (PRODUCT, 0)])
+    );
+
+    // The next crosses the end of the third block: the checkpoint after three blocks, at
+    // position 3, beside the live page the owner holds.
+    let second = fixture.submit(queue, grow(2, vec![(KV, 3), (PRODUCT, 3)]));
+    assert_eq!(
+        placed(fixture.response(second)),
+        (3, vec![(KV, 1), (KV, 2), (PRODUCT, 3)])
+    );
+
+    // The checkpoint's commit finds its block.
+    let commit = fixture.submit(
+        queue,
+        Request::Commit {
+            owner,
+            class: PRODUCT,
+            at: 3,
+            key: key(9),
+            tokens: 3,
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(fixture.response(commit), Some(Completion::Committed));
+
+    // A reach of a checkpoint the owner holds places nothing; an item of no appended reach
+    // reaches position 0.
+    let again = fixture.submit(queue, grow(3, vec![(PRODUCT, 3)]));
+    assert_eq!(placed(fixture.response(again)), (0, Vec::new()));
+    let next = fixture.submit(queue, grow(4, vec![(PRODUCT, 4)]));
+    assert_eq!(placed(fixture.response(next)), (0, vec![(PRODUCT, 4)]));
 }

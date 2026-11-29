@@ -1,9 +1,8 @@
 //! The runners: what serves one stage a rank holds, with what they share: [`graphs`],
-//! [`buckets`], the [`sampler`] and the [`thread_pool`]s of host work.
+//! [`buckets`] and the [`sampler`].
 //!
-//! A causal runner owns a `TextModel` and a video stage runner owns a `VideoModel`, calling each
-//! function by name (`VideoModel::forward`), with its input tensors and its [`Graphs`], which hold
-//! the execution context its forwards compute under. It is called only on its device's worker
+//! A runner calls its model's functions by name, with its input tensors and its [`Graphs`], which
+//! hold the execution context its forwards compute under. It is called only on its device's worker
 //! thread, one job at a time.
 //!
 //! There is one implementation per capability. Everything the implementations share (the
@@ -38,12 +37,10 @@
 //!
 //! A runner states the memory it holds by region, the number the buffer pool's response to `Open`
 //! gave it ([`Runner::maps`]): the regions of the memory its owners lent it, such as the KV
-//! cache's units and host pages, or the rank's media memory. A copy is run by a runner that maps
+//! cache's units and host pages. A copy is run by a runner that maps
 //! the regions of both runs of each of its pairs, whichever phase the batch it starts with is:
 //! the batch's runner when it does, so the copy shares the batch's stream, and otherwise the
-//! first runner of the rank that does, in the worker's order. A KV copy that starts with a
-//! vision encode is run by the causal runner, and a trajectory's save that starts with an encode
-//! by the denoiser, the one media runner that maps the trajectory rows. A copy without runs lies
+//! first runner of the rank that does, in the worker's order. A copy without runs lies
 //! in other ranks' memory and asks nothing of this rank. A copy with runs that no runner maps is
 //! a defect of the rank's wiring: no runner is passed it, and the worker reports it failed
 //! (`Finish { ok: false }`) and logs the regions no runner maps.
@@ -58,8 +55,8 @@
 //! control plane in the buffer pool's design):
 //!
 //! - Every address a forward reads or writes in a request's memory comes from the tables: a
-//!   token's cache position, a recurrent-state checkpoint's position, an encoder output's or a
-//!   media product's position, each turned into units by [`BlockTables::units`] under the row's
+//!   token's cache position, a recurrent-state checkpoint's position or a media product's
+//!   position, each turned into units by [`BlockTables::units`] under the row's
 //!   slot. A position without an entry is refused before anything is launched.
 //! - A batch writes only entries [`BlockTables::writable`] states writable; a row that would write
 //!   a read-only entry, or a position without an entry, is refused before anything is launched.
@@ -73,32 +70,25 @@
 //!
 //! ## The runners
 //!
-//! A runner holds its model through `TextModel` or `VideoModel` and dispatches on nothing else.
+//! A runner holds its model through the loaded package (`crate::package::PackageModel`) and
+//! dispatches on nothing else. A rank holds one:
 //!
 //! | Runner | Model | Phases |
 //! | --- | --- | --- |
-//! | [`StepRunner`] | `crate::runner::model::TextModel` | every token step: prompt chunks, and steps continued from the device |
-//! | [`EncoderRunner`](encoder::EncoderRunner) | `nn::family::VideoModel` (`encode`) | a video request's text encoding |
-//! | [`VisionRunner`](vision::VisionRunner) | `TextModel::images`, `TextModel::encode_image` | a token request's image encoding |
-//! | [`MediaHost`](media::MediaHost) | none | a video request's host work: reading its condition media, encoding its video and audio, muxing its artifact |
-//! | [`DenoiserRunner`](denoiser::DenoiserRunner) | `nn::family::VideoModel` (`initialize`, `noise`, `condition*`, `start`, `denoise`) | a video request's latent preparation and its denoising steps, over its state in its slot's row |
-//! | [`DecoderRunner`](decoder::DecoderRunner) | `nn::family::VideoModel` (`gather_video`, `decode_video`, `splice`, `decode_audio`) | a video request's decode of its clips and its audio track, from the latents in the rank's media products |
-//!
-//! A media runner reads and writes a request's products and encoder outputs in the blocks the
-//! rank's device block tables hold (`crate::memory::buffers::BufferMemory`), and issues the copies
-//! that start with its batches through it, on its own stream.
+//! | [`StepRunner`] | a model that declares an appended context of attention planes | every token step: prompt chunks, steps continued from the device, a token request's image encodings |
+//! | [`MediaRunner`](media::MediaRunner) | a model that declares none (a diffusion pipeline) | every call of a media request, eagerly, over the request's latents in the arena and its buffers in the media region |
 
 pub mod buckets;
 pub mod graphs;
+pub(crate) mod media;
 pub mod model;
 pub(crate) mod policy;
 pub mod step;
-pub(crate) mod thread_pool;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use platform::Stream;
+use platform::{Issued, Lease, Stream};
 use tensor::Tensor;
 
 pub use step::StepRunner;
@@ -120,26 +110,45 @@ pub use self::graphs::Forward;
 /// and an overlapping batch's lander thread so the device worker thread never blocks on
 /// `cuEventSynchronize` and never drains a later pipelined batch's copy events.
 pub struct CopyWait {
-    event: platform::Event,
+    /// The copies behind their point until a wait observed it.
+    copies: std::sync::Mutex<Option<platform::Behind>>,
     done: AtomicBool,
 }
 
 impl CopyWait {
-    /// Creates a new wait handle around a recorded CUDA `event`.
-    pub fn new(event: platform::Event) -> Self {
+    /// A wait for `copies`, issued copies behind the point recorded after them.
+    pub fn new(copies: platform::Behind) -> Self {
         Self {
-            event,
+            copies: std::sync::Mutex::new(Some(copies)),
             done: AtomicBool::new(false),
         }
     }
 
-    /// Blocks until the recorded event completes on the device, returning immediately if an
-    /// earlier caller already observed completion.
+    /// Blocks until the device passed the copies, returning immediately if an earlier caller
+    /// already observed it; the copies' leases return then.
+    ///
+    /// # Errors
+    ///
+    /// A device fault reported for the copies, to the caller that observed it and to every
+    /// later one.
     pub fn wait(&self) -> Result<()> {
         if self.done.load(Ordering::Acquire) {
             return Ok(());
         }
-        self.event.synchronize()?;
+        // The lock is held across the wait, so a second caller returns only once the copies
+        // were observed.
+        let mut copies = service::lock(&self.copies);
+        if self.done.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        match copies.take() {
+            Some(pending) => pending.wait()?,
+            None => {
+                return Err(crate::error::Error::State(
+                    "the wait for a batch's copies failed before",
+                ));
+            }
+        }
         self.done.store(true, Ordering::Release);
         Ok(())
     }
@@ -272,6 +281,19 @@ pub trait Runner: Forward {
     /// What allocating the instance's own tensors fails with.
     fn capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>>;
 
+    /// Captures what the runner captures itself, on the worker's thread at its warm-up, before
+    /// the capture thread is handed the buckets the runner states ([`Forward::buckets`]): every
+    /// rank of a group calls it at the same point of its start, so an eager forward it runs
+    /// meets its group's collectives. The default captures nothing.
+    ///
+    /// # Errors
+    ///
+    /// What fails the warm-up; a runner that computes a bucket it could not capture eagerly
+    /// returns none.
+    fn warm(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// Additional independent capture instances for concurrent warm-up CUDA graph capture on the
     /// same device, each owning its own Wasm model instance and capture stream over the runner's
     /// shared weights and graph pool region. Returns empty by default for runners that capture
@@ -325,7 +347,7 @@ pub trait Runner: Forward {
         number: u64,
         options: (&GraphOptions, Option<&model::Model>),
         kernels: std::sync::Arc<ops::Generation>,
-        region: (Option<platform::DeviceRange>, u64),
+        region: (Option<platform::Lease>, u64),
     ) -> Result<bool> {
         let _ = (number, options, kernels, region);
         Ok(false)
@@ -521,30 +543,27 @@ pub trait Runner: Forward {
         Ok(())
     }
 
-    /// Reports whether applying `transitions` requires upgrading at least one currently-`ReadOnly`
-    /// mapped segment back to `ReadWrite` (`cuMemSetAccess`), requiring the worker to settle
-    /// in-flight device batches before mutating GPU page tables.
-    fn needs_writable_protection(&mut self, transitions: &[(storage::runtime::Run, bool)]) -> bool {
-        let _ = transitions;
-        false
-    }
-
-    /// Applies V1 device memory protection transitions (`(run, writable)`) produced by
-    /// [`BlockTables::protections`]: read-write upgrades are applied immediately; when
-    /// `apply_readonly` is `false`, `ReadWrite -> ReadOnly` downgrades are deferred until
-    /// [`Runner::flush_readonly_protections`].
-    fn protect_blocks(
+    /// Copies each page of `moves` to its new place, `(from, to)`, both in memory the runner holds
+    /// ([`Runner::maps`]), on the runner's stream: behind every batch launched before and ahead of
+    /// the batch the worker runs next, which reads the tables repointed to the new places.
+    /// Returns the wait that ends once the device ran the copies, the moves' completion: the
+    /// worker reports the moves, and lets the group's `completed` pass the batch that carried
+    /// them, only once it ended. `None` when no copy was issued on a device.
+    ///
+    /// # Errors
+    ///
+    /// When a copy cannot be issued; the worker then reports every move not carried out. The
+    /// default refuses every move: a runner that maps no arena is passed none.
+    fn move_pages(
         &mut self,
-        transitions: &[(storage::runtime::Run, bool)],
-        apply_readonly: bool,
-    ) -> Result<()> {
-        let _ = (transitions, apply_readonly);
-        Ok(())
-    }
-
-    /// Applies deferred V1 `ReadWrite -> ReadOnly` downgrades at a settled/idle device boundary.
-    fn flush_readonly_protections(&mut self) -> Result<()> {
-        Ok(())
+        moves: &[(storage::runtime::Page, storage::runtime::Page)],
+    ) -> Result<Option<CopyWait>> {
+        match moves.first() {
+            Some(_) => Err(crate::error::Error::Unsupported(
+                "this runner holds no arena to move pages in".into(),
+            )),
+            None => Ok(None),
+        }
     }
 
     /// Whether the runner's memory holds `region`, by the number the buffer pool's response to
@@ -634,32 +653,9 @@ impl Forward for HostForward {
     }
 }
 
-/// A rehearsal instance's own device storage when `graphs` rehearses, or the runner's shared
-/// storage otherwise (`Runner::capturer`).
-pub(crate) fn instance_memory(
-    graphs: &Graphs,
-    shared: Option<&std::sync::Arc<crate::memory::allocation::Storage>>,
-    bytes: u64,
-) -> Result<Option<std::sync::Arc<crate::memory::allocation::Storage>>> {
-    let (Some(shared), Some(stream)) = (shared, graphs.stream()) else {
-        return Ok(shared.cloned());
-    };
-    if !graphs.rehearses() {
-        return Ok(Some(std::sync::Arc::clone(shared)));
-    }
-
-    let length = usize::try_from(bytes).map_err(|_| {
-        crate::error::Error::Invalid("a rehearsal's buffers exceed memory".to_owned())
-    })?;
-    let storage = crate::memory::allocation::Storage::linear(stream.device(), length)?;
-    // SAFETY: the range is the whole allocation, which the instance keeps for as long as it
-    // computes over it.
-    unsafe { platform::memset_d8(storage.address(), 0, length, stream) }?;
-    Ok(Some(storage))
-}
-
-/// A copy of device bytes: from an address, to an address, and how many bytes.
-pub(crate) type DeviceCopy = (u64, u64, u64);
+/// A copy of device bytes: the lease of its source, then of its destination, each of exactly
+/// the bytes copied.
+pub(crate) type DeviceCopy = (Lease, Lease);
 
 /// A call's output before anything is known of it: performed, with no token and the default
 /// state.
@@ -686,53 +682,33 @@ pub(crate) fn refused(message: String) -> CallOutput {
     }
 }
 
-/// The bytes of one element of `dtype`.
+/// The lease of the first `bytes` bytes of `tensor`'s memory, which a copy of them names.
 ///
 /// # Errors
 ///
-/// [`crate::error::Error::Invalid`] for an element type with no whole-byte layout.
-pub(crate) fn element_bytes(dtype: tensor::DType) -> Result<u64> {
-    ops::abi::bytes(dtype).ok_or_else(|| {
-        crate::error::Error::Invalid(format!(
-            "{} has no whole-byte element",
-            ops::abi::name(dtype)
+/// A meta tensor or one over memory no owner lent, or bytes past its lease.
+pub(crate) fn span(tensor: &Tensor, bytes: u64) -> Result<Lease> {
+    let operand = ops::operand(tensor)?;
+    let address = operand.ptr().address();
+    let lease = operand.lease().ok_or_else(|| {
+        crate::error::Error::Invariant(format!(
+            "a copy names the tensor at {address:#x}, over memory no owner lent"
         ))
-    })
+    })?;
+    Ok(lease.narrow(address, bytes)?)
 }
 
-/// The address of `tensor`'s first element: a device address, or for a meta tensor the address
-/// it was made at, which nothing reads.
-pub(crate) fn address(tensor: &Tensor) -> Result<u64> {
-    Ok(ops::operand(tensor)?.ptr.address())
-}
-
-/// Issues `copies` on `stream`, behind the work issued on it before; with no stream, for a
-/// runner whose memory holds no device, nothing is issued.
-///
-/// # Safety
-///
-/// Every range lies in device memory its owner keeps mapped until the stream has passed the
-/// copies, and nothing but these copies writes the destinations meanwhile.
-pub(crate) unsafe fn issue(copies: &[DeviceCopy], stream: Option<&Stream>) -> Result<()> {
+/// Issues `copies` on `stream`, behind the work issued on it before, and returns them holding
+/// their leases until the device passed them; with no stream, for a runner whose memory holds
+/// no device, nothing is issued. Nothing but these copies writes the destinations meanwhile.
+pub(crate) fn issue(copies: &[DeviceCopy], stream: Option<&Stream>) -> Result<Option<Issued>> {
     let Some(stream) = stream else {
-        return Ok(());
+        return Ok(None);
     };
 
-    for &(from, to, bytes) in copies {
-        let bytes = usize::try_from(bytes)
-            .map_err(|_| crate::error::Error::Resource("a copy exceeds the address space"))?;
-
-        // SAFETY: forwarded from the caller.
-        unsafe { platform::memcpy_async(to, from, bytes, stream) }?;
+    let mut issued = Issued::new(stream);
+    for (from, to) in copies {
+        issued.join(platform::copy(to, from, stream)?)?;
     }
-    Ok(())
-}
-
-/// Waits for everything issued on `stream`, a media runner's: its forwards, the copies of their
-/// outputs and the copies that started with its batch. With no stream nothing was issued.
-pub(crate) fn settle(stream: Option<&Stream>) -> Result<()> {
-    match stream {
-        Some(stream) => Ok(stream.synchronize()?),
-        None => Ok(()),
-    }
+    Ok(Some(issued))
 }

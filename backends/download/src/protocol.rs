@@ -7,8 +7,9 @@
 //! helper's own requests to the Hub are bounded by the timeouts of
 //! [`HubSettings`](crate::HubSettings), which it reads from its environment.
 
+use std::future::Future;
 use std::io;
-use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
 use std::time::Duration;
 
 use service::Connection;
@@ -69,6 +70,12 @@ impl Service {
     async fn dispatch_inner(&self, request: Request) -> Result<Response> {
         let (locator, files, lookup) = match request {
             Request::Ping => return Ok(Response::Pong),
+            // A medium answers with its memory file beside the frame, which `serve` sends.
+            Request::FetchMedia(_) => {
+                return Ok(Response::Error {
+                    message: "a medium is fetched only on a channel (`Service::serve`)".to_owned(),
+                });
+            }
             Request::ResolveCheckpoint {
                 locator,
                 files,
@@ -119,23 +126,44 @@ impl Service {
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                 Err(error) => return Err(error),
             };
-            let response = runtime.block_on(self.answer(request, &mut connection))?;
-            connection.deliver(&response)?;
+            match request {
+                Request::FetchMedia(fetch) => {
+                    let fetched = runtime
+                        .block_on(heartbeating(crate::media::fetch(&fetch), &mut connection))?;
+                    match fetched {
+                        Ok(fetched) => {
+                            let response = Response::Media {
+                                bytes: fetched.bytes,
+                            };
+                            connection.send_with(&response, &[fetched.file.as_fd()])?;
+                            connection.flush()?;
+                        }
+                        Err(message) => connection.deliver(&Response::Error { message })?,
+                    }
+                }
+                request => {
+                    let response =
+                        runtime.block_on(heartbeating(self.dispatch(request), &mut connection))?;
+                    connection.deliver(&response)?;
+                }
+            }
         }
     }
+}
 
-    /// Dispatches `request`, reporting [`Response::Resolving`] on `connection` every
-    /// [`HEARTBEAT`] until its answer is ready.
-    async fn answer(&self, request: Request, connection: &mut Connection) -> io::Result<Response> {
-        let dispatch = self.dispatch(request);
-        tokio::pin!(dispatch);
-        let start = tokio::time::Instant::now() + HEARTBEAT;
-        let mut heartbeat = tokio::time::interval_at(start, HEARTBEAT);
-        loop {
-            tokio::select! {
-                response = &mut dispatch => return Ok(response),
-                _ = heartbeat.tick() => connection.deliver(&Response::Resolving)?,
-            }
+/// Runs `work`, reporting [`Response::Resolving`] on `connection` every [`HEARTBEAT`] until its
+/// answer is ready.
+async fn heartbeating<T>(
+    work: impl Future<Output = T>,
+    connection: &mut Connection,
+) -> io::Result<T> {
+    tokio::pin!(work);
+    let start = tokio::time::Instant::now() + HEARTBEAT;
+    let mut heartbeat = tokio::time::interval_at(start, HEARTBEAT);
+    loop {
+        tokio::select! {
+            answer = &mut work => return Ok(answer),
+            _ = heartbeat.tick() => connection.deliver(&Response::Resolving)?,
         }
     }
 }

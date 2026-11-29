@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use proto::config::{ParallelConfig, WorkerGroupConfig, WorkerGroupId, WorkerRank};
 
-use super::{by_host, drain, promote, release};
+use super::{by_host, drain, promote, release, state_growth};
 use crate::process::epoch::ask;
 use crate::process::operations::tests::{KV_UNITS, Node, SEGMENT_UNITS, UNIT_BYTES, segment};
 use crate::scheduler::Message;
@@ -23,6 +23,7 @@ fn a_drain_with_no_request_replies_at_once() {
     let replies = drain(
         &node.schedulers,
         Some(Instant::now() + Duration::from_secs(3600)),
+        false,
         false,
     )
     .unwrap();
@@ -57,6 +58,42 @@ fn a_release_after_a_shrink_withdraws_only_the_segments_past_the_units() {
     let (_, bytes) = release(&node.head, &node.binding, kv, 0).unwrap();
     assert_eq!(bytes, 2 * u64::from(SEGMENT_UNITS) * UNIT_BYTES);
     assert!(node.segments_seen(3).is_empty());
+}
+
+/// The growth a scheduler is told its region has outstanding follows the units the region's
+/// segments hold, not the units it serves: a region whose every segment is held has none; once
+/// a release left it fewer units than it serves (as a target promoted with its first segments,
+/// or a region a shrink gave back, holds), a grow's rounds state its growth up to the units it
+/// serves; and with no grow running and no other epoch's memory to return, none again.
+#[test]
+fn a_region_holding_fewer_units_than_it_serves_states_its_growth_while_a_grow_runs() {
+    let node = Node::start();
+    let kv = node.kv();
+    let serves = KV_UNITS - 1;
+    let (inbox, told) = crossbeam_channel::unbounded();
+    let schedulers = [inbox];
+    let growth = |told: &crossbeam_channel::Receiver<Message>| match told.try_recv() {
+        Ok(Message::Growing(region, units)) => {
+            assert_eq!(region, kv);
+            units
+        }
+        _ => panic!("the scheduler was told no growth"),
+    };
+
+    // Every segment held: the region holds what it serves, and grows no further.
+    state_growth(&schedulers, &node.head, &node.binding, true).unwrap();
+    assert_eq!(growth(&told), None);
+
+    // Segments 2 and 3 released: segments 0 and 1 hold units 1 to 31 of the 63 it serves.
+    let reached = ask(&node.schedulers, |reply| Message::Resize(kv, 31, reply)).unwrap();
+    assert_eq!(reached, [31]);
+    release(&node.head, &node.binding, kv, 31).unwrap();
+    state_growth(&schedulers, &node.head, &node.binding, true).unwrap();
+    assert_eq!(growth(&told), Some(serves));
+
+    // No grow runs, and no other epoch holds memory that returns to this device-less rank.
+    state_growth(&schedulers, &node.head, &node.binding, false).unwrap();
+    assert_eq!(growth(&told), None);
 }
 
 /// The device cache's size is no layout (`kv_cache_config.max_tokens`): an epoch of the node's

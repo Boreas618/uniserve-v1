@@ -177,14 +177,21 @@ impl MainProcess {
         submit: wire::Submit,
         media: Vec<Arc<MappedMedia>>,
     ) {
-        let _ = media;
+        let mut media = media.into_iter();
         for request in submit.requests {
+            // Each media request takes as many media as it states conditions, in order; what
+            // is left over or missing is the request's to refuse at admission.
+            let conditions = match &request.kind {
+                Some(wire::request::Kind::Media(media)) => media.conditions.len(),
+                _ => 0,
+            };
+            let taken: Vec<Arc<MappedMedia>> = media.by_ref().take(conditions).collect();
             // A request that arrives while others wait at the gate waits behind them, so the
             // gate releases in arrival order.
             if self.paused && self.lifecycle == Lifecycle::Serving {
-                self.held.push_back((front, request, Vec::new()));
+                self.held.push_back((front, request, taken));
             } else {
-                self.admit(front, request, Vec::new());
+                self.admit(front, request, taken);
             }
         }
     }
@@ -230,18 +237,22 @@ impl MainProcess {
                 return self.reject(front, id, RejectionKind::Invalid, error.to_string());
             }
         };
-        if !media.is_empty() {
+        // A media request carries its conditions' containers, one per condition in order; a token
+        // request carries none.
+        if media.len() != input.conditions() {
             let message = format!(
-                "request {id} came with {} unexpected trailing media attachments",
+                "request {id} states {} conditions and came with {} media",
+                input.conditions(),
                 media.len()
             );
             return self.reject(front, id, RejectionKind::Invalid, message);
         }
 
-        let proto::request::Request::Generation(generation) = &mut input;
         // An adapter's tensors load into their slot, and no kernel package of this epoch
         // computes with an adapter: the base model's text would stand in for another model's.
-        if generation.adapter != 0 {
+        if let proto::request::Request::Generation(generation) = &input
+            && generation.adapter != 0
+        {
             let message = format!(
                 "the adapter in slot {} is loaded, and no kernel package of this epoch \
                  computes with an adapter",
@@ -250,14 +261,20 @@ impl MainProcess {
             return self.reject(front, id, RejectionKind::Invalid, message);
         }
         // From a promotion with `recompute` on, a request carried from another epoch
-        // computes its state again from its tokens: it reads no block under its keys.
-        let carried = generation
-            .cache
+        // computes its state again from its tokens: it reads no block under its keys and
+        // imports nothing a drain lent it, whose lease then returns the lender's pages.
+        // Otherwise a carried request with a lend imports the lent positions, as a P/D
+        // continuation does.
+        let carried = input
+            .cache()
             .resume
             .as_ref()
             .is_some_and(|resume| resume.epoch != self.launch.epoch);
         if self.recompute && carried {
-            generation.cache.read = false;
+            input.cache_mut().read = false;
+            if let proto::request::Request::Generation(generation) = &mut input {
+                generation.lend = None;
+            }
         }
 
         let window = self.windows[front];
@@ -275,14 +292,13 @@ impl MainProcess {
         };
         // The engine's identity of the request, which its scheduler and caches know it by.
         let engine = RequestId(self.next_request.fetch_add(1, Ordering::Relaxed));
-        let proto::request::Request::Generation(generation) = &mut input;
-        generation.request_id = engine;
+        input.set_request_id(engine);
         // The request's hand-over to its scheduler, which ends as the scheduler takes it.
         let trace = input.trace();
         if trace != 0 {
             service::span::begin(service::span::Stage::Enqueue, trace);
         }
-        if inbox.send(Message::AddRequest(input, window)).is_err() {
+        if inbox.send(Message::AddRequest(input, window, media)).is_err() {
             let message = format!("scheduler {scheduler} is gone");
             return self.reject(front, id, RejectionKind::Overloaded, message);
         }
@@ -552,9 +568,12 @@ impl MainProcess {
     /// Lazily loads and caches the checkpoint's [`ChatEngine`].
     pub(super) fn chat_engine(&mut self) -> Arc<ChatEngine> {
         Arc::clone(self.chat.get_or_insert_with(|| {
-            let model = &self.launch.engine_config.model;
+            let config = &self.launch.engine_config;
+            let model = &config.model;
             Arc::new(ChatEngine::load(
                 std::path::Path::new(&model.model),
+                model.base.as_deref().map(std::path::Path::new),
+                crate::process::video::serves(config),
                 model.max_model_len,
                 &model.eos,
             ))
@@ -759,6 +778,7 @@ mod tests {
                 inbox,
                 outputs,
                 thread: std::thread::spawn(|| {}),
+                idle: true,
             }],
             graphs: shapes::Bounds::of(Vec::new(), ceilings, limits.clone(), scheduling).scheduling,
             limits,
@@ -905,7 +925,7 @@ mod tests {
         let scheduler = std::thread::spawn(move || {
             for message in mailbox {
                 match message {
-                    Message::Drain(cause, _, _, reply) => {
+                    Message::Drain(cause, _, _, _, reply) => {
                         let lost = Event::Migratable {
                             cause,
                             denoised_steps: 0,

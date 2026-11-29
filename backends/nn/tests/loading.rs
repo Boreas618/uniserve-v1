@@ -309,7 +309,7 @@ fn a_pipelines_stages_are_the_components_its_index_declares() {
     // its directory holds a shard set, a directory of configuration where it holds none, and
     // nothing of a declared component it does not hold (`audio_vae`).
     assert!(index.declares("audio_vae"));
-    let pipeline = index.open(&source).unwrap();
+    let pipeline = index.open(&source, None).unwrap();
     assert_eq!(
         pipeline.stages().collect::<Vec<_>>(),
         ["text_encoder", "transformer"]
@@ -318,13 +318,19 @@ fn a_pipelines_stages_are_the_components_its_index_declares() {
         pipeline.components().collect::<Vec<_>>(),
         ["text_encoder", "transformer", "scheduler"]
     );
-    assert_eq!(read_bf16(pipeline.stage("transformer").unwrap(), "weight"), [1.0]);
-    assert_eq!(pipeline.component("scheduler"), Some(root.path().join("scheduler").as_path()));
+    assert_eq!(
+        read_bf16(pipeline.stage("transformer").unwrap(), "weight"),
+        [1.0]
+    );
+    assert_eq!(
+        pipeline.component("scheduler"),
+        Some(root.path().join("scheduler").as_path())
+    );
 
     // A declared directory its source does not hold is refused, not skipped.
     let empty = tempfile::tempdir().unwrap();
     assert!(index.directory("scheduler", &local(empty.path())).is_err());
-    assert!(index.open(&local(empty.path())).is_err());
+    assert!(index.open(&local(empty.path()), None).is_err());
     let error = PipelineIndex::read(&local(empty.path()), RootFile::ModularIndex).unwrap_err();
     assert!(
         error.to_string().contains("modular_model_index.json"),
@@ -333,14 +339,16 @@ fn a_pipelines_stages_are_the_components_its_index_declares() {
 }
 
 /// A composed pipeline reads each component's files from the one source it was composed from,
-/// and its own statements from its root, whatever another directory holds.
+/// and its own statements from its root, whatever another directory holds; an export opened over
+/// the base release it continues is composed so.
 #[test]
 fn a_composed_pipeline_reads_each_component_from_its_source() {
     let (export, base) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     std::fs::write(
         export.path().join("modular_model_index.json"),
         r#"{"_class_name": "Pipeline", "transformer": ["diffusers", "Network"],
-            "text_encoder": ["transformers", "Encoder"], "scheduler": ["diffusers", "Scheduler"]}"#,
+            "text_encoder": ["transformers", "Encoder"], "scheduler": ["diffusers", "Scheduler"],
+            "audio_scheduler": ["diffusers", "Scheduler"], "vae": ["diffusers", "Decoder"]}"#,
     )
     .unwrap();
     std::fs::write(export.path().join("manifest.json"), r#"{"from": "export"}"#).unwrap();
@@ -349,6 +357,8 @@ fn a_composed_pipeline_reads_each_component_from_its_source() {
         (export.path(), "text_encoder"),
         (base.path(), "text_encoder"),
         (base.path(), "scheduler"),
+        (export.path(), "audio_scheduler"),
+        (base.path(), "audio_scheduler"),
     ] {
         let directory = root.join(directory);
         std::fs::create_dir_all(&directory).unwrap();
@@ -412,6 +422,44 @@ fn a_composed_pipeline_reads_each_component_from_its_source() {
         BTreeMap::from([("scheduler".to_owned(), base_source.clone())]),
     );
     assert!(twice.is_err());
+
+    // Opened over its base, the export composes the same pipeline: each stage from the first
+    // source that holds its shards, each directory of configuration from the first that holds
+    // it (the export's own `audio_scheduler` over the base's), and nothing of a component
+    // neither holds (`vae`).
+    let opened = index.open(&export_source, Some(&base_source)).unwrap();
+    let from = |relative: &str| opened.sidecar(relative).unwrap().unwrap()["from"].clone();
+    assert_eq!(from("manifest.json"), "export");
+    assert_eq!(from("transformer/config.json"), "export");
+    assert_eq!(from("text_encoder/config.json"), "base");
+    assert_eq!(from("scheduler/config.json"), "base");
+    assert_eq!(from("audio_scheduler/config.json"), "export");
+    assert_eq!(
+        opened.stages().collect::<Vec<_>>(),
+        ["text_encoder", "transformer"]
+    );
+    assert_eq!(
+        opened.components().collect::<Vec<_>>(),
+        [
+            "text_encoder",
+            "transformer",
+            "audio_scheduler",
+            "scheduler"
+        ]
+    );
+    assert_eq!(
+        read_bf16(opened.stage("text_encoder").unwrap(), "weight"),
+        [1.0]
+    );
+
+    // Without its base, the export is the components it holds: its stray configuration of the
+    // text encoder is a directory, not a stage.
+    let alone = index.open(&export_source, None).unwrap();
+    assert_eq!(alone.stages().collect::<Vec<_>>(), ["transformer"]);
+    assert_eq!(
+        alone.sidecar("text_encoder/config.json").unwrap().unwrap()["from"],
+        "export"
+    );
 }
 
 // ---- Dense loads ------------------------------------------------------------------------------
@@ -799,11 +847,7 @@ fn weight_layout_arrange_covers_all_rows_and_tiles_combinations() {
             Rows::Shuffled { gated } => {
                 let half = rows / 2;
                 let inter = if gated {
-                    if r < half {
-                        2 * r
-                    } else {
-                        2 * (r - half) + 1
-                    }
+                    if r < half { 2 * r } else { 2 * (r - half) + 1 }
                 } else {
                     r
                 };
@@ -818,9 +862,9 @@ fn weight_layout_arrange_covers_all_rows_and_tiles_combinations() {
             let src: Vec<u8> = (0..total_elems * element)
                 .map(|i| ((i * 131 + 17) & 0xff) as u8)
                 .collect();
-            let (matrices, rows, cols) = match shape {
-                &[r, c] => (1, r, c),
-                &[m, r, c] => (m, r, c),
+            let (matrices, rows, cols) = match *shape {
+                [r, c] => (1, r, c),
+                [m, r, c] => (m, r, c),
                 _ => unreachable!(),
             };
 
@@ -852,7 +896,9 @@ fn weight_layout_arrange_covers_all_rows_and_tiles_combinations() {
                             for c in 0..cols {
                                 let dst_in_m = match tiles {
                                     Tiles::RowMajor => dr * cols + c,
-                                    Tiles::BlockMajorK => (c / 64) * (rows * 64) + dr * 64 + (c % 64),
+                                    Tiles::BlockMajorK => {
+                                        (c / 64) * (rows * 64) + dr * 64 + (c % 64)
+                                    }
                                     Tiles::Swizzled => {
                                         (dr / 128) * (128 * padded_cols)
                                             + (dr % 32) * 16
@@ -909,12 +955,153 @@ fn weight_layout_arrange_covers_all_rows_and_tiles_combinations() {
     // Invalid rank and divisibility are refused by `check_arrange`.
     assert!(check_arrange("w", &[64], Layout::new(Rows::Stored, Tiles::Swizzled)).is_err());
     assert!(
-        check_arrange("w", &[16, 64], Layout::new(Rows::Shuffled { gated: false }, Tiles::RowMajor))
-            .is_err()
+        check_arrange(
+            "w",
+            &[16, 64],
+            Layout::new(Rows::Shuffled { gated: false }, Tiles::RowMajor)
+        )
+        .is_err()
     );
     assert!(
-        check_arrange("w", &[32, 32], Layout::new(Rows::Stored, Tiles::BlockMajorK)).is_err()
+        check_arrange(
+            "w",
+            &[32, 32],
+            Layout::new(Rows::Stored, Tiles::BlockMajorK)
+        )
+        .is_err()
     );
+}
+
+/// The rows `rows` of each `[rows, columns]` matrix of `bytes` (`element`-byte elements), each
+/// followed by `zeros` zero rows: a matrix's halves extended separately when `rows` is half of
+/// the matrix's rows.
+fn extend_rows(
+    bytes: &[u8],
+    (rows, columns): (usize, usize),
+    zeros: usize,
+    element: usize,
+) -> Vec<u8> {
+    let run = rows * columns * element;
+    bytes
+        .chunks(run)
+        .flat_map(|part| [part.to_vec(), vec![0; zeros * columns * element]])
+        .flatten()
+        .collect()
+}
+
+/// Each row of `columns` elements of `bytes` followed by `zeros` zero elements.
+fn extend_columns(bytes: &[u8], columns: usize, zeros: usize, element: usize) -> Vec<u8> {
+    bytes
+        .chunks(columns * element)
+        .flat_map(|row| [row.to_vec(), vec![0; zeros * element]])
+        .flatten()
+        .collect()
+}
+
+/// A padded layout extends each matrix with zeros after its rows are ordered and before its
+/// elements are tiled. A gated stack of experts whose width (48 rows a half) is no multiple of
+/// the routed products' 64 holds, padded to whole 128-row tiles, what FlashInfer prepares for
+/// such an expert: each half extended by 16 zero rows, then interleaved and shuffled. A down
+/// stack padded to whole 64-element blocks holds each row's elements, then zeros. The block
+/// scales' 128x4 tiles pad an unpadded stack as the codes' padding pads it. Aligned extents are
+/// held unchanged.
+#[test]
+fn a_padded_layout_extends_each_half_of_an_expert_and_each_row_with_zeros() {
+    let (experts, half, padded_half, features) = (2, 48, 64, 64);
+    for element in [1usize, 2] {
+        let pattern = |count: usize| -> Vec<u8> {
+            (0..count * element)
+                .map(|i| ((i * 131 + 17) % 251 + 1) as u8)
+                .collect()
+        };
+
+        // The gated stack: each expert's up rows, then its gate rows.
+        let up_gate = pattern(experts * 2 * half * features);
+        let halves = extend_rows(&up_gate, (half, features), padded_half - half, element);
+        for tiles in [Tiles::RowMajor, Tiles::BlockMajorK] {
+            let padded = Layout::new(Rows::Shuffled { gated: true }, tiles).padded(128, 1);
+            let shape = [experts, 2 * half, features];
+            assert_eq!(padded.extents(&shape), [experts, 2 * padded_half, features]);
+            assert_eq!(
+                arrange(&up_gate, &shape, element, padded).unwrap(),
+                arrange(
+                    &halves,
+                    &[experts, 2 * padded_half, features],
+                    element,
+                    Layout::new(Rows::Shuffled { gated: true }, tiles),
+                )
+                .unwrap(),
+                "{padded}, {element}-byte elements"
+            );
+        }
+        let scales = Layout::new(Rows::Shuffled { gated: true }, Tiles::Swizzled);
+        assert_eq!(
+            arrange(&up_gate, &[experts, 2 * half, features], element, scales).unwrap(),
+            arrange(
+                &halves,
+                &[experts, 2 * padded_half, features],
+                element,
+                scales
+            )
+            .unwrap(),
+            "{scales}, {element}-byte elements"
+        );
+
+        // The down stack: each expert's features over its width.
+        let (width, padded_width) = (40, 64);
+        let down = pattern(experts * features * width);
+        let rows = extend_columns(&down, width, padded_width - width, element);
+        for tiles in [Tiles::RowMajor, Tiles::BlockMajorK] {
+            let padded = Layout::new(Rows::Shuffled { gated: false }, tiles).padded(1, 64);
+            let shape = [experts, features, width];
+            assert_eq!(padded.extents(&shape), [experts, features, padded_width]);
+            assert_eq!(
+                arrange(&down, &shape, element, padded).unwrap(),
+                arrange(
+                    &rows,
+                    &[experts, features, padded_width],
+                    element,
+                    Layout::new(Rows::Shuffled { gated: false }, tiles),
+                )
+                .unwrap(),
+                "{padded}, {element}-byte elements"
+            );
+        }
+        // An expert of 160 columns has 10 blocks a row, its padding to 192 columns 12.
+        let scales = Layout::new(Rows::Shuffled { gated: false }, Tiles::Swizzled);
+        let (blocks, padded_blocks) = (10, 12);
+        let down_scales = pattern(experts * features * blocks);
+        assert_eq!(
+            arrange(&down_scales, &[experts, features, blocks], element, scales).unwrap(),
+            arrange(
+                &extend_columns(&down_scales, blocks, padded_blocks - blocks, element),
+                &[experts, features, padded_blocks],
+                element,
+                scales
+            )
+            .unwrap(),
+            "{scales}, {element}-byte elements"
+        );
+
+        // Aligned extents gain no zeros.
+        let aligned = Layout::new(Rows::Shuffled { gated: true }, Tiles::RowMajor);
+        assert_eq!(
+            arrange(
+                &halves,
+                &[experts, 2 * padded_half, features],
+                element,
+                aligned.padded(128, 1)
+            )
+            .unwrap(),
+            arrange(
+                &halves,
+                &[experts, 2 * padded_half, features],
+                element,
+                aligned
+            )
+            .unwrap()
+        );
+    }
 }
 
 /// Loading one tensor under distinct layouts publishes separate retained keys, returns padded
@@ -1179,7 +1366,7 @@ fn a_meta_load_returns_what_a_load_of_the_payload_returns() {
     );
 
     let again = load(&meta, &region("proj.weight", (4, 8)), (4, 8));
-    let address = |tensor: &Tensor| ops::operand(tensor).unwrap().ptr.address();
+    let address = |tensor: &Tensor| ops::operand(tensor).unwrap().ptr().address();
     assert_eq!(address(&weight), address(&again));
     let other = load(&meta, &region("rows.weight", (4, 8)), (4, 8));
     assert_ne!(address(&weight), address(&other));

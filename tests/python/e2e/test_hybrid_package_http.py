@@ -33,9 +33,11 @@ forward writes and keeps snapshots of at block boundaries.
   speculation are held to its responses without it by the near-tie rule,
   while its verifications accept drafts.
 - Served as a prefill replica and a decode replica, each request is passed
-  off with its pages and the gated delta state's snapshot at the prompt's
-  last block boundary, so the decode replica computes fewer than a block of
-  each prompt; the responses are held to an undivided deployment's.
+  off with its pages and the gated delta state, and continues from the lend's
+  tokens (``docs/configuration.md``, the handoff), so the decode replica
+  computes none of the prompt: its batches compute one position for each
+  token it decodes and no more. The responses are held to an undivided
+  deployment's.
 """
 
 from __future__ import annotations
@@ -99,9 +101,9 @@ SPECULATIVE = {"speculative_config": {"num_draft_tokens": 3}}
 VERIFICATIONS = "evoserve_spec_verify_rows_total"
 ACCEPTED = "evoserve_spec_verify_accepted_tokens_total"
 
-# The tokens of a block of the KV cache and of the recurrent state's
-# snapshots (`kv_cache_config.block_size`).
-BLOCK = 64
+# The tokens the decode replica's batches computed, a counter of each
+# replica's scheduler reports.
+BATCH_TOKENS = "evoserve_batch_tokens_total"
 
 # The lines the engine writes when a rank serves the deployment's model
 # package, and when the package trapped and was loaded again
@@ -130,24 +132,34 @@ def _dependencies(repository: Path, package: str) -> dict[str, Any]:
     }
 
 
+def _completions(
+    base_url: str, prompts: tuple[str, ...] = PROMPTS
+) -> list[dict[str, Any]]:
+    """Each prompt's greedy response, with the tokens ranked beside each of
+    its tokens.
+    """  # noqa: D205
+    return [
+        chat.complete(
+            base_url,
+            chat.body(
+                SERVED_MODEL,
+                prompt,
+                MAX_TOKENS,
+                **chat.GREEDY,
+                **chat.NO_THINKING,
+                logprobs=True,
+                top_logprobs=5,
+            ),
+        )
+        for prompt in prompts
+    ]
+
+
 def _ranked(base_url: str, prompts: tuple[str, ...] = PROMPTS) -> Ranked:
     """Each prompt's greedy tokens with the tokens ranked beside them."""
     return [
-        chat.ranked_tokens(
-            chat.complete(
-                base_url,
-                chat.body(
-                    SERVED_MODEL,
-                    prompt,
-                    MAX_TOKENS,
-                    **chat.GREEDY,
-                    **chat.NO_THINKING,
-                    logprobs=True,
-                    top_logprobs=5,
-                ),
-            )
-        )
-        for prompt in prompts
+        chat.ranked_tokens(response)
+        for response in _completions(base_url, prompts)
     ]
 
 
@@ -486,6 +498,25 @@ def _failed_imports(server: Server, requests: int) -> float:
 
 
 @pytest.mark.gpus(2)
+def _warmed_up(server: Server, replica: str) -> bool:
+    """Whether `replica`'s reports admitted a request (the engine's warm-up
+    is the first) and state none running or waiting since.
+    """  # noqa: D205
+    admitted = admin.counter(
+        server, "evoserve_scheduler_admitted_requests_total", replica=replica
+    )
+    busy = sum(
+        sample.value
+        for name in (
+            "evoserve_scheduler_running_requests",
+            "evoserve_scheduler_waiting_requests",
+        )
+        for sample in admin.gauge(server, name, replica=replica)
+    )
+    return admitted >= 1 and busy == 0
+
+
+@pytest.mark.gpus(2)
 def test_a_hybrid_package_is_transferred_without_computing_its_prompt(
     deployments: Deployments, repository: Path
 ):
@@ -513,25 +544,35 @@ def test_a_hybrid_package_is_transferred_without_computing_its_prompt(
         },
         main=SPLIT_MAIN,
     ) as server:
-        decoded = _ranked(server.base_url, prompts)
+        # The decode replica's warm-up request, which the engine serves and
+        # counts as any request (its prompt is computed there), has ended in
+        # a report before the case reads the replica's batch tokens.
+        server.wait_until(
+            lambda: _warmed_up(server, replica="1"),
+            REPORTED_S,
+            "the decode replica's warm-up was not reported",
+        )
+        before = admin.counter(server, BATCH_TOKENS, replica="1")
+        responses = _completions(server.base_url, prompts)
         failed = _failed_imports(server, len(prompts))
-        # The decode replica's admissions: the prompt tokens each queried,
-        # all but its last, and those its import held.
-        queried = admin.counter(
-            server, "evoserve_prefix_cache_queried_tokens_total", replica="1"
-        )
-        held = admin.counter(
-            server, "evoserve_prefix_cache_hit_tokens_total", replica="1"
-        )
+        computed = admin.counter(server, BATCH_TOKENS, replica="1") - before
 
+    decoded = [chat.ranked_tokens(response) for response in responses]
+    # The decode replica computed none of the prompts: at most one position
+    # for each token the requests generated, a stop token included (the
+    # usage's completion tokens), the first of which the prefill replica
+    # sampled.
+    generated = sum(
+        response["usage"]["completion_tokens"] for response in responses
+    )
     (deployments.directory / "handoff.json").write_text(
         json.dumps(
             {
                 "undivided": reference,
                 "split": decoded,
                 "failed_imports": failed,
-                "queried_tokens": queried,
-                "held_tokens": held,
+                "computed_tokens": computed,
+                "generated_tokens": generated,
             },
             default=sorted,
             indent=1,
@@ -539,8 +580,4 @@ def test_a_hybrid_package_is_transferred_without_computing_its_prompt(
     )
     assert failed == 0
     _assert_close(reference, decoded)
-    # Each request computed on the decode replica only the tokens past its
-    # prompt's last block boundary, fewer than a block, and its first token.
-    computed = queried - held
-    assert held > 0
-    assert computed < BLOCK * len(prompts), (queried, held)
+    assert computed <= generated, (computed, generated)

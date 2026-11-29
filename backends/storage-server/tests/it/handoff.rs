@@ -9,29 +9,35 @@
 mod device {
     use std::path::Path;
 
-    use ::storage::protocol::{Location, UnitLayout};
+    use ::storage::protocol::Location;
     use ::storage::runtime::{Completion, Lender, OwnerId, Request};
     use ::storage::{Claim, Claimant, Sharing};
     use platform::{DeviceAllocation, DeviceId};
 
     use crate::server::{
-        Running, engine_head, key, memfd, peer_head, scope, tensor, transfer_child, whole,
+        Running, engine_head, key, memfd, peer_head, scope, tensor, transfer_child,
+        transfer_child_of, whole,
     };
     use crate::sessions::{
-        HEADS, KV, Scheduler, attach_decode, imported_units, kv_bytes, kv_layout, kv_runs, layout,
-        lend_pages, lend_two_pages, rank, write_pages,
+        HEADS, KV, Scheduler, attach_decode, imported_units, kv_bytes, layout, lend_pages,
+        lend_two_pages, place_kv, rank, write_pages,
     };
     use crate::transfer::device::{Created, device_bytes, gpus, publish_device, record, upload};
     use crate::transfer::{Paths, calibration, read, transfer_pid};
     use evoserve::kv::Transport;
 
     /// A server whose Transfer Server copies on every GPU the driver shows and crosses to other
-    /// servers' storage over each of `crossing`, at the rates the calibration step timed for it;
-    /// with `reachable`, other hosts reach it at this host's name. The servers' records go to the
-    /// case's output, filtered by `RUST_LOG`.
-    fn gpu_server(crossing: &[Transport], reachable: bool) -> Running {
+    /// servers' storage over each of `crossing`, at the rates the calibration step timed for it,
+    /// and whose settings list `crossing` as its handoff transports, which an import across
+    /// servers must take; with `reachable`, other hosts reach it at that address of this host,
+    /// which names its node. The servers' records go to the case's output, filtered by
+    /// `RUST_LOG`, or warnings and errors without it: a pool request that fails is answered
+    /// `Failed` alone, and the server's warning states why.
+    fn gpu_server(crossing: &[Transport], reachable: Option<&str>) -> Running {
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
         let _ = tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_env_filter(filter)
             .with_writer(std::io::stderr)
             .try_init();
         let paths = Paths {
@@ -40,11 +46,22 @@ mod device {
             fabric: false,
             mooncake: crossing.contains(&Transport::Mooncake),
         };
-        let children = Some(transfer_child(calibration(paths)));
-        let server = if reachable {
-            Running::reachable(children)
-        } else {
-            Running::with_children(children)
+        let settings = ::storage::Settings {
+            server: ::storage::ServerSettings {
+                handoff_transports: crossing.to_vec(),
+                ..::storage::ServerSettings::default()
+            },
+            connector: None,
+        };
+        let server = match reachable {
+            Some(node) => {
+                let children = transfer_child_of(node, &settings.server, calibration(paths));
+                Running::reachable(settings, Some(children), node)
+            }
+            None => {
+                let children = Some(transfer_child(&settings.server, calibration(paths)));
+                Running::with_settings_and_children(settings, children)
+            }
         };
         transfer_pid(&server.socket, None);
         server
@@ -81,16 +98,13 @@ mod device {
         let location = Location::Device {
             gpu: gpu.uuid().unwrap().0,
         };
-        let layout: Option<UnitLayout> = Some(kv_layout(offset, heads));
-        client
-            .place(
-                "units".into(),
-                memory.into(),
-                part,
-                kv_runs(key(name), heads, location),
-                layout,
-            )
-            .unwrap();
+        place_kv(
+            &mut client,
+            (group, memory, part),
+            key(name),
+            (offset, heads),
+            location,
+        );
         DeviceRank {
             _client: client,
             storage,
@@ -141,7 +155,7 @@ mod device {
     /// here.
     fn on_one_host(push: bool) {
         let [first, second, third] = gpus::<3>();
-        let server = gpu_server(&[], false);
+        let server = gpu_server(&[], None);
         let claim = peer_head(&server.socket)
             .claim(
                 Claimant::Head,
@@ -202,8 +216,8 @@ mod device {
     /// replica's server and a push on the prefill replica's.
     fn across_servers(push: bool, transport: Transport) {
         let [first, second, third] = gpus::<3>();
-        let lending = gpu_server(&[transport], false);
-        let importing = gpu_server(&[transport], false);
+        let lending = gpu_server(&[transport], None);
+        let importing = gpu_server(&[transport], None);
         let lending_claim = peer_head(&lending.socket)
             .claim(Claimant::Head, 0, vec![scope("prefill", 0)], Vec::new())
             .unwrap();
@@ -291,8 +305,10 @@ mod device {
     }
 
     /// The environment variable that names the second host of the cases across two hosts: an
-    /// ssh destination that mounts this repository at the same path, has the GPUs, RDMA ports,
-    /// NIXL and Mooncake packages of this host, and reaches it by its host name.
+    /// ssh destination (a name or an address) that mounts this repository at the same path and
+    /// has the GPUs, RDMA ports, NIXL and Mooncake packages of this host. Each host's server
+    /// states the address the other reaches it at, whatever the two hosts' names
+    /// ([`toward_peer`], the lending half's ssh connection).
     const PEER_HOST: &str = "EVOSERVE_PEER_HOST";
 
     /// The second host's half of the handoff cases across two hosts ([`across_hosts`]), which
@@ -306,7 +322,15 @@ mod device {
         use std::io::{Read as _, Write as _};
 
         let [first] = gpus::<1>();
-        let lending = gpu_server(&[Transport::Nixl, Transport::Mooncake], true);
+        // This host as the first host reached it, its ssh connection's server address.
+        let connection = std::env::var("SSH_CONNECTION")
+            .expect("the lending half runs over the first host's ssh connection");
+        let this_host = connection
+            .split_whitespace()
+            .nth(2)
+            .expect("an ssh connection states its server's address")
+            .to_owned();
+        let lending = gpu_server(&[Transport::Nixl, Transport::Mooncake], Some(&this_host));
         let claim = peer_head(&lending.socket)
             .claim(Claimant::Head, 0, vec![scope("prefill", 0)], Vec::new())
             .unwrap();
@@ -349,6 +373,31 @@ mod device {
                 let _ = self.child.kill();
             }
         }
+    }
+
+    /// The address of this host the second host ([`PEER_HOST`], an ssh destination: a name or
+    /// an address) reaches it at: the source address of this host's route to it.
+    fn toward_peer() -> String {
+        use std::net::{ToSocketAddrs as _, UdpSocket};
+
+        let peer =
+            std::env::var(PEER_HOST).unwrap_or_else(|_| panic!("{PEER_HOST} names no second host"));
+        // An ssh destination may name a user; the host follows its `@`.
+        let host = peer.rsplit('@').next().unwrap_or(&peer);
+        let address = (host, 22)
+            .to_socket_addrs()
+            .unwrap_or_else(|error| panic!("{host} does not resolve: {error}"))
+            .next()
+            .unwrap_or_else(|| panic!("{host} resolves to no address"));
+        let unbound = if address.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        // Connecting a datagram socket sends nothing: it only picks the route's source.
+        let socket = UdpSocket::bind(unbound).unwrap();
+        socket.connect(address).unwrap();
+        socket.local_addr().unwrap().ip().to_string()
     }
 
     /// Starts [`the_lending_half_of_a_handoff_across_hosts`] on the second host ([`PEER_HOST`])
@@ -401,7 +450,7 @@ mod device {
     /// runs on this host's Transfer Server and a push on the second host's.
     fn across_hosts(push: bool, transport: Transport) {
         let [first, second] = gpus::<2>();
-        let importing = gpu_server(&[transport], true);
+        let importing = gpu_server(&[transport], Some(&toward_peer()));
         let claim = peer_head(&importing.socket)
             .claim(
                 Claimant::Head,

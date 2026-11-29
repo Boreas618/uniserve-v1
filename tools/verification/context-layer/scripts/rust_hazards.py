@@ -11,7 +11,7 @@ break the property `suite.sh` states for it in one of two ways:
   runtime  the mutated crate compiles, and a workload built for the rule runs
            on it while the harness checks, after every input, the executable
            part of `ContextSafety.tla` (C1's cells and digests, C2, C5, C6,
-           C7, C8, C9, C11, C12, C13, C14) and `Contexts::check()`: some
+           C7, C8, C9, C11, C12, C13, C14, C18) and `Contexts::check()`: some
            violation names the stated property;
   Verus    the property is about ghost contents (a position's or value's
            content, `ever`): Verus rejects the shipped proof of the single
@@ -72,9 +72,10 @@ CONTEXTS = "core/src/contexts"
 CORE_ROOTS = ("contexts",)
 
 # The device-side sibling of `KeepLive`: the fused commit operator names, for
-# a row of a step of a stride above one, the block holding the state after the
-# row's last standing token (`at = first + last`) as the one its live state is
-# copied from, and the runner copies the recurrent states by those indices.
+# a row of a step of a stride above one, the step token after the row's last
+# standing token (`at = first + last`) as the one whose state pages its live
+# state is copied from, and the runner copies the recurrent states' pages by
+# those indices into the rows' live pages.
 ENGINE_SIBLING = (
     "KeepLive",
     (
@@ -85,16 +86,15 @@ ENGINE_SIBLING = (
         ),
         (
             "packages/kernels/builtin-kernels/kernels/sequence/commit/commit.py",
-            """                    block = tl.load(token_blocks + at)
-                    live = tl.load(live_blocks + row)
-                    tl.store(state_from + row, block.to(tl.int32))
-                    tl.store(state_into + row, live.to(tl.int32))""",
+            """            if count > 1:
+                # The state after the last standing token is the live state
+                # the slot continues from: a step of several tokens keeps the
+                # state after each in a page of its own.
+                tl.store(state_from + row, at.to(tl.int32))""",
         ),
         (
             "backends/engine/src/runner/step/execute.rs",
-            """            if let Some(views) = self.state.as_ref() {
-                self.restore_state(views, (&state_into, &state_from))?;
-            }""",
+            """                copy_pages(state, (live, &token_pages), &state_from)?;""",
         ),
     ),
 )
@@ -158,6 +158,20 @@ HAZARDS: tuple[Hazard, ...] = (
             ),
         ),
         verus=("contexts::ops_commit", "*Contexts::commit"),
+    ),
+    Hazard(
+        name="SnapshotsHeld",
+        prop="OneSnapshot",
+        # A commit that snapshots releases the snapshot the request held before: the mutation
+        # keeps every one, so a request's snapshots grow with its record.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_commit.rs",
+                old="            if k != idx && !matches!(row[k], Cell::Empty) {",
+                new="            if false && k != idx && !matches!(row[k], Cell::Empty) {",
+            ),
+        ),
+        workload="snapshots",
     ),
     Hazard(
         name="ReclaimHeld",
@@ -359,15 +373,48 @@ HAZARDS: tuple[Hazard, ...] = (
         mutations=(
             Mutation(
                 rel_path=f"{CONTEXTS}/ops_reserve.rs",
-                old="""        let released = trim_request(
+                old="""        let (released, dropped) = trim_request(
             &mut req,
             keep,""",
-                new="""        let released = trim_request(
+                new="""        let (released, dropped) = trim_request(
             &mut req,
             0,""",
             ),
         ),
         verus=("contexts::ops_reserve", "*Contexts::short"),
+    ),
+    Hazard(
+        name="ShortReleasesUnplaced",
+        prop="ShortReleasesHeld",
+        # A shortage releases only the blocks below the lowest watermark of the
+        # steps it drops, which the pool holds; the others it drops unreleased.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_reserve.rs",
+                old="""            keep,
+            true,""",
+                new="""            keep,
+            false,""",
+            ),
+        ),
+        verus=("contexts::ops_reserve", "*Contexts::short"),
+    ),
+    Hazard(
+        name="WithdrawReleasesUnplaced",
+        prop="WithdrawReleasesHeld",
+        # A withdrawal of a reservation the pool has not placed releases only
+        # the blocks below the lowest watermark of the unplaced steps, which the
+        # pool holds whatever it answers; the others wait for its answer.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_reserve.rs",
+                old="""            count - 1,
+            unplaced,""",
+                new="""            count - 1,
+            false,""",
+            ),
+        ),
+        verus=("contexts::ops_reserve", "*Contexts::withdraw"),
     ),
     Hazard(
         name="ForgetRunning",
@@ -429,11 +476,24 @@ HAZARDS: tuple[Hazard, ...] = (
         mutations=(
             Mutation(
                 rel_path=f"{CONTEXTS}/ops_commit.rs",
-                old="                    } else if (k + 1) * b <= kept {",
-                new="                    } else if false && (k + 1) * b <= kept {",
+                old="                    } else if !no_write && (k + 1) * b > n && (k + 1) * b <= kept {",
+                new="                    } else if false && !no_write && (k + 1) * b > n && (k + 1) * b <= kept {",
             ),
         ),
         workload="commit",
+    ),
+    Hazard(
+        name="PublishNoWrite",
+        prop="WriteAround",
+        # A request that writes nothing keeps the blocks its commits fill as its own.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_commit.rs",
+                old="                    } else if !no_write && (k + 1) * b > n && (k + 1) * b <= kept {",
+                new="                    } else if (k + 1) * b > n && (k + 1) * b <= kept {",
+            ),
+        ),
+        workload="no_write",
     ),
     Hazard(
         name="Saltless",
@@ -455,10 +515,12 @@ HAZARDS: tuple[Hazard, ...] = (
         # A block of the host tier counts in a group only once its load completed: admission
         # looks prefixes up in the group's shared blocks alone.
         mutations=(
+            # Both lookups of admission: a block's, and the tail's past the block boundary.
             Mutation(
                 rel_path=f"{CONTEXTS}/ops_admit.rs",
                 old="        let known = self.shared[req.group].contains_key(&x);",
                 new="        let known = self.shared[req.group].contains_key(&x) || self.tier.contains_key(&x);",
+                count=2,
             ),
             Mutation(
                 rel_path=f"{CONTEXTS}/ops_admit.rs",
@@ -499,6 +561,36 @@ HAZARDS: tuple[Hazard, ...] = (
         verus=("contexts::ops_commit", "*Contexts::commit"),
     ),
     Hazard(
+        name="TailHeld",
+        prop="Isolated|TailPrivate|Coherent",
+        # Admission clones a tail into a private block of the request: the mutation maps the
+        # shared tail itself, which the request's next step would write.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_admit.rs",
+                old="            row.set(top, Cell::Own);",
+                new="            row.set(top, Cell::Shared(x));",
+            ),
+        ),
+        workload="tail",
+    ),
+    Hazard(
+        name="TailAhead",
+        prop="Published",
+        # A kept tail holds the committed positions of its block: the mutation keeps the block
+        # through the device's progress, positions a step in flight computed and has not
+        # landed (ghost: the shipped proof that the tail names committed tokens, its own
+        # record's, is rejected).
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_admit.rs",
+                old="        let n = self.reqs[request].n;",
+                new="        let n = if self.reqs[request].steps.len() > 0 && self.reqs[request].steps[0].forwarded { self.reqs[request].steps[0].committed_pos } else { self.reqs[request].n };",
+            ),
+        ),
+        verus=("contexts::ops_admit", "*Contexts::keep_tail"),
+    ),
+    Hazard(
         name="WindowLate",
         prop="Windowed",
         # A commit drops the blocks its window passed.
@@ -532,20 +624,28 @@ const B: Token = 2;
 /// the property it breaks.
 /// The properties of the context layer's state a run breaks. `salts` names the isolation key
 /// each slot's request arrived with (empty when it named none).
-fn state_violations(m: &Contexts, salts: &BTreeMap<usize, Vec<u8>>) -> Vec<(&'static str, String)> {
+fn state_violations(m: &Contexts, salts: &BTreeMap<usize, Vec<u8>>, pubs: &BTreeSet<Key>) -> Vec<(&'static str, String)> {
     let mut v: Vec<(&'static str, String)> = Vec::new();
     let b = m.block_size();
     let ver = m.version();
     let known: Vec<BTreeSet<Key>> =
         (0..m.groups()).map(|g| m.shared_blocks(g).into_iter().map(|(d, _)| d).collect()).collect();
 
+    let tails: Vec<BTreeSet<Key>> = (0..m.groups())
+        .map(|g| m.shared_blocks(g).into_iter().filter(|(_, e)| e.form == KeyForm::Tail).map(|(d, _)| d).collect())
+        .collect();
+
     for (r, q) in m.requests().iter().enumerate() {
-        // C5 Isolated: a shared block a request holds is one its group knows.
+        // C5 Isolated: a shared block a request holds is one its group knows. C18 TailPrivate:
+        // none is a tail, which a request only ever holds as its private copy.
         for (c, row) in q.tab.iter().enumerate() {
             for (k, cell) in row.iter().enumerate() {
                 if let Cell::Shared(d) = cell {
                     if !known[q.group].contains(d) {
                         v.push(("Isolated", format!("request {r} ({c}, {k}) holds {} its group lacks", d.hex())));
+                    }
+                    if tails[q.group].contains(d) {
+                        v.push(("TailPrivate", format!("request {r} ({c}, {k}) holds the tail {}", d.hex())));
                     }
                 }
             }
@@ -587,6 +687,11 @@ fn state_violations(m: &Contexts, salts: &BTreeMap<usize, Vec<u8>>) -> Vec<(&'st
                 if !q.live[c] || dn > dev.len() {
                     v.push(("Coherent", format!("request {r} context {c} lost its overwritten value")));
                 }
+                // C20 OneSnapshot: the request holds at most one snapshot of the context.
+                let held = q.tab[c].iter().filter(|cell| matches!(cell, Cell::Shared(_))).count();
+                if held > 1 {
+                    v.push(("OneSnapshot", format!("request {r} context {c} holds {held} snapshots")));
+                }
                 continue;
             }
 
@@ -616,9 +721,14 @@ fn state_violations(m: &Contexts, salts: &BTreeMap<usize, Vec<u8>>) -> Vec<(&'st
                 if own && k * b >= reach {
                     v.push(("Released", format!("request {r} ({c}, {k}) private past its reservation {reach}")));
                 }
-                // C13 Filled: the committed positions fill no private block.
-                if own && (k + 1) * b <= n {
-                    v.push(("Filled", format!("request {r} ({c}, {k}) private and filled by {n}")));
+                // C13 Filled: a private block of a request that writes lies within its committed
+                // positions only as a duplicate a commit handed the pool under its key.
+                if own && !q.no_write && (k + 1) * b <= n {
+                    let published = (k + 1) * b + decl.after <= q.rec.len()
+                        && pubs.contains(&block_digest(ver, c, decl.by_content, decl.after, salt, &q.rec, k, b));
+                    if !published {
+                        v.push(("Filled", format!("request {r} ({c}, {k}) private and filled by {n}, its key unpublished")));
+                    }
                 }
                 // C14 Windowed: no block the window passed is held.
                 if *cell != Cell::Empty && w > 0 && (k + 1) * b + w <= n {
@@ -696,7 +806,7 @@ fn ran(steps: &[evoserve_core::contexts::Step]) -> usize {
 }
 
 /// The action properties over one input: C6 (a step runs only once placed), C7
-/// HandoffKeeps, C8 FaultKeeps and C11 Recorded.
+/// HandoffKeeps, C8 FaultKeeps, C11 Recorded and C17 WriteAround.
 fn transition_violations(pre: &[Request], m: &Contexts, outs: &[Output], fault: bool) -> Vec<(&'static str, String)> {
     let mut v: Vec<(&'static str, String)> = Vec::new();
     let post = m.requests();
@@ -709,6 +819,12 @@ fn transition_violations(pre: &[Request], m: &Contexts, outs: &[Output], fault: 
             let i = ran(&p.steps);
             if i >= p.steps.len() || !p.steps[i].placed {
                 v.push(("Placement", format!("request {request} ran step {i}, which the pool had not placed")));
+            }
+        }
+        // C17 WriteAround: a commit of a request that writes nothing publishes nothing.
+        if let Output::Committed { request, published, .. } = o {
+            if pre.get(*request).is_some_and(|p| p.no_write) && !published.is_empty() {
+                v.push(("WriteAround", format!("request {request} writes nothing and published {} blocks", published.len())));
             }
         }
     }
@@ -738,6 +854,8 @@ struct Run {
     order: Vec<&'static str>,
     /// The isolation key of the request in each slot.
     salts: BTreeMap<usize, Vec<u8>>,
+    /// The digest of every key a commit or a kept tail handed the pool (`Contexts.tla` `pubs`).
+    pubs: BTreeSet<Key>,
 }
 
 impl Run {
@@ -751,6 +869,7 @@ impl Run {
             seen: BTreeMap::new(),
             order: Vec::new(),
             salts: BTreeMap::new(),
+            pubs: BTreeSet::new(),
         }
     }
 
@@ -762,7 +881,12 @@ impl Run {
         self.m.take(input);
         let outs = drain(&mut self.m);
         let mut found = transition_violations(&pre, &self.m, &outs, fault);
-        found.extend(state_violations(&self.m, &self.salts));
+        for o in &outs {
+            if let Output::Committed { published, .. } | Output::TailKept { published, .. } = o {
+                self.pubs.extend(published.iter().map(|(_, _, key)| key.digest));
+            }
+        }
+        found.extend(state_violations(&self.m, &self.salts, &self.pubs));
         for (prop, msg) in found {
             if !self.seen.contains_key(prop) {
                 self.seen.insert(prop, format!("{} step {} {shown}: {msg}", self.name, self.step));
@@ -776,9 +900,21 @@ impl Run {
         self.add_salted(home, prompt, b"")
     }
 
+    /// Adds a request that writes nothing to the prefix cache.
+    fn add_no_write(&mut self, home: usize, prompt: &[Token]) -> usize {
+        let outs = self.take(Input::AddRequest { home, prompt: prompt.to_vec(), inputs: Vec::new(), salt: Vec::new(), skip_reading_prefix_cache: false, no_write: true });
+        match outs.first() {
+            Some(Output::Added { request }) => {
+                self.salts.insert(*request, Vec::new());
+                *request
+            }
+            other => panic!("{}: adding a request gave {other:?}", self.name),
+        }
+    }
+
     /// Adds a request of isolation key `salt`.
     fn add_salted(&mut self, home: usize, prompt: &[Token], salt: &[u8]) -> usize {
-        let outs = self.take(Input::AddRequest { home, prompt: prompt.to_vec(), inputs: Vec::new(), salt: salt.to_vec() });
+        let outs = self.take(Input::AddRequest { home, prompt: prompt.to_vec(), inputs: Vec::new(), salt: salt.to_vec(), skip_reading_prefix_cache: false, no_write: false });
         match outs.first() {
             Some(Output::Added { request }) => {
                 self.salts.insert(*request, salt.to_vec());
@@ -854,6 +990,18 @@ fn commit() -> Run {
     run.admit(r);
     run.step(r, 2, &[], &[]);
     run.step(r, 2, &[B, A], &[]);
+    run
+}
+
+/// A request that writes nothing runs to its length with the hybrid declaration: its steps fill
+/// blocks and cross boundaries, and it lists no snapshot.
+fn no_write() -> Run {
+    let mut run = Run::new("no_write", vec![kv(), gdn()], 1);
+    let r = run.add_no_write(0, &[A, B, A]);
+    run.admit(r);
+    run.step(r, 2, &[], &[]);
+    run.step(r, 2, &[B, A], &[]);
+    run.step(r, 2, &[B], &[]);
     run
 }
 
@@ -943,6 +1091,17 @@ fn move_group() -> Run {
 }
 
 /// A request with committed positions loses a placed step that has not run.
+/// A hybrid request computes its prompt in two steps, each crossing a block boundary: the
+/// second commit's snapshot takes the place of the first's.
+fn snapshots() -> Run {
+    let mut run = Run::new("snapshots", vec![kv(), gdn()], 1);
+    let r = run.add(0, &[A, B, A, B, A]);
+    run.admit(r);
+    run.step(r, 2, &[], &[1]);
+    run.step(r, 2, &[], &[1]);
+    run
+}
+
 fn fault() -> Run {
     let mut run = Run::new("fault", vec![kv()], 1);
     let r = run.add(0, &[A, B, A]);
@@ -1020,9 +1179,10 @@ fn tenants() -> Run {
 }
 
 /// A hybrid request publishes its first block and the snapshot there and ends; the pool names
-/// both and demotes them to the host tier. A request of the same first block is admitted before
-/// any load, and another once only the appended block was loaded back: neither reaches depth 2
-/// in the group for every context, so both start at 0.
+/// both, demotes the block to the host tier and reclaims the snapshot, which its tier holds as
+/// another scheduler stored it (`TierLearned`). A request of the same first block is admitted
+/// before any load, and another once only the appended block was loaded back: neither reaches
+/// depth 2 in the group for every context, so both start at 0.
 fn tier() -> Run {
     let mut run = Run::new("tier", vec![kv(), gdn()], 1);
     let r0 = run.add(0, &[A, B, A]);
@@ -1035,8 +1195,13 @@ fn tier() -> Run {
         run.take(Input::Learned { group: 0, block: 7 + i, key: key.clone() });
     }
     run.take(Input::Discard { request: r0 });
-    for i in 0..keys.len() {
-        run.take(Input::Demote { block: 7 + i });
+    for (i, key) in keys.iter().enumerate() {
+        if key.form == KeyForm::Prefix {
+            run.take(Input::Demote { block: 7 + i });
+        } else {
+            run.take(Input::Reclaim { block: 7 + i });
+            run.take(Input::TierLearned { key: key.clone() });
+        }
     }
     run.admit(r1);
     if let Some(key) = keys.iter().find(|k| k.form == KeyForm::Prefix) {
@@ -1068,12 +1233,32 @@ fn import() -> Run {
     run
 }
 
+/// A request with a full attention and a sliding-window context commits three positions and
+/// keeps its partial last block as a tail of each, then ends; a request of the same tokens is
+/// admitted past the full block into a private copy of the tails and decodes on.
+fn tail() -> Run {
+    let swa = ContextDecl::new("swa", Kind::Append, 2, false);
+    let mut run = Run::new("tail", vec![kv(), swa], 1);
+    let r0 = run.add(0, &[A, B, A]);
+    run.admit(r0);
+    run.step(r0, 2, &[], &[]);
+    run.step(r0, 1, &[B], &[]);
+    run.take(Input::KeepTail { request: r0 });
+    run.take(Input::Discard { request: r0 });
+    let r1 = run.add(0, &[A, B, A, B]);
+    run.admit(r1);
+    run.step(r1, 1, &[A], &[]);
+    run
+}
+
 fn main() {
     let workloads: Vec<(&str, fn() -> Run)> = vec![
         ("commit", commit),
+        ("no_write", no_write),
         ("reclaim", reclaim),
         ("window", window),
         ("hybrid_start", hybrid_start),
+        ("snapshots", snapshots),
         ("replace", replace),
         ("replace_in_flight", replace_in_flight),
         ("preempt", preempt),
@@ -1087,6 +1272,7 @@ fn main() {
         ("tenants", tenants),
         ("tier", tier),
         ("import", import),
+        ("tail", tail),
     ];
     let wanted: Vec<String> = std::env::args().skip(1).collect();
     for w in &wanted {

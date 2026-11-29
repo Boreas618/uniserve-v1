@@ -8,13 +8,11 @@
 //! | Module | Holds |
 //! | --- | --- |
 //! | [`allocation`] | [`Storage`](allocation::Storage): one allocation the rank owns or maps, and the tensor over a window of it that execution lends to a forward |
-//! | [`buffers`] | [`BufferMemory`](buffers::BufferMemory): a rank's media memory (its product buffer, its slots' trajectory rows and its parts of the host encoder and latent regions), lent by the runs of the rank's device block tables, and the copies between them |
 //! | [`cache`] | [`KvCacheMemory`](cache::KvCacheMemory): the KV cache's planes, pooled page tables and host tier, lent to a causal forward as the blocks of the model's appended context ([`Blocks`](cache::Blocks)) |
 //! | [`context`] | The layout of the contexts a model declares, as the base derives it: what backs each one ([`Backing`](context::Backing)) and the fields of an overwritten context's layers |
 //! | [`client`] | [`StorageClient`](client::StorageClient): the rank's connection to the Storage Server, the exclusive storages it takes there and its share of each GPU's quota |
 //! | [`exclusive`] | [`ExclusiveStorage`](exclusive::ExclusiveStorage): how an owner takes exclusive storage, at the server or local to the process |
 //! | [`host_pages`] | [`HostPart`](host_pages::HostPart): a rank's mapping of its part of one host region |
-//! | [`encoders`] | The host encoder region: the size of its units and of the rank's part |
 //! | [`division`] | How a GPU's quota is divided when a rank starts: the weights, the runners' regions, the storages sized by request slots, and the cache's units from what remains |
 //! | [`latent`] | The host latent region: the size of its units and of the rank's part, and the copy manifest of a trajectory saved under another parallel configuration |
 //! | [`graph_pool`] | [`GraphPool`](graph_pool::GraphPool): the runners' regions and the resident pool of one device, mapped at fixed addresses and reserved in the GPU's quota |
@@ -28,9 +26,9 @@
 //!
 //! **Retained weights** are read-only and shared: one allocation per weight key and GPU,
 //! mapped by every rank and epoch that loads the weight, with small weights packed into shared
-//! allocations. A weight tensor is `ops::retained` over the mapping's address, so the
-//! modules and graphs of a rank hold addresses that an update in place keeps while it changes
-//! the bytes behind them.
+//! allocations. A weight tensor is `ops::retained` over the lease of the mapping, so the
+//! modules and graphs of a rank hold the mapping, at addresses an update in place keeps while it
+//! changes the bytes behind them, until the last of them is gone.
 //!
 //! **Exclusive storages** are the rank's scope's own: the cache planes, the memory of a buffer
 //! pool region, which every epoch that names the region maps writable while the buffer pool
@@ -45,16 +43,14 @@
 //! ## What the process maps itself
 //!
 //! The memory a forward computes in is the process's own and is not retained: one region per
-//! runner, which its captured graphs address, and the resident pool, which
-//! holds the rank's media memory. The rank reserves it in the same
+//! runner, which its captured graphs address, and the resident pool, which holds a media rank's
+//! buffers. The rank reserves it in the same
 //! quota, so the division of a GPU counts it beside the server's storages.
 
 pub(crate) mod allocation;
-pub(crate) mod buffers;
 pub mod client;
 pub mod context;
 pub mod division;
-pub(crate) use self::host_pages::encoders;
 pub mod exclusive;
 pub mod graph_pool;
 pub(crate) mod host_pages;
@@ -63,38 +59,7 @@ pub mod pool;
 pub mod reload;
 pub(crate) mod room;
 pub mod tables;
-pub mod tier;
 pub mod weights;
-
-use platform::DeviceId;
-use tensor::{DType, Shape, Tensor};
-
-use crate::error::Result;
-
-/// The tensor of `shape` elements of `dtype` at `address` of memory execution owns and lends to
-/// a forward: on `device`, or a meta tensor, which has a shape and an element type and no data,
-/// for an owner that holds no device.
-///
-/// # Safety
-///
-/// On a device, `address` is the first of the tensor's elements in memory the caller keeps
-/// mapped, and unwritten by anything but the kernels launched on the tensor, until every tensor
-/// over it is dropped and the stream work issued on them has completed. A meta tensor's address
-/// is never read.
-pub(crate) unsafe fn lend(
-    address: u64,
-    shape: impl Into<Shape>,
-    dtype: DType,
-    device: Option<DeviceId>,
-) -> Result<Tensor> {
-    let device = match device {
-        Some(device) => ops::cuda(device.0 as usize),
-        None => ops::meta(),
-    };
-
-    // SAFETY: forwarded from the caller.
-    Ok(unsafe { ops::external(address, shape, dtype, &device) }?)
-}
 
 /// What the tests of this module's files share.
 #[cfg(test)]

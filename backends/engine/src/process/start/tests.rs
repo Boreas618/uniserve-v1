@@ -20,11 +20,9 @@ use std::time::Instant;
 
 use crate::batch::{Capacity, Shape, StepMode};
 use crate::executor::peers::Liveness;
-use crate::memory::buffers::UNIT_BYTES;
-use crate::memory::encoders;
 use proto::config::EngineArgs;
 use proto::request::GenerationLimits;
-use storage::runtime::{GroupId, Medium, Open};
+use storage::runtime::{GroupId, Open};
 
 use super::{Engine, FIRST_GENERATION, lowered, start};
 use crate::memory::client::{StorageClient, StorageLaunch};
@@ -38,13 +36,12 @@ use testkit::serving::{DEPLOYMENT, StorageServer, launch};
 /// the engines of a case.
 const READER: u64 = 9;
 
-/// The host pools of the serving epoch and of a target of its layout that halves them
-/// (`kv_cache_config.host_gib`). A meta start numbers its KV planes at their fewest units
-/// whatever `kv_cache_config.max_tokens` states, so the host pools are what such a target sizes
-/// apart from the serving epoch there; the regions of either size are resized alike
+/// The device arena of the serving epoch and of a target of its layout that halves it
+/// (`kv_cache_config.arena_bytes`): the size the two epochs' sessions state of the KV region they
+/// share, which each resizes the region to once it is promoted
 /// (`crate::process::epoch::grow_regions`).
-const SERVING_HOST_GIB: u64 = 2;
-const TARGET_HOST_GIB: u64 = 1;
+const SERVING_ARENA_BYTES: u64 = 64 << 20;
+const TARGET_ARENA_BYTES: u64 = 32 << 20;
 
 /// The Storage Server launch of `launch`'s engine, whose Storage Server is `server`.
 fn storage_launch(server: &StorageServer, launch: &EngineArgs) -> StorageLaunch {
@@ -102,7 +99,7 @@ fn open_admission(engine: &Engine) {
 /// Drains `engine` beside an epoch of the same layout, which keeps the regions the two share
 /// (`Drain` without `shrink`), and waits until every scheduler holds no request.
 fn drain_beside(engine: &Engine) {
-    for reply in drain(&engine.inboxes(), Some(Instant::now() + LONG), false).unwrap() {
+    for reply in drain(&engine.inboxes(), Some(Instant::now() + LONG), false, false).unwrap() {
         reply.recv_timeout(LONG).unwrap();
     }
 }
@@ -156,15 +153,15 @@ fn held(server: &StorageServer, open: &Open, names: &BTreeSet<String>) -> BTreeM
     held
 }
 
-/// The parts of an update of the host pools' size (`kv_cache_config.host_gib`) over the
-/// fixture's layout, at `server`: the serving engine of epoch 1, of [`SERVING_HOST_GIB`], started
-/// with its admission open; the launch of the target of epoch 2, of the same layout, which states
-/// [`TARGET_HOST_GIB`] and parks (it succeeds epoch 1); and the layout of the reader's sessions,
-/// the serving epoch's.
+/// The parts of an update of the device arena's size (`kv_cache_config.arena_bytes`) over the
+/// fixture's layout, at `server`: the serving engine of epoch 1, of [`SERVING_ARENA_BYTES`],
+/// started with its admission open; the launch of the target of epoch 2, of the same layout,
+/// which states [`TARGET_ARENA_BYTES`] and parks (it succeeds epoch 1); and the layout of the
+/// reader's sessions, the serving epoch's.
 fn update(server: &StorageServer) -> (Engine, EngineArgs, Open) {
     let mut serving = launch();
     serving.engine_config.device.device = proto::config::DeviceKind::Meta;
-    serving.engine_config.kv_cache.host_gib = NonZeroU64::new(SERVING_HOST_GIB);
+    serving.engine_config.kv_cache.arena_bytes = NonZeroU64::new(SERVING_ARENA_BYTES);
 
     let mut target = serving.clone();
     target.epoch = 2;
@@ -172,7 +169,7 @@ fn update(server: &StorageServer) -> (Engine, EngineArgs, Open) {
     target.predecessor = Some(proto::request::wire::Predecessor {
         epoch: serving.epoch,
     });
-    target.engine_config.kv_cache.host_gib = NonZeroU64::new(TARGET_HOST_GIB);
+    target.engine_config.kv_cache.arena_bytes = NonZeroU64::new(TARGET_ARENA_BYTES);
 
     let mut reader = serving.clone();
     reader.epoch = READER;
@@ -185,8 +182,8 @@ fn update(server: &StorageServer) -> (Engine, EngineArgs, Open) {
 }
 
 /// The names of the regions both engines' sessions name, which the buffer pool holds once for
-/// both: the region of the KV planes and the host pools among them, the target stating half the
-/// serving engine's units of each host pool.
+/// both: the device arena of the KV cache among them, the target stating half the serving
+/// engine's units of it.
 fn shared(serving: &Engine, target: &Engine) -> BTreeSet<String> {
     let (theirs, ours) = (stated(serving), stated(target));
     let shared: BTreeSet<String> = theirs
@@ -199,17 +196,7 @@ fn shared(serving: &Engine, target: &Engine) -> BTreeSet<String> {
     let (open, _) = head.session().unwrap();
     let kv = &open.regions[kv_regions(open)[0]].name;
     assert!(shared.contains(kv), "{shared:?}");
-    let pools: Vec<&String> = open
-        .regions
-        .iter()
-        .filter(|region| region.tier == Medium::Host)
-        .map(|region| &region.name)
-        .collect();
-    assert!(!pools.is_empty(), "the launch keeps a host tier");
-    for pool in pools {
-        assert!(shared.contains(pool), "{shared:?}");
-        assert_eq!(ours[pool], theirs[pool] / 2, "{pool}");
-    }
+    assert_eq!(ours[kv], theirs[kv] / 2, "{kv}");
     shared
 }
 
@@ -222,7 +209,7 @@ fn stated_of(engine: &Engine, names: &BTreeSet<String>) -> BTreeMap<String, u32>
 }
 
 /// The cache's size is no layout: a target of the serving epoch's layout that states half its
-/// host pools names the regions the serving engine's session names, and its start parks it with
+/// arena names the regions the serving engine's session names, and its start parks it with
 /// every region the two share at the serving epoch's size, so the serving epoch keeps its
 /// capacity while the target prepares. Its promotion resizes them to its own sizes, and a commit,
 /// which drains the serving engine beside it and ends it, keeps them.
@@ -343,7 +330,8 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
     let kv = regions[0];
 
     // Once admission opened, a successor epoch of the layout finds the region holding every unit
-    // past the padding unit, over the segments the start's rank created and its head granted.
+    // past those it reserves (an arena reserves none), over the segments the start's rank created
+    // and its head granted.
     open_admission(&engine);
     let mut successor = launch.clone();
     successor.epoch = 2;
@@ -353,7 +341,10 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
     let _pairs = next.open(next_open).unwrap();
     let (_, next_opened) = next.session().unwrap();
     let limit = open.regions[kv].limit;
-    assert_eq!(next_opened.regions[kv], (opened.regions[kv].0, limit - 1));
+    assert_eq!(
+        next_opened.regions[kv],
+        (opened.regions[kv].0, limit - open.regions[kv].reserved)
+    );
     let units: u32 = next_opened.segments[kv]
         .iter()
         .map(|(_, _, units)| units)
@@ -480,8 +471,9 @@ fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefill
     let liveness = Liveness::new(Arc::new(|| {}));
     let engine = start(&launch, &storage, built_in_schedule(), liveness, no_room()).unwrap();
 
-    // The rank's one worker serves the prefills and the image encodings: its causal runner and
-    // its vision runner. A row of an encoder output is a row of features and its coordinates.
+    // The rank's one worker serves the prefills and the image encodings, which a prefill
+    // computes into its runner's content staging before its forward. A row of an encoder output
+    // is a row of features and its coordinates.
     let feature_bytes: u32 = 2048 * 2 + 3 * 4;
     assert_eq!(engine.workers.len(), 1);
     for function in ["prefill", "decode", "encode_image"] {
@@ -492,17 +484,6 @@ fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefill
     assert_eq!(capacity.feature_bytes, feature_bytes);
     assert_ne!(capacity.encoder_identity, "");
 
-    // An admitted image's block is written whole by one prefill, so it holds at most the 32
-    // rows of the widest prefill bucket: the vision runner captures the grids of 32 rows and of
-    // each doubling below, of `2 × 2` patches a row, and none of the tower's larger grids.
-    let encodes: Vec<u32> = capacity
-        .buckets
-        .iter()
-        .filter(|shape| shape.function == "encode_image")
-        .map(|shape| shape.tokens)
-        .collect();
-    assert_eq!(encodes, [128, 64, 32, 16, 8, 4]);
-
     // The limits the engine reports: an image's grid within the widest prefill bucket, which
     // writes it whole, and its features at that many rows.
     assert_eq!(engine.limits.max_vit_grid_tokens, 32);
@@ -512,34 +493,22 @@ fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefill
     );
     assert_ne!(engine.limits.encoder_cache_entries, 0);
 
-    // The session: after the cache groups, the class of encoder outputs, sized per request, its
-    // host copies in the host region of encoder outputs; the group's region of them holds eight
-    // outputs of the largest admitted image, 32 rows, in 256-byte units.
+    // The session holds no encoder output: after the cache groups, the class of stored
+    // trajectories follows, and no region holds images' features.
     {
         let head = service::lock(engine.head.as_ref().unwrap());
         let (open, _) = head.session().unwrap();
-        let class = capacity.cache_groups.len();
-        // A text deployment holds no product: the class of stored trajectories follows.
-        assert_eq!(usize::from(open.trajectory), class + 1);
-        let outputs = &open.classes[class];
-        assert_eq!(outputs.units, 0);
-        let (host, _) = outputs.host.unwrap();
-        let host = &open.regions[usize::from(host)];
-        assert!(host.name.starts_with("host encoders"), "{}", host.name);
-        assert_eq!(
-            (host.tier, host.part_bytes),
-            (Medium::Host, encoders::PAGE_BYTES)
+        assert_eq!(usize::from(open.trajectory), capacity.cache_groups.len());
+        assert!(
+            open.regions
+                .iter()
+                .all(|region| !region.name.contains("encoders")),
+            "{:?}",
+            open.regions
+                .iter()
+                .map(|region| &region.name)
+                .collect::<Vec<_>>()
         );
-
-        let regions = &open.groups[0].regions[class];
-        assert_eq!(regions.len(), 1);
-        let region = &open.regions[usize::from(regions[0])];
-        assert_eq!(
-            (region.tier, region.part_bytes),
-            (Medium::Device, UNIT_BYTES)
-        );
-        let largest = 32 * u64::from(feature_bytes);
-        assert_eq!(u64::from(region.units), 8 * largest.div_ceil(UNIT_BYTES));
     }
 
     let mut outputs = Vec::new();
@@ -554,6 +523,114 @@ fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefill
     );
 }
 
+/// The launch of FastH3 (`FastVideo-FastH3-8-Step-V2`, read from its shard headers alone) served
+/// by the MiniMax-H3 package on one meta rank of one group that holds every block MiniMax-H3
+/// declares, at the deployment's one size and prompt capacity.
+fn fast_h3_launch() -> EngineArgs {
+    let mut launch = launch();
+    let config = &mut launch.engine_config;
+    config.device.device = proto::config::DeviceKind::Meta;
+    config.model.model = testkit::assets::FAST_H3_8_STEP
+        .snapshot()
+        .to_string_lossy()
+        .into_owned();
+    config.model.max_model_len = 1024;
+    config.package = Some(testkit::layouts::package());
+    config.video = proto::config::VideoConfig {
+        max_seconds: Some(4.0),
+        sizes: Some(vec!["1344x768".to_owned()]),
+        text_capacities: Some(vec![std::num::NonZeroU32::new(1024).unwrap()]),
+        ..Default::default()
+    };
+    let groups = proto::config::WorkerGroupConfig::parse_file(
+        r#"
+[[worker_groups]]
+id = "model"
+ranks = ["cuda:0"]
+queue_depth = 2
+
+[worker_groups.blocks.transformer]
+[worker_groups.blocks.text_encoder]
+[worker_groups.blocks.video_decoder]
+[worker_groups.blocks.audio_decoder]
+"#,
+        "localhost",
+    )
+    .unwrap();
+    launch.group = groups[0].id.0.clone();
+    config.parallel.worker_groups = groups;
+    launch
+}
+
+/// A model whose contexts are no attention layer's keys and values (MiniMax-H3: its prompt's
+/// features and conditioning keyed by content, its video and audio latents overwritten) starts:
+/// its rank's arena holds the classes of its overwritten contexts alone, one checkpoint a
+/// position since no appended class sets a block size, and its group states no token phase. The
+/// rank places that arena's units at its Storage Server as a token model's rank places its own:
+/// a successor epoch of the layout finds the region holding every unit past those it reserves,
+/// over the segments the start's rank created.
+#[test]
+#[ignore = "reads the headers of a released FastH3 checkpoint, which the repository does not hold"]
+fn a_meta_start_of_a_model_of_overwritten_contexts_lays_out_their_classes_alone() {
+    let server = StorageServer::start();
+    let launch = fast_h3_launch();
+    let engine = start_on_meta(&server, &launch);
+
+    assert_eq!(engine.workers.len(), 1);
+    let (_, capacity) = &engine.capacities[0];
+    // The video and audio latents, each a class of one request's state.
+    assert_eq!(capacity.cache_groups.len(), 2);
+    assert!(capacity.ingest_function().is_none());
+    assert!(capacity.progress_function().is_none());
+    {
+        let head = service::lock(engine.head.as_ref().unwrap());
+        let (open, _) = head.session().unwrap();
+        let overwritten: Vec<_> = open
+            .classes
+            .iter()
+            .filter(|class| class.context == Some(storage::runtime::Context::Overwritten))
+            .collect();
+        assert_eq!(overwritten.len(), 2);
+        assert!(open.classes.iter().all(|class| !matches!(
+            class.context,
+            Some(storage::runtime::Context::Appended { .. })
+        )));
+    }
+
+    let (open, opened) = {
+        let head = service::lock(engine.head.as_ref().unwrap());
+        let (open, opened) = head.session().unwrap();
+        (open.clone(), opened.clone())
+    };
+    let regions = kv_regions(&open);
+    assert_eq!(regions.len(), 1, "the overwritten classes' one arena");
+    let arena = regions[0];
+
+    open_admission(&engine);
+    let mut successor = launch.clone();
+    successor.epoch = 2;
+    let next_open = layout(&successor, &loaded(&successor)).unwrap();
+    let mut next =
+        StorageClient::connect_head(&server.socket, DEPLOYMENT, 2, 2, server.claim(2)).unwrap();
+    let _pairs = next.open(next_open).unwrap();
+    let (_, next_opened) = next.session().unwrap();
+    let limit = open.regions[arena].limit;
+    assert_eq!(
+        next_opened.regions[arena],
+        (
+            opened.regions[arena].0,
+            limit - open.regions[arena].reserved
+        )
+    );
+    let units: u32 = next_opened.segments[arena]
+        .iter()
+        .map(|(_, _, units)| units)
+        .sum();
+    assert_eq!(units, limit);
+    next.close().unwrap();
+    close(engine);
+}
+
 /// What a worker group serving `functions` states, with a prefill bucket of `tokens` tokens and
 /// encoder outputs of `feature_bytes` a token.
 fn capacity(functions: &[&str], tokens: u32, feature_bytes: u32) -> Capacity {
@@ -565,7 +642,6 @@ fn capacity(functions: &[&str], tokens: u32, feature_bytes: u32) -> Capacity {
     for &f in functions {
         if f == "encode_image" {
             encoders.insert(proto::request::ImageEncoder::Vision, f.to_owned());
-            buckets.push(Shape::encode_image(4, 0));
         } else if f == "encode_latent" {
             encoders.insert(proto::request::ImageEncoder::Latent, f.to_owned());
             buckets.push(Shape::host_tokens(f.to_owned(), 4, 0));
@@ -655,11 +731,13 @@ fn shares_regions_is_none_without_device_kv_regions_and_reports_peer_segments_ot
     let kv = kv_regions(&text_open);
     assert!(!kv.is_empty());
 
-    // A session with no fixed-unit device KV regions (such as a video deployment whose products
-    // and trajectories have `units == 0`) reports `None` so layout equality decides sharing.
+    // A session with no context class and no fixed-unit device region (such as a video
+    // deployment whose products and trajectories have `units == 0`) reports `None` so layout
+    // equality decides sharing.
     let mut no_kv_open = text_open.clone();
     for class in &mut no_kv_open.classes {
         class.units = 0;
+        class.context = None;
     }
     assert!(kv_regions(&no_kv_open).is_empty());
 
@@ -670,6 +748,7 @@ fn shares_regions_is_none_without_device_kv_regions_and_reports_peer_segments_ot
         registers: Vec::new(),
         session: 1,
         version: None,
+        transports: Vec::new(),
     };
     assert_eq!(super::shares_regions(&no_kv_open, &empty, 2), None);
     assert_eq!(super::shares_regions(&text_open, &empty, 2), Some(false));

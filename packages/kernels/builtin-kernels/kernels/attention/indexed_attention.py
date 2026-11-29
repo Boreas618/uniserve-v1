@@ -10,7 +10,11 @@ over the entries ``n`` of ``selection[t]`` that are not negative.
 
 Position ``n`` of the token's request lies at row ``n % PAGE`` of page
 ``page_table[rows[t], n // PAGE]`` of the ``[pages, PAGE, KV_HEADS,
-HEAD_DIM]`` planes; a negative entry names no position.
+HEAD_DIM]`` planes, views of the device arena whose pages lie ``page_stride``
+elements apart and whose rows of a page are contiguous; a negative entry
+names no position. A position whose table entry names no page (`u32::MAX`, the
+arena's `NO_PAGE`, which the i32 table reads as -1) is none either: it is
+neither loaded nor weighed.
 
 The scores, the softmax and the sum are FP32. Each probability is rounded
 into the values' element type before it multiplies its value, as the
@@ -35,6 +39,7 @@ def _scores(
     start,
     columns,
     max_pages,
+    page_stride,
     scale,
     kv_head,
     lanes,
@@ -54,8 +59,12 @@ def _scores(
     page = tl.load(
         page_table + row * max_pages + position // PAGE, mask=named, other=0
     ).to(tl.int64)
-    slot = page * PAGE + position % PAGE
-    rows = (slot * KV_HEADS + kv_head) * HEAD_DIM
+    named = named & (page >= 0)
+    page = tl.maximum(page, 0)
+    rows = (
+        page * page_stride
+        + ((position % PAGE) * KV_HEADS + kv_head).to(tl.int64) * HEAD_DIM
+    )
 
     keys = tl.load(
         key + rows[:, None] + lanes[None, :],
@@ -77,6 +86,7 @@ def _indexed_attention_kernel(
     out,
     max_pages,
     columns,
+    page_stride,
     scale,
     HEADS: tl.constexpr,
     KV_HEADS: tl.constexpr,
@@ -87,10 +97,11 @@ def _indexed_attention_kernel(
 ):
     """Attend query head ``program_id(0)`` of token ``program_id(1)``.
 
-    ``query`` and ``out`` are ``[tokens, HEADS, HEAD_DIM]``, ``key`` and
-    ``value`` ``[pages, PAGE, KV_HEADS, HEAD_DIM]``, ``selection`` ``[tokens,
-    columns]`` i32, all contiguous; ``page_table`` is ``[rows, max_pages]`` and
-    ``rows`` ``[tokens]``.
+    ``query`` and ``out`` are ``[tokens, HEADS, HEAD_DIM]`` and ``selection``
+    ``[tokens, columns]`` i32, contiguous; ``key`` and ``value`` ``[pages,
+    PAGE, KV_HEADS, HEAD_DIM]``, each page's rows contiguous and the pages
+    ``page_stride`` elements apart in both; ``page_table`` is ``[rows,
+    max_pages]`` and ``rows`` ``[tokens]``.
     """
     head = tl.program_id(0)
     token = tl.program_id(1).to(tl.int64)
@@ -116,6 +127,7 @@ def _indexed_attention_kernel(
             start,
             columns,
             max_pages,
+            page_stride,
             scale,
             kv_head,
             lanes,
@@ -150,6 +162,7 @@ def _indexed_attention_kernel(
             start,
             columns,
             max_pages,
+            page_stride,
             scale,
             kv_head,
             lanes,

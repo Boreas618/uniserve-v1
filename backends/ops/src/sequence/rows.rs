@@ -1,37 +1,38 @@
-//! `copy_rows_batch`: the copies of rows between blocks of an overwritten context's fields, many
-//! fields in one call (`evoserve::context::CopyRowsBatch`, whose kernel a package registers).
+//! `copy_pages`: the copies of an overwritten context's pages inside the device arena, every
+//! layer field in one call (`evoserve::context::CopyPages`, whose kernel a package registers).
 //!
 //! ```text
-//! views[v][dst_indices[j]] = sources[v][src_indices[j]]     both indices non-negative
+//! arena[into[f, r] ..][.. bytes[f]] = arena[from[f, pick[r]] ..][.. bytes[f]]
+//!     pick[r] ≥ 0, both offsets name a page (non-negative as I64) and differ
 //! ```
 //!
-//! With no sources each view copies within itself, skipping a row copied onto itself. Every view
-//! is `[rows, columns]`, row-major, of one row width in bytes; the indices are `[count]` I32 and a
-//! negative one names no row.
+//! The page columns are I64 byte offsets into the arena, `u64::MAX` for no page.
 
 use crate::Op;
 use crate::Operand;
 
-/// The arguments of `copy_rows_batch`.
+/// The arguments of `copy_pages`, in the order of `evoserve::context::CopyPagesArgs`.
 #[derive(Clone, crate::Args)]
 #[listed]
-pub struct BatchArgs {
-    /// The views written, in place.
+pub struct PagesArgs {
+    /// `[arena bytes]` u8: the device arena, written in place.
     #[written]
-    pub views: Vec<Operand>,
-    /// The views read, one for each written view, or none to read each written view itself.
-    pub sources: Vec<Operand>,
-    /// The destination row of each copy.
-    pub dst_indices: Operand,
-    /// The source row of each copy.
-    pub src_indices: Operand,
+    pub arena: Operand,
+    /// `[fields, rows]` i64: each row's page of each field that receives a copy.
+    pub into: Operand,
+    /// `[fields, sources]` i64: the pages a row's copy may come from.
+    pub from: Operand,
+    /// `[rows]` i32: the column of `from` each row's copy comes from, −1 for none.
+    pub pick: Operand,
+    /// `[fields]` i64: the bytes of one page of each field.
+    pub bytes: Operand,
 }
 
-/// Copies rows of many fields between blocks in one call.
-pub struct CopyRowsBatch;
+/// Copies an overwritten context's pages inside the device arena.
+pub struct CopyPages;
 
-impl Op for CopyRowsBatch {
-    const NAME: &'static str = "copy_rows_batch";
+impl Op for CopyPages {
+    const NAME: &'static str = "copy_pages";
 
-    type Args<'a> = BatchArgs;
+    type Args<'a> = PagesArgs;
 }

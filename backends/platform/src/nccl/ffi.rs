@@ -66,6 +66,7 @@ type PointToPoint = unsafe extern "C" fn(Handle, usize, i32, i32, Handle, Handle
 
 pub(super) struct Api {
     error_string: unsafe extern "C" fn(NcclResult) -> *const c_char,
+    get_last_error: unsafe extern "C" fn(Handle) -> *const c_char,
     get_version: unsafe extern "C" fn(*mut i32) -> NcclResult,
     pub(super) get_unique_id: unsafe extern "C" fn(*mut sys::ncclUniqueId) -> NcclResult,
     /// `ncclCommInitRankConfig(comm, nranks, id, rank, config)`.
@@ -120,6 +121,7 @@ pub(super) fn api() -> Result<&'static Api> {
         let api = unsafe {
             Api {
                 error_string: symbol(&library, "ncclGetErrorString")?,
+                get_last_error: symbol(&library, "ncclGetLastError")?,
                 get_version: symbol(&library, "ncclGetVersion")?,
                 get_unique_id: symbol(&library, "ncclGetUniqueId")?,
                 comm_init_rank_config: symbol(&library, "ncclCommInitRankConfig")?,
@@ -170,12 +172,23 @@ fn release(code: i32) -> String {
 
 impl Api {
     pub(super) fn check(&self, status: NcclResult, call: &'static str) -> Result<()> {
+        self.check_comm(status, call, std::ptr::null_mut())
+    }
+
+    /// Checks `status` for `call` on `comm` (null when no communicator is involved), appending
+    /// `ncclGetLastError` when NCCL recorded a detailed cause (such as the underlying CUDA error).
+    pub(super) fn check_comm(
+        &self,
+        status: NcclResult,
+        call: &'static str,
+        comm: Handle,
+    ) -> Result<()> {
         if status == sys::ncclSuccess {
             return Ok(());
         }
         // SAFETY: NCCL returns a static, NUL-terminated description for every
         // result code, owned by the never-unloaded library.
-        let message = unsafe {
+        let base = unsafe {
             let text = (self.error_string)(status);
             if text.is_null() {
                 "unrecognized NCCL result"
@@ -185,12 +198,40 @@ impl Api {
                     .unwrap_or("non-UTF-8 NCCL result")
             }
         };
+        let detail = self.last_error(comm);
+        let message = match detail {
+            Some(detail) => format!("{base}: {detail}"),
+            None => base.to_owned(),
+        };
         Err(Error::Nccl {
             call,
             // `ncclResult_t` is a C enum; the error carries the value NCCL documents.
             code: status as i32,
             message,
         })
+    }
+
+    /// Reads NCCL's detailed error text for `comm` (or the thread-local error when `comm` is null
+    /// or recorded none).
+    fn last_error(&self, comm: Handle) -> Option<String> {
+        let read = |handle: Handle| -> Option<String> {
+            // SAFETY: `ncclGetLastError` accepts a valid communicator handle or NULL and returns
+            // a NUL-terminated string owned by NCCL (empty when no error is recorded).
+            let ptr = unsafe { (self.get_last_error)(handle) };
+            if ptr.is_null() {
+                return None;
+            }
+            // SAFETY: `ncclGetLastError` returned a non-null NUL-terminated string owned by NCCL.
+            let text = unsafe { CStr::from_ptr(ptr) }.to_string_lossy();
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        if !comm.is_null()
+            && let Some(detail) = read(comm)
+        {
+            return Some(detail);
+        }
+        read(std::ptr::null_mut())
     }
 }
 

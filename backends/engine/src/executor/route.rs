@@ -34,8 +34,8 @@
 //!   names none: every rank of the group that serves its phase runs it and decodes its share of
 //!   the round's units (`runners::decoder`). A rank whose runners do not serve the batch's phase
 //!   passes it too.
-//! - **Host work where its blocks lie.** A batch of a host phase (a media request's reading,
-//!   encoding and muxing, [`crate::batch::StepMode::host`]) is work of the host, not of a rank's
+//! - **Host work where its blocks lie.** A batch of a host phase (an image's encoding for a
+//!   token request, [`crate::batch::StepMode::host`]) is work of the host, not of a rank's
 //!   device. A batch whose rows name no rank runs on one rank of each process that runs it, the
 //!   first of the process's workers of the group that serves its phase, as if its rows named
 //!   that rank, and every other rank passes its number. A video encode round runs in every
@@ -44,7 +44,9 @@
 //!   there; a process none of whose workers serves the phase passes it. Every other host batch
 //!   runs once: here when a worker of this node serves its phase, otherwise on the group's
 //!   first peer link, the other links passing it. Its rows then start no copy, as no batch one
-//!   rank runs alone does; a host batch with no rows is every rank's and runs the copies.
+//!   rank runs alone does; a host batch with no rows is every rank's and runs the copies. A
+//!   call of a media request ([`crate::batch::MediaRow::record`]) is no host work: every rank of
+//!   the group takes it, and the ranks of the block that computes its function compute it.
 
 use std::sync::{Arc, Mutex};
 
@@ -242,7 +244,7 @@ impl Route {
         group: GroupId,
         slot: u32,
         id: RequestId,
-        request: Request,
+        request: Option<Request>,
         completion: Completion,
     ) -> Result<Submission> {
         let route = self.group(group)?;
@@ -250,7 +252,7 @@ impl Route {
 
         let mut parts = Vec::with_capacity(route.workers.len() + route.remotes.len());
         for (index, remote) in route.remotes.iter().enumerate() {
-            let frame = MainProcessRequest::map(group, slot, id, &request, &completion);
+            let frame = MainProcessRequest::map(group, slot, id, request.as_ref(), &completion);
             let reporting = (&route.sequences, route.workers.len() + index);
             parts.push(remote.send(frame, Some(reporting))?);
         }
@@ -439,6 +441,13 @@ impl Group {
     fn host_work(&self, batch: &Batch, pass: bool) -> Result<Option<(bool, Option<u32>)>> {
         let mode = batch.shape.mode;
         if pass || !mode.host || batch.media.is_empty() || alone(batch)?.is_some() {
+            return Ok(None);
+        }
+        // A call of a media request is device work of the block that computes its function:
+        // every rank of the group takes it, and each computes its part or passes it
+        // (`crate::runner::media`), the ranks of a model-parallel block meeting in its
+        // collectives.
+        if batch.media.iter().any(|row| row.record.is_some()) {
             return Ok(None);
         }
 

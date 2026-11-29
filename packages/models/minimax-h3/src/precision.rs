@@ -1,33 +1,14 @@
-//! The precision each component's projections are read in: the deployment's policy
-//! (`quantization`) interpreted against the checkpoint, or a packed ModelOpt export's calibration.
-//!
-//! A policy names a mode and selects representations by module, under four names: `attention`
-//! (the networks' attention projections), `mlp` (the networks' feed-forward projections),
-//! `text_encoder` (the text encoder's language layers) and `video_vae` (the video VAE decoder's
-//! projections). Each mode gives the four these representations (the reference's tiers):
-//!
-//! ```text
-//! mode          attention  mlp    text_encoder  video_vae
-//! quality       bf16       bf16   bf16          fp16
-//! balanced      bf16       bf16   bf16          nvfp4
-//! performance   bf16       fp8    bf16          nvfp4
-//! maximum       bf16       nvfp4  fp8           nvfp4
-//! ```
-//!
-//! A selection under `modules` replaces its module's representation; a policy that states no
-//! mode takes `quality`'s for the modules it does not select. A module in `bf16` (the video VAE
-//! decoder: `fp16`, the type its reference computes in) keeps the checkpoint's representation; a
-//! module in `fp8` or `nvfp4` has these projections encoded as its component loads.
+//! The precision each component's projections are read in: the checkpoint's own representation,
+//! or a packed ModelOpt export's calibration.
 //!
 //! A packed ModelOpt export states its calibration in `modelopt_manifest.json`: every calibrated
 //! projection by its path in the exporter's module tree, which names a projection a component
-//! stores under its own name, and the export takes no policy.
+//! stores under its own name. A checkpoint without the manifest is read as it is stored.
 
 use std::collections::BTreeMap;
 
-use layers::quantization::{Encoding, Fields, Quantization as LayerQuantization};
+use layers::quantization::{Fields, Quantization as LayerQuantization};
 use serde_json::{Map, Value};
-use evoserve::options::{PrecisionMode, Quantization, WeightFormat};
 use evoserve::prelude::*;
 
 /// A packed export's manifest, at the root of the export.
@@ -53,182 +34,31 @@ const NUMERICAL_FORMAT: [(&str, &str); 6] = [
     ("weight", "w4"),
 ];
 
-/// The modules a policy selects, in the order of every table below.
-const MODULES: [&str; 4] = ["attention", "mlp", "text_encoder", "video_vae"];
-
-const ATTENTION: usize = 0;
-const MLP: usize = 1;
-const TEXT_ENCODER: usize = 2;
-const VIDEO_VAE: usize = 3;
-
+/// Where a network's blocks and their feed-forward projections lie in its component, and the
+/// video decoder's blocks in the VAE: the names a calibrated projection is stored under.
 const NETWORK_BLOCKS: &str = "transformer_blocks";
-const NETWORK_ATTENTION: [&str; 5] = [
-    "attn.to_q",
-    "attn.to_k",
-    "attn.to_v",
-    "attn.to_gate_compress",
-    "attn.to_out.0",
-];
 const NETWORK_FEED_FORWARD: [&str; 2] = ["ff.net.0.proj", "ff.net.2"];
-
-const LANGUAGE_LAYERS: &str = "model.language_model.layers";
-const TEXT_PROJECTIONS: [&str; 7] = [
-    "self_attn.q_proj",
-    "self_attn.k_proj",
-    "self_attn.v_proj",
-    "self_attn.o_proj",
-    "mlp.gate_proj",
-    "mlp.up_proj",
-    "mlp.down_proj",
-];
-
 const DECODER_BLOCKS: &str = "decoder.transformer_blocks";
-const DECODER_PROJECTIONS: [&str; 6] = [
-    "attn.to_q",
-    "attn.to_k",
-    "attn.to_v",
-    "attn.to_out.0",
-    "ff.net.0.proj",
-    "ff.net.2",
-];
 
-const fn tier(mode: PrecisionMode) -> [WeightFormat; 4] {
-    use WeightFormat::{Bf16, Fp8, Fp16, Nvfp4};
-    match mode {
-        PrecisionMode::Quality => [Bf16, Bf16, Bf16, Fp16],
-        PrecisionMode::Balanced => [Bf16, Bf16, Bf16, Nvfp4],
-        PrecisionMode::Performance => [Bf16, Fp8, Bf16, Nvfp4],
-        PrecisionMode::Maximum => [Bf16, Nvfp4, Fp8, Nvfp4],
-    }
-}
-
-const SELECTABLE: [&[WeightFormat]; 4] = {
-    use WeightFormat::{Bf16, Fp8, Fp16, Nvfp4};
-    [
-        &[Bf16, Fp8, Nvfp4],
-        &[Bf16, Fp8, Nvfp4],
-        &[Bf16, Fp8, Nvfp4],
-        &[Fp16, Bf16, Nvfp4],
-    ]
-};
-
-const fn encoding(format: WeightFormat) -> Option<Encoding> {
-    match format {
-        WeightFormat::Fp8 => Some(Encoding::Fp8),
-        WeightFormat::Nvfp4 => Some(Encoding::Nvfp4),
-        WeightFormat::Bf16 | WeightFormat::Fp16 => None,
-    }
-}
-
-fn patterns(
-    component: &str,
-    prefix: &str,
-    projections: &[&str],
-    enc: Encoding,
-) -> Vec<(String, Encoding)> {
-    projections
-        .iter()
-        .map(|projection| (format!("{component}.{prefix}.*.{projection}"), enc))
-        .collect()
-}
-
-fn listed(items: impl Iterator<Item = String>) -> String {
-    let items: Vec<String> = items.collect();
-    match items.split_last() {
-        None => String::new(),
-        Some((last, [])) => last.clone(),
-        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
-    }
-}
-
-/// Validates and resolves each component's [`LayerQuantization`] from the checkpoint's
-/// `modelopt_manifest.json` (if present) or from the deployment's `policy`.
-pub(crate) fn validate(
+/// What each component's projections are read in, by the component's name: the calibration of
+/// the packed export `checkpoint` is when it holds `modelopt_manifest.json`, and none (every
+/// projection in the checkpoint's own representation) otherwise.
+///
+/// # Errors
+///
+/// A manifest that does not parse or that the export's calibration reader refuses
+/// ([`calibrated`]).
+pub(crate) fn precisions(
     checkpoint: &Checkpoint,
-    networks: &[&'static str],
-    policy: &Quantization,
 ) -> Result<BTreeMap<&'static str, LayerQuantization>> {
     match checkpoint.file(MANIFEST) {
         Ok(bytes) => {
-            if !policy.is_empty() {
-                return Err(Error::new(format!(
-                    "`quantization = {policy}`: checkpoint format 'modelopt_nvfp4' owns its \
-                     numerical configuration (its `{MANIFEST}` states each module's \
-                     representation); drop `quantization`"
-                )));
-            }
             let manifest: Value = serde_json::from_slice(&bytes)
                 .map_err(|error| Error::new(format!("parsing {MANIFEST}: {error}")))?;
             calibrated(&manifest)
         }
-        Err(_) => converted(policy, networks),
+        Err(_) => Ok(BTreeMap::new()),
     }
-}
-
-/// The precision `policy` gives each component it converts, by the component's name: every
-/// network of `networks`, the text encoder and the video VAE. An empty policy converts none.
-pub(crate) fn converted(
-    policy: &Quantization,
-    networks: &[&'static str],
-) -> Result<BTreeMap<&'static str, LayerQuantization>> {
-    let mut precisions = BTreeMap::new();
-    if policy.is_empty() {
-        return Ok(precisions);
-    }
-
-    for (module, format) in &policy.modules {
-        let Some(index) = MODULES.iter().position(|name| name == module) else {
-            return Err(Error::new(format!(
-                "`quantization.modules.{module}`: MiniMax-H3 selects the representation of {}, \
-                 not of `{module}`",
-                listed(MODULES.iter().map(|name| format!("`{name}`")))
-            )));
-        };
-        if !SELECTABLE[index].contains(format) {
-            return Err(Error::new(format!(
-                "`quantization.modules.{module} = \"{format}\"`: `{module}` takes {}",
-                listed(SELECTABLE[index].iter().map(|format| format!("`{format}`")))
-            )));
-        }
-    }
-
-    let mut resolved = tier(policy.mode.unwrap_or(PrecisionMode::Quality));
-    for (index, module) in MODULES.iter().enumerate() {
-        if let Some(format) = policy.modules.get(*module) {
-            resolved[index] = *format;
-        }
-    }
-    if resolved[VIDEO_VAE] == WeightFormat::Bf16 {
-        return Err(Error::new(format!(
-            "`quantization = {policy}` gives `video_vae` in bf16, and the video VAE decoder \
-             computes in fp16, the type its reference computes in: its raster, splice and codec \
-             read fp16; select `video_vae` in fp16 or nvfp4"
-        )));
-    }
-
-    for &name in networks {
-        let mut network = Vec::new();
-        if let Some(enc) = encoding(resolved[ATTENTION]) {
-            network.extend(patterns(name, NETWORK_BLOCKS, &NETWORK_ATTENTION, enc));
-        }
-        if let Some(enc) = encoding(resolved[MLP]) {
-            network.extend(patterns(name, NETWORK_BLOCKS, &NETWORK_FEED_FORWARD, enc));
-        }
-        if !network.is_empty() {
-            precisions.insert(name, LayerQuantization::converted(network));
-        }
-    }
-
-    if let Some(enc) = encoding(resolved[TEXT_ENCODER]) {
-        let rules = patterns("text_encoder", LANGUAGE_LAYERS, &TEXT_PROJECTIONS, enc);
-        precisions.insert("text_encoder", LayerQuantization::converted(rules));
-    }
-
-    if let Some(enc) = encoding(resolved[VIDEO_VAE]) {
-        let rules = patterns("vae", DECODER_BLOCKS, &DECODER_PROJECTIONS, enc);
-        precisions.insert("vae", LayerQuantization::converted(rules));
-    }
-    Ok(precisions)
 }
 
 fn feed_forward(listed: &[&str], [gate_up, down]: [&'static str; 2]) -> Option<&'static str> {
@@ -457,16 +287,6 @@ pub(crate) fn calibrated(manifest: &Value) -> Result<BTreeMap<&'static str, Laye
 mod tests {
     use super::*;
 
-    fn policy(mode: Option<PrecisionMode>, modules: &[(&str, WeightFormat)]) -> Quantization {
-        Quantization {
-            mode,
-            modules: modules
-                .iter()
-                .map(|(module, format)| ((*module).to_owned(), *format))
-                .collect(),
-        }
-    }
-
     fn manifest_header(components: Value) -> Value {
         serde_json::json!({
             "schema_version": 1,
@@ -481,40 +301,6 @@ mod tests {
             },
             "components": components,
         })
-    }
-
-    #[test]
-    fn each_mode_converts_the_projections_of_the_modules_its_tier_narrows() {
-        let networks = ["transformer"];
-        let balanced = converted(&policy(Some(PrecisionMode::Balanced), &[]), &networks).unwrap();
-        assert!(!balanced.contains_key("transformer"));
-        assert!(!balanced.contains_key("text_encoder"));
-        assert!(balanced.contains_key("vae"));
-
-        let maximum = converted(&policy(Some(PrecisionMode::Maximum), &[]), &networks).unwrap();
-        assert!(maximum.contains_key("transformer"));
-        assert!(maximum.contains_key("text_encoder"));
-        assert!(maximum.contains_key("vae"));
-    }
-
-    #[test]
-    fn a_policy_the_model_does_not_serve_is_refused() {
-        let refused = |policy: &Quantization| converted(policy, &["transformer"]).unwrap_err();
-        assert!(
-            refused(&policy(None, &[("refiner", WeightFormat::Fp8)]))
-                .to_string()
-                .contains("refiner")
-        );
-        assert!(
-            refused(&policy(None, &[("text_encoder", WeightFormat::Fp16)]))
-                .to_string()
-                .contains("text_encoder")
-        );
-        assert!(
-            refused(&policy(None, &[("video_vae", WeightFormat::Bf16)]))
-                .to_string()
-                .contains("fp16")
-        );
     }
 
     #[test]

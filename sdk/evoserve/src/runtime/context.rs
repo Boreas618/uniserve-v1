@@ -30,6 +30,20 @@
 //!
 //! A step whose tokens can hold no row of it (a decode) is lent neither half: both are unbound.
 //!
+//! ## A call of a media request
+//!
+//! A media request's calls are its positions (`Request::media`): each batch of a call computes
+//! one request, whose record and call index it reads through its request. Such a call is lent
+//! the request's storage whole:
+//!
+//! | Context | `past` | `present` |
+//! | --- | --- | --- |
+//! | Overwritten, of one field | unbound | the request's live state: the field's declared extents, which a model of extents varying by request (a video's latents) views at the request's own within them |
+//! | Keyed by content | the request's rows, read-only | the same rows: the buffer of the context's name the model's workspace states (`Model::workspace`) |
+//!
+//! What its calls compute in beyond its contexts are the request's other buffers, lent by name
+//! (`Batch::workspace`).
+//!
 //! ## Positions past a step's commit
 //!
 //! Two more facts of an appended context concern the positions around the ones a step commits,
@@ -39,9 +53,31 @@
 //! | --- | --- | --- |
 //! | A step writes positions past the last one it commits (a drafter's chain) | [`Context::ahead`] | It reserves them with the step and publishes none of them |
 //! | A position depends on the input after it (an entry that embeds the next token) | [`Context::after`] | Its block keys cover that many more tokens, and a block is published once the record holds them |
+//!
+//! ## The draft cache and a model's own encoding
+//!
+//! Two more facts of an appended context concern how the base lays it out whatever the
+//! deployment's options:
+//!
+//! | Fact | Declared by | What the base does with it |
+//! | --- | --- | --- |
+//! | Only the model's drafter writes it (the draft cache) | [`Context::draft`] | It keeps the context in pages whether or not the deployment speculates, so every count of drafts (`num_draft_tokens`) lays out one layout |
+//! | Its fields hold the model's own encoding in the element types it declares | [`Context::encoded`] | It stores them in those types, and refuses a deployment that states another cache element type (`kv_cache_config.dtype`) |
+//!
+//! ## A field split over the tensor-parallel group
+//!
+//! Each rank of a tensor-parallel group keeps its own part of a context: an attention layer's
+//! keys and values of the heads it holds, a recurrent layer's state of its heads and channels.
+//! Which ranges of the model's axes a rank's entry holds is a fact of the model alone, which a
+//! model states per field by [`Context::shard`] (DTensor's `Shard(dim)`): one dimension of the
+//! field's entry concatenates [`Slice`]s of the model's global axes. From it the base moves a
+//! request's pages between replicas of other tensor-parallel layouts (a handoff from a prefill
+//! replica, a migration to a target of another layout), each range of each axis from a rank that
+//! holds it. A field the model states no shard of moves only between replicas of one layout.
 
 use serde::{Deserialize, Serialize};
 
+use crate::mesh::Split;
 use crate::tensor::{DType, Tensor};
 use crate::{Result, base};
 
@@ -69,6 +105,16 @@ pub struct Context {
     /// The input positions past its own that a position depends on ([`Context::after`]).
     #[serde(default)]
     after: usize,
+    /// Whether the context is the model's draft cache ([`Context::draft`]).
+    #[serde(default)]
+    draft: bool,
+    /// Whether the context's fields hold the model's own encoding ([`Context::encoded`]).
+    #[serde(default)]
+    encoded: bool,
+    /// How each field is split over the tensor-parallel group, in the fields' order
+    /// ([`Context::shard`]); `None` for a field the model states no split of.
+    #[serde(default)]
+    shards: Vec<Option<Shard>>,
     /// What earlier steps wrote: read-only in a forward.
     #[serde(skip, default = "Tensor::unbound")]
     past: Tensor,
@@ -91,6 +137,7 @@ impl Context {
             .map(|(name, dtype, dims)| ((*name).to_owned(), *dtype, dims.to_vec()))
             .collect();
         context.strides = vec![1; fields.len()];
+        context.shards = vec![None; fields.len()];
         context.bytes = context.position_bytes();
         context
     }
@@ -141,9 +188,66 @@ impl Context {
         Self {
             layers,
             strides: vec![1; fields.len()],
+            shards: vec![None; fields.len()],
             fields,
             ..Self::new(layers * layer, false)
         }
+    }
+
+    /// States how field `name` is split over the tensor-parallel group: dimension `dim` of its
+    /// entry concatenates `slices`, in order, each a range of one of the model's global axes
+    /// (an attention layer's `[kv_heads, head_dim]` entry holds the rank's slice of the layer's
+    /// key/value heads along dimension 0; a convolution window `[history, channels]` holds the
+    /// rank's slices of the query, key and value channels along dimension 1). The slice at
+    /// position `i` of the list is the `i`-th axis of the field: two ranks' slices at one
+    /// position and of one extent are ranges of the same axis. Every other dimension of the
+    /// entry is the whole of its axis on every rank. The base moves the field between replicas
+    /// of other tensor-parallel layouts by these ranges, from any rank that holds each of them.
+    ///
+    /// # Panics
+    ///
+    /// A field the context does not declare, a `dim` past its entry's dimensions, no slice, a
+    /// slice that reaches past its axis, or slices whose counts do not sum to the extent of
+    /// dimension `dim`.
+    #[must_use]
+    pub fn shard(mut self, name: &str, dim: usize, slices: &[Slice]) -> Self {
+        let index = self
+            .fields
+            .iter()
+            .position(|(field, ..)| field == name)
+            .unwrap_or_else(|| panic!("the context declares no field `{name}` to shard"));
+        let dims = &self.fields[index].2;
+        assert!(
+            dim < dims.len(),
+            "field `{name}` has {} dimensions, and its shard names dimension {dim}",
+            dims.len()
+        );
+        assert!(
+            !slices.is_empty(),
+            "a shard of field `{name}` holds at least one slice"
+        );
+        for slice in slices {
+            assert!(
+                slice.start + slice.count <= slice.extent,
+                "a slice of field `{name}` holds {} .. {} of an axis of {}",
+                slice.start,
+                slice.start + slice.count,
+                slice.extent
+            );
+        }
+        let held: usize = slices.iter().map(|slice| slice.count).sum();
+        assert!(
+            held == dims[dim],
+            "the slices of field `{name}` hold {held} entries of dimension {dim}, whose extent is \
+             {}",
+            dims[dim]
+        );
+
+        self.shards[index] = Some(Shard {
+            dim,
+            slices: slices.to_vec(),
+        });
+        self
     }
 
     /// Keeps the last `positions` positions only: the context window of a layer that attends
@@ -166,6 +270,10 @@ impl Context {
             "a context keyed by content depends on no input after its positions, and this one \
              declares {} positions after",
             self.after
+        );
+        assert!(
+            !self.draft,
+            "a context keyed by content is no draft cache, which a request's prefix keys"
         );
         self.content = true;
         self
@@ -218,6 +326,45 @@ impl Context {
         self
     }
 
+    /// States that this appended context is the model's draft cache: the entries its drafter
+    /// writes, which only a forward that drafts writes (Qwen3.6's MTP layer's keys and values,
+    /// DeepSeek-V4.1's DSpark context). A model whose checkpoint carries a drafter declares it
+    /// whether or not the deployment speculates, and the base keeps it in pages either way, so
+    /// the layout an epoch without drafts lays out holds it for a kernel generation that starts
+    /// drafting (`num_draft_tokens`), whose verifications write it in place.
+    ///
+    /// # Panics
+    ///
+    /// Refused for an overwritten context and for a context keyed by content ([`Self::content`]):
+    /// a draft cache is appended at the request's positions and keyed by its prefix.
+    #[must_use]
+    pub fn draft(mut self) -> Self {
+        assert!(
+            self.appends && !self.content,
+            "a draft cache is an appended context keyed by prefix, and this one is {}",
+            if self.appends {
+                "keyed by content"
+            } else {
+                "overwritten"
+            }
+        );
+        self.draft = true;
+        self
+    }
+
+    /// States that this context's fields hold the model's own encoding in the element types it
+    /// declares (packed codes and their scales in containers of those types, which only the
+    /// model's kernels read). The base stores every field in its declared type, and refuses a
+    /// deployment that states another element type for its cache (`kv_cache_config.dtype`),
+    /// which would store the fields in another width than the model's kernels address them by.
+    /// A field of an undeclared context kept at every position is stored in the deployment's
+    /// cache type instead; an overwritten context's fields keep their declared types either way.
+    #[must_use]
+    pub fn encoded(mut self) -> Self {
+        self.encoded = true;
+        self
+    }
+
     /// The two halves a forward borrows: the positions earlier steps wrote, read-only, and the
     /// positions this step writes.
     pub fn split(&mut self) -> (&Tensor, &mut Tensor) {
@@ -250,6 +397,9 @@ impl Context {
             strides: Vec::new(),
             ahead: 0,
             after: 0,
+            draft: false,
+            encoded: false,
+            shards: Vec::new(),
             past: Tensor::unbound(),
             present: Tensor::unbound(),
         }
@@ -265,6 +415,9 @@ impl Context {
             strides: self.strides.clone(),
             ahead: self.ahead,
             after: self.after,
+            draft: self.draft,
+            encoded: self.encoded,
+            shards: self.shards.clone(),
             ..Self::new(self.bytes, self.appends)
         }
     }
@@ -321,19 +474,92 @@ impl Context {
     pub fn after_positions(&self) -> usize {
         self.after
     }
+
+    /// Whether the context is the model's draft cache ([`Self::draft`]).
+    pub fn is_draft(&self) -> bool {
+        self.draft
+    }
+
+    /// Whether the context's fields hold the model's own encoding in their declared element
+    /// types ([`Self::encoded`]).
+    pub fn is_encoded(&self) -> bool {
+        self.encoded
+    }
+
+    /// How each field is split over the tensor-parallel group, in the fields' order
+    /// ([`Self::shard`]): `None` for a field the model states no split of, and for every field
+    /// of a declaration that states none.
+    pub fn shard_of(&self, field: usize) -> Option<&Shard> {
+        self.shards.get(field)?.as_ref()
+    }
 }
+
+/// A range of one of the model's global axes, of `extent` entries: entries `start .. start +
+/// count` (a rank's key/value heads of an attention layer's, its channels of a projection's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Slice {
+    pub extent: usize,
+    pub start: usize,
+    pub count: usize,
+}
+
+impl Slice {
+    /// The whole of an axis of `extent` entries.
+    pub fn whole(extent: usize) -> Self {
+        Self {
+            extent,
+            start: 0,
+            count: extent,
+        }
+    }
+
+    /// The part `split` holds of an axis of `extent` entries ([`Split::range`]).
+    pub fn of(split: Split, extent: usize) -> Self {
+        let range = split.range(extent);
+        Self {
+            extent,
+            start: range.start,
+            count: range.len(),
+        }
+    }
+}
+
+/// How one field of a context is split over the tensor-parallel group (DTensor's `Shard(dim)`):
+/// dimension `dim` of the field's entry concatenates `slices`, each a range of one global axis,
+/// in order ([`Context::shard`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shard {
+    pub dim: usize,
+    pub slices: Vec<Slice>,
+}
+
+/// The byte alignment of every page of an overwritten context's field in the device arena
+/// ([`Field::pages`]): a multiple of every element size, and of the widest vector access a kernel
+/// makes into a state.
+pub const PAGE_ALIGN: usize = 256;
+
+/// The value of a page column ([`Field::pages`]) that names no page: `u64::MAX`, which a kernel
+/// reading the column as `int64` sees as −1.
+pub const NO_PAGE: u64 = u64::MAX;
 
 /// What a kernel of an operator over an overwritten context reads and writes of one layer in a
 /// step: the batch's requests, and the field of the layer the operator keeps.
 ///
-/// A request's state is a block of the field's view of the pool: block `b`'s state starts at
-/// element `b · frame_elements` of `frames`. A request's new tokens are the first `queries[r]`
-/// of its span `offsets[r] .. offsets[r + 1]` of the step, at the positions `lengths[r] −
-/// queries[r] .. lengths[r]`; one that starts at position zero begins from a zero state, any
-/// other from its
-/// block's, which keeps the state after its last token. When `checkpoints[r]` names a position
-/// past the start and up to the end, the state after the token before it also goes into block
-/// `checkpoint_blocks[r]`. A request whose block is `u32::MAX` is padding.
+/// A request's state is one page of the device arena: the page at byte offset `pages[r]` holds
+/// it, from element `pages[r] / element_size` of `arena`, the field's element-type view of the
+/// whole arena, laid out as the field's extents state (heads, key and value widths, a
+/// convolution's window). Every page offset is a multiple of [`PAGE_ALIGN`] bytes, so it divides
+/// by any element size exactly. A request's new tokens are the first `queries[r]` of its span
+/// `offsets[r] .. offsets[r + 1]` of the step, at the positions `lengths[r] − queries[r] ..
+/// lengths[r]`; one that starts at position zero begins from a zero state, any other from its
+/// page's, which keeps the state after its last token. When `checkpoints[r]` names a position
+/// past the start and up to the end, the state after the token before it also goes into the
+/// page at `checkpoint_pages[r]`.
+///
+/// The page columns hold each page's byte offset as a `u64`, all ones ([`NO_PAGE`]) for none. Their
+/// element type is [`DType::I64`], the boundary's 64-bit integer, whose elements carry the
+/// offsets bit for bit: a kernel reads an offset as an `int64`, and a negative one is no page. A
+/// request whose page is none is padding, whose state the kernel neither reads nor writes.
 #[derive(Debug)]
 pub struct Field {
     /// `[requests + 1]` u32: where each request's span of tokens begins in the step, the total
@@ -344,20 +570,23 @@ pub struct Field {
     /// `[requests]` u32: the tokens each request advances by in this step, the first of its
     /// span; zero for a request of no tokens.
     pub queries: Tensor,
-    /// `[requests]` u32: each request's block.
-    pub blocks: Tensor,
+    /// `[requests]` page column: the byte offset in the arena of each request's page of this
+    /// layer's field, [`NO_PAGE`] for a padding request.
+    pub pages: Tensor,
     /// `[requests]` u32: the position each request keeps a checkpoint at, zero for none.
     pub checkpoints: Tensor,
-    /// `[requests]` u32: the block each request's checkpoint goes into.
-    pub checkpoint_blocks: Tensor,
-    /// `[frames, frame_elements]`: the field's view of the pool, which the kernel writes in
-    /// place.
-    pub frames: Tensor,
-    /// `[tokens]` u32, bound only in a step that keeps a state after each token (a speculative
-    /// verification): the block that receives the state after token `t`, so the base can keep
-    /// the state after the last accepted token whatever the acceptance. A kernel that reads the
-    /// field once per request cannot serve such a step and refuses it.
-    pub token_blocks: Tensor,
+    /// `[requests]` page column: the byte offset of the page the checkpoint at `checkpoints[r]`
+    /// goes into, [`NO_PAGE`] where `checkpoints[r]` is zero.
+    pub checkpoint_pages: Tensor,
+    /// `[arena_bytes / element_size]`: the field's element-type view of the whole device arena,
+    /// which the kernel writes in place, at the pages the step's columns name and nowhere else.
+    pub arena: Tensor,
+    /// `[tokens]` page column, bound only in a step that keeps a state after each token (a
+    /// speculative verification): the byte offset of the page that receives the state after
+    /// token `t`, [`NO_PAGE`] for none, so the base can keep the state after the last accepted
+    /// token whatever the acceptance. A kernel that reads the field once per request cannot
+    /// serve such a step and refuses it.
+    pub token_pages: Tensor,
     /// The positions one page of the context holds: every checkpoint lies at a multiple of it,
     /// so a kernel that advances in chunks of `c` positions keeps checkpoints at chunk ends only
     /// when `c` divides it.
@@ -390,11 +619,11 @@ pub fn field(present: &Tensor, layer: usize, name: &str) -> Result<Field> {
     let [
         offsets,
         lengths,
-        blocks,
+        pages,
         checkpoints,
-        checkpoint_blocks,
-        frames,
-        token_blocks,
+        checkpoint_pages,
+        arena,
+        token_pages,
         queries,
     ] = handles.try_into().map_err(|handles: Vec<u32>| {
         crate::Error::new(format!(
@@ -407,15 +636,15 @@ pub fn field(present: &Tensor, layer: usize, name: &str) -> Result<Field> {
         offsets: Tensor::from_handle(offsets),
         lengths: Tensor::from_handle(lengths),
         queries: Tensor::from_handle(queries),
-        blocks: Tensor::from_handle(blocks),
+        pages: Tensor::from_handle(pages),
         checkpoints: Tensor::from_handle(checkpoints),
-        checkpoint_blocks: Tensor::from_handle(checkpoint_blocks),
-        frames: Tensor::from_handle(frames),
+        checkpoint_pages: Tensor::from_handle(checkpoint_pages),
+        arena: Tensor::from_handle(arena),
         // Handle zero is the unbound tensor: the step keeps no state after each token.
-        token_blocks: if token_blocks == 0 {
+        token_pages: if token_pages == 0 {
             Tensor::unbound()
         } else {
-            Tensor::from_handle(token_blocks)
+            Tensor::from_handle(token_pages)
         },
         page: page as usize,
         span: span as usize,
@@ -528,70 +757,56 @@ pub fn pages(present: &Tensor, layer: usize, name: &str) -> Result<Pages> {
     })
 }
 
-/// Copies rows of an overwritten context's fields between blocks, one launch for many fields:
-/// `destinations[v][into[j]] = sources[v][from[j]]` for every view `v` and every `j` whose two
-/// indices are non-negative. With no sources each destination copies within itself, skipping a
-/// row copied onto itself.
+/// Copies pages of an overwritten context inside the device arena, every layer field in one
+/// launch: for every row `r` whose `pick[r]` is non-negative and every field `f`,
+/// `arena[into[f, r] ..][.. bytes[f]] = arena[from[f, pick[r]] ..][.. bytes[f]]`, where both
+/// offsets name a page (are not [`NO_PAGE`]) and differ.
 ///
 /// The base restores the state a verification left after the last token each request accepted
-/// into the request's live block this way, every field of every layer in one call. Every view
-/// is `[rows, columns]`, row-major, of one row width in bytes; the indices are `[count]` I32.
-pub struct CopyRowsBatch;
+/// ([`Commit`](crate::progress::Commit)'s `state_from`) into the request's live pages this way:
+/// `into` is the step's live pages ([`Field::pages`] of every field), `from` the pages after each
+/// token ([`Field::token_pages`]). The page columns are I64 holding byte offsets, as
+/// [`Field`] states them.
+pub struct CopyPages;
 
-/// The arguments of [`CopyRowsBatch`].
-pub struct CopyRowsBatchArgs<'a> {
-    /// The views written, in place.
-    pub destinations: Vec<&'a mut Tensor>,
-    /// The views read, one for each destination, or none to read each destination itself.
-    pub sources: Vec<&'a Tensor>,
-    /// The destination row of each copy.
+/// The arguments of [`CopyPages`].
+pub struct CopyPagesArgs<'a> {
+    /// `[arena bytes]` U8: the device arena, written in place at the pages `into` names.
+    pub arena: &'a mut Tensor,
+    /// `[fields, rows]` page column: each row's page of each field that receives a copy.
     pub into: &'a Tensor,
-    /// The source row of each copy.
+    /// `[fields, sources]` page column: the pages a row's copy may come from.
     pub from: &'a Tensor,
+    /// `[rows]` I32: the column of `from` each row's copy comes from, −1 for none.
+    pub pick: &'a Tensor,
+    /// `[fields]` I64: the bytes of one page of each field.
+    pub bytes: &'a Tensor,
 }
 
-impl crate::kernel::Op for CopyRowsBatch {
-    const NAME: &'static str = "copy_rows_batch";
-    type Args<'a> = CopyRowsBatchArgs<'a>;
+impl crate::kernel::Op for CopyPages {
+    const NAME: &'static str = "copy_pages";
+    type Args<'a> = CopyPagesArgs<'a>;
 
-    /// The base lists a list of tensors as its length and then each tensor
-    /// (`ops::Listed for [Operand]`): the destinations, the sources, then the two index columns.
-    fn arguments<'a>(arguments: &'a mut CopyRowsBatchArgs<'_>) -> Vec<crate::kernel::Arg<'a>> {
+    fn arguments<'a>(arguments: &'a mut CopyPagesArgs<'_>) -> Vec<crate::kernel::Arg<'a>> {
         use crate::kernel::Arg;
 
-        let mut listed = vec![Arg::from(arguments.destinations.len())];
-        listed.extend(arguments.destinations.iter_mut().map(|view| Arg::Write(view)));
-        listed.push(Arg::from(arguments.sources.len()));
-        listed.extend(arguments.sources.iter().map(|view| Arg::Read(view)));
-        listed.push(Arg::Read(arguments.into));
-        listed.push(Arg::Read(arguments.from));
-        listed
+        vec![
+            Arg::Write(arguments.arena),
+            Arg::Read(arguments.into),
+            Arg::Read(arguments.from),
+            Arg::Read(arguments.pick),
+            Arg::Read(arguments.bytes),
+        ]
     }
 
-    fn from_arguments<'a>(
-        arguments: Vec<crate::kernel::Arg<'a>>,
-    ) -> Result<CopyRowsBatchArgs<'a>> {
-        let malformed =
-            || crate::Error::new("`copy_rows_batch` takes [n, destinations…, m, sources…, into, from]");
-        let mut listed = arguments.into_iter();
-        let destinations = listed.next().ok_or_else(malformed)?.integer::<usize>()?;
-        let destinations = (0..destinations)
-            .map(|_| listed.next().ok_or_else(malformed)?.write())
-            .collect::<Result<Vec<_>>>()?;
-        let sources = listed.next().ok_or_else(malformed)?.integer::<usize>()?;
-        let sources = (0..sources)
-            .map(|_| listed.next().ok_or_else(malformed)?.read())
-            .collect::<Result<Vec<_>>>()?;
-        let into = listed.next().ok_or_else(malformed)?.read()?;
-        let from = listed.next().ok_or_else(malformed)?.read()?;
-        if listed.next().is_some() {
-            return Err(malformed());
-        }
-        Ok(CopyRowsBatchArgs {
-            destinations,
-            sources,
-            into,
-            from,
+    fn from_arguments<'a>(arguments: Vec<crate::kernel::Arg<'a>>) -> Result<CopyPagesArgs<'a>> {
+        let [arena, into, from, pick, bytes] = crate::kernel::listed(Self::NAME, arguments)?;
+        Ok(CopyPagesArgs {
+            arena: arena.write()?,
+            into: into.read()?,
+            from: from.read()?,
+            pick: pick.read()?,
+            bytes: bytes.read()?,
         })
     }
 }
@@ -629,6 +844,93 @@ mod tests {
         // A content context may still be written ahead; zero positions is the default anywhere.
         assert_eq!(keys().content().ahead(2).ahead_positions(), 2);
         assert_eq!(state().ahead(0).after(0).ahead_positions(), 0);
+    }
+
+    /// A shard crosses to the base with its declaration: the field it splits, the dimension and
+    /// the slices in their order; a field the model states no shard of reads as none.
+    #[test]
+    fn a_field_s_shard_reaches_the_base_with_the_declaration() {
+        let window = Context::overwrite(
+            2,
+            &[
+                ("window", DType::Bf16, &[3, 128]),
+                ("matrices", DType::F32, &[4, 64, 64]),
+            ],
+        )
+        .shard(
+            "window",
+            1,
+            &[
+                Slice::of(Split { parts: 2, index: 1 }, 64),
+                Slice::of(Split { parts: 2, index: 1 }, 64),
+                Slice::of(Split { parts: 2, index: 1 }, 128),
+            ],
+        );
+
+        let read: Context = abi::decode(&abi::encode(&window.declaration()).unwrap()).unwrap();
+        let shard = read.shard_of(0).unwrap();
+        assert_eq!(shard.dim, 1);
+        assert_eq!(
+            shard.slices,
+            [
+                Slice {
+                    extent: 64,
+                    start: 32,
+                    count: 32
+                },
+                Slice {
+                    extent: 64,
+                    start: 32,
+                    count: 32
+                },
+                Slice {
+                    extent: 128,
+                    start: 64,
+                    count: 64
+                },
+            ]
+        );
+        assert_eq!(read.shard_of(1), None);
+        assert_eq!(keys().shard_of(0), None);
+    }
+
+    /// A shard's slices hold exactly the entries of the dimension they split, of a field the
+    /// context declares.
+    #[test]
+    fn a_shard_that_does_not_cover_its_dimension_is_refused() {
+        let heads = |count| Slice {
+            extent: 8,
+            start: 0,
+            count,
+        };
+        assert!(catch_unwind(|| keys().shard("keys", 0, &[heads(3)])).is_err());
+        assert!(catch_unwind(|| keys().shard("keys", 2, &[heads(4)])).is_err());
+        assert!(catch_unwind(|| keys().shard("values", 0, &[heads(4)])).is_err());
+        assert!(catch_unwind(|| keys().shard("keys", 0, &[])).is_err());
+        assert_eq!(
+            keys()
+                .shard("keys", 0, &[heads(4)])
+                .shard_of(0)
+                .unwrap()
+                .slices,
+            [heads(4)]
+        );
+    }
+
+    #[test]
+    fn a_draft_cache_and_an_encoding_are_declared_as_the_base_reads_them() {
+        let context = keys().draft().encoded();
+        let read: Context = abi::decode(&abi::encode(&context.declaration()).unwrap()).unwrap();
+        assert!(read.is_draft() && read.is_encoded());
+
+        // Undeclared, a context is neither.
+        let read: Context = abi::decode(&abi::encode(&keys().declaration()).unwrap()).unwrap();
+        assert!(!read.is_draft() && !read.is_encoded());
+
+        // A draft cache is appended and keyed by prefix, in either order of declaration.
+        assert!(catch_unwind(|| state().draft()).is_err());
+        assert!(catch_unwind(|| keys().content().draft()).is_err());
+        assert!(catch_unwind(|| keys().draft().content()).is_err());
     }
 
     #[test]

@@ -1,22 +1,25 @@
 //! What the layers of a step read of its tokens' places: each token's attention entry, its
-//! position, its request's state block and its place in its request's entry, and each token's n-gram
-//! context, as tensor expressions over the step's offsets, lengths and slots.
+//! position, its request's entry of the overwritten context's columns and its place in it, and
+//! each token's n-gram context, as tensor expressions over the step's offsets, lengths and slots.
 
 use layers::prelude::*;
 
-/// One element of `value` in `like`'s element type on its device, `[1]`: an integer constant
-/// of a tensor expression, exact where a scalar operand would pass through floating point.
+/// One element of `value`, `[1]`, in `like`'s element type when it is I64 or U32 and I32
+/// otherwise: an integer constant of a tensor expression, exact where a scalar operand would
+/// pass through floating point. It is filled on the device, so the step's captured graph reads
+/// no host value for it.
 pub fn int(value: i64, like: &Tensor) -> Result<Tensor> {
-    match like.dtype() {
-        DType::I64 => like.constant(&[value], &[1]),
-        DType::U32 => like.constant(&[value as u32], &[1]),
-        _ => like.constant(&[value as i32], &[1]),
-    }
+    let dtype = match like.dtype() {
+        DType::I64 => DType::I64,
+        DType::U32 => DType::U32,
+        _ => DType::I32,
+    };
+    like.full(&[1], dtype, value)
 }
 
-/// The tokens `0 .. tokens` as I32 on `like`'s device.
+/// The tokens `0 .. tokens` as I32, computed on the device.
 fn arange(tokens: usize, like: &Tensor) -> Result<Tensor> {
-    like.constant(&(0..tokens as i32).collect::<Vec<_>>(), &[tokens])
+    like.arange(tokens, DType::I32)
 }
 
 /// For each of `tokens` packed tokens, the entry of `offsets` (`[entries + 1]` U32 packed
@@ -51,9 +54,12 @@ pub struct Columns {
     pub entry: Tensor,
     /// `[tokens]` I32: the token's position in its request's token order.
     pub position: Tensor,
-    /// `[tokens]` I32: the state block of the token's request, its live block in the base's
-    /// pool, negative for a token of a padding entry.
-    pub block: Tensor,
+    /// `[tokens]` U32: the entry of the token's request in an overwritten context's columns
+    /// (`evoserve::context::Field::pages`), clamped to the last entry for a token past them.
+    pub state_entry: Tensor,
+    /// `[tokens]` U8 mask, as a comparison yields it: one for a token of a request entry, zero
+    /// for a token past the last one, whose request keeps no state.
+    pub live: Tensor,
     /// `[tokens]` I32: the tokens of the token's request entry before it, and after it.
     pub leading: Tensor,
     pub trailing: Tensor,
@@ -64,9 +70,8 @@ pub struct Columns {
 impl Columns {
     /// The columns of a step of `tokens` tokens in entries at `offsets` (`[entries + 1]`),
     /// whose entries have seen `lengths` tokens each (`[entries]`, the appended context's past
-    /// half) and continue in the state blocks `blocks` (`[entries]`, an overwritten context's
-    /// past half).
-    pub fn new(offsets: &Tensor, lengths: &Tensor, blocks: &Tensor, tokens: usize) -> Result<Self> {
+    /// half).
+    pub fn new(offsets: &Tensor, lengths: &Tensor, tokens: usize) -> Result<Self> {
         use evoserve::primitives::Binary::{Add, Lt, Maximum, Sub};
 
         let token = arange(tokens, offsets)?;
@@ -80,11 +85,9 @@ impl Columns {
             .scalar(Maximum, 0.0)?;
         let index = token.binary(&first, Sub)?.scalar(Maximum, 0.0)?;
 
-        // A token past the state's last entry is padding: it names no block.
+        // A token past the state's last entry is padding: its request keeps no state.
         let (state_entry, state_first, state_end) = entries_of(offsets, tokens)?;
-        let block = blocks.view_as(DType::I32)?.take(&state_entry, 0)?;
-        let none = int(-1, &block)?.broadcast_as(&[tokens])?;
-        let block = token.binary(&state_end, Lt)?.where_cond(&block, &none)?;
+        let live = token.binary(&state_end, Lt)?;
         let leading = token.binary(&state_first, Sub)?.scalar(Maximum, 0.0)?;
         let trailing = state_end
             .binary(&token, Sub)?
@@ -93,7 +96,8 @@ impl Columns {
         Ok(Self {
             entry,
             position,
-            block,
+            state_entry,
+            live,
             leading,
             trailing,
             index,

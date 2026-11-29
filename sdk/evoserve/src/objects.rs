@@ -35,8 +35,6 @@ pub trait CheckpointObject: Send {
     fn mesh(&self, block: &str) -> Result<DeviceMesh>;
     /// The deployment's weight load format (`load_format`, such as `"safetensors"` or `"dummy"`).
     fn format(&self) -> String;
-    /// The deployment's quantization policy (`model_config.quantization`).
-    fn quantization(&self) -> crate::options::Quantization;
     /// Maximum speculative draft tokens configured for the deployment (`0` when disabled).
     fn drafts(&self) -> u32;
     /// The conditional acceptance rate of each draft depth under synthetic rejection sampling
@@ -127,8 +125,9 @@ pub trait DeviceObject: Send {
     /// The `[experts]` I64 counters of routed block `block`'s expert load the step lends,
     /// writable; handle 0 where the step counts none.
     fn expert_load(&mut self, block: &str) -> Result<u32>;
-    /// The multicast memory of the ranks of axis `axis`: its unicast and multicast views and
-    /// the rank's own zeroed memory, lent writable, with this rank's place `(rank, ranks)`;
+    /// The multicast memory of the ranks of axis `axis`: its unicast and multicast views, every
+    /// rank's unicast memory rank by rank, and the rank's own zeroed memory, lent writable, with
+    /// this rank's place `(rank, ranks)`;
     /// `None` when the axis's communicator has none.
     fn multicast(&mut self, axis: u32) -> Result<Option<(Vec<u32>, u64, u64)>>;
     /// The step's sampling record (`sampling::Sampling`), each tensor lent for the step, in the
@@ -140,6 +139,13 @@ pub trait DeviceObject: Send {
     /// width]` U32, the oldest id first, lent read-only. The base keeps each request's ids for
     /// the history the model's forward over extents declares (`Model::state`'s trace).
     fn token_history(&mut self, width: u32, fill: u32) -> Result<u32>;
+    /// A host tensor F32 of each of `shapes`, holding in turn the normal draws of one generator
+    /// seeded with `seed` (`noise::Mt19937::normal`, PyTorch's CPU generator): each draw
+    /// continues the stream the previous one left. Drawn by the base.
+    fn tensor_normal(&mut self, shapes: &[Vec<u64>], seed: u64) -> Result<Vec<u32>>;
+    /// Orders the forward after the launch `Module::start` returned `started` for
+    /// (`compute::Started::wait`): what it wrote is readable from here on.
+    fn finish(&mut self, started: u32) -> Result<()>;
 }
 
 /// A compiled kernel module (`compute::module`), launched over tensor handles.
@@ -149,6 +155,9 @@ pub trait ModuleObject: Send {
     /// Launches the module as a collective of the ranks of axis `axis`: every rank launches it
     /// in the same order, and the base issues it where it issues the axis's collectives.
     fn launch_along(&self, axis: u32, grid: [u64; 3], arguments: &[Argument]) -> Result<()>;
+    /// Starts the module beside the forward, which goes on at once (`compute::start`), and
+    /// returns what `Device::finish` is given to order the forward after it.
+    fn start(&self, grid: [u64; 3], arguments: &[Argument]) -> Result<u32>;
 }
 
 /// The runner backend: capturing prepared shapes into graphs, executing steps, and exposing
@@ -193,7 +202,11 @@ pub trait RequestStoreObject: Send {
 #[interface(name = "AllocatorHost")]
 pub trait AllocatorHostObject: Send {
     fn arenas(&self) -> Vec<crate::allocator::Arena>;
-    fn held(&self, arena: u32) -> Vec<crate::allocator::Page>;
+    /// The pages the base holds in arena `arena` that start at byte `from` or later, by offset:
+    /// the first [`crate::allocator::FETCH_MAX_PAGES`] of them, none once none is left. Each
+    /// batch is input the calling instance processes, so a host that serves it from a call re-arms
+    /// the call's budget for the pages it delivers there the first time (`registry::rearm_budget`).
+    fn held(&self, arena: u32, from: u64) -> Vec<crate::allocator::Page>;
 }
 
 /// Time-series lookup and metric recording for schedules, controllers, and probes.

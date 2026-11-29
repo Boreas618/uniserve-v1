@@ -57,6 +57,9 @@ struct Moving {
     bytes: u64,
     /// Why the move failed, from the first copy that did.
     failure: Option<String>,
+    /// The storages its copies' ends freed whose creating handles the Transfer Server holds:
+    /// the head's response waits for their release ([`Server::respond_once_released`]).
+    freeing: Vec<u64>,
 }
 
 impl Moves {
@@ -113,8 +116,16 @@ impl Server {
             _ => return Err(invalid(&format!("{what}: the ledger answered nothing"))),
         };
 
-        // Without a Transfer Server no copy runs; a host that cannot hold every host copy of an
+        // Without a Transfer Server no copy runs; while the initial Transfer Server after start
+        // or exec is still coming up, roll back the ledger's move records and wait for it to
+        // connect rather than refusing the move. A host that cannot hold every host copy of an
         // offload takes none. Either way every copy fails, and nothing moves.
+        if self.transfers.client.is_none() && self.transfers.starting() {
+            for copy in copies {
+                self.report(copy.failed());
+            }
+            return Ok(Handling::Wait);
+        }
         let refusal = if self.transfers.client.is_none() {
             Some(super::transfers::unavailable())
         } else if to_host {
@@ -140,6 +151,7 @@ impl Server {
                 storages: 0,
                 bytes: 0,
                 failure: None,
+                freeing: Vec::new(),
             },
         );
         tracing::info!(
@@ -320,6 +332,11 @@ impl Server {
             return;
         };
         moving.pending -= 1;
+        // The source an offload's copy left, freed by the ledger just now, is the move's to wait
+        // for, not the Transfer Server's report this end came in.
+        if let Some(freeing) = &mut self.transfers.freeing {
+            moving.freeing.append(freeing);
+        }
         match (answer, failure) {
             (_, Some(failure)) => {
                 moving.failure.get_or_insert(failure);
@@ -377,10 +394,13 @@ impl Server {
                 }
             }
         };
-        self.respond(moving.client, moving.request, reply, &[]);
-        if let Some(entry) = self.clients.get_mut(&moving.client) {
-            entry.held = false;
-        }
-        self.serve_queue(moving.client);
+        // The device storages an offload left leave their GPU once the Transfer Server released
+        // their creating handles, which the head's response waits for, as a worker's release
+        // does.
+        self.respond_once_released(
+            (moving.client, moving.request),
+            (reply, Vec::new()),
+            moving.freeing,
+        );
     }
 }

@@ -8,14 +8,24 @@
 //! interface refuses.
 //!
 //! Its `reject` picks every waiting request of priority [`REJECTED`], and `pick` panics on being
-//! lent one, so a rejected request that reached `pick` would trap the instance.
+//! lent one, so a rejected request that reached `pick` would trap the instance. A running request
+//! of priority [`MOVED`] whose prompt is computed (it has one token pending) is computed on group
+//! 1, whatever its own group.
+//!
+//! Its model, [`Planned`] (architecture [`PLANNED`]), plans a media request's calls as a video
+//! model does: `encode`, one `denoise` a step of the request's schedule, which may run beside
+//! each other, and `decode_video`. It computes nothing: the suite's executor answers its calls.
 
 use std::num::NonZeroU32;
 
+use evoserve::checkpoint::Checkpoint;
 use evoserve::decision::{Candidates, Pick};
+use evoserve::mesh::DeviceMesh;
+use evoserve::model::{Batch as Call, Forward, Model, Outputs};
 use evoserve::register;
 use evoserve::request::Request;
 use evoserve::schedule::{self, Batch, Block, Budget, Group, Schedule, Shortage, Victim};
+use evoserve::{Error, Result};
 
 /// The priority of a request whose presence makes `pick` panic.
 const TRAP: i32 = -1;
@@ -25,6 +35,9 @@ const EXCESS: i32 = -2;
 
 /// The priority of a request `reject` picks while it waits.
 const REJECTED: i32 = -3;
+
+/// The priority of a running request `pick` places on group 1 once its prompt is computed.
+const MOVED: i32 = -4;
 
 struct Ranked;
 
@@ -65,7 +78,10 @@ impl Schedule for Ranked {
             }
             // A running request computes on its group; a waiting one is admitted to group 0
             // while the group's free positions hold its pending tokens.
-            let group = request.group().unwrap_or(0);
+            let group = match (request.priority(), request.group()) {
+                (MOVED, Some(_)) if request.pending() == 1 => 1,
+                (_, group) => group.unwrap_or(0),
+            };
             let Some(index) = groups.iter().position(|lent| lent.id() == group) else {
                 continue;
             };
@@ -110,6 +126,40 @@ impl Schedule for Ranked {
     }
 }
 
+/// The architecture a checkpoint names to be opened as [`Planned`].
+const PLANNED: &str = "TestkitPlannedMedia";
+
+/// A model of media requests alone, whose `next` plans each request's calls from its record.
+struct Planned;
+
+impl Model for Planned {
+    type Contexts = ();
+
+    fn open(_checkpoint: &Checkpoint, _mesh: &DeviceMesh) -> Result<Self> {
+        Ok(Self)
+    }
+
+    fn contexts(&self) {}
+
+    /// A media request's calls in order: `encode`, `steps` calls of `denoise`, `decode_video`; the
+    /// denoising steps left run beside each other. A token request computes nothing.
+    fn next(&self, request: &Request) -> Option<Forward> {
+        let steps = request.media()?.steps;
+        let issued = request.computed().saturating_add(request.in_flight());
+        match issued {
+            0 => Some(Forward::new("encode", 1)),
+            issued if issued <= steps => Some(Forward::new("denoise", steps + 1 - issued)),
+            issued if issued == steps + 1 => Some(Forward::new("decode_video", 1)),
+            _ => None,
+        }
+    }
+
+    fn forward(&self, _batch: &mut Call<()>) -> Result<Outputs> {
+        Err(Error::new("the suite's media model computes no call"))
+    }
+}
+
 fn main() {
     register::schedule(Ranked);
+    register::model::<Planned>(PLANNED);
 }

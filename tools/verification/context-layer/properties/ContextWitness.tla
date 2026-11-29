@@ -9,6 +9,7 @@ EXTENDS Contexts
 
 NoHit == "hit" \notin seen                    \* a request maps another's shared positions
 NoSnapshotHit == "snapshotHit" \notin seen    \* ... and starts an overwritten value from a snapshot
+NoSnapshotReleased == "snapshotReleased" \notin seen    \* ... and a commit releases the snapshot a request held
 NoRejected == "rejected" \notin seen          \* a step's draft is rejected
 NoDone == "done" \notin seen                  \* a request reaches its length
 NoWindow == "window" \notin seen              \* a window drops positions
@@ -31,8 +32,22 @@ NoStored == "stored" \notin seen              \* the pool copies a shared block 
 NoDemoted == "demoted" \notin seen            \* a shared block nobody holds is evicted to the tier
 NoLoaded == "loaded" \notin seen              \* a block of the tier is loaded into a group
 NoTierHit == "tierHit" \notin seen            \* a request maps a block loaded from the tier
+NoTierLearned == "tierLearned" \notin seen    \* the pool states its tier holds a block another scheduler stored
 NoImported == "imported" \notin seen          \* a decode host imports positions a prefill host computed
 NoImportCommit == "importCommit" \notin seen  \* an imported step commits, publishing what it filled
 NoImportLost == "importLost" \notin seen      \* an imported step is lost to a fault
+NoSkipped == "skipped" \notin seen            \* a request that skips reading the prefix cache starts at 0 where it would hit
+\* A step of a request with an overwritten context ran past a block boundary
+\* its kept positions do not reach (its drafts there were rejected): its
+\* commit, enabled now, crosses no boundary and takes no snapshot.
+NoDraftBoundary ==
+    ~\E r \in Requests :
+        /\ phase[r] = "running" /\ steps[r] # <<>> /\ Head(steps[r]).fwd
+        /\ Overwritten # {}
+        /\ (Head(steps[r]).top \div B) * B > Head(steps[r]).base
+        /\ (Head(steps[r]).m \div B) * B <= Head(steps[r]).base
+NoTail == "tailed" \notin seen                \* a request keeps its partial last block as a tail
+NoTailHit == "tailHit" \notin seen            \* a request continues from a tail it clones
+NoUnwritten == "unwritten" \notin seen        \* a request of `NoWrite` reaches its length holding a block it filled as its own
 
 =============================================================================

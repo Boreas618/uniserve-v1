@@ -3,11 +3,12 @@
 use std::ops::Range;
 
 use evoserve::checkpoint::Weights;
-use evoserve::context::Context;
+use evoserve::context::{Context, Slice};
 use evoserve::kernel::call;
-use evoserve::mesh::{DeviceMesh, Parallel};
+use evoserve::mesh::{DeviceMesh, Parallel, Split};
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result};
+use serde::{Deserialize, Deserializer};
 
 use super::layers::{Linear, Partial, RowLinear};
 use crate::quantization::Quantization;
@@ -24,6 +25,33 @@ pub struct GatedDeltaConfig {
     pub eps: f32,
     pub sigmoid_gate: bool,
     pub axes: usize,
+    /// The element type the context keeps the rule's state matrices in. The rule accumulates in
+    /// FP32 registers either way; a 16-bit type rounds the state between steps (and between the
+    /// tokens of a verification, so it matches single-token decoding), F32 keeps it whole.
+    pub state: DType,
+}
+
+/// Reads a checkpoint configuration's `mamba_ssm_dtype`: the element type the checkpoint keeps
+/// its gated delta rules' state matrices in, by its PyTorch name (`float32`, `bfloat16` or
+/// `float16`). A model whose checkpoint states none keeps them in its activations' type, as vLLM
+/// does for such a checkpoint (its `mamba_ssm_cache_dtype` `auto`).
+///
+/// For `#[serde(default, deserialize_with = "layers::nn::state_dtype")]` on an
+/// `Option<DType>` field; any other name is refused when the configuration is read.
+pub fn state_dtype<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<DType>, D::Error> {
+    let Some(name) = Option::<String>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    match name.as_str() {
+        "float32" => Ok(Some(DType::F32)),
+        "bfloat16" => Ok(Some(DType::Bf16)),
+        "float16" => Ok(Some(DType::F16)),
+        other => Err(serde::de::Error::custom(format!(
+            "`mamba_ssm_dtype` {other:?}: float32, bfloat16 or float16 expected"
+        ))),
+    }
 }
 
 impl GatedDeltaConfig {
@@ -31,26 +59,45 @@ impl GatedDeltaConfig {
         (2 * self.key_heads * self.key_dim + self.value_heads * self.value_dim) / parts
     }
 
-    /// The overwritten context of `layers` such networks of a rank with `parts` tensor parts:
-    /// each layer keeps a request's convolution window, the last `width − 1` inputs of its
-    /// channels in `dtype`, and its rule's state matrices in `dtype` (matching the activation
-    /// precision in HBM while the rule accumulates in FP32 registers), in the order [`Self::axes`]
-    /// states.
-    pub fn context(&self, layers: usize, parts: usize, dtype: DType) -> Context {
-        let heads = self.value_heads / parts;
+    /// The convolution channels a rank of the tensor split `tensor` holds, in the order its
+    /// input projection concatenates them: its slices of the query, the key and the value
+    /// channels, each the rank's heads' channels of the model's.
+    pub fn channel_slices(&self, tensor: Split) -> [Slice; 3] {
+        let (keys, values) = (
+            self.key_heads * self.key_dim,
+            self.value_heads * self.value_dim,
+        );
+        [
+            Slice::of(tensor, keys),
+            Slice::of(tensor, keys),
+            Slice::of(tensor, values),
+        ]
+    }
+
+    /// The overwritten context of `layers` such networks of a rank of the tensor split
+    /// `tensor`: each layer keeps a request's convolution window, the last `width − 1` inputs of
+    /// its channels in the activations' type `dtype`, and its rule's state matrices in
+    /// [`Self::state`], in the order [`Self::axes`] states. The window is split over the group
+    /// by its channels ([`Self::channel_slices`]), the matrices by their value heads, as the rank
+    /// computes them.
+    pub fn context(&self, layers: usize, tensor: Split, dtype: DType) -> Context {
+        let parts = tensor.parts.max(1) as usize;
+        let heads = Slice::of(tensor, self.value_heads);
         let matrices = if self.axes == axes::VALUE_KEY {
-            [heads, self.value_dim, self.key_dim]
+            [heads.count, self.value_dim, self.key_dim]
         } else {
-            [heads, self.key_dim, self.value_dim]
+            [heads.count, self.key_dim, self.value_dim]
         };
 
         Context::overwrite(
             layers,
             &[
                 (WINDOW, dtype, &[self.width - 1, self.channels(parts)]),
-                (MATRICES, dtype, &matrices),
+                (MATRICES, self.state, &matrices),
             ],
         )
+        .shard(WINDOW, 1, &self.channel_slices(tensor))
+        .shard(MATRICES, 0, &[heads])
     }
 }
 
@@ -90,14 +137,16 @@ impl GatedDeltaNet {
         let full_channels = 2 * key_width + value_width;
         let channels = config.channels(parts);
 
-        let rank = mesh.tensor.index as usize;
-        let (own_key, own_value) = (key_width / parts, value_width / parts);
-        let runs: [Range<usize>; 3] = [
-            rank * own_key..(rank + 1) * own_key,
-            key_width + rank * own_key..key_width + (rank + 1) * own_key,
-            2 * key_width + rank * own_value..2 * key_width + (rank + 1) * own_value,
-        ];
-        let z_run = rank * own_value..(rank + 1) * own_value;
+        // The rank's query, key and value channels, as its context declares them: each slice's
+        // rows of the fused projection, which lays the three out one after another.
+        let slices = config.channel_slices(mesh.tensor);
+        let firsts = [0, key_width, 2 * key_width];
+        let runs: [Range<usize>; 3] = std::array::from_fn(|index| {
+            let (first, slice) = (firsts[index], slices[index]);
+            first + slice.start..first + slice.start + slice.count
+        });
+        let own_value = slices[2].count;
+        let z_run = slices[2].start..slices[2].start + own_value;
         let heads = mesh.tensor.range(value_heads);
         let own_v_heads = heads.len();
 

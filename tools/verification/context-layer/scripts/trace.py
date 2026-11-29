@@ -37,7 +37,7 @@ import tool_paths  # noqa: E402  (the verification tools' shared discovery)
 # and the postcondition that the whole run is a behaviour of the model.
 INVARIANTS = (
     "TypeOK Coherent Retained Keyed Snapshotted Isolated Placement Reserved "
-    "Published Released Filled Windowed SaltIsolated TierKeyed"
+    "Published Released Filled Windowed SaltIsolated TierKeyed TailPrivate OneSnapshot"
 )
 PROPERTIES = "HandoffKeeps FaultKeeps Recorded"
 
@@ -247,6 +247,10 @@ def build_module(cfg, lines):
         "TMaxTier": str(max(len(rec["state"]["tier"]) for rec in lines) + 1),
         # Every request of a run may import: the runs state which do.
         "TImports": tla(frozenset(req_name(r) for r in range(len(reqs)))),
+        # The exported runs' requests read the prefix cache (none skips reading).
+        "TSkipReading": "{}",
+        # ... and write it (none writes nothing).
+        "TNoWrite": "{}",
         "THazards": "{}",
         "TStart": tla(view(cfg, lines[0]["state"])),
         "TRunLength": str(len(steps)),
@@ -275,8 +279,8 @@ def build_module(cfg, lines):
         for c in (
             "Requests Prompt Salt Vocab B MaxLen MaxBound MaxInFlight Contexts "
             "Kind Window ByContent Ahead After Groups Home MaxVersions "
-            "MaxFaults MaxMoves MaxPreempts MaxForgets MaxTier Imports Hazards "
-            "RunLength"
+            "MaxFaults MaxMoves MaxPreempts MaxForgets MaxTier Imports "
+            "SkipReading NoWrite Hazards RunLength"
         ).split()
     ]
     constants += [

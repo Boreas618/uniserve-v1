@@ -35,6 +35,8 @@ pub struct Sequences {
     /// The value last written into the registers, with the registers: a write is taken under the
     /// lock, so the word only rises whichever rank's thread writes it.
     registers: Mutex<(u64, Vec<(QueuePair, usize)>)>,
+    /// The memory trace's number of these sequences, which names their ranks there.
+    traced: u32,
 }
 
 impl Sequences {
@@ -47,12 +49,23 @@ impl Sequences {
             group,
             ended: (0..ranks).map(|_| AtomicU64::new(0)).collect(),
             registers: Mutex::new((0, registers)),
+            traced: platform::trace::instance(),
         })
     }
 
     /// The worker group.
     pub(crate) fn group(&self) -> GroupId {
         self.group
+    }
+
+    /// The name of `rank` in the memory trace, which its reports and the uses it issues carry
+    /// (`platform::trace::batch`).
+    pub(crate) fn trace_rank(&self, rank: usize) -> platform::trace::Rank {
+        platform::trace::Rank {
+            instance: self.traced,
+            group: u32::from(self.group.0),
+            rank: u32::try_from(rank).unwrap_or(u32::MAX),
+        }
     }
 
     /// How many ranks report here.
@@ -79,7 +92,11 @@ impl Sequences {
         let Some(ended) = self.ended.get(rank) else {
             return;
         };
-        ended.fetch_max(sequence, Ordering::AcqRel);
+        let before = ended.fetch_max(sequence, Ordering::AcqRel);
+        if sequence > before {
+            // The memory trace states the report before the word it may raise is stored.
+            platform::trace::report(self.trace_rank(rank), sequence);
+        }
 
         let mut registers = lock(&self.registers);
         let completed = self.completed();

@@ -15,9 +15,10 @@
 //! the counts reach the host one period after the steps that made them, and none is lost.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use ops::moe::ExpertLoad;
-use platform::{DeviceAllocation, Event, EventFlags, PinnedBuffer, Stream};
+use platform::{Behind, DeviceAllocation, PinnedBuffer, Stream};
 use tensor::DType;
 
 use crate::error::{Error, Result};
@@ -30,13 +31,11 @@ pub(super) struct Counters {
     /// Each routed layer's module path and its experts, in the order of the runs.
     layers: Vec<(String, usize)>,
     /// The counters on the device, `Σ experts` I64.
-    device: DeviceAllocation,
+    device: Arc<DeviceAllocation>,
     /// Where a read copies them.
-    host: PinnedBuffer,
-    /// Recorded behind each read's copy.
-    landed: Event,
-    /// Whether a read's copy was issued that no take has consumed yet.
-    reading: bool,
+    host: Arc<PinnedBuffer>,
+    /// The read's copy issued that no take has consumed yet, behind its point.
+    reading: Option<Behind>,
     /// Every counter's value at the last read a take consumed.
     taken: Vec<u64>,
     /// The stream the counters are written and read on: the runner's.
@@ -72,23 +71,24 @@ impl Counters {
         let total: usize = layers.iter().map(|(_, experts)| experts).sum();
         let bytes = total * COUNTER;
 
-        let device = DeviceAllocation::linear(stream.device(), bytes)?;
-        // SAFETY: the range is the allocation just made, which this value keeps; the stream
-        // orders the fill before every forward that adds into it.
-        unsafe { platform::memset_d8(device.address(), 0, bytes, stream) }?;
-        let host = PinnedBuffer::new(stream.device(), bytes)?;
+        let device = Arc::new(DeviceAllocation::linear(stream.device(), bytes)?);
+        // The stream orders the fill before every forward that adds into the counters.
+        drop(platform::fill_u8(&device.lease(), 0, stream)?);
+        let host = Arc::new(PinnedBuffer::new(stream.device(), bytes)?);
 
         // Each layer's run, as the external tensor its top-k adds into.
         let mut lent = BTreeMap::new();
         let mut offset = 0;
         for (module, experts) in &layers {
             let address = device.address() + (offset * COUNTER) as u64;
-            // SAFETY: the run lies inside the allocation this value keeps, which outlives the
-            // graphs that address it: the runner's graphs own both, and drop the counters only
-            // after their stream ran what it holds (`Drop`).
+            let run = device
+                .lease()
+                .narrow(address, (*experts * COUNTER) as u64)?;
+            // SAFETY: the run lies inside the allocation, whose lease the tensor and every graph
+            // captured over it hold; only the routed layers' top-k adds into it, in stream order.
             let counters = unsafe {
                 ops::external(
-                    address,
+                    &run,
                     *experts,
                     DType::I64,
                     &ops::cuda(stream.device().0 as usize),
@@ -103,8 +103,7 @@ impl Counters {
                 layers,
                 device,
                 host,
-                landed: Event::new(EventFlags::default()),
-                reading: false,
+                reading: None,
                 taken: vec![0; total],
                 stream: stream.clone(),
             },
@@ -123,27 +122,23 @@ impl Counters {
     pub(super) fn take(&mut self) -> Result<BTreeMap<String, Vec<u64>>> {
         let mut gained = BTreeMap::new();
 
-        if self.reading {
-            if !self.landed.query()? {
+        if let Some(reading) = &mut self.reading {
+            if !reading.poll()? {
                 return Ok(gained);
             }
-            self.reading = false;
+            self.reading = None;
             gained = self.gained();
         }
 
-        // SAFETY: the source is the counters on the stream's device and the destination this
-        // value's page-locked memory of the same length; no take reads it before the event
-        // recorded behind the copy has completed, and no other copy writes it meanwhile.
-        unsafe {
-            platform::memcpy_async(
-                self.host.address(),
-                self.device.address(),
-                self.host.len(),
-                &self.stream,
-            )
-        }?;
-        self.landed.record(&self.stream)?;
-        self.reading = true;
+        // The destination is this value's page-locked memory of the counters' length; no take
+        // reads it before the point behind the copy was passed, and no other copy writes it
+        // meanwhile.
+        let copied = platform::copy(
+            &self.host.lease(),
+            &self.device.lease().slice(0, self.host.len() as u64)?,
+            &self.stream,
+        )?;
+        self.reading = Some(copied.behind()?);
 
         Ok(gained)
     }

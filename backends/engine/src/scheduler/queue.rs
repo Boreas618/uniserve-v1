@@ -1,303 +1,679 @@
-//! Buffer-pool queue pair submission, completion matching, copy timeouts, eviction-order
-//! installation, and KV request helpers on [`Scheduler`].
+//! The queue-pair executor: the scheduler's end of its queue pair with the buffer pool, which
+//! writes the requests the serving machine's effects state into the submission queue, reads the
+//! completions, and hands each completion that places, moves or frees pages to the workers'
+//! device tables ([`Executor::map`]) before the scheduler applies it (BP §9, §11).
+//!
+//! It decides nothing of what a request holds: every request it writes is an effect of
+//! `evoserve_core::serving::Serving` (or the allocator's answer to the pool's question), and
+//! every completion it reads goes back to the scheduler. What it keeps is the queue pair's own
+//! protocol:
+//!
+//! - **Stamps** (BP §9, obligation 2): a `Release`, `Commit` or `Detach` is first applied to the
+//!   device tables of the owner's group, which stamps it with the sequence of the last batch the
+//!   group launched ([`Executor::stamp`]); it is written once the stamped copy returns
+//!   ([`Pair::stamped`]). Every later request of the same owner waits behind it, so the pool
+//!   takes one owner's requests in the order the machine stated them; a later request the
+//!   workers stamp too goes to its own stamp at once while nothing else waits behind the owner's
+//!   last, since a group's stamps return in the order they were asked. A step's end thus stamps
+//!   the commits and releases of its blocks together, in one call per group, rather than one
+//!   round trip through the workers each: a long prompt's chunk commits hundreds of blocks, and
+//!   its owner's next `Grow` waits behind them.
+//! - **Growth before release**: a `Release` or `Lend` of an owner one of whose `Grow`s is
+//!   unanswered waits, with every later request of the owner, until that `Grow`'s completion was
+//!   read ([`Pair::post`]). The pool takes a `Grow` across its allocator's questions and may take
+//!   a later request meanwhile, and the executor applies a stamped request to its tables when it
+//!   stamps it: without the wait, a release of a block the `Grow` places would reach the pool and
+//!   the device tables before the placement does. A `Detach` waits for no `Grow`, and takes the
+//!   requests waiting before it along: it takes every entry of its owner back, and a completion
+//!   of a detached owner is never mapped (**Forgotten owners**). The slot row it frees is free
+//!   at the pool only once the pool took it, after the stamps it waits for: the scheduler
+//!   attaches no owner to that row until the `Detach` is answered (`Scheduler::detaching`).
+//! - **A step's growth**: the `Grow`s of one step on one group leave as one request of every
+//!   item whose owner waits for nothing ([`Pair::submit_grows`]): the pool asks its allocator one
+//!   question for the step's pages instead of one per row, and the request stays outstanding
+//!   until each item's `Place` or `Shortage` was read ([`Pair::next_completion`]).
+//! - **Room**: a request is written only while the completion queue has room for the response of
+//!   every request outstanding and its own ([`Pair::post`]); its number is drawn as it is
+//!   written, so numbers rise in the order the pool takes them (BP §7, R1).
+//! - **Slots**: a completion that gives entries is passed to the executor under its owner's slot
+//!   row, which the owner's `Attached` states; one read before that `Attached` waits for it
+//!   ([`Pair::next_completion`]).
+//! - **Forgotten owners**: a completion that gives entries to an owner whose `Detach` was
+//!   submitted is dropped, since the `Detach` takes every entry of the owner back (BP §9,
+//!   obligation 1).
+//! - **Superseded entries**: an executor's tables take a release's entries away when they stamp
+//!   it, and enter a completion's when it is read. A completion read after a later request of
+//!   its owner took some of its positions away (a `Release` of them, a `Lend` or a `Detach`)
+//!   enters none of those positions, which the owner no longer holds: the rest of it is entered
+//!   ([`Pair::map`]).
 
-use std::collections::HashSet;
-use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
-use proto::request::RequestId;
-use storage::Key;
-use storage::runtime::{self, Cause, Completion, GroupId, Medium, OwnerId};
-use evoserve::schedule::BlockId;
+use storage::QueuePair;
+use storage::runtime::{self, Completion, GroupId, OwnerId, Page};
 
-use crate::batch::Batch;
+use super::types::{Error, GrowItem, stamps_of, storage_error};
+use super::{Executor, LENGTH_WORD};
 
-use super::kv::{self, Kv, Step};
-use super::package::Victim;
-use super::types::{Error, overlap, owner_of, stamps_of, storage_error};
-use super::{LENGTH_WORD, Request, RequestStatus, Scheduler, WorkerGroup};
+/// The slot row no owner holds: a completion that names no owner is mapped under it.
+pub(super) const NO_SLOT: u32 = u32::MAX;
 
-impl Scheduler {
-    /// Takes a request for the buffer pool; a later [`Scheduler::post`] writes it into the
-    /// submission queue. Nothing here touches the queue pair or waits.
-    ///
-    /// - An `Allocate` of blocks of the class's size that continues a held `Allocate` of the same
-    ///   owner and class at the position after it raises that one's count instead. A sized block
-    ///   (a declared result, an encoder output) is asked by an `Allocate` of its own, whose response
-    ///   goes to the groups that read it where its writer writes it (`Scheduler::mapped`).
-    /// - A `Release`, a `Commit`, a `Detach`, a `Lend` or a `Replicate` is passed to
-    ///   `Executor::stamp` of every group whose device block tables may hold the entries it
-    ///   names: the group of the owner's attachment, and every other group the request is
-    ///   attached to that reads the class (one that states a region of the class that the
-    ///   owner's group states too), and for a `Replicate` the group it copies into. The
-    ///   groups are found from the request's `attachments`, so an owner's `Detach` is submitted
-    ///   before its attachment is cleared. A `Finish { ok: false }` that gives a copy
-    ///   up is passed to the copy's group. A request with no group to stamp it is held at once
-    ///   with no stamp. A `Detach` takes its owner out of `owners`, and the completions waiting
-    ///   for that owner's slot, or acting for it, are dropped with it.
-    /// - An `Allocate`, a `Pin`, a `Load` or a `Clone` at positions a `Release` being stamped
-    ///   frees waits behind that `Release`, so that the buffer pool takes it after the positions
-    ///   are free.
-    /// - Every other request is held, in order.
-    ///
-    /// True when the request is to be written as a record of its own, which one completion
-    /// responds; false when it raised a held `Allocate`, whose completion responds to both. The caller
-    /// submits no `Allocate` of an owner and class whose `Allocate` is outstanding: that need is
-    /// asked again after its completion.
-    pub(super) fn submit(&mut self, request: runtime::Request) -> bool {
-        if self.merge(&request) {
-            return false;
+/// One owner the scheduler attached: its group and, once its `Attached` is read, its slot row.
+#[derive(Clone, Copy, Debug)]
+struct Owner {
+    group: GroupId,
+    slot: Option<u32>,
+}
+
+/// A request handed to the executor for its group's stamp: its owner and the owner's group, the
+/// request, and the requests of its owner submitted after it, which wait behind it.
+#[derive(Debug)]
+struct Stamping {
+    /// The owner the request acts for; `None` for the give-up of a store's copy, which names none.
+    owner: Option<OwnerId>,
+    group: GroupId,
+    request: runtime::Request,
+    following: Vec<runtime::Request>,
+}
+
+/// The size of a context class's block as the completion bounds read it: the pages of one block,
+/// and for an appended context the positions a block holds.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ClassShape {
+    pub(super) pages: usize,
+    pub(super) positions: Option<u32>,
+}
+
+/// The scheduler's end of its queue pair.
+pub(super) struct Pair {
+    queue: QueuePair,
+    /// Requests waiting to be written, in order.
+    held: Vec<runtime::Request>,
+    /// Requests passed to the executor for a stamp, by the number they wait under.
+    stamping: BTreeMap<u64, Stamping>,
+    /// Requests queued for each group's stamp, passed to the executor in one call per group
+    /// before any `map`, after every message and at the end of every step ([`Pair::flush`]).
+    pending_stamps: Vec<(GroupId, Vec<runtime::Request>)>,
+    /// Every request written whose completion has not been read, by its number: the owner it
+    /// acts for, the request, and the bytes of the completion queue its response may take.
+    outstanding: HashMap<u64, (Option<OwnerId>, runtime::Request, usize)>,
+    /// Per outstanding `Grow` of more than one item, by its number, the owners of the items whose
+    /// `Place` or `Shortage` was not read yet: the pool responds to each item on its own, and an
+    /// owner whose item was answered waits for the `Grow` no more.
+    unanswered_items: HashMap<u64, Vec<OwnerId>>,
+    /// The counter every number of the pair is drawn from; starts at 1, since the pool takes only
+    /// numbers above every one it took and 0 is the number of what responds to no request.
+    next_submission: u64,
+    /// Every owner attached and not detached.
+    owners: HashMap<OwnerId, Owner>,
+    /// Completions that give entries read before their owner's `Attached`, in the order read.
+    unmapped: HashMap<OwnerId, Vec<(runtime::RequestId, runtime::Request, Completion)>>,
+    /// Per arena (by number), the group whose device tables its pages are entered in.
+    arenas: HashMap<u32, GroupId>,
+    /// Per context class, its block's shape; `None` for a class that is no context.
+    classes: Vec<Option<ClassShape>>,
+    /// The moves the pool asked for and the executor was not passed yet, in the pool's order
+    /// (the allocator's `migrate` order), each with the group of its page's arena.
+    moves: VecDeque<(GroupId, u64, Completion)>,
+    /// `Evict`s and `Resize`s waiting for the requests that were being stamped when they were
+    /// submitted, and for the owners whose releases then waited for their growth
+    /// ([`Pair::behind_grows`]): an eviction reaches the pool after every release submitted
+    /// before it, so a block a request just gave up is evicted rather than refused as still held.
+    behind_stamps: Vec<(Vec<u64>, Vec<OwnerId>, runtime::Request)>,
+    /// Per owner, its group and its requests from the first that gives up blocks (`Release`,
+    /// `Lend`) submitted while a `Grow` of the owner was unanswered, in order: they wait until no
+    /// `Grow` of the owner submitted before them is held or outstanding ([`Pair::post`]), or
+    /// until the owner's `Detach`.
+    behind_grows: HashMap<OwnerId, (GroupId, Vec<runtime::Request>)>,
+    /// The owner whose pages each clone's copy fills, by the number of its `Clone`: the copy's
+    /// `Finish` names that number, and its answer enters the filled pages under the owner's slot.
+    filling: HashMap<u64, OwnerId>,
+    /// The requests written that take entries of an owner away (a `Release`'s positions, or every
+    /// position of a `Lend` or a `Detach`), each with the number it was written under, kept while
+    /// a completion that gives the owner entries and was submitted before it may still be read
+    /// (**Superseded entries**).
+    given_up: Vec<GivenUp>,
+    /// Every copy the executor was passed and whose `Finish` was not answered, by the number of
+    /// the request its `Copy` responds to: the group whose workers carry it out, the owner whose
+    /// pages it fills (none for a store), and its bound, past which it is given up
+    /// ([`Pair::give_up_late_copies`]).
+    copies: HashMap<u64, (GroupId, Option<OwnerId>, Instant)>,
+    /// The time the bounds of copies are read on, as the scheduler last stated it, and the
+    /// timeouts a copy's bound is set from: `prefetch_timeout_base`, and
+    /// `prefetch_timeout_per_ki_token` for every 1024 tokens it moves ([`Pair::set_bounds`]).
+    bounds: (Instant, Duration, Duration),
+}
+
+/// A written request that takes entries of `owner` away: the positions `[from, to)` of class
+/// `class`, or every position of the owner (`None`), and the number it was written under.
+#[derive(Clone, Copy, Debug)]
+struct GivenUp {
+    owner: OwnerId,
+    positions: Option<(u8, u32, u32)>,
+    number: u64,
+}
+
+/// The positions a request takes away from its owner: a `Release`'s, or every one of a `Lend`
+/// or a `Detach` (`Some(None)`); `None` for a request that takes none away.
+fn taken_away(request: &runtime::Request) -> Option<Option<(u8, u32, u32)>> {
+    match request {
+        runtime::Request::Release {
+            class, at, count, ..
+        } => Some(Some((*class, *at, at.saturating_add(*count)))),
+        runtime::Request::Lend { .. } | runtime::Request::Detach { .. } => Some(None),
+        _ => None,
+    }
+}
+
+/// The request of `owner`'s item of the `Grow` `request`: the same step's growth of that owner
+/// alone. `None` when `request` is no `Grow` or grows no such item.
+fn item_of(request: &runtime::Request, owner: OwnerId) -> Option<runtime::Request> {
+    let runtime::Request::Grow {
+        group,
+        stamp,
+        items,
+    } = request
+    else {
+        return None;
+    };
+    let item = items.iter().find(|(of, _)| *of == owner)?;
+    Some(runtime::Request::Grow {
+        group: *group,
+        stamp: *stamp,
+        items: vec![item.clone()],
+    })
+}
+
+/// Whether the positions `taken` (a request's, as [`taken_away`] states them) name position `at`
+/// of class `class`.
+fn names(taken: Option<(u8, u32, u32)>, class: u8, at: u32) -> bool {
+    taken.is_none_or(|(of, from, to)| of == class && from <= at && at < to)
+}
+
+/// A completion as the scheduler applies it: the number and request it responds (number 0 and
+/// no request for one the pool wrote of its own: `Ask`, `Move`, `Freed`), and the completion.
+pub(super) type Response = (runtime::RequestId, Option<runtime::Request>, Completion);
+
+impl Pair {
+    /// The end `queue`, whose arenas are those of `arenas` (each with the group whose tables
+    /// enter its pages) and whose context classes have the block shapes `classes`.
+    pub(super) fn new(
+        queue: QueuePair,
+        arenas: HashMap<u32, GroupId>,
+        classes: Vec<Option<ClassShape>>,
+    ) -> Self {
+        Self {
+            queue,
+            held: Vec::new(),
+            stamping: BTreeMap::new(),
+            pending_stamps: Vec::new(),
+            outstanding: HashMap::new(),
+            unanswered_items: HashMap::new(),
+            next_submission: 1,
+            owners: HashMap::new(),
+            unmapped: HashMap::new(),
+            arenas,
+            classes,
+            moves: VecDeque::new(),
+            behind_stamps: Vec::new(),
+            behind_grows: HashMap::new(),
+            filling: HashMap::new(),
+            given_up: Vec::new(),
+            copies: HashMap::new(),
+            bounds: (Instant::now(), Duration::ZERO, Duration::ZERO),
         }
-        self.kv.submitted(&request);
+    }
 
-        let groups = match &request {
-            runtime::Request::Release { owner, class, .. }
-            | runtime::Request::Commit { owner, class, .. } => self.holders(*owner, Some(*class)),
-            // A crossing reads its block once no batch of a group that may write it is in flight
-            // (BP §9, A2): the groups that hold the entry, and the group it copies into.
-            runtime::Request::Replicate {
-                owner,
-                class,
-                group,
-                ..
-            } => {
-                let mut groups = self.holders(*owner, Some(*class));
-                if !groups.contains(group) {
-                    groups.push(*group);
-                }
-                groups
-            }
-            runtime::Request::Detach { owner, .. } | runtime::Request::Lend { owner, .. } => {
-                self.holders(*owner, None)
-            }
-            runtime::Request::Finish {
-                copy, ok: false, ..
-            } => self
-                .outstanding
-                .get(&copy.0)
-                .and_then(|(_, copied, _)| self.copy_group(copied))
-                .into_iter()
-                .collect(),
-            _ => {
-                match self.release_ahead(&request) {
-                    Some(key) => {
-                        if let Some((_, _, following)) = self.stamping.get_mut(&key) {
-                            following.push(request);
-                        }
-                    }
-                    None => self.held.push(request),
-                }
-                return true;
-            }
+    /// States the time copies' bounds are read on and the timeouts they are set from, before
+    /// the completions of a step are read.
+    pub(super) fn set_bounds(&mut self, now: Instant, base: Duration, per_ki_token: Duration) {
+        self.bounds = (now, base, per_ki_token);
+    }
+
+    /// The bound of a copy that moves `tokens` tokens, from the time last stated.
+    fn bound_of(&self, tokens: u32) -> Instant {
+        let (now, base, per_ki_token) = self.bounds;
+        now + base.saturating_add(per_ki_token.saturating_mul(tokens) / 1024)
+    }
+
+    /// The tokens a copy of `keys` of context class `class` moves (a block's positions each),
+    /// or, for a copy that names no class (a store's), each key at the largest block any
+    /// appended class holds.
+    fn copy_tokens(&self, class: Option<u8>, keys: usize) -> u32 {
+        let positions = match class {
+            Some(class) => self
+                .classes
+                .get(usize::from(class))
+                .and_then(|shape| shape.as_ref()?.positions)
+                .unwrap_or(0),
+            None => self
+                .classes
+                .iter()
+                .filter_map(|shape| shape.as_ref()?.positions)
+                .max()
+                .unwrap_or(0),
         };
+        u32::try_from(keys)
+            .unwrap_or(u32::MAX)
+            .saturating_mul(positions)
+    }
 
+    /// Records the copy that responded to request `id` with `Copy`, carried out by `group`'s
+    /// workers for `owner`, with its bound.
+    fn track_copy(
+        &mut self,
+        id: runtime::RequestId,
+        group: GroupId,
+        owner: Option<OwnerId>,
+        tokens: u32,
+    ) {
+        let bound = self.bound_of(tokens);
+        self.copies.insert(id.0, (group, owner, bound));
+    }
+
+    /// Gives up the copy that responded to request `copy` with a `Finish { copy, ok: false }`
+    /// stamped by its group's workers, which drop it if it has not started (one `Finish` ends a
+    /// copy: a give-up crossing the workers' own is discarded). The pool's answer to the
+    /// `Finish` is the copy's result, which the scheduler takes as for any failed copy.
+    fn give_up_copy(&mut self, copy: runtime::RequestId, group: GroupId, owner: Option<OwnerId>) {
+        self.copies.remove(&copy.0);
+        let give_up = runtime::Request::Finish {
+            copy,
+            ok: false,
+            after: Vec::new(),
+        };
+        self.hand(owner, group, give_up);
+    }
+
+    /// Gives up every copy whose bound passed by the time last stated (`kv_cache_config`'s
+    /// prefetch timeouts): a stuck copy holds its request no longer.
+    pub(super) fn give_up_late_copies(&mut self) -> usize {
+        let now = self.bounds.0;
+        let late: Vec<(u64, GroupId, Option<OwnerId>)> = self
+            .copies
+            .iter()
+            .filter(|(_, (_, _, bound))| *bound <= now)
+            .map(|(&copy, &(group, owner, _))| (copy, group, owner))
+            .collect();
+        for &(copy, group, owner) in &late {
+            tracing::warn!(
+                copy,
+                group = group.0,
+                "a copy passed its bound: it is given up"
+            );
+            self.give_up_copy(runtime::RequestId(copy), group, owner);
+        }
+        late.len()
+    }
+
+    /// The earliest bound of a copy still carried out, for the loop's wake-up.
+    pub(super) fn copy_due(&self) -> Option<Instant> {
+        self.copies.values().map(|(_, _, bound)| *bound).min()
+    }
+
+    /// The queue pair itself, whose doorbell and signals the loop waits on.
+    pub(super) fn queue(&self) -> &QueuePair {
+        &self.queue
+    }
+
+    /// Whether the pool owes a response to a written request.
+    pub(super) fn owes(&self) -> bool {
+        !self.outstanding.is_empty()
+    }
+
+    /// Whether an `Evict` waits to be written, behind releases or in order, or for its response.
+    pub(super) fn evicting(&self) -> bool {
+        let evict = |request: &runtime::Request| matches!(request, runtime::Request::Evict { .. });
+        self.held.iter().any(evict)
+            || self
+                .behind_stamps
+                .iter()
+                .any(|(_, _, request)| evict(request))
+            || self
+                .outstanding
+                .values()
+                .any(|(_, request, _)| evict(request))
+    }
+
+    /// Whether moves wait for a step to start them.
+    pub(super) fn moving(&self) -> bool {
+        !self.moves.is_empty()
+    }
+
+    /// Whether requests wait for room in the submission queue, or behind other requests.
+    pub(super) fn holds(&self) -> bool {
+        !self.held.is_empty() || !self.behind_stamps.is_empty() || !self.behind_grows.is_empty()
+    }
+
+    /// The group `owner` is attached to, while it is.
+    pub(super) fn group_of(&self, owner: OwnerId) -> Option<GroupId> {
+        self.owners.get(&owner).map(|attached| attached.group)
+    }
+
+    /// Forgets `owner`, which a lend that took effect now holds: the pool releases it when the
+    /// lend ends (its importer returns it or its lease passes), so the scheduler detaches it
+    /// never, and the completions waiting for its slot go with it.
+    pub(super) fn lent(&mut self, owner: OwnerId) {
+        self.owners.remove(&owner);
+        self.unmapped.remove(&owner);
+    }
+
+    /// The slot row of `owner` on its group, once its `Attached` was read.
+    pub(super) fn slot_of(&self, owner: OwnerId) -> Option<u32> {
+        self.owners.get(&owner).and_then(|attached| attached.slot)
+    }
+
+    /// Takes a request for the pool; [`Pair::post`] writes it. Nothing here waits.
+    ///
+    /// An `Attach` records its owner's group. A `Release`, `Commit`, `Lend` or `Detach` is queued
+    /// for the stamp of its owner's group ([`Pair::flush`] passes it to the executor); a `Detach` forgets
+    /// its owner, and the completions waiting for that owner's slot go with it. A request of an
+    /// owner one of whose requests is being stamped waits behind the latest of them. Every other
+    /// request is held.
+    pub(super) fn submit(&mut self, request: runtime::Request) {
+        let owner = super::types::owner_of(&request);
+        if let runtime::Request::Attach { owner, group } = &request {
+            self.owners.insert(
+                *owner,
+                Owner {
+                    group: *group,
+                    slot: None,
+                },
+            );
+        }
+        let group = owner.and_then(|owner| self.group_of(owner));
         if let runtime::Request::Detach { owner, .. } = &request {
             self.owners.remove(owner);
-            self.drop_unmapped(*owner);
+            self.unmapped.remove(owner);
         }
-        self.hand(request, groups);
-        true
-    }
-
-    /// Drops the completions `unmapped` holds that `owner` leaving concerns: those waiting for
-    /// its slot, and those of requests acting for it, whose entries its `Detach` takes back.
-    pub(super) fn drop_unmapped(&mut self, owner: OwnerId) {
-        self.unmapped.remove(&owner);
-        for waiting in self.unmapped.values_mut() {
-            waiting.retain(|(_, _, request, _)| owner_of(request) != Some(owner));
-        }
-        self.unmapped.retain(|_, waiting| !waiting.is_empty());
-    }
-
-    /// Hands `request` to the executor for the stamps of the workers of `groups` and keeps it in
-    /// `stamping` until each has returned it; with no group it is held at once, with no stamp.
-    ///
-    /// Stamps are buffered per group in `pending_stamps` and flushed in one `Executor::stamp`
-    /// call per group before any subsequent `map`, `submit`, `post`, or end of `apply`.
-    fn hand(&mut self, request: runtime::Request, groups: Vec<GroupId>) {
-        if groups.is_empty() {
-            self.held.push(request);
-            return;
-        }
-
-        let key = self.next_submission;
-        self.next_submission += 1;
-        if self.batch_stamps {
-            for &group in &groups {
-                if let Some((_, queued)) = self
-                    .pending_stamps
-                    .iter_mut()
-                    .find(|(existing, _)| *existing == group)
-                {
-                    queued.push(request.clone());
-                } else {
-                    self.pending_stamps.push((group, vec![request.clone()]));
-                }
-            }
-        } else {
-            for &group in &groups {
-                self.executor.stamp(group, vec![request.clone()]);
-            }
-        }
-        let count = u8::try_from(groups.len()).unwrap_or(u8::MAX);
-        self.stamping.insert(key, (request, count, Vec::new()));
-    }
-
-    /// Flushes all buffered stamp requests to the executor, one `Executor::stamp` call per group.
-    pub(super) fn flush_stamps(&mut self) {
-        if self.pending_stamps.is_empty() {
-            return;
-        }
-        for (group, requests) in std::mem::take(&mut self.pending_stamps) {
-            self.executor.stamp(group, requests);
-        }
-    }
-
-    /// Raises the count of a held or waiting `Allocate` that `request` continues: the same
-    /// owner and class, blocks of the class's size, at the position after its last. True when it
-    /// did.
-    fn merge(&mut self, request: &runtime::Request) -> bool {
-        let runtime::Request::Allocate {
-            owner,
-            class,
-            at,
-            count,
-            units,
-        } = *request
-        else {
-            return false;
-        };
-        // A sized block is a declared result or an encoder output, whose response may go to other
-        // groups than its neighbour's: it keeps an `Allocate` of its own.
-        if units > 0 {
-            return false;
-        }
-
-        let continues = |held: &runtime::Request| {
-            matches!(
-                *held,
-                runtime::Request::Allocate {
-                    owner: o,
-                    class: c,
-                    at: a,
-                    count: n,
-                    units: u,
-                } if o == owner && c == class && u == units && a.checked_add(n) == Some(at)
-            )
-        };
-        let waiting = self
-            .stamping
-            .values_mut()
-            .flat_map(|(_, _, following)| following.iter_mut());
-        let found = self
-            .held
-            .iter_mut()
-            .rev()
-            .chain(waiting)
-            .find(|held| continues(held));
-
-        match found {
-            Some(runtime::Request::Allocate { count: held, .. }) => {
-                *held = held.saturating_add(count);
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// The key of the latest `Release` being stamped that frees positions `request` names, for an
-    /// `Allocate`, a `Pin`, a `Load` or a `Clone`.
-    fn release_ahead(&self, request: &runtime::Request) -> Option<u64> {
-        if !matches!(
+        // An eviction or an arena's resize reaches the pool after the releases and detaches
+        // submitted before it: a block or a page they give up is not still held when it is
+        // taken.
+        if matches!(
             request,
-            runtime::Request::Allocate { .. }
-                | runtime::Request::Pin { .. }
-                | runtime::Request::Load { .. }
-                | runtime::Request::Clone { .. }
-        ) {
-            return None;
+            runtime::Request::Evict { .. } | runtime::Request::Resize { .. }
+        ) && (!self.stamping.is_empty() || !self.behind_grows.is_empty())
+        {
+            let waits = self.stamping.keys().copied().collect();
+            let growing = self.behind_grows.keys().copied().collect();
+            self.behind_stamps.push((waits, growing, request));
+            return;
         }
+        self.enqueue(request, owner.zip(group));
+    }
 
+    /// Takes the `Grow` items of one step on `group`, whose batch `stamp` writes their pages.
+    ///
+    /// The items of owners that wait for nothing leave together, as few requests as the
+    /// completion queue's room allows (each at most a quarter of a ring): the pool's ledger asks
+    /// the allocator one question per request, and the step launches once every item is placed,
+    /// so one request costs the step one round trip where one request per row costs one each, in
+    /// turn. An owner whose earlier requests still wait (behind its growth or behind a request
+    /// being stamped) keeps its own order: its item leaves alone, behind them, as
+    /// [`Pair::submit`] queues it.
+    pub(super) fn submit_grows(&mut self, group: GroupId, stamp: u64, items: Vec<GrowItem>) {
+        let bound = self.ring() / 4;
+        let mut together: Vec<GrowItem> = Vec::new();
+        let mut sizes = GrowBytes::default();
+        for item in items {
+            if self.waits(item.0) {
+                self.submit(runtime::Request::Grow {
+                    group,
+                    stamp,
+                    items: vec![item],
+                });
+                continue;
+            }
+
+            let Some(size) = self.item_bytes(&item.1) else {
+                // A reach of no context class: the pool refuses it, alone.
+                self.submit(runtime::Request::Grow {
+                    group,
+                    stamp,
+                    items: vec![item],
+                });
+                continue;
+            };
+            if !together.is_empty() && sizes.with(size).total(self.ring()) > bound {
+                self.submit(runtime::Request::Grow {
+                    group,
+                    stamp,
+                    items: std::mem::take(&mut together),
+                });
+                sizes = GrowBytes::default();
+            }
+            sizes = sizes.with(size);
+            together.push(item);
+        }
+        if !together.is_empty() {
+            self.submit(runtime::Request::Grow {
+                group,
+                stamp,
+                items: together,
+            });
+        }
+    }
+
+    /// Whether a request of `owner` submitted now would wait behind earlier ones of the owner:
+    /// those waiting for its growth, or one being stamped ([`Pair::enqueue`]).
+    fn waits(&self, owner: OwnerId) -> bool {
+        self.behind_grows.contains_key(&owner) || self.latest_stamping(owner).is_some()
+    }
+
+    /// Queues `request` of `owned` (its owner and the owner's group, if it names one) behind the
+    /// owner's requests waiting for its growth, behind its request being stamped, behind its
+    /// unanswered `Grow`s when it gives up blocks, for its own stamp, or to be written.
+    fn enqueue(&mut self, request: runtime::Request, owned: Option<(OwnerId, GroupId)>) {
+        if let Some((owner, _)) = owned
+            && matches!(request, runtime::Request::Detach { .. })
+            && let Some((group, waiting)) = self.behind_grows.remove(&owner)
+        {
+            // The owner's requests that waited for its growth go ahead of its `Detach`, in order.
+            for earlier in waiting {
+                self.enqueue_after_growth(earlier, owner, group);
+            }
+            self.growth_ended(owner);
+        }
+        if let Some((owner, group)) = owned {
+            // One owner's requests reach the pool in the order they were submitted.
+            if let Some((_, waiting)) = self.behind_grows.get_mut(&owner) {
+                waiting.push(request);
+                return;
+            }
+            if gives_up(&request) && self.grows_unanswered(owner) {
+                self.behind_grows.insert(owner, (group, vec![request]));
+                return;
+            }
+            self.enqueue_after_growth(request, owner, group);
+            return;
+        }
+        self.held.push(request);
+    }
+
+    /// Queues `request` of `owner` on `group`, which waits for none of the owner's growth: behind
+    /// the owner's request being stamped, for its own stamp, or to be written.
+    fn enqueue_after_growth(&mut self, request: runtime::Request, owner: OwnerId, group: GroupId) {
+        let stamped = matches!(
+            request,
+            runtime::Request::Release { .. }
+                | runtime::Request::Commit { .. }
+                | runtime::Request::Lend { .. }
+                | runtime::Request::Detach { .. }
+        );
+        if let Some(key) = self.latest_stamping(owner)
+            && let Some(waiting) = self.stamping.get_mut(&key)
+            // A stamped request behind a stamp nothing else waits for is stamped after it by the
+            // same group, whose stamps return in order: it waits for no return.
+            && !(stamped && waiting.following.is_empty())
+        {
+            waiting.following.push(request);
+            return;
+        }
+        if stamped {
+            self.hand(Some(owner), group, request);
+            return;
+        }
+        self.held.push(request);
+    }
+
+    /// Whether a `Grow` naming `owner` is held or outstanding: written and the completion of
+    /// `owner`'s item not read.
+    fn grows_unanswered(&self, owner: OwnerId) -> bool {
+        let grows = |request: &runtime::Request| {
+            matches!(request, runtime::Request::Grow { items, .. }
+                if items.iter().any(|(of, _)| *of == owner))
+        };
+        self.held.iter().any(grows)
+            || self.outstanding.iter().any(|(number, (_, request, _))| {
+                grows(request) && self.item_unanswered(*number, owner)
+            })
+    }
+
+    /// Whether the outstanding request of number `number` still owes `owner`'s item a response:
+    /// a `Grow` of several items answers each on its own.
+    fn item_unanswered(&self, number: u64, owner: OwnerId) -> bool {
+        self.unanswered_items
+            .get(&number)
+            .is_none_or(|owners| owners.contains(&owner))
+    }
+
+    /// Queues again, in order, the requests of each owner that waited for its growth once no
+    /// `Grow` of the owner is held or outstanding: a stamped one goes to its stamp (passed to the
+    /// executor at the next [`Pair::flush`]), and the rest waits behind it as it would have.
+    fn release_behind_grows(&mut self) {
+        let ready: Vec<OwnerId> = self
+            .behind_grows
+            .keys()
+            .copied()
+            .filter(|owner| !self.grows_unanswered(*owner))
+            .collect();
+        for owner in ready {
+            let Some((group, requests)) = self.behind_grows.remove(&owner) else {
+                continue;
+            };
+            for request in requests {
+                self.enqueue(request, Some((owner, group)));
+            }
+            if !self.behind_grows.contains_key(&owner) {
+                self.growth_ended(owner);
+            }
+        }
+    }
+
+    /// An eviction that waited for `owner`'s requests behind its growth, which went on, now waits
+    /// for their stamps.
+    fn growth_ended(&mut self, owner: OwnerId) {
+        let stamping: Vec<u64> = self
+            .stamping
+            .iter()
+            .filter(|(_, waiting)| waiting.owner == Some(owner))
+            .map(|(key, _)| *key)
+            .collect();
+        for (waits, growing, _) in &mut self.behind_stamps {
+            if growing.contains(&owner) {
+                growing.retain(|of| *of != owner);
+                waits.extend(stamping.iter().copied());
+            }
+        }
+    }
+
+    /// The key of the latest request of `owner` being stamped: the last owner's in key order,
+    /// usually the last key of all.
+    fn latest_stamping(&self, owner: OwnerId) -> Option<u64> {
         self.stamping
             .iter()
-            .filter(|(_, (waiting, _, _))| {
-                matches!(waiting, runtime::Request::Release { .. }) && overlap(request, waiting)
-            })
+            .rev()
+            .find(|(_, waiting)| waiting.owner == Some(owner))
             .map(|(key, _)| *key)
-            .max()
     }
 
-    /// Takes the requests the executor returns ([`Message::Submit`]). A request passed for stamps
-    /// gathers the stamp each returned copy carries, and once every group has returned it, it is
-    /// held, followed by the requests that waited behind it. A request no executor was passed
-    /// for stamps (the `Finish` of a copy a worker ran) is held as it is, and its copy leaves
-    /// `copies`.
+    /// Queues `request` for `group`'s stamp and keeps it until the stamped copy returns.
+    fn hand(&mut self, owner: Option<OwnerId>, group: GroupId, request: runtime::Request) {
+        let key = self.next_submission;
+        self.next_submission += 1;
+        match self
+            .pending_stamps
+            .iter_mut()
+            .find(|(queued, _)| *queued == group)
+        {
+            Some((_, queued)) => queued.push(request.clone()),
+            None => self.pending_stamps.push((group, vec![request.clone()])),
+        }
+        self.stamping.insert(
+            key,
+            Stamping {
+                owner,
+                group,
+                request,
+                following: Vec::new(),
+            },
+        );
+    }
+
+    /// Takes the requests the executor returns ([`super::Message::Submit`]): a request passed for
+    /// a stamp is held once its stamped copy returns, with its stamps, followed by the requests
+    /// that waited behind it. A request no stamp was asked for (a `Moved` the workers return
+    /// after carrying a move out) is held as it is.
     pub(super) fn stamped(&mut self, requests: Vec<runtime::Request>) {
         for mut request in requests {
             let stamps = stamps_of(&mut request)
                 .map(std::mem::take)
                 .unwrap_or_default();
-
-            // The earliest adopted request it is, which no group of these stamps has returned yet.
+            // The earliest stamp asked for the request: stamps return in the order they were asked,
+            // so it is usually the first key, however many a step's end asked for.
             let key = self
                 .stamping
                 .iter()
-                .filter(|(_, (waiting, _, _))| {
-                    same_request_ignoring_stamps(waiting, &request)
-                        && !stamps_slice(waiting)
-                            .iter()
-                            .any(|(group, _)| stamps.iter().any(|(stamp, _)| stamp == group))
-                })
-                .map(|(key, _)| *key)
-                .min();
-
-            // The `Finish` of a copy the executor ran: the executor holds the copy no more.
+                .find(|(_, waiting)| same_ignoring_stamps(&waiting.request, &request))
+                .map(|(key, _)| *key);
             let Some(key) = key else {
-                if let runtime::Request::Finish { copy, .. } = &request {
-                    self.copies.remove(&copy.0);
-                }
                 if let Some(after) = stamps_of(&mut request) {
                     *after = stamps;
                 }
                 self.held.push(request);
                 continue;
             };
-            let Some((waiting, remaining, _)) = self.stamping.get_mut(&key) else {
-                continue;
-            };
-            if let Some(after) = stamps_of(waiting) {
-                after.extend(stamps);
-            }
-            *remaining = remaining.saturating_sub(1);
-            if *remaining == 0
-                && let Some((waiting, _, following)) = self.stamping.remove(&key)
-            {
-                self.held.push(waiting);
-                self.held.extend(following);
+            if let Some(mut waiting) = self.stamping.remove(&key) {
+                if let Some(after) = stamps_of(&mut waiting.request) {
+                    after.extend(stamps);
+                }
+                self.held.push(waiting.request);
+                // What waited behind it is queued again, so that a stamped request among it goes
+                // to its own stamp and the rest waits behind that one.
+                let owned = waiting.owner.map(|owner| (owner, waiting.group));
+                for following in waiting.following {
+                    self.enqueue(following, owned);
+                }
             }
         }
     }
 
     /// Writes the held requests into the submission queue, in order, each under the next number,
-    /// while the submission queue has room and the completion queue has room for a completion of
-    /// every request outstanding and of the one being written (SD §3.1). Each request's bound is
-    /// taken as it is written and kept with it in `outstanding` until its response is read. What is
-    /// not written stays held for the next pass, in order; nothing waits.
-    ///
-    /// A request the completion queue has no room for stays held, and every request behind it
-    /// with it, but a `Finish`, which is written as soon as the submission queue takes it: it
-    /// takes no room of its own, since its response is paid for by its copy's request
-    /// (`response_bytes`). The room is made by the responses outstanding, and a response may wait for
-    /// a copy to end: a request responded to with `Copy` owes until the response to its `Finish`, and an
-    /// import until its task ends. A `Finish` held
-    /// behind a request that waits for room (a `List`, which owes the whole ring, waits for every
-    /// response), or beside a copy whose request owes the whole ring, would hold back the very
-    /// responses that make it.
+    /// while the submission queue has room and the completion queue has room for a response of
+    /// every request outstanding and of the one being written. What is not written stays held, in
+    /// order; nothing waits.
     ///
     /// # Errors
     ///
-    /// [`Error::Storage`] when a request's record exceeds a ring or the queue pair is corrupt.
+    /// [`Error::Storage`] when a record exceeds a ring or the queue pair is corrupt.
     pub(super) fn post(&mut self) -> Result<(), Error> {
+        // Requests that waited for their owner's growth go on once its `Grow`s were answered.
+        // This runs here rather than as a completion is read, so that a release reaches the
+        // executor's tables only after the completion it waited for was mapped there.
+        self.release_behind_grows();
+
+        // An eviction whose releases ahead of it were all stamped is held behind them.
+        let stamping = &self.stamping;
+        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.behind_stamps)
+            .into_iter()
+            .partition(|(waits, growing, _)| {
+                growing.is_empty() && waits.iter().all(|key| !stamping.contains_key(key))
+            });
+        self.behind_stamps = waiting;
+        self.held
+            .extend(ready.into_iter().map(|(.., request)| request));
+
         let ring = self.queue.max_record() + LENGTH_WORD;
         let mut owed: usize = self
             .outstanding
@@ -307,33 +683,27 @@ impl Scheduler {
 
         let mut requests = std::mem::take(&mut self.held).into_iter();
         let mut record = Vec::new();
-        let mut waiting = false;
         let mut posted = Ok(());
+        // Once a request waits for room, those behind it wait too, but a reply: an `Answer` or a
+        // `Moved` owes nothing of the completion queue, and the pool may wait for it before it
+        // responds to the requests outstanding, so it never waits behind one.
+        let mut waiting = false;
         for request in requests.by_ref() {
+            let reply = matches!(
+                request,
+                runtime::Request::Answer { .. } | runtime::Request::Moved { .. }
+            );
             let bytes = self.response_bytes(&request);
-            let finish = matches!(request, runtime::Request::Finish { .. });
-            // `List` is read-only and owes the full completion ring; keeping it held when
-            // long-running requests (such as cross-host `Import`s) occupy ring credit must not
-            // head-of-line block running requests' `Allocate`/`Release`/`Commit`/`Detach` calls.
-            let list = matches!(request, runtime::Request::List);
-            if owed.saturating_add(bytes) > ring {
-                if !list {
-                    waiting = true;
-                }
+            if !reply && (waiting || owed.saturating_add(bytes) > ring) {
                 self.held.push(request);
+                waiting = true;
                 continue;
             }
-            if waiting && !finish && !list {
-                self.held.push(request);
-                continue;
-            }
-
             record.clear();
             let number = self.next_submission;
             request.encode(runtime::RequestId(number), &mut record);
             match self.queue.submit(&record) {
                 Ok(true) => {}
-                // The submission queue is full: this request and every one after it wait.
                 Ok(false) => {
                     self.held.push(request);
                     break;
@@ -344,60 +714,51 @@ impl Scheduler {
                     break;
                 }
             }
-            let owner = self.acting_owner(&request);
             self.next_submission += 1;
+            // An `Answer` or a `Moved` replies to a token the pool holds (the question, the
+            // move): the Storage Server consumes it into the pool's input, and nothing responds
+            // to it, so it owes nothing of the completion queue.
+            if reply {
+                continue;
+            }
             owed = owed.saturating_add(bytes);
+            // `Instance` acts for no owner.
+            let owner = super::types::owner_of(&request);
+            if let (Some(owner), Some(positions)) = (owner, taken_away(&request)) {
+                self.given_up.push(GivenUp {
+                    owner,
+                    positions,
+                    number,
+                });
+            }
+            if let runtime::Request::Grow { items, .. } = &request
+                && items.len() > 1
+            {
+                let owners = items.iter().map(|(owner, _)| *owner).collect();
+                self.unanswered_items.insert(number, owners);
+            }
             self.outstanding.insert(number, (owner, request, bytes));
         }
         self.held.extend(requests);
         posted
     }
 
-    /// Reads the next completion the scheduler applies: its request's number, the owner the
-    /// request acts for, the request, and the completion. `None` when the completion queue has no
-    /// more.
-    ///
-    /// The response to a `Finish` is returned as the result of its copy: under the number and with
-    /// the request of the copy (the `Load`, `Clone`, `Store`, `Save` or `Restore` responded
-    /// `Copy`), which leaves `outstanding` with it.
-    ///
-    /// A completion is dropped, and the next one read, when the owner its request acts for has
-    /// left `owners` (what it gave goes with that owner's `Detach`), but a `Committed`, whose
-    /// block a `Detach` does not take back (BP §9, R6) and which the write policy may store; and
-    /// a completion that gives entries when a `Release` or a `Commit` naming them
-    /// was passed to the executor after its request was submitted (BP §9, obligation 1). A
-    /// dropped `Copy` is given up at once with `Finish { ok: false }` through its group's
-    /// executor; any other enters `copies` until it ends. A `Refused` with the cause `copy`
-    /// responds to a `Finish` for a copy another `Finish` ended, and is dropped.
-    ///
-    /// Before it is returned, a completion that gives entries is passed to `Executor::map`, with
-    /// the request as it was written: to the group an `Attach` names, to a copy's
-    /// group, and otherwise to the owner's group and every other group that reads the class, each
-    /// with the slot of the request's own owner there. Where that owner's `Attached` has not been
-    /// read yet, the slot is not known and the completion waits in `unmapped` for it
-    /// ([`Scheduler::give`]): it is passed on as that `Attached` is, whatever order the buffer
-    /// pool responds in.
+    /// Reads the next completion the scheduler applies, and passes it to the executor first when
+    /// it gives or frees entries: `Attached` under its slot, then every completion that waited for
+    /// that slot; `Place` and `Pinned` under the slot of their owner (or waiting for it); `Move`
+    /// and `Freed` under [`NO_SLOT`] to the group of each page's arena. A completion of an owner
+    /// whose `Detach` was submitted is dropped, but a `Committed`, which outlives its owner (BP §9,
+    /// R6), and a `Shortage`, which answers the machine's question all the same. `None` when the
+    /// completion queue holds no more.
     ///
     /// # Errors
     ///
     /// [`Error::Storage`] when a record is not a completion of this version, or responds to no
     /// outstanding request.
-    #[expect(
-        clippy::type_complexity,
-        reason = "a completion is applied with the number, owner and request it responds, which \
-                  are the storage interface's own types"
-    )]
     pub(super) fn next_completion(
         &mut self,
-    ) -> Result<
-        Option<(
-            runtime::RequestId,
-            Option<OwnerId>,
-            runtime::Request,
-            Completion,
-        )>,
-        Error,
-    > {
+        executor: &dyn Executor,
+    ) -> Result<Option<Response>, Error> {
         let mut record = Vec::new();
         while self
             .queue
@@ -405,1306 +766,526 @@ impl Scheduler {
             .map_err(storage_error)?
         {
             let (id, completion) =
-                Completion::decode(&record).map_err(|e| Error::Storage(e.to_string()))?;
-            let (owner, request, bytes) = self.outstanding.remove(&id.0).ok_or_else(|| {
-                Error::Storage(format!(
-                    "a completion responds to request {}, which is not outstanding",
-                    id.0
-                ))
-            })?;
-            // What it states of the cache holds whether or not the completion is dropped; and a
-            // commit a migration waits for has been applied, whatever its completion, since the
-            // owner it acts for is detached by then.
-            self.learn(&request, &completion);
-            if let runtime::Request::Commit { owner, key, .. } = &request {
-                self.migration_committed(*owner, *key);
+                Completion::decode(&record).map_err(|error| Error::Storage(error.to_string()))?;
+            if id.0 == 0 {
+                self.unsolicited(executor, &completion);
+                return Ok(Some((id, None, completion)));
             }
-            // The capacity words read with the response of a request that gives units back may not
-            // show what it gave.
-            if Self::gives_back(&request) {
-                for (region, _) in self.device_regions() {
-                    self.released[region] = true;
-                }
-            }
+            let (owner, request) = self.responded(id, &completion)?;
 
-            if let runtime::Request::Finish { copy, .. } = request {
-                if let Some((owner, copied)) = self.matched_finish(id, copy, request, &completion) {
-                    return Ok(Some((copy, owner, copied, completion)));
+            let forgotten = owner.is_some_and(|owner| !self.owners.contains_key(&owner));
+            // A commit's completion, whatever it is, outlives its owner's `Detach`: the machine's
+            // `Publish` learns from it, and a migration's terminal waits for it. The `Detach`'s own
+            // completion frees its owner's slot row, which the home group then counts free.
+            let outlives = matches!(
+                completion,
+                Completion::Committed | Completion::Shortage { .. }
+            ) || matches!(
+                request,
+                runtime::Request::Commit { .. } | runtime::Request::Detach { .. }
+            );
+            if forgotten && !outlives {
+                // The machine still waits for the answer to its question; the pages the
+                // completion gave are its owner's, which the `Detach` took back.
+                if matches!(completion, Completion::Place { .. }) {
+                    return Ok(Some((id, Some(request), Completion::Shortage { owner })));
+                }
+                // A copy for an owner the `Detach` took back is given up: no batch of its group
+                // carries it out for a request that left, and the pool waits for its `Finish`.
+                if let Completion::Copy { group, .. } = &completion {
+                    self.give_up_copy(id, *group, owner);
                 }
                 continue;
             }
-            // A copy's request is applied, and kept for the response to its `Finish`, as the keys
-            // its copy covers, for which that response speaks; the executor is passed it as it
-            // was written, which the completion responds.
-            let applied = kv::covered(&request, &completion);
-            if self.matched(id, owner, &request, &applied, &completion, bytes) {
-                return Ok(Some((id, owner, applied, completion)));
-            }
+            self.map(executor, id, &request, &completion);
+            self.prune_given_up();
+            return Ok(Some((id, Some(request), completion)));
         }
         Ok(None)
     }
 
-    /// Matches the completion of a request other than a `Finish`, as
-    /// [`Scheduler::next_completion`] states: false when it is dropped, true when it was passed
-    /// to the executor that takes it, or waits for the slot it is passed under, and is to be
-    /// applied. `request` is the request as it was written, which the executor is passed,
-    /// and `applied` the request as it is applied ([`kv::covered`]); `bytes` is what it owed
-    /// the completion queue.
-    fn matched(
+    /// The owner and request a completion of number `id` responds to, the request no longer
+    /// outstanding once answered whole. A `Grow` of several items is answered item by item: each
+    /// `Place` or `Shortage` responds to its owner's item alone (the request of that one item),
+    /// and the `Grow` stays outstanding until its last item is answered; any other completion
+    /// (a `Refused`) answers it whole.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] when no request of number `id` is outstanding.
+    fn responded(
         &mut self,
         id: runtime::RequestId,
-        owner: Option<OwnerId>,
-        request: &runtime::Request,
-        applied: &runtime::Request,
         completion: &Completion,
-        bytes: usize,
-    ) -> bool {
-        // A request responded to with `Copy` waits for the response to its `Finish`, owing what it owed.
-        if matches!(completion, Completion::Copy { .. }) {
-            self.outstanding
-                .insert(id.0, (owner, applied.clone(), bytes));
-        }
-
-        let gives = matches!(
-            completion,
-            Completion::Allocated { .. }
-                | Completion::Pinned { .. }
-                | Completion::Imported { .. }
-                | Completion::Copy { .. }
-                | Completion::Replicated { .. }
-        );
-        // A commit outlives its owner's `Detach` (BP §9, R6): its block is shared under its key
-        // all the same, and the write policy may store it.
-        let outlives = matches!(completion, Completion::Committed);
-        if (self.forgotten(owner) && !outlives) || (gives && self.superseded(id.0, owner, request))
-        {
-            if let Completion::Copy { group, .. } = completion {
-                self.give_up_copy(id, *group);
-            }
-            return false;
-        }
-
-        for (group, slot) in self.mapped(owner, request, completion) {
-            self.give(group, slot, id, request.clone(), completion.clone());
-        }
-
-        // The slot of the owner's attachment, on the one group it is attached to, is known now:
-        // the completions read before it are passed on under it, in the order they were read.
-        if let (runtime::Request::Attach { owner, .. }, Completion::Attached { slot }) =
-            (request, completion)
-        {
-            for (group, number, waited, given) in self.unmapped.remove(owner).unwrap_or_default() {
-                self.give(group, Ok(*slot), number, waited, given);
-            }
-        }
-        true
-    }
-
-    /// Hands a completion that gives entries to the executor, for `group`, under `slot` (SD §2.1
-    /// `Executor::map`); a `Copy` it hands over is the workers' to run from then on, and enters
-    /// `copies` with its bound (SD §4.4). With `Err(owner)`, the slot is that of `owner`'s
-    /// attachment to `group`, whose `Attached` has not been read: the completion waits in
-    /// `unmapped` until it is.
-    fn give(
-        &mut self,
-        group: GroupId,
-        slot: Result<u32, OwnerId>,
-        id: runtime::RequestId,
-        request: runtime::Request,
-        completion: Completion,
-    ) {
-        let slot = match slot {
-            Ok(slot) => slot,
-            Err(owner) => {
-                let waiting = self.unmapped.entry(owner).or_default();
-                waiting.push((group, id, request, completion));
-                return;
-            }
-        };
-        if let Completion::Copy {
-            group: copier,
-            keys,
-            ..
-        } = &completion
-        {
-            let tokens = self.copy_tokens(&request, keys, *copier);
-            let bound = Instant::now() + self.config.copy_timeout(tokens);
-            self.copies.insert(id.0, (*copier, bound));
-        }
-        self.flush_stamps();
-        self.executor.map(group, slot, id, request, completion);
-    }
-
-    /// Gives up the copy that responded to request `copy` with `Finish { copy, ok: false }`, stamped
-    /// by its group's workers, which drop it if it has not started (SD §3.1, §4.4). The
-    /// destination is released only once the copy has ended; the response to the `Finish` is the
-    /// copy's result.
-    fn give_up_copy(&mut self, copy: runtime::RequestId, group: GroupId) {
-        self.copies.remove(&copy.0);
-        let give_up = runtime::Request::Finish {
-            copy,
-            ok: false,
-            after: Vec::new(),
-        };
-        self.hand(give_up, vec![group]);
-    }
-
-    /// Gives up every copy that has not finished by its bound (SD §4.4 "The bound of a copy"):
-    /// the request then computes those tokens, starts from noise, or leaves with no stored step.
-    pub(super) fn give_up_late_copies(&mut self, now: Instant) {
-        let late: Vec<(u64, GroupId)> = self
-            .copies
-            .iter()
-            .filter(|(_, (_, bound))| *bound <= now)
-            .map(|(&copy, &(group, _))| (copy, group))
-            .collect();
-        for (copy, group) in late {
-            self.give_up_copy(runtime::RequestId(copy), group);
-        }
-    }
-
-    /// The tokens a copy of `request` that covers `keys` moves, by which its bound is set (SD
-    /// §4.4): a block's tokens for each key of a cache group's class, as `group` states the class
-    /// (class `c` is cache group `c`); none for a trajectory, a product or an encoder output.
-    fn copy_tokens(&self, request: &runtime::Request, keys: &[Key], group: GroupId) -> u32 {
-        let Some(shapes) = self.group(group).map(|group| &group.capacity.cache_groups) else {
-            return 0;
-        };
-        let class_of = |key: &Key| match request {
-            runtime::Request::Load { class, .. } | runtime::Request::Clone { class, .. } => {
-                Some(*class)
-            }
-            runtime::Request::Store { .. } => self.kv.class_of(key),
+    ) -> Result<(Option<OwnerId>, runtime::Request), Error> {
+        let item_owner = match completion {
+            Completion::Place { owner, .. } => Some(*owner),
+            Completion::Shortage { owner } => *owner,
             _ => None,
         };
-        keys.iter()
-            .filter_map(class_of)
-            .filter_map(|class| shapes.get(usize::from(class)))
-            .map(|&(_, block)| block)
-            .fold(0, u32::saturating_add)
+        if let Some(owner) = item_owner
+            && let Some(left) = self.unanswered_items.get_mut(&id.0)
+        {
+            let item = self
+                .outstanding
+                .get(&id.0)
+                .and_then(|(_, request, _)| item_of(request, owner));
+            if let Some(item) = item {
+                left.retain(|of| *of != owner);
+                if left.is_empty() {
+                    self.unanswered_items.remove(&id.0);
+                    self.outstanding.remove(&id.0);
+                }
+                return Ok((Some(owner), item));
+            }
+        }
+
+        self.unanswered_items.remove(&id.0);
+        let (owner, request, _) = self.outstanding.remove(&id.0).ok_or_else(|| {
+            Error::Storage(format!(
+                "a completion responds to request {}, which is not outstanding",
+                id.0
+            ))
+        })?;
+        Ok((owner, request))
     }
 
-    /// Matches the response to the `Finish` numbered `id` of the copy `copy`, as
-    /// [`Scheduler::next_completion`] states: the owner and the request of the copy, whose result
-    /// it is, or `None` when it is dropped.
-    fn matched_finish(
+    /// Passes a completion that gives entries to the executor (or keeps it for its owner's slot).
+    fn map(
         &mut self,
+        executor: &dyn Executor,
         id: runtime::RequestId,
-        copy: runtime::RequestId,
-        finish: runtime::Request,
+        request: &runtime::Request,
         completion: &Completion,
-    ) -> Option<(Option<OwnerId>, runtime::Request)> {
-        // Another `Finish` ended the copy; the copy's request waits for that one's response.
-        if *completion == (Completion::Refused { cause: Cause::Copy }) {
-            return None;
-        }
-        let (owner, copied, _) = self.outstanding.remove(&copy.0)?;
-        if self.forgotten(owner) {
-            return None;
-        }
-
-        // The entries of a `Load` or a `Clone` appear with the response to its `Finish`.
-        let fills = matches!(
-            completion,
-            Completion::Loaded | Completion::Cloned | Completion::Duplicate
-        );
-        if fills {
-            if self.superseded(copy.0, owner, &copied) {
-                return None;
-            }
-            if let Some(group) = self.copy_group(&copied) {
-                let slot = self.slot_of(owner, group);
-                self.give(group, slot, id, finish, completion.clone());
-            }
-        }
-        Some((owner, copied))
-    }
-
-    /// Reads the capacity words of every region this queue pair uses into the KV decisions
-    /// ([`Kv::set_words`]).
-    fn read_words(&mut self) {
-        let words: Vec<(usize, [u32; 3])> = self
-            .registers
-            .capacity
-            .iter()
-            .filter_map(|&(number, word)| {
-                let region = self.kv.region_index(number)?;
-                let first = usize::try_from(word).unwrap_or(usize::MAX);
-                let word = |at: usize| self.word(first.saturating_add(at));
-                Some((region, [word(0), word(1), word(2)]))
-            })
-            .collect();
-        for (region, words) in words {
-            self.kv.set_words(region, words);
-        }
-    }
-
-    /// Reads the capacity words of every region this queue pair uses and sets what each region
-    /// has available to the scheduler's allocations ([`Kv::read_capacity`]): the buffer pool's
-    /// word, lowered by the units of the scheduler's `Allocate`s, `Load`s and `Clone`s held,
-    /// being stamped or outstanding, which the buffer pool's word may not show yet (a `Load` or a
-    /// `Clone` responded to with `Copy` took its blocks then, and the word shows them), and by what it
-    /// counts as evictable of the blocks its `Pin`s held, being stamped or outstanding name
-    /// (`Kv::evictable`), which no allocation can evict once the buffer pool has taken them.
-    pub(super) fn read_capacity(&mut self) {
-        self.read_words();
-        let copying = self.copying();
-        let waiting = self
-            .stamping
-            .values()
-            .flat_map(|(_, _, following)| following.iter());
-        let without_response = self
-            .outstanding
-            .iter()
-            .filter(|(number, _)| !copying.contains(number))
-            .map(|(_, (_, request, _))| request);
-        let asked: Vec<(usize, u32)> = self
-            .held
-            .iter()
-            .chain(waiting)
-            .chain(without_response)
-            .flat_map(|request| self.taken(request))
-            .collect();
-        self.kv.read_capacity(&asked);
-    }
-
-    /// Tells the KV decisions what the completion of `request` states of the cache
-    /// ([`Kv::learn`]), with the request of the owner it acts for, and counts the blocks it
-    /// evicted. The response to a `Finish` is the result of its copy's request, which
-    /// `outstanding` keeps, with the copy's group as its stamp; one whose copy is not outstanding
-    /// states nothing.
-    pub(super) fn learn(&mut self, request: &runtime::Request, completion: &Completion) {
-        self.read_words();
-        let copied;
-        let (asked, copy) = match request {
-            runtime::Request::Finish { copy, after, .. } => match self.outstanding.get(&copy.0) {
-                Some((_, request, _)) => {
-                    copied = request.clone();
-                    (&copied, Some(kv::stamped_groups(after)))
+    ) {
+        match (request, completion) {
+            (runtime::Request::Attach { owner, group }, Completion::Attached { slot }) => {
+                if let Some(attached) = self.owners.get_mut(owner) {
+                    attached.slot = Some(*slot);
                 }
-                None => return,
-            },
-            request => (request, None),
-        };
-        let holder = owner_of(asked)
-            .and_then(|owner| self.owners.get(&owner))
-            .and_then(|id| self.requests.get(id));
-        let evicted = self
-            .kv
-            .learn((asked, copy), holder, completion, &self.groups);
-        self.count_evicted(evicted);
-    }
-
-    /// Installs the head of each region's eviction order the step's requests may take, ahead of
-    /// every request not yet written, whatever step held it ([`Kv::victims`]): each `Victims`
-    /// replaces one of its region not yet written, which would replace it in turn. Then asks for
-    /// the `List` the KV decisions find due.
-    pub(super) fn install_victims(&mut self) {
-        self.read_words();
-        // Per region, the units the requests not yet written take: those held and those waiting
-        // behind a `Release` being stamped.
-        let mut taking = vec![0u32; self.kv.region_count()];
-        let waiting = self
-            .stamping
-            .values()
-            .flat_map(|(_, _, following)| following.iter());
-        for request in self.held.iter().chain(waiting) {
-            for (region, units) in self.taken(request) {
-                if let Some(taken) = taking.get_mut(region) {
-                    *taken = taken.saturating_add(units);
+                self.flush(executor);
+                executor.map(*group, *slot, id, Some(request.clone()), completion.clone());
+                for (number, waited, given) in self.unmapped.remove(owner).unwrap_or_default() {
+                    executor.map(*group, *slot, number, Some(waited), given);
                 }
             }
-        }
-        // The blocks the requests outstanding may have made shared and unpinned before their
-        // responses are read: a `Commit`'s block, a `Store`'s and a `Prefetch`'s keys. The
-        // scheduler's own requests thus never make it `List`.
-        let pending = self
-            .outstanding
-            .values()
-            .map(|(_, request, _)| match request {
-                runtime::Request::Commit { .. } => 1,
-                runtime::Request::Store {
-                    keys,
-                    tier: Medium::Host,
-                    ..
-                }
-                | runtime::Request::Prefetch { keys, .. } => keys.len(),
-                _ => 0,
-            })
-            .sum::<usize>();
-        let pending = u32::try_from(pending).unwrap_or(u32::MAX);
-        let shrinking = self.draining.as_ref().is_some_and(|(.., shrink)| *shrink);
-
-        let (regions, list) = self.kv.victim_regions(
-            (&taking, pending),
-            (shrinking, self.running.len()),
-            &self.config,
-            &self.groups,
-        );
-        let units = self.kv.block_units(0, 0).unwrap_or(1).max(1);
-        let mut installing = Vec::new();
-        for entry in regions {
-            let mut ordered = (!entry.batches.is_empty()).then(Vec::new);
-            if !entry.batches.is_empty() {
-                let group = self
-                    .groups
+            (
+                runtime::Request::Grow { .. },
+                Completion::Place {
+                    owner,
+                    through,
+                    blocks,
+                },
+            ) if !blocks.is_empty() => {
+                let gone = self.superseded(*owner, id.0);
+                let kept: Vec<_> = blocks
                     .iter()
-                    .position(|group| {
-                        (0..self.kv.class_count()).any(|class| {
-                            group
-                                .regions(class as u8)
-                                .iter()
-                                .any(|&r| usize::from(r) == entry.region)
-                        })
-                    })
-                    .unwrap_or(0);
-                for (need_units, blocks) in entry.batches {
-                    let positions = need_units
-                        .div_ceil(units)
-                        .saturating_mul(self.config.block_tokens.max(1));
-                    let victims = match self.victims(group, positions, blocks) {
-                        Ok(victims) => victims,
-                        Err(fault) => {
-                            self.schedule_failed(fault);
-                            return;
-                        }
+                    .filter(|(class, at, _)| !gone.iter().any(|taken| names(*taken, *class, *at)))
+                    .cloned()
+                    .collect();
+                if !kept.is_empty() {
+                    let placed = Completion::Place {
+                        owner: *owner,
+                        through: *through,
+                        blocks: kept,
                     };
-                    if let Some(ids) = ordered.as_mut() {
-                        ids.extend(victims.into_iter().filter_map(|victim| match victim {
-                            Victim::Block(BlockId(id)) => Some(id),
-                            Victim::Request(_) => None,
-                        }));
+                    self.give(executor, *owner, id, request, &placed);
+                }
+            }
+            (
+                runtime::Request::Pin {
+                    owner,
+                    class,
+                    at,
+                    keys,
+                },
+                Completion::Pinned { blocks, host },
+            ) => {
+                // The pinned blocks lie at `at`, `at + 1`, ...: each run of them no later request
+                // took away is entered as a pin of its own keys.
+                let gone = self.superseded(*owner, id.0);
+                let mut run: Option<usize> = None;
+                for index in 0..=blocks.len() {
+                    let position = at.saturating_add(u32::try_from(index).unwrap_or(u32::MAX));
+                    let kept = index < blocks.len()
+                        && !gone.iter().any(|taken| names(*taken, *class, position));
+                    match (kept, run) {
+                        (true, None) => run = Some(index),
+                        (false, Some(start)) => {
+                            run = None;
+                            let first = at.saturating_add(u32::try_from(start).unwrap_or(u32::MAX));
+                            let pin = runtime::Request::Pin {
+                                owner: *owner,
+                                class: *class,
+                                at: first,
+                                keys: keys[start..index].to_vec(),
+                            };
+                            let pinned = Completion::Pinned {
+                                blocks: blocks[start..index].to_vec(),
+                                host: *host,
+                            };
+                            self.give(executor, *owner, id, &pin, &pinned);
+                        }
+                        _ => {}
                     }
                 }
             }
-            if let Some(request) = self.kv.apply_victims(
-                entry.region,
-                entry.number,
-                entry.reserve,
-                entry.fits,
-                entry.replace,
-                ordered.as_deref(),
-            ) {
-                installing.push(request);
-            }
-        }
-        let replaced = |held: &runtime::Request| {
-            installing.iter().any(|victims| match (held, victims) {
-                (
-                    runtime::Request::Victims { region: held, .. },
-                    runtime::Request::Victims { region, .. },
-                ) => held == region,
-                _ => false,
-            })
-        };
-        self.held.retain(|held| !replaced(held));
-        self.held.splice(0..0, installing);
-        if list {
-            self.submit(runtime::Request::List);
-        }
-    }
-
-    /// The numbers of the requests responded to with `Copy` whose copy has not been responded to yet: the
-    /// copies the workers hold, and those whose `Finish` is held, being stamped or outstanding.
-    fn copying(&self) -> HashSet<u64> {
-        let stamped = self
-            .stamping
-            .values()
-            .flat_map(|(request, _, following)| std::iter::once(request).chain(following.iter()));
-        let finishes = self
-            .held
-            .iter()
-            .chain(stamped)
-            .chain(self.outstanding.values().map(|(_, request, _)| request))
-            .filter_map(|request| match request {
-                runtime::Request::Finish { copy, .. } => Some(copy.0),
-                _ => None,
-            });
-        self.copies.keys().copied().chain(finishes).collect()
-    }
-
-    /// The register at `index` as a count of units.
-    fn word(&self, index: usize) -> u32 {
-        let value = self.queue.register(index).load(Ordering::Acquire);
-        u32::try_from(value).unwrap_or(u32::MAX)
-    }
-
-    /// The index in `groups` of the group the session numbers `id`.
-    pub(super) fn group_index(&self, id: GroupId) -> Option<usize> {
-        self.groups.iter().position(|group| group.id() == id)
-    }
-
-    /// Whether the owner a request acts for has left `owners`.
-    fn forgotten(&self, owner: Option<OwnerId>) -> bool {
-        owner.is_some_and(|owner| !self.owners.contains_key(&owner))
-    }
-
-    /// The owner a request acts for: the one it names, or for a `Finish` the one its copy's
-    /// request names.
-    fn acting_owner(&self, request: &runtime::Request) -> Option<OwnerId> {
-        match request {
-            runtime::Request::Finish { copy, .. } => {
-                self.outstanding.get(&copy.0).and_then(|(owner, ..)| *owner)
-            }
-            request => owner_of(request),
-        }
-    }
-
-    /// The slot row of the request `owner` is for on `group`, which its attachment there states
-    /// once that attachment's `Attached` is read (slot rows start at 1); before then, `Err` with
-    /// the attachment's owner. 0, a row no owner holds, when the request has no attachment there
-    /// (a `Store`'s copy acts for no owner).
-    fn slot_of(&self, owner: Option<OwnerId>, group: GroupId) -> Result<u32, OwnerId> {
-        let attached = owner
-            .and_then(|owner| self.request_of(owner))
-            .and_then(|request| {
-                let attachments = request.attachments.iter();
-                attachments
-                    .into_iter()
-                    .find(|attachment| attachment.0 == group)
-            });
-        match attached {
-            Some(&(_, attached, 0, _)) => Err(attached),
-            Some(&(_, _, slot, _)) => Ok(slot),
-            None => Ok(0),
-        }
-    }
-
-    /// The groups whose device block tables may hold entries of `owner`, of `class` or of any
-    /// class: the group of the owner's attachment, and every other group its request is attached
-    /// to that states a region of the class that the owner's group states too, or receives the
-    /// class, holding the entries a crossing brought it.
-    fn holders(&self, owner: OwnerId, class: Option<u8>) -> Vec<GroupId> {
-        let Some(request) = self.request_of(owner) else {
-            return Vec::new();
-        };
-        let Some((home, _)) = request.attachment(owner) else {
-            return Vec::new();
-        };
-        let mut groups = vec![home];
-        let Some(writer) = self.group(home) else {
-            return groups;
-        };
-
-        let classes = match class {
-            Some(class) => class..class.saturating_add(1),
-            None => 0..u8::try_from(self.kv.class_count()).unwrap_or(u8::MAX),
-        };
-        for &(group, other, _, _) in &request.attachments {
-            if other == owner || groups.contains(&group) {
-                continue;
-            }
-            let Some(reader) = self.group(group) else {
-                continue;
-            };
-            let reads = classes.clone().any(|class| {
-                let receives = reader.layout.receives.get(usize::from(class));
-                reader
-                    .regions(class)
-                    .iter()
-                    .any(|region| writer.regions(class).contains(region))
-                    || receives.is_some_and(|regions| !regions.is_empty())
-            });
-            if reads {
-                groups.push(group);
-            }
-        }
-        groups
-    }
-
-    /// The group whose workers run the copies of `request`: the group a `Store` names, and the
-    /// owner's group of a `Load`, a `Clone`, a `Save` or a `Restore`.
-    fn copy_group(&self, request: &runtime::Request) -> Option<GroupId> {
-        match request {
-            runtime::Request::Store { group, .. } => Some(*group),
-            runtime::Request::Load { owner, .. }
-            | runtime::Request::Clone { owner, .. }
-            | runtime::Request::Save { owner, .. }
-            | runtime::Request::Restore { owner, .. } => self
-                .request_of(*owner)
-                .and_then(|row| row.attachment(*owner))
-                .map(|(group, _)| group),
-            _ => None,
-        }
-    }
-
-    /// The groups, each with its slot as [`Scheduler::slot_of`] states it, that a completion of
-    /// `request` is passed to by `map`: none for a completion that gives no entries. A block's
-    /// allocation or pin goes to the groups that may hold its entry and read it in a memory its
-    /// writer writes it in, and a crossing's `Replicated` to the group it copied into, which
-    /// reads it in the memories the crossing made it valid in (BP §9, obligation 1).
-    fn mapped(
-        &self,
-        owner: Option<OwnerId>,
-        request: &runtime::Request,
-        completion: &Completion,
-    ) -> Vec<(GroupId, Result<u32, OwnerId>)> {
-        match (request, completion) {
-            (runtime::Request::Attach { group, .. }, Completion::Attached { slot }) => {
-                vec![(*group, Ok(*slot))]
-            }
-            (runtime::Request::Import { owner, .. }, Completion::Imported { .. }) => self
-                .holders(*owner, None)
-                .into_iter()
-                .map(|group| (group, self.slot_of(Some(*owner), group)))
-                .collect(),
-            (_, Completion::Copy { group, .. }) => vec![(*group, self.slot_of(owner, *group))],
-            (
-                runtime::Request::Allocate { owner, class, .. }
-                | runtime::Request::Pin { owner, class, .. },
-                Completion::Allocated { .. } | Completion::Pinned { .. },
-            ) => self
-                .holders(*owner, Some(*class))
-                .into_iter()
-                .map(|group| (group, self.slot_of(Some(*owner), group)))
-                .collect(),
-            (runtime::Request::Replicate { owner, group, .. }, Completion::Replicated { .. }) => {
-                vec![(*group, self.slot_of(Some(*owner), *group))]
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    /// Whether a request that overwrites entries `request` gives was passed to the executor after
-    /// `request`, numbered `number`, was submitted: it is being stamped, held, or outstanding
-    /// under a later number. A request submitted after such a `Release` waited behind it, so it
-    /// was written after it.
-    ///
-    /// The overwriting requests are those a worker applies to its device block tables before it
-    /// stamps them (`BlockTables::apply`): a `Release` takes the entries it names away, a
-    /// `Commit` or a `Replicate` makes its entry read-only, and a `Lend` or a `Detach` takes every
-    /// entry of its owner away. The tables have applied it by the time the completion arrives,
-    /// so mapping the completion would put back entries the request already took: an owner's
-    /// lent entries would stay in the slot a later owner attaches in.
-    fn superseded(&self, number: u64, owner: Option<OwnerId>, request: &runtime::Request) -> bool {
-        if owner.is_none() {
-            return false;
-        }
-        let names = |other: &runtime::Request| {
-            matches!(
-                other,
-                runtime::Request::Release { .. }
-                    | runtime::Request::Commit { .. }
-                    | runtime::Request::Replicate { .. }
-                    | runtime::Request::Lend { .. }
-                    | runtime::Request::Detach { .. }
-            ) && overlap(request, other)
-        };
-
-        self.stamping.values().any(|(waiting, _, _)| names(waiting))
-            || self.held.iter().any(names)
-            || self
-                .outstanding
-                .iter()
-                .any(|(later, (_, other, _))| *later > number && names(other))
-    }
-
-    /// Per region (by index), the units a request takes from the device regions of a class in
-    /// its owner's group: an `Allocate` its blocks, a `Load` a block per key, which the copy
-    /// from the host fills (of an encoder output, its size as its request computes it), and a
-    /// `Clone` the one block it copies into; a `Pin` what `available` counts as evictable of the
-    /// blocks it names until its `Pinned` is read (`evictable`); a `Replicate` the runs it takes
-    /// in the receiving regions of the group it copies into; and from its class's host region, a
-    /// `Prefetch` a host block per key, which it brings the key into.
-    pub(super) fn taken(&self, request: &runtime::Request) -> Vec<(usize, u32)> {
-        // An import takes the blocks of every table it names.
-        if let runtime::Request::Import { owner, tables, .. } = request {
-            let mut taken = Vec::new();
-            for (class, _, count) in tables {
-                let each = self.kv.block_units(*class, 0).unwrap_or(0);
-                for region in self.class_regions(*owner, *class).unwrap_or_default() {
-                    taken.push((region, count.saturating_mul(each)));
+            (runtime::Request::Import { owner, tables, .. }, Completion::Imported { .. }) => {
+                // An import's pages are entered whole, or not at all once a later request took
+                // any of its positions away.
+                let gone = self.superseded(*owner, id.0);
+                let taken = tables.iter().any(|&(class, at, count)| {
+                    (at..at.saturating_add(count))
+                        .any(|position| gone.iter().any(|taken| names(*taken, class, position)))
+                });
+                if !taken {
+                    self.give(executor, *owner, id, request, completion);
                 }
             }
-            return taken;
-        }
-        if let runtime::Request::Prefetch {
-            class, units, keys, ..
-        } = request
-        {
-            let count = u32::try_from(keys.len()).unwrap_or(u32::MAX);
-            return self
-                .kv
-                .host_block(*class, *units)
-                .map_or_else(Vec::new, |(region, each)| {
-                    vec![(region, count.saturating_mul(each))]
-                });
-        }
-        let (owner, class, count, units) = match request {
-            runtime::Request::Allocate {
-                owner,
-                class,
-                count,
-                units,
-                ..
-            } => (*owner, *class, *count, *units),
-            runtime::Request::Load {
-                owner,
-                class,
-                at,
-                keys,
-            } => {
-                // A sized block takes its size, which its request computes (SD §4.4 "Classes").
-                let size = self.request_of(*owner).and_then(|row| {
-                    let (group, _) = row.attachment(*owner)?;
-                    self.kv
-                        .encoding_size(row, (*class, *at), group, &self.groups)
-                });
-                let count = u32::try_from(keys.len()).unwrap_or(u32::MAX);
-                (*owner, *class, count, size.unwrap_or(0))
+            // A host-tier store's copy is queued for the next batch of the group whose device
+            // copy it reads; it names no owner's entry.
+            (runtime::Request::Store { group, .. }, Completion::Copy { keys, .. }) => {
+                let tokens = self.copy_tokens(None, keys.len());
+                self.track_copy(id, *group, None, tokens);
+                self.flush(executor);
+                executor.map(
+                    *group,
+                    u32::MAX,
+                    id,
+                    Some(request.clone()),
+                    completion.clone(),
+                );
             }
-            runtime::Request::Clone { owner, class, .. } => (*owner, *class, 1, 0),
-            runtime::Request::Pin {
-                owner,
-                class,
-                at,
-                keys,
-            } => {
-                let Some(row) = self.request_of(*owner) else {
-                    return Vec::new();
-                };
-                let Some((group, _)) = row.attachment(*owner) else {
-                    return Vec::new();
-                };
-                let Some(holder) = self.group(group) else {
-                    return Vec::new();
-                };
-                let positions = (*at..).zip(keys);
-                return positions
-                    .flat_map(|(at, key)| {
-                        let size = self
-                            .kv
-                            .encoding_size(row, (*class, at), group, &self.groups);
-                        self.kv.evictable(key, holder, size.unwrap_or(0))
-                    })
-                    .collect();
+            // A clone's copy is queued for the next batch of its group's workers, and once its
+            // `Finish` is answered `Cloned` the owner's pages it filled are entered writable.
+            (
+                runtime::Request::Clone { owner, class, .. }
+                | runtime::Request::Load { owner, class, .. },
+                Completion::Copy { group, keys, .. },
+            ) => {
+                let tokens = self.copy_tokens(Some(*class), keys.len());
+                self.track_copy(id, *group, Some(*owner), tokens);
+                self.filling.insert(id.0, *owner);
+                self.give(executor, *owner, id, request, completion);
             }
-            _ => return Vec::new(),
+            (runtime::Request::Finish { copy, .. }, completion) => {
+                // The copy's result: it holds its request no longer.
+                self.copies.remove(&copy.0);
+                if let Some(owner) = self.filling.remove(&copy.0)
+                    && matches!(
+                        completion,
+                        Completion::Cloned | Completion::Loaded | Completion::Duplicate
+                    )
+                {
+                    self.give(executor, owner, id, request, completion);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The positions of `owner` that requests submitted after its request `number` take away
+    /// (as [`taken_away`] states each): those written under a later number, and every one being
+    /// stamped, waiting for the owner's growth or held, which reach the pool after every request
+    /// written.
+    fn superseded(&self, owner: OwnerId, number: u64) -> Vec<Option<(u8, u32, u32)>> {
+        let mut taken: Vec<Option<(u8, u32, u32)>> = self
+            .given_up
+            .iter()
+            .filter(|given| given.owner == owner && given.number > number)
+            .map(|given| given.positions)
+            .collect();
+        let pending = self
+            .stamping
+            .values()
+            .filter(|waiting| waiting.owner == Some(owner))
+            .flat_map(|waiting| std::iter::once(&waiting.request).chain(&waiting.following))
+            .chain(
+                self.behind_grows
+                    .get(&owner)
+                    .into_iter()
+                    .flat_map(|(_, waiting)| waiting.iter()),
+            )
+            .chain(
+                self.held
+                    .iter()
+                    .filter(|request| super::types::owner_of(request) == Some(owner)),
+            );
+        taken.extend(pending.filter_map(taken_away));
+        taken
+    }
+
+    /// Drops each record of [`Pair::given_up`] written no later than every request of its owner
+    /// still outstanding: it supersedes no completion still to be read.
+    fn prune_given_up(&mut self) {
+        let mut earliest: HashMap<OwnerId, u64> = HashMap::new();
+        for (&number, (owner, request, _)) in &self.outstanding {
+            // A `Grow` acts for each of its items' owners, until their items are answered.
+            let owners: Vec<OwnerId> = match request {
+                runtime::Request::Grow { items, .. } => items
+                    .iter()
+                    .map(|(of, _)| *of)
+                    .filter(|of| self.item_unanswered(number, *of))
+                    .collect(),
+                _ => owner.iter().copied().collect(),
+            };
+            for owner in owners {
+                let first = earliest.entry(owner).or_insert(number);
+                *first = (*first).min(number);
+            }
+        }
+        self.given_up.retain(|given| {
+            earliest
+                .get(&given.owner)
+                .is_some_and(|first| given.number > *first)
+        });
+    }
+
+    /// Hands a completion that gives entries of `owner` to the executor under its slot, or keeps
+    /// it until its `Attached` is read.
+    fn give(
+        &mut self,
+        executor: &dyn Executor,
+        owner: OwnerId,
+        id: runtime::RequestId,
+        request: &runtime::Request,
+        completion: &Completion,
+    ) {
+        let Some(attached) = self.owners.get(&owner).copied() else {
+            return;
         };
-        let Some(regions) = self.class_regions(owner, class) else {
+        match attached.slot {
+            Some(slot) => {
+                self.flush(executor);
+                executor.map(
+                    attached.group,
+                    slot,
+                    id,
+                    Some(request.clone()),
+                    completion.clone(),
+                );
+            }
+            None => self.unmapped.entry(owner).or_default().push((
+                id,
+                request.clone(),
+                completion.clone(),
+            )),
+        }
+    }
+
+    /// Passes a `Freed` the pool wrote of its own to the group of each page's arena, and queues a
+    /// `Move` for the step that starts it ([`Pair::start_moves`]).
+    fn unsolicited(&mut self, executor: &dyn Executor, completion: &Completion) {
+        let mut by_group: Vec<(GroupId, Completion)> = Vec::new();
+        match completion {
+            // A move waits for the step that starts it within the group's copy budget.
+            Completion::Move { page, .. } => {
+                if let Some(group) = self.arenas.get(&page.arena) {
+                    self.moves
+                        .push_back((*group, page.bytes, completion.clone()));
+                }
+            }
+            Completion::Freed { pages } => {
+                let mut split: Vec<(GroupId, Vec<Page>)> = Vec::new();
+                for page in pages {
+                    let Some(group) = self.arenas.get(&page.arena).copied() else {
+                        continue;
+                    };
+                    match split.iter_mut().find(|(known, _)| *known == group) {
+                        Some((_, pages)) => pages.push(*page),
+                        None => split.push((group, vec![*page])),
+                    }
+                }
+                by_group.extend(
+                    split
+                        .into_iter()
+                        .map(|(group, pages)| (group, Completion::Freed { pages })),
+                );
+            }
+            _ => {}
+        }
+        if by_group.is_empty() {
+            return;
+        }
+        self.flush(executor);
+        for (group, completion) in by_group {
+            executor.map(group, NO_SLOT, runtime::RequestId(0), None, completion);
+        }
+    }
+
+    /// Passes the executor the moves the pool asked for, in order, at most `budget` bytes of them
+    /// per group in this step (`worker_config.copy_budget`): a move larger than the budget starts
+    /// alone, and a group whose budget the next move exceeds starts no later one this step.
+    /// Returns the groups it passed moves to, whose workers carry them out with the next batch
+    /// each runs.
+    pub(super) fn start_moves(&mut self, executor: &dyn Executor, budget: u64) -> Vec<GroupId> {
+        if self.moves.is_empty() {
             return Vec::new();
-        };
-
-        let each = self.kv.block_units(class, units).unwrap_or(0);
-        regions
-            .into_iter()
-            .map(|region| (region, count.saturating_mul(each)))
-            .collect()
-    }
-
-    /// The group of `owner`'s attachment.
-    pub(super) fn owner_group(&self, owner: OwnerId) -> Option<&WorkerGroup> {
-        let (group, _) = self.request_of(owner)?.attachment(owner)?;
-        self.group(group)
-    }
-
-    /// The regions, as indices, owner `owner`'s blocks of `class` are taken from: those of the
-    /// class in the group of the owner's attachment. `None` when the owner is unknown.
-    pub(super) fn class_regions(&self, owner: OwnerId, class: u8) -> Option<Vec<usize>> {
-        Some(Kv::class_regions(self.owner_group(owner)?, class))
-    }
-
-    /// The most bytes the completion of `request` takes in the completion queue: the largest
-    /// record any of its responses can have (BP §11), padded, with its length word, and at most a
-    /// whole ring. A response's lists are bounded by what the request names: a run per block and
-    /// region, and an evicted key per unit the request takes, since every evicted block frees at
-    /// least one. A `Listing`, and a response whose lists the scheduler cannot bound, may take the
-    /// whole ring. A `Finish` takes nothing beyond what its copy's request owes: that request
-    /// stays outstanding, owing its bound, until the response to the `Finish` is read, and its
-    /// bound is at least that response (a `Copy` record is larger than any response to a `Finish`).
-    fn response_bytes(&self, request: &runtime::Request) -> usize {
-        // A `Finish` must fit whatever its copy's request owes, even the whole ring (a request
-        // of an owner detached before it was written, whose response has no bound): its response is
-        // what releases that debt, so reserving room beside it would hold the `Finish`, and
-        // every request behind it, for good.
-        if let runtime::Request::Finish { copy, .. } = request
-            && self.outstanding.contains_key(&copy.0)
-        {
-            return 0;
         }
+        self.flush(executor);
+        let mut started: HashMap<GroupId, u64> = HashMap::new();
+        let mut closed: Vec<GroupId> = Vec::new();
+        let mut waiting = VecDeque::new();
+        while let Some((group, bytes, completion)) = self.moves.pop_front() {
+            let moved = started.get(&group).copied().unwrap_or(0);
+            let fits = moved == 0 || moved.saturating_add(bytes) <= budget;
+            if closed.contains(&group) || !fits {
+                if !closed.contains(&group) {
+                    closed.push(group);
+                }
+                waiting.push_back((group, bytes, completion));
+                continue;
+            }
+            started.insert(group, moved.saturating_add(bytes));
+            executor.map(group, NO_SLOT, runtime::RequestId(0), None, completion);
+        }
+        self.moves = waiting;
+        started.into_keys().collect()
+    }
 
-        // The fields of the records (`storage::runtime`): a key, a run, a list's length.
-        const KEY: usize = 32;
-        const RUN: usize = 9;
-        const LIST: usize = 4;
-        let copy = |keys: usize, from: usize, to: usize, evicted: usize| {
-            1 + LIST
-                + KEY.saturating_mul(keys)
-                + LIST
-                + RUN.saturating_mul(from)
-                + LIST
-                + RUN.saturating_mul(to)
-                + LIST
-                + KEY.saturating_mul(evicted)
-        };
-        let shape = |owner: OwnerId, class: u8, units: u32| {
-            self.kv.block_shape(self.owner_group(owner)?, class, units)
-        };
+    /// Passes the queued stamps to the executor: a stamp goes before any `map`, so a worker
+    /// applies the requests in the order the scheduler stated them.
+    pub(super) fn flush(&mut self, executor: &dyn Executor) {
+        for (group, requests) in std::mem::take(&mut self.pending_stamps) {
+            executor.stamp(group, requests);
+        }
+    }
+
+    /// The most bytes the completion of `request` takes in the completion queue, with its number,
+    /// variant and length word, padded, at most a whole ring (BP §11).
+    fn response_bytes(&self, request: &runtime::Request) -> usize {
+        let ring = self.ring();
 
         let fields = match request {
             runtime::Request::Detach { .. }
             | runtime::Request::Release { .. }
             | runtime::Request::Commit { .. }
-            | runtime::Request::Victims { .. } => Some(0),
+            | runtime::Request::Answer { .. }
+            | runtime::Request::Moved { .. }
+            | runtime::Request::Instance
+            | runtime::Request::Lease { .. } => Some(0),
             runtime::Request::Attach { .. } => Some(4),
-            // Its count, and an evicted key per host unit the blocks of its keys take.
-            runtime::Request::Prefetch {
-                class, units, keys, ..
-            } => {
-                let each = self
-                    .kv
-                    .host_block(*class, *units)
-                    .map_or(0, |(_, each)| each);
-                Some(4 + LIST + KEY.saturating_mul(keys.len().saturating_mul(each as usize)))
-            }
-            // The responses to a `Finish`: the largest is a `Stored` with its empty list.
-            runtime::Request::Finish { .. } => Some(LIST),
-            runtime::Request::Allocate {
-                owner,
-                class,
-                count,
-                units,
-                ..
-            } => shape(*owner, *class, *units).map(|(runs, units)| {
-                let runs = runs.saturating_mul(*count as usize);
-                LIST + RUN.saturating_mul(runs)
-                    + LIST
-                    + KEY.saturating_mul(runs.saturating_mul(units))
-            }),
-            runtime::Request::Pin {
-                owner, class, keys, ..
-            } => shape(*owner, *class, 0)
-                .map(|(runs, _)| LIST + RUN.saturating_mul(runs.saturating_mul(keys.len())) + 4),
-            runtime::Request::Clone { owner, class, .. } => shape(*owner, *class, 0)
-                .map(|(runs, units)| copy(1, runs, runs, runs.saturating_mul(units))),
-            // One host run per key read, and the device blocks it fills.
-            runtime::Request::Load {
-                owner, class, keys, ..
-            } => shape(*owner, *class, 0).map(|(runs, units)| {
-                let keys = keys.len();
-                let blocks = runs.saturating_mul(keys);
-                copy(keys, keys, blocks, blocks.saturating_mul(units))
-            }),
-            runtime::Request::Store {
-                keys,
-                tier: Medium::Remote,
-                ..
-            }
-            | runtime::Request::Evict { keys } => Some(LIST + KEY.saturating_mul(keys.len())),
-            runtime::Request::Store { group, keys, .. } => self
-                .group(*group)
-                .and_then(|group| self.kv.store_bytes(group, keys, &copy)),
-            // From the slot's row to one host block of `units`.
-            runtime::Request::Save { units, .. } => Some(copy(1, 1, 1, *units as usize)),
-            runtime::Request::Restore { .. } => Some(copy(1, 1, 1, 0)),
-            // A run per block of its tables, and an evicted key per unit they take.
-            runtime::Request::Import { owner, tables, .. } => {
-                tables
+            // `Resized` states the arena's bytes.
+            runtime::Request::Resize { .. } => Some(8),
+            runtime::Request::Evict { keys } => Some(LIST + KEY.saturating_mul(keys.len())),
+            // Each key's block: its pages.
+            runtime::Request::Pin { class, keys, .. } => self
+                .shape(*class)
+                .map(|shape| LIST + keys.len().saturating_mul(LIST + PAGE * shape.pages) + 4),
+            // One `Place` (or `Shortage`) per item, and before them the allocator's question
+            // about their pages ([`GrowBytes`]).
+            runtime::Request::Grow { items, .. } => {
+                return items
                     .iter()
-                    .try_fold(LIST + LIST, |bytes, (class, _, count)| {
-                        let (runs, units) = shape(*owner, *class, 0)?;
-                        let runs = runs.saturating_mul(*count as usize);
-                        Some(
-                            bytes
-                                + RUN.saturating_mul(runs)
-                                + KEY.saturating_mul(runs.saturating_mul(units)),
-                        )
+                    .try_fold(GrowBytes::default(), |sizes, (_, reaches)| {
+                        Some(sizes.with(self.item_bytes(reaches)?))
                     })
+                    .map_or(ring, |sizes| sizes.total(ring));
             }
-            runtime::Request::Lend { .. } => Some(0),
-            // A shrink evicts the blocks in the region's tail, at most one a unit there.
-            runtime::Request::Resize { region, units } => self
-                .kv
-                .region_index(*region)
-                .map(|index| self.kv.tail_units(index, *units))
-                .map(|tail| 4 + LIST + KEY * tail as usize),
-            // Every cached block in the region's tail, which other queue pairs' blocks share.
-            runtime::Request::Replicate { .. }
-            | runtime::Request::List
-            | runtime::Request::Tail { .. } => None,
+            _ => None,
         };
 
-        // The number, the variant, and at least the one byte of a `Refused` or a `Full`.
-        let ring = self.queue.max_record() + LENGTH_WORD;
-        fields.map_or(ring, |fields| {
-            let record = 8usize.saturating_add(1).saturating_add(fields.max(1));
-            record
-                .checked_next_multiple_of(8)
-                .map_or(ring, |padded| (padded + LENGTH_WORD).min(ring))
+        fields.map_or(ring, |fields| record_bytes(ring, fields))
+    }
+
+    /// The block shape of context class `class`.
+    fn shape(&self, class: u8) -> Option<ClassShape> {
+        self.classes.get(usize::from(class)).copied().flatten()
+    }
+
+    /// The bytes of one ring, with its length word.
+    fn ring(&self) -> usize {
+        self.queue.max_record() + LENGTH_WORD
+    }
+
+    /// The most a `Grow` item of `reaches` adds to its request's response: its `Place` record
+    /// (the blocks of each reach it may place, each its class, position and pages) and the pages
+    /// it may ask the allocator for. `None` for a reach of no context class.
+    fn item_bytes(&self, reaches: &[(u8, u32)]) -> Option<GrowBytes> {
+        let (fields, pages) = reaches.iter().try_fold(
+            (8 + 4 + LIST, 0usize),
+            |(fields, pages), (class, through)| {
+                let shape = self.shape(*class)?;
+                let blocks = match shape.positions {
+                    Some(positions) => through.div_ceil(positions.max(1)) as usize,
+                    None => 1,
+                };
+                let block = 1 + 4 + LIST + PAGE * shape.pages;
+                Some((
+                    fields.saturating_add(blocks.saturating_mul(block)),
+                    pages.saturating_add(blocks.saturating_mul(shape.pages)),
+                ))
+            },
+        )?;
+        Some(GrowBytes {
+            places: record_bytes(self.ring(), fields),
+            pages,
         })
     }
 }
 
-/// The scheduler's side of its KV decisions (`kv`): each call resolves the request a decision
-/// is for, states the scheduler's step ([`Step`]) and the policy's event sink, and submits what
-/// the decision asks of the buffer pool. The decisions themselves are [`Kv`]'s.
-impl Scheduler {
-    /// What the scheduler states of itself to a KV decision at this step.
-    pub(super) fn kv_step(&self) -> Step<'_> {
-        Step {
-            groups: &self.groups,
-            config: &self.config,
-            budget: &self.budget,
-            prefetch_min_tokens: self.config.prefetch_min_tokens,
+// The fields of the records (`evoserve_core::storage`): a key, a page, a list's length, a demand.
+const KEY: usize = 32;
+const PAGE: usize = 20;
+const LIST: usize = 4;
+const DEMAND: usize = 39;
+
+/// The most a `Grow`'s response takes of the completion queue, summed over its items: a `Place`
+/// record per item (a `Shortage` is smaller), and the one question about every page the items
+/// may need, which the pool writes under number 0 and which must find room too (an `Ask` of one
+/// demand per page, `Answer` consuming it).
+#[derive(Clone, Copy, Debug, Default)]
+struct GrowBytes {
+    /// The bytes of the items' `Place` records, each padded.
+    places: usize,
+    /// The pages the items may ask for.
+    pages: usize,
+}
+
+impl GrowBytes {
+    /// These items' bytes and those of `item`.
+    fn with(self, item: GrowBytes) -> Self {
+        Self {
+            places: self.places.saturating_add(item.places),
+            pages: self.pages.saturating_add(item.pages),
         }
     }
 
-    /// The first round of request `id`'s admission ([`Kv::admission_requests`]).
-    pub(super) fn admission_requests(&mut self, id: RequestId) -> Vec<runtime::Request> {
-        let step = Step {
-            groups: &self.groups,
-            config: &self.config,
-            budget: &self.budget,
-            prefetch_min_tokens: self.config.prefetch_min_tokens,
-        };
-        let Some(request) = self.requests.get_mut(&id) else {
-            return Vec::new();
-        };
-        self.kv.admission_requests(request, &step)
-    }
-
-    /// One more round of request `id`'s admission ([`Kv::missing_requests`]).
-    pub(super) fn missing_requests(&mut self, id: RequestId) -> Vec<runtime::Request> {
-        let step = Step {
-            groups: &self.groups,
-            config: &self.config,
-            budget: &self.budget,
-            prefetch_min_tokens: self.config.prefetch_min_tokens,
-        };
-        let Some(request) = self.requests.get_mut(&id) else {
-            return Vec::new();
-        };
-        self.kv.missing_requests(request, &step)
-    }
-
-    /// What the response `completion` to `asked`, one of request `id`'s memory requests, states of
-    /// its tables, and the requests it calls for ([`Kv::filled`]).
-    pub(super) fn filled(
-        &mut self,
-        id: RequestId,
-        asked: &runtime::Request,
-        completion: &Completion,
-    ) -> Vec<runtime::Request> {
-        let step = Step {
-            groups: &self.groups,
-            config: &self.config,
-            budget: &self.budget,
-            prefetch_min_tokens: self.config.prefetch_min_tokens,
-        };
-        let Some(request) = self.requests.get_mut(&id) else {
-            return Vec::new();
-        };
-        self.kv.filled(request, (asked, completion), &step)
-    }
-
-    /// Whether the admission of request `id`, whose hit `cache` expects to be `expected` tokens,
-    /// waits for a `List` ([`Kv::awaits_listing`]), which is asked here when it is due.
-    pub(super) fn awaits_listing(&mut self, id: RequestId, expected: u32) -> bool {
-        let Some(request) = self.requests.get(&id) else {
-            return false;
-        };
-        let (waits, ask) = self
-            .kv
-            .awaits_listing(request, expected, &self.groups, &self.budget);
-        if ask {
-            self.submit(runtime::Request::List);
-        }
-        waits
-    }
-
-    /// Per region, the units the running requests still need to reach their next call and the
-    /// low watermark ([`Kv::admission_reserve`]).
-    pub(super) fn admission_reserve(&self) -> Vec<u32> {
-        let running = || self.running.iter().filter_map(|id| self.requests.get(id));
-        self.kv.admission_reserve(running(), &self.kv_step())
-    }
-
-    /// Per region, the units the admission of `request` with a prefix hit of `hit` tokens
-    /// allocates ([`Kv::units_needed`]).
-    pub(super) fn units_needed(&self, request: &Request, hit: u32) -> Vec<u32> {
-        self.kv
-            .units_needed(request, hit, &self.groups, &self.budget)
-    }
-
-    /// Per region, the units `request`'s admission holds when no other request holds any
-    /// ([`Kv::units_alone`]).
-    pub(super) fn units_alone(&self, request: &Request) -> Vec<u32> {
-        self.kv.units_alone(request, &self.groups, &self.budget)
-    }
-
-    /// Submits the `Commit`s of the blocks the output of request `id`'s call in `batch`'s row
-    /// `row`, which started at cache position `start`, showed full ([`Kv::commit_filled`]).
-    pub(super) fn commit_filled(
-        &mut self,
-        id: RequestId,
-        (batch, row, start): (&Batch, usize, u32),
-    ) {
-        let Some(request) = self.requests.get_mut(&id) else {
-            return;
-        };
-        let commits =
-            self.kv
-                .commit_filled(request, (batch, row, start), &self.groups, &self.budget);
-        for commit in commits {
-            self.submit(commit);
-        }
-    }
-
-    /// Submits the `Commit`s of what request `id` holds and its continuation reads as it leaves
-    /// as migratable ([`Kv::commit_tails`]), and returns each commit's owner and key: the
-    /// migration's terminal waits for their completions ([`Scheduler::release`]).
-    pub(super) fn commit_tails(&mut self, id: RequestId) -> Vec<(OwnerId, Key)> {
-        let Some(request) = self.requests.get_mut(&id) else {
-            return Vec::new();
-        };
-        let commits = self.kv.commit_tails(request, &self.groups, &self.config);
-        let mut submitted = Vec::with_capacity(commits.len());
-        for commit in commits {
-            if let runtime::Request::Commit { owner, key, .. } = &commit {
-                submitted.push((*owner, *key));
-            }
-            self.submit(commit);
-        }
-        submitted
-    }
-
-    /// Submits the `Commit` of the encoder output the call in `batch`'s row `row` computed for
-    /// request `id`, which holds it from now on ([`Kv::commit_encoding`]).
-    pub(super) fn commit_encoding(&mut self, id: RequestId, batch: &Batch, row: usize) {
-        let Some(request) = self.requests.get_mut(&id) else {
-            return;
-        };
-        if let Some(commit) = self.kv.commit_encoding(request, (batch, row), &self.groups) {
-            self.submit(commit);
-        }
-    }
-
-    /// Submits the `Release`s of what no later call of request `id` reads after its call in
-    /// `batch`'s row `row`, which started at cache position `start` ([`Kv::give_up_behind`]).
-    pub(super) fn give_up_behind(
-        &mut self,
-        id: RequestId,
-        (batch, row, start): (&Batch, usize, u32),
-    ) {
-        let Some(request) = self.requests.get_mut(&id) else {
-            return;
-        };
-        let context = (&self.groups[..], &self.config);
-        let releases = self
-            .kv
-            .give_up_behind(request, (batch, row, start), context);
-        for release in releases {
-            self.submit(release);
-        }
-    }
-
-    /// Request `id` gave up the read-only blocks of `keys` ([`Kv::unpin`]).
-    pub(super) fn unpin(&mut self, id: RequestId, keys: &[Key]) {
-        let request = self.requests.get_mut(&id);
-        self.kv.unpin(request, keys, &self.groups);
+    /// The bytes of the whole response in a ring of `ring` bytes, at most the ring.
+    fn total(self, ring: usize) -> usize {
+        let ask = record_bytes(ring, 8 + 1 + LIST + DEMAND * self.pages + 1);
+        self.places.saturating_add(ask).min(ring)
     }
 }
 
-impl Scheduler {
-    /// The device regions this queue pair uses: each one's index in the session's regions and
-    /// the number the buffer pool names it by.
-    pub(super) fn device_regions(&self) -> Vec<(usize, u8)> {
-        let used = self.kv.used().iter();
-        used.filter(|&&(_, index)| self.kv.on_tier(index, Medium::Device))
-            .map(|&(number, index)| (index, number))
-            .collect()
-    }
-
-    /// Whether `request` gives units of `region` (an index) back: a `Release` of a class, or a
-    /// `Detach` of an owner, whose blocks lie there, or an `Evict` of a key of a class some group
-    /// takes from there. One whose owner the scheduler no longer knows may give back anywhere.
-    pub(super) fn gives_back_to(&self, request: &runtime::Request, region: usize) -> bool {
-        match request {
-            runtime::Request::Release { owner, class, .. } => self
-                .class_regions(*owner, *class)
-                .is_none_or(|regions| regions.contains(&region)),
-            runtime::Request::Detach { owner, .. } => {
-                self.owner_group(*owner).is_none_or(|group| {
-                    (0..self.kv.class_count())
-                        .filter_map(|class| u8::try_from(class).ok())
-                        .any(|class| kv::Kv::class_regions(group, class).contains(&region))
-                })
-            }
-            runtime::Request::Evict { keys } => keys.iter().any(|key| {
-                self.kv.class_of(key).is_none_or(|class| {
-                    self.groups
-                        .iter()
-                        .any(|group| kv::Kv::class_regions(group, class).contains(&region))
-                })
-            }),
-            _ => false,
-        }
-    }
-
-    /// The keys a `Store` to the host held or outstanding names: until its response, `cache` does
-    /// not show them on the host.
-    pub(super) fn host_stores(&self) -> HashSet<Key> {
-        self.held
-            .iter()
-            .chain(self.outstanding.values().map(|(_, request, _)| request))
-            .filter_map(|request| match request {
-                runtime::Request::Store {
-                    keys,
-                    tier: Medium::Host,
-                    ..
-                } => Some(keys),
-                _ => None,
-            })
-            .flatten()
-            .copied()
-            .collect()
-    }
-
-    /// The policy's `offload` (SD §3.4): one `Store` to the host per group whose memory holds
-    /// the device copies of the blocks it names, with their keys in its order. A `BlockId` that is
-    /// not in `cache`, not on the device, already on the host or being stored there (a block is
-    /// offered to the host once, SD §4.4), whose last `Store` stored nothing while nothing that
-    /// could change that has happened since (`Kv::store_refused`), or of a class without
-    /// a host region is skipped.
-    ///
-    /// A block whose last `Store` to the host stored nothing is offered again, after `pages` and
-    /// least recently used first,
-    /// once something that could change that response has happened, while no request holds it and
-    /// it has a device copy and no host copy (SD §4.4 "The write policy"). A step whose values
-    /// switch the host tier off offloads nothing (`kv_cache_config.host_tier`).
-    pub(super) fn offload(&mut self, pages: &[u64]) {
-        if !self.budget.host_tier || (pages.is_empty() && !self.kv.has_offload_retries()) {
-            return;
-        }
-        let storing = self.host_stores();
-        for store in self.kv.offload(pages, &storing, &self.groups) {
-            self.submit(store);
-        }
-    }
-
-    /// Submits one admission request for `id`, counting it in the request's awaited responses
-    /// unless it raised the count of a held `Allocate` of the same owner and class (SD §3.1),
-    /// whose one response the admission already waits for. The round that made it counted what it
-    /// asks in the request's tables. The units it takes leave the regions' `available`, as
-    /// `allocate_ahead`'s do, so that the step's later admissions are compared with what is left
-    /// (SD §3.5).
-    pub(super) fn ask(&mut self, id: RequestId, request: runtime::Request) {
-        for (region, units) in self.taken(&request) {
-            self.kv.take(region, units);
-        }
-        // A prefetch names no owner: which admission its response is for is kept here.
-        if let runtime::Request::Prefetch { .. } = request {
-            self.prefetches.push((id, request.clone()));
-        }
-        if self.submit(request)
-            && let Some(row) = self.requests.get_mut(&id)
-        {
-            row.pending += 1;
-        }
-    }
+/// The bytes a completion record of `fields` bytes takes in a ring of `ring` bytes: its number
+/// and variant, padded to 8 bytes, with its length word; at most the whole ring.
+fn record_bytes(ring: usize, fields: usize) -> usize {
+    let record = 8usize.saturating_add(1).saturating_add(fields.max(1));
+    record
+        .checked_next_multiple_of(8)
+        .map_or(ring, |padded| (padded + LENGTH_WORD).min(ring))
 }
 
-impl Scheduler {
-    /// Whether what was on its way back to `region` (an index) at a request's shortage,
-    /// `awaited` ([`Self::given_back`] then), is still on its way: a `Release`, a `Detach` or an
-    /// `Evict` of the region not yet responded to, or a finished request that still holds units
-    /// there. What was given back since, or to another region, does not count.
-    pub(super) fn returning(&self, region: usize, awaited: &[runtime::Request]) -> bool {
-        if awaited.is_empty() {
-            return false;
-        }
-        let now = self.given_back(region);
-        awaited.iter().any(|request| now.contains(request))
+/// Whether two requests are the same but for their stamps.
+fn same_ignoring_stamps(one: &runtime::Request, other: &runtime::Request) -> bool {
+    let mut one = one.clone();
+    let mut other = other.clone();
+    if let Some(after) = stamps_of(&mut one) {
+        after.clear();
     }
-
-    /// What is on its way back to `region` (an index) now: every `Release`, `Detach` and `Evict`
-    /// whose units lie there, held, being stamped, waiting behind a request being stamped or
-    /// outstanding, and for each finished request that still holds units there the `Detach` of
-    /// its owners that gives them back. Each is stated without its stamps, which gather while it
-    /// is stamped, so that one request is the same through its way to the buffer pool.
-    pub(super) fn given_back(&self, region: usize) -> Vec<runtime::Request> {
-        let unstamped = |request: &runtime::Request| match request {
-            runtime::Request::Release {
-                owner,
-                class,
-                at,
-                count,
-                ..
-            } => Some(runtime::Request::Release {
-                owner: *owner,
-                class: *class,
-                at: *at,
-                count: *count,
-                after: Vec::new(),
-            }),
-            runtime::Request::Detach { owner, .. } => Some(runtime::Request::Detach {
-                owner: *owner,
-                after: Vec::new(),
-            }),
-            runtime::Request::Evict { keys } => {
-                Some(runtime::Request::Evict { keys: keys.clone() })
-            }
-            _ => None,
-        };
-        let following = self
-            .stamping
-            .values()
-            .flat_map(|(request, _, following)| std::iter::once(request).chain(following));
-        let pending = self
-            .held
-            .iter()
-            .chain(following)
-            .chain(self.outstanding.values().map(|(_, request, _)| request));
-        let mut given: Vec<runtime::Request> = pending
-            .filter(|request| self.gives_back_to(request, region))
-            .filter_map(unstamped)
-            .collect();
-
-        // A finished request gives its units back by its owners' `Detach`, which it may not
-        // have written yet.
-        let finished = self.requests.values().filter(|request| {
-            request.status == RequestStatus::Finished && self.units_held(request, region) > 0
-        });
-        for request in finished {
-            for &(_, owner, ..) in &request.attachments {
-                let detach = runtime::Request::Detach {
-                    owner,
-                    after: Vec::new(),
-                };
-                if !given.contains(&detach) {
-                    given.push(detach);
-                }
-            }
-        }
-        given
+    if let Some(after) = stamps_of(&mut other) {
+        after.clear();
     }
-
-    /// The units of `region` (an index) the entries of `request`'s tables of fixed-size blocks
-    /// hold there.
-    pub(super) fn units_held(&self, request: &Request, region: usize) -> u32 {
-        let mut held = 0u32;
-        for (class, blocks) in (0u8..).zip(&request.blocks) {
-            let owners = request.attachments.iter().map(|attached| attached.1);
-            let there = owners
-                .filter_map(|owner| self.class_regions(owner, class))
-                .any(|regions| regions.contains(&region));
-            if there {
-                let each = self.kv.block_units(class, 0).unwrap_or(0);
-                let entries = blocks.end.saturating_sub(blocks.first);
-                held = held.saturating_add(entries.saturating_mul(each));
-                // The state group's live block and a verification's lie apart from its table's
-                // counted positions.
-                if self.state_class(request) == Some(class) {
-                    held = held.saturating_add(request.live.saturating_mul(each));
-                }
-            }
-        }
-        held
-    }
-
-    /// The class of the state group of `request`'s model, when it keeps a recurrent state.
-    pub(super) fn state_class(&self, request: &Request) -> Option<u8> {
-        let (class, _, _) = kv::state_shape(request, &self.groups)?;
-        u8::try_from(class).ok()
-    }
+    one == other
 }
 
-/// The stamps currently attached to `request`, or an empty slice for unstamped variants.
-fn stamps_slice(request: &runtime::Request) -> &[(GroupId, u64)] {
-    match request {
-        runtime::Request::Detach { after, .. }
-        | runtime::Request::Release { after, .. }
-        | runtime::Request::Commit { after, .. }
-        | runtime::Request::Lend { after, .. }
-        | runtime::Request::Replicate { after, .. }
-        | runtime::Request::Finish { after, .. } => after,
-        _ => &[],
-    }
-}
-
-/// Compares two buffer-pool requests while ignoring their `after` stamp vectors, avoiding cloning
-/// every entry in `Scheduler::stamping` on each returned stamp.
-fn same_request_ignoring_stamps(lhs: &runtime::Request, rhs: &runtime::Request) -> bool {
-    match (lhs, rhs) {
-        (runtime::Request::Detach { owner: a, .. }, runtime::Request::Detach { owner: b, .. }) => {
-            a == b
-        }
-        (
-            runtime::Request::Release {
-                owner: a_o,
-                class: a_c,
-                at: a_at,
-                count: a_n,
-                ..
-            },
-            runtime::Request::Release {
-                owner: b_o,
-                class: b_c,
-                at: b_at,
-                count: b_n,
-                ..
-            },
-        ) => a_o == b_o && a_c == b_c && a_at == b_at && a_n == b_n,
-        (
-            runtime::Request::Commit {
-                owner: a_o,
-                class: a_c,
-                at: a_at,
-                key: a_k,
-                tokens: a_t,
-                ..
-            },
-            runtime::Request::Commit {
-                owner: b_o,
-                class: b_c,
-                at: b_at,
-                key: b_k,
-                tokens: b_t,
-                ..
-            },
-        ) => a_o == b_o && a_c == b_c && a_at == b_at && a_k == b_k && a_t == b_t,
-        (
-            runtime::Request::Lend {
-                owner: a_o,
-                lease: a_l,
-                ..
-            },
-            runtime::Request::Lend {
-                owner: b_o,
-                lease: b_l,
-                ..
-            },
-        ) => a_o == b_o && a_l == b_l,
-        (
-            runtime::Request::Replicate {
-                owner: a_o,
-                class: a_c,
-                at: a_at,
-                from: a_f,
-                group: a_g,
-                ..
-            },
-            runtime::Request::Replicate {
-                owner: b_o,
-                class: b_c,
-                at: b_at,
-                from: b_f,
-                group: b_g,
-                ..
-            },
-        ) => a_o == b_o && a_c == b_c && a_at == b_at && a_f == b_f && a_g == b_g,
-        (
-            runtime::Request::Finish {
-                copy: a_c,
-                ok: a_ok,
-                ..
-            },
-            runtime::Request::Finish {
-                copy: b_c,
-                ok: b_ok,
-                ..
-            },
-        ) => a_c == b_c && a_ok == b_ok,
-        _ => lhs == rhs,
-    }
+/// Whether `request` gives up blocks its owner holds, which a `Grow` of the owner submitted
+/// before it may place: it must reach the pool and the executor's tables after that `Grow`'s
+/// completion.
+fn gives_up(request: &runtime::Request) -> bool {
+    matches!(
+        request,
+        runtime::Request::Release { .. } | runtime::Request::Lend { .. }
+    )
 }

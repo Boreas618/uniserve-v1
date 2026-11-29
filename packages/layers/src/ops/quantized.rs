@@ -1,5 +1,5 @@
 //! Products over quantized weights: the operators a projection or a routed expert block computes
-//! with when its checkpoint stores its weights encoded, or when a model encodes them at load.
+//! with when its checkpoint stores its weights encoded.
 //!
 //! An encoded operand is its codes and the factors that decode them, ModelOpt's convention for
 //! every field it exports: the real value of an element is
@@ -17,9 +17,10 @@
 //!
 //! Encoded activations are internal to a product: [`Nvfp4Gemm`] and [`Fp8Gemm`] read the 16-bit
 //! activation and its scale and encode it themselves, so the encoding's layouts and row classes
-//! are their kernels' concern. [`Nvfp4Quantize`] and [`Fp8Quantize`] encode a weight a model
-//! converts at load. Weight-only products ([`DequantGemm`], [`DequantFusedMoe`]) decode the stored
-//! weight tile by tile inside the product and multiply the 16-bit activation as it is.
+//! are their kernels' concern. [`Nvfp4Quantize`] and [`Fp8Quantize`] are those encoders as
+//! operators of their own, for a tensor encoded apart from a product. Weight-only products
+//! ([`DequantGemm`], [`DequantFusedMoe`]) decode the stored weight tile by tile inside the product
+//! and multiply the 16-bit activation as it is.
 //!
 //! The layouts the weights are read in are the checkpoint read's (`checkpoint::Layout`), stated
 //! by each operator's constants and arranged once by the base at load.
@@ -198,19 +199,33 @@ operator! {
 /// `hidden_scale` and `gated_scale` are `[1]` F32: the two products' activation scales, one for
 /// every expert. `hidden`, `ids`, `weights`, `live`, `experts`, `first`, `activation` and `out`
 /// are [`super::FusedMoe`]'s.
+///
+/// The products tile each stack's weight rows by 128 and contract whole 128x4 atoms of block
+/// scales (64 elements), and read the stacks without bounds, so a stack holds whole tiles: an
+/// expert's width (the share of it a tensor split leaves a rank, 160 of Qwen3.8 Flash Next's 640
+/// over four ranks) is padded with zeros to a multiple of 64 as the layouts arrange it, `width`
+/// above being the padded one. Its zero up and gate rows gate to `act(0) · 0 = 0` and its zero
+/// down columns multiply those zeros, so the padding adds nothing to any route.
 pub struct Nvfp4FusedMoe;
 
 impl Nvfp4FusedMoe {
-    /// The arrangement of the `up_gate` stack's packed rows: trtllm-gen's gated first product.
-    pub const UP_GATE: Layout = Layout::new(Rows::Shuffled { gated: true }, Tiles::RowMajor);
+    /// The arrangement of the `up_gate` stack's packed rows: trtllm-gen's gated first product,
+    /// each expert's `2 · width` rows padded to whole 128-row tiles (each half to a multiple of
+    /// 64 rows, [`evoserve::checkpoint::Padding`]).
+    pub const UP_GATE: Layout =
+        Layout::new(Rows::Shuffled { gated: true }, Tiles::RowMajor).padded(128, 1);
 
-    /// The arrangement of the `up_gate` stack's block scales.
+    /// The arrangement of the `up_gate` stack's block scales, whose 128x4 tiles pad them as
+    /// [`Self::UP_GATE`] pads the rows.
     pub const UP_GATE_SCALES: Layout = Layout::new(Rows::Shuffled { gated: true }, Tiles::Swizzled);
 
-    /// The arrangement of the `down` stack's packed rows.
-    pub const DOWN: Layout = Layout::new(Rows::Shuffled { gated: false }, Tiles::RowMajor);
+    /// The arrangement of the `down` stack's packed rows, each padded to a multiple of 32 bytes:
+    /// 64 codes, the width [`Self::UP_GATE`]'s padding gives the gated rows.
+    pub const DOWN: Layout =
+        Layout::new(Rows::Shuffled { gated: false }, Tiles::RowMajor).padded(1, 32);
 
-    /// The arrangement of the `down` stack's block scales.
+    /// The arrangement of the `down` stack's block scales, whose 128x4 tiles pad each row to a
+    /// multiple of 4 blocks: 64 elements, as [`Self::DOWN`] pads the codes.
     pub const DOWN_SCALES: Layout = Layout::new(Rows::Shuffled { gated: false }, Tiles::Swizzled);
 }
 

@@ -1015,7 +1015,7 @@ LEMMA CloneInv ==
         /\ table[o][p] = Empty /\ ~CopyFor(o, p) /\ ~Moving(o)
     BY DEF Clone
   <1>2. PICK w \in RegionUnits(o) \ {cache[k]} :
-          /\ Obtain(w, RegionUnits(o), OwnerEpoch[o])
+          /\ Obtain(w)
           /\ free' = free \ {w}
           /\ alloc' = [alloc EXCEPT ![w] = o]
           /\ sharedKey' = [sharedKey EXCEPT ![w] = NONE]
@@ -1093,7 +1093,7 @@ LEMMA LoadInv ==
                /\ Mem(ogroup[o]) \notin valid[cache[k]]
                /\ vis[k].d = MadeBy(OwnerEpoch[o]))
     <2>1. PICK w \in RegionUnits(o) \ {cache[k]} :
-            /\ Obtain(w, RegionUnits(o), OwnerEpoch[o])
+            /\ Obtain(w)
             /\ free' = free \ {w}
             /\ alloc' = [alloc EXCEPT ![w] = o]
             /\ sharedKey' = [sharedKey EXCEPT ![w] = NONE]

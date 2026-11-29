@@ -87,10 +87,13 @@
 //!   report, keeps its blocks held for as long as this process serves, and
 //!   across its execs.
 
+mod arena;
 mod handoff;
 mod hosts;
 mod imports;
 mod polling;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -110,7 +113,7 @@ use storage::runtime::{Medium, Open, RequestId};
 use super::peers::Secrets;
 use super::{Handling, StorageId, invalid, resource};
 use crate::ClientId;
-use crate::buffer_pool::{ClientId as PoolSession, QueueId, Revoke};
+use crate::buffer_pool::{ClientId as PoolSession, NamedPage, NamedRun, QueueId, Revoke};
 use hosts::Here;
 use polling::{HostPart, Notice};
 
@@ -175,6 +178,9 @@ pub(super) enum Dispatch {
         local: Option<Vec<Span>>,
         remote: RemoteTransfers,
     },
+    /// The parts of a retired host region, each as its storage and the pool number the connector
+    /// maps it under: the main loop releases them ([`Sessions::fit_host_tiers`]).
+    Release(Vec<(StorageId, u64)>),
 }
 
 /// The server's sessions and what it keeps for the buffer pools.
@@ -190,9 +196,25 @@ pub(crate) struct Sessions {
     gone: BTreeMap<Engine, PoolSession>,
     /// The host regions the sessions stated, by deployment and name.
     hosts: BTreeMap<(String, String), HostRegion>,
+    /// The bytes of one rank's part of a unit of every region the sessions stated, by deployment
+    /// and name: how the pool's pages of a region are counted in the units its ranks place
+    /// ([`Self::units`]).
+    part_bytes: BTreeMap<(String, String), u64>,
     /// The parts of the host regions, by deployment, region and part (the
     /// index in their groups of the ranks that share it).
     parts: BTreeMap<(String, String, u32), Part>,
+    /// The host regions each engine's session names, by engine, while it is open or waits for
+    /// its engine's processes: a host region one of them names is in use.
+    host_names: BTreeMap<Engine, Vec<String>>,
+    /// The host regions no session names, by deployment and name, in the order they came to be
+    /// unnamed, oldest first: each keeps its parts and its cached copies, which a later session
+    /// of the same layout finds, until the host tiers outgrow their share of the host's memory
+    /// and it retires ([`Self::fit_host_tiers`]). A region a session names again leaves it.
+    unnamed: Vec<(String, String)>,
+    /// The host regions asked to retire whose blocks were still held, by deployment and name:
+    /// their parts are released once the pool reports them retired
+    /// ([`Notice::HostRegionRetired`]), and stay if a session names them again first.
+    retiring: BTreeSet<(String, String)>,
     /// The pool number the connector maps the next part under. It passes
     /// every part's: a successor numbers its parts above those it takes
     /// over, and its connector, which starts afresh, maps them anew.
@@ -233,6 +255,10 @@ pub(crate) struct Sessions {
     /// theirs was open: the pool rolls each back once its last session
     /// closes.
     rolled: BTreeSet<(String, u64)>,
+    /// The epochs a claim retired while a session of theirs was open or waited for its engine's
+    /// processes: the segments of each that no storage backs leave the pool's tables once its
+    /// last session closes ([`Self::retire_segments`]).
+    retired: BTreeSet<(String, u64)>,
     /// The version of the buffer pool's runtime interface each session agreed on when it
     /// opened, by its number in the pool, while it is open or waits for its engine's processes:
     /// its queue pair's records are of that version, and a restart's successor must speak it.
@@ -241,6 +267,10 @@ pub(crate) struct Sessions {
     /// runs one on another host cancels it after that long too, and then
     /// goes on waiting for its end.
     transfer_deadline: Duration,
+    /// The transports this host's Transfer Server crosses hosts by in a handoff, the first
+    /// preferred (`storage_config.handoff_transports`): what every session is told it opens with,
+    /// and the only ones an import crosses hosts by.
+    transports: Vec<evoserve::kv::Transport>,
     /// The deployments' peer secrets, which the server's admission checks, and which every
     /// helper that talks to another host proves there ([`super::peers`]).
     secrets: Secrets,
@@ -278,6 +308,8 @@ struct Running {
     /// For an import from a lend of this host, the lender's session and owner, whose lend
     /// ends with the task.
     lend: Option<(PoolSession, storage::runtime::OwnerId)>,
+    /// For an import, when each of its stages ended, which its logs state.
+    import: Option<imports::ImportClock>,
 }
 
 impl Running {
@@ -293,6 +325,7 @@ impl Running {
             cancels: Vec::new(),
             release: None,
             lend: None,
+            import: None,
         }
     }
 }
@@ -315,11 +348,15 @@ pub(crate) struct SessionsHandoff {
     /// processes does not cross it.
     open: Vec<(Engine, (ClientId, PoolSession))>,
     hosts: Vec<((String, String), HostRegion)>,
+    #[serde(default)]
+    part_bytes: Vec<((String, String), u64)>,
     parts: Vec<((String, String, u32), Part)>,
     places: Vec<(Place, handoff::Rank)>,
     remote: Vec<(Engine, BTreeSet<(u32, String)>)>,
     next: u64,
     rolled: Vec<(String, u64)>,
+    #[serde(default)]
+    retired: Vec<(String, u64)>,
     versions: Vec<(PoolSession, u32)>,
     /// The quarantined tasks, each by its deployment, its queue pair and its request's number.
     #[serde(default)]
@@ -327,6 +364,15 @@ pub(crate) struct SessionsHandoff {
     /// The deployments' peer secrets.
     #[serde(default)]
     secrets: Vec<(String, storage::protocol::PeerSecret)>,
+    /// The host regions each open session names.
+    #[serde(default)]
+    host_names: Vec<(Engine, Vec<String>)>,
+    /// The host regions no session names, oldest first.
+    #[serde(default)]
+    unnamed: Vec<(String, String)>,
+    /// The host regions retiring while blocks of theirs are held.
+    #[serde(default)]
+    retiring: Vec<(String, String)>,
 }
 
 impl Sessions {
@@ -349,6 +395,7 @@ impl Sessions {
     /// that run them on other hosts.
     pub(crate) fn configure(&mut self, settings: &ServerSettings) {
         self.transfer_deadline = settings.transfer_deadline();
+        self.transports = settings.handoff_transports.clone();
         let limits = crate::buffer_pool::limits(settings);
         self.thread.send(move |pools| pools.limit(limits));
     }
@@ -426,16 +473,62 @@ impl Sessions {
         self.secrets.clone()
     }
 
-    /// The tensor byte ranges, on this host, of the runs `runs` of `deployment`'s regions in the
-    /// memories `memories` (every memory that maps a region, for none named): per local rank of
-    /// each, every field's bytes of the run's units, as `(tensor key, location, first byte, end)`
-    /// with bytes counted from the tensor's first.
+    /// The units of its region the page `page` of `deployment` covers, as the region's ranks
+    /// place them ([`handoff::Rank`]): its first unit and its count, of the bytes of one rank's
+    /// part of a unit. A page that does not start and end on a unit's boundary covers no whole
+    /// units, and the ranks place no bytes of it apart from its neighbours'.
+    ///
+    /// # Errors
+    ///
+    /// A region no session of the deployment stated, or a page that covers no whole units.
+    pub(super) fn units(&self, deployment: &str, page: &NamedPage) -> Result<NamedRun, String> {
+        let (region, offset, bytes) = page;
+        let part = *self
+            .part_bytes
+            .get(&(deployment.to_owned(), region.clone()))
+            .ok_or_else(|| format!("no session of {deployment} stated a region {region}"))?;
+        let whole = part > 0 && offset % part == 0 && bytes % part == 0;
+        let first = u32::try_from(offset / part.max(1)).ok();
+        let count = u32::try_from(bytes / part.max(1)).ok();
+        match (whole, first, count) {
+            (true, Some(first), Some(count)) => Ok((region.clone(), first, count)),
+            _ => Err(format!(
+                "the page of {region} at byte {offset} of {bytes} bytes covers no whole units of \
+                 {part} bytes, which its ranks place"
+            )),
+        }
+    }
+
+    /// The units of the pages `pages` of `deployment`, in order ([`Self::units`]).
+    ///
+    /// # Errors
+    ///
+    /// The first page that covers no whole units.
+    pub(super) fn runs(
+        &self,
+        deployment: &str,
+        pages: &[NamedPage],
+    ) -> Result<Vec<NamedRun>, String> {
+        pages
+            .iter()
+            .map(|page| self.units(deployment, page))
+            .collect()
+    }
+
+    /// The tensor byte ranges, on this host, of the pages `pages` of `deployment`'s regions in
+    /// the memories `memories` (every memory that maps a region, for none named): per local rank
+    /// of each, every field's bytes of the units the page covers, as `(tensor key, location,
+    /// first byte, end)` with bytes counted from the tensor's first. None when a page covers no
+    /// whole units ([`Self::units`]): the ranks place no bytes of it alone.
     pub(super) fn run_bytes(
         &self,
         deployment: &str,
         memories: &[String],
-        runs: &[crate::buffer_pool::NamedRun],
+        pages: &[NamedPage],
     ) -> Vec<(Key, storage::Location, u64, u64)> {
+        let Ok(runs) = self.runs(deployment, pages) else {
+            return self.page_bytes(deployment, memories, pages);
+        };
         let mut bytes = Vec::new();
         for ((of, region, memory, _), rank) in &self.places {
             if of != deployment
@@ -444,7 +537,7 @@ impl Sessions {
             {
                 continue;
             }
-            for (named, first, count) in runs {
+            for (named, first, count) in &runs {
                 if named != region {
                     continue;
                 }
@@ -460,6 +553,58 @@ impl Sessions {
                     let start = run.offset + u64::from(from - run.first) * run.bytes;
                     let stop = start + u64::from(to - from) * run.bytes;
                     bytes.push((run.key, run.location, start, stop));
+                }
+            }
+        }
+        bytes
+    }
+
+    /// [`Self::run_bytes`] of pages that lie inside units (an arena region's): per local rank
+    /// that maps each page's region in `memories`, the page's bytes in the rank's one field of
+    /// the region, unit by unit. A rank whose units hold several fields places no page's bytes.
+    fn page_bytes(
+        &self,
+        deployment: &str,
+        memories: &[String],
+        pages: &[NamedPage],
+    ) -> Vec<(Key, storage::Location, u64, u64)> {
+        let mut bytes = Vec::new();
+        for ((of, region, memory, _), rank) in &self.places {
+            if of != deployment
+                || rank.endpoint.is_some()
+                || !(memories.is_empty() || memories.iter().any(|named| named == memory))
+            {
+                continue;
+            }
+            let Some(field) = rank.runs.first().map(|run| run.field.as_str()) else {
+                continue;
+            };
+            if rank.runs.iter().any(|run| run.field != field) {
+                continue;
+            }
+            let runs = handoff::RunIndex::new(&rank.runs);
+            let Some(unit_bytes) = runs.unit_bytes(field).filter(|bytes| *bytes > 0) else {
+                continue;
+            };
+            for (named, offset, length) in pages {
+                if named != region {
+                    continue;
+                }
+                let mut done = 0;
+                while done < *length {
+                    let byte = offset + done;
+                    let within = byte % unit_bytes;
+                    let Some(run) = u32::try_from(byte / unit_bytes)
+                        .ok()
+                        .and_then(|unit| runs.find(field, unit).map(|run| (unit, run)))
+                    else {
+                        break;
+                    };
+                    let (unit, run) = run;
+                    let stretch = (length - done).min(run.bytes - within);
+                    let start = run.offset + u64::from(unit - run.first) * run.bytes + within;
+                    bytes.push((run.key, run.location, start, start + stretch));
+                    done += stretch;
                 }
             }
         }
@@ -493,13 +638,66 @@ impl Sessions {
             .send(move |pools| pools.roll_back(&named, epoch));
     }
 
+    /// A claim of `deployment` retired `epochs`, which end their retention of what they created:
+    /// each epoch's segments that no storage of the deployment backs any more (`retained` lists
+    /// the segments of the storages the server still holds) leave the pool's memory spaces
+    /// ([`polling::Pools::forget_retired`]) once no session of the epoch is open or waits for
+    /// its engine's processes, whose ranks may still map them. An epoch retired earlier whose
+    /// last session closed since leaves them now; call with no `epochs` once a session closed.
+    pub(super) fn retire_segments(
+        &mut self,
+        deployment: &str,
+        epochs: &[u64],
+        retained: BTreeSet<Segment>,
+    ) {
+        self.retired
+            .extend(epochs.iter().map(|epoch| (deployment.to_owned(), *epoch)));
+        let held: BTreeSet<u64> = self
+            .open
+            .keys()
+            .chain(self.gone.keys())
+            .filter(|(of, ..)| of == deployment)
+            .map(|(_, epoch, _)| *epoch)
+            .collect();
+        let ended: Vec<u64> = self
+            .retired
+            .iter()
+            .filter(|(of, epoch)| of == deployment && !held.contains(epoch))
+            .map(|(_, epoch)| *epoch)
+            .collect();
+        if ended.is_empty() {
+            return;
+        }
+        for epoch in &ended {
+            self.retired.remove(&(deployment.to_owned(), *epoch));
+        }
+
+        let named = deployment.to_owned();
+        let forgotten = self
+            .thread
+            .call(move |pools| pools.forget_retired(&named, &ended, &retained));
+        if let Err(error) = forgotten {
+            tracing::error!(%error, "the buffer pools' thread did not withdraw a retired epoch's segments");
+        }
+    }
+
+    /// Whether a retired epoch of `deployment` still waits for its last session to close before
+    /// its segments leave the pool's tables ([`Self::retire_segments`]).
+    pub(super) fn retiring_segments(&self, deployment: &str) -> bool {
+        self.retired.iter().any(|(of, _)| of == deployment)
+    }
+
     fn with(thread: polling::Thread, settings: &ServerSettings) -> io::Result<Self> {
         Ok(Self {
             thread,
             open: BTreeMap::new(),
             gone: BTreeMap::new(),
             hosts: BTreeMap::new(),
+            part_bytes: BTreeMap::new(),
             parts: BTreeMap::new(),
+            host_names: BTreeMap::new(),
+            unnamed: Vec::new(),
+            retiring: BTreeSet::new(),
             next_pool: 1,
             places: BTreeMap::new(),
             remote: BTreeMap::new(),
@@ -509,8 +707,10 @@ impl Sessions {
             lost_here: Vec::new(),
             quarantined: BTreeMap::new(),
             rolled: BTreeSet::new(),
+            retired: BTreeSet::new(),
             versions: BTreeMap::new(),
             transfer_deadline: settings.transfer_deadline(),
+            transports: settings.handoff_transports.clone(),
             secrets: Secrets::default(),
         })
     }
@@ -564,17 +764,22 @@ impl Sessions {
             queues: descriptors.len(),
             open: std::mem::take(&mut self.open).into_iter().collect(),
             hosts: std::mem::take(&mut self.hosts).into_iter().collect(),
+            part_bytes: std::mem::take(&mut self.part_bytes).into_iter().collect(),
             parts: std::mem::take(&mut self.parts).into_iter().collect(),
             places: std::mem::take(&mut self.places).into_iter().collect(),
             remote: std::mem::take(&mut self.remote).into_iter().collect(),
             next: self.next,
             rolled: std::mem::take(&mut self.rolled).into_iter().collect(),
+            retired: std::mem::take(&mut self.retired).into_iter().collect(),
             versions: std::mem::take(&mut self.versions).into_iter().collect(),
             quarantined: std::mem::take(&mut self.quarantined)
                 .into_keys()
                 .map(|(deployment, (queue, request))| (deployment, queue, request.0))
                 .collect(),
             secrets: self.secrets.all(),
+            host_names: std::mem::take(&mut self.host_names).into_iter().collect(),
+            unnamed: std::mem::take(&mut self.unnamed),
+            retiring: std::mem::take(&mut self.retiring).into_iter().collect(),
         };
         Ok((handoff, descriptors))
     }
@@ -598,6 +803,7 @@ impl Sessions {
         let mut sessions = Self::with(thread, settings)?;
         sessions.open = handoff.open.into_iter().collect();
         sessions.hosts = handoff.hosts.into_iter().collect();
+        sessions.part_bytes = handoff.part_bytes.into_iter().collect();
         sessions.parts = handoff.parts.into_iter().collect();
         sessions.next_pool = sessions
             .parts
@@ -609,6 +815,7 @@ impl Sessions {
         sessions.remote = handoff.remote.into_iter().collect();
         sessions.next = handoff.next;
         sessions.rolled = handoff.rolled.into_iter().collect();
+        sessions.retired = handoff.retired.into_iter().collect();
         sessions.versions = handoff.versions.into_iter().collect();
         sessions.quarantined = handoff
             .quarantined
@@ -616,6 +823,15 @@ impl Sessions {
             .map(|(deployment, queue, request)| ((deployment, (queue, RequestId(request))), None))
             .collect();
         sessions.secrets = Secrets::of(handoff.secrets);
+        sessions.host_names = handoff.host_names.into_iter().collect();
+        sessions.unnamed = handoff.unnamed;
+        sessions.retiring = handoff.retiring.into_iter().collect();
+        // The pool's thread goes on waiting for the regions that were retiring.
+        for (deployment, region) in sessions.retiring.clone() {
+            sessions
+                .thread
+                .send(move |pools| pools.watch_retiring(&deployment, &region));
+        }
         Ok(sessions)
     }
 
@@ -664,7 +880,13 @@ impl Sessions {
             .thread
             .call(move |pools| pools.open(&named, &layout))
             .map_err(resource)?;
-        let (pool, opened, descriptors) = opened.map_err(|refusal| invalid(&refusal))?;
+        let (pool, mut opened, descriptors) = opened.map_err(|refusal| invalid(&refusal))?;
+        // The session's scheduler names its imports' transport from these.
+        opened.transports = self
+            .transports
+            .iter()
+            .map(|transport| storage::runtime::transport_code(*transport))
+            .collect();
         // The pool states the version it opened the session in, from the window both speak.
         if let Some(version) = opened.version {
             self.versions.insert(pool, version);
@@ -675,6 +897,24 @@ impl Sessions {
                 (region.limit, region.unit_bytes, region.part_bytes),
             );
         }
+        for region in &open.regions {
+            self.part_bytes.insert(
+                (deployment.to_owned(), region.name.clone()),
+                region.part_bytes,
+            );
+        }
+        // The host regions the session names are in use: none of them retires, and one that was
+        // retiring keeps its parts, the pool having reopened it.
+        let names: Vec<String> = open
+            .regions
+            .iter()
+            .filter(|region| region.tier == Medium::Host)
+            .map(|region| region.name.clone())
+            .collect();
+        let named = |(of, region): &(String, String)| of == deployment && names.contains(region);
+        self.unnamed.retain(|held| !named(held));
+        self.retiring.retain(|held| !named(held));
+        self.host_names.insert(engine.clone(), names);
         self.open.insert(engine, (id, pool));
         Ok(Handling::Descriptors(Response::Opened(opened), descriptors))
     }
@@ -782,6 +1022,19 @@ impl Sessions {
         };
         self.versions.remove(&pool);
         self.remote.remove(engine);
+        // The host regions the session named that no other session names become unnamed, after
+        // those unnamed before them.
+        for region in self.host_names.remove(engine).unwrap_or_default() {
+            let deployment = &engine.0;
+            let named = self
+                .host_names
+                .iter()
+                .any(|((of, ..), names)| of == deployment && names.contains(&region));
+            let held = (deployment.clone(), region);
+            if !named && !self.unnamed.contains(&held) && !self.retiring.contains(&held) {
+                self.unnamed.push(held);
+            }
+        }
         let rolled = self.epoch_ends(engine);
         let (named, epoch, _) = engine.clone();
         let closed = self.thread.call(move |pools| {
@@ -881,6 +1134,139 @@ impl Sessions {
             .or_default()
             .insert((part, endpoint.to_owned()));
         Ok(Handling::Response(Response::Placed, Vec::new()))
+    }
+
+    /// The bytes the parts of the host region `region` of `deployment` take on this host: each
+    /// part's bytes of a unit over the region's numbering.
+    fn region_bytes(&self, deployment: &str, region: &str) -> u64 {
+        let limit = self
+            .hosts
+            .get(&(deployment.to_owned(), region.to_owned()))
+            .map_or(0, |(limit, ..)| u64::from(*limit));
+        self.parts
+            .iter()
+            .filter(|((of, name, _), _)| of == deployment && name == region)
+            .map(|(_, part)| limit.saturating_mul(part.bytes))
+            .sum()
+    }
+
+    /// The storages of every part of a host region this host holds.
+    pub(super) fn part_storages(&self) -> Vec<StorageId> {
+        self.parts.values().map(|part| part.storage).collect()
+    }
+
+    /// Keeps the host tiers within their share of the host's memory before `adding` more bytes
+    /// of parts: half of `room`, the host memory available to them (what the host has available
+    /// and what their parts already take). The host tiers are the parts of every host region of
+    /// every deployment, named by a session or not. While they and `adding` outgrow that share,
+    /// the host region that has been unnamed longest retires ([`polling::Pools::retire_region`]):
+    /// its cached copies leave the pool, and its parts are released once nothing holds a block
+    /// of it, at once when nothing does. Returns the parts of the regions retired at once, for
+    /// the main loop to release; a region still held is released on its
+    /// [`Notice::HostRegionRetired`].
+    ///
+    /// Within the share, a region no session names keeps its parts and its copies, so a session
+    /// of the same layout that opens later, as after a restart, finds them.
+    pub(super) fn fit_host_tiers(&mut self, adding: u64, room: u64) -> Vec<(StorageId, u64)> {
+        let leaving: u64 = self
+            .retiring
+            .iter()
+            .map(|(deployment, region)| self.region_bytes(deployment, region))
+            .sum();
+        let held: u64 = self
+            .parts
+            .keys()
+            .map(|(deployment, region, _)| (deployment.clone(), region.clone()))
+            .collect::<BTreeSet<_>>()
+            .iter()
+            .map(|(deployment, region)| self.region_bytes(deployment, region))
+            .sum();
+        let share = room / 2;
+        let mut kept = held.saturating_sub(leaving).saturating_add(adding);
+
+        let mut released = Vec::new();
+        while kept > share && !self.unnamed.is_empty() {
+            let (deployment, region) = self.unnamed.remove(0);
+            let bytes = self.region_bytes(&deployment, &region);
+            let (named, name) = (deployment.clone(), region.clone());
+            let retired = match self
+                .thread
+                .call(move |pools| pools.retire_region(&named, &name))
+            {
+                Ok(retired) => retired,
+                Err(error) => {
+                    tracing::error!(%error, "the buffer pools' thread retired no host region");
+                    self.unnamed.insert(0, (deployment, region));
+                    break;
+                }
+            };
+            tracing::info!(
+                deployment,
+                region,
+                bytes,
+                held = kept,
+                share,
+                retired,
+                "the host tiers outgrow their share of the host's memory; an unnamed host region \
+                 retires"
+            );
+            if retired {
+                released.extend(self.release_region(&deployment, &region));
+            } else {
+                self.retiring.insert((deployment, region));
+            }
+            kept = kept.saturating_sub(bytes);
+        }
+        released
+    }
+
+    /// Forgets the retired host region `region` of `deployment` and returns its parts on this
+    /// host, each as its storage and the pool number the connector maps it under, for the main
+    /// loop to release: a session that names the region again creates its parts anew.
+    fn release_region(&mut self, deployment: &str, region: &str) -> Vec<(StorageId, u64)> {
+        let key = (deployment.to_owned(), region.to_owned());
+        self.hosts.remove(&key);
+        self.part_bytes.remove(&key);
+        self.unnamed.retain(|held| *held != key);
+        self.retiring.remove(&key);
+        self.places
+            .retain(|(of, name, ..), _| !(of == deployment && name == region));
+        let released: Vec<(StorageId, u64)> = self
+            .parts
+            .iter()
+            .filter(|((of, name, _), _)| of == deployment && name == region)
+            .map(|(_, part)| (part.storage, part.pool))
+            .collect();
+        self.parts
+            .retain(|(of, name, _), _| !(of == deployment && name == region));
+        tracing::info!(
+            deployment,
+            region,
+            parts = released.len(),
+            "a retired host region's parts are released"
+        );
+        released
+    }
+
+    /// The pool reported the retiring host region `region` of `deployment` retired: its parts
+    /// are released, unless a session named it again meanwhile.
+    fn host_region_retired(&mut self, deployment: &str, region: &str) -> Option<Dispatch> {
+        let key = (deployment.to_owned(), region.to_owned());
+        if !self.retiring.contains(&key) {
+            return None;
+        }
+        // The main loop takes the notice after the thread sent it: a session that opened
+        // meanwhile reopened the region, and its parts stay.
+        let (named, name) = key.clone();
+        let retired = self
+            .thread
+            .call(move |pools| pools.still_retired(&named, &name))
+            .unwrap_or(false);
+        if !retired {
+            self.retiring.remove(&key);
+            return None;
+        }
+        Some(Dispatch::Release(self.release_region(deployment, region)))
     }
 
     /// Validates a `Request::HostPart` against known host regions and parts. Returns
@@ -1068,6 +1454,9 @@ impl Sessions {
                 self.returned(number, returned);
                 None
             }
+            Notice::HostRegionRetired { deployment, region } => {
+                self.host_region_retired(&deployment, &region)
+            }
         }
     }
 
@@ -1117,6 +1506,11 @@ impl Sessions {
                     failed += 1;
                 }
             }
+        }
+        if let Some(running) = self.running.get_mut(&number)
+            && let Some(clock) = running.import.as_mut()
+        {
+            clock.submitted(deployment, number);
         }
         if failed > 0 {
             self.end_pool_parts(number, failed, false);
@@ -1182,12 +1576,15 @@ impl Sessions {
         if running.waiting > running.lost {
             return;
         }
-        let Some(running) = self.running.remove(&number) else {
+        let Some(mut running) = self.running.remove(&number) else {
             return;
         };
         if running.lost > 0 {
             self.quarantine(running);
             return;
+        }
+        if let Some(clock) = running.import.as_mut() {
+            clock.copied();
         }
         if let Some(release) = &running.release {
             // A lend of another host: the import read what that host held lent only if the
@@ -1197,6 +1594,9 @@ impl Sessions {
             let _ = release.send(());
             self.running.insert(number, running);
             return;
+        }
+        if let Some(clock) = &running.import {
+            clock.ended(&running.session.0, number, running.ok);
         }
         let ((deployment, _), task, ok) = (running.session, running.task, running.ok);
         let lend = running.lend;
@@ -1224,7 +1624,11 @@ impl Sessions {
                 "the borrow of a handoff's lend of another host ended with its connection; the import failed"
             );
         }
-        let ((deployment, _), task, ok) = (running.session, running.task, running.ok && returned);
+        let ok = running.ok && returned;
+        if let Some(clock) = &running.import {
+            clock.ended(&running.session.0, number, ok);
+        }
+        let ((deployment, _), task) = (running.session, running.task);
         self.thread
             .send(move |pools| pools.ended(&deployment, task, ok));
     }
@@ -1519,7 +1923,11 @@ impl Sessions {
                 // The slot row: memory of the ranks' own processes.
                 continue;
             };
-            for write in writes {
+            let (reads, writes) = (
+                self.runs(deployment, reads)?,
+                self.runs(deployment, writes)?,
+            );
+            for write in &writes {
                 let (region, first, count) = write;
                 let read = match (reads.iter().find(|read| *read == write), reads.as_slice()) {
                     (Some(read), _) | (None, [read]) => read,
@@ -1635,9 +2043,10 @@ impl Sessions {
                 to: (_, filled),
                 ..
             } = copy;
-            let (Some(key), Some((region, first, count))) = (key, writes.first()) else {
+            let (Some(key), Some(page)) = (key, writes.first()) else {
                 continue;
             };
+            let (region, first, count) = &self.units(deployment, page)?;
             let named = if upload { holding } else { filled };
             let (parts, mut hosts) = self.parts_at(deployment, engine, region, named);
             if parts == 0 {

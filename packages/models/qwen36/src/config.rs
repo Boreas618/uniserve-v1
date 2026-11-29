@@ -2,11 +2,12 @@
 
 use std::ops::Range;
 
-use layers::nn::{GatedDeltaConfig, Rotary};
+use layers::nn::{GatedDeltaConfig, Rotary, kv_split};
 use layers::quantization::Quantization;
 use layers::ops::axes;
 use serde::Deserialize;
-use evoserve::mesh::DeviceMesh;
+use evoserve::context::Slice;
+use evoserve::mesh::{DeviceMesh, Split};
 use evoserve::prelude::{DType, Error, Result};
 
 /// A Qwen3.6 checkpoint's configuration: Hugging Face's `Qwen3_5MoeConfig`, whose language
@@ -83,6 +84,10 @@ pub struct TextConfig {
     pub mtp_num_hidden_layers: usize,
     #[serde(default, alias = "dtype")]
     pub torch_dtype: Option<String>,
+    /// The element type the checkpoint keeps its gated delta rules' state matrices in
+    /// (`mamba_ssm_dtype`, `float32` in the released checkpoints); `None` where it states none.
+    #[serde(default, deserialize_with = "layers::nn::state_dtype")]
+    pub mamba_ssm_dtype: Option<DType>,
 }
 
 fn gated() -> bool {
@@ -145,9 +150,11 @@ impl TextConfig {
             .count()
     }
 
-    /// The gated delta networks' shape and numerics: SiLU-gated output norms, each value head's
-    /// matrix stored `[key_dim, value_dim]` for coalesced chunked prefill and tiled recurrence.
-    pub fn gated_delta(&self) -> GatedDeltaConfig {
+    /// The gated delta networks' shape and numerics over activations of `activations`: SiLU-gated
+    /// output norms, each value head's matrix stored `[key_dim, value_dim]` for coalesced chunked
+    /// prefill and tiled recurrence, in the type the checkpoint states (`mamba_ssm_dtype`), else
+    /// in the activations' type.
+    pub fn gated_delta(&self, activations: DType) -> GatedDeltaConfig {
         GatedDeltaConfig {
             key_heads: self.linear_num_key_heads,
             key_dim: self.linear_key_head_dim,
@@ -157,17 +164,24 @@ impl TextConfig {
             eps: self.rms_norm_eps,
             sigmoid_gate: false,
             axes: axes::KEY_VALUE,
+            state: self.mamba_ssm_dtype.unwrap_or(activations),
         }
     }
 
     /// The key/value heads a rank the mesh `mesh` places holds of an attention layer: its block
     /// of them, or the one head consecutive ranks share when the tensor split exceeds them
-    /// (`Split::over`); none for a split that neither divides nor replicates them, which the
-    /// layers refuse when they open.
-    pub fn kv_heads(&self, mesh: &DeviceMesh) -> usize {
-        mesh.tensor
-            .over(self.num_key_value_heads)
-            .map_or(0, |kv| self.num_key_value_heads / kv.parts as usize)
+    /// (`layers::nn::kv_split`), as its attention projects them; none for a split the rule
+    /// refuses, which the layers refuse when they open.
+    pub fn kv_heads(&self, mesh: &DeviceMesh) -> Slice {
+        let total = self.num_key_value_heads;
+        kv_split(mesh.tensor, self.num_attention_heads, total).map_or(
+            Slice {
+                extent: total,
+                start: 0,
+                count: 0,
+            },
+            |kv| Slice::of(kv, total),
+        )
     }
 
     /// The attention layers among `layers` on the rank `mesh` places, the key/value heads the
@@ -177,7 +191,7 @@ impl TextConfig {
         &self,
         layers: Range<usize>,
         mesh: &DeviceMesh,
-    ) -> (usize, usize, usize) {
+    ) -> (usize, Slice, usize) {
         (
             self.layers_of(layers, LayerType::FullAttention),
             self.kv_heads(mesh),
@@ -185,18 +199,20 @@ impl TextConfig {
         )
     }
 
-    /// The gated delta layers among `layers` on the rank `mesh` places: their config, their
-    /// count, and the tensor parts each splits its heads over, from which the model declares
-    /// their overwritten context ([`GatedDeltaConfig::context`]).
+    /// The gated delta layers among `layers` on the rank `mesh` places, over activations of
+    /// `activations`: their config, their count, and the tensor split each splits its heads
+    /// over, from which the model declares their overwritten context
+    /// ([`GatedDeltaConfig::context`]).
     pub fn gated_delta_layers(
         &self,
         layers: Range<usize>,
         mesh: &DeviceMesh,
-    ) -> (GatedDeltaConfig, usize, usize) {
+        activations: DType,
+    ) -> (GatedDeltaConfig, usize, Split) {
         (
-            self.gated_delta(),
+            self.gated_delta(activations),
             self.layers_of(layers, LayerType::LinearAttention),
-            mesh.tensor.parts as usize,
+            mesh.tensor,
         )
     }
 

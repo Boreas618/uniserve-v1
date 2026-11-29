@@ -700,9 +700,9 @@ pub(crate) mod tests {
     mod device {
 
         use super::super::*;
+        use crate::memory::copy::memset_d32;
         use crate::{
             Capture, CaptureMode, DeviceAllocation, DeviceId, Event, EventFlags, GraphExec,
-            memset_d32,
         };
 
         const FILL_BYTES: usize = 1 << 30;

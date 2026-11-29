@@ -105,6 +105,8 @@ impl Interface for dyn Runner {
                     following: &following,
                     requests: &requests,
                     contexts: &mut (),
+                    // A runner's batch is a token step: it lends no media request's buffers.
+                    workspace: &[],
                     function: forward.function(),
                     tokens: forward.positions(),
                     id,

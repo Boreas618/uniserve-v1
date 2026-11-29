@@ -343,7 +343,7 @@ mod tests {
                 for (scheduler, tokens) in tokens.into_iter().enumerate() {
                     let (events, _) = migrator.submit(request(tokens), None, None).await.unwrap();
                     let at = (1, Some(u32::try_from(scheduler).unwrap()));
-                    let record = record::Request::new(recorder.clone(), at, arrived);
+                    let record = record::Request::new(recorder.clone(), at, arrived, 0);
                     streams.push((Some(events), 1, Some(record)));
                 }
                 Choices::new(streams)

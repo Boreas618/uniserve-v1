@@ -916,10 +916,6 @@ fn input_of(v: &JVal, backend: &mut Backend, number: u64, now: u64, ctx: &str) -
             now_ns: now,
         },
         "done" => backend.end(v, now, ctx),
-        "stop_engine" => Input::StopEngine {
-            group: "engine".to_owned(),
-            launch: v.get("launch").as_u64(),
-        },
         "retain" => Input::Retain {
             engines: v
                 .get("engines")

@@ -153,10 +153,3 @@ impl Scores {
         })
     }
 }
-
-/// The fields of a model's overwritten contexts as a step is lent them, one entry per layer of
-/// every overwritten context (the first context's first), each the layer's fields as views of
-/// the pool, `[frames, frame_elements]`: the state of block `b` starts at element
-/// `b · frame_elements` (`crate::memory::pool::KvCacheMemory::state_views`), and the batch's
-/// state columns name each row's blocks (`TokenBatch::state_blocks`).
-pub type StateViews = Vec<Vec<Tensor>>;

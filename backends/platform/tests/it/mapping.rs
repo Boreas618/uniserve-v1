@@ -14,10 +14,9 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use platform::{
-    DeviceAllocation, Event, EventFlags, HandleType, SegmentedMapping, Stream, memcpy_async,
-    memset_d8,
-};
+use platform::{DeviceAllocation, Event, EventFlags, HandleType, SegmentedMapping, Stream};
+
+use crate::at;
 
 use crate::gpu::{DEVICE, exclusive_driver};
 
@@ -53,7 +52,10 @@ fn busy(stream: &Stream, buffer: &DeviceAllocation, rounds: usize) -> f32 {
     start.record(stream).unwrap();
     for round in 0..rounds {
         // SAFETY: the memset lies inside `buffer`, which outlives the synchronization below.
-        unsafe { memset_d8(buffer.address(), round as u8, buffer.len(), stream) }.unwrap();
+        unsafe {
+            platform::fill_u8(&at(buffer.address(), buffer.len()), round as u8, stream).map(drop)
+        }
+        .unwrap();
     }
     end.record(stream).unwrap();
     stream.synchronize().unwrap();
@@ -138,8 +140,15 @@ fn frame_mapping_costs_against_copies() {
                 start.record(&stream).unwrap();
             }
             // SAFETY: both ranges lie inside allocations that outlive the synchronization.
-            unsafe { memcpy_async(destination.address(), source.address(), bytes, &stream) }
-                .unwrap();
+            unsafe {
+                platform::copy(
+                    &at(destination.address(), bytes),
+                    &at(source.address(), bytes),
+                    &stream,
+                )
+                .map(drop)
+            }
+            .unwrap();
         }
         end.record(&stream).unwrap();
         stream.synchronize().unwrap();

@@ -39,9 +39,17 @@ own, so a case states them in the package it starts with.
   verified in its shadow sandbox, with and without speculation: Qwen3.6,
   serving as its model package, gains the kernel package
   ``chunked-rms-norm`` while requests run; the sandbox computes its probe
-  steps with the generation within the update's tolerance, the update
-  commits, and every response holds to its prompt's first by vLLM's
-  near-tie rule.
+  steps with the generation within the deployment's shadow bounds, the update
+  commits, and every response holds by vLLM's near-tie rule to the
+  responses of its prompt served before the update.
+- Speculation turns on and off in place: Qwen3.6 without drafts states
+  three drafts and then none again while requests run, each a generation
+  that commits, with no request failed and every response held to the
+  responses of its prompt served before the first update. The case covers
+  a drafter of a model that keeps a recurrent state only: no checkpoint
+  the cases serve pairs a drafter with a model that keeps none, and such a
+  model's generation differs only in taking no token pages: the wider slot
+  table it takes is the one Qwen3.6's takes too.
 """
 
 from __future__ import annotations
@@ -1745,7 +1753,7 @@ def test_requests_that_outgrow_the_cache_in_decode_all_finish(
     """A cache that fills while its requests decode gives one of them up.
 
     Admission holds what a request's prompt takes and not what it generates, so
-    eight counts on a cache of 8192 tokens outgrow it as they decode. The one
+    eight counts on a cache of 8192 tokens (768 MiB of 96 KiB tokens) outgrow it as they decode. The one
     admitted last gives its units back and continues from the tokens it
     generated, so every count ends whole and none starves. A count alone that
     fills the whole cache ends at the length the cache holds, with the finish
@@ -1753,7 +1761,7 @@ def test_requests_that_outgrow_the_cache_in_decode_all_finish(
     """
     name = "qwen3-live-decode-growth"
     options = merged(
-        SIZED_OPTIONS, {"kv_cache_config": {"max_tokens": 8192, **tiers}}
+        SIZED_OPTIONS, {"kv_cache_config": {"arena_bytes": 768 << 20, **tiers}}
     )
     # About 3400 tokens each (a number of three digits, its comma and its
     # space are five tokens), so eight of them need more than three caches of
@@ -2015,11 +2023,20 @@ def test_step_options_change_with_no_new_process(deployments: Deployments):
 #: The drafts a verification of the speculating deployment carries at most.
 SPECULATED_DRAFTS = 3
 
-#: The largest relative difference a generation's probe-step logits may show:
-#: the documented default of the built-in trial controller's
-#: ``compare_tolerance``, which a kernel generation case's deployment serves
-#: by, so that the case holds the sandbox's difference to it.
-COMPARE_TOLERANCE = 1.6e-2
+#: The responses of each prompt a closed-loop case (a kernel generation's, the
+#: speculation toggle's) serves before its first update, which every later
+#: response of the prompt holds to by vLLM's near-tie rule: the serving's own
+#: batch variance, which no single response stands for. Enough that a
+#: token a flat position ranks in a quarter of the serving's responses (the
+#: lighthouse prompt's ' John', on main and engine-half alike) is ranked by
+#: one of them all but surely (0.75 ** 24 < 0.1%).
+REFERENCE_RESPONSES = 24
+
+#: The relative logit difference past which the sandbox refuses a generation
+#: whatever its distributions: the documented default of
+#: ``worker_config.shadow.logit_ceiling``, which a kernel generation case's
+#: deployment serves by.
+LOGIT_CEILING = 0.25
 
 #: The prompts of a kernel generation case's closed loop, one request in
 #: flight each, so that steps of eight rows run while the generation
@@ -2036,25 +2053,33 @@ GENERATION_PROMPTS = (
 )
 GENERATION_TOKENS = 96
 
-#: The ``main`` of the speculating deployment, and of its next package, which
-#: also registers the kernel package ``chunked-rms-norm`` for every
-#: ``add_rms_norm`` call of the model, traversing a row in chunks of 1024
-#: elements: a kernel other than the base's, at a function every step of
-#: the model computes, verifications among them.
+#: The ``main`` of a Qwen3.6 deployment.
 QWEN36_MAIN = "fn main() {\n    qwen36::register();\n}\n"
-CHUNKED_MAIN = (
-    "fn main() {\n"
-    "    qwen36::register();\n"
-    "    chunked_rms_norm::register(1024);\n"
-    "}\n"
-)
+
+#: A model package a kernel generation case serves: the package's name among
+#: the workspace's models, and the crate name its ``main`` registers.
+QWEN36 = ("qwen36", "qwen36")
+FLASH_NEXT = ("qwen4-exp", "qwen4_exp")
+
+
+def _model_main(crate: str, chunked: bool) -> str:
+    """The ``main`` of a deployment that registers the model crate `crate`
+    and, when `chunked`, also the kernel package ``chunked-rms-norm`` for
+    every ``add_rms_norm`` call of the model, traversing a row in chunks of
+    1024 elements: a kernel other than the base's, at a function every step
+    of the model computes, verifications among them.
+    """  # noqa: D205
+    kernel = "    chunked_rms_norm::register(1024);\n" if chunked else ""
+    return f"fn main() {{\n    {crate}::register();\n{kernel}}}\n"
+
 
 #: The engine's line for a generation its shadow sandbox verified
 #: (``backends/engine/src/process/mod.rs``): the largest relative difference
 #: of the generation's probe-step logits from the serving generation's.
 VERIFIED = re.compile(
     r"the shadow sandbox computed the generation's probe steps"
-    r".*?\bmax_relative_diff=(?P<difference>\S+)"
+    r".*?\bverdict=(?P<verdict>\w+)"
+    r".*?\bl_inf=(?P<difference>\S+)"
 )
 
 #: The ANSI escapes of a log's colored fields.
@@ -2112,6 +2137,28 @@ class _Loop:
                 self.completed += 1
                 self._progress.notify_all()
 
+    def served_each(self, count: int) -> None:
+        """Wait until the loop kept `count` responses of every prompt, or one
+        request failed.
+        """  # noqa: D205
+        with self._progress:
+            self._progress.wait_for(
+                lambda: (
+                    bool(self.failures)
+                    or all(
+                        len(kept) >= count for kept in self.responses.values()
+                    )
+                )
+            )
+
+    def counts(self) -> dict[str, int]:
+        """How many responses of each prompt the loop has kept so far."""
+        with self._progress:
+            return {
+                prompt: len(responses)
+                for prompt, responses in self.responses.items()
+            }
+
     def stop(self) -> None:
         """End the loop once every request in flight responded."""
         self._stop.set()
@@ -2120,29 +2167,44 @@ class _Loop:
 
 
 def _kernel_generation(
-    deployments: Deployments, repository: Path, name: str, options: Config
+    deployments: Deployments,
+    repository: Path,
+    name: str,
+    options: Config,
+    model: tuple[str, str] = QWEN36,
 ) -> dict[str, Any]:
-    """Serve Qwen3.6 as its model package with `options` and, while a closed
-    loop of greedy requests runs, apply the same package with the kernel
-    package ``chunked-rms-norm`` registered beside the model.
+    """Serve the model package `model` (:data:`QWEN36`, :data:`FLASH_NEXT`)
+    with `options` and, while a closed loop of greedy requests runs, apply
+    the same package with the kernel package ``chunked-rms-norm`` registered
+    beside the model.
 
     Holds what every such update states: it is a generation the engine's
-    shadow sandbox verified within the update's tolerance, it commits, no
-    request fails, requests keep completing on the new kernel after the
-    commit, and every response of a prompt holds to its first by vLLM's
-    near-tie rule. Returns the update's record.
+    shadow sandbox verified within the deployment's shadow bounds, it
+    commits, no request fails, requests keep completing on the new kernel
+    after the commit, and every response kept after the update began holds,
+    by vLLM's near-tie rule with its top 5 tokens, to the
+    :data:`REFERENCE_RESPONSES` responses of its prompt served before it
+    (:func:`chat.assert_close_to_any`). Returns the update's record.
     """  # noqa: D205
+    package, crate = model
     serving = {
         "evoserve": {"path": str(packages.package_dir(repository, "evoserve"))},
-        "qwen36": {"path": str(packages.package_dir(repository, "qwen36"))},
+        package: {"path": str(packages.package_dir(repository, package))},
     }
     with deployments.serve(
-        options, name=name, dependencies=serving, main=QWEN36_MAIN
+        options,
+        name=name,
+        dependencies=serving,
+        main=_model_main(crate, chunked=False),
     ) as server:
         assert server.package is not None
         loop = _Loop(server.base_url, name, GENERATION_PROMPTS)
+        # Each prompt's responses served before the update: the serving's own
+        # batch variance, which every later response holds to.
+        references: dict[str, int] = {}
         try:
-            loop.served(len(GENERATION_PROMPTS))
+            loop.served_each(REFERENCE_RESPONSES)
+            references = loop.counts()
 
             # The next package: the same options, the kernel package among
             # its dependencies and registered beside the model.
@@ -2158,7 +2220,7 @@ def _kernel_generation(
                         )
                     },
                 },
-                main=CHUNKED_MAIN,
+                main=_model_main(crate, chunked=True),
             )
             record = admin.revision(admin.run(server))
 
@@ -2182,18 +2244,21 @@ def _kernel_generation(
     assert record["effect"] == "generation", record
     assert loop.completed >= committed + len(GENERATION_PROMPTS)
 
-    # Every response of a prompt is its first one's greedy response up to the
-    # near-tie rule: the batches a closed loop forms differ in rows, and
-    # buckets of other rows reduce in another order.
+    # Every response kept after the update began is a greedy response of its
+    # prompt as the serving gave them before it, up to the near-tie rule: the
+    # batches a closed loop forms differ in rows, and buckets of other rows
+    # reduce in another order, so the reference is the set of them.
     for prompt, responses in loop.responses.items():
-        for index, response in enumerate(responses[1:], start=1):
-            chat.assert_logprobs_close(
-                responses[0], response, f"{prompt!r} {index}"
+        served = references[prompt]
+        for index, response in enumerate(responses[served:], start=served):
+            chat.assert_close_to_any(
+                responses[:served], response, f"{prompt!r} {index}"
             )
 
-    # The sandbox verified the generation once, within the tolerance.
+    # The sandbox verified the generation once and passed it.
     assert len(verified) == 1, verified
-    assert float(verified[0]["difference"]) <= COMPARE_TOLERANCE, verified
+    assert verified[0]["verdict"] in ("Strict", "Distribution"), verified
+    assert float(verified[0]["difference"]) <= LOGIT_CEILING, verified
     return record
 
 
@@ -2210,10 +2275,10 @@ def test_a_speculating_deployments_kernel_generation_is_verified_and_commits(
     loop of greedy requests runs, the package gains the kernel package
     ``chunked-rms-norm``, which covers the base's ``add_rms_norm`` for every
     call of the model. The sandbox computes its probe steps with the
-    generation within the update's tolerance; the update commits, no request
-    fails, requests keep completing on the new kernel, and every response of
-    a prompt, before, across and after the switch, holds to its first by
-    vLLM's near-tie rule.
+    generation within the deployment's shadow bounds; the update commits,
+    no request fails, requests keep completing on the new kernel, and every
+    response of a prompt kept across and after the switch holds by vLLM's
+    near-tie rule to the responses of its prompt served before the update.
     """  # noqa: D205
     name = "qwen36-live-speculating"
     options = merged(
@@ -2239,9 +2304,10 @@ def test_a_recurrent_deployments_kernel_generation_is_verified_and_commits(
     of greedy requests runs, the package gains the kernel package
     ``chunked-rms-norm``. The sandbox advances the recurrent states of its
     own probe requests through its prompts and decodes with the generation,
-    within the update's tolerance; the update commits, no request fails,
-    requests keep completing on the new kernel, and every response of a
-    prompt holds to its first by vLLM's near-tie rule.
+    within the deployment's shadow bounds; the update commits, no request fails,
+    requests keep completing on the new kernel, and every response kept
+    after the update began holds by vLLM's near-tie rule to the responses of
+    its prompt served before it.
     """  # noqa: D205
     name = "qwen36-live-recurrent"
     options = merged(
@@ -2252,3 +2318,131 @@ def test_a_recurrent_deployments_kernel_generation_is_verified_and_commits(
         },
     )
     _kernel_generation(deployments, repository, name, options)
+
+
+@pytest.mark.model("qwen4_exp")
+def test_a_kernel_generation_of_a_model_that_opens_with_device_kernels_commits(
+    deployments: Deployments, repository: Path
+):
+    """A kernel generation of a deployment whose model's opening launches
+    device kernels is verified in its shadow sandbox and commits, and the
+    requests go on as they would.
+
+    Qwen3.8 Flash Next serves in NVFP4 as its model package: opening it
+    launches kernels that write tables its load allocates, which the
+    sandbox's model of the generation computes with as the serving model
+    does. While a closed loop of greedy requests runs, the package gains the
+    kernel package ``chunked-rms-norm``, a generation of other modules, whose
+    model the sandbox opens over the serving weights; the sandbox passes it
+    within the deployment's shadow bounds, the update commits, no request
+    fails, requests keep completing on the new kernel, and every response
+    kept after the update began holds by vLLM's near-tie rule to the
+    responses of its prompt served before it.
+
+    The checkpoint's weights take about 120 GB of a GB200's memory: the
+    deployment holds 0.85 of it and sizes its arena from what the weights
+    leave, which holds two requests of 8192 positions at once,
+    rather than the fixed arena of the module's other deployments.
+    """  # noqa: D205
+    name = "flash-next-live-kernels"
+    sized = {
+        key: value for key, value in OPTIONS.items() if key != "kv_cache_config"
+    }
+    options = merged(
+        sized,
+        {
+            "model": CHECKPOINTS["qwen3.8-flash-next-nvfp4"].model,
+            "served_model_name": name,
+            "max_model_len": 8192,
+            "mem_fraction_static": 0.85,
+        },
+    )
+    _kernel_generation(deployments, repository, name, options, FLASH_NEXT)
+
+
+@pytest.mark.model("qwen3.6")
+def test_speculation_turns_on_and_off_in_place_under_requests(
+    deployments: Deployments, repository: Path
+):
+    """A deployment turns speculation on and off in place, and every request
+    is served.
+
+    Qwen3.6 serves as its model package without drafts: its request slots
+    hold one next token a row, and its arena lays out no token pages, the
+    pages a strided step keeps the recurrent state after each of its tokens
+    in. While a closed loop of greedy requests runs, the package states
+    ``speculative_config.num_draft_tokens`` 3: a generation inside the
+    serving engine, whose verifications continue from four tokens a row. Its
+    shape holds a slot future of its own and token pages of its own, made
+    beside the serving shape and handed each slot's next token at the switch.
+    It commits, and the package then states no drafts again, a generation
+    that commits as well and releases those pages. No request fails,
+    requests keep completing after each commit, and a switch changes no
+    response beyond the serving's own batch variance: every response kept
+    after the first update began holds, by vLLM's near-tie rule with its top
+    5 tokens, to some response of its prompt served before the update
+    (:data:`REFERENCE_RESPONSES` of each, :func:`chat.assert_close_to_any`).
+    Where it first differs from all of them, some such response with the
+    same prefix ranks its token among its 5, and it ranks that response's
+    token among its own.
+
+    The reference is that set rather than the prompt's first response because
+    greedy responses of one prompt differ with the batch they are served in,
+    without any update, on main and engine-half alike: over 100 s of this
+    closed loop at 0 drafts with no update, 14.6% (main) and 13.9%
+    (engine-half) of the responses differ from their prompt's first, and
+    over the positions they share the 5 ranked tokens' log probabilities
+    move by up to 2.0 and 2.1 nats (the 99th percentile 1.375 on both; the
+    chosen token's by at most 0.40). At a flat position (the lighthouse
+    prompt's token 27, six names within 0.8 nats) a token's membership in
+    the top 5 changes from response to response, so a single response
+    cannot stand for the serving's variance there.
+    """  # noqa: D205
+    name = "qwen36-live-drafts"
+    serving = {
+        "evoserve": {"path": str(packages.package_dir(repository, "evoserve"))},
+        "qwen36": {"path": str(packages.package_dir(repository, "qwen36"))},
+    }
+    options = merged(
+        OPTIONS,
+        {"model": CHECKPOINTS["qwen3.6"].model, "served_model_name": name},
+    )
+    with deployments.serve(
+        options, name=name, dependencies=serving, main=QWEN36_MAIN
+    ) as server:
+        assert server.package is not None
+        loop = _Loop(server.base_url, name, GENERATION_PROMPTS)
+        # Each prompt's responses served before the first update: the
+        # serving's own batch variance, which every later response holds to.
+        references: dict[str, int] = {}
+        try:
+            loop.served_each(REFERENCE_RESPONSES)
+            references = loop.counts()
+            for drafts in (SPECULATED_DRAFTS, 0):
+                current = admin.current(server).config
+                packages.write(
+                    server.package,
+                    merged(
+                        current,
+                        {"speculative_config": {"num_draft_tokens": drafts}},
+                    ),
+                    dependencies=serving,
+                    main=QWEN36_MAIN,
+                )
+                record = admin.revision(admin.run(server))
+                assert record["effect"] == "generation", (drafts, record)
+                assert not loop.failures, (drafts, loop.failures)
+
+                # Requests keep completing under the committed count.
+                committed = loop.completed
+                loop.served(committed + len(GENERATION_PROMPTS))
+        finally:
+            loop.stop()
+
+    assert not loop.failures, loop.failures
+    for prompt, responses in loop.responses.items():
+        served = references[prompt]
+        for index, response in enumerate(responses[served:], start=served):
+            chat.assert_close_to_any(
+                responses[:served], response, f"{prompt!r} {index}"
+            )

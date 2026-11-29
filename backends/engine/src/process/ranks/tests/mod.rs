@@ -13,6 +13,11 @@ use super::{
     Backing, LoadedRank, Meeting, bind, capacities, layout, load_ranks, open_ranks, spawn,
 };
 use crate::memory::client::StorageClient;
+use crate::memory::pool::KvCacheMemory;
+use crate::runner::graphs::Graphs;
+use crate::runner::model::Model;
+use crate::runner::step::StepRunner;
+use std::sync::Arc;
 use testkit::LONG;
 use testkit::serving::{DEPLOYMENT, SLOTS, StorageServer, launch};
 
@@ -95,12 +100,13 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     let server = StorageServer::start();
     let launch = launch();
 
-    // The rank's load to its division. A meta rank's cache holds the fewest units it serves
-    // with: the padding unit, which the region reserves, and one page of its one cache group.
+    // The rank's load to its division. A meta rank's arena holds the fewest units it serves
+    // with: one unit holds a block of every page of its one appended context, and the arena
+    // reserves none.
     let mut ranks = loaded(&launch);
     assert_eq!(ranks.len(), 1);
     let units = ranks[0].text().unwrap().units;
-    assert_eq!(units, 2);
+    assert_eq!(units, 1);
 
     // The session over the rank's layout: one scheduler of one group, whose KV region states its
     // numbering and no segment, and asks for no unit, since none of its memory exists yet.
@@ -139,7 +145,7 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
         client.grant(region, segment, first, count).unwrap();
     }
 
-    bind(&mut ranks, &open, &opened, true).unwrap();
+    bind(&mut ranks, &open, &opened, super::Placing::Here).unwrap();
     let (workers, spawned) = spawn(
         &mut ranks,
         (&open, &opened),
@@ -149,25 +155,18 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     .unwrap();
     assert_eq!(spawned.len(), 1);
 
-    // The region grows into the granted segments: every unit past the padding unit.
+    // The arena grows into the granted segments: every unit's bytes of a rank's part.
     let pair = &mut pairs[0];
     let number = opened.regions[kv].0;
+    let bytes = u64::from(units) * open.regions[kv].part_bytes;
     let resize = Request::Resize {
-        region: number,
-        units: units - 1,
+        arena: u32::from(number),
+        bytes,
     };
     let resized = ask(pair, 1, &resize);
-    assert_eq!(
-        resized,
-        Completion::Resized {
-            units: units - 1,
-            evicted: Vec::new(),
-        }
-    );
+    assert_eq!(resized, Completion::Resized { bytes });
 
-    // An owner attached to the group and a block of class 0 allocated to it, both mapped into
-    // the group's block tables, whose regions are the ones the session numbered: unit 1, the one
-    // unit past the padding unit.
+    // An owner attached to the group, mapped into the group's tables.
     let attach = Request::Attach {
         owner: OwnerId(1),
         group: GroupId(0),
@@ -176,21 +175,7 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     let Completion::Attached { slot } = attached else {
         panic!("the owner is attached: {attached:?}");
     };
-    succeeded(workers.map(GroupId(0), slot, RequestId(2), attach, attached));
-
-    let allocate = Request::Allocate {
-        owner: OwnerId(1),
-        class: 0,
-        at: 0,
-        count: 1,
-        units: 0,
-    };
-    let allocated = ask(pair, 3, &allocate);
-    let Completion::Allocated { runs, .. } = &allocated else {
-        panic!("a block is allocated: {allocated:?}");
-    };
-    assert_eq!(*runs, vec![(number, 1, 1)]);
-    succeeded(workers.map(GroupId(0), slot, RequestId(3), allocate, allocated));
+    succeeded(workers.map(GroupId(0), slot, RequestId(2), Some(attach), attached));
 
     // What the group's ranks state of it: prefill and decode on every slot, over its one
     // full-attention cache group of 64-token pages.
@@ -232,7 +217,7 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     let mut next_client = engine_head(&server, 2, 2);
     let _next_pairs = next_client.open(next_open.clone()).unwrap();
     let next_opened = next_client.session().unwrap().1.clone();
-    assert_eq!(next_opened.regions[kv], (number, units - 1));
+    assert_eq!(next_opened.regions[kv], (number, units));
     assert_eq!(next_opened.segments[kv], *segments);
 
     let none = open_ranks(&mut successors, &next_open, &next_opened).unwrap();
@@ -258,9 +243,7 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     measured.epoch = 3;
     let mut others = loaded(&measured);
     {
-        let Loaded::Text(text) = &mut others[0].loaded else {
-            panic!("expected a text rank");
-        };
+        let Loaded::Text(text) = &mut others[0].loaded;
         text.units = 2 * units;
         text.first = 2 * units;
     }
@@ -276,7 +259,7 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     };
     assert_eq!(other_opened.limits[kv], units);
     assert_eq!(held.regions[kv].limit, units);
-    assert_eq!(other_opened.regions[kv], (number, units - 1));
+    assert_eq!(other_opened.regions[kv], (number, units));
     assert_eq!(other_opened.segments[kv], *segments);
 
     let none = open_ranks(&mut others, &held, &other_opened).unwrap();
@@ -301,9 +284,7 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
 
 /// The text rank of `ranks`, the one rank of a text start, to set what its division decided.
 fn text_rank(ranks: &mut [LoadedRank]) -> &mut TextRank {
-    let Loaded::Text(text) = &mut ranks[0].loaded else {
-        panic!("expected a text rank");
-    };
+    let Loaded::Text(text) = &mut ranks[0].loaded;
     text
 }
 
@@ -405,4 +386,94 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
     next.close().unwrap();
 }
 
+/// The fixture's launch over the released Qwen3.6 checkpoint, whose headers its ranks load,
+/// proposing `drafts` draft tokens a verification: a model that keeps a recurrent state (its
+/// gated delta networks) and declares a drafter (`mtp_num_hidden_layers`).
+fn drafting(drafts: u32) -> EngineArgs {
+    let mut launch = launch();
+    launch.engine_config.model.model = testkit::assets::QWEN3_6_35B_A3B
+        .snapshot()
+        .to_string_lossy()
+        .into_owned();
+    launch.engine_config.speculative.num_draft_tokens = drafts;
+    launch
+}
+
+/// The digest of `cache`'s layout: what names its device region, which an epoch's generations
+/// keep.
+fn layout_digest(cache: &std::sync::Mutex<KvCacheMemory>) -> [u8; 32] {
+    let mut digest = storage::key::Digest::new(b"layout");
+    service::lock(cache).layout().digest(&mut digest);
+    digest.finish()
+}
+
+/// A rank's arena lays out the draft cache of the drafter its checkpoint carries whether or not
+/// its epoch speculates, in the same layout, and the token pages of the strided steps of the
+/// drafts its epoch starts with, none without. A kernel generation that starts speculating on a
+/// rank of no drafts makes the shape of its drafts, computing with the model of its drafts,
+/// beside the serving one over the rank's own arena: the shape takes token pages of its own, its
+/// profile run steps through every verification bucket over them and the draft cache, and it
+/// counts at least the bytes an arena of its drafts lays out in the storage its room is made
+/// for. The serving arena is left as it was laid out.
+#[test]
+#[ignore = "reads the headers of a released Qwen3.6 checkpoint, which the repository does not hold"]
+fn a_shape_that_starts_speculating_steps_through_token_pages_of_its_own() {
+    use crate::runner::Runner as _;
+
+    let speculating = loaded(&drafting(3));
+    let serving = loaded(&drafting(0));
+    let drafted = speculating[0].text().unwrap();
+    let (rank, text) = (&serving[0], serving[0].text().unwrap());
+
+    // One layout, the draft cache's class among its appended ones, whatever the drafts.
+    assert_eq!(layout_digest(&text.cache), layout_digest(&drafted.cache));
+    let appended = service::lock(&text.cache).layout().appended().count();
+    assert_eq!(appended, 2, "keys and values, and the draft cache");
+
+    // The token pages each arena laid out at its open, and the bytes one token takes of every
+    // layer field.
+    let laid = |cache: &std::sync::Mutex<KvCacheMemory>| {
+        let cache = service::lock(cache);
+        let per_token: u64 = cache.layout().fields.iter().map(|page| page.bytes).sum();
+        (cache.step_counts().tokens, per_token)
+    };
+    let (tokens, per_token) = laid(&drafted.cache);
+    assert!(tokens > 0 && per_token > 0);
+    // A verification step of three drafts continues each row from four tokens.
+    assert_eq!(tokens % 4, 0, "{tokens}");
+    assert_eq!(laid(&text.cache).0, 0);
+
+    // The serving rank's runner over its own arena, and the shape of three drafts measured
+    // beside it with the model those drafts load.
+    let inputs = StepRunner::input_bytes(&text.config, text.model.as_ref()).unwrap();
+    let graphs = Graphs::meta(Arc::clone(&rank.kernels), inputs);
+    let runner = StepRunner::over_cache(
+        Arc::clone(&text.model),
+        text.config.clone(),
+        graphs,
+        None,
+        &text.cache,
+    )
+    .unwrap();
+    let config = drafting(3).engine_config;
+    let options =
+        crate::process::shapes::runner_options(&config, &config.graph_options()).unwrap();
+    let model = Model::from_text(Arc::clone(&drafted.model));
+    let measure = runner
+        .measure(&options, Some(&model), &rank.kernels)
+        .unwrap()
+        .unwrap();
+    let instance = &*measure.instance;
+    instance.graphs().profile_run(instance).unwrap();
+
+    assert!(
+        measure.storage >= u64::from(tokens) * per_token,
+        "the shape's storage of {} bytes holds no token pages of {tokens} tokens of {per_token} \
+         bytes",
+        measure.storage
+    );
+    assert_eq!(laid(&text.cache).0, 0);
+}
+
+mod host;
 mod unit;

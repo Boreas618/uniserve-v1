@@ -40,6 +40,19 @@ operator! {
 }
 
 operator! {
+    /// `out = residual + gate[rows] · update`: an adaptive-norm block's gated residual, `gate`
+    /// a modulation table whose row `rows[i]` gates row `i`, the product rounded to the rows'
+    /// type before the sum.
+    GatedResidual, GatedResidualArgs = "gated_residual" {
+        residual: read,
+        update: read,
+        gate: read,
+        rows: read,
+        out: output,
+    }
+}
+
+operator! {
     /// Bidirectional attention over variable-length sequences.
     DenseAttentionVarlen, DenseAttentionVarlenArgs = "dense_attention_varlen" {
         query: read,
@@ -124,12 +137,13 @@ operator! {
 }
 
 operator! {
-    /// One Euler step of a flow-matching trajectory.
+    /// One Euler step of a flow-matching trajectory: `out = sample + velocity · (sigma −
+    /// sigma_next)` in FP32. `sigmas` is `[2]` FP32 on the device, `(sigma, sigma_next)`: a
+    /// device value, so one captured step serves every step of the schedule.
     EulerStep, EulerStepArgs = "euler_step" {
         sample: read,
         velocity: read,
-        sigma: float,
-        sigma_next: float,
+        sigmas: read,
         out: output,
     }
 }
@@ -295,7 +309,9 @@ operator! {
 }
 
 operator! {
-    /// Cell coordinates of a `[frames, height, width]` grid, `[3, cells]` FP32 on the host.
+    /// Cell coordinates of a `[frames, height, width]` grid, `[3, cells]` FP32 on the host: row
+    /// `a` holds axis `a`'s coordinate of every cell in raster order, each the cell's centre
+    /// normalized to `[-1, 1)` along its axis (`2 · (i + 0.5) / n − 1`) and multiplied by `scale`.
     GridPositions, GridPositionsArgs = "grid_positions" {
         frames: integer,
         height: integer,

@@ -21,14 +21,19 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use storage::protocol::Key;
-use storage::runtime::{GroupId, Lender, OwnerId, Request, RequestId, Stamps, Medium};
+use storage::runtime::{
+    Completion, Context, GroupId, Lender, Medium, Open, OwnerId, Region, Request, RequestId,
+    Stamps, VERSIONS,
+};
 
-use super::replay::{SessionNames, apply, copies_asked, stated_input};
-use evoserve_core::{Machine, harness};
+use super::replay::{Held, SessionNames, apply, copies_asked, stated_input};
 use super::trace::Input;
-use super::{BufferPool, Class, Group, Memories};
+use super::{BufferPool, Class, Memories};
+use evoserve_core::{Machine, harness};
 
 const KV: u8 = 0;
+/// The bytes of a KV unit: a page of the KV arena.
+const KV_BYTES: u64 = 64;
 const TRAJECTORY: u8 = 1;
 const UNITS: u8 = 0;
 const SESSION: u32 = 1;
@@ -368,7 +373,9 @@ const SHAPES: [Shape; 13] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     Attach(u64, u8),
-    Allocate(u64),
+    /// The owner's KV context grown through its position on the group's next batch: one block,
+    /// which the queue pair's allocator places at once.
+    Allocate(u64, u8),
     Pin(u64),
     Clone(u64),
     Load(u64),
@@ -408,6 +415,8 @@ enum Step {
     /// The n-th task's next key is done, or the task has ended with a result.
     Done(usize),
     Ended(usize, bool),
+    /// The n-th task's executor is lost before it reports the task's end.
+    Lost(usize),
 }
 
 /// Numbers the memories of a shape as admission numbers a layout's: the device memories of its
@@ -423,7 +432,10 @@ fn name_memories(pool: &mut BufferPool, shape: &Shape, memories: u8) {
     let parts: BTreeSet<u8> = shape.parts.iter().copied().flatten().copied().collect();
     for part in parts {
         assert_eq!(
-            pool.number_memory_for_verification(("host".to_owned(), Some(u32::from(part))), &mut reserved),
+            pool.number_memory_for_verification(
+                ("host".to_owned(), Some(u32::from(part))),
+                &mut reserved
+            ),
             part
         );
     }
@@ -450,9 +462,96 @@ struct Driver {
     copies: u32,
 }
 
+/// A region of a shape's layouts: its name, tier and space (by number), units of `bytes`, the
+/// first `reserved` units of its space kept out, `units` held at the start of the `limit` it may
+/// hold.
+fn region(name: &str, tier: Medium, space: u8, bytes: u64, extent: (u32, u32, u32)) -> Region {
+    let (reserved, units, limit) = extent;
+    Region {
+        name: name.to_owned(),
+        tier,
+        space: format!("space {space}"),
+        unit_bytes: bytes,
+        part_bytes: bytes,
+        reserved,
+        units,
+        limit,
+        segments: Vec::new(),
+        memory: String::new(),
+    }
+}
+
+/// The classes of a shape's layouts: KV blocks, an appended context of one page a block in its
+/// group's KV region (an arena whose ledger admission gives the session's scheduler), with host
+/// copies in region `host` of the layout; and trajectories, held in the host units alone.
+fn classes(host: u8) -> Vec<Class> {
+    vec![
+        Class {
+            units: 1,
+            host: Some((host, 1)),
+            tensors: [0; 32],
+            encoding: [0; 32],
+            context: Some(Context::Appended { positions: 1 }),
+            pages: vec![(KV_BYTES, KV_BYTES)],
+        },
+        Class {
+            units: 0,
+            host: Some((host, 0)),
+            tensors: [1; 32],
+            encoding: [0; 32],
+            context: None,
+            pages: Vec::new(),
+        },
+    ]
+}
+
+/// A group of a shape's layouts: the memory `g<memory>`, its slot rows and KV region by their
+/// index in the layout's regions, copying both classes with the host parts the shape states for
+/// that memory.
+fn group(shape: &Shape, id: u8, memory: u8, rows: u8, units: u8) -> storage::runtime::Group {
+    let parts: Vec<(String, u32)> = shape.parts[usize::from(memory)]
+        .iter()
+        .map(|part| ("host".to_owned(), u32::from(*part)))
+        .collect();
+    storage::runtime::Group {
+        id: GroupId(id),
+        memory: format!("g{memory}"),
+        slots: rows,
+        regions: vec![vec![units], Vec::new()],
+        receives: Vec::new(),
+        parts: vec![parts.clone(), parts],
+    }
+}
+
+/// Admits session `client` of epoch `epoch` with the layout of `regions`, `groups` (one
+/// scheduler over them) and the shape's classes, the host copies in the layout's region `host`.
+fn admit(
+    pool: &mut BufferPool,
+    (client, epoch, trial): (u32, u64, bool),
+    regions: &[Region],
+    host: u8,
+    groups: Vec<storage::runtime::Group>,
+) -> Result<(), String> {
+    let open = Open {
+        oldest: VERSIONS.oldest(),
+        newest: Some(VERSIONS.newest()),
+        epoch,
+        trial,
+        regions: regions.to_vec(),
+        classes: classes(host),
+        trajectory: TRAJECTORY,
+        schedulers: vec![groups.iter().map(|group| group.id).collect()],
+        groups,
+    };
+    pool.admit(client, &open).map(|_| ())
+}
+
 impl Driver {
     /// The regions are the KV units, then each group's slot rows, then the
-    /// host units; units and rows are numbered from 1, host units from 0.
+    /// host units; rows are numbered from 1, KV units (an arena's places) and host units from
+    /// 0. Each session is
+    /// admitted with a layout that states them all, in that order, so that admission numbers
+    /// the regions so: its own groups name the KV units, their slot rows and the host units.
     fn new(shape: Shape) -> Result<Self, String> {
         if shape.update {
             return Self::update(shape);
@@ -460,131 +559,61 @@ impl Driver {
         // A session beside the serving one has a slot region of its own,
         // after the groups'.
         let host = shape.groups + 1 + u8::from(shape.beside);
-        let classes = vec![
-            Class {
-                units: 1,
-                host: Some((host, 1)),
-                tensors: [0; 32],
-                encoding: [0; 32],
-            },
-            Class {
-                units: 0,
-                host: Some((host, 0)),
-                tensors: [1; 32],
-                encoding: [0; 32],
-            },
-        ];
-        let mut pool = BufferPool::new((1_000, 1_000));
-        for space in 0..=host {
-            pool.grant(space, 0, 1 << 16);
-        }
-        pool.open_region(
+        let mut regions = vec![region(
             "units",
             Medium::Device,
             0,
-            (64, 64),
-            1,
-            shape.units,
-            shape.units + 1,
-        );
+            KV_BYTES,
+            (0, shape.units, shape.units),
+        )];
         for group in 0..shape.groups {
-            let rows = format!("rows {group}");
-            pool.open_region(
-                &rows,
+            regions.push(region(
+                &format!("rows {group}"),
                 Medium::Device,
                 group + 1,
-                (8, 8),
-                1,
-                shape.rows,
-                shape.rows + 1,
-            );
+                8,
+                (1, shape.rows, shape.rows + 1),
+            ));
         }
         if shape.beside {
-            pool.open_region(
+            regions.push(region(
                 "rows beside",
                 Medium::Device,
                 shape.groups + 1,
-                (8, 8),
-                1,
-                shape.rows,
-                shape.rows + 1,
-            );
+                8,
+                (1, shape.rows, shape.rows + 1),
+            ));
         }
-        pool.open_region(
+        regions.push(region(
             "host",
             Medium::Host,
             host,
-            (64, 64),
-            0,
-            shape.host_units,
-            shape.host_units,
-        );
+            64,
+            (0, shape.host_units, shape.host_units),
+        ));
+        let mut pool = BufferPool::new((1_000, 1_000));
         name_memories(&mut pool, &shape, shape.groups);
         // Each group copies both classes with the host parts the shape states.
-        let groups = (0..shape.groups).map(|group| {
-            let parts: Memories = shape.parts[usize::from(group)]
-                .iter()
-                .map(|part| Memories::one(*part))
-                .collect();
-            let found = Group::new(group, group + 1, vec![vec![UNITS], Vec::new()])
-                .with_parts(vec![parts, parts]);
-            (GroupId(group), found)
-        });
-        let beside = shape.beside.then(|| {
-            // The second session's group addresses the serving group's
-            // memory and KV units, with its own slot rows.
-            let parts: Memories = shape.parts[0]
-                .iter()
-                .map(|part| Memories::one(*part))
-                .collect();
-            Group::new(0, shape.groups + 1, vec![vec![UNITS], Vec::new()])
-                .with_parts(vec![parts, parts])
-        });
-        pool.open_for_verification(
-            SESSION,
-            1,
-            false,
-            (classes.clone(), TRAJECTORY),
-            groups.collect(),
-        );
-        if let Some(group) = beside {
-            pool.open_for_verification(
-                TARGET,
-                2,
-                false,
-                (classes, TRAJECTORY),
-                vec![(GroupId(0), group)],
-            );
+        let groups = (0..shape.groups)
+            .map(|id| group(&shape, id, id, id + 1, UNITS))
+            .collect();
+        admit(&mut pool, (SESSION, 1, false), &regions, host, groups)?;
+        if shape.beside {
+            // The second session's group addresses the serving group's memory and KV units,
+            // with its own slot rows: it maps the serving session's arena.
+            let beside = group(&shape, 0, 0, shape.groups + 1, UNITS);
+            admit(&mut pool, (TARGET, 2, false), &regions, host, vec![beside])?;
         }
 
-        // The key may be evicted for an allocation, as the model evicts a
-        // shared block without a pin when its region has no free unit.
         let mut names = SessionNames::default();
         names.update(&pool.open_sessions());
-        let mut driver = Self {
+        let driver = Self {
             shape,
             pool,
             names,
             number: 0,
             copies: 0,
         };
-        let queues: &[(u32, u16)] = if shape.beside {
-            &[QUEUE, TARGET_QUEUE]
-        } else {
-            &[QUEUE]
-        };
-        for &queue in queues {
-            for region in [UNITS, host] {
-                let victims = driver.request_on(
-                    queue,
-                    Request::Victims {
-                        region,
-                        keys: vec![key()],
-                    },
-                );
-                driver.act(&victims)?;
-            }
-        }
         Ok(driver)
     }
 
@@ -597,108 +626,74 @@ impl Driver {
     /// (none at first in `resize`); host region 4.
     fn update(shape: Shape) -> Result<Self, String> {
         let host = 4;
-        let classes = || {
-            vec![
-                Class {
-                    units: 1,
-                    host: Some((host, 1)),
-                    tensors: [0; 32],
-                    encoding: [0; 32],
-                },
-                Class {
-                    units: 0,
-                    host: Some((host, 0)),
-                    tensors: [1; 32],
-                    encoding: [0; 32],
-                },
-            ]
-        };
-        let mut pool = BufferPool::new((1_000, 1_000));
-        for space in 0..=3 {
-            pool.grant(space, 0, 1 << 16);
-        }
-        pool.open_region(
-            "units a",
-            Medium::Device,
-            0,
-            (64, 64),
-            1,
-            shape.units,
-            shape.units + 1,
-        );
-        pool.open_region(
-            "rows a",
-            Medium::Device,
-            1,
-            (8, 8),
-            1,
-            shape.rows,
-            shape.rows + 1,
-        );
-        // The target's units, numbered as the serving region's and each over
-        // the bytes of the serving unit of its number.
-        pool.open_region("units b", Medium::Device, 0, (64, 64), 1, 0, shape.units + 1);
         let target_rows = if shape.resize_rows { 0 } else { shape.rows };
-        pool.open_region(
-            "rows b",
-            Medium::Device,
-            2,
-            (8, 8),
-            1,
-            target_rows,
-            shape.rows + 1,
-        );
-        pool.open_region(
-            "host",
-            Medium::Host,
-            3,
-            (64, 64),
-            0,
-            shape.host_units,
-            shape.host_units,
-        );
+        let regions = [
+            region(
+                "units a",
+                Medium::Device,
+                0,
+                KV_BYTES,
+                (0, shape.units, shape.units),
+            ),
+            region(
+                "rows a",
+                Medium::Device,
+                1,
+                8,
+                (1, shape.rows, shape.rows + 1),
+            ),
+            // The target's units, numbered as the serving region's and each over the bytes of
+            // the serving unit of its number.
+            region("units b", Medium::Device, 0, KV_BYTES, (0, 0, shape.units)),
+            region(
+                "rows b",
+                Medium::Device,
+                2,
+                8,
+                (1, target_rows, shape.rows + 1),
+            ),
+            region(
+                "host",
+                Medium::Host,
+                3,
+                64,
+                (0, shape.host_units, shape.host_units),
+            ),
+        ];
+        let mut pool = BufferPool::new((1_000, 1_000));
         name_memories(&mut pool, &shape, 2);
-        let group = |memory: u8, slots: u8, units: u8| {
-            let parts: Memories = shape.parts[usize::from(memory)]
-                .iter()
-                .map(|part| Memories::one(*part))
-                .collect();
-            Group::new(memory, slots, vec![vec![units], Vec::new()]).with_parts(vec![parts, parts])
-        };
-        pool.open_for_verification(
-            SESSION,
-            1,
-            false,
-            (classes(), TRAJECTORY),
-            vec![(GroupId(0), group(0, 1, UNITS))],
-        );
-        pool.open_for_verification(
-            TARGET,
-            2,
-            shape.trial,
-            (classes(), TRAJECTORY),
-            vec![(GroupId(0), group(1, 3, TARGET_UNITS))],
-        );
+        admit(
+            &mut pool,
+            (SESSION, 1, false),
+            &regions,
+            host,
+            vec![group(&shape, 0, 0, 1, UNITS)],
+        )?;
+        admit(
+            &mut pool,
+            (TARGET, 2, shape.trial),
+            &regions,
+            host,
+            vec![group(&shape, 0, 1, 3, TARGET_UNITS)],
+        )?;
+        // The target's slot rows grow from the rest of their space.
+        if target_rows < shape.rows {
+            pool.grant(
+                2,
+                u64::from(1 + target_rows) * 8,
+                u64::from(shape.rows - target_rows) * 8,
+            );
+        }
 
         let mut names = SessionNames::default();
         names.update(&pool.open_sessions());
-        let mut driver = Self {
+        let driver = Self {
             shape,
             pool,
             names,
             number: 0,
             copies: 0,
         };
-        for (queue, region) in [(QUEUE, UNITS), (TARGET_QUEUE, TARGET_UNITS)] {
-            let victims = driver.request_on(
-                queue,
-                Request::Victims {
-                    region,
-                    keys: vec![key()],
-                },
-            );
-            driver.act(&victims)?;
-        }
         Ok(driver)
     }
 }
@@ -737,13 +732,16 @@ impl Driver {
     /// Acts on an input as the buffer pool's thread does, and counts the
     /// copies its completions ask for.
     fn act(&mut self, input: &Input) -> Result<(), String> {
-        self.act_with(&mut Vec::new(), input)
+        self.act_with(&mut Held::default(), input)
     }
 
-    /// [`Self::act`], with the revocations the pool asked and no input answered yet in
-    /// `revoking`.
-    fn act_with(&mut self, revoking: &mut Vec<super::Revoke>, input: &Input) -> Result<(), String> {
-        apply(&mut self.pool, revoking, input)?;
+    /// [`Self::act`], with the revocations the pool asked and no input answered yet in `held`.
+    fn act_with(&mut self, held: &mut Held, input: &Input) -> Result<(), String> {
+        // The buffer pool's thread gives a `completed` word only when it moves; the bytes an
+        // input gave up with no batch reading them return with that input
+        // (`BufferPool::return_due`).
+        apply(&mut self.pool, held, input)?;
+        self.answer(held)?;
         self.names.update(&self.pool.open_sessions());
         while let Some((_, _, completion)) = self.pool.next_completion() {
             self.copies += copies_asked(&completion);
@@ -751,6 +749,77 @@ impl Driver {
         while self.pool.next_started().is_some() {}
         while self.pool.next_stopped().is_some() {}
         Ok(())
+    }
+
+    /// Answers, at once and in the same step, what the pool asked its queue pairs' allocators:
+    /// each page an `allocate` demands at the lowest free place of its arena that the answer
+    /// gives no other page, none where the arena has no free place left (the page set is then
+    /// short); a `migrate` with no move. The model's allocation takes a free unit in one step.
+    fn answer(&mut self, held: &mut Held) -> Result<(), String> {
+        while let Some((queue, completion)) = held.asked.pop_front() {
+            let Completion::Ask {
+                question,
+                migrate,
+                demands,
+                ..
+            } = completion
+            else {
+                continue;
+            };
+            let offsets = if migrate {
+                Vec::new()
+            } else {
+                let mut free = self.free_places();
+                demands
+                    .iter()
+                    .map(|demand| {
+                        let places = free.entry(demand.arena).or_default();
+                        (!places.is_empty()).then(|| places.remove(0))
+                    })
+                    .collect()
+            };
+            let answer = self.request_on(
+                queue,
+                Request::Answer {
+                    question,
+                    offsets,
+                    moves: Vec::new(),
+                },
+            );
+            apply(&mut self.pool, held, &answer)?;
+        }
+        Ok(())
+    }
+
+    /// The free places of each KV arena, as offsets into it in ascending order: its free units
+    /// as the pool states them (an arena reserves no units: unit `i` is at offset `i` units).
+    fn free_places(&self) -> BTreeMap<u32, Vec<u64>> {
+        let stated = self.pool.replay_stated(&self.names, &[], 0);
+        let mut places: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+        let free = stated
+            .lines()
+            .find_map(|line| line.strip_prefix("free "))
+            .unwrap_or("");
+        for token in free.split_whitespace() {
+            let Some((region, span)) = token.split_once(':') else {
+                continue;
+            };
+            let Ok(region) = region.parse::<u8>() else {
+                continue;
+            };
+            if region != UNITS && !(self.shape.update && region == TARGET_UNITS) {
+                continue;
+            }
+            let (first, last) = span.split_once('-').unwrap_or((span, span));
+            let (Ok(first), Ok(last)) = (first.parse::<u64>(), last.parse::<u64>()) else {
+                continue;
+            };
+            places
+                .entry(u32::from(region))
+                .or_default()
+                .extend((first..=last).map(|unit| unit * KV_BYTES));
+        }
+        places
     }
 
     /// The copies in flight by the request that started each: those an
@@ -779,7 +848,8 @@ impl Driver {
                 continue;
             }
             steps.extend((0..shape.groups).map(|group| Step::Attach(owner, group)));
-            steps.extend([Step::Allocate(owner), Step::Pin(owner)]);
+            steps.extend((0..shape.groups).map(|group| Step::Allocate(owner, group)));
+            steps.push(Step::Pin(owner));
             if room {
                 steps.extend([
                     Step::Clone(owner),
@@ -887,8 +957,11 @@ impl Driver {
             }
         }
         for (index, task) in self.in_flight(true).into_iter().enumerate() {
-            // An import's task copies no keys: it ends.
-            if !self.pool.has_import(&task) {
+            // An import's task copies no keys: it ends, or its executor is lost first (the
+            // model's `ImportLost`; its end after the loss is `LostEnd`).
+            if self.pool.has_import(&task) {
+                steps.push(Step::Lost(index));
+            } else if !self.pool.lost_import(&task) {
                 steps.push(Step::Done(index));
             }
             steps.extend([Step::Ended(index, true), Step::Ended(index, false)]);
@@ -903,7 +976,7 @@ impl Driver {
         // number there.
         let named = match step {
             Step::Attach(o, _)
-            | Step::Allocate(o)
+            | Step::Allocate(o, _)
             | Step::Pin(o)
             | Step::Clone(o)
             | Step::Load(o)
@@ -931,13 +1004,19 @@ impl Driver {
                 owner: owner(o),
                 group: GroupId(group),
             },
-            Step::Allocate(o) => Request::Allocate {
-                owner: owner(o),
-                class: KV,
-                at: 0,
-                count: 1,
-                units: 0,
-            },
+
+            Step::Allocate(o, group) => {
+                let client = named.map_or(SESSION, |(queue, _)| queue.0);
+                let completed = self
+                    .pool
+                    .group_completed(client, GroupId(group))
+                    .unwrap_or(0);
+                Request::Grow {
+                    group: GroupId(group),
+                    stamp: completed + 1,
+                    items: vec![(owner(o), vec![(KV, 1)])],
+                }
+            }
             Step::Pin(o) => Request::Pin {
                 owner: owner(o),
                 class: KV,
@@ -1032,12 +1111,12 @@ impl Driver {
             // The peer's connection closes: the pool holds each borrow for its revocation,
             // which nothing here reads past, so each is answered at once, in the one step.
             Step::ReleaseBorrows(None) => {
-                let mut revoking = Vec::new();
+                let mut held = Held::default();
                 let gone = Input::BorrowerGone(PEER);
-                self.act_with(&mut revoking, &gone)?;
-                let lends: Vec<_> = revoking.iter().map(|revoke| revoke.lend()).collect();
+                self.act_with(&mut held, &gone)?;
+                let lends: Vec<_> = held.revoking.iter().map(|revoke| revoke.lend()).collect();
                 for lend in lends {
-                    self.act_with(&mut revoking, &Input::Revoked(PEER, lend))?;
+                    self.act_with(&mut held, &Input::Revoked(PEER, lend))?;
                 }
                 return Ok(gone);
             }
@@ -1065,7 +1144,18 @@ impl Driver {
                     .unwrap_or(0);
                 return self.acted(Input::Completed(client, GroupId(group), completed + 1));
             }
-            Step::Resize(region, units) => Request::Resize { region, units },
+            Step::Resize(region, units) => {
+                // The shapes' unit regions have units of 64 bytes, their slot regions rows of 8.
+                let part = if matches!(region, UNITS | TARGET_UNITS) {
+                    64
+                } else {
+                    8
+                };
+                Request::Resize {
+                    arena: u32::from(region),
+                    bytes: u64::from(units) * part,
+                }
+            }
             Step::Publish => return self.acted(Input::Publish(2)),
             Step::Close(client) => return self.acted(Input::Close(client)),
             Step::RollBack => return self.acted(Input::RollBack(2)),
@@ -1074,6 +1164,7 @@ impl Driver {
             Step::Ended(task, ok) => {
                 return self.acted(Input::Ended(self.in_flight(true)[task], ok));
             }
+            Step::Lost(task) => return self.acted(Input::Lost(self.in_flight(true)[task])),
         };
         let input = self.request_on(queue, request);
         self.acted(input)
@@ -1114,7 +1205,7 @@ impl Driver {
     fn forged() -> Result<String, String> {
         let mut driver = Self::new(SHAPES[0])?;
         driver.apply(Step::Attach(1, 0))?;
-        driver.apply(Step::Allocate(1))?;
+        driver.apply(Step::Allocate(1, 0))?;
         let before = driver.state();
 
         // The commit waits for the stamp 1 of the group; it is made due with
@@ -1160,8 +1251,10 @@ impl Driver {
                 let pre_names = self.driver.names.clone();
                 match self.driver.apply(step) {
                     Ok(input) => {
-                        let text = match pre_pool.and_then(|bytes| super::serde_image::from_slice(&bytes).ok()) {
-                            Some(pool) => stated_input(&pool, &pre_names, &input),
+                        let text = match pre_pool
+                            .and_then(|bytes| super::serde_image::from_slice(&bytes).ok())
+                        {
+                            Some((pool, _)) => stated_input(&pool, &pre_names, &input),
                             None => pre_text(&self.driver, &input),
                         };
                         self.last_input = Some(text);
@@ -1207,7 +1300,8 @@ impl Driver {
             shape: m.driver.shape,
         };
         let rebuild = |s: &Snapshot, _path: &[Step]| {
-            let pool = super::serde_image::from_slice(&s.image).unwrap_or_else(|_| BufferPool::new((1_000, 1_000)));
+            let pool = super::serde_image::from_slice(&s.image)
+                .map_or_else(|_| BufferPool::new((1_000, 1_000)), |(pool, _)| pool);
             StepMachine {
                 driver: Driver {
                     shape: s.shape,
@@ -1233,8 +1327,12 @@ impl Driver {
                     return Err(err.clone());
                 }
                 m.driver.pool.check().map_err(|inconsistency| {
-                    format!("{}: {inconsistency} at
-{}", shape.name, m.driver.state())
+                    format!(
+                        "{}: {inconsistency} at
+{}",
+                        shape.name,
+                        m.driver.state()
+                    )
                 })
             },
             |t| {
@@ -1273,15 +1371,27 @@ impl Driver {
                     .lines()
                     .filter(|line| !line.starts_with('#'))
                     .collect();
-                let _ = writeln!(text, "state {number}
+                let _ = writeln!(
+                    text,
+                    "state {number}
 {}
-", stated.join("
-"));
+",
+                    stated.join(
+                        "
+"
+                    )
+                );
                 let lines: Vec<&str> = state.lines().filter(|line| !line.is_empty()).collect();
-                let _ = writeln!(with_inputs, "state {number}
+                let _ = writeln!(
+                    with_inputs,
+                    "state {number}
 {}
-", lines.join("
-"));
+",
+                    lines.join(
+                        "
+"
+                    )
+                );
             }
             for (source, target) in &transitions {
                 let _ = writeln!(text, "step {source} {target}");

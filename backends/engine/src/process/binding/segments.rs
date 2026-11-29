@@ -1,6 +1,8 @@
 //! KV-plane segment release, creation, sleep, and quota sizing for [`WeightBinding`].
 
 use super::*;
+use crate::memory::client::unit_runs;
+use crate::process::ranks::Place;
 
 impl WeightBinding {
     /// The ranks' side of a release from segment `first` on (module documentation): every rank
@@ -131,14 +133,23 @@ impl WeightBinding {
                             Ok(())
                         });
                         if let Err(error) = result {
-                            if let Some(cache) = cache {
-                                let mut cache = lock(&cache);
+                            if let Some(cache) = &cache {
+                                let mut cache = lock(cache);
                                 let _ = cache.reconcile_released();
                                 publish(gauge.as_deref(), &cache);
                             }
+                            // The runs placed stay those of the segments the arena maps.
+                            if let Some(cache) = &cache {
+                                let _ = place_units(&client, cache);
+                            }
                             return Err(error);
                         }
-                        Ok(())
+                        // The segments given back hold no unit a handoff can read: their runs
+                        // leave the rank's statement at its Storage Server.
+                        match &cache {
+                            Some(cache) => place_units(&client, cache),
+                            None => Ok(()),
+                        }
                     })
                 })
                 .collect();
@@ -157,6 +168,65 @@ impl WeightBinding {
             Some(error) => Err(error),
             None => Ok(tables),
         }
+    }
+
+    /// The scheduler node's side of a change of the segments of the peers' ranks of `groups`, or
+    /// of every peer's rank for `None` (a sleep): asks each peer where its ranks' units lie now
+    /// ([`DataOperation::Places`]) and states it for them at `head`'s host (`PlaceRemote`), which
+    /// replaces what was stated, so the run index that resolves a lend covers the segments the
+    /// peers' ranks hold. A creation's places are stated before the head grants the segments.
+    ///
+    /// # Errors
+    ///
+    /// A peer's failure, or the Storage Server's refusal.
+    pub(crate) fn place_peers(
+        &self,
+        head: &mut StorageClient,
+        groups: Option<&[GroupId]>,
+    ) -> Result<()> {
+        let responses = self.ask_peers(groups, || DataOperation::Places {
+            groups: groups.map(<[GroupId]>::to_vec),
+        })?;
+        let replies = collect_replies(responses, |reply| match reply {
+            OperatedReply::Places(places) => Ok(places),
+            other => Err(other),
+        })?;
+        for (endpoint, (region, memory, part, runs, layout)) in replies.into_iter().flatten() {
+            head.place_remote(&region, &memory, part, (&endpoint, layout), &runs)
+                .map_err(|error| {
+                    Error::Invariant(format!(
+                        "stating where a peer's rank keeps its units of region {region}: \
+                         {error:#}"
+                    ))
+                })?;
+        }
+        Ok(())
+    }
+
+    /// A peer's side of [`Self::place_peers`]: where each of this process's ranks of `groups` (of
+    /// every group for `None`) whose units the scheduler node states keeps its part of its
+    /// arena's units now, with its host's Storage Server endpoint: the runs of the segments its
+    /// arena holds.
+    pub(crate) fn places_here(&self, groups: Option<&[GroupId]>) -> Vec<(String, Place)> {
+        self.ranks
+            .iter()
+            .map(|rank| lock(rank))
+            .filter(|rank| groups.is_none_or(|groups| rank.of(groups)))
+            .filter_map(|rank| {
+                let cache = lock(rank.cache.as_ref()?);
+                let placement = cache.placement()?;
+                let endpoint = placement.remote.clone()?;
+                let runs = unit_runs(cache.plane_runs());
+                let place = (
+                    placement.region.clone(),
+                    placement.memory.clone(),
+                    placement.part,
+                    runs,
+                    cache.unit_layout(),
+                );
+                Some((endpoint, place))
+            })
+            .collect()
     }
 
     /// The CUDA ordinal of the device of each of this process's ranks of `groups`, in the order
@@ -248,11 +318,18 @@ impl WeightBinding {
                         if let Some(restore) = restore {
                             let held = restore.count();
                             platform::reclaim::relaxed(|| restore.run(&*client, &stream))?;
-                            let mut cache = lock(&cache);
-                            cache.commit_wake(region, held);
-                            publish(gauge.as_deref(), &cache);
-                            crate::profiling::storage_remapped();
-                            return Ok(segment_table(&cache, region));
+                            let table = {
+                                let mut cache = lock(&cache);
+                                cache.commit_wake(region, held);
+                                publish(gauge.as_deref(), &cache);
+                                crate::profiling::storage_remapped();
+                                segment_table(&cache, region)
+                            };
+                            // The created segments' units are stated at the rank's Storage
+                            // Server before the head grants them, so a handoff that lends one
+                            // finds where it lies.
+                            place_units(&client, &cache)?;
+                            return Ok(table);
                         }
                         let cache = lock(&cache);
                         publish(gauge.as_deref(), &cache);
@@ -349,21 +426,66 @@ impl WeightBinding {
     /// When a rank's quota or device cannot be read.
     pub(super) fn fitting_here(&self, groups: &[GroupId], region: u8) -> Result<Option<u32>> {
         let mut fitting: Option<u32> = None;
-        for (_, room, table, unit_bytes) in self.segment_facts(groups, region)? {
+        for (gpu, room, table, unit_bytes) in self.segment_facts(groups, region)? {
             // The bytes the next given-back segments take on this rank, the first of them first.
             let given_back = table.segments.iter().skip(table.held as usize);
             let mut bytes: u64 = 0;
             let mut fits: u32 = 0;
-            for segment in given_back {
+            for segment in given_back.clone() {
                 bytes = bytes.saturating_add(u64::from(segment.units).saturating_mul(unit_bytes));
                 if !room.holds(bytes, 0) {
                     break;
                 }
                 fits += 1;
             }
+
+            // A rank that creates fewer than it gave back states what bounded it: its quota's
+            // room, or the device's free memory, which storage outside the quota takes.
+            let count = given_back.count();
+            if (fits as usize) < count {
+                tracing::info!(
+                    gpu = %platform::DeviceUuid(gpu),
+                    region,
+                    given_back = count,
+                    fits,
+                    quota = room.quota,
+                    quota_deficit = room.quota_deficit,
+                    free = room.free,
+                    elsewhere = room.elsewhere,
+                    "the rank's room holds fewer of the segments it gave back"
+                );
+            }
             fitting = Some(fitting.map_or(fits, |fitting| fitting.min(fits)));
         }
         Ok(fitting)
+    }
+
+    /// What the rest of the warm-up's instantiation is projected to add to this process on each
+    /// of its ranks' devices (`Graphs::instantiation_ahead`), from the cost of a kernel node the
+    /// warm-up's probe measured there: what the warm process counts beside what it holds now, so
+    /// that the start gives back the cache segments the graphs need before it instantiates them.
+    /// Zero once every graph is instantiated.
+    ///
+    /// # Errors
+    ///
+    /// A rank whose worker closed.
+    pub(super) fn instantiations_ahead(&self) -> Result<BTreeMap<DeviceId, u64>> {
+        let ahead = self.each("reading the warm-up's instantiation ahead", |_, rank| {
+            let device = rank.device;
+            Box::new(move |runners: &mut [Box<dyn Runner>]| {
+                let bytes = runners
+                    .iter()
+                    .map(|runner| runner.graphs().instantiation_ahead())
+                    .sum::<u64>();
+                Ok((device, bytes))
+            })
+        })?;
+        let mut devices: BTreeMap<DeviceId, u64> = BTreeMap::new();
+        for (device, bytes) in ahead {
+            let total = devices.entry(device).or_default();
+            *total = total.saturating_add(bytes);
+        }
+        Ok(devices)
     }
 
     /// How many of the segments of device region `region` the ranks of the worker groups `groups`
@@ -404,6 +526,7 @@ impl WeightBinding {
         }
         let nvml = Arc::new(Nvml::init()?);
         let devices = self.device_pools();
+        let ahead = self.instantiations_ahead()?;
         let kept = self.each_of(
             Some(groups),
             "measuring the warm process beside the KV planes",
@@ -413,6 +536,7 @@ impl WeightBinding {
                 let client = Arc::clone(&rank.client);
                 let device = rank.device;
                 let (pools, unattributed) = devices.get(&device).cloned().unwrap_or_default();
+                let ahead = ahead.get(&device).copied().unwrap_or(0);
 
                 Box::new(move |_: &mut [Box<dyn Runner>]| {
                     let Some(cache) = cache else {
@@ -422,15 +546,32 @@ impl WeightBinding {
                         return Ok(None);
                     };
 
-                    // The process as its reservation will state it, and by how much the quota's
-                    // reservations would pass its limit with it.
-                    let process = measure(&nvml, device, &pools, unattributed)?;
+                    // The process as its reservation will state it once the warm-up's graphs are
+                    // all instantiated, and by how much the quota's reservations would pass its
+                    // limit with it.
+                    let measured = measure(&nvml, device, &pools, unattributed)?;
+                    let process = measured.saturating_add(ahead);
                     let (quota, _) = client.usage(device)?;
                     let epoch = client.epoch();
                     let excess = division::excess(&quota, epoch, process)?;
 
                     let kept = kept_beside(&table, unit_bytes, epoch, excess);
-                    if kept < table.held {
+                    // Before the graphs are instantiated, what the warm process is made of: what
+                    // the instantiation then takes is stated beside the projection
+                    // (`WeightBinding::instantiate_graphs`), and the warm process after it here
+                    // again, so a projection that misses is found and attributed.
+                    if ahead > 0 {
+                        tracing::info!(
+                            device = device.0,
+                            measured,
+                            projected_graphs = ahead,
+                            process,
+                            excess,
+                            held = table.held,
+                            kept,
+                            "the warm process counts the graphs the warm-up has yet to instantiate"
+                        );
+                    } else if kept < table.held {
                         tracing::info!(
                             device = device.0,
                             process,
@@ -513,10 +654,13 @@ impl WeightBinding {
 
         let nvml = Nvml::init()?;
         let pools = self.device_pools();
+        let ahead = self.instantiations_ahead()?;
         let mut rooms = Vec::new();
         for (device, (client, own)) in devices {
             let (graphs, unattributed) = pools.get(&device).cloned().unwrap_or_default();
-            let process = measure(&nvml, device, &graphs, unattributed)?;
+            // The warm process once the warm-up's graphs are all instantiated.
+            let process = measure(&nvml, device, &graphs, unattributed)?
+                .saturating_add(ahead.get(&device).copied().unwrap_or(0));
             let (quota, _) = client.usage(device)?;
             let excess = division::excess(&quota, client.epoch(), process)?;
             let lacking = room::warm_lacking(excess, own);
@@ -667,6 +811,50 @@ impl WeightBinding {
         tracing::info!("the ranks sleep: their graph storage and KV planes are given back");
         Ok(tables)
     }
+}
+
+/// States again, at the rank's Storage Server, where its part of the units of `cache`'s arena
+/// lies: the runs of the segments the arena holds now, with its pages' layout
+/// (`KvCacheMemory::unit_layout`), under the placement the rank's open made
+/// (`KvCacheMemory::placement`). The server resolves a lent unit through the runs a rank placed,
+/// so they follow every release and creation of segments. A peer's rank, whose units the
+/// scheduler node states, or a rank whose arena is not retained at a Storage Server, places
+/// nothing here.
+///
+/// # Errors
+///
+/// The server's refusal or the connection's failure.
+fn place_units(client: &StorageClient, cache: &Mutex<KvCacheMemory>) -> Result<()> {
+    let (placement, runs, layout) = {
+        let cache = lock(cache);
+        // A peer's rank's units are stated by the scheduler node ([`WeightBinding::place_peers`]).
+        let Some(placement) = cache
+            .placement()
+            .filter(|placement| placement.remote.is_none())
+            .cloned()
+        else {
+            return Ok(());
+        };
+        (
+            placement,
+            unit_runs(cache.plane_runs()),
+            cache.unit_layout(),
+        )
+    };
+    client
+        .place(
+            &placement.region,
+            &placement.memory,
+            placement.part,
+            &runs,
+            layout,
+        )
+        .map_err(|error| {
+            Error::Invariant(format!(
+                "placing the units of region {} again: {error:#}",
+                placement.region
+            ))
+        })
 }
 
 /// Returns how many leading segments of a shared region's segment `table` are still retained by

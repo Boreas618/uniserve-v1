@@ -5,7 +5,7 @@ use layers::nn::{GatedDeltaConfig, NgramConfig, PleConfig, Rotary};
 use layers::ops::{INDEX_KEYS, KEYS, RING_KEYS, RING_POSITIONS, VALUES, WINDOW, axes};
 use serde::Deserialize;
 use evoserve::context::Context;
-use evoserve::prelude::{DType, Error, Result};
+use evoserve::prelude::{DType, Error, Result, Split};
 
 /// A Qwen3.8 Flash Next checkpoint's configuration (`Qwen4ExpConfig`), whose language model's
 /// fields are under `text_config`.
@@ -95,6 +95,10 @@ pub struct TextConfig {
     pub mtp_num_hidden_layers: usize,
     #[serde(default, alias = "dtype")]
     pub torch_dtype: Option<String>,
+    /// The element type the checkpoint keeps its gated delta rules' state matrices in
+    /// (`mamba_ssm_dtype`, `float32` in the released checkpoints); `None` where it states none.
+    #[serde(default, deserialize_with = "layers::nn::state_dtype")]
+    pub mamba_ssm_dtype: Option<DType>,
 }
 
 impl TextConfig {
@@ -149,9 +153,10 @@ impl TextConfig {
             .count()
     }
 
-    /// The gated delta networks' shape and numerics: each value head's matrix stored
-    /// `[value_dim, key_dim]`, as vLLM keeps it.
-    pub fn gated_delta(&self) -> GatedDeltaConfig {
+    /// The gated delta networks' shape and numerics over activations of `activations`: each
+    /// value head's matrix stored `[value_dim, key_dim]`, as vLLM keeps it, in the type the
+    /// checkpoint states (`mamba_ssm_dtype`), else in the activations' type.
+    pub fn gated_delta(&self, activations: DType) -> GatedDeltaConfig {
         GatedDeltaConfig {
             key_heads: self.linear_num_key_heads,
             key_dim: self.linear_key_head_dim,
@@ -161,6 +166,7 @@ impl TextConfig {
             eps: self.rms_norm_eps,
             sigmoid_gate: self.output_gate_type == "sigmoid",
             axes: axes::VALUE_KEY,
+            state: self.mamba_ssm_dtype.unwrap_or(activations),
         }
     }
 
@@ -243,11 +249,12 @@ impl TextConfig {
         .every(INDEX_KEYS, self.indexer_compress_ratio)
     }
 
-    /// The overwritten context of every gated delta layer on a rank of a tensor split of
-    /// `parts`, its convolution windows in `dtype`.
-    pub fn gated_delta_context(&self, parts: usize, dtype: DType) -> Context {
-        self.gated_delta()
-            .context(self.layers_of(LayerType::LinearAttention), parts, dtype)
+    /// The overwritten context of every gated delta layer on a rank of the tensor split
+    /// `tensor`: its convolution windows in the activations' type `dtype`, its state matrices in
+    /// the type [`Self::gated_delta`] states.
+    pub fn gated_delta_context(&self, tensor: Split, dtype: DType) -> Context {
+        self.gated_delta(dtype)
+            .context(self.layers_of(LayerType::LinearAttention), tensor, dtype)
     }
 
     /// The overwritten context of the PLE convolutions: each PLE layer keeps a request's last

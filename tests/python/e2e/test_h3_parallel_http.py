@@ -13,7 +13,7 @@ from typing import Any
 import httpx
 import pytest
 from evoserve_testing import admin, assets, client, media, packages
-from evoserve_testing.deployments import Deployments, this_host, two_hosts
+from evoserve_testing.deployments import Deployments, two_hosts
 from evoserve_testing.packages import merged
 from evoserve_testing.remote import RemoteHost
 from evoserve_testing.servers import Server
@@ -260,7 +260,6 @@ def _options(
         # deployment the default share is sized for.
         "mem_fraction_static": 0.92,
         "dtype": "bfloat16",
-        "quantization": {"mode": "balanced"},
     }
 
 
@@ -489,7 +488,7 @@ def test_replicas_on_two_hosts_serve_complete_media(
         packages.read(
             repository / "configs" / "minimax_h3" / "fasth3-ulysses4x2-two-host"
         ),
-        [this_host(), peer_host.name],
+        [peer_host.here, peer_host.name],
     )
 
     with (

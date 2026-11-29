@@ -168,11 +168,11 @@ LOCAL SumDef(f, g, T) ==
 LOCAL SumFn(S, f) ==
     CHOOSE sum : sum = [T \in SUBSET S |-> SumDef(f, sum, T)]
 
-LOCAL LEMMA SumFnMatches ==
+LEMMA SumFnMatches ==
   \A S, f : SumOf(S, f) = SumFn(S, f)[S]
   BY DEF SumOf, SumFn, SumDef
 
-LOCAL LEMMA SumFnEq ==
+LEMMA SumFnEq ==
   ASSUME NEW S, IsFiniteSet(S), NEW f
   PROVE  SumFn(S, f) = [T \in SUBSET S |-> SumDef(f, SumFn(S, f), T)]
   <1> DEFINE Def(g, T) == SumDef(f, g, T)
@@ -206,7 +206,7 @@ LOCAL LEMMA SumFnEq ==
   <1> QED
     BY <1>4 DEF WFInductiveDefines, Def, dom
 
-LOCAL LEMMA SumFnRestrict ==
+LEMMA SumFnRestrict ==
   ASSUME NEW S, IsFiniteSet(S), NEW T \in SUBSET S, NEW f
   PROVE  SumFn(T, f)[T] = SumFn(S, f)[T]
   <1> DEFINE Def(g, U) == SumDef(f, g, U)

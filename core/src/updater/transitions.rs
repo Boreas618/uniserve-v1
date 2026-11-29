@@ -2466,7 +2466,6 @@ impl Phases {
             }
             _ => None,
         };
-        let swaps = program.is_some();
         let form = match spec.form {
             UpdateForm::Generation | UpdateForm::Program { .. } | UpdateForm::Recovery { .. } => ActiveForm::Generation,
             UpdateForm::Epoch(plan) => {
@@ -2579,9 +2578,9 @@ impl Phases {
             stage: Stage::Preparing,
         });
 
-        if is_gen && swaps {
-            self.start_program();
-        } else if is_gen {
+        // A generation update and a program update alike first have every node holding an engine
+        // of theirs hold the deployment package's source.
+        if is_gen {
             self.prepare_generation(now_ns);
         } else {
             self.prepare_epoch(now_ns);
@@ -2591,6 +2590,12 @@ impl Phases {
         }
     }
 
+    /// Starts a generation or program update: with the deployment package's source, it is copied
+    /// to every host of the update's engines first, one copy at a time (the continuation
+    /// `CopySources`), and the update goes on once the last copy ended ([`Self::sources_copied`]).
+    /// An engine on another host than the leader's builds or installs a module of the source's
+    /// digest from its node's copy alone, so neither a preparation nor a program is asked of an
+    /// engine before its node holds that copy.
     fn prepare_generation(&mut self, now_ns: u64)
         requires
             old(self).wf(),
@@ -2605,9 +2610,13 @@ impl Phases {
             final(self).records == old(self).records,
             final(self).ended == old(self).ended,
             final(self).trial_observing == old(self).trial_observing,
+            match &final(self).continuation {
+                None | Some(Continuation::CopySources { .. }) | Some(Continuation::Programs { .. }) => true,
+                _ => false,
+            },
     {
         let copy_hosts = match &self.active {
-            Some(u) if u.has_package_source => Self::node_hosts(u.nodes.as_slice()),
+            Some(u) if u.has_package_source => Self::source_hosts(u),
             _ => Vec::new(),
         };
         if !copy_hosts.is_empty() {
@@ -2622,7 +2631,58 @@ impl Phases {
             self.emit(Output::CopySource(CopySource { ticket, host: first }));
             return;
         }
-        self.send_prepare_commands();
+        self.sources_copied();
+    }
+
+    /// The hosts of `u`'s engines, each once and in order: its nodes' and, for a program update,
+    /// its parked standbys', which install the target's program once the update committed.
+    fn source_hosts(u: &ActiveUpdate) -> Vec<String> {
+        let mut hosts = Self::node_hosts(u.nodes.as_slice());
+        if let Some(swap) = &u.program {
+            let mut i: usize = 0;
+            while i < swap.standbys.len()
+                invariant
+                    0 <= i <= swap.standbys@.len(),
+                decreases swap.standbys@.len() - i,
+            {
+                str_set_insert_sorted(&mut hosts, clone_string(&swap.standbys[i].0));
+                i = i + 1;
+            }
+        }
+        hosts
+    }
+
+    /// Every host of the update's engines holds the deployment package's source (or the update
+    /// has none to copy): a program update has its first replica's engine build the target's
+    /// modules, a generation update has every engine prepare.
+    fn sources_copied(&mut self)
+        requires
+            old(self).wf(),
+            old(self).continuation.is_none(),
+            old(self).active.is_some(),
+            old(self).active.unwrap().stage == Stage::Preparing,
+            !old(self).active.unwrap().back,
+            match &old(self).active.unwrap().form { ActiveForm::Generation => true, _ => false },
+        ensures
+            final(self).wf(),
+            final(self).active == old(self).active,
+            final(self).records == old(self).records,
+            final(self).ended == old(self).ended,
+            final(self).trial_observing == old(self).trial_observing,
+            match &final(self).continuation {
+                None | Some(Continuation::Programs { .. }) => true,
+                _ => false,
+            },
+    {
+        let swaps = match &self.active {
+            Some(u) => u.program.is_some(),
+            None => false,
+        };
+        if swaps {
+            self.start_program();
+        } else {
+            self.send_prepare_commands();
+        }
     }
 
     fn send_prepare_commands(&mut self)
@@ -2862,6 +2922,7 @@ impl Phases {
                     && final(self).spec_view().active.unwrap().stage == Stage::Preparing
                     && !final(self).spec_view().active.unwrap().back
                     && (final(self).spec_view().continuation == SpecContinuation::CopySources
+                        || final(self).spec_view().continuation == SpecContinuation::Programs
                         || final(self).spec_view().continuation == SpecContinuation::None)
                     && final(self).spec_view().ended == old(self).spec_view().ended)
                 ||| (final(self).active.is_none()
@@ -2896,7 +2957,7 @@ impl Phases {
             });
             self.emit(Output::CopySource(CopySource { ticket, host: next_host }));
         } else {
-            self.send_prepare_commands();
+            self.sources_copied();
         }
         proof { self.lemma_wf_implies_spec_inv(); }
     }
@@ -3308,10 +3369,6 @@ impl Phases {
                     }));
                 }
             }
-            Input::StopEngine { group, launch } => {
-                let ticket = self.issue();
-                self.emit(Output::Stop(Stop { ticket, group, launch }));
-            }
             Input::Steer {
                 keeps,
                 recompute,
@@ -3351,8 +3408,8 @@ impl Phases {
             self.forget(ticket);
         }
         if self.recovering() {
-            // A recovery takes the ends of its own starts and publications; the retention in
-            // flight takes its own; any other end is of an effect of an update that ended, and
+            // A recovery takes the ends of its own starts, rooms and publications; the retention
+            // in flight takes its own; any other end is of an effect of an update that ended, and
             // nothing of the recovery depends on it.
             proof { self.lemma_wf_implies_spec_inv(); }
             match effect {
@@ -3369,6 +3426,18 @@ impl Phases {
                 }
                 Effect::Stop { launch } if self.retains(ticket) => {
                     self.retention_stopped(ticket, launch, outcome);
+                }
+                Effect::Room {
+                    update,
+                    host,
+                    launch,
+                    id,
+                } => {
+                    let made = match outcome {
+                        Outcome::Done => Ok(()),
+                        other => Err(outcome_reason(other)),
+                    };
+                    self.recovery_room_made(update, host, launch, id, made);
                 }
                 _ => {}
             }
@@ -3895,7 +3964,9 @@ impl Phases {
             old(self).spec_recovering() ==> final(self).spec_view() == old(self).spec_view(),
     {
         // With no update, or a recovery, in flight, no event moves anything: an engine asking for
-        // room is refused it. A recovery's engines are its replicas' own, which supervise them.
+        // room is refused it, but for one a recovery starts, whose room is asked of the leader
+        // ([`Self::recovery_room_wanted`]). A recovery's engines are its replicas' own, which
+        // supervise them.
         if self.active.is_none() || self.recovering() {
             let mut i: usize = 0;
             while i < events.len()
@@ -3908,17 +3979,10 @@ impl Phases {
                 if let EngineEvent::Report {
                     host,
                     launch,
-                    report: EngineReport::RoomWanted { id, .. },
+                    report: EngineReport::RoomWanted { id, devices },
                 } = &events[i]
                 {
-                    self.emit(Output::Command(Command {
-                        host: clone_string(host),
-                        launch: *launch,
-                        command: EngineCommand::Room {
-                            id: *id,
-                            refused: "no epoch update prepares this engine".to_owned(),
-                        },
-                    }));
+                    self.recovery_room_wanted(host, *launch, *id, devices);
                 }
                 i = i + 1;
             }
@@ -4927,6 +4991,91 @@ impl Phases {
         proof { self.lemma_wf_implies_spec_inv(); }
     }
 
+    /// Engine `launch` on `host` asks with ask `id` for room in the quotas of `devices`, while no
+    /// update other than a recovery is in flight. A recovery still starting its replicas asks
+    /// the leader for the room ([`Output::AskRoom`]): its engines start beside no serving epoch,
+    /// so the room is the leader's to make from the storage of the closed epochs it retained
+    /// (`Updater.tla` `RecoveryRoom`). Every other ask is refused.
+    fn recovery_room_wanted(&mut self, host: &String, launch: u64, id: u64, devices: &Vec<([u8; 16], u64)>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).spec_view() == old(self).spec_view(),
+    {
+        let starting = match &self.active {
+            Some(u) => match &u.form {
+                ActiveForm::Recovery(_) if stage_eq(u.stage, Stage::Preparing) => Some(u.number),
+                _ => None,
+            },
+            None => None,
+        };
+        match starting {
+            Some(update) => {
+                let mut asked: Vec<([u8; 16], u64)> = Vec::new();
+                let mut i: usize = 0;
+                while i < devices.len()
+                    invariant
+                        0 <= i <= devices@.len(),
+                    decreases devices@.len() - i,
+                {
+                    asked.push(devices[i]);
+                    i = i + 1;
+                }
+                let ticket = self.issue();
+                self.emit(Output::AskRoom(Room {
+                    ticket,
+                    update,
+                    host: clone_string(host),
+                    launch,
+                    id,
+                    devices: asked,
+                }));
+            }
+            None => {
+                self.emit(Output::Command(Command {
+                    host: clone_string(host),
+                    launch,
+                    command: EngineCommand::Room {
+                        id,
+                        refused: "no update starts or prepares this engine".to_owned(),
+                    },
+                }));
+            }
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
+    /// The room a recovery asked for engine `launch` on `host` with ask `id` was made, or not
+    /// (`made`): the engine is answered while the recovery still starts its replicas. A room not
+    /// made fails that engine's start alone, which its replica's restart reports
+    /// (`Updater.tla` `RoomMade`).
+    fn recovery_room_made(&mut self, update: u64, host: String, launch: u64, id: u64, made: Result<(), String>)
+        requires
+            old(self).wf(),
+            old(self).spec_recovering(),
+        ensures
+            final(self).wf(),
+            final(self).spec_view() == old(self).spec_view(),
+    {
+        let starting = match &self.active {
+            Some(u) => u.number == update && stage_eq(u.stage, Stage::Preparing),
+            None => false,
+        };
+        if starting {
+            let refused = match made {
+                Ok(()) => String::new(),
+                Err(reason) => reason,
+            };
+            self.emit(Output::Command(Command {
+                host,
+                launch,
+                command: EngineCommand::Room { id, refused },
+            }));
+        }
+        proof { self.lemma_wf_implies_spec_inv(); }
+    }
+
     /// A target engine of an epoch update whose plan relaunches lost targets
     /// ([`EpochPlan::relaunch`]), lost once the switch began (`Updater.tla` `RelaunchTarget`): it
     /// is started again at the target epoch in its place, a [`Relaunch`] whose end is an input,
@@ -5799,6 +5948,10 @@ impl Phases {
             final(self).records == old(self).records,
             final(self).ended == old(self).ended,
             final(self).trial_observing == old(self).trial_observing,
+            match &final(self).continuation {
+                None | Some(Continuation::Programs { .. }) => true,
+                _ => false,
+            },
     {
         let first = match &self.active {
             Some(u) => match &u.program {
@@ -6286,7 +6439,7 @@ impl Phases {
             if ok {
                 self.program_built(index, rest, now_ns);
             } else if declined && rest.len() == 0 {
-                self.program_declined(now_ns);
+                self.program_declined();
             } else {
                 self.program_unbuilt(launch, reason, rest, now_ns);
             }
@@ -6369,8 +6522,9 @@ impl Phases {
     }
 
     /// The first replica found the modules computing otherwise on the devices: the update goes
-    /// on as a generation's.
-    fn program_declined(&mut self, now_ns: u64)
+    /// on as a generation's, every engine preparing. The source was copied to every host of the
+    /// update's engines before the first replica was asked to build, so none is copied again.
+    fn program_declined(&mut self)
         requires
             old(self).wf(),
             old(self).active.is_some(),
@@ -6386,7 +6540,7 @@ impl Phases {
             u.program = None;
             self.active = Some(u);
         }
-        self.prepare_generation(now_ns);
+        self.send_prepare_commands();
         proof { self.lemma_wf_implies_spec_inv(); }
     }
 
@@ -7450,7 +7604,7 @@ impl Phases {
             spec_updater_switch(old(self).spec_view(), final(self).spec_view()),
             spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
     {
-        let mut drain_cmds: Vec<(String, u64, u64, u64, bool, bool)> = Vec::new();
+        let mut drain_cmds: Vec<(String, u64, u64, u64, bool, bool, bool)> = Vec::new();
         let mut done = false;
         if let Some(mut u) = self.active.take() {
             match u.form {
@@ -7469,12 +7623,16 @@ impl Phases {
                             if !idx_set_contains(&t.drained, index) {
                                 let node = &u.nodes[index];
                                 let shrink = drains_across(node, t.targets.as_slice(), t.plan.target_layouts.as_slice());
+                                // A target that holds its pages in other regions imports a
+                                // migrated request's lent pages, unless it recomputes them.
+                                let lend = shrink && !t.plan.recompute;
                                 drain_cmds.push((
                                     clone_string(&node.host),
                                     node.launch,
                                     node.epoch,
                                     t.plan.drain_ms,
                                     shrink,
+                                    lend,
                                     t.plan.complete,
                                 ));
                             }
@@ -7514,7 +7672,7 @@ impl Phases {
                 self.ended@ == old(self).ended@,
             decreases drain_cmds@.len() - di,
         {
-            let (ref host, launch, epoch, deadline_ms, shrink, complete) = drain_cmds[di];
+            let (ref host, launch, epoch, deadline_ms, shrink, lend, complete) = drain_cmds[di];
             self.emit(Output::Command(Command {
                 host: clone_string(host),
                 launch,
@@ -7522,6 +7680,7 @@ impl Phases {
                     epoch,
                     deadline_ms,
                     shrink,
+                    lend,
                     complete,
                 },
             }));
@@ -7765,7 +7924,7 @@ impl Phases {
             final(self).wf(),
             Self::trial_moved(old(self), final(self)),
     {
-        let mut drain_cmds: Vec<(String, u64, u64, u64, bool, bool)> = Vec::new();
+        let mut drain_cmds: Vec<(String, u64, u64, u64, bool, bool, bool)> = Vec::new();
         let mut stop_previous: Vec<(String, u64)> = Vec::new();
         let mut commit = false;
         if let Some(mut u) = self.active.take() {
@@ -7781,12 +7940,16 @@ impl Phases {
                         if !idx_set_contains(&t.drained, index) {
                             let node = &u.nodes[index];
                             let shrink = drains_across(node, t.targets.as_slice(), t.plan.target_layouts.as_slice());
+                            // A target that holds its pages in other regions imports a migrated
+                            // request's lent pages, unless it recomputes them.
+                            let lend = shrink && !t.plan.recompute;
                             drain_cmds.push((
                                 clone_string(&node.host),
                                 node.launch,
                                 node.epoch,
                                 t.plan.drain_ms,
                                 shrink,
+                                lend,
                                 t.plan.complete,
                             ));
                         }
@@ -7833,7 +7996,7 @@ impl Phases {
                 self.ended@ == old(self).ended@,
             decreases drain_cmds@.len() - di,
         {
-            let (ref host, launch, epoch, deadline_ms, shrink, complete) = drain_cmds[di];
+            let (ref host, launch, epoch, deadline_ms, shrink, lend, complete) = drain_cmds[di];
             self.emit(Output::Command(Command {
                 host: clone_string(host),
                 launch,
@@ -7841,6 +8004,7 @@ impl Phases {
                     epoch,
                     deadline_ms,
                     shrink,
+                    lend,
                     complete,
                 },
             }));
@@ -8234,7 +8398,7 @@ impl Phases {
             return;
         }
 
-        let mut drain_targets: Vec<(String, u64, u64, u64, bool, bool)> = Vec::new();
+        let mut drain_targets: Vec<(String, u64, u64, u64, bool, bool, bool)> = Vec::new();
         let mut all_left = false;
         if let Some(mut u) = self.active.take() {
             if let ActiveForm::Epoch(mut t) = u.form {
@@ -8249,12 +8413,16 @@ impl Phases {
                         if !idx_set_contains(&t.target_left, index) {
                             let target = &t.targets[index];
                             let shrink = grows_across(target, t.targets.as_slice(), u.nodes.as_slice());
+                            // The previous epoch, holding its pages in other regions, imports a
+                            // migrated request's lent pages, unless it recomputes them.
+                            let lend = shrink && !t.plan.recompute;
                             drain_targets.push((
                                 clone_string(&target.host),
                                 target.launch,
                                 t.plan.epoch,
                                 t.plan.drain_ms,
                                 shrink,
+                                lend,
                                 t.plan.complete,
                             ));
                         }
@@ -8284,7 +8452,7 @@ impl Phases {
                 self.ended@ == old(self).ended@,
             decreases drain_targets@.len() - dti,
         {
-            let (ref host, launch, epoch, deadline_ms, shrink, complete) = drain_targets[dti];
+            let (ref host, launch, epoch, deadline_ms, shrink, lend, complete) = drain_targets[dti];
             self.emit(Output::Command(Command {
                 host: clone_string(host),
                 launch,
@@ -8292,6 +8460,7 @@ impl Phases {
                     epoch,
                     deadline_ms,
                     shrink,
+                    lend,
                     complete,
                 },
             }));
@@ -8415,7 +8584,7 @@ pub open spec fn spec_updater_step_unless_recovering(pre: SpecUpdater, post: Spe
         Input::ThresholdFailed { update, .. } => spec_updater_threshold(pre, post, update),
         Input::Tick { .. } => spec_updater_tick(pre, post),
         Input::Steer { .. } => spec_updater_steer(pre, post),
-        Input::PromoteStandby { .. } | Input::StopEngine { .. } | Input::Retain { .. } => post == pre,
+        Input::PromoteStandby { .. } | Input::Retain { .. } => post == pre,
     }
 }
 
@@ -8682,7 +8851,7 @@ pub proof fn lemma_take_refines_spec_next(
         Input::Steer { .. } => {
             assert(spec_steer(s, post_s));
         }
-        Input::PromoteStandby { .. } | Input::StopEngine { .. } | Input::Retain { .. } => {
+        Input::PromoteStandby { .. } | Input::Retain { .. } => {
             assert(post_s == s);
         }
     }

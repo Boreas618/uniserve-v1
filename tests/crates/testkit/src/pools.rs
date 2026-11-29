@@ -79,7 +79,6 @@ pub fn launch(name: &str, schedulers: usize) -> EngineArgs {
             lora_path: None,
             max_model_len: MAX_MODEL_LEN,
             dtype: ModelDtype::BFloat16,
-            quantization: Default::default(),
             // A text model's: it understands, and computes the candidates of every sampled
             // token's log-probability that `max_logprobs` names.
             generation_limits: proto::request::GenerationLimits {
@@ -121,6 +120,7 @@ pub fn launch(name: &str, schedulers: usize) -> EngineArgs {
         worker: Default::default(),
         speculative: Default::default(),
         video: Default::default(),
+        processor_options: Default::default(),
         profiling: Default::default(),
         kv_events: Default::default(),
         package: None,
@@ -139,12 +139,27 @@ pub fn launch(name: &str, schedulers: usize) -> EngineArgs {
     args
 }
 
-/// The cache a fake engine's ranks hold: one dense attention group of [`BLOCK_TOKENS`]-token
-/// blocks over one layer of one head. Its unit sizes are an accounting figure: no rank holds the
-/// memory.
+/// The arena a fake engine's ranks hold: one appended context of keys and values in
+/// [`BLOCK_TOKENS`]-token blocks over one layer of one head of 64 BF16 elements. Its sizes are an
+/// accounting figure: no rank holds the memory.
 pub fn cache() -> CacheLayout {
-    CacheLayout::dense(BLOCK_TOKENS, 1, 1, 64, PrefixCacheDtype::BFloat16)
+    use engine::memory::context::{ContextLayout, StateField};
+
+    let bf16 = ops::abi::from_wire(PrefixCacheDtype::BFloat16.dtype());
+    let field = |name: &str| StateField {
+        name: name.to_owned(),
+        dtype: bf16,
+        dims: vec![1, 64],
+    };
+    let keys =
+        ContextLayout::appended_planes("kv", (0, 0), 1, vec![field("keys"), field("values")]);
+    #[expect(clippy::expect_used, reason = "a fixture's one context lays out")]
+    CacheLayout::new(&[keys], BLOCK_TOKENS, bf16).expect("the fixture's arena")
 }
+
+/// The bytes of one unit of a fake engine's arena: an accounting figure, the largest alignment a
+/// page is read at.
+pub const ARENA_UNIT: u64 = engine::memory::pool::layout::MAX_ALIGN;
 
 /// What the kernels of a fake engine compute with, which its schedulers bind their keys to
 /// (`engine::batch::Numerics`): a fake computes no forward, so every fake's are these.
@@ -205,7 +220,7 @@ pub fn capacity(launch: &EngineArgs, cache: &CacheLayout) -> Capacity {
         slots,
         kv_cache: Some(config.kv_cache.clone()),
         cache_groups: cache.cache_groups(),
-        seeds: vec![seed; cache.group_count()],
+        seeds: vec![seed; cache.classes.len()],
         buckets: prefills.chain(decodes).collect(),
         max_model_len: config.model.max_model_len,
         bos_token_id: config.model.bos,

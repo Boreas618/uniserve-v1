@@ -15,8 +15,10 @@
 //! | `requests` | `request_queue_time_seconds` | histogram | Its admission since it arrived |
 //! | `requests` | `request_inference_time_seconds` | histogram | Its end since its admission |
 //! | `requests` | `request_prompt_tokens`, `request_generation_tokens` | histogram | Its prompt's and its generated tokens |
-//! | `requests` | `prompt_tokens_total`, `generation_tokens_total` | counter | The same, summed |
 //! | `requests` | `request_success_total` | counter | One per request that ended |
+//!
+//! vLLM's token counters, `prompt_tokens_total` and `generation_tokens_total`, advance with every
+//! engine step, not at a request's end: the base's schedulers count them as they commit tokens.
 //!
 //! A deployment's package registered at `latency` or `requests` covers the built-in one, as at
 //! every key.
@@ -68,8 +70,6 @@ impl Probe for Requests {
         histogram!("request_inference_time_seconds").record(ended - admitted);
         histogram!("request_prompt_tokens").record(request.prompt() as usize);
         histogram!("request_generation_tokens").record(request.generated() as usize);
-        counter!("prompt_tokens_total").increment(u64::from(request.prompt()));
-        counter!("generation_tokens_total").increment(u64::from(request.generated()));
         counter!("request_success_total").increment(1);
     }
 }

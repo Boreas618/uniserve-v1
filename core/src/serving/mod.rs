@@ -17,6 +17,13 @@
 //!   record, which reaches the cached prefix with no step. The backend's execution cache takes
 //!   the request's immutable parameters ([`Admit`]), and the model is asked what the request
 //!   computes next ([`Next`]).
+//! - **A continuation** ([`Arrival::continues`]): a request that continues a record another
+//!   engine computed (a migrated request) may find its blocks in the pool though its group's
+//!   catalogue never learned them: it waits, holding no position, while the pool lists the
+//!   shared blocks it holds in the group and the blocks its host tier holds ([`List`]);
+//!   `Contexts` learns each ([`List::listed`]), and the request is admitted then, mapping the
+//!   deepest prefix they reach, a tail its predecessor kept included, or first waits for the
+//!   tier's blocks that let it start deeper ([`Load`]).
 //! - **Inputs** ([`Arrival::inputs`]): an input of the prompt (an image) takes rows of the
 //!   record, one position each ([`Placeholder`]); the record's tokens there are the placeholder
 //!   its text stands at them. The keys of the blocks holding its rows cover its digest and the
@@ -35,8 +42,9 @@
 //!   one reserves each work's positions in `Contexts`, and each reservation is asked of the
 //!   buffer pool ([`Grow`]). Nothing launches yet.
 //! - **Placement**: the pool answers each [`Grow`] with [`Grow::placed`] or [`Grow::short`]. A
-//!   short reservation's step is dropped and its positions released ([`Release`]); the request
-//!   stays ready, with the positions the model stated. Once every remaining reservation is
+//!   short reservation's step is dropped; the pool gave up the blocks only it reserved, and the
+//!   positions the pool still holds past the steps that stay are released ([`Release`]); the
+//!   request stays ready, with the positions the model stated. Once every remaining reservation is
 //!   placed, the scheduler launches the answer, `Requests` records each work's step in flight,
 //!   and each group's batch leaves as a [`Launch`]: a `Launch` exists only after the core
 //!   accepted its step and the pool placed every position it writes.
@@ -62,10 +70,14 @@
 //!   backend resumes the preempted requests, which recompute their records under the new
 //!   declaration.
 //! - **Drain** ([`Input::Drain`]): the scheduler admits nothing more; preempted requests leave at
-//!   once and running ones by themselves or at the drain's deadline, as [`End::Evicted`];
-//!   [`Serving::drained`] tells when none is held. [`Input::Uncordon`] admits again. Giving the
-//!   arenas' memory back as requests leave (the pool's `Resize`) is the backend's, over the
-//!   [`Release`]s and [`Forget`]s it performs.
+//!   once and running ones by themselves or at the drain's deadline, as [`End::Evicted`]. A
+//!   drain that lends (the replica that serves next holds its pages in other regions) evicts
+//!   only the preempted requests at the deadline: a running one is asked nothing more, its steps
+//!   in flight land, and once it is idle it lends its committed positions ([`Lend::drains`]),
+//!   keeping no tail, and ends [`End::Handed`] once the copy is taken. [`Serving::drained`]
+//!   tells when none is held, a request whose lend is open included. [`Input::Uncordon`] admits
+//!   again. Giving the arenas' memory back as requests leave (the pool's `Resize`) is the
+//!   backend's, over the [`Release`]s and [`Forget`]s it performs.
 //! - **A change of group** ([`Input::MoveGroup`]): a running or preempted request with no step
 //!   in flight, no reservation and no row on the device moves to another group, keeping every
 //!   position it holds: the pool copies its private cells and the shared blocks it holds that the
@@ -143,14 +155,14 @@ use vstd::prelude::*;
 use crate::collections::{DenseMap, FifoQueue};
 pub use crate::contexts::Placeholder;
 use crate::contexts::{
-    BlockKey, ContextDecl, Contexts, Input as CtxInput, Output as CtxOutput, RequestState,
+    BlockKey, ContextDecl, Contexts, Input as CtxInput, KeyForm, Output as CtxOutput, RequestState,
 };
 use crate::fault::{Fault, GroupId, RequestId};
 use crate::key::Key;
 use crate::machine::Machine;
 use crate::requests::{Input as ReqInput, Output as ReqOutput, RecordState, Requests, Stop, Token};
 use crate::scheduler::{
-    Batch, Budget, Input as SchedInput, Launch as SchedLaunch, Output as SchedOutput, Scheduler,
+    Batch, Budget, Input as SchedInput, Launch as SchedLaunch, Output as SchedOutput, Scheduler, Work,
 };
 
 verus! {
@@ -180,6 +192,21 @@ pub struct Arrival {
     /// salt, or empty for none. Every key the request's blocks are published and looked up under
     /// covers it, so requests of different salts never share a cached block.
     pub salt: Vec<u8>,
+    /// The request skips reading the prefix cache (vLLM's `Request.skip_reading_prefix_cache`:
+    /// its cache policy reads nothing, or it scores its prompt): every admission of it maps no
+    /// cached block and no host-tier block, and starts at position 0; it still publishes what it
+    /// commits.
+    pub skip_reading_prefix_cache: bool,
+    /// The request writes nothing to the prefix cache (its cache policy writes nothing): its
+    /// commits publish no block and take no snapshot, and the blocks they fill stay its own; it
+    /// still maps what the cache holds unless it also skips reading it.
+    pub no_write: bool,
+    /// The request continues a record another engine computed: its prompt holds the tokens a
+    /// migrated request generated there (a drain, the loss of its engine). The blocks that
+    /// engine published in the pool are ones the group's catalogue may not know, so the pool is
+    /// asked for the blocks it holds in the group ([`List`]) and the request is admitted once
+    /// they are known ([`List::listed`]), at the deepest prefix they reach.
+    pub continues: bool,
     /// P/D disaggregation: another host (a prefill host) computed the prompt's positions
     /// `[0, through)` (`through` at most the prompt's length) and lends them ([`Lend`]). The
     /// request imports the positions past the prefix it maps as one step that host computed
@@ -372,10 +399,43 @@ pub enum Input {
     /// Drain the scheduler: from now on it admits nothing ([`End::Refused`]), every preempted
     /// request leaves at once ([`End::Evicted`]), and the running ones run to their end or, once
     /// the time reaches `deadline` ([`Input::Tick`]), leave ([`End::Evicted`]), whatever steps
-    /// they have in flight.
-    Drain { deadline: Option<u64> },
-    /// The scheduler admits requests again; a deadline of a drain no longer applies.
+    /// they have in flight. With `lend`, a request still running at the deadline leaves through
+    /// a lend of its committed positions instead ([`Lend::drains`]): it is asked nothing more,
+    /// its steps in flight land, and it lends once it is idle, ending [`End::Handed`] once the
+    /// copy is taken and [`End::Evicted`] when it is refused; a preempted one is evicted.
+    Drain { deadline: Option<u64>, lend: bool },
+    /// The scheduler admits requests again; a deadline of a drain no longer applies, and a
+    /// request a drain held for its lend that has not lent yet runs on.
     Uncordon,
+    /// The open answer is withdrawn whole: every reservation it holds, placed or not, is
+    /// withdrawn and nothing of it launches; each of its requests is asked again. A placed
+    /// reservation's positions are released at once. Of one the pool has not answered, the
+    /// positions only it reserved are released once the pool answers its [`Grow`] placed, and
+    /// forgotten if it answers short; until then its request takes no step and is not resumed.
+    /// The rows set aside from an answer ([`Input::Defer`]) are withdrawn the same way. With no
+    /// open answer and no row aside it is refused. A scheduler whose pause must leave no answer
+    /// open (a change of declarations at the pause's boundary) gives it.
+    Withdraw,
+    /// What the model answered stands no more: the deployment's batch functions or the positions
+    /// a step of each may carry changed at a step boundary (a kernel generation's graphs). The
+    /// open answer, if any, is withdrawn whole as by [`Input::Withdraw`], and every running
+    /// request with no question open, no reservation and no copy between hosts is asked again,
+    /// the scheduler holding no positions for it until the model answers. A question still open
+    /// keeps waiting for its answer, which the model gives over what it serves then. A request
+    /// whose withdrawn reservation awaits the pool's answer is asked again once it arrives. A scheduler
+    /// gives it at the boundary that changes its graphs, so that no answer given before launches
+    /// after it.
+    Invalidate,
+    /// The open answer launches without the row of `request`, whose reservation the pool has not
+    /// placed yet: the row is set aside with its `Grow` outstanding and its reserved positions
+    /// kept, so the placed rows of the answer launch without waiting for it. Once the pool placed
+    /// it, the rows set aside form the open answer at the start of the next decision, before the
+    /// schedule is asked ([`Serving::decide`]); a row the pool answered short is dropped and its
+    /// request asked again, as for any reservation. Refused unless the answer holds an unplaced
+    /// reservation of `request` and at least one other row: a row is set aside once, and stays
+    /// aside until the pool answers it. A scheduler gives it when a placement is withheld longer
+    /// than the step it would delay.
+    Defer { request: RequestId },
     /// A request with no step in flight, no reservation and no row on the device moves to
     /// `group`: its later steps run there.
     MoveGroup { request: RequestId, group: GroupId },
@@ -408,6 +468,7 @@ pub enum Input {
     Lend { request: RequestId },
     Lent(Lent),
     Imported(Imported),
+    Listed(Listed),
 }
 
 /// The execution-cache entry of a request: inserted by consuming it.
@@ -445,17 +506,22 @@ pub struct Launch {
     rows: Vec<LaunchRow>,
 }
 
-/// Blocks a committed step filled, to be published under their keys (read-only shared blocks).
+/// Blocks a committed step filled, to be published under their keys (read-only shared blocks);
+/// or the tails a request that leaves while it runs keeps, each holding its first `tokens`
+/// positions.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Publish {
     request: RequestId,
     slot: usize,
     group: GroupId,
     blocks: Vec<(usize, usize, BlockKey)>,
+    tokens: Option<usize>,
 }
 
 /// Shared blocks a request's table maps: `(context, index, digest)`, and the overwritten contexts
-/// whose live value is copied from the snapshot at the request's committed prefix.
+/// whose live value is copied from the snapshot at the request's committed prefix. An admission
+/// that continues from tails also names, per context, the private block it fills with a copy of
+/// the tail under a digest (`cloned`): the request's positions there up to its prefix.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Map {
     request: RequestId,
@@ -464,6 +530,7 @@ pub struct Map {
     prefix: usize,
     blocks: Vec<(usize, usize, Key)>,
     live: Vec<usize>,
+    cloned: Vec<(usize, usize, Key)>,
 }
 
 /// A request changes groups: the pool copies every private cell of the request's table from
@@ -491,13 +558,40 @@ pub struct Release {
 /// A request waits for blocks of the host tier: the pool loads each block under `digests` into
 /// `group` (blocks the request's own keys name, through the deepest position every context
 /// reaches with them), then answers [`Load::loaded`]; the request is admitted then, mapping the
-/// blocks loaded. Until then it holds no position and its client is told nothing.
+/// blocks loaded. Until then it holds no position and its client is told nothing. `blocks` names
+/// the cell of the request's table each digest is mapped to once loaded (`(context, index,
+/// digest)`, in the order of `digests`).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Load {
     request: RequestId,
     slot: usize,
     group: GroupId,
     digests: Vec<Key>,
+    blocks: Vec<(usize, usize, Key)>,
+}
+
+/// A request waits for the group's catalogue to learn the shared blocks the pool holds there
+/// ([`Arrival::continues`]): the pool lists them, and [`List::listed`] states each with its
+/// identity, context and key form, and each block its host tier holds that it can load into the
+/// group, with its context and key form; the request is admitted then, or first waits for the
+/// tier's blocks that let it start deeper ([`Load`]). Until then it holds no position and its
+/// client is told nothing.
+#[derive(Debug, PartialEq, Eq)]
+pub struct List {
+    request: RequestId,
+    slot: usize,
+    group: GroupId,
+}
+
+/// The shared blocks the pool holds in a group, as a [`List`] asked: `(identity, digest,
+/// context, form)` each; and the blocks its host tier holds that it can load into the group,
+/// `(digest, context, form)` each. Only [`List::listed`] constructs one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Listed {
+    request: RequestId,
+    group: GroupId,
+    blocks: Vec<(usize, Key, usize, KeyForm)>,
+    tiered: Vec<(Key, usize, KeyForm)>,
 }
 
 /// Load the host tier's blocks under `digests` into `group`, with no request waiting for them.
@@ -541,13 +635,15 @@ pub struct Forget {
 /// P/D disaggregation, the lender's side: the pool copies the request's committed positions
 /// `[0, through)` of every context of its slot in `group` (the cells its table holds there, and
 /// each overwritten context's live value) to the host that continues it. No step of the request
-/// runs and none of its cells is released until [`Lend::taken`] or [`Lend::refused`].
+/// runs and none of its cells is released until [`Lend::taken`] or [`Lend::refused`]. A drain
+/// that lends emits one for each request it held at its deadline ([`Lend::drains`]).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Lend {
     request: RequestId,
     slot: usize,
     group: GroupId,
     through: usize,
+    drain: bool,
 }
 
 /// P/D disaggregation, the borrower's side: the pool places every page of the request's
@@ -581,6 +677,7 @@ pub enum Output {
     Emit(Emit),
     Forget(Forget),
     Load(Load),
+    List(List),
     Prefetch(Prefetch),
     Store(Store),
     Lend(Lend),
@@ -697,6 +794,12 @@ impl Publish {
         &self.blocks
     }
 
+    /// The positions each block holds when it is a tail (fewer than a block); `None` for the full
+    /// blocks and snapshots a committed step fills.
+    pub fn tokens(&self) -> Option<usize> {
+        self.tokens
+    }
+
     /// The pool published the blocks under the identities `ids`, one per block in order; a block
     /// with no identity was not published.
     pub fn learned(self, ids: Vec<usize>) -> Input {
@@ -750,6 +853,12 @@ impl Map {
 
     pub fn live(&self) -> &Vec<usize> {
         &self.live
+    }
+
+    /// `(context, index, digest)` of each private block an admission fills with a copy of the
+    /// tail under the digest: the pool clones the tail into the request's pages there.
+    pub fn cloned(&self) -> &Vec<(usize, usize, Key)> {
+        &self.cloned
     }
 }
 
@@ -852,6 +961,12 @@ impl Lend {
         self.through
     }
 
+    /// Whether a drain lends the request ([`Input::Drain`] with `lend`), not a P/D handoff
+    /// ([`Input::Lend`]): the request continues on the replica that serves next.
+    pub fn drains(&self) -> bool {
+        self.drain
+    }
+
     /// The other host holds its copy: the request ends here ([`End::Handed`]).
     pub fn taken(self) -> Input {
         Input::Lent(Lent { request: self.request, slot: self.slot, taken: true })
@@ -901,6 +1016,20 @@ impl Import {
 }
 
 impl Load {
+    /// The load of the tier's blocks `blocks` (`(context, index, digest)`) into `group` that
+    /// `request`, in `slot`, waits for.
+    pub(crate) fn new(request: RequestId, slot: usize, group: GroupId, blocks: Vec<(usize, usize, Key)>) -> Load {
+        let mut digests: Vec<Key> = Vec::new();
+        let mut i: usize = 0;
+        while i < blocks.len()
+            decreases blocks@.len() - i,
+        {
+            digests.push(blocks[i].2);
+            i += 1;
+        }
+        Load { request, slot, group, digests, blocks }
+    }
+
     pub fn request(&self) -> RequestId {
         self.request
     }
@@ -919,10 +1048,41 @@ impl Load {
         &self.digests
     }
 
+    /// The cell of the request's table each block maps once loaded: `(context, index, digest)`,
+    /// in the order of [`Load::digests`] (block `index` of an appended context, the snapshot at
+    /// depth `(index + 1) * B` of an overwritten one, as [`Map`] names them).
+    pub fn blocks(&self) -> &Vec<(usize, usize, Key)> {
+        &self.blocks
+    }
+
     /// The pool loaded the blocks into the group under the identities `ids`, one per digest in
     /// order; a digest with no identity was not loaded.
     pub fn loaded(self, ids: Vec<usize>) -> Input {
         Input::Loaded(Loaded { request: Some(self.request), group: self.group, blocks: bind_ids(self.digests, ids) })
+    }
+}
+
+impl List {
+    pub fn request(&self) -> RequestId {
+        self.request
+    }
+
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+
+    /// The group whose shared blocks the pool lists.
+    pub fn group(&self) -> GroupId {
+        self.group
+    }
+
+    /// The pool holds the shared blocks `blocks` in the group: `(identity, digest, context,
+    /// form)` each, the identity the backend names the block by in [`Reclaim`] and [`Publish`]'s
+    /// answers. Its host tier holds the blocks `tiered`, which it can load into the group:
+    /// `(digest, context, form)` each, never a tail; the request waits for those that let it
+    /// start deeper ([`Load`]).
+    pub fn listed(self, blocks: Vec<(usize, Key, usize, KeyForm)>, tiered: Vec<(Key, usize, KeyForm)>) -> Input {
+        Input::Listed(Listed { request: self.request, group: self.group, blocks, tiered })
     }
 }
 
@@ -1061,6 +1221,29 @@ pub(crate) struct Entry {
     /// A copy of the request's positions between hosts the pool performs ([`Lend`],
     /// [`Import`]), until its end arrives.
     pub(crate) handoff: Option<Handoff>,
+    /// A reservation of the request withdrawn before the pool answered its [`Grow`], until that
+    /// answer arrives.
+    pub(crate) unanswered: Option<Unanswered>,
+    /// A lending drain's deadline passed while the request ran: the model is asked nothing more
+    /// about it and the scheduler holds no positions for it, so it lends ([`Lend::drains`]) once
+    /// its steps in flight landed.
+    pub(crate) lend_due: bool,
+}
+
+/// A withdrawn reservation whose [`Grow`] the pool has not answered. The pool holds the blocks
+/// of a `Grow` in the request's table from the moment it takes it, and gives them up if it
+/// answers short: the cells only that reservation reserved are released once the answer states
+/// them placed, and forgotten if it states the reservation short. Until then the request takes
+/// no step (the scheduler holds no position for it and the model's answers state none),
+/// resumption, move or copy between hosts, whose positions the answer could still change. With
+/// the answer the model is asked again for its next step, over the functions served then.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Unanswered {
+    /// The position through which the reservation asked for pages (its [`Grow`]'s `top`), which
+    /// the pool's answer names.
+    pub(crate) through: usize,
+    /// The `(context, index)` cells only the reservation reserved.
+    pub(crate) cells: Vec<(usize, usize)>,
 }
 
 /// A copy of a request's positions between hosts (P/D disaggregation).
@@ -1093,6 +1276,12 @@ pub struct Serving {
     /// The accepted answer whose reservations the pool has not all answered: its batches, and its
     /// works as their rows will launch.
     pub(crate) pending: Option<(Vec<Batch>, Vec<Planned>)>,
+    /// The rows set aside from an answer ([`Input::Defer`]): each one's work, as its batch named
+    /// it, its row, and the positions the model stated for the request's next step, which the
+    /// scheduler holds again as the row rejoins (it holds none meanwhile, so no decision picks the
+    /// request). Each keeps its reservation, whose `Grow` the pool has not answered when it is set
+    /// aside.
+    pub(crate) aside: Vec<(Work, Planned, u32)>,
     /// The overwritten contexts a commit snapshots at the block boundary it crosses.
     pub(crate) snapshots: Vec<usize>,
     /// The number the next question is put under.
@@ -1101,6 +1290,9 @@ pub struct Serving {
     pub(crate) cordoned: bool,
     /// The time from which a draining scheduler evicts the requests it still runs.
     pub(crate) deadline: Option<u64>,
+    /// Whether the drain lends the requests it still runs at its deadline instead of evicting
+    /// them.
+    pub(crate) lend: bool,
     /// The time of the last [`Input::Tick`].
     pub(crate) now: u64,
     /// Inputs that answered or reported nothing `Serving` asked for, or that a machine refused.
@@ -1135,6 +1327,7 @@ impl Serving {
         &&& post.entries@ == pre.entries@
         &&& post.ids == pre.ids
         &&& post.pending == pre.pending
+        &&& post.aside@ == pre.aside@
         &&& post.snapshots@ == pre.snapshots@
     }
 
@@ -1183,6 +1376,7 @@ impl Serving {
         &&& post.scheduler == pre.scheduler
         &&& post.ids == pre.ids
         &&& post.pending == pre.pending
+        &&& post.aside@ == pre.aside@
         &&& post.snapshots@ == pre.snapshots@
     }
 
@@ -1425,10 +1619,12 @@ impl Serving {
             entries: Vec::new(),
             ids: DenseMap::new(),
             pending: None,
+            aside: Vec::new(),
             snapshots,
             asked: 0,
             cordoned: false,
             deadline: None,
+            lend: false,
             now: 0,
             refused: 0,
             outputs: FifoQueue::new(),

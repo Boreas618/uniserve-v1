@@ -5,7 +5,7 @@
 use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
 
-use crate::collections::{DenseMap, FifoQueue};
+use crate::collections::{DenseMap, FifoQueue, TableKey};
 use crate::key::Key;
 
 use super::keys::chain_of;
@@ -53,6 +53,8 @@ pub(super) fn vacant_request() -> (res: Request) {
         rec: Vec::new(),
         inputs: Vec::new(),
         salt: Ghost(Seq::empty()),
+        skip_reading_prefix_cache: false,
+        no_write: false,
         n: 0,
         group: 0,
         chain: Vec::new(),
@@ -243,10 +245,12 @@ proof fn lemma_add_request_preserves(
     prompt: Seq<Token>,
     inputs: Seq<Placeholder>,
     salt: Seq<u8>,
+    skip: bool,
+    no_write: bool,
 )
     requires
         pre.state_wf(),
-        spec_add_request(pre, post, home, prompt, inputs, salt),
+        spec_add_request(pre, post, home, prompt, inputs, salt, skip, no_write),
     ensures
         post.state_wf(),
         spec_recorded(pre, post),
@@ -319,6 +323,7 @@ proof fn lemma_end_preserves(pre: Contexts, post: Contexts, r: int)
         spec_same_config(pre, post),
         post.ver == pre.ver,
         post.ever@ == pre.ever@,
+        post.pubs@ == pre.pubs@,
         spec_shared_same(pre, post),
         0 <= r < pre.reqs@.len(),
         spec_others_same(pre, post, r),
@@ -388,7 +393,7 @@ pub(crate) proof fn lemma_learned_preserves(pre: Contexts, post: Contexts, group
         let e = post.entry(gg, d);
         &&& e.val@.len() == b as int
         &&& e.val@ =~= key_content(e.spec_key(), b)
-        &&& (e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot) ==> post.ever@.contains(e.tokens@)
+        &&& e.form != KeyForm::Content ==> post.ever@.contains(e.tokens@)
     } by {
         if gg != g || d != digest {
             if gg != g {
@@ -474,7 +479,7 @@ pub(crate) proof fn lemma_reclaim_preserves(pre: Contexts, post: Contexts, block
         let e = post.entry(gg, d);
         &&& e.val@.len() == post.block_size as int
         &&& e.val@ =~= key_content(e.spec_key(), post.block_size as nat)
-        &&& (e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot) ==> post.ever@.contains(e.tokens@)
+        &&& e.form != KeyForm::Content ==> post.ever@.contains(e.tokens@)
     } by {
         assert(pre.has(gg, d));
     };
@@ -673,6 +678,7 @@ impl Contexts {
             reqs: Vec::new(),
             ver: 1,
             ever: Ghost(Set::empty()),
+            pubs: Ghost(Set::empty()),
             outputs: FifoQueue::new(),
         };
         proof {
@@ -716,6 +722,7 @@ impl Contexts {
             final(self).shared@ == old(self).shared@,
             final(self).ver == old(self).ver,
             final(self).ever@ == old(self).ever@,
+            final(self).pubs@ == old(self).pubs@,
             final(self).outputs == old(self).outputs,
             final(self).reqs@.len() == old(self).reqs@.len(),
             forall|rr: int| 0 <= rr < old(self).reqs@.len() && rr != r as int ==>
@@ -777,12 +784,20 @@ impl Contexts {
     }
 
     /// `Input::AddRequest`.
-    pub(crate) fn add_request(&mut self, home: usize, prompt: Vec<Token>, inputs: Vec<Placeholder>, salt: Vec<u8>)
+    pub(crate) fn add_request(
+        &mut self,
+        home: usize,
+        prompt: Vec<Token>,
+        inputs: Vec<Placeholder>,
+        salt: Vec<u8>,
+        skip_reading_prefix_cache: bool,
+        no_write: bool,
+    )
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            spec_add_request(*old(self), *final(self), home, prompt@, inputs@, salt@)
+            spec_add_request(*old(self), *final(self), home, prompt@, inputs@, salt@, skip_reading_prefix_cache, no_write)
                 || spec_stutter(*old(self), *final(self)),
     {
         let ghost tokens = prompt@;
@@ -812,6 +827,8 @@ impl Contexts {
             req.rec = prompt;
             req.inputs = inputs;
             req.salt = Ghost(salt@);
+            req.skip_reading_prefix_cache = skip_reading_prefix_cache;
+            req.no_write = no_write;
             req.chain = chain;
             req.group = home;
             self.reqs.set_and_swap(r, &mut req);
@@ -840,6 +857,8 @@ impl Contexts {
                 rec: prompt,
                 inputs,
                 salt: Ghost(salt@),
+                skip_reading_prefix_cache,
+                no_write,
                 n: 0,
                 group: home,
                 chain,
@@ -858,8 +877,8 @@ impl Contexts {
             if (r as int) < old(self).reqs@.len() {
                 assert(old(self).reqs@[r as int] == old(self).reqs@[r as int]);
             }
-            assert(spec_add_request(*old(self), *self, home, tokens, rows, salt@));
-            lemma_add_request_preserves(*old(self), *self, home, tokens, rows, salt@);
+            assert(spec_add_request(*old(self), *self, home, tokens, rows, salt@, skip_reading_prefix_cache, no_write));
+            lemma_add_request_preserves(*old(self), *self, home, tokens, rows, salt@, skip_reading_prefix_cache, no_write);
         }
         let ghost mid = *self;
         self.emit(Output::Added { request: r });
@@ -978,18 +997,25 @@ impl Contexts {
             self.emit(Output::Rejected { reason: "learned: key out of range" });
             return;
         }
-        // The buffer pool's identities name one block each.
-        if self.find_block(block).is_some() {
-            self.emit(Output::Rejected { reason: "learned: block already known" });
-            return;
+        // The buffer pool's identities name one block each: an identity another block holds is
+        // refused, while the block under the digest may hold it already (a commit's duplicate
+        // learns the identity of the copy the pool kept).
+        let digest = key.digest;
+        match self.find_block(block) {
+            Some((g, i)) => {
+                if g != group || !self.shared[g].key_at(i).key_eq(&digest) {
+                    self.emit(Output::Rejected { reason: "learned: block already known" });
+                    return;
+                }
+            },
+            None => {},
         }
 
-        let digest = key.digest;
         let entry = match self.shared[group].get(&digest) {
             Some(e) => {
-                // A block the group knows by the digest takes the pool's identity; it must be the
-                // one the key names.
-                if e.id.is_some() || e.ver != key.ver || e.ctx != key.ctx || !key_form_eq(e.form, key.form) {
+                // A block the group knows by the digest takes the pool's identity, whether or
+                // not it had one; it must be the one the key names.
+                if e.ver != key.ver || e.ctx != key.ctx || !key_form_eq(e.form, key.form) {
                     self.emit(Output::Rejected { reason: "learned: digest names another block" });
                     return;
                 }
@@ -1339,6 +1365,7 @@ impl Contexts {
                 self.shared@ == pre.shared@,
                 self.ver == pre.ver,
                 self.ever@ == pre.ever@,
+                self.pubs@ == pre.pubs@,
                 self.outputs == pre.outputs,
                 self.reqs@.len() == count,
                 forall|rr: int| 0 <= rr < r ==>

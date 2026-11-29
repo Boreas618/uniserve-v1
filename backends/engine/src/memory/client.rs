@@ -284,6 +284,13 @@ impl StorageClient {
         division::unreserved(quota, scope, self.epoch, kept, process, free)
     }
 
+    /// Bytes this rank's weight load may add under `quota` before the rank reserves anything,
+    /// within the device's `free` bytes (`division::load_room`).
+    pub(crate) fn load_room(&self, quota: &Quota, free: u64) -> Result<u64> {
+        let scope = self.rank_scope()?;
+        Ok(division::load_room(quota, scope, self.epoch, free))
+    }
+
     /// Absolute room (`Room::quota` and `Room::free`) required for [`Self::unreserved`] to reach
     /// `target` (`division::room_needed`).
     pub(crate) fn room_needed(
@@ -319,11 +326,6 @@ impl StorageClient {
     /// The connection's epoch.
     pub fn epoch(&self) -> u64 {
         self.epoch
-    }
-
-    /// The deployment this connection serves.
-    pub(crate) fn deployment(&self) -> &str {
-        &self.deployment
     }
 
     /// Makes one request on the connection, as the rank doing `what`.
@@ -404,18 +406,14 @@ impl StorageClient {
         ))
     }
 
-    /// The scope's retained device bytes on `device`, which NVML attributes to no process,
-    /// together with the Storage Server listing fetched to compute it: the bytes of the storages
-    /// the rank uses (its weights and the exclusive storages it took), and the bytes of the
-    /// exclusive storages a predecessor left that the rank has not taken.
+    /// The scope's retained device bytes on `device`, which NVML attributes to no process: the
+    /// bytes of the storages the rank uses (its weights and the exclusive storages it took), and
+    /// the bytes of the exclusive storages a predecessor left that the rank has not taken.
     ///
     /// The owners take the second again, or release them when their shape changed, before
     /// allocating storage of their own, so a rank sizing its memory counts the first as its
     /// own and the second as free.
-    pub(crate) fn scope_bytes_and_listing(
-        &self,
-        device: DeviceId,
-    ) -> Result<((u64, u64), storage::Listing)> {
+    pub(crate) fn scope_bytes(&self, device: DeviceId) -> Result<(u64, u64)> {
         let scope = self.rank_scope()?;
         let mut state = lock(&self.state);
         let gpu = state.gpu(device)?;
@@ -433,10 +431,10 @@ impl StorageClient {
             .map(|entry| entry.bytes)
             .sum();
 
-        let untaken = untaken_device_bytes(&listing, scope, self.epoch, gpu, &state.taken)
-            .min(total);
+        let untaken =
+            untaken_device_bytes(&listing, scope, self.epoch, gpu, &state.taken).min(total);
 
-        Ok(((total.saturating_sub(untaken), untaken), listing))
+        Ok((total.saturating_sub(untaken), untaken))
     }
 
     /// Releases the exclusive storages a predecessor left that no owner of this rank took and
@@ -838,25 +836,6 @@ impl StorageClient {
         Ok(pairs)
     }
 
-    /// Lowers the serving unit count recorded for region `index` to `units` (used when a video
-    /// region shrinks its slot count).
-    ///
-    /// # Errors
-    ///
-    /// Fails when no session is open or `index` is out of bounds.
-    pub(crate) fn keep_units(&mut self, index: usize, units: u32) -> anyhow::Result<()> {
-        let (layout, _) = self
-            .session
-            .as_mut()
-            .context("the head opened no session whose region keeps units")?;
-        let region = layout
-            .regions
-            .get_mut(index)
-            .with_context(|| format!("the session states no region {index}"))?;
-        region.units = region.units.min(units);
-        Ok(())
-    }
-
     /// The layout the session was opened with, each region numbered as the buffer pool holds it
     /// and stating the units it serves ([`Self::open`]), and the buffer
     /// pool's response to it; `None` before the session is open and on a rank's connection. The
@@ -1141,136 +1120,6 @@ impl StorageClient {
             client.host_part(region.to_owned(), part, bytes, numa_node)
         })
     }
-
-    /// Takes or creates `parts` exclusive device-storage segments on `device` for `region`
-    /// (`units` units of `unit_bytes` per part, each segment `length` bytes long, accessible from
-    /// `access`), returning the segmented [`Storage`] and the [`UnitRun`]s that place it.
-    ///
-    /// # Errors
-    ///
-    /// A part too short for its units, the driver's refusal, or the server's (the GPU's quota
-    /// cannot hold the parts) or the connection's failure; nothing stays retained.
-    pub(crate) fn region_storage(
-        &self,
-        region: &str,
-        device: DeviceId,
-        (parts, units, unit_bytes, length): (u32, u32, u64, usize),
-        access: &[DeviceId],
-    ) -> Result<(Arc<Storage>, Vec<UnitRun>)> {
-        if u64::from(units).saturating_mul(unit_bytes) > length as u64 {
-            return Err(Error::Invalid(format!(
-                "a part of region {region} of {length} bytes holds no {units} units of \
-                 {unit_bytes}"
-            )));
-        }
-        let scope = self.rank_scope()?;
-        let mut state = lock(&self.state);
-        let state = &mut *state;
-        let gpu = state.gpu(device)?;
-
-        // Each part an exclusive storage named by the region and its index, of the rank's epoch.
-        let names: Vec<String> = (0..parts).map(|part| format!("{region}#{part}")).collect();
-        let keys: Vec<Key> = names
-            .iter()
-            .map(|name| storage::key::exclusive(scope, name, length as u64, &gpu, self.epoch))
-            .collect();
-        let (got, descriptors) = state
-            .client
-            .get(keys.clone(), Mode::Standby, Vec::new())
-            .map_err(|error| storage_error("taking a region's storage", error))?;
-        let mut found: BTreeMap<Key, OwnedFd> = BTreeMap::new();
-        let mut held: Vec<Option<OwnedFd>> = descriptors.into_iter().map(Some).collect();
-        for tensor in &got.tensors {
-            let descriptor = held
-                .get_mut(tensor.storage as usize)
-                .and_then(Option::take)
-                .ok_or_else(|| Error::Interface("a retained storage was named twice".into()))?;
-            found.insert(tensor.key, descriptor);
-        }
-
-        let storage = Storage::segmented(device, &vec![length; keys.len()], access)?;
-        let mut tensors = Vec::new();
-        let mut made: Vec<u64> = Vec::new();
-        let mut granted: Vec<(usize, OwnedFd)> = Vec::new();
-        // The parts the server holds are mapped together; the server creates the rest, which are
-        // mapped together too and then published.
-        let imported = import_found(&storage, &keys, found)?;
-        for (index, (key, name)) in keys.iter().zip(&names).enumerate() {
-            if imported[index] {
-                continue;
-            }
-            let (storage_id, _, descriptor) = state
-                .client
-                .allocate(Location::Device { gpu }, length as u64, None)
-                .map_err(|error| storage_error("creating a region's storage", error))?;
-            let mut tensor = byte_tensor(*key, name.clone(), 0, length as u64, Sharing::Private);
-            tensor.storage = u32::try_from(made.len())
-                .map_err(|_| Error::Invalid("a region has too many parts".into()))?;
-            tensors.push(tensor);
-            made.push(storage_id);
-            granted.push((index, descriptor));
-        }
-
-        if !made.is_empty() {
-            let imports: Vec<(usize, &OwnedFd)> = granted
-                .iter()
-                .map(|(index, descriptor)| (*index, descriptor))
-                .collect();
-            storage.import_segments(&imports)?;
-            state
-                .client
-                .put(made, tensors)
-                .map_err(|error| storage_error("publishing a region's storage", error))?;
-        }
-        state.taken.extend(keys.iter().copied());
-        state.retained.extend(keys.iter().copied());
-
-        Ok((storage, part_runs(&keys, gpu, units, unit_bytes)))
-    }
-
-    /// Gives back the parts of a storage [`Self::region_storage`] took whose runs are `runs`,
-    /// each with its index in the storage: they are unmapped here at once, and their storage is
-    /// freed once no other process maps it. The caller has retired every device access to them.
-    ///
-    /// # Errors
-    ///
-    /// The driver's refusal, or the server's or the connection's failure.
-    pub(crate) fn release_region_storage(
-        &self,
-        storage: &Storage,
-        runs: &[(usize, &UnitRun)],
-    ) -> Result<()> {
-        let mut state = lock(&self.state);
-        let indices: Vec<usize> = runs.iter().map(|(index, _)| *index).collect();
-        storage.release_segments(&indices)?;
-        let mut given = BTreeSet::new();
-        for (_, run) in runs {
-            state.taken.remove(&run.key);
-            given.insert(run.key);
-        }
-        self.release_keys(&mut state, &given, "giving back a region's storage")
-    }
-}
-
-/// The one field of a unit of a device region whose units exist once (a media rank's product
-/// buffer, [`StorageClient::region_storage`]): the unit's bytes.
-const PRODUCT_FIELD: &str = "products";
-
-/// Where the units of a region whose units exist once lie in the parts of its storage, retained
-/// under `keys` on the GPU whose UUID is `gpu`.
-fn part_runs(keys: &[Key], gpu: [u8; 16], units: u32, unit_bytes: u64) -> Vec<UnitRun> {
-    keys.iter()
-        .zip(0..)
-        .map(|(key, part)| UnitRun {
-            field: PRODUCT_FIELD.to_owned(),
-            key: *key,
-            location: Location::Device { gpu },
-            first: part * units,
-            count: units,
-            offset: 0,
-            bytes: unit_bytes,
-        })
-        .collect()
 }
 
 /// The buffer pool's statement of `runs`: each run of a field of the rank's units, with the GPU
@@ -1486,9 +1335,9 @@ impl ExclusiveStorage for StorageClient {
         let t_import = std::time::Instant::now();
         let imported: Vec<(Arc<Storage>, Vec<bool>)> = if configs.len() == 1 {
             let config = &configs[0];
-            let item = fetched.pop().ok_or_else(|| {
-                Error::Invariant("segmented_many fetched no plane".into())
-            })?;
+            let item = fetched
+                .pop()
+                .ok_or_else(|| Error::Invariant("segmented_many fetched no plane".into()))?;
             let keys = item.keys;
             let storage = Storage::segmented(config.device, &config.lengths(), config.access)?;
             let mapped = import_found(&storage, &keys, item.found)?;
@@ -1512,11 +1361,9 @@ impl ExclusiveStorage for StorageClient {
                     }));
                 }
                 for handle in handles {
-                    results.push(
-                        handle
-                            .join()
-                            .map_err(|_| Error::Invariant("a plane import thread panicked".into()))??,
-                    );
+                    results.push(handle.join().map_err(|_| {
+                        Error::Invariant("a plane import thread panicked".into())
+                    })??);
                 }
                 Ok::<(), Error>(())
             })?;
@@ -1567,7 +1414,8 @@ impl ExclusiveStorage for StorageClient {
         }
 
         let mut out = Vec::with_capacity(configs.len());
-        for ((item, (storage, _)), created) in fetched.into_iter().zip(imported).zip(created_flags) {
+        for ((item, (storage, _)), created) in fetched.into_iter().zip(imported).zip(created_flags)
+        {
             for (index, key) in item.keys.iter().enumerate() {
                 if storage.segment_mapped(index)? {
                     state.taken.insert(*key);
@@ -1614,11 +1462,16 @@ impl ExclusiveStorage for StorageClient {
         if releases.is_empty() || segments.is_empty() {
             return Ok(());
         }
+        let began = std::time::Instant::now();
         let mut state = lock(&self.state);
+        let locked = began.elapsed();
         let mut given = BTreeSet::new();
+        let mut unmapping = std::time::Duration::ZERO;
         for &(config, storage) in releases {
             let gpu = state.gpu(config.device)?;
+            let unmapped = std::time::Instant::now();
             storage.release_segments(segments)?;
+            unmapping += unmapped.elapsed();
             for &index in segments {
                 let key = self.part_key(config.name, &config.parts[index], &gpu)?;
                 state.taken.remove(&key);
@@ -1626,7 +1479,20 @@ impl ExclusiveStorage for StorageClient {
             }
         }
 
-        self.release_keys(&mut state, &given, "giving back segments")
+        let retaining = std::time::Instant::now();
+        let released = self.release_keys(&mut state, &given, "giving back segments");
+        // The stages of a give-back: the wait for the client's lock, the driver's unmaps and
+        // releases of the mapped parts, and the Storage Server's retain of the keys kept, which
+        // frees the parts given back there.
+        tracing::info!(
+            segments = segments.len(),
+            planes = releases.len(),
+            lock_ms = locked.as_millis() as u64,
+            unmap_ms = unmapping.as_millis() as u64,
+            retain_ms = retaining.elapsed().as_millis() as u64,
+            "the stages of a give-back of segments"
+        );
+        released
     }
 
     /// Creates the parts `segments` again, as segments of the rank's own, and publishes them.
@@ -1755,7 +1621,11 @@ fn untaken_device_bytes(
         })
         .map(|tensor| {
             if tensor.dtype == "uint8" && !tensor.shape.is_empty() {
-                tensor.shape.iter().copied().fold(1_u64, u64::saturating_mul)
+                tensor
+                    .shape
+                    .iter()
+                    .copied()
+                    .fold(1_u64, u64::saturating_mul)
             } else {
                 tensor.storage_bytes
             }
@@ -1884,6 +1754,7 @@ mod tests {
             device: DeviceId(0),
             parts: &key_parts,
             access: &[],
+            spares: &[],
         };
         let mut state = lock(&relaunch.state);
         let (got, _descriptors) = relaunch
@@ -2003,6 +1874,7 @@ mod tests {
             device: DeviceId(0),
             parts: &key_parts,
             access: &[],
+            spares: &[],
         };
         let mut state = lock(&relaunch.state);
         let (got, _descriptors) = relaunch
@@ -2069,7 +1941,8 @@ mod tests {
         let all_untaken = untaken_device_bytes(&listing, &scope, 3, gpu, &BTreeSet::new());
         assert_eq!(all_untaken, 4 * 4096);
 
-        let one_taken = untaken_device_bytes(&listing, &scope, 3, gpu, &BTreeSet::from([Key([1; 32])]));
+        let one_taken =
+            untaken_device_bytes(&listing, &scope, 3, gpu, &BTreeSet::from([Key([1; 32])]));
         assert_eq!(one_taken, 3 * 4096);
     }
 }

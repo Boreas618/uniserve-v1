@@ -172,10 +172,7 @@ impl Engram {
             out: &mut rows,
         })?;
         if self.reduces {
-            call::<layers::ops::AllReduce>(layers::ops::AllReduceArgs {
-                axis: Axis::Tensor.code() as usize,
-                x: &mut rows,
-            })?;
+            crate::hyper::lamport_all_reduce(&mut rows)?;
         }
 
         let kv = self.wkv.forward(&rows, DType::Bf16)?;

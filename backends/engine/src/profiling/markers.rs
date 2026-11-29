@@ -59,8 +59,9 @@ use std::error::Error as StdError;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use ops::{Arguments, Image, LaunchGrid};
-use platform::{DeviceAllocation, DeviceId, DevicePtr, PinnedBuffer, Stream};
+use ops::{Arguments, Image, LaunchGrid, Operand};
+use platform::{DeviceAllocation, DeviceId, DevicePtr, DeviceRange, Lender, PinnedBuffer, Stream};
+use tensor::DType;
 use registry::Closed;
 use evoserve::probe::Function;
 
@@ -172,18 +173,23 @@ pub(crate) struct Clock {
 struct DeviceMarkers {
     device: DeviceId,
     kernels: Kernels,
-    /// The stamp kernel's `u32` master word, on.
-    switches: DeviceAllocation,
-    /// The `u64` counter, then `u32[2]` written counts.
-    counters: DeviceAllocation,
-    /// `u32[CELLS]`.
-    cells: DeviceAllocation,
+    /// The stamp kernel's `u32` master word, on. Kept for the views over it.
+    _switches: DeviceAllocation,
+    /// The `u64` counter, then `u32[2]` written counts. Kept for the views over it.
+    _counters: DeviceAllocation,
+    /// `u32[CELLS]`. Kept for the views over it.
+    _cells: DeviceAllocation,
     /// `[u64 time, u64 packed][2 * HALF]`.
     stamps: PinnedBuffer,
     /// `u64[2]`.
     filled: PinnedBuffer,
     /// `u64`, the clock kernel's output.
     clock_out: PinnedBuffer,
+    /// The views the stamp and clock kernels are launched over, each leased from `lender`.
+    views: Views,
+    /// What the views are leased from. The markers live as long as the process (`MARKERS`), so
+    /// no release of their memory ever waits for it.
+    _lender: Lender,
     /// The stream calibrations go on, of the device's greatest priority so that none queues
     /// behind the device's computation.
     control: Stream,
@@ -194,6 +200,18 @@ struct DeviceMarkers {
     launched: Mutex<VecDeque<Launched>>,
     /// The calibration the spans' times are converted through, and when it was taken.
     clock: Mutex<Option<(Clock, std::time::Instant)>>,
+}
+
+/// The markers' memory as the kernels are lent it: one view of each buffer, which a graph that
+/// captured a marker holds the lease of.
+struct Views {
+    switches: Operand,
+    counter: Operand,
+    written: Operand,
+    cells: Vec<Operand>,
+    stamps: Operand,
+    filled: Operand,
+    clock_out: Operand,
 }
 
 /// Where a device's reader stands.
@@ -613,23 +631,57 @@ impl DeviceMarkers {
             }
             filled.as_mut_slice().fill(0);
             clock_out.as_mut_slice().fill(0);
-            // The stamp kernel's master word, on for the markers' life: a stamp is launched only
-            // where a probe attached, so none is switched off.
-            platform::memset_d32(switches.address(), 1, 1, &control)?;
-            platform::memset_d32(counters.address(), 0, 4, &control)?;
-            platform::memset_d32(cells.address(), 0, CELLS, &control)?;
         }
-        control.synchronize()?;
+
+        let lender = Lender::new();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "an owner states the range of its own memory to mint its lease"
+        )]
+        let lend = |address: u64, bytes: usize| {
+            // SAFETY: the buffers are the markers', which a process static holds and never
+            // releases, so every range stays mapped for the process's life.
+            unsafe { lender.lease(DeviceRange::new(DevicePtr::from_address(address), bytes)) }
+        };
+        let words = |allocation: &DeviceAllocation| lend(allocation.address(), allocation.len());
+        // The stamp kernel's master word, on for the markers' life: a stamp is launched only
+        // where a probe attached, so none is switched off. The words the markers' views read are
+        // filled on the control stream before any launch; the fills hold the lender's leases until
+        // the device passed them.
+        let mut filled_words = platform::fill_u32(&words(&switches), 1, &control)?;
+        filled_words.join(platform::fill_u32(&words(&counters), 0, &control)?)?;
+        filled_words.join(platform::fill_u32(&words(&cells), 0, &control)?)?;
+        filled_words.wait()?;
+        let view = |address: u64, bytes: usize| -> Result<Operand> {
+            Ok(Operand::leased(
+                &lend(address, bytes),
+                DType::U8,
+                &[bytes as u64],
+            )?)
+        };
+        let views = Views {
+            switches: view(switches.address(), 4)?,
+            counter: view(counters.address(), 8)?,
+            written: view(counters.address() + 8, 8)?,
+            cells: (0..CELLS)
+                .map(|cell| view(cells.address() + 4 * cell as u64, 4))
+                .collect::<Result<_>>()?,
+            stamps: view(stamps.address(), stamps.len())?,
+            filled: view(filled.address(), filled.len())?,
+            clock_out: view(clock_out.address(), clock_out.len())?,
+        };
 
         Ok(Self {
             device,
             kernels,
-            switches,
-            counters,
-            cells,
+            _switches: switches,
+            _counters: counters,
+            _cells: cells,
             stamps,
             filled,
             clock_out,
+            views,
+            _lender: lender,
             control,
             stream_cells: Mutex::new(HashMap::new()),
             reader: Mutex::new(Reader::default()),
@@ -727,21 +779,26 @@ impl DeviceMarkers {
 
     /// Launches the stamp kernel on `stream`: an instance's marker, or with `step` a step marker.
     fn launch(&self, stream: &Stream, marker: u32, cell: usize, step: Option<u32>) -> Result<()> {
-        let address = DevicePtr::from_address;
+        let views = &self.views;
+        let cell = views.cells.get(cell).ok_or_else(|| {
+            Error::Invariant(format!(
+                "marker cell {cell} past the {CELLS} the markers hold"
+            ))
+        })?;
         // Each word names the stamp kernel's parameter it fills; the launch holds them to the
         // module's signature.
         let mut arguments = Arguments::new("range_marker");
         arguments
-            .pointer("switches", address(self.switches.address()))
+            .pointer("switches", &views.switches)
             .u32("klass", 0)
             .u32("marker", marker)
-            .pointer("cell", address(self.cells.address() + 4 * cell as u64))
+            .pointer("cell", cell)
             .u32("mark", u32::from(step.is_some()))
             .u32("step", step.unwrap_or(0))
-            .pointer("counter", address(self.counters.address()))
-            .pointer("written", address(self.counters.address() + 8))
-            .pointer("stamps", address(self.stamps.address()))
-            .pointer("filled", address(self.filled.address()))
+            .pointer("counter", &views.counter)
+            .pointer("written", &views.written)
+            .pointer("stamps", &views.stamps)
+            .pointer("filled", &views.filled)
             .u32("shift", SHIFT);
 
         // Every buffer the arguments address lives with the process's markers, past every replay
@@ -829,7 +886,7 @@ impl DeviceMarkers {
     /// [`Markers::clock_of`] passes over for a narrower one.
     fn sample(&self) -> Result<Clock> {
         let mut arguments = Arguments::new("range_marker");
-        arguments.pointer("out", DevicePtr::from_address(self.clock_out.address()));
+        arguments.pointer("out", &self.views.clock_out);
         let before = (realtime(), 0);
         self.kernels
             .clock

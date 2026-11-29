@@ -10,10 +10,15 @@
 //! other request, and its events are dropped.
 
 use engine::batch::Batch;
+use engine::scheduler::Message;
 use proto::report::SchedulerStats;
-use proto::request::{CachePolicy, FinishReason, GenerationRequest, RequestId, SamplingParams};
+use proto::request::{
+    CachePolicy, CacheResume, Event, FinishReason, GenerationRequest, MigrationCause, RequestId,
+    SamplingParams,
+};
+use storage::runtime::{Completion, Request};
 
-use crate::harness::{Deployment, sharing, token};
+use crate::harness::{A, Deployment, row_positions, sharing, token};
 
 /// The calls a report counts in `domain` as launched and as completed.
 fn domain(report: &SchedulerStats, domain: &str) -> (u64, u64) {
@@ -113,6 +118,105 @@ fn each_report_counts_its_second_and_states_the_gauges_as_they_are() {
     assert_eq!(last.step_counter, batches.len() as u64);
 }
 
+/// The value the reports' counter samples named `name` add up to: what the daemon's counter of
+/// that name reads of this scheduler.
+fn counted(reports: &[&SchedulerStats], name: &str) -> f64 {
+    reports
+        .iter()
+        .flat_map(|report| &report.samples)
+        .filter(|sample| sample.name == name && sample.kind == 0)
+        .map(|sample| sample.value)
+        .sum()
+}
+
+/// vLLM's token counters advance with the steps that commit tokens, not at a request's end: while
+/// a request still runs, the reports have counted its prompt once and every token it was sent,
+/// and each later report adds the tokens its second committed.
+#[test]
+fn the_token_counters_advance_while_a_request_runs() {
+    let mut harness = Deployment::tokens().build();
+    let id = harness.submit(token(1, 13, 400));
+    harness.run_until(30, |harness| harness.tokens(id).len() >= 3);
+    harness.next_report();
+
+    let running = harness.tokens(id).len() as f64;
+    assert!(harness.terminal(id).is_none(), "the request still runs");
+    let reports = harness.reports();
+    assert_eq!(counted(&reports, "prompt_tokens_total"), 13.0);
+    assert_eq!(counted(&reports, "generation_tokens_total"), running);
+
+    harness.next_report();
+    assert!(harness.terminal(id).is_none(), "the request still runs");
+    let reports = harness.reports();
+    assert_eq!(counted(&reports, "prompt_tokens_total"), 13.0, "once");
+    assert_eq!(
+        counted(&reports, "generation_tokens_total"),
+        harness.tokens(id).len() as f64
+    );
+    assert!(
+        harness.tokens(id).len() as f64 > running,
+        "the next second's decodes"
+    );
+}
+
+/// A scheduler whose session the buffer pool opened beside another replica's states the pages of
+/// its own arenas in its reports (SD §7.5), as the same deployment opened alone does: their
+/// capacity, none in use while idle, and a running request's blocks in use. The leader reads a
+/// replica's free positions from these pages when it routes, so P/D's second replica on one host
+/// is offered the prompts its free pages hold.
+#[test]
+fn a_session_opened_beside_another_replica_reports_its_arenas_pages() {
+    let pages = |beside: bool| {
+        let deployment = Deployment::tokens();
+        let deployment = if beside {
+            deployment.beside_another_replica()
+        } else {
+            deployment
+        };
+        let mut harness = deployment.build();
+        let idle = harness.next_report().device_pages;
+
+        let id = harness.submit(token(1, 40, 400));
+        harness.run_until(30, |harness| !harness.tokens(id).is_empty());
+        let busy = harness.next_report();
+        assert_eq!(busy.num_running_reqs, 1);
+        (idle, busy.device_pages)
+    };
+
+    let (alone, alone_busy) = pages(false);
+    let (beside, beside_busy) = pages(true);
+    assert!(alone.capacity > 0);
+    assert_eq!(alone.used, 0);
+    assert_eq!(beside, alone);
+    assert_eq!(beside_busy.capacity, alone.capacity);
+    assert!(beside_busy.used > 0, "{beside_busy:?}");
+    assert_eq!(beside_busy.used, alone_busy.used);
+}
+
+/// The pages of cached blocks no running request holds are reclaimable (SD §7.5): a shortage
+/// gives them up before any request gives way, so they are room for the next request. The
+/// leader routes by the pages a replica's request can take (`Pages::available`): a cache full
+/// of blocks no request reads routes the next request there, rather than holding it at the
+/// leader for room that only a shortage of an admitted request would free. A request that maps
+/// the blocks holds them, and they are no longer room.
+#[test]
+fn the_pages_of_cached_blocks_no_request_holds_are_available_to_the_next_request() {
+    let mut harness = Deployment::tokens().build();
+    let computed = harness.submit(token(1, 13, 1));
+    harness.settle(100);
+    assert!(harness.finished_with(computed, FinishReason::MaxTokens));
+    let cached = harness.next_report().device_pages;
+    assert!(cached.used > 0, "{cached:?}");
+    assert_eq!(cached.reclaimable, cached.used);
+    assert_eq!(cached.available(), cached.capacity);
+
+    let reader = harness.submit(sharing(2, 1, 13, 400));
+    harness.run_until(30, |harness| !harness.tokens(reader).is_empty());
+    let read = harness.next_report().device_pages;
+    assert_eq!(read.reclaimable, 0, "{read:?}");
+    assert!(read.available() < read.capacity, "{read:?}");
+}
+
 /// The warm-up request the engine hands a scheduler (SD §3.2): the prompt `[bos]`, greedy,
 /// ignoring the end of text, seed 0, cache read and write off, two tokens.
 fn warm_up_request() -> GenerationRequest {
@@ -175,7 +279,7 @@ fn a_warm_up_request_is_served_with_its_events_dropped() {
     assert_eq!(harness.batches_of(id).len(), batches, "it ended");
 
     // A warm-up request has no terminal event, so the steps end with the request after it.
-    let after = harness.submit(token(id.0 + 1, 10, 3));
+    let after = harness.submit(token(1, 10, 3));
     harness.run_until(100, |harness| {
         harness.terminal(after).is_some() && harness.held() == 0
     });
@@ -206,4 +310,131 @@ fn a_request_of_a_warm_up_request_s_id_waits_for_its_end() {
     assert_eq!(functions[..3], ["prefill", "decode", "prefill"]);
     assert_eq!(harness.tokens(client).len(), 3, "the request's own tokens");
     assert!(harness.finished_with(client, FinishReason::MaxTokens));
+}
+
+/// A continuation's record states how far its previous life computed
+/// (`CacheResume::num_computed_tokens`): the reports count those positions as resumed, and the
+/// part of them its admission's hit did not find, which it computes again, as recomputed. Its
+/// previous life's blocks flushed from the device, the continuation finds none and computes them
+/// all again; a continuation that finds its prefix cached computes again only what lies past its
+/// hit (`evoserve_request_resumed_tokens_total`, `evoserve_request_recomputed_tokens_total`).
+#[test]
+fn a_continuation_counts_the_positions_it_resumed_and_those_it_computes_again() {
+    for flushed in [true, false] {
+        let mut harness = Deployment::tokens().build();
+        let id = harness.submit(token(1, 6, 20));
+        harness.run_until(100, |harness| harness.tokens(id).len() >= 9);
+        let (reply, paused) = crossbeam_channel::bounded(1);
+        harness.apply(Message::Pause(reply));
+        harness.run_until(10, |_| paused.try_recv().is_ok());
+        let (reply, drained) = crossbeam_channel::bounded(1);
+        harness.apply(Message::Drain(
+            MigrationCause::Drain,
+            Some(std::time::Instant::now()),
+            false,
+            false,
+            reply,
+        ));
+        harness.run_until(50, |_| drained.try_recv().is_ok());
+        harness.apply(Message::Resume);
+        assert!(matches!(
+            harness.terminal(id),
+            Some(Event::Migratable { .. })
+        ));
+        harness.run(5);
+        if flushed {
+            let (reply, flushed) = crossbeam_channel::bounded(1);
+            harness.apply(Message::Flush(reply));
+            harness.run_until(10, |_| flushed.try_recv().is_ok());
+            harness.settle(20);
+        }
+        harness.next_report();
+        let before = harness.reports().len();
+
+        // The positions the previous life's calls wrote, which its record states.
+        let written = harness
+            .batches_of(id)
+            .iter()
+            .flat_map(|batch| row_positions(batch, id))
+            .max()
+            .unwrap();
+        let recorded = u32::try_from(written + 1).unwrap();
+        let lives = harness.events(id).len();
+        let mut resumed = token(1, 6, 20);
+        resumed.generated_token_ids = harness.tokens(id);
+        if let Some(resume) = &mut resumed.cache.resume {
+            resume.num_computed_tokens = recorded;
+        } else {
+            resumed.cache.resume = Some(CacheResume {
+                epoch: 1,
+                request_id: 1,
+                num_computed_tokens: recorded,
+            });
+        }
+        harness.submit(resumed);
+        harness.run_until(300, |harness| {
+            matches!(harness.events(id).last(), Some(Event::Finished { .. }))
+        });
+        let Some(Event::Scheduled { cached_tokens, .. }) = harness.events(id).get(lives).cloned()
+        else {
+            panic!("{:?}", harness.events(id));
+        };
+        if flushed {
+            assert_eq!(cached_tokens, 0);
+        } else {
+            assert!(cached_tokens > 0);
+        }
+
+        harness.next_report();
+        let reports = harness.reports();
+        let counted = reports[before..]
+            .iter()
+            .fold((0, 0), |(resumed, recomputed), report| {
+                (
+                    resumed + report.resumed_tokens,
+                    recomputed + report.recomputed_tokens,
+                )
+            });
+        let recorded = u64::from(recorded);
+        assert_eq!(
+            counted,
+            (recorded, recorded.saturating_sub(cached_tokens as u64)),
+            "flushed: {flushed}"
+        );
+    }
+}
+
+/// A call left out of a step because the buffer pool had not placed its blocks while the step's
+/// other rows were placed is counted (`calls_without_blocks`): no call is left out while every
+/// placement arrives; then the pool withholds the second request's placements, its row is set
+/// aside from the steps and the first request decodes on.
+#[test]
+fn a_call_left_out_of_a_step_for_its_late_blocks_is_counted() {
+    let left_out = |reports: &[&SchedulerStats]| -> u64 {
+        reports
+            .iter()
+            .map(|report| report.calls_without_blocks)
+            .sum()
+    };
+    let mut harness = Deployment::tokens().build();
+    let first = harness.submit(token(1, 9, 40));
+    let second = harness.submit(token(2, 9, 40));
+    harness.run_until(60, |harness| {
+        harness.tokens(first).len() >= 2 && harness.tokens(second).len() >= 2
+    });
+    harness.next_report();
+    assert_eq!(left_out(&harness.reports()), 0);
+
+    let owner = harness.owner(second, A);
+    harness.pool.withhold(move |request, completion| {
+        matches!(request, Request::Grow { .. })
+            && matches!(completion, Completion::Place { owner: of, .. } if Some(*of) == owner)
+    });
+    let decoded = harness.tokens(first).len();
+    harness.run_until(200, |harness| {
+        harness.pool.withheld() > 0 && harness.tokens(first).len() >= decoded + 5
+    });
+    harness.next_report();
+
+    assert!(left_out(&harness.reports()) >= 1);
 }

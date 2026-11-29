@@ -29,6 +29,12 @@ pub(crate) struct ModelRunner {
     /// The request slots this rank holds: the deployment's `max_running_requests`, or the fewer
     /// the division of its GPU's share decides ([`ModelRunner::with_slots`]).
     pub(super) slots: u32,
+    /// The device bytes one request slot's buffers take in a media runner's region, as its
+    /// profile measured them (`crate::runner::media::Measured::buffers`): a slot's storage beside
+    /// the rank's pools, which the division counts per slot ([`ModelRunner::slot_storage`]).
+    /// Zero for a rank of token steps, and for a media rank until its profile ran
+    /// ([`ModelRunner::with_request_buffers`]).
+    pub(super) request_buffers: u64,
     /// The buckets every device of this rank captures: the build config's sizes within the
     /// batch bound, with a speculating deployment's verification and drafter buckets. The bound is
     /// the deployment's running requests whatever slots the division decides: the scheduling
@@ -181,6 +187,15 @@ impl ModelRunner {
         }
     }
 
+    /// This rank, whose request slots each hold `bytes` of buffers in its media region, as its
+    /// media profile measured them: what the division counts per slot.
+    pub(crate) fn with_request_buffers(&self, bytes: u64) -> Self {
+        Self {
+            request_buffers: bytes,
+            ..self.clone()
+        }
+    }
+
     /// This rank serving `buckets` in place of the deployment's: the resident shadow sandbox's
     /// probe buckets (`process::shadow`), whose steps its runner computes eagerly.
     pub(crate) fn with_buckets(&self, buckets: Buckets) -> Self {
@@ -215,20 +230,16 @@ impl ModelRunner {
         standby(&self.launch)
     }
 
-    /// The launch generation of the engine whose session this rank serves in.
-    pub(super) fn session_engine(&self) -> u64 {
-        self.launch
-            .world
-            .as_ref()
-            .map_or(self.launch.engine, |world| world.scheduler)
-    }
-
     /// This rank's model runner pointed at `target`'s checkpoint, drafts, acceptance rule,
     /// deployment module and built-in packages: the configuration the model it opens reads.
     pub(crate) fn aimed(&self, target: &crate::process::binding::Target) -> Result<Self> {
         let mut model_runner = self.clone();
         let config = &mut Arc::make_mut(&mut model_runner.launch).engine_config;
         config.model.model = target.checkpoint.to_string_lossy().into_owned();
+        config.model.base = target
+            .base
+            .as_ref()
+            .map(|base| base.to_string_lossy().into_owned());
         config.speculative.num_draft_tokens = target.drafts;
         (
             config.speculative.rejection_sample_method,
@@ -240,8 +251,19 @@ impl ModelRunner {
     }
 
     /// The checkpoint this rank serves.
-    pub(super) fn checkpoint(&self) -> &Path {
+    pub(crate) fn checkpoint(&self) -> &Path {
         Path::new(&self.launch.engine_config.model.model)
+    }
+
+    /// The snapshot of the base release the checkpoint continues, whose components it omits;
+    /// `None` for a checkpoint that holds every component.
+    pub(super) fn base(&self) -> Option<&Path> {
+        self.launch
+            .engine_config
+            .model
+            .base
+            .as_deref()
+            .map(Path::new)
     }
 
     /// The stages of this rank's pipeline, one for a rank of no pipeline.
@@ -252,6 +274,12 @@ impl ModelRunner {
     /// The worker group this rank serves in.
     pub(crate) fn group(&self) -> &str {
         &self.group
+    }
+
+    /// How many graphs the rank captures: one per bucket, each holding its template and
+    /// executable in host memory.
+    pub(super) fn bucket_count(&self) -> u64 {
+        self.buckets.iter().len() as u64
     }
 
     /// The rows one rank's exchange carries at most: the largest batch its buckets hold.
@@ -396,11 +424,6 @@ impl ModelRunner {
         Ok(Some(compiled))
     }
 
-    /// The number of buckets this rank captures.
-    pub(super) fn bucket_count(&self) -> u64 {
-        self.buckets.iter().len() as u64
-    }
-
     /// Batches the rank's worker group keeps in flight: the group's `queue_depth`, which the
     /// rank-layout shorthand takes from `device_config.queue_depth`. A change of it reaches the
     /// schedulers at their next step (`proto::config::Tuning::queue_depths`).
@@ -429,6 +452,12 @@ impl ModelRunner {
     /// block of it: such a member computes its share of a batch's rows, which its place decides
     /// (`layers::nn::ulysses::share`: a member past the batch's last row pads its share with
     /// zero rows), so its forward launches other kernels than another member's.
+    /// The blocks of its model's declaration this rank holds, by name, each at its place: empty
+    /// for a model that is one whole block.
+    pub(crate) fn placed_blocks(&self) -> &BTreeMap<String, evoserve::mesh::DeviceMesh> {
+        &self.member.blocks
+    }
+
     pub(crate) fn sequence_parallel(&self) -> bool {
         let splits =
             |mesh: &evoserve::mesh::DeviceMesh| mesh.sequence.parts > 1 || mesh.gather.parts > 1;
@@ -477,11 +506,11 @@ impl ModelRunner {
         drafts: u32,
     ) -> Result<Arc<crate::package::PackageModel>> {
         let load_format = self.engine_config().load.format.as_str();
-        let opened = if load_format == "dummy" {
+        let opened = Arc::new(if load_format == "dummy" {
             nn::Checkpoint::config_only(self.checkpoint())
         } else {
-            crate::package::open_checkpoint(self.checkpoint())?
-        };
+            crate::package::open_checkpoint(self.checkpoint(), self.base())?
+        });
 
         // The model the deployment's module or a built-in package registers for the
         // checkpoint's architecture, opened at the rank's place in the
@@ -497,7 +526,10 @@ impl ModelRunner {
                 evoserve::mesh::DeviceMesh::WHOLE,
                 super::blocks::unread(declared, &self.engine_config().parallel.worker_groups)?,
             ),
-            None => (crate::package::mesh(&split, self.union.is_some()), Vec::new()),
+            None => (
+                crate::package::mesh(&split, self.union.is_some()),
+                Vec::new(),
+            ),
         };
         // The deployment's module and the built-in packages' module of the configuration's
         // generation, which the model's registries layer one over the other.
@@ -529,7 +561,6 @@ impl ModelRunner {
             &loader,
             &crate::probes::module_functions(builtins, package),
             load_format,
-            &self.engine_config().model.quantization,
             (drafts, &acceptance_rates),
         )?)
     }
@@ -653,7 +684,7 @@ impl ModelRunner {
         if self.engine_config().load.format == "dummy" {
             Ok(nn::Checkpoint::config_only(self.checkpoint()))
         } else {
-            crate::package::open_checkpoint(self.checkpoint())
+            crate::package::open_checkpoint(self.checkpoint(), self.base())
                 .with_context(|| format!("opening the checkpoint {}", self.checkpoint().display()))
         }
     }

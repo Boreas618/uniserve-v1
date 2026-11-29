@@ -97,12 +97,7 @@ impl MetaWeights {
             ),
         );
 
-        Ok(ops::retained(
-            address,
-            shape.clone(),
-            key.dtype,
-            &ops::meta(),
-        )?)
+        Ok(ops::meta_at(address, shape.clone(), key.dtype)?)
     }
 }
 
@@ -380,12 +375,7 @@ impl RetainedWeights for Reload<'_> {
     fn writable(&self, key: &WeightKey, shape: &Shape) -> nn::Result<Tensor> {
         self.store.note_table(key);
 
-        Ok(ops::retained(
-            META_BASE,
-            shape.clone(),
-            key.dtype,
-            &ops::meta(),
-        )?)
+        Ok(ops::meta_at(META_BASE, shape.clone(), key.dtype)?)
     }
 }
 

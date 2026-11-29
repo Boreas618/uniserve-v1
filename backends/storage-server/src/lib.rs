@@ -24,6 +24,8 @@
 pub mod buffer_pool;
 mod child;
 pub mod command;
+#[cfg(feature = "verification")]
+pub mod device_trace;
 mod directory;
 mod dlopen;
 mod error;
@@ -41,7 +43,9 @@ pub use server::{Control, Handoff, Rendering, Server, Storage, list};
 
 pub(crate) type ClientId = u64;
 
-/// This host's name, as the kernel states it (`uname(2)`'s node name).
+/// This host's name, as the kernel states it (`uname(2)`'s node name), which a calibration's
+/// loopback pair of Transfer Engines names the host by: only this host reaches them. A node of a
+/// deployment is named by its entry of the deployment's `hosts` instead (`Children::node`).
 ///
 /// # Errors
 ///

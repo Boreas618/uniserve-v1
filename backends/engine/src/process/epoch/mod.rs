@@ -61,22 +61,26 @@ pub(crate) fn drain(
     schedulers: &[Sender<Message>],
     deadline: Option<Instant>,
     shrink: bool,
+    lend: bool,
 ) -> Result<Vec<Receiver<()>>> {
-    drain_for(MigrationCause::Drain, schedulers, deadline, shrink)
+    drain_for(MigrationCause::Drain, schedulers, deadline, shrink, lend)
 }
 
-/// [`drain`] for `cause`: the requests that leave by the deadline are migratable for it.
+/// [`drain`] for `cause`: the requests that leave by the deadline are migratable for it. With
+/// `lend`, a request still running at the deadline leaves with a lend of its positions, for the
+/// KV cache's lease (`Message::Drain`).
 pub(crate) fn drain_for(
     cause: MigrationCause,
     schedulers: &[Sender<Message>],
     deadline: Option<Instant>,
     shrink: bool,
+    lend: bool,
 ) -> Result<Vec<Receiver<()>>> {
     let mut replies = Vec::with_capacity(schedulers.len());
     for (index, inbox) in schedulers.iter().enumerate() {
         let (reply, replied) = crossbeam_channel::bounded(1);
         inbox
-            .send(Message::Drain(cause, deadline, shrink, reply))
+            .send(Message::Drain(cause, deadline, shrink, lend, reply))
             .map_err(|_| stopped(index))?;
         replies.push(replied);
     }
@@ -146,6 +150,7 @@ pub(crate) fn release(
 
     let devices =
         binding.release_segments(&groups, region, u32::try_from(from).unwrap_or(u32::MAX))?;
+    binding.place_peers(&mut lock(head), Some(&groups))?;
     Ok((devices, released.saturating_mul(part_bytes)))
 }
 
@@ -226,20 +231,95 @@ pub(crate) fn grow(
     binding: &WeightBinding,
     held: &AtomicBool,
 ) -> Result<Vec<(u8, u32)>> {
-    let mut round = 1_u32;
-    let mut reached = Vec::new();
-    loop {
-        if held.load(Ordering::Acquire) {
-            tracing::info!("a grow stops: a generation update holds the room it made");
-            return Ok(reached);
+    // The regions below their numbering grow while the rounds run: a request they cannot hold
+    // yet waits for them, and is decided once the grow ended ([`state_growth`]).
+    state_growth(schedulers, head, binding, true)?;
+    let grown = (|| -> Result<Vec<(u8, u32)>> {
+        let mut round = 1_u32;
+        let mut reached = Vec::new();
+        loop {
+            if held.load(Ordering::Acquire) {
+                tracing::info!("a grow stops: a generation update holds the room it made");
+                return Ok(reached);
+            }
+            let created = create_fitting(&mut lock(head), binding, None, Some(round))?;
+            reached = grow_regions(schedulers, head)?;
+            if created == 0 {
+                return Ok(reached);
+            }
+            round = round.saturating_mul(2).min(MAX_GROW_ROUND);
         }
-        let created = create_fitting(&mut lock(head), binding, None, Some(round))?;
-        reached = grow_regions(schedulers, head)?;
-        if created == 0 {
-            return Ok(reached);
-        }
-        round = round.saturating_mul(2).min(MAX_GROW_ROUND);
+    })();
+    let stated = state_growth(schedulers, head, binding, false);
+    let reached = grown?;
+    stated?;
+    Ok(reached)
+}
+
+/// States to each scheduler the growth its device KV regions have outstanding
+/// (`Message::Growing`): a region whose segments hold fewer units than it serves (its stated
+/// units within the numbering it shares) grows toward them while `growing` (a grow's rounds run),
+/// or while memory the deployment's other epochs hold on a rank's GPU (`Room::elsewhere`) returns
+/// to the quota as they drain, which a `Grow` then creates the region's segments in; any other
+/// region has none, and a request it cannot hold ends. The units a region holds are those its
+/// space's segment table covers past its reserved units, as the head keeps the table through its
+/// grants and withdrawals: a target promoted with its first segments, or a region a release
+/// shrank, holds fewer than it serves. The growth is finite and known, never a wait on time.
+///
+/// # Errors
+///
+/// A rank's failure to read its room, or a scheduler that stopped.
+pub(crate) fn state_growth(
+    schedulers: &[Sender<Message>],
+    head: &Mutex<StorageClient>,
+    binding: &WeightBinding,
+    growing: bool,
+) -> Result<()> {
+    let regions: Vec<(usize, u8, u32, u32, Vec<GroupId>)> = {
+        let head = lock(head);
+        let (open, opened) = session(&head)?;
+        kv_regions(open)
+            .into_iter()
+            .filter_map(|index| {
+                let stated = open.regions.get(index)?;
+                let &(number, _) = opened.regions.get(index)?;
+                let scheduler = scheduler_of(open, opened, number).ok()?;
+                // The units the region serves, as a promotion resizes it ([`grow_regions`]),
+                // and the units its segments hold now: each table entry is `(segment, first
+                // unit, units)` counted from the region's first unit, the reserved ones included.
+                let numbered = stated.limit.saturating_sub(stated.reserved);
+                let serves = stated.units.min(numbered);
+                let held = opened
+                    .segments
+                    .get(index)
+                    .and_then(|table| {
+                        table
+                            .iter()
+                            .map(|&(_, first, units)| first.saturating_add(units))
+                            .max()
+                    })
+                    .unwrap_or(0)
+                    .saturating_sub(stated.reserved);
+                Some((scheduler, number, held, serves, groups_of(open, index)))
+            })
+            .collect()
+    };
+
+    for (scheduler, number, held, serves, groups) in regions {
+        let outstanding = held < serves
+            && (growing
+                || binding
+                    .device_rooms(&groups, number)?
+                    .iter()
+                    .any(|(_, room, _)| room.elsewhere > 0));
+        let inbox = schedulers
+            .get(scheduler)
+            .ok_or_else(|| stopped(scheduler))?;
+        inbox
+            .send(Message::Growing(number, outstanding.then_some(serves)))
+            .map_err(|_| stopped(scheduler))?;
     }
+    Ok(())
 }
 
 /// The ranks' side of a grow ([`grow`]) and of a warm start: the ranks of each device region of
@@ -251,9 +331,9 @@ pub(crate) fn grow(
 /// relaunch, which created none past the memory its lost predecessor left, creates here what its
 /// quota holds past it once its warm process has taken that predecessor's reservation over.
 ///
-/// `capacity` is the tokens a deployment states its cache holds (`kv_cache_config.max_tokens`)
-/// when a start creates its regions: such a region is created whole, and refused, naming the
-/// capacity and the warm processes of this process's ranks, when a rank's quota cannot hold what
+/// `arena` is the bytes a deployment states each rank's device arena takes
+/// (`kv_cache_config.arena_bytes`) when a start creates its regions: such a region is created
+/// whole, and refused, naming the stated bytes and the warm processes of this process's ranks, when a rank's quota cannot hold what
 /// it gave back even as the epochs it starts beside drain (`Room::elsewhere`); what those epochs
 /// hold now it grows into by `Grow` as they drain. `limit` caps the segments each region creates,
 /// a round of a grow's ([`grow`]); `None` creates every one that fits. Returns the segments the
@@ -261,20 +341,20 @@ pub(crate) fn grow(
 ///
 /// # Errors
 ///
-/// A stated capacity the quota cannot hold, a rank's failure or refusal, or the Storage
+/// A stated arena the quota cannot hold, a rank's failure or refusal, or the Storage
 /// Server's refusal of a grant.
 pub(crate) fn create_fitting(
     head: &mut StorageClient,
     binding: &WeightBinding,
-    capacity: Option<u64>,
+    arena: Option<u64>,
     limit: Option<u32>,
 ) -> Result<usize> {
     let regions = device_regions(head)?;
 
     let mut created = 0;
     for (index, number, name, groups) in regions {
-        if let Some(tokens) = capacity {
-            whole(binding, &groups, number, (&name, tokens))?;
+        if let Some(bytes) = arena {
+            whole(binding, &groups, number, (&name, bytes))?;
         }
         let fitting = binding.fitting_segments(&groups, number)?;
         let fitting = limit.map_or(fitting, |limit| fitting.min(limit));
@@ -283,6 +363,8 @@ pub(crate) fn create_fitting(
         }
 
         let tables = binding.create_segments(&groups, number, Some(fitting))?;
+        // Where the peers' ranks keep the created units is stated before they are granted.
+        binding.place_peers(head, Some(&groups))?;
         let granted = grant_held(head, index, &tables)?;
         created += granted;
         tracing::info!(
@@ -380,7 +462,7 @@ pub(crate) fn release_withdrawn_shared(
 /// region keeps the segments from the first that every rank of it, the peers' included, holds
 /// beside its warm process (`WeightBinding::warm_segments`); the head withdraws the rest from the
 /// region's space, the last first, and the ranks give them back, so each rank's warm process then
-/// fits its quota and is reserved (`WeightBinding::reserve_serving`). A stated capacity that gave
+/// fits its quota and is reserved (`WeightBinding::reserve_serving`). A stated arena that gave
 /// a segment back here is refused by name when the ranks create what fits ([`create_fitting`]).
 ///
 /// The session's regions hold no unit yet (the schedulers resize them once the engine is
@@ -411,6 +493,7 @@ pub(crate) fn keep_warm_segments(head: &mut StorageClient, binding: &WeightBindi
             )
         })?;
         binding.release_segments(&groups, number, u32::try_from(from).unwrap_or(u32::MAX))?;
+        binding.place_peers(head, Some(&groups))?;
         tracing::info!(
             region = %name,
             kept = from,
@@ -421,22 +504,22 @@ pub(crate) fn keep_warm_segments(head: &mut StorageClient, binding: &WeightBindi
     Ok(())
 }
 
-/// Refuses a device region `name` (numbered `number`) of a deployment that states a capacity of
-/// `tokens` tokens whose ranks, those of the worker groups `groups`, cannot hold every segment
+/// Refuses a device region `name` (numbered `number`) of a deployment that states an arena of
+/// `bytes` bytes whose ranks, those of the worker groups `groups`, cannot hold every segment
 /// they gave back: what the deployment's quota
 /// of a rank's GPU and its device have room for, with what other epochs of the deployment hold
 /// there, which returns as they drain ([`create_fitting`]).
 ///
 /// # Errors
 ///
-/// The refusal, naming the capacity, the bytes the given-back segments take on the rank's GPU, its
+/// The refusal, naming the stated arena, the bytes the given-back segments take on the rank's GPU, its
 /// room, and the warm processes this process's ranks reserved; a rank's failure to state its
 /// segments or its room.
 fn whole(
     binding: &WeightBinding,
     groups: &[GroupId],
     number: u8,
-    (name, tokens): (&str, u64),
+    (name, stated): (&str, u64),
 ) -> Result<()> {
     // Every rank of a region holds the same segments; the units given back are the most any
     // rank's table leaves uncreated.
@@ -470,7 +553,7 @@ fn whole(
             .collect();
         let gpu: String = gpu.iter().map(|byte| format!("{byte:02x}")).collect();
         bail!(
-            "kv_cache_config.max_tokens = {tokens} does not fit beside the warm process: \
+            "kv_cache_config.arena_bytes = {stated} does not fit beside the warm process: \
              region {name} needs {needed} more bytes on GPU {gpu}, whose quota leaves {} and \
              whose device has {} free, with {} that other epochs hold; the warm processes of this \
              process's ranks hold {}",
@@ -495,6 +578,14 @@ fn whole(
 /// ([`grow_regions`]), and every scheduler admits again. The regions a drain shrank grow by
 /// [`grow`].
 ///
+/// A peer's opening (no `head`) restores and reserves nothing itself: the scheduler node's
+/// opening does both on every peer's ranks over their links ([`WeightBinding::restore_graphs`],
+/// [`WeightBinding::reserve_serving`]), and at a start only after its ranks, the peers' included,
+/// gave back the segments their quotas no longer hold beside their warm processes
+/// (`keep_warm_segments`). A peer that reserved its warm process as its own start ended would
+/// measure it beside every segment the scheduler node is about to have it give back, and so
+/// exceed its quota.
+///
 /// The resize is where the epoch's sizes take effect: the start resizes no region, and a parked
 /// engine grows none ([`crate::process::lifecycle::grow`]), so the regions a target of the same
 /// layout shares with the serving engine keep the serving epoch's sizes until the target's
@@ -512,6 +603,11 @@ pub(crate) fn promote(
     head: Option<&Mutex<StorageClient>>,
     binding: &WeightBinding,
 ) -> Result<()> {
+    let Some(head) = head else {
+        resume(schedulers);
+        return Ok(());
+    };
+
     binding
         .restore_graphs()
         .context("restoring the promoted engine's graph pools")?;
@@ -519,10 +615,12 @@ pub(crate) fn promote(
         .reserve_serving()
         .context("reserving what the ranks hold in their devices' quotas")?;
 
-    // The regions are resized first, so the first request admitted finds what the epoch states.
-    if let Some(head) = head {
-        grow_regions(schedulers, head).context("resizing the promoted engine's regions")?;
-    }
+    // The regions are resized first, so the first request admitted finds what the epoch states,
+    // and the growth they have outstanding (a target's while the serving epoch's memory returns)
+    // is stated before any request is admitted.
+    grow_regions(schedulers, head).context("resizing the promoted engine's regions")?;
+    state_growth(schedulers, head, binding, false)
+        .context("stating the promoted engine's growth outstanding")?;
     resume(schedulers);
     Ok(())
 }
@@ -555,7 +653,8 @@ pub(super) fn kv_regions(open: &Open) -> Vec<usize> {
         .groups
         .iter()
         .flat_map(|group| group.regions.iter().zip(&open.classes))
-        .filter(|(_, class)| class.units > 0)
+        // A context class's pages lie in the group's arena; a class of units, in its region.
+        .filter(|(_, class)| class.context.is_some() || class.units > 0)
         .flat_map(|(regions, _)| regions.iter().map(|&region| usize::from(region)))
         .filter(|&index| {
             open.regions
@@ -607,22 +706,54 @@ pub(super) fn groups_of(open: &Open, index: usize) -> Vec<GroupId> {
         .collect()
 }
 
+/// Every region a scheduler's queue pair uses, by the scheduler's position in the session's
+/// order and the region's number: the slot rows and the regions of every class of the groups the
+/// scheduler lists, each once; and the host region of each class's host copies, which every
+/// scheduler shares, under the first scheduler only, so that one queue pair resizes it.
+pub(super) fn scheduler_regions(open: &Open, opened: &Opened) -> Vec<(usize, u8)> {
+    let mut used: Vec<(usize, u8)> = Vec::new();
+    if !open.schedulers.is_empty() {
+        for (index, _) in open.classes.iter().filter_map(|class| class.host) {
+            let Some(&(number, _)) = opened.regions.get(usize::from(index)) else {
+                continue;
+            };
+            if !used.contains(&(0, number)) {
+                used.push((0, number));
+            }
+        }
+    }
+    for (scheduler, listed) in open.schedulers.iter().enumerate() {
+        for group in open
+            .groups
+            .iter()
+            .filter(|group| listed.contains(&group.id))
+        {
+            let indices =
+                std::iter::once(group.slots).chain(group.regions.iter().flatten().copied());
+            for index in indices {
+                let Some(&(number, _)) = opened.regions.get(usize::from(index)) else {
+                    continue;
+                };
+                if !used.contains(&(scheduler, number)) {
+                    used.push((scheduler, number));
+                }
+            }
+        }
+    }
+    used
+}
+
 /// The position, in the session's order of schedulers, of the scheduler whose queue pair uses the
 /// region the buffer pool numbers `number`: the one whose `Resize` changes it.
 ///
 /// # Errors
 ///
 /// When no scheduler's queue pair uses the region.
-pub(super) fn scheduler_of(opened: &Opened, number: u8) -> Result<usize> {
-    opened
-        .registers
-        .iter()
-        .position(|registers| {
-            registers
-                .capacity
-                .iter()
-                .any(|&(numbered, _)| numbered == number)
-        })
+pub(super) fn scheduler_of(open: &Open, opened: &Opened, number: u8) -> Result<usize> {
+    scheduler_regions(open, opened)
+        .into_iter()
+        .find(|&(_, used)| used == number)
+        .map(|(scheduler, _)| scheduler)
         .with_context(|| format!("no scheduler's queue pair uses region {number}"))
 }
 
@@ -721,8 +852,8 @@ pub(super) fn grant_held(
 /// The session asks for no unit of a region whose memory the ranks create once it is open, so
 /// this is how a promoted engine's regions ([`promote`]), and a woken engine's, reach the
 /// segments the head granted. A region an earlier epoch opened keeps that epoch's numbering and
-/// units at `Open`, so this is how the epoch's own statement of its device cache
-/// (`kv_cache_config.max_tokens`) and of its host tier (`kv_cache_config.host_gib`) takes effect
+/// units at `Open`, so this is how the epoch's own statement of its device arena
+/// (`kv_cache_config.arena_bytes`) and of its host tier (`kv_cache_config.host_gib`) takes effect
 /// on a region of the same layout, a shrink to fewer units and a
 /// grow back alike, once the epoch is promoted.
 ///
@@ -738,8 +869,8 @@ pub(super) fn grow_regions(
         let (open, opened) = session(&head)?;
 
         let mut targets = Vec::new();
-        for (scheduler, registers) in opened.registers.iter().enumerate() {
-            for &(number, _) in &registers.capacity {
+        for (scheduler, number) in scheduler_regions(open, opened) {
+            {
                 let Ok(index) = index_of(opened, number) else {
                     continue;
                 };

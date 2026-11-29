@@ -1,118 +1,16 @@
 //! The worker groups a scheduler places requests on (the architecture documentation
 //! `WorkerGroup` and `Capacity`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 
-use crate::batch::Capacity;
 use proto::config::{SchedulerConfig, WorkerGroupConfig, WorkerGroupRole};
+use proto::request::GenerationFeatures;
 use storage::runtime::{self, GroupId};
 
+use crate::batch::Capacity;
+
 use super::types::{Error, ceilings};
-
-/// The decoded tokens between two recurrent-state checkpoints of a group that holds a cache: its
-/// deployment's `kv_cache_config.state_interval`.
-pub(super) fn state_interval(capacity: &Capacity) -> Option<u32> {
-    capacity
-        .kv_cache
-        .as_ref()
-        .map(|config| config.state_interval.get())
-}
-
-/// Encapsulated per-group occupancy and batch queue counters.
-///
-/// Invariants: `in_flight <= config.queue_depth` and
-/// `occupied[f] <= capacity.rows(f)` for every served function `f`.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Occupancy {
-    /// Per function name, the requests the stage serving it holds now.
-    occupied: BTreeMap<String, u32>,
-    /// Batches submitted to the group whose output has not been applied.
-    in_flight: u32,
-    /// Requests placed on the group.
-    num_requests: u32,
-}
-
-impl Occupancy {
-    /// Whether `function` can accept another request given its `rows` capacity and whether the
-    /// request is already holding that stage.
-    pub(crate) fn has_room(
-        &self,
-        function: &str,
-        rows: &BTreeMap<String, u32>,
-        holding: bool,
-    ) -> bool {
-        let Some(&limit) = rows.get(function) else {
-            return false;
-        };
-        let occupied = self.occupied.get(function).copied().unwrap_or(0);
-        holding || occupied < limit
-    }
-
-    /// Counts a request acquiring `function` when `takes` is true.
-    pub(crate) fn occupy(&mut self, function: &str, takes: bool) {
-        if takes {
-            *self.occupied.entry(function.to_owned()).or_insert(0) += 1;
-        }
-    }
-
-    /// Releases `function` when `gives_up` is true.
-    pub(crate) fn vacate(&mut self, function: &str, gives_up: bool) {
-        if gives_up {
-            self.release(function);
-        }
-    }
-
-    /// Releases one hold on `function`.
-    pub(crate) fn release(&mut self, function: &str) {
-        if let Some(occupied) = self.occupied.get_mut(function) {
-            *occupied = occupied.saturating_sub(1);
-        }
-    }
-
-    /// Counts a request placed on the group.
-    pub(crate) fn join(&mut self) {
-        self.num_requests += 1;
-    }
-
-    /// Takes a request off the group and releases every stage named in `held`.
-    pub(crate) fn leave(&mut self, held: &[String]) {
-        self.num_requests = self.num_requests.saturating_sub(1);
-        for function in held {
-            self.release(function);
-        }
-    }
-
-    /// Records a batch submitted to this group.
-    pub(crate) fn submit_batch(&mut self) {
-        self.in_flight += 1;
-    }
-
-    /// Records a batch whose output has been applied.
-    pub(crate) fn finish_batch(&mut self) {
-        self.in_flight = self.in_flight.saturating_sub(1);
-    }
-
-    /// Batches currently in flight on this group.
-    pub(crate) fn in_flight(&self) -> u32 {
-        self.in_flight
-    }
-
-    /// Requests currently placed on this group.
-    pub(crate) fn requests(&self) -> u32 {
-        self.num_requests
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_in_flight(&mut self, count: u32) {
-        self.in_flight = count;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_requests(&mut self, count: u32) {
-        self.num_requests = count;
-    }
-}
 
 /// One worker group of a scheduler.
 #[derive(Clone, Debug)]
@@ -123,8 +21,16 @@ pub(crate) struct WorkerGroup {
     pub capacity: Capacity,
     /// The group as the epoch's session with the buffer pool states it.
     pub layout: runtime::Group,
-    /// Mutable stage occupancy, in-flight batch count, and placed request count.
-    pub occupancy: Occupancy,
+    /// The requests the serving machine holds on the group (its slots in use).
+    pub held: u32,
+    /// The batches submitted to the group so far: the sequence of its last batch, which a
+    /// `Grow` that its next batch writes is stamped after.
+    pub submitted: u64,
+    /// The batches submitted whose output has not returned.
+    pub in_flight: u32,
+    /// Batches of launched steps the group's queue has no place for yet, in launch order: each
+    /// is submitted once a batch of the group returns (`config.queue_depth` on the device).
+    pub queued: std::collections::VecDeque<crate::batch::Batch>,
 }
 
 impl WorkerGroup {
@@ -133,13 +39,16 @@ impl WorkerGroup {
         config: WorkerGroupConfig,
         capacity: Capacity,
         layout: runtime::Group,
-    ) -> Result<Self, Error> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             config,
             capacity,
             layout,
-            occupancy: Occupancy::default(),
-        })
+            held: 0,
+            submitted: 0,
+            in_flight: 0,
+            queued: std::collections::VecDeque::new(),
+        }
     }
 
     /// The number the session gives the group.
@@ -147,8 +56,8 @@ impl WorkerGroup {
         self.layout.id
     }
 
-    /// The device regions the group's owners take blocks of `class` from, as indices into the
-    /// session's regions; empty for a class the group lacks.
+    /// The regions the group's owners take pages of `class` from, by number; empty for a class
+    /// the group lacks.
     pub(crate) fn regions(&self, class: u8) -> &[u8] {
         self.layout
             .regions
@@ -161,15 +70,33 @@ impl WorkerGroup {
     pub(crate) fn serves(&self, function: &str) -> bool {
         self.config.role == WorkerGroupRole::Model && self.capacity.serves(function)
     }
+}
 
-    /// The stage whose occupancy a call of `function` counts in.
-    pub(crate) fn stage<'a>(&self, function: &'a str) -> &'a str {
-        function
+/// The generation features the groups serve: text generation where a group ingests prompts and
+/// a group computes tokens, and vision encoding where a group that ingests prompts also encodes
+/// images with a vision encoder, on the stream of the prefill that reads them. Latent encodings
+/// are not served.
+pub(super) fn served_features(groups: &[WorkerGroup]) -> GenerationFeatures {
+    let ingests = groups
+        .iter()
+        .any(|group| group.capacity.ingest_function().is_some());
+    let progresses = groups
+        .iter()
+        .any(|group| group.capacity.progress_function().is_some());
+    if !(ingests && progresses) {
+        return GenerationFeatures::empty();
     }
-
-    /// Counts a request placed on the group.
-    pub(crate) fn join(&mut self) {
-        self.occupancy.join();
+    let encodes = groups.iter().any(|group| {
+        group.capacity.ingest_function().is_some()
+            && group
+                .capacity
+                .encoder_function(proto::request::ImageEncoder::Vision)
+                .is_some()
+    });
+    if encodes {
+        GenerationFeatures::UNDERSTANDING | GenerationFeatures::VISION_ENCODE
+    } else {
+        GenerationFeatures::UNDERSTANDING
     }
 }
 
@@ -235,432 +162,4 @@ pub(super) fn slots(groups: &[WorkerGroup]) -> Option<u32> {
                 .reduce(u32::saturating_add)
         })
         .min()
-}
-
-#[cfg(test)]
-mod tests {
-    use std::borrow::Cow;
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
-    use std::time::Instant;
-
-    use crate::batch::{Batch, BatchId, Columns, Extent, Shape, StepMode};
-    use proto::config::{
-        SchedulerConfig, WorkerGroupConfig, WorkerGroupId, WorkerGroupRole, WorkerRank,
-    };
-    use proto::request::{GenerationRequest, RequestId};
-    use storage::QueuePair;
-    use storage::runtime::{self, Completion, GroupId, Medium, Region};
-
-    use super::super::{Blocks, Executor, Request, RequestStatus, Scheduler};
-    use super::{Capacity, WorkerGroup};
-
-    struct Idle;
-
-    impl Executor for Idle {
-        fn submit(&self, _: Batch) {}
-
-        fn map(
-            &self,
-            _: GroupId,
-            _: u32,
-            _: runtime::RequestId,
-            _: runtime::Request,
-            _: Completion,
-        ) {
-        }
-
-        fn stamp(&self, _: GroupId, _: Vec<runtime::Request>) {}
-    }
-
-    fn config(id: &str, role: WorkerGroupRole, hosts: &[&str]) -> WorkerGroupConfig {
-        WorkerGroupConfig {
-            id: WorkerGroupId(id.to_owned()),
-            role,
-            copies: 1,
-            ranks: hosts
-                .iter()
-                .map(|host| WorkerRank {
-                    host: (*host).to_owned(),
-                    device: "cpu".parse().unwrap(),
-                })
-                .collect(),
-            blocks: BTreeMap::new(),
-            queue_depth: 2,
-            mem_fraction_static: None,
-        }
-    }
-
-    fn capacity(functions: &[&str], rows: u32) -> Capacity {
-        let mut map = BTreeMap::new();
-        let mut buckets = Vec::new();
-        let mut encoders = BTreeMap::new();
-        for &function in functions {
-            map.insert(function.to_owned(), rows);
-            match function {
-                "prefill" => buckets.push(Shape::prefill(rows, 512, StepMode::PREFILL_OUTPUT)),
-                "decode" => buckets.push(Shape::decode(rows, false)),
-                "verify" => buckets.push(Shape::verify(rows, rows * 4, false)),
-                "encode_image" => {
-                    encoders.insert(proto::request::ImageEncoder::Vision, function.to_owned());
-                    buckets.push(Shape::encode_image(rows, 0));
-                }
-                "encode_latent" => {
-                    encoders.insert(proto::request::ImageEncoder::Latent, function.to_owned());
-                    buckets.push(Shape::host_tokens(function.to_owned(), rows, 0));
-                }
-                _ => {}
-            }
-        }
-        Capacity {
-            functions: map,
-            slots: 8,
-            kv_cache: None,
-            cache_groups: Vec::new(),
-            seeds: Vec::new(),
-            buckets: buckets.into(),
-            max_model_len: 4096,
-            bos_token_id: 0,
-            eos_token_ids: Vec::new(),
-            token_history: 0,
-            feature_bytes: 0,
-            encoder_identity: String::new(),
-            call_window: 2,
-            encoders,
-        }
-    }
-
-    fn group(config: WorkerGroupConfig, capacity: Capacity) -> WorkerGroup {
-        let layout = runtime::Group {
-            id: GroupId(0),
-            memory: "memory".to_owned(),
-            slots: 0,
-            regions: Vec::new(),
-            receives: Vec::new(),
-            parts: Vec::new(),
-        };
-        WorkerGroup::new(config, capacity, layout).unwrap()
-    }
-
-    fn scheduler(groups: Vec<(WorkerGroupConfig, Capacity)>, free: &[u32]) -> Scheduler {
-        let ids: Vec<GroupId> = (0..groups.len())
-            .map(|index| GroupId(u8::try_from(index).unwrap()))
-            .collect();
-        let layout = runtime::Open {
-            oldest: runtime::VERSIONS.oldest(),
-            newest: Some(runtime::VERSIONS.newest()),
-            epoch: 1,
-            trial: false,
-            regions: ids
-                .iter()
-                .map(|id| Region {
-                    name: format!("slots-{}", id.0),
-                    tier: Medium::Device,
-                    space: format!("slots-{}", id.0),
-                    unit_bytes: 256,
-                    part_bytes: 256,
-                    reserved: 1,
-                    units: 9,
-                    limit: 9,
-                    segments: Vec::new(),
-                    memory: String::new(),
-                })
-                .collect(),
-            classes: Vec::new(),
-            trajectory: 0,
-            groups: ids
-                .iter()
-                .map(|id| runtime::Group {
-                    id: *id,
-                    memory: format!("memory-{}", id.0),
-                    slots: id.0,
-                    regions: Vec::new(),
-                    receives: Vec::new(),
-                    parts: Vec::new(),
-                })
-                .collect(),
-            schedulers: vec![ids.clone()],
-        };
-        let opened = runtime::Opened {
-            regions: ids.iter().map(|id| (id.0 + 1, 9)).collect(),
-            segments: Vec::new(),
-            limits: Vec::new(),
-            registers: vec![runtime::Registers {
-                completed: Vec::new(),
-                capacity: Vec::new(),
-            }],
-            session: 0,
-            version: None,
-        };
-
-        let (output, _) = crossbeam_channel::unbounded();
-        let mut scheduler = Scheduler::new(
-            SchedulerConfig::default(),
-            proto::request::GenerationLimits::default(),
-            &layout,
-            &opened,
-            0,
-            QueuePair::create(4096, 1).unwrap(),
-            groups,
-            crate::scheduler::tests::built_in(),
-            Box::new(Idle),
-            output,
-            Arc::new(crate::batch::Generations::default()),
-            crate::scheduler::tests::tuned(),
-        )
-        .unwrap();
-        *scheduler.kv.available_mut() = free.to_vec();
-        scheduler
-    }
-
-    fn request(id: u64) -> Request {
-        let input = GenerationRequest {
-            trace: 0,
-            request_id: RequestId(id),
-            prompt_token_ids: vec![1, 2, 3],
-            multimodal_inputs: Default::default(),
-            sampling: Default::default(),
-            max_und_tokens: 4,
-            priority: 0,
-            cache: Default::default(),
-            generated_token_ids: Vec::new(),
-            adapter: 0,
-            transfer: false,
-            lend: None,
-        };
-        let now = Instant::now();
-        Request {
-            id: RequestId(id),
-            input: input.into(),
-            arrival: now,
-            status: RequestStatus::Running,
-            groups: BTreeMap::new(),
-            attachments: Vec::new(),
-            scheduled: BTreeMap::new(),
-            completed: BTreeMap::new(),
-            early: Vec::new(),
-            blocks: vec![Blocks::default()],
-            queued: false,
-            pending: 0,
-            token_ids: vec![1, 2, 3],
-            num_prompt_tokens: 3,
-            num_computed_tokens: 0,
-            num_tokens_in_flight: 0,
-            num_ingest_in_flight: 0,
-            unwritten: false,
-            unkeyed_state: None,
-            num_cached_tokens: 0,
-            num_host_tokens: 0,
-            listing: 0,
-            keys: Vec::new(),
-            spec_token_ids: Vec::new(),
-            live: 0,
-            live_asked: 0,
-            num_encoded_inputs: 0,
-            encodings: Vec::new(),
-            unpinned: Vec::new(),
-            terminal: None,
-            event_credit: 64,
-            event_window: 64,
-            draft_limit: 0,
-            last_progress: now,
-            wait_sum: std::time::Duration::ZERO,
-            wait_start: None,
-            callable: true,
-            path: None,
-        }
-    }
-
-    fn schedule(group: &mut WorkerGroup, request: &mut Request, function: &str) {
-        assert!(request.group_has_room(function, group));
-        *request.scheduled.entry(function.to_owned()).or_insert(0) += 1;
-        request.occupy_group(function, group);
-    }
-
-    fn complete(group: &mut WorkerGroup, request: &mut Request, function: &str) {
-        *request.completed.entry(function.to_owned()).or_insert(0) += 1;
-        request.vacate_group(function, group);
-    }
-
-    fn batch(function: &'static str, calls: u64) -> Batch {
-        Batch {
-            id: BatchId(1),
-            group: GroupId(0),
-            function: Cow::Borrowed(function),
-            kernels: 0,
-            schedule: 0,
-            revision: 0,
-            copy_budget: proto::config::DEFAULT_COPY_BUDGET,
-            shape: Shape::decode(0, true),
-            requests: (0..calls).map(RequestId).collect(),
-            columns: Columns::default(),
-            media: Vec::new(),
-            new_slots: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn a_role_bounds_the_functions_a_group_serves() {
-        let stated = ["prefill", "decode", "verify"];
-        let served = |role| {
-            let group = group(config("g", role, &["a"]), capacity(&stated, 1));
-            stated
-                .into_iter()
-                .filter(|function| group.serves(function))
-                .collect::<Vec<_>>()
-        };
-
-        assert_eq!(served(WorkerGroupRole::Model), stated);
-        assert!(served(WorkerGroupRole::Experts).is_empty());
-    }
-
-    #[test]
-    fn an_exclusive_stage_serves_one_request_and_all_of_its_calls() {
-        let mut group = group(
-            config("g", WorkerGroupRole::Model, &["a"]),
-            capacity(&["decode"], 1),
-        );
-        let (mut first, second) = (request(1), request(2));
-
-        schedule(&mut group, &mut first, "decode");
-        schedule(&mut group, &mut first, "decode");
-        assert!(!second.group_has_room("decode", &group));
-
-        complete(&mut group, &mut first, "decode");
-        assert!(!second.group_has_room("decode", &group));
-        complete(&mut group, &mut first, "decode");
-        assert!(second.group_has_room("decode", &group));
-    }
-
-    #[test]
-    fn an_output_ahead_of_an_earlier_call_keeps_the_stage_until_that_call_returns() {
-        let mut group = group(
-            config("g", WorkerGroupRole::Model, &["a"]),
-            capacity(&["encode_image"], 1),
-        );
-        let (mut first, second) = (request(1), request(2));
-        schedule(&mut group, &mut first, "encode_image");
-        schedule(&mut group, &mut first, "encode_image");
-
-        first.early.push(("encode_image".to_owned(), 1));
-        first.vacate_group("encode_image", &mut group);
-        assert!(!second.group_has_room("encode_image", &group));
-
-        first.early.clear();
-        first.completed.insert("encode_image".to_owned(), 2);
-        first.vacate_group("encode_image", &mut group);
-        assert!(second.group_has_room("encode_image", &group));
-    }
-
-    #[test]
-    fn a_batch_grows_within_the_largest_bucket_of_its_function_and_the_slots() {
-        let mut capacity = capacity(&[], 1);
-        capacity.slots = 3;
-        capacity.buckets = vec![
-            Shape::decode(4, false),
-            Shape::prefill(2, 2, StepMode::PREFILL_OUTPUT),
-            Shape::host("encode_image", 1, false),
-            Shape {
-                function: Cow::Borrowed("custom_device"),
-                mode: StepMode::DEFAULT,
-                rows: 1,
-                tokens: 1,
-                extent: Extent::None,
-            },
-        ]
-        .into();
-
-        assert!(capacity.holds(&batch("decode", 2), "decode"));
-        assert!(!capacity.holds(&batch("decode", 3), "decode"));
-        assert!(capacity.holds(&batch("prefill", 1), "prefill"));
-        assert!(!capacity.holds(&batch("prefill", 2), "prefill"));
-        assert!(!capacity.holds(&batch("custom_device", 1), "custom_device"));
-
-        // A function no bucket names runs one call per batch; a host stage takes every call.
-        assert!(capacity.holds(&batch("verify", 0), "verify"));
-        assert!(!capacity.holds(&batch("verify", 1), "verify"));
-        assert!(capacity.holds(&batch("encode_image", 5), "encode_image"));
-    }
-
-    #[test]
-    fn a_request_stays_on_the_group_it_runs_on() {
-        let model = || {
-            (
-                config("model", WorkerGroupRole::Model, &["a"]),
-                capacity(&["prefill", "decode"], 1),
-            )
-        };
-        let mut scheduler = scheduler(vec![model(), model()], &[4, 4]);
-        scheduler.groups[1].occupancy.set_requests(3);
-        let mut placed = request(1);
-        placed.groups.insert("prefill".to_owned(), GroupId(1));
-
-        let candidates = scheduler.candidates(&placed, "decode");
-        assert_eq!(candidates, [GroupId(0), GroupId(1)]);
-        assert_eq!(
-            scheduler.choose(&placed, &candidates, Some(0)),
-            Some(GroupId(1))
-        );
-
-        placed
-            .groups
-            .insert("encode_image".to_owned(), GroupId(1));
-        placed.groups.insert("prefill".to_owned(), GroupId(0));
-        let candidates = scheduler.candidates(&placed, "decode");
-        assert_eq!(candidates, [GroupId(0), GroupId(1)]);
-        assert_eq!(
-            scheduler.choose(&placed, &candidates, None),
-            Some(GroupId(0))
-        );
-    }
-
-    #[test]
-    fn a_new_request_goes_where_the_policy_names_or_to_the_least_loaded_group() {
-        let model = || {
-            (
-                config("model", WorkerGroupRole::Model, &["a"]),
-                capacity(&["prefill"], 1),
-            )
-        };
-        let mut scheduler = scheduler(vec![model(), model(), model()], &[5, 3, 4]);
-        scheduler.groups[0].occupancy.set_requests(2);
-        scheduler.groups[1].occupancy.set_requests(1);
-        scheduler.groups[2].occupancy.set_requests(1);
-        let fresh = request(1);
-        let candidates = scheduler.candidates(&fresh, "prefill");
-
-        assert_eq!(
-            scheduler.choose(&fresh, &candidates, Some(0)),
-            Some(GroupId(0))
-        );
-        assert_eq!(
-            scheduler.choose(&fresh, &candidates, Some(3)),
-            Some(GroupId(2))
-        );
-
-        *scheduler.kv.available_mut() = vec![4, 4, 4];
-        assert_eq!(
-            scheduler.choose(&fresh, &candidates, None),
-            Some(GroupId(1))
-        );
-    }
-
-    #[test]
-    fn a_group_without_a_free_slot_takes_only_the_requests_it_holds() {
-        let model = || {
-            (
-                config("model", WorkerGroupRole::Model, &["a"]),
-                capacity(&["prefill", "decode"], 1),
-            )
-        };
-        let scheduler = scheduler(vec![model(), model()], &[0, 2]);
-        let mut held = request(1);
-
-        assert_eq!(scheduler.candidates(&held, "prefill"), [GroupId(1)]);
-        held.groups.insert("prefill".to_owned(), GroupId(0));
-        assert_eq!(
-            scheduler.candidates(&held, "decode"),
-            [GroupId(0), GroupId(1)]
-        );
-    }
 }

@@ -487,11 +487,6 @@ LEMMA TypeInvNext == TypeInv /\ [Next]_vars => TypeInv'
       BY Assumptions DEF ConstantsOK, InputOK, InputKinds
     <2> QED
       BY <1>6, <1>0, <2>1, DaemonActsOK DEF RetainWeights, DaemonActs, OutsideDaemon
-  <1>7. CASE \E l \in StopEngines : StopEngine(l)
-    <2>1. \A l : InputOK([k |-> "stop_engine", launch |-> l])
-      BY DEF InputOK, InputKinds
-    <2> QED
-      BY <1>7, <1>0, <2>1, DaemonActsOK DEF StopEngine, DaemonActs, OutsideDaemon
   <1>8. CASE \E x \in Executors : Perform(x)
     <2> SUFFICES ASSUME NEW x \in Executors, Perform(x) PROVE TypeInv'
       BY <1>8
@@ -633,7 +628,7 @@ LEMMA TypeInvNext == TypeInv /\ [Next]_vars => TypeInv'
     <2> QED
       BY <1>12, <1>0, <2>1 DEF Follow, RoleSwitch
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>3a, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
+    BY <1>1, <1>2, <1>3, <1>3a, <1>4, <1>5, <1>6, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
 
 THEOREM TypeInvHolds == Spec => []TypeInv
   BY TypeInvInit, TypeInvNext, PTL DEF Spec
@@ -652,8 +647,8 @@ LEMMA StepKeptEpoch ==
     BY <1>1, <1>a DEF vars, blockVars
   <1>2. CASE Apply \/ (\E kind \in {"commit", "rollback", "threshold", "begin_trial"} : Decide(kind))
              \/ (\E s \in Steers : Steer(s))
-             \/ Wake \/ TakeEnd \/ RetainWeights \/ (\E l \in StopEngines : StopEngine(l))
-    BY <1>2, <1>a DEF Apply, Decide, Steer, Wake, TakeEnd, RetainWeights, StopEngine, OutsideDaemon
+             \/ Wake \/ TakeEnd \/ RetainWeights
+    BY <1>2, <1>a DEF Apply, Decide, Steer, Wake, TakeEnd, RetainWeights, OutsideDaemon
   <1>3. CASE \E x \in Executors : Perform(x)
     <2> SUFFICES ASSUME NEW x \in Executors, Perform(x) PROVE KeepsEpochs(req, req')
       BY <1>3

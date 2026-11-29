@@ -33,12 +33,24 @@
 //! | Host storage | [`PinnedBuffer`] (deferred), [`HostRegistration`] (synchronous) | on drop |
 //! | NCCL | [`Communicator`] | explicit `destroy`, and only after every graph that captured one of its collectives is gone |
 //! | NVML | [`Nvml`] | `nvmlShutdown` on drop |
+//! | A share of a range of device memory | [`Lease`], [`Lender`] | the owner's release waits until no lease is held |
+//! | One position of a stream | [`Point`], [`Observed`] | `cuEventDestroy` on drop |
 //!
 //! Device addresses are plain `u64` values (`CUdeviceptr`, unified with host
-//! pointers). Operations that read or write through an address are `unsafe`:
-//! the caller keeps the storage alive until the stream work completes.
-//! Releasing storage never synchronizes on the dropping thread; see
-//! [`reclaim`].
+//! pointers). Copies and fills name every range they touch by a [`Lease`]
+//! (`memory::copy`), and what they submit holds the leases until the device
+//! passed it ([`Issued`]). What a graph captures is kept alive by the graph
+//! itself: the owner of a range lends it as a [`Lease`], which the tensors and
+//! operands of `ops` carry and a capture keeps until its last replay ended
+//! (`memory::lease`). Releasing storage never synchronizes on the dropping
+//! thread; see [`reclaim`].
+
+// The device boundary makes device addresses, which the backends past it reach only through
+// leases (`clippy.toml`).
+#![allow(
+    clippy::disallowed_methods,
+    reason = "platform is the device boundary, where addresses are made"
+)]
 
 mod context;
 pub mod cupti;
@@ -54,6 +66,7 @@ mod nvml;
 pub mod reclaim;
 mod stream;
 mod sys;
+pub mod trace;
 
 pub use context::{DeviceGuard, PrimaryContext, profiler_start, profiler_stop};
 pub use device::{DeviceAttribute, DeviceId, DevicePtr, DeviceRange, DeviceUuid, MemoryInfo};
@@ -71,16 +84,19 @@ pub use kernel::tensormap::{Interleave, L2Promotion, OobFill, Swizzle, TensorMap
 pub use memory::allocation::{DeviceAllocation, HostRegistration, PeerMapping, PinnedBuffer};
 pub use memory::allocator::{Allocator, Buffer};
 pub use memory::copy::{
-    CopyBatch, Pitched, PitchedBatch, SourceOrder, memcpy_async, memset_2d_d8, memset_2d_d32,
-    memset_d8, memset_d16, memset_d32,
+    CopyBatch, Pitched, PitchedBatch, Recording, copy, copy_from_host, copy_to_host, fill_rows_u8,
+    fill_rows_u32, fill_u8, fill_u16, fill_u32,
 };
+pub use memory::lease::{Behind, Issued, Keeper, Lease, Lender, Memory, WeakLease};
 pub use memory::pool::{Budget, PoolKind, VirtualPool};
 pub use memory::vmm::{
     HandleType, PhysicalAllocation, Protection, SegmentedMapping, ShareableHandle, created_bytes,
 };
 pub use nccl::{Communicator, DataType, MulticastWindow, UniqueId};
 pub use nvml::{Nvml, NvmlMemory};
-pub use stream::{CaptureStatus, Device, Event, EventFlags, Stream, WaitValue};
+pub use stream::{
+    CaptureStatus, Device, Event, EventFlags, Observed, Point, Stream, WaitValue, Watch,
+};
 
 /// Lock `mutex`.
 ///

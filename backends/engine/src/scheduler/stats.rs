@@ -10,8 +10,8 @@
 //! submitted, the longest queue wait, each domain's credits in flight and their peak); the gauges
 //! (requests running and waiting, the cache's usage) and the lifetime counts other parts of the
 //! scheduler keep (its steps, its schedule's calls) are read as the report leaves, and so are the
-//! interval's costs of the ledger's operations and of the boundary's decisions (`cost`), as
-//! counter samples.
+//! interval's costs of the ledger's operations and of the boundary's decisions (`cost`), and the
+//! tokens its steps committed under vLLM's token counters ([`Committed`]), as counter samples.
 //!
 //! A call is counted in the domain of its batch's phase: `prefill` for context ingestion
 //! (prefills, refills, encodes), `decode` for decodes and verifications, `flow` for media work and
@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use crate::batch::{Batch, BatchOutput, CallOutput, CallStatus, ErrorCode};
 use proto::report::{DomainSchedulerStats, ForwardStats, Pages, SchedulerStats};
 use proto::request::RequestId;
-use storage::runtime::Completion;
+use storage::runtime;
 
 use super::{Output, Scheduler};
 
@@ -119,8 +119,16 @@ impl Scheduler {
         add(&mut stats.batch_tokens, tokens);
         add(&mut stats.worker_exec_us, timing.device_us);
         add(&mut stats.batch_roundtrip_us, roundtrip);
+        self.count_observed(output);
+    }
+
+    /// Joins what the workers observed while they ran a batch to the interval: its forwards'
+    /// counters and the device time of their streams, the host tier's copy streams among them.
+    /// A batch that carries copies alone ([`Scheduler::carry`]) computes nothing and returns no
+    /// credit, but the copies it ran are observed with its output and with no other.
+    pub(super) fn count_observed(&mut self, output: &BatchOutput) {
         if let Some(forward) = &output.forward_stats {
-            stats
+            self.stats
                 .worker_forward_stats
                 .get_or_insert_with(ForwardStats::default)
                 .merge(forward);
@@ -165,77 +173,95 @@ impl Scheduler {
         );
     }
 
-    /// Counts the admission of request `id` at `at`: its wait from arrival, and for a token
-    /// request the prefix query and its hit by tier (SD §4.4). The query is `prompt_len - 1`
-    /// tokens; the hits are the tokens of its hit, and the host hits those of them loaded from
-    /// the host.
+    /// Counts `calls` rows set aside from the step's answer because the buffer pool had not
+    /// placed their blocks in time ([`Scheduler::defer_withheld`]).
+    pub(super) fn count_left_out(&mut self, calls: u64) {
+        add(&mut self.stats.calls_without_blocks, calls);
+    }
+
+    /// Counts the admission of request `id` at `at`: its wait from arrival, the prefix query of
+    /// its prompt (SD §4.4), `prompt_len - 1` tokens, whose hit is counted once the machine
+    /// mapped it (`Map::prefix`), and for a continuation the positions its record states its
+    /// previous lives reached (`CacheResume::num_computed_tokens`), what of them its hit does
+    /// not find being counted once the hit is known ([`Scheduler::count_recomputed`]).
     pub(super) fn count_admitted(&mut self, id: RequestId, at: Instant) {
-        let Some(request) = self.requests.get(&id) else {
+        let Some(entry) = self.cache.get(&id) else {
             return;
         };
-        let waited = micros(at.saturating_duration_since(request.arrival));
+        let waited = micros(at.saturating_duration_since(entry.arrival));
+        let query = entry.prompt.len().saturating_sub(1) as u64;
+        let resumed = u64::from(recorded_position(entry));
 
         let stats = &mut self.stats;
         add(&mut stats.num_admitted_reqs, 1);
         add(&mut stats.queue_wait_us_total, waited);
         stats.max_queue_wait_us = stats.max_queue_wait_us.max(waited);
+        add(&mut stats.resumed_tokens, resumed);
+        add(&mut stats.prefix_cache_stats.base.queries, query);
+    }
 
-        if !matches!(request.input, proto::request::Request::Generation(_)) {
+    /// Counts the positions of request `id`'s record (a continuation's previous lives reached
+    /// them) that its admission's hit did not find, which it computes again
+    /// (`recomputed_tokens`): called once, when the request is scheduled and its hit is known.
+    pub(super) fn count_recomputed(&mut self, id: RequestId) {
+        let Some(entry) = self.cache.get(&id) else {
+            return;
+        };
+        let recomputed = recorded_position(entry).saturating_sub(entry.cached);
+        add(&mut self.stats.recomputed_tokens, u64::from(recomputed));
+    }
+
+    /// Counts the `tokens` tokens the machine committed to request `id` in one step, as vLLM's
+    /// iteration counters count a step's outputs ([`Committed`]): every committed token is a
+    /// generated one, the end-of-sequence token that ends a record included (the usage counts
+    /// it too), and the step that commits a request's first token in any of its lives counts its
+    /// prompt. A warm-up request is the engine's own and counts nothing.
+    pub(super) fn count_committed(&mut self, id: RequestId, tokens: usize) {
+        let Some(entry) = self.cache.get(&id) else {
+            return;
+        };
+        if entry.warm_up {
             return;
         }
-        let hits = u64::from(request.num_cached_tokens);
-        let host = u64::from(request.num_host_tokens).min(hits);
 
-        // A continuation's record states the positions its previous life reached; what of them
-        // the hit did not find is computed again here.
-        let recorded = u64::from(request.recorded_position());
-        add(&mut stats.resumed_tokens, recorded);
-        add(&mut stats.recomputed_tokens, recorded.saturating_sub(hits));
-
-        let prefix = &mut stats.prefix_cache_stats;
-        add(
-            &mut prefix.base.queries,
-            u64::from(request.num_prompt_tokens.saturating_sub(1)),
-        );
-        add(&mut prefix.base.hits, hits);
-        add(&mut prefix.host_hits, host);
+        // A continuation (a resumed or handed-off request) carries what its earlier lives
+        // generated, and the life that committed the first of them counted the prompt.
+        let first = entry.generated.is_empty() && entry.input.generated_token_ids.is_empty();
+        if first {
+            add(&mut self.committed.prompt, entry.prompt.len() as u64);
+        }
+        add(&mut self.committed.generation, tokens as u64);
     }
 
-    /// Counts a call left out of a step because blocks it writes had not arrived from the buffer
-    /// pool (SD §7.6).
-    pub(super) fn count_without_blocks(&mut self) {
-        add(&mut self.stats.calls_without_blocks, 1);
+    /// Counts a handoff's import the buffer pool answered: `Some(blocks)` for one that filled
+    /// `blocks` blocks and that the request continues from, `None` for one that failed or that
+    /// the request cannot continue from, which computes its prompt again.
+    pub(super) fn count_import(&mut self, imported: Option<u64>) {
+        match imported {
+            Some(blocks) => {
+                add(&mut self.stats.imports, 1);
+                add(&mut self.stats.imported_blocks, blocks);
+            }
+            None => add(&mut self.stats.failed_imports, 1),
+        }
     }
 
-    /// Counts a running request preempted for room (SD §3.6): it ended as migratable for the
-    /// daemon to resubmit.
+    /// Counts a running request preempted for room (SD §3.6): it gave back every page it held
+    /// and waits, with its record, to be resumed.
     pub(super) fn count_preempted(&mut self) {
         add(&mut self.stats.preempted_requests, 1);
     }
 
-    /// Counts `blocks` cached blocks evicted from a region of this scheduler's.
+    /// Counts `blocks` cached blocks evicted from an arena of this scheduler's.
     pub(super) fn count_evicted(&mut self, blocks: usize) {
         add(&mut self.stats.evicted_blocks, blocks as u64);
-    }
-
-    /// Counts the response to a handoff's `Import` of pages (`super::handoff`): `Imported` is one
-    /// more import and the blocks it filled, a run each; `Failed` is one more failed import.
-    pub(super) fn count_import(&mut self, completion: &Completion) {
-        match completion {
-            Completion::Imported { runs, .. } => {
-                add(&mut self.stats.imports, 1);
-                add(&mut self.stats.imported_blocks, runs.len() as u64);
-            }
-            Completion::Failed => add(&mut self.stats.failed_imports, 1),
-            _ => {}
-        }
     }
 
     /// The batches the scheduler's groups hold in flight now.
     fn batches_in_flight(&self) -> u64 {
         self.groups
             .iter()
-            .map(|group| u64::from(group.occupancy.in_flight()))
+            .map(|group| u64::from(group.in_flight))
             .sum()
     }
 
@@ -264,12 +290,15 @@ impl Scheduler {
         // The gauges as they are now, and the lifetime counts the scheduler keeps elsewhere.
         report.batches_in_flight = self.batches_in_flight();
         self.stats.peak_batches_in_flight = report.batches_in_flight;
-        report.num_running_reqs = self.running.len() as u64;
+        report.num_running_reqs = self.serving.held().len() as u64;
         report.num_waiting_reqs = self.waiting.len() as u64;
-        report.prefix_cache_usage = self.cache_usage();
+        let device = self.arenas(runtime::Medium::Device);
+        let host = self.arenas(runtime::Medium::Host);
+        report.device_pages = self.pages(&device);
+        report.device_pages.reclaimable = self.reclaimable_pages(&device);
+        report.host_pages = self.pages(&host);
+        report.prefix_cache_usage = usage(report.device_pages);
         report.queued_tokens = self.queued_tokens();
-        report.device_pages = self.pages(&self.kv_regions());
-        report.host_pages = self.pages(&self.host_regions());
         report.avg_queue_wait_us = report
             .queue_wait_us_total
             .checked_div(report.num_admitted_reqs)
@@ -291,7 +320,10 @@ impl Scheduler {
         // What the ledger's operations and the boundary's decisions cost in the interval, as
         // counter samples of this scheduler's; the process's routing decisions leave with the
         // first scheduler's report after them (`cost`).
-        report.samples.extend(self.core.account().samples());
+        report
+            .samples
+            .extend(std::mem::take(&mut self.committed).samples());
+        report.samples.extend(self.ledger.samples());
         report.samples.extend(self.schedule.boundary().samples());
         report.samples.extend(super::cost::ROUTES.samples());
 
@@ -308,73 +340,95 @@ impl Scheduler {
         self.emit(Output::Stats(report));
     }
 
-    /// The device regions of the KV cache, each once, as indices into the session's regions: the
-    /// regions the groups take the blocks of the cache groups' classes from, the state group's
-    /// among them. Those are the classes of a fixed block size; encoder outputs, products and
-    /// trajectories are sized per request (SD §4.4).
-    pub(super) fn kv_regions(&self) -> Vec<usize> {
-        let mut regions: Vec<usize> = self
-            .kv
-            .fixed_unit_classes()
-            .into_iter()
-            .flat_map(|class| {
-                self.groups
-                    .iter()
-                    .flat_map(move |group| group.regions(class).iter().map(|&region| region.into()))
+    /// The arenas of the scheduler's groups in memory of `medium`, each once, by the number the
+    /// buffer pool gave each one's region ([`Scheduler::arena`]): a group's layout names its
+    /// regions by their positions in the session layout, while the allocator and the part bytes
+    /// know an arena by its number, which differs from its position once the host holds another
+    /// session's regions (P/D's second replica on one host).
+    fn arenas(&self, medium: runtime::Medium) -> Vec<u32> {
+        let mut arenas: Vec<u32> = self
+            .groups
+            .iter()
+            .flat_map(|group| group.layout.regions.iter().flatten())
+            .copied()
+            .filter(|&region| {
+                self.layout_regions
+                    .get(usize::from(region))
+                    .is_some_and(|tier| *tier == medium)
             })
+            .map(|region| self.arena(region))
             .collect();
-        regions.sort_unstable();
-        regions.dedup();
-        regions
+        arenas.sort_unstable();
+        arenas.dedup();
+        arenas
     }
 
-    /// The fraction of the KV cache's units that an allocation cannot take now, over its device
-    /// regions: 1 less the regions' `available` over their capacity; 0 without a KV cache.
-    /// The prompt tokens no call has computed yet, over the waiting and the running requests.
+    /// The prompt tokens no step has computed yet, over the waiting requests and those the
+    /// machine holds.
     fn queued_tokens(&self) -> u64 {
-        let owed = |id: &RequestId| {
-            self.requests.get(id).map_or(0, |request| {
-                u64::from(
-                    request
-                        .num_prompt_tokens
-                        .saturating_sub(request.num_computed_tokens),
-                )
+        self.cache
+            .iter()
+            .map(|(id, entry)| {
+                let computed = self.serving.view(id.0).map_or(0, |view| view.computed);
+                entry.prompt.len().saturating_sub(computed) as u64
             })
-        };
-        self.waiting.iter().chain(&self.running).map(owed).sum()
+            .sum()
     }
 
-    /// The host regions of the session, as indices into its regions: the host tier's pages.
-    fn host_regions(&self) -> Vec<usize> {
-        self.kv.host_regions()
-    }
-
-    /// The pages of `regions` in use and their capacity: a region's units less those an
-    /// allocation can take now.
-    fn pages(&self, regions: &[usize]) -> Pages {
+    /// The pages of `arenas` held and their capacity, in units of each arena's part bytes.
+    fn pages(&self, arenas: &[u32]) -> Pages {
         let mut pages = Pages::default();
-        for &region in regions {
-            let capacity = self.kv.capacity(region);
-            let available = self.kv.available(region);
-            pages.capacity += u64::from(capacity);
-            pages.used += u64::from(capacity.saturating_sub(available));
+        for &arena in arenas {
+            let part = self.part_bytes.get(&arena).copied().unwrap_or(0).max(1);
+            let (held, bytes) = self.allocator.usage(arena);
+            pages.capacity += bytes / part;
+            pages.used += held.div_ceil(part);
         }
         pages
     }
+}
 
-    fn cache_usage(&self) -> f64 {
-        let (mut units, mut free) = (0_u64, 0_u64);
-        for region in self.kv_regions() {
-            let capacity = self.kv.capacity(region);
-            let available = self.kv.available(region);
-            units += u64::from(capacity);
-            free += u64::from(available.min(capacity));
-        }
-        if units == 0 {
-            return 0.0;
-        }
-        1.0 - free as f64 / units as f64
+/// The tokens a scheduler committed in a report's interval, which leave as counter samples under
+/// vLLM's names (`vllm/v1/metrics/loggers.py`, `vllm:prompt_tokens` and `vllm:generation_tokens`,
+/// without the `vllm:` prefix and with Prometheus' `_total`): vLLM counts both per engine
+/// iteration from the outputs it returns, so the counters advance while a request runs and a
+/// rate over any window reads the tokens produced within it.
+///
+/// - `generation_tokens_total`: the tokens committed to requests, each step's as it commits them
+///   (vLLM's `len(new_token_ids)` of each output);
+/// - `prompt_tokens_total`: a request's whole prompt, cached tokens and image rows included, in
+///   the step that commits its first token (vLLM's `PromptTokenStats.total`, counted with the
+///   output that ends a request's prefill).
+#[derive(Debug, Default)]
+pub(super) struct Committed {
+    prompt: u64,
+    generation: u64,
+}
+
+impl Committed {
+    /// The interval's counts as counter samples; the daemon labels them with the scheduler's
+    /// replica and scheduler.
+    fn samples(self) -> Vec<proto::report::Sample> {
+        let counter = |name: &str, value: u64| proto::report::Sample {
+            kind: 0,
+            name: name.to_owned(),
+            labels: Default::default(),
+            value: value as f64,
+        };
+
+        vec![
+            counter("prompt_tokens_total", self.prompt),
+            counter("generation_tokens_total", self.generation),
+        ]
     }
+}
+
+/// The fraction of `pages` held; 0 without any.
+fn usage(pages: Pages) -> f64 {
+    if pages.capacity == 0 {
+        return 0.0;
+    }
+    pages.used.min(pages.capacity) as f64 / pages.capacity as f64
 }
 
 /// The index in [`DOMAINS`], and in a report's `domain_stats`, of the domain a batch's calls
@@ -399,385 +453,14 @@ fn micros(duration: Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
-#[cfg(test)]
-mod tests {
-    use std::borrow::Cow;
-    use std::time::Duration;
-
-    use crate::batch::{
-        Batch, BatchId, BatchOutput, CallOutput, CallStatus, Columns, ErrorCode, Row, Shape,
-        TimingCounters,
-    };
-    use crossbeam_channel::Receiver;
-    use proto::report::{DomainSchedulerStats, ForwardStats, Pages, SchedulerStats};
-    use proto::request::RequestId;
-    use storage::runtime::GroupId;
-
-    use super::super::Output;
-    use super::super::tests::{Bench, bench};
-
-    /// A scheduler of the shared bench whose outputs the test reads.
-    fn scheduler() -> (Bench, Receiver<Output>) {
-        let mut bench = bench(1024);
-        let (output, outputs) = crossbeam_channel::unbounded();
-        bench.scheduler.output = output;
-        (bench, outputs)
-    }
-
-    /// The reports published so far.
-    fn reports(outputs: &Receiver<Output>) -> Vec<SchedulerStats> {
-        outputs
-            .try_iter()
-            .filter_map(|output| match output {
-                Output::Stats(stats) => Some(stats),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// A token batch of `function` with one call per entry of `calls`, each the input ids of one row.
-    fn token_batch(function: &'static str, calls: &[&[i32]]) -> Batch {
-        let mut columns = Columns::default();
-        columns.rows.query_offsets.push(0);
-        for (index, inputs) in calls.iter().enumerate() {
-            let row = index as u32;
-            columns.rows.calls.push(Row {
-                slot: row + 1,
-                function: Cow::Borrowed(function),
-                cache_group: 0,
-                rows: row..row + 1,
-            });
-            columns.input_ids.extend_from_slice(inputs);
-            columns
-                .rows
-                .positions
-                .extend((0..inputs.len()).map(|position| position as i32));
-            columns
-                .rows
-                .query_offsets
-                .push(columns.input_ids.len() as i32);
-        }
-        Batch {
-            id: BatchId(1),
-            group: GroupId(0),
-            function: Cow::Borrowed(function),
-            kernels: 0,
-            schedule: 0,
-            revision: 0,
-            copy_budget: proto::config::DEFAULT_COPY_BUDGET,
-            shape: Shape {
-                function: Cow::Borrowed(function),
-                mode: match function {
-                    "prefill" => crate::batch::StepMode::PREFILL_GREEDY,
-                    "verify" => crate::batch::StepMode::DECODE_GREEDY,
-                    _ => crate::batch::StepMode::DECODE_GREEDY,
-                },
-                rows: calls.len() as u32,
-                tokens: columns.input_ids.len() as u32,
-                extent: crate::batch::Extent::None,
-            },
-            requests: (0..calls.len() as u64).map(RequestId).collect(),
-            columns,
-            media: Vec::new(),
-            new_slots: Vec::new(),
-        }
-    }
-
-    fn output(status: CallStatus, error_code: Option<ErrorCode>, tokens: &[u32]) -> CallOutput {
-        CallOutput {
-            status,
-            error_code,
-            error_message: None,
-            tokens: tokens.to_vec(),
-            committed: 0,
-            token_logprobs: Vec::new(),
-            prompt_logprobs: Vec::new(),
-            media_output: None,
-        }
-    }
-
-    fn domain<'a>(stats: &'a SchedulerStats, name: &str) -> &'a DomainSchedulerStats {
-        stats
-            .domain_stats
-            .iter()
-            .find(|domain| domain.domain == name)
-            .unwrap()
-    }
-
-    #[test]
-    fn a_batch_counts_its_calls_and_the_time_its_executor_measured_in_its_phase_domain() {
-        let (mut bench, outputs) = scheduler();
-        let scheduler = &mut bench.scheduler;
-        let start = scheduler.published;
-
-        let decode = token_batch("decode", &[&[7], &[9]]);
-        let prefill = token_batch("prefill", &[&[1, 2, 3]]);
-        scheduler.count_submitted(&decode, start);
-        scheduler.count_submitted(&prefill, start);
-
-        // One decode returns, with a numerical fault on its second call; the prefill is still in
-        // flight when the interval ends.
-        let timing = TimingCounters {
-            queued_us: 10,
-            device_us: 100,
-            copy_us: 1,
-            host_us: 5,
-        };
-        let returned = BatchOutput {
-            calls: vec![
-                output(CallStatus::Ok, None, &[11]),
-                output(CallStatus::Error, Some(ErrorCode::NumericalFault), &[]),
-            ],
-            timing,
-            forward_stats: None,
-        };
-        scheduler.count_batch(&decode, &returned);
-        scheduler.publish_stats(start + Duration::from_secs(1));
-
-        let [report] = reports(&outputs).try_into().unwrap();
-        let names: Vec<&str> = report
-            .domain_stats
-            .iter()
-            .map(|d| d.domain.as_str())
-            .collect();
-        assert_eq!(names, ["prefill", "decode", "flow"]);
-        assert_eq!(
-            domain(&report, "decode"),
-            &DomainSchedulerStats {
-                domain: "decode".to_owned(),
-                active_credits: 0,
-                peak_credits: 2,
-                launched_calls: 2,
-                completed_calls: 2,
-                error_calls: 1,
-                reclaimed_credits: 2,
-                completed_batches: 1,
-                launch_us: 10,
-                device_us: 100,
-                completion_us: 6,
-                queue_us: domain(&report, "decode").queue_us,
-                ..DomainSchedulerStats::default()
-            }
-        );
-        let prefill = domain(&report, "prefill");
-        assert_eq!(
-            (
-                prefill.launched_calls,
-                prefill.active_credits,
-                prefill.completed_batches
-            ),
-            (1, 1, 0)
-        );
-
-        assert_eq!(report.step_counter, 2);
-        assert_eq!(report.batch_count, 1);
-        assert_eq!(report.batch_tokens, 2);
-        assert_eq!(report.worker_exec_us, 100);
-        assert_eq!(report.batch_roundtrip_us, 116);
-        assert_eq!(report.numerical_faults, 1);
-        assert_eq!(report.worker_forward_stats, None);
-    }
-
-    #[test]
-    fn a_report_leaves_once_a_second_and_the_next_interval_keeps_only_lifetime_values() {
-        let (mut bench, outputs) = scheduler();
-        bench.attach(&[]);
-        let scheduler = &mut bench.scheduler;
-        let start = scheduler.published;
-        let id = RequestId(1);
-        let arrival = scheduler.requests[&id].arrival;
-
-        let batch = token_batch("decode", &[&[7]]);
-        scheduler.count_submitted(&batch, start);
-        scheduler.count_admitted(id, arrival + Duration::from_millis(3));
-        scheduler.count_without_blocks();
-        let forward = ForwardStats {
-            cuda_graph_replays: 4,
-            ..ForwardStats::default()
-        };
-        let returned = BatchOutput {
-            calls: vec![output(CallStatus::Ok, None, &[8])],
-            timing: TimingCounters::default(),
-            forward_stats: Some(forward.clone()),
-        };
-        scheduler.count_batch(&batch, &returned);
-
-        // Not yet a second: nothing leaves.
-        scheduler.publish_stats(start + Duration::from_millis(999));
-        assert!(reports(&outputs).is_empty());
-
-        let first = start + Duration::from_secs(1);
-        scheduler.publish_stats(first);
-        let [report] = reports(&outputs).try_into().unwrap();
-        assert_eq!(report.num_admitted_reqs, 1);
-        assert_eq!(report.queue_wait_us_total, 3_000);
-        assert_eq!(report.avg_queue_wait_us, 3_000);
-        assert_eq!(report.max_queue_wait_us, 3_000);
-        assert_eq!(report.calls_without_blocks, 1);
-        assert_eq!(report.worker_forward_stats, Some(forward));
-        assert_eq!(domain(&report, "decode").peak_credits, 1);
-
-        // The next report is due a second after the first, and carries the lifetime values alone.
-        assert_eq!(scheduler.stats_due(), first + Duration::from_secs(1));
-        scheduler.count_submitted(&batch, first);
-        scheduler.publish_stats(first + Duration::from_secs(1));
-        let [next] = reports(&outputs).try_into().unwrap();
-        assert_eq!(next.step_counter, 2);
-        assert_eq!(next.max_queue_wait_us, 3_000);
-        assert_eq!(
-            (
-                next.num_admitted_reqs,
-                next.queue_wait_us_total,
-                next.avg_queue_wait_us
-            ),
-            (0, 0, 0)
-        );
-        assert_eq!(next.calls_without_blocks, 0);
-        assert_eq!(next.batch_count, 0);
-        assert_eq!(next.prefix_cache_stats.base.queries, 0);
-        assert_eq!(next.worker_forward_stats, None);
-        let decode = domain(&next, "decode");
-        assert_eq!(
-            (
-                decode.launched_calls,
-                decode.completed_calls,
-                decode.active_credits
-            ),
-            (1, 0, 1)
-        );
-        assert_eq!(decode.peak_credits, 1);
-    }
-
-    #[test]
-    fn a_verification_counts_its_drafts_and_those_its_committed_tokens_accepted() {
-        let (mut bench, outputs) = scheduler();
-        let scheduler = &mut bench.scheduler;
-        let start = scheduler.published;
-
-        // Row 0 verifies drafts 21, 22, 23 after token 20 and commits 21 and a correction; row 1
-        // commits 31 and the token chosen after it, which equals the rejected draft 32, as a
-        // synthetic acceptance may reject a draft the model would choose; row 2 commits every
-        // draft and the token after them; row 3 is a decode, which carries no drafts.
-        let batch = token_batch(
-            "verify",
-            &[&[20, 21, 22, 23], &[30, 31, 32, 33], &[50, 51, 52], &[40]],
-        );
-        scheduler.count_speculation(&batch, 0, &output(CallStatus::Ok, None, &[21, 99]));
-        scheduler.count_speculation(&batch, 1, &output(CallStatus::Ok, None, &[31, 32]));
-        scheduler.count_speculation(&batch, 2, &output(CallStatus::Ok, None, &[51, 52, 53]));
-        scheduler.count_speculation(&batch, 3, &output(CallStatus::Ok, None, &[41]));
-        scheduler.publish_stats(start + Duration::from_secs(1));
-
-        let [report] = reports(&outputs).try_into().unwrap();
-        let forward = report.worker_forward_stats.unwrap();
-        assert_eq!(forward.spec_verify_rows, 3);
-        assert_eq!(forward.spec_verify_draft_tokens, 8);
-        assert_eq!(forward.spec_verify_accepted_tokens, 4);
-        assert_eq!(forward.spec_verify_rejected_tokens, 4);
-        assert_eq!(forward.spec_verify_committed_tokens, 7);
-    }
-
-    #[test]
-    fn an_admission_counts_its_prefix_query_and_its_hit_by_tier() {
-        let (mut bench, outputs) = scheduler();
-        bench.attach(&[]);
-        let scheduler = &mut bench.scheduler;
-        let start = scheduler.published;
-        let id = RequestId(1);
-
-        // A prompt of 300 tokens with a hit of 256: 64 pinned on the device, 192 loaded from the
-        // host.
-        let request = scheduler.requests.get_mut(&id).unwrap();
-        request.num_prompt_tokens = 300;
-        request.num_cached_tokens = 256;
-        request.num_host_tokens = 192;
-        let arrival = request.arrival;
-        scheduler.count_admitted(id, arrival);
-        scheduler.publish_stats(start + Duration::from_secs(1));
-
-        let [report] = reports(&outputs).try_into().unwrap();
-        let prefix = report.prefix_cache_stats;
-        assert_eq!(prefix.base.queries, 299);
-        assert_eq!(prefix.base.hits, 256);
-        assert_eq!(prefix.host_hits, 192);
-    }
-
-    /// A continuation's admission counts the positions its record states its previous life
-    /// reached, and those of them its hit did not find, which it computes again; a request
-    /// whose record states none counts neither.
-    #[test]
-    fn a_continuations_admission_counts_what_it_computes_again_of_its_record() {
-        let (mut bench, outputs) = scheduler();
-        bench.attach(&[]);
-        let scheduler = &mut bench.scheduler;
-        let start = scheduler.published;
-        let id = RequestId(1);
-
-        // Its previous life reached position 290; the buffer pool holds 288 of them.
-        let request = scheduler.requests.get_mut(&id).unwrap();
-        request.num_prompt_tokens = 291;
-        request.num_cached_tokens = 288;
-        if let proto::request::Request::Generation(input) = &mut request.input {
-            input.cache.resume = Some(proto::request::CacheResume {
-                epoch: 1,
-                request_id: 4,
-                num_computed_tokens: 290,
-            });
-        }
-        let arrival = request.arrival;
-        scheduler.count_admitted(id, arrival);
-        scheduler.publish_stats(start + Duration::from_secs(1));
-
-        let [report] = reports(&outputs).try_into().unwrap();
-        assert_eq!(report.resumed_tokens, 290);
-        assert_eq!(report.recomputed_tokens, 2);
-
-        let request = scheduler.requests.get_mut(&id).unwrap();
-        if let proto::request::Request::Generation(input) = &mut request.input {
-            input.cache.resume = None;
-        }
-        let start = scheduler.published;
-        scheduler.count_admitted(id, arrival);
-        scheduler.publish_stats(start + Duration::from_secs(1));
-        let [report] = reports(&outputs).try_into().unwrap();
-        assert_eq!((report.resumed_tokens, report.recomputed_tokens), (0, 0));
-    }
-
-    #[test]
-    fn a_report_states_the_queues_the_kv_cache_in_use_and_the_steps_and_policy_counts() {
-        let (mut bench, outputs) = scheduler();
-        bench.attach(&[]);
-        let scheduler = &mut bench.scheduler;
-        let start = scheduler.published;
-
-        // The bench's KV regions are 0 and 1, 64 units each; region 2 holds sized products and
-        // region 3 the slot rows, neither of which is the cache.
-        *scheduler.kv.available_mut() = vec![32, 64, 0, 0];
-        scheduler.running = vec![RequestId(1), RequestId(2)];
-        scheduler.waiting.push_back(RequestId(3));
-        // Request 1 runs with 200 of its 300 prompt tokens to compute; the bench holds no
-        // request 2 or 3.
-        let request = scheduler.requests.get_mut(&RequestId(1)).unwrap();
-        request.num_prompt_tokens = 300;
-        request.num_computed_tokens = 100;
-        scheduler.step = 17;
-        scheduler.schedule.calls = 34;
-        scheduler.publish_stats(start + Duration::from_secs(1));
-
-        let [report] = reports(&outputs).try_into().unwrap();
-        assert_eq!(scheduler.kv_regions(), [0, 1]);
-        assert_eq!(report.prefix_cache_usage, 0.25);
-        assert_eq!((report.num_running_reqs, report.num_waiting_reqs), (2, 1));
-        assert_eq!(report.queued_tokens, 200);
-        assert_eq!(
-            report.device_pages,
-            Pages {
-                used: 32,
-                capacity: 128
-            }
-        );
-        assert_eq!(report.host_pages, Pages::default());
-        assert_eq!(report.steps, 17);
-        assert_eq!(report.schedule_calls, 34);
-    }
+/// The positions request `entry`'s record states its previous lives reached
+/// (`CacheResume::num_computed_tokens`, which the daemon keeps from the request's events): 0 for
+/// a request in its first life.
+fn recorded_position(entry: &super::entry::Entry) -> u32 {
+    entry
+        .input
+        .cache
+        .resume
+        .as_ref()
+        .map_or(0, |resume| resume.num_computed_tokens)
 }

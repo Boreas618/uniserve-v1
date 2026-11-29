@@ -32,15 +32,16 @@
 
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ::storage::protocol::{ContextBytes, Link, LinkEnd};
 use anyhow::Context as _;
-use platform::{
-    DeviceAllocation, Event, EventFlags, HostRegistration, Nvml, PeerMapping, PrimaryContext,
-    ShareableHandle, Stream, memcpy_async,
-};
 use evoserve::kv::Transport;
+use platform::{
+    DeviceAllocation, DevicePtr, DeviceRange, Event, EventFlags, HostRegistration, Lease, Nvml,
+    PeerMapping, PrimaryContext, ShareableHandle, Stream,
+};
 
 use super::{Calibration, Cost, LinkCost, Method, RemoteCost, RemotePath};
 use crate::Error;
@@ -160,10 +161,8 @@ pub fn calibrate(arguments: &Arguments) -> Result<Calibration, Error> {
             .collect::<Result<_, _>>()?;
         let device = |gpu: &Gpu| LinkEnd::Device { gpu: gpu.uuid };
         for (gpu, own) in gpus.iter().zip(&scratch) {
-            let mut timed = |source: LinkEnd, destination: LinkEnd, from: u64| {
-                // SAFETY: both ranges are measurement storage of the sample's bytes that lives
-                // until the stream drained.
-                let cost = unsafe { timing.copies(&own.stream, own.destination.address(), from) }?;
+            let mut timed = |source: LinkEnd, destination: LinkEnd, from: &Lease| {
+                let cost = timing.copies(&own.stream, &own.destination.lease(), from)?;
                 links.push(LinkCost {
                     link: Link {
                         source,
@@ -173,23 +172,16 @@ pub fn calibrate(arguments: &Arguments) -> Result<Calibration, Error> {
                 });
                 Ok::<(), Error>(())
             };
-            timed(device(gpu), device(gpu), own.source.address())?;
-            timed(LinkEnd::Host, device(gpu), own.registration.address())?;
+            timed(device(gpu), device(gpu), &own.source.lease())?;
+            timed(LinkEnd::Host, device(gpu), &own.host.lease())?;
             // Peer links into this GPU, on its stream: the destination's copy engine reads the
             // source's storage over the GPUs' link.
             for (peer, theirs) in gpus.iter().zip(&scratch) {
                 if peer.device != gpu.device && peer.readers.contains(&gpu.device) {
-                    timed(device(peer), device(gpu), theirs.source.address())?;
+                    timed(device(peer), device(gpu), &theirs.source.lease())?;
                 }
             }
-            // SAFETY: as above.
-            let outward = unsafe {
-                timing.copies(
-                    &own.stream,
-                    own.registration.address(),
-                    own.source.address(),
-                )
-            }?;
+            let outward = timing.copies(&own.stream, &own.host.lease(), &own.source.lease())?;
             links.push(LinkCost {
                 link: Link {
                     source: device(gpu),
@@ -286,28 +278,62 @@ pub(crate) fn contexts() -> Result<Vec<ContextBytes>, Error> {
 /// NUMA node, and the stream the GPU's copies run on.
 struct Scratch {
     stream: Stream,
-    source: DeviceAllocation,
-    destination: DeviceAllocation,
-    // The registration is undone before the buffer is unmapped.
+    source: Arc<DeviceAllocation>,
+    destination: Arc<DeviceAllocation>,
+    host: Arc<Registered>,
+}
+
+/// A host buffer registered with a GPU's context. Fields drop in order: the registration is
+/// undone before the buffer is unmapped.
+struct Registered {
     registration: HostRegistration,
-    _host: HostMap,
+    _map: HostMap,
+    bytes: usize,
+}
+
+impl Registered {
+    /// A lease of the whole buffer, page-locked while the registration lasts, which shares it.
+    fn lease(self: &Arc<Self>) -> Lease {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "an owner states the range of its own memory to mint its lease"
+        )]
+        let range = DeviceRange::new(
+            DevicePtr::from_address(self.registration.address()),
+            self.bytes,
+        );
+        // SAFETY: the registration covers the buffer's bytes and is undone, and the buffer
+        // unmapped, only when the last handle drops, which the lease defers.
+        unsafe { Lease::page_locked(Arc::clone(self), range) }
+    }
 }
 
 impl Scratch {
     fn new(gpu: &Gpu, bytes: usize) -> Result<Self, Error> {
         let stream = Stream::new(gpu.device)?;
-        let source = DeviceAllocation::exportable(gpu.device, bytes, &gpu.readers)?;
-        let destination = DeviceAllocation::exportable(gpu.device, bytes, &gpu.readers)?;
-        let host = HostMap::new(&host_buffer(gpu.numa_node, bytes)?, bytes, true)?;
-        // SAFETY: `host` maps the range until after the registration drops.
+        let source = Arc::new(DeviceAllocation::exportable(
+            gpu.device,
+            bytes,
+            &gpu.readers,
+        )?);
+        let destination = Arc::new(DeviceAllocation::exportable(
+            gpu.device,
+            bytes,
+            &gpu.readers,
+        )?);
+        let map = HostMap::new(&host_buffer(gpu.numa_node, bytes)?, bytes, true)?;
+        // SAFETY: `map` maps the range until after the registration drops.
         let registration =
-            unsafe { HostRegistration::new(gpu.device, host.address() as *mut u8, bytes) }?;
+            unsafe { HostRegistration::new(gpu.device, map.address() as *mut u8, bytes) }?;
         Ok(Self {
             stream,
             source,
             destination,
-            registration,
-            _host: host,
+            host: Arc::new(Registered {
+                registration,
+                _map: map,
+                bytes,
+            }),
         })
     }
 }
@@ -354,22 +380,21 @@ impl Timing {
     /// then its timed copies between two timing events; and the least time of one page's copy,
     /// from its submission until a blocking event recorded after it completed.
     ///
-    /// # Safety
-    ///
-    /// Both ranges hold the sample's bytes and stay valid until the call returns, which drains
-    /// the stream.
-    unsafe fn copies(&self, stream: &Stream, destination: u64, source: u64) -> Result<Cost, Error> {
+    /// Both leases lend at least the sample's bytes. The copies' leases are gathered in one
+    /// [`Issued`] and returned after the timings, so no point is recorded between the timing
+    /// events.
+    fn copies(&self, stream: &Stream, destination: &Lease, source: &Lease) -> Result<Cost, Error> {
         let timing = EventFlags {
             timing: true,
             ..EventFlags::default()
         };
         let (start, end) = (Event::new(timing), Event::new(timing));
-        // SAFETY: forwarded from the caller.
-        unsafe { memcpy_async(destination, source, self.sample, stream) }?;
+        let sample = self.sample as u64;
+        let (to, from) = (destination.slice(0, sample)?, source.slice(0, sample)?);
+        let mut issued = platform::copy(&to, &from, stream)?;
         start.record(stream)?;
         for _ in 0..self.method.samples {
-            // SAFETY: forwarded from the caller.
-            unsafe { memcpy_async(destination, source, self.sample, stream) }?;
+            issued.join(platform::copy(&to, &from, stream)?)?;
         }
         end.record(stream)?;
         end.synchronize()?;
@@ -380,14 +405,17 @@ impl Timing {
             blocking: true,
             ..EventFlags::default()
         });
+        let page = self.page as u64;
+        let (to, from) = (destination.slice(0, page)?, source.slice(0, page)?);
         let overhead = self.least(|| {
             let started = Instant::now();
-            // SAFETY: forwarded from the caller; a page lies within the sample.
-            unsafe { memcpy_async(destination, source, self.page, stream) }?;
+            issued.join(platform::copy(&to, &from, stream)?)?;
             completion.record(stream)?;
             completion.synchronize()?;
             Ok(started.elapsed())
         })?;
+        // Every timed copy completed: the stream passed the last completion.
+        drop(issued);
         Ok(cost(bytes_per_second, overhead))
     }
 
@@ -440,10 +468,16 @@ impl Timing {
             };
             let import =
                 PeerMapping::import(gpu.device, &ShareableHandle::Fabric(handle), exported.len())?;
-            // SAFETY: the import maps at least the sample's bytes and lives until the stream
-            // drained, as does the destination.
-            let cost =
-                unsafe { self.copies(&own.stream, own.destination.address(), import.address()) }?;
+            let import = Arc::new(import);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "an owner states the range of its own memory to mint its lease"
+            )]
+            let range = DeviceRange::new(DevicePtr::from_address(import.address()), import.len());
+            // SAFETY: the import maps its bytes until its last handle drops, which the lease
+            // shares.
+            let imported = unsafe { Lease::new(Arc::clone(&import), range) };
+            let cost = self.copies(&own.stream, &own.destination.lease(), &imported)?;
             slowest = Some(match slowest {
                 Some(slowest) => Cost {
                     bytes_per_second: slowest.bytes_per_second.min(cost.bytes_per_second),

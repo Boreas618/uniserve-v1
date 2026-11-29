@@ -334,7 +334,7 @@ pub(crate) proof fn lemma_shared_inv_frame(a: Contexts, b: Contexts)
         let e = b.entry(g, d);
         &&& e.val@.len() == b.block_size as int
         &&& e.val@ =~= key_content(e.spec_key(), b.block_size as nat)
-        &&& (e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot) ==> b.ever@.contains(e.tokens@)
+        &&& e.form != KeyForm::Content ==> b.ever@.contains(e.tokens@)
     } by {
         assert(a.has(g, d));
     };
@@ -392,7 +392,7 @@ pub(crate) proof fn lemma_shared_inv_same(pre: Contexts, post: Contexts)
         let e = post.entry(g, d);
         &&& e.val@.len() == post.block_size as int
         &&& e.val@ =~= key_content(e.spec_key(), post.block_size as nat)
-        &&& (e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot) ==> post.ever@.contains(e.tokens@)
+        &&& e.form != KeyForm::Content ==> post.ever@.contains(e.tokens@)
     } by {
         assert(pre.has(g, d));
     };
@@ -581,16 +581,17 @@ pub(crate) proof fn lemma_tier_ever(tier: Map<Key, Shared>, e1: Set<Seq<Token>>,
         let e = tier[d];
         &&& e.val@.len() == b as int
         &&& e.val@ =~= key_content(e.spec_key(), b)
-        &&& (e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot) ==> e2.contains(e.tokens@)
+        &&& e.form != KeyForm::Content ==> e2.contains(e.tokens@)
     } by {
         let e = tier[d];
-        if e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot {
+        if e.form != KeyForm::Content {
             assert(e1.contains(e.tokens@));
         }
     };
 }
 
-/// The invariant holds of `post` when the configuration and version are `pre`'s, `post`'s
+/// The invariant holds of `post` when the configuration and version are `pre`'s, the published
+/// keys only grow, `post`'s
 /// shared blocks satisfy `shared_inv` and still include every one a running request holds, and
 /// every request of `post` is either unchanged from `pre` or idle (`spec_idle`).
 pub(crate) proof fn lemma_idle_frame(pre: Contexts, post: Contexts)
@@ -598,6 +599,7 @@ pub(crate) proof fn lemma_idle_frame(pre: Contexts, post: Contexts)
         pre.state_wf(),
         spec_same_config(pre, post),
         pre.ever@.subset_of(post.ever@),
+        pre.pubs@.subset_of(post.pubs@),
         post.ver == pre.ver,
         post.shared_inv(),
         spec_holders_kept(pre, post),
@@ -675,6 +677,17 @@ pub(crate) proof fn lemma_idle_frame(pre: Contexts, post: Contexts)
                 by {
                     assert(pre.reqs@[r].tab@[c]@[k] == req.tab@[c]@[k]);
                 };
+                // C13: the published key of a private block stays published.
+                assert forall|c: int, k: int| 0 <= c < nc && 0 <= k < ni && #[trigger] req.tab@[c]@[k] == Cell::Own
+                    implies spec_filled_cell(post, req, c, k)
+                by {
+                    assert(pre.reqs@[r].tab@[c]@[k] == req.tab@[c]@[k]);
+                    assert(spec_filled_cell(pre, req, c, k));
+                    assert(spec_own_digest(pre, req, c, k) == spec_own_digest(post, req, c, k));
+                    if pre.pubs@.contains(spec_own_digest(pre, req, c, k)) {
+                        assert(post.pubs@.contains(spec_own_digest(post, req, c, k)));
+                    }
+                };
             }
         }
     };
@@ -704,11 +717,11 @@ pub(crate) proof fn lemma_idle_frame(pre: Contexts, post: Contexts)
 }
 
 // ---------------------------------------------------------------------------
-// The invariant implies C1–C6, C9, C10 and C12
+// The invariant implies C1–C6, C9, C10, C12, C13 and C15
 // ---------------------------------------------------------------------------
 
 impl Contexts {
-    /// C1–C6, C9, C10, C12 and C15 follow from the invariant.
+    /// C1–C6, C9, C10, C12, C13 and C15 follow from the invariant.
     pub(crate) proof fn lemma_wf_implies_safety(&self)
         requires
             self.state_wf(),
@@ -723,7 +736,9 @@ impl Contexts {
             self.published(),
             self.released(),
             self.salt_isolated(),
+            self.filled(),
     {
+        self.lemma_wf_implies_filled();
         self.lemma_wf_implies_coherent();
         self.lemma_wf_implies_retained();
         self.lemma_wf_implies_isolated();
@@ -1027,6 +1042,26 @@ impl Contexts {
             && (#[trigger] self.reqs@[r].steps@[j]).forwarded implies self.reqs@[r].steps@[j].placed
         by {
             assert(self.reqs@[r] == self.reqs@[r]);
+        };
+    }
+
+    /// C13: `req_inv` states of every private block of a running request that `spec_filled_cell`
+    /// holds, which for a request that writes and a block within its committed positions is that
+    /// the block's key is published.
+    proof fn lemma_wf_implies_filled(&self)
+        requires
+            self.state_wf(),
+        ensures
+            self.filled(),
+    {
+        assert forall|r: int, c: int, k: int|
+            0 <= r < self.reqs@.len() && self.reqs@[r].state == RequestState::Running && !self.reqs@[r].no_write
+            && 0 <= c < self.decls@.len() && 0 <= k < self.num_indices as int
+            && #[trigger] self.reqs@[r].tab@[c]@[k] == Cell::Own
+            && (k + 1) * (self.block_size as int) <= self.reqs@[r].n as int
+            implies self.pubs@.contains(spec_own_digest(*self, self.reqs@[r], c, k))
+        by {
+            assert(spec_filled_cell(*self, self.reqs@[r], c, k));
         };
     }
 

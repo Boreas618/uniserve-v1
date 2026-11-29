@@ -10,23 +10,23 @@ use layers::ops::{
     Activation1d, Activation1dArgs, AdaptiveAvgPool, AdaptiveAvgPoolArgs, AddNoise, AddNoiseArgs,
     ApplyRotaryEmb, ApplyRotaryEmbArgs, Blend, BlendArgs, CausalPad, CausalPadArgs, DenseAttention,
     DenseAttentionArgs, DenseAttentionVarlen, DenseAttentionVarlenArgs, EulerStep, EulerStepArgs,
-    FrameNormPad, FrameNormPadArgs, GridPositions, GridPositionsArgs, LayerNorm, LayerNormArgs,
-    Linear, LinearArgs, ModulatedRmsNorm, ModulatedRmsNormArgs, ModulatedRmsNormResidual,
-    ModulatedRmsNormResidualArgs, PhiloxNormalLike, PhiloxNormalLikeArgs, QkRmsRope, QkRmsRopeArgs,
-    RmsNormAs, RmsNormAsArgs, RopeFrequencies, RopeFrequenciesArgs, RotaryFactors,
-    RotaryFactorsArgs, ScaleNoise, ScaleNoiseArgs, ScaledResidualLayerNorm,
-    ScaledResidualLayerNormArgs, ScaledResidualRmsNorm, ScaledResidualRmsNormArgs, Sinusoidal,
-    SinusoidalArgs, Snake, SnakeArgs, SparseAttention, SparseAttentionArgs, StitchTiles,
-    StitchTilesArgs, ValueFirstSwiglu, ValueFirstSwigluArgs, VsaAddGatedTiles,
-    VsaAddGatedTilesArgs, VsaComposeGatedRows, VsaComposeGatedRowsArgs, VsaCompressPooled,
-    VsaCompressPooledArgs, VsaPrepareTiles, VsaPrepareTilesArgs, VsaScores, VsaScoresArgs,
-    VsaSelectTiles, VsaSelectTilesArgs, VsaZeroPadding, VsaZeroPaddingArgs, padding,
+    FrameNormPad, FrameNormPadArgs, GatedResidual, GatedResidualArgs, GridPositions,
+    GridPositionsArgs, LayerNorm, LayerNormArgs, Linear, LinearArgs, ModulatedRmsNorm,
+    ModulatedRmsNormArgs, ModulatedRmsNormResidual, ModulatedRmsNormResidualArgs, PhiloxNormalLike,
+    PhiloxNormalLikeArgs, QkRmsRope, QkRmsRopeArgs, RmsNormAs, RmsNormAsArgs, RopeFrequencies,
+    RopeFrequenciesArgs, RotaryFactors, RotaryFactorsArgs, ScaleNoise, ScaleNoiseArgs,
+    ScaledResidualLayerNorm, ScaledResidualLayerNormArgs, ScaledResidualRmsNorm,
+    ScaledResidualRmsNormArgs, Sinusoidal, SinusoidalArgs, Snake, SnakeArgs, SparseAttention,
+    SparseAttentionArgs, StitchTiles, StitchTilesArgs, ValueFirstSwiglu, ValueFirstSwigluArgs,
+    VsaAddGatedTiles, VsaAddGatedTilesArgs, VsaComposeGatedRows, VsaComposeGatedRowsArgs,
+    VsaCompressPooled, VsaCompressPooledArgs, VsaPrepareTiles, VsaPrepareTilesArgs, VsaScores,
+    VsaScoresArgs, VsaSelectTiles, VsaSelectTilesArgs, VsaZeroPadding, VsaZeroPaddingArgs, padding,
 };
 
 use crate::triton::{
-    F32_ARG, F32_PTR, F32_PTR_UNALIGNED, I32_ARG, I32_PTR, I32_PTR_UNALIGNED, I64_ARG,
-    I64_PTR_UNALIGNED, ROTARY_FACTORS_SECTIONED_SOURCE, ROTARY_FACTORS_SOURCE, U32_ARG, U64_ARG,
-    abi_dtype_name, cols, copy, dtype_of, extent, launch_gemm, launch_scaled_add,
+    EULER_STEP_SOURCE, F32_ARG, F32_PTR, F32_PTR_UNALIGNED, I32_ARG, I32_PTR, I32_PTR_UNALIGNED,
+    I64_ARG, I64_PTR_UNALIGNED, ROTARY_FACTORS_SECTIONED_SOURCE, ROTARY_FACTORS_SOURCE, U32_ARG,
+    U64_ARG, abi_dtype_name, cols, copy, dtype_of, extent, launch_gemm, launch_scaled_add,
     native_dtype_code, numel, parse_extents, parse_ranges, ptr, ptr_unaligned, row_stride,
     row_tile, row_warps, rows,
 };
@@ -47,6 +47,15 @@ const LAYER_NORM_SOURCE: Source = Source::Triton {
     )],
     module: "layer_norm",
     kernel: "_layer_norm_kernel",
+};
+
+const GATED_RESIDUAL_SOURCE: Source = Source::Triton {
+    files: &[evoserve::kernel_file!(
+        "gated_residual.py",
+        "element/modulation/gated_residual.py"
+    )],
+    module: "gated_residual",
+    kernel: "_gated_residual_kernel",
 };
 
 const MODULATED_RMS_NORM_SOURCE: Source = Source::Triton {
@@ -705,11 +714,77 @@ impl Kernel<ModulatedRmsNorm> for BuiltinModulatedRmsNorm {
                     Arg::Read(a.scale),
                     Arg::Read(a.rows),
                     Arg::Write(&mut out),
-                    Arg::Read(a.weight),
+                    // No FP8 output: the kernel stores no row scale, so its pointer is null.
+                    Arg::from(0),
                     Arg::Read(a.x),
                     Arg::from(0),
                     Arg::from(shift_stride),
                     Arg::from(scale_stride),
+                ],
+            )?;
+        }
+        *a.out = out;
+        Ok(())
+    }
+}
+
+struct BuiltinGatedResidual;
+impl Kernel<GatedResidual> for BuiltinGatedResidual {
+    fn launch(&self, a: GatedResidualArgs<'_>) -> Result<()> {
+        // The columns one program writes of a row.
+        const BLOCK: usize = 2048;
+        let shape = a.residual.shape();
+        let num_rows = rows(&shape);
+        let columns = cols(&shape);
+        let dtype = a.residual.dtype();
+        if a.update.shape() != shape || a.update.dtype() != dtype || a.rows.len() != num_rows {
+            return Err(Error::new(format!(
+                "gated_residual reads a residual and an update of one shape and type and one \
+                 modulation row per row, got {shape:?} {dtype:?}, {:?} {:?} and {} rows",
+                a.update.shape(),
+                a.update.dtype(),
+                a.rows.len()
+            )));
+        }
+        // The kernel addresses the activation rows `columns` apart, and each row's gate in place.
+        let packed = |tensor: &Tensor| {
+            tensor.strides().last().is_none_or(|stride| *stride == 1)
+                && (num_rows <= 1 || row_stride(tensor) == columns)
+        };
+        let gate_columns = a.gate.strides().last().is_none_or(|stride| *stride == 1);
+        if !packed(a.residual) || !packed(a.update) || !gate_columns || a.gate.width() < columns {
+            return Err(Error::new(
+                "gated_residual reads contiguous rows of the residual and the update, and gate \
+                 rows of contiguous columns",
+            ));
+        }
+        let mut out = Tensor::temporary(&shape, dtype);
+        if num_rows > 0 && columns > 0 {
+            let gate_stride = row_stride(a.gate);
+            // No fused multiply-add: the product rounds to the rows' type before the sum.
+            let constants: [Constant; 10] = [
+                ("residual_ptr", ptr(dtype)),
+                ("update_ptr", ptr(dtype)),
+                ("gate_ptr", ptr(a.gate.dtype())),
+                ("row_indices_ptr", ptr(a.rows.dtype())),
+                ("out_ptr", ptr(dtype)),
+                ("gate_row_stride", extent(gate_stride)),
+                ("WIDTH", Value::from(columns)),
+                ("BLOCK", Value::from(BLOCK)),
+                ("num_warps", Value::Integer(8)),
+                ("enable_fp_fusion", Value::Bool(false)),
+            ];
+            let program = compute::module(GATED_RESIDUAL_SOURCE, &constants)?;
+            compute::launch(
+                &program,
+                Grid::new([num_rows, columns.div_ceil(BLOCK), 1]),
+                &mut [
+                    Arg::Read(a.residual),
+                    Arg::Read(a.update),
+                    Arg::Read(a.gate),
+                    Arg::Read(a.rows),
+                    Arg::Write(&mut out),
+                    Arg::from(gate_stride),
                 ],
             )?;
         }
@@ -772,7 +847,8 @@ impl Kernel<ModulatedRmsNormResidual> for BuiltinModulatedRmsNormResidual {
                     Arg::Read(a.scale),
                     Arg::Read(a.rows),
                     Arg::Write(&mut normalized),
-                    Arg::Read(a.weight),
+                    // No FP8 output: the kernel stores no row scale, so its pointer is null.
+                    Arg::from(0),
                     Arg::Read(a.hidden),
                     Arg::from(gate_stride),
                     Arg::from(shift_stride),
@@ -962,13 +1038,89 @@ impl Kernel<Sinusoidal> for BuiltinSinusoidal {
 }
 
 struct BuiltinEulerStep;
+/// Refuses operands `euler_step`'s program cannot read as it reads them: it indexes the sample,
+/// the velocity and the levels as flat row-major arrays, so each must be contiguous, the sample
+/// and the velocity of one shape, and the levels the `[2]` FP32 `(sigma, sigma_next)`. Each
+/// operand is its `(shape, strides)`, the levels with their element type.
+fn euler_operands(
+    (sample, sample_strides): (&[usize], &[usize]),
+    (velocity, velocity_strides): (&[usize], &[usize]),
+    (levels, levels_strides, levels_dtype): (&[usize], &[usize], DType),
+) -> Result<()> {
+    if velocity != sample || levels != [2] || levels_dtype != DType::F32 {
+        return Err(Error::new(format!(
+            "euler_step reads a sample and a velocity of one shape and [2] F32 levels, got \
+             {sample:?}, {velocity:?} and {levels:?} {levels_dtype:?}"
+        )));
+    }
+
+    // A view's elements lie at its strides; the program reads them at their row-major positions.
+    // An axis of one element is stepped through by no stride, whatever it states.
+    let contiguous = |shape: &[usize], strides: &[usize]| {
+        let mut step = 1;
+        for (&extent, &stride) in shape.iter().zip(strides).rev() {
+            if extent != 1 && stride != step {
+                return false;
+            }
+            step *= extent;
+        }
+        shape.len() == strides.len()
+    };
+    for (name, shape, strides) in [
+        ("sample", sample, sample_strides),
+        ("velocity", velocity, velocity_strides),
+        ("levels", levels, levels_strides),
+    ] {
+        if !contiguous(shape, strides) {
+            return Err(Error::new(format!(
+                "euler_step reads its {name} as a contiguous array, and it is a view of \
+                 {shape:?} at strides {strides:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Kernel<EulerStep> for BuiltinEulerStep {
     fn launch(&self, a: EulerStepArgs<'_>) -> Result<()> {
         // The flow-matching Euler step:
-        // `out = sample + velocity * (sigma - sigma_next)` accumulated in FP32.
-        let mut out = Tensor::temporary(&a.sample.shape(), a.sample.dtype());
-        copy(a.sample, &mut out)?;
-        launch_scaled_add(&mut out, a.velocity, a.sigma - a.sigma_next, 1.0)?;
+        // `out = sample + velocity * (sigma - sigma_next)` accumulated in FP32, the two levels
+        // read from `sigmas` on the device.
+        const BLOCK: usize = 1024;
+        let shape = a.sample.shape();
+        euler_operands(
+            (&shape, &a.sample.strides()),
+            (&a.velocity.shape(), &a.velocity.strides()),
+            (&a.sigmas.shape(), &a.sigmas.strides(), a.sigmas.dtype()),
+        )?;
+        let mut out = Tensor::temporary(&shape, a.sample.dtype());
+        let count = numel(&shape);
+        if count > 0 {
+            // No fused multiply-add: the velocity's product rounds before the sum, as the scaled
+            // step's `alpha * source` does before its add.
+            let constants: [Constant; 8] = [
+                ("out_ptr", ptr_unaligned(out.dtype())),
+                ("sample_ptr", ptr_unaligned(a.sample.dtype())),
+                ("velocity_ptr", ptr_unaligned(a.velocity.dtype())),
+                ("sigmas_ptr", ptr_unaligned(DType::F32)),
+                ("elements", I64_ARG),
+                ("BLOCK", Value::from(BLOCK)),
+                ("num_warps", Value::Integer(8)),
+                ("enable_fp_fusion", Value::Bool(false)),
+            ];
+            let program = compute::module(EULER_STEP_SOURCE, &constants)?;
+            compute::launch(
+                &program,
+                Grid::linear(count.div_ceil(BLOCK)),
+                &mut [
+                    Arg::Write(&mut out),
+                    Arg::Read(a.sample),
+                    Arg::Read(a.velocity),
+                    Arg::Read(a.sigmas),
+                    Arg::from(count),
+                ],
+            )?;
+        }
         *a.out = out;
         Ok(())
     }
@@ -1652,7 +1804,9 @@ impl Kernel<ValueFirstSwiglu> for BuiltinValueFirstSwiglu {
                     Arg::Read(a.value_gate),
                     Arg::Read(a.value_gate),
                     Arg::Write(&mut out),
-                    Arg::Read(a.value_gate),
+                    // No absolute maximum is returned: the kernel stores no partials, so its
+                    // pointer is null.
+                    Arg::from(0),
                     Arg::from(elements),
                     Arg::from(stride),
                 ],
@@ -1746,28 +1900,43 @@ struct BuiltinGridPositions;
 impl Kernel<GridPositions> for BuiltinGridPositions {
     fn launch(&self, a: GridPositionsArgs<'_>) -> Result<()> {
         let cells = a.frames * a.height * a.width;
-        let mut values = Vec::with_capacity(3 * cells);
-        for f in 0..a.frames {
-            for _ in 0..a.height * a.width {
-                values.push(f as f32 * a.scale);
-            }
-        }
-        for _ in 0..a.frames {
-            for h in 0..a.height {
-                for _ in 0..a.width {
-                    values.push(h as f32);
-                }
-            }
-        }
-        for _ in 0..a.frames * a.height {
-            for w in 0..a.width {
-                values.push(w as f32);
-            }
-        }
+        let values = grid_positions([a.frames, a.height, a.width], a.scale);
         *a.out = Tensor::host(&values, &[3, cells])?;
         Ok(())
     }
 }
+
+/// The `[3, cells]` coordinates of the cells of a `[frames, height, width]` grid in row-major
+/// order: on each axis of `n` cells, cell `i`'s length-normalized centre `2 · (i + 0.5) / n − 1`
+/// in `[-1, 1)`, scaled by `scale` (`create_token_ids(..., "length_normalized")` and the angle
+/// scale of the MiniMax-H3 video VAE's rotary embedding). Each value is formed in FP32 in that
+/// order, as the reference forms it.
+fn grid_positions(extents: [usize; 3], scale: f32) -> Vec<f32> {
+    let [frames, height, width] = extents;
+    let centre = |index: usize, cells: usize| -> f32 {
+        ((index as f32 + 0.5) / cells as f32 * 2.0 - 1.0) * scale
+    };
+
+    let cells = frames * height * width;
+    let mut values = Vec::with_capacity(3 * cells);
+    // Row `axis` of the output holds that axis's coordinate of every cell, in raster order.
+    for axis in 0..3 {
+        for frame in 0..frames {
+            for row in 0..height {
+                for column in 0..width {
+                    let (index, cells) = match axis {
+                        0 => (frame, frames),
+                        1 => (row, height),
+                        _ => (column, width),
+                    };
+                    values.push(centre(index, cells));
+                }
+            }
+        }
+    }
+    values
+}
+
 
 struct BuiltinStitchTiles;
 impl Kernel<StitchTiles> for BuiltinStitchTiles {
@@ -2554,6 +2723,7 @@ pub(crate) fn register() {
     register::kernel::<Linear>("", BuiltinLinear);
     register::kernel::<ModulatedRmsNorm>("", BuiltinModulatedRmsNorm);
     register::kernel::<ModulatedRmsNormResidual>("", BuiltinModulatedRmsNormResidual);
+    register::kernel::<GatedResidual>("", BuiltinGatedResidual);
     register::kernel::<DenseAttentionVarlen>("", BuiltinDenseAttentionVarlen);
     register::kernel::<DenseAttention>("", BuiltinDenseAttention);
     register::kernel::<RopeFrequencies>("", BuiltinRopeFrequencies);
@@ -2587,4 +2757,50 @@ pub(crate) fn register() {
     register::kernel::<PhiloxNormalLike>("", BuiltinPhiloxNormalLike);
     register::kernel::<LayerNorm>("", BuiltinLayerNorm);
     register::kernel::<ApplyRotaryEmb>("", BuiltinApplyRotaryEmb);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each axis's coordinates are its cells' centres normalized to `[-1, 1)` and scaled, in the
+    /// grid's raster order: the time of every cell of a frame, then the row, then the column.
+    #[test]
+    fn grid_positions_are_length_normalized_cell_centres() {
+        let values = grid_positions([2, 1, 4], 2.0);
+        let (time, row, column) = (&values[0..8], &values[8..16], &values[16..24]);
+
+        assert_eq!(time, [-1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(row, [0.0; 8]);
+        assert_eq!(column, [-1.5, -0.5, 0.5, 1.5, -1.5, -0.5, 0.5, 1.5]);
+    }
+
+    /// `euler_step` reads contiguous operands of one shape and `[2]` FP32 levels, an axis of one
+    /// element at any stride; a strided or transposed view, a velocity of another shape and
+    /// levels of another type or extent are refused, naming what is wrong.
+    #[test]
+    fn the_euler_step_refuses_operands_it_would_misread() {
+        let levels = (&[2][..], &[1][..], DType::F32);
+        let refused = |sample: (&[usize], &[usize]), velocity: (&[usize], &[usize])| {
+            euler_operands(sample, velocity, levels)
+                .unwrap_err()
+                .to_string()
+        };
+
+        let rows = (&[4, 8][..], &[8, 1][..]);
+        assert!(euler_operands(rows, rows, levels).is_ok());
+        let unit_axis = (&[1, 8][..], &[96, 1][..]);
+        assert!(euler_operands(unit_axis, unit_axis, levels).is_ok());
+
+        // Every other row of a larger buffer, and a transposed view.
+        assert!(refused((&[4, 8], &[16, 1]), rows).contains("sample"));
+        assert!(refused(rows, (&[4, 8], &[1, 4])).contains("velocity"));
+        assert!(refused(rows, (&[8, 4], &[4, 1])).contains("one shape"));
+
+        let wrong_levels =
+            |levels: (&[usize], &[usize], DType)| euler_operands(rows, rows, levels).is_err();
+        assert!(wrong_levels((&[2], &[1], DType::Bf16)));
+        assert!(wrong_levels((&[3], &[1], DType::F32)));
+        assert!(wrong_levels((&[2], &[2], DType::F32)));
+    }
 }

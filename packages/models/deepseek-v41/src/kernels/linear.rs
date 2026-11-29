@@ -7,7 +7,8 @@ use evoserve::{Error, Result, register};
 
 use super::{HC_ROPE_QUANT_SM100, Param, device_sms, is_sm100, launch, warps};
 
-/// Self-authored Blackwell `sm_100a` CUDA C++ / `tcgen05` dense MXFP8 GEMM cubins.
+/// Self-authored Blackwell `sm_100a` native CUDA `tcgen05` MXFP8 dense/grouped linear library
+/// (host-encoded TMA descriptors, double-buffered TMEM, vectorized PDL split-K reduction).
 const BLOCK_LINEAR_SM100: Source = Source::Cuda {
     files: &[
         evoserve::kernel_file!("block_linear_sm100_build.py", "block_linear_sm100_build.py"),
@@ -35,11 +36,35 @@ impl Kernel<Quantize> for QuantizeKernel {
             return Ok(());
         }
 
-        if is_sm100()? && rows >= 64 && width.is_multiple_of(32) && a.x.dtype() == DType::Bf16 {
+        let scales_shape = a.scales.shape();
+        let swizzle_scales = scales_shape.len() == 1;
+        if swizzle_scales {
+            let expected = rows.next_multiple_of(128) * (width / 32).next_multiple_of(4);
+            if !width.is_multiple_of(32)
+                || scales_shape[0] != expected
+                || a.scales.dtype() != DType::U8
+            {
+                return Err(Error::new(format!(
+                    "quantize pre-swizzled 1D scales mismatch: got {:?} ({}), expected [{expected}] (u8)",
+                    scales_shape,
+                    a.scales.dtype().name()
+                )));
+            }
+            if !is_sm100()? || a.x.dtype() != DType::Bf16 {
+                return Err(Error::new(
+                    "quantize pre-swizzled 1D scales require sm_100+ bf16 input",
+                ));
+            }
+        }
+
+        if is_sm100()? && width.is_multiple_of(32) && a.x.dtype() == DType::Bf16 {
             let n_u4 = rows * (width / 8);
             let module = compute::module(
                 HC_ROPE_QUANT_SM100,
-                &[("kernel", Value::Text("quantize_sm100"))],
+                &[
+                    ("kernel", Value::Text("quantize_sm100")),
+                    ("swizzle_scales", Value::Bool(swizzle_scales)),
+                ],
             )?;
             let mut args = vec![
                 Arg::Read(a.x),
@@ -131,63 +156,113 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
             && a.a_scale.dtype() == DType::U8
             && a.scale.dtype() == DType::U8
         {
-            let bm = if rows <= 8 {
-                8usize
-            } else if rows <= 16 {
-                16usize
-            } else if rows <= 32 {
-                32usize
+            let a_pitch = a.codes.width();
+            let a_scale_swizzled = a.a_scale.shape().len() == 1;
+            let s_pitch = if a_scale_swizzled {
+                let k_sf = a_pitch / 32;
+                let expected = rows.next_multiple_of(128) * k_sf.next_multiple_of(4);
+                if a.a_scale.shape()[0] != expected {
+                    return Err(Error::new(format!(
+                        "block_linear pre-swizzled 1D a_scale mismatch: got {:?}, expected [{expected}]",
+                        a.a_scale.shape()
+                    )));
+                }
+                k_sf / 4
             } else {
-                64usize
+                a.a_scale.width()
+            };
+
+            let (bm, splits_req) = if rows <= 16 && !a_scale_swizzled {
+                // Keep small-batch (`rows <= 16`) 2D dispatch identical to protect BS=1..4 latency.
+                let bm = if rows <= 8 { 8usize } else { 16usize };
+                let base_tiles = a.groups * (columns / 128) * rows.div_ceil(bm);
+                let max_sp = (depth / 512).max(1);
+                let target_ctas = if a.groups > 1 { sms } else { 2 * sms };
+                let raw_sp = target_ctas / base_tiles.max(1);
+                let sp = if base_tiles >= sms {
+                    1usize
+                } else if raw_sp >= 8 && max_sp >= 8 {
+                    8usize
+                } else if raw_sp >= 4 && max_sp >= 4 {
+                    4usize
+                } else if raw_sp >= 2 && max_sp >= 2 {
+                    2usize
+                } else {
+                    1usize
+                };
+                (bm, sp)
+            } else {
+                // High-BS physical tile & single-wave exact-divisor split-K chooser:
+                // prefers BM=128 (halving W L2 traffic and eliminating 2-CTA wave imbalance) and
+                // single-pass (`splits=1`, 0 partials) on shallow-K projections (`depth <= 2048`).
+                let mut bm = if rows <= 32 {
+                    32usize
+                } else if rows <= 80 {
+                    64usize
+                } else {
+                    128usize
+                };
+                let n_tiles = a.groups * (columns / 128);
+                if depth <= 2048 {
+                    if bm == 128
+                        && rows > 64
+                        && n_tiles * rows.div_ceil(128) < 64
+                        && n_tiles * rows.div_ceil(64) <= sms
+                    {
+                        bm = 64;
+                    }
+                    if bm == 64
+                        && rows > 32
+                        && n_tiles * rows.div_ceil(64) < 64
+                        && n_tiles * rows.div_ceil(32) <= sms
+                    {
+                        bm = 32;
+                    }
+                }
+                let base_tiles = n_tiles * rows.div_ceil(bm);
+                let k_slabs = depth / 128;
+                let sp = if base_tiles >= 64 || (depth <= 2048 && base_tiles >= 40 && rows >= 48) {
+                    1usize
+                } else {
+                    let max_sp = (sms / base_tiles.max(1)).min(k_slabs / 4).min(10);
+                    if max_sp <= 1 {
+                        1usize
+                    } else {
+                        (2..=max_sp)
+                            .rev()
+                            .find(|&s| k_slabs.is_multiple_of(s))
+                            .unwrap_or(max_sp)
+                    }
+                };
+                (bm, sp)
             };
             let base_tiles = a.groups * (columns / 128) * rows.div_ceil(bm);
-            let max_sp = (depth / 512).max(1);
-            let target_ctas = if a.groups > 1 { sms } else { 2 * sms };
-            let raw_sp = target_ctas / base_tiles.max(1);
-            let splits_req = if base_tiles >= sms {
-                1usize
-            } else if raw_sp >= 8 && max_sp >= 8 {
-                8usize
-            } else if raw_sp >= 4 && max_sp >= 4 {
-                4usize
-            } else if raw_sp >= 2 && max_sp >= 2 {
-                2usize
-            } else {
-                1usize
-            };
             let chunk_k = match splits_req {
                 1 => depth,
                 _ => depth.div_ceil(splits_req).div_ceil(128) * 128,
             };
             let splits = depth.div_ceil(chunk_k);
-            let grid_blocks = (base_tiles * splits).clamp(1, 3 * sms);
-            let a_pitch = a.codes.width();
-            let s_pitch = a.a_scale.width();
+            let grid_blocks = (base_tiles * splits).clamp(1, (if bm >= 64 { 2 } else { 3 }) * sms);
             let out_pitch = a.out.width();
             let count = rows * out_pitch;
-            let mut partial = match splits {
-                1 => Tensor::temporary(&[1], DType::F32),
-                _ => Tensor::temporary(&[splits, count], DType::F32),
-            };
-            let mut tmap_ws = Tensor::temporary(&[(grid_blocks + 1) * 256], DType::U8);
+            let mut partial =
+                (splits > 1).then(|| Tensor::temporary(&[splits, count], DType::F32));
+            let op = if a_scale_swizzled { 4i64 } else { 0i64 };
 
-            let module = compute::module(
-                BLOCK_LINEAR_SM100,
-                &[
-                    ("kernel", Value::Text("block_linear_tcgen05_sm100")),
-                    ("bm", Value::from(bm)),
-                    ("stages", Value::Integer(3)),
-                    ("split_k", Value::Bool(splits > 1)),
-                ],
-            )?;
+            let module = compute::module(BLOCK_LINEAR_SM100, &[])?;
             let mut args = vec![
                 Arg::Read(a.codes),
                 Arg::Read(a.a_scale),
                 Arg::Read(a.weight),
                 Arg::Read(a.scale),
                 Arg::Write(&mut *a.out),
-                Arg::Write(&mut partial),
-                Arg::Write(&mut tmap_ws),
+                Arg::from(0i64),
+                match partial.as_mut() {
+                    Some(p) => Arg::Write(p),
+                    None => Arg::from(0i64),
+                },
+                // No stream split-K (op 3): no tile counters.
+                Arg::from(0i64),
                 Arg::from(rows),
                 Arg::from(columns),
                 Arg::from(depth),
@@ -197,28 +272,11 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
                 Arg::from(a.groups),
                 Arg::from(splits),
                 Arg::from(chunk_k),
+                Arg::from(bm),
+                Arg::from(grid_blocks),
+                Arg::from(op),
             ];
-            compute::launch(
-                &module,
-                Grid {
-                    blocks: [grid_blocks, 1, 1],
-                },
-                &mut args,
-            )?;
-            if splits == 1 {
-                return Ok(());
-            }
-            let sum_mod = compute::module(
-                BLOCK_LINEAR_SM100,
-                &[("kernel", Value::Text("linear_sum_sm100"))],
-            )?;
-            let mut sargs = vec![
-                Arg::Read(&partial),
-                Arg::Write(a.out),
-                Arg::from(count),
-                Arg::from(splits),
-            ];
-            return compute::launch(&sum_mod, Grid::linear(count.div_ceil(1024)), &mut sargs);
+            return compute::launch(&module, Grid::linear(1), &mut args);
         }
 
         // Measured GB200 sm_100a MXFP8 tile, split-K, warp and pipeline configurations across
@@ -380,35 +438,25 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
         if rows == 0 {
             return Ok(());
         }
-        let bm = if rows <= 8 {
-            8usize
-        } else if rows <= 16 {
-            16usize
-        } else if rows <= 32 {
-            32usize
-        } else {
-            64usize
-        };
-        let sms = device_sms()?;
-        let stages = 3i64;
-        let base_tiles = a.groups * (columns / 128) * rows.div_ceil(bm);
-        let max_sp = (depth / 512).max(1);
-        let raw_sp = sms / base_tiles.max(1);
-        let splits_req = if raw_sp >= 8 && max_sp >= 8 {
-            8usize
-        } else if raw_sp >= 4 && max_sp >= 4 {
-            4usize
-        } else if max_sp >= 2 {
-            2usize
-        } else {
-            1usize
-        };
-        let chunk_k = match splits_req {
-            1 => depth,
-            _ => depth.div_ceil(splits_req).div_ceil(128) * 128,
-        };
-        let splits = depth.div_ceil(chunk_k);
-        if !is_sm100()? || splits <= 1 {
+        let out_pitch = a.out_codes.width();
+        let out_scales_shape = a.out_scales.shape();
+        let swizzle_scales = out_scales_shape.len() == 1;
+        if swizzle_scales {
+            let expected = rows.next_multiple_of(128) * (out_pitch / 32).next_multiple_of(4);
+            if out_scales_shape[0] != expected || a.out_scales.dtype() != DType::U8 {
+                return Err(Error::new(format!(
+                    "block_linear_quant_sm100 pre-swizzled 1D out_scales mismatch: got {:?} ({}), expected [{expected}] (u8)",
+                    out_scales_shape,
+                    a.out_scales.dtype().name()
+                )));
+            }
+        }
+        if !is_sm100()? {
+            if swizzle_scales {
+                return Err(Error::new(
+                    "block_linear_quant_sm100 pre-swizzled 1D scales require sm_100+",
+                ));
+            }
             let mut tmp = Tensor::temporary(&[rows, a.groups * columns], DType::Bf16);
             BlockLinearKernel.launch(BlockLinearArgs {
                 codes: a.codes,
@@ -425,32 +473,61 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
             });
         }
 
-        let grid_blocks = (base_tiles * splits).clamp(1, 2 * sms);
+        let bm = if rows <= 8 {
+            8usize
+        } else if rows <= 16 {
+            16usize
+        } else if rows <= 32 {
+            32usize
+        } else {
+            64usize
+        };
+        let sms = device_sms()?;
+        let base_tiles = a.groups * (columns / 128) * rows.div_ceil(bm);
+        // Target 2 CTAs/SM (`2 * sms`) so grouped `wo_a` saturates all 148 SMs in one wave across
+        // BS=1..64 and 512-token prefill (`256` CTAs, `part <= 8 MiB` L2-resident, STAGES=4),
+        // switching to single-pass (`splits = 1`, `0 B` partials) once `base_tiles >= sms`.
+        let max_sp = (depth / 256).clamp(1, 16);
+        let raw_sp = (2 * sms) / base_tiles.max(1);
+        let splits_req = if base_tiles >= sms {
+            1usize
+        } else if raw_sp >= 16 && max_sp >= 16 {
+            16usize
+        } else if raw_sp >= 8 && max_sp >= 8 {
+            8usize
+        } else if raw_sp >= 4 && max_sp >= 4 {
+            4usize
+        } else if raw_sp >= 2 && max_sp >= 2 {
+            2usize
+        } else {
+            1usize
+        };
+        let chunk_k = match splits_req {
+            1 => depth,
+            _ => depth.div_ceil(splits_req).div_ceil(128) * 128,
+        };
+        let splits = depth.div_ceil(chunk_k);
+        let grid_blocks = (base_tiles * splits).clamp(1, (if bm >= 64 { 2 } else { 3 }) * sms);
         let a_pitch = a.codes.width();
         let s_pitch = a.a_scale.width();
-        let out_pitch = a.out_codes.width();
         let count = rows * out_pitch;
-        let mut dummy_out = Tensor::temporary(&[1], DType::Bf16);
-        let mut partial = Tensor::temporary(&[splits, count], DType::F32);
-        let mut tmap_ws = Tensor::temporary(&[(grid_blocks + 1) * 256], DType::U8);
+        let mut partial = (splits > 1).then(|| Tensor::temporary(&[splits, count], DType::F32));
 
-        let module = compute::module(
-            BLOCK_LINEAR_SM100,
-            &[
-                ("kernel", Value::Text("block_linear_tcgen05_sm100")),
-                ("bm", Value::from(bm)),
-                ("stages", Value::Integer(stages)),
-                ("split_k", Value::Bool(true)),
-            ],
-        )?;
+        let module = compute::module(BLOCK_LINEAR_SM100, &[])?;
+        let op = if swizzle_scales { 2i64 } else { 1i64 };
         let mut args = vec![
             Arg::Read(a.codes),
             Arg::Read(a.a_scale),
             Arg::Read(a.weight),
             Arg::Read(a.scale),
-            Arg::Write(&mut dummy_out),
-            Arg::Write(&mut partial),
-            Arg::Write(&mut tmap_ws),
+            Arg::Write(a.out_codes),
+            Arg::Write(a.out_scales),
+            match partial.as_mut() {
+                Some(p) => Arg::Write(p),
+                None => Arg::from(0i64),
+            },
+            // No stream split-K (op 3): no tile counters.
+            Arg::from(0i64),
             Arg::from(rows),
             Arg::from(columns),
             Arg::from(depth),
@@ -460,31 +537,11 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
             Arg::from(a.groups),
             Arg::from(splits),
             Arg::from(chunk_k),
+            Arg::from(bm),
+            Arg::from(grid_blocks),
+            Arg::from(op),
         ];
-        compute::launch(
-            &module,
-            Grid {
-                blocks: [grid_blocks, 1, 1],
-            },
-            &mut args,
-        )?;
-
-        let sum_q_mod = compute::module(
-            BLOCK_LINEAR_SM100,
-            &[("kernel", Value::Text("linear_sum_quant_sm100"))],
-        )?;
-        let mut qargs = vec![
-            Arg::Read(&partial),
-            Arg::Write(a.out_codes),
-            Arg::Write(a.out_scales),
-            Arg::from(count),
-            Arg::from(splits),
-        ];
-        compute::launch(
-            &sum_q_mod,
-            Grid::linear((count / 32).div_ceil(8)),
-            &mut qargs,
-        )
+        compute::launch(&module, Grid::linear(1), &mut args)
     }
 }
 
@@ -618,8 +675,31 @@ impl Kernel<SwigluQuant> for SwigluQuantKernel {
         if rows == 0 {
             return Ok(());
         }
+        let scales_shape = a.scales.shape();
+        let swizzle_scales = scales_shape.len() == 1;
+        if swizzle_scales {
+            let expected = rows.next_multiple_of(128) * (width / 32).next_multiple_of(4);
+            if !width.is_multiple_of(32)
+                || scales_shape[0] != expected
+                || a.scales.dtype() != DType::U8
+            {
+                return Err(Error::new(format!(
+                    "swiglu_quant pre-swizzled 1D scales mismatch: got {:?} ({}), expected [{expected}] (u8)",
+                    scales_shape,
+                    a.scales.dtype().name()
+                )));
+            }
+            if !is_sm100()?
+                || a.x.dtype() != DType::Bf16
+                || a.codes.dtype() != DType::Fp8
+            {
+                return Err(Error::new(
+                    "swiglu_quant pre-swizzled 1D scales require sm_100+ bf16 -> fp8",
+                ));
+            }
+        }
         if is_sm100()?
-            && rows >= 192
+            && (swizzle_scales || rows >= 192)
             && width.is_multiple_of(32)
             && a.x.dtype() == DType::Bf16
             && a.codes.dtype() == DType::Fp8
@@ -628,7 +708,10 @@ impl Kernel<SwigluQuant> for SwigluQuantKernel {
             let n_u4 = rows * (width / 8);
             let module = compute::module(
                 HC_ROPE_QUANT_SM100,
-                &[("kernel", Value::Text("swiglu_quant_sm100"))],
+                &[
+                    ("kernel", Value::Text("swiglu_quant_sm100")),
+                    ("swizzle_scales", Value::Bool(swizzle_scales)),
+                ],
             )?;
             let mut args = vec![
                 Arg::Read(a.x),

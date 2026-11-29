@@ -18,29 +18,26 @@ pub const WORKSPACE_BYTES: usize = 1 << 20;
 
 /// The batch of one forward (`decode` = true for decode, false for prefill) over pages of
 /// `page_size` tokens whose rows read at most `max_kv_len` keys: `columns` holds its `positions`,
-/// `slot_mapping`, `seq_lens`, `query_offsets` and `logits_rows`, in that order, and `ngram` the
+/// `seq_lens`, `query_offsets` and `logits_rows`, in that order, and `ngram` the
 /// tokens' ids and the ids before each row (`TokenBatch::token_history`) for a model that reads
 /// them.
+#[expect(
+    clippy::expect_used,
+    reason = "a test's offsets state at least one row, whose spans they hold"
+)]
 pub fn batch(
     decode: bool,
-    columns: [Tensor; 5],
+    columns: [Tensor; 4],
     ngram: Option<(Tensor, Tensor)>,
     page_size: u32,
     max_kv_len: u32,
 ) -> TokenBatch {
-    let [
-        positions,
-        slot_mapping,
-        seq_lens,
-        query_offsets,
-        logits_rows,
-    ] = columns;
+    let [positions, seq_lens, query_offsets, logits_rows] = columns;
     let num_tokens = positions.elem_count() as u32;
     let (token_ids, token_history) = ngram.unzip();
 
     TokenBatch {
         positions,
-        slot_mapping,
         seq_lens,
         queries: nn::spans(&query_offsets).expect("the rows' spans of their offsets"),
         query_offsets,
@@ -55,10 +52,10 @@ pub fn batch(
         token_history,
         state_offsets: None,
         state_lens: None,
-        state_blocks: None,
+        state_pages: None,
         checkpoints: None,
-        checkpoint_blocks: None,
-        token_blocks: None,
+        checkpoint_pages: None,
+        token_pages: None,
         parents: None,
         draws: None,
         following: None,
@@ -66,29 +63,29 @@ pub fn batch(
 }
 
 /// `batch` with the state rows of a model that declares an overwritten context: `columns` holds
-/// the state rows' `state_offsets`, `state_lens`, `state_blocks`, `checkpoints` and
-/// `checkpoint_blocks`, in that order, and `token_blocks` the block each token of a verification
-/// keeps the state after it in.
+/// the state rows' `state_offsets`, `state_lens`, `state_pages`, `checkpoints` and
+/// `checkpoint_pages`, in that order, and `token_pages` the page of each layer field each token
+/// of a verification keeps the state after it in (`nn::TokenBatch` states each column).
 pub fn with_state(
     batch: TokenBatch,
     columns: [Tensor; 5],
-    token_blocks: Option<Tensor>,
+    token_pages: Option<Tensor>,
 ) -> TokenBatch {
     let [
         state_offsets,
         state_lens,
-        state_blocks,
+        state_pages,
         checkpoints,
-        checkpoint_blocks,
+        checkpoint_pages,
     ] = columns;
 
     TokenBatch {
         state_offsets: Some(state_offsets),
         state_lens: Some(state_lens),
-        state_blocks: Some(state_blocks),
+        state_pages: Some(state_pages),
         checkpoints: Some(checkpoints),
-        checkpoint_blocks: Some(checkpoint_blocks),
-        token_blocks,
+        checkpoint_pages: Some(checkpoint_pages),
+        token_pages,
         ..batch
     }
 }

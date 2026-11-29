@@ -538,6 +538,10 @@ pub struct WorkerConfig {
     #[serde(with = "values::duration")]
     #[reload(step)]
     pub compare_timeout: Duration,
+    /// The bounds the engine's resident shadow sandbox judges a kernel generation by
+    /// (`worker_config.shadow`). A change judges the next preparation ([`Tuning`]).
+    #[reload(fields)]
+    pub shadow: ShadowBounds,
     /// Keep a standby beside every worker group: it maps the group's
     /// retained weights and cache, captures its graphs and parks, and
     /// replaces the group when it fails instead of a relaunch. A group whose
@@ -596,6 +600,7 @@ impl Default for WorkerConfig {
             watchdog_timeout: DEFAULT_WATCHDOG_TIMEOUT,
             join_timeout: DEFAULT_JOIN_TIMEOUT,
             compare_timeout: DEFAULT_COMPARE_TIMEOUT,
+            shadow: ShadowBounds::default(),
             standby: false,
             standby_storage: StandbyStorage::Auto,
             report_period: DEFAULT_REPORT_PERIOD,
@@ -603,6 +608,140 @@ impl Default for WorkerConfig {
             host_threads: None,
             host_queue_depth: positive(DEFAULT_HOST_QUEUE_DEPTH),
         }
+    }
+}
+
+/// The bounds the engine's resident shadow sandbox judges a kernel generation's probe steps by
+/// (`worker_config.shadow`), each against the serving generation's on the same steps.
+///
+/// A generation whose largest relative logit difference ([`Self::strict_tolerance`]) lies within
+/// the strict bound passes. One between it and [`Self::logit_ceiling`] passes only when the
+/// distributions the two generations' logits give agree within every distribution bound, every
+/// differing choice is a near tie, and, when a per-operator comparison of its changed functions
+/// ran, no call differs by more than [`Self::operator_tolerance`]. Anything else, or a logit that
+/// is not finite, is refused. Every bound takes effect at the engines' next step.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
+#[serde(default, deny_unknown_fields, try_from = "ShadowBoundsStated")]
+pub struct ShadowBounds {
+    /// The largest difference of any probe logit from the serving generation's, over the
+    /// largest serving logit, within which a generation passes outright: the relative tolerance
+    /// `torch.testing.assert_close` holds BF16 results to.
+    #[reload(step)]
+    pub strict_tolerance: f64,
+    /// The largest relative logit difference a generation may show at all, past which it is
+    /// refused whatever its distributions: a change of accumulation order that flips one of a
+    /// mixture of experts' routes moves logits on real text by up to about a fifth.
+    #[reload(step)]
+    pub logit_ceiling: f64,
+    /// The largest Jensen–Shannon divergence, in nats, of any probe row's token distribution from
+    /// the serving generation's.
+    #[reload(step)]
+    pub js_max: f64,
+    /// The largest mean, over the probe rows, of the L1 distance between the two generations'
+    /// token distributions.
+    #[reload(step)]
+    pub l1_mean: f64,
+    /// The largest 95th percentile, over the probe rows, of the change of the serving
+    /// generation's most likely token's log-probability.
+    #[reload(step)]
+    pub top1_dlogp_p95: f64,
+    /// The largest log-probability gap, in nats and on both sides, between two tokens a differing
+    /// choice picks for it to be a near tie (vLLM's `check_logprobs_close` asks each to be among
+    /// the other side's most likely tokens): a wider gap refuses the generation.
+    #[reload(step)]
+    pub near_tie: f64,
+    /// The largest difference of any call of a changed function, computed by both generations
+    /// on the same inputs, over the reference's largest magnitude.
+    #[reload(step)]
+    pub operator_tolerance: f64,
+}
+
+impl Default for ShadowBounds {
+    fn default() -> Self {
+        Self {
+            strict_tolerance: 1.6e-2,
+            logit_ceiling: 0.25,
+            js_max: 8e-3,
+            l1_mean: 8e-2,
+            top1_dlogp_p95: 0.25,
+            near_tie: 0.5,
+            operator_tolerance: 2e-2,
+        }
+    }
+}
+
+/// [`ShadowBounds`] as a deployment states them, before they are checked.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ShadowBoundsStated {
+    strict_tolerance: f64,
+    logit_ceiling: f64,
+    js_max: f64,
+    l1_mean: f64,
+    top1_dlogp_p95: f64,
+    near_tie: f64,
+    operator_tolerance: f64,
+}
+
+impl Default for ShadowBoundsStated {
+    fn default() -> Self {
+        let bounds = ShadowBounds::default();
+        Self {
+            strict_tolerance: bounds.strict_tolerance,
+            logit_ceiling: bounds.logit_ceiling,
+            js_max: bounds.js_max,
+            l1_mean: bounds.l1_mean,
+            top1_dlogp_p95: bounds.top1_dlogp_p95,
+            near_tie: bounds.near_tie,
+            operator_tolerance: bounds.operator_tolerance,
+        }
+    }
+}
+
+impl TryFrom<ShadowBoundsStated> for ShadowBounds {
+    type Error = String;
+
+    /// Bounds every one of which is a finite number zero or more, the strict bound within the
+    /// ceiling.
+    fn try_from(stated: ShadowBoundsStated) -> Result<Self, String> {
+        let bounds = Self {
+            strict_tolerance: stated.strict_tolerance,
+            logit_ceiling: stated.logit_ceiling,
+            js_max: stated.js_max,
+            l1_mean: stated.l1_mean,
+            top1_dlogp_p95: stated.top1_dlogp_p95,
+            near_tie: stated.near_tie,
+            operator_tolerance: stated.operator_tolerance,
+        };
+        for (name, value) in bounds.named() {
+            if !value.is_finite() || value < 0.0 {
+                return Err(format!(
+                    "`worker_config.shadow.{name}` of {value}: a bound is a finite number zero or more"
+                ));
+            }
+        }
+        if bounds.strict_tolerance > bounds.logit_ceiling {
+            return Err(format!(
+                "`worker_config.shadow.strict_tolerance` of {} lies past `logit_ceiling` of {}",
+                bounds.strict_tolerance, bounds.logit_ceiling
+            ));
+        }
+        Ok(bounds)
+    }
+}
+
+impl ShadowBounds {
+    /// Every bound with its option's name.
+    pub fn named(&self) -> [(&'static str, f64); 7] {
+        [
+            ("strict_tolerance", self.strict_tolerance),
+            ("logit_ceiling", self.logit_ceiling),
+            ("js_max", self.js_max),
+            ("l1_mean", self.l1_mean),
+            ("top1_dlogp_p95", self.top1_dlogp_p95),
+            ("near_tie", self.near_tie),
+            ("operator_tolerance", self.operator_tolerance),
+        ]
     }
 }
 

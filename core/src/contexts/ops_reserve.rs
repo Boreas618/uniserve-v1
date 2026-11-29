@@ -54,7 +54,7 @@ spec fn req_body(s: Contexts, req: Request) -> bool {
                 Cell::Empty => true,
                 Cell::Own => s.decls@[c].kind == Kind::Append
                     && k * b < spec_upper_c(req, s.decls@[c].ahead as nat)
-                    && (k + 1) * b > req.n as int,
+                    && spec_filled_cell(s, req, c, k),
                 Cell::Shared(d) => s.has(req.group as int, d)
                     && (s.decls@[c].kind == Kind::Append ==> {
                         &&& (k + 1) * b <= req.n as int
@@ -72,6 +72,7 @@ spec fn step_entry(s: Contexts, req: Request, j: int) -> bool {
     let st = req.steps@[j];
     let prev_rec = spec_prev_record(req, j);
     &&& 1 <= st.bound <= s.max_len
+    &&& !st.placed ==> st.bound <= st.asked && st.asked <= s.max_len
     &&& st.forwarded ==> st.placed
     &&& !st.forwarded ==> st.out@.len() == 0
     &&& st.forwarded ==> {
@@ -190,6 +191,7 @@ spec fn reserve_frame(pre: Contexts, post: Contexts, r: int) -> bool {
     &&& spec_same_config(pre, post)
     &&& post.ver == pre.ver
     &&& post.ever@ == pre.ever@
+    &&& post.pubs@ == pre.pubs@
     &&& spec_shared_same(pre, post)
     &&& 0 <= r < pre.reqs@.len()
     &&& spec_others_same(pre, post, r)
@@ -522,7 +524,7 @@ proof fn lemma_reserve_req(pre: Contexts, post: Contexts, r: usize, bound: usize
             Cell::Empty => true,
             Cell::Own => post.decls@[c].kind == Kind::Append
                 && k * b < spec_upper_c(q, post.decls@[c].ahead as nat)
-                && (k + 1) * b > q.n as int,
+                && spec_filled_cell(post, q, c, k),
             Cell::Shared(d) => post.has(q.group as int, d)
                 && (post.decls@[c].kind == Kind::Append ==> {
                     &&& (k + 1) * b <= q.n as int
@@ -880,7 +882,7 @@ pub(crate) proof fn lemma_placed_preserves(pre: Contexts, post: Contexts, r: usi
                 Cell::Empty => true,
                 Cell::Own => post.decls@[c].kind == Kind::Append
                     && k * (post.block_size as int) < spec_upper_c(q, post.decls@[c].ahead as nat)
-                    && (k + 1) * (post.block_size as int) > q.n as int,
+                    && spec_filled_cell(post, q, c, k),
                 Cell::Shared(d) => post.has(q.group as int, d)
                     && (post.decls@[c].kind == Kind::Append ==> {
                         &&& (k + 1) * (post.block_size as int) <= q.n as int
@@ -1030,7 +1032,7 @@ proof fn lemma_trim_req(pre: Contexts, post: Contexts, r: int, keep: int)
             Cell::Empty => true,
             Cell::Own => post.decls@[c].kind == Kind::Append
                 && k * b < spec_upper_c(q, post.decls@[c].ahead as nat)
-                && (k + 1) * b > q.n as int,
+                && spec_filled_cell(post, q, c, k),
             Cell::Shared(d) => post.has(q.group as int, d)
                 && (post.decls@[c].kind == Kind::Append ==> {
                     &&& (k + 1) * b <= q.n as int
@@ -1042,6 +1044,13 @@ proof fn lemma_trim_req(pre: Contexts, post: Contexts, r: int, keep: int)
         let ahead = pre.decls@[c].ahead as nat;
         assert(spec_upper_c(q, ahead) == spec_upper(q) + if keep > 0 { ahead as int } else { 0 });
         assert(p.tab@[c]@[k] == p.tab@[c]@[k]);
+        if q.tab@[c]@[k] == Cell::Own {
+            // A private block that stays is one the request held, at the same committed
+            // positions and record.
+            assert(p.tab@[c]@[k] == Cell::Own);
+            assert(spec_filled_cell(pre, p, c, k));
+            assert(spec_own_digest(pre, p, c, k) == spec_own_digest(post, q, c, k));
+        }
     };
     assert forall|c: int, k: int| 0 <= c < post.decls@.len() && 0 <= k < post.num_indices as int
         && #[trigger] q.tab@[c]@[k] != Cell::Own implies q.pval@[c][k] =~= blank_val(post.block_size as nat)
@@ -1464,9 +1473,100 @@ fn reserve_table(
     reserve
 }
 
+/// Whether `release_row` empties cell `cell` of block `k` (blocks of `b` positions): a private
+/// block starting in `end .. limit`.
+spec fn freed_at(cell: Cell, k: int, b: int, end: int, limit: int) -> bool {
+    cell == Cell::Own && k * b >= end && k * b < limit
+}
+
+/// Whether `release_table` empties cell `cell` of block `k` of a context declared `d` when a
+/// reservation through `upper` (with steps in flight when `any`) shrinks to one through
+/// `kept_upper` (when `kept_any`).
+spec fn table_freed(
+    d: ContextDecl,
+    cell: Cell,
+    k: int,
+    b: int,
+    kept_upper: int,
+    kept_any: bool,
+    upper: int,
+    any: bool,
+) -> bool {
+    d.kind == Kind::Append && freed_at(cell, k, b, reach_of(kept_upper, kept_any, d.ahead), reach_of(upper, any, d.ahead))
+}
+
+/// The position in context `c` of `s` from which `Trim(r, keep)` on `p` hands the cells it
+/// empties to `dropped` rather than `released`: when it drops a reservation the pool has not
+/// placed (`split`: a `Short`, or a `Withdraw` of an unplaced step), the lowest watermark of the
+/// unplaced steps (`spec_short_mark`); otherwise past every position, so every emptied cell is
+/// released.
+spec fn trim_mark(s: Contexts, p: Request, keep: int, split: bool, c: int) -> int {
+    if split {
+        spec_short_mark(s, p, c)
+    } else {
+        usize::MAX as int
+    }
+}
+
+proof fn lemma_push_contains<A>(s: Seq<A>, a: A, x: A)
+    ensures
+        s.push(a).contains(x) <==> (s.contains(x) || x == a),
+{
+    if s.push(a).contains(x) {
+        let k = choose|k: int| 0 <= k < s.push(a).len() && s.push(a)[k] == x;
+        if k < s.len() {
+            assert(s[k] == x);
+        }
+    }
+    if s.contains(x) {
+        let k = choose|k: int| 0 <= k < s.len() && s[k] == x;
+        assert(s.push(a)[k] == x);
+    }
+    if x == a {
+        assert(s.push(a)[s.len() as int] == x);
+    }
+}
+
+/// The lowest watermark (`spec_low_mark`) of `steps[lo..]` in an appended context of `ahead`.
+/// Every one of those steps is a reservation the pool has not placed, so it lies within the
+/// length limit `max_len`, which leaves room for `ahead` past it.
+fn low_mark(steps: &Vec<Step>, lo: usize, ahead: usize, Ghost(max_len): Ghost<usize>) -> (m: usize)
+    requires
+        lo < steps@.len(),
+        (max_len as int) + (ahead as int) <= usize::MAX,
+        forall|j: int| lo <= j < steps@.len() ==>
+            (#[trigger] steps@[j]).bound <= steps@[j].asked && steps@[j].asked <= max_len,
+    ensures
+        m as int == spec_low_mark(steps@, lo as int, steps@.len() as int, ahead as nat),
+{
+    let count = steps.len();
+    let first = &steps[lo];
+    let mut m = first.asked - first.bound + if first.pipelined { ahead } else { 0 };
+    let mut j = lo + 1;
+    while j < count
+        invariant
+            count == steps@.len(),
+            lo < j <= steps@.len(),
+            (max_len as int) + (ahead as int) <= usize::MAX,
+            forall|i: int| lo <= i < steps@.len() ==>
+                (#[trigger] steps@[i]).bound <= steps@[i].asked && steps@[i].asked <= max_len,
+            m as int == spec_low_mark(steps@, lo as int, j as int, ahead as nat),
+        decreases steps@.len() - j,
+    {
+        let s = &steps[j];
+        let w = s.asked - s.bound + if s.pipelined { ahead } else { 0 };
+        if w < m {
+            m = w;
+        }
+        j = j + 1;
+    }
+    m
+}
+
 /// Empties every private cell of `row` (blocks of `b` positions) at a block starting in
-/// `end .. limit`, adding `(c, index)` to `released` for each. Visits only the blocks from the
-/// one holding `end` to the one holding `limit`.
+/// `end .. limit`, adding `(c, index)` to `released` for each block starting before `mark` and
+/// to `dropped` for each one starting at or past it. Visits only the blocks from the one holding
+/// `end` to the one holding `limit`.
 fn release_row(
     row: &mut Vec<Cell>,
     c: usize,
@@ -1474,7 +1574,9 @@ fn release_row(
     ni: usize,
     end: usize,
     limit: usize,
+    mark: usize,
     released: &mut Vec<(usize, usize)>,
+    dropped: &mut Vec<(usize, usize)>,
 )
     requires
         b >= 1,
@@ -1484,8 +1586,22 @@ fn release_row(
         final(row)@.len() == ni,
         forall|k: int| 0 <= k < ni ==>
             #[trigger] final(row)@[k] == release_at(old(row)@[k], k, b as int, end as int, limit as int),
+        forall|x: (usize, usize)| #[trigger] final(released)@.contains(x) <==> (old(released)@.contains(x) || {
+            &&& x.0 == c
+            &&& (x.1 as int) < ni
+            &&& freed_at(old(row)@[x.1 as int], x.1 as int, b as int, end as int, limit as int)
+            &&& (x.1 as int) * (b as int) < mark as int
+        }),
+        forall|x: (usize, usize)| #[trigger] final(dropped)@.contains(x) <==> (old(dropped)@.contains(x) || {
+            &&& x.0 == c
+            &&& (x.1 as int) < ni
+            &&& freed_at(old(row)@[x.1 as int], x.1 as int, b as int, end as int, limit as int)
+            &&& (x.1 as int) * (b as int) >= mark as int
+        }),
 {
     let ghost before = row@;
+    let ghost rel0 = released@;
+    let ghost drop0 = dropped@;
 
     // The blocks before the one holding `end` start before it.
     let mut k: usize = end / b;
@@ -1493,6 +1609,11 @@ fn release_row(
         lemma_floor(end as int, b as int);
         assert forall|k2: int| 0 <= k2 < k && k2 < ni implies
             #[trigger] row@[k2] == release_at(before[k2], k2, b as int, end as int, limit as int)
+        by {
+            lemma_before(k2, end as int, b as int);
+        };
+        assert forall|k2: int| 0 <= k2 < k && k2 < ni implies
+            !freed_at(#[trigger] before[k2], k2, b as int, end as int, limit as int)
         by {
             lemma_before(k2, end as int, b as int);
         };
@@ -1509,6 +1630,21 @@ fn release_row(
             forall|k2: int| 0 <= k2 < k && k2 < ni ==>
                 #[trigger] row@[k2] == release_at(before[k2], k2, b as int, end as int, limit as int),
             forall|k2: int| k <= k2 < ni ==> #[trigger] row@[k2] == before[k2],
+            // The cells listed so far are the emptied ones of the blocks visited, split at `mark`.
+            forall|x: (usize, usize)| #[trigger] released@.contains(x) <==> (rel0.contains(x) || {
+                &&& x.0 == c
+                &&& (x.1 as int) < k
+                &&& (x.1 as int) < ni
+                &&& freed_at(before[x.1 as int], x.1 as int, b as int, end as int, limit as int)
+                &&& (x.1 as int) * (b as int) < mark as int
+            }),
+            forall|x: (usize, usize)| #[trigger] dropped@.contains(x) <==> (drop0.contains(x) || {
+                &&& x.0 == c
+                &&& (x.1 as int) < k
+                &&& (x.1 as int) < ni
+                &&& freed_at(before[x.1 as int], x.1 as int, b as int, end as int, limit as int)
+                &&& (x.1 as int) * (b as int) >= mark as int
+            }),
         decreases ni - k,
     {
         proof {
@@ -1519,13 +1655,29 @@ fn release_row(
         }
         if pos >= end && matches!(row[k], Cell::Own) {
             row.set(k, Cell::Empty);
-            released.push((c, k));
+            let ghost rel1 = released@;
+            let ghost drop1 = dropped@;
+            if pos < mark {
+                released.push((c, k));
+                proof {
+                    assert forall|x: (usize, usize)| #[trigger] released@.contains(x) <==> (rel1.contains(x) || x == (c, k)) by {
+                        lemma_push_contains(rel1, (c, k), x);
+                    };
+                }
+            } else {
+                dropped.push((c, k));
+                proof {
+                    assert forall|x: (usize, usize)| #[trigger] dropped@.contains(x) <==> (drop1.contains(x) || x == (c, k)) by {
+                        lemma_push_contains(drop1, (c, k), x);
+                    };
+                }
+            }
         }
         k = k + 1;
         pos = pos + b;
     }
 
-    // Past the loop every block starts at or past `limit`.
+    // Past the loop every block starts at or past `limit`, so none of them is emptied.
     proof {
         assert forall|k2: int| 0 <= k2 < ni implies
             #[trigger] row@[k2] == release_at(before[k2], k2, b as int, end as int, limit as int)
@@ -1534,6 +1686,11 @@ fn release_row(
                 lemma_mul_le(k as int, k2, b as int);
             }
         };
+        assert forall|x: (usize, usize)| (x.1 as int) >= k && (x.1 as int) < ni implies
+            !freed_at(before[x.1 as int], x.1 as int, b as int, end as int, limit as int)
+        by {
+            lemma_mul_le(k as int, x.1 as int, b as int);
+        };
     }
 }
 
@@ -1541,7 +1698,8 @@ fn release_row(
 /// context of `decls`) from `upper` positions (with steps in flight when `any`) to `kept_upper`
 /// (when `kept_any`): in each appended context, every private block starting from the new
 /// reservation end (its `ahead` past `kept_upper` when `kept_any`) up to the old one becomes
-/// empty. Returns every `(context, index)` cell released.
+/// empty. Returns the `(context, index)` cells emptied, split at each context's `marks[c]`: those
+/// of blocks starting before it are `released`, the others `dropped`.
 fn release_table(
     tab: &mut Vec<Vec<Cell>>,
     decls: &Vec<ContextDecl>,
@@ -1551,11 +1709,13 @@ fn release_table(
     kept_any: bool,
     upper: usize,
     any: bool,
-) -> (released: Vec<(usize, usize)>)
+    marks: &Vec<usize>,
+) -> (res: (Vec<(usize, usize)>, Vec<(usize, usize)>))
     requires
         b >= 1,
         kept_upper <= upper,
         old(tab)@.len() == decls@.len(),
+        marks@.len() == decls@.len(),
         forall|c: int| 0 <= c < old(tab)@.len() ==> (#[trigger] old(tab)@[c])@.len() == ni,
         forall|c: int| 0 <= c < decls@.len() ==>
             (upper as int) + ((#[trigger] decls@[c]).ahead as int) + (b as int) <= usize::MAX,
@@ -1573,16 +1733,33 @@ fn release_table(
                 upper as int,
                 any,
             ),
+        forall|x: (usize, usize)| #[trigger] res.0@.contains(x) <==> {
+            &&& (x.0 as int) < decls@.len()
+            &&& (x.1 as int) < ni
+            &&& table_freed(decls@[x.0 as int], old(tab)@[x.0 as int]@[x.1 as int], x.1 as int, b as int,
+                kept_upper as int, kept_any, upper as int, any)
+            &&& (x.1 as int) * (b as int) < marks@[x.0 as int] as int
+        },
+        forall|x: (usize, usize)| #[trigger] res.1@.contains(x) <==> {
+            &&& (x.0 as int) < decls@.len()
+            &&& (x.1 as int) < ni
+            &&& table_freed(decls@[x.0 as int], old(tab)@[x.0 as int]@[x.1 as int], x.1 as int, b as int,
+                kept_upper as int, kept_any, upper as int, any)
+            &&& (x.1 as int) * (b as int) >= marks@[x.0 as int] as int
+        },
 {
     let ghost before = tab@;
     let nc = decls.len();
     let mut released: Vec<(usize, usize)> = Vec::new();
+    let mut dropped: Vec<(usize, usize)> = Vec::new();
     let mut c: usize = 0;
     while c < nc
         invariant
             b >= 1,
             kept_upper <= upper,
+            c <= nc,
             nc == decls@.len(),
+            marks@.len() == nc,
             before.len() == nc,
             tab@.len() == nc,
             forall|c2: int| 0 <= c2 < nc ==> (#[trigger] before[c2])@.len() == ni,
@@ -1604,8 +1781,24 @@ fn release_table(
                 } else {
                     before[c2]@[k]
                 },
+            forall|x: (usize, usize)| #[trigger] released@.contains(x) <==> {
+                &&& (x.0 as int) < c
+                &&& (x.1 as int) < ni
+                &&& table_freed(decls@[x.0 as int], before[x.0 as int]@[x.1 as int], x.1 as int, b as int,
+                    kept_upper as int, kept_any, upper as int, any)
+                &&& (x.1 as int) * (b as int) < marks@[x.0 as int] as int
+            },
+            forall|x: (usize, usize)| #[trigger] dropped@.contains(x) <==> {
+                &&& (x.0 as int) < c
+                &&& (x.1 as int) < ni
+                &&& table_freed(decls@[x.0 as int], before[x.0 as int]@[x.1 as int], x.1 as int, b as int,
+                    kept_upper as int, kept_any, upper as int, any)
+                &&& (x.1 as int) * (b as int) >= marks@[x.0 as int] as int
+            },
         decreases nc - c,
     {
+        let ghost rel_c = released@;
+        let ghost drop_c = dropped@;
         if matches!(decls[c].kind, Kind::Append) {
             let ahead = decls[c].ahead;
             let end = if kept_any { kept_upper + ahead } else { kept_upper };
@@ -1614,27 +1807,74 @@ fn release_table(
             // Take the context's row out of the table so its cells change in place.
             let mut row: Vec<Cell> = Vec::new();
             tab.set_and_swap(c, &mut row);
-            release_row(&mut row, c, b, ni, end, limit, &mut released);
+            proof {
+                assert(row@ == before[c as int]@);
+                assert(end as int == reach_of(kept_upper as int, kept_any, decls@[c as int].ahead));
+                assert(limit as int == reach_of(upper as int, any, decls@[c as int].ahead));
+            }
+            release_row(&mut row, c, b, ni, end, limit, marks[c], &mut released, &mut dropped);
             tab.set_and_swap(c, &mut row);
+        }
+
+        // The cells listed now are those of every context through `c`.
+        proof {
+            assert forall|x: (usize, usize)| #[trigger] released@.contains(x) <==> {
+                &&& (x.0 as int) < c as int + 1
+                &&& (x.1 as int) < ni
+                &&& table_freed(decls@[x.0 as int], before[x.0 as int]@[x.1 as int], x.1 as int, b as int,
+                    kept_upper as int, kept_any, upper as int, any)
+                &&& (x.1 as int) * (b as int) < marks@[x.0 as int] as int
+            } by {
+                assert(rel_c.contains(x) == ({
+                    &&& (x.0 as int) < c as int
+                    &&& (x.1 as int) < ni
+                    &&& table_freed(decls@[x.0 as int], before[x.0 as int]@[x.1 as int], x.1 as int, b as int,
+                        kept_upper as int, kept_any, upper as int, any)
+                    &&& (x.1 as int) * (b as int) < marks@[x.0 as int] as int
+                }));
+            };
+            assert forall|x: (usize, usize)| #[trigger] dropped@.contains(x) <==> {
+                &&& (x.0 as int) < c as int + 1
+                &&& (x.1 as int) < ni
+                &&& table_freed(decls@[x.0 as int], before[x.0 as int]@[x.1 as int], x.1 as int, b as int,
+                    kept_upper as int, kept_any, upper as int, any)
+                &&& (x.1 as int) * (b as int) >= marks@[x.0 as int] as int
+            } by {
+                assert(drop_c.contains(x) == ({
+                    &&& (x.0 as int) < c as int
+                    &&& (x.1 as int) < ni
+                    &&& table_freed(decls@[x.0 as int], before[x.0 as int]@[x.1 as int], x.1 as int, b as int,
+                        kept_upper as int, kept_any, upper as int, any)
+                    &&& (x.1 as int) * (b as int) >= marks@[x.0 as int] as int
+                }));
+            };
         }
         c = c + 1;
     }
-    released
+    (released, dropped)
 }
 
 /// `Trim(r, keep)` on running request `req`, taken out of slot `r` of the state `s`: its first
 /// `keep` steps stay, and in each appended context every private block at or past the kept
 /// reservation's end is released (its contents go). Visits only the blocks between the kept
 /// reservation's end and the old one's, past which the request holds no private block.
+///
+/// Returns the cells emptied as `(released, dropped)`. When `split` (the trim drops a reservation
+/// the pool has not placed: a `Short`, or a `Withdraw` of an unplaced step), a cell of a block
+/// starting at or past the lowest watermark of the unplaced steps (`trim_mark`) only those
+/// reservations made private: the pool holds it only until it answers their `Grow`, and gives it
+/// up if it answers short, so it is `dropped`, and every other one `released`. Otherwise every
+/// cell emptied is `released`.
 fn trim_request(
     req: &mut Request,
     keep: usize,
+    split: bool,
     decls: &Vec<ContextDecl>,
     b: usize,
     ni: usize,
     Ghost(s): Ghost<Contexts>,
     Ghost(r): Ghost<int>,
-) -> (released: Vec<(usize, usize)>)
+) -> (res: (Vec<(usize, usize)>, Vec<(usize, usize)>))
     requires
         s.state_wf(),
         0 <= r < s.reqs@.len(),
@@ -1644,14 +1884,29 @@ fn trim_request(
         b == s.block_size,
         ni == s.num_indices,
         keep <= old(req).steps@.len(),
+        split ==> spec_placed_count(old(req).steps@) < old(req).steps@.len(),
     ensures
         spec_trim(s, *old(req), *final(req), keep as int),
+        forall|x: (usize, usize)| #[trigger] res.0@.contains(x) <==> {
+            &&& (x.0 as int) < s.decls@.len()
+            &&& (x.1 as int) < ni
+            &&& trim_gone(s, *old(req), keep as int, x.0 as int, x.1 as int)
+            &&& (x.1 as int) * (b as int) < trim_mark(s, *old(req), keep as int, split, x.0 as int)
+        },
+        forall|x: (usize, usize)| #[trigger] res.1@.contains(x) <==> {
+            &&& (x.0 as int) < s.decls@.len()
+            &&& (x.1 as int) < ni
+            &&& trim_gone(s, *old(req), keep as int, x.0 as int, x.1 as int)
+            &&& (x.1 as int) * (b as int) >= trim_mark(s, *old(req), keep as int, split, x.0 as int)
+        },
 {
     let ghost p = *req;
     let ghost nc = s.decls@.len() as int;
     proof {
         lemma_req_inv(s);
+        lemma_step_inv(s);
         assert(req_body(s, p));
+        assert(step_body(s, p));
         assert(spec_req_shape(p, nc, ni as int, b as nat));
         lemma_sum_bounds_subrange_mono(p.steps@, keep as int, p.steps@.len() as int);
         assert(p.steps@.subrange(0, p.steps@.len() as int) =~= p.steps@);
@@ -1660,6 +1915,13 @@ fn trim_request(
         by {
             assert(s.decl_ok(s.decls@[c]));
         };
+        // Every step past the placed prefix is an unplaced reservation within the length limit.
+        lemma_placed_count_props(p.steps@);
+        assert forall|j: int| spec_placed_count(p.steps@) as int <= j < p.steps@.len() implies
+            (#[trigger] p.steps@[j]).bound <= p.steps@[j].asked && p.steps@[j].asked <= s.max_len
+        by {
+            assert(step_entry(s, p, j));
+        };
     }
 
     // The reservations before and after: `Upper(r)` and the kept steps' share of it.
@@ -1667,7 +1929,38 @@ fn trim_request(
     let kept_upper = upper_through(req, keep);
     let upper = upper_through(req, count);
 
-    let released = release_table(&mut req.tab, decls, b, ni, kept_upper, keep > 0, upper, count > 0);
+    // Each context's mark: the lowest watermark of the unplaced steps when the trim drops one,
+    // else past every position. The unplaced steps follow the placed prefix.
+    let unplaced = placed_count(&req.steps);
+    let mut marks: Vec<usize> = Vec::new();
+    let mut c: usize = 0;
+    while c < decls.len()
+        invariant
+            c <= decls@.len(),
+            marks@.len() == c,
+            decls@ == s.decls@,
+            *req == p,
+            unplaced as nat == spec_placed_count(p.steps@),
+            split ==> (unplaced as int) < p.steps@.len(),
+            forall|j: int| unplaced <= j < p.steps@.len() ==>
+                (#[trigger] p.steps@[j]).bound <= p.steps@[j].asked && p.steps@[j].asked <= s.max_len,
+            s.config_wf(),
+            forall|c2: int| 0 <= c2 < c ==> #[trigger] marks@[c2] as int == trim_mark(s, p, keep as int, split, c2),
+        decreases decls@.len() - c,
+    {
+        let mark = if split {
+            proof {
+                assert(s.decl_ok(s.decls@[c as int]));
+            }
+            low_mark(&req.steps, unplaced, decls[c].ahead, Ghost(s.max_len))
+        } else {
+            usize::MAX
+        };
+        marks.push(mark);
+        c = c + 1;
+    }
+
+    let (released, dropped) = release_table(&mut req.tab, decls, b, ni, kept_upper, keep > 0, upper, count > 0, &marks);
     req.steps.truncate(keep);
     req.pval = Ghost(trim_pval(s, p, keep as int));
 
@@ -1679,6 +1972,8 @@ fn trim_request(
             let gone = trim_gone(s, p, keep as int, c, k);
             &&& #[trigger] q.tab@[c]@[k] == if gone { Cell::Empty } else { p.tab@[c]@[k] }
             &&& q.pval@[c][k] == if gone { blank_val(s.block_size as nat) } else { p.pval@[c][k] }
+            &&& table_freed(s.decls@[c], p.tab@[c]@[k], k, b as int, kept_upper as int, keep > 0, upper as int, count > 0)
+                == gone
         } by {
             assert(p.tab@[c]@[k] == p.tab@[c]@[k]);
         };
@@ -1688,7 +1983,7 @@ fn trim_request(
             assert(p.pval@[c][k].len() == b as int);
         };
     }
-    released
+    (released, dropped)
 }
 
 // ---------------------------------------------------------------------------
@@ -1830,11 +2125,13 @@ impl Contexts {
         let mut req = vacant_request();
         self.reqs.set_and_swap(request, &mut req);
         let reserve = reserve_table(&mut req.tab, &self.decls, self.block_size, self.num_indices, upper, top);
+        let pipelined = req.steps.len() > 0;
         req.steps.push(
             Step {
                 bound,
                 asked: top,
                 placed: false,
+                pipelined,
                 forwarded: false,
                 base: 0,
                 top: 0,
@@ -1957,9 +2254,14 @@ impl Contexts {
 
         let mut req = vacant_request();
         self.reqs.set_and_swap(request, &mut req);
-        let released = trim_request(
+        proof {
+            // The steps past the placed prefix are the unplaced ones.
+            lemma_placed_count_props(pre.reqs@[request as int].steps@);
+        }
+        let (released, dropped) = trim_request(
             &mut req,
             keep,
+            true,
             &self.decls,
             self.block_size,
             self.num_indices,
@@ -1967,6 +2269,19 @@ impl Contexts {
             Ghost(request as int),
         );
         self.reqs.set_and_swap(request, &mut req);
+
+        // `Withdrawn` releases only the cells of blocks starting below each context's
+        // `spec_short_mark`, which the pool holds, and drops the others, which only the dropped
+        // reservations made private and the pool gave up when it answered short.
+        proof {
+            let p = pre.reqs@[request as int];
+            assert forall|x: (usize, usize)| #[trigger] released@.contains(x) implies
+                (x.1 as int) * (self.block_size as int) < spec_short_mark(pre, p, x.0 as int)
+            by {};
+            assert forall|x: (usize, usize)| #[trigger] dropped@.contains(x) implies
+                (x.1 as int) * (self.block_size as int) >= spec_short_mark(pre, p, x.0 as int)
+            by {};
+        }
 
         proof {
             assert(spec_short(pre, *self, request)) by {
@@ -1981,7 +2296,7 @@ impl Contexts {
             lemma_short_preserves(pre, *self, request);
         }
         let ghost mid = *self;
-        self.emit(Output::Withdrawn { request, steps: count - keep, released });
+        self.emit(Output::Withdrawn { request, steps: count - keep, released, dropped });
         proof {
             lemma_stutter_keeps(pre, mid, *self);
             reveal(spec_short);
@@ -1989,9 +2304,13 @@ impl Contexts {
     }
 
     /// `Input::Withdraw`: running request `request`'s newest step, which has not run, is
-    /// dropped, and every private block past the reservation of the steps that stay is
-    /// released. Emits `Withdrawn` with the cells released; an input with no step, or whose
-    /// newest step ran, is rejected and changes nothing else.
+    /// dropped, and every private block past the reservation of the steps that stay is emptied.
+    /// Emits `Withdrawn` with the cells emptied. Of a placed step every one is `released`: the
+    /// pool holds them. Of a step the pool has not placed, the cells only the unplaced
+    /// reservations made private (at or past `spec_short_mark`) are `dropped`: the pool holds
+    /// them until it answers the reservation's `Grow`, and gives them up if it answers short, so
+    /// the caller releases them only once that answer states them placed. An input with no step,
+    /// or whose newest step ran, is rejected and changes nothing else.
     pub(crate) fn withdraw(&mut self, request: usize)
         requires
             old(self).wf(),
@@ -2015,12 +2334,26 @@ impl Contexts {
             self.emit(Output::Rejected { reason: "withdraw: the newest step ran" });
             return;
         }
+        // The placed steps form a prefix: the newest step is unplaced exactly when some step is.
+        let unplaced = !self.reqs[request].steps[count - 1].placed;
+        proof {
+            lemma_step_inv(pre);
+            assert(step_body(pre, pre.reqs@[request as int]));
+            lemma_placed_count_props(pre.reqs@[request as int].steps@);
+            if unplaced {
+                let steps = pre.reqs@[request as int].steps@;
+                if spec_placed_count(steps) >= steps.len() {
+                    assert(steps[count - 1].placed);
+                }
+            }
+        }
 
         let mut req = vacant_request();
         self.reqs.set_and_swap(request, &mut req);
-        let released = trim_request(
+        let (released, dropped) = trim_request(
             &mut req,
             count - 1,
+            unplaced,
             &self.decls,
             self.block_size,
             self.num_indices,
@@ -2028,6 +2361,25 @@ impl Contexts {
             Ghost(request as int),
         );
         self.reqs.set_and_swap(request, &mut req);
+
+        // `Withdrawn` releases only the cells the pool holds whatever it answers, and drops the
+        // others, which only an unplaced reservation made private.
+        proof {
+            let p = pre.reqs@[request as int];
+            assert forall|x: (usize, usize)| #[trigger] released@.contains(x) implies
+                !unplaced || (x.1 as int) * (self.block_size as int) < spec_short_mark(pre, p, x.0 as int)
+            by {};
+            // Of a placed step the mark lies past every block: no cell is dropped.
+            assert forall|x: (usize, usize)| #[trigger] dropped@.contains(x) implies
+                unplaced && (x.1 as int) * (self.block_size as int) >= spec_short_mark(pre, p, x.0 as int)
+            by {
+                if !unplaced {
+                    lemma_mul_le(x.1 as int, pre.num_indices as int - 1, pre.block_size as int);
+                    assert((pre.num_indices as int - 1) * (pre.block_size as int)
+                        == (pre.num_indices as int) * (pre.block_size as int) - (pre.block_size as int)) by (nonlinear_arith);
+                }
+            };
+        }
 
         proof {
             assert(spec_withdraw(pre, *self, request)) by {
@@ -2042,7 +2394,7 @@ impl Contexts {
             lemma_withdraw_preserves(pre, *self, request);
         }
         let ghost mid = *self;
-        self.emit(Output::Withdrawn { request, steps: 1, released });
+        self.emit(Output::Withdrawn { request, steps: 1, released, dropped });
         proof {
             lemma_stutter_keeps(pre, mid, *self);
             reveal(spec_withdraw);

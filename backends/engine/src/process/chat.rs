@@ -29,6 +29,7 @@ use proto::request::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use service::span::{self, Stage};
 use tokenizers::{AddedToken, Tokenizer};
 
 use crate::package::processor::{Modules, Processors};
@@ -84,7 +85,6 @@ impl LoadedTokenizer {
     fn max_token_id(&self) -> Option<u32> {
         self.inner.get_vocab(true).into_values().max()
     }
-
 }
 
 /// Checkpoint-bound chat preprocessor and output decoder cached on `MainProcess`.
@@ -270,6 +270,9 @@ pub(super) struct ChatFormatSession {
     /// for a request of several (a completion of several prompts or samples).
     #[serde(default)]
     others: Vec<ChatFormatSession>,
+    /// The trace id the request's spans name, 0 for a request nothing traces.
+    #[serde(default)]
+    trace: u64,
 }
 
 impl ChatFormatSession {
@@ -341,6 +344,7 @@ impl ChatFormatSession {
             counts_prompt: lowered.counts_prompt,
             ended: None,
             others: Vec::new(),
+            trace: lowered.generation.trace,
         }
     }
 
@@ -373,6 +377,12 @@ impl ChatEngine {
     pub(super) fn generation_config(&self) -> &[u8] {
         &self.generation_config
     }
+    /// The checkpoint's model processors, which lower video requests too
+    /// (`process::video::lower`), and the longest prompt the deployment admits.
+    pub(super) fn media(&self) -> (&Processors, u32) {
+        (&self.processors, self.max_model_len)
+    }
+
     /// Validates that any processor registered in `(builtins, package)` for this checkpoint opens
     /// cleanly (used before installing a program swap).
     pub(super) fn check_processor(
@@ -394,13 +404,17 @@ impl ChatEngine {
 
     /// Loads the tokenizer, generation defaults and multimodal image processor of the checkpoint
     /// at `checkpoint_dir`, beside its model packages' processors, which open as their
-    /// generations' requests arrive.
+    /// generations' requests arrive and read the components an export omits from `base`, the
+    /// snapshot of the base release it continues.
     ///
     /// Checkpoints that serve only pre-tokenized `prompt_token_ids` requests may omit
     /// `tokenizer.json`; when `tokenizer.json` is present and unreadable, the load error is
-    /// recorded and surfaced to text-tokenizing callers.
+    /// recorded and surfaced to text-tokenizing callers. A deployment that serves `video` lends
+    /// its processors the checkpoint's vocabulary ([`Processors::new`]).
     pub(super) fn load(
         checkpoint_dir: &Path,
+        base: Option<&Path>,
+        video: bool,
         configured_max_model_len: u32,
         _configured_eos: &[u32],
     ) -> Self {
@@ -451,7 +465,7 @@ impl ChatEngine {
         Self {
             tokenizer,
             tokenizer_error,
-            processors: Processors::new(checkpoint_dir),
+            processors: Processors::new(checkpoint_dir, base, video),
             generation_config,
             max_model_len,
             max_token_id,
@@ -465,7 +479,9 @@ impl ChatEngine {
     /// request asks, checked against the model's context and vocabulary, and computed
     /// `params.n` times, choice `prompt · n + sample`. Every sample of a prompt has the same
     /// prompt tokens and cache policy, so the samples after the first find the prompt in the
-    /// prefix cache as any request of its prefix does.
+    /// prefix cache as any request of its prefix does. Each choice's request carries `trace`, the
+    /// trace id the daemon gave the request, which names the spans of its rendering and
+    /// tokenization (none for 0).
     ///
     /// # Errors
     ///
@@ -477,6 +493,7 @@ impl ChatEngine {
         modules: &Modules,
         generate: &Generate,
         request_id: RequestId,
+        trace: u64,
         limits: Option<&GenerationLimits>,
         fallback_max_logprobs: u32,
     ) -> Result<Vec<LoweredChatRequest>, Failure> {
@@ -497,7 +514,8 @@ impl ChatEngine {
         let mut choices =
             Vec::with_capacity(generate.prompts.len().saturating_mul(params.n as usize));
         for prompt in &generate.prompts {
-            let tokens = self.prompt_tokens(modules, prompt, generate, cache.isolation_key)?;
+            let tokens =
+                self.prompt_tokens(modules, prompt, generate, cache.isolation_key, trace)?;
 
             // An image takes the rows its encoder fills, which count toward the context.
             let image_tokens: u32 = tokens
@@ -529,6 +547,7 @@ impl ChatEngine {
                 let mut lowered = self.lower_choice(
                     Lowering {
                         request_id,
+                        trace,
                         prompt_token_ids: tokens.token_ids.clone(),
                         multimodal_inputs: tokens.multimodal_inputs.clone(),
                         sampling,
@@ -561,12 +580,13 @@ impl ChatEngine {
         prompt: &RequestPrompt,
         generate: &Generate,
         isolation_key: Option<u64>,
+        trace: u64,
     ) -> Result<PromptTokens, Failure> {
         let params = &generate.params;
         let (token_ids, text) = match prompt {
             RequestPrompt::Chat(messages) => {
                 let (token_ids, multimodal_inputs, reasoning) =
-                    self.build_prompt(modules, messages, isolation_key)?;
+                    self.build_prompt(modules, messages, isolation_key, trace)?;
                 return Ok(PromptTokens {
                     token_ids,
                     multimodal_inputs,
@@ -582,9 +602,11 @@ impl ChatEngine {
                 add_special_tokens,
             } => {
                 let tokenizer = self.require_tokenizer()?;
+                let tokenize = span::request(Stage::Tokenize, trace);
                 let ids = tokenizer
                     .encode(text, *add_special_tokens)
                     .map_err(|err| invalid_request(Some("prompt"), err))?;
+                drop(tokenize);
                 (ids, Some(text.as_str()))
             }
             RequestPrompt::Tokens(ids) => (self.vocabulary_ids(ids, "prompt")?, None),
@@ -635,6 +657,7 @@ impl ChatEngine {
     ) -> Result<LoweredChatRequest, Failure> {
         let Lowering {
             request_id,
+            trace,
             prompt_token_ids,
             multimodal_inputs,
             sampling,
@@ -661,7 +684,7 @@ impl ChatEngine {
         let return_prompt_logprobs = sampling.prompt_logprobs_requested();
 
         let generation = GenerationRequest {
-            trace: 0,
+            trace,
             request_id,
             prompt_token_ids,
             multimodal_inputs,
@@ -977,9 +1000,13 @@ impl ChatEngine {
         modules: &Modules,
         messages: &Messages,
         isolation_key: Option<u64>,
+        trace: u64,
     ) -> Result<(Vec<u32>, MultimodalInputs, bool), Failure> {
         let tokenizer = self.require_tokenizer()?;
 
+        // The processor renders the template; the media it reads meanwhile are `fetch` spans of
+        // the request attached to this thread (`crate::package::media`).
+        let template = span::request(Stage::Template, trace);
         let Prompt {
             text,
             inputs,
@@ -989,8 +1016,10 @@ impl ChatEngine {
             .render(modules, messages)
             .map_err(|error| invalid_request(None, error))?
             .map_err(|refusal| invalid_request(refusal.param.as_deref(), refusal.message))?;
+        drop(template);
 
         if inputs.is_empty() {
+            let _tokenize = span::request(Stage::Tokenize, trace);
             let ids = tokenizer
                 .encode(&text, false)
                 .map_err(|err| invalid_request(None, err))?;
@@ -999,6 +1028,7 @@ impl ChatEngine {
 
         // Splice each image's block at its placeholder: the text between placeholders is
         // tokenized, and the block takes the rows its image encodes to.
+        let _preprocess = span::request(Stage::Preprocess, trace);
         let mut prompt_token_ids = Vec::new();
         let mut images = Vec::with_capacity(inputs.len());
         let mut rest = text.as_str();
@@ -1011,6 +1041,7 @@ impl ChatEngine {
             })?;
             rest = after;
             if !piece.is_empty() {
+                let _tokenize = span::request(Stage::Tokenize, trace);
                 let ids = tokenizer
                     .encode(piece, false)
                     .map_err(|err| invalid_request(None, err))?;
@@ -1048,6 +1079,7 @@ impl ChatEngine {
             });
         }
         if !rest.is_empty() {
+            let _tokenize = span::request(Stage::Tokenize, trace);
             let ids = tokenizer
                 .encode(rest, false)
                 .map_err(|err| invalid_request(None, err))?;
@@ -1217,8 +1249,10 @@ impl ChatEngine {
             const MAX_UTF8_LOOKBACK: usize = 8;
             let min_target = total_len.saturating_sub(MAX_UTF8_LOOKBACK).max(prev_len);
             let mut target_len = total_len;
-            let mut full_ctx =
-                self.decode_tokens(&session.tokens[read_start..target_len], session.skip_special_tokens);
+            let mut full_ctx = self.decode_tokens(
+                &session.tokens[read_start..target_len],
+                session.skip_special_tokens,
+            );
             if !finished {
                 while target_len > min_target && full_ctx.ends_with('\u{FFFD}') {
                     target_len -= 1;
@@ -1231,7 +1265,10 @@ impl ChatEngine {
                         session.skip_special_tokens,
                     );
                 }
-                if full_ctx.ends_with('\u{FFFD}') && target_len == min_target && min_target > prev_len {
+                if full_ctx.ends_with('\u{FFFD}')
+                    && target_len == min_target
+                    && min_target > prev_len
+                {
                     target_len = prev_len;
                     full_ctx = prev_ctx.clone();
                 }
@@ -1384,6 +1421,8 @@ impl ChatEngine {
                 .collect();
             start += length;
 
+            // The run's tokens decoded and parsed into the choice's outputs.
+            let detokenize = span::request(Stage::Detokenize, session.trace);
             let calls = match choice {
                 0 => self.format_choice(session, fallback, run, &mut batch)?,
                 choice => {
@@ -1394,6 +1433,7 @@ impl ChatEngine {
                     self.format_choice(sub, fallback, run, &mut batch)?
                 }
             };
+            drop(detokenize);
 
             for mut outputs in calls {
                 let failed = outputs
@@ -1413,7 +1453,9 @@ impl ChatEngine {
                     batch.finished = true;
                     batch.failed = true;
                 }
+                let assemble = span::request(Stage::Assemble, session.trace);
                 let reply = respond_fn(&session.handler_key, &session.handler_request, &outputs)?;
+                drop(assemble);
                 // The handler's next call, on whichever instance serves it, reads back what this
                 // one kept: the session holds the request's protocol state between calls.
                 session.handler_request.keep(reply.state);
@@ -1440,7 +1482,9 @@ impl ChatEngine {
                 outputs.extend(self.choice_outputs(sub, fallback));
             }
             outputs.push(Output::Done(usage));
+            let assemble = span::request(Stage::Assemble, session.trace);
             let reply = respond_fn(&session.handler_key, &session.handler_request, &outputs)?;
+            drop(assemble);
             session.handler_request.keep(reply.state);
             batch.response.extend_from_slice(&reply.bytes);
             batch.finished = true;
@@ -1555,16 +1599,17 @@ impl ChatEngine {
                         i += 1;
                     }
 
-                    // Close one coalesced `Handler::respond` probe span (`TTFT` / `ITL`) per step.
-                    // The request's first token emission stays synchronous so TTFT reaches the
-                    // daemon before the first SSE chunk leaves; steady-state intermediate decode
-                    // steps close asynchronously to avoid serializing every worker on the probe
-                    // thread.
+                    // Close one coalesced `Handler::respond` probe span (`TTFT` / `ITL`) per step,
+                    // on the probe thread's request lane, which observes every such span once, so
+                    // the response never waits on probe work: the first token's span as every
+                    // later one. The span holds the times its tokens
+                    // reached the handler, so what the probes measure does not depend on when
+                    // the probe thread closes it; its samples reach the daemon with the
+                    // scheduler's next statistics.
                     if !run_tokens.is_empty() {
                         let admitted_at = session.admitted_at.unwrap_or(session.arrived_at);
                         let generated = u32::try_from(session.tokens.len()).unwrap_or(u32::MAX);
-                        let is_first = session.tokens.len() == run_tokens.len();
-                        let span = super::handlers::RespondSpan {
+                        super::handlers::close_respond_span_async(super::handlers::RespondSpan {
                             request_id: session.probe_request_id,
                             priority: session.priority,
                             arrived_at: session.arrived_at,
@@ -1575,14 +1620,7 @@ impl ChatEngine {
                             generated,
                             pending: 1,
                             tokens: run_tokens.clone(),
-                        };
-                        if is_first {
-                            batch
-                                .samples
-                                .extend(super::handlers::close_respond_span_sync(span));
-                        } else {
-                            super::handlers::close_respond_span_async(span);
-                        }
+                        });
                         session.emitted_at = last_tok_ns;
                     }
 
@@ -1707,8 +1745,7 @@ impl ChatEngine {
         if !session.prompt_emitted {
             outputs.push(self.prompt_output(session));
         }
-        let (deltas, in_reasoning) =
-            self.advance_streaming_outputs(session, fallback, false)?;
+        let (deltas, in_reasoning) = self.advance_streaming_outputs(session, fallback, false)?;
         outputs.extend(deltas);
 
         let by_id = session.tokens_by_id;
@@ -2198,6 +2235,8 @@ struct PromptTokens {
 /// ([`ChatEngine::lower`]).
 struct Lowering {
     request_id: RequestId,
+    /// The trace id the daemon gave the request.
+    trace: u64,
     prompt_token_ids: Vec<u32>,
     multimodal_inputs: MultimodalInputs,
     sampling: SamplingParams,
@@ -2280,14 +2319,12 @@ enum TruncationSide {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::Arc;
 
     use base64::Engine as _;
     use serde_json::json;
     use tempfile::tempdir;
     use tokenizers::models::bpe::{BPE, Vocab};
     use tokenizers::pre_tokenizers::byte_level::ByteLevel;
-    use evoserve::objects::MediaObject;
 
     use super::*;
 
@@ -2304,7 +2341,7 @@ mod tests {
     /// The chat engine of the checkpoint at `dir`, its requests processed by the processors the
     /// tree's built-in packages register, which read images through the engine's media backend.
     fn engine(dir: &Path, max_model_len: u32) -> ChatEngine {
-        let engine = ChatEngine::load(dir, max_model_len, &[]);
+        let engine = ChatEngine::load(dir, None, false, max_model_len, &[]);
         let builtins = registry::tree_builtins().expect("the built-in packages build");
         engine
             .processors
@@ -2639,7 +2676,7 @@ mod tests {
             panic!("expected Action::Generate");
         };
         let lowered = engine
-            .lower(&modules(), generate, RequestId(1), None, 20)
+            .lower(&modules(), generate, RequestId(1), 0, None, 20)
             .unwrap()
             .remove(0);
         assert_eq!(lowered.generation.sampling.temperature, 0.6);
@@ -3199,7 +3236,7 @@ mod tests {
         );
 
         let choices = engine
-            .lower(&modules(), &generate, RequestId(1), None, 20)
+            .lower(&modules(), &generate, RequestId(1), 0, None, 20)
             .unwrap();
         assert_eq!(choices.len(), 4);
         assert_eq!(choices[0].generation.prompt_token_ids, vec![5, 6, 7]);
@@ -3236,6 +3273,7 @@ mod tests {
                     &modules(),
                     &Generate::new(vec![prompt], params),
                     RequestId(2),
+                    0,
                     None,
                     20,
                 )
@@ -3262,6 +3300,7 @@ mod tests {
                     },
                 ),
                 RequestId(3),
+                0,
                 None,
                 20,
             )
@@ -3365,7 +3404,7 @@ mod tests {
         let Some(evoserve::request::Action::Generate(generate)) = request.action() else {
             panic!("expected Action::Generate from {path}");
         };
-        engine.lower(&modules(), generate, request_id, limits, max_logprobs)
+        engine.lower(&modules(), generate, request_id, 0, limits, max_logprobs)
     }
 
     /// The choice `engine` lowers the chat completion request `body` into.
@@ -3988,5 +4027,93 @@ mod tests {
         let chunk: Value = serde_json::from_str(&chunks[0]).unwrap();
         assert_eq!(chunk["choices"][0]["index"], 0);
         assert_eq!(chunks.last().map(String::as_str), Some("[DONE]"));
+    }
+
+    /// A request's handling names the trace id the daemon handed with its bytes: each choice it
+    /// lowers to carries it, and the stages of its rendering (the template, its image read and
+    /// placed for the encoder, the prompt's tokenization) and of its response's formatting (the
+    /// tokens decoded, the document assembled) are spans of the `handler` process under it.
+    #[test]
+    fn a_request_s_handler_stages_name_its_trace_id() {
+        use service::span::{Name, Process};
+
+        let dir = fixture_checkpoint(true, None);
+        let engine = engine(dir.path(), 0);
+        let tok = engine.tokenizer.as_ref().unwrap();
+        let mut host = openai_host();
+
+        let body = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": png_data_url(672, 448)}},
+                    {"type": "text", "text": "What shapes?"}
+                ]
+            }],
+            "max_completion_tokens": 8,
+            "chat_template_kwargs": {"enable_thinking": false}
+        })
+        .to_string();
+        let wire = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let crate::handlers::AcceptedFrame::Compute { key, request, .. } =
+            host.accept(wire.as_bytes()).unwrap()
+        else {
+            panic!("expected a Compute frame for /v1/chat/completions");
+        };
+        let Some(evoserve::request::Action::Generate(generate)) = request.action() else {
+            panic!("expected Action::Generate");
+        };
+
+        // A trace id no other test of the process names: the rings are the process's.
+        let trace = (service::span::now() % service::span::IDS).max(1);
+        // The handler's thread holds the request while it handles it, as `HandleBytes` does.
+        let attached = service::span::attach(trace);
+        let lowered = engine
+            .lower(&modules(), generate, RequestId(1), trace, None, 20)
+            .unwrap()
+            .remove(0);
+        assert_eq!(lowered.generation.trace, trace);
+        let prompt = lowered.generation.prompt_token_ids.len();
+        let mut session = ChatFormatSession::new(key, request, &lowered, 1, 1_000);
+        let ids = tok.encode("hello", false).unwrap();
+        let formatted = format(
+            &engine,
+            &mut host,
+            &mut session,
+            generated(0, prompt, &ids, FinishReason::Stop),
+        );
+        assert!(formatted.finished);
+        drop(attached);
+
+        let spans: Vec<_> = service::span::spans(&service::span::records())
+            .into_iter()
+            .filter(|span| span.request == Some(trace))
+            .collect();
+        let mut stages: Vec<&str> = spans
+            .iter()
+            .map(|span| {
+                assert_eq!(span.process, Process::Handler, "{span:?}");
+                assert!(span.start <= span.end, "{span:?}");
+                let Name::Stage(stage) = &span.name;
+                stage.as_str()
+            })
+            .collect();
+        stages.sort_unstable();
+        stages.dedup();
+        assert_eq!(
+            stages,
+            [
+                "assemble",
+                "detokenize",
+                "fetch",
+                "preprocess",
+                "template",
+                "tokenize"
+            ]
+        );
     }
 }

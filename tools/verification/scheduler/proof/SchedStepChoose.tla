@@ -110,16 +110,16 @@ LEMMA ConcatAppendAssoc ==
   <1> QED BY <1>2, <1>3, <1>4, SeqEqual
 
 LEMMA ConcatPair ==
-  ASSUME NEW S, NEW a \in Seq(S), NEW x \in S, NEW y \in S
-  PROVE  a \o <<x, y>> = Append(Append(a, x), y)
-  <1>1. <<x, y>> = Append(<<x>>, y) /\ <<x>> = Append(<<>>, x)
-        /\ <<>> \in Seq(S) /\ <<x>> \in Seq(S) /\ <<x, y>> \in Seq(S)
+  ASSUME NEW S, NEW a \in Seq(S), NEW xx \in S, NEW y \in S
+  PROVE  a \o <<xx, y>> = Append(Append(a, xx), y)
+  <1>1. <<xx, y>> = Append(<<xx>>, y) /\ <<xx>> = Append(<<>>, xx)
+        /\ <<>> \in Seq(S) /\ <<xx>> \in Seq(S) /\ <<xx, y>> \in Seq(S)
     BY EmptySeq, AppendProperties
-  <1>2. a \o <<x>> = Append(a, x)
+  <1>2. a \o <<xx>> = Append(a, xx)
     <2>1. a \o <<>> = a BY ConcatEmptySeq
-    <2>2. a \o Append(<<>>, x) = Append(a \o <<>>, x) BY <1>1, ConcatAppendAssoc
+    <2>2. a \o Append(<<>>, xx) = Append(a \o <<>>, xx) BY <1>1, ConcatAppendAssoc
     <2> QED BY <1>1, <2>1, <2>2
-  <1>3. a \o Append(<<x>>, y) = Append(a \o <<x>>, y) BY <1>1, ConcatAppendAssoc
+  <1>3. a \o Append(<<xx>>, y) = Append(a \o <<xx>>, y) BY <1>1, ConcatAppendAssoc
   <1> QED BY <1>1, <1>2, <1>3
 
 LEMMA SubSeqAppendPrefix ==

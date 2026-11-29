@@ -10,7 +10,7 @@ use crate::context::Context;
 use crate::mesh::{Axis, DeviceMesh};
 pub use crate::request::Forward;
 use crate::request::Request;
-use crate::tensor::Tensor;
+use crate::tensor::{DType, Tensor};
 
 /// The contexts one request keeps on the device between its steps, as a struct of them, which
 /// the base owns and lends each forward. `#[derive(Contexts)]` implements this for a struct whose
@@ -74,6 +74,28 @@ pub trait Model: Sized + 'static {
     /// once and replay it.
     fn forward(&self, batch: &mut Batch<Self::Contexts>) -> Result<Outputs>;
 
+    /// The buffers the calls of a media request (`Request::media`) are lent beside its contexts,
+    /// as the model states them from the request's record: each one's name, element type and
+    /// extents ([`Workspace`]). The base allocates every one when the request's first call runs on
+    /// a rank, zeroed, keeps it for the request's life on that rank and releases it with the
+    /// request; the model holds none of it, and states only what it computes in.
+    ///
+    /// A buffer named after a context keyed by content ([`Context::content`]) is that context's
+    /// rows of the request: the base lends them as both halves of the context, the past read-only
+    /// ([`Batch`]). Every other buffer is lent by its name to every call of the request
+    /// ([`Batch::workspace`]): what one call writes and a later one reads, such as a clip a decode
+    /// writes and a splice reads, or what a call computes in.
+    ///
+    /// A buffer that states a decoding ([`Workspace::decoding`]) holds, from the request's first call
+    /// on the rank, what the base decoded of one of the request's conditions as the record states
+    /// it ([`Decoding`]): the model prepares the decoded media on the device itself.
+    ///
+    /// The default states none: a model whose calls read only their contexts and inputs.
+    fn workspace(&self, request: &Request) -> Vec<Workspace> {
+        let _ = request;
+        Vec::new()
+    }
+
     /// The logits of `hidden`, rows of the last hidden states a step returned
     /// ([`Outputs::hidden`]): `[rows, vocabulary]` FP32, each row the distribution of the token
     /// after its own.
@@ -89,6 +111,78 @@ pub trait Model: Sized + 'static {
             "the model computes no logits of hidden states, so it scores no prompt",
         ))
     }
+}
+
+// NAME-PENDING: `Workspace`, `Model::workspace`.
+/// One buffer of a media request's calls ([`Model::workspace`]): the name a call asks for it by,
+/// its element type and its extents. The base lays it out contiguous, row-major.
+///
+/// Its precedent is a library's workspace: the operator states the bytes it computes in
+/// (cuDNN's `cudnnGetConvolutionForwardWorkspaceSize`, cuBLAS's workspace), and the caller owns,
+/// allocates and lends them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Workspace {
+    pub name: String,
+    pub dtype: DType,
+    pub extents: Vec<usize>,
+    /// What the base writes into the buffer before the request's first call on the rank; `None`
+    /// for a buffer the base allocates zeroed.
+    pub decoding: Option<Decoding>,
+    /// The functions whose calls write the buffer, and those whose calls read what they wrote:
+    /// when a reading call runs on ranks the last writing call did not, the base sends them the
+    /// buffer from the first rank of that call before the reading call runs. Empty for a buffer
+    /// its calls write and read on the same ranks.
+    #[serde(default)]
+    pub writers: Vec<String>,
+    #[serde(default)]
+    pub readers: Vec<String>,
+}
+
+impl Workspace {
+    /// The buffer `name` of `dtype` elements of `extents`, allocated zeroed.
+    pub fn new(name: impl Into<String>, dtype: DType, extents: &[usize]) -> Self {
+        Self {
+            name: name.into(),
+            dtype,
+            extents: extents.to_vec(),
+            decoding: None,
+            writers: Vec::new(),
+            readers: Vec::new(),
+        }
+    }
+
+    // NAME-PENDING: `Workspace::flows`, `writers`, `readers`.
+    /// The buffer written by the calls of `writers` and read by those of `readers`
+    /// ([`Workspace::writers`]).
+    #[must_use]
+    pub fn flows(mut self, writers: &[&str], readers: &[&str]) -> Self {
+        self.writers = writers.iter().map(|name| (*name).to_owned()).collect();
+        self.readers = readers.iter().map(|name| (*name).to_owned()).collect();
+        self
+    }
+
+    /// The buffer holding `decoding`, whose element type and extents the decoded media must have:
+    /// the base refuses the request's call otherwise.
+    #[must_use]
+    pub fn with_decoding(mut self, decoding: Decoding) -> Self {
+        self.decoding = Some(decoding);
+        self
+    }
+}
+
+// NAME-PENDING: `Decoding`, `Workspace::decoding`.
+/// A condition of a media request as the base decodes its container
+/// (`crate::request::Condition::decode`, through the base's media decoders): what a buffer of
+/// the request holds ([`Workspace::decoding`]). Each variant names the condition by its index in
+/// the record's conditions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Decoding {
+    /// The condition's frames, `[frames, height, width, 3]` U8 RGB: an image's one frame of its
+    /// kept window (`Decode::Image`), or a video's frames (`Decode::Video`).
+    Pixels(u32),
+    /// The condition's soundtrack, `[2, samples]` F32 planar stereo at the model's sample rate:
+    /// an audio track (`Decode::Audio`) or a video's soundtrack.
+    Samples(u32),
 }
 
 /// A part of a model that a deployment places on ranks by name, as [`Model::blocks`] declares
@@ -144,8 +238,11 @@ pub enum Partition {
     /// ranks number the product of its degrees. A block of one rank holds it whole.
     Mesh(Vec<Axis>),
     /// Every rank of the block holds it whole and computes independent units of a request's
-    /// work (a video's decode rounds), which the base deals over the block's ranks
-    /// (`distribution = "temporal_units"`); a block of one rank needs no distribution.
+    /// work (a video's temporal units), which the base deals over the block's ranks
+    /// (`distribution = "temporal_units"`): each call states its unit (`Forward::with_unit`),
+    /// and a call of none runs on the block's first rank. A block of one rank needs no
+    /// distribution. A [`Partition::Mesh`] block whose deployment states a distribution is
+    /// dealt the same way.
     Units,
 }
 
@@ -188,6 +285,9 @@ pub struct Batch<'step, S = ()> {
     pub requests: &'step [Request],
     /// The requests' contexts: what earlier steps wrote and what this step writes.
     pub contexts: &'step mut S,
+    /// The buffers of a media request's call by their names ([`Model::workspace`]); empty for
+    /// every other batch.
+    pub(crate) workspace: &'step [(String, Tensor)],
     pub(crate) function: &'step str,
     /// The tokens of the step, which pick the shape it runs at.
     pub(crate) tokens: u32,
@@ -208,6 +308,7 @@ impl<S> Batch<'_, S> {
             following: self.following,
             requests: self.requests,
             contexts: part(self.contexts),
+            workspace: self.workspace,
             function: self.function,
             tokens: self.tokens,
             id: self.id,
@@ -222,6 +323,20 @@ impl<S> Batch<'_, S> {
     /// The tokens of the step.
     pub fn tokens(&self) -> u32 {
         self.tokens
+    }
+
+    /// The buffer `name` of the media request this call computes ([`Model::workspace`]): the
+    /// base's storage, which the call reads and writes through views of it.
+    ///
+    /// # Errors
+    ///
+    /// A name the model's workspace did not state for the request.
+    pub fn workspace(&self, name: &str) -> Result<&Tensor> {
+        self.workspace
+            .iter()
+            .find(|(lent, _)| lent == name)
+            .map(|(_, tensor)| tensor)
+            .ok_or_else(|| crate::Error::new(format!("the base lent no workspace `{name}`")))
     }
 }
 
@@ -238,6 +353,9 @@ pub struct Outputs {
     pub(crate) propose: Option<Proposal>,
     pub(crate) hidden: Option<Tensor>,
     pub(crate) named: Vec<(Cow<'static, str>, Tensor)>,
+    /// The rows of the request's buffers a media call finished: `(buffer, first, rows)`.
+    #[serde(default)]
+    pub(crate) finished: Vec<(Cow<'static, str>, u32, u32)>,
 }
 
 /// The tokens a function proposes for each row's next step, which that step takes after the
@@ -316,6 +434,22 @@ impl Outputs {
     pub fn with(mut self, name: &'static str, values: Tensor) -> Self {
         self.named.push((Cow::Borrowed(name), values));
         self
+    }
+
+    /// States that rows `first..first + rows` of the request's buffer `buffer` (along its first
+    /// axis) hold their final values once this media call ran: no later call of the request
+    /// writes them, so the base may read them while the request's later calls run (a video's
+    /// frames, which it encodes while the clips after them decode).
+    pub fn finishing(mut self, buffer: &'static str, first: u32, rows: u32) -> Self {
+        self.finished.push((Cow::Borrowed(buffer), first, rows));
+        self
+    }
+
+    /// The rows of the request's buffers this call finished ([`Outputs::finishing`]).
+    pub fn finished(&self) -> impl Iterator<Item = (&str, u32, u32)> {
+        self.finished
+            .iter()
+            .map(|(buffer, first, rows)| (buffer.as_ref(), *first, *rows))
     }
 
     /// The output named `name`, when the function stated one.

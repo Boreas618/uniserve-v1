@@ -8,9 +8,9 @@
 use crate::{Error, Result};
 
 pub use evoserve_core::storage::{
-    Cause, Class, Completion, GROUPS, Group, GroupId, Groups, Lender, Open, Opened, OwnerId,
-    Region, Registers, Request, RequestId, Run, Segments, Stamps, Medium, TransportCode, VERSIONS,
-    Versions, WireError, number,
+    Cause, Class, Completion, Context, Demand, GROUPS, Group, GroupId, Groups, Lender, Location,
+    Medium, Open, Opened, OwnerId, Page, Region, Registers, Request, RequestId, Segments, Stamps,
+    TransportCode, VERSIONS, Versions, WireError, number,
 };
 
 impl From<WireError> for Error {
@@ -121,6 +121,7 @@ mod tests {
             registers: Vec::new(),
             session: 0,
             version,
+            transports: Vec::new(),
         };
         let offered = Versions::new(12, 13);
         assert_eq!(opened(None).agreed(offered), Ok(12));
@@ -130,6 +131,15 @@ mod tests {
 
     fn key(byte: u8) -> Key {
         Key([byte; 32])
+    }
+
+    /// The 128 KiB page at index `at` of arena `arena`.
+    fn page(arena: u32, at: u64) -> Page {
+        Page {
+            arena,
+            offset: at << 17,
+            bytes: 1 << 17,
+        }
     }
 
     #[test]
@@ -144,13 +154,25 @@ mod tests {
                 owner: OwnerId(u64::MAX),
                 after: after.clone(),
             },
-            Request::Allocate {
-                owner: OwnerId(1),
-                class: 4,
-                at: 9,
-                count: 3,
-                units: 0,
+            Request::Grow {
+                group: GroupId(1),
+                stamp: 12,
+                items: vec![
+                    (OwnerId(1), vec![(0, 8192), (1, 8192)]),
+                    (OwnerId(2), vec![(0, 64)]),
+                ],
             },
+            Request::Answer {
+                question: 3,
+                offsets: vec![Some(0), None],
+                moves: vec![(page(0, 4), Location::Tier(1))],
+            },
+            Request::Moved {
+                id: 4,
+                ok: true,
+                after: after.clone(),
+            },
+            Request::Instance,
             Request::Pin {
                 owner: OwnerId(1),
                 class: 0,
@@ -208,10 +230,6 @@ mod tests {
                 trace: 0,
             },
             Request::Evict { keys: vec![] },
-            Request::Victims {
-                region: 2,
-                keys: vec![key(3)],
-            },
             Request::Load {
                 owner: OwnerId(1),
                 class: 0,
@@ -246,12 +264,8 @@ mod tests {
             },
             Request::List,
             Request::Resize {
-                region: 1,
-                units: 4096,
-            },
-            Request::Tail {
-                region: 1,
-                units: 2048,
+                arena: 1,
+                bytes: 4096 << 20,
             },
             Request::Replicate {
                 owner: OwnerId(3),
@@ -280,14 +294,9 @@ mod tests {
         let completions = [
             Completion::Done,
             Completion::Refused { cause: Cause::Copy },
-            Completion::Full { region: 3 },
             Completion::Attached { slot: 5 },
-            Completion::Allocated {
-                runs: vec![(0, 7, 1), (0, 9, 1)],
-                evicted: vec![key(1)],
-            },
             Completion::Pinned {
-                blocks: vec![vec![(0, 2, 1)], vec![(0, 4, 1), (1, 9, 1)]],
+                blocks: vec![vec![page(0, 2)], vec![page(0, 4), page(1, 9)]],
                 host: 3,
             },
             Completion::Committed,
@@ -295,18 +304,16 @@ mod tests {
             Completion::Copy {
                 group: GroupId(1),
                 keys: vec![key(2)],
-                from: vec![(4, 0, 1)],
-                to: vec![(0, 3, 1)],
-                evicted: vec![],
+                from: vec![page(4, 0)],
+                to: vec![page(0, 3)],
                 encodings: None,
                 parts: vec![],
             },
             Completion::Copy {
                 group: GroupId(0),
                 keys: vec![key(3)],
-                from: vec![(4, 5, 3)],
-                to: vec![(1, 2, 1)],
-                evicted: vec![key(4)],
+                from: vec![page(4, 5)],
+                to: vec![page(1, 2)],
                 encodings: Some(([5; 32], [6; 32])),
                 parts: vec![0b10],
             },
@@ -319,14 +326,10 @@ mod tests {
             Completion::Restored,
             Completion::Failed,
             Completion::Imported {
-                runs: vec![(0, 5, 1), (0, 6, 1)],
-                evicted: vec![key(2)],
+                pages: vec![page(0, 5), page(0, 6)],
             },
             Completion::Evicted { keys: vec![key(5)] },
-            Completion::Prefetched {
-                found: 2,
-                evicted: vec![key(8)],
-            },
+            Completion::Prefetched { found: 2 },
             Completion::Listing {
                 keys: vec![(
                     key(6),
@@ -337,17 +340,43 @@ mod tests {
                     0b10 | GroupId(8).bit(),
                 )],
             },
-            Completion::Resized {
-                units: 100,
-                evicted: vec![key(7)],
-            },
-            Completion::Tail {
-                keys: vec![key(9), key(3)],
-            },
+            Completion::Resized { bytes: 100 << 21 },
             Completion::Replicated {
-                runs: vec![(5, 0, 2), (9, 4, 2)],
-                evicted: vec![key(8)],
+                pages: vec![page(5, 0), page(9, 4)],
             },
+            Completion::Ask {
+                question: 9,
+                migrate: true,
+                demands: vec![Demand {
+                    owner: OwnerId(3),
+                    context: 1,
+                    position: 64,
+                    arena: 0,
+                    bytes: 2 << 20,
+                    align: 256,
+                    optional: false,
+                    copy_of: Some(Location::Page(page(2, 1))),
+                }],
+                held: Some(vec![page(0, 1)]),
+            },
+            Completion::Place {
+                owner: OwnerId(3),
+                through: 64,
+                blocks: vec![(0, 0, vec![page(0, 3)])],
+            },
+            Completion::Move {
+                id: 2,
+                page: page(0, 3),
+                to: Location::Page(page(0, 9)),
+                after: vec![(GroupId(0), 5)],
+            },
+            Completion::Freed {
+                pages: vec![page(0, 3)],
+            },
+            Completion::Shortage {
+                owner: Some(OwnerId(3)),
+            },
+            Completion::Returned { owner: OwnerId(3) },
         ];
 
         for completion in &completions {

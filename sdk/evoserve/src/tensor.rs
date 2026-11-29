@@ -255,6 +255,31 @@ impl Tensor {
         })
     }
 
+    /// A host F32 tensor of each of the extents `shapes`, holding in turn the normal draws of
+    /// one generator seeded with `seed` (PyTorch's CPU MT19937 Box-Muller draws,
+    /// `noise::Mt19937::normal`), each draw continuing the stream the previous one left, as
+    /// `g = torch.Generator().manual_seed(seed)` and then `torch.randn(shape, generator=g)` for
+    /// each shape in turn draw them. The base draws them natively, so a large draw costs no
+    /// module time.
+    ///
+    /// # Errors
+    ///
+    /// A shape of fewer than sixteen elements, which the grouped transform does not draw.
+    pub fn normals(shapes: &[&[usize]], seed: u64) -> Result<Vec<Self>> {
+        let ids = base::tensor_normal(shapes, seed)?;
+        Ok(ids
+            .into_iter()
+            .zip(shapes)
+            .map(|(id, shape)| {
+                Self::with_metadata(
+                    id,
+                    Some(shape.to_vec().into_boxed_slice()),
+                    Some(DType::F32),
+                )
+            })
+            .collect())
+    }
+
     /// A host tensor of extents `shape` holding `bytes`, the little-endian elements of
     /// `dtype`: a constant of a type no host value of the package's own spells, such as BF16
     /// values a model computes as their bits.

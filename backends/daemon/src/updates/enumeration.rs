@@ -134,8 +134,6 @@ enum Input {
     RestartFailed(u64),
     /// The leader retains the serving epoch's weights; with `true` its node reaped the engine.
     Retain(bool),
-    /// The leader stops the engine of the launch as serving its replica no more.
-    StopEngine(u64),
     /// The nodes refuse every claim from now on, or none: no input of the updater.
     RefuseClaims(bool),
     /// The nodes reap no stopped process in time from now on, or reap each: no input either.
@@ -591,9 +589,6 @@ impl Deployment {
                     vec![HOST.to_owned()],
                 ));
             }
-            Input::StopEngine(launch) => {
-                self.updater.stop_engine("engine", *launch);
-            }
             Input::RoomMade(launch, ok) => {
                 // The leader answers the ask the target's launch made, when it made one; the
                 // others wait for their own input.
@@ -787,11 +782,22 @@ fn alphabet(configuration: &Configuration) -> Vec<Input> {
                 inputs.push(Input::Restarted(replica, launch));
                 inputs.push(Input::RestartFailed(replica));
             }
+            // The first replica's engine asks for room as it loads, before or after its start
+            // ended, and the leader makes it or not.
+            let (_, _, launch) = RECOVERED[0];
+            inputs.push(Input::Report(
+                launch,
+                report::Kind::RoomWanted(process::RoomWanted {
+                    id: 1,
+                    devices: Vec::new(),
+                }),
+            ));
+            inputs.push(Input::RoomMade(launch, true));
+            inputs.push(Input::RoomMade(launch, false));
         }
         Form::Retention => {
             inputs.push(Input::Retain(false));
             inputs.push(Input::Retain(true));
-            inputs.push(Input::StopEngine(5));
         }
         Form::Generation | Form::Epoch => {}
     }

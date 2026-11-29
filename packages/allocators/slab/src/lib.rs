@@ -14,37 +14,57 @@
 //! position a request ends at, as SGLang's `--mamba-track-interval` keeps them. The allocator
 //! moves nothing on its own.
 //!
+//! An arena's bytes may end before pages the base holds past them: the base lowered its quota
+//! and waits for those pages to leave (a bound). The slabs past the end take no new page, and a
+//! run there takes none in its vacant slots; each is given up once its last page left.
+//!
 //! The first time it names an arena, the allocator reads the pages the base already holds there
 //! ([`allocator::held`]): a page that lies where a run of its size would hold it joins that run,
-//! and any other page keeps every slab it overlaps out of use until it leaves.
+//! and any other page keeps every slab it overlaps out of use until it leaves. It records each
+//! page as the base delivers it, so learning an arena another epoch filled costs each batch of
+//! pages the base delivers its own share of the call's budget, never the whole arena's at once.
 //!
 //! # Work per call
 //!
 //! The choices are those of a scan of every slab for every page, made from indexes instead, so a
 //! call's work grows with the pages it names and not with the arena's slabs, within the fuel a
-//! schedule's call is given for the largest admissions of a full arena:
+//! schedule's call is given for the largest admissions of a full arena (the call that first names
+//! an arena also records the pages the base holds there, within the budget each batch of them
+//! re-arms):
 //!
 //! - for each size, a tree of maxima over the slabs whose root is the fullest run with a vacant
 //!   slot, ties to the highest first slab (the run the scan keeps last), and the vacant slots of
 //!   all its runs;
 //! - a bitset of the free slabs and their count, searched a word at a time for the lowest free
-//!   window;
+//!   window, and the fewest slabs side by side a search found no window of, so pages of a size
+//!   that finds no room walk the bitset once until a slab is freed, not once each;
 //! - while a migration ranks the windows it may empty, a heap of them by their live bytes, from
 //!   which it takes only the windows ranked before the one it empties. A window whose runs are
 //!   each one slab is judged before any page moves, by counting the vacant slots of each size and
 //!   the free slabs outside it, which tells exactly whether its trial would fail; when no such
 //!   window can fit, the migration knows it without judging any. Any other window's trial whose
 //!   pages do not all find a slot is undone from a record of what it changed.
+//!
+//! The indexes cover the arena's slabs, so they are built when a call first names an arena,
+//! extended when its bytes change, and rebuilt whole when the arena grows past a power of two of
+//! slabs (a size's tree of maxima doubles), and a migration ranks the windows of the arena's
+//! slabs: work that grows with the arena, which the base gives a call fuel for by the arena's
+//! granules ([`allocator::GRANULARITY`], one per slab). The base gives that fuel to the first call
+//! that names an arena at its bytes, so each call brings the index of every arena it names up to
+//! date before anything else, whether or not it then places there. Through the built-in packages'
+//! module a call that rebuilds them over 16,385 slabs of three page sizes takes about 7.1 million
+//! instructions, some 430 a slab, far within a granule's share of a call's fuel.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::ops::Range;
 
-use evoserve::allocator::{self, Allocator, Demand, Location, Move, Page};
+use evoserve::allocator::{self, Allocator, Arena, Demand, Location, Move, Page};
 
 /// Bytes of a slab: the driver's allocation granularity on Hopper and Blackwell, so a slab is
-/// also the quantum the arena grows and shrinks by when the device's quota changes.
-pub const SLAB: u64 = 2 << 20;
+/// also the quantum the arena grows and shrinks by when the device's quota changes, and the
+/// granule a call is given fuel for the arena's indexes by.
+pub const SLAB: u64 = allocator::GRANULARITY;
 
 /// The slabs of the run of `size`-byte slots: the fewest, from those `size` needs, whose bytes
 /// it divides to within 1/64.
@@ -222,7 +242,8 @@ struct Windows {
 impl Windows {
     /// The windows of `mirror` of `span` slabs that overlap none of `taken`.
     fn new(mirror: &Mirror, span: usize, taken: &[Range<usize>]) -> Self {
-        let count = mirror.slabs.len();
+        // A window past the arena's end frees no slab a page may take.
+        let count = mirror.end.min(mirror.slabs.len());
         let mut windows = Self {
             span,
             sums: Vec::new(),
@@ -319,6 +340,17 @@ impl Open {
         }
     }
 
+    /// The tree over at least `slabs` slabs, its runs' keys as they are: an arena that grew.
+    fn grown(&self, slabs: usize) -> Self {
+        let leaves = slabs.next_power_of_two().max(self.leaves);
+        let mut nodes = vec![0; 2 * leaves];
+        nodes[leaves..leaves + self.leaves].copy_from_slice(&self.nodes[self.leaves..]);
+        for node in (1..leaves).rev() {
+            nodes[node] = nodes[2 * node].max(nodes[2 * node + 1]);
+        }
+        Self { leaves, nodes }
+    }
+
     /// The run at `head` has `live` live slots of `slots`: open while some are live and some
     /// vacant.
     fn set(&mut self, head: usize, live: u32, slots: u32) {
@@ -361,20 +393,24 @@ impl Open {
         max
     }
 
-    /// The first slab of the fullest run whose `span` slabs lie outside `skip`.
-    fn fullest(&self, span: usize, skip: &Range<usize>) -> Option<usize> {
+    /// The first slab of the fullest run whose `span` slabs lie outside `skip` and before slab
+    /// `end`, the arena's end.
+    fn fullest(&self, span: usize, skip: &Range<usize>, end: usize) -> Option<usize> {
         let head = |key: u64| (key > 0).then_some((key & u64::from(u32::MAX)) as usize);
 
-        // The fullest run of all, unless it overlaps `skip`.
+        // The heads of the runs that end by `end`.
+        let limit = (end + 1).saturating_sub(span).min(self.leaves);
+
+        // The fullest run of all, unless it overlaps `skip` or reaches past the end.
         let root = self.nodes[1];
-        let outside = |head: usize| head + span <= skip.start || head >= skip.end;
+        let outside = |head: usize| head < limit && (head + span <= skip.start || head >= skip.end);
         if head(root).is_none_or(outside) {
             return head(root);
         }
 
-        let below = (skip.start + 1).saturating_sub(span);
-        let above = skip.end.min(self.leaves);
-        head(self.max_in(0..below).max(self.max_in(above..self.leaves)))
+        let below = (skip.start + 1).saturating_sub(span).min(limit);
+        let above = skip.end.min(limit);
+        head(self.max_in(0..below).max(self.max_in(above..limit)))
     }
 }
 
@@ -396,11 +432,21 @@ struct Class {
 struct Mirror {
     /// The arena's number, which every page this mirror records lies in.
     arena: u32,
+    /// The arena's slabs, and past `end` the slabs of the runs and held pages that still lie
+    /// there; the last is never a free slab past `end`.
     slabs: Vec<Slab>,
-    /// Bit `index % 64` of word `index / 64` is set while slab `index` is free.
+    /// The slabs the arena's bytes hold: no page is placed past them.
+    end: usize,
+    /// Bit `index % 64` of word `index / 64` is set while slab `index` is free and before `end`.
     free: Vec<u64>,
-    /// The free slabs.
+    /// The free slabs before `end`.
     unused: usize,
+    /// The fewest slabs side by side that no window of free slabs before `end` is known to hold,
+    /// or `usize::MAX` while none is known: a search that walked the whole bitset and found no
+    /// window of `span` free slabs records `span` here, and every later search for `span` or
+    /// more answers at once. Taking slabs only narrows the windows, so the fact stands until a
+    /// slab becomes free ([`Self::set_free`]), which forgets it.
+    short: usize,
     /// The runs of each slot size the arena has held, in the order the sizes came: an arena
     /// holds pages of a few sizes, which a search of this list finds sooner than a map would.
     classes: Vec<Class>,
@@ -410,8 +456,9 @@ struct Mirror {
 }
 
 impl Mirror {
-    /// An arena of `bytes` bytes in which the base holds `held`.
-    fn new(arena: u32, bytes: u64, mut held: Vec<Page>) -> Self {
+    /// An arena of `bytes` bytes in which the base holds `held`, which come by offset
+    /// ([`allocator::held`]) and are recorded as they come.
+    fn new(arena: u32, bytes: u64, held: impl IntoIterator<Item = Page>) -> Self {
         let count = (bytes / SLAB) as usize;
         let mut free = vec![0; count.div_ceil(64)];
         for (word, bits) in free.iter_mut().enumerate() {
@@ -421,12 +468,13 @@ impl Mirror {
         let mut mirror = Self {
             arena,
             slabs: vec![Slab::Free; count],
+            end: count,
             free,
             unused: count,
+            short: usize::MAX,
             classes: Vec::new(),
             pinned: BTreeMap::new(),
         };
-        held.sort_unstable();
         for page in held {
             mirror.adopt(page);
         }
@@ -434,7 +482,56 @@ impl Mirror {
         mirror
     }
 
+    /// The arena now holds `bytes`: a grown arena's new slabs join it free, and a shrunk one
+    /// gives back its free slabs past the new end. A shrink below pages the base still holds
+    /// (a bound) keeps the runs and held pages past the end, which take no new page and are given
+    /// up as their last page leaves ([`Self::trim`]).
+    fn resize(&mut self, bytes: u64) {
+        let count = (bytes / SLAB) as usize;
+        let before = self.end;
+        self.end = count;
+        if count > self.slabs.len() {
+            self.cover(count);
+        }
+
+        // The free slabs between the two ends join the free ones before the end, or leave them.
+        for index in before.min(count)..before.max(count).min(self.slabs.len()) {
+            if matches!(self.slabs[index], Slab::Free) {
+                self.set_free(index, index < count);
+            }
+        }
+        self.trim();
+    }
+
+    /// Extends the slabs to `count`, the new ones free: the arena grew, or a page the base holds
+    /// past its end needs slabs to be recorded in.
+    fn cover(&mut self, count: usize) {
+        let before = self.slabs.len();
+        self.slabs.resize(count, Slab::Free);
+        self.free.resize(count.div_ceil(64), 0);
+        for index in before..count {
+            self.set_free(index, true);
+        }
+
+        // Each size's tree of open runs covers the new slabs, where its runs may start.
+        for class in &mut self.classes {
+            if class.open.leaves < count {
+                class.open = class.open.grown(count);
+            }
+        }
+    }
+
+    /// Gives up the free slabs past the end at the top of the slabs.
+    fn trim(&mut self) {
+        while self.slabs.len() > self.end && matches!(self.slabs.last(), Some(Slab::Free)) {
+            self.slabs.pop();
+        }
+        self.free.truncate(self.slabs.len().div_ceil(64));
+    }
+
+    /// Marks slab `index` free or not; a slab past the end is never free, so no run starts there.
     fn set_free(&mut self, index: usize, free: bool) {
+        let free = free && index < self.end;
         let bit = 1u64 << (index % 64);
         let word = &mut self.free[index / 64];
         if (*word & bit != 0) == free {
@@ -443,6 +540,8 @@ impl Mirror {
         if free {
             *word |= bit;
             self.unused += 1;
+            // A slab freed may join others into a window the last failed search did not find.
+            self.short = usize::MAX;
         } else {
             *word &= !bit;
             self.unused -= 1;
@@ -534,13 +633,26 @@ impl Mirror {
     }
 
     /// The lowest first slab of `span` free slabs side by side outside `skip`.
-    fn first_free(&self, span: usize, skip: &Range<usize>) -> Option<usize> {
+    ///
+    /// A search that finds no window walks the whole bitset, `slabs / 64` words, which is the
+    /// arena's work and not a page's: when the free slabs lie apart (single slabs left between
+    /// runs as pages of many sizes come and go), every page of a size whose runs span more slabs
+    /// than any window would walk it again, and a call of thousands of such pages would spend
+    /// the arena's walk on each of them. The search records the span it failed for
+    /// ([`Mirror::short`]), so a call walks the bitset once for each span it finds no room for,
+    /// until a slab is freed.
+    fn first_free(&mut self, span: usize, skip: &Range<usize>) -> Option<usize> {
+        // No window of `span` free slabs anywhere: none outside `skip` either.
+        if span == 0 || span >= self.short {
+            return None;
+        }
+
         // The free slabs outside `skip` bound every run of them, which settles a full arena at
         // once.
         let skipped: usize = (skip.start / 64..skip.end.div_ceil(64).min(self.free.len()))
             .map(|word| (self.free[word] & bits_in(word, skip)).count_ones() as usize)
             .sum();
-        if span == 0 || self.unused - skipped < span {
+        if self.unused - skipped < span {
             return None;
         }
 
@@ -567,6 +679,11 @@ impl Mirror {
             carried = word.leading_ones() as usize;
         }
 
+        // The walk saw every free slab: with nothing skipped, no window of `span` or more
+        // exists until a slab is freed.
+        if skip.is_empty() {
+            self.short = span;
+        }
         None
     }
 
@@ -582,7 +699,7 @@ impl Mirror {
 
         let fullest = self
             .class_of(size)
-            .and_then(|class| class.open.fullest(span, skip));
+            .and_then(|class| class.open.fullest(span, skip, self.end));
         let head = match fullest {
             Some(head) => head,
             None => {
@@ -782,9 +899,14 @@ impl Mirror {
     /// slot; held over every slab it overlaps otherwise.
     fn adopt(&mut self, page: Page) {
         let index = (page.offset / SLAB) as usize;
-        if page.bytes == 0 || index >= self.slabs.len() {
-            // No slab holds its bytes, so no page this allocator places can overlap it.
+        if page.bytes == 0 {
             return;
+        }
+        // A page past the arena's end (a bound the base waits to shrink to) is recorded in slabs
+        // past it, so that the slabs it keeps stay out of use when the arena grows back.
+        let last = page.end().div_ceil(SLAB) as usize;
+        if last > self.slabs.len() {
+            self.cover(last);
         }
         let size = page.bytes;
         let span = span_of(size);
@@ -890,6 +1012,7 @@ impl Mirror {
     fn release(&mut self, page: &Page) {
         if let Some(bytes) = self.pinned.remove(&page.offset) {
             self.unpin(page.offset, bytes);
+            self.trim();
             return;
         }
 
@@ -908,6 +1031,8 @@ impl Mirror {
         if self.run_at(head).live == 0 {
             self.unmake(head);
         }
+        // A run past the end that emptied leaves the slabs.
+        self.trim();
     }
 }
 
@@ -918,6 +1043,10 @@ pub struct Slabs {
     /// The mirror of each arena named so far: a host has a few, which a search of this list
     /// finds sooner than a map would.
     mirrors: Vec<Mirror>,
+    /// The arenas of the host as the base stated them when the call being answered began: read
+    /// once a call, since a call names an arena for every page of its demands, and a crossing of
+    /// the module boundary for each would spend the call's fuel on reading one fact again.
+    arenas: Vec<Arena>,
 }
 
 impl Slabs {
@@ -926,19 +1055,47 @@ impl Slabs {
         Self {
             interval: interval.max(1),
             mirrors: Vec::new(),
+            arenas: Vec::new(),
+        }
+    }
+
+    /// Starts a call that names the arenas `named` (by its demands or pages): reads the arenas'
+    /// bytes now, and brings the mirror of each arena named up to them. The base gives the call
+    /// that first names an arena at its bytes fuel for that arena's index, and no later call, so
+    /// the index is made or resized here even when the call then places nothing there (an
+    /// optional page not kept, a migration that ends before it reaches the arena).
+    fn begin(&mut self, named: impl IntoIterator<Item = u32>) {
+        self.arenas = allocator::arenas();
+
+        // A call names a few arenas, each for many of its demands or pages.
+        let mut synced: Vec<u32> = Vec::new();
+        for arena in named {
+            if !synced.contains(&arena) {
+                synced.push(arena);
+                self.mirror(arena);
+            }
         }
     }
 
     /// The mirror of `arena`, made from the arena's bytes and the pages the base holds there
-    /// the first time it is named.
+    /// the first time it is named, and sized to the arena's bytes as the call began every time:
+    /// an arena grows as its device's quota gives it room (a target's after an epoch switch, a
+    /// wake) and shrinks to make room, and the slabs it gained are placed in from then on.
     fn mirror(&mut self, arena: u32) -> &mut Mirror {
+        let bytes = self
+            .arenas
+            .iter()
+            .find(|known| known.index == arena)
+            .map_or(0, |known| known.bytes);
         let index = match self.mirrors.iter().position(|mirror| mirror.arena == arena) {
-            Some(index) => index,
+            Some(index) => {
+                let mirror = &mut self.mirrors[index];
+                if mirror.end != (bytes / SLAB) as usize {
+                    mirror.resize(bytes);
+                }
+                index
+            }
             None => {
-                let bytes = allocator::arenas()
-                    .into_iter()
-                    .find(|known| known.index == arena)
-                    .map_or(0, |known| known.bytes);
                 self.mirrors
                     .push(Mirror::new(arena, bytes, allocator::held(arena)));
                 self.mirrors.len() - 1
@@ -959,6 +1116,7 @@ impl Slabs {
 
 impl Allocator for Slabs {
     fn allocate(&mut self, demands: &[Demand]) -> Vec<Option<u64>> {
+        self.begin(demands.iter().map(|demand| demand.arena));
         demands
             .iter()
             .map(|demand| {
@@ -977,12 +1135,15 @@ impl Allocator for Slabs {
     }
 
     fn deallocate(&mut self, pages: &[Page]) {
+        self.begin(pages.iter().map(|page| page.arena));
         for page in pages {
             self.mirror(page.arena).release(page);
         }
     }
 
     fn migrate(&mut self, unplaced: &[Demand]) -> Vec<Move> {
+        self.begin(unplaced.iter().map(|demand| demand.arena));
+
         // One new run for every `slots` pages of a size that found none, in each arena.
         let mut sizes: BTreeMap<(u32, u64), u64> = BTreeMap::new();
         for demand in unplaced.iter().filter(|demand| !demand.optional) {

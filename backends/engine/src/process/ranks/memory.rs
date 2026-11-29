@@ -1,45 +1,40 @@
-//! A rank's device memory: its cache's layout and capacity, and the division
-//! of the GPU's quota among its storages (the architecture documentation, steps 5-6 and
-//! 11-16).
+//! A rank's device memory: its arena's layout and capacity, and the division of the GPU's quota
+//! among its storages (the architecture documentation, steps 5-6 and 11-16).
 //!
 //! A rank divides what its GPU's quota leaves it once its weights are mapped, from figures that
 //! are stated or measured by then (`crate::memory::division`): the process's own bytes, the
-//! graph regions the runners' profile runs state, the expert transport of a
-//! union member, on a rank that encodes images its region of encoder outputs and its causal
-//! runner's feature buffer, and the storages its request slots and its cache's tables take,
-//! within its own share of the GPU (its worker group's `mem_fraction_static`). The request slots
-//! are the deployment's running requests, or as many as the share holds beside the rest and the
-//! cache's fewest units when fewer fit (`division::request_slots`). The cache's planes take what
-//! remains, in whole units agreed over the rank's host group and rounded to whole segments: the
-//! memory of the buffer pool's region is the segments the ranks map or create once the session is
-//! open.
+//! graph regions the runners' profile runs state, the expert transport of a union member, on a
+//! rank that encodes images its runner's content staging, and the storages its request slots and
+//! its arena's tables and step pages take, within its own share of the GPU (its worker group's
+//! `mem_fraction_static`). The request slots are the deployment's running requests, or as many
+//! as the share holds beside the rest and the arena's fewest units when fewer fit
+//! (`division::request_slots`).
 //!
-//! A model that keeps a recurrent state per request keeps it in the same pool: a block of the
-//! state group is units of the planes (`CacheLayout::state_units`), and a running request holds
-//! its live block and, in a deployment that speculates, the blocks of a verification
-//! (`crate::batch::cache::state_blocks`). The division counts those blocks of every request slot
-//! as part of a slot's cost, and the pool's fewest units hold them beside the cache's.
+//! The arena takes `kv_cache_config.arena_bytes`, or what remains when it is unset, in whole
+//! units agreed over the rank's host group. A unit is one allocation of the device's granularity
+//! ([`ModelRunner::segment_granularity`]), each the arena's segment: the memory of the buffer
+//! pool's region is the segments the ranks map or create once the session is open. A unit costs
+//! its bytes and the per-page state of its pages (`CacheLayout::per_page_bytes`). Every page of
+//! every context a request keeps lies in the arena, a running request's recurrent state among
+//! them: the division counts one state of every request slot beside the arena's fewest units.
 //!
 //! The region is numbered for what the quota holds as if the rank's epoch served the GPU alone,
 //! and the division counts the process as it is before the warm-up, whose instantiated graphs and
 //! library state the warm process adds (the architecture documentation, "The process a
 //! division counts"). The start creates, before the warm-up, the whole segments of that numbering
-//! the quota holds free now ([`first_units`]): the step reads its cache from storage mapped before
-//! the warm-up, which keeps the decode step at its device time (a step that reads planes mapped
-//! after the warm-up was measured about 6 % slower on a GB200, for a reason not established:
-//! the architecture documentation). The warm-up's growth lies outside the quota meanwhile; once
-//! warm, the rank gives back the tail segments that no longer fit beside its warm process,
-//! reserves it, and an epoch beside a draining predecessor of another layout grows into that
-//! epoch's memory by `Grow` as it drains.
+//! the quota holds free now ([`first_units`]): the step reads its arena from storage mapped before
+//! the warm-up. Once warm, the rank gives back the tail segments that no longer fit beside its
+//! warm process, reserves it, and an epoch beside a draining predecessor of another layout grows
+//! into that epoch's memory by `Grow` as it drains.
 
 use std::sync::Arc;
 
 use crate::memory::allocation::Storage;
 use crate::memory::client::{StorageClient, quota_limit};
-use crate::memory::context;
+use crate::memory::context::ContextLayout;
 use crate::memory::division;
 use crate::memory::pool::segments::{self, PlaneSegment};
-use crate::memory::pool::{ATTENTION_WORKSPACE_BYTES, CacheLayout, KvCacheConfig};
+use crate::memory::pool::{ATTENTION_WORKSPACE_BYTES, CacheLayout, KvCacheConfig, StepCounts};
 use crate::memory::room;
 use crate::parallel::HostGroup;
 use crate::runner::step::{StepConfig, StepRunner};
@@ -55,10 +50,21 @@ use super::model::ModelRunner;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Peaks {
     /// The runner's region of the graph pool: its input tensors and its forwards' peak
-    /// (`Graphs::peak`).
+    /// (`Graphs::peak`); for a media runner, one call's activations and its captured state, the
+    /// region every request slot's `buffers` are added to.
     pub(crate) graph: u64,
-    /// The bytes of host values one replay copies (`Graphs::input_peak`).
+    /// The bytes of host values one replay copies (`Graphs::input_peak`); for a media runner,
+    /// the host values one call copies to the device.
     pub(crate) inputs: u64,
+    /// The bytes one request slot's buffers take, at the start of a media runner's region
+    /// (`crate::runner::media`): every slot's lie before the region its calls compute in. They
+    /// are not in `graph`: the division counts them per slot ([`ModelRunner::slot_storage`]) and
+    /// the region is made for the slots it chose (`super::media::media_region`). Zero for a
+    /// runner of no media call.
+    pub(crate) buffers: u64,
+    /// The bytes of a media runner's captured state (`crate::runner::media::Captures`), which
+    /// lies before every slot's buffers. Zero for a runner of no media call.
+    pub(crate) state: u64,
 }
 
 impl ModelRunner {
@@ -136,21 +142,20 @@ impl ModelRunner {
     /// the caches of every device the process serves within their share of the driver's mappings
     /// ([`CACHE_MAPPINGS`]).
     ///
-    /// Each KV cache allocation is mapped for `device` and every cross-group peer that reaches its
-    /// KV cache ([`Self::kv_peers`]), and every device the process serves maps a cache of its own,
-    /// so a process of `d` devices takes `d · reach` mappings for each allocation size of cache:
-    /// one granularity is the allocation of a single-group process of one device, and four
-    /// same-group devices of 186 GB each (`reach = 1`) take 4 MiB rather than 16 MiB. A segment
-    /// (`memory::pool::segments`) is the fewest units whose part of each column fills one such
-    /// allocation across both value planes and (when present) index keys.
+    /// Each allocation is mapped for `device` and every peer that reaches it
+    /// ([`Self::peers`]), and every device the process serves maps a cache of its own, so a
+    /// process of `d` devices that reach each other takes `d²` mappings for each allocation size
+    /// of cache: one granularity is the allocation of a process of one device, and four devices
+    /// of 186 GB each take allocations of eight granularities. A segment (`memory::pool::
+    /// segments`) is the fewest units whose part of each column fills one such allocation.
     ///
     /// # Errors
     ///
-    /// When the driver cannot state the device's granularity, its bytes or its KV peers.
+    /// When the driver cannot state the device's granularity, its bytes or its peers.
     pub(crate) fn segment_granularity(&self, device: DeviceId) -> Result<u64> {
         let granularity = granularity(device)?;
         let served = self.launch.devices.len().max(1) as u64;
-        let reach = 1 + self.kv_peers(device)?.len() as u64;
+        let reach = 1 + self.peers(device)?.len() as u64;
         let total = device
             .total_memory()
             .with_context(|| format!("reading device {}'s bytes", device.0))?;
@@ -158,134 +163,70 @@ impl ModelRunner {
         Ok(segment_bytes(granularity, total, (served, reach)))
     }
 
-    /// The buffer-pool device region name for this rank's KV cache units, matching
-    /// [`super::layout::units_region`]. Returns `None` for dedicated expert groups that belong to
-    /// no scheduler.
-    fn units_region(&self, layout: &CacheLayout) -> Result<Option<String>> {
-        let config = self.engine_config();
-        let groups = &config.parallel.worker_groups;
-        let (numbers, schedulers) =
-            super::layout::group_numbers(groups, config.parallel.data_parallel_size.get())?;
-        let Some(index) = groups.iter().position(|group| group.id.0 == self.group) else {
-            return Ok(None);
-        };
-        let group_id = numbers[index];
-        let Some(scheduler) = schedulers
-            .iter()
-            .position(|listed| listed.contains(&group_id))
-        else {
-            return Ok(None);
-        };
-        Ok(Some(super::layout::units_region(
-            scheduler, layout, config,
-        )?))
-    }
-
-    /// The layout of the rank's cache for `model` (step 5): one attention group of the model's
-    /// layers, the state group of a model that keeps a recurrent state, the index keys its
-    /// attention reads when it states them, and the draft group of the drafter the checkpoint
-    /// carries and the rank's split loads ([`ModelRunner::drafter_cache`]).
+    /// The layout of the rank's arena for `model` (step 5): the pages of every context the model
+    /// declares, in blocks of the deployment's block size, a field kept at every position stored
+    /// in the deployment's cache element type (`crate::memory::pool::layout`).
     ///
     /// # Errors
     ///
-    /// A cache the model's shape cannot lay out, or a cache element type the model's activations
-    /// have none of.
+    /// A layout the model's declarations cannot state, a cache element type the model's
+    /// activations have none of or a context's own encoding cannot be stored in
+    /// ([`stored_type`]), or a first appended context that depends on the input after its
+    /// positions: its blocks' keys are those every other context's chain follows.
     pub(crate) fn cache_layout(&self, model: &crate::package::PackageModel) -> Result<CacheLayout> {
         let contexts = model.contexts();
-        let (layers, kv_heads, head_dim, index_keys) = context::pages(&contexts)
-            .context("the model declares no context of its attention layers' keys and values")?;
         let kv = &self.engine_config().kv_cache;
-        let dtype = cache_dtype(model.dtype(), kv.dtype)?;
+        let stored = stored_type(&contexts, model.dtype(), kv.dtype)?;
 
-        // A model that declares an overwritten context adds the state group its checkpoints
-        // fill, laid out over every layer of its overwritten contexts.
-        let state = context::state_layers(&contexts);
-        let layout = if state.is_empty() {
-            CacheLayout::dense(self.page_tokens(), layers, kv_heads, head_dim, dtype)
-        } else {
-            CacheLayout::hybrid(
-                self.page_tokens(),
-                layers,
-                kv_heads,
-                head_dim,
-                dtype,
-                &state,
-            )
-            .context("describing the model's KV cache and recurrent state")?
-        };
-
-        // A model whose attention reads the tokens an indexer selects keeps their index keys
-        // beside its keys and values.
-        let layout = match index_keys {
-            Some(keys) => layout
-                .with_index_keys(keys)
-                .context("describing the model's index keys")?,
-            None => layout,
-        };
-
-        // Secondary appended contexts (such as embedded MTP/DSpark KV layers) share the same
-        // unit pool as spanned attention groups with their own pooled page tables, each with
-        // the input positions after its own its entries depend on. The context of every layer's
-        // keys and values depends on none: its blocks' keys are those every other group's chain
-        // follows.
-        let after = |name: &str| {
-            contexts
-                .iter()
-                .find(|context| context.name == name)
-                .map_or(0, |context| context.after)
-        };
-        let mut pages = context::all_pages(&contexts).into_iter();
-        if let Some((name, _)) = pages.next()
-            && after(name) > 0
+        if let Some(first) = contexts.iter().find(|context| context.is_paged())
+            && first.after > 0
         {
             bail!(
-                "the model's context `{name}` of every layer's keys and values depends on the \
-                 input after its positions"
+                "the model's context `{}` of every layer's keys and values depends on the input \
+                 after its positions",
+                first.name
             );
         }
-        let mut layout = layout;
-        for (name, (layers, kv_heads, head_dim, _)) in pages {
-            layout = layout
-                .with_appended(name, layers, kv_heads, head_dim, after(name))
-                .with_context(|| format!("describing the model's appended context `{name}`"))?;
-        }
-
-        layout.validated().context("checking the KV cache's layout")
+        CacheLayout::new(
+            &contexts,
+            block_positions(&contexts, self.page_tokens()),
+            stored,
+        )
+        .context("laying the model's contexts out in the arena")
     }
 
-    /// The cache of `layout` with `units` units, the padding unit included, made of `segments` on a
-    /// device (`None` for planes that are not split): the rank's request slots, and rows of the
-    /// pages a request of the model's length holds (step 6).
+    /// The arena of `layout` with `units` units of `unit_bytes`, made of `segments` on a device
+    /// (`None` for an arena that does not split), with the step pages `step`: the rank's request
+    /// slots, and rows of the blocks a request of the model's length holds (step 6).
     pub(crate) fn cache_config(
         &self,
         layout: Arc<CacheLayout>,
-        units: u32,
+        (units, unit_bytes): (u32, u64),
         segments: Option<Vec<PlaneSegment>>,
+        step: StepCounts,
     ) -> KvCacheConfig {
         let width = self
             .engine_config()
             .model
             .max_model_len
-            .div_ceil(self.page_tokens());
+            .div_ceil(layout.positions.max(1));
+        // Only attention reads the workspace: an arena of no appended class is lent none.
+        let workspace_bytes = if layout.appended().next().is_some() {
+            ATTENTION_WORKSPACE_BYTES
+        } else {
+            0
+        };
 
         KvCacheConfig {
             layout,
             units,
+            unit_bytes,
             slots: self.slots(),
             width,
             segments,
-            workspace_bytes: ATTENTION_WORKSPACE_BYTES,
+            workspace_bytes,
+            step,
         }
-    }
-
-    /// The units of the pool one running request's state blocks take on a cache of `layout`:
-    /// its live block and a verification's blocks in a deployment that speculates
-    /// (`crate::batch::cache::state_blocks`), each of the layout's state units; zero for a
-    /// model that keeps no recurrent state.
-    pub(crate) fn slot_state_units(&self, layout: &CacheLayout) -> u32 {
-        let drafts = self.engine_config().speculative.num_draft_tokens;
-
-        layout.state_units() * crate::batch::cache::state_blocks(drafts)
     }
 
     /// The bytes the graph pool of `device` maps for runners of `peaks` (step 13): each runner's
@@ -302,11 +243,11 @@ impl ModelRunner {
     }
 
     /// The device bytes the storages of `slots` request slots take on this rank, serving `model`
-    /// over a cache of `layout`, as a runner of that many slots states them (steps 6-7): each
-    /// slot's state and the outputs a speculating runner keeps (`StepRunner::slot_bytes`,
-    /// `StepRunner::kept_bytes`), and the cache's pooled page tables and the rest it keeps
-    /// beside its planes (`KvCacheConfig::fixed_bytes`). The state blocks a slot's request holds
-    /// in the pool are not in it ([`Self::divide_unreserved`]).
+    /// over an arena of `layout` in units of `unit` bytes, as a runner of that many slots states
+    /// them (steps 6-7): each slot's state and the outputs a speculating runner keeps
+    /// (`StepRunner::slot_bytes`, `StepRunner::kept_bytes`), and the arena's tables, step pages
+    /// and the rest it keeps beside its region (`KvCacheConfig::fixed_bytes`). The state a slot's
+    /// request holds in the arena is not in it ([`Self::divide_unreserved`]).
     ///
     /// # Errors
     ///
@@ -314,27 +255,45 @@ impl ModelRunner {
     pub(crate) fn slot_storage(
         &self,
         model: &crate::package::PackageModel,
-        layout: &Arc<CacheLayout>,
+        (layout, unit): (&Arc<CacheLayout>, u64),
         slots: u32,
     ) -> Result<u64> {
         let runner = self.with_slots(slots);
-        let least = fewest_units(layout);
-        let config = runner.causal_config(model, layout, least)?;
+        // A media runner keeps no slot state of its own: a slot's request holds its buffers at
+        // the start of the media region, before what its calls compute in, so every slot adds
+        // them to the region the graph pool makes (`super::media::media_region`).
+        if !super::media::computes_tokens(model) {
+            let fixed = runner
+                .cache_config(
+                    Arc::clone(layout),
+                    (fewest_units(layout, unit), unit),
+                    None,
+                    StepCounts::default(),
+                )
+                .fixed_bytes();
+            return Ok(fixed.saturating_add(u64::from(slots).saturating_mul(self.request_buffers)));
+        }
+        let config = runner.causal_config(model)?;
+        let step = StepRunner::step_counts(&config, !layout.fields.is_empty());
 
         let state = StepRunner::slot_bytes(&config, model)?;
-        let tables = runner
-            .cache_config(Arc::clone(layout), least, None)
+        let fixed = runner
+            .cache_config(
+                Arc::clone(layout),
+                (fewest_units(layout, unit), unit),
+                None,
+                step,
+            )
             .fixed_bytes();
-        Ok(state + tables)
+        Ok(state + fixed)
     }
 
     /// The request slots and the units of the cache planes on `device` (steps 11-12 and 14-15)
     /// with the units of them the rank's start creates: `(slots, (units, first))`.
     ///
     /// `regions` are the `(name, bytes)` of the rank's regions that do not grow with the request
-    /// slots, made at its start: its graph pool ([`Self::pools`]) and, on a rank that
-    /// encodes images, its region of encoder outputs (which the resident pool holds) and its
-    /// causal runner's feature buffer, and the expert transport of a union member
+    /// slots, made at its start: its graph pool ([`Self::pools`]) and, on a rank that encodes
+    /// images, its runner's content staging, and the expert transport of a union member
     /// ([`ModelRunner::transport_bytes`]).
     ///
     /// The request slots are the deployment's running requests, or as many as what the GPU's
@@ -377,46 +336,18 @@ impl ModelRunner {
     ) -> Result<(u32, (u32, u32))> {
         let granularity = self.segment_granularity(device)?;
         let (share, _) = self.fractions()?;
-        let (unreserved, quota, listing) = unreserved_with_listing(client, device, share, tables)?;
-        let region_name = self.units_region(layout)?;
-        let shared = shares_existing_region(
-            &listing,
-            &quota,
-            client.deployment(),
-            client.epoch(),
-            region_name.as_deref(),
-        );
+        let unreserved = unreserved(client, device, share, tables)?;
 
-        self.divide_unreserved(
-            unreserved,
-            granularity,
-            host,
-            model,
-            layout,
-            regions,
-            shared,
-        )
+        self.divide_unreserved(unreserved, granularity, host, model, layout, regions)
     }
 
     /// Computes whether the rank's GPU quota holds less than its division requires at the fewest
     /// ([`room::fewest`]), returning `Some((gpu_uuid, wanted_bytes))` when the serving epoch must
     /// make room and `None` when the quota already holds enough.
     ///
-    /// When the host's buffer pool already holds live blocks in this rank's exact KV region and
-    /// another epoch retains KV segments on this GPU, startup will map those shared segments
-    /// rather than creating a new KV segment, so redundant KV-plane bytes are omitted from the
-    /// startup floor. Whenever a serving predecessor's warm process reservation exceeds this
-    /// rank's cold process and the predecessor's tail KV segments can cover the delta, the room
-    /// ask includes that warm-process headroom upfront so `MakeRoom` runs once before `open_ranks`
-    /// while the predecessor is still the sole retainer.
-    ///
     /// # Errors
     ///
     /// The quota, the device or NVML that cannot be read.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "division room check takes each owner's figure explicitly without bundling unrelated state"
-    )]
     pub(crate) fn division_room_needed(
         &self,
         client: &StorageClient,
@@ -431,7 +362,7 @@ impl ModelRunner {
         let nvml = platform::Nvml::init().context("opening NVML")?;
         let process = division::process_bytes(&nvml, device, 0, 0)?.saturating_add(tables);
         let (quota, _) = client.usage(device)?;
-        let ((held, kept), listing) = client.scope_bytes_and_listing(device)?;
+        let (held, kept) = client.scope_bytes(device)?;
         let memory = device.memory_info()?;
         let epoch = client.epoch();
 
@@ -443,97 +374,27 @@ impl ModelRunner {
         let alone = client
             .unreserved(&quota, kept.saturating_add(elsewhere), process, memory.free)?
             .min(own);
-
-        let region_name = self.units_region(layout)?;
-        let shared = shares_existing_region(
-            &listing,
-            &quota,
-            client.deployment(),
-            epoch,
-            region_name.as_deref(),
-        );
-        let fewest = if shared {
-            let slots = self.bounded_slots(alone, model, layout, regions);
-            let storage = self.slot_storage(model, layout, slots)?;
-            regions
-                .iter()
-                .fold(storage, |sum, (_, bytes)| sum.saturating_add(*bytes))
-        } else {
-            self.fewest_bytes(alone, granularity, model, layout, regions)?
-        };
-
-        let pred_process = predecessor_process_bytes(&quota, epoch);
-        let warm_growth = pred_process.saturating_sub(process);
-        let measured = crate::process::binding::Room::of(&quota, memory.free, epoch);
-        let measured_room = measured.quota.min(measured.free);
-        let releasable = releasable_other_segments(&quota, epoch);
-        let warm_target = fewest.saturating_add(warm_growth).min(alone.max(fewest));
-        let target = if warm_target > fewest {
-            let wanted_warm = client.room_needed(&quota, kept, process, warm_target)?;
-            if measured_room.saturating_add(releasable) >= wanted_warm {
-                warm_target
-            } else {
-                fewest
-            }
-        } else {
-            fewest
-        };
-        if now >= target || now >= alone {
+        let fewest = self.fewest_bytes(alone, granularity, model, layout, regions)?;
+        if now >= fewest || now >= alone {
             return Ok(None);
         }
 
         // Compute the absolute room the serving epoch must leave so `division::unreserved` reaches
-        // `target`, accounting for `process` even when `now` saturated at 0.
-        let wanted = client.room_needed(&quota, kept, process, target)?;
-        let lacking = wanted.saturating_sub(measured_room);
+        // `fewest`, accounting for `process` even when `now` saturated at 0.
+        let wanted = client.room_needed(&quota, kept, process, fewest)?;
+        let measured = crate::process::binding::Room::of(&quota, memory.free, epoch);
+        let lacking = wanted.saturating_sub(measured.quota.min(measured.free));
         let gpu = device.uuid()?.0;
         tracing::info!(
             device = device.0,
             now,
             fewest,
-            target,
-            shared,
             process,
-            pred_process,
-            warm_growth,
             wanted,
             lacking,
             "the GPU's quota holds less than the rank's division takes: it asks for room"
         );
         Ok(Some((gpu, wanted)))
-    }
-
-    /// Bounds the deployment's request slots to what `alone` holds beside `regions` and the
-    /// cache's fewest units, counting each slot's recurrent state blocks in the pool; falls back
-    /// to 1 slot when `alone` cannot hold even one.
-    fn bounded_slots(
-        &self,
-        alone: u64,
-        model: &crate::package::PackageModel,
-        layout: &Arc<CacheLayout>,
-        regions: &[(&'static str, u64)],
-    ) -> u32 {
-        let least = fewest_units(layout);
-        let slot_units = self.slot_state_units(layout);
-        let state_bytes = u64::from(slot_units).saturating_mul(layout.unit_bytes);
-        division::remainder(
-            alone,
-            regions,
-            u64::from(least),
-            &[("cache's fewest units", layout.unit_bytes)],
-        )
-        .ok()
-        .and_then(|left| {
-            division::request_slots(self.slots(), left, |slots| {
-                let blocks = u64::from(slots).saturating_mul(state_bytes);
-                Ok::<u64, anyhow::Error>(
-                    self.slot_storage(model, layout, slots)?
-                        .saturating_add(blocks),
-                )
-            })
-            .ok()
-        })
-        .unwrap_or(1)
     }
 
     /// The fewest bytes the rank's division takes of what the quota leaves now
@@ -560,64 +421,76 @@ impl ModelRunner {
         layout: &Arc<CacheLayout>,
         regions: &[(&'static str, u64)],
     ) -> Result<u64> {
-        let least = fewest_units(layout);
-        let slot_units = self.slot_state_units(layout);
-        let slots = self.bounded_slots(alone, model, layout, regions);
+        // Bound the request slots to what `alone` holds beside the fixed regions and the arena's
+        // fewest units, counting each slot's state in the arena, just as `divide_unreserved`
+        // does; fall back to 1 slot when `alone` cannot hold even one.
+        let (unit, cost) = arena_unit(layout, granularity);
+        let least = fewest_units(layout, unit);
+        let state_bytes = layout.state_bytes();
+        let slots = division::remainder(
+            alone,
+            regions,
+            u64::from(least),
+            &[("arena's fewest units", cost)],
+        )
+        .ok()
+        .and_then(|left| {
+            division::request_slots(self.slots(), left, |slots| {
+                let states = u64::from(slots).saturating_mul(state_bytes);
+                Ok::<u64, anyhow::Error>(
+                    self.slot_storage(model, (layout, unit), slots)?
+                        .saturating_add(states),
+                )
+            })
+            .ok()
+        })
+        .unwrap_or(1);
 
-        let storage = self.slot_storage(model, layout, slots)?;
-        let blocks = slots.saturating_mul(slot_units);
+        let storage = self.slot_storage(model, (layout, unit), slots)?;
+        let states = u64::from(slots).saturating_mul(state_bytes);
 
         // The units the rank numbers from what the quota leaves its epoch alone, before its host
-        // group agrees on its ranks' fewest: at least the agreed units, so the planes made for
-        // every unit are bounded from above.
+        // group agrees on its ranks' fewest, at most the stated arena's.
         let fixed = regions
             .iter()
             .fold(storage, |sum, (_, bytes)| sum.saturating_add(*bytes));
-        let mut units = u32::try_from(alone.saturating_sub(fixed) / layout.unit_bytes.max(1))
-            .unwrap_or(u32::MAX);
-        if let Some(tokens) = self.engine_config().kv_cache.max_tokens {
-            let capacity = u32::try_from(
-                layout
-                    .token_units(tokens.get())
-                    .saturating_add(u64::from(blocks)),
-            )
-            .unwrap_or(u32::MAX);
+        let mut units =
+            u32::try_from(alone.saturating_sub(fixed) / cost.max(1)).unwrap_or(u32::MAX);
+        let state_units = u32::try_from(states.div_ceil(unit.max(1))).unwrap_or(u32::MAX);
+        if let Some(capacity) = self
+            .arena_capacity(unit)
+            .or_else(|| slot_states(layout, least, state_units))
+        {
             units = units.min(capacity);
         }
-        let units =
-            segments::segmented_units(units, layout.plane_bytes, layout.index_bytes(), granularity);
-        let split = layout.split_bytes();
-        let start_units = least.saturating_add(slot_units);
-        let initial_segments = startup_segment_bytes(units, start_units, layout, granularity);
+        let units = segments::segmented_units(units, unit, granularity);
+        let start_units = least.saturating_add(state_units);
+        let initial_segments = startup_segment_bytes(units, start_units, unit, granularity);
         Ok(room::fewest(
             regions,
             storage,
-            (start_units, layout.unit_bytes),
-            (
-                units,
-                layout.unit_bytes.saturating_sub(split),
-                initial_segments,
-            ),
+            (start_units, cost),
+            (units, cost.saturating_sub(unit), initial_segments),
         ))
     }
 
+    /// The units of `unit` bytes the deployment's stated arena holds
+    /// (`kv_cache_config.arena_bytes`); `None` when it states none, and the arena takes what
+    /// remains.
+    pub(crate) fn arena_capacity(&self, unit: u64) -> Option<u32> {
+        let bytes = self.engine_config().kv_cache.arena_bytes?.get();
+        Some(u32::try_from(bytes / unit.max(1)).unwrap_or(u32::MAX))
+    }
+
     /// [`Self::divide`] over the bytes the GPU's quota leaves the rank, `(now, alone)` as
-    /// [`unreserved_with_listing`] states them, for a device of multiples of the allocation granularity `granularity`:
+    /// [`unreserved`] states them, for a device of multiples of the allocation granularity `granularity`:
     /// the fixed `regions` (the graph pool, the expert transport, and on a rank that
     /// encodes images its encoder outputs and image features) are taken out, then the request
     /// slots', and the cache's planes take the rest.
     ///
-    /// When `shared_region` is true, another epoch already holds live blocks in this rank's exact
-    /// KV region on the host, so startup maps existing shared segments rather than requiring
-    /// `start_units` of newly allocated KV memory out of `now`.
-    ///
     /// # Errors
     ///
     /// As [`Self::divide`], but for the measurements.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "quota division takes each owner's figure explicitly without bundling unrelated state"
-    )]
     pub(crate) fn divide_unreserved(
         &self,
         (now, alone): (u64, u64),
@@ -626,42 +499,38 @@ impl ModelRunner {
         model: &crate::package::PackageModel,
         layout: &Arc<CacheLayout>,
         regions: &[(&'static str, u64)],
-        shared_region: bool,
     ) -> Result<(u32, (u32, u32))> {
-        // The pools, the slots' fixed storages, and (for a fresh region) one active request's
-        // cache floor are made at the start, so they fit what the quota holds now; the cache
-        // planes—including every slot's recurrent state blocks—are numbered for what the quota
-        // holds the epoch alone and grown by `Grow` as a predecessor drains.
-        let least = fewest_units(layout);
-        let slot_units = self.slot_state_units(layout);
-        let state_bytes = u64::from(slot_units).saturating_mul(layout.unit_bytes);
-        let start_units = if shared_region {
-            0
-        } else {
-            least.saturating_add(slot_units)
-        };
+        // The pools, the slots' fixed storages, and one active request's floor of the arena are
+        // made at the start, so they fit what the quota holds now; the arena, every slot's state
+        // among its pages, is numbered for what the quota holds the epoch alone and grown by
+        // `Grow` as a predecessor drains.
+        let (unit, cost) = arena_unit(layout, granularity);
+        let least = fewest_units(layout, unit);
+        let state_bytes = layout.state_bytes();
+        let state_units = u32::try_from(state_bytes.div_ceil(unit.max(1))).unwrap_or(u32::MAX);
+        let start_units = least.saturating_add(state_units);
         let left_now = division::remainder(
             now,
             regions,
             u64::from(start_units),
-            &[("cache's fewest units", layout.unit_bytes)],
+            &[("arena's fewest units", cost)],
         )?;
         let slots_now = division::request_slots(self.slots(), left_now, |slots| {
-            self.slot_storage(model, layout, slots)
+            self.slot_storage(model, (layout, unit), slots)
         })?;
         let left_alone = division::remainder(
             alone,
             regions,
             u64::from(least),
-            &[("cache's fewest units", layout.unit_bytes)],
+            &[("arena's fewest units", cost)],
         )?;
-        // A slot of a model that keeps a recurrent state costs its state blocks in the cache pool
-        // (`alone`) beside its fixed startup storages (`now`).
+        // A slot of a model that keeps a recurrent state costs its state in the arena (`alone`)
+        // beside its fixed startup storages (`now`).
         let slots = division::request_slots(slots_now, left_alone, |slots| {
-            let blocks = u64::from(slots).saturating_mul(state_bytes);
+            let states = u64::from(slots).saturating_mul(state_bytes);
             Ok::<u64, anyhow::Error>(
-                self.slot_storage(model, layout, slots)?
-                    .saturating_add(blocks),
+                self.slot_storage(model, (layout, unit), slots)?
+                    .saturating_add(states),
             )
         })?;
         let slots = host
@@ -669,7 +538,7 @@ impl ModelRunner {
             .context("agreeing the request slots of the ranks")?[0];
         let slots = u32::try_from(slots).context("a negative count of request slots was agreed")?;
 
-        let storage = self.slot_storage(model, layout, slots)?;
+        let storage = self.slot_storage(model, (layout, unit), slots)?;
         let regions: Vec<(&str, u64)> = regions
             .iter()
             .copied()
@@ -678,38 +547,28 @@ impl ModelRunner {
         let remainder = division::remainder(now, &regions, 0, &[])?;
         let whole = division::remainder(alone, &regions, 0, &[])?;
 
-        // A stated token capacity is the attention pages' units; the slots' state blocks lie in
-        // the pool beside them, and so do they among the pool's fewest units.
-        let blocks = slots.saturating_mul(slot_units);
+        // The arena holds the fewest units and every slot's state; a stated arena is its units.
+        let states = u64::from(slots)
+            .saturating_mul(state_bytes)
+            .div_ceil(unit.max(1));
         let capacity = self
-            .engine_config()
-            .kv_cache
-            .max_tokens
-            .map(|tokens| layout.token_units(tokens.get()))
-            .map(|units| units.saturating_add(u64::from(blocks)));
+            .arena_capacity(unit)
+            .or_else(|| slot_states(layout, least, u32::try_from(states).unwrap_or(u32::MAX)));
         let units = division::cache_units(
             whole,
-            layout.unit_bytes,
-            u64::from(least).saturating_add(u64::from(blocks)),
-            capacity,
+            cost,
+            u64::from(least).saturating_add(states),
+            capacity.map(u64::from),
             host,
         )?;
 
-        // Whole segments, each the fewest units that fill multiples of the allocation granularity of every column's
-        // allocation across both value planes and (when present) index keys: what a start, a grow
-        // and a wake create and a release gives back, so the region numbers what the quota holds
-        // less under one segment.
-        let units =
-            segments::segmented_units(units, layout.plane_bytes, layout.index_bytes(), granularity);
-        if segments::segment_layout(units, layout.plane_bytes, layout.index_bytes(), granularity)
-            .is_none()
-        {
+        // Whole segments: what a start, a grow and a wake create and a release gives back.
+        let units = segments::segmented_units(units, unit, granularity);
+        if segments::segment_layout(units, unit, granularity).is_none() {
             bail!(
-                "a cache of {units} units of {} plane bytes and {} index bytes holds no segment \
-                 of whole multiples of the {granularity}-byte allocation granularity, and a \
-                 device KV region's memory is the segments its ranks create",
-                layout.plane_bytes,
-                layout.index_bytes()
+                "an arena of {units} units of {unit} bytes holds no segment of whole multiples of \
+                 the {granularity}-byte allocation granularity, and a device region's memory is \
+                 the segments its ranks create"
             );
         }
 
@@ -717,7 +576,7 @@ impl ModelRunner {
         // segment the quota holds now beside the process measured before the warm-up. The
         // warm-up then grows the process outside the quota, and once warm the rank gives back the
         // tail segments that no longer fit beside it (`epoch::keep_warm_segments`).
-        let first = first_units(units, layout, granularity, remainder);
+        let first = first_units(units, (unit, cost), granularity, remainder);
         let agreed = host
             .all_reduce_min(&[i64::from(first)])
             .context("agreeing the units the ranks create at their start")?;
@@ -749,117 +608,62 @@ impl ModelRunner {
     }
 }
 
-/// Returns whether another epoch already holds live blocks in `region_name` on this host and
-/// retains at least one KV cache segment on this GPU.
+/// The units an arena of `layout` holds when no capacity is stated: for an arena of no appended
+/// class, its fewest units `least` and its request slots' live states `states`, and no more; an
+/// arena of keys and values takes what remains of the rank's share (`None`).
 ///
-/// Checking `listing.buffer_pools` for live blocks under the exact `units_region` digest guarantees
-/// zero false positives across layout changes (which produce a distinct region name). When the
-/// predecessor is completely idle with zero cached blocks, `BufferPoolListing.blocks` is empty and
-/// this conservatively returns `false`.
-fn shares_existing_region(
-    listing: &storage::Listing,
-    quota: &storage::Quota,
-    deployment: &str,
-    epoch: u64,
-    region_name: Option<&str>,
-) -> bool {
-    let Some(region_name) = region_name else {
-        return false;
-    };
-    let region_live = listing.buffer_pools.iter().any(|pool| {
-        pool.deployment == deployment
-            && pool
-                .blocks
-                .iter()
-                .any(|block| block.region == region_name && block.blocks > 0)
-    });
-    if !region_live {
-        return false;
-    }
-    quota.reservations.iter().any(|reservation| {
-        reservation.item == storage::Item::CacheSegment
-            && reservation.epochs.iter().any(|&holder| holder != epoch)
+/// Every page of an appended context a request may still hit as a cached prefix is worth the
+/// memory it takes, so such an arena grows into the rest. An arena of overwritten classes alone
+/// holds a live state a slot and nothing a later request reuses: a media request maps no snapshot
+/// (`crate::scheduler::media`), and the rest of its memory is its buffers in the rank's media
+/// region (`super::media`).
+fn slot_states(layout: &CacheLayout, least: u32, states: u32) -> Option<u32> {
+    layout
+        .appended()
+        .next()
+        .is_none()
+        .then(|| least.saturating_add(states))
+}
+
+/// The bytes of one unit of an arena of `layout` on a device of `granularity`-byte segments, and
+/// what a unit costs: its bytes and the per-page state of its pages.
+pub(crate) fn arena_unit(layout: &CacheLayout, granularity: u64) -> (u64, u64) {
+    let unit = granularity.max(1);
+    (unit, unit + layout.per_page_bytes(unit))
+}
+
+/// The bytes of the initial segments needed at startup for an arena of `units` units of `unit`
+/// bytes to cover `start_units` (one block of every appended context and one running request's
+/// state): at least one segment, and enough whole segments to hold `start_units`, capped at the
+/// arena's segment count.
+fn startup_segment_bytes(units: u32, start_units: u32, unit: u64, granularity: u64) -> u64 {
+    segments::segment_layout(units, unit, granularity).map_or(0, |(count, per_segment)| {
+        let needed = start_units
+            .div_ceil(per_segment.max(1))
+            .clamp(1, count.max(1));
+        u64::from(needed)
+            .saturating_mul(u64::from(per_segment))
+            .saturating_mul(unit)
     })
 }
 
-/// Largest `Item::Process` reservation held by another epoch on this GPU (the serving predecessor's
-/// warm process size), or `0` on a fresh start or single-epoch relaunch.
-fn predecessor_process_bytes(quota: &storage::Quota, epoch: u64) -> u64 {
-    quota
-        .reservations
-        .iter()
-        .filter(|reservation| {
-            reservation.item == storage::Item::Process && !reservation.epochs.contains(&epoch)
-        })
-        .map(|reservation| reservation.bytes)
-        .max()
-        .unwrap_or(0)
-}
-
-/// Total device bytes of tail KV cache segments (`ordinal > 0`) held solely by other epochs on
-/// this GPU that `MakeRoom` can release without disturbing segment 0.
-fn releasable_other_segments(quota: &storage::Quota, epoch: u64) -> u64 {
-    quota
-        .reservations
-        .iter()
-        .filter(|reservation| {
-            reservation.item == storage::Item::CacheSegment
-                && reservation
-                    .segment
-                    .is_some_and(|segment| segment.ordinal > 0)
-                && !reservation.epochs.contains(&epoch)
-        })
-        .map(|reservation| reservation.bytes)
-        .sum()
-}
-
-/// The bytes of the initial split-plane segments (value planes and, when present, index keys)
-/// needed at startup for a cache of `units` units to cover `start_units` (the padding unit, one
-/// page per group, and one running request's working state blocks): at least one segment, and
-/// enough whole segments to hold `start_units`, capped at the cache's segment count.
-fn startup_segment_bytes(
-    units: u32,
-    start_units: u32,
-    layout: &CacheLayout,
-    granularity: u64,
-) -> u64 {
-    let split = layout.split_bytes();
-    segments::segment_layout(units, layout.plane_bytes, layout.index_bytes(), granularity).map_or(
-        0,
-        |(count, per_segment)| {
-            let needed = start_units
-                .div_ceil(per_segment.max(1))
-                .clamp(1, count.max(1));
-            u64::from(needed)
-                .saturating_mul(u64::from(per_segment))
-                .saturating_mul(split)
-        },
-    )
-}
-
-/// The units of a cache of `units` units laid out in `layout`, split into segments of whole
-/// `granularity`-byte multiples of the allocation granularity, that `remainder` bytes hold now: the
-/// planes that are not split (flags and FP8 scales) are made for every unit at once, and of the
-/// split planes (values and, when present, index keys) the segments from the first on, as many
-/// whole ones as the rest holds. Zero when the unsplit planes do not fit, or the cache does not
-/// split.
+/// The units of an arena of `units` units of `unit` bytes costing `cost` each, split into
+/// segments of whole `granularity`-byte multiples of the allocation granularity, that `remainder`
+/// bytes hold now: the per-page state is made for every unit at once, and of the region's
+/// memory the segments from the first on, as many whole ones as the rest holds. Zero when the
+/// per-page state does not fit, or the arena does not split.
 pub(crate) fn first_units(
     units: u32,
-    layout: &CacheLayout,
+    (unit, cost): (u64, u64),
     granularity: u64,
     remainder: u64,
 ) -> u32 {
-    let Some((count, per_segment)) =
-        segments::segment_layout(units, layout.plane_bytes, layout.index_bytes(), granularity)
-    else {
+    let Some((count, per_segment)) = segments::segment_layout(units, unit, granularity) else {
         return 0;
     };
 
-    // One unit of the split planes over every column, which its segment holds; the rest of a
-    // unit's bytes is in planes that are not split.
-    let split = layout.split_bytes();
-    let unsplit = u64::from(units) * layout.unit_bytes.saturating_sub(split);
-    let segment = (u64::from(per_segment) * split).max(1);
+    let unsplit = u64::from(units) * cost.saturating_sub(unit);
+    let segment = (u64::from(per_segment) * unit).max(1);
 
     let fitting = remainder
         .checked_sub(unsplit)
@@ -874,18 +678,15 @@ pub(crate) fn first_units(
 /// given back (`division::held_elsewhere`). Both are at most the rank's own `share` of the GPU
 /// less the storages its scope holds there.
 ///
-/// The fetched [`storage::Quota`] and [`storage::Listing`] are returned beside the bounds, so
-/// [`ModelRunner::divide`] reads whether the rank shares a region without a second listing.
-///
 /// # Errors
 ///
 /// The Storage Server's, NVML's or the driver's refusal, or a quota that states no limit.
-fn unreserved_with_listing(
+pub(crate) fn unreserved(
     client: &StorageClient,
     device: DeviceId,
     share: f64,
     tables: u64,
-) -> Result<((u64, u64), storage::Quota, storage::Listing)> {
+) -> Result<(u64, u64)> {
     // What the process holds beside its pools and the server's storages. The weight store waits
     // for each copy of the load before it returns, so the figure counts the load's work. A
     // communicator states no bytes NVML attributes to no process (`ops::Group`), so NVML's
@@ -895,7 +696,7 @@ fn unreserved_with_listing(
     let process = division::process_bytes(&nvml, device, 0, 0)?.saturating_add(tables);
 
     let (quota, _) = client.usage(device)?;
-    let ((held, kept), listing) = client.scope_bytes_and_listing(device)?;
+    let (held, kept) = client.scope_bytes(device)?;
     let memory = device.memory_info()?;
     let epoch = client.epoch();
 
@@ -916,7 +717,7 @@ fn unreserved_with_listing(
         alone = alone.min(own),
         "the bytes of the GPU's quota the rank divides"
     );
-    Ok(((now.min(own), alone.min(own)), quota, listing))
+    Ok((now.min(own), alone.min(own)))
 }
 
 /// Whether a starting rank of `client`'s scope replaces another process of its scope and epoch on
@@ -968,7 +769,7 @@ pub(crate) fn replaces(client: &StorageClient, device: DeviceId, host: &HostGrou
 pub(crate) fn plane_segments(
     epoch: u64,
     (units, held): (u32, u32),
-    (plane_bytes, index_bytes): (u64, u64),
+    part_bytes: u64,
     granularity: u64,
     table: &[(storage::Segment, u32, u32)],
 ) -> Result<(Vec<PlaneSegment>, Segments)> {
@@ -977,14 +778,12 @@ pub(crate) fn plane_segments(
     if covered > units {
         bail!("the region's segment table covers {covered} units of a cache of {units}");
     }
-    let split =
-        segments::own(epoch, units, plane_bytes, index_bytes, granularity).with_context(|| {
-            format!(
-                "a region of {units} units of {plane_bytes} plane bytes and {index_bytes} index \
-                 bytes a column holds no segment of whole multiples of the {granularity}-byte \
-                 allocation granularity"
-            )
-        })?;
+    let split = segments::own(epoch, units, part_bytes, granularity).with_context(|| {
+        format!(
+            "a region of {units} units of {part_bytes} bytes a column holds no segment of whole \
+             multiples of the {granularity}-byte allocation granularity"
+        )
+    })?;
 
     let mut first = 0;
     let mut past = Vec::new();
@@ -1068,10 +867,10 @@ pub(crate) fn granularity(device: DeviceId) -> Result<u64> {
     Ok(granularity as u64)
 }
 
-/// The fewest units a cache of `layout` serves with: the padding unit and one page of every cache
-/// group, the state group's page being one state block.
-pub(crate) fn fewest_units(layout: &CacheLayout) -> u32 {
-    layout.fewest_units()
+/// The fewest units of `unit` bytes an arena of `layout` serves with: one block of every appended
+/// context and one request's state ([`CacheLayout::fewest_bytes`]).
+pub(crate) fn fewest_units(layout: &CacheLayout, unit: u64) -> u32 {
+    u32::try_from(layout.fewest_bytes().div_ceil(unit.max(1)).max(1)).unwrap_or(u32::MAX)
 }
 
 /// The element type the cache pool stores, from the deployment when it states one.
@@ -1097,31 +896,66 @@ pub(super) fn cache_dtype(
     }
 }
 
+/// The element type the arena stores the fields of `contexts` kept at every position in: the
+/// deployment's cache element type `stated` (`kv_cache_config.dtype`), or the model's
+/// `activations`' without one ([`cache_dtype`]).
+///
+/// A context that holds the model's own encoding (`evoserve::context::Context::encoded`, such as
+/// DeepSeek-V4.1's compact MXFP8/NVFP4 planes in BF16 containers) keeps its declared types,
+/// which its kernels address its pages by, whatever the deployment states
+/// (`crate::memory::pool::layout`). A deployment that states another type for its cache states
+/// a representation those fields cannot take, so it is refused here, before the arena is laid
+/// out, naming the option, rather than served in a cache that ignores it.
+///
+/// # Errors
+///
+/// As [`cache_dtype`]; and a stated type other than the declared type of a field such a context
+/// keeps at every position.
+pub(crate) fn stored_type(
+    contexts: &[ContextLayout],
+    activations: DType,
+    stated: Option<proto::request::PrefixCacheDtype>,
+) -> Result<DType> {
+    let stored = ops::abi::from_wire(cache_dtype(activations, stated)?.dtype());
+    let Some(stated) = stated else {
+        return Ok(stored);
+    };
+
+    for context in contexts.iter().filter(|context| context.encoded) {
+        // The fields of the context's first layer: every layer keeps the same ones.
+        let fields = context.fields.first().into_iter().flatten();
+        let mut every_position = fields
+            .zip(&context.strides)
+            .filter(|&(_, &every)| every <= 1)
+            .map(|(field, _)| field);
+        if let Some(field) = every_position.find(|field| field.dtype != stored) {
+            bail!(
+                "kv_cache_config.dtype `{stated}` cannot store the model's context `{}`: its \
+                 field `{}` holds the model's own encoding in {} elements, which its kernels \
+                 address it by; state no kv_cache_config.dtype for this model, or that type",
+                context.name,
+                field.name,
+                ops::abi::name(field.dtype)
+            );
+        }
+    }
+
+    Ok(stored)
+}
+
 impl ModelRunner {
-    /// The config of the rank's runner of `model` over a cache of `layout` with `units` units
-    /// (step 7): the phases its buckets serve (`StepRunner::served_phases`), the rank's
-    /// request slots, pages and longest sequence, the candidates a scored row reports, a
-    /// speculating deployment's drafts, and the draft pool of a cache that lays the draft cache
-    /// out, which a kernel generation of other drafts verifies over whether or not the epoch
-    /// speculates.
+    /// The config of the rank's runner of `model` (step 7): the phases its buckets serve
+    /// (`StepRunner::served_phases`), the rank's request slots, pages and longest sequence, and
+    /// the candidates a scored row reports.
     ///
     /// # Errors
     ///
-    /// A speculating deployment whose cache keeps no draft group.
-    pub(crate) fn causal_config(
-        &self,
-        model: &crate::package::PackageModel,
-        layout: &CacheLayout,
-        _units: u32,
-    ) -> Result<StepConfig> {
-        // A state field's frames are the cells its bytes fill (`CacheLayout::state`).
-        let state_class = layout
-            .state_group()
-            .map(|group| u8::try_from(group).context("more cache groups than a session numbers"))
-            .transpose()?;
-        let state_frames = layout.state_frames();
-        let state_units = layout.state_units();
-
+    /// None at present: the config follows from the rank's buckets and the deployment.
+    pub(crate) fn causal_config(&self, model: &crate::package::PackageModel) -> Result<StepConfig> {
+        // A model of no token step is served by a media runner, whose config states its calls.
+        if !super::media::computes_tokens(model) {
+            return self.media_config();
+        }
         Ok(StepConfig {
             functions: StepRunner::served_functions(&self.buckets, model),
             buckets: self.buckets.clone(),
@@ -1129,50 +963,67 @@ impl ModelRunner {
             page_size: self.page_tokens(),
             max_kv_len: self.engine_config().model.max_model_len,
             candidates: self.engine_config().max_logprobs,
-            state_class,
-            state_frames,
-            state_units,
         })
     }
 }
 
-/// The units of a product buffer of `slots` request slots whose slots' parts take `slot_units`
-/// each: one unit for a rank that backs no product kind, whose slots take none.
-pub(super) fn buffer_units(slot_units: u64, slots: u32) -> Result<u32> {
-    let units = match slot_units {
-        0 => 1,
-        units => units.saturating_mul(u64::from(slots)),
-    };
-    u32::try_from(units).context("a product buffer of more units than u32")
+/// The positions one block of the arena holds for a model of `contexts`: the deployment's block
+/// size `block` (`kv_cache_config.block_tokens`) when the model declares an appended context the
+/// arena keeps in pages, whose blocks are pages of that many positions; one otherwise.
+///
+/// A model whose arena holds overwritten contexts alone (a diffusion model's latents, whose
+/// positions are its calls) has no appended class to set a block size, and the scheduler counts
+/// its positions in blocks of one (`crate::scheduler`'s declarations): a checkpoint of its
+/// overwritten contexts lies after every position, and the state table holds a column for each
+/// position of the model's length.
+pub(crate) fn block_positions(contexts: &[ContextLayout], block: u32) -> u32 {
+    if contexts.iter().any(ContextLayout::is_paged) {
+        block
+    } else {
+        1
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::memory::context::StateField;
-    use proto::request::PrefixCacheDtype;
+    use crate::memory::context::{ContextLayout, StateField};
     use storage::Segment;
 
     use super::*;
 
-    /// The allocation granularity of the devices the tests split caches for.
+    /// The allocation granularity of the devices the tests split arenas for: one unit each.
     const GRANULARITY: u64 = 2 << 20;
 
-    /// A dense cache of four layers whose planes take 32 KiB a unit, so 64 units fill one allocation granularity:
-    /// 1024 units split into sixteen segments of 64.
-    fn layout() -> CacheLayout {
-        CacheLayout::dense(64, 4, 2, 128, PrefixCacheDtype::BFloat16)
+    /// A region whose units take 32 KiB of a part, so 64 units fill one allocation granularity.
+    const PART: u64 = 32 << 10;
+
+    fn field(name: &str, dtype: DType, dims: &[usize]) -> StateField {
+        StateField {
+            name: name.to_owned(),
+            dtype,
+            dims: dims.to_vec(),
+        }
     }
 
-    /// The bytes one unit of the value planes takes, which its segment holds.
-    fn values(layout: &CacheLayout) -> u64 {
-        2 * u64::from(layout.columns) * layout.plane_bytes
+    /// An arena of four attention layers of two heads of 128 in blocks of 64 positions, a 64 KiB
+    /// page a layer, and with `state` the overwritten context of those layers.
+    fn layout(state: Option<Vec<Vec<StateField>>>) -> CacheLayout {
+        let keys = vec![
+            field("keys", DType::BF16, &[2, 128]),
+            field("values", DType::BF16, &[2, 128]),
+        ];
+        let mut contexts = vec![ContextLayout::appended_planes("kv", (0, 0), 4, keys)];
+        if let Some(state) = state {
+            contexts.push(ContextLayout::overwritten("state", 0, state));
+        }
+        CacheLayout::new(&contexts, 64, DType::BF16).unwrap()
     }
 
-    /// A process of one device maps each cache allocation once and takes one granularity a
-    /// segment's column; a process of four GB200s that reach each other maps each four times on
-    /// each of four caches, and takes the fewest power of two of granularities whose mappings of
-    /// four whole devices stay within the caches' share of the driver's: eight, where one
-    /// granularity would take 1.5 million of the driver's 524,288.
+    /// A process of one device maps each arena allocation once and takes one granularity a
+    /// segment; a process of four GB200s that reach each other maps each four times on each of
+    /// four arenas, and takes the fewest power of two of granularities whose mappings of four
+    /// whole devices stay within the arenas' share of the driver's: eight, where one granularity
+    /// would take 1.5 million of the driver's 524,288.
     #[test]
     fn a_cache_allocation_keeps_the_process_s_caches_within_the_driver_s_mappings() {
         const GB200: u64 = 197_897_748_480;
@@ -1187,73 +1038,45 @@ mod tests {
         assert!(mappings(four / 2, 4) > CACHE_MAPPINGS);
     }
 
+    /// A unit of the arena costs its bytes and the written flags of its pages; the start makes
+    /// those flags for every unit and creates the whole segments the rest holds.
     #[test]
-    fn the_start_creates_the_whole_segments_the_quota_holds_beside_the_unsplit_planes() {
-        let layout = layout();
-        let unsplit = 1024 * (layout.unit_bytes - values(&layout));
-        let segment = 64 * values(&layout);
+    fn the_start_creates_the_whole_segments_the_quota_holds_beside_the_per_page_state() {
+        let layout = layout(None);
+        let (unit, cost) = arena_unit(&layout, GRANULARITY);
+        // A 2 MiB unit holds 32 pages of 64 KiB, a written flag each.
+        assert_eq!((unit, cost), (GRANULARITY, GRANULARITY + 32));
+        let unsplit = 16 * (cost - unit);
 
-        // Three segments and most of a fourth fit beside the planes that are made whole: what is
-        // left is less than one segment, one allocation granularity of each column's allocation.
         assert_eq!(
-            first_units(1024, &layout, GRANULARITY, unsplit + 4 * segment - 1),
-            192
+            first_units(16, (unit, cost), GRANULARITY, unsplit + 4 * unit - 1),
+            3
         );
-        // A quota that holds every segment holds the whole cache, and never more.
         assert_eq!(
-            first_units(1024, &layout, GRANULARITY, unsplit + 20 * segment),
-            1024
+            first_units(16, (unit, cost), GRANULARITY, unsplit + 20 * unit),
+            16
         );
-        // The unsplit planes are made for every unit, or the start holds no segment at all.
-        assert_eq!(first_units(1024, &layout, GRANULARITY, unsplit - 1), 0);
+        assert_eq!(first_units(16, (unit, cost), GRANULARITY, unsplit - 1), 0);
     }
 
-    /// A hybrid cache keeps its recurrent state in blocks of the pool's own units: a block holds
-    /// every recurrent layer's field across the planes of its units, and the fewest units the
-    /// cache serves with count one such block beside the padding unit and an attention page.
+    /// The fewest units an arena serves with hold one block of every appended context and one
+    /// request's state, and the start asks for enough whole segments to admit that request.
     #[test]
-    fn a_hybrid_cache_keeps_its_state_blocks_in_the_pool_units() {
-        // Four attention layers and four recurrent ones, each of whose fields fills three
-        // 32 KiB planes: the eight plane runs of a unit (four layers' keys and values) take one
-        // field each, so a block is three units.
-        let state = vec![
-            vec![StateField {
-                name: "state".to_owned(),
-                dtype: DType::BF16,
-                dims: vec![3 * (16 << 10)],
-            }];
-            4
-        ];
-        let layout =
-            CacheLayout::hybrid(64, 4, 2, 128, PrefixCacheDtype::BFloat16, &state).unwrap();
-        assert_eq!(layout.state_units(), 3);
-        assert_eq!(layout.split_bytes(), values(&layout));
-        assert_eq!(fewest_units(&layout), 1 + 1 + 3);
+    fn the_fewest_units_hold_a_block_and_a_request_s_state() {
+        // Four recurrent layers of a 3 MiB field each beside the attention's four 64 KiB pages.
+        let state = vec![vec![field("state", DType::BF16, &[3 << 19])]; 4];
+        let layout = layout(Some(state));
+        assert_eq!(layout.block_bytes(), 4 << 16);
+        assert_eq!(layout.state_bytes(), 4 * (3 << 20));
+        assert_eq!(fewest_units(&layout, GRANULARITY), 7);
 
-        // Dense startup asks for one segment; a hybrid cache whose single-request working state
-        // spans multiple segments asks for enough whole segments to admit that request immediately
-        // before `Grow`, rather than every slot's state blocks up front.
-        let dense = tests::layout();
-        let dense_segment = 64 * values(&dense);
-        assert_eq!(
-            startup_segment_bytes(1024, fewest_units(&dense), &dense, GRANULARITY),
-            dense_segment
-        );
-
-        let start_units = fewest_units(&layout) + 3 * 5 * 16; // e.g., 5 state blocks across >1 segment
-        let unsplit = 1024 * (layout.unit_bytes - layout.split_bytes());
-        let initial = startup_segment_bytes(1024, start_units, &layout, GRANULARITY);
-        assert!(
-            first_units(1024, &layout, GRANULARITY, unsplit + initial) >= start_units,
-            "initial startup segments must cover at least one running request's state blocks"
-        );
+        let initial = startup_segment_bytes(16, 7, GRANULARITY, GRANULARITY);
+        assert_eq!(initial, 7 * GRANULARITY);
     }
 
     #[test]
     fn a_region_new_to_the_quota_creates_what_it_holds_and_leaves_the_rest_given_back() {
-        let layout = layout();
-        let bytes = (layout.plane_bytes, layout.index_bytes());
-        let (segments, stated) = plane_segments(2, (1024, 192), bytes, GRANULARITY, &[]).unwrap();
+        let (segments, stated) = plane_segments(2, (1024, 192), PART, GRANULARITY, &[]).unwrap();
 
         // Every segment of the split is the cache's; the first three are created and granted,
         // the other thirteen left given back for a grow to create.
@@ -1272,24 +1095,78 @@ mod tests {
         );
 
         // The quota's figure is rounded down to whole segments, never up: 191 units hold two.
-        let (_, stated) = plane_segments(2, (1024, 191), bytes, GRANULARITY, &[]).unwrap();
+        let (_, stated) = plane_segments(2, (1024, 191), PART, GRANULARITY, &[]).unwrap();
         assert_eq!(stated.len(), 2);
 
         // A region with no segment, which the quota holds none of, cannot open.
-        let error = plane_segments(2, (1024, 0), bytes, GRANULARITY, &[]).unwrap_err();
+        let error = plane_segments(2, (1024, 0), PART, GRANULARITY, &[]).unwrap_err();
         assert!(format!("{error:#}").contains("holds none"), "{error:#}");
+    }
+
+    /// A context that holds the model's own encoding (DeepSeek-V4.1's marks and planes in BF16
+    /// containers) keeps its declared types whatever cache type the arena stores the other
+    /// contexts in, and a deployment that states another type for its cache is refused, naming
+    /// the option; one that states the encoding's own type, or none, is laid out.
+    #[test]
+    fn a_stated_cache_type_an_encoded_context_cannot_take_refuses_the_deployment() {
+        use proto::request::PrefixCacheDtype;
+
+        let planes = vec![
+            field("key", DType::BF16, &[1, 16]),
+            field("value", DType::BF16, &[1, 16]),
+            field("plane0", DType::BF16, &[1216]),
+        ];
+        let keys = vec![
+            field("key", DType::BF16, &[2, 128]),
+            field("value", DType::BF16, &[2, 128]),
+        ];
+        let encoded = ContextLayout::appended_planes("rows", (0, 0), 1, planes).encoded(true);
+        let contexts = [
+            encoded.clone(),
+            ContextLayout::appended_planes("kv", (0, 0), 4, keys),
+        ];
+
+        // An FP8 cache stores the plain keys and values in E4M3, and is refused over the encoding.
+        assert_eq!(
+            stored_type(
+                &contexts[1..],
+                DType::BF16,
+                Some(PrefixCacheDtype::Float8E4m3Fn)
+            )
+            .unwrap(),
+            DType::F8E4M3
+        );
+        let refusal = stored_type(&contexts, DType::BF16, Some(PrefixCacheDtype::Float8E4m3Fn))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refusal.contains("kv_cache_config.dtype") && refusal.contains("`rows`"),
+            "{refusal}"
+        );
+
+        // Stated as the encoding's own type, or unstated over activations of another type, the
+        // encoding keeps its declared width beside keys and values in the cache's type.
+        let bf16 = Some(PrefixCacheDtype::BFloat16);
+        assert_eq!(
+            stored_type(&contexts, DType::BF16, bf16).unwrap(),
+            DType::BF16
+        );
+        let stored = stored_type(&contexts, DType::F16, None).unwrap();
+        let layout = CacheLayout::new(&contexts, 64, stored).unwrap();
+        let dtypes: Vec<Vec<DType>> = layout
+            .appended()
+            .map(|(_, appended)| appended.parts.iter().map(|part| part.dtype).collect())
+            .collect();
+        assert_eq!(dtypes, [vec![DType::BF16; 3], vec![DType::F16; 2]]);
     }
 
     #[test]
     fn a_region_another_epoch_named_maps_its_table_and_creates_what_the_quota_holds_past_it() {
-        let layout = layout();
-        let bytes = (layout.plane_bytes, layout.index_bytes());
         let first = |ordinal| Segment { epoch: 1, ordinal };
         let table = [(first(0), 0, 64), (first(1), 64, 64)];
 
         // The two segments of the table are mapped; the third, which the quota holds, is created.
-        let (segments, stated) =
-            plane_segments(2, (1024, 192), bytes, GRANULARITY, &table).unwrap();
+        let (segments, stated) = plane_segments(2, (1024, 192), PART, GRANULARITY, &table).unwrap();
         assert_eq!(segments.len(), 16);
         assert_eq!(segments[0].segment.epoch, 1);
         assert_eq!(
@@ -1309,155 +1186,8 @@ mod tests {
         let whole: Vec<_> = (0..16)
             .map(|ordinal| (first(ordinal), ordinal * 64, 64))
             .collect();
-        let (segments, stated) = plane_segments(2, (1024, 0), bytes, GRANULARITY, &whole).unwrap();
+        let (segments, stated) = plane_segments(2, (1024, 0), PART, GRANULARITY, &whole).unwrap();
         assert_eq!(segments.len(), 16);
         assert!(stated.is_empty());
-    }
-
-    /// Four same-group GB200 devices (`reach = 1` with `kv_peers`) take 4 MiB allocations instead
-    /// of 16 MiB, letting a 1M DeepSeek-V4.1 indexed cache split into 8 segments of 2048 units.
-    #[test]
-    fn kv_peers_granularity_and_indexed_cache_segmentation_split_1m_cache_into_eight_segments() {
-        use crate::memory::context::IndexKeys;
-
-        let g = 2 * 1024 * 1024;
-        let gb200 = 186 * 1024 * 1024 * 1024;
-        let granularity = segment_bytes(g, gb200, (4, 1));
-        assert_eq!(granularity, 4 * 1024 * 1024);
-
-        // DeepSeek-V4.1-like indexed plane sizing: plane_bytes = 2048, index_bytes = 19 * 8192.
-        let layout = CacheLayout::dense(64, 16, 1, 16, PrefixCacheDtype::BFloat16)
-            .with_index_keys(IndexKeys {
-                width: 19 * 64,
-                ratio: 1,
-            })
-            .unwrap();
-        assert_eq!(layout.plane_bytes, 2048);
-        assert_eq!(layout.index_bytes(), 19 * 8192);
-        assert_eq!(
-            layout.split_bytes(),
-            16 * (2 * layout.plane_bytes + layout.index_bytes())
-        );
-
-        let (segments, stated) = plane_segments(
-            1,
-            (16_384, 2048),
-            (layout.plane_bytes, layout.index_bytes()),
-            granularity,
-            &[],
-        )
-        .unwrap();
-        assert_eq!(segments.len(), 8);
-        assert_eq!(stated.len(), 1);
-        assert_eq!(stated[0].2, 2048);
-
-        let unsplit = 16_384 * (layout.unit_bytes - layout.split_bytes());
-        let one_segment =
-            startup_segment_bytes(16_384, fewest_units(&layout), &layout, granularity);
-        assert_eq!(one_segment, 2048 * layout.split_bytes());
-        assert_eq!(
-            first_units(16_384, &layout, granularity, unsplit + one_segment),
-            2048
-        );
-    }
-
-    /// Shared-region detection requires both live buffer-pool blocks under the exact region name
-    /// and a KV segment reservation held by another epoch; predecessor process and releasable
-    /// tail-segment helpers ignore this epoch's own entries and segment 0.
-    #[test]
-    fn shared_region_and_predecessor_headroom_helpers_read_listing_and_quota() {
-        use evoserve_core::storage::{BlockCount, BlockState, BufferPoolListing};
-        use storage::{Item, Listing, Quota, Reservation};
-
-        let seg = |epoch, ordinal, epochs: Vec<u64>, bytes| Reservation {
-            item: Item::CacheSegment,
-            segment: Some(Segment { epoch, ordinal }),
-            scope: None,
-            epochs,
-            bytes,
-        };
-        let proc_res = |epoch, bytes| Reservation {
-            item: Item::Process,
-            segment: None,
-            scope: None,
-            epochs: vec![epoch],
-            bytes,
-        };
-        let quota = Quota {
-            gpu: [1; 16],
-            deployment: Some("dep".into()),
-            total: 100,
-            limit: Some(90),
-            reservations: vec![
-                seg(1, 0, vec![1], 10),
-                seg(1, 1, vec![1], 10),
-                seg(1, 2, vec![1, 2], 10),
-                proc_res(1, 14),
-                proc_res(2, 4),
-            ],
-            host_link_bytes_per_second: None,
-            transfer_context: 0,
-            transfer_staging: 0,
-        };
-        let empty_listing = Listing {
-            tensors: Vec::new(),
-            device_bytes: Vec::new(),
-            host_bytes: Vec::new(),
-            deployments: Vec::new(),
-            connector: false,
-            children: Vec::new(),
-            transfer: None,
-            quotas: Vec::new(),
-            buffer_pools: vec![BufferPoolListing {
-                deployment: "dep".into(),
-                blocks: Vec::new(),
-                groups: Vec::new(),
-                copies: Vec::new(),
-            }],
-        };
-
-        // Idle server with zero live blocks conservatively reports `false`.
-        assert!(!shares_existing_region(
-            &empty_listing,
-            &quota,
-            "dep",
-            2,
-            Some("kv 0 abc")
-        ));
-
-        let mut live_listing = empty_listing.clone();
-        live_listing.buffer_pools[0].blocks.push(BlockCount {
-            region: "kv 0 abc".into(),
-            class: Some(0),
-            state: BlockState::Shared,
-            blocks: 12,
-        });
-        assert!(shares_existing_region(
-            &live_listing,
-            &quota,
-            "dep",
-            2,
-            Some("kv 0 abc")
-        ));
-        // A different region digest (layout change) never matches.
-        assert!(!shares_existing_region(
-            &live_listing,
-            &quota,
-            "dep",
-            2,
-            Some("kv 0 def")
-        ));
-        assert!(!shares_existing_region(
-            &live_listing,
-            &quota,
-            "dep",
-            2,
-            None
-        ));
-
-        assert_eq!(predecessor_process_bytes(&quota, 2), 14);
-        assert_eq!(predecessor_process_bytes(&quota, 1), 4);
-        // Only segment (1, 1) is an ordinal > 0 tail segment not retained by epoch 2.
-        assert_eq!(releasable_other_segments(&quota, 2), 10);
     }
 }

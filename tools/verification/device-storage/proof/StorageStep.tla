@@ -27,7 +27,7 @@ LEMMA FreeStorageIn ==
   PROVE  FreeStorage \in Storages /\ ~sto[FreeStorage].on
   BY DEF FreeStorage
 
-LOCAL LEMMA StepHead ==
+LEMMA StepHead ==
   ASSUME IndInv, NEW h \in Heads,
          \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
          \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
@@ -69,7 +69,7 @@ LOCAL LEMMA StepHead ==
   <1> QED
     BY <1>1, <1>2, <1>3
 
-LOCAL LEMMA StepProc ==
+LEMMA StepProc ==
   ASSUME IndInv, NEW p \in Procs,
          \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)
          \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)

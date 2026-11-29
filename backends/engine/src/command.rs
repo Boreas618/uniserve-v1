@@ -55,9 +55,11 @@ pub struct Args {
 ///
 /// When the launch cannot be read or the epoch fails ([`crate::run`]).
 pub fn run(args: &Args, levels: &logging::Levels) -> Result<()> {
-    // A shadow sandbox is the engine's child, not its daemon's: the exit reason and the shared
-    // memory files are the engine's to state.
+    // A shadow sandbox is the engine's child, not its daemon's: the exit reason is the engine's
+    // to state, and the sandbox states its NCCL files in the section of the engine's shared
+    // memory file the engine lent it.
     if let (Some(spec), Some(ipc)) = (args.shadow_worker, args.shadow_ipc) {
+        service::shared_memory::take();
         return shadow(spec, ipc, args.lifeline, levels);
     }
     exit_reason::take();
@@ -78,7 +80,7 @@ fn serve(args: &Args, levels: &logging::Levels) -> Result<()> {
         .context("an engine is started with the descriptor of its launch (--launch)")?;
     let launch = read_launch(descriptor)?;
 
-    follow_lifeline(lifeline, || {});
+    follow_lifeline(lifeline);
     // A rank receives and creates a descriptor per part of its KV region's segments.
     service::raise_descriptor_limit().context("raising the descriptor limit")?;
     logging::init("Engine", levels, logging::Output::Stdout);
@@ -89,15 +91,16 @@ fn serve(args: &Args, levels: &logging::Levels) -> Result<()> {
 
 /// The resident shadow sandbox an engine started (`crate::process::shadow`), over the
 /// specification at `spec` and its end of the socket pair at `ipc`, until the engine shuts it
-/// down or is gone. The sandbox unlinks the NCCL shared memory its communicators keep before it
-/// ends with its engine, which never destroys them then.
+/// down or is gone. It ends at once without destroying its communicators: their NCCL files,
+/// which it stated, are removed by the engine once it reaped the sandbox, or by the engine's
+/// daemon once the engine's session is gone (`crate::process::shadow`).
 ///
 /// # Errors
 ///
 /// When the specification cannot be read or the sandbox cannot start.
 fn shadow(spec: i32, ipc: i32, lifeline: Option<i32>, levels: &logging::Levels) -> Result<()> {
     let lifeline = lifeline.map(take_lifeline);
-    follow_lifeline(lifeline, crate::process::unlink_own_nccl_files);
+    follow_lifeline(lifeline);
     service::raise_descriptor_limit().context("raising the descriptor limit")?;
     logging::init("Shadow", levels, logging::Output::Stderr);
     exit_reason::report_panics();
@@ -133,10 +136,10 @@ fn take_lifeline(descriptor: i32) -> i32 {
     descriptor
 }
 
-/// Ends this process once its supervisor is gone, after `ending`: the end of the lifeline's pipe
+/// Ends this process once its supervisor is gone: the end of the lifeline's pipe
 /// arrives once the daemon, and every successor a hot restart passed its processes to, ended,
 /// however they ended; for a shadow sandbox, once its engine ended.
-fn follow_lifeline(lifeline: Option<i32>, ending: fn()) {
+fn follow_lifeline(lifeline: Option<i32>) {
     let Some(descriptor) = lifeline else {
         return;
     };
@@ -149,7 +152,6 @@ fn follow_lifeline(lifeline: Option<i32>, ending: fn()) {
                 let read = unsafe { libc::read(descriptor, byte.as_mut_ptr().cast(), 1) };
                 if read == 0 {
                     eprintln!("the process that supervised this process is gone; exiting");
-                    ending();
                     // SAFETY: ends the process at once, as a signal would.
                     unsafe { libc::_exit(1) };
                 }

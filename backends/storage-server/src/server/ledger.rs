@@ -28,12 +28,12 @@ use std::collections::BTreeSet;
 use std::os::fd::OwnedFd;
 
 use ::storage::protocol::{
-    Allocation, Claimant, ErrorKind, Item, Key, Location, Mode, Scope, Sharing, StorageRecord,
-    TensorRecord,
+    Allocation, Claimant, ErrorKind, Item, Key, Location, Mode, Scope, Segment, Sharing,
+    StorageRecord, TensorRecord,
 };
 use evoserve_core::device_storage::{
-    Allocate, ClaimantId, Close, DeploymentId, GetMode, ItemId, Kill, LocationId, Output, ProcId, Refusal,
-    Release, ScopeId, StorageHolder, StorageId, StorageState, TensorAccess,
+    Allocate, ClaimantId, Close, DeploymentId, GetMode, ItemId, Kill, LocationId, Output, ProcId,
+    Refusal, Release, ScopeId, StorageHolder, StorageId, StorageState, TensorAccess,
 };
 use evoserve_core::machine::{self, Machine as _};
 use serde::{Deserialize, Serialize};
@@ -522,6 +522,16 @@ impl Server {
         }
     }
 
+    /// The KV cache segments of `deployment` whose storage the server still holds: those of
+    /// the storages its epochs retain, and of those a process allocated and has not put yet.
+    pub(super) fn retained_segments(&self, deployment: &str) -> BTreeSet<Segment> {
+        self.ledger
+            .list_storages()
+            .filter(|(_, storage)| self.names.deployment(storage.owner) == deployment)
+            .filter_map(|(id, _)| self.storages.get(id)?.record.segment)
+            .collect()
+    }
+
     /// Starts the fence of process `kill` names: it is killed with its process group, and its
     /// fence ends once it exited and left every GPU it held storage on ([`super::shoot`]).
     fn fence(&mut self, kill: Kill) {
@@ -574,7 +584,7 @@ impl Server {
             generation,
         );
         if !close.follow() {
-            self.sessions.close_engine(&engine);
+            self.close_engine(&engine);
             self.report(close.closed());
             return;
         }
@@ -586,7 +596,7 @@ impl Server {
         }
         if processes.is_empty() {
             // Nothing of the engine's is left to leave a GPU.
-            self.sessions.close_engine(&engine);
+            self.close_engine(&engine);
             self.report(close.closed());
             return;
         }
@@ -626,7 +636,7 @@ impl Server {
                         generation,
                         "an engine's processes are out; its session closes"
                     );
-                    self.sessions.close_engine(&engine);
+                    self.close_engine(&engine);
                     self.report(close.closed());
                 }
             }

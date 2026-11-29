@@ -11,7 +11,7 @@ use std::sync::Arc;
 use engine::memory::client::{StorageClient, quota_limit};
 use engine::memory::graph_pool::GraphPool;
 use engine::runner::RunnerId;
-use platform::{DeviceId, DeviceRange, PinnedBuffer, Stream};
+use platform::{DeviceId, DeviceRange, Stream};
 use storage::{Claimant, Client, Item, Role, Scope};
 use testkit::StorageServer;
 
@@ -90,20 +90,17 @@ fn the_runners_regions_are_mapped_apart_and_reserved_in_the_quota() {
 
     let first = pool.region(RunnerId(0)).unwrap();
     let second = pool.region(RunnerId(1)).unwrap();
-    assert!(first.bytes() as u64 >= 5 * MIB && second.bytes() as u64 >= 3 * MIB);
+    assert!(first.bytes() >= 5 * MIB && second.bytes() >= 3 * MIB);
 
-    let (start, end) = (
-        first.ptr().address(),
-        first.ptr().address() + first.bytes() as u64,
-    );
+    let (start, end) = (first.ptr().address(), first.ptr().address() + first.bytes());
     let other = second.ptr().address();
-    assert!(other >= end || other + second.bytes() as u64 <= start);
+    assert!(other >= end || other + second.bytes() <= start);
 
     // A region's address does not change while the pool lives.
-    assert_eq!(pool.region(RunnerId(0)).unwrap(), first);
+    assert_eq!(pool.region(RunnerId(0)).unwrap().range(), first.range());
     assert!(pool.region(RunnerId(2)).is_err());
 
-    let graph = (first.bytes() + second.bytes()) as u64;
+    let graph = first.bytes() + second.bytes();
     assert_eq!(pool.mapped(), graph);
     assert_eq!(reserved(&client, device), graph);
 
@@ -161,44 +158,22 @@ fn a_suspended_pool_is_restored_at_the_same_addresses_with_its_bytes() {
     // restore.
     let stream = Stream::new(device).unwrap();
     let written: Vec<u8> = (0..=255).collect();
-    let mut host = PinnedBuffer::new(device, written.len()).unwrap();
-    // SAFETY: the buffer is this test's alone, and no copy is in flight.
-    unsafe { host.as_mut_slice() }.copy_from_slice(&written);
-    // SAFETY: the host buffer and the region are mapped and at least as long as the copy,
-    // and the stream is waited for before either is touched again.
-    unsafe {
-        platform::memcpy_async(
-            region.ptr().address(),
-            host.address(),
-            written.len(),
-            &stream,
-        )
-    }
-    .unwrap();
-    stream.synchronize().unwrap();
+    let head = region.slice(0, written.len() as u64).unwrap();
+    platform::copy_from_host(&head, &written, &stream)
+        .unwrap()
+        .wait()
+        .unwrap();
 
     pool.suspend().unwrap();
     assert_eq!(pool.mapped(), 0);
     assert_eq!(reserved(&client, device), 0);
 
     pool.restore().unwrap();
-    assert_eq!(pool.region(RunnerId(0)).unwrap(), region);
+    assert_eq!(pool.region(RunnerId(0)).unwrap().range(), region.range());
     assert_eq!(pool.mapped(), mapped);
     assert_eq!(reserved(&client, device), mapped);
 
-    // SAFETY: as above; the copy has ended, so the buffer is this test's alone again.
-    unsafe { host.as_mut_slice() }.fill(0);
-    // SAFETY: as the copy to the device.
-    unsafe {
-        platform::memcpy_async(
-            host.address(),
-            region.ptr().address(),
-            written.len(),
-            &stream,
-        )
-    }
-    .unwrap();
-    stream.synchronize().unwrap();
-    // SAFETY: the copy has ended.
-    assert_eq!(unsafe { host.as_slice() }, written);
+    let mut read = vec![0_u8; written.len()];
+    platform::copy_to_host(&mut read, &head, &stream).unwrap();
+    assert_eq!(read, written);
 }

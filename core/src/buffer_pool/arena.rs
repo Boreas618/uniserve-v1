@@ -184,26 +184,28 @@
 //!
 //! # How the buffer pool composes it
 //!
-//! The ledger is self-contained: it uses nothing of [`super::BufferPool`], and the pool's request
-//! handlers do not use it yet. The pool holds one [`Arenas`] per queue pair that owns arenas and
-//! turns its inputs into the ledger's:
+//! The ledger is self-contained: it uses nothing of [`super::BufferPool`]. The pool holds one
+//! [`Arenas`] per queue pair that owns arenas and turns its inputs into the ledger's (the pool's
+//! side is `super::pages`):
 //!
 //! | `BufferPool` input | Ledger input |
 //! | --- | --- |
 //! | `Admit { client, open }` | [`Arenas::new`] for each scheduler queue pair of the session: the device arena of each of its groups and its share of the host arena |
-//! | Queue-pair `Grow` of a step | [`Input::Step`]: the step's batch stamp and the demands derived from the classes' page shapes |
+//! | Queue-pair `Grow` of a step, of the lessee or of another session that maps the arenas | [`Input::Step`]: the step's batch stamp and the demands derived from the classes' page shapes; the blocks of another session's step are unmovable |
 //! | The engine's answer to a held `Allocate` or `Migrate` | [`Allocate::answer`], [`Migrate::answer`] |
 //! | A worker's end of a held `Move` | [`Move::finished`] |
-//! | `Release`, `Evict`, `Detach`, and the drop of a block's last reference | [`Input::Release`] with the block's pages and the stamps of the batches that may read them |
+//! | The drop of a paged block's last reference, by `Release`, `Evict`, `Detach` or a close | [`Input::Release`] with the block's pages; the stamps of the batches that read them are the ledger's own `Advance`s |
 //! | `Advance { client, group, completed }` | [`Input::Advance`] to every owner's ledger (a shared page's readers may be of another session); a closed session's groups advance to `u64::MAX` |
-//! | A new allocator instance of the queue pair | [`Input::Instance`] |
+//! | A new allocator instance of the queue pair (`Instance`) | [`Input::Instance`] |
+//! | A queue pair that maps the arenas takes their lease (`Lease`, or its admission once the lessee's session closed) | [`Input::Lease`] |
+//! | A `Pin` or a `Clone` of a queue pair whose tables or copy then name a paged block's pages | [`Input::Pin`]: the block is unmovable unless the queue pair holds the lease |
+//! | `Resize { arena, bytes }` of an arena the queue pair's ledger holds | [`Input::Resize`] |
 //!
 //! Its outputs: [`Output::Place`] becomes the pool's placement completion for the block's owner
 //! table; [`Output::Repointed`] repoints the pool's record of the block's pages; [`Output::Allocate`],
 //! [`Output::Migrate`], [`Output::Move`], [`Output::Deallocate`], [`Output::Shortage`] and
-//! [`Output::Refused`] leave through the pool to its backend as they are. A quota change of an arena
-//! (`Resize`) is the pool's to add with the rewiring: an arena may grow at any time, and shrink
-//! only once no range reaches past its new end.
+//! [`Output::Refused`] leave through the pool to its backend as they are. An arena may grow at any
+//! time, and shrinks only once no range reaches past its new end.
 
 use vstd::prelude::*;
 
@@ -212,6 +214,10 @@ use crate::machine::Machine;
 use crate::storage::{GroupId, Medium, OwnerId};
 
 use super::{BlockId, ClientId, QueueId};
+
+mod extents;
+
+pub use extents::Extents;
 
 verus! {
 
@@ -224,25 +230,10 @@ verus! {
 /// `completed` word is at least the sequence; a sequence of 0 is reached from the start.
 pub type Stamp = (ClientId, GroupId, u64);
 
-/// A page's place: its arena and its bytes there. A `Page` is plain data that grants nothing: an
-/// allocator states places with it, and only the arena's ledger decides what a place holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Page {
-    /// The number of the arena, host-wide.
-    pub arena: u32,
-    /// The byte the page starts at.
-    pub offset: u64,
-    /// The page's bytes.
-    pub bytes: u64,
-}
-
-/// Where a page's bytes are, or go: a place in an arena, or a tier by its number among the tiers
-/// the deployment registered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Location {
-    Page(Page),
-    Tier(u32),
-}
+/// A page's place ([`crate::storage::Page`]): plain data that grants nothing. An allocator states
+/// places with it, and only the arena's ledger decides what a place holds. Where a page's bytes
+/// are, or go: [`crate::storage::Location`].
+pub use crate::storage::{Location, Page};
 
 /// A page a step needs, or a copy the base may keep: the allocator's `Demand`, with the block it
 /// is a page of.
@@ -250,6 +241,8 @@ pub enum Location {
 /// The ledger reads `block`, `arena`, `bytes`, `align` and `optional`; it carries `owner`,
 /// `context`, `position` and `copy_of` to the allocator untouched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct Demand {
     /// The page set the page belongs to. The demands of one block are listed one after another,
     /// and a block is placed whole or not at all.
@@ -275,6 +268,8 @@ pub struct Demand {
 
 /// What a held range of an arena is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub enum Hold {
     /// A page of the block, which its holders read and the block's writers write.
     Live(BlockId),
@@ -287,6 +282,8 @@ pub enum Hold {
 
 /// One held range of an arena.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct Held {
     pub offset: u64,
     pub bytes: u64,
@@ -297,6 +294,9 @@ pub struct Held {
 
 /// The stamps the bytes of retired ranges wait for, under one number.
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct Retirement {
     pub id: u64,
     /// Every batch that may read or write the ranges: they return once all are reached.
@@ -305,6 +305,9 @@ pub struct Retirement {
 
 /// A move in flight: the copy of a block's page to `to`, which ends with [`Move::finished`].
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct Flight {
     pub id: u64,
     pub block: BlockId,
@@ -316,10 +319,17 @@ pub struct Flight {
     /// The readers' stamps of a release of the block while the page moves: the source and the
     /// destination are retired under them when the move ends.
     pub released: Option<Vec<Stamp>>,
+    /// The queue pair whose allocator named the move, the lessee then: its workers copy the page,
+    /// repoint their tables and report the end, so the move's token is held for it whoever holds
+    /// the lease since ([`Arenas::outstanding`]).
+    pub owner: QueueId,
 }
 
 /// The question the owner's allocator is answering, or the episode it is in.
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub enum Question {
     /// No question is open.
     Idle,
@@ -344,7 +354,7 @@ pub struct Arena {
     /// The queue pair whose allocator answers for the arena.
     owner: QueueId,
     /// Every range a live page, a retired page or a move's destination holds, by offset.
-    held: Vec<Held>,
+    held: Extents,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -555,31 +565,6 @@ fn fits(s: &Vec<Held>, offset: u64, bytes: u64) -> (ok: bool)
     left && right
 }
 
-/// The index of the range that starts at `offset`, if one does.
-fn find(s: &Vec<Held>, offset: u64) -> (res: Option<usize>)
-    requires
-        ordered(s@),
-    ensures
-        match res {
-            Some(i) => i < s@.len() && s@[i as int].offset == offset,
-            None => forall|k: int| 0 <= k < s@.len() ==> (#[trigger] s@[k]).offset != offset,
-        },
-{
-    let idx = lower(s, offset);
-    if idx < s.len() && s[idx].offset == offset {
-        Some(idx)
-    } else {
-        proof {
-            assert forall|k: int| 0 <= k < s@.len() implies (#[trigger] s@[k]).offset != offset by {
-                if k > idx as int {
-                    lemma_ordered_before(s@, idx as int, k);
-                }
-            };
-        }
-        None
-    }
-}
-
 proof fn lemma_contains_insert(s: Seq<Held>, idx: int, e: Held, x: Held)
     requires
         0 <= idx <= s.len(),
@@ -663,111 +648,6 @@ fn insert(s: &mut Vec<Held>, e: Held)
             lemma_contains_insert(pre, idx as int, e, x);
         };
     }
-}
-
-/// Merges two ordered sequences whose ranges are pairwise apart into one ordered sequence of
-/// their ranges.
-fn merge(a: &Vec<Held>, b: &Vec<Held>) -> (m: Vec<Held>)
-    requires
-        ordered(a@),
-        ordered(b@),
-        apart_all(a@, b@),
-    ensures
-        ordered(m@),
-        forall|x: Held| m@.contains(x) <==> (a@.contains(x) || b@.contains(x)),
-{
-    let mut m: Vec<Held> = Vec::new();
-    let mut i: usize = 0;
-    let mut j: usize = 0;
-    while i < a.len() || j < b.len()
-        invariant
-            i <= a@.len(),
-            j <= b@.len(),
-            ordered(a@),
-            ordered(b@),
-            apart_all(a@, b@),
-            ordered(m@),
-            forall|x: Held|
-                m@.contains(x) <==> (a@.subrange(0, i as int).contains(x) || b@.subrange(0, j as int).contains(x)),
-            forall|k: int| 0 <= k < m@.len() ==> {
-                &&& (i < a@.len() ==> held_end(#[trigger] m@[k]) <= a@[i as int].offset as int)
-                &&& (j < b@.len() ==> held_end(m@[k]) <= b@[j as int].offset as int)
-            },
-        decreases a@.len() + b@.len() - i - j,
-    {
-        let take_a = j >= b.len() || (i < a.len() && a[i].offset < b[j].offset);
-        let ghost pre_m = m@;
-        let e = if take_a { a[i] } else { b[j] };
-        proof {
-            // `e` ends before the next candidate of both sequences.
-            if take_a {
-                assert(a@[i as int].bytes > 0);
-                if i + 1 < a@.len() {
-                    lemma_ordered_before(a@, i as int, i as int + 1);
-                }
-                if j < b@.len() {
-                    assert(apart(a@[i as int], b@[j as int].offset as int, b@[j as int].bytes as int));
-                    assert(b@[j as int].bytes > 0);
-                }
-            } else {
-                assert(b@[j as int].bytes > 0);
-                if j + 1 < b@.len() {
-                    lemma_ordered_before(b@, j as int, j as int + 1);
-                }
-                if i < a@.len() {
-                    assert(apart(a@[i as int], b@[j as int].offset as int, b@[j as int].bytes as int));
-                    assert(a@[i as int].bytes > 0);
-                }
-            }
-        }
-        m.push(e);
-        if take_a {
-            proof {
-                assert(a@.subrange(0, i as int + 1) =~= a@.subrange(0, i as int).push(a@[i as int]));
-                assert forall|x: Held| m@.contains(x) <==> (a@.subrange(0, i as int + 1).contains(x) || b@.subrange(0, j as int).contains(x)) by {
-                    vstd::seq_lib::lemma_seq_contains_after_push(pre_m, e, x);
-                    vstd::seq_lib::lemma_seq_contains_after_push(a@.subrange(0, i as int), a@[i as int], x);
-                };
-                assert forall|k: int| 0 <= k < m@.len() implies {
-                    &&& (i + 1 < a@.len() ==> held_end(#[trigger] m@[k]) <= a@[i as int + 1].offset as int)
-                    &&& (j < b@.len() ==> held_end(m@[k]) <= b@[j as int].offset as int)
-                } by {
-                    if k < pre_m.len() {
-                        assert(m@[k] == pre_m[k]);
-                        if i + 1 < a@.len() {
-                            lemma_ordered_before(a@, i as int, i as int + 1);
-                        }
-                    }
-                };
-            }
-            i = i + 1;
-        } else {
-            proof {
-                assert(b@.subrange(0, j as int + 1) =~= b@.subrange(0, j as int).push(b@[j as int]));
-                assert forall|x: Held| m@.contains(x) <==> (a@.subrange(0, i as int).contains(x) || b@.subrange(0, j as int + 1).contains(x)) by {
-                    vstd::seq_lib::lemma_seq_contains_after_push(pre_m, e, x);
-                    vstd::seq_lib::lemma_seq_contains_after_push(b@.subrange(0, j as int), b@[j as int], x);
-                };
-                assert forall|k: int| 0 <= k < m@.len() implies {
-                    &&& (i < a@.len() ==> held_end(#[trigger] m@[k]) <= a@[i as int].offset as int)
-                    &&& (j + 1 < b@.len() ==> held_end(m@[k]) <= b@[j as int + 1].offset as int)
-                } by {
-                    if k < pre_m.len() {
-                        assert(m@[k] == pre_m[k]);
-                        if j + 1 < b@.len() {
-                            lemma_ordered_before(b@, j as int, j as int + 1);
-                        }
-                    }
-                };
-            }
-            j = j + 1;
-        }
-    }
-    proof {
-        assert(a@.subrange(0, i as int) =~= a@);
-        assert(b@.subrange(0, j as int) =~= b@);
-    }
-    m
 }
 
 /// Whether `h` is retired under one of the retirements `due`.
@@ -943,121 +823,6 @@ proof fn lemma_ordered_distinct(s: Seq<Held>, i: int, j: int)
     } else {
         lemma_ordered_before(s, j, i);
     }
-}
-
-/// Gives the range at `k` the hold `hold`, at its place.
-fn set_hold(s: &mut Vec<Held>, k: usize, hold: Hold)
-    requires
-        ordered(old(s)@),
-        k < old(s)@.len(),
-    ensures
-        final(s)@ == old(s)@.update(
-            k as int,
-            Held { offset: old(s)@[k as int].offset, bytes: old(s)@[k as int].bytes, align: old(s)@[k as int].align, hold },
-        ),
-        ordered(final(s)@),
-        forall|bytes: u64| bounded(old(s)@, bytes) ==> bounded(final(s)@, bytes),
-        forall|x: Held| #[trigger] final(s)@.contains(x) <==> ((old(s)@.contains(x) && x != old(s)@[k as int]) || x == final(s)@[k as int]),
-{
-    let e = s[k];
-    let ghost pre = s@;
-    s.set(k, Held { offset: e.offset, bytes: e.bytes, align: e.align, hold });
-    proof {
-        let t = s@;
-        assert forall|i: int, j: int| #![trigger t[i], t[j]] 0 <= i < j < t.len() implies held_end(t[i]) <= t[j].offset as int by {
-            lemma_ordered_before(pre, i, j);
-        };
-        assert forall|bytes: u64| bounded(pre, bytes) implies bounded(t, bytes) by {
-            assert forall|i: int| 0 <= i < t.len() implies within(#[trigger] t[i], bytes) by {
-                assert(within(pre[i], bytes));
-            };
-        };
-        assert forall|x: Held| #[trigger] t.contains(x) <==> ((pre.contains(x) && x != pre[k as int]) || x == t[k as int]) by {
-            if t.contains(x) {
-                let i = choose|i: int| 0 <= i < t.len() && t[i] == x;
-                if i != k as int {
-                    assert(pre[i] == x);
-                    lemma_ordered_distinct(pre, i, k as int);
-                }
-            }
-            if pre.contains(x) && x != pre[k as int] {
-                let i = choose|i: int| 0 <= i < pre.len() && pre[i] == x;
-                assert(t[i] == x);
-            }
-            if x == t[k as int] {
-                assert(t.contains(t[k as int]));
-            }
-        };
-    }
-}
-
-/// Takes the range at `k` out; its bytes are free in what is left.
-fn remove_at(s: &mut Vec<Held>, k: usize) -> (gone: Held)
-    requires
-        ordered(old(s)@),
-        k < old(s)@.len(),
-    ensures
-        gone == old(s)@[k as int],
-        ordered(final(s)@),
-        forall|bytes: u64| bounded(old(s)@, bytes) ==> bounded(final(s)@, bytes),
-        forall|x: Held| #[trigger] final(s)@.contains(x) <==> (old(s)@.contains(x) && x != gone),
-        free_in(final(s)@, gone.offset as int, gone.bytes as int),
-{
-    let ghost pre = s@;
-    let gone = s.remove(k);
-    proof {
-        let t = s@;
-        pre.remove_ensures(k as int);
-        assert(t == pre.remove(k as int));
-        assert forall|i: int| 0 <= i < t.len() implies (#[trigger] t[i]).bytes > 0 by {
-            if i < k as int {
-                assert(t[i] == pre[i]);
-            } else {
-                assert(t[i] == pre[i + 1]);
-            }
-        };
-        assert forall|i: int, j: int| #![trigger t[i], t[j]] 0 <= i < j < t.len() implies held_end(t[i]) <= t[j].offset as int by {
-            let pi = if i < k as int { i } else { i + 1 };
-            let pj = if j < k as int { j } else { j + 1 };
-            assert(t[i] == pre[pi] && t[j] == pre[pj]);
-            lemma_ordered_before(pre, pi, pj);
-        };
-        assert forall|bytes: u64| bounded(pre, bytes) implies bounded(t, bytes) by {
-            assert forall|i: int| 0 <= i < t.len() implies within(#[trigger] t[i], bytes) by {
-                if i < k as int {
-                    assert(t[i] == pre[i]);
-                } else {
-                    assert(t[i] == pre[i + 1]);
-                }
-            };
-        };
-        assert forall|x: Held| #[trigger] t.contains(x) <==> (pre.contains(x) && x != gone) by {
-            if t.contains(x) {
-                let i = choose|i: int| 0 <= i < t.len() && t[i] == x;
-                let pi = if i < k as int { i } else { i + 1 };
-                assert(pre[pi] == x);
-                lemma_ordered_distinct(pre, pi, k as int);
-            }
-            if pre.contains(x) && x != gone {
-                let i = choose|i: int| 0 <= i < pre.len() && pre[i] == x;
-                if i < k as int {
-                    assert(t[i] == x);
-                } else {
-                    assert(i != k as int);
-                    assert(t[i - 1] == x);
-                }
-            }
-        };
-        assert forall|y: Held| t.contains(y) implies pre.contains(y) && y.offset != gone.offset by {
-            let i = choose|i: int| 0 <= i < t.len() && t[i] == y;
-            let pi = if i < k as int { i } else { i + 1 };
-            assert(pre[pi] == y);
-            lemma_ordered_distinct(pre, pi, k as int);
-        };
-        assert(pre.contains(gone));
-        lemma_free_without(pre, t, gone);
-    }
-    gone
 }
 
 /// Appends `src` to `dst`.
@@ -1259,6 +1024,8 @@ pub struct Place {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Move {
     id: u64,
+    /// The queue pair whose workers carry the move out: the lessee whose allocator named it.
+    owner: QueueId,
     block: BlockId,
     page: Page,
     to: Location,
@@ -1355,6 +1122,17 @@ pub enum Input {
     Advance { client: ClientId, group: GroupId, completed: u64 },
     /// A new allocator instance answers the owner's questions from now on.
     Instance,
+    /// The queue pair `lessee` holds the lease of the arenas from now on: the previous lessee's
+    /// open question and the demands waiting behind it end short, the next question states every
+    /// place held, and every block live now is unmovable.
+    // NAME-PENDING: `Lease`; `Lease` (Gray and Cheriton, SOSP 1989; Chubby), `Grant` (L4 grant, Liedtke 1995).
+    Lease { lessee: QueueId },
+    /// The tables (or a copy) of queue pair `queue` name the pages of `block` from now on: a pin
+    /// of a key another session, or the queue pair's own, published. A queue pair that does not
+    /// hold the lease is no carrier of the lessee's moves, whose workers alone repoint tables at
+    /// a move's end, so the block is unmovable from now on; a pin of the lessee changes nothing.
+    // NAME-PENDING: `Pin`; `pin_user_pages(FOLL_LONGTERM)` (Linux mm, Documentation/core-api/pin_user_pages.rst: a long-term pin makes a page unmovable).
+    Pin { queue: QueueId, block: BlockId },
     /// The arena numbered `arena` takes `bytes` from now on: its quota changed. It grows freely
     /// and shrinks only once no range it holds reaches past its new end; otherwise it keeps its
     /// bytes.
@@ -1394,6 +1172,10 @@ impl Place {
 impl Move {
     pub closed spec fn spec_id(&self) -> u64 {
         self.id
+    }
+
+    pub closed spec fn spec_owner(&self) -> QueueId {
+        self.owner
     }
 
     pub closed spec fn spec_block(&self) -> BlockId {
@@ -1480,6 +1262,57 @@ impl Output {
     }
 }
 
+impl Place {
+    /// The block and the pages it reads from now on, taken out of the placement by the pool that
+    /// carries it out.
+    pub fn into_parts(self) -> (parts: (BlockId, Vec<Page>))
+        ensures
+            parts.0 == self.spec_block(),
+            parts.1@ == self.spec_pages(),
+    {
+        (self.block, self.pages)
+    }
+}
+
+impl Repointed {
+    /// The block, the place its page left and the place it reads it at from now on.
+    pub fn into_parts(self) -> (parts: (BlockId, Page, Location))
+        ensures
+            parts.0 == self.spec_block(),
+            parts.1 == self.spec_from(),
+            parts.2 == self.spec_to(),
+    {
+        (self.block, self.from, self.to)
+    }
+}
+
+impl Deallocate {
+    /// The places that are free again.
+    pub fn into_pages(self) -> (pages: Vec<Page>)
+        ensures
+            pages@ == self.spec_pages(),
+    {
+        self.pages
+    }
+}
+
+impl Shortage {
+    /// The demands of the blocks found no room.
+    pub fn into_unplaced(self) -> (unplaced: Vec<Demand>) {
+        self.unplaced
+    }
+}
+
+impl Refused {
+    /// The number of values refused.
+    pub fn counted(&self) -> (count: u64)
+        ensures
+            count == self.spec_count(),
+    {
+        self.count
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The ledger of one owner's arenas, and its abstraction
 // ---------------------------------------------------------------------------------------------
@@ -1488,7 +1321,18 @@ impl Output {
 /// the allocator is answering, the moves in flight, and the outputs not yet taken.
 #[derive(Debug)]
 pub struct Arenas {
+    /// The queue pair whose admission made the ledger: its name in the composing pool, which
+    /// every page set placed in its arenas records, whoever holds its lease since.
     owner: QueueId,
+    /// The queue pair that holds the lease of the arenas: its allocator is asked every question,
+    /// learns every free place and names every move, and only its steps place pages
+    /// ([`Input::Lease`]).
+    // NAME-PENDING: `lessee`; `leaseholder` (Gray and Cheriton, "Leases", SOSP 1989), `pager` (L4 external pagers, Liedtke 1995).
+    lessee: QueueId,
+    /// The blocks that were live when the lessee took the lease: another queue pair's tables may
+    /// name their pages, so the lessee's allocator moves none of them.
+    // NAME-PENDING: `unmovable`; `MIGRATE_UNMOVABLE` (Linux mm page mobility, mm/page_alloc.c).
+    unmovable: Vec<BlockId>,
     arenas: Vec<Arena>,
     /// Per group, the last batch its workers ended; a group not listed has ended none.
     completed: Vec<Stamp>,
@@ -1520,6 +1364,8 @@ pub ghost struct ArenaView {
 /// every output queued and not yet taken.
 pub ghost struct ArenasView {
     pub owner: QueueId,
+    pub lessee: QueueId,
+    pub unmovable: Seq<BlockId>,
     pub arenas: Seq<ArenaView>,
     pub completed: Seq<Stamp>,
     pub writers: Seq<Stamp>,
@@ -1576,11 +1422,11 @@ impl Arena {
     }
 
     /// Every held range, in order of offset.
-    pub fn held(&self) -> (held: &[Held])
+    pub fn held(&self) -> (held: Vec<Held>)
         ensures
-            held@ == self.view().held,
+            ordered(self.view().held) ==> held@ == self.view().held,
     {
-        self.held.as_slice()
+        self.held.to_vec()
     }
 }
 
@@ -1685,6 +1531,13 @@ pub open spec fn is_advance(input: Input) -> bool {
     }
 }
 
+pub open spec fn is_lease(input: Input) -> bool {
+    match input {
+        Input::Lease { .. } => true,
+        _ => false,
+    }
+}
+
 /// I1 of every arena, and arenas of one owner under distinct numbers.
 pub open spec fn spec_arenas_wf(v: ArenasView) -> bool {
     &&& forall|a: int| 0 <= a < v.arenas.len() ==> {
@@ -1777,6 +1630,7 @@ pub open spec fn marked(f0: Flight, f1: Flight, block: BlockId, pages: Seq<Page>
     &&& f1.from == f0.from
     &&& f1.to == f0.to
     &&& f1.align == f0.align
+    &&& f1.owner == f0.owner
     &&& f0.released.is_none()
     &&& match f1.released {
         Some(rs) => rs@ == after,
@@ -1791,7 +1645,9 @@ pub open spec fn spec_flights(pre: ArenasView, post: ArenasView, input: Input) -
         Input::Migrated(_) => {
             &&& forall|i: int| 0 <= i < pre.flights.len() ==> post.flights.contains(#[trigger] pre.flights[i])
             &&& forall|k: int| 0 <= k < post.flights.len() ==> pre.flights.contains(#[trigger] post.flights[k]) || (
-            post.flights[k].id >= pre.next_id && post.flights[k].released.is_none())
+            post.flights[k].id >= pre.next_id && post.flights[k].released.is_none() && !pre.unmovable.contains(
+                post.flights[k].block,
+            ) && post.flights[k].owner == pre.lessee)
         },
         Input::Finished(f) => {
             &&& forall|k: int| 0 <= k < post.flights.len() ==> pre.flights.contains(#[trigger] post.flights[k])
@@ -1813,9 +1669,42 @@ pub open spec fn spec_flights(pre: ArenasView, post: ArenasView, input: Input) -
     }
 }
 
+/// A step keeps every unmovable block unmovable, and a step of a queue pair that does not hold
+/// the lease makes the blocks it asks pages for unmovable: its tables name them, and the
+/// lessee's workers repoint none of them at a move's end. Opaque: only a step's proof reveals it,
+/// so the proofs of the other inputs do not instantiate its quantifiers.
+#[verifier::opaque]
+pub open spec fn marked_unmovable(pre: ArenasView, post: ArenasView, stamp: Stamp, demands: Seq<Demand>) -> bool {
+    &&& forall|b: BlockId| pre.unmovable.contains(b) ==> #[trigger] post.unmovable.contains(b)
+    &&& stamp.0 != pre.lessee.0 ==> forall|i: int| 0 <= i < demands.len() ==> post.unmovable.contains(
+        #[trigger] demands[i].block,
+    )
+}
+
+/// The unmovable blocks `u` after a pin of `block` by queue pair `queue` under the lease of
+/// `lessee`: the block joins them unless the lessee pins it or it is one of them already.
+pub open spec fn pin_marked(u: Seq<BlockId>, lessee: QueueId, queue: QueueId, block: BlockId) -> Seq<BlockId> {
+    if queue != lessee && !u.contains(block) {
+        u.push(block)
+    } else {
+        u
+    }
+}
+
 /// What a step leaves as it was, or only lets grow.
 pub open spec fn spec_frame(pre: ArenasView, post: ArenasView, input: Input) -> bool {
     &&& post.owner == pre.owner
+    &&& match input {
+        Input::Lease { .. } => true,
+        Input::Step { stamp, demands } => post.lessee == pre.lessee && marked_unmovable(pre, post, stamp, demands@),
+        Input::Pin { queue, block } => post.lessee == pre.lessee && post.unmovable == pin_marked(
+            pre.unmovable,
+            pre.lessee,
+            queue,
+            block,
+        ),
+        _ => post.lessee == pre.lessee && post.unmovable == pre.unmovable,
+    }
     &&& post.arenas.len() == pre.arenas.len()
     &&& forall|a: int| 0 <= a < pre.arenas.len() ==> {
         &&& (#[trigger] post.arenas[a]).index == pre.arenas[a].index
@@ -1999,7 +1888,7 @@ pub open spec fn emitted_one(pre: ArenasView, post: ArenasView, input: Input, o:
         Output::Deallocate(d) => forall|j: int|
             0 <= j < d.spec_pages().len() ==> free_page(post, #[trigger] d.spec_pages()[j]) && (is_answered(input)
                 || !free_page(pre, d.spec_pages()[j])),
-        Output::Shortage(_) => post.next_id == u64::MAX || match input {
+        Output::Shortage(_) => post.next_id == u64::MAX || is_lease(input) || match input {
             Input::Answered(ans) => match pre.question {
                 Question::Allocate { id, second, .. } => id == ans.spec_id() && second,
                 _ => false,
@@ -2143,8 +2032,49 @@ pub open spec fn spec_resized(pre: ArenasView, post: ArenasView, input: Input) -
     }
 }
 
+/// Every block a live range of `v` belongs to is in `blocks`.
+pub open spec fn covers_live(v: ArenasView, blocks: Seq<BlockId>) -> bool {
+    forall|a: int, k: int|
+        #![trigger v.arenas[a].held[k]]
+        0 <= a < v.arenas.len() && 0 <= k < v.arenas[a].held.len() ==> match v.arenas[a].held[k].hold {
+            Hold::Live(b) => blocks.contains(b),
+            _ => true,
+        }
+}
+
+/// A lease to the queue pair that holds it changes nothing. A lease to another withdraws the
+/// question open and the demands waiting (only shortages are queued, naming them), so that an
+/// answer of the previous lessee's allocator names no question open; the next question states
+/// every place held; and every block live is unmovable from now on. No range, retirement or move
+/// changes.
+pub open spec fn spec_leased(pre: ArenasView, post: ArenasView, input: Input) -> bool {
+    match input {
+        Input::Lease { lessee } => if lessee == pre.lessee {
+            post == pre
+        } else {
+            &&& post == (ArenasView {
+                lessee,
+                unmovable: post.unmovable,
+                question: Question::Idle,
+                pending: Seq::empty(),
+                fresh: true,
+                outputs: post.outputs,
+                ..pre
+            })
+            &&& super::seq_extends(pre.outputs, post.outputs)
+            &&& forall|k: int| pre.outputs.len() <= k < post.outputs.len() ==> match #[trigger] post.outputs[k] {
+                Output::Shortage(_) => true,
+                _ => false,
+            }
+            &&& covers_live(pre, post.unmovable)
+        },
+        _ => true,
+    }
+}
+
 /// One step of the ledger for `input`, from `pre` to `post`.
 pub open spec fn spec_take(pre: ArenasView, post: ArenasView, input: Input) -> bool {
+    &&& spec_leased(pre, post, input)
     &&& spec_resized(pre, post, input)
     &&& spec_frame(pre, post, input)
     &&& spec_arenas_wf(post)
@@ -2273,33 +2203,6 @@ proof fn lemma_arena_unique(v: ArenasView, a: int, b: int, index: u32)
     }
 }
 
-/// The byte after the last range of an ordered sequence: no range reaches past it, and the last
-/// range ends at it unless the sequence is empty.
-fn reach(s: &Vec<Held>) -> (end: u64)
-    requires
-        ordered(s@),
-        forall|i: int| 0 <= i < s@.len() ==> held_end(#[trigger] s@[i]) <= u64::MAX as int,
-    ensures
-        within_end(s@, end),
-        s@.len() == 0 ==> end == 0,
-        s@.len() > 0 ==> end as int == held_end(s@[s@.len() - 1]),
-{
-    if s.len() == 0 {
-        return 0;
-    }
-    let last = s[s.len() - 1];
-    proof {
-        let n = s@.len() as int;
-        assert forall|i: int| 0 <= i < n implies held_end(#[trigger] s@[i]) <= held_end(s@[n - 1]) by {
-            if i < n - 1 {
-                lemma_ordered_before(s@, i, n - 1);
-            }
-        };
-        assert(held_end(last) <= u64::MAX as int);
-    }
-    last.offset + last.bytes
-}
-
 fn position(arenas: &Vec<Arena>, index: u32) -> (res: Option<usize>)
     ensures
         match res {
@@ -2327,6 +2230,53 @@ fn copy_stamps(s: &Vec<Stamp>) -> (t: Vec<Stamp>)
         t@ == s@,
 {
     let mut t: Vec<Stamp> = Vec::new();
+    let mut i: usize = 0;
+    while i < s.len()
+        invariant
+            0 <= i <= s@.len(),
+            t@ == s@.subrange(0, i as int),
+        decreases s@.len() - i,
+    {
+        t.push(s[i]);
+        proof {
+            assert(s@.subrange(0, i as int + 1) =~= s@.subrange(0, i as int).push(s@[i as int]));
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(s@.subrange(0, i as int) =~= s@);
+    }
+    t
+}
+
+/// Whether `b` is one of `blocks`.
+fn contains_block(blocks: &Vec<BlockId>, b: BlockId) -> (yes: bool)
+    ensures
+        yes == blocks@.contains(b),
+{
+    let mut i: usize = 0;
+    while i < blocks.len()
+        invariant
+            0 <= i <= blocks@.len(),
+            forall|j: int| 0 <= j < i ==> blocks@[j] != b,
+        decreases blocks@.len() - i,
+    {
+        if blocks[i] == b {
+            proof {
+                assert(blocks@[i as int] == b);
+            }
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn copy_blocks(s: &Vec<BlockId>) -> (t: Vec<BlockId>)
+    ensures
+        t@ == s@,
+{
+    let mut t: Vec<BlockId> = Vec::new();
     let mut i: usize = 0;
     while i < s.len()
         invariant
@@ -2595,6 +2545,8 @@ impl Arenas {
     pub closed spec fn view(&self) -> ArenasView {
         ArenasView {
             owner: self.owner,
+            lessee: self.lessee,
+            unmovable: self.unmovable@,
             arenas: Seq::new(self.arenas@.len(), |a: int| self.arenas@[a].view()),
             completed: self.completed@,
             writers: self.writers@,
@@ -2621,7 +2573,8 @@ impl Arenas {
     pub fn new(owner: QueueId, arenas: &Vec<(u32, Medium, u64)>) -> (res: Option<Arenas>)
         ensures
             match res {
-                Some(m) => m.wf() && m.view().owner == owner && m.view().arenas.len() == arenas@.len(),
+                Some(m) => m.wf() && m.view().owner == owner && m.view().lessee == owner && m.view().arenas.len()
+                    == arenas@.len(),
                 None => true,
             },
     {
@@ -2649,11 +2602,13 @@ impl Arenas {
             if position(&out, index).is_some() {
                 return None;
             }
-            out.push(Arena { index, medium, bytes, owner, held: Vec::new() });
+            out.push(Arena { index, medium, bytes, owner, held: Extents::new() });
             i = i + 1;
         }
         let m = Arenas {
             owner,
+            lessee: owner,
+            unmovable: Vec::new(),
             arenas: out,
             completed: Vec::new(),
             writers: Vec::new(),
@@ -2684,12 +2639,164 @@ impl Arenas {
         Some(m)
     }
 
-    /// The queue pair whose allocator answers for these arenas.
+    /// The ledger of `owner` with no arena: what a composing pool puts in a ledger's place while
+    /// it gives the ledger an input.
+    pub fn empty(owner: QueueId) -> (res: Arenas)
+        ensures
+            res.wf(),
+            res.view().owner == owner,
+    {
+        let m = Arenas {
+            owner,
+            lessee: owner,
+            unmovable: Vec::new(),
+            arenas: Vec::new(),
+            completed: Vec::new(),
+            writers: Vec::new(),
+            retirements: Vec::new(),
+            flights: Vec::new(),
+            question: Question::Idle,
+            pending: FifoQueue::new(),
+            fresh: true,
+            next_id: 0,
+            refusals: 0,
+            outputs: FifoQueue::new(),
+        };
+        proof {
+            assert(m.view().arenas =~= Seq::<ArenaView>::empty());
+        }
+        m
+    }
+
+    /// Whether one of the arenas is numbered `index`.
+    pub fn holds_arena(&self, index: u32) -> (yes: bool) {
+        position(&self.arenas, index).is_some()
+    }
+
+    /// Whether no arena holds a range and no move is in flight: every byte of the arenas is
+    /// free.
+    pub fn holds_nothing(&self) -> (yes: bool) {
+        if self.flights.len() > 0 {
+            return false;
+        }
+        let mut a: usize = 0;
+        while a < self.arenas.len()
+            invariant
+                0 <= a <= self.arenas@.len(),
+            decreases self.arenas@.len() - a,
+        {
+            if !self.arenas[a].held.is_empty() {
+                return false;
+            }
+            a = a + 1;
+        }
+        true
+    }
+
+    /// The bytes of the arena numbered `index`, if one is.
+    pub fn arena_bytes(&self, index: u32) -> (bytes: Option<u64>) {
+        match position(&self.arenas, index) {
+            Some(p) => Some(self.arenas[p].bytes),
+            None => None,
+        }
+    }
+
+    /// The byte after the last range the arena numbered `index` holds: it shrinks to no fewer
+    /// bytes. `None` when no arena is numbered `index`.
+    pub fn arena_reach(&self, index: u32) -> (end: Option<u64>)
+        requires
+            self.wf(),
+    {
+        match position(&self.arenas, index) {
+            Some(p) => {
+                proof {
+                    let v = self.view();
+                    let h = v.arenas[p as int].held;
+                    assert(self.arenas@[p as int].view() == v.arenas[p as int]);
+                    assert(arena_wf(h, v.arenas[p as int].bytes));
+                    assert forall|i: int| 0 <= i < h.len() implies held_end(#[trigger] h[i]) <= u64::MAX as int by {
+                        assert(within(h[i], v.arenas[p as int].bytes));
+                    };
+                }
+                Some(self.arenas[p].held.end())
+            },
+            None => None,
+        }
+    }
+
+    /// Whether the arenas hold `page` as a live page of block `block`.
+    pub fn live_at(&self, page: Page, block: BlockId) -> (yes: bool)
+        requires
+            self.wf(),
+    {
+        let p = match position(&self.arenas, page.arena) {
+            Some(p) => p,
+            None => return false,
+        };
+        proof {
+            assert(self.arenas@[p as int].view() == self.view().arenas[p as int]);
+            assert(arena_wf(self.view().arenas[p as int].held, self.view().arenas[p as int].bytes));
+        }
+        match self.arenas[p].held.find(page.offset) {
+            Some(h) => h.bytes == page.bytes && hold_is_live(h.hold, block),
+            None => false,
+        }
+    }
+
+    /// Takes every output queued, in the order the ledger produced them.
+    pub fn drain(&mut self) -> (outputs: Vec<Output>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+    {
+        let mut outputs: Vec<Output> = Vec::new();
+        while self.outputs.len() > 0
+            invariant
+                self.wf(),
+            decreases self.outputs.view().len(),
+        {
+            let ghost pre = self.view();
+            if let Some(output) = self.outputs.pop_front() {
+                outputs.push(output);
+            }
+            proof {
+                lemma_inv_kept(pre, self.view());
+            }
+        }
+        outputs
+    }
+
+    /// The queue pair whose admission made the ledger: its name in the composing pool.
     pub fn owner(&self) -> (owner: QueueId)
         ensures
             owner == self.view().owner,
     {
         self.owner
+    }
+
+    /// The queue pair that holds the lease: its allocator answers for these arenas.
+    pub fn lessee(&self) -> (lessee: QueueId)
+        ensures
+            lessee == self.view().lessee,
+    {
+        self.lessee
+    }
+
+    /// A word the ledger holds, if any: the first of its table of `completed` words. Reading it
+    /// again raises no word.
+    pub fn first_word(&self) -> (res: Option<Stamp>)
+        ensures
+            match res {
+                Some(w) => self.view().completed.len() > 0 && w == self.view().completed[0],
+                None => self.view().completed.len() == 0,
+            },
+    {
+        if self.completed.len() > 0 {
+            Some(self.completed[0])
+        } else {
+            None
+        }
     }
 
     /// The arenas, in the order they were stated.
@@ -2754,13 +2861,14 @@ impl Arenas {
         while a < self.arenas.len()
             decreases self.arenas@.len() - a,
         {
+            let held = self.arenas[a].held.to_vec();
             let mut k: usize = 0;
-            while k < self.arenas[a].held.len()
+            while k < held.len()
                 invariant
                     a < self.arenas@.len(),
-                decreases self.arenas@[a as int].held@.len() - k,
+                decreases held@.len() - k,
             {
-                pages.push(page_of_exec(self.arenas[a].index, self.arenas[a].held[k]));
+                pages.push(page_of_exec(self.arenas[a].index, held[k]));
                 k = k + 1;
             }
             a = a + 1;
@@ -2790,7 +2898,7 @@ impl Arenas {
         self.question = Question::Allocate { id, demands: copy_demands(&demands), second };
         self.next_id = id + 1;
         self.fresh = false;
-        self.outputs.push_back(Output::Allocate(Allocate { id, owner: self.owner, demands, held }));
+        self.outputs.push_back(Output::Allocate(Allocate { id, owner: self.lessee, demands, held }));
     }
 
 
@@ -2805,7 +2913,7 @@ impl Arenas {
             old(self).next_id == u64::MAX ==> exhausted(old(self).view(), final(self).view()),
     {
         let ghost pre = self.view();
-        self.outputs.push_back(Output::Shortage(Shortage { owner: self.owner, unplaced: demands }));
+        self.outputs.push_back(Output::Shortage(Shortage { owner: self.lessee, unplaced: demands }));
         self.question = Question::Idle;
         while !self.pending.is_empty()
             invariant
@@ -2820,7 +2928,7 @@ impl Arenas {
             decreases self.pending.view().len(),
         {
             if let Some(waiting) = self.pending.pop_front() {
-                self.outputs.push_back(Output::Shortage(Shortage { owner: self.owner, unplaced: waiting }));
+                self.outputs.push_back(Output::Shortage(Shortage { owner: self.lessee, unplaced: waiting }));
             }
         }
         proof {
@@ -3018,6 +3126,7 @@ proof fn lemma_released_mark(
         next.flights[j].from == cur.flights[j].from,
         next.flights[j].to == cur.flights[j].to,
         next.flights[j].align == cur.flights[j].align,
+        next.flights[j].owner == cur.flights[j].owner,
         match next.flights[j].released {
             Some(rs) => rs@ == after,
             None => false,
@@ -4878,6 +4987,7 @@ pub open spec fn move_out(pre: ArenasView, v: ArenasView, m: Move) -> bool {
     &&& exists|j: int|
         0 <= j < v.flights.len() && (#[trigger] v.flights[j]).id == m.spec_id() && v.flights[j].block == m.spec_block()
             && v.flights[j].from == m.spec_page() && v.flights[j].to == m.spec_to() && v.flights[j].released.is_none()
+            && v.flights[j].owner == m.spec_owner() && m.spec_owner() == pre.lessee
     &&& match m.spec_to() {
         Location::Page(q) => holds(v, q, Hold::Moving { move_id: m.spec_id() }),
         Location::Tier(_) => true,
@@ -4923,7 +5033,8 @@ pub open spec fn migrating(pre: ArenasView, cur: ArenasView) -> bool {
     &&& forall|j: int| 0 <= j < pre.flights.len() ==> #[trigger] cur.flights[j] == pre.flights[j]
     &&& forall|j: int|
         pre.flights.len() <= j < cur.flights.len() ==> (#[trigger] cur.flights[j]).id >= pre.next_id
-            && cur.flights[j].released.is_none()
+            && cur.flights[j].released.is_none() && !pre.unmovable.contains(cur.flights[j].block)
+            && cur.flights[j].owner == pre.lessee
     &&& super::seq_extends(pre.outputs, cur.outputs)
     &&& forall|k: int| pre.outputs.len() <= k < cur.outputs.len() ==> match #[trigger] cur.outputs[k] {
         Output::Move(m) => move_out(pre, cur, m),
@@ -4972,6 +5083,7 @@ pub open spec fn move_step(
     &&& fid == c0.next_id
     &&& fid < u64::MAX
     &&& holds(c0, page, Hold::Live(block))
+    &&& !c0.unmovable.contains(block)
     &&& !moving_from(c0, page)
     &&& align > 0
     &&& is_page(to) ==> {
@@ -4988,10 +5100,10 @@ pub open spec fn move_step(
         next_id: (fid + 1) as u64,
         ..c0
     })
-    &&& c1.flights.last() == (Flight { id: fid, block, from: page, to, align, released: None })
+    &&& c1.flights.last() == (Flight { id: fid, block, from: page, to, align, released: None, owner: c0.lessee })
     &&& match c1.outputs.last() {
         Output::Move(m) => m.spec_id() == fid && m.spec_block() == block && m.spec_page() == page && m.spec_to() == to
-            && m.spec_after() == c0.writers,
+            && m.spec_after() == c0.writers && m.spec_owner() == c0.lessee,
         _ => false,
     }
     &&& c1.arenas.len() == c0.arenas.len()
@@ -5404,6 +5516,8 @@ proof fn lemma_migrated_done(pre: ArenasView, c: ArenasView, s1: ArenasView, pos
         post.completed == s1.completed,
         post.writers == s1.writers,
         post.owner == s1.owner,
+        post.lessee == s1.lessee,
+        post.unmovable == s1.unmovable,
         s1.refusals <= post.refusals,
         s1.next_id <= post.next_id,
         super::seq_extends(s1.outputs, post.outputs),
@@ -5453,7 +5567,9 @@ proof fn lemma_migrated_done(pre: ArenasView, c: ArenasView, s1: ArenasView, pos
         assert(post.flights[i] == pre.flights[i]);
     };
     assert forall|k: int| 0 <= k < post.flights.len() implies pre.flights.contains(#[trigger] post.flights[k]) || (
-    post.flights[k].id >= pre.next_id && post.flights[k].released.is_none()) by {
+    post.flights[k].id >= pre.next_id && post.flights[k].released.is_none() && !pre.unmovable.contains(
+        post.flights[k].block,
+    ) && post.flights[k].owner == pre.lessee) by {
         if k < pre.flights.len() {
             assert(post.flights[k] == pre.flights[k]);
         }
@@ -5821,6 +5937,8 @@ proof fn lemma_answered_done(
         post.completed == o.completed,
         post.writers == o.writers,
         post.owner == o.owner,
+        post.lessee == o.lessee,
+        post.unmovable == o.unmovable,
         o.refusals <= post.refusals,
         o.next_id <= post.next_id,
         super::seq_extends(o.outputs, post.outputs),
@@ -6016,7 +6134,7 @@ impl Arenas {
         let id = self.next_id;
         self.question = Question::Migrate { id, unplaced: copy_demands(&unplaced), retry };
         self.next_id = id + 1;
-        self.outputs.push_back(Output::Migrate(Migrate { id, owner: self.owner, unplaced }));
+        self.outputs.push_back(Output::Migrate(Migrate { id, owner: self.lessee, unplaced }));
     }
 
     /// Closes the open question, and asks for the demands that waited first, if any.
@@ -6192,6 +6310,38 @@ impl Arenas {
     {
         let ghost pre = self.view();
         let ghost input = Input::Step { stamp, demands };
+        // A step of a queue pair that does not hold the lease (the previous lessee draining its
+        // requests, or a session that maps the arena) is placed by the lessee's allocator, but its
+        // own tables name its pages: the lessee moves none of them.
+        if stamp.0 != self.lessee.0 {
+            let mut d: usize = 0;
+            while d < demands.len()
+                invariant
+                    0 <= d <= demands@.len(),
+                    self.outputs.wf(),
+                    self.pending.wf(),
+                    self.view() == (ArenasView { unmovable: self.view().unmovable, ..pre }),
+                    forall|b: BlockId| pre.unmovable.contains(b) ==> #[trigger] self.view().unmovable.contains(b),
+                    forall|i: int| 0 <= i < d ==> self.view().unmovable.contains(#[trigger] demands@[i].block),
+                decreases demands@.len() - d,
+            {
+                let ghost before = self.unmovable@;
+                self.unmovable.push(demands[d].block);
+                proof {
+                    assert(self.unmovable@[before.len() as int] == demands@[d as int].block);
+                    assert forall|b: BlockId| before.contains(b) implies #[trigger] self.unmovable@.contains(b) by {
+                        let i = choose|i: int| 0 <= i < before.len() && before[i] == b;
+                        assert(self.unmovable@[i] == b);
+                    };
+                }
+                d = d + 1;
+            }
+        }
+        let ghost marked = self.view();
+        proof {
+            reveal(marked_unmovable);
+            assert(marked_unmovable(pre, marked, stamp, demands@));
+        }
         raise(&mut self.writers, stamp.0, stamp.1, stamp.2);
         let ghost mid = self.view();
         if demands.len() > 0 {
@@ -6274,13 +6424,19 @@ impl Arenas {
             let mut ok = false;
             let ghost cur = self.view();
             if let Some(a) = position(&self.arenas, p.arena) {
-                if let Some(k) = find(&self.arenas[a].held, p.offset) {
-                    let e = self.arenas[a].held[k];
+                proof {
+                    // Releasing changes holds alone: the ranges keep their places, and I1.
+                    assert(self.arenas@[a as int].view() == cur.arenas[a as int]);
+                    lemma_same_places(pre.arenas[a as int].held, cur.arenas[a as int].held, pre.arenas[a as int].bytes);
+                }
+                let found = self.arenas[a].held.find(p.offset);
+                let ghost k = extents::place(cur.arenas[a as int].held, p.offset);
+                if let Some(e) = found {
                     if e.bytes == p.bytes && hold_is_live(e.hold, block) {
                         proof {
-                            assert(cur.arenas[a as int].held[k as int] == e);
+                            assert(cur.arenas[a as int].held[k] == e);
                             // A live range is still the one the arena held before the step.
-                            assert(cur.arenas[a as int].held[k as int] == pre.arenas[a as int].held[k as int]);
+                            assert(cur.arenas[a as int].held[k] == pre.arenas[a as int].held[k]);
                             assert(p == page_of(pre.arenas[a as int].index, e));
                         }
                         match self.flight_from(p) {
@@ -6292,7 +6448,7 @@ impl Arenas {
                                         // The move's block is the block whose live page `p` is.
                                         assert(spec_flights_wf(pre));
                                         assert(holds(pre, fl.from, Hold::Live(fl.block)));
-                                        lemma_holds_at(pre, fl.from, Hold::Live(fl.block), a as int, k as int);
+                                        lemma_holds_at(pre, fl.from, Hold::Live(fl.block), a as int, k);
                                         assert(pages@[i as int] == p);
                                     }
                                     self.flights[j].released = Some(copy_stamps(&after));
@@ -6303,8 +6459,7 @@ impl Arenas {
                                 }
                             },
                             None => {
-                                let r = Held { offset: e.offset, bytes: e.bytes, align: e.align, hold: Hold::Retired { retirement: rid } };
-                                self.arenas[a].held.set(k, r);
+                                self.arenas[a].held.set_hold(p.offset, Ghost(k), Hold::Retired { retirement: rid });
                                 ok = true;
                                 proof {
                                     assert(pages@[i as int] == p);
@@ -6316,7 +6471,7 @@ impl Arenas {
                                         assert(moving_from(cur, p));
                                     }
                                     assert(!moving_from(pre, p));
-                                    lemma_released_set(pre, cur, self.view(), block, pages@, after@, rid, a as int, k as int);
+                                    lemma_released_set(pre, cur, self.view(), block, pages@, after@, rid, a as int, k);
                                 }
                             },
                         }
@@ -6433,12 +6588,11 @@ impl Arenas {
                 assert(arena_wf(pre.arenas[a as int].held, pre.arenas[a as int].bytes));
             }
             let index = self.arenas[a].index;
-            let t = compact(&self.arenas[a].held, due, index, &mut freed);
-            let ghost kept = t@;
+            self.arenas[a].held.compact(due, index, &mut freed);
+            let ghost kept = self.arenas@[a as int].held@;
             proof {
                 lemma_bounded_cover(kept, pre.arenas[a as int].held, pre.arenas[a as int].held, pre.arenas[a as int].bytes);
             }
-            self.arenas[a].held = t;
             proof {
                 let next = self.view();
                 assert(next.arenas[a as int].held == kept);
@@ -6562,7 +6716,7 @@ impl Arenas {
 
     /// A group's workers ended its batches up to `completed`. Every retirement whose readers are
     /// now all reached returns its ranges, which the allocator learns; a shortage episode that
-    /// waits for nothing more asks again; and when a step of the owner's session ended and no
+    /// waits for nothing more asks again; and when a step of the lessee's session ended and no
     /// question is open, the allocator is asked for the moves it wants (`migrate(&[])`).
     fn advance(&mut self, client: ClientId, group: GroupId, completed: u64)
         requires
@@ -6613,7 +6767,7 @@ impl Arenas {
             let ghost sr = self.view();
             let ghost pages = freed@;
             if freed.len() > 0 {
-                self.outputs.push_back(Output::Deallocate(Deallocate { owner: self.owner, pages: freed }));
+                self.outputs.push_back(Output::Deallocate(Deallocate { owner: self.lessee, pages: freed }));
             }
             proof {
                 lemma_advance_freed(pre, s0, sc, sr, self.view(), due@, pages, client, group, completed);
@@ -6644,7 +6798,9 @@ impl Arenas {
             Question::Idle => true,
             _ => false,
         };
-        if grew && client == self.owner.0 && idle && self.next_id < u64::MAX {
+        // A word of 0 the table did not hold is read, not a batch's end: no step of the lessee's
+        // session ended for it.
+        if grew && completed > 0 && client == self.lessee.0 && idle && self.next_id < u64::MAX {
             self.ask_migrate(Vec::new(), Vec::new());
         }
         proof {
@@ -6685,16 +6841,16 @@ impl Arenas {
     }
 
     /// The position of the range the arenas hold at the page `p` as `hold`.
-    fn locate(&self, p: Page, Ghost(hold): Ghost<Hold>) -> (res: (usize, usize))
+    fn locate(&self, p: Page, Ghost(hold): Ghost<Hold>) -> (a: usize)
         requires
             spec_arenas_wf(self.view()),
             holds(self.view(), p, hold),
         ensures
-            at_arena(self.view(), res.0 as int, p.arena),
-            res.1 < self.view().arenas[res.0 as int].held.len(),
-            self.view().arenas[res.0 as int].held[res.1 as int].offset == p.offset,
-            self.view().arenas[res.0 as int].held[res.1 as int].bytes == p.bytes,
-            self.view().arenas[res.0 as int].held[res.1 as int].hold == hold,
+            at_arena(self.view(), a as int, p.arena),
+            0 <= extents::place(self.view().arenas[a as int].held, p.offset) < self.view().arenas[a as int].held.len(),
+            self.view().arenas[a as int].held[extents::place(self.view().arenas[a as int].held, p.offset)].offset == p.offset,
+            self.view().arenas[a as int].held[extents::place(self.view().arenas[a as int].held, p.offset)].bytes == p.bytes,
+            self.view().arenas[a as int].held[extents::place(self.view().arenas[a as int].held, p.offset)].hold == hold,
     {
         let ghost v = self.view();
         let ghost w = choose|a: int, k: int|
@@ -6708,7 +6864,7 @@ impl Arenas {
                     assert(self.arenas@[w.0].view() == v.arenas[w.0]);
                     assert(false);
                 }
-                return (0, 0);
+                return 0;
             },
         };
         proof {
@@ -6716,51 +6872,41 @@ impl Arenas {
             lemma_arena_unique(v, w.0, a as int, p.arena);
             assert(arena_wf(v.arenas[a as int].held, v.arenas[a as int].bytes));
         }
-        let k = match find(&self.arenas[a].held, p.offset) {
-            Some(k) => k,
-            None => {
-                proof {
-                    assert(v.arenas[w.0].held[w.1].offset == p.offset);
-                    assert(false);
-                }
-                return (0, 0);
-            },
-        };
         proof {
-            lemma_ordered_unique(v.arenas[a as int].held, k as int, w.1);
+            extents::lemma_place(v.arenas[a as int].held, w.1);
         }
-        (a, k)
+        a
     }
 
     /// The places of a move's source, and of its destination when in an arena (else the
     /// source's again), which the invariant holds for a move in flight.
-    fn end_places(&self, fl: &Flight) -> (res: (usize, usize, usize, usize))
+    fn end_places(&self, fl: &Flight) -> (res: (usize, usize))
         requires
             spec_arenas_wf(self.view()),
             holds(self.view(), fl.from, Hold::Live(fl.block)),
             is_page(fl.to) ==> holds(self.view(), page_in(fl.to), Hold::Moving { move_id: fl.id }),
         ensures
             at_arena(self.view(), res.0 as int, fl.from.arena),
-            res.1 < self.view().arenas[res.0 as int].held.len(),
-            self.view().arenas[res.0 as int].held[res.1 as int].offset == fl.from.offset,
-            self.view().arenas[res.0 as int].held[res.1 as int].bytes == fl.from.bytes,
-            self.view().arenas[res.0 as int].held[res.1 as int].hold == Hold::Live(fl.block),
+            0 <= extents::place(self.view().arenas[res.0 as int].held, fl.from.offset) < self.view().arenas[res.0 as int].held.len(),
+            self.view().arenas[res.0 as int].held[extents::place(self.view().arenas[res.0 as int].held, fl.from.offset)].offset == fl.from.offset,
+            self.view().arenas[res.0 as int].held[extents::place(self.view().arenas[res.0 as int].held, fl.from.offset)].bytes == fl.from.bytes,
+            self.view().arenas[res.0 as int].held[extents::place(self.view().arenas[res.0 as int].held, fl.from.offset)].hold == Hold::Live(fl.block),
             is_page(fl.to) ==> {
-                &&& at_arena(self.view(), res.2 as int, page_in(fl.to).arena)
-                &&& res.3 < self.view().arenas[res.2 as int].held.len()
-                &&& self.view().arenas[res.2 as int].held[res.3 as int].offset == page_in(fl.to).offset
-                &&& self.view().arenas[res.2 as int].held[res.3 as int].bytes == page_in(fl.to).bytes
-                &&& self.view().arenas[res.2 as int].held[res.3 as int].hold == Hold::Moving { move_id: fl.id }
+                &&& at_arena(self.view(), res.1 as int, page_in(fl.to).arena)
+                &&& 0 <= extents::place(self.view().arenas[res.1 as int].held, page_in(fl.to).offset) < self.view().arenas[res.1 as int].held.len()
+                &&& self.view().arenas[res.1 as int].held[extents::place(self.view().arenas[res.1 as int].held, page_in(fl.to).offset)].offset == page_in(fl.to).offset
+                &&& self.view().arenas[res.1 as int].held[extents::place(self.view().arenas[res.1 as int].held, page_in(fl.to).offset)].bytes == page_in(fl.to).bytes
+                &&& self.view().arenas[res.1 as int].held[extents::place(self.view().arenas[res.1 as int].held, page_in(fl.to).offset)].hold == Hold::Moving { move_id: fl.id }
             },
-            !is_page(fl.to) ==> res.2 == res.0 && res.3 == res.1,
+            !is_page(fl.to) ==> res.1 == res.0,
     {
-        let (sa, sk) = self.locate(fl.from, Ghost(Hold::Live(fl.block)));
+        let sa = self.locate(fl.from, Ghost(Hold::Live(fl.block)));
         match fl.to {
             Location::Page(q) => {
-                let (da, dk) = self.locate(q, Ghost(Hold::Moving { move_id: fl.id }));
-                (sa, sk, da, dk)
+                let da = self.locate(q, Ghost(Hold::Moving { move_id: fl.id }));
+                (sa, da)
             },
-            Location::Tier(_) => (sa, sk, sa, sk),
+            Location::Tier(_) => (sa, sa),
         }
     }
 
@@ -6809,14 +6955,19 @@ impl Arenas {
                 Location::Tier(_) => {},
             }
         }
-        let (sa, sk, da, dk) = self.end_places(&fl);
-        let ghost src = self.arenas@[sa as int].held@[sk as int];
-        let ghost dst = self.arenas@[da as int].held@[dk as int];
+        let (sa, da) = self.end_places(&fl);
+        let ghost sk = extents::place(v0.arenas[sa as int].held, fl.from.offset);
+        let ghost dk = match fl.to {
+            Location::Page(q) => extents::place(v0.arenas[da as int].held, q.offset),
+            Location::Tier(_) => sk,
+        };
+        let ghost src = self.arenas@[sa as int].held@[sk];
+        let ghost dst = self.arenas@[da as int].held@[dk];
         proof {
-            assert(pre.arenas[sa as int].held[sk as int] == src);
+            assert(pre.arenas[sa as int].held[sk] == src);
             assert(pre.arenas[sa as int].held.contains(src));
             if is_page(fl.to) {
-                assert(pre.arenas[da as int].held[dk as int] == dst);
+                assert(pre.arenas[da as int].held[dk] == dst);
                 assert(pre.arenas[da as int].held.contains(dst));
             }
         }
@@ -6826,7 +6977,10 @@ impl Arenas {
                 append_stamps(&mut readers, rs);
             }
             self.retirements.push(Retirement { id: fl.id, readers });
-            set_hold(&mut self.arenas[sa].held, sk, Hold::Retired { retirement: fl.id });
+            proof {
+                assert(arena_wf(v0.arenas[sa as int].held, v0.arenas[sa as int].bytes));
+            }
+            self.arenas[sa].held.set_hold(fl.from.offset, Ghost(sk), Hold::Retired { retirement: fl.id });
         }
         let ghost v1 = self.view();
         let mut pages: Vec<Page> = Vec::new();
@@ -6834,16 +6988,16 @@ impl Arenas {
             Location::Page(q) => {
                 proof {
                     // The destination is not the source: their holds differ.
-                    assert(v1.arenas[da as int].held[dk as int] == dst);
+                    assert(v1.arenas[da as int].held[dk] == dst);
                     assert(v1.arenas[da as int].held.contains(dst));
                 }
                 if !fin.ok {
-                    remove_at(&mut self.arenas[da].held, dk);
+                    self.arenas[da].held.remove(q.offset, Ghost(dk));
                     pages.push(q);
                 } else if fl.released.is_none() {
-                    set_hold(&mut self.arenas[da].held, dk, Hold::Live(fl.block));
+                    self.arenas[da].held.set_hold(q.offset, Ghost(dk), Hold::Live(fl.block));
                 } else {
-                    set_hold(&mut self.arenas[da].held, dk, Hold::Retired { retirement: fl.id });
+                    self.arenas[da].held.set_hold(q.offset, Ghost(dk), Hold::Retired { retirement: fl.id });
                 }
             },
             Location::Tier(_) => {},
@@ -6851,7 +7005,7 @@ impl Arenas {
         let ghost v2 = self.view();
         let ghost dealloc = pages@;
         if pages.len() > 0 {
-            self.outputs.push_back(Output::Deallocate(Deallocate { owner: self.owner, pages }));
+            self.outputs.push_back(Output::Deallocate(Deallocate { owner: self.lessee, pages }));
         }
         if fin.ok && fl.released.is_none() {
             self.outputs.push_back(Output::Repointed(Repointed { block: fl.block, from: fl.from, to: fl.to }));
@@ -6878,6 +7032,7 @@ impl Arenas {
             match res {
                 Some((block, align, qa)) => {
                     &&& holds(self.view(), page, Hold::Live(block))
+                    &&& !self.view().unmovable.contains(block)
                     &&& !moving_from(self.view(), page)
                     &&& align > 0
                     &&& is_page(to) ==> {
@@ -6908,11 +7063,12 @@ impl Arenas {
             assert(self.arenas@[a as int].view() == v.arenas[a as int]);
             assert(arena_wf(v.arenas[a as int].held, v.arenas[a as int].bytes));
         }
-        let k = match find(&self.arenas[a].held, page.offset) {
-            Some(k) => k,
+        let found = self.arenas[a].held.find(page.offset);
+        let ghost k = extents::place(v.arenas[a as int].held, page.offset);
+        let e = match found {
+            Some(e) => e,
             None => return None,
         };
-        let e = self.arenas[a].held[k];
         if e.bytes != page.bytes {
             return None;
         }
@@ -6923,8 +7079,13 @@ impl Arenas {
         if self.flight_from(page).is_some() {
             return None;
         }
+        // A block live when the lessee took the lease may be named by another queue pair's
+        // tables, which no move's end repoints.
+        if contains_block(&self.unmovable, block) {
+            return None;
+        }
         proof {
-            assert(v.arenas[a as int].held[k as int] == e);
+            assert(v.arenas[a as int].held[k] == e);
             assert(at_arena(v, a as int, page.arena));
             assert(holds(v, page, Hold::Live(block)));
             assert(within(e, v.arenas[a as int].bytes));
@@ -6944,7 +7105,7 @@ impl Arenas {
                 if q.bytes != page.bytes || q.bytes > bytes || q.offset > bytes - q.bytes || q.offset % e.align != 0 {
                     return None;
                 }
-                if !fits(&self.arenas[qa].held, q.offset, q.bytes) {
+                if !self.arenas[qa].held.fits(q.offset, q.bytes) {
                     return None;
                 }
                 Some((block, e.align, qa))
@@ -7019,17 +7180,19 @@ impl Arenas {
                     let fid = self.next_id;
                     match to {
                         Location::Page(q) => {
-                            insert(
-                                &mut self.arenas[qa].held,
+                            self.arenas[qa].held.insert(
                                 Held { offset: q.offset, bytes: q.bytes, align, hold: Hold::Moving { move_id: fid } },
                             );
                         },
                         Location::Tier(_) => {},
                     }
                     self.next_id = fid + 1;
-                    self.flights.push(Flight { id: fid, block, from: page, to, align, released: None });
+                    // The lessee's workers carry the move out: its token is held for them, and its
+                    // end comes back by its number whoever holds the lease by then.
+                    let owner = self.lessee;
+                    self.flights.push(Flight { id: fid, block, from: page, to, align, released: None, owner });
                     let after = copy_stamps(&self.writers);
-                    self.outputs.push_back(Output::Move(Move { id: fid, block, page, to, after }));
+                    self.outputs.push_back(Output::Move(Move { id: fid, owner, block, page, to, after }));
                     accepted.push(fid);
                     proof {
                         lemma_move_started(pre, c0, self.view(), page, to, block, align, qa as int, fid);
@@ -7112,7 +7275,7 @@ impl Arenas {
         if d.bytes == 0 || d.align == 0 || d.bytes > bytes || o > bytes - d.bytes || o % d.align != 0 {
             return None;
         }
-        if !fits(&self.arenas[p].held, o, d.bytes) || !fits(&temp[p], o, d.bytes) || !fits(&undone[p], o, d.bytes) {
+        if !self.arenas[p].held.fits(o, d.bytes) || !fits(&temp[p], o, d.bytes) || !fits(&undone[p], o, d.bytes) {
             return None;
         }
         if !run_apart(run, p, o, d.bytes) {
@@ -7423,15 +7586,24 @@ impl Arenas {
                 assert(cur.arenas[p as int] == pre.arenas[p as int]);
                 assert(arena_wf(pre.arenas[p as int].held, pre.arenas[p as int].bytes));
             }
-            let m = merge(&self.arenas[p].held, &temp[p]);
-            let ghost mv = m@;
+            let ghost h0 = self.arenas@[p as int].held@;
             proof {
+                assert(self.arenas@[p as int].view() == cur.arenas[p as int]);
+                assert(h0 == pre.arenas[p as int].held);
+            }
+            let ghost tp = temp@[p as int]@;
+            self.arenas[p].held.merge(&temp[p]);
+            let ghost mv = self.arenas@[p as int].held@;
+            proof {
+                assert(tp == temp@[p as int]@);
+                assert forall|x: Held| #[trigger] mv.contains(x) <==> (h0.contains(x) || temp@[p as int]@.contains(x)) by {};
                 lemma_bounded_cover(mv, pre.arenas[p as int].held, temp@[p as int]@, pre.arenas[p as int].bytes);
             }
-            self.arenas[p].held = m;
             proof {
                 let next = self.view();
                 assert(next.arenas[p as int].held == mv);
+                assert forall|x: Held| #[trigger] next.arenas[p as int].held.contains(x) <==> (pre.arenas[p as int].held.contains(x)
+                    || temp@[p as int]@.contains(x)) by {};
                 assert forall|b: int| 0 <= b < pre.arenas.len() && b != p implies #[trigger] next.arenas[b] == cur.arenas[b] by {};
             }
             p = p + 1;
@@ -7514,7 +7686,7 @@ impl Arenas {
         }
         let ghost dealloc = pages@;
         if pages.len() > 0 {
-            self.outputs.push_back(Output::Deallocate(Deallocate { owner: self.owner, pages }));
+            self.outputs.push_back(Output::Deallocate(Deallocate { owner: self.lessee, pages }));
         }
         if refused > 0 {
             self.refuse(refused);
@@ -7538,7 +7710,7 @@ impl Arenas {
         } else if !second {
             self.ask_migrate(unplaced, retry);
         } else {
-            self.outputs.push_back(Output::Shortage(Shortage { owner: self.owner, unplaced: retry }));
+            self.outputs.push_back(Output::Shortage(Shortage { owner: self.lessee, unplaced: retry }));
             let ghost o1 = self.view();
             self.finish_question();
             proof {
@@ -7577,7 +7749,7 @@ impl Arenas {
                     assert(within(h[i], pre.arenas[p as int].bytes));
                 };
             }
-            let end = reach(&self.arenas[p].held);
+            let end = self.arenas[p].held.end();
             if end <= bytes {
                 self.arenas[p].bytes = bytes;
             }
@@ -7644,6 +7816,212 @@ impl Arenas {
     }
 
     /// A new allocator instance answers from now on: the next question carries every held place.
+    /// Every block a live range of the arenas belongs to.
+    fn live_blocks(&self) -> (blocks: Vec<BlockId>)
+        requires
+            self.wf(),
+        ensures
+            covers_live(self.view(), blocks@),
+    {
+        let ghost v = self.view();
+        let mut blocks: Vec<BlockId> = Vec::new();
+        let mut a: usize = 0;
+        while a < self.arenas.len()
+            invariant
+                0 <= a <= self.arenas@.len(),
+                v == self.view(),
+                spec_arenas_wf(v),
+                v.arenas.len() == self.arenas@.len(),
+                forall|x: int, k: int|
+                    #![trigger v.arenas[x].held[k]]
+                    0 <= x < a && 0 <= k < v.arenas[x].held.len() ==> match v.arenas[x].held[k].hold {
+                        Hold::Live(b) => blocks@.contains(b),
+                        _ => true,
+                    },
+            decreases self.arenas@.len() - a,
+        {
+            proof {
+                assert(self.arenas@[a as int].view() == v.arenas[a as int]);
+                assert(arena_wf(v.arenas[a as int].held, v.arenas[a as int].bytes));
+            }
+            let held = self.arenas[a].held.to_vec();
+            let mut k: usize = 0;
+            while k < held.len()
+                invariant
+                    0 <= a < self.arenas@.len(),
+                    0 <= k <= held@.len(),
+                    v == self.view(),
+                    v.arenas.len() == self.arenas@.len(),
+                    v.arenas[a as int].held == held@,
+                    forall|x: int, j: int|
+                        #![trigger v.arenas[x].held[j]]
+                        0 <= x < a && 0 <= j < v.arenas[x].held.len() ==> match v.arenas[x].held[j].hold {
+                            Hold::Live(b) => blocks@.contains(b),
+                            _ => true,
+                        },
+                    forall|j: int|
+                        0 <= j < k ==> match (#[trigger] v.arenas[a as int].held[j]).hold {
+                            Hold::Live(b) => blocks@.contains(b),
+                            _ => true,
+                        },
+                decreases held@.len() - k,
+            {
+                let ghost before = blocks@;
+                if let Hold::Live(b) = held[k].hold {
+                    blocks.push(b);
+                    proof {
+                        assert(blocks@[before.len() as int] == b);
+                        assert forall|c: BlockId| before.contains(c) implies #[trigger] blocks@.contains(c) by {
+                            let i = choose|i: int| 0 <= i < before.len() && before[i] == c;
+                            assert(blocks@[i] == c);
+                        };
+                    }
+                }
+                k = k + 1;
+            }
+            a = a + 1;
+        }
+        blocks
+    }
+
+    /// `Lease`: the queue pair `lessee` holds the lease from now on. A lease to the lessee changes
+    /// nothing. Otherwise the open question and every demand waiting behind it end short (the
+    /// previous lessee's allocator may still answer, but its answer names no question open and is
+    /// refused), the next question states every place held to the new lessee's allocator, and
+    /// every block live now becomes unmovable: the previous lessee's tables name its pages, and
+    /// only the tables of the queue pair whose workers carry a move out are repointed at its end.
+    fn lease(&mut self, lessee: QueueId)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_take(old(self).view(), final(self).view(), Input::Lease { lessee }),
+    {
+        let ghost pre = self.view();
+        let ghost input = Input::Lease { lessee };
+        if lessee.0 == self.lessee.0 && lessee.1 == self.lessee.1 {
+            proof {
+                assert(lessee == pre.lessee);
+                lemma_held_unchanged(pre, self.view(), input);
+                lemma_records_same(pre, self.view(), input);
+            }
+            return;
+        }
+        let unmovable = self.live_blocks();
+        let mut question = Question::Idle;
+        core::mem::swap(&mut self.question, &mut question);
+        let withdrawn = match question {
+            Question::Allocate { demands, .. } => demands,
+            Question::Migrate { retry, .. } => retry,
+            Question::Waiting { retry, .. } => retry,
+            Question::Idle => Vec::new(),
+        };
+        if withdrawn.len() > 0 {
+            self.outputs.push_back(Output::Shortage(Shortage { owner: self.lessee, unplaced: withdrawn }));
+        }
+        let ghost s0 = self.view();
+        proof {
+            assert(s0 == (ArenasView { question: Question::Idle, outputs: s0.outputs, ..pre }));
+            assert forall|k: int| pre.outputs.len() <= k < s0.outputs.len() implies match #[trigger] s0.outputs[k] {
+                Output::Shortage(_) => true,
+                _ => false,
+            } by {};
+        }
+        while !self.pending.is_empty()
+            invariant
+                self.outputs.wf(),
+                self.pending.wf(),
+                self.view() == (ArenasView {
+                    question: Question::Idle,
+                    pending: self.view().pending,
+                    outputs: self.view().outputs,
+                    ..pre
+                }),
+                super::seq_extends(pre.outputs, self.view().outputs),
+                forall|k: int| pre.outputs.len() <= k < self.view().outputs.len() ==> match #[trigger] self.view().outputs[k] {
+                    Output::Shortage(_) => true,
+                    _ => false,
+                },
+            decreases self.pending.view().len(),
+        {
+            if let Some(waiting) = self.pending.pop_front() {
+                self.outputs.push_back(Output::Shortage(Shortage { owner: self.lessee, unplaced: waiting }));
+            }
+        }
+        self.unmovable = unmovable;
+        self.lessee = lessee;
+        self.fresh = true;
+        proof {
+            let post = self.view();
+            assert(post.pending =~= Seq::<Vec<Demand>>::empty());
+            assert(post.arenas == pre.arenas);
+            lemma_held_unchanged(pre, post, input);
+            lemma_records_same(pre, post, input);
+            lemma_inv_kept(pre, post);
+            assert(covers_live(pre, post.unmovable));
+            assert(spec_leased(pre, post, input));
+            assert forall|k: int| pre.outputs.len() <= k < post.outputs.len() implies emitted_one(pre, post, input, #[trigger] post.outputs[k]) by {
+                match post.outputs[k] {
+                    Output::Shortage(_) => {},
+                    _ => {},
+                }
+            };
+        }
+    }
+
+    /// `Pin`: queue pair `queue`'s tables name the pages of `block` from now on. Unless `queue`
+    /// holds the lease, the block is unmovable from now on: the lessee's allocator moves none of
+    /// its pages, since only the lessee's workers repoint tables at a move's end. Nothing else
+    /// changes.
+    fn pin(&mut self, queue: QueueId, block: BlockId)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_take(old(self).view(), final(self).view(), Input::Pin { queue, block }),
+    {
+        let ghost pre = self.view();
+        let ghost input = Input::Pin { queue, block };
+        let lessee = queue.0 == self.lessee.0 && queue.1 == self.lessee.1;
+        if !lessee && !contains_block(&self.unmovable, block) {
+            self.unmovable.push(block);
+        }
+        proof {
+            let post = self.view();
+            assert(lessee <==> queue == pre.lessee);
+            assert(post.unmovable == pin_marked(pre.unmovable, pre.lessee, queue, block));
+            lemma_held_unchanged(pre, post, input);
+            lemma_records_same(pre, post, input);
+            lemma_inv_kept(pre, post);
+        }
+    }
+
+    /// Whether a page of `block` is in a move that the workers of a queue pair other than
+    /// `queue` carry out: their tables alone are repointed at its end, so `queue`'s tables may
+    /// not name the page meanwhile.
+    // NAME-PENDING: `foreign_move`; `PageIsolated` / `isolate_movable_page` (Linux mm/migrate.c: a page isolated for migration by another context).
+    pub fn foreign_move(&self, block: BlockId, queue: QueueId) -> (yes: bool)
+        ensures
+            yes == exists|j: int|
+                0 <= j < self.view().flights.len() && (#[trigger] self.view().flights[j]).block == block
+                    && self.view().flights[j].owner != queue,
+    {
+        let mut j: usize = 0;
+        while j < self.flights.len()
+            invariant
+                0 <= j <= self.flights@.len(),
+                forall|i: int| 0 <= i < j ==> !((#[trigger] self.flights@[i]).block == block && self.flights@[i].owner != queue),
+            decreases self.flights@.len() - j,
+        {
+            let owner = self.flights[j].owner;
+            if self.flights[j].block == block && (owner.0 != queue.0 || owner.1 != queue.1) {
+                return true;
+            }
+            j = j + 1;
+        }
+        false
+    }
+
     fn instance(&mut self)
         requires
             old(self).wf(),
@@ -7684,6 +8062,8 @@ impl Machine for Arenas {
             Input::Release { block, pages, after } => self.release(block, pages, after),
             Input::Advance { client, group, completed } => self.advance(client, group, completed),
             Input::Instance => self.instance(),
+            Input::Lease { lessee } => self.lease(lessee),
+            Input::Pin { queue, block } => self.pin(queue, block),
             Input::Resize { arena, bytes } => self.resize(arena, bytes),
         }
     }
@@ -7698,10 +8078,877 @@ impl Machine for Arenas {
     }
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// The ledger as an image states it
+// ---------------------------------------------------------------------------------------------
+
+/// One arena of a ledger as an image states it: its number, medium and bytes, and the ranges it
+/// holds, in order of offset.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+pub struct ImageArena {
+    pub index: u32,
+    pub medium: Medium,
+    pub bytes: u64,
+    pub held: Vec<Held>,
+}
+
+/// A ledger as an image states it ([`Arenas::stated`], [`Arenas::restore`]): every field but its
+/// outputs, which a composing pool takes as they leave, so that an image is made with none
+/// queued.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
+pub struct ImageLedger {
+    pub owner: QueueId,
+    pub lessee: QueueId,
+    pub unmovable: Vec<BlockId>,
+    pub arenas: Vec<ImageArena>,
+    pub completed: Vec<Stamp>,
+    pub writers: Vec<Stamp>,
+    pub retirements: Vec<Retirement>,
+    pub flights: Vec<Flight>,
+    pub question: Question,
+    pub pending: Vec<Vec<Demand>>,
+    pub fresh: bool,
+    pub next_id: u64,
+    pub refusals: u64,
+}
+
+/// A question as a ledger's state compares it: each list by its values.
+pub ghost enum QuestionState {
+    Idle,
+    Allocate { id: u64, demands: Seq<Demand>, second: bool },
+    Migrate { id: u64, unplaced: Seq<Demand>, retry: Seq<Demand> },
+    Waiting { retry: Seq<Demand>, flights: Seq<u64>, retirements: Seq<u64> },
+}
+
+/// What an image keeps of a ledger, each list by its values: every field of its abstraction but
+/// the outputs, and each arena without its owner, which is the ledger's.
+pub ghost struct LedgerState {
+    pub owner: QueueId,
+    pub lessee: QueueId,
+    pub unmovable: Seq<BlockId>,
+    pub arenas: Seq<(u32, Medium, u64, Seq<Held>)>,
+    pub completed: Seq<Stamp>,
+    pub writers: Seq<Stamp>,
+    pub retirements: Seq<(u64, Seq<Stamp>)>,
+    pub flights: Seq<(u64, BlockId, Page, Location, u64, Option<Seq<Stamp>>, QueueId)>,
+    pub question: QuestionState,
+    pub pending: Seq<Seq<Demand>>,
+    pub fresh: bool,
+    pub next_id: u64,
+    pub refusals: u64,
+}
+
+pub open spec fn question_state(q: Question) -> QuestionState {
+    match q {
+        Question::Idle => QuestionState::Idle,
+        Question::Allocate { id, demands, second } => QuestionState::Allocate { id, demands: demands@, second },
+        Question::Migrate { id, unplaced, retry } => QuestionState::Migrate { id, unplaced: unplaced@, retry: retry@ },
+        Question::Waiting { retry, flights, retirements } => QuestionState::Waiting {
+            retry: retry@,
+            flights: flights@,
+            retirements: retirements@,
+        },
+    }
+}
+
+pub open spec fn retirement_state(r: Retirement) -> (u64, Seq<Stamp>) {
+    (r.id, r.readers@)
+}
+
+pub open spec fn released_state(r: Option<Vec<Stamp>>) -> Option<Seq<Stamp>> {
+    match r {
+        Some(v) => Some(v@),
+        None => None,
+    }
+}
+
+pub open spec fn flight_state(f: Flight) -> (u64, BlockId, Page, Location, u64, Option<Seq<Stamp>>, QueueId) {
+    (f.id, f.block, f.from, f.to, f.align, released_state(f.released), f.owner)
+}
+
+pub open spec fn arena_state(a: ArenaView) -> (u32, Medium, u64, Seq<Held>) {
+    (a.index, a.medium, a.bytes, a.held)
+}
+
+pub open spec fn image_arena_state(a: ImageArena) -> (u32, Medium, u64, Seq<Held>) {
+    (a.index, a.medium, a.bytes, a.held@)
+}
+
+pub open spec fn demands_state(d: Vec<Demand>) -> Seq<Demand> {
+    d@
+}
+
+/// The state of a ledger's abstraction.
+pub open spec fn ledger_state(v: ArenasView) -> LedgerState {
+    LedgerState {
+        owner: v.owner,
+        lessee: v.lessee,
+        unmovable: v.unmovable,
+        arenas: v.arenas.map_values(|a: ArenaView| arena_state(a)),
+        completed: v.completed,
+        writers: v.writers,
+        retirements: v.retirements.map_values(|r: Retirement| retirement_state(r)),
+        flights: v.flights.map_values(|f: Flight| flight_state(f)),
+        question: question_state(v.question),
+        pending: v.pending.map_values(|d: Vec<Demand>| demands_state(d)),
+        fresh: v.fresh,
+        next_id: v.next_id,
+        refusals: v.refusals,
+    }
+}
+
+impl ImageLedger {
+    /// The ledger's state the image states.
+    pub open spec fn state(&self) -> LedgerState {
+        LedgerState {
+            owner: self.owner,
+            lessee: self.lessee,
+            unmovable: self.unmovable@,
+            arenas: self.arenas@.map_values(|a: ImageArena| image_arena_state(a)),
+            completed: self.completed@,
+            writers: self.writers@,
+            retirements: self.retirements@.map_values(|r: Retirement| retirement_state(r)),
+            flights: self.flights@.map_values(|f: Flight| flight_state(f)),
+            question: question_state(self.question),
+            pending: self.pending@.map_values(|d: Vec<Demand>| demands_state(d)),
+            fresh: self.fresh,
+            next_id: self.next_id,
+            refusals: self.refusals,
+        }
+    }
+}
+
+/// Whether the ranges `s` hold I1 in an arena of `bytes`: each is not empty, lies inside the
+/// arena at a multiple of its alignment, and starts at or after the end of the one before.
+fn held_wf(s: &Vec<Held>, bytes: u64) -> (ok: bool)
+    ensures
+        ok ==> arena_wf(s@, bytes),
+{
+    let mut end: u64 = 0;
+    let mut i: usize = 0;
+    while i < s.len()
+        invariant
+            0 <= i <= s@.len(),
+            end <= bytes,
+            forall|j: int| 0 <= j < i ==> {
+                &&& (#[trigger] s@[j]).bytes > 0
+                &&& within(s@[j], bytes)
+                &&& held_end(s@[j]) <= end as int
+            },
+            forall|j: int, k: int| #![trigger s@[j], s@[k]] 0 <= j < k < i ==> held_end(s@[j]) <= s@[k].offset as int,
+        decreases s@.len() - i,
+    {
+        let h = s[i];
+        if h.bytes == 0 || h.align == 0 || h.offset < end || h.bytes > bytes || h.offset > bytes - h.bytes
+            || h.offset % h.align != 0 {
+            return false;
+        }
+        end = h.offset + h.bytes;
+        i = i + 1;
+    }
+    true
+}
+
+fn copy_ids(s: &Vec<u64>) -> (t: Vec<u64>)
+    ensures
+        t@ == s@,
+{
+    let mut t: Vec<u64> = Vec::new();
+    let mut i: usize = 0;
+    while i < s.len()
+        invariant
+            0 <= i <= s@.len(),
+            t@ == s@.subrange(0, i as int),
+        decreases s@.len() - i,
+    {
+        t.push(s[i]);
+        proof {
+            assert(s@.subrange(0, i + 1) =~= s@.subrange(0, i as int).push(s@[i as int]));
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(s@.subrange(0, s@.len() as int) =~= s@);
+    }
+    t
+}
+
+fn copy_question(q: &Question) -> (r: Question)
+    ensures
+        question_state(r) == question_state(*q),
+{
+    match q {
+        Question::Idle => Question::Idle,
+        Question::Allocate { id, demands, second } => Question::Allocate {
+            id: *id,
+            demands: copy_demands(demands),
+            second: *second,
+        },
+        Question::Migrate { id, unplaced, retry } => Question::Migrate {
+            id: *id,
+            unplaced: copy_demands(unplaced),
+            retry: copy_demands(retry),
+        },
+        Question::Waiting { retry, flights, retirements } => Question::Waiting {
+            retry: copy_demands(retry),
+            flights: copy_ids(flights),
+            retirements: copy_ids(retirements),
+        },
+    }
+}
+
+fn copy_flight(f: &Flight) -> (g: Flight)
+    ensures
+        flight_state(g) == flight_state(*f),
+{
+    let released = match &f.released {
+        Some(readers) => Some(copy_stamps(readers)),
+        None => None,
+    };
+    Flight { id: f.id, block: f.block, from: f.from, to: f.to, align: f.align, released, owner: f.owner }
+}
+
+fn location_eq(l: Location, m: Location) -> (yes: bool)
+    ensures
+        yes == (l == m),
+{
+    match (l, m) {
+        (Location::Page(p), Location::Page(q)) => page_eq(p, q),
+        (Location::Tier(a), Location::Tier(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn hold_eq(h: Hold, k: Hold) -> (yes: bool)
+    ensures
+        yes == (h == k),
+{
+    match (h, k) {
+        (Hold::Live(a), Hold::Live(b)) => a == b,
+        (Hold::Retired { retirement: a }, Hold::Retired { retirement: b }) => a == b,
+        (Hold::Moving { move_id: a }, Hold::Moving { move_id: b }) => a == b,
+        _ => false,
+    }
+}
+
+/// What the range `k` of arena `a` waits for exists: a retirement for a retired range, a move in
+/// flight to it for a moving one ([`spec_holds_wf`]).
+pub open spec fn hold_known(v: ArenasView, a: int, k: int) -> bool {
+    match v.arenas[a].held[k].hold {
+        Hold::Retired { retirement } => exists|i: int|
+            0 <= i < v.retirements.len() && (#[trigger] v.retirements[i]).id == retirement,
+        Hold::Moving { move_id } => exists|j: int|
+            0 <= j < v.flights.len() && (#[trigger] v.flights[j]).id == move_id && v.flights[j].to
+                == Location::Page(page_of(v.arenas[a].index, v.arenas[a].held[k])),
+        Hold::Live(_) => true,
+    }
+}
+
+impl Arenas {
+    /// The ledger an image states, `None` unless it holds the ledger's invariant: every arena's
+    /// ranges apart, inside it and aligned, the arenas under distinct numbers, every number
+    /// issued once and below the next, every move's source live for its block and its destination
+    /// held for it, every retired range waiting for a retirement and every moving range the
+    /// destination of a move, and no demand waiting while no question is open. Its outputs are
+    /// none.
+    pub fn restore(image: &ImageLedger) -> (res: Option<Arenas>)
+        ensures
+            match res {
+                Some(m) => m.wf() && ledger_state(m.view()) == image.state(),
+                None => true,
+            },
+    {
+        let owner = image.owner;
+        let mut arenas: Vec<Arena> = Vec::new();
+        let mut a: usize = 0;
+        while a < image.arenas.len()
+            invariant
+                0 <= a <= image.arenas@.len(),
+                arenas@.len() == a,
+                forall|x: int| 0 <= x < a ==> {
+                    &&& (#[trigger] arenas@[x]).owner == owner
+                    &&& arena_wf(arenas@[x].held@, arenas@[x].bytes)
+                    &&& arena_state(arenas@[x].view()) == image_arena_state(image.arenas@[x])
+                },
+                forall|x: int, y: int|
+                    #![trigger arenas@[x], arenas@[y]]
+                    0 <= x < arenas@.len() && 0 <= y < arenas@.len() && x != y ==> arenas@[x].index != arenas@[y].index,
+            decreases image.arenas@.len() - a,
+        {
+            let stated = &image.arenas[a];
+            if !held_wf(&stated.held, stated.bytes) {
+                return None;
+            }
+            if position(&arenas, stated.index).is_some() {
+                return None;
+            }
+            arenas.push(Arena {
+                index: stated.index,
+                medium: stated.medium,
+                bytes: stated.bytes,
+                owner,
+                held: Extents::from_vec(&stated.held),
+            });
+            a = a + 1;
+        }
+
+        let mut retirements: Vec<Retirement> = Vec::new();
+        let mut r: usize = 0;
+        while r < image.retirements.len()
+            invariant
+                0 <= r <= image.retirements@.len(),
+                retirements@.len() == r,
+                forall|x: int| 0 <= x < r ==> retirement_state(#[trigger] retirements@[x]) == retirement_state(image.retirements@[x]),
+            decreases image.retirements@.len() - r,
+        {
+            let readers = copy_stamps(&image.retirements[r].readers);
+            retirements.push(Retirement { id: image.retirements[r].id, readers });
+            r = r + 1;
+        }
+
+        let mut flights: Vec<Flight> = Vec::new();
+        let mut f: usize = 0;
+        while f < image.flights.len()
+            invariant
+                0 <= f <= image.flights@.len(),
+                flights@.len() == f,
+                forall|x: int| 0 <= x < f ==> flight_state(#[trigger] flights@[x]) == flight_state(image.flights@[x]),
+            decreases image.flights@.len() - f,
+        {
+            flights.push(copy_flight(&image.flights[f]));
+            f = f + 1;
+        }
+
+        let mut pending: FifoQueue<Vec<Demand>> = FifoQueue::new();
+        let mut p: usize = 0;
+        while p < image.pending.len()
+            invariant
+                0 <= p <= image.pending@.len(),
+                pending.wf(),
+                pending.view().len() == p,
+                forall|x: int| 0 <= x < p ==> demands_state(#[trigger] pending.view()[x]) == demands_state(image.pending@[x]),
+            decreases image.pending@.len() - p,
+        {
+            let ghost before = pending.view();
+            pending.push_back(copy_demands(&image.pending[p]));
+            proof {
+                assert forall|x: int| 0 <= x < p + 1 implies demands_state(#[trigger] pending.view()[x]) == demands_state(image.pending@[x]) by {
+                    if x < p {
+                        assert(pending.view()[x] == before[x]);
+                    }
+                };
+            }
+            p = p + 1;
+        }
+
+        let question = copy_question(&image.question);
+        let idle = match question {
+            Question::Idle => true,
+            _ => false,
+        };
+        if idle && image.pending.len() > 0 {
+            return None;
+        }
+
+        let m = Arenas {
+            owner,
+            lessee: image.lessee,
+            unmovable: copy_blocks(&image.unmovable),
+            arenas,
+            completed: copy_stamps(&image.completed),
+            writers: copy_stamps(&image.writers),
+            retirements,
+            flights,
+            question,
+            pending,
+            fresh: image.fresh,
+            next_id: image.next_id,
+            refusals: image.refusals,
+            outputs: FifoQueue::new(),
+        };
+        proof {
+            let v = m.view();
+            assert forall|x: int| 0 <= x < v.arenas.len() implies {
+                &&& arena_wf((#[trigger] v.arenas[x]).held, v.arenas[x].bytes)
+                &&& v.arenas[x].owner == v.owner
+            } by {
+                assert(v.arenas[x] == m.arenas@[x].view());
+            };
+            assert forall|x: int, y: int|
+                #![trigger v.arenas[x], v.arenas[y]]
+                0 <= x < v.arenas.len() && 0 <= y < v.arenas.len() && x != y implies v.arenas[x].index != v.arenas[y].index by {
+                assert(v.arenas[x] == m.arenas@[x].view());
+                assert(v.arenas[y] == m.arenas@[y].view());
+            };
+        }
+        if !m.issued_once() || !m.flights_held() || !m.holds_known() {
+            return None;
+        }
+        proof {
+            let v = m.view();
+            let s = ledger_state(v);
+            let t = image.state();
+            assert(s.arenas =~= t.arenas) by {
+                assert forall|x: int| 0 <= x < s.arenas.len() implies s.arenas[x] == t.arenas[x] by {
+                    assert(v.arenas[x] == m.arenas@[x].view());
+                };
+            };
+            assert(s.retirements =~= t.retirements);
+            assert(s.flights =~= t.flights);
+            assert(s.pending =~= t.pending);
+            assert(s == t);
+        }
+        Some(m)
+    }
+
+    /// Whether every number the ledger issued is its own and below the next ([`spec_ids_wf`]).
+    fn issued_once(&self) -> (ok: bool)
+        ensures
+            ok ==> spec_ids_wf(self.view()),
+    {
+        let next = self.next_id;
+        let rs = &self.retirements;
+        let fs = &self.flights;
+        let mut i: usize = 0;
+        while i < rs.len()
+            invariant
+                0 <= i <= rs@.len(),
+                forall|x: int| 0 <= x < i ==> (#[trigger] rs@[x]).id < next,
+                forall|x: int, y: int| #![trigger rs@[x], rs@[y]] 0 <= x < y < i ==> rs@[x].id != rs@[y].id,
+            decreases rs@.len() - i,
+        {
+            if rs[i].id >= next {
+                return false;
+            }
+            let mut k: usize = 0;
+            while k < i
+                invariant
+                    0 <= k <= i < rs@.len(),
+                    forall|x: int| 0 <= x < k ==> (#[trigger] rs@[x]).id != rs@[i as int].id,
+                decreases i - k,
+            {
+                if rs[k].id == rs[i].id {
+                    return false;
+                }
+                k = k + 1;
+            }
+            i = i + 1;
+        }
+        let mut j: usize = 0;
+        while j < fs.len()
+            invariant
+                0 <= j <= fs@.len(),
+                forall|x: int| 0 <= x < j ==> (#[trigger] fs@[x]).id < next,
+                forall|x: int, y: int|
+                    #![trigger fs@[x], fs@[y]]
+                    0 <= x < y < j ==> fs@[x].id != fs@[y].id && fs@[x].from != fs@[y].from,
+                forall|x: int, y: int| #![trigger rs@[x], fs@[y]] 0 <= x < rs@.len() && 0 <= y < j ==> rs@[x].id != fs@[y].id,
+            decreases fs@.len() - j,
+        {
+            if fs[j].id >= next {
+                return false;
+            }
+            let mut k: usize = 0;
+            while k < j
+                invariant
+                    0 <= k <= j < fs@.len(),
+                    forall|x: int| 0 <= x < k ==> (#[trigger] fs@[x]).id != fs@[j as int].id && fs@[x].from != fs@[j as int].from,
+                decreases j - k,
+            {
+                if fs[k].id == fs[j].id || page_eq(fs[k].from, fs[j].from) {
+                    return false;
+                }
+                k = k + 1;
+            }
+            let mut q: usize = 0;
+            while q < rs.len()
+                invariant
+                    0 <= q <= rs@.len(),
+                    j < fs@.len(),
+                    forall|x: int| 0 <= x < q ==> (#[trigger] rs@[x]).id != fs@[j as int].id,
+                decreases rs@.len() - q,
+            {
+                if rs[q].id == fs[j].id {
+                    return false;
+                }
+                q = q + 1;
+            }
+            j = j + 1;
+        }
+        let below = match &self.question {
+            Question::Allocate { id, .. } => *id < next,
+            Question::Migrate { id, .. } => *id < next,
+            _ => true,
+        };
+        if !below {
+            return false;
+        }
+        proof {
+            let v = self.view();
+            assert forall|x: int, y: int|
+                #![trigger v.retirements[x], v.retirements[y]]
+                0 <= x < v.retirements.len() && 0 <= y < v.retirements.len() && x != y implies v.retirements[x].id
+                    != v.retirements[y].id by {
+                if x < y {
+                    assert(rs@[x].id != rs@[y].id);
+                } else {
+                    assert(rs@[y].id != rs@[x].id);
+                }
+            };
+            assert forall|x: int, y: int|
+                #![trigger v.flights[x], v.flights[y]]
+                0 <= x < v.flights.len() && 0 <= y < v.flights.len() && x != y implies v.flights[x].id != v.flights[y].id
+                    && v.flights[x].from != v.flights[y].from by {
+                if x < y {
+                    assert(fs@[x].id != fs@[y].id && fs@[x].from != fs@[y].from);
+                } else {
+                    assert(fs@[y].id != fs@[x].id && fs@[y].from != fs@[x].from);
+                }
+            };
+        }
+        true
+    }
+
+    /// Whether the arena numbered `p.arena` holds a range at the page's offset, of its bytes, as
+    /// `hold`.
+    fn holds_at(&self, p: Page, hold: Hold) -> (yes: bool)
+        requires
+            spec_arenas_wf(self.view()),
+        ensures
+            yes ==> holds(self.view(), p, hold),
+    {
+        let a = match position(&self.arenas, p.arena) {
+            Some(a) => a,
+            None => return false,
+        };
+        proof {
+            assert(self.view().arenas[a as int] == self.arenas@[a as int].view());
+            assert(arena_wf(self.view().arenas[a as int].held, self.view().arenas[a as int].bytes));
+        }
+        let found = self.arenas[a].held.find(p.offset);
+        match found {
+            Some(h) => {
+                if h.bytes == p.bytes && hold_eq(h.hold, hold) {
+                    proof {
+                        let v = self.view();
+                        assert(v.arenas[a as int].held[extents::place(v.arenas[a as int].held, p.offset)] == h);
+                        assert(at_arena(v, a as int, p.arena));
+                    }
+                    true
+                } else {
+                    false
+                }
+            },
+            None => false,
+        }
+    }
+
+    /// Whether every move's source is its block's live page and its destination in an arena is
+    /// held for it ([`spec_flights_wf`]).
+    fn flights_held(&self) -> (ok: bool)
+        requires
+            spec_arenas_wf(self.view()),
+        ensures
+            ok ==> spec_flights_wf(self.view()),
+    {
+        let mut j: usize = 0;
+        while j < self.flights.len()
+            invariant
+                spec_arenas_wf(self.view()),
+                0 <= j <= self.flights@.len(),
+                forall|x: int| 0 <= x < j ==> {
+                    &&& holds(self.view(), (#[trigger] self.view().flights[x]).from, Hold::Live(self.view().flights[x].block))
+                    &&& match self.view().flights[x].to {
+                        Location::Page(q) => holds(self.view(), q, Hold::Moving { move_id: self.view().flights[x].id }),
+                        Location::Tier(_) => true,
+                    }
+                },
+            decreases self.flights@.len() - j,
+        {
+            let flight = &self.flights[j];
+            if !self.holds_at(flight.from, Hold::Live(flight.block)) {
+                return false;
+            }
+            match flight.to {
+                Location::Page(q) => {
+                    if !self.holds_at(q, Hold::Moving { move_id: flight.id }) {
+                        return false;
+                    }
+                },
+                Location::Tier(_) => {},
+            }
+            j = j + 1;
+        }
+        true
+    }
+
+    /// Whether a retirement numbered `id` exists.
+    fn retirement_known(&self, id: u64) -> (yes: bool)
+        ensures
+            yes ==> exists|i: int| 0 <= i < self.view().retirements.len() && (#[trigger] self.view().retirements[i]).id == id,
+    {
+        let mut i: usize = 0;
+        while i < self.retirements.len()
+            invariant
+                0 <= i <= self.retirements@.len(),
+            decreases self.retirements@.len() - i,
+        {
+            if self.retirements[i].id == id {
+                proof {
+                    assert(self.view().retirements[i as int].id == id);
+                }
+                return true;
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    /// Whether a move numbered `id` is in flight to `to`.
+    fn flight_to(&self, id: u64, to: Location) -> (yes: bool)
+        ensures
+            yes ==> exists|j: int|
+                0 <= j < self.view().flights.len() && (#[trigger] self.view().flights[j]).id == id && self.view().flights[j].to == to,
+    {
+        let mut j: usize = 0;
+        while j < self.flights.len()
+            invariant
+                0 <= j <= self.flights@.len(),
+            decreases self.flights@.len() - j,
+        {
+            if self.flights[j].id == id && location_eq(self.flights[j].to, to) {
+                proof {
+                    assert(self.view().flights[j as int].id == id);
+                }
+                return true;
+            }
+            j = j + 1;
+        }
+        false
+    }
+
+    /// Whether every retired range waits for a retirement that exists and every moving range is
+    /// the destination of a move in flight ([`spec_holds_wf`]).
+    fn holds_known(&self) -> (ok: bool)
+        requires
+            spec_arenas_wf(self.view()),
+        ensures
+            ok ==> spec_holds_wf(self.view()),
+    {
+        let mut a: usize = 0;
+        while a < self.arenas.len()
+            invariant
+                0 <= a <= self.arenas@.len(),
+                spec_arenas_wf(self.view()),
+                forall|x: int, k: int|
+                    #![trigger self.view().arenas[x].held[k]]
+                    0 <= x < a && 0 <= k < self.view().arenas[x].held.len() ==> hold_known(self.view(), x, k),
+            decreases self.arenas@.len() - a,
+        {
+            let index = self.arenas[a].index;
+            proof {
+                assert(self.view().arenas[a as int] == self.arenas@[a as int].view());
+                assert(arena_wf(self.view().arenas[a as int].held, self.view().arenas[a as int].bytes));
+            }
+            let held = self.arenas[a].held.to_vec();
+            let mut k: usize = 0;
+            while k < held.len()
+                invariant
+                    0 <= a < self.arenas@.len(),
+                    held@ == self.arenas@[a as int].held@,
+                    index == self.arenas@[a as int].index,
+                    self.view().arenas[a as int] == self.arenas@[a as int].view(),
+                    0 <= k <= held@.len(),
+                    forall|x: int, y: int|
+                        #![trigger self.view().arenas[x].held[y]]
+                        0 <= x < a && 0 <= y < self.view().arenas[x].held.len() ==> hold_known(self.view(), x, y),
+                    forall|y: int| 0 <= y < k ==> #[trigger] hold_known(self.view(), a as int, y),
+                decreases held@.len() - k,
+            {
+                let h = held[k];
+                match h.hold {
+                    Hold::Retired { retirement } => {
+                        if !self.retirement_known(retirement) {
+                            return false;
+                        }
+                    },
+                    Hold::Moving { move_id } => {
+                        let to = Location::Page(Page { arena: index, offset: h.offset, bytes: h.bytes });
+                        if !self.flight_to(move_id, to) {
+                            return false;
+                        }
+                    },
+                    Hold::Live(_) => {},
+                }
+                proof {
+                    assert(self.view().arenas[a as int].held[k as int] == h);
+                }
+                k = k + 1;
+            }
+            a = a + 1;
+        }
+        proof {
+            let v = self.view();
+            assert forall|x: int, k: int|
+                #![trigger v.arenas[x].held[k]]
+                0 <= x < v.arenas.len() && 0 <= k < v.arenas[x].held.len() implies hold_known(v, x, k) by {};
+        }
+        true
+    }
+}
+
 } // verus!
+
+impl Arenas {
+    /// The ledger as an image states it ([`Arenas::restore`]); `None` while outputs wait to be
+    /// taken, which an image does not keep.
+    pub fn stated(&self) -> Option<ImageLedger> {
+        if !self.outputs.is_empty() {
+            return None;
+        }
+        Some(ImageLedger {
+            owner: self.owner,
+            lessee: self.lessee,
+            unmovable: self.unmovable.clone(),
+            arenas: self
+                .arenas
+                .iter()
+                .map(|arena| ImageArena {
+                    index: arena.index,
+                    medium: arena.medium,
+                    bytes: arena.bytes,
+                    held: arena.held.to_vec(),
+                })
+                .collect(),
+            completed: self.completed.clone(),
+            writers: self.writers.clone(),
+            retirements: self
+                .retirements
+                .iter()
+                .map(|retirement| Retirement {
+                    id: retirement.id,
+                    readers: retirement.readers.clone(),
+                })
+                .collect(),
+            flights: self
+                .flights
+                .iter()
+                .map(|flight| Flight {
+                    id: flight.id,
+                    block: flight.block,
+                    from: flight.from,
+                    to: flight.to,
+                    align: flight.align,
+                    released: flight.released.clone(),
+                    owner: flight.owner,
+                })
+                .collect(),
+            question: match &self.question {
+                Question::Idle => Question::Idle,
+                Question::Allocate {
+                    id,
+                    demands,
+                    second,
+                } => Question::Allocate {
+                    id: *id,
+                    demands: demands.clone(),
+                    second: *second,
+                },
+                Question::Migrate {
+                    id,
+                    unplaced,
+                    retry,
+                } => Question::Migrate {
+                    id: *id,
+                    unplaced: unplaced.clone(),
+                    retry: retry.clone(),
+                },
+                Question::Waiting {
+                    retry,
+                    flights,
+                    retirements,
+                } => Question::Waiting {
+                    retry: retry.clone(),
+                    flights: flights.clone(),
+                    retirements: retirements.clone(),
+                },
+            },
+            pending: self.pending.iter().cloned().collect(),
+            fresh: self.fresh,
+            next_id: self.next_id,
+            refusals: self.refusals,
+        })
+    }
+
+    /// The question the ledger has open and the moves it has in flight, as the outputs it gave
+    /// for them: what a backend that resumes the ledger from an image holds in place of the
+    /// tokens its predecessor held, whose queue-pair completions were written before the image
+    /// was made. The ledger takes one answer per question and one end per move and refuses
+    /// every other, so a token made again for the same question changes nothing a second time.
+    ///
+    /// A move's `after` is the stamps of the batches stated to write the owner's pages now,
+    /// which include those of when it was accepted: a copy started after them is started after
+    /// its writers.
+    pub fn outstanding(&self) -> Vec<Output> {
+        let mut outstanding = Vec::new();
+        match &self.question {
+            Question::Allocate { id, demands, .. } => {
+                outstanding.push(Output::Allocate(Allocate {
+                    id: *id,
+                    owner: self.lessee,
+                    demands: demands.clone(),
+                    held: None,
+                }))
+            }
+            Question::Migrate { id, unplaced, .. } => outstanding.push(Output::Migrate(Migrate {
+                id: *id,
+                owner: self.lessee,
+                unplaced: unplaced.clone(),
+            })),
+            Question::Idle | Question::Waiting { .. } => {}
+        }
+        // A move goes back to the workers of the lessee that named it, which may have passed the
+        // lease since: they carry it out and report its end.
+        outstanding.extend(self.flights.iter().map(|flight| {
+            Output::Move(Move {
+                id: flight.id,
+                owner: flight.owner,
+                block: flight.block,
+                page: flight.from,
+                to: flight.to,
+                after: self.writers.clone(),
+            })
+        }));
+        outstanding
+    }
+}
 
 // What an output states, and the responses made by consuming it. None of these constructs an
 // effect, or a response other than the one its output answers.
+
+impl Demand {
+    /// The demand as the queue pair's allocator is asked it (`storage::Demand`): without the
+    /// block, which is the ledger's.
+    pub fn stated(&self) -> crate::storage::Demand {
+        crate::storage::Demand {
+            owner: self.owner,
+            context: self.context,
+            position: self.position,
+            arena: self.arena,
+            bytes: self.bytes,
+            align: self.align,
+            optional: self.optional,
+            copy_of: self.copy_of,
+        }
+    }
+}
 
 impl Allocate {
     /// The question's number, which its answer carries.
@@ -7774,6 +9021,12 @@ impl Move {
     /// The move's number, which its end carries.
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// The queue pair whose workers carry the move out and report its end: the lessee whose
+    /// allocator named it, whoever holds the lease since.
+    pub fn owner(&self) -> QueueId {
+        self.owner
     }
 
     /// The block whose page moves.

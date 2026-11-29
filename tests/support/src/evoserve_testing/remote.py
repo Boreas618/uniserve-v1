@@ -2,8 +2,12 @@
 
 A two-host case runs a deployment across this host and another one, which
 ``--peer-host`` names as an ssh destination reachable without a password
-prompt. A deployment names its hosts by their host names (``uname -n``,
-the package's ``hosts``), and each host resolves the other's name. The other
+prompt. A deployment names its nodes by their addresses (the package's
+``hosts``): the case names each host by the address of the ssh connection
+between them, the other host by the address this host reached it at and this
+host by the address the other host saw it connect from, so each reaches the
+other at its entry and finds itself as the entry that is its own address,
+whatever the two hosts' host names, which can be equal. The other
 host runs the run's own ``evoserve`` executable, at the path it lies at on
 this host, as it mounts the repository at the same path: no program found on
 its login's search path stands in for the build under test. A command is an
@@ -40,13 +44,16 @@ FORWARDED = ("HF_HOME", "HF_HUB_CACHE", "HF_HUB_OFFLINE")
 @dataclasses.dataclass(frozen=True)
 class RemoteHost:
     """The other host of a two-host case: its ssh destination, as the run's
-    options state it; its host name, as it states it itself; the ``evoserve``
-    executable it runs; and the variables of this host's environment each
-    program there runs with (:data:`FORWARDED`).
+    options state it; its entry in a deployment's ``hosts``, the address this
+    host reaches it at, and this host's entry, the address it reaches this
+    host at; the ``evoserve`` executable it runs; and the variables of this
+    host's environment each program there runs with (:data:`FORWARDED`).
     """  # noqa: D205
 
     destination: str
     name: str
+    #: This host's entry in a deployment's ``hosts``.
+    here: str
     executable: str
     environment: tuple[tuple[str, str], ...] = ()
     #: The GPUs of the host a two-host case's daemon there runs on, which
@@ -60,16 +67,19 @@ class RemoteHost:
         executable: Path,
         devices: tuple[int, ...] | None = None,
     ) -> RemoteHost:
-        """The host at the ssh destination `destination`, its name read
-        there (``uname -n``), which runs `executable`, the run's own, on its
-        GPUs `devices`, with the variables of :data:`FORWARDED` this host's
-        environment states.
+        """The host at the ssh destination `destination`, which runs
+        `executable`, the run's own, on its GPUs `devices`, with the variables
+        of :data:`FORWARDED` this host's environment states. Both hosts'
+        entries are the addresses of the ssh connection to it, as its server
+        states them there (``SSH_CONNECTION``: this host's address and port,
+        then its own).
         """  # noqa: D205
         forwarded = tuple(
             (name, os.environ[name]) for name in FORWARDED if name in os.environ
         )
-        named = cls(destination, "", str(executable), forwarded, devices)
-        return dataclasses.replace(named, name=named.run("uname", "-n").strip())
+        named = cls(destination, "", "", str(executable), forwarded, devices)
+        here, _, there, _ = named.run("printenv", "SSH_CONNECTION").split()
+        return dataclasses.replace(named, name=there, here=here)
 
     def evoserve(self, *argv: str) -> list[str]:
         """The command line of the ``evoserve`` command `argv` there."""

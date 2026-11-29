@@ -48,6 +48,7 @@ SIGNATURES = {
         "positions": "*i32",
         "offsets": "*i32",
         "out": "*i32",
+        "q_offset": "i64",
         "requests": "i64",
         "tokens": "i64",
         "capacity": "i64",
@@ -59,6 +60,7 @@ SIGNATURES = {
         "positions": "*i32",
         "out": "*i32",
         "q_offset": "i64",
+        "out_offset": "i64",
         "capacity": "i64",
         "max_blocks": "i64",
     },
@@ -68,6 +70,7 @@ SIGNATURES = {
         "positions": "*i32",
         "out": "*i32",
         "q_offset": "i64",
+        "out_offset": "i64",
         "capacity": "i64",
         "max_blocks": "i64",
     },
@@ -92,12 +95,23 @@ def compile(request):
         "DSV41_CBLOCK": int(request.fields.get("CBLOCK", 8)),
         "DSV41_TOPK_BLOCKS": int(request.fields.get("TOPK_BLOCKS", 2048)),
     }
+    warps = WARPS[name]
     if name == "dsv41_select_topk_full_blkmax":
         definitions["EVOSERVE_KERNEL_BLKMAX"] = 1
         definitions["EVOSERVE_KERNEL_SELECT_TOPK_FULL_BLKMAX"] = 1
     elif name == "dsv41_select_candidate_blocks_blkmax":
         definitions["EVOSERVE_KERNEL_BLKMAX"] = 1
         definitions["EVOSERVE_KERNEL_SELECT_CANDIDATE_BLOCKS_BLKMAX"] = 1
+    elif name == "dsv41_select_topk_candidates":
+        if (
+            definitions["DSV41_TOPK"] <= 512
+            and definitions["DSV41_CBLOCK"] == 8
+            and definitions["DSV41_TOPK_BLOCKS"] * definitions["DSV41_CBLOCK"]
+            <= 16384
+        ):
+            definitions["EVOSERVE_KERNEL_BLKMAX"] = 1
+            definitions["EVOSERVE_KERNEL_SELECT_TOPK_CANDIDATES_REG512"] = 1
+            warps = 16
     shared = 77824 if name == "dsv41_select_topk_and_blocks" else 0
     unit = cuda.Unit(
         source=request.package / "radix_topk.cu",
@@ -108,6 +122,10 @@ def compile(request):
         request,
         unit,
         cuda.Kernel(
-            name=name, warps=WARPS[name], signature=signature, shared=shared
+            name=name,
+            warps=warps,
+            signature=signature,
+            shared=shared,
+            pdl=True,
         ),
     )

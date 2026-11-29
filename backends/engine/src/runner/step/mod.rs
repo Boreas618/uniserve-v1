@@ -12,16 +12,16 @@
 //! over the input tensors alone:
 //!
 //! ```text
-//! pooled page tables [slots + 1, width] ─ index_select(table rows) → Blocks::block_tables
+//! page tables [layers, slots + 1, w]    ─ index_select(table rows) → Blocks::tables
 //! slots' progress, staged rows          → prepare_inputs  → ids, parents, positions, cache
 //!                                                            slots, draws, following tokens
 //! contexts           [slots + 1, w]     ─ index_select(slot rows) → TokenBatch::token_history
 //! ids, batch, cache, state, record      → Model::forward  → tokens [logits], commit flags,
 //!                                                            proposal, hidden [tokens, hidden]
 //! hidden, targets (a scoring bucket)    → compute_logits, logprobs, in chunks
-//! tokens, flags, proposal               → commit          → the slots' progress, committed [rows]
-//! a stride above one: the commit's moves → compact_entries, copy_rows_batch → cache, states
-//! contexts, ids                         ─ index_select(next contexts) → scatter(slots) → contexts
+//! tokens, flags, proposal, ids          → commit          → the slots' progress and contexts,
+//!                                                            committed [rows]
+//! a stride above one: the commit's moves → compact_entries, copy_pages → cache, states
 //! ```
 //!
 //! A bucket's rows are packed (a prompt's chunks, staged by the host) or strided (each row
@@ -36,20 +36,22 @@
 //! outputs and their order are stated in [`output`].
 //!
 //! A model whose layers read token ids (`TextModel::token_history`) is lent the ids the
-//! forward embeds and the `w` ids before each row its history declares, which its slot keeps
-//! and the forward advances to the row's last `w` (`columns`, token ids).
+//! forward embeds and the `w` ids before each row its history declares, which its slot keeps on
+//! the device: the commit appends the ids of the positions the row commits and keeps the last
+//! `w`, so a strided row's history follows the drafts that stand without the host
+//! (`columns`, token ids).
 //!
-//! A model that declares an overwritten context is lent its fields as views of the cache's pool
-//! (`KvCacheMemory::state_views`) and each state row's blocks as input columns: the live block
-//! its request's table holds at `crate::batch::cache::LIVE`, read and written in place, the
-//! block of the checkpoint the row keeps, and in a bucket of a stride above one the block of the
-//! state after each token, the state after the last that stands copied into the live block by
-//! the commit (`columns`, state blocks).
+//! A model that declares an overwritten context is lent the arena's view, which its kernels
+//! address by the page columns `prepare_inputs` states from the state table: each row's live
+//! pages, read and written in place, the pages of the checkpoint the row keeps, and in a bucket
+//! of a stride above one the rank's token pages, which keep the state after each token; the
+//! commit copies the state after the last token that stands into the row's live pages
+//! (`copy_pages`).
 //!
-//! A runner lent a feature buffer ([`StepRunner::set_features`]) serves prefills with image
-//! rows: before the replay the encoder output each image block names is copied from the block
-//! the rank's tables hold into the buffer, and the forward of every prefill bucket takes the
-//! marked rows' embeddings from it and lends the batch its rotary coordinates (`features`).
+//! A runner given a content staging ([`StepRunner::set_content`]) serves prefills with image
+//! rows: before the replay each image block the batch carries is encoded into the staging at the
+//! block's token rows ([`content`]), and the forward of every prefill bucket takes the marked
+//! rows' embeddings from it and lends the batch its rotary coordinates.
 //!
 //! ## A step
 //!
@@ -58,9 +60,8 @@
 //! [`Runner::execute`] then serves the batch over that table:
 //!
 //! 1. the batch is checked and the smallest captured bucket that holds it is chosen;
-//! 2. the cache slot each token writes is computed from its cache position through the table,
-//!    and a call that would write an entry that is missing or read-only is refused
-//!    (`columns::slot_mapping`);
+//! 2. a staged call that would write an entry that is missing or read-only is refused through the
+//!    tables (`columns::refusals`); every token's cache slot in each layer is the device's;
 //! 3. the batch's columns are padded to the bucket ([`columns`]);
 //! 4. the slots the batch starts a request on are started, and its ban masks copied
 //!    ([`slots`]);
@@ -79,7 +80,7 @@
 //!
 //! ## Steps in flight
 //!
-//! A batch that overlaps (`StepRunner::overlaps`: no expert union, no feature buffer) is served
+//! A batch that overlaps (`StepRunner::overlaps`: no expert union, no content staging) is served
 //! in two turns of the worker. [`Runner::start`] issues steps 1 to 8 and returns; the runner's
 //! lander thread waits for the event behind the step's read, reads the step's outputs into the
 //! batch's output and wakes the worker, which meanwhile issues its next job, the next step
@@ -100,8 +101,8 @@
 //! ## Page work
 //!
 //! The key/value cache belongs to the rank, which two runners of a device may share. The runner
-//! takes its tensors at construction and never copies a page: the device block table's changes,
-//! the copies of blocks and the state copies are issued by the rank's cache through the hook
+//! takes its tensors at construction and never copies a page: the tables' changes, the moves
+//! and copies of pages and the state restores are issued by the rank's arena through the hook
 //! given to [`StepRunner::set_page_work`]. A runner with no hook serves the batches that
 //! carry no page work and refuses one that carries some. [`wiring`] builds the runner and the
 //! hook from the rank's cache.
@@ -121,7 +122,7 @@
 //!
 //! What a kernel generation's options fix of the runner is its shape: the buckets and the
 //! candidates a scored row reports (`GraphOptions`), with what follows from them (the config,
-//! the input layout, the samplers, the ban masks, the feature buffer) and the graphs captured
+//! the input layout, the samplers, the ban masks, the content staging) and the graphs captured
 //! for them. A
 //! generation of other options prepares the shape beside the serving one ([`Runner::reshape`]):
 //! its graphs are made over the runner's region or one of their own ([`Graphs::over`]) and
@@ -129,11 +130,28 @@
 //! ([`Runner::reshaped_capturer`]), while the serving shape serves. The switch exchanges the two
 //! whole at a batch boundary ([`Runner::switch_shape`]), the serving one kept until the commit
 //! ([`Runner::commit_shape`]) and served again after a rollback ([`Runner::rollback_shape`]).
-//! The request slots' state, the cache and the recurrent state's views of it, the page work and
-//! the expert union are the runner's whatever shape serves; a step lands
-//! with the candidates of the shape that launched it. A slot's future holds as many tokens as the
-//! widest stride of the shape it was made for; a shape of a wider stride is not prepared beside
-//! it.
+//! The request slots' state, the cache and the recurrent state's pages, the page work and the
+//! expert union are the runner's whatever shape serves; a step lands with the candidates of the
+//! shape that launched it.
+//!
+//! A model that keeps a recurrent state also steps through the arena's step pages: the token
+//! pages a strided step keeps the state after each of its tokens in, which the arena lays out at
+//! its open for the shape the epoch starts with.
+//! Each shape holds what its forwards address them through ([`State`]). A shape that steps
+//! through more of them (a generation that starts speculating, or speculates over more drafts)
+//! holds step pages of its own past the arena's (`KvCacheMemory::shape_pages`): mapped when the
+//! shape is prepared and counted in its room, and freed once the last forward of the shape is
+//! dropped, after its graphs, whether a commit replaces the shape or a rollback discards it. They
+//! live in this process alone: an epoch that starts with such a shape lays its step pages out for
+//! it at its open.
+//!
+//! A slot's future holds as many tokens as the
+//! widest stride of the shape it was made for. A shape of a wider stride (a generation that starts
+//! speculating, or speculates over more drafts) holds a future of its own, made beside the
+//! serving one while that serves ([`Slots::with_width`]); the switch hands each slot's next token
+//! to it on the stream, behind the steps launched before, and a rollback hands it back
+//! ([`Slots::carry`]), a proposal in the handed-over future being dropped, so the slot's next
+//! step verifies no drafts.
 
 mod columns;
 mod execute;
@@ -155,11 +173,11 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use crate::batch::{Batch, BatchOutput, Shape as BatchShape, TimingCounters};
+use evoserve::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE};
 use nn::TokenBatch;
 use platform::Stream;
 use service::span::{self, Stage};
 use tensor::{DType, Shape, Tensor};
-use evoserve::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE};
 
 use self::columns::{Column, Layout, Refusal};
 use self::content::ContentState;
@@ -169,14 +187,12 @@ use self::readback::{Pending, Readback};
 use self::slots::Slots;
 use crate::error::Waker;
 use crate::error::{Error, Result};
-use crate::memory::buffers::BufferMemory;
-use crate::memory::context::{self, state_layers};
-use crate::memory::pool::Blocks;
+use crate::memory::context;
+use crate::memory::pool::{Blocks, View};
 use crate::memory::tables::{BlockCopy, BlockTables, Change};
-use crate::runner::DeviceCopy;
 use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::graphs::Graphs;
-use crate::runner::model::{Sampling, Scores, StateViews};
+use crate::runner::model::{Sampling, Scores};
 use crate::runner::policy::{self, Decision, Policy};
 use crate::runner::{CopyWait, Forward, GraphOptions, Measure, Runner};
 use service::lock;
@@ -205,15 +221,6 @@ pub struct StepConfig {
     /// The most likely tokens a scored row reports beside its own: the deployment's
     /// `max_logprobs`, and zero to report none.
     pub candidates: u32,
-    /// The class of the cache's state group, in which a request's table names its state blocks,
-    /// and the most frames one state of a field spans (`crate::memory::pool::StateCells`):
-    /// `None` and zero for a model that keeps no recurrent state.
-    pub state_class: Option<u8>,
-    /// The frames of the field of the most frames (`state_class`); zero without one.
-    pub state_frames: u32,
-    /// The units of one block of the state group (`CacheLayout::state_units`); zero without
-    /// one.
-    pub state_units: u32,
 }
 
 /// Which part of a batch's page work the rank's cache issues, with what that part reads.
@@ -222,22 +229,21 @@ pub enum PageWork<'a> {
     /// ([`BlockTables::changes`]): the units the buffer pool allocated are reset and the
     /// pooled page tables' rows that changed are written, before the next forward reads them.
     Tables(&'a [Change]),
-    /// Queries whether applying these V1 transitions requires upgrading at least one `ReadOnly`
-    /// mapped segment back to `ReadWrite`, without mutating protections.
-    NeedsWritableProtection(&'a [(storage::runtime::Run, bool)], &'a Cell<bool>),
-    /// Per-run writability transitions `(run, writable)` for V1 read-only VMM enforcement on
-    /// published shared blocks, with `apply_readonly` controlling whether `ReadOnly` downgrades
-    /// run now or are deferred to [`PageWork::FlushReadOnly`].
-    Protect(&'a [(storage::runtime::Run, bool)], bool),
-    /// Flushes deferred `ReadWrite -> ReadOnly` VMM downgrades at a settled/idle boundary.
-    FlushReadOnly,
+    /// The moves of pages that start with the next batch ([`BlockTables::start_moves`]): each
+    /// page copied to its new place on the runner's stream, ahead of the table write that
+    /// repoints it. The hook sets the wait that ends once the device ran the copies, the moves'
+    /// completion, or leaves `None` when it issued none on a device.
+    Moves(
+        &'a [(storage::runtime::Page, storage::runtime::Page)],
+        &'a mut Option<CopyWait>,
+    ),
     /// The copies of blocks that start with the next batch ([`BlockTables::start_copy`]): each
-    /// from its first run to its second, returning this batch's [`CopyWait`] handles.
+    /// from its first page to its second, returning this batch's [`CopyWait`] handles.
     Copies(&'a [BlockCopy], &'a mut Vec<Arc<CopyWait>>),
-    /// What the forward of the batch reads: its state copies are resolved through the tables,
-    /// each a checkpoint's block and the live block of the request that continues from it, and
-    /// refused where an entry is missing or the live block is read-only; each checkpoint is
-    /// copied into the live block.
+    /// What the forward of the batch reads: its state restores are resolved through the tables,
+    /// each a checkpoint's pages and the live pages of the request that continues from it, and
+    /// refused where an entry is missing or the live pages are read-only; each checkpoint is
+    /// copied into the live pages.
     BeforeReplay(&'a Batch, &'a BlockTables),
     /// The batch ended, or failed, or the batch another runner served that the copies started
     /// with ([`Runner::wait_copies`]): the copies issued since the last end are waited for, so
@@ -251,6 +257,36 @@ pub enum PageWork<'a> {
 /// The seam through which the rank's cache issues a batch's page work on the runner's stream
 /// ([`StepRunner::set_page_work`]).
 pub(crate) type PageWorkHook = Box<dyn FnMut(PageWork<'_>) -> Result<()> + Send>;
+
+/// What the arena lends a runner of a model that keeps a recurrent state
+/// (`crate::memory::pool::KvCacheMemory`): the view its overwritten contexts' kernels address
+/// pages in, the table `prepare_inputs` states each row's pages from, and the step's own pages.
+#[derive(Clone)]
+pub(crate) struct State {
+    /// The arena's view.
+    pub(crate) arena: View,
+    /// `[slots + 1, columns, fields]` U32: each slot's live page and checkpoints of each layer
+    /// field, as page indices at the field's alignment.
+    pub(crate) table: Tensor,
+    /// `[fields]` U32: each layer field's alignment.
+    pub(crate) aligns: Tensor,
+    /// `[fields]` I64: the bytes of one page of each layer field.
+    pub(crate) bytes: Tensor,
+    /// `[fields, tokens]` I64: the token pages of the largest strided step, the state after token
+    /// `t` of field `f` at `[f, t]`; `None` for a runner of no strided bucket.
+    pub(crate) tokens: Option<Tensor>,
+    /// The first byte and the end of the mapped step pages `tokens` lie in, bytes of the arena:
+    /// every token page lies whole inside them, which each step checks on the device
+    /// ([`Column::Bound`]).
+    pub(crate) steps: (u64, u64),
+    /// The device storage `bytes` and `tokens` lie in; `None` for a
+    /// runner that holds no device.
+    pub(crate) constants: Option<Arc<crate::memory::allocation::Storage>>,
+    /// The step pages `tokens` lie in when the shape holds its own, past the
+    /// arena's (`KvCacheMemory::shape_pages`); `None` for the arena's. Every clone holds them,
+    /// so they are freed once no forward of the shape is left.
+    pub(crate) pages: Option<crate::memory::pool::ShapePages>,
+}
 
 /// The runner of a causal language model (module documentation).
 pub struct StepRunner {
@@ -266,20 +302,19 @@ pub struct StepRunner {
     layout: Layout,
     /// The request slots' device state.
     slots: Slots,
-    /// The model's attention groups, as the cache lends them: each group's `block_tables` is
-    /// the group's pooled page table.
+    /// The model's appended contexts, as the arena lends them, in class order: each one's page
+    /// tables `[layers, slots + 1, width]` with their writable bits.
     cache: Vec<Blocks>,
-    /// The views of the recurrent state's fields over the cache's pool, when the model keeps
-    /// one: what every shape's forwards address the rows' blocks in.
-    state: Option<StateViews>,
-    /// The state group's pooled writable checkpoint table, `[slots + 1, width]` U32, read by
-    /// device `prepare_inputs` to resolve `checkpoint_blocks` without host lookups.
-    state_table: Option<Tensor>,
-    /// The writable bits of the first attention group's pooled page table, `[slots + 1, width]`
-    /// U32 (`KvCacheMemory::writable_table`), gathered beside the table rows a serving step's
-    /// `prepare_inputs` computes its device-placed cache slots from. `None` for a runner over no
-    /// cache, which serves no step.
-    writable: Option<Tensor>,
+    /// What the arena lends a model that keeps a recurrent state: what the serving shape's
+    /// forwards address the rows' pages in.
+    state: Option<State>,
+    /// The bytes of the arena's region it holds now, which every step is staged with
+    /// ([`Column::Bound`]): what its tables' entries may name.
+    extent: crate::memory::pool::Extent,
+    /// The rank's arena, which a shape that steps through more step pages than it laid out takes
+    /// its own from (`StepRunner::shape_state`); `None` for a runner built over an arena it does
+    /// not share ([`StepRunner::over`]).
+    arena: Option<Arc<Mutex<crate::memory::pool::KvCacheMemory>>>,
     /// What issues a batch's page work; `None` for a runner that serves no batch with any.
     page_work: Option<PageWorkHook>,
     /// The buckets the runner states: the config's, or their capacity classes and the join
@@ -349,6 +384,11 @@ struct Form {
     buckets: Buckets,
     policy: Arc<Mutex<Policy>>,
     content: Option<ContentState>,
+    /// What the shape's forwards address a recurrent state through, with the step pages the
+    /// shape holds of its own when it steps through more than the arena laid out
+    /// (`StepRunner::shape_state`). Declared after `graphs`, so a shape's graphs are released
+    /// before the pages they were captured over.
+    state: Option<State>,
 }
 
 /// A step the runner launched and has not landed: what its landing reads beside its batch.
@@ -379,8 +419,8 @@ struct Landed(Mutex<Option<Result<BatchOutput>>>);
 struct Landing {
     flight: Flight,
     batch: Arc<Batch>,
-    /// The event behind the copy of the step's outputs to the host.
-    event: Arc<platform::Event>,
+    /// The point behind the copy of the step's outputs to the host.
+    event: platform::Watch,
     /// Asynchronous copy waits issued with this batch alone, awaited here on the lander thread
     /// rather than on the device worker thread.
     copy_waits: Vec<Arc<CopyWait>>,
@@ -448,12 +488,12 @@ impl Lander {
         })
     }
 
-    /// Lands `landing` once every step passed over before it was landed; the landing back when
-    /// the thread has stopped.
-    fn watch(&self, landing: Landing) -> std::result::Result<(), Landing> {
+    /// Lands `landing` once every step passed over before it was landed; the landing back, boxed
+    /// as the rare case it is, when the thread has stopped.
+    fn watch(&self, landing: Landing) -> std::result::Result<(), Box<Landing>> {
         match &self.steps {
-            Some(steps) => steps.send(landing).map_err(|returned| returned.0),
-            None => Err(landing),
+            Some(steps) => steps.send(landing).map_err(|returned| Box::new(returned.0)),
+            None => Err(Box::new(landing)),
         }
     }
 }
@@ -535,43 +575,62 @@ impl StepRunner {
 }
 
 impl StepRunner {
+    /// The bounds every step of the runner is staged with ([`Column::Bound`]): the arena's held
+    /// extent now, then the first byte and the end of the mapped step pages its state's token
+    /// pages lie in (none for a runner of no recurrent state, whose steps keep no token page).
+    fn bounds(&self) -> [u64; columns::BOUNDS] {
+        let (first, end) = self.state.as_ref().map_or((0, 0), |state| state.steps);
+        [self.extent.bytes(), first, end]
+    }
+
     /// The inputs of a join (`forward`): the idle columns of a decode of one row, whose row
     /// holds no token, so its routed layers dispatch no route.
     fn join_inputs(&self, columns: &mut [u8]) -> Result<()> {
         let joined = Bucket::step("", crate::batch::StepMode::DECODE_GREEDY, 1, 1);
         let idle = columns::idle(&joined, self.config.page_size, self.config.max_kv_len);
         columns::fill(
-            &self.layout,
-            self.config.slots,
-            self.model.vocabulary(),
+            (
+                &self.layout,
+                self.config.slots,
+                self.model.vocabulary(),
+                self.bounds(),
+            ),
             &idle,
             &joined,
-            &[],
             columns,
         )?;
-        self.layout.put(columns, Column::LiveTokens, &[0_u32])?;
-        self.idle_state(&joined, columns)
+        self.layout.put(columns, Column::LiveTokens, &[0_u32])
     }
 
-    /// Writes the state columns of an idle step of `bucket` for a runner lent a recurrent state
-    /// ([`columns::idle_state`]).
-    fn idle_state(&self, bucket: &Bucket, columns: &mut [u8]) -> Result<()> {
-        match self.config.state_class {
-            Some(_) => columns::idle_state(&self.layout, bucket, columns),
-            None => Ok(()),
-        }
-    }
-
-    /// The bytes of the input tensors of a runner of `model` under `config`: the `inputs` its
-    /// [`Graphs`] are made with.
+    /// The bytes of the input tensors of a runner under `config`, whatever its model: the
+    /// `inputs` its [`Graphs`] are made with.
     ///
     /// # Errors
     ///
     /// [`Error::Invalid`] for a config with no bucket.
-    pub fn input_bytes(config: &StepConfig, model: &crate::package::PackageModel) -> Result<u64> {
-        Ok(stated(config, model)?.1.bytes())
+    pub fn input_bytes(config: &StepConfig, _model: &crate::package::PackageModel) -> Result<u64> {
+        Ok(stated(config)?.1.bytes())
     }
 
+    /// The step pages a runner of `config` needs of the arena (`crate::memory::pool::step`): the
+    /// token pages of its largest strided bucket, for a model that keeps a recurrent state
+    /// (`stateful`).
+    pub(crate) fn step_counts(
+        config: &StepConfig,
+        stateful: bool,
+    ) -> crate::memory::pool::StepCounts {
+        let strided = config
+            .buckets
+            .iter()
+            .filter(|bucket| bucket.stride() > 1)
+            .map(|bucket| bucket.tokens)
+            .max()
+            .unwrap_or(0);
+
+        crate::memory::pool::StepCounts {
+            tokens: if stateful { strided } else { 0 },
+        }
+    }
     /// The function names a runner of `model` over `buckets` serves (`Buckets::functions`).
     pub(crate) fn served_functions(
         buckets: &Buckets,
@@ -592,7 +651,7 @@ impl StepRunner {
         config: &StepConfig,
         model: &crate::package::PackageModel,
     ) -> Result<u64> {
-        let layout = stated(config, model)?.1;
+        let layout = stated(config)?.1;
 
         Ok(Slots::bytes(
             config.slots,
@@ -609,15 +668,13 @@ impl StepRunner {
     /// - `stream` is the stream `graphs` replay on, on which the runner issues the slot
     ///   state's writes; `None` for graphs that hold no device (`Graphs::meta`), whose runner
     ///   computes over meta tensors.
-    /// - `cache` is the model's attention groups, in the order its attention layers index
-    ///   them, as the rank's cache lends them: each group's planes and workspace, and in
-    ///   `block_tables` the group's **pooled** page table, `[slots + 1, width]` U32, row
-    ///   `slot` holding the pages of the request on that slot and the last row naming the
-    ///   padding unit alone. A forward gathers its rows' tables from it.
-    /// - `state` is the views of the recurrent state's fields over the cache's pool, in the layout
-    ///   of `crate::runner::model::StateViews`, for a model that keeps one: a view per field of
-    ///   every layer of the model's runs (`crate::memory::context::state_layers`,
-    ///   `KvCacheMemory::state_views`).
+    /// - `cache` is the model's appended contexts, in class order, as the rank's arena lends
+    ///   them: each one's page tables `[layers, slots + 1, width]` U32, row `slot - 1` holding
+    ///   the pages of the request on that slot and the last row naming no page, with their
+    ///   writable bits, its per-page state and the workspace. A forward gathers its rows'
+    ///   tables from them.
+    /// - `state` is what the arena lends a model that keeps a recurrent state ([`State`]).
+    /// - `extent` is the arena's held extent, which every step is staged with ([`Column::Bound`]).
     ///
     /// The caller keeps the memory of `cache` and `state` valid and at its addresses for as
     /// long as the runner exists, and writes it only on `stream`.
@@ -626,23 +683,19 @@ impl StepRunner {
     ///
     /// [`Error::Invalid`] for a bucket that is no causal forward, input tensors `graphs` do
     /// not hold, a stream without a device or the reverse, a cache that is not the model's
-    /// layers over `config`'s page size and slots, or views that are not the model's fields or a
-    /// config whose state class and frames are not stated exactly with them;
-    /// [`Error::Unsupported`] for a bucket of a stride above one of a model that reads token ids
-    /// (`columns`, token ids); the refusals of the slot state's allocation and of the sampler.
-    pub fn new(
+    /// layers over `config`'s page size and slots, or a state lent exactly when the model keeps
+    /// none; the refusals of the slot state's allocation and of the sampler.
+    pub(crate) fn new(
         model: Arc<crate::package::PackageModel>,
         config: StepConfig,
         graphs: Graphs,
         stream: Option<Stream>,
-        cache: Vec<Blocks>,
-        state: Option<StateViews>,
+        (cache, state, extent): (Vec<Blocks>, Option<State>, crate::memory::pool::Extent),
     ) -> Result<Self> {
         for bucket in config.buckets.iter() {
             bucket.causal_lm()?;
         }
-        let (buckets, layout) = stated(&config, &model)?;
-        strided_history(&model, &layout)?;
+        let (buckets, layout) = stated(&config)?;
 
         if graphs.enter().is_ok() != stream.is_some() {
             return Err(Error::Invalid(
@@ -653,10 +706,14 @@ impl StepRunner {
         }
         check_cache(&model, &config, &cache)?;
         check_state(&model, state.as_ref())?;
-        if state.is_some() != (config.state_class.is_some() && config.state_frames > 0) {
+        // The state's constants are device memory the runner holds exactly when it computes on a
+        // device: a captured forward reads them at fixed addresses.
+        if state
+            .as_ref()
+            .is_some_and(|state| state.constants.is_some() != stream.is_some())
+        {
             return Err(Error::Invalid(
-                "a runner lent a recurrent state states its class and frames, and one lent none \
-                 states neither"
+                "a runner's recurrent-state constants lie on a device exactly when it has a stream"
                     .into(),
             ));
         }
@@ -677,6 +734,8 @@ impl StepRunner {
             )));
         }
 
+        // Every launch of the graphs leases the arena's held extent until the device ran it.
+        graphs.lend_arena(extent.clone());
         let readback = stream
             .as_ref()
             .map(|stream| Arc::new(Mutex::new(Readback::new(stream.device()))));
@@ -693,8 +752,8 @@ impl StepRunner {
             slots,
             cache,
             state,
-            state_table: None,
-            writable: None,
+            extent,
+            arena: None,
             page_work: None,
             union: None,
             regions: None,
@@ -756,25 +815,19 @@ impl StepRunner {
         config: &StepConfig,
         model: &crate::package::PackageModel,
     ) -> Result<u64> {
-        ContentState::staging_bytes(model, stated(config, model)?.1.tokens())
+        ContentState::staging_bytes(model, stated(config)?.1.tokens())
     }
 
-    /// Lends the runner a content buffer state, [`StepRunner::content_bytes`] of device memory it
-    /// allocates on its stream's device, through which it serves content encoding and prefills
-    /// with content rows in `memory` at class `class`.
+    /// Gives the runner its content staging, [`StepRunner::content_bytes`] of device memory it
+    /// allocates on its stream's device, through which a prefill encodes its image blocks before
+    /// its forward and the forward reads their rows ([`ContentState`]).
     ///
     /// # Errors
     ///
     /// [`Error::Invalid`] for a model without a content-keyed context; the driver's refusal of the
     /// allocation.
-    pub(crate) fn set_content(&mut self, memory: Arc<BufferMemory>, class: u8) -> Result<()> {
-        let content = ContentState::new(
-            &self.model,
-            self.layout.tokens(),
-            self.stream.as_ref(),
-            memory,
-            class,
-        )?;
+    pub(crate) fn set_content(&mut self) -> Result<()> {
+        let content = ContentState::new(&self.model, self.layout.tokens(), self.stream.as_ref())?;
 
         let function = content.function().to_owned();
         if !self.config.functions.iter().any(|f| f == &function) {
@@ -784,20 +837,12 @@ impl StepRunner {
         Ok(())
     }
 
-    /// The copies that place `batch`'s content rows through `tables` (`content`); none for a
-    /// runner lent no content buffer.
-    fn content_copies(&self, batch: &Batch, tables: &BlockTables) -> Result<Vec<DeviceCopy>> {
-        match &self.content {
-            Some(content) => content.copies(batch, tables),
-            None => Ok(Vec::new()),
-        }
-    }
-
-    /// Issues `copies`, those of [`StepRunner::content_copies`], and marks `batch`'s content
-    /// rows, on the runner's stream ahead of the replay.
-    fn place_content(&mut self, batch: &Batch, copies: &[DeviceCopy]) -> Result<()> {
+    /// Encodes `batch`'s image blocks into the content staging and marks their rows, on the
+    /// runner's stream ahead of the batch's inputs and replay, after clearing the marks an earlier
+    /// batch set ([`ContentState::encode`]); nothing for a runner of no content staging.
+    fn place_content(&mut self, batch: &Batch) -> Result<()> {
         match self.content.as_mut() {
-            Some(content) => content.issue(batch, copies, self.stream.as_ref()),
+            Some(content) => content.encode(&self.model, &self.graphs, self.stream.as_ref(), batch),
             None => Ok(()),
         }
     }
@@ -863,7 +908,7 @@ impl StepRunner {
     /// The shape of `options` (module documentation, "Shapes") computing with `model`, over the
     /// graphs `graphs` makes for the bytes of its input tensors: its config with the phases its
     /// buckets serve, its buckets (their capacity classes for a member of an expert union), its
-    /// input layout, its ban masks, its samplers and the feature buffer, each of the serving
+    /// input layout, its ban masks, its samplers and the content staging, each of the serving
     /// shape's that the options leave as they are shared. On the `device`, what differs is
     /// allocated on the runner's stream; otherwise it is made of meta tensors, for a measurement.
     ///
@@ -873,9 +918,7 @@ impl StepRunner {
     /// # Errors
     ///
     /// [`Error::Invalid`] for a bucket that is no causal forward or of more tokens than a member
-    /// of an expert union sends; [`Error::Unsupported`] for buckets of a wider stride than the
-    /// slots' future holds, or of a stride above one of a model that reads token ids; what
-    /// `graphs` and the allocations refuse.
+    /// of an expert union sends; what `graphs` and the allocations refuse.
     fn shape(
         &self,
         options: &GraphOptions,
@@ -898,16 +941,7 @@ impl StepRunner {
                 config.functions.push(function.to_owned());
             }
         }
-        let (mut buckets, layout) = stated(&config, model)?;
-        strided_history(model, &layout)?;
-        if layout.width() > self.layout.width() {
-            return Err(Error::Unsupported(format!(
-                "a shape of {} tokens a row continued from the device beside slots whose future \
-                 holds {}",
-                layout.width(),
-                self.layout.width()
-            )));
-        }
+        let (mut buckets, layout) = stated(&config)?;
 
         // A member of an expert union captures every bucket at each capacity class, which bound
         // what the member sends a step.
@@ -929,9 +963,17 @@ impl StepRunner {
         }
 
         let stream = if device { self.stream.as_ref() } else { None };
-        let slots = match device {
+        let serving = match device {
             true => self.slots.with_rows(layout.logits() as u32)?,
             false => self.slots.shared().with_rows(layout.logits() as u32)?,
+        };
+        // A shape whose rows continue from more next input tokens than the slots' future holds
+        // (a generation that starts speculating, or speculates over more drafts) holds a future
+        // of its own, which the switch hands the slots' next tokens to (`Slots::carry`).
+        let width = layout.width() as u32;
+        let slots = match width > serving.width() {
+            true => serving.with_width(width)?,
+            false => serving,
         };
         if config.candidates > model.vocabulary() {
             return Err(Error::Invalid(format!(
@@ -955,6 +997,11 @@ impl StepRunner {
             )));
         }
 
+        // The recurrent state the shape steps through, its own step pages mapped on the device
+        // when it needs more than the arena laid out; last, so nothing after it can refuse the
+        // shape while it holds them.
+        let state = self.shape_state(&config, device)?;
+
         let policy = Policy::new((model.builtins(), model.module().as_ref()), buckets.iter())?;
         Ok(Form {
             model: Arc::clone(model),
@@ -965,11 +1012,15 @@ impl StepRunner {
             buckets,
             policy: Arc::new(Mutex::new(policy)),
             content,
+            state,
         })
     }
 
     /// The device bytes `shape` allocates beside its graphs' region: its ban masks when they
-    /// are not the serving shape's, and a content staging buffer larger than the serving one.
+    /// are not the serving shape's, its future tokens and their parents when its rows continue
+    /// from more next input tokens than the serving slots hold, a content staging buffer
+    /// larger than the serving one, and the constants of its recurrent state with the step pages
+    /// it holds of its own when it steps through more than the arena laid out.
     fn shape_bytes(&self, shape: &Form) -> Result<u64> {
         let vocabulary = self.model.vocabulary();
         let rows = shape.layout.logits() as u32;
@@ -978,6 +1029,12 @@ impl StepRunner {
         } else {
             Slots::ban_bytes(vocabulary, rows)
         };
+        let width = shape.layout.width() as u32;
+        let future = if width > self.slots.width() {
+            self.slots.future_bytes(width)
+        } else {
+            0
+        };
         let content = match &self.content {
             Some(_) if shape.layout.tokens() > self.layout.tokens() => {
                 ContentState::staging_bytes(&shape.model, shape.layout.tokens())?
@@ -985,7 +1042,9 @@ impl StepRunner {
             _ => 0,
         };
 
-        Ok(bans + content)
+        let state = shape.state.as_ref().map_or(0, State::bytes);
+
+        Ok(bans + future + content + state)
     }
 
     /// A forward instance of the runner computing with `shape` (`Runner::capturer`).
@@ -999,7 +1058,10 @@ impl StepRunner {
             buckets,
             policy,
             content,
+            state,
         } = shape;
+        // The instance's launches lease the arena as the runner's do.
+        graphs.lend_arena(self.extent.clone());
 
         Self {
             // A capturer partitions each function's forwards as its runner does.
@@ -1010,9 +1072,9 @@ impl StepRunner {
             layout,
             slots,
             cache: self.cache.clone(),
-            state: self.state.clone(),
-            state_table: self.state_table.clone(),
-            writable: self.writable.clone(),
+            state,
+            extent: self.extent.clone(),
+            arena: None,
             page_work: None,
             buckets,
             policy,
@@ -1044,6 +1106,7 @@ impl StepRunner {
         std::mem::swap(&mut self.buckets, &mut shape.buckets);
         std::mem::swap(&mut self.policy, &mut shape.policy);
         std::mem::swap(&mut self.content, &mut shape.content);
+        std::mem::swap(&mut self.state, &mut shape.state);
     }
 
     /// The head of input tensor `column`, as `shape`.
@@ -1129,7 +1192,7 @@ impl StepRunner {
 
         refuse_drawn_rows(shape, &columns.parameters, &columns.rows.logits_rows)?;
 
-        // Image rows are placed by the prefill of a runner lent a feature buffer, and work the
+        // Image rows are placed by the prefill of a runner given a content staging, and work the
         // runner states no bucket for is refused by its name, never served as text.
         let prefill = !shape.is_decode();
         if !columns.vision.is_empty() && (self.content.is_none() || !prefill) {
@@ -1228,16 +1291,10 @@ impl StepRunner {
             })
     }
 
-    /// The cache slot each token of `batch` writes through `tables`, and the calls refused for
-    /// a token whose entry may not be written (`columns::slot_mapping`). A call writes the
-    /// attention group it names: the model's attention groups come first among the cache
-    /// groups, in the order the runner is lent them.
-    fn slot_mapping(
-        &self,
-        batch: &Batch,
-        tables: &BlockTables,
-    ) -> Result<(Vec<u32>, Vec<Refusal>)> {
-        columns::slot_mapping(
+    /// The calls of `batch` refused for a staged token whose entry may not be written
+    /// (`columns::refusals`). A call writes the appended context its class names.
+    fn refusals(&self, batch: &Batch, tables: &BlockTables) -> Result<Vec<Refusal>> {
+        columns::refusals(
             &batch.columns.rows,
             tables,
             self.config.page_size,
@@ -1246,79 +1303,52 @@ impl StepRunner {
         .map_err(|error| Error::Invalid(format!("batch {}: {error}", batch.id.0)))
     }
 
-    /// Prepares the inputs of a step of `batch` in `bucket` over `tables`: its padded columns,
-    /// with `mapping` the cache slot each token writes (`columns::fill`), and the host values the
-    /// bucket's forward computes.
-    fn fill(
-        &mut self,
-        batch: &Batch,
-        bucket: &Bucket,
-        tables: &BlockTables,
-        mapping: &[u32],
-    ) -> Result<()> {
-        self.fill_inputs(batch, bucket, tables, mapping)?;
+    /// Prepares the inputs of a step of `batch` in `bucket`: its padded columns (`columns::fill`)
+    /// and the host values the bucket's forward computes.
+    fn fill(&mut self, batch: &Batch, bucket: &Bucket) -> Result<()> {
+        self.fill_inputs(batch, bucket)?;
         self.write_inputs(bucket)
     }
 
-    /// Pads `batch`'s columns to `bucket` in the runner's own bytes of the input block, with
-    /// `mapping` the cache slot each of its tokens writes, and returns the ban masks of the step's sampling rows
-    /// (`sampler::adjustments`), empty for a step that bans nothing. The columns of a bucket
-    /// are those of every capacity class of it. `block` is either the pinned `InputBuffer` slot
-    /// on the direct serving path or `self.inputs` for the union path.
+    /// Pads `batch`'s columns to `bucket` in `block` and returns the ban masks of the step's
+    /// sampling rows (`sampler::adjustments`), empty for a step that bans nothing. The columns of
+    /// a bucket are those of every capacity class of it. `block` is either the pinned
+    /// `InputBuffer` slot on the direct serving path or `self.inputs` for the union path.
     fn fill_inputs_into(
         &self,
         batch: &Batch,
         bucket: &Bucket,
-        tables: &BlockTables,
-        mapping: &[u32],
         block: &mut [u8],
     ) -> Result<Vec<u32>> {
-        let masks = columns::fill(
-            &self.layout,
-            self.config.slots,
-            self.model.vocabulary(),
+        columns::fill(
+            (
+                &self.layout,
+                self.config.slots,
+                self.model.vocabulary(),
+                self.bounds(),
+            ),
             &batch.columns,
             bucket,
-            mapping,
             block,
-        )?;
-
-        // A model that keeps a recurrent state reads each state row's blocks from its request's
-        // table of the state group.
-        if let Some(class) = self.config.state_class {
-            columns::fill_state(&self.layout, tables, class, &batch.columns, bucket, block)?;
-        }
-        Ok(masks)
+        )
     }
 
-    fn fill_inputs(
-        &mut self,
-        batch: &Batch,
-        bucket: &Bucket,
-        tables: &BlockTables,
-        mapping: &[u32],
-    ) -> Result<Vec<u32>> {
+    fn fill_inputs(&mut self, batch: &Batch, bucket: &Bucket) -> Result<Vec<u32>> {
         self.inputs.resize(self.layout.bytes() as usize, 0);
         let mut inputs = std::mem::take(&mut self.inputs);
-        let result = self.fill_inputs_into(batch, bucket, tables, mapping, &mut inputs);
+        let result = self.fill_inputs_into(batch, bucket, &mut inputs);
         self.inputs = inputs;
         result
     }
 
     /// Fills `batch`'s columns directly into the pinned `InputBuffer` slot prepared for `bucket`,
     /// eliminating the intermediate `self.inputs` memcpy on the hot serving path.
-    fn prepare_direct_inputs(
-        &self,
-        batch: &Batch,
-        bucket: &Bucket,
-        tables: &BlockTables,
-        mapping: &[u32],
-    ) -> Result<Vec<u32>> {
+    fn prepare_direct_inputs(&self, batch: &Batch, bucket: &Bucket) -> Result<Vec<u32>> {
         let active = self.layout.active_bytes(bucket);
         let mut masks = Vec::new();
         self.graphs
             .prepare_inputs_sized(self.writer(bucket), bucket, active, |block| {
-                masks = self.fill_inputs_into(batch, bucket, tables, mapping, block)?;
+                masks = self.fill_inputs_into(batch, bucket, block)?;
                 Ok(())
             })?;
         Ok(masks)
@@ -1383,6 +1413,7 @@ impl StepRunner {
             buckets: self.buckets.clone(),
             policy: Arc::new(Mutex::new(policy)),
             content: self.content.clone(),
+            state: self.state.clone(),
         };
 
         Ok(Box::new(self.instance(shape)))
@@ -1463,37 +1494,31 @@ impl StepRunner {
     }
 }
 
-/// Refuses a runner of `layout`'s buckets of a stride above one for a `model` whose layers read
-/// token ids: such a row commits as many of its tokens as stand, which the host does not know,
-/// so the ids its slot continues from are not the host's to name (`columns`, token ids).
-///
-/// # Errors
-///
-/// [`Error::Unsupported`] for such a runner.
-fn strided_history(model: &crate::package::PackageModel, layout: &Layout) -> Result<()> {
-    if layout.width() > 1 && model.token_history().is_some() {
-        return Err(Error::Unsupported(format!(
-            "steps of {} tokens a row continued from the device, of a model whose layers read \
-             the token ids before each token",
-            layout.width()
-        )));
-    }
-    Ok(())
+/// The state a step's overwritten contexts are lent ([`StepRunner::state_columns`]).
+pub(super) struct LentState {
+    /// The view the page columns address.
+    pub(super) arena: View,
+    /// `[fields, rows]` I64: each row's page of each layer field.
+    pub(super) pages: Tensor,
+    /// `[rows]` U32: the position each row keeps a checkpoint at, zero for none.
+    pub(super) checkpoints: Tensor,
+    /// `[fields, rows]` I64: the page each row's checkpoint of each layer field goes into.
+    pub(super) checkpoint_pages: Tensor,
+    /// `[fields, tokens]` I64: at a stride above one, the page that keeps the state after each
+    /// token.
+    pub(super) tokens: Option<Tensor>,
 }
 
-/// The ids `index` names in the id history of a forward (`columns`, token ids): `contexts`,
-/// `[rows, w]` U32, the `w` ids before each of its rows, then `ids`, `[tokens]` U32, its token
-/// ids. The result has `index`'s shape.
-///
-/// # Errors
-///
-/// Tensors of other shapes or element types.
-pub(crate) fn history_ids(contexts: &Tensor, ids: &Tensor, index: &Tensor) -> Result<Tensor> {
-    let history = Tensor::cat(&[&contexts.flatten_all()?, ids], 0)?;
-
-    Ok(history
-        .index_select(&index.flatten_all()?, 0)?
-        .reshape(index.shape())?)
+/// What `prepare_inputs` reads of a step's recurrent state ([`StepRunner::prepare_over`]).
+pub(super) struct StateTables {
+    /// `[rows, fields, columns]` U32: the rows' gathered state table rows.
+    tables: Tensor,
+    /// `[fields]` U32 and I64: each layer field's alignment and page bytes.
+    aligns: Tensor,
+    bytes: Tensor,
+    /// `[fields, tokens]` I64: the token pages of a step of a stride above one, which the call
+    /// checks into the step's; `None` for a step that keeps none.
+    token_pages: Option<Tensor>,
 }
 
 /// The inputs of a step's rows, computed on the device from their progress
@@ -1501,20 +1526,26 @@ pub(crate) fn history_ids(contexts: &Tensor, ids: &Tensor, index: &Tensor) -> Re
 pub(super) struct Prepared {
     /// `[tokens]` U32: each token's id, a staged one or its slot's future token.
     pub(super) ids: Tensor,
+    /// `[fields, tokens]` I64: at a stride above one, the step page that keeps each layer
+    /// field's state after each token, as `prepare_inputs` checked it inside the mapped step
+    /// pages (`u64::MAX` for one outside them); `None` for a step that keeps none.
+    pub(super) step_pages: Option<Tensor>,
     /// `[tokens]` I32: each token's parent among its row's tokens, −1 for the first.
     pub(super) parents: Tensor,
     /// `[tokens]` I32: each token's rotary position.
     pub(super) positions: Tensor,
-    /// `[tokens]` U32: the cache slot each token's keys and values are written at.
-    pub(super) slots: Tensor,
     /// `[2, tokens]` F32: each token's sampling draw, then its acceptance draw.
     pub(super) draws: Tensor,
     /// `[rows]` U32: the keys each row's last token sees.
     pub(super) seq_lens: Tensor,
+    /// `[fields, rows]` I64: each row's live page of each layer field of the overwritten
+    /// contexts; `None` for a model that keeps no recurrent state.
+    pub(super) state_pages: Option<Tensor>,
     /// `[rows]` U32: the token position each row checkpoints its recurrent state at (`0` for none).
     pub(super) checkpoints: Tensor,
-    /// `[rows]` U32: the physical block each row writes its state checkpoint into (`NO_SLOT` for none).
-    pub(super) checkpoint_blocks: Tensor,
+    /// `[fields, rows]` I64: the page each row's checkpoint of each layer field goes into
+    /// (`nn::NO_PAGE` for none).
+    pub(super) checkpoint_pages: Tensor,
     /// `[rows]` U32: 1 for a row one of whose device-placed tokens named an entry it may not
     /// write, which therefore wrote nothing; the step's last output, which fails the row's call.
     pub(super) refused: Tensor,
@@ -1528,74 +1559,146 @@ pub(super) struct Prepared {
 
 impl StepRunner {
     /// The inputs of a step of `rows` rows and `tokens` tokens from the requests' progress on
-    /// the device: the base's call of `prepare_inputs` (`evoserve::progress`), which a forward
-    /// issues before anything that reads its inputs. Each row's progress row, random stream and
-    /// staged ids are the host's columns ([`Column::Progress`], [`Column::Seeds`],
-    /// [`Column::StagedIds`], with [`Column::Positions`] and [`Column::SlotMapping`] the staged
-    /// rows' positions and cache slots); `tables`
-    /// is each row's page table, `[rows, pages]` U32, the one the step's attention reads. A
-    /// step's rows write only the entries whose writable bit is set: the bits of the pooled table
-    /// gathered by the same table rows.
+    /// the device: the base's call of `prepare_inputs` (`evoserve::progress`) for each appended
+    /// context of `pages`, the rows' gathered tables, which a forward issues before anything
+    /// that reads its inputs. Each row's progress row, random stream and staged ids are the
+    /// host's columns ([`Column::Progress`], [`Column::Seeds`], [`Column::StagedIds`], with
+    /// [`Column::Positions`] the staged rows' positions). Each context's call states the cache
+    /// slot of every token in each of its layers, which it is lent with ([`Blocks::slots`]); the
+    /// first's also states the rows' recurrent-state pages from the state table, gathered by the
+    /// rows' slots. Every other input is the first's: they depend on the rows alone.
     ///
     /// # Errors
     ///
-    /// What the operator's kernel refuses of its operands; [`Error::Invariant`] for a serving
-    /// step of a runner lent no writable bits.
+    /// What the operator's kernel refuses of its operands; [`Error::Invariant`] for a step of no
+    /// appended context.
     pub(super) fn prepare(
         &self,
-        (rows, tokens): (usize, usize),
-        tables: &Tensor,
+        (rows, tokens, stride): (usize, usize, usize),
+        pages: &mut [Blocks],
     ) -> Result<Prepared> {
         let page = self.config.page_size;
-        let writable = match &self.writable {
-            Some(bits) => bits.index_select(&self.column(Column::TableRows, rows)?, 0)?,
-            None => {
-                return Err(Error::Invariant(
-                    "a step over the cache's tables of a runner lent no writable bits".into(),
-                ));
-            }
-        };
-        let state = match &self.state_table {
-            Some(table) => {
-                let table_rows = self.column(Column::TableRows, rows)?;
-                Some((table.index_select(&table_rows, 0)?, page))
+        let state = match &self.state {
+            Some(state) => {
+                let slot_rows = self.column(Column::SlotRows, rows)?;
+                // A step of a stride above one keeps the state after each of its tokens in the
+                // head of the token pages of the largest strided step.
+                let token_pages = match stride > 1 {
+                    true => Some(
+                        state
+                            .tokens
+                            .as_ref()
+                            .ok_or_else(|| {
+                                Error::Invariant(format!(
+                                    "a step of stride {stride} over a runner of no token pages"
+                                ))
+                            })?
+                            .narrow(1, 0, tokens)?,
+                    ),
+                    false => None,
+                };
+                Some(StateTables {
+                    tables: state.table.index_select(&slot_rows, 0)?,
+                    aligns: state.aligns.clone(),
+                    bytes: state.bytes.clone(),
+                    token_pages,
+                })
             }
             None => None,
         };
-        self.prepare_over(
-            (rows, tokens),
-            (self.slots.lengths(), (tables, &writable), page),
-            state.as_ref().map(|(t, p)| (t, *p)),
-        )
+
+        let mut first = None;
+        for (index, context) in pages.iter_mut().enumerate() {
+            let state = state.as_ref().filter(|_| index == 0);
+            let (prepared, slots) =
+                self.prepare_over((rows, tokens), (self.slots.lengths(), context, page), state)?;
+            context.slots = Some(slots);
+            first.get_or_insert(prepared);
+        }
+        first.ok_or_else(|| Error::Invariant("a causal forward over no appended context".into()))
     }
 
-    /// [`StepRunner::prepare`] over another context of the rows: `lengths` states the position
-    /// each slot's first future token takes in it, `[slots + 1]` I32, and `tables` its pages of
-    /// `page` positions, as that context's attention reads them, with their writable bits. When `state` is `Some((state_tables,
-    /// state_page))`, device-side recurrent-state checkpoints are computed from `lengths` and
-    /// `state_tables`; when `None`, `checkpoints` is zeroed and `checkpoint_blocks` is filled with
-    /// `NO_SLOT`.
+    /// The state a step's overwritten contexts read and write (module documentation): the rows'
+    /// live pages `live` and the checkpoints `prepare_inputs` stated, and at a stride above one
+    /// the token pages it checked (`step_pages`).
+    ///
+    /// # Errors
+    ///
+    /// A strided step whose token pages `prepare_inputs` did not check.
+    pub(super) fn state_columns(
+        &self,
+        state: &State,
+        (live, checkpoints, checkpoint_pages): (&Tensor, &Tensor, &Tensor),
+        (step_pages, stride): (Option<&Tensor>, usize),
+    ) -> Result<LentState> {
+        let tokens = match stride > 1 {
+            true => Some(
+                step_pages
+                    .ok_or_else(|| {
+                        Error::Invariant(format!(
+                            "a step of stride {stride} whose token pages were not checked"
+                        ))
+                    })?
+                    .clone(),
+            ),
+            false => None,
+        };
+        Ok(LentState {
+            arena: state.arena.clone(),
+            pages: live.clone(),
+            checkpoints: checkpoints.clone(),
+            checkpoint_pages: checkpoint_pages.clone(),
+            tokens,
+        })
+    }
+
+    /// [`StepRunner::prepare`] over one appended context `context` of the rows, its tables
+    /// gathered: `lengths` states the position each slot's first future token takes in it,
+    /// `[slots + 1]` I32, and `page` the positions of one of its blocks. When `state` is `Some`,
+    /// the rows' state pages and checkpoints are computed from its tables, and its token pages
+    /// checked into the step's; when `None`, the call states no field. Every page the call
+    /// turns into an address is checked against the bounds the step was staged with
+    /// ([`Column::Bound`]). Returns the inputs and the context's `[layers, tokens]` cache slots.
     pub(super) fn prepare_over(
         &self,
         (rows, tokens): (usize, usize),
-        (lengths, (tables, writable), page): (&Tensor, (&Tensor, &Tensor), u32),
-        state: Option<(&Tensor, u32)>,
-    ) -> Result<Prepared> {
+        (lengths, context, page): (&Tensor, &Blocks, u32),
+        state: Option<&StateTables>,
+    ) -> Result<(Prepared, Tensor)> {
+        let layers = context.layers();
         let ids = ops::empty(tokens, DType::U32)?;
         let parents = ops::empty(tokens, DType::I32)?;
         let positions = ops::empty(tokens, DType::I32)?;
-        let slots = ops::empty(tokens, DType::U32)?;
+        let slots = ops::empty((layers, tokens), DType::U32)?;
         let draws = ops::empty((2, tokens), DType::F32)?;
         let seq_lens = ops::empty(rows, DType::U32)?;
         let checkpoints = ops::empty(rows, DType::U32)?;
-        let checkpoint_blocks = ops::empty(rows, DType::U32)?;
         let refused = ops::empty(rows, DType::U32)?;
         let following = ops::empty(tokens, DType::U32)?;
         let drawn = ops::empty(tokens, DType::I32)?;
-        let (state_tables, state_page) = match state {
-            Some((state_tables, state_page)) => (state_tables, u64::from(state_page)),
-            None => (tables, 0),
+        // A call that states no field reads a table of no field and writes columns of none.
+        let (state_tables, state_aligns, state_bytes) = match state {
+            Some(state) => (
+                state.tables.clone(),
+                state.aligns.clone(),
+                state.bytes.clone(),
+            ),
+            None => (
+                ops::empty((rows, 1, 0), DType::U32)?,
+                ops::empty(0, DType::U32)?,
+                ops::empty(0, DType::I64)?,
+            ),
         };
+        let fields = state_aligns.dim(0)?;
+        // The token pages the call checks, of no column for a step that keeps none, and the
+        // step's checked pages.
+        let token_pages = match state.and_then(|state| state.token_pages.as_ref()) {
+            Some(pages) => pages.clone(),
+            None => ops::empty((fields, 0), DType::I64)?,
+        };
+        let step_pages = ops::empty(token_pages.dims(), DType::I64)?;
+        let state_pages = ops::empty((fields, rows), DType::I64)?;
+        let checkpoint_pages = ops::empty((fields, rows), DType::I64)?;
 
         ops::call::<ops::progress::PrepareInputs>(ops::progress::PrepareArgs {
             lengths: ops::operand(lengths)?,
@@ -1606,11 +1709,11 @@ impl StepRunner {
             rows: ops::operand(&self.column(Column::Progress, (rows, columns::PROGRESS_FIELDS))?)?,
             staged: ops::operand(&self.column(Column::StagedIds, tokens)?)?,
             staged_positions: ops::operand(&self.column(Column::Positions, tokens)?)?,
-            staged_slots: ops::operand(&self.column(Column::SlotMapping, tokens)?)?,
-            tables: ops::operand(tables)?,
-            writable: ops::operand(writable)?,
+            tables: ops::operand(&context.tables)?,
+            writable: ops::operand(&context.writable)?,
             seeds: ops::operand(&self.column(Column::Seeds, (rows, 2))?)?,
-            state_tables: ops::operand(state_tables)?,
+            state_tables: ops::operand(&state_tables)?,
+            state_aligns: ops::operand(&state_aligns)?,
             ids: ops::operand(&ids)?,
             parents: ops::operand(&parents)?,
             positions: ops::operand(&positions)?,
@@ -1618,42 +1721,36 @@ impl StepRunner {
             draws: ops::operand(&draws)?,
             seq_lens: ops::operand(&seq_lens)?,
             checkpoints: ops::operand(&checkpoints)?,
-            checkpoint_blocks: ops::operand(&checkpoint_blocks)?,
+            state_pages: ops::operand(&state_pages)?,
+            checkpoint_pages: ops::operand(&checkpoint_pages)?,
             refused: ops::operand(&refused)?,
             page: u64::from(page),
-            state_page,
             staged_following: ops::operand(&self.column(Column::StagedFollowing, rows)?)?,
             following: ops::operand(&following)?,
             drawn: ops::operand(&drawn)?,
+            bound: ops::operand(&self.column(Column::Bound, columns::BOUNDS)?)?,
+            state_bytes: ops::operand(&state_bytes)?,
+            token_pages: ops::operand(&token_pages)?,
+            step_pages: ops::operand(&step_pages)?,
+            align: context.layout.align,
+            page_bytes: context.layout.bytes,
         })?;
 
-        Ok(Prepared {
+        let stepped = state.is_some_and(|state| state.token_pages.is_some());
+        let prepared = Prepared {
+            step_pages: stepped.then_some(step_pages),
             ids,
             parents,
             positions,
-            slots,
             draws,
             seq_lens,
+            state_pages: state.map(|_| state_pages),
             checkpoints,
-            checkpoint_blocks,
+            checkpoint_pages,
             refused,
             following,
             drawn,
-        })
+        };
+        Ok((prepared, slots))
     }
-}
-
-/// Writes `values`, one entry along the leading axis for each entry of `slots`, `[rows]` U32,
-/// into the rows of `table`, a per-slot buffer, that `slots` names; an entry of `slots` that
-/// names no row (`nn::NO_SLOT`, a row on no request slot) writes nothing.
-///
-/// # Errors
-///
-/// Tensors of other shapes or element types.
-pub(crate) fn write_rows(table: &Tensor, slots: &Tensor, values: &Tensor) -> Result<()> {
-    let mut broadcast = vec![1; values.rank()];
-    broadcast[0] = slots.elem_count();
-    let index = slots.reshape(broadcast)?.broadcast_as(values.shape())?;
-
-    Ok(table.scatter_set(&index, values, 0)?)
 }

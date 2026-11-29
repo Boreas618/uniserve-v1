@@ -305,6 +305,12 @@ impl Recorder {
                 revision,
                 pages.capacity as f64,
             );
+            self.set(
+                "evoserve_kv_cache_reclaimable_pages",
+                &labels,
+                revision,
+                pages.reclaimable as f64,
+            );
         }
 
         let cache = &stats.prefix_cache_stats;
@@ -802,6 +808,8 @@ pub(crate) struct Request {
     scheduler: Option<u32>,
     /// When its response arrived at the daemon.
     arrived: SystemTime,
+    /// The trace id its spans name, 0 for a request nothing traces.
+    trace: u64,
     /// Its time in the engine's waiting queue at its first admission, in seconds.
     queue: Option<f64>,
     /// The prompt tokens its last admission found cached.
@@ -812,18 +820,20 @@ pub(crate) struct Request {
 }
 
 impl Request {
-    /// The record of a request served by `scheduler` of replica `replica`, whose response arrived
-    /// at `arrived`.
+    /// The record of a request of trace id `trace` served by `scheduler` of replica `replica`,
+    /// whose response arrived at `arrived`.
     pub(crate) fn new(
         recorder: Recorder,
         (replica, scheduler): (u32, Option<u32>),
         arrived: SystemTime,
+        trace: u64,
     ) -> Self {
         Self {
             recorder,
             replica,
             scheduler,
             arrived,
+            trace,
             queue: None,
             cached_tokens: None,
             first_output: None,
@@ -898,6 +908,10 @@ impl Request {
         );
 
         let mut fields = Fields::new();
+        // The trace id, as a span of the request states it, which joins the request to its spans.
+        if self.trace != 0 {
+            fields.insert("request".to_owned(), self.trace.to_string().into());
+        }
         fields.insert("arrival".to_owned(), epoch_seconds(self.arrived).into());
         fields.insert("finish_reason".to_owned(), reason.into());
         fields.insert(

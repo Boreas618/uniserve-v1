@@ -58,6 +58,11 @@ pub enum KeyForm {
     Content,
     Prefix,
     Snapshot,
+    /// The partial last block of an appended context, holding a request's committed positions
+    /// past its last full block (`Contexts.tla` `TailKey`). A tail is a leaf: no key chains
+    /// from it, and its form keeps its digest apart from every block key of the same prefix.
+    /// A request that continues the same tokens clones it into a private block; none maps it.
+    Tail,
 }
 
 /// R5: the key of a shared block. The executable identity is the SHA-256 chain digest of
@@ -171,6 +176,11 @@ pub struct Step {
     pub asked: usize,
     /// Whether the buffer pool placed the reservation (`Input::Placed`).
     pub placed: bool,
+    /// Whether steps were in flight when this step reserved (it was pipelined behind them): each
+    /// appended context's reservation then already reached its `ahead` past `asked - bound`. With
+    /// `asked - bound` it fixes the context's reach before this step reserved, below which the
+    /// buffer pool already held every private block (`spec_watermark`).
+    pub pipelined: bool,
     /// Whether `Forward` has computed this step on device.
     pub forwarded: bool,
     /// Device committed position when this step ran (`0` until `forwarded`).
@@ -218,6 +228,15 @@ pub struct Request {
     /// The request's isolation key (an adapter's identity, a client's cache salt), fixed at
     /// `AddRequest`: the root of `chain`, so every key of the request's blocks covers it.
     pub(crate) salt: Ghost<Seq<u8>>,
+    /// Whether the request skips reading the prefix cache (vLLM's
+    /// `Request.skip_reading_prefix_cache`: a request whose cache policy reads nothing, or one
+    /// that scores its prompt), fixed at `AddRequest`: it starts every admission at depth 0 and
+    /// still publishes what it commits.
+    pub skip_reading_prefix_cache: bool,
+    /// Whether the request writes nothing to the prefix cache (a cache policy that writes
+    /// nothing), fixed at `AddRequest`: its commits publish no block and take no snapshot, and the
+    /// blocks they fill stay its own (`Contexts.tla` `NoWrite`).
+    pub no_write: bool,
     /// Committed position currently held in this request's contexts.
     pub n: usize,
     /// Group currently hosting this request's contexts.
@@ -245,8 +264,17 @@ pub enum Input {
     ///
     /// `salt` is the request's opaque isolation key (an adapter's identity, a client's cache
     /// salt): the root of every key the request's blocks are named under, so requests of
-    /// different salts never share a block (C15 `SaltIsolated`).
-    AddRequest { home: usize, prompt: Vec<Token>, inputs: Vec<Placeholder>, salt: Vec<u8> },
+    /// different salts never share a block (C15 `SaltIsolated`). `skip_reading_prefix_cache`
+    /// makes every admission of the request start at depth 0, mapping nothing. `no_write` makes
+    /// its commits publish nothing: the blocks they fill stay its own.
+    AddRequest {
+        home: usize,
+        prompt: Vec<Token>,
+        inputs: Vec<Placeholder>,
+        salt: Vec<u8>,
+        skip_reading_prefix_cache: bool,
+        no_write: bool,
+    },
     /// Admit waiting request `request`, mapping the deepest prefix all contexts reach.
     Admit { request: usize },
     /// Reserve `bound` positions for `request`'s next step past `upper(r)`, and each appended
@@ -278,6 +306,13 @@ pub enum Input {
     Discard { request: usize },
     /// Drop `request`'s newest step, which has not run, and release its reservation.
     Withdraw { request: usize },
+    /// Running request `request`, whose committed positions end inside a block, publishes that
+    /// partial last block of every appended context as a tail (`Contexts.tla` `KeepTail`), so
+    /// that a request continuing its tokens (a migrated or resumed one) clones it instead of
+    /// computing it again. Its cells are unchanged. A declaration with a context that takes no
+    /// tail (an overwritten one, or one declared `content` or `after`) and a request that writes
+    /// nothing keep none.
+    KeepTail { request: usize },
     /// Preempt idle running request `request`, releasing private positions while keeping its
     /// token record.
     Preempt { request: usize },
@@ -309,6 +344,12 @@ pub enum Input {
     /// Evict unheld shared block `block` (the buffer pool's identity of it) to the host tier: it
     /// leaves its group, and the tier keeps its copy.
     Demote { block: usize },
+    /// The buffer pool states that its host tier holds a block under `key` (`Contexts.tla`
+    /// `TierLearned`): a copy another scheduler stored, with no identity in any group. The tier
+    /// holds it from now on, as it holds a block this layer stored, until a `Load` states it in
+    /// a group. Refused when the tier holds the digest, when the key is of another declaration
+    /// (a version outside `1..=ver`, an undeclared context), or when it names a tail.
+    TierLearned { key: BlockKey },
 }
 
 /// Every action [`Contexts`] asks of the buffer pool and the runner. The serving machine turns
@@ -320,12 +361,16 @@ pub enum Output {
     /// Request `request` was admitted at committed prefix depth `prefix` in `group`, holding the
     /// shared blocks `mapped` (`(context, index, digest)`) and a private copy-on-write value of
     /// each overwritten context in `live`, copied from its snapshot at `prefix` (or initial).
+    /// When `prefix` ends inside a block, every context continues from the tail its group holds
+    /// there: `cloned` names, per context, the private block at `prefix / block_size` and the
+    /// digest of the tail it is a copy of (`(context, index, digest)`).
     Admitted {
         request: usize,
         group: usize,
         prefix: usize,
         mapped: Vec<(usize, usize, Key)>,
         live: Vec<usize>,
+        cloned: Vec<(usize, usize, Key)>,
     },
     /// A step's reservation: positions `[base, top)` and, per appended context, the positions
     /// through which its pages must be placed (`(context, through)`, `through = top + ahead`).
@@ -344,25 +389,45 @@ pub enum Output {
         request: usize,
         committed_pos: usize,
         done: bool,
-        /// Filled blocks and snapshots published under their keys (`(context, index, key)`); their
-        /// pages become read-only shared blocks (`V1`).
+        /// Every block the kept positions newly filled and every snapshot taken, under its key
+        /// (`(context, index, key)`): the buffer pool commits the request's own pages there
+        /// under the key. A block or snapshot whose key the group did not know is the layer's
+        /// shared block from now on; the pool makes its pages read-only shared ones (`V1`). One
+        /// whose key the group knows already is a duplicate: the pool keeps whichever copy it
+        /// still holds under the key, publishing the request's own when it holds none (another
+        /// session evicted it), else leaving the request's pages private. A duplicate block
+        /// stays the request's own cell until the request ends or its window passes it; a
+        /// duplicate snapshot's cell names the group's block, whose content it holds.
         published: Vec<(usize, usize, BlockKey)>,
-        /// Filled blocks whose key a shared block of the group holds: the request's own pages
-        /// there are released and it holds that block (`(context, index, digest)`).
-        mapped: Vec<(usize, usize, Key)>,
         /// Cells the request no longer holds (`(context, index)`).
         released: Vec<(usize, usize)>,
     },
-    /// Steps of `request` withdrawn (`Withdraw` or `Short`), releasing `released` cells.
+    /// Steps of `request` withdrawn (`Withdraw` or `Short`). `released` names the cells whose
+    /// pages the buffer pool holds for the request whatever it answers, which it releases.
+    /// `dropped` names the cells only a reservation the pool has not placed reserved: of a
+    /// `Short`, the pool already gave their blocks up when it answered short, so nothing of them
+    /// is released; of a `Withdraw` of an unplaced step, the pool holds them until it answers the
+    /// reservation's `Grow`, so they are released only once that answer states them placed
+    /// (empty when the withdrawn step was placed).
     Withdrawn {
         request: usize,
         steps: usize,
         released: Vec<(usize, usize)>,
+        dropped: Vec<(usize, usize)>,
     },
     /// Waiting or running request `request` ended and released every cell.
     Discarded { request: usize, released: Vec<(usize, usize)> },
     /// Request `request` was preempted and released every cell.
     Preempted { request: usize, released: Vec<(usize, usize)> },
+    /// Request `request` kept its partial last block of each appended context as a tail
+    /// (`KeepTail`): `published` names each tail its group did not know (`(context, index,
+    /// key)`), each holding the request's first `tokens` positions of its block; its pages
+    /// become read-only shared blocks under those keys, still held by the request.
+    TailKept {
+        request: usize,
+        tokens: usize,
+        published: Vec<(usize, usize, BlockKey)>,
+    },
     /// Unheld shared block `block` of `group` under `digest` was reclaimed.
     Reclaimed { group: usize, block: usize, digest: Key },
     /// Shared block `block` of `group` under `digest` is known.
@@ -392,6 +457,8 @@ pub enum Output {
     Loaded { group: usize, block: usize, digest: Key },
     /// Unheld shared block `block` of `group` under `digest` left the group; the tier holds it.
     Demoted { group: usize, block: usize, digest: Key },
+    /// The host tier holds the block the pool stated under `digest` (`Input::TierLearned`).
+    TierLearned { digest: Key },
     /// Input could not run in the current state (no state changed).
     Rejected { reason: &'static str },
 }
@@ -417,6 +484,11 @@ pub struct Contexts {
     pub(crate) ver: usize,
     /// Ghost history of every token prefix some request committed (`Contexts.tla` `ever`).
     pub(crate) ever: Ghost<Set<Seq<Token>>>,
+    /// Ghost history of the digest of every key this layer handed the buffer pool to publish
+    /// under (`Contexts.tla` `pubs`): each block and snapshot a commit took, duplicates
+    /// included, and each tail `KeepTail` published. A private block a running request that
+    /// writes holds within its committed positions is a duplicate whose digest is here (C13).
+    pub(crate) pubs: Ghost<Set<Seq<u8>>>,
     pub(crate) outputs: FifoQueue<Output>,
 }
 
@@ -428,6 +500,7 @@ pub fn key_form_eq(a: KeyForm, b: KeyForm) -> (res: bool)
         (KeyForm::Content, KeyForm::Content) => true,
         (KeyForm::Prefix, KeyForm::Prefix) => true,
         (KeyForm::Snapshot, KeyForm::Snapshot) => true,
+        (KeyForm::Tail, KeyForm::Tail) => true,
         _ => false,
     }
 }
@@ -621,6 +694,7 @@ impl Ord for KeyForm {
             Self::Content => 0u8,
             Self::Prefix => 1,
             Self::Snapshot => 2,
+            Self::Tail => 3,
         };
         rank(*self).cmp(&rank(*other))
     }
@@ -667,6 +741,7 @@ impl Clone for Step {
             bound: self.bound,
             asked: self.asked,
             placed: self.placed,
+            pipelined: self.pipelined,
             forwarded: self.forwarded,
             base: self.base,
             top: self.top,
@@ -684,6 +759,7 @@ impl core::fmt::Debug for Step {
             .field("bound", &self.bound)
             .field("asked", &self.asked)
             .field("placed", &self.placed)
+            .field("pipelined", &self.pipelined)
             .field("forwarded", &self.forwarded)
             .field("base", &self.base)
             .field("top", &self.top)
@@ -698,6 +774,7 @@ impl PartialEq for Step {
         self.bound == other.bound
             && self.asked == other.asked
             && self.placed == other.placed
+            && self.pipelined == other.pipelined
             && self.forwarded == other.forwarded
             && self.base == other.base
             && self.top == other.top
@@ -715,6 +792,8 @@ impl Clone for Request {
             rec: self.rec.clone(),
             inputs: self.inputs.clone(),
             salt: self.salt,
+            skip_reading_prefix_cache: self.skip_reading_prefix_cache,
+            no_write: self.no_write,
             n: self.n,
             group: self.group,
             chain: self.chain.clone(),
@@ -733,6 +812,8 @@ impl core::fmt::Debug for Request {
             .field("state", &self.state)
             .field("rec", &self.rec)
             .field("inputs", &self.inputs)
+            .field("skip_reading_prefix_cache", &self.skip_reading_prefix_cache)
+            .field("no_write", &self.no_write)
             .field("n", &self.n)
             .field("group", &self.group)
             .field("tab", &self.tab)
@@ -747,6 +828,8 @@ impl PartialEq for Request {
         self.state == other.state
             && self.rec == other.rec
             && self.inputs == other.inputs
+            && self.skip_reading_prefix_cache == other.skip_reading_prefix_cache
+            && self.no_write == other.no_write
             && self.n == other.n
             && self.group == other.group
             && self.chain == other.chain
@@ -761,11 +844,20 @@ impl Eq for Request {}
 impl Clone for Input {
     fn clone(&self) -> Self {
         match self {
-            Self::AddRequest { home, prompt, inputs, salt } => Self::AddRequest {
+            Self::AddRequest {
+                home,
+                prompt,
+                inputs,
+                salt,
+                skip_reading_prefix_cache,
+                no_write,
+            } => Self::AddRequest {
                 home: *home,
                 prompt: prompt.clone(),
                 inputs: inputs.clone(),
                 salt: salt.clone(),
+                skip_reading_prefix_cache: *skip_reading_prefix_cache,
+                no_write: *no_write,
             },
             Self::Admit { request } => Self::Admit { request: *request },
             Self::Pick { request, bound } => Self::Pick {
@@ -791,6 +883,7 @@ impl Clone for Input {
             },
             Self::Discard { request } => Self::Discard { request: *request },
             Self::Withdraw { request } => Self::Withdraw { request: *request },
+            Self::KeepTail { request } => Self::KeepTail { request: *request },
             Self::Preempt { request } => Self::Preempt { request: *request },
             Self::Reclaim { block } => Self::Reclaim { block: *block },
             Self::Learned { group, block, key } => Self::Learned {
@@ -807,13 +900,21 @@ impl Clone for Input {
                 group: *group,
             },
             Self::Forget { request } => Self::Forget { request: *request },
-            Self::Store { group, block } => Self::Store { group: *group, block: *block },
-            Self::Load { group, block, digest } => Self::Load {
+            Self::Store { group, block } => Self::Store {
+                group: *group,
+                block: *block,
+            },
+            Self::Load {
+                group,
+                block,
+                digest,
+            } => Self::Load {
                 group: *group,
                 block: *block,
                 digest: *digest,
             },
             Self::Demote { block } => Self::Demote { block: *block },
+            Self::TierLearned { key } => Self::TierLearned { key: key.clone() },
         }
     }
 }
@@ -833,6 +934,7 @@ impl Clone for Contexts {
             reqs: self.reqs.clone(),
             ver: self.ver,
             ever: self.ever,
+            pubs: self.pubs,
             outputs: self.outputs.clone(),
         }
     }
@@ -886,12 +988,14 @@ impl Clone for Output {
                 prefix,
                 mapped,
                 live,
+                cloned,
             } => Self::Admitted {
                 request: *request,
                 group: *group,
                 prefix: *prefix,
                 mapped: mapped.clone(),
                 live: live.clone(),
+                cloned: cloned.clone(),
             },
             Self::Picked {
                 request,
@@ -914,24 +1018,24 @@ impl Clone for Output {
                 committed_pos,
                 done,
                 published,
-                mapped,
                 released,
             } => Self::Committed {
                 request: *request,
                 committed_pos: *committed_pos,
                 done: *done,
                 published: published.clone(),
-                mapped: mapped.clone(),
                 released: released.clone(),
             },
             Self::Withdrawn {
                 request,
                 steps,
                 released,
+                dropped,
             } => Self::Withdrawn {
                 request: *request,
                 steps: *steps,
                 released: released.clone(),
+                dropped: dropped.clone(),
             },
             Self::Discarded { request, released } => Self::Discarded {
                 request: *request,
@@ -940,6 +1044,15 @@ impl Clone for Output {
             Self::Preempted { request, released } => Self::Preempted {
                 request: *request,
                 released: released.clone(),
+            },
+            Self::TailKept {
+                request,
+                tokens,
+                published,
+            } => Self::TailKept {
+                request: *request,
+                tokens: *tokens,
+                published: published.clone(),
             },
             Self::Reclaimed {
                 group,
@@ -984,21 +1097,34 @@ impl Clone for Output {
                 copied: copied.clone(),
             },
             Self::Forgotten { request } => Self::Forgotten { request: *request },
-            Self::Stored { group, block, digest } => Self::Stored {
+            Self::Stored {
+                group,
+                block,
+                digest,
+            } => Self::Stored {
                 group: *group,
                 block: *block,
                 digest: *digest,
             },
-            Self::Loaded { group, block, digest } => Self::Loaded {
+            Self::Loaded {
+                group,
+                block,
+                digest,
+            } => Self::Loaded {
                 group: *group,
                 block: *block,
                 digest: *digest,
             },
-            Self::Demoted { group, block, digest } => Self::Demoted {
+            Self::Demoted {
+                group,
+                block,
+                digest,
+            } => Self::Demoted {
                 group: *group,
                 block: *block,
                 digest: *digest,
             },
+            Self::TierLearned { digest } => Self::TierLearned { digest: *digest },
             Self::Rejected { reason } => Self::Rejected { reason },
         }
     }

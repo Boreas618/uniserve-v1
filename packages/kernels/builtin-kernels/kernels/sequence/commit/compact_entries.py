@@ -7,8 +7,10 @@
 k``, ``-1`` where no entry moves). This program applies the moves to one
 appended context: every field of every layer of it, each a ``[units, page,
 entry]`` view whose entry of cache slot ``unit * page + offset`` is unit
-strided, through that context's own cache slot of each token (``slots``, under
-the page table its rows write).
+strided, through that context's own cache slot of each token in the view's
+layer (``slots[layer]``, under the layer's page table its rows write). A
+view's ``unit`` is a page's index in the device arena at the page's
+alignment, its unit stride the alignment's words.
 
 Within a row the moves run in increasing ``k``, one after the other: a move
 reads index ``i_k`` and writes ``k``, every later move reads past ``k``
@@ -29,7 +31,7 @@ import triton.language as tl
 NONE = tl.constexpr(0xFFFFFFFF)
 
 # The fields of a row of `rows`.
-FIELDS = tl.constexpr(8)
+FIELDS = tl.constexpr(6)
 
 
 @triton.jit
@@ -81,8 +83,12 @@ def compact_entries(
     v8, v9, v10, v11, v12, v13, v14, v15,
     v16, v17, v18, v19, v20, v21, v22, v23,
     v24, v25, v26, v27, v28, v29, v30, v31,
+    l0, l1, l2, l3, l4, l5, l6, l7,
+    l8, l9, l10, l11, l12, l13, l14, l15,
+    l16, l17, l18, l19, l20, l21, l22, l23,
+    l24, l25, l26, l27, l28, l29, l30, l31,
     rows,  # *u32 [rows, FIELDS]
-    slots,  # *u32 [tokens]: the context's cache slot of each token
+    slots,  # *u32 [layers, tokens]: each token's cache slot in each layer
     cache_into,  # *i32 [tokens]: the token index each move writes
     cache_from,  # *i32 [tokens]: the token index each move reads
     unit_stride,  # words between two units of a view
@@ -102,6 +108,15 @@ def compact_entries(
         v16, v17, v18, v19, v20, v21, v22, v23,
         v24, v25, v26, v27, v28, v29, v30, v31,
     )  # fmt: skip
+    # The layer of the view, whose cache slots the moves address it by.
+    layer = _view(
+        tl.program_id(1),
+        l0, l1, l2, l3, l4, l5, l6, l7,
+        l8, l9, l10, l11, l12, l13, l14, l15,
+        l16, l17, l18, l19, l20, l21, l22, l23,
+        l24, l25, l26, l27, l28, l29, l30, l31,
+    )  # fmt: skip
+    layer_slots = slots + layer.to(tl.int64) * token_count
     word = tl.program_id(2) * BLOCK + tl.arange(0, BLOCK)
     in_entry = word < ENTRY
 
@@ -127,8 +142,10 @@ def compact_entries(
                     named = (destination >= 0) & (destination < token_count)
                     named &= (source >= 0) & (source < token_count)
                     if named:
-                        read = tl.load(slots + source).to(tl.int64)
-                        written = tl.load(slots + destination).to(tl.int64)
+                        read = tl.load(layer_slots + source).to(tl.int64)
+                        written = tl.load(layer_slots + destination).to(
+                            tl.int64
+                        )
                         held_read = (read != NONE) & (read // PAGE < units)
                         held_written = (written != NONE) & (
                             written // PAGE < units

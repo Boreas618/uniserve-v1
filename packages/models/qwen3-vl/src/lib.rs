@@ -779,9 +779,71 @@ impl VisionTower {
     /// ([`ImageRules::pixel_normalization`]) and patched in merge order, each patch repeated over
     /// the temporal patch, as the processor's `pixel_values` lay them out.
     fn pixels(&self, rules: &ImageRules, frame: &Tensor, grid: [usize; 3]) -> Result<Tensor> {
+        self.frame_pixels(rules, frame, grid, self.config.temporal_patch_size)
+    }
+
+    /// The patch rows of `frames`, `[height, width, 3]` U8 frames on the host or the device, of
+    /// the patch grid `grid` (`[time, rows, columns]`), as the processor's `pixel_values` lay
+    /// them out: one frame is an image, each patch repeated over the temporal patch
+    /// ([`VisionTower::pixels`]); `time` times the temporal patch frames are a video, each
+    /// temporal block's frames in order within its rows `[channels, temporal, patch, patch]`,
+    /// the blocks one after another. Each frame is resized and normalized as an image's is, by
+    /// the checkpoint's image processor ([`VisionTower::with_images`]).
+    ///
+    /// # Errors
+    ///
+    /// A tower whose checkpoint states no image processor, or a count of frames that is neither
+    /// one image's nor the grid's ([`temporal_steps`]).
+    pub fn patches(&self, frames: &[Tensor], grid: [usize; 3]) -> Result<Tensor> {
+        let rules = self.images.as_ref().ok_or_else(|| {
+            Error::new("patches of a checkpoint that states no image processor")
+        })?;
+        let temporal = self.config.temporal_patch_size;
+        if let ([frame], 1) = (frames, grid[0]) {
+            return self.pixels(rules, frame, grid);
+        }
+        let samples = temporal_steps(frames.len(), grid[0], temporal).ok_or_else(|| {
+            Error::new(format!(
+                "{} frames patched into the grid {grid:?} of temporal patch {temporal}",
+                frames.len()
+            ))
+        })?;
+
+        // Each frame's rows of one temporal step, set into its block's rows at its step.
+        let patch = self.config.patch_size;
+        let cells = grid[1] * grid[2];
+        let dtype = self.pos_embed.dtype();
+        let out = Tensor::temporary(
+            &[grid[0] * cells, CHANNELS * temporal * patch * patch],
+            dtype,
+        );
+        let steps = out.reshape(&[grid[0] * cells, CHANNELS, temporal, patch * patch])?;
+        for (index, &sample) in samples.iter().enumerate() {
+            let frame = &frames[sample];
+            let (block, step) = (index / temporal, index % temporal);
+            let rows = self
+                .frame_pixels(rules, frame, [1, grid[1], grid[2]], 1)?
+                .reshape(&[cells, CHANNELS, 1, patch * patch])?;
+            steps
+                .narrow(0, block * cells, cells)?
+                .narrow(2, step, 1)?
+                .slice_set(&rows, 0, 0)?;
+        }
+        Ok(out)
+    }
+
+    /// The patch rows `[patches, channels · temporal · patch²]` of `frame` ([`Self::pixels`]),
+    /// each patch repeated over `temporal` frames.
+    fn frame_pixels(
+        &self,
+        rules: &ImageRules,
+        frame: &Tensor,
+        grid: [usize; 3],
+        temporal: usize,
+    ) -> Result<Tensor> {
         let patch = self.config.patch_size;
         let (rows, columns) = (grid[1] * patch, grid[2] * patch);
-        let tubelet = CHANNELS * self.config.temporal_patch_size * patch * patch;
+        let tubelet = CHANNELS * temporal * patch * patch;
 
         // The frame's channels first: a view of its interleaved bytes on the device.
         let planes = frame.to_device(&self.pos_embed)?.permute(&[2, 0, 1])?;
@@ -803,7 +865,7 @@ impl VisionTower {
             std: &std,
             patch,
             merge: self.config.merge,
-            temporal: self.config.temporal_patch_size,
+            temporal,
             out: &mut pixels,
         })?;
         Ok(pixels)
@@ -846,6 +908,21 @@ pub fn place(
     Ok((hidden, rope_positions))
 }
 
+/// The sample each temporal step of a video's patch grid reads: `samples` sampled frames fill
+/// `time` temporal blocks of `temporal` frames each, the last block padded with the last sample
+/// as Qwen3-VL's video processor pads the samples to a multiple of its temporal patch. `None`
+/// for a count of samples that does not fill exactly `time` blocks.
+pub fn temporal_steps(samples: usize, time: usize, temporal: usize) -> Option<Vec<usize>> {
+    if samples == 0 || temporal == 0 || samples.div_ceil(temporal) != time {
+        return None;
+    }
+    Some(
+        (0..time * temporal)
+            .map(|step| step.min(samples - 1))
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -885,5 +962,16 @@ mod tests {
         // A step short of its grid's tokens, or a grid of no run, is refused.
         assert!(rope_index(&ids[..9], &[[2, 4, 4], [1, 2, 4]], &config()).is_err());
         assert!(rope_index(&ids[..10], &[[2, 4, 4], [1, 2, 4]], &config()).is_err());
+    }
+
+    /// A video's samples fill its grid's temporal blocks in order, the last block padded with
+    /// the last sample; a count that fills more or fewer blocks than the grid's is refused.
+    #[test]
+    fn a_videos_last_temporal_block_repeats_its_last_sample() {
+        assert_eq!(temporal_steps(6, 3, 2), Some(vec![0, 1, 2, 3, 4, 5]));
+        assert_eq!(temporal_steps(5, 3, 2), Some(vec![0, 1, 2, 3, 4, 4]));
+        assert_eq!(temporal_steps(4, 3, 2), None);
+        assert_eq!(temporal_steps(7, 3, 2), None);
+        assert_eq!(temporal_steps(0, 0, 2), None);
     }
 }

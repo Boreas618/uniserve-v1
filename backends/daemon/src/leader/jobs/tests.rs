@@ -331,8 +331,12 @@ async fn a_job_submits_its_lowered_request() {
     let id = start(&jobs, &hold, limits(4, 1 << 30)).await;
     until(&jobs, &id, status(JobStatus::Completed)).await;
 
-    let Request::Generation(submitted) = serving_engine.submitted.try_recv().unwrap();
-    let Request::Generation(lowered) = video_jobs::request();
+    let Request::Generation(submitted) = serving_engine.submitted.try_recv().unwrap() else {
+        panic!("the engine received the lowered request")
+    };
+    let Request::Generation(lowered) = video_jobs::request() else {
+        unreachable!("the jobs' lowered request")
+    };
     assert_eq!(submitted.prompt_token_ids, lowered.prompt_token_ids);
 }
 

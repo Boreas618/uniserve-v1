@@ -13,9 +13,8 @@ use proto::config::EngineArgs;
 
 use super::memory::{Peaks, fewest_units, replaces};
 use super::model::{Collective, Member, ModelRunner, graph_buckets_with_modules, members};
-use super::text::{Keys, encoder_class, keys, profile};
+use super::text::{Keys, keys, profile};
 use crate::batch::Batch;
-use crate::memory::buffers::{BufferMemory, UNIT_BYTES};
 use crate::memory::client::StorageClient;
 use crate::memory::graph_pool::GraphPool;
 use crate::memory::pool::{CacheLayout, KvCacheMemory};
@@ -23,8 +22,8 @@ use crate::memory::reload::MetaWeights;
 use crate::memory::room::RoomAsk;
 use crate::memory::weights::WeightStore;
 use crate::parallel::{HostGroup, Rendezvous};
-use crate::process::binding;
 use crate::runner::graphs::{Graphs, Profiles};
+use crate::runner::media::MediaRunner;
 use crate::runner::step::content::ContentState;
 use crate::runner::step::experts::JoinHook;
 use crate::runner::step::{StepConfig, StepRunner};
@@ -113,6 +112,7 @@ impl ModelRunner {
             launch: Arc::new(launch.clone()),
             devices,
             slots: rows_bound,
+            request_buffers: 0,
             buckets,
             rank: launch.rank,
             group: launch.group.clone(),
@@ -317,6 +317,10 @@ pub(crate) struct TextRank {
     /// served the GPU alone; from the rank's opening on, the region's numbering as the session
     /// holds it, which an earlier epoch of the layout may have stated ([`open_ranks`]).
     pub(crate) units: u32,
+    /// The bytes of one unit of the rank's arena, one rank's part of a unit of its region: the
+    /// device's segment ([`super::memory::ModelRunner::segment_granularity`]), or
+    /// [`META_UNIT`] on the meta device.
+    pub(crate) unit: u64,
     /// The units of `units` the rank's start creates segments for before its warm-up, which
     /// every rank of its host group agreed: the whole segments from the first that the GPU's
     /// quota held free at the division, beside the process measured before the warm-up. Once the
@@ -355,6 +359,9 @@ pub(crate) struct TextRank {
     pub(crate) cache: Arc<Mutex<KvCacheMemory>>,
     /// The rank's serving runner, from its opening until its worker takes it ([`spawn`]).
     pub(crate) runner: Option<StepRunner>,
+    /// The rank's media runner in place of [`Self::runner`], for a model of no token step
+    /// (`super::media`), from its opening until its worker takes it.
+    pub(crate) media: Option<MediaRunner>,
     /// The node's expert union this rank is a member of: the union's host group, the members'
     /// workers once [`spawn`] set them, the rank's place among them, and the multiprocessors of
     /// the rank's device its exchange is compiled for, as its start's backing stated them
@@ -384,9 +391,10 @@ impl LoadedRank {
             Loaded::Text(text) => {
                 let min_units = {
                     let cache = service::lock(&text.cache);
-                    let layout = cache.layout();
-                    super::memory::fewest_units(layout)
-                        .saturating_add(self.model_runner.slot_state_units(layout))
+                    let (layout, unit) = (cache.layout(), cache.unit_bytes());
+                    let state = layout.state_bytes().div_ceil(unit.max(1));
+                    super::memory::fewest_units(layout, unit)
+                        .saturating_add(u32::try_from(state).unwrap_or(u32::MAX))
                 };
                 (Some(Arc::clone(&text.cache)), min_units)
             }
@@ -407,8 +415,9 @@ impl LoadedRank {
                 .with_context(|| format!("creating device {}'s stream", device.0))?,
             // A communicator states no bytes NVML attributes to no process (`ops::Group`).
             unattributed: 0,
-            // The start instantiated every graph before it binds the ranks
-            // (`Worker::instantiate`): their bytes are the graphs part of the standing update room.
+            // What the graphs the warm-up's probe instantiated took: the start instantiates the
+            // rest once the ranks are bound, and states the room of every graph then
+            // (`WeightBinding::instantiate_graphs`).
             update_reserve: worker.update_bytes(crate::worker::Recaptured::Every, Vec::new())?,
             model: Arc::new(RankModel::new(self.model_runner.clone())),
             serving: self.weights.clone(),
@@ -420,7 +429,9 @@ impl LoadedRank {
     /// outputs the encoder identity of its group keys (`Capacity::encoder_identity`).
     pub(crate) fn encodes(&self) -> bool {
         let Loaded::Text(text) = &self.loaded;
-        text.has_content || text.config.buckets.iter().any(|bucket| bucket.mode.host)
+        // A media rank's host-mode buckets are its calls, which write no encoder output.
+        let tokens = super::media::computes_tokens(text.model.as_ref());
+        text.has_content || (tokens && text.config.buckets.iter().any(|bucket| bucket.mode.host))
     }
 
     /// The rank's one device.
@@ -509,10 +520,13 @@ pub(crate) fn load_ranks(
     // buckets, and kernel keys. Profile once on rank 0 with bounded parallelism instead of
     // duplicating 4x identical profile passes across all ranks. A member of a sequence split
     // computes the rows its place gives it and launches by them, so its launch tables are its
-    // own: a capture of it checks against its own profile pass (`Graphs::capture`).
+    // own: a capture of it checks against its own profile pass (`Graphs::capture`). A model
+    // placed by its blocks profiles the functions of the blocks a rank holds, so ranks that hold
+    // other blocks (a text encoder's rank beside a denoiser's) profile their own.
     let symmetric_tp = count > 1
         && model_runners.iter().all(|r| {
             r.union().is_none()
+                && r.placed_blocks().keys().eq(model_runners[0].placed_blocks().keys())
                 && r.pipeline_stages() == 1
                 && !r.sequence_parallel()
                 && r.group() == model_runners[0].group()
@@ -875,13 +889,20 @@ fn load_rank(
         // the whole host group ([`communicator_over`]); a rank keeps the groups that hold it.
         let mut block_axes = Vec::new();
         for kind in model_runner.block_collectives()? {
-            let formed = group_over(&host, device, &kind.collective, client.is_some(), None, None)
-                .with_context(|| {
-                    format!(
-                        "forming the communicator of block `{}` along the {:?} axis",
-                        kind.block, kind.axis
-                    )
-                })?;
+            let formed = group_over(
+                &host,
+                device,
+                &kind.collective,
+                client.is_some(),
+                None,
+                None,
+            )
+            .with_context(|| {
+                format!(
+                    "forming the communicator of block `{}` along the {:?} axis",
+                    kind.block, kind.axis
+                )
+            })?;
             if let Some(formed) = formed {
                 block_axes.push((kind.block, kind.axis, formed));
             }
@@ -892,7 +913,17 @@ fn load_rank(
         Ok(((group, block_axes), loaded))
     })?;
     let layout = Arc::new(model_runner.cache_layout(meta.as_ref())?);
-    let least = fewest_units(&layout);
+    let least = fewest_units(&layout, META_UNIT);
+    // The element types the rank keeps each recurrent state in, as the model declared them: the
+    // precision of a deployment's states, read from its log.
+    for (_, overwritten) in layout.overwritten() {
+        tracing::info!(
+            rank = model_runner.rank(),
+            context = %overwritten.name,
+            fields = %overwritten.fields(),
+            "the rank keeps an overwritten context's state in these fields"
+        );
+    }
     tracing::info!(
         rank = model_runner.rank(),
         elapsed_ms = elapsed_ms(),
@@ -940,6 +971,38 @@ fn load_rank(
             "the rank adopted its symmetric group's profile"
         );
         (shared.profiles, keys, shared.peaks, shared.has_content)
+    } else if !super::media::computes_tokens(meta.as_ref()) {
+        // A model of no token step: its calls are profiled once each over the deployment's
+        // largest requests, which states the kernels they launch and the media region one call's
+        // activations take beside every slot's buffers.
+        let (_, functions) = model_runner.media_functions()?;
+        let (processors, modules) = model_runner.processors();
+        let records = model_runner
+            .media_records(&processors, &modules)
+            .context("lowering the deployment's largest requests for the rank's profile run")?;
+        let partitionings = model_runner.partitionings(&block_axes);
+        let (mut keys, measured) = profile_media(
+            &model_runner,
+            (meta.as_ref(), &experts),
+            &functions,
+            &partitionings,
+            &records,
+            profilers,
+        )
+        .context("profiling the rank's media calls")?;
+        keys.extend(meta.open_keys().iter().cloned());
+        let peaks = super::media::media_peaks(measured);
+        let profiles = Profiles::default();
+        if let Some(guard) = lead_guard {
+            guard.complete(SharedProfile {
+                multicast: has_multicast,
+                profiles: profiles.clone(),
+                keys: keys.clone(),
+                peaks,
+                has_content: false,
+            });
+        }
+        (profiles, keys, peaks, false)
     } else {
         let meta_member = match &union {
             Some((group, targets, place, multiprocessors)) => model_runner.union_member(
@@ -964,20 +1027,11 @@ fn load_rank(
             &unserved,
         )?;
 
-        // A rank that encodes content profiles its step runner lent a content buffer and records
-        // its content-encoding kernel keys on the meta device.
-        let class = encoder_class(&layout)?;
+        // A rank that encodes content profiles its step runner lent its content staging and
+        // records its content-encoding kernel keys on the meta device.
         let has_content = model_runner.encodes_images(meta.as_ref())?;
         if has_content {
-            let slots = (0, model_runner.slots());
-            let memory = Arc::new(BufferMemory::meta(
-                model_runner.rank(),
-                (1, 1),
-                slots,
-                0,
-                &[],
-            )?);
-            profiled.set_content(Arc::clone(&memory), class)?;
+            profiled.set_content()?;
         }
         let profiles = match backing {
             // A shadow rank's buckets are probe steps, each of which projects its logits rows'
@@ -1005,7 +1059,7 @@ fn load_rank(
                         (&layout, &experts),
                         (&unserved, inputs),
                         group.as_ref(),
-                        has_content.then_some(class),
+                        has_content,
                     )?,
                 };
                 profile(&profiled, beside)?
@@ -1023,6 +1077,8 @@ fn load_rank(
         let peaks = Peaks {
             graph: graphs.peak(),
             inputs: graphs.input_peak(),
+            buffers: 0,
+            state: 0,
         };
         drop(profiled);
 
@@ -1071,7 +1127,6 @@ fn load_rank(
             let store = Arc::new(WeightStore::new_readonly(Arc::clone(&client), device)?);
             let model = load_model_weights(
                 &model_runner,
-                meta.as_ref(),
                 store.as_ref(),
                 &experts,
                 (device, &kernels),
@@ -1080,28 +1135,9 @@ fn load_rank(
                 .finish()
                 .context("recording the shadow rank's own weights")?;
 
-            // The cache holds what the probe slots' contexts and recurrent states take: every
-            // slot but the padding row a run of pages of each attention group as long as twice
-            // the longest probe step and a little more, and its state blocks.
-            let active = model_runner.slots().saturating_sub(1).max(1);
-            let longest = model_runner
-                .buckets()
-                .iter()
-                .map(|bucket| bucket.tokens)
-                .max()
-                .unwrap_or(1);
-            let pages = (longest.saturating_mul(2).saturating_add(32))
-                .div_ceil(model_runner.page_tokens())
-                .max(2);
-            let attention = (layout.attention_groups() as u32)
-                .saturating_mul(pages)
-                .saturating_mul(active);
-            let drafts = model_runner.engine_config().speculative.num_draft_tokens;
-            let states = layout
-                .state_units()
-                .saturating_mul(crate::batch::cache::state_blocks(drafts))
-                .saturating_mul(active);
-            let units = (1 + attention + states).max(least);
+            // The arena is sized when the rank opens, from the probe suite it computes
+            // (`open_shadow_ranks`): until then it states the fewest units of the meta device.
+            let units = least;
             return Ok(LoadedRank {
                 model_runner,
                 client: Some(client),
@@ -1114,6 +1150,7 @@ fn load_rank(
                 loaded: Loaded::Text(Box::new(TextRank {
                     model,
                     units,
+                    unit: META_UNIT,
                     first: units,
                     replaces: false,
                     peaks,
@@ -1124,20 +1161,18 @@ fn load_rank(
                     config: meta_config,
                     cache: meta_cache,
                     runner: None,
+                    media: None,
                     union,
                 })),
             });
         }
         Backing::Meta { .. } => {
-            // The meta device allocates nothing, so granularity 1 makes every unit its own
-            // segment whatever the value and index-key planes' bytes: its cache is the fewest
-            // units it serves with.
-            let units = crate::memory::pool::segments::segmented_units_above(
-                least,
-                layout.plane_bytes,
-                layout.index_bytes(),
-                1,
-            );
+            // The meta device allocates nothing, so each unit is one segment of it: its arena is
+            // the arena the deployment states (`kv_cache_config.arena_bytes`), at least the
+            // fewest units it serves with, or those fewest units when it states none.
+            let units = model_runner
+                .arena_capacity(META_UNIT)
+                .map_or(least, |stated| stated.max(least));
             return Ok(LoadedRank {
                 model_runner,
                 client: None,
@@ -1150,6 +1185,7 @@ fn load_rank(
                 loaded: Loaded::Text(Box::new(TextRank {
                     model: meta,
                     units,
+                    unit: META_UNIT,
                     first: units,
                     replaces: false,
                     peaks,
@@ -1160,6 +1196,7 @@ fn load_rank(
                     config: meta_config,
                     cache: meta_cache,
                     runner: None,
+                    media: None,
                     union,
                 })),
             });
@@ -1175,13 +1212,13 @@ fn load_rank(
     // Step 10: the weights, retained at the Storage Server and mapped on the device. A start
     // beside a serving epoch asks it at once for the room of every weight the load adds, which a
     // meta load of the model states; a publication the GPU's quota still refuses asks for its
-    // own room and is published again.
+    // own room and is published again. A relaunch of a lost rank loads into the reservations the
+    // Storage Server kept for it, which no serving epoch can give back (`division::load_room`).
     let store =
         Arc::new(WeightStore::new(Arc::clone(&client), device)?.with_room(Arc::clone(room)));
     let available = {
         let (quota, _) = client.usage(device)?;
-        let room = binding::Room::of(&quota, device.memory_info()?.free, client.epoch());
-        room.quota.min(room.free)
+        client.load_room(&quota, device.memory_info()?.free)?
     };
     // A rank whose blocks keep their weights in host storage holds its layer stack's matrices
     // there, as the meta load places them, before the load reads any (`memory::offload`).
@@ -1205,7 +1242,6 @@ fn load_rank(
     }
     let model = load_model_weights(
         &model_runner,
-        meta.as_ref(),
         store.as_ref(),
         &experts,
         (device, &kernels),
@@ -1216,12 +1252,13 @@ fn load_rank(
 
     // Steps 11-15: the division of the GPU's quota into the pools, the expert transport of a union
     // member as its package states it, the request slots and the cache's units; on a rank that
-    // encodes images, also its vision runner's region, its region of encoder outputs and its
-    // causal runner's feature buffer.
+    // encodes images, also its runner's content staging, which a prefill encodes its images into.
+    // A media rank's request slots each hold their buffers in its region (zero for a rank of
+    // token steps), which the division counts per slot rather than in the graph pool.
+    let model_runner = model_runner.with_request_buffers(peaks.buffers);
     let graph = model_runner.pools(device, &[peaks])?;
     let mut regions = vec![("graph pool", graph)];
     if has_content {
-        regions.push(("buffer pool", encoder_bytes(model.as_ref(), images)?));
         let staging = StepRunner::content_bytes(&meta_config, model.as_ref())?;
         regions.push(("content staging", staging));
     }
@@ -1285,6 +1322,7 @@ fn load_rank(
         storage = %storage.socket,
         "the rank loaded its model and divided its device's quota"
     );
+    let unit = model_runner.segment_granularity(device)?;
     Ok(LoadedRank {
         model_runner,
         client: Some(client),
@@ -1297,6 +1335,7 @@ fn load_rank(
         loaded: Loaded::Text(Box::new(TextRank {
             model,
             units,
+            unit,
             first,
             replaces,
             peaks,
@@ -1307,37 +1346,36 @@ fn load_rank(
             config: meta_config,
             cache: meta_cache,
             runner: None,
+            media: None,
             union,
         })),
     })
 }
 
-/// Loads `model_runner`'s model over `weights`, in `experts`' order. A model whose opening
-/// launches kernels (`PackageModel::open_keys`, such as packing scales) opens under a launching
-/// context of `kernels` on `device`, on a stream of its own that the load waits for.
+/// Loads `model_runner`'s model over `weights`, in `experts`' order, under a launching context
+/// of `kernels` on `device`, on a stream of its own that the load waits for. A model's opening
+/// may launch kernels that write the tables it allocates (packing a quantized weight's scales,
+/// a rotary table's frequencies): with no device context on the thread, `package::load` opens
+/// it under a recording meta context that launches nothing, and those tables would stay zero.
+/// Whether an opening launches kernels is not read from a meta load of the model: a meta load
+/// under a caller's recording context (the shadow sandbox's candidate, keyed by its sources)
+/// states no `PackageModel::open_keys`, though its device load launches them.
 ///
 /// # Errors
 ///
 /// What the load, a kernel it launches or the stream's synchronization fails with.
 pub(crate) fn load_model_weights(
     model_runner: &ModelRunner,
-    meta: &crate::package::PackageModel,
     weights: &dyn nn::RetainedWeights,
     experts: &ExpertOrder,
     (device, kernels): (DeviceId, &Arc<Generation>),
 ) -> Result<Arc<crate::package::PackageModel>> {
-    if meta.open_keys().is_empty() {
-        return model_runner
-            .load_text(weights, experts)
-            .context("loading the epoch's model");
-    }
-
     let stream = Stream::new(device).context("creating weight-load stream")?;
     let context = ops::Context::new(
         device.0 as usize,
         stream.clone(),
         Arc::clone(kernels),
-        platform::DeviceRange::new(platform::DevicePtr::from_address(0), 0),
+        platform::Lease::empty(),
     );
     let loaded = {
         let _guard = context.enter();
@@ -1355,20 +1393,98 @@ pub(crate) fn load_model_weights(
 /// profiles with ([`super::text::profile`]), each over a meta model of its own, loaded from the
 /// checkpoint's headers as the rank's is, with `experts` in their order, its own meta owners of
 /// a cache over `layout`, and graphs that hold no device serving `unserved` with `inputs` bytes
-/// of input tensors; on a rank that encodes images (`features` states their class), each lent a
-/// feature buffer of a media memory of its own. The instances load at once, each on a thread of
-/// its own.
+/// of input tensors; on a rank that encodes images (`content`), each lent content staging of its
+/// own. The instances load at once, each on a thread of its own.
 ///
 /// # Errors
 ///
 /// What a load, an owner or a runner refuses, or a thread that cannot start or that panicked.
+/// The kernels and peaks of a rank's media calls over `records` ([`MediaRunner::profile`]),
+/// computed on `profilers` meta instances of the model at once: `meta` and as many more loaded
+/// from the checkpoint's headers as the records keep busy (at most [`MEDIA_PROFILERS`]). The
+/// records are dealt over the instances with each plan's whole computation fixed beforehand
+/// ([`MediaRunner::whole_plans`]), so the instances compute what one would; the kernels are
+/// their union and each peak the most any reached.
+///
+/// # Errors
+///
+/// A model instance that does not load, a call the model refuses, or a thread that panicked.
+fn profile_media(
+    model_runner: &ModelRunner,
+    (meta, experts): (&crate::package::PackageModel, &ExpertOrder),
+    functions: &[String],
+    partitionings: &BTreeMap<String, crate::process::ranks::Partitioning>,
+    records: &[Arc<evoserve::request::Media>],
+    profilers: usize,
+) -> Result<(crate::modules::kernels::Keys, crate::runner::media::Measured)> {
+    let planned = MediaRunner::whole_plans(records);
+    let count = profilers.clamp(1, MEDIA_PROFILERS).min(planned.len().max(1));
+    // The whole plans first, the costliest, dealt in turn, then the rest.
+    let mut ordered: Vec<&(Arc<evoserve::request::Media>, bool)> = planned.iter().collect();
+    ordered.sort_by_key(|(_, whole)| !*whole);
+    let share = |index: usize| -> Vec<(Arc<evoserve::request::Media>, bool)> {
+        ordered
+            .iter()
+            .skip(index)
+            .step_by(count)
+            .map(|record| (*record).clone())
+            .collect()
+    };
+
+    let found = std::thread::scope(|scope| -> Result<Vec<_>> {
+        let mut threads = Vec::with_capacity(count.saturating_sub(1));
+        for index in 1..count {
+            let share = share(index);
+            let thread = std::thread::Builder::new()
+                .name(format!("rank-media-profile-{index}"))
+                .spawn_scoped(scope, move || -> Result<_> {
+                    let instance = model_runner
+                        .load_text(&nn::MetaWeights::new(), experts)
+                        .context("loading an instance of the epoch's model from its checkpoint's headers")?;
+                    Ok(MediaRunner::profile(
+                        instance.as_ref(),
+                        functions,
+                        partitionings,
+                        &share,
+                    )?)
+                })
+                .context("starting a thread of the rank's media profile")?;
+            threads.push(thread);
+        }
+        let mut found = vec![MediaRunner::profile(meta, functions, partitionings, &share(0))?];
+        for thread in threads {
+            found.push(
+                thread
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("a thread of the rank's media profile panicked"))??,
+            );
+        }
+        Ok(found)
+    })?;
+
+    let mut keys = crate::modules::kernels::Keys::new();
+    let mut measured = crate::runner::media::Measured::default();
+    for (found, each) in found {
+        keys.extend(found);
+        measured.peak = measured.peak.max(each.peak);
+        measured.buffers = measured.buffers.max(each.buffers);
+        measured.inputs = measured.inputs.max(each.inputs);
+        measured.state = measured.state.max(each.state);
+    }
+    Ok((keys, measured))
+}
+
+/// The most meta instances of the model one rank's media profile runs on at once: each holds a
+/// model instance and the calls' meta tensors.
+const MEDIA_PROFILERS: usize = 8;
+
 fn profile_instances(
     model_runner: &ModelRunner,
     count: usize,
     (layout, experts): (&Arc<CacheLayout>, &ExpertOrder),
     (unserved, inputs): (&Arc<Generation>, u64),
     group: Option<&Arc<ops::Group>>,
-    features: Option<u8>,
+    content: bool,
 ) -> Result<Vec<StepRunner>> {
     let instance = || -> Result<StepRunner> {
         let model = model_runner
@@ -1385,10 +1501,8 @@ fn profile_instances(
             None,
             unserved,
         )?;
-        if let Some(class) = features {
-            let slots = (0, model_runner.slots());
-            let memory = BufferMemory::meta(model_runner.rank(), (1, 1), slots, 0, &[])?;
-            runner.set_content(Arc::new(memory), class)?;
+        if content {
+            runner.set_content()?;
         }
         Ok(runner)
     };
@@ -1413,7 +1527,11 @@ fn profile_instances(
     })
 }
 
-/// The meta owner of a text rank's cache over `layout`, at the fewest units the cache serves
+/// The bytes of one unit of an arena on the meta device, which allocates nothing: the largest
+/// alignment a page is read at, so every page of the layout lies whole in its units.
+pub(crate) const META_UNIT: u64 = crate::memory::pool::layout::MAX_ALIGN;
+
+/// The meta owner of a text rank's arena over `layout`, at the fewest units the arena serves
 /// with, and the config of its runner of `model` over it, as `model_runner` sizes them (steps
 /// 6-7): what the rank's profile run computes over, and what its statement reads until its
 /// opening.
@@ -1426,22 +1544,16 @@ fn meta_owners(
     model: &crate::package::PackageModel,
     layout: &Arc<CacheLayout>,
 ) -> Result<(StepConfig, Arc<Mutex<KvCacheMemory>>)> {
-    let least = fewest_units(layout);
-    let config = model_runner.causal_config(model, layout, least)?;
-    let cache = KvCacheMemory::meta(model_runner.cache_config(Arc::clone(layout), least, None))?;
+    let least = fewest_units(layout, META_UNIT);
+    let config = model_runner.causal_config(model)?;
+    let step = StepRunner::step_counts(&config, !layout.fields.is_empty());
+    let cache = KvCacheMemory::meta(model_runner.cache_config(
+        Arc::clone(layout),
+        (least, META_UNIT),
+        None,
+        step,
+    ))?;
     Ok((config, Arc::new(Mutex::new(cache))))
-}
-
-/// The device bytes of the region of encoder outputs of a rank that encodes `model`'s content of
-/// at most `rows` rows (`ContentState::region_units`), which its media memory takes from the
-/// resident pool.
-///
-/// # Errors
-///
-/// A model without a content context, no rows, or a region of more units than a session numbers.
-pub(super) fn encoder_bytes(model: &crate::package::PackageModel, rows: u32) -> Result<u64> {
-    let units = ContentState::region_units(model, rows)?;
-    Ok(BufferMemory::device_bytes(units, 0, 0, UNIT_BYTES))
 }
 
 /// The hook through which union member `place` asks every other member to join its step: a
@@ -1485,12 +1597,13 @@ pub(crate) fn group_over(
 
     communicator
         .map(|communicator| {
-            let mut group = ops::Group::new(communicator)?;
             // With the daemon's engine environment NCCL connects a communicator's transports as
             // it forms, and keeps some of their files linked in `/dev/shm` until it is destroyed:
-            // they are named to the daemon now, so a start that fails or is killed from here on
-            // leaves none of them behind once its process is reaped.
+            // they are named to the daemon as soon as the communicator forms, so a start that
+            // fails or is killed from here on leaves none of them behind once its process is
+            // reaped.
             crate::process::state_shared_memory();
+            let mut group = ops::Group::new(communicator)?;
             if let Some(meet) = meet {
                 group = group.with_meet(meet);
             }

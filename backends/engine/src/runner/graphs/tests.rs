@@ -12,14 +12,14 @@ use nn::functional::{WeightOrder, linear};
 use nn::{ExpertExchange, TokenBatch};
 
 use crate::memory::pool::Blocks;
-use crate::runner::model::StateViews;
+use crate::memory::pool::View;
 use ops::fill;
 use ops::{Generation, Image};
 use tensor::{DType, Device, Tensor};
 
 use storage::runtime::GroupId;
 
-use super::{FirstUses, Graphs, Prepared};
+use super::{FirstUses, Graphs, Prepared, Probed, spread};
 use crate::error::{Error, Result};
 use crate::memory::tables::BlockTables;
 use crate::runner::buckets::Bucket;
@@ -35,10 +35,12 @@ const ROWS: usize = 4;
 const COLUMN: u64 = 256;
 const IDS: u64 = 0;
 const POSITIONS: u64 = COLUMN;
-const SLOTS: u64 = 2 * COLUMN;
 const LENGTHS: u64 = 3 * COLUMN;
 const OFFSETS: u64 = 4 * COLUMN;
 const INPUTS: u64 = 5 * COLUMN;
+
+/// The module path of the test model's routed layer, whose expert load a context may lend.
+const ROUTED: &str = "model.decoder.experts";
 
 /// A meta weight: a shape and an element type at an address nothing reads.
 /// The packages the tests' forwards resolve the base's operators in: the tree's built-in
@@ -47,7 +49,7 @@ pub(crate) fn packages() -> Arc<dyn ops::Packages> {
     static TREE: std::sync::OnceLock<Arc<dyn ops::Packages>> = std::sync::OnceLock::new();
     Arc::clone(TREE.get_or_init(|| {
         let builtins = registry::tree_builtins().expect("the tree's built-in packages build");
-        crate::modules::packages(&builtins, None).expect("the built-in packages instantiate")
+        crate::modules::packages(builtins, None).expect("the built-in packages instantiate")
     }))
 }
 
@@ -63,7 +65,7 @@ pub(crate) fn embedded(ids: &Tensor, table: &Tensor) -> nn::Result<Tensor> {
 }
 
 fn weight(address: u64, dims: &[usize]) -> Tensor {
-    ops::retained(address, dims, DType::BF16, &ops::meta()).unwrap()
+    ops::meta_at(address, dims, DType::BF16).unwrap()
 }
 
 /// A causal language model of three `nn` operators and one host value.
@@ -79,11 +81,14 @@ struct Tiny {
     /// Whether the decoder normalizes with `regained`: the same launch table, another
     /// operand.
     regain: AtomicBool,
+    /// What the routed layer reads where its context lends no expert load.
+    uncounted: Tensor,
 }
 
 impl Tiny {
     fn new() -> Self {
         Self {
+            uncounted: ops::meta_at(0x6_0000, &[HIDDEN], DType::I64).unwrap(),
             table: weight(0x1_0000, &[VOCABULARY, HIDDEN]),
             gain: weight(0x2_0000, &[HIDDEN]),
             regained: weight(0x4_0000, &[HIDDEN]),
@@ -94,25 +99,22 @@ impl Tiny {
     }
 }
 
-/// An appended context the test model attends over none of: one meta block of one layer.
+/// An appended context the test model attends over none of: one layer of one head of 8 BF16
+/// elements, over an arena of no device.
 fn unread() -> Blocks {
-    let meta = |dims: &[usize], dtype| ops::meta_tensor(dims, dtype).unwrap();
-    Blocks {
-        tables: meta(&[1, 1], DType::U32),
-        writable: meta(&[1, 1], DType::U32),
-        block_size: 1,
-        planes: [
-            meta(&[1, 1, 1, 1, 1], DType::BF16),
-            meta(&[1, 1, 1, 1, 1], DType::BF16),
-        ],
-        flags: [
-            meta(&[1, 1, 1, 1, 1], DType::U8),
-            meta(&[1, 1, 1, 1, 1], DType::U8),
-        ],
-        scales: None,
-        index_keys: None,
-        workspace: meta(&[1], DType::U8),
-    }
+    use crate::memory::context::{ContextLayout, StateField};
+
+    let field = |name: &str| StateField {
+        name: name.to_owned(),
+        dtype: DType::BF16,
+        dims: vec![1, 8],
+    };
+    let keys =
+        ContextLayout::appended_planes("kv", (0, 0), 1, vec![field("keys"), field("values")]);
+    let arena =
+        crate::memory::pool::meta_arena(&[keys], (16, DType::BF16), (1, 1), Default::default())
+            .unwrap();
+    arena.blocks(0).unwrap()
 }
 
 impl Tiny {
@@ -124,7 +126,7 @@ impl Tiny {
         &self,
         batch: &TokenBatch,
         _pages: &Blocks,
-        _state: Option<&StateViews>,
+        _state: Option<&View>,
         _exchange: Option<&ExpertExchange>,
         hidden: &Tensor,
     ) -> nn::Result<Tensor> {
@@ -142,6 +144,10 @@ impl Tiny {
                 false => &self.gain,
             };
             let normed = scaled(&shifted, gain)?;
+            // A routed layer adds its routes into the counters its context lends, or into none:
+            // the same launches, of which the counters are an operand.
+            let counters = ops::moe::layer_load(ROUTED).unwrap_or_else(|| self.uncounted.clone());
+            let normed = normed.broadcast_add(&counters.to_dtype(normed.dtype())?)?;
             if self.deep.load(Ordering::Relaxed) {
                 return scaled(&normed, &self.gain);
             }
@@ -195,7 +201,6 @@ impl Forward for TinyRunner {
             token_ids: None,
             token_history: None,
             positions: self.column(POSITIONS, rows, DType::I32)?,
-            slot_mapping: self.column(SLOTS, rows, DType::U32)?,
             seq_lens: self.column(LENGTHS, rows, DType::U32)?,
             query_offsets: self.column(OFFSETS, rows + 1, DType::U32)?,
             queries: nn::spans(&self.column(OFFSETS, rows + 1, DType::U32)?)?,
@@ -208,10 +213,10 @@ impl Forward for TinyRunner {
             live_tokens: None,
             state_offsets: None,
             state_lens: None,
-            state_blocks: None,
+            state_pages: None,
             checkpoints: None,
-            checkpoint_blocks: None,
-            token_blocks: None,
+            checkpoint_pages: None,
+            token_pages: None,
             parents: None,
             draws: None,
             following: None,
@@ -443,7 +448,7 @@ fn prepared_values(graphs: &Graphs, bytes: usize) -> Vec<u8> {
         panic!("inputs are prepared");
     };
     let slot = *slot;
-    let (base, length) = state.buffer.as_mut().unwrap().values_ptr(slot);
+    let (base, length, _) = state.buffer.as_mut().unwrap().values_ptr(slot).unwrap();
     assert!(bytes as u64 <= length);
 
     // SAFETY: the area is `length` bytes of the ring's host memory, which the borrow keeps.
@@ -467,7 +472,8 @@ fn a_profile_run_states_keys_the_region_and_the_input_copy_bytes() {
 
     // The operators in the order the forward launches them: the batch's query spans, then the
     // model's embedding gather, the host value's cast, its addition, the normalization's
-    // product and the head's product.
+    // product, the routed layer's cast of its counters and their addition, and the head's
+    // product.
     let launched = operators(&table);
     assert_eq!(
         launched,
@@ -476,6 +482,8 @@ fn a_profile_run_states_keys_the_region_and_the_input_copy_bytes() {
             "index",
             "cast",
             "elementwise_binary",
+            "elementwise_binary",
+            "cast",
             "elementwise_binary",
             "gemm"
         ]
@@ -612,8 +620,7 @@ fn a_capture_records_the_profile_run_s_launches_and_the_forward_s_input_copies()
         assert_eq!(copies.len(), 1);
 
         // The one host value is the first copy of the forward: offset zero of the values.
-        let (offset, _, length) = copies[0];
-        assert_eq!((offset, length), (0, bytes));
+        assert_eq!((copies[0].offset(), copies[0].bytes()), (0, bytes));
     }
 
     assert_eq!(
@@ -647,7 +654,8 @@ fn a_capture_whose_launches_differ_from_the_profile_run_is_refused() {
 fn prepare_inputs_writes_each_replay_s_host_values_where_the_input_copies_read() {
     let (mut runner, _) = captured();
     let bucket = Bucket::decode(4, true);
-    let (offset, _, bytes) = runner.graphs.input_copies(&bucket).unwrap()[0];
+    let copy = runner.graphs.input_copies(&bucket).unwrap()[0].clone();
+    let (offset, bytes) = (copy.offset(), copy.bytes());
     assert_eq!(offset, 0);
 
     for bound in [32_u32, 48] {
@@ -663,6 +671,43 @@ fn prepare_inputs_writes_each_replay_s_host_values_where_the_input_copies_read()
             .collect();
         assert_eq!(prepared_values(&runner.graphs, bytes as usize), expected);
     }
+}
+
+#[test]
+fn a_matching_step_is_prepared_only_when_it_launches_what_its_graph_captured() {
+    let (runner, _) = captured();
+    let bucket = Bucket::decode(4, true);
+    let prepared = |runner: &TinyRunner| runner.graphs.state.borrow().prepared.is_some();
+
+    // The same launches over the same operands, whatever the step's host values: prepared, with
+    // this step's values where the capture's copy reads them.
+    runner.bound.set(40);
+    assert!(runner.graphs.prepare_matching(&runner, &bucket).unwrap());
+    let bytes = runner.graphs.input_copies(&bucket).unwrap()[0].bytes();
+    let expected: Vec<u8> = std::iter::repeat_n(40_f32, ROWS)
+        .flat_map(f32::to_ne_bytes)
+        .collect();
+    assert_eq!(prepared_values(&runner.graphs, bytes as usize), expected);
+    runner.graphs.state.borrow_mut().prepared = None;
+
+    // The same launch table over another operand, and another launch table: nothing prepared.
+    runner.model.regain.store(true, Ordering::Relaxed);
+    assert!(!runner.graphs.prepare_matching(&runner, &bucket).unwrap());
+    assert!(!prepared(&runner));
+    runner.model.regain.store(false, Ordering::Relaxed);
+    runner.model.deep.store(true, Ordering::Relaxed);
+    assert!(!runner.graphs.prepare_matching(&runner, &bucket).unwrap());
+    assert!(!prepared(&runner));
+    runner.model.deep.store(false, Ordering::Relaxed);
+
+    // A bucket with no graph prepares nothing.
+    assert!(
+        !runner
+            .graphs
+            .prepare_matching(&runner, &Bucket::decode(8, true))
+            .unwrap()
+    );
+    assert!(!prepared(&runner));
 }
 
 #[test]
@@ -881,6 +926,99 @@ fn a_rollback_on_trial_serves_the_kept_generation_again() {
     assert!(runner.graphs.rollback(2).is_err());
 }
 
+/// The expert load of [`ROUTED`]: `HIDDEN` I64 counters at an address nothing reads.
+fn expert_load() -> ops::moe::ExpertLoad {
+    let counters = ops::meta_at(0x5_0000, &[HIDDEN], DType::I64).unwrap();
+    ops::moe::ExpertLoad::new(std::collections::BTreeMap::from([(
+        ROUTED.to_owned(),
+        counters,
+    )]))
+}
+
+/// A generation that changes nothing the forward launches finds every bucket unchanged on graphs
+/// whose captures counted an expert load, as on graphs that count none: the examination of a
+/// generation's forward, over an instance beside the serving graphs as a worker profiles it, lends
+/// the load the captures were made under. A tensor group's first rank counts the group's load and
+/// the others count none, so a disagreement here has the first rank capture every bucket again
+/// and the others none.
+#[test]
+fn a_generation_examines_a_bucket_under_the_expert_load_its_graph_counts() {
+    let profiled = TinyRunner::new(Arc::new(crate::modules::kernels::generation(0)));
+    profiled.graphs.profile_run(&profiled).unwrap();
+    let serving = generation_of(&profiled, 1);
+    let next = Arc::new(serving.next(2));
+
+    for counts in [true, false] {
+        let runner = TinyRunner::new(Arc::clone(&serving));
+        if counts {
+            runner.graphs.lend_expert_load(expert_load());
+        }
+        runner.graphs.profile_run(&runner).unwrap();
+
+        // Each bucket captured under the load the graphs lend, as the launching context captures.
+        for bucket in runner.buckets() {
+            let graph = runner.graphs.capture(&runner, &bucket, &serving).unwrap();
+            runner.graphs.install(&bucket, 1, Some(graph)).unwrap();
+        }
+
+        let instance = runner.capturer(runner.graphs.beside().unwrap()).unwrap();
+        for bucket in runner.buckets() {
+            let held = runner.graphs.served_launches(&bucket);
+            let changed = instance
+                .graphs()
+                .examine(&*instance, &bucket, held.as_ref(), Some(&serving), &next)
+                .unwrap();
+            assert!(
+                !changed,
+                "bucket {bucket} is examined as changed (load counted: {counts})"
+            );
+        }
+    }
+}
+
+/// A release the process's reclaimer runs (`platform::reclaim`) that blocks until `go` is sent,
+/// as a `cuMemFree` on a device whose collective waits for another rank does, or for a bound
+/// that ends the test either way; `done` is set once it returned.
+fn blocked_release() -> (std::sync::mpsc::Sender<()>, Arc<AtomicBool>) {
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let done = Arc::new(AtomicBool::new(false));
+    let returned = Arc::clone(&done);
+    platform::reclaim::defer(move || {
+        let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
+        returned.store(true, Ordering::Release);
+        Ok(())
+    });
+    (go, done)
+}
+
+/// A rank's commit and rollback end without waiting for the process's reclaimer, whose queue
+/// holds the releases of every rank of the process: a release that waits for another rank's
+/// device, whose collective waits for this rank's next batch, would otherwise hold the rank in
+/// its commit for good.
+#[test]
+fn a_commit_or_rollback_does_not_wait_for_the_process_s_deferred_releases() {
+    let (runner, serving) = captured();
+    let next = replacing(&runner, &serving, 2, "elementwise_binary");
+    prepared(&runner, &serving, &next);
+    runner.graphs.switch(2).unwrap();
+
+    let (go, released) = blocked_release();
+    runner.graphs.commit(2).unwrap();
+    assert!(!released.load(Ordering::Acquire));
+    go.send(()).unwrap();
+    assert_eq!(runner.graphs.generation(), 2);
+
+    let later = replacing(&runner, &next, 3, "elementwise_binary");
+    prepared(&runner, &next, &later);
+    runner.graphs.switch(3).unwrap();
+
+    let (go, released) = blocked_release();
+    runner.graphs.rollback(3).unwrap();
+    assert!(!released.load(Ordering::Acquire));
+    go.send(()).unwrap();
+    assert_eq!(runner.graphs.generation(), 2);
+}
+
 #[test]
 fn a_prepared_generation_is_rolled_back_without_touching_the_serving_one() {
     let (runner, serving) = captured();
@@ -1054,4 +1192,57 @@ fn an_input_tensor_lies_inside_the_runner_s_input_block() {
     // Unaligned, and past the block.
     assert!(runner.graphs.input(4, ROWS, DType::U32).is_err());
     assert!(runner.graphs.input(OFFSETS, 65, DType::U32).is_err());
+}
+
+/// The instantiation the warm-up projects is the measured bytes of the probe's kernel nodes
+/// scaled to the nodes left: graphs of as many nodes as the probe's take what the probe took,
+/// none take nothing, and a probe that covered no node projects nothing rather than dividing by
+/// it. A projection of more nodes than fit in a product of two `u64`s stays exact.
+#[test]
+fn the_projected_instantiation_scales_the_probe_by_kernel_nodes() {
+    let probed = Probed {
+        bytes: 3 << 30,
+        nodes: 150_000,
+    };
+    assert_eq!(probed.projected(150_000), 3 << 30);
+    assert_eq!(probed.projected(450_000), 9 << 30);
+    assert_eq!(probed.projected(0), 0);
+    assert_eq!(probed.projected(50_000), 1 << 30);
+
+    let empty = Probed { bytes: 0, nodes: 0 };
+    assert_eq!(empty.projected(1_000_000), 0);
+
+    let large = Probed {
+        bytes: u64::MAX / 2,
+        nodes: 4,
+    };
+    assert_eq!(large.projected(4), u64::MAX / 2);
+    assert_eq!(large.projected(8), u64::MAX - 1);
+}
+
+/// A probe's order spreads every prefix evenly over the graphs sorted by size: a prefix of a
+/// power of two's length takes one position from each equal share of the positions, and the
+/// order holds every position once.
+#[test]
+fn a_probe_takes_its_graphs_spread_evenly_over_their_sizes() {
+    assert_eq!(spread(0), Vec::<usize>::new());
+    assert_eq!(spread(1), [0]);
+    assert_eq!(spread(8), [0, 4, 2, 6, 1, 5, 3, 7]);
+    assert_eq!(spread(5), [0, 4, 2, 1, 3]);
+
+    let count = 1000;
+    let order = spread(count);
+    let mut sorted = order.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, (0..count).collect::<Vec<_>>());
+    for length in [2, 4, 8, 16] {
+        let share = 1024 / length;
+        let mut shares: Vec<usize> = order[..length].iter().map(|&p| p / share).collect();
+        shares.sort_unstable();
+        assert_eq!(
+            shares,
+            (0..length).collect::<Vec<_>>(),
+            "prefix of {length}"
+        );
+    }
 }

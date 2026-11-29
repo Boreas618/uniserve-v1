@@ -210,8 +210,16 @@ use crate::runtime::{Open, Opened};
 /// holds the storage's creating handle until the server frees it
 /// ([`Event::StorageReleased`]). In version 40 a quota states the room the stagings the
 /// Transfer Server keeps for the deployment's other hosts may still take on its GPU
-/// ([`Quota::transfer_staging`]). No earlier version is spoken.
-pub const VERSIONS: service::Versions = service::Versions::new(39, 40);
+/// ([`Quota::transfer_staging`]). In version 41 a borrow states the lent blocks' pages by their
+/// bytes ([`Lent::pages`]), which a page of an arena region needs, lying inside a unit. In
+/// version 42 a rank's place of an arena region states the ranges of the model's axes its pages
+/// hold ([`UnitLayout::arena`]), by which a handoff reshards an arena page between replicas of
+/// other tensor-parallel layouts. In version 43 the server names the storages one request freed
+/// in one event ([`Event::StoragesReleased`]), the Transfer Server reports the creating handles
+/// it released ([`Request::Released`]), and a request whose handling freed such storage is
+/// responded once they are released, so its storage has left the GPU. No earlier version is
+/// spoken.
+pub const VERSIONS: service::Versions = service::Versions::new(39, 43);
 
 /// The bytes of a peer's live exposures on one host beyond which the peer exposes nothing more
 /// until one of them ends, unless it has none live ([`Request::Expose`]): the bound of the
@@ -253,7 +261,11 @@ pub enum Request {
     /// `epoch`, replacing those it stated before: the epoch's retention of a
     /// scope ends once no claimant of the epoch names it. Every epoch of
     /// `retire` ends on the host: its retention of every tensor ends, and a
-    /// tensor no epoch retains is released. Refused while a previous head of
+    /// tensor no epoch retains is released. A retired epoch's KV cache
+    /// segments that no storage backs then leave the buffer pool's segment
+    /// tables ([`Request::Withdraw`]) once no session of the epoch is open, so
+    /// a later session of their layout finds none of them ([`Response::Opened`]).
+    /// Refused while a previous head of
     /// the deployment is connected. Every process of the deployment that
     /// belongs to no current worker is shot down.
     Claim {
@@ -273,10 +285,7 @@ pub enum Request {
     /// Release every tensor the caller's scope retains in the caller's epoch
     /// that `keys` does not list; the copies of listed keys at the locations
     /// `at` lists are retained (every copy when `at` is empty).
-    Retain {
-        keys: Vec<Key>,
-        at: Vec<Location>,
-    },
+    Retain { keys: Vec<Key>, at: Vec<Location> },
     /// Epochs in the head's deployment retain their weights and the exact
     /// `cache_keys` holding completed rollback copies. Their retention of
     /// every other exclusive tensor ends. A tensor no other epoch retains
@@ -347,14 +356,10 @@ pub enum Request {
     },
     /// Make the caller the writer of exclusive tensors it holds in standby,
     /// once their previous writer is out.
-    Promote {
-        keys: Vec<Key>,
-    },
+    Promote { keys: Vec<Key> },
     /// Give up write access: the caller has drained its streams and
     /// unmapped or downgraded its mappings.
-    Release {
-        keys: Vec<Key>,
-    },
+    Release { keys: Vec<Key> },
     /// Every tensor, storage and claim the server holds.
     List,
     /// Serve with `settings` from now on, every one of which the running server takes
@@ -529,6 +534,12 @@ pub enum Request {
         fabric: Option<FabricHandle>,
         failure: Option<String>,
     },
+    /// From the Transfer Server (version 43): it released the creating handle of each of
+    /// `storages`, which [`Event::StoragesReleased`] named, or holds none of it, so nothing of this
+    /// process keeps their storage on its GPU any more. The server responds to the request whose
+    /// handling freed them once every one of them is released. Responded with
+    /// [`Response::Noted`].
+    Released { storages: Vec<u64> },
     /// From an engine's main process, a [`Role::Head`] of the epoch the
     /// layout states, connected on the host: open the engine's session with
     /// the buffer pool of its deployment, one of
@@ -627,10 +638,7 @@ pub enum Request {
     /// the storages; refused, changing nothing, while a unit of it is in a
     /// region (a resize shrinks the regions first), or when the table holds
     /// no such segment.
-    Withdraw {
-        region: String,
-        segment: Segment,
-    },
+    Withdraw { region: String, segment: Segment },
     /// From a worker: part `part` of the host region `region` of its
     /// deployment's buffer pool, `bytes` of every unit, whose memfd the
     /// server creates at the first request (on `numa_node` when given) and
@@ -722,9 +730,7 @@ pub enum Request {
     /// pages held, and may lag what the tiers hold, which costs only reuse. A server that holds
     /// no directory (one that reports to another) knows its own node alone. Responded with
     /// [`Response::Hits`], one entry per chain in order.
-    Hits {
-        chains: Vec<Vec<Key>>,
-    },
+    Hits { chains: Vec<Vec<Key>> },
 }
 
 /// The pages one tier of a node holds, as a node reports them to the cluster directory
@@ -974,12 +980,19 @@ pub enum Event {
     /// To the Transfer Server: the server released the allocation; it
     /// unmaps it once no task copies it.
     AllocationReleased { allocation: Allocation },
-    /// To the Transfer Server: the server freed the ledger's storage `storage`, which this
-    /// Transfer Server created with a fabric handle ([`Event::Allocate`]): it releases the
-    /// creating handle, after which the fabric handle imports no more. Unlike
+    /// To the Transfer Server of a version before 43: the server freed the ledger's storage
+    /// `storage`, which this Transfer Server created with a fabric handle ([`Event::Allocate`]):
+    /// it releases the creating handle, after which the fabric handle imports no more. Unlike
     /// [`Event::AllocationReleased`], which a storage the server still retains is given back by
     /// too, it names only storage the server freed.
     StorageReleased { storage: u64 },
+    /// To the Transfer Server (version 43): the server freed the ledger's `storages`, which this
+    /// Transfer Server created with fabric handles ([`Event::Allocate`]), all those one request
+    /// freed together: it releases their creating handles, after which their fabric handles
+    /// import no more and their storage leaves the GPU, and reports them
+    /// ([`Request::Released`]). It names only storage the server freed, as
+    /// [`Event::StorageReleased`] does.
+    StoragesReleased { storages: Vec<u64> },
     /// To the Transfer Server: copy `moves` as task `task` at `priority`,
     /// and report with [`Request::Copied`].
     Task {

@@ -27,7 +27,8 @@ output. `Learned(g, key)` names a fresh block identity with the `BlockKey` the
 Rust machine published under that key. `Reclaim(g, key)` reclaims the block by
 its identity; an entry the pool never named is first bound to one by a
 `Learned` input, a TLA stutter. `Commit(r)` lists the snapshots the TLA step
-took. `AddRequest(r)` after `Forget(r)` reuses the lowest free Rust slot, and
+took. `KeepTail(r)` publishes the tails the TLA step added to the catalogue,
+and an `Admit` that starts past a block boundary names the tails it clones. `AddRequest(r)` after `Forget(r)` reuses the lowest free Rust slot, and
 the driver follows the request to it.
 
 Usage:
@@ -89,6 +90,10 @@ ALL_CONFIGS: tuple[str, ...] = (
     "MC_Tenants",
     "MC_Tier",
     "MC_Disagg",
+    "MC_SkipReading",
+    "MC_NoWrite",
+    "MC_Tail",
+    "MC_Snapshots",
 )
 
 # The operator definitions of each `configs/MC_*.tla` the `.cfg` substitutes
@@ -112,6 +117,11 @@ CONFIG_DECLS: dict[str, dict[str, Any]] = {
         "homes": {"r1": "g1", "r2": "g1"},
     },
     "MC_Hybrid": {
+        "contexts": [("kv", _KV), ("gdn", _GDN)],
+        "prompts": {"r1": "aba", "r2": "abb"},
+        "homes": {"r1": "g1", "r2": "g1"},
+    },
+    "MC_Snapshots": {
         "contexts": [("kv", _KV), ("gdn", _GDN)],
         "prompts": {"r1": "aba", "r2": "abb"},
         "homes": {"r1": "g1", "r2": "g1"},
@@ -156,6 +166,21 @@ CONFIG_DECLS: dict[str, dict[str, Any]] = {
         "contexts": [("kv", _KV), ("gdn", _GDN)],
         "prompts": {"r1": "aba", "r2": "aba"},
         "homes": {"r1": "g1", "r2": "g2"},
+    },
+    "MC_SkipReading": {
+        "contexts": [("kv", _KV)],
+        "prompts": {"r1": "aba", "r2": "aba"},
+        "homes": {"r1": "g1", "r2": "g1"},
+    },
+    "MC_NoWrite": {
+        "contexts": [("kv", _KV), ("gdn", _GDN)],
+        "prompts": {"r1": "aba", "r2": "aba"},
+        "homes": {"r1": "g1", "r2": "g1"},
+    },
+    "MC_Tail": {
+        "contexts": [("kv", _KV), ("swa", {**_KV, "window": 1})],
+        "prompts": {"r1": "aba", "r2": "abaa"},
+        "homes": {"r1": "g1", "r2": "g1"},
     },
 }
 
@@ -214,6 +239,12 @@ def config_meta(cfg: str) -> dict[str, Any]:
         # Each request's isolation key (`Salt`): the bytes of its TLA string; one
         # salt for every request unless the configuration states them.
         "salts": [decls.get("salts", {}).get(r, "s1") for r in requests],
+        # Each request's `skip_reading_prefix_cache`: its membership of `SkipReading`.
+        "skips": [r in tla_names(consts.get("SkipReading", "{}")) for r in requests],
+        # Each request's `no_write`: its membership of `NoWrite`.
+        "no_writes": [
+            r in tla_names(consts.get("NoWrite", "{}")) for r in requests
+        ],
     }
 
 
@@ -289,6 +320,12 @@ class Normalizer:
                         "m": s["m"],
                         "out": self.tokens(s["out"]),
                         "inputs": self.tokens(s["inputs"]),
+                        # Per context, the blocks the step's reservation made
+                        # private (TLA indices are 1-based).
+                        "grew": [
+                            sorted(i - 1 for i in fn_get(s["grew"], c)["$set"])
+                            for c in self.ctx
+                        ],
                     }
                     for s in seq
                 ]
@@ -309,18 +346,23 @@ class Normalizer:
 
         A step names the request, group and key its action takes. TLC names the disjuncts of `Next` that quantify over the shared blocks
         (`Reclaim(s[1], s[2])`, `Store(s[1], s[2])`, `Demote(s[1], s[2])`),
-        over the published keys (`Learned(g, key)`) and over the tier
-        (`Load(g, t[1])`) by `Next` alone: the step that drops one shared
-        block is `Demote` of it when the tier gains its key, else `Reclaim`;
-        the one that adds one is `Load` of it when the tier holds its key,
-        else `Learned`; the one that only adds a key to the tier is `Store`.
+        over the published keys (`Learned(g, key)`, `TierLearned(key)`) and
+        over the tier (`Load(g, t[1])`) by `Next` alone: the step that drops
+        one shared block is `Demote` of it when the tier gains its key, else
+        `Reclaim`; the one that adds one is `Load` of it when the tier holds
+        its key, else `Learned`; the one that only adds a key to the tier is
+        `TierLearned` when no group knows the key or the step first reaches
+        `tierLearned`, else `Store` (the two leave the same state: the tier
+        gains the key with the content it names).
         """
         out: list[dict[str, Any]] = []
         prev: dict[str, Any] | None = None
+        prev_seen: list[Any] = []
         for step in trace:
             act = step["action"]
             args = step["args"]
             st = self.state(step["state"])
+            seen = step["state"]["seen"]["$set"]
             norm: dict[str, Any] = {"act": act, "s": st}
             if act == "Next":
                 assert prev is not None
@@ -341,10 +383,20 @@ class Normalizer:
                     after == before and len(tier_after) == len(tier_before) + 1
                 ):
                     (key,) = tier_after - tier_before
-                    norm["act"] = "Store"
-                    entry = min(
+                    known = sorted(
                         e for e in before if json.dumps(json.loads(e)[1]) == key
                     )
+                    learned = (
+                        "tierLearned" in seen and "tierLearned" not in prev_seen
+                    )
+                    if learned or not known:
+                        norm["act"] = "TierLearned"
+                        norm["key"] = json.loads(key)
+                        out.append(norm)
+                        prev, prev_seen = st, seen
+                        continue
+                    norm["act"] = "Store"
+                    entry = known[0]
                 else:
                     raise ValueError(f"unidentified Next step: {step}")
                 norm["g"], norm["key"] = json.loads(entry)
@@ -356,7 +408,7 @@ class Normalizer:
             elif args:
                 norm["r"] = self.meta["requests"].index(args[0])
             out.append(norm)
-            prev = st
+            prev, prev_seen = st, seen
         return out
 
 
@@ -420,8 +472,8 @@ def simulate_config(
         return [tlc_sim.parse_trace_file(f) for f in files]
 
 
-# The block and snapshot digests of `core/src/contexts/keys.rs`
-# (`spec_block_digest`, `spec_snap_digest`), recomputed from the public SHA-256
+# The block, snapshot and tail digests of `core/src/contexts/keys.rs`
+# (`spec_block_digest`, `spec_snap_digest`, `spec_tail_digest`), recomputed from the public SHA-256
 # chain primitives of `evoserve_core::key`: what a key names, independent of the
 # contexts module's own composition of them. Needs `Digest`, `Key`, `page_key`,
 # `KeyForm` and `Token` in scope.
@@ -444,6 +496,7 @@ fn final_digest(ver: usize, ctx: usize, form: KeyForm, chain: &Key, tail: &[Toke
         KeyForm::Content => 0,
         KeyForm::Prefix => 1,
         KeyForm::Snapshot => 2,
+        KeyForm::Tail => 3,
     };
     let mut digest = Digest::new(b"evoserve-context-key");
     digest.number(ver as u64);
@@ -467,6 +520,14 @@ fn block_digest(ver: usize, c: usize, by_content: bool, after: usize, salt: &[u8
 /// `spec_snap_digest`: the digest of the snapshot at block-aligned depth `d` over `s`.
 fn snap_digest(ver: usize, c: usize, salt: &[u8], s: &[Token], d: usize, b: usize) -> Key {
     final_digest(ver, c, KeyForm::Snapshot, &chain(salt, s, d / b, b), &[])
+}
+
+/// `spec_tail_digest`: the digest of the tail of the first `e` positions of `s` (`e` not a
+/// multiple of `b`): the chain through its full blocks and the tokens of its partial block
+/// (the configurations hold no input rows).
+fn tail_digest(ver: usize, c: usize, salt: &[u8], s: &[Token], e: usize, b: usize) -> Key {
+    let full = e / b;
+    final_digest(ver, c, KeyForm::Tail, &chain(salt, s, full, b), &s[full * b..e])
 }
 """
 
@@ -516,6 +577,8 @@ struct TStep {
     m: usize,
     out: Vec<Token>,
     inputs: Vec<Token>,
+    /// Per context, the blocks the step's reservation made private.
+    grew: Vec<Vec<usize>>,
 }
 
 #[derive(Clone, Debug)]
@@ -547,6 +610,7 @@ fn parse_form(s: &str) -> KeyForm {
         "content" => KeyForm::Content,
         "prefix" => KeyForm::Prefix,
         "snapshot" => KeyForm::Snapshot,
+        "tail" => KeyForm::Tail,
         other => panic!("unknown key form {other:?}"),
     }
 }
@@ -623,6 +687,12 @@ fn parse_state(v: &JVal) -> TState {
                         m: s.get("m").as_usize(),
                         out: parse_tokens(s.get("out")),
                         inputs: parse_tokens(s.get("inputs")),
+                        grew: s
+                            .get("grew")
+                            .as_arr()
+                            .iter()
+                            .map(|row| row.as_arr().iter().map(|x| x.as_usize()).collect())
+                            .collect(),
                     })
                     .collect()
             })
@@ -662,7 +732,7 @@ fn dev_rec(st: &TState, r: usize) -> Vec<Token> {
 
 /// The digest of a TLA key: a content key is the block's own tokens; a prefix key the
 /// tokens through its block and the context's `after` tokens past it; a snapshot key its
-/// whole (block-aligned) prefix.
+/// whole (block-aligned) prefix; a tail key the prefix through its last position.
 fn digest(key: &TKey, decls: &[ContextDecl], b: usize) -> Key {
     let after = decls[key.ctx].after;
     match key.form {
@@ -676,6 +746,10 @@ fn digest(key: &TKey, decls: &[ContextDecl], b: usize) -> Key {
             assert_eq!(key.toks.len() % b, 0, "snapshot key off a block boundary");
             snap_digest(key.ver, key.ctx, &key.salt, &key.toks, key.toks.len(), b)
         }
+        KeyForm::Tail => {
+            assert_ne!(key.toks.len() % b, 0, "tail key on a block boundary");
+            tail_digest(key.ver, key.ctx, &key.salt, &key.toks, key.toks.len(), b)
+        }
     }
 }
 
@@ -683,20 +757,25 @@ fn digest(key: &TKey, decls: &[ContextDecl], b: usize) -> Key {
 /// sequences, of cells, digests and requests.
 fn canon(o: Output) -> Output {
     match o {
-        Output::Admitted { request, group, prefix, mut mapped, mut live } => {
+        Output::Admitted { request, group, prefix, mut mapped, mut live, mut cloned } => {
             mapped.sort();
             live.sort();
-            Output::Admitted { request, group, prefix, mapped, live }
+            cloned.sort();
+            Output::Admitted { request, group, prefix, mapped, live, cloned }
         }
-        Output::Committed { request, committed_pos, done, mut published, mut mapped, mut released } => {
+        Output::TailKept { request, tokens, mut published } => {
             published.sort_by_key(|(c, k, _)| (*c, *k));
-            mapped.sort();
-            released.sort();
-            Output::Committed { request, committed_pos, done, published, mapped, released }
+            Output::TailKept { request, tokens, published }
         }
-        Output::Withdrawn { request, steps, mut released } => {
+        Output::Committed { request, committed_pos, done, mut published, mut released } => {
+            published.sort_by_key(|(c, k, _)| (*c, *k));
             released.sort();
-            Output::Withdrawn { request, steps, released }
+            Output::Committed { request, committed_pos, done, published, released }
+        }
+        Output::Withdrawn { request, steps, mut released, mut dropped } => {
+            released.sort();
+            dropped.sort();
+            Output::Withdrawn { request, steps, released, dropped }
         }
         Output::Discarded { request, mut released } => {
             released.sort();
@@ -738,6 +817,10 @@ struct Driver {
     prompts: Vec<Vec<Token>>,
     /// Per TLA request, its isolation key.
     salts: Vec<Vec<u8>>,
+    /// Per TLA request, whether it skips reading the prefix cache (`SkipReading`).
+    skips: Vec<bool>,
+    /// Per TLA request, whether it writes nothing to the prefix cache (`NoWrite`).
+    no_writes: Vec<bool>,
     /// TLA request -> Rust slot.
     slot: Vec<usize>,
     /// Per TLA request, the `top` of the `Picked` output of each step in flight (`asked`).
@@ -767,6 +850,8 @@ impl Driver {
         let homes: Vec<usize> = meta.get("homes").as_arr().iter().map(|x| x.as_usize()).collect();
         let prompts: Vec<Vec<Token>> = meta.get("prompts").as_arr().iter().map(parse_tokens).collect();
         let salts: Vec<Vec<u8>> = meta.get("salts").as_arr().iter().map(|x| x.as_str().as_bytes().to_vec()).collect();
+        let skips: Vec<bool> = meta.get("skips").as_arr().iter().map(|x| x.as_bool()).collect();
+        let no_writes: Vec<bool> = meta.get("no_writes").as_arr().iter().map(|x| x.as_bool()).collect();
         let n = homes.len();
         Self {
             m,
@@ -777,6 +862,8 @@ impl Driver {
             homes,
             prompts,
             salts,
+            skips,
+            no_writes,
             slot: (0..n).collect(),
             asked: vec![Vec::new(); n],
             ids: BTreeMap::new(),
@@ -844,7 +931,7 @@ impl Driver {
     }
 
     /// The cells of TLA request `r` private in `pre` and empty in `post`.
-    fn dropped(&self, pre: &TState, post: &TState, r: usize) -> Vec<(usize, usize)> {
+    fn emptied(&self, pre: &TState, post: &TState, r: usize) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         for (c, row) in pre.tab[r].iter().enumerate() {
             for (k, cell) in row.iter().enumerate() {
@@ -939,7 +1026,7 @@ impl Driver {
     /// `Committed` output, the keys of the cells it publishes, and whether a window dropped a
     /// cell. Recomputes TLA's `Commit` over the pre-state and checks the table it gives against
     /// the post-state's.
-    fn commit(&self, pre: &TState, post: &TState, r: usize, ctx: &str) -> (Vec<usize>, Output, Vec<(usize, usize, TKey)>, bool) {
+    fn commit(&self, pre: &TState, post: &TState, r: usize, ctx: &str) -> (Vec<usize>, Output, Vec<(usize, usize, TKey)>, bool, bool, bool) {
         let b = self.b as i64;
         let nc = self.decls.len();
         let ni = self.ni();
@@ -966,8 +1053,16 @@ impl Driver {
             append(c) && *cell(c, k) == TCell::Own && ((k as i64) * b >= reserved(c) || passed(c, k))
         };
         let unheld = |c: usize, k: usize| append(c) && matches!(cell(c, k), TCell::Ref(_)) && passed(c, k);
+        // A block the kept positions newly fill (an earlier commit's duplicate stays as it is). A
+        // request of `NoWrite` keeps the blocks it fills as its own.
+        let n = pre.n[r] as i64;
         let full = |c: usize, k: usize| {
-            append(c) && *cell(c, k) == TCell::Own && (k as i64 + 1) * b <= kept && !passed(c, k)
+            append(c)
+                && *cell(c, k) == TCell::Own
+                && (k as i64 + 1) * b > n
+                && (k as i64 + 1) * b <= kept
+                && !passed(c, k)
+                && !self.no_writes[r]
         };
         // Every key the request publishes is named under its own salt.
         let salt = self.salts[r].clone();
@@ -1020,7 +1115,7 @@ impl Driver {
                     TCell::Ref(snap_key(c))
                 } else if append(c) && (dropped(c, k) || unheld(c, k)) {
                     TCell::None
-                } else if full(c, k) {
+                } else if full(c, k) && !pre.has(g, &pub_key(c, k)) {
                     TCell::Ref(pub_key(c, k))
                 } else {
                     cell(c, k).clone()
@@ -1031,24 +1126,20 @@ impl Driver {
             assert_eq!(table, post.tab[r], "{ctx}: the driver's Commit disagrees with TLC's table");
         }
 
-        // Published, mapped and released cells. A filled block whose key the group knows (or
-        // a block of this commit published under the same key) is mapped.
+        // The cells handed the pool under their keys, and released cells. Every block the kept
+        // positions newly fill and every snapshot taken goes to the pool, a duplicate (its key
+        // the group knows) too; the group gains the keys it did not know.
         let mut published: Vec<(usize, usize, TKey)> = Vec::new();
-        let mut mapped: Vec<(usize, usize, Key)> = Vec::new();
         let mut released: Vec<(usize, usize)> = Vec::new();
-        let mut fresh: BTreeSet<TKey> = BTreeSet::new();
+        let mut duplicated = false;
         let mut window = false;
         for c in 0..nc {
             for k in 0..ni {
                 window |= *cell(c, k) != TCell::None && append(c) && passed(c, k);
                 if full(c, k) {
                     let key = pub_key(c, k);
-                    if pre.has(g, &key) || fresh.contains(&key) {
-                        mapped.push((c, k, self.digest(&key)));
-                    } else {
-                        fresh.insert(key.clone());
-                        published.push((c, k, key));
-                    }
+                    duplicated |= pre.has(g, &key);
+                    published.push((c, k, key));
                 }
                 if dropped(c, k) || unheld(c, k) {
                     released.push((c, k));
@@ -1059,11 +1150,8 @@ impl Driver {
             if snaps.contains(&c) {
                 let key = snap_key(c);
                 let idx = boundary / self.b - 1;
-                if pre.has(g, &key) {
-                    mapped.push((c, idx, self.digest(&key)));
-                } else {
-                    published.push((c, idx, key));
-                }
+                duplicated |= pre.has(g, &key);
+                published.push((c, idx, key));
             }
         }
 
@@ -1082,10 +1170,18 @@ impl Driver {
                 .iter()
                 .map(|(c, k, key)| (*c, *k, BlockKey::stated(key.ver, key.ctx, key.form, self.digest(key))))
                 .collect(),
-            mapped,
             released,
         };
-        (snaps, out, published, window)
+        // The contexts the driver lists: those TLA took at a crossed boundary; at none, every
+        // overwritten context, as the serving machine lists them on every commit (TLA's `listed`
+        // is any set there, its snapshots none), unless the request writes nothing.
+        let listed: Vec<usize> = if boundary == 0 && !self.no_writes[r] {
+            (0..nc).filter(|&c| !append(c)).collect()
+        } else {
+            snaps.clone()
+        };
+        let drafts = boundary == 0 && (s.top / self.b) * self.b > s.base && (0..nc).any(|c| !append(c));
+        (listed, out, published, window, drafts, duplicated)
     }
 
     /// Replays one TLA step from `pre` to `post`.
@@ -1095,18 +1191,36 @@ impl Driver {
         match act {
             "Admit" => {
                 let (r, s) = (r.unwrap(), s.unwrap());
+                // An admission maps shared cells and clones, into the private cell after the
+                // block boundary it starts past, the tail every context holds there.
+                let e = post.n[r];
                 let mut mapped = Vec::new();
+                let mut cloned = Vec::new();
                 for (c, row) in post.tab[r].iter().enumerate() {
                     for (k, cell) in row.iter().enumerate() {
-                        if let TCell::Ref(key) = cell {
-                            mapped.push((c, k, self.digest(key)));
+                        match cell {
+                            TCell::Ref(key) => mapped.push((c, k, self.digest(key))),
+                            TCell::Own => {
+                                let key = TKey {
+                                    ver: pre.ver,
+                                    ctx: c,
+                                    form: KeyForm::Tail,
+                                    toks: pre.rec[r][..e].to_vec(),
+                                    salt: self.salts[r].clone(),
+                                };
+                                assert!(pre.has(pre.grp[r], &key), "{ctx}: a clone of a tail the group lacks");
+                                cloned.push((c, k, self.digest(&key)));
+                            }
+                            TCell::None => {}
                         }
                     }
                 }
                 let live = (0..self.decls.len()).filter(|&c| self.decls[c].kind == Kind::Overwrite).collect();
-                let want = Output::Admitted { request: s, group: pre.grp[r], prefix: post.n[r], mapped, live };
+                let tail_hit = !cloned.is_empty();
+                let want = Output::Admitted { request: s, group: pre.grp[r], prefix: e, mapped, live, cloned };
                 self.expect(Input::Admit { request: s }, vec![want], ctx);
-                self.note("hit", post.n[r] > 0);
+                self.note("hit", e > 0);
+                self.note("tailHit", tail_hit);
             }
             "Pick" => {
                 let (r, s) = (r.unwrap(), s.unwrap());
@@ -1160,15 +1274,17 @@ impl Driver {
             }
             "Commit" => {
                 let (r, s) = (r.unwrap(), s.unwrap());
-                let (snapshots, want, keys, window) = self.commit(pre, post, r, ctx);
-                let snapped = !snapshots.is_empty();
+                let (snapshots, want, keys, window, drafts, duplicated) = self.commit(pre, post, r, ctx);
+                let snapped = matches!(&want, Output::Committed { published, .. }
+                    if published.iter().any(|(c, _, _)| self.decls[*c].kind == Kind::Overwrite));
+                self.note("draftBoundary", drafts);
                 let s0 = &pre.steps[r][0];
                 self.note("rejected", s0.top > pre.rec[r].len() && s0.m < s0.top);
                 self.note("window", window);
                 let got = self.expect(Input::Commit { request: s, snapshots }, vec![want], ctx);
-                let Output::Committed { published, mapped, released, done, .. } = &got[0] else { unreachable!() };
+                let Output::Committed { published, released, done, .. } = &got[0] else { unreachable!() };
                 self.note("published", !published.is_empty());
-                self.note("deduplicated", !mapped.is_empty());
+                self.note("deduplicated", duplicated);
                 self.note("snapshot", snapped);
                 self.note("released", !released.is_empty());
                 self.note("ended", *done);
@@ -1182,6 +1298,29 @@ impl Driver {
                     self.asked[r].remove(0);
                 }
             }
+            "KeepTail" => {
+                // The tails the TLA step added to the catalogue: the partial block of each
+                // context the group did not know, under the request's own tail key.
+                let (r, s) = (r.unwrap(), s.unwrap());
+                let n = pre.n[r];
+                let g = pre.grp[r];
+                let mut published = Vec::new();
+                let mut keys = Vec::new();
+                for (gg, key) in post.shared.difference(&pre.shared) {
+                    assert_eq!((*gg, key.form), (g, KeyForm::Tail), "{ctx}: KeepTail added {key:?}");
+                    assert_eq!(key.toks, pre.rec[r][..n], "{ctx}: a tail of other tokens");
+                    published.push((key.ctx, n / self.b, BlockKey::stated(key.ver, key.ctx, key.form, self.digest(key))));
+                    keys.push(key.clone());
+                }
+                let want = Output::TailKept { request: s, tokens: n % self.b, published };
+                let got = self.expect(Input::KeepTail { request: s }, vec![want], ctx);
+                let Output::TailKept { published, .. } = &got[0] else { unreachable!() };
+                self.note("tailed", !published.is_empty());
+                for (c, _, bk) in published {
+                    let key = keys.iter().find(|key| key.ctx == *c).expect("published tail");
+                    self.published.insert(key.clone(), bk.clone());
+                }
+            }
             "Discard" => {
                 let (r, s) = (r.unwrap(), s.unwrap());
                 let released = self.held(pre, r);
@@ -1190,16 +1329,26 @@ impl Driver {
             }
             "Withdraw" => {
                 let (r, s) = (r.unwrap(), s.unwrap());
-                let released = self.dropped(pre, post, r);
-                self.expect(Input::Withdraw { request: s }, vec![Output::Withdrawn { request: s, steps: 1, released }], ctx);
+                // What the unplaced reservations grew waits for the pool's answer: those cells
+                // are dropped, every other one emptied is released (all of them when every step
+                // is placed).
+                let unplaced = pre.steps[r].iter().position(|t| !t.placed).unwrap_or(pre.steps[r].len());
+                let grown = |c: usize, k: usize| pre.steps[r][unplaced..].iter().any(|t| t.grew[c].contains(&k));
+                let (dropped, released): (Vec<_>, Vec<_>) =
+                    self.emptied(pre, post, r).into_iter().partition(|(c, k)| grown(*c, *k));
+                self.expect(Input::Withdraw { request: s }, vec![Output::Withdrawn { request: s, steps: 1, released, dropped }], ctx);
                 self.asked[r].pop();
             }
             "Short" => {
                 let (r, s) = (r.unwrap(), s.unwrap());
                 let keep = pre.steps[r].iter().position(|t| !t.placed).expect("an unplaced step");
                 let steps = pre.steps[r].len() - keep;
-                let released = self.dropped(pre, post, r);
-                self.expect(Input::Short { request: s }, vec![Output::Withdrawn { request: s, steps, released }], ctx);
+                // The pool gave up what the unplaced reservations grew: those cells are
+                // dropped, every other one emptied is released.
+                let grown = |c: usize, k: usize| pre.steps[r][keep..].iter().any(|t| t.grew[c].contains(&k));
+                let (dropped, released): (Vec<_>, Vec<_>) =
+                    self.emptied(pre, post, r).into_iter().partition(|(c, k)| grown(*c, *k));
+                self.expect(Input::Short { request: s }, vec![Output::Withdrawn { request: s, steps, released, dropped }], ctx);
                 self.asked[r].truncate(keep);
             }
             "Preempt" => {
@@ -1216,12 +1365,18 @@ impl Driver {
                 let home = self.homes[r];
                 let prompt = self.prompts[r].clone();
                 let salt = self.salts[r].clone();
+                let skip_reading_prefix_cache = self.skips[r];
+                let no_write = self.no_writes[r];
                 // Rust reuses its lowest free slot: the driver follows TLA request `r` there,
                 // and the forgotten TLA request that held it to `r`'s former slot.
                 let s2 = (0..self.m.requests().len())
                     .find(|&i| self.m.requests()[i].state == RequestState::Free)
                     .unwrap_or_else(|| panic!("{ctx}: no free Rust slot"));
-                self.expect(Input::AddRequest { home, prompt, inputs: Vec::new(), salt }, vec![Output::Added { request: s2 }], ctx);
+                self.expect(
+                    Input::AddRequest { home, prompt, inputs: Vec::new(), salt, skip_reading_prefix_cache, no_write },
+                    vec![Output::Added { request: s2 }],
+                    ctx,
+                );
                 let r2 = self.slot.iter().position(|&x| x == s2).expect("slot owner");
                 assert_eq!(pre.phase[r2], RequestState::Free, "{ctx}: the reused slot's TLA request");
                 self.slot.swap(r, r2);
@@ -1244,6 +1399,12 @@ impl Driver {
                 self.next_id += 1;
                 self.expect(Input::Load { group: g, block, digest: d }, vec![Output::Loaded { group: g, block, digest: d }], ctx);
                 self.ids.insert((g, d), block);
+            }
+            "TierLearned" => {
+                let key = parse_key(v.get("key"));
+                let d = self.digest(&key);
+                let bk = self.block_key(&key);
+                self.expect(Input::TierLearned { key: bk }, vec![Output::TierLearned { digest: d }], ctx);
             }
             "Reclaim" | "Store" | "Demote" => {
                 let g = v.get("g").as_usize();
@@ -1292,7 +1453,7 @@ impl Driver {
                         released.extend(self.held(pre, r).into_iter().map(|(c, k)| (s, c, k)));
                     } else {
                         kept.push(s);
-                        released.extend(self.dropped(pre, post, r).into_iter().map(|(c, k)| (s, c, k)));
+                        released.extend(self.emptied(pre, post, r).into_iter().map(|(c, k)| (s, c, k)));
                     }
                     self.asked[r].clear();
                 }
@@ -1367,7 +1528,13 @@ fn main() {
             assert_eq!(init.rec[r], d.prompts[r], "{ctx0}: prompt of r{r}");
             assert_eq!(init.grp[r], d.homes[r], "{ctx0}: home of r{r}");
             let (home, prompt, salt) = (d.homes[r], d.prompts[r].clone(), d.salts[r].clone());
-            d.expect(Input::AddRequest { home, prompt, inputs: Vec::new(), salt }, vec![Output::Added { request: r }], &ctx0);
+            let skip_reading_prefix_cache = d.skips[r];
+            let no_write = d.no_writes[r];
+            d.expect(
+                Input::AddRequest { home, prompt, inputs: Vec::new(), salt, skip_reading_prefix_cache, no_write },
+                vec![Output::Added { request: r }],
+                &ctx0,
+            );
         }
         d.compare(&init, &ctx0);
 

@@ -13,6 +13,7 @@
 //! normalized weight. Everything is FP32.
 
 use evoserve::primitives::ProductPrecision;
+use evoserve::primitives::{PcmInterleave, PcmInterleaveArgs};
 use layers::ops::{Activation1d, Activation1dArgs, Window, conv, made};
 use layers::prelude::*;
 use serde::Deserialize;
@@ -49,6 +50,14 @@ pub(crate) struct AudioVaeConfig {
 impl AudioVaeConfig {
     pub(crate) fn read(checkpoint: &Checkpoint) -> Result<Self> {
         sidecar(checkpoint, "audio_vae/config.json")
+    }
+
+    /// The samples a track of `frames` latent frames decodes to: each decoder stage upsamples
+    /// by its rate.
+    pub(crate) fn samples(&self, frames: usize) -> usize {
+        self.rates
+            .iter()
+            .fold(frames, |samples, rate| samples * *rate as usize)
     }
 }
 
@@ -257,8 +266,22 @@ impl AudioDecoder {
         })
     }
 
+    /// Interleaves `waveform`, `[2, samples]` FP32, into `out`, `[samples, 2]` 16-bit PCM, each
+    /// sample clamped and rounded as [`PcmInterleave`] states: the soundtrack the base muxes.
+    pub(crate) fn pcm(waveform: &Tensor, out: &mut Tensor) -> Result<()> {
+        let samples = waveform.shape()[1];
+        let (left, right) = (waveform.narrow(0, 0, 1)?, waveform.narrow(0, 1, 1)?);
+
+        call::<PcmInterleave>(PcmInterleaveArgs {
+            left: &left.reshape(&[samples])?,
+            right: &right.reshape(&[samples])?,
+            out,
+            samples,
+        })
+    }
+
     /// The samples a track of `frames` latent frames decodes to.
-    fn samples(&self, frames: usize) -> usize {
+    pub(crate) fn samples(&self, frames: usize) -> usize {
         self.rates
             .iter()
             .fold(frames, |samples, rate| samples * *rate as usize)

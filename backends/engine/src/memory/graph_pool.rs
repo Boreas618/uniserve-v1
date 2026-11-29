@@ -5,12 +5,18 @@
 //! a runner's graphs stays at its address for as long as the graphs exist. A [`GraphPool`] maps one
 //! region per runner from the device's graph pool when it opens, at the bytes the runner's profile
 //! run stated ([`Graphs::peak`](crate::runner::graphs::Graphs::peak)), and lends each to
-//! [`Graphs::new`](crate::runner::graphs::Graphs::new) as a `platform::DeviceRange`. The runner's
-//! `ops::Context` places every forward's tensors inside its region; the pool keeps no account of
-//! them.
+//! [`Graphs::new`](crate::runner::graphs::Graphs::new) as a `platform::Lease`. The runner's
+//! `ops::Context` places every forward's tensors inside its region, and every tensor of it and
+//! every graph captured over them holds the lease.
 //!
-//! The resident pool holds a rank's region of encoder outputs and a media rank's buffers, which
-//! their owners map through the pool's allocator ([`GraphPool::allocator`]).
+//! A region given back (a generation's commit, rollback or discard) is released once no lease of
+//! it is held: at once when nothing addresses it, and otherwise from the retiring list, once the
+//! last graph over it was dropped and the device passed its last replay ([`GraphPool::reap`]).
+//! Until then the region stays mapped, counted in the quota, and out of the allocator's reach, so
+//! its addresses are given to no other region while a use of them may remain.
+//!
+//! The resident pool holds a media rank's buffers, which their owner maps through the pool's
+//! allocator ([`GraphPool::allocator`]).
 //!
 //! ## The quota
 //!
@@ -27,15 +33,15 @@
 //! [`GraphPool::restore`] maps storage at the same addresses again. Each graph's executable is then
 //! instantiated again before its next replay (`Executable::refresh` in `runner::graphs`).
 
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use platform::{Allocator, Budget, Buffer, DeviceId, DeviceRange, PoolKind};
+use platform::{Allocator, Budget, Buffer, DeviceId, DeviceRange, Lease, Lender, PoolKind};
 use proto::request::wire::{DeviceMemory, PoolMemory};
 use storage::Item;
 
 use crate::error::{Error, Result};
-use crate::memory::allocation::PoolAllocator;
 use crate::memory::client::{StorageClient, quota_limit};
 use crate::runner::RunnerId;
 use service::lock;
@@ -112,17 +118,46 @@ impl Budget for Reservation {
     }
 }
 
+/// One region of the pool: its mapping and what its leases are lent from.
+struct Region {
+    buffer: Buffer,
+    /// Every lease of the region shares it: the region is given back only once none is held.
+    lender: Lender,
+}
+
+impl Region {
+    fn new(buffer: Buffer) -> Self {
+        Self {
+            buffer,
+            lender: Lender::new(),
+        }
+    }
+
+    /// A lease of the whole region.
+    fn lease(&self) -> Lease {
+        // SAFETY: the pool gives a region's buffer back to its allocator, which may hand its
+        // addresses out again, only once the lender states no lease of it is held
+        // ([`GraphPool::give_back`]); until then the buffer stays mapped at its address.
+        unsafe { self.lender.lease(DeviceRange::from(&self.buffer)) }
+    }
+}
+
 /// The regions of a device's runners and its resident pool; see the module documentation.
 pub struct GraphPool {
-    allocator: Allocator,
+    /// Dropped with the pool unless a region is still leased then ([`GraphPool`]'s `Drop`).
+    allocator: ManuallyDrop<Allocator>,
     /// What the pools map, as their reservation publishes it.
     usage: Arc<Usage>,
     /// Each runner's region, mapped for the life of the pool or until a kernel generation that
     /// replaced it committed.
-    regions: Vec<(RunnerId, Buffer)>,
+    regions: Vec<(RunnerId, Region)>,
     /// The regions kernel generations mapped for shapes of their runners beside the runners'
     /// own ([`GraphPool::open_region`]), each with the generation's number.
-    spare: Vec<(RunnerId, u64, Buffer)>,
+    spare: Vec<(RunnerId, u64, Region)>,
+    /// The regions given back while a lease of them was still held: a graph captured over the
+    /// region, or a tensor over it, still exists. Each stays mapped, at its addresses and out of
+    /// the allocator's reach, until its last lease returned ([`GraphPool::reap`]).
+    retiring: Vec<Region>,
 }
 
 impl GraphPool {
@@ -137,12 +172,10 @@ impl GraphPool {
     /// Maps one region per runner on `device` and reserves the addresses of its resident pool.
     ///
     /// `regions` are each runner's bytes, the peak of its profile run. `resident` is the bytes of
-    /// the rank's
-    /// resident buffers (a region of encoder outputs, a media rank's buffers), and zero reserves
-    /// no resident pool. `fraction` is the deployment's
-    /// `mem_fraction_static`, whose limit the pools' reservation restates. Every block the pools
-    /// map is addressed by `device` and each of `peers`, the other devices of the process that
-    /// read it (`Storage::peers`).
+    /// the rank's resident buffers (a media rank's buffers), and zero reserves no resident pool.
+    /// `fraction` is the deployment's `mem_fraction_static`, whose limit the pools' reservation
+    /// restates. Every block the pools map is addressed by `device` and each of `peers`, the
+    /// other devices of the process that read it (`Storage::peers`).
     ///
     /// # Errors
     ///
@@ -184,7 +217,7 @@ impl GraphPool {
             allocator.reserve(PoolKind::Resident, addresses)?;
         }
 
-        let mut mapped: Vec<(RunnerId, Buffer)> = Vec::with_capacity(regions.len());
+        let mut mapped: Vec<(RunnerId, Region)> = Vec::with_capacity(regions.len());
         for &(runner, bytes) in regions {
             if mapped.iter().any(|(held, _)| *held == runner) {
                 return Err(Error::Invalid(format!(
@@ -196,14 +229,18 @@ impl GraphPool {
             let bytes = usize::try_from(bytes).map_err(|_| {
                 Error::Resource("a runner's region is larger than the address space")
             })?;
-            mapped.push((runner, allocator.allocate(PoolKind::Graph, bytes)?));
+            mapped.push((
+                runner,
+                Region::new(allocator.allocate(PoolKind::Graph, bytes)?),
+            ));
         }
 
         Ok(Self {
-            allocator,
+            allocator: ManuallyDrop::new(allocator),
             usage,
             regions: mapped,
             spare: Vec::new(),
+            retiring: Vec::new(),
         })
     }
 
@@ -215,7 +252,7 @@ impl GraphPool {
         }
         self.regions
             .iter()
-            .find(|(_, buffer)| DeviceRange::from(buffer).ptr().address() == address)
+            .find(|(_, region)| DeviceRange::from(&region.buffer).ptr().address() == address)
             .map(|(runner, _)| *runner)
     }
 
@@ -235,12 +272,7 @@ impl GraphPool {
     /// [`Error::Invalid`] for a runner the pool holds no region for or that holds a region of
     /// the generation already; the driver's error when the region cannot be mapped, which
     /// carries the quota's refusal.
-    pub fn open_region(
-        &mut self,
-        runner: RunnerId,
-        generation: u64,
-        bytes: u64,
-    ) -> Result<DeviceRange> {
+    pub fn open_region(&mut self, runner: RunnerId, generation: u64, bytes: u64) -> Result<Lease> {
         self.region(runner)?;
         if self
             .spare
@@ -253,17 +285,20 @@ impl GraphPool {
             )));
         }
 
+        // A region given back whose last lease returned since gives its bytes back first.
+        self.reap()?;
         let bytes = usize::try_from(bytes)
             .map_err(|_| Error::Resource("a runner's region is larger than the address space"))?;
-        let buffer = self.allocator.allocate(PoolKind::Graph, bytes)?;
-        let range = DeviceRange::from(&buffer);
-        self.spare.push((runner, generation, buffer));
-        Ok(range)
+        let region = Region::new(self.allocator.allocate(PoolKind::Graph, bytes)?);
+        let lease = region.lease();
+        self.spare.push((runner, generation, region));
+        Ok(lease)
     }
 
     /// Generation `generation` committed: each region it mapped becomes its runner's, and the
-    /// region it replaces, which no graph addresses once the generation's kept shapes were
-    /// released, is given back to the device.
+    /// region it replaces is given back to the device once no lease of it is held: once every
+    /// graph of the generation's kept shapes was released and its last replay ended
+    /// ([`GraphPool::give_back`]).
     ///
     /// # Errors
     ///
@@ -274,22 +309,18 @@ impl GraphPool {
             .partition(|(_, number, _)| *number == generation);
         self.spare = kept;
 
-        let mut released = Ok(());
-        for (runner, _, buffer) in taken {
+        let mut replaced = Vec::with_capacity(taken.len());
+        for (runner, _, region) in taken {
             let Some(held) = self.regions.iter_mut().find(|(held, _)| *held == runner) else {
                 continue;
             };
-            let replaced = std::mem::replace(&mut held.1, buffer);
-            let result = self.allocator.release(replaced);
-            if released.is_ok() {
-                released = result;
-            }
+            replaced.push(std::mem::replace(&mut held.1, region));
         }
-        Ok(released?)
+        self.give_back(replaced)
     }
 
     /// Gives back every region generation `generation` mapped, which it never served from or
-    /// rolled back from: no graph addresses them once the generation's shapes were released.
+    /// rolled back from, once no lease of it is held ([`GraphPool::give_back`]).
     ///
     /// # Errors
     ///
@@ -314,32 +345,84 @@ impl GraphPool {
             .into_iter()
             .partition(|(_, number, _)| given(*number));
         self.spare = kept;
-
-        let mut released = Ok(());
-        for (_, _, buffer) in taken {
-            let result = self.allocator.release(buffer);
-            if released.is_ok() {
-                released = result;
-            }
-        }
-        Ok(released?)
+        self.give_back(taken.into_iter().map(|(_, _, region)| region).collect())
     }
 
-    /// The region of `runner`: what [`Graphs::new`](crate::runner::graphs::Graphs::new) takes. It
-    /// is at least the bytes the runner was opened with, and stays at its address until the pool
-    /// drops.
+    /// Gives `regions` back to the device: each whose leases all returned at once, and each
+    /// still leased (a graph captured over it, or a tensor over it, exists, or a dropped graph's
+    /// last replay has not ended) once its last lease returns, at a later operation of the pool
+    /// ([`GraphPool::reap`]). A retiring region stays mapped at its addresses and counted in the
+    /// quota, and the allocator hands out none of its addresses, so no use of a leased range can
+    /// meet another region's memory there.
     ///
-    /// The graphs made over the region are dropped before the pool is, and replay nothing
-    /// between [`GraphPool::suspend`] and [`GraphPool::restore`].
+    /// # Errors
+    ///
+    /// The reclaimer's failure, or the driver's refusal to unmap a region; the rest are given
+    /// back all the same.
+    fn give_back(&mut self, regions: Vec<Region>) -> Result<()> {
+        self.retiring.extend(regions);
+        self.reap()
+    }
+
+    /// Gives back every retiring region of which no lease is held, once the leases dropped so far
+    /// were returned (`platform::Lender::idle`); the others stay retiring.
+    ///
+    /// # Errors
+    ///
+    /// The reclaimer's failure, or the driver's refusal to unmap a region; the rest are given
+    /// back all the same.
+    pub fn reap(&mut self) -> Result<()> {
+        if self.retiring.is_empty() {
+            return Ok(());
+        }
+        let mut released = Ok(());
+        for region in std::mem::take(&mut self.retiring) {
+            match region.lender.idle() {
+                Ok(true) => {
+                    let result = self.allocator.release(region.buffer);
+                    if released.is_ok() {
+                        released = result.map_err(Error::from);
+                    }
+                }
+                Ok(false) => {
+                    tracing::info!(
+                        leases = region.lender.leases(),
+                        bytes = region.buffer.len(),
+                        "a graph region given back stays mapped until its leases return"
+                    );
+                    self.retiring.push(region);
+                }
+                Err(error) => {
+                    self.retiring.push(region);
+                    if released.is_ok() {
+                        released = Err(Error::from(error));
+                    }
+                }
+            }
+        }
+        released
+    }
+
+    /// The regions given back whose leases have not all returned yet ([`GraphPool::reap`]).
+    pub fn retiring(&self) -> usize {
+        self.retiring.len()
+    }
+
+    /// The lease of the region of `runner`: what [`Graphs::new`](crate::runner::graphs::Graphs::new)
+    /// takes. The region is at least the bytes the runner was opened with, and stays at its
+    /// address while a lease of it is held.
+    ///
+    /// The graphs made over the region replay nothing between [`GraphPool::suspend`] and
+    /// [`GraphPool::restore`], which keep its addresses and move its bytes.
     ///
     /// # Errors
     ///
     /// [`Error::Invalid`] for a runner the pool was not opened with.
-    pub fn region(&self, runner: RunnerId) -> Result<DeviceRange> {
+    pub fn region(&self, runner: RunnerId) -> Result<Lease> {
         self.regions
             .iter()
             .find(|(held, _)| *held == runner)
-            .map(|(_, buffer)| DeviceRange::from(buffer))
+            .map(|(_, region)| region.lease())
             .ok_or_else(|| {
                 Error::Invalid(format!(
                     "the graph pool holds no region for runner {}",
@@ -400,21 +483,33 @@ impl GraphPool {
     }
 }
 
-impl PoolAllocator for GraphPool {
-    fn device(&self) -> DeviceId {
-        self.allocator.device()
-    }
-
-    fn allocate_parts(
-        &mut self,
-        pool: PoolKind,
-        bytes: usize,
-        parts: usize,
-    ) -> Result<Vec<Buffer>> {
-        Ok(self.allocator.allocate_parts(pool, bytes, parts)?)
-    }
-
-    fn release(&mut self, buffer: Buffer) -> Result<()> {
-        Ok(self.allocator.release(buffer)?)
+impl Drop for GraphPool {
+    /// Unmaps every pool, unless a region is still leased: a graph or a tensor over it outlives
+    /// the pool, or a dropped graph's last replay has not ended. Then nothing is unmapped and the
+    /// pools' memory is left to the process's exit, so no use of a leased range meets an
+    /// unmapped address.
+    fn drop(&mut self) {
+        let regions = self
+            .regions
+            .iter()
+            .map(|(_, region)| region)
+            .chain(self.spare.iter().map(|(_, _, region)| region))
+            .chain(&self.retiring);
+        let mut leased = 0;
+        for region in regions {
+            if !region.lender.idle().unwrap_or(false) {
+                leased += region.lender.leases();
+            }
+        }
+        if leased > 0 {
+            tracing::error!(
+                leases = leased,
+                "the graph pool dropped with leased regions: its memory stays mapped until the \
+                 process exits"
+            );
+            return;
+        }
+        // SAFETY: dropped once, here, and never used again.
+        unsafe { ManuallyDrop::drop(&mut self.allocator) };
     }
 }

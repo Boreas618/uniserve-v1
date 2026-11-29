@@ -5,7 +5,7 @@
 //! answer). Only a bucket whose rows lie at one stride is cut: a progress bucket's, whose row `r`
 //! holds tokens `r · span .. (r + 1) · span` (`nn::TokenBatch::span`). Its rows are
 //! cut into consecutive runs ([`split`]), each part's batch is a view of the step's
-//! (`nn::TokenBatch::part`, `Sampling::part`, each attention group's page-table rows), and the
+//! (`nn::TokenBatch::part`, `Sampling::part`, each appended context's table rows and slots), and the
 //! parts' outputs are joined back in row order, so the forward around the model's step (the
 //! inputs `prepare_inputs` computes before it, the commit after it) reads and writes the step's
 //! whole rows as an uncut step does. `ops::microbatch::interleave` orders the parts' device work.
@@ -20,9 +20,9 @@ use tensor::Tensor;
 
 use super::StepRunner;
 use crate::error::{Error, Result};
-use crate::memory::pool::Blocks;
+use crate::memory::pool::{Blocks, View};
 use crate::package::StepOutput;
-use crate::runner::model::{Sampling, StateViews};
+use crate::runner::model::Sampling;
 
 /// The rows of each of `parts` parts of a step of `rows` rows: consecutive runs in row order, each
 /// row in exactly one, the first `rows % parts` of them one row longer than the others.
@@ -57,7 +57,8 @@ pub(super) struct Step<'a> {
     pub(super) batch: &'a TokenBatch,
     pub(super) inputs: (&'a Tensor, &'a Tensor, &'a Tensor),
     pub(super) pages: &'a [Blocks],
-    pub(super) state: Option<&'a StateViews>,
+    /// The arena's view the overwritten contexts' page columns address.
+    pub(super) state: Option<&'a View>,
     pub(super) exchange: Option<&'a ExpertExchange>,
     pub(super) record: &'a Sampling,
 }
@@ -119,12 +120,7 @@ impl StepRunner {
             let pages = step
                 .pages
                 .iter()
-                .map(|group| -> Result<Blocks> {
-                    Ok(Blocks {
-                        tables: group.tables.narrow(0, rows.start, rows.len())?,
-                        ..group.clone()
-                    })
-                })
+                .map(|group| -> Result<Blocks> { Ok(group.part(rows.clone(), tokens.clone())?) })
                 .collect::<Result<Vec<_>>>()?;
 
             self.step_part(&Step {

@@ -1,11 +1,11 @@
 //! The model: open, declare, next, forward.
 
-use layers::quantization::Quantization;
 use layers::nn::{
-    Embedding, GatedDeltaNet, Head, Linear, Mlp, Moe, Rotary, Routing, SparseMoe, sample,
+    Embedding, GatedDeltaNet, Head, Linear, Mlp, Moe, Rotary, Routing, SparseMoe, kv_split, sample,
     token_history,
 };
 use layers::prelude::*;
+use layers::quantization::Quantization;
 
 use crate::attention::Attention;
 use crate::config::{Config, LayerType, TextConfig};
@@ -75,7 +75,7 @@ impl DecoderLayer {
                 mesh,
             )?)),
             LayerType::LinearAttention => Mixer::Linear(Box::new(GatedDeltaNet::new(
-                config.gated_delta(),
+                config.gated_delta(weights.dtype()),
                 weights.at("linear_attn"),
                 quantization,
                 config.hidden_size,
@@ -93,14 +93,16 @@ impl DecoderLayer {
         Ok(Self {
             ple,
             attn_hyper_connection: HyperConnection::new(
-                weights.at("attn_hyper_connection"), quantization,
+                weights.at("attn_hyper_connection"),
+                quantization,
                 shape,
                 eps,
                 true,
             )?,
             mixer,
             mlp_hyper_connection: HyperConnection::new(
-                weights.at("mlp_hyper_connection"), quantization,
+                weights.at("mlp_hyper_connection"),
+                quantization,
                 shape,
                 eps,
                 true,
@@ -243,19 +245,22 @@ fn sparse_moe(
     Ok(SparseMoe::new(
         Moe::new(stacks, routing, &held, mesh)?,
         Linear::new(
-            weights.at("gate"), quantization,
+            weights.at("gate"),
+            quantization,
             config.hidden_size,
             experts,
             Parallel::None,
         )?,
         Mlp::new(
-            weights.at("shared_expert"), quantization,
+            weights.at("shared_expert"),
+            quantization,
             config.hidden_size,
             config.shared_expert_intermediate_size,
             shared,
         )?,
         Linear::new(
-            weights.at("shared_expert_gate"), quantization,
+            weights.at("shared_expert_gate"),
+            quantization,
             config.hidden_size,
             1,
             Parallel::None,
@@ -276,8 +281,8 @@ pub struct Qwen4Exp {
     /// Bytes of a position of the attention cache.
     /// The key/value heads this rank keeps of every attention layer.
     kv_heads: usize,
-    /// The tensor parts the rank's gated delta layers split their heads over.
-    parts: usize,
+    /// The tensor split the rank's gated delta layers split their heads over.
+    tensor: Split,
     /// The element type of the activations the recurrent contexts keep.
     dtype: DType,
 }
@@ -329,9 +334,8 @@ impl Qwen4Exp {
 
         let coordinates = self.coordinates(positions)?;
         let (cos, sin) = self.rotary.forward(&coordinates)?;
-        // An appended context's past half is each entry's length, an overwritten context's each
-        // entry's request slot.
-        let columns = Columns::new(offsets, state.kv.split().0, state.gdn.split().0, tokens)?;
+        // An appended context's past half is each entry's length.
+        let columns = Columns::new(offsets, state.kv.split().0, tokens)?;
         let context = match self.layers.iter().any(DecoderLayer::has_ple) {
             true => {
                 let before =
@@ -379,7 +383,6 @@ impl Model for Qwen4Exp {
     type Contexts = Qwen4ExpState;
 
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
-        Quantization::check_own(checkpoint, "Qwen4")?;
         let config: Config = checkpoint.config()?;
         let (text, quantization) = (config.text_config, config.quantization);
         let quantization = &quantization;
@@ -425,13 +428,18 @@ impl Model for Qwen4Exp {
         // The key/value heads a rank holds: its share, or the one head its consecutive ranks
         // share when the split exceeds them. The gated delta layers' state is the rank's share
         // of their heads; the PLE windows and the rings are every rank's whole.
-        let kv_heads =
-            text.num_key_value_heads / mesh.tensor.over(text.num_key_value_heads)?.parts as usize;
-        let parts = mesh.tensor.parts as usize;
+        let kv_heads = text.num_key_value_heads
+            / kv_split(
+                mesh.tensor,
+                text.num_attention_heads,
+                text.num_key_value_heads,
+            )?
+            .parts as usize;
 
         Ok(Self {
             hyper_connection_mixer: HyperConnection::new(
-                weights.at("hyper_connection_mixer"), quantization,
+                weights.at("hyper_connection_mixer"),
+                quantization,
                 (text.hidden_size, text.hc_count, text.hc_lowrank),
                 text.rms_norm_eps,
                 false,
@@ -445,7 +453,7 @@ impl Model for Qwen4Exp {
             )?,
             rotary: text.rotary()?,
             kv_heads,
-            parts,
+            tensor: mesh.tensor,
             dtype,
             embed_tokens,
             layers,
@@ -456,7 +464,7 @@ impl Model for Qwen4Exp {
     fn contexts(&self) -> Qwen4ExpState {
         Qwen4ExpState {
             kv: self.config.attention_context(self.kv_heads, self.dtype),
-            gdn: self.config.gated_delta_context(self.parts, self.dtype),
+            gdn: self.config.gated_delta_context(self.tensor, self.dtype),
             ple: self.config.ple_context(self.dtype),
             ring: self.config.ring_context(self.dtype),
         }

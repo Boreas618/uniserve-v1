@@ -46,7 +46,7 @@ LEMMA Evict_Effect ==
         /\ \A d \in deferred : u \notin d.units
         /\ \A c \in copies : c.read # u /\ c.write # u
         /\ \A t \in tasks : t.held => u \notin t.units
-    BY <1>1 DEF Evictable, EvictableFor, PinnedFor, Pinned, On, AllRules
+    BY <1>1 DEF Evictable, Pinned, On, AllRules
   <1>4. \A o \in Owners, p \in Positions : table[o][p].u # u
     BY <1>0, <1>2, <1>3 DEF IndInv, Tables, OwnerTyped, Empty, Private, Shared
   <1>5. \A t \in tasks : u \notin t.units /\ t.h # u
@@ -453,7 +453,17 @@ LEMMA EvictHost_Owners ==
             \A x \in t.writes :
               /\ \A o \in Owners, p \in Positions : table'[o][p].u # x
               /\ \A j \in Keys : cache'[j] # x
-      BY EvictHost_Effect DEF IndInv, TasksOk
+      \* The host eviction leaves the tables and the device cache as they are, so an import's
+      \* blocks stay unnamed by them; TasksOk states it of the state before.
+      <3>1. table' = table /\ cache' = cache
+        BY EvictHost_Effect
+      <3>2. \A t \in tasks : t.kind \in {"import", "lost"} =>
+              \A x \in t.writes :
+                /\ \A o \in Owners, p \in Positions : table[o][p].u # x
+                /\ \A j \in Keys : cache[j] # x
+        BY DEF IndInv, TasksOk
+      <3> QED
+        BY <3>1, <3>2
     <2> QED
       BY <2>3, <2>4, <2>5, <2>6, EvictHost_Effect, TasksKeep DEF IndInv, TableUnits
   <1> QED

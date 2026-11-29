@@ -34,6 +34,16 @@ impl FeedForward {
     }
 }
 
+/// The attention heads of every layer of the model `config` states, whole.
+fn heads(config: &Config) -> Heads {
+    Heads {
+        heads: config.num_attention_heads,
+        kv_heads: config.num_key_value_heads,
+        head_dim: config.head_dim,
+        max_kv_len: config.max_position_embeddings,
+    }
+}
+
 /// One decoder layer.
 struct DecoderLayer {
     input_layernorm: RmsNorm,
@@ -48,12 +58,7 @@ impl DecoderLayer {
             1 => Parallel::None,
             _ => Parallel::Column(mesh.tensor),
         };
-        let heads = Heads {
-            heads: config.num_attention_heads,
-            kv_heads: config.num_key_value_heads,
-            head_dim: config.head_dim,
-            max_kv_len: config.max_position_embeddings,
-        };
+        let heads = heads(config);
         // A member of a sequence split attends its share of the heads of every row.
         let self_attn = match mesh.sequence.parts {
             1 => Attention::new(
@@ -160,9 +165,9 @@ pub struct Qwen3 {
     norm: RmsNorm,
     lm_head: Head,
     rotary: Rotary,
-    /// The attention layers this rank holds, the key/value heads it keeps of each and their
-    /// width.
-    kv: (usize, usize, usize),
+    /// The attention layers this rank holds, the key/value heads it keeps of each (its slice of
+    /// the layer's) and their width.
+    kv: (usize, Slice, usize),
     /// The sequence split this rank's member holds its share of a batch's rows of.
     sequence: Split,
 }
@@ -171,7 +176,6 @@ impl Model for Qwen3 {
     type Contexts = Qwen3State;
 
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
-        layers::quantization::Quantization::check_own(checkpoint, "Qwen3")?;
         let config: Config = checkpoint.config()?;
         let dtype = config.dtype();
         let weights = checkpoint.weights(dtype).at("model");
@@ -204,8 +208,15 @@ impl Model for Qwen3 {
             true => weights.at("embed_tokens"),
             false => checkpoint.weights(dtype).at("lm_head"),
         };
-        let kv_heads =
-            config.num_key_value_heads / (mesh.tensor.parts * mesh.sequence.parts) as usize;
+        // The key/value heads the rank's attention projects under the split its layers divide
+        // heads by, the sequence axis's in a Ulysses group, the tensor axis's otherwise
+        // (`DecoderLayer::new`): its block of them, or the one head it shares with the ranks
+        // that replicate it when the split outnumbers them.
+        let heads_split = match mesh.sequence.parts {
+            1 => mesh.tensor,
+            _ => mesh.sequence,
+        };
+        let kv_heads = heads(&config).kv_slice(heads_split)?;
 
         Ok(Self {
             lm_head: Head::vocab_parallel(

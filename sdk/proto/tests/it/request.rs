@@ -95,6 +95,38 @@ fn requests_come_back_from_their_messages_unchanged() {
     assert_eq!(Request::from_wire(message).unwrap(), request);
 }
 
+/// A media request comes back from the request interface's message as it went in: its identity,
+/// trace and priority from the enclosing message, its record and cache policy from its own.
+#[test]
+fn a_media_request_comes_back_from_its_message_unchanged() {
+    let request = Request::from(proto::request::MediaRequest {
+        request_id: RequestId(12),
+        trace: 5,
+        priority: -1,
+        media: evoserve::request::Media {
+            width: 1344,
+            height: 768,
+            frames: 22,
+            fps: 24,
+            seed: 3,
+            steps: 8,
+            units: 1,
+            prompt: vec![9, 8, 7],
+            ..evoserve::request::Media::default()
+        },
+        cache: CachePolicy {
+            isolation_key: Some(4),
+            ..CachePolicy::default()
+        },
+        containers: Vec::new(),
+    });
+    assert_eq!(request.conditions(), 0);
+    assert_eq!(
+        Request::decode_wire(&request.encode_wire()).unwrap(),
+        request
+    );
+}
+
 #[test]
 fn a_value_this_build_does_not_know_is_refused() {
     let mut message = Request::from(generation()).to_wire();
@@ -272,6 +304,15 @@ fn step_values_come_back_from_their_command() {
         report_period: Duration::from_millis(250),
         watchdog_timeout: Duration::from_secs(90),
         compare_timeout: Duration::from_secs(120),
+        shadow: proto::config::ShadowBounds {
+            strict_tolerance: 0.01,
+            logit_ceiling: 0.2,
+            js_max: 0.004,
+            l1_mean: 0.05,
+            top1_dlogp_p95: 0.2,
+            near_tie: 0.3,
+            operator_tolerance: 0.015,
+        },
         nvtx_ranges: true,
         kv_events: proto::config::KvEventsConfig {
             endpoint: Some("tcp://*:5557".to_owned()),
@@ -286,7 +327,6 @@ fn step_values_come_back_from_their_command() {
         prefetch_timeout_per_ki_token: Duration::from_millis(125),
         lease: Duration::from_secs(20),
         boundary_interval: NonZeroU32::new(32).unwrap(),
-        state_interval: NonZeroU32::new(128).unwrap(),
     };
     let unstated = Tuning {
         revision: 1,
@@ -301,6 +341,7 @@ fn step_values_come_back_from_their_command() {
         report_period: Duration::from_secs(1),
         watchdog_timeout: Duration::from_secs(150),
         compare_timeout: Duration::from_secs(300),
+        shadow: proto::config::ShadowBounds::default(),
         nvtx_ranges: false,
         kv_events: Default::default(),
         starvation_timeout: proto::config::DEFAULT_STARVATION_TIMEOUT,
@@ -310,7 +351,6 @@ fn step_values_come_back_from_their_command() {
         prefetch_timeout_per_ki_token: proto::config::DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN,
         lease: proto::config::DEFAULT_LEASE,
         boundary_interval: proto::config::DEFAULT_BOUNDARY_INTERVAL,
-        state_interval: proto::config::DEFAULT_STATE_INTERVAL,
     };
     let mut no_depth = stated.command(3);
     no_depth.queue_depths.insert("model".to_owned(), 0);

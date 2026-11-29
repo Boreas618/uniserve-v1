@@ -16,10 +16,9 @@
 //! checkpoint stores the block scale `weight_scale` beside its weight ([`Quantization::scheme`]),
 //! the name every served algorithm stores it under.
 //!
-//! A model may also encode a dense checkpoint's projections at load ([`Quantization::converted`]),
-//! and a packed export may state its activations' calibration outside its shards
-//! ([`Quantization::calibrated`]); both are the model package's own normalization of what its
-//! deployment and checkpoint state, held in the same record.
+//! A packed export may also state its activations' calibration outside its shards
+//! ([`Quantization::calibrated`]): the model package's own normalization of what its checkpoint
+//! states, held in the same record.
 
 use std::collections::BTreeMap;
 
@@ -46,16 +45,6 @@ pub enum Scheme {
     /// ModelOpt `FP8_PB_WO`: an E4M3 weight with one FP32 scale per `block × block` elements
     /// (`group_size`) under 16-bit activations, decoded inside the product.
     Fp8Blocks { block: usize },
-    /// A dense weight the model encodes at load under its own largest magnitude; each activation
-    /// is encoded at a scale measured from it on every call.
-    Converted(Encoding),
-}
-
-/// The encoding a projection converted at load takes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Encoding {
-    Fp8,
-    Nvfp4,
 }
 
 /// The tensor names a packed NVFP4 projection's four fields are stored under, beside its module.
@@ -101,9 +90,6 @@ pub struct Quantization {
     /// The scheme of each module a declaration covers, longest module first, so a module nested
     /// in another takes its own entry; the module `""` covers every projection.
     declared: Vec<(String, Scheme)>,
-    /// The projections the model encodes at load: a module pattern, `*` standing for any run of
-    /// characters, and the encoding its weight takes.
-    converted: Vec<(String, Encoding)>,
     /// The spelling of a packed NVFP4 projection's fields.
     fields: Fields,
     /// Each calibrated module's activation tensor scale, by its module path, when the export
@@ -115,7 +101,6 @@ impl Quantization {
     /// A checkpoint that declares nothing: every projection in its own floating-point type.
     pub const DENSE: Self = Self {
         declared: Vec::new(),
-        converted: Vec::new(),
         fields: Fields::UNIFIED,
         activations: BTreeMap::new(),
     };
@@ -170,16 +155,6 @@ impl Quantization {
         })
     }
 
-    /// A dense checkpoint whose projections `modules` names the model encodes at load: each
-    /// entry a module pattern, matched against a module's whole path with `*` standing for any
-    /// run of characters, and the encoding the module's weight takes.
-    pub fn converted(modules: Vec<(String, Encoding)>) -> Self {
-        Self {
-            converted: modules,
-            ..Self::DENSE
-        }
-    }
-
     /// A packed NVFP4 export in the spelling `fields`, whose activations' tensor scales
     /// `activations` states by module path: every module it lists is encoded.
     pub fn calibrated(fields: Fields, activations: BTreeMap<String, f32>) -> Self {
@@ -190,27 +165,18 @@ impl Quantization {
                 .collect(),
             fields,
             activations,
-            converted: Vec::new(),
         }
     }
 
     /// The scheme of the projection at `module` (a position whose `weight` the projection
-    /// reads): a conversion the model states, or the declaration of the longest declared module
-    /// that owns it when its shard stores the block scale `weight_scale` beside the weight.
+    /// reads): the declaration of the longest declared module that owns it when its shard stores
+    /// the block scale `weight_scale` beside the weight.
     ///
     /// # Errors
     ///
     /// The base's refusal to say whether the checkpoint holds the block scale.
     pub fn scheme(&self, module: &Weights<'_>) -> Result<Scheme> {
         let path = module.path();
-        if let Some((_, encoding)) = self
-            .converted
-            .iter()
-            .find(|(pattern, _)| glob(pattern, path))
-        {
-            return Ok(Scheme::Converted(*encoding));
-        }
-
         let Some((_, scheme)) = self
             .declared
             .iter()
@@ -222,19 +188,6 @@ impl Quantization {
             true => Ok(*scheme),
             false => Ok(Scheme::Dense),
         }
-    }
-
-    /// Rejects a non-empty deployment quantization policy for models that serve only their
-    /// checkpoint's own representation.
-    pub fn check_own(checkpoint: &evoserve::checkpoint::Checkpoint, model: &str) -> Result<()> {
-        let policy = checkpoint.quantization();
-        if !policy.is_empty() {
-            return Err(Error::new(format!(
-                "`quantization = {policy}`: {model} serves its checkpoint's own representation \
-                 and takes no quantization policy; drop `quantization`"
-            )));
-        }
-        Ok(())
     }
 
     /// The spelling of a packed NVFP4 projection's fields.
@@ -328,28 +281,6 @@ fn owns(declared: &str, path: &str) -> bool {
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
-/// Whether `text` matches `pattern` whole, `*` in the pattern standing for any run of
-/// characters: the first piece anchors the front, the last the back, the middle ones are found
-/// in order.
-fn glob(pattern: &str, text: &str) -> bool {
-    let pieces: Vec<&str> = pattern.split('*').collect();
-    let (first, rest) = (pieces[0], &pieces[1..]);
-    let Some(mut cursor) = text.strip_prefix(first) else {
-        return false;
-    };
-    let Some((last, middle)) = rest.split_last() else {
-        return cursor.is_empty();
-    };
-
-    for piece in middle {
-        match cursor.find(piece) {
-            Some(at) => cursor = &cursor[at + piece.len()..],
-            None => return false,
-        }
-    }
-    cursor.len() >= last.len() && cursor.ends_with(last)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,14 +291,6 @@ mod tests {
         assert!(owns("model.layers.0.mlp.experts", "model.layers.0.mlp.experts"));
         assert!(!owns("model.layers.0.mlp.experts", "model.layers.0.mlp.experts_gate"));
         assert!(owns("", "lm_head"));
-    }
-
-    #[test]
-    fn a_pattern_matches_a_whole_module_path() {
-        assert!(glob("blocks.*.attn.to_q", "blocks.12.attn.to_q"));
-        assert!(!glob("blocks.*.attn.to_q", "blocks.12.attn.to_q.lora"));
-        assert!(glob("*", "anything"));
-        assert!(!glob("blocks.1", "blocks.12"));
     }
 
     #[test]

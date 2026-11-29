@@ -83,13 +83,29 @@ struct Launch {
     /// The worker group and rank it is one process of.
     group: String,
     rank: u64,
-    /// The epoch it serves, once its drain named it.
+    /// The epoch it serves: the one its launch states for an engine the daemon's engine control
+    /// started, or the one its drain or its recovery named.
     epoch: Option<u64>,
     /// Its process id, once the node started it.
     pid: Option<u32>,
     /// The version of the engine interface its links agreed on, once its process link greeted
     /// the leader.
     interface: Option<u32>,
+    /// Whether its node reaped it: its end is proven. The record stays once the process table
+    /// drops the ended process's row.
+    ended: bool,
+}
+
+/// The engines of closed epochs a retention names ([`Processes::closed_engines`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ClosedEngines {
+    /// Every engine of a closed epoch, by group and launch generation.
+    pub(crate) engines: Vec<(String, u64)>,
+    /// The launch generations among them whose node reaped them.
+    pub(crate) ended: Vec<u64>,
+    /// The closed epochs an engine of which is known here: the epochs a retention keeps once
+    /// every engine of theirs is proven ended.
+    pub(crate) epochs: Vec<u64>,
 }
 
 /// The engine processes of one deployment: their launches, and the link they are commanded
@@ -314,6 +330,7 @@ impl Processes {
                 epoch: None,
                 pid: None,
                 interface: None,
+                ended: false,
             },
         );
         let sent = self.send(process::request::Kind::Spawn(Spawn {
@@ -531,8 +548,41 @@ impl Processes {
         self.row(generation, state);
         if let Some(launch) = self.launches.get_mut(&generation) {
             launch.pid = None;
+            launch.ended = true;
         }
         self.queued.push_back(Event::Exit(reaped));
+    }
+
+    /// The engines of the epochs `closed` this updater knows, by the epoch each launch serves,
+    /// whether or not the process table still lists them (it drops a process's row once the
+    /// process ended). An epoch of no engine known here is not among them, since nothing proves
+    /// its engines ended.
+    pub(crate) fn closed_engines(&self, closed: &BTreeSet<u64>) -> ClosedEngines {
+        let of_closed: Vec<(&u64, &Launch)> = self
+            .launches
+            .iter()
+            .filter(|(_, launch)| launch.epoch.is_some_and(|epoch| closed.contains(&epoch)))
+            .collect();
+        ClosedEngines {
+            engines: of_closed
+                .iter()
+                .map(|(generation, launch)| (launch.group.clone(), **generation))
+                .collect(),
+            ended: of_closed
+                .iter()
+                .filter(|(_, launch)| launch.ended)
+                .map(|(generation, _)| **generation)
+                .collect(),
+            epochs: closed
+                .iter()
+                .copied()
+                .filter(|epoch| {
+                    of_closed
+                        .iter()
+                        .any(|(_, launch)| launch.epoch == Some(*epoch))
+                })
+                .collect(),
+        }
     }
 
     /// Sends `command` to its engine, translated into `kind`: the leader's service carries it
@@ -576,6 +626,7 @@ impl Processes {
             epoch: None,
             pid: None,
             interface: None,
+            ended: false,
         });
         let Some((epoch, build, interface)) = serving else {
             return;
@@ -635,6 +686,9 @@ impl Processes {
     fn started(&mut self, started: Start) {
         if let Some(launch) = self.launches.get_mut(&started.generation) {
             launch.pid.get_or_insert(started.pid);
+            if launch.epoch.is_none() {
+                launch.epoch = started.epoch;
+            }
             return;
         }
         self.launches.insert(
@@ -643,9 +697,12 @@ impl Processes {
                 host: started.host,
                 group: started.group,
                 rank: u64::from(started.rank),
-                epoch: None,
+                // The epoch the engine claims, which its launch states: a retention of the epoch
+                // names the engine by it once it ended.
+                epoch: started.epoch,
                 pid: Some(started.pid),
                 interface: None,
+                ended: false,
             },
         );
         self.row(started.generation, ProcessState::Starting);

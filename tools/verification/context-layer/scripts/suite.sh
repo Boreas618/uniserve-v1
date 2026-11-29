@@ -17,13 +17,14 @@ results="$TLC_LOGS/suite.txt"; : > "$results"
 
 # The configurations of the design, each searched completely, with the TLC
 # workers each takes.
-design="MC_Text:24 MC_Hybrid:24 MC_Window:12 MC_Content:4 MC_Handoff:12 MC_Groups:24 MC_Mtp:12 MC_Tenants:8 MC_Replace:8 MC_GroupFault:12 MC_Tier:8 MC_Disagg:8"
+design="MC_Text:24 MC_Hybrid:24 MC_Window:12 MC_Content:4 MC_Handoff:12 MC_Groups:24 MC_Mtp:12 MC_Tenants:8 MC_Replace:8 MC_GroupFault:12 MC_Tier:8 MC_Disagg:8 MC_SkipReading:8 MC_NoWrite:8 MC_Tail:16 MC_Snapshots:16"
 
 # configuration, hazard switched on, the properties one of which is reported.
 hazards="
 MC_Text CommitAll Coherent
 MC_Hybrid KeepLive Coherent
 MC_Hybrid SnapshotDraft Snapshotted
+MC_Snapshots SnapshotsHeld OneSnapshot
 MC_Text ReclaimHeld Retained|Isolated|Coherent
 MC_Window WindowEarly Retained
 MC_Hybrid MapDeepest Retained|Coherent
@@ -41,6 +42,8 @@ MC_Mtp ForgetRunning Released
 MC_Mtp AheadUnreserved Reserved|Isolated
 MC_Mtp AheadKept Released
 MC_Mtp KeyShort Coherent|Keyed
+MC_Mtp ShortReleasesUnplaced ShortReleasesHeld
+MC_Mtp WithdrawReleasesUnplaced WithdrawReleasesHeld
 MC_Text KeepFilled Filled
 MC_Window WindowLate Windowed
 MC_Tenants Saltless SaltIsolated
@@ -49,12 +52,16 @@ MC_Replace Versionless Keyed|Coherent
 MC_Tier LoadUncompleted Coherent|Isolated
 MC_Tier TierPartial Isolated|Coherent|Retained
 MC_Disagg ImportStated Snapshotted|Keyed
+MC_NoWrite PublishNoWrite WriteAround
+MC_Tail TailHeld Isolated|TailPrivate|Coherent
+MC_Tail TailAhead Published
 "
 
 # configuration and the witnesses it must violate.
 witnesses="
 MC_Text NoHit NoRejected NoDone NoDeduplicated NoReclaimed NoReplaced NoFaultCommit NoOverlapped NoBehind NoLandedBehind NoDiscarded NoWithdrawn NoShort NoLearned
-MC_Hybrid NoSnapshotHit NoFaultCommit
+MC_Hybrid NoSnapshotHit NoFaultCommit NoDraftBoundary
+MC_Snapshots NoSnapshotReleased NoSnapshotHit
 MC_Window NoWindow NoHit
 MC_Content NoHit
 MC_Handoff NoMovedCommit
@@ -63,8 +70,11 @@ MC_Mtp NoHit NoRejected NoReused
 MC_Tenants NoHit NoSnapshotHit NoReused
 MC_Replace NoReplaced NoReplacedAdmitted NoHit NoSnapshotHit
 MC_GroupFault NoFaultSpared NoFaultCommit
-MC_Tier NoStored NoDemoted NoLoaded NoTierHit NoSnapshotHit
+MC_Tier NoStored NoDemoted NoLoaded NoTierHit NoTierLearned NoSnapshotHit
 MC_Disagg NoImported NoImportCommit NoImportLost NoHit NoSnapshotHit
+MC_SkipReading NoSkipped NoDeduplicated NoHit
+MC_NoWrite NoUnwritten NoHit NoSnapshotHit
+MC_Tail NoTail NoTailHit NoHit
 "
 
 # Runs one configuration and records whether it ended as `expected`: "none" for

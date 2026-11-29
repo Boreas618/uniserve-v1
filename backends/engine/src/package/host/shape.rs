@@ -5,6 +5,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
+use evoserve::interface::Interface;
+use evoserve::mesh::{DeviceMesh, Split};
+use evoserve::objects::{
+    CheckpointObject, DeviceObject, GraphObject, ModuleObject, RequestStoreObject, TensorObject,
+};
 use nn::family::{ExpertOrder, ExpertShape};
 use registry::{
     Access, Argument, Extent, Fault, Handle, Handles, InterfaceBackend, Koid, ObjectEntry, Objects,
@@ -13,11 +18,6 @@ use registry::{
 };
 use service::lock;
 use tensor::DType;
-use evoserve::interface::Interface;
-use evoserve::mesh::{DeviceMesh, Split};
-use evoserve::objects::{
-    CheckpointObject, DeviceObject, GraphObject, ModuleObject, RequestStoreObject, TensorObject,
-};
 
 use crate::memory::context::StateField;
 
@@ -327,7 +327,6 @@ pub(crate) struct ShapeSummary {
 pub(crate) struct ShapeHost {
     checkpoint: Arc<nn::Checkpoint>,
     load_format: String,
-    quantization: evoserve::options::Quantization,
     drafts: u32,
     /// The conditional acceptance rate of each draft depth under synthetic rejection sampling,
     /// empty under the standard method (`Checkpoint::acceptance`).
@@ -363,7 +362,6 @@ impl ShapeHost {
         Self {
             checkpoint,
             load_format: "safetensors".to_owned(),
-            quantization: evoserve::options::Quantization::default(),
             drafts: 0,
             acceptance_rates: Vec::new(),
             paged: Paged::new(),
@@ -399,15 +397,6 @@ impl ShapeHost {
     /// Sets the deployment weight load format (`"safetensors"` or `"dummy"`).
     pub(crate) fn with_format(mut self, format: impl Into<String>) -> Self {
         self.load_format = format.into();
-        self
-    }
-
-    /// Sets the deployment quantization policy (`model_config.quantization`).
-    pub(crate) fn with_quantization(
-        mut self,
-        quantization: evoserve::options::Quantization,
-    ) -> Self {
-        self.quantization = quantization;
         self
     }
 
@@ -456,7 +445,8 @@ impl ShapeHost {
     /// Serves the request `waiting` states to the model's `next` until [`Self::end_next`].
     pub(crate) fn begin_next(&mut self, waiting: crate::package::Waiting) {
         self.record = Some(Record {
-            extra: waiting.extra,
+            extra: HashMap::new(),
+            media: waiting.media,
             generated: u64::from(waiting.generated),
             pending: u64::from(waiting.uncomputed),
             prompt: u64::from(waiting.prompt),
@@ -620,8 +610,8 @@ impl ShapeHost {
     }
 
     /// Field `name` of the overwritten context whose present half is `present`, lent for the
-    /// one-token probe: one request of one token (a step of one stride, span one), its state one
-    /// frame of the field's state, and no state kept after each token.
+    /// one-token probe: one request of one token (a step of one stride, span one), its page at
+    /// offset zero of an arena of one state of the field, and no state kept after each token.
     fn context_field(
         &self,
         handles: &mut Handles<ObjectEntry>,
@@ -637,14 +627,17 @@ impl ShapeHost {
             .ok_or_else(|| format!("the context `{context}` declares no field `{name}`"))?;
         let elements = field.dims.iter().product::<usize>();
 
+        // Span and checkpoint columns are U32, page columns I64 byte offsets, and the arena one
+        // axis of the field's elements (`evoserve::context::Field`).
         let column = |length: usize| Some(MetaTensor::contiguous(vec![length], DType::U32));
+        let pages = || Some(MetaTensor::contiguous(vec![1], DType::I64));
         let tensors = [
             column(2),
             column(1),
+            pages(),
             column(1),
-            column(1),
-            column(1),
-            Some(MetaTensor::contiguous(vec![1, elements], field.dtype)),
+            pages(),
+            Some(MetaTensor::contiguous(vec![elements], field.dtype)),
             None,
             column(1),
         ];
@@ -960,9 +953,8 @@ impl InterfaceBackend for ShapeCheckpointBackend {
                 reply(host.checkpoint_mesh(component))
             }
             5 => ok_reply(&host.load_format),
-            6 => ok_reply(&host.quantization),
-            7 => ok_reply(&host.drafts),
-            8 => ok_reply(&host.acceptance_rates),
+            6 => ok_reply(&host.drafts),
+            7 => ok_reply(&host.acceptance_rates),
             other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }
@@ -1244,6 +1236,8 @@ impl InterfaceBackend for ShapeDeviceBackend {
                 let (width, fill): (u32, u32) = evoserve::abi::decode(input)?;
                 ok_reply(&host.token_history(handles, width, fill))
             }
+            // A meta forward starts nothing, so it finishes nothing.
+            13 => ok_reply(&()),
             other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
     }
@@ -1279,9 +1273,10 @@ impl InterfaceBackend for ShapeModuleBackend {
         method: u32,
         input: &[u8],
     ) -> std::result::Result<evoserve::Result<Vec<u8>>, Fault> {
-        // A meta forward launches nothing, a collective launch (1) as little as another.
+        // A meta forward launches nothing, a collective launch (1) or a started one (2) as
+        // little as another; a started launch is named to its finish as none.
         let arguments: Vec<Argument> = match method {
-            0 => {
+            0 | 2 => {
                 let (_grid, arguments): ([u64; 3], Vec<Argument>) =
                     evoserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
                 arguments
@@ -1294,7 +1289,10 @@ impl InterfaceBackend for ShapeModuleBackend {
             _ => return Ok(self.call(handles, handle, method, input)),
         };
         check_operator_arguments(handles, &arguments)?;
-        Ok(ok_reply(&()))
+        match method {
+            2 => Ok(ok_reply(&0u32)),
+            _ => Ok(ok_reply(&())),
+        }
     }
 
     fn call(
@@ -1359,6 +1357,16 @@ impl RequestStoreObject for ShapeRequestStore {
             .filter(|_| request == 0)?
             .extra
             .get(name)
+            .cloned()
+    }
+
+    fn media(&self, request: u64) -> Option<evoserve::request::Media> {
+        let host = lock(&self.0);
+        host.record
+            .as_ref()
+            .filter(|_| request == 0)?
+            .media
+            .as_deref()
             .cloned()
     }
 }

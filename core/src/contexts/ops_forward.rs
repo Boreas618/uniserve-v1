@@ -447,7 +447,7 @@ proof fn lemma_forward_config(pre: Contexts, post: Contexts, r: usize, tokens: S
         let e = post.entry(g, d);
         &&& e.val@.len() == post.block_size as int
         &&& e.val@ =~= key_content(e.spec_key(), post.block_size as nat)
-        &&& (e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot) ==> post.ever@.contains(e.tokens@)
+        &&& e.form != KeyForm::Content ==> post.ever@.contains(e.tokens@)
     } by {
         assert(pre.has(g, d));
     };
@@ -593,6 +593,7 @@ proof fn lemma_forward_step(pre: Contexts, post: Contexts, r: usize, tokens: Seq
             let s = #[trigger] req.steps@[j];
             let prev_rec = spec_prev_record(req, j);
             &&& 1 <= s.bound <= post.max_len
+            &&& !s.placed ==> s.bound <= s.asked && s.asked <= post.max_len
             &&& s.forwarded ==> s.placed
             &&& !s.forwarded ==> s.out@.len() == 0
             &&& s.forwarded ==> {
@@ -635,6 +636,7 @@ proof fn lemma_forward_step(pre: Contexts, post: Contexts, r: usize, tokens: Seq
                 let s = #[trigger] q.steps@[j];
                 let prev_rec = spec_prev_record(q, j);
                 &&& 1 <= s.bound <= post.max_len
+                &&& !s.placed ==> s.bound <= s.asked && s.asked <= post.max_len
                 &&& s.forwarded ==> s.placed
                 &&& !s.forwarded ==> s.out@.len() == 0
                 &&& s.forwarded ==> {
@@ -931,6 +933,8 @@ fn placeholder_request() -> Request {
         rec: Vec::new(),
         inputs: Vec::new(),
         salt: Ghost(Seq::empty()),
+        skip_reading_prefix_cache: false,
+        no_write: false,
         n: 0,
         group: 0,
         chain: Vec::new(),
@@ -1040,6 +1044,7 @@ impl Contexts {
             bound: req.steps[i].bound,
             asked: req.steps[i].asked,
             placed: true,
+            pipelined: req.steps[i].pipelined,
             forwarded: true,
             base,
             top,

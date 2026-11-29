@@ -81,20 +81,26 @@ enum Wake {
 }
 
 /// Calls the controllers of `leader`'s deployment until `stop`, lending the lifecycle events
-/// `store` records from now on, and sends each answer that proposes other options to
+/// `store` records after the event `from`, and sends each answer that proposes other options to
 /// `proposals`. States in `lent_to` the last event the controllers were lent or the loop passed
 /// over. Ends when `stop` is cancelled or the store is gone.
+///
+/// `from` is the caller's, read before the deployment serves: the loop starts on a task of its
+/// own, whose first poll may come after the node recorded its `serving` event, and the
+/// controllers are lent that event and every later one whenever the loop starts.
 pub(crate) async fn run(
     leader: std::sync::Arc<Leader>,
     store: Store,
+    from: u64,
     proposals: mpsc::UnboundedSender<Proposal>,
     lent_to: tokio::sync::watch::Sender<u64>,
     stop: CancellationToken,
 ) {
     let mut appended = store.subscribe();
+    appended.borrow_and_update();
     // The last event the controllers were lent, or that the loop passed over: the controllers
     // observe what happens from when the deployment serves.
-    let mut lent = *appended.borrow_and_update();
+    let mut lent = from;
     lent_to.send_replace(lent);
     let mut due = Instant::now();
     let mut readings: Option<(u64, Vec<tokio::sync::watch::Receiver<u64>>)> = None;
@@ -363,7 +369,9 @@ mod tests {
 
     use super::*;
     use crate::observation::{Fields, Labels};
-    use crate::test_support::{SCRIPTED_PERIOD, leader_over, recorder, scripted_client};
+    use crate::test_support::{
+        SCRIPTED_PERIOD, engine_info, leader_over, recorder, scripted_client_with,
+    };
 
     /// A deployment of one scripted engine whose controller loop runs over `store`, with the
     /// receiver of the loop's proposals.
@@ -375,8 +383,9 @@ mod tests {
     }
 
     impl Deployment {
-        fn start() -> Self {
-            let (client, engine) = scripted_client(1, |_| {
+        /// A deployment whose controllers are due every `period`.
+        fn start(period: Duration) -> Self {
+            let (client, engine) = scripted_client_with(1, engine_info(), period, |_| {
                 vec![RequestEvent::Finished {
                     reason: FinishReason::Stop,
                     stop_reason: None,
@@ -392,7 +401,15 @@ mod tests {
             let (proposals, proposed) = mpsc::unbounded_channel();
             let stop = CancellationToken::new();
             let (lent_to, _) = tokio::sync::watch::channel(0);
-            tokio::spawn(run(leader, store.clone(), proposals, lent_to, stop.clone()));
+            let from = *store.subscribe().borrow();
+            tokio::spawn(run(
+                leader,
+                store.clone(),
+                from,
+                proposals,
+                lent_to,
+                stop.clone(),
+            ));
             Self {
                 engine,
                 proposed,
@@ -440,7 +457,7 @@ mod tests {
     /// none was recorded.
     #[tokio::test]
     async fn the_controllers_are_called_each_period() {
-        let deployment = Deployment::start();
+        let deployment = Deployment::start(SCRIPTED_PERIOD);
 
         let first = deployment
             .next_call(Duration::from_secs(5))
@@ -465,9 +482,13 @@ mod tests {
     /// A lifecycle event recorded calls the controllers at once, lending it, and it is lent
     /// once; what the controller then proposes reaches the node with the options it read. A
     /// request's event is no lifecycle event and calls no controller.
+    ///
+    /// The controllers are due once a day, so every call after the first is one an event made:
+    /// the period itself, not how soon a call arrives, tells a call made at once from one made
+    /// when the controllers were due.
     #[tokio::test]
     async fn a_lifecycle_event_calls_the_controllers_with_it() {
-        let mut deployment = Deployment::start();
+        let mut deployment = Deployment::start(Duration::from_secs(24 * 60 * 60));
         deployment
             .next_call(Duration::from_secs(5))
             .await
@@ -478,7 +499,7 @@ mod tests {
             .append(Kind::Request, Labels::new(), Fields::new(), 1);
         engine_went(&deployment.store, 0, "failed");
         let call = deployment
-            .next_call(SCRIPTED_PERIOD / 2)
+            .next_call(Duration::from_secs(5))
             .await
             .expect("the event calls the controllers before the period ends");
         assert_eq!(call.events.len(), 1, "{call:?}");
@@ -504,10 +525,17 @@ mod tests {
             proposal.read.max_running_requests + 1
         );
 
+        // The next event calls the controllers again, lending it alone.
+        engine_went(&deployment.store, 0, "stopped");
         let next = deployment
             .next_call(Duration::from_secs(5))
             .await
-            .expect("the next periodic call");
-        assert!(next.events.is_empty(), "an event is lent once: {next:?}");
+            .expect("the next event calls the controllers");
+        let kinds: Vec<&str> = next
+            .events
+            .iter()
+            .map(|event| event.kind.as_str())
+            .collect();
+        assert_eq!(kinds, ["stopped"], "an event is lent once: {next:?}");
     }
 }

@@ -2,13 +2,34 @@
 //! fused post/reduce/RMSNorm/MXFP8 quantization.
 
 use layers::nn::HyperStreams;
-use layers::ops::TensorExt;
-use evoserve::compute::{self, Arg, Grid, Value};
-use evoserve::kernel::Kernel;
+use layers::ops::{AllReduce, AllReduceArgs, RmsNorm as RmsNormOp, RmsNormArgs, TensorExt};
+use evoserve::compute::{self, Arg, Grid, Started, Value, collective};
+use evoserve::kernel::{Kernel, call};
+use evoserve::mesh::Axis;
 use evoserve::tensor::{DType, Tensor};
-use evoserve::{Result, register};
+use evoserve::{Error, Result, register};
 
-use super::{HC_ROPE_QUANT_SM100, Param, device_sms, is_sm100, launch, warps};
+use super::{
+    DsparkReduceArgmax, DsparkReduceArgmaxArgs, HC_ALLREDUCE_LAMPORT_SM100, HC_ROPE_QUANT_SM100,
+    HC_SPREAD_OVERLAP_SM100, Param, device_sms, is_sm100, launch, warps,
+};
+
+const LAMPORT_TWOSHOT_BYTES: usize = 24 * 1024 * 1024;
+const LAMPORT_TWOSHOT_MIN_LOCAL_BYTES: usize = 2816;
+
+const LAMPORT_DATA_SLOT_BYTES: usize = 8 * 1024 * 1024;
+const LAMPORT_DATA_MIN_REGION_BYTES: usize = 56 * 1024 * 1024;
+const LAMPORT_DATA_MIN_LOCAL_BYTES: usize = 2304;
+
+const LAMPORT_ARGMAX_SLOT_BYTES: usize = 128 * 1024;
+const LAMPORT_ARGMAX_MIN_REGION_BYTES: usize =
+    57 * 1024 * 1024 + 512 * 1024 + 3 * LAMPORT_ARGMAX_SLOT_BYTES;
+const LAMPORT_ARGMAX_MIN_LOCAL_BYTES: usize = 2560;
+
+// Upper-bit op flags packed into `evoserve_dsv41_lamport_call::op` (matching
+// `hc_allreduce_lamport_sm100.cu`).
+const LAMPORT_FLAG_SWIZZLE_SCALES: usize = 1 << 8;
+const LAMPORT_FLAG_INPUT_F32: usize = 1 << 9;
 
 operator! {
     /// Fused hyper-connection mix and Sinkhorn weights: computes `mixes = (x · weightᵀ) ·
@@ -52,39 +73,9 @@ impl Kernel<HcSpread> for HcSpreadKernel {
             && a.x.dtype() == DType::Bf16
             && a.weight.dtype() == DType::F32;
 
-        let (runs, partial) = if sm100_hc_shape && tokens <= 16 {
-            let bt = 4usize;
-            let tiles = tokens.div_ceil(bt);
-            let target_runs = (sms / 2).div_ceil(tiles).clamp(1, (width / 128).max(1));
-            let chunk = width.div_ceil(target_runs).div_ceil(128) * 128;
-            let runs = width.div_ceil(chunk);
-            let mut partial = Tensor::temporary(&[runs, tokens, padded + 1], DType::F32);
-            let module = compute::module(
-                HC_ROPE_QUANT_SM100,
-                &[
-                    ("kernel", Value::Text("hc_mix_sm100")),
-                    ("bt", Value::from(bt)),
-                ],
-            )?;
-            let mut args = vec![
-                Arg::Read(a.x),
-                Arg::Read(a.weight),
-                Arg::Write(&mut partial),
-                Arg::from(tokens),
-                Arg::from(width),
-                Arg::from(chunk),
-            ];
-            compute::launch(
-                &module,
-                Grid {
-                    blocks: [tiles, runs, 1],
-                },
-                &mut args,
-            )?;
-            (runs, partial)
-        } else if sm100_hc_shape {
+        let (runs, mut partial) = if sm100_hc_shape {
             let tiles = tokens.div_ceil(64);
-            let target_runs = (sms / 2).div_ceil(tiles).clamp(1, (width / 128).max(1));
+            let target_runs = (2 * sms).div_ceil(tiles).clamp(1, (width / 128).max(1));
             let chunk = width.div_ceil(target_runs).div_ceil(128) * 128;
             let runs = width.div_ceil(chunk);
             let mut partial = Tensor::temporary(&[runs, tokens, padded + 1], DType::F32);
@@ -144,10 +135,6 @@ impl Kernel<HcSpread> for HcSpreadKernel {
             )?;
             (runs, partial)
         };
-        let shape = [
-            ("MIXES", Value::from(mixes)),
-            ("PADDED", Value::from(padded)),
-        ];
         if sm100
             && hc == 4
             && mixes == 24
@@ -157,25 +144,32 @@ impl Kernel<HcSpread> for HcSpreadKernel {
             && a.base.dtype() == DType::F32
             && a.out.dtype() == DType::F32
         {
-            let module = compute::module(
-                HC_ROPE_QUANT_SM100,
-                &[("kernel", Value::Text("hc_mix_weights_sm100"))],
-            )?;
+            // Above sixteen tokens the `tcgen05` mix above already ran on the main stream; only
+            // its Sinkhorn weights remain, and the overlap module's entry owns that reduction.
+            let module = compute::module(HC_SPREAD_OVERLAP_SM100, &[])?;
             let mut args = vec![
-                Arg::Read(&partial),
+                Arg::Read(a.x),
+                Arg::Read(a.weight),
                 Arg::Read(a.scale),
                 Arg::Read(a.base),
+                Arg::Write(&mut partial),
                 Arg::Write(a.out),
                 Arg::from(tokens),
                 Arg::from(width),
+                Arg::from(0usize),
                 Arg::from(runs),
                 Arg::from(a.iterations),
                 Arg::from(a.norm_eps),
                 Arg::from(a.eps),
+                Arg::from(2usize),
             ];
-            return compute::launch(&module, Grid::linear(tokens), &mut args);
+            return compute::launch(&module, Grid::linear(1), &mut args);
         }
 
+        let shape = [
+            ("MIXES", Value::from(mixes)),
+            ("PADDED", Value::from(padded)),
+        ];
         launch(
             "hc_mix_weights",
             vec![
@@ -199,6 +193,47 @@ impl Kernel<HcSpread> for HcSpreadKernel {
             [tokens, 1, 1],
         )
     }
+}
+
+/// The arguments of [`start_hc_spread`].
+pub struct HcSpreadOverlapArgs<'a> {
+    pub x: &'a Tensor,
+    pub weight: &'a Tensor,
+    pub scale: &'a Tensor,
+    pub base: &'a Tensor,
+    pub iterations: usize,
+    pub norm_eps: f32,
+    pub eps: f32,
+    pub partial: &'a mut Tensor,
+    pub out: &'a mut Tensor,
+}
+
+/// Starts the hyper-connection spread beside the forward: `out` `[tokens, (2 + hc) · hc]` FP32
+/// from `x` `[tokens, hc, hidden]` and its mixing weight, through the width-split partial mixes
+/// `partial`. Both are readable after the returned launch is waited for.
+pub fn start_hc_spread(a: HcSpreadOverlapArgs<'_>) -> Result<Started<'_>> {
+    let tokens = a.x.len();
+    let width = a.x.shape().iter().skip(1).product::<usize>();
+    let (runs, chunk) = narrow_spread_split(tokens, width)?;
+    let module = compute::module(HC_SPREAD_OVERLAP_SM100, &[])?;
+    let args = vec![
+        Arg::Read(a.x),
+        Arg::Read(a.weight),
+        Arg::Read(a.scale),
+        Arg::Read(a.base),
+        Arg::Write(a.partial),
+        Arg::Write(a.out),
+        Arg::from(tokens),
+        Arg::from(width),
+        Arg::from(chunk),
+        Arg::from(runs),
+        Arg::from(a.iterations),
+        Arg::from(a.norm_eps),
+        Arg::from(a.eps),
+        // Phase 0: the mix and the Sinkhorn weights, on the stream the launch is given.
+        Arg::from(0usize),
+    ];
+    compute::start(&module, Grid::linear(1), args)
 }
 
 operator! {
@@ -235,18 +270,78 @@ impl Kernel<HcReduce> for HcReduceKernel {
     }
 }
 
-operator! {
-    /// Fused `hc_reduce + rms_norm + quantize` for `hc = 4`, `dim = 5120`: produces both the BF16
-    /// normalized sublayer input `x_out` and its MXFP8 `(codes, scales)` in one `sm_100a` kernel.
-    HcReduceNormQuant, HcReduceNormQuantArgs = "hc_reduce_norm_quant" {
-        h: read,
-        weights: read,
-        gamma: read,
-        first: integer,
-        eps: float,
-        x_out: write,
-        codes: write,
-        scales: write,
+/// Fused `hc_reduce + rms_norm + quantize` for `hc = 4`, `dim = 5120`: produces both the BF16
+/// normalized sublayer input `x_out` and its MXFP8 `(codes, scales)` in one `sm_100a` kernel.
+pub struct HcReduceNormQuant;
+
+/// The arguments of [`HcReduceNormQuant`].
+pub struct HcReduceNormQuantArgs<'a> {
+    /// The streams `[tokens, hc, dim]` BF16.
+    pub h: &'a Tensor,
+    /// The `[tokens, 24]` FP32 spread whose `pre` weights the streams, or none for the first
+    /// sublayer, which reads the first stream alone.
+    pub weights: Option<&'a Tensor>,
+    pub gamma: &'a Tensor,
+    pub eps: f32,
+    pub x_out: &'a mut Tensor,
+    pub codes: &'a mut Tensor,
+    pub scales: &'a mut Tensor,
+}
+
+impl evoserve::kernel::Op for HcReduceNormQuant {
+    const NAME: &'static str = "hc_reduce_norm_quant";
+    type Args<'a> = HcReduceNormQuantArgs<'a>;
+
+    /// The base lists the weights as a count of none or one tensor, then the tensor, as the
+    /// SDK's optional operands are listed (`evoserve::primitives::Conv`'s bias).
+    fn arguments<'a>(arguments: &'a mut HcReduceNormQuantArgs<'_>) -> Vec<Arg<'a>> {
+        let mut listed = vec![
+            Arg::Read(arguments.h),
+            Arg::from(usize::from(arguments.weights.is_some())),
+        ];
+        listed.extend(arguments.weights.map(Arg::Read));
+        listed.extend([
+            Arg::Read(arguments.gamma),
+            Arg::from(arguments.eps),
+            Arg::Write(&mut *arguments.x_out),
+            Arg::Write(&mut *arguments.codes),
+            Arg::Write(&mut *arguments.scales),
+        ]);
+        listed
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<HcReduceNormQuantArgs<'a>> {
+        let malformed = || {
+            evoserve::Error::new(
+                "`hc_reduce_norm_quant` takes [h, n, weights…, gamma, eps, x_out, codes, scales]",
+            )
+        };
+        let mut listed = arguments.into_iter();
+        let mut next = || listed.next().ok_or_else(malformed);
+        let h = next()?.read()?;
+        let weights = match next()?.integer::<usize>()? {
+            0 => None,
+            1 => Some(next()?.read()?),
+            _ => return Err(malformed()),
+        };
+        let gamma = next()?.read()?;
+        let eps = next()?.float()?;
+        let x_out = next()?.write()?;
+        let codes = next()?.write()?;
+        let scales = next()?.write()?;
+        if next().is_ok() {
+            return Err(malformed());
+        }
+
+        Ok(HcReduceNormQuantArgs {
+            h,
+            weights,
+            gamma,
+            eps,
+            x_out,
+            codes,
+            scales,
+        })
     }
 }
 
@@ -255,21 +350,43 @@ struct HcReduceNormQuantKernel;
 impl Kernel<HcReduceNormQuant> for HcReduceNormQuantKernel {
     fn launch(&self, a: HcReduceNormQuantArgs<'_>) -> Result<()> {
         let tokens = a.h.len();
+        let width = a.h.width();
         if tokens == 0 {
             return Ok(());
         }
+        let skip_x_out = a.x_out.shape().len() == 1 && a.x_out.len() == 1;
+        let swizzle_scales = a.scales.shape().len() == 1;
+        if swizzle_scales {
+            let expected = tokens
+                .next_multiple_of(128)
+                .saturating_mul((width / 32).next_multiple_of(4));
+            if a.scales.len() != expected || a.scales.dtype() != DType::U8 {
+                return Err(Error::new(format!(
+                    "hc_reduce_norm_quant: 1D swizzled scales shape {:?} ({:?}), expected [{expected}] U8",
+                    a.scales.shape(),
+                    a.scales.dtype()
+                )));
+            }
+        }
         let module = compute::module(
             HC_ROPE_QUANT_SM100,
-            &[("kernel", Value::Text("hc_reduce_rmsnorm_quant_sm100"))],
+            &[
+                ("kernel", Value::Text("hc_reduce_rmsnorm_quant_sm100")),
+                ("swizzle_scales", Value::Bool(swizzle_scales)),
+                ("skip_x_out", Value::Bool(skip_x_out)),
+            ],
         )?;
+        // The first sublayer (`first`) reads no weights: the kernel's `*fp32` parameter is then a
+        // null pointer, which it never reads.
+        let first = usize::from(a.weights.is_none());
         let mut args = vec![
             Arg::Read(a.h),
-            Arg::Read(a.weights),
+            a.weights.map_or(Arg::from(0), Arg::Read),
             Arg::Read(a.gamma),
             Arg::Write(a.x_out),
             Arg::Write(a.codes),
             Arg::Write(a.scales),
-            Arg::from(a.first),
+            Arg::from(first),
             Arg::from(a.eps),
         ];
         compute::launch(&module, Grid::linear(tokens), &mut args)
@@ -393,8 +510,23 @@ struct HcPostReduceNormQuantKernel;
 impl Kernel<HcPostReduceNormQuant> for HcPostReduceNormQuantKernel {
     fn launch(&self, a: HcPostReduceNormQuantArgs<'_>) -> Result<()> {
         let tokens = a.f.len();
+        let width = a.f.width();
         if tokens == 0 {
             return Ok(());
+        }
+        let skip_x_out = a.x_out.shape().len() == 1 && a.x_out.len() == 1;
+        let swizzle_scales = a.scales.shape().len() == 1;
+        if swizzle_scales {
+            let expected = tokens
+                .next_multiple_of(128)
+                .saturating_mul((width / 32).next_multiple_of(4));
+            if a.scales.len() != expected || a.scales.dtype() != DType::U8 {
+                return Err(Error::new(format!(
+                    "hc_post_reduce_norm_quant: 1D swizzled scales shape {:?} ({:?}), expected [{expected}] U8",
+                    a.scales.shape(),
+                    a.scales.dtype()
+                )));
+            }
         }
         // For large batches (`tokens >= 256`), the 160-thread streaming kernel fits 8 CTAs/SM
         // (1,216 resident CTAs -> 1 wave at M=512) with `ld/st.global.cs` (+0.40 ms across 82L);
@@ -404,7 +536,14 @@ impl Kernel<HcPostReduceNormQuant> for HcPostReduceNormQuantKernel {
         } else {
             "hc_post_reduce_norm_quant_sm100"
         };
-        let module = compute::module(HC_ROPE_QUANT_SM100, &[("kernel", Value::Text(kernel))])?;
+        let module = compute::module(
+            HC_ROPE_QUANT_SM100,
+            &[
+                ("kernel", Value::Text(kernel)),
+                ("swizzle_scales", Value::Bool(swizzle_scales)),
+                ("skip_x_out", Value::Bool(skip_x_out)),
+            ],
+        )?;
         let mut args = vec![
             Arg::Read(a.f),
             Arg::Read(a.residual),
@@ -435,6 +574,26 @@ impl Kernel<HcExpand> for HcExpandKernel {
             return Ok(());
         }
 
+        if is_sm100()?
+            && hc == 4
+            && dim.is_multiple_of(8)
+            && a.x.dtype() == DType::Bf16
+            && a.out.dtype() == DType::Bf16
+        {
+            let module = compute::module(
+                HC_ROPE_QUANT_SM100,
+                &[("kernel", Value::Text("hc_expand_sm100"))],
+            )?;
+            let mut args = vec![Arg::Read(a.x), Arg::Write(a.out), Arg::from(dim)];
+            return compute::launch(
+                &module,
+                Grid {
+                    blocks: [tokens, dim.div_ceil(2048), 1],
+                },
+                &mut args,
+            );
+        }
+
         launch(
             "hc_expand",
             vec![
@@ -452,11 +611,628 @@ impl Kernel<HcExpand> for HcExpandKernel {
     }
 }
 
+operator! {
+    /// Fused NVSwitch Multimem `AllReduce(BF16 [rows, 5120]) + hc_post(hc=4) + hc_reduce +
+    /// rms_norm + MXFP8 quant` (`op = 0`): zero-barrier 3-ring Lamport for small payloads and
+    /// single-launch fused 2-shot up to 24 MiB (`<= 2457` rows).
+    AllReduceHcPostReduceNormQuant, AllReduceHcPostReduceNormQuantArgs = "all_reduce_hc_post_reduce_norm_quant" {
+        axis: integer,
+        f: read,
+        residual: read,
+        weights: read,
+        gamma: read,
+        eps: float,
+        h_out: write,
+        x_out: write,
+        codes: write,
+        scales: write,
+    }
+}
+
+struct AllReduceHcPostReduceNormQuantKernel;
+
+impl Kernel<AllReduceHcPostReduceNormQuant> for AllReduceHcPostReduceNormQuantKernel {
+    fn launch(&self, a: AllReduceHcPostReduceNormQuantArgs<'_>) -> Result<()> {
+        let tokens = a.f.len();
+        let width = a.f.width();
+        if tokens == 0 {
+            return Ok(());
+        }
+        let axis = Axis::of(a.axis as u32).ok_or_else(|| {
+            Error::new(format!(
+                "all_reduce_hc_post_reduce_norm_quant: unknown axis {}",
+                a.axis
+            ))
+        })?;
+        let f_is_f32 = a.f.dtype() == DType::F32;
+        let skip_x_out = a.x_out.shape().len() == 1 && a.x_out.len() == 1;
+        let swizzle_scales = a.scales.shape().len() == 1;
+        if swizzle_scales {
+            let expected = tokens
+                .next_multiple_of(128)
+                .saturating_mul((width / 32).next_multiple_of(4));
+            if a.scales.len() != expected || a.scales.dtype() != DType::U8 {
+                return Err(Error::new(format!(
+                    "all_reduce_hc_post_reduce_norm_quant: 1D swizzled scales shape {:?} ({:?}), expected [{expected}] U8",
+                    a.scales.shape(),
+                    a.scales.dtype()
+                )));
+            }
+        }
+        let bytes = tokens.saturating_mul(width * 2);
+        let shape_ok = is_sm100()?
+            && width == 5120
+            && bytes <= LAMPORT_TWOSHOT_BYTES
+            && matches!(a.f.dtype(), DType::Bf16 | DType::F32)
+            && a.residual.dtype() == DType::Bf16
+            && a.weights.dtype() == DType::F32
+            && a.gamma.dtype() == DType::Bf16
+            && a.h_out.dtype() == DType::Bf16
+            && a.x_out.dtype() == DType::Bf16
+            && a.codes.dtype() == DType::Fp8
+            && a.scales.dtype() == DType::U8;
+
+        if shape_ok
+            && let Some(mut window) = collective::multicast(axis)?.filter(|w| {
+                matches!(w.ranks, 2 | 4 | 8)
+                    && w.unicast.len() >= LAMPORT_DATA_MIN_REGION_BYTES
+                    && w.local.len() >= LAMPORT_TWOSHOT_MIN_LOCAL_BYTES
+            })
+        {
+            let module = compute::module(HC_ALLREDUCE_LAMPORT_SM100, &[])?;
+            let (region, local) = (window.unicast.len(), window.local.len());
+            let mut op_word = 0usize;
+            if swizzle_scales {
+                op_word |= LAMPORT_FLAG_SWIZZLE_SCALES;
+            }
+            if f_is_f32 {
+                op_word |= LAMPORT_FLAG_INPUT_F32;
+            }
+            let x_out_arg = if skip_x_out {
+                Arg::from(0usize)
+            } else {
+                Arg::Write(a.x_out)
+            };
+            return collective::launch(
+                axis,
+                &module,
+                Grid::linear(1),
+                &mut [
+                    Arg::Read(a.f),
+                    Arg::Read(a.residual),
+                    Arg::Read(a.weights),
+                    Arg::Read(a.gamma),
+                    Arg::Write(a.h_out),
+                    x_out_arg,
+                    Arg::Write(a.codes),
+                    Arg::Write(a.scales),
+                    Arg::Write(&mut window.unicast),
+                    Arg::Write(&mut window.multicast),
+                    Arg::Write(&mut window.local),
+                    Arg::from(region),
+                    Arg::from(local),
+                    Arg::from(window.rank),
+                    Arg::from(window.ranks),
+                    Arg::from(tokens),
+                    Arg::from(0usize),
+                    Arg::from(a.eps),
+                    Arg::from(op_word),
+                ],
+            );
+        }
+
+        let mut reduced = if f_is_f32 {
+            a.f.to_dtype(DType::Bf16)?
+        } else {
+            a.f.contiguous()?
+        };
+        call::<AllReduce>(AllReduceArgs {
+            axis: a.axis,
+            x: &mut reduced,
+        })?;
+        HcPostReduceNormQuantKernel.launch(HcPostReduceNormQuantArgs {
+            f: &reduced,
+            residual: a.residual,
+            weights: a.weights,
+            gamma: a.gamma,
+            eps: a.eps,
+            h_out: a.h_out,
+            x_out: a.x_out,
+            codes: a.codes,
+            scales: a.scales,
+        })
+    }
+}
+
+operator! {
+    /// Fused NVSwitch Multimem `AllReduce(BF16/F32 [rows, 5120]) + hc_post(hc=4) + hc_reduce +
+    /// rms_norm` skipping dead `h_out` writes (`op = 3`; target final block and DSpark final block).
+    AllReduceHcPostReduceNorm, AllReduceHcPostReduceNormArgs = "all_reduce_hc_post_reduce_norm" {
+        axis: integer,
+        f: read,
+        residual: read,
+        weights: read,
+        gamma: read,
+        eps: float,
+        x_out: write,
+    }
+}
+
+struct AllReduceHcPostReduceNormKernel;
+
+impl Kernel<AllReduceHcPostReduceNorm> for AllReduceHcPostReduceNormKernel {
+    fn launch(&self, a: AllReduceHcPostReduceNormArgs<'_>) -> Result<()> {
+        let tokens = a.f.len();
+        let width = a.f.width();
+        if tokens == 0 {
+            return Ok(());
+        }
+        let axis = Axis::of(a.axis as u32).ok_or_else(|| {
+            Error::new(format!(
+                "all_reduce_hc_post_reduce_norm: unknown axis {}",
+                a.axis
+            ))
+        })?;
+        let f_is_f32 = a.f.dtype() == DType::F32;
+        let bytes = tokens.saturating_mul(width * 2);
+        let shape_ok = is_sm100()?
+            && width == 5120
+            && bytes <= LAMPORT_TWOSHOT_BYTES
+            && matches!(a.f.dtype(), DType::Bf16 | DType::F32)
+            && a.residual.dtype() == DType::Bf16
+            && a.weights.dtype() == DType::F32
+            && a.gamma.dtype() == DType::Bf16
+            && a.x_out.dtype() == DType::Bf16;
+
+        if shape_ok
+            && let Some(mut window) = collective::multicast(axis)?.filter(|w| {
+                matches!(w.ranks, 2 | 4 | 8)
+                    && w.unicast.len() >= LAMPORT_DATA_MIN_REGION_BYTES
+                    && w.local.len() >= LAMPORT_TWOSHOT_MIN_LOCAL_BYTES
+            })
+        {
+            let module = compute::module(HC_ALLREDUCE_LAMPORT_SM100, &[])?;
+            let (region, local) = (window.unicast.len(), window.local.len());
+            let op_word = 3usize | if f_is_f32 { LAMPORT_FLAG_INPUT_F32 } else { 0 };
+            return collective::launch(
+                axis,
+                &module,
+                Grid::linear(1),
+                &mut [
+                    Arg::Read(a.f),
+                    Arg::Read(a.residual),
+                    Arg::Read(a.weights),
+                    Arg::Read(a.gamma),
+                    Arg::from(0usize),
+                    Arg::Write(a.x_out),
+                    Arg::from(0usize),
+                    Arg::from(0usize),
+                    Arg::Write(&mut window.unicast),
+                    Arg::Write(&mut window.multicast),
+                    Arg::Write(&mut window.local),
+                    Arg::from(region),
+                    Arg::from(local),
+                    Arg::from(window.rank),
+                    Arg::from(window.ranks),
+                    Arg::from(tokens),
+                    Arg::from(0usize),
+                    Arg::from(a.eps),
+                    Arg::from(op_word),
+                ],
+            );
+        }
+
+        let mut reduced = if f_is_f32 {
+            a.f.to_dtype(DType::Bf16)?
+        } else {
+            a.f.contiguous()?
+        };
+        call::<AllReduce>(AllReduceArgs {
+            axis: a.axis,
+            x: &mut reduced,
+        })?;
+        let mut h_out = a.residual.like();
+        HcPostKernel.launch(HcPostArgs {
+            f: &reduced,
+            residual: a.residual,
+            weights: a.weights,
+            out: &mut h_out,
+        })?;
+        let mut collapsed = Tensor::temporary(&[tokens, width], a.residual.dtype());
+        HcReduceKernel.launch(HcReduceArgs {
+            weights: a.weights,
+            x: &h_out,
+            first: 0,
+            out: &mut collapsed,
+        })?;
+        call::<RmsNormOp>(RmsNormArgs {
+            x: &collapsed,
+            weight: a.gamma,
+            eps: a.eps,
+            centred: false,
+            out: a.x_out,
+        })
+    }
+}
+
+operator! {
+    /// Fused NVSwitch Multimem `AllReduce(BF16/F32 [rows, 5120]) + hc_post(hc=4)` (`op = 4`;
+    /// blocks immediately preceding an Engram layer).
+    AllReduceHcPost, AllReduceHcPostArgs = "all_reduce_hc_post" {
+        axis: integer,
+        f: read,
+        residual: read,
+        weights: read,
+        h_out: write,
+    }
+}
+
+struct AllReduceHcPostKernel;
+
+impl Kernel<AllReduceHcPost> for AllReduceHcPostKernel {
+    fn launch(&self, a: AllReduceHcPostArgs<'_>) -> Result<()> {
+        let tokens = a.f.len();
+        let width = a.f.width();
+        if tokens == 0 {
+            return Ok(());
+        }
+        let axis = Axis::of(a.axis as u32)
+            .ok_or_else(|| Error::new(format!("all_reduce_hc_post: unknown axis {}", a.axis)))?;
+        let f_is_f32 = a.f.dtype() == DType::F32;
+        let bytes = tokens.saturating_mul(width * 2);
+        let shape_ok = is_sm100()?
+            && width == 5120
+            && bytes <= LAMPORT_TWOSHOT_BYTES
+            && matches!(a.f.dtype(), DType::Bf16 | DType::F32)
+            && a.residual.dtype() == DType::Bf16
+            && a.weights.dtype() == DType::F32
+            && a.h_out.dtype() == DType::Bf16;
+
+        if shape_ok
+            && let Some(mut window) = collective::multicast(axis)?.filter(|w| {
+                matches!(w.ranks, 2 | 4 | 8)
+                    && w.unicast.len() >= LAMPORT_DATA_MIN_REGION_BYTES
+                    && w.local.len() >= LAMPORT_TWOSHOT_MIN_LOCAL_BYTES
+            })
+        {
+            let module = compute::module(HC_ALLREDUCE_LAMPORT_SM100, &[])?;
+            let (region, local) = (window.unicast.len(), window.local.len());
+            let op_word = 4usize | if f_is_f32 { LAMPORT_FLAG_INPUT_F32 } else { 0 };
+            return collective::launch(
+                axis,
+                &module,
+                Grid::linear(1),
+                &mut [
+                    Arg::Read(a.f),
+                    Arg::Read(a.residual),
+                    Arg::Read(a.weights),
+                    Arg::from(0usize),
+                    Arg::Write(a.h_out),
+                    Arg::from(0usize),
+                    Arg::from(0usize),
+                    Arg::from(0usize),
+                    Arg::Write(&mut window.unicast),
+                    Arg::Write(&mut window.multicast),
+                    Arg::Write(&mut window.local),
+                    Arg::from(region),
+                    Arg::from(local),
+                    Arg::from(window.rank),
+                    Arg::from(window.ranks),
+                    Arg::from(tokens),
+                    Arg::from(0usize),
+                    Arg::from(0.0f32),
+                    Arg::from(op_word),
+                ],
+            );
+        }
+
+        let mut reduced = if f_is_f32 {
+            a.f.to_dtype(DType::Bf16)?
+        } else {
+            a.f.contiguous()?
+        };
+        call::<AllReduce>(AllReduceArgs {
+            axis: a.axis,
+            x: &mut reduced,
+        })?;
+        HcPostKernel.launch(HcPostArgs {
+            f: &reduced,
+            residual: a.residual,
+            weights: a.weights,
+            out: a.h_out,
+        })
+    }
+}
+
+operator! {
+    /// Standalone in-place zero-barrier 3-ring NVSwitch Multimem Lamport BF16 `AllReduce` (`op = 1`),
+    /// falling back to `layers::ops::AllReduce` when peer NVLink RX exceeds the 1-shot threshold.
+    LamportAllReduce, LamportAllReduceArgs = "lamport_all_reduce" {
+        axis: integer,
+        x: write,
+    }
+}
+
+struct LamportAllReduceKernel;
+
+impl Kernel<LamportAllReduce> for LamportAllReduceKernel {
+    fn launch(&self, a: LamportAllReduceArgs<'_>) -> Result<()> {
+        let count: usize = a.x.shape().iter().product();
+        if count == 0 {
+            return Ok(());
+        }
+        let axis = Axis::of(a.axis as u32)
+            .ok_or_else(|| Error::new(format!("lamport_all_reduce: unknown axis {}", a.axis)))?;
+        let bytes = count.saturating_mul(2);
+        let shape_ok = is_sm100()? && a.x.dtype() == DType::Bf16 && count.is_multiple_of(8);
+
+        if shape_ok
+            && let Some(mut window) = collective::multicast(axis)?.filter(|w| {
+                matches!(w.ranks, 2 | 4 | 8)
+                    && w.unicast.len() >= LAMPORT_DATA_MIN_REGION_BYTES
+                    && w.local.len() >= LAMPORT_DATA_MIN_LOCAL_BYTES
+                    && bytes.saturating_mul(w.ranks) <= LAMPORT_DATA_SLOT_BYTES
+            })
+        {
+            let module = compute::module(HC_ALLREDUCE_LAMPORT_SM100, &[])?;
+            let (region, local) = (window.unicast.len(), window.local.len());
+            return collective::launch(
+                axis,
+                &module,
+                Grid::linear(1),
+                &mut [
+                    Arg::from(0usize),
+                    Arg::from(0usize),
+                    Arg::from(0usize),
+                    Arg::from(0usize),
+                    Arg::Write(a.x),
+                    Arg::from(0usize),
+                    Arg::from(0usize),
+                    Arg::from(0usize),
+                    Arg::Write(&mut window.unicast),
+                    Arg::Write(&mut window.multicast),
+                    Arg::Write(&mut window.local),
+                    Arg::from(region),
+                    Arg::from(local),
+                    Arg::from(window.rank),
+                    Arg::from(window.ranks),
+                    Arg::from(count),
+                    Arg::from(0usize),
+                    Arg::from(0.0f32),
+                    Arg::from(1usize),
+                ],
+            );
+        }
+
+        call::<AllReduce>(AllReduceArgs {
+            axis: a.axis,
+            x: a.x,
+        })
+    }
+}
+
+operator! {
+    /// Distributed greedy argmax reduction over rank-local `[rows, 2]` I32 `(f32_bits, global_idx)`
+    /// via a dedicated zero-barrier 3-ring NVSwitch Multimem Lamport ring (`op = 2`), falling back
+    /// to `collective::all_gather` + `DsparkReduceArgmax`.
+    LamportReduceArgmax, LamportReduceArgmaxArgs = "lamport_reduce_argmax" {
+        axis: integer,
+        local_best: read,
+        ranks: integer,
+        vocab: integer,
+        out_tok: write,
+    }
+}
+
+struct LamportReduceArgmaxKernel;
+
+impl Kernel<LamportReduceArgmax> for LamportReduceArgmaxKernel {
+    fn launch(&self, a: LamportReduceArgmaxArgs<'_>) -> Result<()> {
+        let rows = a.out_tok.len();
+        if rows == 0 {
+            return Ok(());
+        }
+        let axis = Axis::of(a.axis as u32)
+            .ok_or_else(|| Error::new(format!("lamport_reduce_argmax: unknown axis {}", a.axis)))?;
+        let shape_ok =
+            is_sm100()? && a.local_best.dtype() == DType::I32 && a.out_tok.dtype() == DType::U32;
+
+        if shape_ok
+            && let Some(mut window) = collective::multicast(axis)?.filter(|w| {
+                matches!(w.ranks, 2 | 4 | 8)
+                    && w.unicast.len() >= LAMPORT_ARGMAX_MIN_REGION_BYTES
+                    && w.local.len() >= LAMPORT_ARGMAX_MIN_LOCAL_BYTES
+                    && rows.saturating_mul(16).saturating_mul(w.ranks) <= LAMPORT_ARGMAX_SLOT_BYTES
+            })
+        {
+            let module = compute::module(HC_ALLREDUCE_LAMPORT_SM100, &[])?;
+            let (region, local) = (window.unicast.len(), window.local.len());
+            return collective::launch(
+                axis,
+                &module,
+                Grid::linear(1),
+                &mut [
+                    Arg::Read(a.local_best),
+                    Arg::from(0usize),
+                    Arg::from(0usize),
+                    Arg::from(0usize),
+                    Arg::Write(a.out_tok),
+                    Arg::from(0usize),
+                    Arg::from(0usize),
+                    Arg::from(0usize),
+                    Arg::Write(&mut window.unicast),
+                    Arg::Write(&mut window.multicast),
+                    Arg::Write(&mut window.local),
+                    Arg::from(region),
+                    Arg::from(local),
+                    Arg::from(window.rank),
+                    Arg::from(window.ranks),
+                    Arg::from(rows),
+                    Arg::from(a.vocab),
+                    Arg::from(0.0f32),
+                    Arg::from(2usize),
+                ],
+            );
+        }
+
+        if a.ranks <= 1 {
+            call::<DsparkReduceArgmax>(DsparkReduceArgmaxArgs {
+                all_best: a.local_best,
+                out_tok: a.out_tok,
+                ranks: 1,
+                vocab: a.vocab,
+            })
+        } else {
+            let mut all_best = Tensor::temporary(&[rows, 2 * a.ranks], DType::I32);
+            collective::all_gather(axis, a.local_best, &mut all_best)?;
+            call::<DsparkReduceArgmax>(DsparkReduceArgmaxArgs {
+                all_best: &all_best,
+                out_tok: a.out_tok,
+                ranks: a.ranks,
+                vocab: a.vocab,
+            })
+        }
+    }
+}
+
+operator! {
+    /// Zero-barrier 3-ring NVSwitch Multimem Lamport `AllGather` for `I32` index tensors (`op = 5`,
+    /// sharing the `[32 MiB, 56 MiB)` 3 x 8 MiB data ring; valid indices `>= -1` never collide with
+    /// sentinel `0x80008000`), falling back to `collective::all_gather` when out of range.
+    LamportAllGatherI32, LamportAllGatherI32Args = "lamport_all_gather_i32" {
+        axis: integer,
+        local: read,
+        out: write,
+    }
+}
+
+struct LamportAllGatherI32Kernel;
+
+impl Kernel<LamportAllGatherI32> for LamportAllGatherI32Kernel {
+    fn launch(&self, a: LamportAllGatherI32Args<'_>) -> Result<()> {
+        let local_elems: usize = a.local.shape().iter().product();
+        if local_elems == 0 {
+            return Ok(());
+        }
+        let axis = Axis::of(a.axis as u32)
+            .ok_or_else(|| Error::new(format!("lamport_all_gather_i32: unknown axis {}", a.axis)))?;
+        let out_elems: usize = a.out.shape().iter().product();
+        let shard_bytes = local_elems.saturating_mul(4);
+        let shape_ok = is_sm100()?
+            && a.local.dtype() == DType::I32
+            && a.out.dtype() == DType::I32
+            && local_elems.is_multiple_of(4);
+
+        if shape_ok
+            && let Some(mut window) = collective::multicast(axis)?.filter(|w| {
+                matches!(w.ranks, 2 | 4 | 8)
+                    && out_elems == local_elems.saturating_mul(w.ranks)
+                    && w.unicast.len() >= LAMPORT_DATA_MIN_REGION_BYTES
+                    && w.local.len() >= LAMPORT_DATA_MIN_LOCAL_BYTES
+                    && shard_bytes.saturating_mul(w.ranks) <= LAMPORT_DATA_SLOT_BYTES
+            })
+        {
+            let module = compute::module(HC_ALLREDUCE_LAMPORT_SM100, &[])?;
+            let (region, local) = (window.unicast.len(), window.local.len());
+            return collective::launch(
+                axis,
+                &module,
+                Grid::linear(1),
+                &mut [
+                    Arg::Read(a.local),
+                    Arg::from(0usize),
+                    Arg::from(0usize),
+                    Arg::from(0usize),
+                    Arg::Write(a.out),
+                    Arg::from(0usize),
+                    Arg::from(0usize),
+                    Arg::from(0usize),
+                    Arg::Write(&mut window.unicast),
+                    Arg::Write(&mut window.multicast),
+                    Arg::Write(&mut window.local),
+                    Arg::from(region),
+                    Arg::from(local),
+                    Arg::from(window.rank),
+                    Arg::from(window.ranks),
+                    Arg::from(local_elems),
+                    Arg::from(0usize),
+                    Arg::from(0.0f32),
+                    Arg::from(5usize),
+                ],
+            );
+        }
+
+        collective::all_gather(axis, a.local, a.out)
+    }
+}
+
+/// Whether `tokens` rows of width `width` BF16 can take the fused NVSwitch Multimem HC collective
+/// path (`op = 0, 3, 4`: 0-barrier 3-ring Lamport for small payloads, single-launch fused 2-shot
+/// up to 24 MiB / `2457` rows) on `axis`.
+pub(crate) fn lamport_hc_fits(axis: Axis, tokens: usize, width: usize) -> Result<bool> {
+    let bytes = tokens.saturating_mul(width * 2);
+    if tokens == 0 || width != 5120 || bytes > LAMPORT_TWOSHOT_BYTES || !is_sm100()? {
+        return Ok(false);
+    }
+    Ok(collective::multicast(axis)?.is_some_and(|w| {
+        matches!(w.ranks, 2 | 4 | 8)
+            && w.unicast.len() >= LAMPORT_DATA_MIN_REGION_BYTES
+            && w.local.len() >= LAMPORT_TWOSHOT_MIN_LOCAL_BYTES
+    }))
+}
+
 pub(super) fn register() {
     register::kernel::<HcSpread>("", HcSpreadKernel);
     register::kernel::<HcReduce>("", HcReduceKernel);
     register::kernel::<HcReduceNormQuant>("", HcReduceNormQuantKernel);
     register::kernel::<HcPostReduceNormQuant>("", HcPostReduceNormQuantKernel);
+    register::kernel::<AllReduceHcPostReduceNormQuant>("", AllReduceHcPostReduceNormQuantKernel);
+    register::kernel::<AllReduceHcPostReduceNorm>("", AllReduceHcPostReduceNormKernel);
+    register::kernel::<AllReduceHcPost>("", AllReduceHcPostKernel);
+    register::kernel::<LamportAllReduce>("", LamportAllReduceKernel);
+    register::kernel::<LamportReduceArgmax>("", LamportReduceArgmaxKernel);
+    register::kernel::<LamportAllGatherI32>("", LamportAllGatherI32Kernel);
     register::kernel::<HcPost>("", HcPostKernel);
     register::kernel::<HcExpand>("", HcExpandKernel);
+}
+
+/// The width split of the overlapped spread: the runs its mix splits the width into, and the
+/// channels of one run. Token tiling (`BT = 4, 8, 16`) matches `hc_spread_overlap_sm100.cu` so
+/// auxiliary-stream grids stay compact (`<= sms / 2` CTAs) without starving main-stream GEMMs.
+pub(crate) fn narrow_spread_split(tokens: usize, width: usize) -> Result<(usize, usize)> {
+    let sms = device_sms()?;
+    let block_tokens = if tokens <= 4 {
+        4usize
+    } else if tokens <= 8 {
+        8usize
+    } else {
+        16usize
+    };
+    let tiles = tokens.div_ceil(block_tokens).max(1);
+    let target_runs = ((sms / 2) / tiles).clamp(1, (width / 128).max(1));
+    let chunk = width.div_ceil(target_runs).div_ceil(128) * 128;
+    Ok((width.div_ceil(chunk), chunk))
+}
+
+/// Whether `tokens` rows of `x` take the non-TMEM auxiliary-stream spread: Blackwell, four
+/// hyper-connection streams (24 mixes), a hidden width of whole 128-channel runs, and at most 256
+/// tokens (covering decode and speculative verify batches up to 16 token tiles of 16, where the
+/// FP32 weight matrix stays L2-resident and aux CTAs finish well before the join).
+pub(crate) fn spread_is_overlapped(
+    tokens: usize,
+    width: usize,
+    mixes: usize,
+    x: &Tensor,
+    weight: &Tensor,
+) -> Result<bool> {
+    if tokens == 0 || tokens > 256 {
+        return Ok(false);
+    }
+    let hc = HyperStreams::from_sinkhorn_mixes(mixes);
+    Ok(is_sm100()?
+        && hc == 4
+        && mixes == 24
+        && width.is_multiple_of(128)
+        && x.dtype() == DType::Bf16
+        && weight.dtype() == DType::F32)
 }

@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use ::storage::settings::Transports;
 use platform::{
-    DeviceAllocation, DeviceId, PeerMapping, PinnedBuffer, Protection, SegmentedMapping, Stream,
-    memcpy_async,
+    DeviceAllocation, DeviceId, DevicePtr, DeviceRange, Lease, PeerMapping, Protection,
+    SegmentedMapping, Stream,
 };
 use rustix::mm::{MapFlags, ProtFlags};
 
@@ -333,28 +333,40 @@ fn read_into_device_mapped_again(device: DeviceId, agent: &Agent, peer: &str, so
     }
 }
 
+/// A lease of the `bytes` of device storage at `address`, of an owner that keeps nothing.
+///
+/// # Safety
+///
+/// The caller keeps the storage mapped until the copies over the lease completed.
+unsafe fn lease_at(address: u64, bytes: usize) -> Lease {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test states the range of memory it holds for the copy"
+    )]
+    let range = DeviceRange::new(DevicePtr::from_address(address), bytes);
+    // SAFETY: forwarded from the caller.
+    unsafe { Lease::new(std::sync::Arc::new(()), range) }
+}
+
 /// Copies `bytes` to device storage at `address` on `device` and waits for the copy.
 fn upload(device: DeviceId, address: u64, bytes: &[u8]) {
     let stream = Stream::new(device).unwrap();
-    let mut staging = PinnedBuffer::new(device, bytes.len()).unwrap();
-    // SAFETY: no copy uses the buffer yet.
-    unsafe { staging.as_mut_slice() }.copy_from_slice(bytes);
-    // SAFETY: both ranges hold `bytes.len()` bytes and live past the
-    // synchronization below.
-    unsafe { memcpy_async(address, staging.address(), bytes.len(), &stream) }.unwrap();
-    stream.synchronize().unwrap();
+    // SAFETY: the storage holds `bytes.len()` bytes and outlives the wait below.
+    let to = unsafe { lease_at(address, bytes.len()) };
+    platform::copy_from_host(&to, bytes, &stream)
+        .unwrap()
+        .wait()
+        .unwrap();
 }
 
 /// Copies `len` bytes of device storage at `address` on `device` to the host.
 fn download(device: DeviceId, address: u64, len: usize) -> Vec<u8> {
     let stream = Stream::new(device).unwrap();
-    let staging = PinnedBuffer::new(device, len).unwrap();
-    // SAFETY: both ranges hold `len` bytes and live past the
-    // synchronization below.
-    unsafe { memcpy_async(staging.address(), address, len, &stream) }.unwrap();
-    stream.synchronize().unwrap();
-    // SAFETY: the copy that wrote the buffer completed.
-    unsafe { staging.as_slice() }.to_vec()
+    // SAFETY: the storage holds `len` bytes for the call, which returns once the copy ended.
+    let from = unsafe { lease_at(address, len) };
+    let mut bytes = vec![0_u8; len];
+    platform::copy_to_host(&mut bytes, &from, &stream).unwrap();
+    bytes
 }
 
 /// `bytes` in a memfd mapped with `protection`, at `address` when given (which nothing maps

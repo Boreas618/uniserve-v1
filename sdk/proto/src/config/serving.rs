@@ -173,11 +173,9 @@ pub fn dialable(address: &str) -> bool {
     if let Some(path) = address.strip_prefix("unix:") {
         return path.starts_with('/');
     }
-    address
-        .rsplit_once(':')
-        .is_some_and(|(host, port)| {
-            !host.is_empty() && !host.contains('/') && port.parse::<u16>().is_ok_and(|p| p > 0)
-        })
+    address.rsplit_once(':').is_some_and(|(host, port)| {
+        !host.is_empty() && !host.contains('/') && port.parse::<u16>().is_ok_and(|p| p > 0)
+    })
 }
 
 impl Default for ServerConfig {
@@ -239,9 +237,12 @@ pub const DEFAULT_HOST_RATIO: f64 = 2.0;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
 #[serde(default, deny_unknown_fields)]
 pub struct KvCacheConfig {
-    /// Capacity in tokens; sized from storage when unset.
+    /// The bytes of each rank's device arena, which every context's pages lie in and the
+    /// deployment's allocator places them in (`evoserve::allocator`); the device memory left once
+    /// the weights, the kernels' workspaces and the graphs are in place when unset. The arena is
+    /// mapped when an epoch opens, so a change of it is an epoch's.
     #[reload(epoch)]
-    pub max_tokens: Option<NonZeroU64>,
+    pub arena_bytes: Option<NonZeroU64>,
     /// Tokens per page of the cache group with the widest token rows, a
     /// power of two the attention kernels read; [`DEFAULT_BLOCK_SIZE`] when
     /// unset ([`KvCacheConfig::block_tokens`]).
@@ -267,8 +268,9 @@ pub struct KvCacheConfig {
     pub host_tier: bool,
     /// The host KV cache's token count over the device KV cache's, the
     /// same on every rank of an epoch (as SGLang's `--hicache-ratio`); the
-    /// epoch's session lowers the host regions together to half of the host
-    /// memory available when it opens beside the graphs its warm-up captures.
+    /// epoch's session lowers the host regions together to a quarter of the host
+    /// memory available when it opens beside the graphs its warm-up captures, so a
+    /// target epoch of another layout's regions fit beside them within half of it.
     /// [`DEFAULT_HOST_RATIO`] unless stated. The host region is created at its size when an epoch of the deployment first
     /// opens it, under a name its size is no part of, and each later epoch's open keeps its
     /// numbering, so a change of it is an epoch's.
@@ -289,11 +291,6 @@ pub struct KvCacheConfig {
     /// ([`DEFAULT_BOUNDARY_INTERVAL`] unless stated).
     #[reload(step)]
     pub boundary_interval: NonZeroU32,
-    /// The decoded tokens between two checkpoints of the state a model
-    /// keeps per request slot, a recurrent state ([`DEFAULT_STATE_INTERVAL`]
-    /// unless stated).
-    #[reload(step)]
-    pub state_interval: NonZeroU32,
     /// The time a copy of cached blocks the scheduler asks for may take
     /// whatever its size, before it gives the copy up and the request
     /// computes those tokens instead (as SGLang's `prefetch_timeout_base`):
@@ -337,7 +334,7 @@ pub const DEFAULT_LEASE: Duration = Duration::from_secs(30);
 impl Default for KvCacheConfig {
     fn default() -> Self {
         Self {
-            max_tokens: None,
+            arena_bytes: None,
             block_size: None,
             dtype: None,
             prefix_caching: true,
@@ -346,7 +343,6 @@ impl Default for KvCacheConfig {
             host_gib: None,
             mooncake: None,
             boundary_interval: DEFAULT_BOUNDARY_INTERVAL,
-            state_interval: DEFAULT_STATE_INTERVAL,
             prefetch_timeout_base: DEFAULT_PREFETCH_TIMEOUT_BASE,
             prefetch_timeout_per_ki_token: DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN,
             lease: DEFAULT_LEASE,
@@ -366,12 +362,6 @@ impl KvCacheConfig {
 /// 64, a policy between the windows a long prompt stores to the host (one per interval) and the
 /// part of an offloaded prompt a continuation of it reuses (whole intervals).
 pub const DEFAULT_BOUNDARY_INTERVAL: NonZeroU32 = nonzero(64);
-
-/// The decoded tokens between two checkpoints of a request's recurrent state, when the deployment
-/// states none (`kv_cache_config.state_interval`): 256, as SGLang's `--mamba-track-interval`, a
-/// policy between the checkpoints a decode stores (one per interval) and the decoded tokens a
-/// resumed request recomputes (at most one interval).
-pub const DEFAULT_STATE_INTERVAL: NonZeroU32 = nonzero(256);
 
 /// The time a copy may take whatever its size, when the deployment states none
 /// (`kv_cache_config.prefetch_timeout_base`): one second, SGLang's default.

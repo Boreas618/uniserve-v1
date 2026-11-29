@@ -229,6 +229,67 @@ fn a_wait_takes_its_engine_whatever_other_engines_dial_first() {
     }
 }
 
+/// An epoch update's target world that spans hosts joins: its peer's dial is welcomed while the
+/// scheduler node still starts. A peer starts nothing before its welcome, and the scheduler node
+/// parks only once every peer registered on the world's peer channel, so the join welcomes every
+/// engine of the world before it awaits any start, and returns once each stated that it parked.
+#[test]
+fn an_update_target_world_welcomes_its_peer_while_its_scheduler_node_starts() {
+    let leader = Leader::start();
+    let (_update, abandoned) = Cancel::new().unwrap();
+    let (control, host) = (Arc::clone(&leader.control), leader.host());
+    let world = [(host.clone(), 7), (host.clone(), 8)];
+    let join = spawn(move || {
+        control
+            .join_target(&world, 7, Box::new(|_| {}), &abandoned)
+            .map(|client| {
+                client
+                    .processes()
+                    .into_iter()
+                    .map(|process| (process.host, process.engine))
+                    .collect::<Vec<_>>()
+            })
+    });
+
+    // The scheduler node dials first and states no start yet: it waits for its peer.
+    let (mut scheduler, welcome) = leader.dial(7);
+    assert_eq!(welcome.refusal, None, "the scheduler node was refused");
+    let (mut peer, welcome) = leader.dial(8);
+    assert_eq!(welcome.refusal, None, "the peer was refused");
+
+    // The peer registered and loaded its ranks, and the scheduler node parks after it.
+    for link in [&mut peer, &mut scheduler] {
+        link.deliver(&wire::FromEngine {
+            kind: Some(wire::from_engine::Kind::State(parked())),
+        })
+        .unwrap();
+    }
+    let joined = join
+        .recv_timeout(RETURNS)
+        .expect("the join outlived its engines' starts")
+        .expect("the target world did not join");
+    assert_eq!(joined, vec![(host.clone(), 7), (host, 8)]);
+}
+
+/// The state an engine states once its start parked it, with what it serves.
+fn parked() -> wire::State {
+    wire::State {
+        state: wire::EngineState::Parked as i32,
+        info: Some(wire::EngineInfo {
+            limits: Some(wire::GenerationLimits::default()),
+            schedulers: 1,
+            capacity: Some(wire::BatchCapacity {
+                max_batch: 1,
+                max_num_batched_tokens: 1,
+                max_running_requests: 1,
+            }),
+            stats_period_ms: 1000,
+            ..Default::default()
+        }),
+        error: String::new(),
+    }
+}
+
 /// A start ends when the daemon's service ends the process it awaits before the process dialled:
 /// the control connection the process lived under closes with it, as a daemon stopping during an
 /// engine's start closes it.

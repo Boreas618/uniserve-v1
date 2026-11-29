@@ -17,21 +17,28 @@
 
 use std::ops::Range;
 
+use layers::ops::{Gemm, GemmArgs};
 use layers::prelude::*;
 use evoserve::checkpoint::Selection;
+use evoserve::compute::Started;
 
 use crate::config::Config;
 use crate::kernels::{
-    Align, AlignArgs, Combine, CombineArgs, ExpertDown, ExpertDownArgs, ExpertUp, ExpertUpArgs,
-    Grouping, Route, RouteArgs, SharedDownCombine, SharedDownCombineArgs, SharedUpSwigluQuant,
-    SharedUpSwigluQuantArgs, SwigluQuant, SwigluQuantArgs,
+    Align, AlignArgs, Combine, CombineArgs, ExpertDown, ExpertDownAccum, ExpertDownAccumArgs,
+    ExpertDownArgs, ExpertUp, ExpertUpArgs, Grouping, Route, RouteArgs, RouterOverlap,
+    RouterOverlapArgs, SharedDownCombine, SharedDownCombineArgs, SharedOverlapCombine,
+    SharedOverlapArgs, SharedOverlapCombineArgs, SharedUpSwigluQuant,
+    SharedUpSwigluQuantArgs, SwigluQuant, SwigluQuantArgs, router_is_overlapped,
+    router_route_align_is_overlapped, shared_down_is_overlapped, shared_is_overlapped,
+    supports_sm100_moe,
+    ROUTER_PARTIALS, router_scratch, start_router, start_shared_down, start_shared_expert,
 };
 use crate::linear::BlockScaled;
 
 /// A layer's routed experts and its shared expert, on one rank.
 pub struct Experts {
     /// `[experts, hidden]` BF16: the router, whose logits are FP32.
-    gate: BlockScaled,
+    gate: Tensor,
     /// `[experts]` FP32: each expert's bias in the choice of experts, not in their weights.
     bias: Tensor,
     /// `[held, 2 · inter_local, hidden / 2]` U8: each held expert's FP4 `w1` rows, then its
@@ -126,6 +133,9 @@ impl Experts {
         let count = held.len();
 
         let gate = weights.at("gate");
+        let gate_weight = gate
+            .at("weight")
+            .tensor(&[experts, hidden], Parallel::None)?;
         let bias = gate
             .with_dtype(DType::F32)
             .at("bias")
@@ -265,7 +275,7 @@ impl Experts {
         };
 
         Ok(Self {
-            gate: BlockScaled::new(gate, hidden, experts, Parallel::None)?,
+            gate: gate_weight,
             bias,
             up_gate,
             down,
@@ -280,6 +290,12 @@ impl Experts {
         })
     }
 
+    /// Whether this MoE block produces a tensor-parallel partial sum requiring reduction across
+    /// `Axis::Tensor`.
+    pub fn reduces(&self) -> bool {
+        self.reduces
+    }
+
     /// The block over BF16 `x` `[tokens, hidden]` and its pre-quantized MXFP8 `(x_codes, x_scales)`.
     pub fn forward_quantized(
         &self,
@@ -287,33 +303,371 @@ impl Experts {
         x_codes: &Tensor,
         x_scales: &Tensor,
     ) -> Result<Tensor> {
+        let mut out = self.forward_quantized_local(x, x_codes, x_scales, || Ok(()))?;
+        if out.dtype() != x.dtype() {
+            out = out.to_dtype(x.dtype())?;
+        }
+        if self.reduces {
+            call::<layers::ops::AllReduce>(layers::ops::AllReduceArgs {
+                axis: Axis::Tensor.code() as usize,
+                x: &mut out,
+            })?;
+        }
+        Ok(out)
+    }
+
+    /// The block over BF16 `x` and pre-quantized MXFP8 `(x_codes, x_scales)`, returning this TP
+    /// rank's pre-allreduce BF16 output so the caller can fuse `AllReduce` into hyper-connection
+    /// post+reduce+norm+quant. Invokes `before_combine` right after `ExpertDown` (before
+    /// `SharedUpSwigluQuant`/`SharedDownCombine` or `Combine`) so an overlapped spread stream
+    /// joins without breaking the `SharedDownCombine` -> Lamport PDL edge.
+    pub fn forward_quantized_local<F>(
+        &self,
+        x: &Tensor,
+        x_codes: &Tensor,
+        x_scales: &Tensor,
+        before_combine: F,
+    ) -> Result<Tensor>
+    where
+        F: FnOnce() -> Result<()>,
+    {
         let tokens = x.len();
+        let hidden = x.width();
         let (top, held) = (self.top, self.held.len());
-
-        let logits = self.gate.forward(x, DType::F32)?;
-        let mut routes = Tensor::temporary(&[tokens, 2 * top], DType::I32);
-        call::<Route>(RouteArgs {
-            logits: &logits,
-            bias: &self.bias,
-            scale: self.scale,
-            out: &mut routes,
-        })?;
-        drop(logits);
-
-        // The routes to this rank's experts, grouped by expert in whole tiles.
+        let experts = self.gate.len();
         let grouping = Grouping::new(tokens * top, held);
-        let mut aligned = Tensor::temporary(&[grouping.elements()], DType::I32);
-
         let intermediate = self.down.0.width() * 2;
+        let shared_inter = self.shared_up_gate.features() / 2;
+
+        let shared_fused = if self.all_local
+            && matches!(top, 3 | 6)
+            && hidden.is_multiple_of(128)
+            && shared_inter.is_multiple_of(64)
+            && let (Some((su_w, su_s)), Some((sd_w, sd_s))) = (
+                self.shared_up_gate.quantized_parts(),
+                self.shared_down.quantized_parts(),
+            ) {
+            Some((su_w, su_s, sd_w, sd_s))
+        } else {
+            None
+        };
+
+        let mut routes = Tensor::temporary(&[tokens, 2 * top], DType::I32);
+        let mut aligned = Tensor::temporary(&[grouping.elements()], DType::I32);
+        let mut shared_ready: Option<(Tensor, Tensor)> = None;
+        let mut shared_out_ready: Option<Tensor> = None;
+        // The shared expert started beside the forward (`start_shared_expert`, or
+        // `start_shared_down` over an activation the forward computed): its gated activation and
+        // FP32 output, declared before the launch that holds them until it is waited for.
+        let mut shared_buffers: Option<(Tensor, Tensor, Tensor)> = None;
+        let mut shared_started: Option<Started<'_>> = None;
+        let mut down_buffers: Option<(Tensor, Tensor, Tensor)> = None;
+        let mut down_started: Option<Started<'_>> = None;
+        let mut before_combine = Some(before_combine);
+
+        let overlap_router = shared_fused.is_some()
+            && router_is_overlapped(
+                tokens,
+                hidden,
+                experts,
+                top,
+                self.held.start,
+                held,
+                x,
+                &self.gate,
+                &self.bias,
+            )?;
+
+        let overlap_route_align = !overlap_router
+            && shared_fused.is_some()
+            && router_route_align_is_overlapped(
+                tokens,
+                hidden,
+                experts,
+                top,
+                self.held.start,
+                held,
+                &self.bias,
+            )?;
+
+        let overlap_shared = match shared_fused {
+            Some((su_w, su_s, sd_w, sd_s)) => shared_is_overlapped(
+                tokens,
+                hidden,
+                shared_inter,
+                top,
+                x_codes,
+                x_scales,
+                su_w,
+                su_s,
+                sd_w,
+                sd_s,
+            )?,
+            None => false,
+        };
+
+        // At high BS (`tokens > 64`, `tile == 16`, TP4 `intermediate == 576`), skip allocating
+        // `[tokens * top, hidden]` BF16 `products`: seed FP32 `accum_f32` and accumulate routed
+        // experts directly via hardware `REDG.E.ADD.F32x4`. When `overlap_shared_down` is active
+        // (`129 <= tokens <= 256`), `SharedUpSwigluQuant` writes linear 2D `[tokens, inter / 32]`
+        // UE8M0 scales and `SharedDown -> accum_f32` overlaps concurrently with `ExpertUp` on
+        // started beside the forward (`start_shared_down`); otherwise `sh_scales` is pre-swizzled
+        // into 1D `128x4 VEC32_UE8M0` for cuBLASLt `Mxfp8Gemm`.
+        let use_down_accum = !overlap_shared
+            && tokens > 64
+            && grouping.tile == 16
+            && intermediate == 576
+            && x.dtype() == DType::Bf16
+            && shared_fused.is_some()
+            && supports_sm100_moe(held, hidden, intermediate, grouping.tile);
+        let overlap_shared_down = use_down_accum
+            && (overlap_router || overlap_route_align)
+            && match shared_fused {
+                Some((_, _, sd_w, sd_s)) => {
+                    shared_down_is_overlapped(tokens, hidden, shared_inter, top, sd_w, sd_s)?
+                }
+                None => false,
+            };
+        let alloc_sh_scales = || {
+            if use_down_accum && !overlap_shared_down {
+                Tensor::temporary(
+                    &[tokens.next_multiple_of(128) * (shared_inter / 32).next_multiple_of(4)],
+                    DType::U8,
+                )
+            } else {
+                Tensor::temporary(&[tokens, shared_inter / 32], DType::U8)
+            }
+        };
+
+        if let (true, Some((su_w, su_s, sd_w, sd_s))) = (overlap_shared, shared_fused) {
+            // Start the full non-TMEM MXFP8 shared expert (`SharedUpSwigluQuant + SharedDown ->
+            // FP32 shared_out`) beside the forward; the launch holds `sh_codes`, `sh_scales` and
+            // `shared_out` until it is waited for before `ExpertDown`.
+            //
+            // - At `tokens <= 64` (BS=1..16): start it BEFORE `RouterOverlap(phase=2)` so it
+            //   overlaps both `Router` and `ExpertUp`.
+            // - At `tokens > 64` (BS=32/64): run `RouterOverlap(phase=2)` FIRST (preserving the
+            //   unbroken `AllReduceHc -> RouterOverlap` PDL chain and all 148 SMs uncontended by the
+            //   shared expert's SMEM/L1 carveout) and start it immediately after (right before
+            //   `ExpertUp`, which hides it).
+            let route_on_stream = |routes: &mut Tensor, aligned: &mut Tensor| -> Result<()> {
+                if overlap_router
+                    || (overlap_route_align
+                        && x.dtype() == DType::Bf16
+                        && self.gate.dtype() == DType::Bf16)
+                {
+                    // Synchronous PDL `gate + route + align` on the main stream (uses main-stream
+                    // 2D-TMA `tcgen05` W128xX32 split-K `gate` when `tokens > 64`).
+                    let mut logits = Tensor::temporary(&[tokens, experts], DType::F32);
+                    let (mut partials, mut counters) = router_scratch();
+                    call::<RouterOverlap>(RouterOverlapArgs {
+                        x,
+                        weight: &self.gate,
+                        bias: &self.bias,
+                        logits: &mut logits,
+                        routes,
+                        aligned,
+                        partials: &mut partials,
+                        counters: &mut counters,
+                        first: self.held.start,
+                        held,
+                        scale: self.scale,
+                        phase: 2,
+                    })?;
+                    drop(logits);
+                } else {
+                    let mut logits = Tensor::temporary(&[tokens, experts], DType::F32);
+                    call::<Gemm>(GemmArgs::nxk(x, &self.gate, &mut logits))?;
+                    call::<Route>(RouteArgs {
+                        logits: &logits,
+                        bias: &self.bias,
+                        scale: self.scale,
+                        out: routes,
+                    })?;
+                    drop(logits);
+                    call::<Align>(AlignArgs {
+                        routes,
+                        first: self.held.start,
+                        held,
+                        out: aligned,
+                    })?;
+                }
+                Ok(())
+            };
+
+            if tokens > 64 {
+                route_on_stream(&mut routes, &mut aligned)?;
+            }
+            let (sh_codes, sh_scales, shared_out) = shared_buffers.insert((
+                Tensor::temporary(&[tokens, shared_inter], DType::Fp8),
+                Tensor::temporary(&[tokens, shared_inter / 32], DType::U8),
+                Tensor::temporary(&[tokens, hidden], DType::F32),
+            ));
+            shared_started = Some(start_shared_expert(SharedOverlapArgs {
+                x_codes,
+                x_scales,
+                up_weight: su_w,
+                up_scale: su_s,
+                down_weight: sd_w,
+                down_scale: sd_s,
+                sh_codes,
+                sh_scales,
+                shared_out,
+                top,
+                limit: self.limit,
+            })?);
+            if tokens <= 64 {
+                route_on_stream(&mut routes, &mut aligned)?;
+            }
+        } else if let (true, Some((su_w, su_s, _, _))) = (overlap_router, shared_fused) {
+            // Fallback when the router runs started beside the forward while the forward runs
+            // TMEM `SharedUpSwigluQuant` concurrently.
+            let mut logits = Tensor::temporary(&[tokens, experts], DType::F32);
+            let (mut partials, mut counters) = router_scratch();
+            let router = start_router(RouterOverlapArgs {
+                x,
+                weight: &self.gate,
+                bias: &self.bias,
+                logits: &mut logits,
+                routes: &mut routes,
+                aligned: &mut aligned,
+                partials: &mut partials,
+                counters: &mut counters,
+                first: self.held.start,
+                held,
+                scale: self.scale,
+                phase: 0,
+            })?;
+            let mut sh_codes = Tensor::temporary(&[tokens, shared_inter], DType::Fp8);
+            let mut sh_scales = alloc_sh_scales();
+            call::<SharedUpSwigluQuant>(SharedUpSwigluQuantArgs {
+                codes: x_codes,
+                scales: x_scales,
+                weight: su_w,
+                w_scale: su_s,
+                limit: self.limit,
+                h_codes: &mut sh_codes,
+                h_scales: &mut sh_scales,
+            })?;
+            router.map(Started::wait).transpose()?;
+            drop(logits);
+            shared_ready = Some((sh_codes, sh_scales));
+            if let Some(wait_spread) = before_combine.take() {
+                wait_spread()?;
+            }
+        } else if let (true, Some((su_w, su_s, _, _))) = (overlap_route_align, shared_fused) {
+            // BS=32/64 hybrid (`65 <= tokens <= 256`, when the started shared expert is not
+            // active): run main-stream PDL 2D-TMA `tcgen05` (`W128xX32`) split-K `gate`
+            // (`phase = 4`, zero TMEM beside the forward) directly into L2-resident partials,
+            // then start the non-TMEM 1-launch `route_align_sk` (`phase = 5`) beside TMEM
+            // `SharedUpSwigluQuant` on the forward's stream. The gate and the reduce read the same
+            // split-K scratch.
+            let mut logits = Tensor::temporary(&[tokens, experts], DType::F32);
+            let (mut partials, mut counters) = router_scratch();
+            let split_gate = x.dtype() == DType::Bf16
+                && self.gate.dtype() == DType::Bf16
+                && hidden.is_multiple_of(64)
+                && tokens * experts.next_multiple_of(128) <= ROUTER_PARTIALS;
+            if split_gate {
+                call::<RouterOverlap>(RouterOverlapArgs {
+                    x,
+                    weight: &self.gate,
+                    bias: &self.bias,
+                    logits: &mut logits,
+                    routes: &mut routes,
+                    aligned: &mut aligned,
+                    partials: &mut partials,
+                    counters: &mut counters,
+                    first: self.held.start,
+                    held,
+                    scale: self.scale,
+                    phase: 4,
+                })?;
+            } else {
+                call::<Gemm>(GemmArgs::nxk(x, &self.gate, &mut logits))?;
+            }
+            let router = start_router(RouterOverlapArgs {
+                x,
+                weight: &self.gate,
+                bias: &self.bias,
+                logits: &mut logits,
+                routes: &mut routes,
+                aligned: &mut aligned,
+                partials: &mut partials,
+                counters: &mut counters,
+                first: self.held.start,
+                held,
+                scale: self.scale,
+                phase: if split_gate { 5 } else { 3 },
+            })?;
+            let mut sh_codes = Tensor::temporary(&[tokens, shared_inter], DType::Fp8);
+            let mut sh_scales = alloc_sh_scales();
+            call::<SharedUpSwigluQuant>(SharedUpSwigluQuantArgs {
+                codes: x_codes,
+                scales: x_scales,
+                weight: su_w,
+                w_scale: su_s,
+                limit: self.limit,
+                h_codes: &mut sh_codes,
+                h_scales: &mut sh_scales,
+            })?;
+            router.map(Started::wait).transpose()?;
+            drop(logits);
+            shared_ready = Some((sh_codes, sh_scales));
+            if tokens <= 128
+                && let Some(wait_spread) = before_combine.take()
+            {
+                wait_spread()?;
+            }
+        } else {
+            let mut logits = Tensor::temporary(&[tokens, experts], DType::F32);
+            call::<Gemm>(GemmArgs::nxk(x, &self.gate, &mut logits))?;
+            call::<Route>(RouteArgs {
+                logits: &logits,
+                bias: &self.bias,
+                scale: self.scale,
+                out: &mut routes,
+            })?;
+            drop(logits);
+            call::<Align>(AlignArgs {
+                routes: &routes,
+                first: self.held.start,
+                held,
+                out: &mut aligned,
+            })?;
+        }
+
+        // At BS=64 (`overlap_shared_down`), `(sh_codes, sh_scales)` are already ready from the
+        // `RouterOverlap(phase=4) + SharedUpSwigluQuant` branch above: start ONLY the `20`-CTA
+        // `tcgen05` `SharedDown -> accum_f32` beside the forward right before `ExpertUp`; the
+        // launch holds `(sh_codes, sh_scales, accum_f32)` until it is waited for before
+        // `ExpertDownAccum`.
+        if overlap_shared_down
+            && let (Some((sh_codes, sh_scales)), Some((su_w, su_s, sd_w, sd_s))) =
+                (shared_ready.take(), shared_fused)
+        {
+            let (sh_codes, sh_scales, accum_f32) = down_buffers.insert((
+                sh_codes,
+                sh_scales,
+                Tensor::temporary(&[tokens, hidden], DType::F32),
+            ));
+            down_started = Some(start_shared_down(SharedOverlapArgs {
+                x_codes,
+                x_scales,
+                up_weight: su_w,
+                up_scale: su_s,
+                down_weight: sd_w,
+                down_scale: sd_s,
+                sh_codes,
+                sh_scales,
+                shared_out: accum_f32,
+                top,
+                limit: self.limit,
+            })?);
+        }
+
         let mut h_codes = Tensor::temporary(&[grouping.capacity, intermediate], DType::Fp8);
         let mut h_scales = Tensor::temporary(&[grouping.capacity, intermediate / 32], DType::U8);
-        let mut products = Tensor::temporary(&[tokens * top, x.width()], DType::Bf16);
-        call::<Align>(AlignArgs {
-            routes: &routes,
-            first: self.held.start,
-            held,
-            out: &mut aligned,
-        })?;
         call::<ExpertUp>(ExpertUpArgs {
             codes: x_codes,
             scales: x_scales,
@@ -325,6 +679,139 @@ impl Experts {
             h_codes: &mut h_codes,
             h_scales: &mut h_scales,
         })?;
+
+        if use_down_accum && let Some((su_w, su_s, _, _)) = shared_fused {
+            if let Some(wait_spread) = before_combine.take() {
+                wait_spread()?;
+            }
+            // Waiting consumes the launch, whose borrow of `down_buffers` ends there.
+            let mut accum_f32 = if down_started.map(Started::wait).transpose()?.is_some() {
+                let Some((sh_codes, sh_scales, accum_f32)) = down_buffers.take() else {
+                    return Err(Error::new("a started shared down projection holds no buffers"));
+                };
+                drop((sh_codes, sh_scales));
+                accum_f32
+            } else {
+                let (sh_codes, sh_scales) = match shared_ready {
+                    Some(ready) => ready,
+                    None => {
+                        let mut sh_codes =
+                            Tensor::temporary(&[tokens, shared_inter], DType::Fp8);
+                        let mut sh_scales = alloc_sh_scales();
+                        call::<SharedUpSwigluQuant>(SharedUpSwigluQuantArgs {
+                            codes: x_codes,
+                            scales: x_scales,
+                            weight: su_w,
+                            w_scale: su_s,
+                            limit: self.limit,
+                            h_codes: &mut sh_codes,
+                            h_scales: &mut sh_scales,
+                        })?;
+                        (sh_codes, sh_scales)
+                    }
+                };
+                let accum_f32 = self.shared_down.local_quantized_input(
+                    &sh_codes,
+                    &sh_scales,
+                    1,
+                    DType::F32,
+                )?;
+                drop((sh_codes, sh_scales));
+                accum_f32
+            };
+            // On TP > 1 with `hidden == 5120`, skip `cast_f32_to_bf16_kernel` (`mode = 2` via 1-elem
+            // sentinel) and hand L2-hot FP32 `accum_f32` directly to `Streams::all_reduce_write*`,
+            // which fuses bit-identical RN F32->BF16 into Lamport/TwoShot (`-43` launches/step and
+            // `-225 MB/step` BF16 traffic at BS=64) while preserving an unbroken PDL chain.
+            if self.reduces && hidden == 5120 {
+                let mut skip_out = Tensor::temporary(&[1], DType::Bf16);
+                call::<ExpertDownAccum>(ExpertDownAccumArgs {
+                    h_codes: &h_codes,
+                    h_scales: &h_scales,
+                    aligned: &aligned,
+                    down: &self.down.0,
+                    scale: &self.down.1,
+                    top,
+                    accum: &mut accum_f32,
+                    out: &mut skip_out,
+                })?;
+                drop((h_codes, h_scales, aligned, routes, skip_out));
+                return Ok(accum_f32);
+            }
+            let mut out = x.like();
+            call::<ExpertDownAccum>(ExpertDownAccumArgs {
+                h_codes: &h_codes,
+                h_scales: &h_scales,
+                aligned: &aligned,
+                down: &self.down.0,
+                scale: &self.down.1,
+                top,
+                accum: &mut accum_f32,
+                out: &mut out,
+            })?;
+            drop((h_codes, h_scales, aligned, routes, accum_f32));
+            return Ok(out);
+        }
+
+        // Wait for the started shared expert (and `ffn_spread` via `before_combine`) BEFORE the
+        // down projection so `shared_out` (`[tokens, hidden]` FP32) is visible and the trailing
+        // Blackwell PDL chain into `LamportAllReduce` remains unbroken. Waiting consumes the
+        // launch, whose borrow of `shared_buffers` ends there.
+        if shared_started.map(Started::wait).transpose()?.is_some() {
+            let Some((sh_codes, sh_scales, mut shared_out)) = shared_buffers.take() else {
+                return Err(Error::new("a started shared expert holds no buffers"));
+            };
+            drop((sh_codes, sh_scales));
+            // `shared_out` is already unrounded FP32 `[tokens, hidden]` hot in L2: accumulate
+            // routed experts directly via 1D-TMA `S5C2` `REDG.E.ADD.F32x4` (`ExpertDownAccum`),
+            // eliminating `[tokens * top, hidden]` BF16 `products`, `SharedOverlapCombine`, and
+            // both intermediate BF16 roundings across BS=1..16 (`tokens <= 64`).
+            if grouping.tile == 16
+                && intermediate == 576
+                && x.dtype() == DType::Bf16
+                && supports_sm100_moe(held, hidden, intermediate, grouping.tile)
+            {
+                if let Some(wait_spread) = before_combine.take() {
+                    wait_spread()?;
+                }
+                if self.reduces && hidden == 5120 {
+                    let mut skip_out = Tensor::temporary(&[1], DType::Bf16);
+                    call::<ExpertDownAccum>(ExpertDownAccumArgs {
+                        h_codes: &h_codes,
+                        h_scales: &h_scales,
+                        aligned: &aligned,
+                        down: &self.down.0,
+                        scale: &self.down.1,
+                        top,
+                        accum: &mut shared_out,
+                        out: &mut skip_out,
+                    })?;
+                    drop((h_codes, h_scales, aligned, routes, skip_out));
+                    return Ok(shared_out);
+                }
+                let mut out = x.like();
+                call::<ExpertDownAccum>(ExpertDownAccumArgs {
+                    h_codes: &h_codes,
+                    h_scales: &h_scales,
+                    aligned: &aligned,
+                    down: &self.down.0,
+                    scale: &self.down.1,
+                    top,
+                    accum: &mut shared_out,
+                    out: &mut out,
+                })?;
+                drop((h_codes, h_scales, aligned, routes, shared_out));
+                return Ok(out);
+            }
+            shared_out_ready = Some(shared_out);
+            if tokens <= 32
+                && let Some(wait_spread) = before_combine.take()
+            {
+                wait_spread()?;
+            }
+        }
+
+        let mut products = Tensor::temporary(&[tokens * top, hidden], DType::Bf16);
         call::<ExpertDown>(ExpertDownArgs {
             h_codes: &h_codes,
             h_scales: &h_scales,
@@ -334,30 +821,37 @@ impl Experts {
             out: &mut products,
         })?;
         drop((h_codes, h_scales, aligned));
+        if let Some(wait_spread) = before_combine.take() {
+            wait_spread()?;
+        }
 
         let mut out = x.like();
-        let hidden = x.width();
-        let shared_inter = self.shared_up_gate.features() / 2;
-        if self.all_local
-            && matches!(top, 3 | 6)
-            && hidden.is_multiple_of(128)
-            && shared_inter.is_multiple_of(64)
-            && let (Some((su_w, su_s)), Some((sd_w, sd_s))) = (
-                self.shared_up_gate.quantized_parts(),
-                self.shared_down.quantized_parts(),
-            )
-        {
-            let mut sh_codes = Tensor::temporary(&[tokens, shared_inter], DType::Fp8);
-            let mut sh_scales = Tensor::temporary(&[tokens, shared_inter / 32], DType::U8);
-            call::<SharedUpSwigluQuant>(SharedUpSwigluQuantArgs {
-                codes: x_codes,
-                scales: x_scales,
-                weight: su_w,
-                w_scale: su_s,
-                limit: self.limit,
-                h_codes: &mut sh_codes,
-                h_scales: &mut sh_scales,
+        if let Some(shared_out) = shared_out_ready {
+            call::<SharedOverlapCombine>(SharedOverlapCombineArgs {
+                shared_out: &shared_out,
+                products: &products,
+                top,
+                out: &mut out,
             })?;
+            drop((shared_out, products, routes));
+        } else if let Some((su_w, su_s, sd_w, sd_s)) = shared_fused {
+            let (sh_codes, sh_scales) = match shared_ready {
+                Some(ready) => ready,
+                None => {
+                    let mut sh_codes = Tensor::temporary(&[tokens, shared_inter], DType::Fp8);
+                    let mut sh_scales = Tensor::temporary(&[tokens, shared_inter / 32], DType::U8);
+                    call::<SharedUpSwigluQuant>(SharedUpSwigluQuantArgs {
+                        codes: x_codes,
+                        scales: x_scales,
+                        weight: su_w,
+                        w_scale: su_s,
+                        limit: self.limit,
+                        h_codes: &mut sh_codes,
+                        h_scales: &mut sh_scales,
+                    })?;
+                    (sh_codes, sh_scales)
+                }
+            };
             call::<SharedDownCombine>(SharedDownCombineArgs {
                 h_codes: &sh_codes,
                 h_scales: &sh_scales,
@@ -379,12 +873,6 @@ impl Experts {
                 out: &mut out,
             })?;
             drop((products, routes, shared));
-        }
-        if self.reduces {
-            call::<layers::ops::AllReduce>(layers::ops::AllReduceArgs {
-                axis: Axis::Tensor.code() as usize,
-                x: &mut out,
-            })?;
         }
         Ok(out)
     }

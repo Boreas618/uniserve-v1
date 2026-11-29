@@ -59,6 +59,8 @@ fn layout(epoch: u64) -> Open {
         host: None,
         tensors: [0; 32],
         encoding: [0; 32],
+        context: None,
+        pages: Vec::new(),
     };
 
     Open {

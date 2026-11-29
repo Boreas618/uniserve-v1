@@ -1,15 +1,16 @@
 //! The tensor primitives: the operators a tensor library's device backend computes with.
 //!
 //! The base's tensor library computes every device operation it offers (a strided copy, a fill, a
-//! conversion, an elementwise function, a gather or scatter along an axis, a reduction) as a call
-//! of one of these operators, and resolves the call's kernel in the packages the computation in
-//! progress computes with, as a model's own calls resolve. Their kernels are therefore packages',
-//! `builtin-kernels` registering one for each and a deployment's module covering any of them at
-//! its key.
+//! window's positions, a conversion, an elementwise function, a gather or scatter along an axis, a
+//! reduction) as a call of one of these operators, and resolves the call's kernel in the packages
+//! the computation in progress computes with, as a model's own calls resolve. Their kernels are
+//! therefore packages', `builtin-kernels` registering one for each and a deployment's module
+//! covering any of them at its key.
 //!
 //! ```text
 //! copy_strided         destination[i] = source[i]
 //! fill                 destination[i] = bits            (the element's bit pattern)
+//! arange               destination[i] = i               (the element's row-major position)
 //! cast                 out[i] = convert(x[i])
 //! elementwise_unary    out[i] = f(x[i])
 //! elementwise_binary   out[i] = lhs[i] ∘ rhs[i]
@@ -313,6 +314,17 @@ primitive! {
     Fill, FillArgs = "fill" {
         destination: write,
         bits: bits,
+    }
+}
+
+primitive! {
+    /// `destination[i] = i`: every element of a row-major window set to its row-major position in
+    /// the window, counted from zero, in the window's integer element type (`u8`, `i16`, `u32`,
+    /// `i32` or `i64`; a position wider than it wraps as the host's `as` conversion does). The
+    /// positions are computed on the device, so a forward that needs `0 .. n` moves no host value
+    /// for it, as an exact integer `fill` moves none for one integer.
+    Arange, ArangeArgs = "arange" {
+        destination: write,
     }
 }
 

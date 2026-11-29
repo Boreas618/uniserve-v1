@@ -1,0 +1,669 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// DeepSeek-V4.1's hyper-connection spread beside the main stream: the width-split exact-FP32 mix
+// projection and the Sinkhorn weights it feeds. The model starts phase 0 beside the forward
+// (`evoserve::compute::start`), so a decode's spread runs on the forward's branch stream and
+// overlaps the attention or MoE block that does not read it; phase 2 computes the weights on the
+// forward's stream.
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+
+#include "overlap_launch.cuh"
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+typedef struct evoserve_hc_spread_overlap_call {
+  const void* x;
+  const void* weight;
+  const void* scale;
+  const void* base;
+  float* partial;
+  float* out;
+  int64_t tokens;
+  int64_t width;
+  int64_t chunk;
+  int64_t runs;
+  int64_t iterations;
+  float norm_eps;
+  float eps;
+  int64_t phase;
+  char error[512];
+} evoserve_hc_spread_overlap_call;
+
+static_assert(sizeof(evoserve_hc_spread_overlap_call) == 616,
+              "evoserve_hc_spread_overlap_call size must match hc_spread_overlap_build.py");
+
+namespace {
+
+// Programmatic dependent launch. A grid may start as soon as its predecessor releases it, while
+// that predecessor and earlier kernels of the step still run; only the wait guarantees that every
+// earlier kernel of the step has completed and its writes are visible. Before the wait a kernel
+// reads only weights and constants; every buffer a kernel of the step writes (activations,
+// indices, routing, positions, slots, workspaces, flags) is read or written only after it. Every
+// grid executes the wait before it completes, so its completion implies that of all earlier
+// kernels of the step. An address-only `prefetch.global.L2` returns no data and only warms the
+// coherent L2, so it may name a step-written buffer before the wait. After the wait, step-written
+// data is read with ordinary coherent loads, never `__ldg` or `ld.global.nc`: a read-only load may
+// be served from an L1 line fetched before the predecessor's writes, and `ptxas` may hoist it above
+// the wait. Weights and constants may use the read-only path.
+// The kernels release their successor after their last global store.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#define DSV41_PDL_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
+#define DSV41_PDL_RELEASE() asm volatile("griddepcontrol.launch_dependents;" ::: "memory")
+#else
+#define DSV41_PDL_WAIT()
+#define DSV41_PDL_RELEASE()
+#endif
+
+
+
+
+
+
+
+
+
+
+
+__device__ __forceinline__ float dsv41_fast_rcp(float x) {
+  float r;
+  asm volatile("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+  return r;
+}
+
+__device__ __forceinline__ float dsv41_fast_exp2(float x) {
+  float r;
+  asm volatile("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+  return r;
+}
+
+// Coherent non-`.nc` global loads for upstream-produced tensors (`x_ptr`, `partial_ptr`) so `ptxas`
+// never emits `LDG.E.CONSTANT` or hoists dynamic reads above `DSV41_PDL_WAIT()`.
+__device__ __forceinline__ uint4 dsv41_ld_u4(const void* ptr) {
+  uint4 v;
+  asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(ptr)
+               : "memory");
+  return v;
+}
+
+__device__ __forceinline__ float dsv41_ld_f32(const float* ptr) {
+  float v;
+  asm volatile("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(ptr) : "memory");
+  return v;
+}
+
+
+
+constexpr int kPartialColumns = 33;
+
+constexpr int kMixThreads = 256;
+
+// Select token tile size BT matching `narrow_spread_split` in `src/kernels/hyper.rs`:
+// amortizes FP32 weight `[24, 20480]` reads across 8–16 tokens for larger batches while
+// keeping zero wasted padding on DSpark verify (4, 8, 16, 32, 64, 128, 256) and compact
+// register/SMEM footprints for co-residency with main-stream `tcgen05` kernels.
+inline int select_block_tokens(int tokens) {
+  if (tokens <= 4) {
+    return 4;
+  }
+  if (tokens <= 8) {
+    return 8;
+  }
+  return 16;
+}
+
+template <int BT, int CH_PER_WARP>
+__device__ __forceinline__ void hc_mix_body(
+    const __nv_bfloat16* __restrict__ x_ptr,
+    const float* __restrict__ fn_ptr,
+    float* __restrict__ partial_ptr,
+    int64_t tokens,
+    int64_t width,
+    int64_t chunk) {
+  static_assert(BT == 4 || BT == 8 || BT == 16, "BT must be 4, 8, or 16");
+  static_assert(CH_PER_WARP == 2 || CH_PER_WARP == 3, "CH_PER_WARP must divide 24 (2 or 3)");
+  const int tile_t = blockIdx.x;
+  const int run = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  const int t0 = tile_t * BT;
+  const int64_t k_start = static_cast<int64_t>(run) * chunk;
+  const int64_t k_end = min(k_start + chunk, width);
+
+  // Double-buffered FP32 activation staging cuts `__syncthreads()` in half (1 per 128-K slab).
+  __shared__ float s_x[2][BT][128];
+
+  float acc[CH_PER_WARP][BT];
+#pragma unroll
+  for (int m = 0; m < CH_PER_WARP; ++m) {
+#pragma unroll
+    for (int t = 0; t < BT; ++t) {
+      acc[m][t] = 0.0f;
+    }
+  }
+  // Each loader thread (`tid < BT * 16`) permanently owns one `(tt, c8)` slice across all slabs,
+  // reducing `sq_local` from `BT` registers per thread to a single scalar register.
+  float sq_local = 0.0f;
+
+  const int m0 = warp * CH_PER_WARP;
+  const float* fn_base = fn_ptr + static_cast<int64_t>(m0) * width;
+
+  // `fn` is a static weight; preload slab-0 weights before waiting on upstream `x`.
+  float4 w[CH_PER_WARP];
+#pragma unroll
+  for (int m = 0; m < CH_PER_WARP; ++m) {
+    w[m] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  }
+  if (k_start < k_end) {
+    const int64_t kl0 = k_start + lane * 4;
+#pragma unroll
+    for (int m = 0; m < CH_PER_WARP; ++m) {
+      w[m] = __ldg(reinterpret_cast<const float4*>(fn_base + static_cast<int64_t>(m) * width + kl0));
+    }
+  }
+
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
+  DSV41_PDL_WAIT();
+
+  int buf = 0;
+  for (int64_t k = k_start; k < k_end; k += 128) {
+    if (tid < BT * 16) {
+      const int tt = tid >> 4;
+      const int c8 = tid & 15;
+      const int tok = t0 + tt;
+      if (tok < tokens) {
+        const uint4 raw = dsv41_ld_u4(x_ptr + static_cast<int64_t>(tok) * width + k + c8 * 8);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+        {
+          const float2 f0 = __bfloat1622float2(b2[0]);
+          const float2 f1 = __bfloat1622float2(b2[1]);
+          *reinterpret_cast<float4*>(&s_x[buf][tt][c8 * 8 + 0]) =
+              make_float4(f0.x, f0.y, f1.x, f1.y);
+          sq_local = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, fmaf(f1.x, f1.x, fmaf(f1.y, f1.y, sq_local))));
+        }
+        {
+          const float2 f2 = __bfloat1622float2(b2[2]);
+          const float2 f3 = __bfloat1622float2(b2[3]);
+          *reinterpret_cast<float4*>(&s_x[buf][tt][c8 * 8 + 4]) =
+              make_float4(f2.x, f2.y, f3.x, f3.y);
+          sq_local = fmaf(f2.x, f2.x, fmaf(f2.y, f2.y, fmaf(f3.x, f3.x, fmaf(f3.y, f3.y, sq_local))));
+        }
+      } else {
+        *reinterpret_cast<float4*>(&s_x[buf][tt][c8 * 8 + 0]) =
+            make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        *reinterpret_cast<float4*>(&s_x[buf][tt][c8 * 8 + 4]) =
+            make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      }
+    }
+
+    // Issue weight loads before `__syncthreads()` so L2/HBM latency overlaps `s_x` staging.
+    if (k > k_start) {
+      const int64_t kl = k + lane * 4;
+#pragma unroll
+      for (int m = 0; m < CH_PER_WARP; ++m) {
+        w[m] = __ldg(reinterpret_cast<const float4*>(fn_base + static_cast<int64_t>(m) * width + kl));
+      }
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int tt = 0; tt < BT; ++tt) {
+      const float4 xv = *reinterpret_cast<const float4*>(&s_x[buf][tt][lane * 4]);
+#pragma unroll
+      for (int m = 0; m < CH_PER_WARP; ++m) {
+        acc[m][tt] = fmaf(
+            xv.x, w[m].x,
+            fmaf(xv.y, w[m].y, fmaf(xv.z, w[m].z, fmaf(xv.w, w[m].w, acc[m][tt]))));
+      }
+    }
+    buf ^= 1;
+  }
+
+  // Reduce per-token `sq_local` across its 16 contiguous half-warp lanes (`tid < BT * 16` is
+  // warp-uniform for BT in {4, 8, 16}).
+  if (tid < BT * 16) {
+    float s = sq_local;
+#pragma unroll
+    for (int d = 8; d >= 1; d >>= 1) {
+      s += __shfl_xor_sync(0xFFFFFFFFu, s, d, 16);
+    }
+    const int tt = tid >> 4;
+    const int tok = t0 + tt;
+    if ((tid & 15) == 0 && tok < tokens) {
+      partial_ptr[(static_cast<int64_t>(run) * tokens + tok) * kPartialColumns + 32] = s;
+    }
+  }
+
+#pragma unroll
+  for (int tt = 0; tt < BT; ++tt) {
+    const int tok = t0 + tt;
+    if (tok < tokens) {
+      float* out_row =
+          partial_ptr + (static_cast<int64_t>(run) * tokens + tok) * kPartialColumns;
+#pragma unroll
+      for (int m = 0; m < CH_PER_WARP; ++m) {
+        float v = acc[m][tt];
+#pragma unroll
+        for (int d = 16; d >= 1; d >>= 1) {
+          v += __shfl_xor_sync(0xFFFFFFFFu, v, d);
+        }
+        if (lane == 0) out_row[m0 + m] = v;
+      }
+    }
+  }
+
+  DSV41_PDL_RELEASE();
+}
+
+extern "C" __global__ void __launch_bounds__(kMixThreads, 4) hc_mix_bt4_sm100(
+    const __nv_bfloat16* __restrict__ x_ptr,
+    const float* __restrict__ fn_ptr,
+    float* __restrict__ partial_ptr,
+    int64_t tokens,
+    int64_t width,
+    int64_t chunk) {
+  hc_mix_body<4, 3>(x_ptr, fn_ptr, partial_ptr, tokens, width, chunk);
+}
+
+extern "C" __global__ void __launch_bounds__(kMixThreads, 3) hc_mix_bt8_sm100(
+    const __nv_bfloat16* __restrict__ x_ptr,
+    const float* __restrict__ fn_ptr,
+    float* __restrict__ partial_ptr,
+    int64_t tokens,
+    int64_t width,
+    int64_t chunk) {
+  hc_mix_body<8, 3>(x_ptr, fn_ptr, partial_ptr, tokens, width, chunk);
+}
+
+// 12 warps (384 threads, 2 output channels/warp) keeps `acc[2][16]` at 32 regs/thread so
+// `hc_mix_bt16_sm100` compiles at 80 regs/thread with 0 spills and 2 CTAs/SM co-residency.
+extern "C" __global__ void __launch_bounds__(384, 2) hc_mix_bt16_sm100(
+    const __nv_bfloat16* __restrict__ x_ptr,
+    const float* __restrict__ fn_ptr,
+    float* __restrict__ partial_ptr,
+    int64_t tokens,
+    int64_t width,
+    int64_t chunk) {
+  hc_mix_body<16, 2>(x_ptr, fn_ptr, partial_ptr, tokens, width, chunk);
+}
+
+__device__ __forceinline__ void hc_sinkhorn_warp(
+    float val,
+    float s0,
+    float s1,
+    float s2,
+    float b,
+    float* __restrict__ out_ptr,
+    int64_t tok,
+    int64_t width,
+    int64_t iterations,
+    float norm_eps,
+    float eps,
+    int lane) {
+  constexpr float LOG2E = 1.44269504088896340736f;
+
+  const float total_sq = __shfl_sync(0xFFFFFFFFu, val, 24);
+  const float rsqrt_v = rsqrtf(total_sq / static_cast<float>(width) + norm_eps);
+  const float mix = val * rsqrt_v;
+
+  float out_v = 0.0f;
+  if (lane < 4) {
+    out_v = dsv41_fast_rcp(1.0f + dsv41_fast_exp2(-(mix * s0 + b) * LOG2E)) + eps;
+  } else if (lane < 8) {
+    out_v = 2.0f * dsv41_fast_rcp(1.0f + dsv41_fast_exp2(-(mix * s1 + b) * LOG2E));
+  }
+
+  const float cval = (lane >= 8 && lane < 24) ? (mix * s2 + b) : -1e30f;
+  float rmax = cval;
+  rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 1));
+  rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 2));
+  float ce = (lane >= 8 && lane < 24) ? dsv41_fast_exp2((cval - rmax) * LOG2E) : 0.0f;
+  float rsum = ce;
+  rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 1);
+  rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 2);
+  ce = (lane >= 8 && lane < 24) ? (ce * dsv41_fast_rcp(rsum) + eps) : 0.0f;
+
+  float c16 = __shfl_sync(0xFFFFFFFFu, ce, (lane < 16) ? (lane + 8) : 0);
+  float csum = c16;
+  csum += __shfl_xor_sync(0xFFFFFFFFu, csum, 4);
+  csum += __shfl_xor_sync(0xFFFFFFFFu, csum, 8);
+  c16 = c16 * dsv41_fast_rcp(csum + eps);
+
+#pragma unroll 4
+  for (int it = 1; it < static_cast<int>(iterations); ++it) {
+    float rs = c16;
+    rs += __shfl_xor_sync(0xFFFFFFFFu, rs, 1);
+    rs += __shfl_xor_sync(0xFFFFFFFFu, rs, 2);
+    c16 = c16 * dsv41_fast_rcp(rs + eps);
+
+    float cs = c16;
+    cs += __shfl_xor_sync(0xFFFFFFFFu, cs, 4);
+    cs += __shfl_xor_sync(0xFFFFFFFFu, cs, 8);
+    c16 = c16 * dsv41_fast_rcp(cs + eps);
+  }
+
+  const float comb_out = __shfl_sync(0xFFFFFFFFu, c16, (lane >= 8 && lane < 24) ? (lane - 8) : 0);
+  if (lane >= 8 && lane < 24) {
+    out_v = comb_out;
+  }
+  if (lane < 24) {
+    out_ptr[tok * 24 + lane] = out_v;
+  }
+}
+
+// 8-warp-per-token reduction for few tokens and many width-split runs (`tokens <= 16, runs > 16`).
+extern "C" __global__ void __launch_bounds__(256) hc_mix_weights_sm100(
+    const float* __restrict__ partial_ptr,
+    const float* __restrict__ scale_ptr,
+    const float* __restrict__ base_ptr,
+    float* __restrict__ out_ptr,
+    int64_t tokens,
+    int64_t width,
+    int64_t runs,
+    int64_t iterations,
+    float norm_eps,
+    float eps) {
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int col = (lane < 24) ? lane : ((lane == 24) ? 32 : -1);
+  const int64_t tok = blockIdx.x;
+
+  // Preload static `scale` and `base` weights before waiting on `partial`.
+  float s0 = 0.0f;
+  float s1 = 0.0f;
+  float s2 = 0.0f;
+  float b = 0.0f;
+  if (warp == 0) {
+    s0 = __ldg(scale_ptr + 0);
+    s1 = __ldg(scale_ptr + 1);
+    s2 = __ldg(scale_ptr + 2);
+    b = (lane < 24) ? __ldg(base_ptr + lane) : 0.0f;
+  }
+
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
+  DSV41_PDL_WAIT();
+
+  float acc = 0.0f;
+  if (col >= 0) {
+    const int64_t stride = tokens * kPartialColumns;
+    const float* p = partial_ptr + tok * kPartialColumns + col;
+    for (int r = warp; r < static_cast<int>(runs); r += 8) {
+      acc += dsv41_ld_f32(p + static_cast<int64_t>(r) * stride);
+    }
+  }
+
+  __shared__ float s_part[8][32];
+  s_part[warp][lane] = acc;
+  __syncthreads();
+
+  if (warp == 0) {
+    const float val = (s_part[0][lane] + s_part[1][lane]) + (s_part[2][lane] + s_part[3][lane]) +
+                      (s_part[4][lane] + s_part[5][lane]) + (s_part[6][lane] + s_part[7][lane]);
+    hc_sinkhorn_warp(val, s0, s1, s2, b, out_ptr, tok, width, iterations, norm_eps, eps, lane);
+  }
+  DSV41_PDL_RELEASE();
+}
+
+// 1-warp-per-token (8 tokens/CTA, zero-SMEM, zero-barrier) Sinkhorn reduction for `tokens > 16`
+// or `runs <= 16`, shrinking the started and prefill grid footprint 8x with 100% warp utilization.
+extern "C" __global__ void __launch_bounds__(256) hc_mix_weights_warp_sm100(
+    const float* __restrict__ partial_ptr,
+    const float* __restrict__ scale_ptr,
+    const float* __restrict__ base_ptr,
+    float* __restrict__ out_ptr,
+    int64_t tokens,
+    int64_t width,
+    int64_t runs,
+    int64_t iterations,
+    float norm_eps,
+    float eps) {
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int64_t tok = static_cast<int64_t>(blockIdx.x) * 8 + warp;
+
+  // Preload static `scale` and `base` weights before waiting on `partial`.
+  const float s0 = __ldg(scale_ptr + 0);
+  const float s1 = __ldg(scale_ptr + 1);
+  const float s2 = __ldg(scale_ptr + 2);
+  const float b = (lane < 24) ? __ldg(base_ptr + lane) : 0.0f;
+
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
+  DSV41_PDL_WAIT();
+
+  if (tok < tokens) {
+    const int col = (lane < 24) ? lane : ((lane == 24) ? 32 : -1);
+    float val = 0.0f;
+    if (col >= 0) {
+      const int n_runs = static_cast<int>(runs);
+      const int64_t stride = tokens * kPartialColumns;
+      const float* p = partial_ptr + tok * kPartialColumns + col;
+      // Accumulate 8 strided lanes in exact `hc_mix_weights_sm100` tree order: 0-ULP bit-exact
+      // across all `runs` (including `phase == 2` prefill 512/2048) with 8-way LDG MLP.
+      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+      float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+      int r = 0;
+      for (; r + 8 <= n_runs; r += 8) {
+        const float* pr = p + static_cast<int64_t>(r) * stride;
+        a0 += dsv41_ld_f32(pr + 0 * stride);
+        a1 += dsv41_ld_f32(pr + 1 * stride);
+        a2 += dsv41_ld_f32(pr + 2 * stride);
+        a3 += dsv41_ld_f32(pr + 3 * stride);
+        a4 += dsv41_ld_f32(pr + 4 * stride);
+        a5 += dsv41_ld_f32(pr + 5 * stride);
+        a6 += dsv41_ld_f32(pr + 6 * stride);
+        a7 += dsv41_ld_f32(pr + 7 * stride);
+      }
+      const float* pr = p + static_cast<int64_t>(r) * stride;
+      if (r + 0 < n_runs) a0 += dsv41_ld_f32(pr + 0 * stride);
+      if (r + 1 < n_runs) a1 += dsv41_ld_f32(pr + 1 * stride);
+      if (r + 2 < n_runs) a2 += dsv41_ld_f32(pr + 2 * stride);
+      if (r + 3 < n_runs) a3 += dsv41_ld_f32(pr + 3 * stride);
+      if (r + 4 < n_runs) a4 += dsv41_ld_f32(pr + 4 * stride);
+      if (r + 5 < n_runs) a5 += dsv41_ld_f32(pr + 5 * stride);
+      if (r + 6 < n_runs) a6 += dsv41_ld_f32(pr + 6 * stride);
+      val = (a0 + a1) + (a2 + a3) + (a4 + a5) + (a6 + a7);
+    }
+    hc_sinkhorn_warp(val, s0, s1, s2, b, out_ptr, tok, width, iterations, norm_eps, eps, lane);
+  }
+
+  DSV41_PDL_RELEASE();
+}
+
+// Configure `cudaSharedmemCarveoutMaxShared` once per device under `cudaStreamCaptureModeRelaxed`
+// so started spread kernels never force a 32 KiB SMEM carveout eviction barrier against
+// main-stream `RouterOverlap`, `ExpertUp`, `shared_overlap`, or `BlockLinear` on Blackwell SMs.
+cudaError_t ensure_max_shared_carveout(int device) {
+  static std::atomic<uint32_t> configured_mask{0u};
+  static std::mutex carveout_mu;
+  const bool trackable = (device >= 0 && device < 32);
+  const uint32_t bit = trackable ? (1u << static_cast<unsigned>(device)) : 0u;
+  if (trackable && (configured_mask.load(std::memory_order_acquire) & bit) != 0u) {
+    return cudaSuccess;
+  }
+  std::lock_guard<std::mutex> lock(carveout_mu);
+  if (trackable && (configured_mask.load(std::memory_order_relaxed) & bit) != 0u) {
+    return cudaSuccess;
+  }
+  cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
+  const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
+  const void* const kernels[5] = {
+      reinterpret_cast<const void*>(hc_mix_bt4_sm100),
+      reinterpret_cast<const void*>(hc_mix_bt8_sm100),
+      reinterpret_cast<const void*>(hc_mix_bt16_sm100),
+      reinterpret_cast<const void*>(hc_mix_weights_sm100),
+      reinterpret_cast<const void*>(hc_mix_weights_warp_sm100),
+  };
+  cudaError_t err = cudaSuccess;
+  for (int i = 0; i < 5; ++i) {
+    err = cudaFuncSetAttribute(
+        kernels[i],
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        cudaSharedmemCarveoutMaxShared);
+    if (err != cudaSuccess) {
+      break;
+    }
+  }
+  if (swapped) {
+    cudaStreamCaptureMode restore_mode = prev_mode;
+    (void)cudaThreadExchangeStreamCaptureMode(&restore_mode);
+  }
+  if (err != cudaSuccess) {
+    return err;
+  }
+  if (trackable) {
+    configured_mask.fetch_or(bit, std::memory_order_release);
+  }
+  return cudaSuccess;
+}
+
+cudaError_t launch_mix(evoserve_hc_spread_overlap_call* call, cudaStream_t stream) {
+  const int tokens = static_cast<int>(call->tokens);
+  const int bt = select_block_tokens(tokens);
+  const int tiles = (tokens + bt - 1) / bt;
+  const int runs = static_cast<int>(call->runs);
+  const dim3 grid(static_cast<unsigned>(tiles), static_cast<unsigned>(runs), 1);
+  const int threads = (bt == 16) ? 384 : kMixThreads;
+  auto kernel = (bt == 4) ? hc_mix_bt4_sm100 : ((bt == 8) ? hc_mix_bt8_sm100 : hc_mix_bt16_sm100);
+  return evoserve_overlap::launch_pdl(
+      kernel,
+      grid,
+      threads,
+      0,
+      stream,
+      static_cast<const __nv_bfloat16*>(call->x),
+      static_cast<const float*>(call->weight),
+      static_cast<float*>(call->partial),
+      call->tokens,
+      call->width,
+      call->chunk);
+}
+
+cudaError_t launch_weights(evoserve_hc_spread_overlap_call* call, cudaStream_t stream) {
+  const int tokens = static_cast<int>(call->tokens);
+  const int runs = static_cast<int>(call->runs);
+  if (runs <= 16 || tokens > 16) {
+    const int blocks = (tokens + 7) / 8;
+    return evoserve_overlap::launch_pdl(
+        hc_mix_weights_warp_sm100,
+        dim3(static_cast<unsigned>(blocks), 1, 1),
+        256,
+        0,
+        stream,
+        static_cast<const float*>(call->partial),
+        static_cast<const float*>(call->scale),
+        static_cast<const float*>(call->base),
+        static_cast<float*>(call->out),
+        call->tokens,
+        call->width,
+        call->runs,
+        call->iterations,
+        call->norm_eps,
+        call->eps);
+  }
+  return evoserve_overlap::launch_pdl(
+      hc_mix_weights_sm100,
+      dim3(static_cast<unsigned>(tokens), 1, 1),
+      256,
+      0,
+      stream,
+      static_cast<const float*>(call->partial),
+      static_cast<const float*>(call->scale),
+      static_cast<const float*>(call->base),
+      static_cast<float*>(call->out),
+      call->tokens,
+      call->width,
+      call->runs,
+      call->iterations,
+      call->norm_eps,
+      call->eps);
+}
+
+}
+
+extern "C" int32_t evoserve_launch(evoserve_hc_spread_overlap_call* call, void* raw_stream) {
+  if (call == nullptr) {
+    return 1;
+  }
+  call->error[0] = '\0';
+
+  cudaStream_t stream = static_cast<cudaStream_t>(raw_stream);
+  int device = 0;
+  if (!evoserve_overlap::device_of(&device)) {
+    return evoserve_overlap::fail(call->error, sizeof(call->error),
+                                  "hc_spread_overlap cannot read the device");
+  }
+
+  if (call->phase == 0) {
+    // Started beside the forward: `raw_stream` is the forward's branch stream, and the forward
+    // waits for it before it reads the weights (`Started::wait`).
+    const cudaError_t carve_err = ensure_max_shared_carveout(device);
+    if (carve_err != cudaSuccess) {
+      return evoserve_overlap::fail(call->error, sizeof(call->error),
+                                    cudaGetErrorString(carve_err));
+    }
+    cudaError_t status = launch_mix(call, stream);
+    if (status == cudaSuccess) {
+      status = launch_weights(call, stream);
+    }
+    if (status != cudaSuccess) {
+      return evoserve_overlap::fail(call->error, sizeof(call->error), cudaGetErrorString(status));
+    }
+    return 0;
+  }
+
+  if (call->phase == 2) {
+    const cudaError_t carve_err = ensure_max_shared_carveout(device);
+    if (carve_err != cudaSuccess) {
+      return evoserve_overlap::fail(call->error, sizeof(call->error),
+                                    cudaGetErrorString(carve_err));
+    }
+    const cudaError_t status = launch_weights(call, stream);
+    return status == cudaSuccess
+               ? 0
+               : evoserve_overlap::fail(call->error, sizeof(call->error),
+                                        cudaGetErrorString(status));
+  }
+
+  return evoserve_overlap::fail(call->error, sizeof(call->error),
+                                "hc_spread_overlap takes phase 0 or 2");
+}

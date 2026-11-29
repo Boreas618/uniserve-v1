@@ -43,6 +43,7 @@ Each engine process closes its spans on a thread of its own, holding an instance
 | `Handler::respond` | The engine's protocol handler, as it writes a request's output | Write of tokens (`span.tokens()` holds them), and once when the request ends, with nothing pending |
 | `Schedule::pick` | The engine's scheduler, around the step's decision | Step, with the queue it decided over |
 | `Runner::run` | The engine's scheduler, from a batch's submission to its output | Batch, with its work |
+| `kv.block_event` | The engine's scheduler, as a block of the model's first appended context it publishes changes, while the deployment states `kv_events_config.endpoint` | Change of a block, its record JSON tagged by `op`: `offer` (the block's `key`, the `previous` block's key, its `position`, the block's own `tokens`, the request's `isolation` key; a probe chains the block's hash from the `previous` block's, offered before it) when a commit publishes it, `changed` (`key`, `tiers`, bit 0 the device) when the buffer pool stores it and when a reclaim evicts it, `settled` (`key`) when its publication ends unstored or it is evicted; and a `flush` once per pass of the scheduler that stated any, which the KV event probes publish as one batch (`packages/protocols/kv-events`) |
 | `Model::forward` | The engine's main process, for each generation its shadow sandbox verifies ([admin](admin.md#the-shadow-sandbox)) | Verification: the sandbox's probe steps computed whole by each side over the same inputs, the generation being prepared's tokens and most likely tokens at every probe row (`span.tokens()`, `span.candidates()`) and the serving generation's as `span.reference()` |
 | `kernel::<operator>`, a package's function | The engine's worker, after each batch, from the device's stamps | Launch, or call, at every step |
 
@@ -79,12 +80,15 @@ The request and step probes are built-in packages, always attached to interface 
 | | | `request_queue_time_seconds` | histogram | The admission since the arrival |
 | | | `request_inference_time_seconds` | histogram | The end since the admission |
 | | | `request_prompt_tokens`, `request_generation_tokens` | histogram | The prompt's and the generated tokens |
-| | | `prompt_tokens_total`, `generation_tokens_total` | counter | The same, summed |
 | | | `request_success_total` | counter | One per request that ended |
 | `step-probes`, `queue_length` | `Schedule::pick` | `num_requests_running`, `num_requests_waiting` | gauge | The queue each step decided over |
 | `step-probes`, `steps` | `Runner::run` | `iteration_tokens_total` | histogram | The tokens of each batch |
 
 A request the client abandons, or one that fails, writes no end; `evoserve_requests_total{finish_reason}` counts every request's finish reason.
+
+vLLM's token counters advance with every engine iteration, not at a request's end, so the base's schedulers count them as they commit tokens, under the same names, and report them with their statistics each second, labelled by `replica` and `scheduler`: `generation_tokens_total` advances by the tokens each step commits to requests (the end-of-sequence token that ends a request included, as its usage counts it), and `prompt_tokens_total` by a request's whole prompt (cached tokens and image rows included) in the step that commits its first token. A rate of either over a window is the tokens generated or prefilled within it, a running request's included, whether or not its client streams; a continuation's prompt is counted once, by the life that committed its first token, and a warm-up request is not counted. The `requests` probe's histograms state the same counts per request at its end.
+
+The probes run on a thread of their own, which no step and no response waits for. A request's spans (`Handler::respond`) reach it on a lane that holds every one, so each request's first tokens, every later write of tokens and its end are observed exactly once; the step loop's spans (`Schedule::pick`, `Runner::run`, the KV block events) reach it on a lane of 65,536 spans, and while the thread is that far behind the loop the step spans beyond are dropped. The values the probes and the packages write wait for the next statistics of a scheduler, at most 65,536 of them. Nothing is dropped silently: `evoserve_probe_spans_dropped_total` counts the dropped spans and `evoserve_metric_values_dropped_total` the dropped values, both reported with the statistics (labelled by `replica` and `scheduler`), and the engine's log states each kind of drop as a warning, one line per 10 seconds at most.
 
 ### The reference probes
 
@@ -139,38 +143,52 @@ GROUP BY 1 ORDER BY tokens DESC;
 
 ## Request timelines
 
-Every request has a timeline of its own: the stages it passes through in the daemon, its scheduler, its workers and the Storage Server, and the steps of the batches it was a member of. They are `span` events of the observation store (`kind = 'span'`), which stay in the rings of the processes that recorded them until `/admin/query` reads them.
+Every request has a timeline of its own: the stages it passes through in the daemon, its engine's handlers and scheduler, its workers and the Storage Server, and the steps of the batches it was a member of. Every request is traced; there is no sampling. They are `span` events of the observation store (`kind = 'span'`), which stay in the rings of the processes that recorded them until `/admin/query` reads them.
 
 **Host stages.** Each stage writes two records of 16 bytes into a ring of its thread, one as it begins and one as it ends: the host's `CLOCK_REALTIME` in nanoseconds and one word holding the owner's id (48 bits), the stage (14 bits) and the record's mark (2 bits). A record takes a clock read and three stores, with no lock and no allocation (`service::span`); a thread claims its ring at its first record and frees it as it exits, and a ring keeps the last 65,536 records of its thread, overwriting the oldest. The stages, by process:
 
 | Process | Stage | Owner | What it spans |
 | --- | --- | --- | --- |
-| daemon | `receive` | request | The request's head read, through the HTTP layers, until its route takes it |
-| | `parse` | request | Its body read, parsed and validated |
-| | `fetch` | request | Its media downloaded and decoded |
-| | `template` | request | The chat template rendered |
-| | `tokenize` | request | The prompt tokenized |
-| | `preprocess` | request | Its media prepared for the model's encoders |
-| | `route` | request | The replica and scheduler chosen |
+| daemon | `receive` | request | From the handler call of the bytes that complete the request until its engine's handler answered what to do with it; the handler's stages of the request run within it |
+| handler | `parse` | request | The request framed, parsed and validated by its protocol handler (`accept`); a video request's body parsed again into its video |
+| | `fetch` | request | One of its media read by the processor through the base's `Media` service: probed for its format and size, or decoded |
+| | `template` | request | A conversation rendered by the architecture's processor (`render`), the `fetch`es of its media within it |
+| | `tokenize` | request | One piece of the prompt tokenized: the whole text, or each text between two images |
+| | `preprocess` | request | Its media placed for the model's encoders: a chat prompt's image blocks spliced at their placeholders, and each image the processor resizes |
+| daemon | `route` | request | The replica and scheduler chosen |
 | | `submit` | request | The hand-over to the engine, until the engine accepted it |
-| | `detokenize` | request | One engine event's tokens decoded and parsed |
-| | `assemble` | request | One event's outputs assembled into the response's chunks or document |
-| | `send` | request | One event's chunks passed to the connection |
+| handler | `detokenize` | request | One run of a choice's engine events decoded and parsed into its outputs |
+| | `assemble` | request | One `respond` call: the outputs assembled into the response's chunks or document |
+| daemon | `send` | request | One formatted piece of the response written to the client's connection |
 | scheduler | `enqueue` | request | From the main process's receipt until its scheduler took it |
-| | `admit` | request | The admission: from its first round at the buffer pool until its last response settled it |
-| | `schedule` | batch | The call of the schedule's `pick` in the step that formed the batch |
-| | `batch` | batch | The batch's formation; each request in it writes a membership record |
-| worker | `copy_in` | batch | The batch's columns, slots and inputs, up to the replay |
+| | `admit` | request | The admission: from the request leaving the waiting queue for a group's slot, its owner attached at the buffer pool, until the serving machine admitted it |
+| | `schedule` | batch | The call of the schedule's `pick` in the step that decided the batch |
+| | `batch` | batch | The batch's formation from the decision's launch; each traced request in it writes a membership record |
+| | `place` | batch | The step's placement, before its formation: from the decision asking the buffer pool for the pages its rows write until the pool placed every one and the step launched |
+| | `grow` | request | One growth of the request's pages for a step: from its reservation's `Grow` until the pool's placement or shortage of it was read |
+| | `output` | batch | The application of the batch's outputs: its rows' tokens, commits and events, and the requests they submit; the loop reads no completion of the buffer pool meanwhile |
+| | `read` | submission | One completion of the buffer pool read: the record decoded, the request it answers found, and what it maps passed to the executor |
+| | `respond` | submission | One completion applied: the machine's input and every output it performs, and the requests those submit |
+| | `queued` | batch | The batch in its group's queue: from its formation until it was submitted to the executor, once fewer of the group's batches than its queue depth were in flight and no row waited for a pin's or a clone's answer |
+| | `finish` | batch | The serving machine taking a launched step's end, at the application of its last batch's outputs: its rows' outcomes |
+| | `perform` | batch | The performing of every output the machine gave for that step's end: commits, publishes, releases, events and the requests they submit |
+| | `answer` | question | The answer to one of the buffer pool's questions to the scheduler's allocator: from reading the question until the answer was submitted, the schedule served before the allocator's call within it, with the `bytes` of the pages it asks for |
+| worker | `wait` | batch | The batch in its worker's queue: from its submission until the worker took it, behind the jobs submitted before it |
+| | `prepare` | batch | The worker's work ahead of the batch's launch: the moves it carries out, the table changes it writes and the copies it starts with the batch |
+| | `tables` | batch | Within `prepare`, the table changes written to every runner: the per-page state of the pages placed since reset and the changed rows written |
+| | `copy_in` | batch | The batch's columns, slots and inputs, up to the replay |
 | | `launch` | batch | The replay of its graph |
 | | `copy_out` | batch | From the issue of its outputs' copy until the host holds them |
 | | `postprocess` | batch | The calls' outputs assembled on the host: sampled tokens, stop conditions, logprobs |
 | storage | `handoff` | request | A prefill-to-decode handoff: the decode replica's import of the request's lent blocks into blocks of its own, with the `bytes` it wrote |
+| | `question` | question | One of the buffer pool's questions to a scheduler's allocator: from the pool stating it on the scheduler's queue pair until it took the reply, with the `bytes` of the pages it asks for. A queue pair has one question open at a time, so a placement that needs several asks them one after another |
+| | `held` | submission | A request in the buffer pool: from the pool taking it from its submission queue until it wrote its completion, waiting meanwhile behind its owner's earlier requests, the pool's open question, or, for a stamped request, its group's `completed` word reaching its stamp |
 
-A request's id is its trace id, which the daemon gives it as it receives it and which the request carries to the engine (`Request.trace`) and to the Storage Server (`Transfer.trace`); it stays the same when the request migrates, and the request's `request` event states it as its `request` field. A batch's id is its scheduler's number of it, which carries the scheduler's data-parallel rank from bit 40. As the scheduler forms a batch it writes a membership record for each request in it, which joins the request to the batch.
+A request's id is its trace id, which the daemon gives it as it receives it: the daemon numbers every handler call of a connection's bytes (its start second in the high 24 of the id's 48 bits, a count in the low 24) and hands the number with the bytes (`HandleBytes.trace`), so the engine's handler records its stages of the request under it and every request it lowers carries it to the scheduler (`Request.trace`, each choice of a request of several alike) and to the Storage Server (`Transfer.trace`). It stays the same when the request migrates, and the request's `request` event states it as its `request` field, which joins the event to the spans. A request whose trace id is 0, such as a warm-up request, records no span. The handler's stages are spans of the `handler` process, which an engine leaves out of what it answers a daemon of an interface before `proto::HANDLER_SPANS`. A batch's id is its scheduler's number of it, which carries the scheduler's data-parallel rank from bit 40. As the scheduler forms a batch it writes a membership record for each request in it, which joins the request to the batch.
 
-**Reading.** A query whose `kind` condition admits `span`, or that states none, has the leader read the spans: every replica's engine reads its processes' rings (its control thread's, schedulers' and workers'; a peer's through the peer link), and every node's daemon reads its own and its Storage Server's. Each process names its own records, so a reader of another build reads them. Only the spans that ended within `profiling_config.span_window` (5 minutes by default) are read: each process leaves out those that ended before it. A read arrives in pages, each within half of what one message of the engine's and the nodes' interfaces takes (32 MiB of spans), the earliest ends first, and the leader asks for pages until the last, so a read of any size reaches the leader and leaves the engine serving. They are the query's rows only: an SSE stream of `events` carries none.
+**Reading.** A query whose `kind` condition admits `span`, or that states none, has the leader read the spans: every replica's engine reads its processes' rings (its control thread's, handler threads', schedulers' and workers'; a peer's through the peer link), and every node's daemon reads its own and its Storage Server's. Each process names its own records, so a reader of another build reads them. Only the spans that ended within `profiling_config.span_window` (5 minutes by default) are read: each process leaves out those that ended before it. A read arrives in pages, each within half of what one message of the engine's and the nodes' interfaces takes (32 MiB of spans), the earliest ends first, and the leader asks for pages until the last, so a read of any size reaches the leader and leaves the engine serving. They are the query's rows only: an SSE stream of `events` carries none.
 
-A span's labels are where it ran: `process` (`daemon`, `scheduler`, `worker` or `storage`), an engine's `replica`, a daemon's or Storage Server's `host`, a scheduler's `scheduler`, a worker's `group` and `rank`. Its fields are `start` and `end`, in nanoseconds since the Unix epoch on the host clock, the `request` (the trace id) or the `batch` (`<epoch>.<batch id>`), the host stage's name (`stage`), and the `bytes` a stage moved. A span that names both a request and a batch is the scheduler's membership record of the request in the batch, spanning the batch's formation, which joins a request to its batches; a batch's worker spans join it to its steps.
+A span's labels are where it ran: `process` (`daemon`, `handler`, `scheduler`, `worker` or `storage`), an engine's `replica`, a daemon's or Storage Server's `host`, a scheduler's `scheduler`, a worker's `group` and `rank`. Its fields are `start` and `end`, in nanoseconds since the Unix epoch on the host clock, the `request` (the trace id), the `batch` (`<epoch>.<batch id>`), the `question` or the `submission` (a buffer pool's question, or a request a scheduler submitted to it, by its number on the scheduler's queue pair: `<session>.<number>` on the Storage Server, and the plain number on the scheduler's `answer`, which joins it to the question by the number), the host stage's name (`stage`), and the `bytes` a stage moved. A span that names both a request and a batch is the scheduler's membership record of the request in the batch, spanning the batch's formation, which joins a request to its batches; a batch's worker spans join it to its steps.
 
 ```bash
 curl --unix-socket "$admin" -G http://admin/admin/query --data-urlencode "q=
@@ -178,7 +196,7 @@ curl --unix-socket "$admin" -G http://admin/admin/query --data-urlencode "q=
   FROM events WHERE kind = 'request' ORDER BY time DESC LIMIT 5"
 ```
 
-**Cost.** On GB200, a host record (`the_cost_of_one_record` in `service::span`, a release build) took 36.0 ns on the Grace CPU, of which 30.6 ns is the read of `CLOCK_REALTIME`: a request that decodes 512 tokens writes about 3,000 records in the daemon (three stages per engine event), about 110 µs of the daemon's CPU over its life.
+**Cost.** On GB200, a host record (`the_cost_of_one_record` in `service::span`, a release build) took 33.3 ns on the Grace CPU, of which 30.1 ns is the read of `CLOCK_REALTIME`. A text chat request writes 16 records before its first step (two a stage, `receive` through `admit`; a request with media two more per medium read and per image placed), then per step a membership record in the scheduler and, per formatted run of its events, six more: `detokenize` and `assemble` in the engine's handler thread, `send` in the daemon. A streamed request that decodes 512 tokens one event a step writes about 3,600 records, about 120 µs of CPU over its life (35 µs of it in the daemon), against the milliseconds of each of its 512 decode steps. No request is sampled out for its cost; what bounds a read at high rates is the rings' retention: a thread's 65,536 records hold its last 32,768 stages, so a daemon or handler thread that streams tens of thousands of tokens a second keeps seconds of spans, not the whole `span_window`.
 
 `evoserve-profile timeline` reads the spans through the admin socket and writes them as one trace in the Trace Event Format, which the Perfetto UI opens:
 

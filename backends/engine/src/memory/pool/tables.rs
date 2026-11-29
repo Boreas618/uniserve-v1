@@ -1,284 +1,433 @@
-//! The rank's pooled page tables: the device copy of the attention groups' entries of the rank's
-//! device block table, which a forward gathers its rows from.
+//! The rank's device tables: the copy of its host tables ([`crate::memory::tables`]) the kernels
+//! address the arena through.
 //!
-//! The buffer pool's completions feed the rank's device block table (`memory::tables`), and its
-//! changes are written here, each once, before the batch that reads them. For every
-//! **attention** group the cache keeps one pooled table `[slots + 1, width]` of `u32`:
+//! Every table entry is a page's index in the device arena at its alignment, its byte offset
+//! divided by it, [`NO_PAGE`] where a position holds no page. A change states the block the buffer
+//! pool placed, one range; each page a kernel reads lies at its offset in it
+//! ([`super::layout::Class::offsets`]), so an entry is the block's offset plus the page's, divided
+//! by the page's alignment:
 //!
-//! - row `slot - 1` is request slot `slot`'s (slots count from one);
-//! - entry `p` of a row is the unit of the block at position `p` of the slot's table of the
-//!   group's class, which is the row's logical page `p`, so a forward addresses a token at
-//!   cache position `q` through entry `q / block_size`; a position that holds no entry names
-//!   unit 0, the padding unit;
-//! - the last row, row `slots`, names only the padding unit: a bucket's padding rows gather it.
+//! | Table | Shape | Entry |
+//! | --- | --- | --- |
+//! | An appended class's page table | `[layers, slots + 1, width]` U32 | Layer `l`'s page of block `p` of request slot `s` at `[l, s − 1, p]` |
+//! | Its writable bits | `[slots + 1, width]` U32 | `1` where a batch may write block `p` of slot `s`, shared by its layers' pages |
+//! | The state table | `[slots + 1, columns, fields]` U32 | Slot `s`'s page of layer field `f` at column `k`: `k = 0` its live state, `k ≥ 1` its checkpoint after position `k · page`; a column's fields lie side by side |
+//! | The state alignments | `[fields]` U32 | The alignment layer field `f`'s entries count in |
 //!
-//! The pooled tables are on the host always and mirrored on the device of a cache that holds
-//! one. A secondary appended group whose layers each span `span > 1` columns expands logical page
-//! `p` across `span` consecutive entries `p · span + run` mapping to `run · units + unit` (or `0`
-//! on release). The state group's writable checkpoint positions (`< width`) are mirrored in a
-//! dedicated `[slots + 1, width]` table initialized to [`nn::NO_SLOT`].
+//! Row `slot − 1` is request slot `slot`'s (slots count from one); the last row, `slots`, names no
+//! page: a bucket's padding rows gather it. The tables are kept on the host always and mirrored on
+//! the device of an arena that holds one; a change writes the entries it touches, once, on the
+//! stream of the batch that reads them next.
 //!
-//! Every entry of an attention group's table carries a **writable bit** beside its unit, in a
-//! plane of the same layout, `[slots + 1, width]` of `u32`: `1` where a batch may write the
-//! entry's block (a private block its owner was given by `Allocated`, `Cloned` or `Imported`,
-//! not yet committed or replicated, as the change states it), `0` everywhere else, the padding
-//! row and every position without an entry included. A kernel that computes write positions on
-//! the device from a table (`prepare_inputs`) reads the bit of the entry it would write and
-//! writes nothing where it is clear: the unit plane alone is what a reader addresses, so a shared
-//! block stays readable and is never a write target, whatever the device computed.
+//! The words a write touches are staged in page-locked host memory and copied in stream order
+//! ([`Staging`]): the write returns at once, whatever the batch the stream still runs, so a step
+//! whose placement changed many rows (a block crossing, where every request gains a checkpoint
+//! column) launches behind the batch before it rather than after it ends. Each run of consecutive
+//! touched words is one copy; a column of the state table is one run.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use platform::{CopyBatch, DeviceId, SourceOrder, Stream, memset_d32};
+use platform::{Behind, CopyBatch, DeviceId, Lease, PinnedBuffer, Stream};
+use storage::runtime::Page;
 use tensor::{DType, Tensor};
 
 use super::layout::CacheLayout;
 use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
-use crate::memory::lend;
 use crate::memory::tables::Change;
 
-/// The pooled tables of the attention groups and, for a hybrid cache, the writable recurrent-state
-/// checkpoint table.
-pub(crate) struct PageTables {
-    layout: Arc<CacheLayout>,
-    /// Request slots: slots `1..=slots` own rows.
-    slots: u32,
-    /// Pages per row: the pages a request of the model's length holds.
-    width: u32,
-    /// Units of the pool, the padding unit included: the bound of every unit a table names.
-    units: u32,
-    /// Each attention group's pooled table on the host, `[slots + 1, width]` row-major, by the
-    /// group's index among the attention groups.
-    rows: Vec<Vec<u32>>,
-    /// Each attention group's writable bits on the host, in the layout of `rows`: `1` where a
-    /// batch may write the entry (module documentation).
-    writable: Vec<Vec<u32>>,
-    /// The state group's writable checkpoint table on the host, `[slots + 1, width]` row-major,
-    /// initialized to [`nn::NO_SLOT`], when `layout` keeps a state group. Read by device
-    /// `prepare_inputs` to compute `checkpoint_blocks` without host per-step lookups.
-    state_rows: Option<Vec<u32>>,
-    /// The pooled tables on the device in one storage, each `[slots + 1, width]`: the attention
-    /// groups' tables, then the optional state table, then the attention groups' writable bits;
-    /// `None` for tables that hold no device.
-    device: Option<Arc<Storage>>,
+/// A table entry that names no page (`evoserve` kernels read `u32::MAX` as none).
+pub(crate) const NO_PAGE: u32 = u32::MAX;
+
+/// The page-locked bytes a rank's tables stage their writes in: a block crossing of 128 request
+/// slots touches about 128 runs of a few hundred bytes, far within it; a write larger than the ring
+/// is staged in parts, each waiting for room.
+pub(crate) const STAGING_BYTES: usize = 4 << 20;
+
+/// Page-locked host memory the device tables' writes are staged in and the device reads in stream
+/// order, a ring of regions. A write holds the region it stages its words in from the moment it
+/// fills it; the region returns only once the stream is observed past the point recorded after
+/// the region's copies, and a region is filled only where no write holds a byte. A write that
+/// finds no room waits for the oldest write's point. The copies hold the ring's and the tables'
+/// leases until the same point.
+struct Staging {
+    memory: Arc<PinnedBuffer>,
+    /// Where the next region begins.
+    head: usize,
+    /// The regions held, oldest first: their bytes `[start, end)` and their copies behind the
+    /// point recorded after them.
+    held: VecDeque<(usize, usize, Behind)>,
 }
 
-impl PageTables {
-    /// The device bytes of the pooled tables of `layout` for `slots` request slots and rows of
-    /// `width` pages.
-    pub(crate) fn device_bytes(layout: &CacheLayout, slots: u32, width: u32) -> u64 {
-        // Per attention group its table and its writable bits, and the state group's table.
-        let count =
-            2 * layout.attention_groups() as u64 + u64::from(layout.state_group().is_some());
-        count * (u64::from(slots) + 1) * u64::from(width) * 4
-    }
-
-    /// Tables for `slots` request slots and rows of `width` pages over a pool of `units` units,
-    /// with no device: the pooled tables are on the host alone.
-    pub(crate) fn meta(
-        layout: Arc<CacheLayout>,
-        slots: u32,
-        width: u32,
-        units: u32,
-    ) -> Result<Self> {
-        if slots == 0 || width == 0 || units == 0 {
-            return Err(Error::Invalid(
-                "page tables need request slots, pages per row and units".into(),
-            ));
-        }
-
-        let entries = (slots as usize + 1) * width as usize;
-        let rows = vec![vec![0; entries]; layout.attention_groups()];
-        let writable = rows.clone();
-        let state_rows = layout
-            .state_group()
-            .map(|_| vec![nn::NO_SLOT; entries]);
-
+impl Staging {
+    /// A ring of `bytes` page-locked bytes, allocated through `device`'s primary context.
+    fn new(device: DeviceId, bytes: usize) -> Result<Self> {
         Ok(Self {
-            layout,
-            slots,
-            width,
-            units,
-            rows,
-            writable,
-            state_rows,
-            device: None,
+            memory: Arc::new(PinnedBuffer::new(device, bytes)?),
+            head: 0,
+            held: VecDeque::new(),
         })
     }
 
-    /// Tables as [`Self::meta`] makes them, mirrored on `device`: the pooled tables are
-    /// allocated there and initialized on `stream` (zeros for attention tables and their
-    /// writable bits, [`nn::NO_SLOT`] for the optional state checkpoint table), which is
-    /// synchronized before returning.
+    /// The ring's bytes.
+    fn capacity(&self) -> usize {
+        self.memory.len()
+    }
+
+    /// The start of a region of `bytes` (at most the ring's) that no write holds: returns every
+    /// region whose point the device passed, then waits for the oldest one until the region at
+    /// the head, or at the ring's start once the head leaves too few bytes, is free.
+    fn region(&mut self, bytes: usize) -> Result<usize> {
+        loop {
+            while let Some((_, _, copies)) = self.held.front_mut() {
+                if !copies.poll()? {
+                    break;
+                }
+                self.held.pop_front();
+            }
+            let start = if self.head + bytes <= self.capacity() {
+                self.head
+            } else {
+                0
+            };
+            let end = start + bytes;
+            if self
+                .held
+                .iter()
+                .all(|&(leased, until, _)| until <= start || leased >= end)
+            {
+                self.head = end;
+                return Ok(start);
+            }
+            match self.held.pop_front() {
+                Some((_, _, copies)) => copies.wait()?,
+                None => {
+                    return Err(Error::Invalid(format!(
+                        "a table write of {bytes} bytes in a staging ring of {}",
+                        self.capacity()
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Copies `runs`, each `(byte offset in the tables' storage, words)`, through one region of
+    /// the ring into `tables`, the lease of the tables' storage, on `stream` in stream order, and
+    /// holds the region until the stream passes them. The runs' bytes fit the ring.
+    fn copy(&mut self, tables: &Lease, runs: &[(u64, &[u32])], stream: &Stream) -> Result<()> {
+        let bytes: usize = runs.iter().map(|(_, words)| words.len() * 4).sum();
+        let start = self.region(bytes)?;
+        let ring = self.memory.lease();
+
+        let mut batch = CopyBatch::new();
+        let mut at = start;
+        for &(offset, words) in runs {
+            let length = words.len() * 4;
+            // SAFETY: `[at, at + length)` lies inside the region `region` returned, which no
+            // lease holds: no copy the device has not passed reads it.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    words.as_ptr().cast::<u8>(),
+                    self.memory.as_ptr().add(at),
+                    length,
+                );
+            }
+            batch.push(
+                tables.slice(offset, length as u64)?,
+                ring.slice(at as u64, length as u64)?,
+            )?;
+            at += length;
+        }
+        // The sources lie in the held region, which is not filled again before the point
+        // recorded next is observed passed.
+        let copies = batch.submit(stream)?.behind()?;
+        self.held.push_back((start, start + bytes, copies));
+        Ok(())
+    }
+}
+
+/// One appended class's tables on the host.
+struct Appended {
+    /// The class's number.
+    class: u8,
+    layers: usize,
+    /// The alignment its pages lie at, which an entry counts in.
+    align: u64,
+    /// The bytes of a block, and where each layer's page lies in it.
+    block: u64,
+    offsets: Vec<u64>,
+    /// `[layers, slots + 1, width]` row-major.
+    pages: Vec<u32>,
+    /// `[slots + 1, width]` row-major.
+    writable: Vec<u32>,
+}
+
+/// The pages of one overwritten class's block, in the order of its layer fields.
+struct Block {
+    bytes: u64,
+    aligns: Vec<u64>,
+    offsets: Vec<u64>,
+}
+
+/// The device tables: see the module documentation.
+pub(crate) struct PageTables {
+    slots: usize,
+    width: usize,
+    /// The state table's columns: the live page and a checkpoint after every block a row holds.
+    columns: usize,
+    appended: Vec<Appended>,
+    /// The overwritten classes: each class's number, its first field, and its block: its bytes,
+    /// each page's alignment and where each page lies in it.
+    overwritten: Vec<(u8, usize, Block)>,
+    /// `[slots + 1, columns, fields]` row-major; empty for a model of no overwritten context.
+    state: Vec<u32>,
+    /// `[fields]`: every layer field's alignment.
+    aligns: Vec<u32>,
+    /// Every table on the device in one storage, in the order: each appended class's pages and
+    /// writable bits, the state table, the alignments; `None` for tables that hold no device.
+    device: Option<Arc<Storage>>,
+    /// Where the writes to the device tables are staged; `None` for tables that hold no device.
+    staging: Option<Staging>,
+}
+
+impl PageTables {
+    /// The device bytes of the tables of `layout` for `slots` request slots and rows of `width`
+    /// blocks.
+    pub(crate) fn bytes(layout: &CacheLayout, slots: u32, width: u32) -> u64 {
+        let rows = u64::from(slots) + 1;
+        let width = u64::from(width);
+        let appended: u64 = layout
+            .appended()
+            .map(|(_, appended)| (u64::from(appended.layers) + 1) * rows * width)
+            .sum();
+        let fields = layout.fields.len() as u64;
+
+        4 * (appended + rows * fields * (width + 1) + fields)
+    }
+
+    /// The tables of `layout` for `slots` request slots and rows of `width` blocks, on the host
+    /// alone: no entry names a page.
+    pub(crate) fn meta(layout: &CacheLayout, slots: u32, width: u32) -> Result<Self> {
+        if slots == 0 || width == 0 {
+            return Err(Error::Invalid(
+                "device tables need request slots and blocks per row".into(),
+            ));
+        }
+        let (slots, width) = (slots as usize, width as usize);
+        let rows = slots + 1;
+
+        let appended = layout
+            .appended()
+            .map(|(class, appended)| Appended {
+                class,
+                layers: appended.layers as usize,
+                align: appended.align,
+                block: appended.block_bytes(),
+                offsets: (0..appended.layers)
+                    .map(|layer| appended.layer_offset(layer))
+                    .collect(),
+                pages: vec![NO_PAGE; appended.layers as usize * rows * width],
+                writable: vec![0; rows * width],
+            })
+            .collect();
+        let overwritten = layout
+            .overwritten()
+            .map(|(class, overwritten)| {
+                let block = Block {
+                    bytes: overwritten.bytes,
+                    aligns: overwritten.pages().map(|page| page.align).collect(),
+                    offsets: overwritten.offsets.clone(),
+                };
+                (class, overwritten.first, block)
+            })
+            .collect();
+        let fields = layout.fields.len();
+        let aligns = layout
+            .fields
+            .iter()
+            .map(|page| u32::try_from(page.align).unwrap_or(u32::MAX))
+            .collect();
+
+        Ok(Self {
+            slots,
+            width,
+            columns: width + 1,
+            appended,
+            overwritten,
+            state: vec![NO_PAGE; rows * fields * (width + 1)],
+            aligns,
+            device: None,
+            staging: None,
+        })
+    }
+
+    /// The tables as [`Self::meta`] makes them, mirrored on `device`: allocated there and
+    /// initialized on `stream`, which is synchronized before returning, their writes staged in
+    /// `staging` page-locked bytes ([`STAGING_BYTES`] when serving).
     pub(crate) fn open(
-        layout: Arc<CacheLayout>,
-        slots: u32,
-        width: u32,
-        units: u32,
-        device: DeviceId,
-        stream: &Stream,
+        layout: &CacheLayout,
+        (slots, width): (u32, u32),
+        (device, stream): (DeviceId, &Stream),
+        staging: usize,
     ) -> Result<Self> {
-        let mut tables = Self::meta(layout, slots, width, units)?;
+        let mut tables = Self::meta(layout, slots, width)?;
+        let storage = Storage::linear(device, Self::bytes(layout, slots, width) as usize)?;
 
-        let bytes = Self::device_bytes(&tables.layout, slots, width) as usize;
-        let storage = Storage::linear(device, bytes)?;
-        let entries = (slots as usize + 1) * width as usize;
-        let attn_words = tables.rows.len() * entries;
-
-        // Each fill spans its slice of the newly allocated `storage` (`device_bytes`: the
-        // attention tables, the state table, the attention tables' writable bits); `stream` is
-        // synchronized before returning.
-        if attn_words > 0 {
-            // SAFETY: the attention tables, the storage's first `attn_words` words.
-            unsafe { memset_d32(storage.address(), 0, attn_words, stream) }?;
+        // Every word but the writable bits and the alignments names no page: the whole storage
+        // is filled with `NO_PAGE`, then the writable bits cleared and the alignments written.
+        let words = Self::bytes(layout, slots, width) as usize / 4;
+        let whole = storage.lease().slice(0, words as u64 * 4)?;
+        let mut issued = platform::fill_u32(&whole, NO_PAGE, stream)?;
+        for index in 0..tables.appended.len() {
+            let offset = tables.writable_offset(index);
+            let bits = bytemuck::cast_slice::<u32, u8>(&tables.appended[index].writable);
+            let to = whole.slice(offset as u64, bits.len() as u64)?;
+            issued.join(platform::copy_from_host(&to, bits, stream)?)?;
         }
-        if tables.state_rows.is_some() {
-            let offset = (attn_words * 4) as u64;
-            // SAFETY: the state table, the `entries` words after the attention tables.
-            unsafe { memset_d32(storage.address() + offset, nn::NO_SLOT, entries, stream) }?;
+        if !tables.aligns.is_empty() {
+            let aligns = bytemuck::cast_slice::<u32, u8>(&tables.aligns);
+            let to = whole.slice(tables.aligns_offset() as u64, aligns.len() as u64)?;
+            issued.join(platform::copy_from_host(&to, aligns, stream)?)?;
         }
-        if attn_words > 0 {
-            let offset = tables.writable_offset(0) as u64;
-            // SAFETY: the writable bits, the storage's last `attn_words` words.
-            unsafe { memset_d32(storage.address() + offset, 0, attn_words, stream) }?;
-        }
-        stream.synchronize()?;
+        issued.wait()?;
 
         tables.device = Some(storage);
+        // Allocated before the tables serve: a page-locked allocation while collectives run on
+        // the device can deadlock with them (`runner::step::readback`).
+        tables.staging = Some(Staging::new(device, staging)?);
         Ok(tables)
     }
 
-    /// The pooled table's row that request slot `slot` owns.
+    /// The byte offset of appended class `index`'s page table in the device storage.
+    fn pages_offset(&self, index: usize) -> usize {
+        pages_offset(&self.appended, self.slots, self.width, index)
+    }
+
+    /// The byte offset of appended class `index`'s writable bits in the device storage.
+    fn writable_offset(&self, index: usize) -> usize {
+        let rows = self.slots + 1;
+        self.pages_offset(index) + self.appended[index].layers * rows * self.width * 4
+    }
+
+    /// The byte offset of the state table in the device storage.
+    fn state_offset(&self) -> usize {
+        self.pages_offset(self.appended.len())
+    }
+
+    /// The byte offset of the alignments in the device storage.
+    fn aligns_offset(&self) -> usize {
+        self.state_offset() + self.state.len() * 4
+    }
+
+    /// The tensor of `shape` U32 at `offset` of the device storage, or a meta tensor.
+    fn tensor(&self, offset: usize, shape: &[usize]) -> Result<Tensor> {
+        match &self.device {
+            // SAFETY: the tables own the storage for as long as they live, and its holder keeps
+            // them for as long as a tensor over them is in use; only `apply` writes it, in stream
+            // order.
+            Some(storage) => unsafe { storage.external(offset, shape, DType::U32) },
+            None => Ok(ops::meta_at(0, shape, DType::U32)?),
+        }
+    }
+
+    /// The index of appended class `class` among the appended classes.
+    fn appended_index(&self, class: u8) -> Result<usize> {
+        self.appended
+            .iter()
+            .position(|appended| appended.class == class)
+            .ok_or_else(|| Error::Invalid(format!("class {class} is no appended class")))
+    }
+
+    /// Appended class `class`'s page table, `[layers, slots + 1, width]` U32.
+    pub(crate) fn pages(&self, class: u8) -> Result<Tensor> {
+        let index = self.appended_index(class)?;
+        let shape = [self.appended[index].layers, self.slots + 1, self.width];
+        self.tensor(self.pages_offset(index), &shape)
+    }
+
+    /// Appended class `class`'s writable bits, `[slots + 1, width]` U32.
+    pub(crate) fn writable(&self, class: u8) -> Result<Tensor> {
+        let index = self.appended_index(class)?;
+        self.tensor(self.writable_offset(index), &[self.slots + 1, self.width])
+    }
+
+    /// The state table, `[slots + 1, columns, fields]` U32, and the alignments, `[fields]` U32;
+    /// `None` for a model of no overwritten context.
+    pub(crate) fn state(&self) -> Result<Option<(Tensor, Tensor)>> {
+        if self.aligns.is_empty() {
+            return Ok(None);
+        }
+        let fields = self.aligns.len();
+        let table = self.tensor(self.state_offset(), &[self.slots + 1, self.columns, fields])?;
+        let aligns = self.tensor(self.aligns_offset(), &[fields])?;
+        Ok(Some((table, aligns)))
+    }
+
+    /// Appended class `class`'s page table on the host, `[layers, slots + 1, width]` row-major.
+    #[cfg(test)]
+    pub(crate) fn host_pages(&self, class: u8) -> &[u32] {
+        &self.appended[self.appended_index(class).unwrap()].pages
+    }
+
+    /// The state table on the host, `[slots + 1, columns, fields]` row-major.
+    #[cfg(test)]
+    pub(crate) fn host_state(&self) -> &[u32] {
+        &self.state
+    }
+
+    /// The page index slot `slot`'s live state of layer field `field` lies at (column 0 of the
+    /// state table), in units of the field's alignment; `None` while the slot holds no live page
+    /// of it.
     ///
     /// # Errors
     ///
-    /// For a slot outside `1..=slots`.
-    pub(crate) fn row(&self, slot: u32) -> Result<u32> {
+    /// A slot outside the tables' slots or a field outside the state table's.
+    pub(crate) fn live(&self, slot: u32, field: usize) -> Result<Option<u32>> {
+        let row = self.row(slot)?;
+        let fields = self.aligns.len();
+        if field >= fields {
+            return Err(Error::Invalid(format!(
+                "layer field {field} of a state table of {fields}"
+            )));
+        }
+        let entry = self.state[row * self.columns * fields + field];
+        Ok((entry != NO_PAGE).then_some(entry))
+    }
+
+    /// The row request slot `slot` owns.
+    fn row(&self, slot: u32) -> Result<usize> {
+        let slot = slot as usize;
         if slot == 0 || slot > self.slots {
             return Err(Error::Invalid(format!(
-                "request slot {slot} is outside the page tables' slots 1..={}",
+                "request slot {slot} is outside the tables' slots 1..={}",
                 self.slots
             )));
         }
         Ok(slot - 1)
     }
 
-    /// The pooled table of attention group `group` as a `[slots + 1, width]` U32 tensor: on the
-    /// device, or a meta tensor for tables that hold none.
-    pub(crate) fn table(&self, group: usize) -> Result<Tensor> {
-        if group >= self.rows.len() {
-            return Err(Error::Invalid(format!(
-                "the cache has no attention group {group}"
-            )));
-        }
-        let shape = [self.slots as usize + 1, self.width as usize];
-
-        match &self.device {
-            Some(storage) => {
-                let offset = group * shape[0] * shape[1] * 4;
-
-                // SAFETY: the tables own the storage for as long as they live, and its holder
-                // keeps the tables for as long as a tensor over them is in use; only the
-                // row writes this value issues write it, in stream order.
-                unsafe { storage.external(offset, shape.as_slice(), DType::U32) }
-            }
-            // SAFETY: a meta tensor has no data and its address is never read.
-            None => unsafe { lend(0, shape.as_slice(), DType::U32, None) },
-        }
-    }
-
-    /// The pooled table of attention group `group` on the host, `[slots + 1, width]` row-major:
-    /// what the device table holds once the changes applied so far completed.
-    #[cfg(test)]
-    pub(crate) fn host_table(&self, group: usize) -> Result<&[u32]> {
-        self.rows
-            .get(group)
-            .map(Vec::as_slice)
-            .ok_or_else(|| Error::Invalid(format!("the cache has no attention group {group}")))
-    }
-
-    /// The writable bits of attention group `group`'s table as a `[slots + 1, width]` U32 tensor
-    /// (module documentation): on the device, or a meta tensor for tables that hold none.
-    pub(crate) fn writable_table(&self, group: usize) -> Result<Tensor> {
-        if group >= self.writable.len() {
-            return Err(Error::Invalid(format!(
-                "the cache has no attention group {group}"
-            )));
-        }
-        let shape = [self.slots as usize + 1, self.width as usize];
-
-        match &self.device {
-            // SAFETY: as for `table`: the tables own the storage, and only the row writes of
-            // `apply` write it, in stream order.
-            Some(storage) => unsafe {
-                storage.external(self.writable_offset(group), shape.as_slice(), DType::U32)
-            },
-            // SAFETY: a meta tensor has no data and its address is never read.
-            None => unsafe { lend(0, shape.as_slice(), DType::U32, None) },
-        }
-    }
-
-    /// The writable bits of attention group `group`'s table on the host, `[slots + 1, width]`
-    /// row-major: what the device's bits are once the changes applied so far completed.
-    #[cfg(test)]
-    pub(crate) fn host_writable(&self, group: usize) -> &[u32] {
-        &self.writable[group]
-    }
-
-    /// The byte offset of attention group `group`'s writable bits in the device storage, past
-    /// every attention table and the state table.
-    fn writable_offset(&self, group: usize) -> usize {
-        let table_bytes = (self.slots as usize + 1) * self.width as usize * 4;
-        let before = self.rows.len() + usize::from(self.state_rows.is_some()) + group;
-        before * table_bytes
-    }
-
-    /// The state group's writable checkpoint table as a `[slots + 1, width]` U32 tensor
-    /// (`nn::NO_SLOT` where unmapped or read-only), or `None` for a layout with no state group.
-    pub(crate) fn state_table(&self) -> Result<Option<Tensor>> {
-        if self.state_rows.is_none() {
-            return Ok(None);
-        }
-        let shape = [self.slots as usize + 1, self.width as usize];
-        let tensor = match &self.device {
-            Some(storage) => {
-                let offset = self.rows.len() * shape[0] * shape[1] * 4;
-                // SAFETY: the tables own `storage` for their lifetime and write it only in stream
-                // order through `apply`.
-                unsafe { storage.external(offset, shape.as_slice(), DType::U32) }?
-            }
-            // SAFETY: a meta tensor has no backing storage and is never dereferenced.
-            None => unsafe { lend(0, shape.as_slice(), DType::U32, None) }?,
-        };
-        Ok(Some(tensor))
-    }
-
-    /// Writes `changes`, the device block table's changes since the last batch, into the
-    /// pooled tables: each change of an attention group's class sets the entry at its position
-    /// of its slot's row to its run's unit (or `0`) and the entry's writable bit to whether a
-    /// batch may write it, and each change of the state group's class
-    /// at a checkpoint position (`position < width`) sets its writable checkpoint block (or
-    /// [`nn::NO_SLOT`] when released or read-only). Every change is checked first, and nothing
-    /// changes when one is refused.
+    /// Writes `changes` into the tables: each change of an appended class sets the entry of its
+    /// block in every layer's table to its page's index (or [`NO_PAGE`]) and the block's writable
+    /// bit, each change of an overwritten class sets the column of its position of every field
+    /// of the class. Every change is checked first, and nothing changes when one is refused.
     ///
     /// # Errors
     ///
-    /// A change of a slot outside the tables' slots, of a position past a row's pages, or of a
-    /// run outside the pool; tables on a device written without a stream, or the reverse.
+    /// A change of a slot outside the tables' slots, of a position past a row, of pages other than
+    /// one block of its class, or of a page that does not lie at its class's alignment; tables on
+    /// a device written without a stream, or the reverse.
     pub(crate) fn apply(&mut self, changes: &[Change], stream: Option<&Stream>) -> Result<()> {
         if self.device.is_some() != stream.is_some() {
             return Err(Error::Invalid(
-                "page tables are written on a stream exactly when they are on a device".into(),
+                "device tables are written on a stream exactly when they are on a device".into(),
             ));
         }
 
-        // Each attention change as `(attention group, row, entry, unit, writable bit)` and each
-        // state checkpoint change as `(row, entry, block_or_no_slot)`.
-        let mut entries = Vec::new();
-        let mut state_entries = Vec::new();
-        let state_group = self.layout.state_group();
+        // Every write as `(table, word, value)`: table `i < appended` its page table, `appended +
+        // i` its writable bits, `2 · appended` the state table.
+        let count = self.appended.len();
+        let mut writes = Vec::new();
         for change in changes {
             let refusal = |reason: String| {
                 Error::Invalid(format!(
@@ -287,320 +436,523 @@ impl PageTables {
                     change.position, change.class, change.slot
                 ))
             };
-
-            if Some(usize::from(change.class)) == state_group {
-                // Positions `>= self.width` are the live block (`LIVE`) and verification token
-                // blocks (`LIVE + 1 + ahead`), not checkpoint positions.
-                if change.position >= self.width {
-                    continue;
-                }
-                let row = self
-                    .row(change.slot)
-                    .map_err(|error| refusal(error.to_string()))?;
-                let block = match change.run {
-                    Some((_, first, count)) if change.writable => {
-                        if first == 0
-                            || u64::from(first) + u64::from(count) > u64::from(self.units)
-                        {
-                            return Err(refusal(format!(
-                                "its state block of {count} units from unit {first} lies outside \
-                                 the pool's units 1..{}",
-                                self.units
-                            )));
-                        }
-                        first
-                    }
-                    _ => nn::NO_SLOT,
-                };
-                state_entries.push((row as usize, change.position as usize, block));
-                continue;
-            }
-
-            let Some(group) = self.attention_index(change.class) else {
-                continue;
-            };
-            let group_layout = self
-                .layout
-                .group(group)
-                .expect("attention group index within layout");
-            let span = self.layout.group_span(group_layout);
-
             let row = self
                 .row(change.slot)
                 .map_err(|error| refusal(error.to_string()))?;
-            let base = change.position.saturating_mul(span);
-            if base >= self.width {
-                return Err(refusal(format!("a row holds {} pages", self.width)));
-            }
-            let unit = match change.run {
-                None => 0,
-                Some((_, unit, 1)) if unit != 0 && unit < self.units => unit,
-                Some((_, first, count)) => {
-                    return Err(refusal(format!(
-                        "its run of {count} units from unit {first} is not one unit of the \
-                         pool's units 1..{}",
-                        self.units
-                    )));
+            let position = change.position as usize;
+
+            if let Ok(index) = self.appended_index(change.class) {
+                let appended = &self.appended[index];
+                if position >= self.width {
+                    return Err(refusal(format!("a row holds {} blocks", self.width)));
                 }
+                let entries = indices(
+                    change.pages.as_deref(),
+                    (appended.block, &appended.offsets),
+                    |_| appended.align,
+                )
+                .map_err(refusal)?;
+                let rows = self.slots + 1;
+                for (layer, entry) in entries.into_iter().enumerate() {
+                    let word = (layer * rows + row) * self.width + position;
+                    writes.push((index, word, entry));
+                }
+                let writable = u32::from(change.pages.is_some() && change.writable);
+                writes.push((count + index, row * self.width + position, writable));
+                continue;
+            }
+
+            let Some((_, first, block)) = self
+                .overwritten
+                .iter()
+                .find(|(class, ..)| *class == change.class)
+            else {
+                return Err(refusal("the arena holds no such class".to_owned()));
             };
-            // A position without a unit is no write target, whatever the change states.
-            let writable = u32::from(unit != 0 && change.writable);
-            for run in 0..span {
-                let entry = base + run;
-                if entry < self.width {
-                    let mapped = if unit == 0 {
-                        0
-                    } else {
-                        run * self.units + unit
-                    };
-                    entries.push((group, row as usize, entry as usize, mapped, writable));
+            if position >= self.columns {
+                return Err(refusal(format!(
+                    "a state row holds {} columns",
+                    self.columns
+                )));
+            }
+            let entries = indices(
+                change.pages.as_deref(),
+                (block.bytes, &block.offsets),
+                |field| block.aligns[field],
+            )
+            .map_err(refusal)?;
+            let fields = self.aligns.len();
+            for (field, entry) in entries.into_iter().enumerate() {
+                let word = (row * self.columns + position) * fields + first + field;
+                writes.push((2 * count, word, entry));
+            }
+        }
+
+        // The words each write touches, by table, written on the host.
+        let mut touched: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); 2 * count + 1];
+        for (table, word, value) in writes {
+            let host = match table {
+                index if index < count => &mut self.appended[index].pages,
+                index if index < 2 * count => &mut self.appended[index - count].writable,
+                _ => &mut self.state,
+            };
+            host[word] = value;
+            touched[table].insert(word);
+        }
+
+        if let (Some(storage), Some(staging), Some(stream)) =
+            (&self.device, self.staging.as_mut(), stream)
+        {
+            let tables = storage.lease();
+            // Each run of consecutive touched words of a table is one copy, its device address
+            // and its host words, in parts that each fit the staging ring.
+            let mut runs: Vec<(u64, &[u32])> = Vec::new();
+            let limit = staging.capacity() / 4;
+            for (table, words) in touched.iter().enumerate() {
+                let (offset, host) = match table {
+                    index if index < count => (
+                        pages_offset(&self.appended, self.slots, self.width, index),
+                        &self.appended[index].pages,
+                    ),
+                    index if index < 2 * count => (
+                        pages_offset(&self.appended, self.slots, self.width, index - count)
+                            + self.appended[index - count].layers
+                                * (self.slots + 1)
+                                * self.width
+                                * 4,
+                        &self.appended[index - count].writable,
+                    ),
+                    _ => (
+                        pages_offset(&self.appended, self.slots, self.width, count),
+                        &self.state,
+                    ),
+                };
+                for (first, end) in consecutive(words) {
+                    let mut at = first;
+                    while at < end {
+                        let part = (end - at).min(limit);
+                        runs.push(((offset + at * 4) as u64, &host[at..at + part]));
+                        at += part;
+                    }
                 }
             }
-        }
 
-        let width = self.width as usize;
-        let mut changed = BTreeSet::new();
-        for &(group, row, entry, unit, writable) in &entries {
-            self.rows[group][row * width + entry] = unit;
-            self.writable[group][row * width + entry] = writable;
-            changed.insert((group, row));
-        }
-        let mut changed_state = BTreeSet::new();
-        if let Some(state_rows) = self.state_rows.as_mut() {
-            for &(row, entry, block) in &state_entries {
-                state_rows[row * width + entry] = block;
-                changed_state.insert(row);
-            }
-        }
-
-        if let (Some(storage), Some(stream)) = (&self.device, stream) {
-            let table_bytes = (self.slots as usize + 1) * width * 4;
-            let mut batch = CopyBatch::new(SourceOrder::DuringCall);
-            for &(group, row) in &changed {
-                batch.push(
-                    storage.address() + (group * table_bytes + row * width * 4) as u64,
-                    self.rows[group][row * width..].as_ptr() as u64,
-                    width * 4,
-                );
-                batch.push(
-                    storage.address() + (self.writable_offset(group) + row * width * 4) as u64,
-                    self.writable[group][row * width..].as_ptr() as u64,
-                    width * 4,
-                );
-            }
-            if let Some(state_rows) = self.state_rows.as_ref() {
-                let state_offset = self.rows.len() * table_bytes;
-                for &row in &changed_state {
-                    batch.push(
-                        storage.address() + (state_offset + row * width * 4) as u64,
-                        state_rows[row * width..].as_ptr() as u64,
-                        width * 4,
-                    );
+            // As many runs a copy as the ring holds at once.
+            let mut start = 0;
+            while start < runs.len() {
+                let mut end = start;
+                let mut words = 0;
+                while end < runs.len() && words + runs[end].1.len() <= limit {
+                    words += runs[end].1.len();
+                    end += 1;
                 }
+                staging.copy(&tables, &runs[start..end], stream)?;
+                start = end;
             }
-
-            // SAFETY: the destinations are distinct rows of the storage the tables own (one
-            // per slot and table), and the host rows are read during the call.
-            unsafe { batch.submit(stream) }?;
         }
         Ok(())
     }
+}
 
-    /// The index among the attention groups of the cache group whose class is `class`, when it
-    /// is an attention group: they come first in the layout.
-    fn attention_index(&self, class: u8) -> Option<usize> {
-        let group = self.layout.group(class as usize)?;
-        (group.attention() && (class as usize) < self.rows.len()).then_some(class as usize)
+/// The byte offset of appended class `index`'s page table in the device storage of tables of
+/// `appended` classes over `slots` slots and rows of `width` blocks; `appended.len()` gives the
+/// state table's.
+fn pages_offset(appended: &[Appended], slots: usize, width: usize, index: usize) -> usize {
+    let rows = slots + 1;
+    appended[..index]
+        .iter()
+        .map(|appended| (appended.layers + 1) * rows * width * 4)
+        .sum()
+}
+
+/// The runs of consecutive numbers in `words`, each `[first, end)`, in order.
+fn consecutive(words: &BTreeSet<usize>) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &word in words {
+        match runs.last_mut() {
+            Some((_, end)) if *end == word => *end += 1,
+            _ => runs.push((word, word + 1)),
+        }
     }
+    runs
+}
+
+/// The table entries of the pages of one block, `pages` as the buffer pool placed it: one range
+/// of `bytes`, page `i` at `offsets[i]` in it and at alignment `align(i)`; [`NO_PAGE`] each for
+/// no block.
+fn indices(
+    pages: Option<&[Page]>,
+    (bytes, offsets): (u64, &[u64]),
+    align: impl Fn(usize) -> u64,
+) -> std::result::Result<Vec<u32>, String> {
+    let Some(pages) = pages else {
+        return Ok(vec![NO_PAGE; offsets.len()]);
+    };
+    let [block] = pages else {
+        return Err(format!("{} pages for a block of one", pages.len()));
+    };
+    if block.bytes != bytes {
+        return Err(format!(
+            "a block of {} bytes for a class of {bytes}",
+            block.bytes
+        ));
+    }
+
+    offsets
+        .iter()
+        .enumerate()
+        .map(|(index, &offset)| {
+            let align = align(index);
+            let at = block.offset + offset;
+            let entry = at / align.max(1);
+            match u32::try_from(entry) {
+                Ok(entry) if at.is_multiple_of(align) && entry != NO_PAGE => Ok(entry),
+                _ => Err(format!(
+                    "its page at byte {at} does not lie at a multiple of its alignment {align} a \
+                     table entry counts"
+                )),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::memory::context::StateField;
-    use proto::request::PrefixCacheDtype;
-
     use super::*;
+    use crate::memory::context::{ContextLayout, StateField};
+    use crate::memory::pool::layout::Class;
 
-    /// The region of the units the changes name.
-    const UNITS: u8 = 0;
-
-    /// Tables of two request slots and rows of four pages over sixteen units: a cache of two
-    /// attention layers of 4-token pages (class 0) and a recurrent state of two layers, whose
-    /// blocks are two units of the pool (class 1).
-    fn tables() -> PageTables {
-        let state = vec![
-            vec![StateField {
-                name: "state".to_owned(),
-                dtype: DType::U8,
-                dims: vec![40],
-            }];
-            2
+    /// A model of two attention layers of one 64-wide head and one recurrent layer of a
+    /// convolution window, in blocks of 16 positions: class 0 its keys and values, a block of two
+    /// pages of 4 KiB aligned at 4 KiB, class 1 its state, a block of one page of 512 bytes.
+    fn layout() -> CacheLayout {
+        let field = |name: &str, dims: &[usize]| StateField {
+            name: name.to_owned(),
+            dtype: DType::BF16,
+            dims: dims.to_vec(),
+        };
+        let keys = vec![field("keys", &[1, 64]), field("values", &[1, 64])];
+        let contexts = [
+            ContextLayout::appended_planes("kv", (0, 0), 2, keys),
+            ContextLayout::overwritten("conv", 0, vec![vec![field("window", &[2, 128])]]),
         ];
-        let layout = CacheLayout::hybrid(4, 2, 1, 4, PrefixCacheDtype::BFloat16, &state)
-            .expect("a hybrid layout");
-        let state = layout.group(1).expect("state group");
-        assert!(state.state() && state.units_per_page == 2);
-
-        PageTables::meta(Arc::new(layout), 2, 4, 16).expect("page tables")
+        CacheLayout::new(&contexts, 16, DType::BF16).unwrap()
     }
 
-    /// The change of `position` of `class` of `slot` to the block of `units` units from unit
-    /// `first`, or to no entry for `None`.
-    fn change(slot: u32, class: u8, position: u32, block: Option<(u32, u32)>) -> Change {
-        Change {
-            slot,
-            class,
-            position,
-            run: block.map(|(first, units)| (UNITS, first, units)),
-            reset: false,
-            writable: block.is_some(),
+    fn page(offset: u64, bytes: u64) -> Page {
+        Page {
+            arena: 0,
+            offset,
+            bytes,
         }
     }
 
-    /// A slot's row is the unit of each block its table holds at that position, the padding
-    /// unit everywhere else, and the last row padding alone.
+    /// A placed block names its layers' page indices in their tables and is writable there; a
+    /// state block names its live column; a change to no entry clears both.
     #[test]
-    fn a_slots_row_is_the_units_of_its_entries() -> Result<()> {
-        let mut pooled = tables();
-        assert_eq!(pooled.table(0)?.dims(), [3, 4]);
-        assert_eq!(pooled.table(0)?.dtype(), DType::U32);
-        assert_eq!((pooled.row(1)?, pooled.row(2)?), (0, 1));
-        assert!(pooled.row(0).is_err() && pooled.row(3).is_err());
-
-        let held: Vec<Change> = (0..3)
-            .map(|position| change(2, 0, position, Some((5 + position, 1))))
-            .collect();
-        pooled.apply(&held, None)?;
-        assert_eq!(pooled.host_table(0)?, [0, 0, 0, 0, 5, 6, 7, 0, 0, 0, 0, 0]);
-
-        // Entries that left behind a window name the padding unit again, at their positions,
-        // and another slot's entries are its row's.
-        let changes = [
-            change(2, 0, 0, None),
-            change(2, 0, 1, None),
-            change(1, 0, 2, Some((3, 1))),
-            change(1, 0, 3, Some((4, 1))),
-        ];
-        pooled.apply(&changes, None)?;
-        assert_eq!(pooled.host_table(0)?, [0, 0, 3, 4, 0, 0, 7, 0, 0, 0, 0, 0]);
-        Ok(())
-    }
-
-    /// An entry's writable bit is set exactly while the change states the entry writable: a
-    /// committed entry keeps its unit and loses its bit, a released one loses both, and a spanned
-    /// group's bit covers every column of the page.
-    #[test]
-    fn an_entrys_writable_bit_follows_whether_a_batch_may_write_it() -> Result<()> {
-        let mut pooled = tables();
-        let read_only = |slot, position, first| Change {
-            writable: false,
-            ..change(slot, 0, position, Some((first, 1)))
+    fn a_change_states_each_layer_s_page_index_and_the_block_s_writable_bit() {
+        let layout = layout();
+        let mut tables = PageTables::meta(&layout, 2, 3).unwrap();
+        let change = |class, position, pages: Option<Vec<Page>>| Change {
+            slot: 2,
+            class,
+            position,
+            writable: pages.is_some(),
+            pages,
+            reset: false,
         };
 
-        pooled.apply(&[change(1, 0, 0, Some((5, 1))), read_only(1, 1, 6)], None)?;
-        assert_eq!(pooled.host_table(0)?[..4], [5, 6, 0, 0]);
-        assert_eq!(pooled.host_writable(0)[..4], [1, 0, 0, 0]);
+        tables
+            .apply(
+                &[
+                    change(0, 1, Some(vec![page(8 << 10, 8192)])),
+                    change(1, 0, Some(vec![page(1536, 512)])),
+                ],
+                None,
+            )
+            .unwrap();
+        let pages = tables.host_pages(0);
+        // Layer `l`, row of slot 2 (row 1) of three rows, block 1: the block's first page and
+        // the page after it.
+        assert_eq!((pages[3 + 1], pages[9 + 3 + 1]), (2, 3));
+        assert_eq!(tables.appended[0].writable[3 + 1], 1);
+        // Slot 2's row of one field of four columns, its live column.
+        assert_eq!(tables.host_state()[4], 3);
 
-        // The block is committed (read-only from here), then released.
-        pooled.apply(&[read_only(1, 0, 5)], None)?;
-        assert_eq!(pooled.host_table(0)?[..4], [5, 6, 0, 0]);
-        assert_eq!(pooled.host_writable(0)[..4], [0, 0, 0, 0]);
-        pooled.apply(&[change(1, 0, 1, None)], None)?;
-        assert_eq!(pooled.host_writable(0)[..4], [0, 0, 0, 0]);
-        // The padding row is never writable.
-        assert!(pooled.host_writable(0)[8..].iter().all(|bit| *bit == 0));
-
-        let layout = CacheLayout::dense(4, 2, 1, 4, PrefixCacheDtype::BFloat16)
-            .with_appended("mtp", 1, 1, 4, 0)?;
-        let mut spanned = PageTables::meta(Arc::new(layout), 2, 5, 16)?;
-        spanned.apply(
-            &[change(1, 1, 0, Some((3, 1))), change(1, 1, 1, Some((7, 1)))],
-            None,
-        )?;
-        assert_eq!(spanned.host_writable(1)[..5], [1, 1, 1, 1, 0]);
-        Ok(())
+        tables.apply(&[change(0, 1, None)], None).unwrap();
+        assert_eq!(tables.host_pages(0)[3 + 1], NO_PAGE);
+        assert_eq!(tables.appended[0].writable[3 + 1], 0);
     }
 
-    /// A state checkpoint entry writes into the dedicated state table without disturbing attention
-    /// tables, maps read-only or released entries to [`nn::NO_SLOT`], and ignores live/verification
-    /// positions (`>= width`).
+    /// A block off its alignment, a block of other bytes than its class's, a block stated as
+    /// several pages and a position past a row are refused, and nothing changes.
     #[test]
-    fn state_entries_populate_only_the_writable_state_checkpoint_table() -> Result<()> {
-        let mut pooled = tables();
-        assert_eq!(pooled.state_table()?.expect("state table").dims(), [3, 4]);
+    fn a_change_the_tables_cannot_address_changes_nothing() {
+        let mut tables = PageTables::meta(&layout(), 2, 3).unwrap();
+        let change = |position, pages| Change {
+            slot: 1,
+            class: 0,
+            position,
+            pages: Some(pages),
+            reset: false,
+            writable: true,
+        };
 
-        pooled.apply(
-            &[
-                change(1, 1, 1, Some((8, 2))),
+        let misaligned = change(0, vec![page(512, 8192)]);
+        let short = change(0, vec![page(0, 4096)]);
+        let split = change(0, vec![page(0, 4096), page(4096, 4096)]);
+        let past = change(3, vec![page(0, 8192)]);
+        for refused in [misaligned, short, split, past] {
+            assert!(tables.apply(&[refused], None).is_err());
+        }
+        assert!(tables.host_pages(0).iter().all(|&entry| entry == NO_PAGE));
+    }
+
+    /// The tables of `layout` given one block of each class at byte `at`: each page's address as
+    /// a kernel reads it (its entry times its alignment), appended classes' layer by layer, then
+    /// the overwritten classes' layer fields in order.
+    fn addresses(layout: &CacheLayout, at: u64) -> Vec<Vec<u64>> {
+        let mut tables = PageTables::meta(layout, 1, 1).unwrap();
+        let changes: Vec<Change> = layout
+            .classes
+            .iter()
+            .enumerate()
+            .map(|(class, shape)| {
+                let [(bytes, _)] = shape.pages()[..] else {
+                    panic!("a block of class {class} is one page");
+                };
                 Change {
                     slot: 1,
-                    class: 1,
-                    position: 2,
-                    run: Some((UNITS, 10, 2)),
+                    class: class as u8,
+                    position: 0,
+                    pages: Some(vec![page(at, bytes)]),
                     reset: false,
-                    writable: false,
-                },
-                change(1, 1, crate::batch::cache::LIVE, Some((12, 2))),
-            ],
-            None,
-        )?;
-        assert!(pooled.host_table(0)?.iter().all(|unit| *unit == 0));
-        assert!(pooled.table(1).is_err());
-        let state_rows = pooled.state_rows.as_deref().expect("state rows");
-        assert_eq!(state_rows[0..4], [nn::NO_SLOT, 8, nn::NO_SLOT, nn::NO_SLOT]);
-        Ok(())
+                    writable: true,
+                }
+            })
+            .collect();
+        tables.apply(&changes, None).unwrap();
+
+        let mut addresses: Vec<Vec<u64>> = layout
+            .appended()
+            .map(|(class, appended)| {
+                let entries = tables.host_pages(class);
+                // `[layers, 2 rows, 1 block]`: slot 1's row is row 0.
+                (0..appended.layers as usize)
+                    .map(|layer| u64::from(entries[layer * 2]) * appended.align)
+                    .collect()
+            })
+            .collect();
+        // `[2 rows, 2 columns, fields]`: slot 1's live column is its first `fields` words.
+        let state = tables.host_state();
+        addresses.push(
+            layout
+                .fields
+                .iter()
+                .enumerate()
+                .map(|(field, page)| u64::from(state[field]) * page.align)
+                .collect(),
+        );
+        addresses
     }
 
-    /// A refused change names its slot, its class and its position, and writes nothing, not
-    /// even the valid changes beside it.
+    /// A kernel reads each page of a placed block at the block's offset plus the page's place in
+    /// it, the place [`CacheLayout`] states: the same address the tables gave a page the buffer
+    /// pool placed there on its own. Every page lies at a multiple of its alignment, inside its
+    /// block, apart from the block's other pages. Shown for Qwen3.6-35B-A3B on one of four
+    /// tensor ranks (ten attention layers of one 256-wide key and value head in BF16, thirty gated
+    /// delta layers of a 3 x 2048 convolution window and 8 heads of 128 x 128 state matrices) and
+    /// a dense model of 36 attention layers of two 128-wide heads, in blocks of 64 positions.
     #[test]
-    fn a_refused_change_writes_nothing() -> Result<()> {
-        let mut pooled = tables();
-        let valid = change(1, 0, 0, Some((1, 1)));
-        let mut refused = |other: Change| {
-            pooled
-                .apply(&[valid, other], None)
-                .expect_err("the change is refused")
-                .to_string()
+    fn a_kernel_reads_each_page_of_a_block_at_its_place_in_the_block() {
+        let field = |name: &str, dims: &[usize]| StateField {
+            name: name.to_owned(),
+            dtype: DType::BF16,
+            dims: dims.to_vec(),
         };
+        let attention = |heads: usize, width: usize, layers: u32| {
+            let fields = vec![
+                field("keys", &[heads, width]),
+                field("values", &[heads, width]),
+            ];
+            ContextLayout::appended_planes("kv", (0, 0), layers, fields)
+        };
+        let gated_delta = vec![
+            vec![
+                field("window", &[3, 2048]),
+                field("matrices", &[8, 128, 128])
+            ];
+            30
+        ];
+        let hybrid = [
+            attention(1, 256, 10),
+            ContextLayout::overwritten("gated_delta", 0, gated_delta),
+        ];
+        let dense = [attention(2, 128, 36)];
 
-        // Slot zero owns no row, and neither does a slot past the last.
-        let slot = refused(change(0, 0, 0, Some((3, 1))));
-        assert!(slot.contains("request slot 0"), "{slot}");
-        assert!(refused(change(3, 0, 0, Some((3, 1)))).contains("1..=2"));
-        // A position past a row's pages.
-        assert!(refused(change(2, 0, 4, Some((3, 1)))).contains("4 pages"));
-        // A unit outside the pool, the padding unit, and a block of two units.
-        assert!(refused(change(2, 0, 0, Some((16, 1)))).contains("unit 16"));
-        assert!(refused(change(2, 0, 0, Some((0, 1)))).contains("unit 0"));
-        assert!(refused(change(2, 0, 0, Some((3, 2)))).contains("2 units"));
+        // A block 64 MiB into the arena, a multiple of every class's alignment.
+        let at = 64 << 20;
+        for contexts in [&hybrid[..], &dense[..]] {
+            let layout = CacheLayout::new(contexts, 64, DType::BF16).unwrap();
+            let read = addresses(&layout, at);
 
-        assert!(pooled.host_table(0)?.iter().all(|unit| *unit == 0));
-        assert!(pooled.host_writable(0).iter().all(|bit| *bit == 0));
-        Ok(())
+            let mut placed: Vec<Vec<(u64, u64, u64)>> = layout
+                .appended()
+                .map(|(_, appended)| {
+                    (0..appended.layers)
+                        .map(|layer| {
+                            (
+                                at + appended.layer_offset(layer),
+                                appended.bytes,
+                                appended.align,
+                            )
+                        })
+                        .collect()
+                })
+                .collect();
+            placed.push(
+                layout
+                    .overwritten()
+                    .flat_map(|(_, overwritten)| {
+                        overwritten
+                            .pages()
+                            .zip(&overwritten.offsets)
+                            .map(|(page, &offset)| (at + offset, page.bytes, page.align))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect(),
+            );
+
+            for (class, (read, placed)) in read.iter().zip(&placed).enumerate() {
+                let expected: Vec<u64> = placed.iter().map(|&(address, ..)| address).collect();
+                assert_eq!(read, &expected, "class {class}");
+                let block = layout
+                    .classes
+                    .get(class)
+                    .map_or(0, |shape| shape.pages()[0].0);
+                let mut ranges: Vec<(u64, u64)> = placed
+                    .iter()
+                    .map(|&(address, bytes, align)| {
+                        assert!(
+                            address.is_multiple_of(align),
+                            "a page at {address}, align {align}"
+                        );
+                        (address, address + bytes)
+                    })
+                    .collect();
+                ranges.sort_unstable();
+                for pair in ranges.windows(2) {
+                    assert!(pair[0].1 <= pair[1].0, "pages {pair:?} overlap");
+                }
+                if let (Some(first), Some(last)) = (ranges.first(), ranges.last()) {
+                    assert!(first.0 >= at && (block == 0 || last.1 <= at + block));
+                }
+            }
+        }
     }
 
-    /// A spanned secondary attention group expands each logical page `p` across `span`
-    /// consecutive sub-page entries `p * span + run -> run * units + unit` (or `0` on release),
-    /// clamping trailing sub-pages past the table width.
+    /// The device tables hold, word for word, what the host tables hold after a block crossing's
+    /// changes: every request slot's new key/value block and new state checkpoint column, written
+    /// through a staging ring too small for one crossing's runs, so that its parts reuse regions
+    /// only once the device has passed the copies that read them.
     #[test]
-    fn a_spanned_attention_group_expands_each_unit_across_its_columns() -> Result<()> {
-        let layout = CacheLayout::dense(4, 2, 1, 4, PrefixCacheDtype::BFloat16)
-            .with_appended("mtp", 1, 1, 4, 0)?;
-        let mut pooled = PageTables::meta(Arc::new(layout), 2, 5, 16)?;
+    #[ignore = "requires a CUDA device"]
+    fn the_device_tables_hold_the_host_tables_after_a_crossing_through_a_full_ring() {
+        let field = |name: &str, dims: &[usize]| StateField {
+            name: name.to_owned(),
+            dtype: DType::BF16,
+            dims: dims.to_vec(),
+        };
+        let keys = vec![field("keys", &[1, 64]), field("values", &[1, 64])];
+        let contexts = [
+            ContextLayout::appended_planes("kv", (0, 0), 4, keys),
+            ContextLayout::overwritten(
+                "conv",
+                0,
+                vec![vec![field("window", &[2, 128]), field("matrix", &[4, 128])]; 6],
+            ),
+        ];
+        let layout = CacheLayout::new(&contexts, 16, DType::BF16).unwrap();
+        let (slots, width) = (32_u32, 16_u32);
+        let device = DeviceId(0);
+        let stream = Stream::new(device).unwrap();
+        // A ring of 512 bytes: a crossing's 32 state columns of 12 fields (48 bytes each) and
+        // 32 x 4 page-table runs pass through it in several parts.
+        let mut tables = PageTables::open(&layout, (slots, width), (device, &stream), 512).unwrap();
 
-        pooled.apply(
-            &[
-                change(1, 1, 0, Some((3, 1))),
-                change(1, 1, 1, Some((7, 1))),
-                change(1, 1, 2, Some((9, 1))),
-            ],
-            None,
-        )?;
-        assert_eq!(pooled.host_table(1)?[..5], [3, 19, 7, 23, 9]);
+        let (Class::Appended(kv), Class::Overwritten(state)) =
+            (&layout.classes[0], &layout.classes[1])
+        else {
+            panic!("an appended and an overwritten class");
+        };
+        let (kv_bytes, state_bytes) = (kv.block_bytes(), state.bytes);
+        let mut next = 64_u64 << 20;
+        let mut place = |bytes: u64| {
+            let at = next;
+            next += bytes.next_multiple_of(4 << 20);
+            page(at, bytes)
+        };
+        let change = |slot, class, position, block: Page| Change {
+            slot,
+            class,
+            position,
+            pages: Some(vec![block]),
+            reset: false,
+            writable: true,
+        };
+        // Every slot's first block and live state, then the crossing: its second block and its
+        // checkpoint after the first block.
+        let opening: Vec<Change> = (1..=slots)
+            .flat_map(|slot| {
+                [
+                    change(slot, 0, 0, place(kv_bytes)),
+                    change(slot, 1, 0, place(state_bytes)),
+                ]
+            })
+            .collect();
+        let crossing: Vec<Change> = (1..=slots)
+            .flat_map(|slot| {
+                [
+                    change(slot, 0, 1, place(kv_bytes)),
+                    change(slot, 1, 1, place(state_bytes)),
+                ]
+            })
+            .collect();
+        for changes in [opening, crossing] {
+            tables.apply(&changes, Some(&stream)).unwrap();
+        }
+        stream.synchronize().unwrap();
 
-        pooled.apply(&[change(1, 1, 1, None)], None)?;
-        assert_eq!(pooled.host_table(1)?[..5], [3, 19, 0, 0, 9]);
-        Ok(())
+        // The device storage read back whole.
+        let words = PageTables::bytes(&layout, slots, width) as usize / 4;
+        let mut device_words = vec![0_u32; words];
+        let storage = tables.device.as_ref().unwrap();
+        platform::copy_to_host(
+            bytemuck::cast_slice_mut(&mut device_words),
+            &storage.lease().slice(0, (words * 4) as u64).unwrap(),
+            &stream,
+        )
+        .unwrap();
+
+        let pages = &tables.appended[0].pages;
+        let writable = &tables.appended[0].writable;
+        let state_at = tables.state_offset() / 4;
+        assert_eq!(&device_words[..pages.len()], &pages[..]);
+        assert_eq!(
+            &device_words[pages.len()..pages.len() + writable.len()],
+            &writable[..]
+        );
+        assert_eq!(
+            &device_words[state_at..state_at + tables.state.len()],
+            &tables.state[..]
+        );
+        // The crossing's column of the last slot names its checkpoint's pages.
+        let fields = tables.aligns.len();
+        let row = (slots as usize - 1) * tables.columns * fields;
+        assert!(
+            tables.state[row + fields..row + 2 * fields]
+                .iter()
+                .all(|&entry| entry != NO_PAGE)
+        );
     }
 }

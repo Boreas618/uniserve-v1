@@ -841,6 +841,7 @@ fn a_switch_to_files_that_process_requests_otherwise_drains_completely() {
             deadline_ms: 5_000,
             shrink: false,
             complete: true,
+            lend: false,
         })]
     );
 }
@@ -903,6 +904,7 @@ fn an_epoch_update_promotes_the_target_and_then_drains_the_serving_engine() {
             deadline_ms: 5_000,
             shrink: false,
             complete: false,
+            lend: false,
         })]
     );
 
@@ -957,6 +959,7 @@ fn the_drain_states_its_deadline_and_shrinks_across_layouts() {
             deadline_ms: 2_500,
             shrink: true,
             complete: false,
+            lend: true,
         })]
     );
     assert_eq!(
@@ -971,6 +974,42 @@ fn the_drain_states_its_deadline_and_shrinks_across_layouts() {
         (status["drain_s"].as_f64(), status["shrink"].as_bool()),
         (Some(2.5), Some(true))
     );
+}
+
+/// A drain lends the requests it still runs at its deadline only to a target that holds its
+/// pages in regions of its own and keeps the state of the requests in flight: across layouts it
+/// lends unless the update recomputes them, and to a target of the serving engine's regions it
+/// never lends (its requests continue from the blocks they published).
+#[test]
+fn a_drain_lends_only_to_a_target_of_other_regions_that_keeps_the_state() {
+    for (across, recompute, lend) in [
+        (true, false, true),
+        (true, true, false),
+        (false, false, false),
+    ] {
+        let case = format!("across layouts: {across}, recompute: {recompute}");
+        let mut deployment = Deployment::new(Refusals::default());
+        let mut switch = deployment.switch(vec![(target_launch(HOST, 0, SPAWNED), Vec::new())]);
+        switch.recompute = recompute;
+        if across {
+            deployment.across_layouts(&mut switch);
+        }
+        let nodes = deployment.nodes(1);
+        let update = deployment.epoch_over(1, nodes, switch, LONG);
+        deployment.apply(update);
+
+        assert_eq!(
+            deployment.engines.received(PREVIOUS),
+            [command::Kind::Drain(process::Drain {
+                epoch: SERVING,
+                deadline_ms: 5_000,
+                shrink: across,
+                complete: false,
+                lend,
+            })],
+            "{case}"
+        );
+    }
 }
 
 /// A release of `bytes` on device 0 of `host`, as a draining engine reports it.
@@ -1058,7 +1097,7 @@ fn seen_at(timeline: &[Seen], seen: impl Fn(&Seen) -> bool) -> usize {
 
 /// Whether `seen` is a `Grow` sent to the engine of launch generation `launch`.
 fn grow_to(launch: u64) -> impl Fn(&Seen) -> bool {
-    move |seen| matches!(seen, Seen::Command(engine, command::Kind::Grow(_)) if *engine == launch)
+    move |seen| matches!(seen, Seen::Command(engine, kind) if *engine == launch && matches!(**kind, command::Kind::Grow(_)))
 }
 
 /// Whether `seen` is a claim on `host` that retires epoch `retired`.
@@ -1408,6 +1447,144 @@ fn a_recovery_records_and_publishes_its_epoch_from_the_updaters_outputs() {
     assert_eq!(status["change"], "recovery");
     assert_eq!(status["failure"]["kind"], "spawn_failed", "{status}");
     assert_eq!(status["unserved"][0], "replica 1: no device is free");
+}
+
+/// An engine the daemon's engine control started for epoch 1 (a deployment's first launch, a
+/// relaunch) and that was killed, and the relaunch that then failed to start, stay the closed
+/// epoch's engines, proven ended, once the process table dropped their rows (the service lists
+/// live processes alone): a recovery's retention names them and keeps the epoch's weights,
+/// which the recovery's starts may then take their room from.
+#[test]
+fn a_killed_engine_of_a_closed_epoch_is_retained_by_its_epoch() {
+    const KILLED: u64 = 7;
+    const FAILED_START: u64 = 8;
+
+    let mut deployment = Deployment::new(Refusals::default());
+    deployment
+        .engines
+        .start_controlled_at(HOST, KILLED, BUILD, Some(SERVING));
+    deployment.run();
+    deployment.engines.exit(HOST, KILLED, "signal: 9 (SIGKILL)");
+    deployment
+        .engines
+        .start_controlled_at(HOST, FAILED_START, BUILD, Some(SERVING));
+    deployment.engines.fail(
+        HOST,
+        FAILED_START,
+        "exit status: 1",
+        "preloading CUDA primary context: out of memory",
+    );
+    deployment.run();
+    // The service publishes the node's live processes alone: the ended ones' rows go.
+    deployment.epochs.set_processes(
+        deployment
+            .epochs
+            .processes()
+            .into_iter()
+            .filter(|row| ![KILLED, FAILED_START].contains(&row.generation))
+            .collect(),
+    );
+
+    let closed = deployment.updater.closed_engines(&[SERVING].into());
+    assert_eq!(closed.epochs, [SERVING]);
+    assert_eq!(
+        closed.engines,
+        [
+            ("engine".to_owned(), KILLED),
+            ("engine".to_owned(), FAILED_START)
+        ]
+    );
+    assert_eq!(closed.ended, [KILLED, FAILED_START]);
+
+    let retained = deployment.updater.retain(
+        closed.engines,
+        closed.ended,
+        closed.epochs,
+        vec![HOST.to_owned()],
+    );
+    deployment.run();
+    let retentions = deployment.engines.retentions();
+    assert_eq!(retentions.len(), 1);
+    assert_eq!(retentions[0].epochs, [SERVING]);
+    assert_eq!(
+        retained.blocking_recv().expect("the retention ended"),
+        Ok(()),
+        "the weights of the killed engine's epoch are kept"
+    );
+}
+
+/// An engine a recovery starts, which no serving epoch stands beside, asks for room as its load
+/// finds the quota held: the ask reaches the leader, which makes the room from the closed epochs'
+/// storage, and the engine is answered as the leader made it, the recovery going on.
+#[test]
+fn a_recoverys_start_is_answered_the_room_the_leader_makes_for_it() {
+    const GPU: [u8; 16] = [7; 16];
+
+    let mut deployment = Deployment::new(Refusals::default());
+    let mut asks = deployment
+        .updater
+        .room_asks()
+        .expect("the asks are read once");
+    let record = EpochRecord {
+        config: deployment.target.engine.clone(),
+        previous: None,
+        status: EpochState::Preparing,
+        generation: None,
+    };
+    let update = Update::recovery(
+        4,
+        deployment.target.clone(),
+        SERVING,
+        "engine".to_owned(),
+        Recovery {
+            epoch: TARGET,
+            record,
+            replicas: vec![(0, HOST.to_owned())],
+            hosts: vec![HOST.to_owned()],
+        },
+    );
+    deployment.apply(update);
+
+    // The engine the leader starts loads its weights and lacks room for them.
+    deployment.engines.start_controlled(HOST, RECOVERED, BUILD);
+    let ask = deployment
+        .engines
+        .engine(RECOVERED)
+        .room_wanted(1, &[(GPU, 30 << 30)]);
+    deployment.engines.report(RECOVERED, ask);
+    deployment.run();
+    let wanted = asks.try_recv().expect("the start's ask reached the leader");
+    assert_eq!(
+        (
+            wanted.update(),
+            wanted.host(),
+            wanted.launch(),
+            wanted.id(),
+            wanted.devices()
+        ),
+        (4, HOST, RECOVERED, 1, [(GPU, 30 << 30)].as_slice())
+    );
+    assert!(deployment.engines.received(RECOVERED).is_empty());
+
+    deployment.updater.done(|now_ns| wanted.made(now_ns));
+    deployment.run();
+    assert_eq!(
+        deployment.engines.received(RECOVERED),
+        [command::Kind::Room(process::Room {
+            id: 1,
+            refused: String::new(),
+        })]
+    );
+    assert_eq!(deployment.updater.in_flight(), Some((4, Phase::Preparing)));
+
+    let restart = deployment
+        .updater
+        .restarts()
+        .pop()
+        .expect("the recovery's start");
+    deployment.updater.restarted(restart, RECOVERED, Some(3));
+    deployment.run();
+    assert_eq!(deployment.record(TARGET).status, EpochState::Serving);
 }
 
 /// A generation update's report names the replicas it left serving nothing and the storage it

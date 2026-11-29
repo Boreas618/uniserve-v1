@@ -23,7 +23,7 @@ impl AllocatorHostObject for Host {
         }]
     }
 
-    fn held(&self, _arena: u32) -> Vec<Page> {
+    fn held(&self, _arena: u32, _from: u64) -> Vec<Page> {
         Vec::new()
     }
 }

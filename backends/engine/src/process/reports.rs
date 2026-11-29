@@ -361,7 +361,7 @@ impl MainProcess {
             Completed::Operated {
                 front,
                 id,
-                result: reports,
+                result: Box::new(reports),
             }
         }));
     }
@@ -380,6 +380,9 @@ impl MainProcess {
             return self.operated(front, id, Err(starting()));
         };
         let epoch = self.launch.epoch;
+        // A daemon of an interface before `proto::HANDLER_SPANS` decodes no span of the
+        // `handler` process: its pages leave them out.
+        let handler_spans = self.agreed.0 >= proto::HANDLER_SPANS;
         self.work(Box::new(move || {
             let read = operations::on_ranks(&binding, &RankOperation::ReadSpans { since })
                 .and_then(|reports| {
@@ -388,7 +391,13 @@ impl MainProcess {
                             "the processes responded to a read of their spans with {reports:?}"
                         );
                     };
-                    let spans = processes.into_iter().flatten().collect();
+                    let spans = processes
+                        .into_iter()
+                        .flatten()
+                        .filter(|span| {
+                            handler_spans || span.process != service::span::Process::Handler
+                        })
+                        .collect();
                     let (spans, next) = service::span::page(spans, since, proto::SPAN_PAGE_BYTES)?;
                     Ok(Some(wire::operated::Reports::Spans(wire::Spans {
                         spans,
@@ -399,7 +408,7 @@ impl MainProcess {
             Completed::Operated {
                 front,
                 id,
-                result: read,
+                result: Box::new(read),
             }
         }));
     }
@@ -553,7 +562,7 @@ impl MainProcess {
             Completed::Operated {
                 front,
                 id,
-                result: relayed,
+                result: Box::new(relayed),
             }
         }));
     }
@@ -687,12 +696,12 @@ impl MainProcess {
                 Ok(Program::Generation(built)) => Completed::Operated {
                     front,
                     id,
-                    result: Ok(Some(program_applied(false, built))),
+                    result: Box::new(Ok(Some(program_applied(false, built)))),
                 },
                 Err(error) => Completed::Operated {
                     front,
                     id,
-                    result: Err(error),
+                    result: Box::new(Err(error)),
                 },
             }
         }));
@@ -756,7 +765,7 @@ impl MainProcess {
             Completed::Operated {
                 front,
                 id,
-                result: rooms,
+                result: Box::new(rooms),
             }
         }));
     }
@@ -822,7 +831,7 @@ impl MainProcess {
                 Completed::Operated {
                     front,
                     id,
-                    result: slept.map(|()| None),
+                    result: Box::new(slept.map(|()| None)),
                 }
             }),
             Ok(wire::CacheChange::Wake) => Box::new(move || {
@@ -830,7 +839,7 @@ impl MainProcess {
                 Completed::Operated {
                     front,
                     id,
-                    result: woken.map(|_| None),
+                    result: Box::new(woken.map(|_| None)),
                 }
             }),
             Ok(wire::CacheChange::Grow) => {
@@ -840,7 +849,7 @@ impl MainProcess {
                     Completed::Operated {
                         front,
                         id,
-                        result: grown.map(|_| None),
+                        result: Box::new(grown.map(|_| None)),
                     }
                 })
             }
@@ -856,13 +865,22 @@ impl MainProcess {
                 if room == 0 && !binding.touches_devices(&devices) {
                     return self.operated(front, id, Ok(None));
                 }
+                // The serving requests that hold the tail are waited for within the update's
+                // preparation bound.
+                let wait = self.launch.engine_config.worker.compare_timeout;
                 Box::new(move || {
-                    let made =
-                        operations::make_room(&schedulers, &head, &binding, room, &devices, false);
+                    let made = operations::make_room(
+                        &schedulers,
+                        &head,
+                        &binding,
+                        (room, &devices),
+                        false,
+                        wait,
+                    );
                     Completed::Operated {
                         front,
                         id,
-                        result: made.map(|()| None),
+                        result: Box::new(made.map(|()| None)),
                     }
                 })
             }
@@ -871,9 +889,10 @@ impl MainProcess {
                     Ok(lowered) => lowered,
                     Err(error) => return self.operated(front, id, Err(error)),
                 };
+                let wait = self.launch.engine_config.worker.compare_timeout;
                 Box::new(move || {
                     let lowered =
-                        operations::lower_fractions(&schedulers, &head, &binding, &fractions);
+                        operations::lower_fractions(&schedulers, &head, &binding, &fractions, wait);
                     Completed::FractionsLowered {
                         front,
                         id,

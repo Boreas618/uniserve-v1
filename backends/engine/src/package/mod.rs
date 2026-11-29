@@ -16,8 +16,8 @@
 //! ([`crate::runner::model::Sampling`]).
 //!
 //! A model that declares a context keyed by content takes images: the context is its encoder's
-//! output, which the base lays out as the rank's encoder outputs, keyed by the image's digest
-//! and kept on the device and in the host encoder pool (`crate::runner::step::content`). The
+//! output, which the base computes into the rank's content staging for the prefill that writes
+//! the image's block, and which lives for that prefill (`crate::runner::step::content`). The
 //! model's processor sized the image's block from its probed dimensions; the rank decodes the
 //! client's container into a frame and the model's function `encode` resizes, normalizes and
 //! patches it on the device and computes the rows ([`PackageModel::encode_content`]). A prefill
@@ -32,7 +32,7 @@ pub(crate) mod processor;
 #[cfg(test)]
 mod profile;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -51,9 +51,11 @@ use registry::{
 use service::lock;
 use tensor::{DType, Tensor};
 
-use crate::memory::context::{self, AttentionPlanes, ContextLayout, IndexKeys, StateField};
+use crate::memory::context::{self, ContextLayout, StateField};
 use crate::memory::pool::Blocks;
-use crate::runner::model::{Sampling, StateViews};
+use crate::memory::pool::View;
+use crate::runner::model::Sampling;
+pub(crate) use host::element;
 use host::{Files, Overwritten, Paged, Replaced, ShapeHost, TensorHost};
 
 /// The interface a model is registered under.
@@ -83,9 +85,13 @@ const NEXT: u32 = 2;
 const FORWARD: u32 = 3;
 const COMPUTE_LOGITS: u32 = 4;
 const BLOCKS: u32 = 5;
+const WORKSPACE: u32 = 6;
 
 /// The requests a causal step lends its model's forward: none, its rows being in its tensors.
 const NO_REQUESTS: &[Request] = &[];
+
+/// The buffers a causal step lends its model's forward: none, being no media request's call.
+const NO_WORKSPACE: &[(String, u32)] = &[];
 
 /// The function of a model that computes an image's rows of its context keyed by content.
 const ENCODE: &str = "encode";
@@ -193,8 +199,8 @@ impl std::fmt::Debug for Next {
 /// What a model's `next` reads of a request: its prompt's tokens, the tokens it generated, the
 /// positions whose results reached the host and those its steps on the device may still commit
 /// (the core's record of the request), those the base has not computed yet (the rest of the
-/// prompt, or the token just sampled and the drafts that follow it), and the fields its client
-/// sent.
+/// prompt, or the token just sampled and the drafts that follow it), and, for a media request,
+/// its record (`Request::media`), whose calls are its positions.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Waiting {
     pub(crate) prompt: u32,
@@ -202,7 +208,7 @@ pub(crate) struct Waiting {
     pub(crate) computed: u32,
     pub(crate) in_flight: u32,
     pub(crate) uncomputed: u32,
-    pub(crate) extra: HashMap<String, String>,
+    pub(crate) media: Option<Arc<evoserve::request::Media>>,
 }
 
 impl Next {
@@ -297,20 +303,22 @@ pub(crate) fn loader<'a>(
 /// The checkpoint at `root` as a model package reads it, by the root file it is classified by
 /// (`proto::checkpoint::RootFile::of`, the rule the leader classified the launch by): the shard
 /// set of a transformers checkpoint, or the pipeline a diffusers modular pipeline's
-/// `modular_model_index.json` declares, each of its components from its own directory under
-/// `root` with its own shards (`nn::PipelineIndex::open`). A pipeline holds no shard set at its
-/// root.
+/// `modular_model_index.json` declares, each of its components from its own directory with its
+/// own shards (`nn::PipelineIndex::open`): under `root`, or under `base`, the snapshot of the base
+/// release an export continues (`proto::config::ModelConfig::base`), for a component the export
+/// omits. A pipeline holds no shard set at its root.
 ///
 /// # Errors
 ///
-/// A directory that states neither, a pipeline component it does not hold, or shards that do
-/// not parse.
-pub(crate) fn open_checkpoint(root: &Path) -> nn::Result<nn::Checkpoint> {
+/// A directory that states neither, a pipeline component neither holds, or shards that do not
+/// parse.
+pub(crate) fn open_checkpoint(root: &Path, base: Option<&Path>) -> nn::Result<nn::Checkpoint> {
     match RootFile::of(root).map_err(unstated)? {
         RootFile::Config => nn::Checkpoint::open(root),
         RootFile::ModularIndex => {
             let source = nn::Source::Local(root.to_path_buf());
-            nn::PipelineIndex::read(&source, RootFile::ModularIndex)?.open(&source)
+            let base = base.map(|base| nn::Source::Local(base.to_path_buf()));
+            nn::PipelineIndex::read(&source, RootFile::ModularIndex)?.open(&source, base.as_ref())
         }
     }
 }
@@ -411,6 +419,15 @@ pub(crate) fn serves(
     serves_architecture(builtins, module, architecture)
 }
 
+/// Where a model loads from and onto: its checkpoint, the mesh of its ranks, each block's mesh
+/// with the weights no block reads, and the order of its experts.
+type Placement<'a> = (
+    &'a Arc<nn::Checkpoint>,
+    DeviceMesh,
+    (&'a BTreeMap<String, DeviceMesh>, &'a [String]),
+    &'a ExpertOrder,
+);
+
 /// The model the deployment's `module` or the built-in packages' module `builtins` registers
 /// for `architecture`, opened over `checkpoint` at the rank's place `mesh` and read through
 /// `loader` in `load_format`; `bracketed` names the module functions the generation's probes
@@ -425,23 +442,13 @@ pub(crate) fn serves(
 ///
 /// No model registered for the architecture, a module whose `main` or the model's `open` fails,
 /// or a forward that lays out no context of every layer's keys and values.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "model loading takes each boundary parameter directly without bundling unrelated state"
-)]
 pub(crate) fn load_with_format(
     (builtins, module): (&Module, Option<&Module>),
     architecture: &str,
-    (checkpoint, mesh, (blocks, unread), order): (
-        &nn::Checkpoint,
-        DeviceMesh,
-        (&BTreeMap<String, DeviceMesh>, &[String]),
-        &ExpertOrder,
-    ),
+    (checkpoint, mesh, (blocks, unread), order): Placement<'_>,
     loader: &WeightLoader<'_>,
     bracketed: &[String],
     load_format: &str,
-    quantization: &proto::config::Quantization,
     (drafts, acceptance_rates): (u32, &[f32]),
 ) -> nn::Result<Arc<crate::package::PackageModel>> {
     if !serves_architecture(builtins, module, architecture)? {
@@ -449,14 +456,11 @@ pub(crate) fn load_with_format(
             "no model is registered for {architecture}"
         )));
     }
-    let opened = if load_format == "dummy" {
-        Arc::new(nn::Checkpoint::config_only(checkpoint.root()))
-    } else {
-        Arc::new(open_checkpoint(checkpoint.root())?)
-    };
+    // The shapes are read over the checkpoint the caller opened, composed with the base it
+    // continues where it is an export of one.
+    let opened = Arc::clone(checkpoint);
     let shape_host = ShapeHost::new(Arc::clone(&opened))
         .with_format(load_format)
-        .with_quantization(quantization.clone())
         .with_drafts(drafts)
         .with_acceptance_rates(acceptance_rates.to_vec())
         .ordered(order.clone());
@@ -499,9 +503,7 @@ pub(crate) fn load_with_format(
         Some(vocabulary) => vocabulary,
         None if placed_in_blocks => 0,
         None => {
-            return Err(refused(
-                "its forward computes no logits over a vocabulary",
-            ));
+            return Err(refused("its forward computes no logits over a vocabulary"));
         }
     };
     let backings = layout(&summary.paged, &summary.rows, &contexts)?;
@@ -542,7 +544,6 @@ pub(crate) fn load_with_format(
         .with_format(load_format)
         .without(unread);
     let tensor_host = TensorHost::new(files.clone())
-        .with_quantization(quantization.clone())
         .with_drafts(drafts)
         .with_acceptance_rates(acceptance_rates.to_vec())
         .bracketing(bracketed.clone())
@@ -606,7 +607,7 @@ pub(crate) fn load_with_format(
         .map(|layout| {
             let kind = if layout.decl.by_content {
                 BackingKind::Content
-            } else if layout.planes.is_some() {
+            } else if layout.is_paged() {
                 BackingKind::Pages
             } else if !layout.fields.is_empty() {
                 BackingKind::State
@@ -737,7 +738,15 @@ fn forward_one_token(
         MODEL,
         architecture,
         FORWARD,
-        &(model, "forward", 0u32, inputs, lent, NO_REQUESTS),
+        &(
+            model,
+            "forward",
+            0u32,
+            inputs,
+            lent,
+            NO_REQUESTS,
+            NO_WORKSPACE,
+        ),
     );
     match computed {
         Ok(outputs) => {
@@ -769,8 +778,11 @@ fn forward_one_token(
 /// and `rows` the hidden rows the forward copied into a context, each by the context's name.
 ///
 /// - An appended context whose fields the forward's kernels borrow is kept in the pool's pages,
-///   laid out from the fields the model declared for each of its layers (`Context::append`);
-///   one whose fields only the draft borrows is the drafter's cache.
+///   laid out from the fields the model declared for each of its layers (`Context::append`). The
+///   model's draft cache (`Context::draft`) is kept in pages whether or not the probe drafted:
+///   only a forward that drafts writes it, and every count of drafts lays out one layout. A
+///   context that holds the model's own encoding (`Context::encoded`) keeps its fields' declared
+///   element types.
 /// - An appended context the forward copies its hidden rows into is the rows the runner keeps
 ///   of a step, which the next draft reads: a position is one row of them.
 /// - An overwritten context is a state a request keeps, written in place by every step, whose
@@ -798,12 +810,21 @@ fn layout(
         // Only the keys a prefix chains name inputs after a position: an entry of any other
         // context that depends on the input after it would be published under a key that does
         // not cover it.
-        if context.after_positions() > 0
-            && (context.keyed_by_content() || !context.appends() || !paged.contains(name))
-        {
+        let keyed_by_prefix = context.appends() && !context.keyed_by_content();
+        if context.after_positions() > 0 && !keyed_by_prefix {
             return Err(refused(format!(
                 "its context `{name}` depends on the input after its positions, which only an \
                  appended context of attention planes does"
+            )));
+        }
+        // A draft cache is kept in pages whether or not the probe drafted: a model whose
+        // checkpoint carries a drafter declares it whatever the drafts, so an epoch that does not
+        // speculate lays it out for a kernel generation that starts to.
+        let draft = context.is_draft();
+        if draft && !keyed_by_prefix {
+            return Err(refused(format!(
+                "its context `{name}` is a draft cache, which only an appended context keyed by \
+                 a request's prefix is"
             )));
         }
         let bytes = context.bytes();
@@ -818,7 +839,8 @@ fn layout(
             ContextLayout::content(name.clone(), bytes as u64, host::declared_fields(context))
         } else if !context.appends() {
             ContextLayout::overwritten(name.clone(), bytes as u64, overwritten(name, context)?)
-        } else if paged.contains(name) {
+                .shards(shards(context))
+        } else if paged.contains(name) || draft {
             let positions = |count: usize| {
                 u32::try_from(count).map_err(|_| {
                     refused(format!(
@@ -835,6 +857,15 @@ fn layout(
             )
             .ahead(positions(context.ahead_positions())?)
             .after(positions(context.after_positions())?)
+            .encoded(context.is_encoded())
+            .strides(
+                context
+                    .strides()
+                    .iter()
+                    .map(|&every| positions(every))
+                    .collect::<nn::Result<_>>()?,
+            )
+            .shards(shards(context))
         } else if let Some((shape, dtype)) = rows.get(name) {
             let width = shape.last().copied().unwrap_or(0);
             let row = width * dtype.size_in_bytes().unwrap_or(0);
@@ -854,60 +885,46 @@ fn layout(
     Ok(layouts)
 }
 
-/// The pages the appended context `name` is laid out in, from the fields the model declared
-/// for each of its layers ([`context::PageField`]): its first two fields, one entry of
-/// `[kv_heads, head_dim]` of one element type at every position, are the pool's two planes, and
-/// a third, one entry of `[width]` every `ratio` positions, its index keys.
-fn pages(name: &str, context: &Context) -> nn::Result<AttentionPlanes> {
-    let (fields, strides) = (context.fields(), context.strides());
+/// How each field of `context` is split over the tensor-parallel group, as the model declared it
+/// (`Context::shard`), in the fields' order.
+fn shards(context: &Context) -> Vec<Option<evoserve::context::Shard>> {
+    (0..context.fields().len())
+        .map(|field| context.shard_of(field).cloned())
+        .collect()
+}
+
+/// The layers of the appended context `name` the arena keeps in pages, as the model declared
+/// them, each keeping the context's fields (`Context::append`). The arena lays every field out by
+/// its declaration alone, whatever their number, shapes and element types
+/// (`crate::memory::pool::layout`), and a kernel borrows each by its name
+/// (`evoserve::context::pages`), so the base reads no role into a field: an attention layer's
+/// keys and values, an indexer's keys and a model's own encoded planes are all fields of a page.
+/// What no page can keep is refused: a context of no layer or no field, or a field whose entry
+/// holds no element.
+fn pages(name: &str, context: &Context) -> nn::Result<u32> {
+    let fields = context.fields();
     let refuse = |reason: String| {
         refused(format!(
-            "its appended context `{name}` declares {fields:?} every {strides:?} positions: \
-             {reason}"
+            "its appended context `{name}` declares {} layers of {fields:?}: {reason}",
+            context.layers()
         ))
     };
-    let (planes, index) = match fields {
-        [key, value] => ([key, value], None),
-        [key, value, index] => ([key, value], Some((index, strides[2]))),
-        _ => {
-            return Err(refuse(
-                "the pool keeps two planes and at most one field of index keys".to_owned(),
-            ));
-        }
-    };
-    let [(_, key_dtype, key), (_, value_dtype, value)] = planes;
-    let &[kv_heads, head_dim] = key.as_slice() else {
-        return Err(refuse("a plane's entry is [kv_heads, head_dim]".to_owned()));
-    };
-    if value != key || value_dtype != key_dtype || strides[..2] != [1, 1] {
+    if context.layers() == 0 || fields.is_empty() {
         return Err(refuse(
-            "the two planes keep an entry of one shape and type at every position".to_owned(),
+            "a context of pages keeps a layer of fields".to_owned(),
         ));
     }
-    if context.layers() == 0 || kv_heads == 0 || head_dim == 0 {
-        return Err(refuse(
-            "a context of pages keeps a layer of heads".to_owned(),
-        ));
+    if let Some((field, ..)) = fields
+        .iter()
+        .find(|(_, _, dims)| dims.iter().product::<usize>() == 0)
+    {
+        return Err(refuse(format!(
+            "its field `{field}` keeps no element at a position"
+        )));
     }
-    let index_keys = match index {
-        None => None,
-        Some(((_, _, dims), ratio)) => {
-            let &[width] = dims.as_slice() else {
-                return Err(refuse("an index key's entry is [width]".to_owned()));
-            };
-            Some(IndexKeys {
-                width: width as u32,
-                ratio: ratio as u32,
-            })
-        }
-    };
 
-    Ok(AttentionPlanes {
-        layers: context.layers() as u32,
-        kv_heads: kv_heads as u32,
-        head_dim: head_dim as u32,
-        index_keys,
-    })
+    u32::try_from(context.layers())
+        .map_err(|_| refuse("it states more layers than a u32 counts".to_owned()))
 }
 
 /// The layers an overwritten context `name` is laid out as: the fields the model declared for
@@ -1015,8 +1032,30 @@ type Over<'a> = (
     &'a TokenBatch,
     (&'a Tensor, &'a Tensor, &'a Tensor),
     (&'a [Blocks], Option<&'a ExpertExchange>),
-    Option<&'a StateViews>,
+    Option<&'a View>,
 );
+
+/// One call of a media request as a runner lends it ([`PackageModel::call_media`]).
+pub struct MediaCall {
+    /// The function the call runs: the one the model named for the request's call at `index`.
+    pub function: String,
+    /// The request's record (`Request::media`); `None` for a call no request makes
+    /// (`initialize`), which is lent no request.
+    pub media: Option<Arc<evoserve::request::Media>>,
+    /// The call's index among the request's calls (`Request::computed`, whose calls are its
+    /// positions).
+    pub index: u32,
+    /// The prompt's ids, `[tokens]` U32, and the offsets of its one sequence, `[0, tokens]`
+    /// U32, on the call's device: the batch's `ids` and `offsets`; `None` for a call of no
+    /// request.
+    pub ids: Option<Tensor>,
+    pub offsets: Option<Tensor>,
+    /// Each context's halves by its name, past read-only: the request's storage of it on the
+    /// rank; `None` for a half the call is not lent.
+    pub contexts: Vec<(String, Option<Tensor>, Option<Tensor>)>,
+    /// The request's buffers on the rank by their names (`Model::workspace`).
+    pub workspace: Vec<(String, Tensor)>,
+}
 
 impl PackageModel {
     /// Kernel keys launched during a meta `Model::open` (such as `load/dummy`'s fill kernel).
@@ -1082,7 +1121,15 @@ impl PackageModel {
                 MODEL,
                 &model.architecture,
                 FORWARD,
-                &(handle, ENCODE, 0u32, [0u32; 8], contexts, &requests[..]),
+                &(
+                    handle,
+                    ENCODE,
+                    0u32,
+                    [0u32; 8],
+                    contexts,
+                    &requests[..],
+                    NO_WORKSPACE,
+                ),
             );
             let ended = computed.map_err(refused).and_then(|outputs| {
                 let mut host = lock(&loaded.host);
@@ -1094,6 +1141,178 @@ impl PackageModel {
                 Ok(())
             });
             lock(&loaded.host).end_lending(loaded.registry.objects_mut().handles_mut());
+            ended
+        })
+    }
+
+    /// The buffers the calls of the media request `media` are lent on this rank
+    /// (`Model::workspace`), as the model states them for the request's record.
+    ///
+    /// # Errors
+    ///
+    /// The model's refusal.
+    pub fn workspace(
+        &self,
+        media: &Arc<evoserve::request::Media>,
+    ) -> nn::Result<Vec<evoserve::model::Workspace>> {
+        self.guarded(|model, loaded| {
+            let handle = loaded.model;
+            let record = host::Record {
+                media: Some(Arc::clone(media)),
+                ..host::Record::default()
+            };
+            let [request] = lock(&loaded.host).begin_media_call(record);
+            let stated = loaded
+                .registry
+                .call::<_, Vec<evoserve::model::Workspace>>(
+                    MODEL,
+                    &model.architecture,
+                    WORKSPACE,
+                    &(handle, request),
+                )
+                .map_err(refused);
+            lock(&loaded.host).end_media_call();
+            stated
+        })
+    }
+
+    /// What the model's `next` names for the media request `media`, one call in order: its
+    /// plan, whose calls are its positions, each its function and the unit it states
+    /// (`evoserve::model::Forward::unit`).
+    ///
+    /// # Errors
+    ///
+    /// The model's refusal, or a plan longer than `u32::MAX` calls.
+    pub fn plan(
+        &self,
+        media: &Arc<evoserve::request::Media>,
+    ) -> nn::Result<Vec<evoserve::model::Forward>> {
+        self.guarded(|model, loaded| {
+            let handle = loaded.model;
+            let mut plan = Vec::new();
+            loop {
+                let issued = u64::try_from(plan.len()).unwrap_or(u64::MAX);
+                let record = host::Record {
+                    media: Some(Arc::clone(media)),
+                    computed: issued,
+                    ..host::Record::default()
+                };
+                let [request] = lock(&loaded.host).begin_media_call(record);
+                let next = loaded
+                    .registry
+                    .call::<_, Option<evoserve::model::Forward>>(
+                        MODEL,
+                        &model.architecture,
+                        NEXT,
+                        &(handle, request),
+                    )
+                    .map_err(refused);
+                lock(&loaded.host).end_media_call();
+                match next? {
+                    Some(forward) => plan.push(forward),
+                    None => return Ok(plan),
+                }
+                if plan.len() > u32::MAX as usize {
+                    return Err(refused("a media request of more than u32::MAX calls"));
+                }
+            }
+        })
+    }
+
+    /// Runs `call`, one call of a media request (`Model::forward` of a batch of that one
+    /// request): the model reads the request's record and the call's index among its calls
+    /// through the request it is lent, its prompt's ids, each context's halves and the
+    /// request's buffers by name, and writes what it computes into them. A media call's results
+    /// are what it wrote; it returns the rows of the request's buffers the call finished
+    /// (`Outputs::finishing`), as `(buffer, first, rows)`.
+    ///
+    /// # Errors
+    ///
+    /// The model's refusal or a failure of what it launched.
+    pub fn call_media(&self, call: &MediaCall) -> nn::Result<Vec<(String, u32, u32)>> {
+        self.guarded(|model, loaded| {
+            let handle = loaded.model;
+            let record = host::Record {
+                media: call.media.clone(),
+                computed: u64::from(call.index),
+                ..host::Record::default()
+            };
+            let (requests, inputs, contexts, workspace) = {
+                let mut host = lock(&loaded.host);
+                // A call of no request is lent none.
+                let view = host.begin_media_call(record);
+                let requests: Vec<Request> = match call.media {
+                    Some(_) => view.into_iter().collect(),
+                    None => Vec::new(),
+                };
+                let handles = loaded
+                    .registry
+                    .objects_for(MODEL, &model.architecture)
+                    .handles_mut();
+                let mut lent = |tensor: &Option<Tensor>, access| match tensor {
+                    Some(tensor) => host.lend(handles, tensor.clone(), access),
+                    None => 0,
+                };
+                let inputs = [
+                    lent(&call.ids, Access::Read),
+                    0,
+                    0,
+                    lent(&call.offsets, Access::Read),
+                    0,
+                    0,
+                    0,
+                    0,
+                ];
+                let contexts: Vec<(String, u32, u32)> = call
+                    .contexts
+                    .iter()
+                    .map(|(name, past, present)| {
+                        (
+                            name.clone(),
+                            lent(past, Access::Read),
+                            lent(present, Access::Write),
+                        )
+                    })
+                    .collect();
+                let workspace: Vec<(String, u32)> = call
+                    .workspace
+                    .iter()
+                    .map(|(name, tensor)| {
+                        (name.clone(), lent(&Some(tensor.clone()), Access::Write))
+                    })
+                    .collect();
+                (requests, inputs, contexts, workspace)
+            };
+
+            let computed: Result<Outputs, _> = loaded.registry.call(
+                MODEL,
+                &model.architecture,
+                FORWARD,
+                &(
+                    handle,
+                    call.function.as_str(),
+                    0u32,
+                    inputs,
+                    contexts,
+                    &requests[..],
+                    workspace,
+                ),
+            );
+            let ended = computed.map_err(refused).and_then(|outputs| {
+                let mut host = lock(&loaded.host);
+                let handles = loaded.registry.objects_mut().handles_mut();
+                let returned = outputs.chosen().into_iter().chain(outputs.last_hidden());
+                for tensor in returned.chain(outputs.outputs().map(|(_, tensor)| tensor)) {
+                    host.take(handles, tensor.handle()).map_err(refused)?;
+                }
+                Ok(outputs
+                    .finished()
+                    .map(|(buffer, first, rows)| (buffer.to_owned(), first, rows))
+                    .collect())
+            });
+            let mut host = lock(&loaded.host);
+            host.end_media_call();
+            host.end_lending(loaded.registry.objects_mut().handles_mut());
             ended
         })
     }
@@ -1278,7 +1497,7 @@ impl PackageModel {
                     };
                     contexts.push((name.clone(), lent.0, lent.1));
                     continue;
-                } else if ctx.planes.is_some() {
+                } else if ctx.is_paged() {
                     let blocks = pages.get(page_index).ok_or_else(|| {
                         refused(format!(
                             "its appended context `{name}` needs cache group {page_index}, and \
@@ -1297,28 +1516,28 @@ impl PackageModel {
                     continue;
                 } else if ctx.is_overwrite() {
                     let layers = &ctx.fields;
-                    let layer = first;
-                    first += layers.len();
-                    match (state, &batch.state_blocks) {
-                        (Some(views), Some(slots)) => {
-                            if views.get(layer).and_then(|fields| fields.first()).is_none() {
-                                return Err(refused(format!(
-                                    "no state is lent for its context `{name}`"
-                                )));
-                            }
+                    let fields = layers.first().map_or(0, Vec::len);
+                    let row = first;
+                    first += layers.len() * fields;
+                    match (state, &batch.state_pages) {
+                        (Some(_), Some(pages)) => {
                             let present = host.lend(handles, marker()?, Access::Write);
                             let identity = koid(handles, present).ok_or_else(|| {
                                 refused(format!("the present half of `{name}` names no tensor"))
                             })?;
                             overwritten.push(Overwritten {
                                 present: identity,
-                                first: layer,
+                                row,
                                 fields: field_names(layers),
                                 elements: field_elements(layers),
+                                dtypes: layers
+                                    .first()
+                                    .map(|fields| fields.iter().map(|field| field.dtype).collect())
+                                    .unwrap_or_default(),
                             });
                             contexts.push((
                                 name.clone(),
-                                host.lend(handles, slots.clone(), Access::Read),
+                                host.lend(handles, pages.clone(), Access::Read),
                                 present,
                             ));
                             continue;
@@ -1357,7 +1576,15 @@ impl PackageModel {
             MODEL,
             &self.architecture,
             FORWARD,
-            &(model, function, 0u32, inputs, contexts, NO_REQUESTS),
+            &(
+                model,
+                function,
+                0u32,
+                inputs,
+                contexts,
+                NO_REQUESTS,
+                NO_WORKSPACE,
+            ),
         );
         let outputs = computed.map_err(refused).and_then(|outputs| {
             let mut host = lock(&loaded.host);
@@ -1416,14 +1643,13 @@ impl PackageModel {
     pub fn compute_logits(&self, hidden: &Tensor) -> nn::Result<Tensor> {
         self.guarded(|model, loaded| {
             let handle = loaded.model;
-            let lent = lock(&loaded.host)
-                .prepare_logits(
-                    loaded
-                        .registry
-                        .objects_for(MODEL, &model.architecture)
-                        .handles_mut(),
-                    hidden,
-                );
+            let lent = lock(&loaded.host).prepare_logits(
+                loaded
+                    .registry
+                    .objects_for(MODEL, &model.architecture)
+                    .handles_mut(),
+                hidden,
+            );
 
             let computed: Result<u32, _> =
                 loaded
@@ -1448,7 +1674,7 @@ impl PackageModel {
         function: &str,
         batch: &TokenBatch,
         inputs: (&Tensor, &Tensor, &Tensor),
-        (pages, state, exchange): (&[Blocks], Option<&StateViews>, Option<&ExpertExchange>),
+        (pages, state, exchange): (&[Blocks], Option<&View>, Option<&ExpertExchange>),
         sampling: Option<&Sampling>,
     ) -> nn::Result<StepOutput> {
         self.call(
@@ -1590,11 +1816,8 @@ mod tests {
         let [kv, gdn] = &backings[..] else {
             panic!("{backings:?}");
         };
-        let planes = kv.planes.expect("kv attention planes");
-        assert_eq!(
-            (planes.layers, planes.kv_heads, planes.head_dim),
-            (4, 8, 128)
-        );
+        assert!(kv.is_paged());
+        assert_eq!(kv.layers(), 4);
         assert!(gdn.is_overwrite());
         assert_eq!(gdn.fields.len(), 3);
         for fields in &gdn.fields {
@@ -1640,13 +1863,36 @@ mod tests {
         let lent = paged(&["kv", "mtp"]);
         let backings = layout(&lent, &BTreeMap::new(), &contexts).unwrap();
 
-        assert_eq!(backings[0].planes.unwrap().layers, 4);
+        assert!(backings[0].is_paged() && backings[2].is_paged());
+        assert_eq!((backings[0].layers(), backings[2].layers()), (4, 1));
         assert!(backings[1].is_overwrite());
-        assert_eq!(backings[2].planes.unwrap().layers, 1);
+    }
+
+    /// A draft cache is laid out in pages of its declared planes whether or not the probe
+    /// drafted, as a model that carries a drafter declares it without speculating; the same
+    /// layout as when the probe's draft borrowed it. So is one whose entries depend on no input
+    /// after their positions (DeepSeek-V4.1's DSpark context) as well as one whose entries embed
+    /// the next token (Qwen3.6's MTP layer).
+    #[test]
+    fn a_draft_cache_is_laid_out_in_pages_whether_or_not_the_probe_drafted() {
+        for draft in [attention(1, 8).draft(), attention(1, 8).after(1).draft()] {
+            let contexts = named(vec![
+                ("kv", attention(4, 8)),
+                ("gdn", gated_delta(3)),
+                ("mtp", draft),
+            ]);
+            let undrafted = layout(&paged(&["kv"]), &BTreeMap::new(), &contexts).unwrap();
+            let drafted = layout(&paged(&["kv", "mtp"]), &BTreeMap::new(), &contexts).unwrap();
+
+            assert!(undrafted[2].is_paged());
+            assert_eq!(undrafted[2].layers(), 1);
+            assert_eq!(undrafted, drafted);
+        }
     }
 
     /// A model that takes images declares its encoder's output, appended fields keyed
-    /// by content, beside its cache: the base keeps it as the rank's encoder outputs.
+    /// by content, beside its cache: the base keeps it as the rank's encoder outputs, which a
+    /// prefill computes into its content staging.
     #[test]
     fn a_context_keyed_by_content_is_the_encoder_outputs() {
         let contexts = named(vec![
@@ -1655,15 +1901,16 @@ mod tests {
         ]);
         let backings = layout(&paged(&["kv"]), &BTreeMap::new(), &contexts).unwrap();
 
-        assert!(backings[0].planes.is_some());
+        assert!(backings[0].is_paged());
         assert_eq!(backings[1].name, "image");
         assert!(backings[1].is_content());
     }
 
-    /// Pages are laid out from the declared fields: two planes of one entry a position and at
-    /// most one field of index keys, one entry every `ratio` positions. Other declarations, and
-    /// empty content contexts, are refused; sliding windows and several appended and content
-    /// contexts are laid out.
+    /// Pages are laid out from the declared fields, whatever their number, shapes and types: an
+    /// indexer's keys every `ratio` positions beside the keys and values, or one layer of a
+    /// model's own encoded planes beside the marks of its positions. A context of no field or of
+    /// an empty entry, and an empty content context, are refused; sliding windows and several
+    /// appended and content contexts are laid out.
     #[test]
     fn pages_are_laid_out_from_the_declared_fields_and_refuse_what_the_pool_cannot_keep() {
         let refused = |contexts: Vec<(&str, Context)>| match layout(
@@ -1674,17 +1921,38 @@ mod tests {
             Ok(_) => panic!("the declaration was laid out"),
             Err(error) => error.to_string(),
         };
+        let laid = |context: Context| {
+            let mut backings = layout(
+                &paged(&["kv"]),
+                &BTreeMap::new(),
+                &named(vec![("kv", context)]),
+            )
+            .unwrap();
+            backings.remove(0)
+        };
+        let declared = |layout: &ContextLayout| -> Vec<Vec<(String, DType, Vec<usize>)>> {
+            layout
+                .fields
+                .iter()
+                .map(|fields| {
+                    fields
+                        .iter()
+                        .map(|field| (field.name.clone(), field.dtype, field.dims.clone()))
+                        .collect()
+                })
+                .collect()
+        };
 
-        // Planes of two shapes, and a single field, are no pages of the pool.
-        let skewed = Context::append(
+        // A layer of no field, and a field of no element, are no page of the pool.
+        assert!(refused(vec![("kv", Context::append(2, &[]))]).contains("a layer of fields"));
+        let empty = Context::append(
             2,
             &[
                 ("key", Element::Bf16, &[8, 128]),
-                ("value", Element::Bf16, &[8, 64]),
+                ("value", Element::Bf16, &[8, 0]),
             ],
         );
-        assert!(refused(vec![("kv", skewed)]).contains("one shape and type"));
-        assert!(refused(vec![("kv", rows_of(WIDTH))]).contains("two planes"));
+        assert!(refused(vec![("kv", empty)]).contains("`value` keeps no element"));
         assert!(
             refused(vec![
                 ("kv", attention(4, 8)),
@@ -1694,32 +1962,50 @@ mod tests {
         );
 
         // An indexer's keys, one of 64 elements every four positions, beside the planes.
-        let indexed = Context::append(
-            4,
-            &[
-                ("key", Element::Bf16, &[8, 128]),
-                ("value", Element::Bf16, &[8, 128]),
-                ("index_keys", Element::Bf16, &[64]),
-            ],
-        )
-        .every("index_keys", 4);
-        let backings = layout(
-            &paged(&["kv"]),
-            &BTreeMap::new(),
-            &named(vec![("kv", indexed)]),
-        )
-        .unwrap();
-        let planes = backings[0].planes.expect("the indexed planes");
+        let indexed = laid(
+            Context::append(
+                4,
+                &[
+                    ("key", Element::Bf16, &[8, 128]),
+                    ("value", Element::Bf16, &[8, 128]),
+                    ("index_keys", Element::Bf16, &[64]),
+                ],
+            )
+            .every("index_keys", 4),
+        );
+        assert!(indexed.is_paged());
+        assert_eq!(indexed.layers(), 4);
+        assert_eq!(indexed.strides, [1, 1, 4]);
         assert_eq!(
-            planes.index_keys,
-            Some(IndexKeys {
-                width: 64,
-                ratio: 4
-            })
+            indexed.decl.bytes_per_position,
+            4 * (2 * 8 * 128 * 2 + 64 * 2 / 4)
+        );
+
+        // One layer of a position's marks and sixteen encoded planes of 1216 elements, every
+        // field of which a page of the layer keeps, in the declared order.
+        let mut fields = vec![
+            ("key".to_owned(), Element::Bf16, vec![1, 16]),
+            ("value".to_owned(), Element::Bf16, vec![1, 16]),
+        ];
+        fields.extend((0..16).map(|plane| (format!("plane{plane}"), Element::Bf16, vec![1216])));
+        let borrowed: Vec<(&str, Element, &[usize])> = fields
+            .iter()
+            .map(|(name, dtype, dims)| (name.as_str(), *dtype, dims.as_slice()))
+            .collect();
+        let planes = laid(Context::append(1, &borrowed));
+        assert!(planes.is_paged());
+        assert_eq!(planes.layers(), 1);
+        assert_eq!(planes.strides, [1; 18]);
+        assert_eq!(
+            declared(&planes),
+            [fields
+                .iter()
+                .map(|(name, _, dims)| (name.clone(), DType::BF16, dims.clone()))
+                .collect::<Vec<_>>()]
         );
         assert_eq!(
-            backings[0].decl.bytes_per_position,
-            4 * (2 * 8 * 128 * 2 + 64 * 2 / 4)
+            planes.decl.bytes_per_position,
+            (2 * 16 + 16 * 1216) as u64 * 2
         );
 
         // Sliding window, several appended contexts and several content contexts.

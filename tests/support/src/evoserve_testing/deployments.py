@@ -115,13 +115,6 @@ def compile_roots(cache: Path) -> dict[str, Any]:
     return {"writable_root": str(own), "read_only_roots": others}
 
 
-def this_host() -> str:
-    """This host's name, ``uname -n``: how a node finds itself in a
-    package's ``hosts``.
-    """  # noqa: D205
-    return os.uname().nodename
-
-
 def free_port() -> int:
     """A TCP port no listener of this host holds now, which the kernel picks."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
@@ -131,12 +124,12 @@ def free_port() -> int:
 
 def two_hosts(host: RemoteHost) -> dict[str, Any]:
     """The options of a deployment over this host, its leader, and `host`:
-    both by their host names (``hosts``), and a join port of its own
-    (``admin_config.join``), so that concurrent cases' leaders bind no port
-    one another holds.
+    both by the addresses each reaches the other at (``hosts``), and a join
+    port of its own (``admin_config.join``), so that concurrent cases'
+    leaders bind no port one another holds.
     """  # noqa: D205
     return {
-        "hosts": [this_host(), host.name],
+        "hosts": [host.here, host.name],
         "admin_config": {"join": free_port()},
     }
 

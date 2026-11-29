@@ -78,7 +78,8 @@ arc-swap.workspace = true
 # The allocators the arena suite replays, the base it serves their calls from, and the digest
 # that pins its workloads to the published traces.
 bands.workspace = true
-# The device storage ledger the Storage Server serves from, timed from outside it.
+# The buffer pool whose arena ledger checks the replayed allocators' every answer, and the device
+# storage ledger the Storage Server serves from, timed from outside it.
 evoserve-core.workspace = true
 sha2.workspace = true
 slab.workspace = true

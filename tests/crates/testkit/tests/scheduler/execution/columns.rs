@@ -16,8 +16,8 @@ use std::borrow::Cow;
 
 use engine::batch::cache::ContextPolicy;
 use engine::batch::philox::request_sampling_key;
-use engine::batch::{Batch, NewSlot, Row, StateCopy, StepMode, VisionRows};
-use proto::request::{GenerationRequest, SamplingParams};
+use engine::batch::{NewSlot, Row, StateCopy, StepMode};
+use proto::request::{FinishReason, GenerationRequest, SamplingParams};
 use storage::runtime::{Completion, Request};
 
 use crate::harness::{BLOCK, Deployment, Harness, chat_image, prompt, token};
@@ -140,7 +140,7 @@ fn a_prefill_row_states_its_prompt_positions_lengths_sampling_and_penalties() {
     assert_eq!(batch.shape.mode, StepMode::PREFILL_OUTPUT);
     assert!(columns.banned.is_empty() && columns.biased.is_empty());
     assert!(columns.targets.is_empty() && columns.vision.is_empty());
-    assert!(columns.checkpoints.is_empty() && columns.state_copies.is_empty());
+    assert!(columns.state_copies.is_empty());
     harness.settle(100);
 }
 
@@ -175,8 +175,8 @@ fn a_decode_row_continues_its_slot_one_token_on() {
     };
     assert_eq!(rows.calls, [row(slots[0], 0..1), row(slots[1], 1..2)]);
 
-    let first = [harness.tokens(plain)[0], harness.tokens(tuned)[0]];
-    assert_eq!(columns.input_ids, first.map(|token| token as i32));
+    // The device's progress of each slot holds the token the row reads.
+    assert_eq!(columns.input_ids.len(), 2);
     assert_eq!(rows.positions, [6, 10]);
     assert_eq!(rows.cache_positions, [6, 10]);
     assert_eq!(rows.seq_lens, [7, 11]);
@@ -194,44 +194,33 @@ fn a_decode_row_continues_its_slot_one_token_on() {
     assert_eq!(batch.shape.mode, StepMode::DECODE_SAMPLED);
 }
 
-/// A decode whose request has a call on the device reads its token as -1: the runner takes the
-/// token its slot sampled last. A decode with nothing of its request in flight reads the token
-/// its request was sent last. Either way the decodes write the positions after the context in
-/// order (SD §3.4 "Queue depth and pipelining", `push_token_rows`).
+/// A decode is formed while a call of its request is still on the device: it continues its
+/// slot's progress, which the device computes, so the decodes write the positions after the
+/// context in order, whether or not a call of the request was in flight when each was formed (SD
+/// §3.4 "Queue depth and pipelining", `push_token_rows`).
 #[test]
-fn a_decode_behind_a_call_in_flight_reads_the_token_its_slot_sampled_last() {
+fn a_decode_behind_a_call_in_flight_continues_the_positions_after_it() {
     let mut harness = Deployment::tokens().build();
     let id = harness.submit(token(1, 6, 12));
     harness.run_until(20, |harness| harness.tokens(id).len() >= 3);
 
     // From here, each batch stays on the device through the step after it.
     harness.fake.hold();
-    let mut decodes: Vec<(Batch, Option<u32>)> = Vec::new();
+    let mut pipelined = 0;
     let mut in_flight = false;
-    while harness.terminal(id).is_none() && decodes.len() < 40 {
+    for _ in 0..40 {
+        if harness.terminal(id).is_some() {
+            break;
+        }
         let before = harness.batches().len();
         harness.step_slow();
         let formed = harness.batches().split_off(before);
-        // The outputs the step applied before it scheduled are the request's tokens now.
-        let last = harness.tokens(id).last().copied();
-        let carried = formed
-            .into_iter()
-            .find(|batch| batch.requests.contains(&id));
-        if let Some(batch) = &carried {
-            decodes.push((batch.clone(), (!in_flight).then_some(last).flatten()));
-        }
-        in_flight = carried.is_some();
+        let carried = formed.iter().any(|batch| batch.requests.contains(&id));
+        pipelined += usize::from(carried && in_flight);
+        in_flight = carried;
     }
     harness.fake.resume();
     harness.settle(100);
-
-    let mut pipelined = 0;
-    for (batch, read) in &decodes {
-        assert_eq!(batch.function, "decode");
-        let expected = read.map_or(-1, |token| token as i32);
-        assert_eq!(batch.columns.input_ids, [expected]);
-        pipelined += usize::from(read.is_none());
-    }
     assert!(pipelined > 0, "a decode was formed behind another");
     let written: Vec<i32> = harness
         .batches_of(id)
@@ -243,118 +232,11 @@ fn a_decode_behind_a_call_in_flight_reads_the_token_its_slot_sampled_last() {
     assert_eq!(harness.tokens(id).len(), 12);
 }
 
-/// A verification is one row of its request's committed token and the tokens proposed after it,
-/// at consecutive positions, continued from its slot's progress on the device: the host holds
-/// none of the proposals, which the step before proposed on the device, and the row is a
-/// progress step's of as many tokens (SD §3.4 "Speculation rows", `push_token_rows`).
+/// A model with a recurrent state computes a request's rows with no state copy, and the first
+/// row on a slot that continues a cached prefix restores the checkpoint its prefix ends at, the
+/// one of the block that ends there, before the forward (SD §3.4 "Recurrent-state checkpoints").
 #[test]
-fn a_verification_row_continues_its_slot_with_the_proposals_on_the_device() {
-    let mut harness = Deployment::tokens().speculative(2).build();
-    let id = harness.submit(token(1, 6, 12));
-    harness.settle(200);
-
-    let verifications = harness.batches_of_function(id, "verify");
-    let batch = verifications
-        .iter()
-        .find(|batch| batch.columns.input_ids.len() == 3)
-        .expect("a verification carries two drafts");
-    let columns = &batch.columns;
-    let rows = &columns.rows;
-    let start = rows.cache_positions[0];
-    let slot = rows.calls[0].slot;
-    assert_eq!(
-        rows.calls,
-        [Row {
-            slot,
-            function: Cow::Borrowed("verify"),
-            cache_group: 0,
-            rows: 0..1
-        }]
-    );
-
-    // Its first token is the request's token at `start`; its proposals are the device's alone.
-    let tokens: Vec<u32> = prompt(1, 6).into_iter().chain(harness.tokens(id)).collect();
-    assert_eq!(columns.input_ids, [tokens[start as usize] as i32, -1, -1]);
-    assert_eq!(rows.positions, [start, start + 1, start + 2]);
-    assert_eq!(rows.cache_positions, [start, start + 1, start + 2]);
-    assert_eq!(rows.seq_lens, [start + 3]);
-    assert_eq!(rows.query_offsets, [0, 3]);
-    assert_eq!(rows.logits_rows, [0]);
-    assert_eq!(columns.draws[0].position, (start + 3) as u64);
-    assert!(columns.penalties.is_empty());
-    assert_eq!(batch.shape.mode, StepMode::DECODE_GREEDY);
-    assert_eq!(batch.shape.tokens, 3);
-}
-
-/// An image block in a prefill row is named in the batch's vision rows: the token of the batch
-/// its rows start at, its rows, the rotary position they all share, and its encoder output's
-/// position in the request's encoder-output table; the text after it continues the rotary
-/// positions after the image's (SD §2.3 `VisionRows`; §3.4 `push_token_rows`).
-#[test]
-fn an_image_block_is_named_in_the_vision_rows_of_its_prefill() {
-    let mut harness = Deployment::tokens().images().build();
-    let chat = harness.submit(chat_image(1, 8, 6, 2));
-    harness.settle(100);
-
-    let batch = harness.batches_of_function(chat, "prefill").remove(0);
-    assert_eq!(batch.requests, [chat]);
-    let columns = &batch.columns;
-    // Its image lies at prompt position 4 and takes 6 rows and 6 positions.
-    assert_eq!(
-        columns.vision,
-        [VisionRows {
-            token: 4,
-            rows: 6,
-            start: 4,
-            feature: 0
-        }]
-    );
-    let positions: Vec<i32> = (0..4).chain([4; 6]).chain(10..14).collect();
-    assert_eq!(columns.rows.positions, positions);
-    assert_eq!(columns.rows.cache_positions, (0..14).collect::<Vec<i32>>());
-    assert_eq!(columns.rows.seq_lens, [14]);
-    assert_eq!(columns.draws[0].position, 14);
-}
-
-/// Around an image block a row embeds its request's tokens: the prompt text before the block,
-/// no token for the block's rows, the prompt text after it, and after the prompt the tokens the
-/// request generated, which its decodes read (SD §3.4 `push_token_rows`: `input_ids` are the
-/// prompt slice, a decode's last token, 0 for an image's rows).
-#[test]
-fn the_tokens_around_an_image_block_embed_the_prompt_and_the_output() {
-    let mut harness = Deployment::tokens().images().build();
-    let chat = harness.submit(chat_image(1, 8, 6, 3));
-    harness.settle(100);
-
-    let prefill = harness.batches_of_function(chat, "prefill").remove(0);
-    let text = prompt(1, 8);
-    let ids: Vec<i32> = text[..4]
-        .iter()
-        .map(|token| *token as i32)
-        .chain([0; 6])
-        .chain(text[4..].iter().map(|token| *token as i32))
-        .collect();
-    assert_eq!(prefill.columns.input_ids, ids);
-
-    let read: Vec<i32> = harness
-        .batches_of_function(chat, "decode")
-        .iter()
-        .map(|batch| batch.columns.input_ids[0])
-        .collect();
-    let sent: Vec<i32> = harness.tokens(chat)[..2]
-        .iter()
-        .map(|token| *token as i32)
-        .collect();
-    assert_eq!(read, sent);
-}
-
-/// A model with a recurrent state keeps it at the last block boundary a prompt chunk reaches, in
-/// the state table's position of the block that ends there; a decode keeps none off the state
-/// interval; and the first row on a slot that continues a cached prefix restores the checkpoint
-/// its prefix ends at, before the forward (SD §3.4 "Recurrent-state checkpoints"; §7.4 "Group
-/// rules and kept checkpoint boundaries").
-#[test]
-fn a_recurrent_state_is_kept_at_block_boundaries_and_restored_where_a_prefix_ends() {
+fn a_recurrent_state_is_restored_where_a_cached_prefix_ends() {
     let mut harness = Deployment::tokens()
         .cache(&[
             (ContextPolicy::append(), BLOCK),
@@ -363,17 +245,20 @@ fn a_recurrent_state_is_kept_at_block_boundaries_and_restored_where_a_prefix_end
         .build();
     let first = harness.submit(token(1, 10, 3));
     harness.settle(100);
+    assert!(
+        harness.finished_with(first, FinishReason::MaxTokens),
+        "{:?}",
+        harness.events(first)
+    );
+    assert_eq!(harness.tokens(first).len(), 3);
 
-    let prefill = harness.batches_of_function(first, "prefill").remove(0);
-    assert_eq!(prefill.columns.checkpoints, [8]);
-    assert!(prefill.columns.state_copies.is_empty());
-    for decode in harness.batches_of_function(first, "decode") {
-        assert!(decode.columns.checkpoints.iter().all(|kept| *kept == 0));
-        assert!(decode.columns.state_copies.is_empty());
+    for batch in harness.batches_of(first) {
+        assert!(batch.columns.state_copies.is_empty());
     }
 
     // A request of the same prompt continues from its hit at 8, which the checkpoint ending at
-    // 8 restores.
+    // 8 restores: the state table's column 2, the page after two blocks (column 0 is the live
+    // page).
     let mut again = token(2, 10, 2);
     again.prompt_token_ids = prompt(1, 10);
     let again = harness.submit(again);
@@ -383,9 +268,8 @@ fn a_recurrent_state_is_kept_at_block_boundaries_and_restored_where_a_prefix_end
     assert_eq!(prefill.columns.rows.cache_positions, [8, 9]);
     assert_eq!(
         prefill.columns.state_copies,
-        [StateCopy { slot, position: 1 }]
+        [StateCopy { slot, position: 2 }]
     );
-    assert!(prefill.columns.checkpoints.iter().all(|kept| *kept == 0));
 }
 
 /// A request's first row on a group starts its sampling state there: the tokens it generated
@@ -419,4 +303,146 @@ fn a_new_slot_starts_its_requests_history_bias_and_context() {
         assert_eq!(batch.columns.biased, [true]);
     }
     assert!(batches[1..].iter().all(|batch| batch.new_slots.is_empty()));
+}
+
+/// One batch is served by one mode: greedily only while every row that samples is greedy (a
+/// temperature of zero, no penalty, no bias, no ban), with a draw as soon as one row draws. A
+/// batch flags the rows of a request with a bias and only those; a batch whose rows have none
+/// states no bias column (SD §3.4 `seal`; §2.3 `Columns::biased`).
+#[test]
+fn a_batch_is_greedy_only_while_no_row_draws_and_flags_its_biased_rows_alone() {
+    // Two greedy requests: every batch of theirs is greedy and states no bias.
+    let mut harness = Deployment::tokens().build();
+    let first = harness.submit(token(1, 6, 3));
+    let second = harness.submit(token(2, 8, 3));
+    harness.settle(100);
+    for batch in harness.batches_of(first) {
+        assert!(batch.requests.contains(&second), "{:?}", batch.requests);
+        let greedy = match batch.function.as_ref() {
+            "prefill" => StepMode::PREFILL_GREEDY,
+            _ => StepMode::DECODE_GREEDY,
+        };
+        assert_eq!(batch.shape.mode, greedy, "{}", batch.function);
+        assert!(batch.columns.biased.is_empty());
+    }
+
+    // A request with a logit bias beside a greedy one: its row draws, so every batch of the two
+    // draws, and only its row is flagged.
+    let mut harness = Deployment::tokens().build();
+    let greedy = harness.submit(token(1, 6, 3));
+    let mut request = token(2, 8, 3);
+    request.sampling.logit_bias = vec![(1300, 1.0)];
+    let biased = harness.submit(request);
+    harness.settle(100);
+    for batch in harness.batches_of(greedy) {
+        assert_eq!(batch.requests, [greedy, biased]);
+        let drawn = match batch.function.as_ref() {
+            "prefill" => StepMode::PREFILL_OUTPUT,
+            _ => StepMode::DECODE_SAMPLED,
+        };
+        assert_eq!(batch.shape.mode, drawn, "{}", batch.function);
+        assert_eq!(batch.columns.biased, [false, true]);
+    }
+}
+
+/// A chunk that does not end its prompt states the prompt token after it, which a model whose
+/// context reads ahead of its positions embeds at the chunk's last one; the chunk that ends the
+/// prompt states none, its own sample coming next (SD §3.4 `push_token_rows`: `following`).
+#[test]
+fn a_chunk_that_does_not_end_its_prompt_states_the_prompt_token_after_it() {
+    let mut harness = Deployment::tokens().chunk(8).build();
+    let id = harness.submit(token(1, 20, 2));
+    harness.settle(100);
+
+    let tokens = prompt(1, 20);
+    let following: Vec<i32> = harness
+        .batches_of_function(id, "prefill")
+        .iter()
+        .map(|batch| {
+            let row = batch.requests.iter().position(|of| *of == id).unwrap();
+            batch.columns.following.get(row).copied().unwrap_or(-1)
+        })
+        .collect();
+    assert_eq!(following, [tokens[8] as i32, tokens[16] as i32, -1]);
+}
+
+/// A model with a recurrent state decodes a request past its prompt to its length, every
+/// overwritten context snapshotted: a decode step inside a block crosses no boundary and takes no
+/// snapshot.
+#[test]
+fn a_recurrent_request_decodes_to_its_length() {
+    let mut harness = Deployment::tokens()
+        .cache(&[
+            (ContextPolicy::append(), BLOCK),
+            (ContextPolicy::overwrite(), BLOCK),
+        ])
+        .build();
+    let id = harness.submit(token(1, 10, 8));
+    harness.settle(200);
+    assert!(
+        harness.finished_with(id, FinishReason::MaxTokens),
+        "{:?}",
+        harness.events(id)
+    );
+    assert_eq!(harness.tokens(id).len(), 8);
+}
+
+/// An image block in a prefill row is named in the batch's vision rows: the token of the batch
+/// its rows start at, its rows, the rotary position they all share and the image the batch
+/// encodes; the text after it continues the rotary positions after the image's, and the row's
+/// ids hold the prompt's text around the block and no id for its rows.
+#[test]
+fn an_image_block_is_named_in_the_vision_rows_of_its_prefill() {
+    let mut harness = Deployment::tokens().images().build();
+    let chat = harness.submit(chat_image(1, 8, 6, 2));
+    harness.settle(100);
+
+    let batch = harness.batches_of_function(chat, "prefill").remove(0);
+    assert_eq!(batch.requests, [chat]);
+    let columns = &batch.columns;
+    // Its image lies at prompt position 4 and takes 6 rows and 6 positions.
+    let blocks: Vec<(u32, u32, u32, &[u8])> = columns
+        .vision
+        .iter()
+        .map(|block| (block.token, block.rows, block.start, &*block.image))
+        .collect();
+    assert_eq!(blocks, [(4, 6, 4, &b"image"[..])]);
+    let positions: Vec<i32> = (0..4).chain([4; 6]).chain(10..14).collect();
+    assert_eq!(columns.rows.positions, positions);
+    assert_eq!(columns.rows.cache_positions, (0..14).collect::<Vec<i32>>());
+    assert_eq!(columns.rows.seq_lens, [14]);
+    assert_eq!(columns.draws[0].position, 14);
+
+    let text = prompt(1, 8);
+    let ids: Vec<i32> = text[..4]
+        .iter()
+        .map(|token| *token as i32)
+        .chain([0; 6])
+        .chain(text[4..].iter().map(|token| *token as i32))
+        .collect();
+    assert_eq!(columns.input_ids, ids);
+}
+
+/// An image whose logical positions are fewer than its rows: every row rotates from the image's
+/// start, and the text after it, and the decodes after the prompt, continue from the start plus
+/// the image's positions.
+#[test]
+fn the_text_after_an_image_rotates_on_from_its_logical_positions() {
+    let mut harness = Deployment::tokens().images().build();
+    let mut request = chat_image(1, 8, 6, 2);
+    request.multimodal_inputs.images[0].num_positions = 2;
+    let chat = harness.submit(request);
+    harness.settle(100);
+
+    let prefill = harness.batches_of_function(chat, "prefill").remove(0);
+    let positions: Vec<i32> = (0..4).chain([4; 6]).chain(6..10).collect();
+    assert_eq!(prefill.columns.rows.positions, positions);
+    assert_eq!(
+        prefill.columns.rows.cache_positions,
+        (0..14).collect::<Vec<i32>>()
+    );
+
+    let decode = harness.batches_of_function(chat, "decode").remove(0);
+    assert_eq!(decode.columns.rows.cache_positions, [14]);
+    assert_eq!(decode.columns.rows.positions, [10]);
 }

@@ -281,3 +281,75 @@ fn an_instance_that_takes_over_places_nothing_over_held_pages() {
     let slab2: Vec<Option<u64>> = (0..16).map(|slot| Some(2 * SLAB + slot * kv)).collect();
     assert_eq!(offsets, slab2);
 }
+
+/// An arena that grows after the allocator first placed in it, as a target's arena does after
+/// an epoch switch, is placed in past its earlier end: the slabs it gained join it free.
+#[test]
+fn an_arena_that_grew_is_placed_in_past_its_earlier_end() {
+    let mut base = base(2);
+    let mut slabs = Slabs::new(64);
+    let first =
+        base.run(|| slabs.allocate(&[demand(1, 0, 2 * MIB, 64), demand(1, 0, 2 * MIB, 64)]));
+    assert_eq!(first, [Some(0), Some(SLAB)]);
+    let full = base.run(|| slabs.allocate(&[demand(1, 0, 2 * MIB, 64)]));
+    assert_eq!(full, [None], "two slabs hold two pages");
+
+    base.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 4 * SLAB,
+    });
+    let grown =
+        base.run(|| slabs.allocate(&[demand(1, 0, 2 * MIB, 64), demand(1, 0, 2 * MIB, 64)]));
+    assert_eq!(grown, [Some(2 * SLAB), Some(3 * SLAB)]);
+}
+
+/// An arena whose bytes end before pages the base still holds, as while the base waits for the
+/// pages past a lower quota to leave, places nothing past its end: not in a free slab there, nor
+/// in a vacant slot of a run there. Once the arena takes its bytes back, the slabs past the end
+/// are placed in again, except over the pages still held there.
+#[test]
+fn an_arena_that_ends_before_held_pages_places_nothing_past_its_end() {
+    let mut base = base(4);
+    let mut slabs = Slabs::new(64);
+    let kv = 128 * KIB;
+
+    // Slab 3 holds a run of one page, slab 2 a whole one; slabs 0 and 1 are full.
+    let fill: Vec<Demand> = (0..49).map(|_| demand(1, 0, kv, 64)).collect();
+    let placed = base.run(|| slabs.allocate(&fill));
+    assert!(placed.iter().all(Option::is_some));
+    let last = placed[48].unwrap();
+    assert_eq!(last, 3 * SLAB);
+    let freed: Vec<Page> = placed[..16]
+        .iter()
+        .map(|offset| Page {
+            arena: 0,
+            offset: offset.unwrap(),
+            bytes: kv,
+        })
+        .collect();
+    base.run(|| slabs.deallocate(&freed));
+
+    // The arena ends after two slabs: only slab 0's freed slots take pages.
+    base.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 2 * SLAB,
+    });
+    let bounded: Vec<Demand> = (0..20).map(|_| demand(2, 0, kv, 64)).collect();
+    let offsets = base.run(|| slabs.allocate(&bounded));
+    let expected: Vec<Option<u64>> = (0..16)
+        .map(|slot| Some(slot * kv))
+        .chain(std::iter::repeat_n(None, 4))
+        .collect();
+    assert_eq!(offsets, expected);
+
+    // Taken back, the arena places in slab 3's vacant slots again, around its held page.
+    base.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 4 * SLAB,
+    });
+    let offsets = base.run(|| slabs.allocate(&[demand(3, 0, kv, 64)]));
+    assert_eq!(offsets, [Some(3 * SLAB + kv)]);
+}

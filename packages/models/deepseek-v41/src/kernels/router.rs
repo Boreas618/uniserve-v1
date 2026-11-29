@@ -1,0 +1,191 @@
+//! Blackwell `sm_100a` non-TMEM PDL MoE router (`gate` BF16->FP32 GEMV/MMA + fused
+//! `route_align` / split `route` + deterministic bitmask `align`), on the forward's stream or
+//! started beside it ([`start_router`]) concurrently with `SharedUpSwigluQuant`.
+
+use evoserve::compute::{self, Arg, Grid, Source, Started};
+use evoserve::kernel::Kernel;
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Result, register};
+
+use super::{Grouping, is_sm100};
+
+/// Native Blackwell `sm_100a` non-TMEM PDL MoE router module.
+const ROUTER_OVERLAP_SM100: Source = Source::Cuda {
+    files: &[
+        evoserve::kernel_file!("router_overlap_build.py", "router_overlap_build.py"),
+        evoserve::kernel_file!("router_overlap_sm100.cu", "router_overlap_sm100.cu"),
+    ],
+    module: "router_overlap_build",
+};
+
+/// The FP32 elements of the router's split-K partials (`kMaxPartialFloats` of
+/// `router_overlap_sm100.cu`): a step whose `tokens · experts` (experts padded to 128) exceed it
+/// takes no split-K gate (`phase = 4`).
+pub const ROUTER_PARTIALS: usize = 524_288;
+
+/// The U32 arrival counters of the router's split-K kernels (`kCounters`).
+pub const ROUTER_COUNTERS: usize = 64;
+
+/// The split-K scratch of one router call, or of a `phase = 4` gate and the `phase = 5` reduce
+/// started after it, which read the same partials: `(partials, counters)`, temporaries of the
+/// launching forward. The module zeroes the counters on the stream of each launch that arrives
+/// on them.
+pub fn router_scratch() -> (Tensor, Tensor) {
+    (
+        Tensor::temporary(&[ROUTER_PARTIALS], DType::F32),
+        Tensor::temporary(&[ROUTER_COUNTERS], DType::U32),
+    )
+}
+
+operator! {
+    /// Overlapped non-TMEM MoE router: computes FP32 `logits = x · weightᵀ`, selects top-k experts
+    /// (`sqrt(softplus(logit)) + bias` with lowest-index tie-break) into `routes` `[tokens, 2·top]`
+    /// I32, and builds the deterministic `Grouping` tile layout in `aligned`.
+    ///
+    /// `phase` selects the native entry action on the forward's stream:
+    /// - `2`: `gate + route + align` (using 2D-TMA `tcgen05` `W128xX32` split-K `gate` when
+    ///   `tokens > 64`);
+    /// - `4`: the 2D-TMA `tcgen05` (`W128xX32`) split-K BF16->FP32 `gate` alone, whose partials
+    ///   the reduce [`start_router`] starts with `phase = 5` reads.
+    ///
+    /// [`start_router`] starts phases `0` (`gate + route + align`), `3` (`route + align` over
+    /// precomputed FP32 `logits`) and `5` (the 1-launch `route_align_sk` reduce of a `phase = 4`
+    /// gate) beside the forward.
+    RouterOverlap, RouterOverlapArgs = "router_overlap" {
+        x: read,
+        weight: read,
+        bias: read,
+        logits: write,
+        routes: write,
+        aligned: write,
+        partials: write,
+        counters: write,
+        first: integer,
+        held: integer,
+        scale: float,
+        phase: integer,
+    }
+}
+
+/// The call of `phase` over `a`.
+fn router_call(a: RouterOverlapArgs<'_>, phase: usize) -> Option<Vec<Arg<'_>>> {
+    let tokens = a.x.len();
+    let hidden = a.x.width();
+    let experts = a.weight.len();
+    let top = a.routes.width() / 2;
+    if tokens == 0 || a.held == 0 {
+        return None;
+    }
+    let grouping = Grouping::new(tokens * top, a.held);
+    Some(vec![
+        Arg::Read(a.x),
+        Arg::Read(a.weight),
+        Arg::Read(a.bias),
+        Arg::Write(a.logits),
+        Arg::Write(a.routes),
+        Arg::Write(a.aligned),
+        Arg::Write(a.partials),
+        Arg::Write(a.counters),
+        Arg::from(tokens),
+        Arg::from(hidden),
+        Arg::from(experts),
+        Arg::from(top),
+        Arg::from(a.first),
+        Arg::from(a.held),
+        Arg::from(grouping.capacity),
+        Arg::from(grouping.tiles),
+        Arg::from(grouping.tile),
+        Arg::from(phase),
+        Arg::from(a.scale),
+    ])
+}
+
+struct RouterOverlapKernel;
+
+impl Kernel<RouterOverlap> for RouterOverlapKernel {
+    fn launch(&self, a: RouterOverlapArgs<'_>) -> Result<()> {
+        let phase = a.phase;
+        let Some(mut args) = router_call(a, phase) else {
+            return Ok(());
+        };
+        let module = compute::module(ROUTER_OVERLAP_SM100, &[])?;
+        compute::launch(&module, Grid::linear(1), &mut args)
+    }
+}
+
+/// Starts router `a.phase` (`0`, `3` or `5`) beside the forward: `routes` and `aligned` (and
+/// `logits` for phase `0`) are readable after the returned launch is waited for. `None` for no
+/// tokens or no held experts.
+pub fn start_router(a: RouterOverlapArgs<'_>) -> Result<Option<Started<'_>>> {
+    let phase = a.phase;
+    let Some(args) = router_call(a, phase) else {
+        return Ok(None);
+    };
+    let module = compute::module(ROUTER_OVERLAP_SM100, &[])?;
+    compute::start(&module, Grid::linear(1), args).map(Some)
+}
+
+/// Whether the non-TMEM SM100 PDL router overlap path serves this physical MoE geometry.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn router_is_overlapped(
+    tokens: usize,
+    hidden: usize,
+    experts: usize,
+    top: usize,
+    first: usize,
+    held: usize,
+    x: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+) -> Result<bool> {
+    if tokens == 0 || tokens > 64 || held == 0 || held > 512 {
+        return Ok(false);
+    }
+    let grouping = Grouping::new(tokens * top, held);
+    Ok(is_sm100()?
+        && hidden > 0
+        && hidden.is_multiple_of(32)
+        && experts > 0
+        && experts <= 512
+        && experts.is_multiple_of(8)
+        && experts >= top
+        && first + held <= experts
+        && matches!(top, 3 | 6)
+        && grouping.tile == 16
+        && x.dtype() == DType::Bf16
+        && weight.dtype() == DType::Bf16
+        && bias.dtype() == DType::F32)
+}
+
+/// Whether non-TMEM SM100 PDL `route + align` (`RouterOverlap` `phase = 3`) can overlap
+/// `SharedUpSwigluQuant` after cuBLASLt `gate` `Gemm` (`tokens <= 256`, covering BS=32/64).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn router_route_align_is_overlapped(
+    tokens: usize,
+    hidden: usize,
+    experts: usize,
+    top: usize,
+    first: usize,
+    held: usize,
+    bias: &Tensor,
+) -> Result<bool> {
+    if tokens == 0 || tokens > 256 || held == 0 || held > 512 {
+        return Ok(false);
+    }
+    let grouping = Grouping::new(tokens * top, held);
+    Ok(is_sm100()?
+        && hidden > 0
+        && hidden.is_multiple_of(32)
+        && experts > 0
+        && experts <= 512
+        && experts.is_multiple_of(8)
+        && experts >= top
+        && first + held <= experts
+        && matches!(top, 3 | 6)
+        && grouping.tile == 16
+        && bias.dtype() == DType::F32)
+}
+
+pub(super) fn register() {
+    register::kernel::<RouterOverlap>("", RouterOverlapKernel);
+}

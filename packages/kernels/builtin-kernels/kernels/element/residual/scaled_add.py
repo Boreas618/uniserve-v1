@@ -43,3 +43,39 @@ def _scaled_add_kernel(
         value.to(target_ptr.dtype.element_ty, fp_downcast_rounding="rtne"),
         mask=live,
     )
+
+
+@triton.jit
+def _euler_step_kernel(
+    out_ptr,
+    sample_ptr,
+    velocity_ptr,
+    sigmas_ptr,
+    elements,
+    BLOCK: tl.constexpr,
+):
+    """One block of the flow-matching Euler step, ``out = sample + velocity · (sigma − sigma_next)``.
+
+    The step's ``(sigma, sigma_next)`` are the two FP32 values at ``sigmas_ptr``, read on the
+    device, so a captured step serves every step of a schedule. The arithmetic is the scaled step's
+    above with ``beta = 1`` and ``alpha`` the FP32 difference of the two levels, compiled without
+    fused multiply-adds: ``alpha · velocity`` rounds to FP32, the sum rounds to FP32 and then once
+    into the output's type, which is how the scaled step compiles (its ``alpha · source`` product
+    rounds before the fused ``beta · target`` add), so it stores the bits the host-coefficient
+    step stores.
+    """
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    live = offsets < elements
+    sigma = tl.load(sigmas_ptr)
+    sigma_next = tl.load(sigmas_ptr + 1)
+    alpha = sigma - sigma_next
+    beta = tl.full((), 1.0, tl.float32)
+
+    sample = tl.load(sample_ptr + offsets, mask=live, other=0.0).to(tl.float32)
+    velocity = tl.load(velocity_ptr + offsets, mask=live, other=0.0).to(tl.float32)
+    value = beta * sample + alpha * velocity
+    tl.store(
+        out_ptr + offsets,
+        value.to(out_ptr.dtype.element_ty, fp_downcast_rounding="rtne"),
+        mask=live,
+    )

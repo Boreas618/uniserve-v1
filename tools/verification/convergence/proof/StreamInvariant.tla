@@ -495,7 +495,7 @@ WF(w) ==
     /\ eng[w].whole \in BOOLEAN
     /\ LaunchInv(w) /\ WorldStreamInv(w)
 
-LEMMA WorldFactsS ==
+LEMMA StreamWorldFacts ==
   ASSUME StreamInv, NEW w \in Worlds
   PROVE  WF(w)
   <1>1. IsSeq(stream[w])
@@ -525,7 +525,7 @@ LEMMA JobStep ==
          WorldStreamInv(w)'
   PROVE  StreamInv'
   <1>0. /\ w \in Launches /\ IsSeq(stream[w]) /\ Len(stream[w]) \in Nat
-    BY WorldFactsS DEF WF
+    BY StreamWorldFacts DEF WF
   <1> DEFINE s2 == Append(stream[w], j)
              L == Len(stream[w])
   <1>1. stream'[w] = s2 /\ IsSeq(s2) /\ Len(s2) = L + 1
@@ -689,7 +689,7 @@ LEMMA StepSwitchBucket ==
   <1>0. Hazards = {}
     BY Assumptions DEF Design
   <1>1. WF(w)
-    BY WorldFactsS
+    BY StreamWorldFacts
   <1> USE DEF WF
   <1> DEFINE g == eng[w].next
              j == [k |-> "bucket", b |-> b, g |-> g]
@@ -736,7 +736,7 @@ LEMMA StepSwitchWhole ==
   ASSUME StreamInv, NEW w \in Worlds, SwitchWhole(w)
   PROVE  StreamInv'
   <1>1. WF(w)
-    BY WorldFactsS
+    BY StreamWorldFacts
   <1> USE DEF WF
   <1> DEFINE j == [k |-> "whole", g |-> eng[w].next]
              s == stream[w]
@@ -770,7 +770,7 @@ LEMMA StepSwitchEnds ==
   <1>0. Hazards = {}
     BY Assumptions DEF Design
   <1>1. WF(w)
-    BY WorldFactsS
+    BY StreamWorldFacts
   <1> USE DEF WF
   <1> DEFINE e2 == [eng[w] EXCEPT !.gst = "trial"]
   <1>2. /\ eng[w].gst = "switching" /\ eng[w].whole
@@ -795,7 +795,7 @@ LEMMA RollbackJobStep ==
          UNCHANGED <<pos, graph, installed, released, switching, ran, misrun>>
   PROVE  StreamInv'
   <1>1. WF(w)
-    BY WorldFactsS
+    BY StreamWorldFacts
   <1> USE DEF WF
   <1> DEFINE j == [k |-> "rollback", g |-> eng[w].next, kept |-> eng[w].gen]
              s == stream[w]
@@ -828,7 +828,7 @@ LEMMA StepGoesBack ==
   ASSUME StreamInv, NEW w \in Worlds, GoesBack(w)
   PROVE  StreamInv'
   <1>1. WF(w)
-    BY WorldFactsS
+    BY StreamWorldFacts
   <1> USE DEF WF
   <1>2. eng' = [eng EXCEPT ![w] = [eng[w] EXCEPT !.gst = "steady", !.next = 0]]
     BY <1>1 DEF GoesBack, StreamInv, StreamTypeOK
@@ -839,7 +839,7 @@ LEMMA StepBatch ==
   ASSUME StreamInv, NEW w \in Worlds, NEW b \in Buckets, Batch(w, b)
   PROVE  StreamInv'
   <1>1. WF(w)
-    BY WorldFactsS
+    BY StreamWorldFacts
   <1> USE DEF WF
   <1> DEFINE j == [k |-> "batch", b |-> b]
              s == stream[w]
@@ -1086,7 +1086,7 @@ LEMMA StepReceive ==
                    s == stream[l]
                    L == Len(s)
         <4>1. WF(l)
-          BY <3>1, WorldFactsS
+          BY <3>1, StreamWorldFacts
         <4>2. /\ eng' = [eng EXCEPT ![l] = e2]
               /\ stream' = [stream EXCEPT ![l] = Append(@, j)]
               /\ switching' = [switching EXCEPT ![l] = {}]
@@ -1177,7 +1177,7 @@ LEMMA StepReceive ==
                      s == stream[l]
                      L == Len(s)
           <5>1. WF(l)
-            BY <4>1, WorldFactsS
+            BY <4>1, StreamWorldFacts
           <5>2. /\ eng' = [eng EXCEPT ![l] = e2]
                 /\ stream' = [stream EXCEPT ![l] = Append(@, j)]
                 /\ UNCHANGED <<switching, graph, released>>
@@ -1232,7 +1232,7 @@ LEMMA StepReceive ==
                      s == stream[l]
                      L == Len(s)
           <5>1. WF(l)
-            BY <4>1, WorldFactsS
+            BY <4>1, StreamWorldFacts
           <5>2. /\ eng' = [eng EXCEPT ![l] = e2]
                 /\ stream' = [stream EXCEPT ![l] = Append(@, j)]
                 /\ UNCHANGED <<switching, graph, released>>
@@ -1284,7 +1284,7 @@ LEMMA StepReceive ==
                    s == stream[l]
                    L == Len(s)
         <4>1. WF(l)
-          BY <3>1, WorldFactsS
+          BY <3>1, StreamWorldFacts
         <4>2. /\ eng' = [eng EXCEPT ![l] = e2]
               /\ stream' = [stream EXCEPT ![l] = Append(@, j)]
               /\ UNCHANGED <<switching, graph, released>>
@@ -1406,8 +1406,8 @@ LEMMA StreamNext ==
     BY <1>1, <1>0 DEF vars, engineVars, batchVars
   <1>2. CASE Apply \/ (\E kind \in {"commit", "rollback", "threshold", "begin_trial"} : Decide(kind))
              \/ (\E s \in Steers : Steer(s))
-             \/ Wake \/ TakeEnd \/ RetainWeights \/ (\E l \in StopEngines : StopEngine(l))
-    BY <1>2, <1>0 DEF Apply, Decide, Steer, Wake, TakeEnd, RetainWeights, StopEngine, OutsideDaemon
+             \/ Wake \/ TakeEnd \/ RetainWeights
+    BY <1>2, <1>0 DEF Apply, Decide, Steer, Wake, TakeEnd, RetainWeights, OutsideDaemon
   <1>3. CASE \E x \in Executors : Perform(x)
     <2> SUFFICES ASSUME NEW x \in Executors, Perform(x) PROVE StreamInv'
       BY <1>3

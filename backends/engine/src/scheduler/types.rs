@@ -4,9 +4,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroUsize;
-use std::ops::Range;
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender};
 use proto::config::{SchedulerConfig, Tuning};
@@ -17,48 +16,69 @@ use storage::runtime::{self, GroupId, OwnerId};
 
 use crate::batch::{Batch, BatchId, BatchOutput, Capacity, Numerics};
 
-/// The tracing target of each step's trace line (`schedule.rs`, `mod.rs`).
-pub(super) const STEPS: &str = "engine::scheduler::steps";
-
 /// The executor of a scheduler's worker groups, as the scheduler drives it (BP §9 and §17, A1
-/// to A4).
+/// to A4): the seam between the scheduler, which decides through the core's machines what each
+/// batch computes and which pages each request holds, and the workers, which run the batches and
+/// keep the device tables.
 ///
-/// - `submit`: the batch's output arrives exactly once as [`Message::Output`].
-/// - `map`: a completion that gives entries (`Attached`, `Allocated`, `Pinned`, `Transferred`,
-///   `Copy`, and the responses to a copy's `Finish`: `Loaded`, `Cloned`, `Duplicate`), with the
-///   request it responds and that request's number, is written into `group`'s device block tables
-///   at the positions the request names, under `slot` (the slot row of the request's owner on
-///   that group; for a group that reads a class it does not write, the slot of the request's own
-///   owner there), or its copies are queued, before the group's next batch launches. The entries
-///   of a `Load` or a `Clone` appear with the response to its `Finish`, read-only for a `Load` and
-///   writable for a `Clone`. The executor writes no entry from any other source. A queued copy
-///   runs with the group's next batch, and its `Finish { copy, ok, after }`, with the group's
-///   stamp, returns in [`Message::Submit`].
-/// - `stamp`: `Release`, `Detach`, `Commit` and `Transfer`, and the `Finish { ok: false }` that
-///   gives a copy up, are applied to `group`'s device block tables (the entries a `Release`, a
-///   `Detach` or a `Transfer` names are removed, the entry a `Commit` names is marked read-only; a
-///   given-up copy joins no further batch and is dropped if it has not started), stamped with
-///   the sequence of the last batch the group launched in their `after`, and every one of them
-///   returns in [`Message::Submit`]. A given-up copy that has started is covered by that stamp
-///   and gets no `Finish` of its own.
-/// - A batch writes only entries that came from `Allocated` or `Cloned` and that no `Commit` has
+/// - `submit`: the batch's output arrives exactly once as [`Message::Output`]. Each call row of
+///   a token batch ([`crate::batch::Row`]) is one row of a step the core launched
+///   (`evoserve_core::serving::LaunchRow`): its request's slot on the group, its function, and
+///   its rows in the batch's columns; a staged row (a prompt chunk) states its tokens' ids,
+///   rotary positions and cache positions, a progress row continues at its slot's length on the
+///   device. The runner derives the device row record `prepare_inputs` reads (`[rows, 6]`: slot,
+///   first token, tokens, extent, a staged row's first draw and cache position, `u32::MAX` to
+///   continue at the slot's length) from these columns alone.
+/// - `map`: the device tables' only writer. A completion of the buffer pool that places, moves or
+///   frees pages, with the request it responds (`None` for a completion that responds to no
+///   request) and that request's number, is applied to `group`'s device tables before the
+///   group's next batch launches, under `slot` (the slot row of the request's owner on that
+///   group; `u32::MAX` for a completion that names no owner):
+///   - `Attach` / `Attached`: the owner holds `slot`;
+///   - `Grow` / `Place { owner, blocks }`: each new block `(class, position, pages)` is entered in
+///     the owner's per-layer page tables of its class (an appended context: one page per layer
+///     at the block's index; an overwritten one: its live page or the checkpoint column of the
+///     block), writable;
+///   - `Pin` / `Pinned { blocks }`: each shared block is entered read-only from block `at`;
+///   - `Import` / `Imported { pages }` and `Replicate` / `Replicated { pages }`: the pages of a
+///     handoff or a replica are entered at the positions the request names;
+///   - `None` / `Move { id, page, to, after }`: once the batches `after` ended the page is copied
+///     to `to` (`copy_pages`), every table entry naming it is repointed, and
+///     `Request::Moved { id, ok, after }`, with the group's stamp, returns in
+///     [`Message::Submit`];
+///   - `None` / `Freed { pages }`: no table names these pages any more (the tables check it);
+///   - `Copy` and the responses to a copy's `Finish` (`Loaded`, `Cloned`, `Duplicate`): as before,
+///     the copy is queued, and its `Finish { copy, ok, after }` returns in [`Message::Submit`].
+///
+///   A table entry is a page's index in the device arena at its class's alignment, `u32::MAX`
+///   for none; the per-layer tables are `[layers, slots + 1, width]`, the state tables
+///   `[slots + 1, columns, fields]` (column 0 the live page). The executor writes no entry from
+///   any other source.
+/// - `stamp`: `Release`, `Detach`, `Commit`, `Lend`, `Replicate`, `Moved` and the
+///   `Finish { ok: false }` that gives a copy up are applied to `group`'s device tables (the
+///   entries a `Release` or a `Detach` names are cleared, the entry a `Commit` names is marked
+///   read-only; a given-up copy joins no further batch and is dropped if it has not started),
+///   stamped with the sequence of the last batch the group launched in their `after`, and every
+///   one of them returns in [`Message::Submit`]. A given-up copy that has started is covered by
+///   that stamp and gets no `Finish` of its own.
+/// - A batch writes only entries that came from `Place` or `Cloned` and that no `Commit` has
 ///   marked, and a copy's destination is written only by that copy.
 pub trait Executor: Send {
     /// Runs a batch on its group.
     fn submit(&self, batch: Batch);
 
-    /// Writes the entries a completion gives into `group`'s device block tables, or queues its
-    /// copies.
+    /// Applies a completion of the buffer pool to `group`'s device tables (the contract above),
+    /// with the request it responds, if any.
     fn map(
         &self,
         group: GroupId,
         slot: u32,
         id: storage::runtime::RequestId,
-        request: storage::runtime::Request,
+        request: Option<storage::runtime::Request>,
         completion: storage::runtime::Completion,
     );
 
-    /// Applies requests to `group`'s device block tables and returns them stamped.
+    /// Applies requests to `group`'s device tables and returns them stamped.
     fn stamp(&self, group: GroupId, requests: Vec<storage::runtime::Request>);
 }
 
@@ -136,8 +156,13 @@ impl std::error::Error for Error {}
     reason = "a batch and its output travel once per batch, by value, as the message itself"
 )]
 pub enum Message {
-    /// A request from the daemon, with the event window its consumer stated.
-    AddRequest(proto::request::Request, std::num::NonZeroU32),
+    /// A request from the daemon, with the event window its consumer stated and, for a media
+    /// request, the containers of its conditions in condition order (none for a token request).
+    AddRequest(
+        proto::request::Request,
+        std::num::NonZeroU32,
+        Vec<std::sync::Arc<proto::MappedMedia>>,
+    ),
     /// A warm-up request of the engine (SD §3.2), with the event window it is scheduled under:
     /// served like a request from the daemon, under an id the scheduler gives it, with its events
     /// dropped ([`Scheduler::warm_up`]).
@@ -154,17 +179,16 @@ pub enum Message {
     /// From the executor: a job of a worker group outside a batch, a `map` or a `stamp`, failed.
     /// The group's device block tables lack what the scheduler counts on, so it fails at once.
     Failed(Error),
-    /// How the full pages of a request that imports a lend arrive, which the KV program chose
-    /// for its [`Output::Handoff`].
-    Path(RequestId, evoserve::kv::Path),
     /// Form no batch; the reply is sent once nothing is in flight.
     Pause(Sender<()>),
     Resume,
     /// Admit nothing new; running requests end or migrate for the cause by the deadline, and with
     /// no deadline every request held runs to its end, the queued ones admitted in their turn;
-    /// with `true`, give device memory back by `Resize`. The reply is sent once no request
-    /// remains.
-    Drain(MigrationCause, Option<Instant>, bool, Sender<()>),
+    /// with `true`, give device memory back by `Resize`. With the second `true`, a request still
+    /// running at the deadline migrates with a lend of its committed positions, for the KV
+    /// cache's lease, instead of being evicted. The reply is sent once no request remains and
+    /// every lend the drain made ended.
+    Drain(MigrationCause, Option<Instant>, bool, bool, Sender<()>),
     /// What a schedule of this scheduler is instantiated over (`Preparation`): the reply,
     /// which another thread instantiates a schedule with beside serving.
     Prepare(Sender<super::package::Preparation>),
@@ -192,12 +216,21 @@ pub enum Message {
     /// `Resize { region, units }` at the buffer pool, the region by its number; the reply, sent at
     /// its `Resized`, is the units the region reached, which a shrink and a grow may stop short of.
     Resize(u8, u32, Sender<u32>),
-    /// `Resize { region, units }` at the buffer pool, the region by its number, which bounds the
-    /// region to `units` as `Resize` does; the reply is sent once a `Resized` states that the
-    /// region holds no more than `units`, which it reaches as the requests holding units past
-    /// the bound let them go (`resize.rs`), with the units it holds then. A drain that ends the
-    /// bound first is responded to with the units the region holds at that moment.
-    Bound(u8, u32, Sender<u32>),
+    /// The region (by number) has growth outstanding toward `Some(units)`: the engine creates
+    /// its segments now, or memory the deployment's other epochs hold returns to its quota as
+    /// they drain and a `Grow` creates them then. A request the region does not hold yet, which
+    /// it holds at those units, waits for the growth; `None` once no growth is outstanding, when
+    /// such a request ends as one the region can never hold.
+    Growing(u8, Option<u32>),
+    /// Bound the region (by number) to `units`, which the pages it holds may still reach past:
+    /// from now on the bound is its quota, within which its pages are placed and its requests
+    /// admitted, and `Resize { region, units }` is asked of the buffer pool as the places past
+    /// the bound are freed, one resize in flight at a time. The cached blocks no request holds are
+    /// evicted as the bound begins, and again once only pages no running request placed lie past
+    /// it. The reply states how the bound ended
+    /// ([`Bounded`]): reached, held past the deadline, or ended first by a drain or a later
+    /// `Resize` or `Bound` of the region.
+    Bound(u8, u32, Instant, Sender<Bounded>),
     /// Before a region (by number) gives back its units past `units`, as a generation update's
     /// room does, store to the host tier the cached blocks the shrink to `units` evicts that have
     /// no host copy, so a later prompt finds them there; the reply is sent, with the blocks
@@ -206,6 +239,24 @@ pub enum Message {
     Demote(u8, u32, Sender<u32>),
     /// End every request the scheduler holds, aborted, and stop.
     Shutdown,
+}
+
+/// How a `Message::Bound` ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bounded {
+    /// A `Resized` stated that the region holds no more than the bound: the units it holds.
+    Reached(u32),
+    /// The deadline passed first, and the region keeps the quota it holds: the units it holds,
+    /// the units its pages reach, and how many running requests hold pages past the bound (the
+    /// rest are cached blocks a request still maps, or pages the pool stated without an owner).
+    Held {
+        units: u32,
+        reach: u32,
+        requests: usize,
+    },
+    /// A drain, or a later `Resize` or `Bound` of the region, ended the bound first: the units
+    /// the region holds.
+    Ended(u32),
 }
 
 /// What leaves the scheduler's thread, on its one channel (vLLM's `EngineCoreOutputs`).
@@ -228,10 +279,10 @@ pub enum Output {
     NumericalFault(BatchId, Vec<RequestId>),
     /// A region, by its number, and its units after a shrink of a drain.
     Shrunk(u8, u32),
-    /// A request imports what a prefill replica lent: how its full pages arrive is the KV
-    /// program's to choose, through the engine's Storage Server, and the engine responds with
-    /// [`Message::Path`].
-    Handoff(RequestId, evoserve::kv::Handoff),
+    /// The scheduler holds no request (`true`): none waits, runs or is kept until its end is
+    /// forgotten; or it holds one again (`false`). Sent at the end of the step that changed it,
+    /// so the engine reads each change once, in order with the events before it.
+    Idle(bool),
     /// The scheduler stopped.
     Failed(Error),
 }
@@ -334,66 +385,6 @@ pub(super) fn migratable(cause: MigrationCause) -> Event {
     }
 }
 
-/// The one value of `stated`, the statements of a scheduler's groups, that every group stating
-/// one (a value other than the empty default) states; the empty default when none does, `None`
-/// when two differ.
-/// What a refusal of the identities of the weights that compute the encoder outputs names.
-pub(super) const ENCODER_IDENTITIES: &str =
-    "identities of the weights that compute their encoder outputs";
-
-/// The refusal of what the scheduler's groups state differently, `what` naming it.
-pub(super) fn differ(what: &str) -> Error {
-    Error::InvalidRequest(format!("the scheduler's groups state different {what}"))
-}
-
-pub(super) fn agreed<'a, T>(stated: impl IntoIterator<Item = &'a T>) -> Option<T>
-where
-    T: Clone + Default + PartialEq + 'a,
-{
-    let empty = T::default();
-    let mut stated = stated.into_iter().filter(|value| **value != empty);
-    let first = stated.next().cloned().unwrap_or_default();
-    stated.all(|other| *other == first).then_some(first)
-}
-
-/// The scheduler's one reading of the host's monotonic clocks, taken once per process, from
-/// which every instant is placed: an `Instant` and the buffer pool's protocol clock in
-/// nanoseconds at that instant (`storage::runtime::monotonic_nanos`).
-fn clocks() -> (Instant, u64) {
-    static ORIGIN: OnceLock<(Instant, u64)> = OnceLock::new();
-    *ORIGIN.get_or_init(|| (Instant::now(), storage::runtime::monotonic_nanos()))
-}
-
-/// `span` in whole nanoseconds, saturating.
-fn nanos(span: Duration) -> u64 {
-    u64::try_from(span.as_nanos()).unwrap_or(u64::MAX)
-}
-
-/// Nanoseconds of the host's monotonic clock at `at`: the clock of `Cached::last_used` and of a
-/// `Prefetch`'s deadline, which the buffer pool compares with its own reading of the clock in
-/// its own process (`storage::runtime::Request::Prefetch`). A package is lent instants on the
-/// base's clock instead ([`base_nanos`]).
-pub(super) fn monotonic_nanos(at: Instant) -> u64 {
-    let (origin, monotonic) = clocks();
-    if at >= origin {
-        monotonic.saturating_add(nanos(at - origin))
-    } else {
-        monotonic.saturating_sub(nanos(origin - at))
-    }
-}
-
-/// The instant `monotonic` ([`monotonic_nanos`]) on the base's clock, nanoseconds since the UNIX
-/// epoch (`registry::clock`): what a schedule is lent of a block's last use.
-pub(super) fn base_nanos(monotonic: u64) -> u64 {
-    let (origin, at) = clocks();
-    let instant = if monotonic >= at {
-        origin.checked_add(Duration::from_nanos(monotonic - at))
-    } else {
-        origin.checked_sub(Duration::from_nanos(at - monotonic))
-    };
-    instant.map_or(0, registry::clock::at)
-}
-
 /// The base's clock, in seconds since the Unix epoch, at the instant `at` (SD §7.2 "Timestamps
 /// of `Scheduled`", `S/clock.rs:39`).
 pub(super) fn unix_secs(at: Instant) -> f64 {
@@ -405,7 +396,6 @@ pub(super) fn owner_of(request: &runtime::Request) -> Option<OwnerId> {
     match request {
         runtime::Request::Attach { owner, .. }
         | runtime::Request::Detach { owner, .. }
-        | runtime::Request::Allocate { owner, .. }
         | runtime::Request::Pin { owner, .. }
         | runtime::Request::Release { owner, .. }
         | runtime::Request::Commit { owner, .. }
@@ -416,73 +406,14 @@ pub(super) fn owner_of(request: &runtime::Request) -> Option<OwnerId> {
         | runtime::Request::Save { owner, .. }
         | runtime::Request::Restore { owner, .. }
         | runtime::Request::Replicate { owner, .. } => Some(*owner),
+        runtime::Request::Grow { items, .. } => items.first().map(|(owner, _)| *owner),
         _ => None,
     }
 }
 
-/// Whether two requests name a common entry of one owner's tables.
-pub(super) fn overlap(one: &runtime::Request, other: &runtime::Request) -> bool {
-    let (Some(one), Some(other)) = (span(one), span(other)) else {
-        return false;
-    };
-    one.0 == other.0
-        && one
-            .1
-            .zip(other.1)
-            .is_none_or(|(class, other)| class == other)
-        && one.2.start < other.2.end
-        && other.2.start < one.2.end
-}
-
-/// The entries a request names: its owner, the class (`None` for every class) and the
-/// positions. A `Lend` and a `Detach` name every entry of their owner.
-pub(super) fn span(request: &runtime::Request) -> Option<(OwnerId, Option<u8>, Range<u32>)> {
-    let positions = |at: u32, count: usize| {
-        let count = u32::try_from(count).unwrap_or(u32::MAX);
-        at..at.saturating_add(count)
-    };
-    match request {
-        runtime::Request::Allocate {
-            owner,
-            class,
-            at,
-            count,
-            ..
-        }
-        | runtime::Request::Release {
-            owner,
-            class,
-            at,
-            count,
-            ..
-        } => Some((*owner, Some(*class), positions(*at, *count as usize))),
-        runtime::Request::Pin {
-            owner,
-            class,
-            at,
-            keys,
-        }
-        | runtime::Request::Load {
-            owner,
-            class,
-            at,
-            keys,
-        } => Some((*owner, Some(*class), positions(*at, keys.len()))),
-        runtime::Request::Commit {
-            owner, class, at, ..
-        }
-        | runtime::Request::Clone {
-            owner, class, at, ..
-        }
-        | runtime::Request::Replicate {
-            owner, class, at, ..
-        } => Some((*owner, Some(*class), positions(*at, 1))),
-        runtime::Request::Lend { owner, .. } | runtime::Request::Detach { owner, .. } => {
-            Some((*owner, None, 0..u32::MAX))
-        }
-        _ => None,
-    }
-}
+/// One item of a `Grow`: the owner and its reaches, each a context class and the position after
+/// the last one the step needs placed in it.
+pub(super) type GrowItem = (OwnerId, Vec<(u8, u32)>);
 
 /// The stamps of a request that carries them.
 pub(super) fn stamps_of(request: &mut runtime::Request) -> Option<&mut runtime::Stamps> {
@@ -584,33 +515,6 @@ impl Drop for Relay {
             let _ = thread.join();
         }
     }
-}
-
-/// States a step of the scheduler of data-parallel rank `scheduler` on the step trace
-/// (`STEPS`): `ready`, the running requests ready and with room before the policy was
-/// asked ([`Scheduler::ready_with_room`]); `responded`, whether the policy decided the step (one
-/// that faulted decided nothing, and its step is rolled back or fails); the batches the step
-/// `formed`; and each region's view as [`Kv::observed`] states it.
-/// `tools/verification/scheduler/scripts/steps.py` reads these records and checks them against
-/// the scheduler's model: a step that finds a request ready and with room, and whose policy
-/// decided it, forms a batch; a stale view counts no unit beyond the buffer pool's word; and a
-/// `Full` leaves its region's view stale.
-pub(super) fn trace_view(
-    (scheduler, step): (u32, u64),
-    (ready, responded): (usize, bool),
-    view: &str,
-    batches: &[Batch],
-) {
-    tracing::debug!(
-        target: STEPS,
-        scheduler,
-        step,
-        ready,
-        responded,
-        formed = batches.len(),
-        regions = view,
-        "a step's readiness and view of capacity"
-    );
 }
 
 /// What a scheduler's groups bound its steps to.

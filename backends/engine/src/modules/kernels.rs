@@ -30,9 +30,11 @@ use platform::DeviceId;
 use proto::config::EngineArgs;
 use evoserve::compute::Properties;
 
-/// Maximum number of unreferenced compiled module images retained per process in
-/// [`Compiler::images`] for fast rollback / re-attach before quiescent boundary pruning unloads
-/// older cubins.
+/// The most unreferenced module images a process keeps loaded in [`Compiler::images`] for a
+/// re-attach (a rollback, or a generation that launches a recently replaced module again) while
+/// its devices hold them within its reservation in the GPU's quota; a quiescent batch boundary
+/// unloads the oldest beyond it, and every one once the process holds more device memory than it
+/// reserved ([`Compiler::reclaim_unused_images`]).
 const MAX_UNUSED_IMAGES: usize = 128;
 
 /// The launch table keys recorded by a profile run: `(operator, entry)` pairs naming the path,
@@ -41,19 +43,6 @@ pub(crate) type Keys = std::collections::BTreeSet<(Cow<'static, str>, String)>;
 
 /// Per-device loaded module map paired with its monotonic LRU tick.
 type ImageMap<T> = (u64, HashMap<(DeviceId, Key), (Arc<T>, u64)>);
-
-/// Counts unreferenced entries (`Arc::strong_count == 1`) above `max_unused` without mutating
-/// `entries`.
-fn evictable_count<T>(
-    entries: &HashMap<(DeviceId, Key), (Arc<T>, u64)>,
-    max_unused: usize,
-) -> usize {
-    entries
-        .values()
-        .filter(|(image, _)| Arc::strong_count(image) == 1)
-        .count()
-        .saturating_sub(max_unused)
-}
 
 /// Evicts oldest unreferenced entries (`Arc::strong_count == 1`) above `max_unused`, returning
 /// the evicted image handles (to be dropped inside a quiescent batch boundary outside the lock)
@@ -98,12 +87,14 @@ pub(crate) struct Compiler {
     recorded: BTreeSet<Key>,
     /// The key of every module the process loaded on any of its devices, which its reports state.
     loaded: Mutex<BTreeSet<Key>>,
-    /// Modules loaded into each device's primary context, bounded by LRU pruning at quiescent
-    /// generation commit/rollback batch boundaries.
+    /// Modules loaded into each device's primary context. An entry no generation references any
+    /// more (`Arc::strong_count == 1`) stays loaded until a quiescent generation commit or
+    /// rollback boundary unloads it ([`Self::reclaim_unused_images`]), bounded by count and by the
+    /// process's reservation in each GPU's quota.
     ///
     /// Retaining images here while serving serves two invariants on TP2+/TP4+:
     /// 1. Dropping a rolled-back or superseded generation during active traffic never triggers
-    ///    `cuLibraryUnload` on `cuda-reclaim` while NCCL collectives run (unloading happens only
+    ///    `cuLibraryUnload` or `dlclose` while NCCL collectives run (unloading happens only
     ///    inside quiescent batch boundaries followed by `platform::reclaim::flush()`).
     /// 2. Re-attaching a recently loaded module reuses the loaded image without touching CUDA.
     images: Mutex<ImageMap<Image>>,
@@ -535,22 +526,47 @@ impl Compiler {
         Ok(cached)
     }
 
-    /// Probes (`evict == false`) or evicts (`evict == true`) oldest unreferenced images above
-    /// `MAX_UNUSED_IMAGES` from the process cache, returning the number of evictable or unloaded
-    /// images.
+    /// Unloads the unreferenced images a quiescent batch boundary does not keep for a
+    /// re-attach, and forgets their remembered compile requests; returns how many it unloaded.
     ///
-    /// When `evict` is false, counts evictable entries without removing or dropping any handles.
-    /// When `evict` is true, removes and drops the evicted handles outside the cache lock and
-    /// forgets their remembered compile requests; pass `true` only inside a quiescent batch
-    /// boundary followed by `platform::reclaim::flush()`.
-    pub(crate) fn reclaim_unused_images(&self, evict: bool) -> usize {
-        if !evict {
-            let guard = service::lock(&self.images);
-            return evictable_count(&guard.1, MAX_UNUSED_IMAGES);
-        }
+    /// The process keeps the most recently used [`MAX_UNUSED_IMAGES`] while it holds what it
+    /// reserved in the GPU's quota. With `exceeded`, the process holds more device memory on one
+    /// of its devices than its ranks reserved there (`WeightBinding::exceeding_reservation`):
+    /// memory no storage, pool or KV segment of the quota accounts for, which an unreferenced
+    /// module may be what holds (its code, its globals, or what a native module allocated
+    /// itself), so every unreferenced image is unloaded. A native module is unloaded on every
+    /// device at once, since its library and the allocations of its static state are one per
+    /// process.
+    ///
+    /// Call only inside a quiescent batch boundary, with no collective in flight, followed by
+    /// `platform::reclaim::flush()`: dropping a native image closes its library here
+    /// (`dlclose`, which runs its static destructors), and a cubin's `cuLibraryUnload` is
+    /// deferred to the flush.
+    pub(crate) fn reclaim_unused_images(&self, exceeded: bool) -> usize {
+        self.unload_unused_images(if exceeded { 0 } else { MAX_UNUSED_IMAGES })
+    }
+
+    /// Whether any loaded image is referenced by no generation: what a boundary may unload.
+    pub(crate) fn holds_unused_images(&self) -> bool {
+        service::lock(&self.images)
+            .1
+            .values()
+            .any(|(image, _)| Arc::strong_count(image) == 1)
+    }
+
+    /// Unloads every image no generation references any more: what the shadow sandbox does once
+    /// a candidate committed or was dropped, between its own requests, where no forward runs and
+    /// no image is kept for a re-attach. Returns the number of images unloaded.
+    pub(crate) fn release_unused_images(&self) -> usize {
+        self.unload_unused_images(0)
+    }
+
+    /// Unloads the oldest unreferenced images above `kept`, outside the cache lock, and forgets
+    /// their remembered compile requests.
+    fn unload_unused_images(&self, kept: usize) -> usize {
         let (evicted_images, evicted_keys) = {
             let mut guard = service::lock(&self.images);
-            prune_unused_entries(&mut guard.1, MAX_UNUSED_IMAGES)
+            prune_unused_entries(&mut guard.1, kept)
         };
         let unloaded = evicted_images.len();
         drop(evicted_images);
@@ -701,7 +717,7 @@ mod tests {
     use compile::Key;
     use platform::DeviceId;
 
-    use super::{MAX_UNUSED_IMAGES, evictable_count, prune_unused_entries};
+    use super::{MAX_UNUSED_IMAGES, prune_unused_entries};
 
     fn key(byte: char) -> Key {
         Key::parse(&byte.to_string().repeat(64)).unwrap()
@@ -727,7 +743,6 @@ mod tests {
         entries.insert((dev0, k3.clone()), (Arc::new(3), 3));
         entries.insert((dev0, k4.clone()), (Arc::new(4), 4));
 
-        assert_eq!(evictable_count(&entries, 1), 2);
         // Retaining 1 unused image keeps k1 (active) + k2 (most recently used unused), evicts k3 & k4.
         let (dropped, evicted_keys) = prune_unused_entries(&mut entries, 1);
         assert_eq!(dropped.len(), 2);
@@ -736,16 +751,18 @@ mod tests {
         assert!(entries.contains_key(&(dev0, k2.clone())));
         assert!(!entries.contains_key(&(dev0, k3)));
         assert!(!entries.contains_key(&(dev0, k4)));
-        assert_eq!(evictable_count(&entries, 1), 0);
         assert!(prune_unused_entries(&mut entries, 1).0.is_empty());
 
-        // Dropping active_k1 makes k1 eligible for eviction on the next boundary prune.
+        // A boundary whose process exceeds its reservation keeps no unused image: dropping
+        // active_k1 makes k1 unused, and it goes with k2 while a referenced image stays.
         drop(active_k1);
-        assert_eq!(evictable_count(&entries, 0), 2);
+        let held_k3 = Arc::new(3);
+        entries.insert((dev0, key('3')), (Arc::clone(&held_k3), 6));
         let (dropped, evicted_keys) = prune_unused_entries(&mut entries, 0);
         assert_eq!(dropped.len(), 2);
         assert_eq!(evicted_keys.len(), 2);
-        assert_eq!(evictable_count(&entries, 0), 0);
+        assert_eq!(entries.len(), 1);
+        assert!(entries.contains_key(&(dev0, key('3'))));
     }
 
     #[test]
@@ -767,9 +784,7 @@ mod tests {
             }
             // Previous generation retires at commit/rollback; boundary prune runs.
             active = next_active;
-            if evictable_count(&entries, MAX_UNUSED_IMAGES) > 0 {
-                let _ = prune_unused_entries(&mut entries, MAX_UNUSED_IMAGES);
-            }
+            let _ = prune_unused_entries(&mut entries, MAX_UNUSED_IMAGES);
             assert!(entries.len() <= MAX_UNUSED_IMAGES + active.len());
         }
         assert_eq!(entries.len(), MAX_UNUSED_IMAGES + active.len());

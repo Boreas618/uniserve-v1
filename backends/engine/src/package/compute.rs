@@ -67,13 +67,20 @@ fn named_files(files: Vec<EncodedFile>) -> Vec<NamedFile> {
 }
 
 /// The module of the `(source, constants)` message a package's kernel sent, through
-/// `ops::compute::module_named` under the context installed on this thread.
+/// `ops::compute::module_message` under the context installed on this thread: the context's
+/// generation decodes and keys a message the first time it is sent and finds its key by its
+/// bytes at every later launch.
 ///
 /// # Errors
 ///
 /// A message that does not decode, or the module's refusal (no device to compile for, a file the
 /// generation's kernel sources do not hold, a module the generation did not load).
 pub(crate) fn module(message: &[u8]) -> Result<Module, String> {
+    ops::compute::module_message(message, decode_module).map_err(|error| error.to_string())
+}
+
+/// The source and constants of a `(source, constants)` module message.
+fn decode_module(message: &[u8]) -> Result<(Named, Vec<(String, Value)>), String> {
     let (source, constants): (Encoded, Vec<(String, EncodedValue)>) =
         evoserve::abi::decode(message).map_err(|error| error.to_string())?;
 
@@ -118,8 +125,7 @@ pub(crate) fn module(message: &[u8]) -> Result<Module, String> {
             (name, value)
         })
         .collect();
-
-    ops::compute::module_named(&source, &constants).map_err(|error| error.to_string())
+    Ok((source, constants))
 }
 
 /// Launches `module` over `grid` with `arguments`, each tensor the one `tensor` responds for its
@@ -130,17 +136,31 @@ pub(crate) fn module(message: &[u8]) -> Result<Module, String> {
 ///
 /// An argument of a kind no kernel parameter takes, a tensor that is not on the device, or the
 /// launch's refusal.
+/// How a package's kernel is issued: launched on the forward's stream, or started beside it
+/// (`compute::start`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Issue {
+    Launch,
+    Start,
+}
+
+/// Issues `module` over `grid` with `arguments` as `issue` states, each tensor handle resolved by
+/// `tensor` (its handle and whether the kernel writes it). Returns a started launch's value for
+/// `ops::compute::finish`, zero for a launch.
 pub(crate) fn launch(
     module: &Module,
     grid: [u64; 3],
     arguments: &[Argument],
+    issue: Issue,
     mut tensor: impl FnMut(u32, bool) -> Result<Tensor, String>,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let mut operands = Vec::with_capacity(arguments.len());
     for argument in arguments {
         operands.push(match argument {
             Argument::Read(handle) => Some(ops::operand(&tensor(*handle, false)?)),
-            Argument::Write(handle) => Some(ops::operand(&tensor(*handle, true)?)),
+            Argument::Write(handle) | Argument::Clobber(handle) => {
+                Some(ops::operand(&tensor(*handle, true)?))
+            }
             _ => None,
         });
     }
@@ -153,7 +173,7 @@ pub(crate) fn launch(
     for (argument, operand) in arguments.iter().zip(&operands) {
         launched.push(match (argument, operand) {
             (Argument::Read(_), Some(operand)) => Arg::Read(operand),
-            (Argument::Write(_), Some(operand)) => Arg::Write(operand),
+            (Argument::Write(_) | Argument::Clobber(_), Some(operand)) => Arg::Write(operand),
             // A floating value converts to the parameter's floating type when the launch packs it.
             (Argument::Float(value), _) => Arg::F64(*value),
             // An integer is packed by its value, which the parameter's range must hold: a `u64`
@@ -168,7 +188,11 @@ pub(crate) fn launch(
     }
 
     let grid = LaunchGrid::new(grid).map_err(|error| error.to_string())?;
-    ops::compute::launch(module, grid, &mut launched).map_err(|error| error.to_string())
+    match issue {
+        Issue::Launch => ops::compute::launch(module, grid, &mut launched).map(|()| 0),
+        Issue::Start => ops::compute::start(module, grid, &mut launched),
+    }
+    .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

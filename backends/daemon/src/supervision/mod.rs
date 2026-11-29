@@ -54,6 +54,10 @@ pub(crate) struct Start {
     pub(crate) generation: u64,
     /// Its process id on its node.
     pub(crate) pid: u32,
+    /// The epoch its launch states: the epoch the engine claims and serves, which its row of the
+    /// process table states from its start on, so a retention of the epoch names it once it
+    /// ended. `None` for a launch that states none the service could read.
+    pub(crate) epoch: Option<u64>,
 }
 
 /// The leader's request socket, which its engine processes connect back
@@ -103,6 +107,7 @@ pub fn daemon_options(
         nnodes: identity.nodes,
         node_rank: identity.rank,
         host: identity.host.clone(),
+        address: identity.address,
         dist_init_addr: identity.join.clone(),
         socket: instance.join("process.sock"),
         join_timeout: JOIN_TIMEOUT,
@@ -231,8 +236,12 @@ pub struct DaemonOptions {
     pub nnodes: u32,
     /// This node's rank; the leader is rank 0.
     pub node_rank: u32,
-    /// This node's host identity, as rank layouts name it.
+    /// This node's name in the deployment, its entry of `hosts`, as rank layouts name it.
     pub host: String,
+    /// The address the other nodes reach this node at: its processes' sockets and its Storage
+    /// Server's listener are reached there. Required with several nodes; `None` for one node,
+    /// whose processes all run on its host.
+    pub address: Option<IpAddr>,
     /// The leader's join endpoint: on the leader, the host its members reach it at; on a
     /// member, the endpoint the leader bound. Required with several nodes.
     pub dist_init_addr: Option<::service::Endpoint>,
@@ -492,7 +501,7 @@ impl Starting {
             let Some((joins, members)) = join_members(&options, join, &mut stop)? else {
                 return Ok(None);
             };
-            let leader_address = leader_address(&options)?;
+            let leader_address = node_address(&options)?;
             // Engines may run on any joined node. A deployment with a
             // network address exposes process control on that interface;
             // single-host deployments retain their Unix socket.
@@ -533,8 +542,7 @@ impl Starting {
             let Some((leader, version, lease)) = join_leader(&options, &mut stop)? else {
                 return Ok(None);
             };
-            let address = leader.local_addr().map(|address| address.ip());
-            let local = local(&options, address, true)?;
+            let local = local(&options, node_address(&options)?, true)?;
             let thread = std::thread::Builder::new()
                 .name("daemon".into())
                 .spawn(move || {
@@ -898,6 +906,7 @@ fn local(
         ClaimHolder::new(
             options.runtime.clone(),
             options.deployment.clone(),
+            options.host.clone(),
             remote_pages,
             address,
             options.storage.clone(),
@@ -964,36 +973,27 @@ fn join_members(
     }
 }
 
-/// The address the leader's members reach it at: the host of the join endpoint the deployment
-/// declares (`dist_init_addr`), which the members dial, as the system resolver resolves it.
-/// `None` for a deployment that names no join endpoint, whose processes all run on this host.
+/// The address the other nodes reach this node at (`DaemonOptions::address`): `None` for a
+/// deployment that names no join endpoint, whose processes all run on this host.
 ///
 /// # Errors
 ///
-/// Fails when the declared host resolves to no address a member can reach.
-fn leader_address(options: &DaemonOptions) -> anyhow::Result<Option<IpAddr>> {
-    use std::net::ToSocketAddrs as _;
-
-    let Some(endpoint) = &options.dist_init_addr else {
+/// Fails when a node of several states no address.
+fn node_address(options: &DaemonOptions) -> anyhow::Result<Option<IpAddr>> {
+    if options.dist_init_addr.is_none() {
         return Ok(None);
-    };
-    let ::service::Endpoint::Tcp { host, port } = endpoint else {
-        anyhow::bail!("the leader's join endpoint {endpoint} is no TCP endpoint");
-    };
-    let address = (host.as_str(), *port)
-        .to_socket_addrs()
-        .with_context(|| format!("resolving the leader's join host {host}"))?
-        .map(|address| address.ip())
-        .find(|address| !address.is_unspecified())
-        .with_context(|| {
-            format!("the leader's join host {host} names no address another node can reach")
-        })?;
-    Ok(Some(address))
+    }
+    options.address.map(Some).with_context(|| {
+        format!(
+            "node {} of a deployment of {} nodes states no address the other nodes reach it at",
+            options.host, options.nnodes
+        )
+    })
 }
 
 /// A member's join: connects to the leader at the join endpoint the leader reported bound
-/// (`dist_init_addr`, from the leader's readiness record), states this node, the address its
-/// connection reaches the leader from and the versions of the engine interface it speaks, and
+/// (`dist_init_addr`, from the leader's readiness record), states this node, the address the
+/// other nodes reach it at and the versions of the engine interface it speaks, and
 /// reads the leader's welcome; `None` once `stop` was requested before the welcome arrived.
 /// Returns the connection, the version the leader agreed on, and the lease the welcome grants
 /// from the instant this node asked to join (none from a leader of an earlier version).
@@ -1008,12 +1008,9 @@ fn join_leader(
     // The leader binds its join listener before it starts anything slow and reports it, so a
     // member started from that report connects at once; a refused connection is a leader that
     // is not serving that endpoint.
+    let reached_at = node_address(options)?.context("a member states its address")?;
     let mut connection =
         Connection::connect(address).with_context(|| format!("joining the leader at {address}"))?;
-    let reached_from = connection
-        .local_addr()
-        .context("a member reaches the leader over TCP")?
-        .ip();
     let window = engine_window();
     // The lease the welcome grants runs from the instant this node asked, which precedes the
     // leader's hearing of it.
@@ -1025,7 +1022,7 @@ fn join_leader(
         peer: Some(hello::Peer::Join(Join {
             node_rank: options.node_rank,
             host: options.host.clone(),
-            address: reached_from.to_string(),
+            address: reached_at.to_string(),
         })),
     })?;
     // The welcome, or a stop: the wait blocks on the connection and the stop's waker.
@@ -1083,6 +1080,110 @@ mod tests {
                 return reply;
             }
         }
+    }
+
+    /// A process the service starts for its connection, as the daemon's engine control starts a
+    /// deployment's first launch and the relaunch of a lost engine, reaches the updater with the
+    /// epoch its launch states; once it ended, the service's process table drops its row, and
+    /// the updater still names it among its epoch's engines, ended: what a recovery's retention
+    /// of the epoch reads.
+    #[test]
+    fn an_ended_engine_control_start_stays_its_launchs_epochs_ended_engine() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("process.sock");
+        let daemon = Daemon::start(
+            DaemonOptions {
+                deployment: "model".to_owned(),
+                runtime: ::service::RuntimeDirectory::within(directory.path()).unwrap(),
+                gpus: directory.path().join(gpus::NODE),
+                nnodes: 1,
+                node_rank: 0,
+                host: "localhost".to_owned(),
+                address: None,
+                dist_init_addr: None,
+                socket,
+                join_timeout: JOIN_TIMEOUT,
+                node_lease: lease::DEFAULT_NODE_LEASE,
+                storage: storage::Settings::default(),
+                // A process that ends at once, as an engine whose start failed.
+                image: PathBuf::from("/bin/false"),
+            },
+            None,
+        )
+        .unwrap();
+        let (link, _awake, table) = daemon.take_leader_handles().expect("the leader's handles");
+        let epochs = Arc::new(crate::epoch::Epochs::new(table));
+        let mut processes = processes::Processes::new(
+            Arc::clone(&epochs),
+            "model".to_owned(),
+            link,
+            crate::test_support::recorder(),
+        );
+        let address = daemon.address().unwrap().to_owned();
+        let mut client = Connection::connect(&address.parse().unwrap()).unwrap();
+        client
+            .deliver(&Hello {
+                oldest: proto::ENGINE_INTERFACE.oldest(),
+                newest: proto::ENGINE_INTERFACE.newest(),
+                build: proto::BUILD.to_owned(),
+                peer: Some(hello::Peer::Engine(Engine {
+                    deployment: "model".to_owned(),
+                    engine: 0,
+                    interface: 0,
+                })),
+            })
+            .unwrap();
+        let welcome: Welcome = client.recv_next().unwrap();
+        assert_eq!(welcome.refusal, None);
+
+        let mut launch = proto::config::EngineArgs::new(
+            crate::config::engine_config(&crate::config::Config::default()).unwrap(),
+        );
+        launch.engine = 5;
+        launch.epoch = 3;
+        let spawned = ask(
+            &mut client,
+            1,
+            request::Kind::Spawn(proto::process::Spawn {
+                host: "localhost".to_owned(),
+                group: "engine".to_owned(),
+                rank: 0,
+                generation: 5,
+                inherit: Vec::new(),
+                launch: serde_json::to_vec(&launch).unwrap(),
+            }),
+        );
+        assert!(
+            matches!(spawned.kind, Some(reply::Kind::Spawned(_))),
+            "{spawned:?}"
+        );
+
+        // The updater takes the start and the exit the service saw.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut exited = false;
+        while !exited {
+            assert!(std::time::Instant::now() < deadline, "the exit arrives");
+            exited = processes
+                .events()
+                .iter()
+                .any(|event| matches!(event, processes::Event::Exit(_)));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The service lists live processes alone: at its next rounds (here, the replies to
+        // queries on the connection) the ended one's row goes.
+        let mut id = 2;
+        while epochs.processes().iter().any(|row| row.generation == 5) {
+            assert!(id < 1000, "the row goes");
+            let _ = ask(&mut client, id, request::Kind::Nodes(NodesQuery {}));
+            id += 1;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let closed = processes.closed_engines(&[3].into());
+        assert_eq!(
+            (closed.engines, closed.ended, closed.epochs),
+            (vec![("engine".to_owned(), 5)], vec![5], vec![3])
+        );
     }
 
     /// A leader's service passed on goes on with what it served: the next image responds to a
@@ -1180,6 +1281,7 @@ mod tests {
                 nnodes: 1,
                 node_rank: 0,
                 host: "localhost".to_owned(),
+                address: network.then(|| std::net::Ipv4Addr::LOCALHOST.into()),
                 dist_init_addr: join.as_ref().map(|(_, endpoint)| endpoint.clone()),
                 socket: socket.clone(),
                 join_timeout: JOIN_TIMEOUT,

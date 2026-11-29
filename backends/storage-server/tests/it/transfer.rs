@@ -118,7 +118,8 @@ pub(crate) fn serving_configured(
         gpus: matches!(gpus, Gpus::Visible),
         ..Paths::HOST
     };
-    let server = Running::configured_with(configure, Some(transfer_child(calibration(paths))));
+    let children = transfer_child(&::storage::ServerSettings::default(), calibration(paths));
+    let server = Running::configured_with(configure, Some(children));
     transfer_pid(&server.socket, None);
     server
 }
@@ -965,8 +966,8 @@ pub(crate) mod device {
     };
     use ::storage::{Claimant, Sharing};
     use platform::{
-        CopyBatch, DeviceAllocation, DeviceId, HandleType, Nvml, PeerMapping, PinnedBuffer,
-        Protection, ShareableHandle, SourceOrder, Stream,
+        DeviceAllocation, DeviceId, HandleType, Nvml, PeerMapping, Protection, ShareableHandle,
+        Stream,
     };
 
     use super::{Gpus, Paths, calibration, end_of, pattern, read, serving, span, tensor_region};
@@ -1078,16 +1079,28 @@ pub(crate) mod device {
         if contents.is_empty() {
             return;
         }
-        let mut staging = PinnedBuffer::new(mapping.device(), contents.len()).unwrap();
-        // SAFETY: a pinned buffer this test owns, written before any copy.
-        let host = unsafe { staging.as_mut_slice() };
-        host[..contents.len()].copy_from_slice(contents);
         let stream = Stream::new(mapping.device()).unwrap();
-        let mut batch = CopyBatch::new(SourceOrder::Stream);
-        batch.push(mapping.address(), staging.address(), contents.len());
-        // SAFETY: both ranges hold `contents.len()` bytes; the stream drains.
-        unsafe { batch.submit(&stream) }.unwrap();
-        stream.synchronize().unwrap();
+        // SAFETY: the mapping holds `contents.len()` bytes and outlives the wait below.
+        let to = unsafe { lease_at(mapping.address(), contents.len()) };
+        platform::copy_from_host(&to, contents, &stream)
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+
+    /// A lease of the `bytes` at `address`, of an owner that keeps nothing.
+    ///
+    /// # Safety
+    ///
+    /// The caller keeps the memory mapped until the copies over the lease completed.
+    unsafe fn lease_at(address: u64, bytes: usize) -> platform::Lease {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a test states the range of memory it holds for the copy"
+        )]
+        let range = platform::DeviceRange::new(platform::DevicePtr::from_address(address), bytes);
+        // SAFETY: forwarded from the caller.
+        unsafe { platform::Lease::new(std::sync::Arc::new(()), range) }
     }
 
     /// A device allocation this process creates and holds, of `contents.len()` bytes on
@@ -1095,31 +1108,24 @@ pub(crate) mod device {
     pub(crate) fn own_storage(device: DeviceId, contents: &[u8]) -> DeviceAllocation {
         let devices: Vec<DeviceId> = (0..DeviceId::count().unwrap()).map(DeviceId).collect();
         let allocation = DeviceAllocation::retainable(device, contents.len(), &devices).unwrap();
-        let mut staging = PinnedBuffer::new(device, contents.len()).unwrap();
-        // SAFETY: a pinned buffer this test owns, written before any copy.
-        let host = unsafe { staging.as_mut_slice() };
-        host[..contents.len()].copy_from_slice(contents);
         let stream = Stream::new(device).unwrap();
-        let mut batch = CopyBatch::new(SourceOrder::Stream);
-        batch.push(allocation.address(), staging.address(), contents.len());
-        // SAFETY: both ranges hold `contents.len()` bytes; the stream drains.
-        unsafe { batch.submit(&stream) }.unwrap();
-        stream.synchronize().unwrap();
+        // SAFETY: the allocation holds `contents.len()` bytes and outlives the wait below.
+        let to = unsafe { lease_at(allocation.address(), contents.len()) };
+        platform::copy_from_host(&to, contents, &stream)
+            .unwrap()
+            .wait()
+            .unwrap();
         allocation
     }
 
     /// The bytes of the device storage `mapping` maps.
     pub(crate) fn device_bytes(mapping: &PeerMapping) -> Vec<u8> {
-        let staging = PinnedBuffer::new(mapping.device(), mapping.len()).unwrap();
         let stream = Stream::new(mapping.device()).unwrap();
-        let mut batch = CopyBatch::new(SourceOrder::Stream);
-        batch.push(staging.address(), mapping.address(), mapping.len());
-        // SAFETY: both ranges hold the mapping's bytes; the stream drains.
-        unsafe { batch.submit(&stream) }.unwrap();
-        stream.synchronize().unwrap();
-        // SAFETY: the copy into the buffer completed.
-        let host = unsafe { staging.as_slice() };
-        host[..mapping.len()].to_vec()
+        // SAFETY: the mapping holds its bytes for the call, which returns once the copy ended.
+        let from = unsafe { lease_at(mapping.address(), mapping.len()) };
+        let mut bytes = vec![0_u8; mapping.len()];
+        platform::copy_to_host(&mut bytes, &from, &stream).unwrap();
+        bytes
     }
 
     /// The request of device storage of `bytes` on `device`, as a put's storage states it.
@@ -1299,7 +1305,10 @@ pub(crate) mod device {
         while holds_context(nvml, device, pid) || reserved_context(client, gpu).is_some() {
             assert!(
                 Instant::now() < deadline,
-                "the Transfer Server still holds or reserves its context on {device}"
+                "the Transfer Server still holds or reserves its context on {device}: \
+                 NVML lists it there: {}, the quota reserves: {:?}",
+                holds_context(nvml, device, pid),
+                reserved_context(client, gpu)
             );
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1505,6 +1514,74 @@ pub(crate) mod device {
         assert!(stated.usage() <= quota);
         assert!(!holds_context(&nvml, first, pid));
         assert_eq!(device_bytes(destination), zeros);
+    }
+
+    /// A worker that gives its device storage back finds the storage's memory free on its GPU
+    /// once its release is responded, as a KV cache's give-back before a wake requires: the
+    /// Transfer Server that created the storage holds a creating handle of it where the GPU makes
+    /// fabric-exportable storage, and the server responds to the release only once that handle
+    /// is released too. Many storages of 8 GiB in all are given back at once, as a sleeping
+    /// engine gives back its cache's segments, so that a release which went on after the
+    /// response is seen.
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn a_released_storage_has_left_its_gpu_when_the_release_is_responded() {
+        /// The storages given back together, each `PARTS` allocation granularities long: 8 GiB
+        /// of the 2 MiB granularity of a GB200.
+        const STORAGES: usize = 256;
+        const PARTS: u64 = 16;
+
+        let server = serving(Gpus::Visible);
+        let nvml = Nvml::init().unwrap();
+        let [first] = gpus::<1>();
+        let gpu = first.uuid().unwrap().0;
+
+        let mut head = head(&server.socket);
+        let claim = head
+            .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
+            .unwrap();
+        let mut worker = worker(&server.socket, scope("text", 0), 1, claim);
+        let bytes = DeviceAllocation::granularity(first).unwrap() as u64 * PARTS;
+
+        // The worker creates the storages through the server and retains them by a tensor each;
+        // it maps none of them, so the server's retention and the Transfer Server's creating
+        // handles alone hold their memory.
+        let mut numbers = Vec::with_capacity(STORAGES);
+        let mut tensors = Vec::with_capacity(STORAGES);
+        for index in 0..STORAGES {
+            let location = Location::Device { gpu };
+            let (number, _, descriptor) = worker.allocate(location, bytes, None).unwrap();
+            drop(descriptor);
+            numbers.push(number);
+
+            let mut name = [0_u8; 32];
+            name[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            let storage = u32::try_from(index).unwrap();
+            tensors.push(tensor(
+                ::storage::Key(name),
+                "cache",
+                storage,
+                0,
+                Sharing::Private,
+            ));
+        }
+        let tensors = crate::server::wholes(tensors, |_| bytes);
+        worker.put(numbers, tensors).unwrap();
+
+        let held = nvml.memory_info(first).unwrap().free;
+        let released = worker.retain(Vec::new(), Vec::new()).unwrap();
+        let free = nvml.memory_info(first).unwrap().free;
+
+        assert_eq!(released, STORAGES as u64);
+        // Nothing else allocates on the GPU meanwhile, so its free memory grew by at least what
+        // the worker gave back.
+        let given_back = bytes * STORAGES as u64;
+        assert!(
+            free >= held + given_back,
+            "{given_back} bytes were given back, but the GPU's free memory grew by {} bytes \
+             by the release's response",
+            free.saturating_sub(held)
+        );
     }
 
     /// The weights reserved on `gpu` in `head`'s quota of it: each entry's
@@ -1766,7 +1843,8 @@ pub(crate) mod device {
             fabric: true,
             ..Paths::HOST
         };
-        let server = Running::with_children(Some(transfer_child(calibration(paths))));
+        let children = transfer_child(&::storage::ServerSettings::default(), calibration(paths));
+        let server = Running::with_children(Some(children));
         super::transfer_pid(&server.socket, None);
         let mut head = head(&server.socket);
         let claim = head

@@ -34,7 +34,6 @@
 //! | Column | Type and extent | Holds | Padding entry |
 //! | --- | --- | --- | --- |
 //! | [`Column::Positions`] | I32 `[T]` | the rotary positions of the staged tokens | `0` |
-//! | [`Column::SlotMapping`] | U32 `[T]` | the cache slot each staged token writes ([`slot_mapping`]) | [`NO_SLOT`] |
 //! | [`Column::Targets`] | U32 `[T]` | the prompt token each token's logits score | [`NO_SLOT`] |
 //! | [`Column::QueryOffsets`] | U32 `[R + 1]` | where each row's span of tokens begins | the batch's last |
 //! | [`Column::Queries`] | U32 `[R]` | the queries each row holds, the first tokens of its span | `0` |
@@ -46,39 +45,29 @@
 //! | [`Column::Adjustments`] | U32 `[L, 2]` | each logits row's bias flag and ban mask index | `0`, [`NO_SLOT`] |
 //! | [`Column::Sampled`] | U32 `[R, 3]` | each row's first logits row, its logits rows and its flags (bit 0: its committed tokens count toward its penalties), as the commit reads them | zeros |
 //! | [`Column::LiveTokens`] | U32 `[1]` | the tokens the batch lays out | |
-//! | [`Column::NextContext`] | U32 `[R, w]` | where the `w` token ids its slot's next row continues from lie in the id history | the row's own context |
-//! | [`Column::StateBlocks`] | U32 `[R]` | each state row's live block, its first unit (`nn::TokenBatch::state_blocks`) | [`NO_SLOT`] |
-//! | [`Column::TokenBlocks`] | U32 `[T]` | in a bucket of a stride above one, the block that keeps the state after each token (`nn::TokenBatch::token_blocks`) | [`NO_SLOT`] |
-//! | [`Column::Progress`] | U32 `[R, 8]` | each row's `prepare_inputs` row: its slot row, first token, tokens, extent, staged draw/cache positions, and state checkpoint policy ([`progress_row`]) | the padding row, no token |
+//! | [`Column::Progress`] | U32 `[R, 6]` | each row's `prepare_inputs` row: its slot row, first token, tokens, extent, and a staged row's draw and cache positions ([`progress_row`]) | the padding row, no token |
 //! | [`Column::Seeds`] | U32 `[R, 2]` | each row's random stream, its key's low and high words | `0` |
 //! | [`Column::StagedIds`] | U32 `[T]` | the ids the host stages, a prompt's; [`NOT_STAGED`] for a token its slot's progress supplies | [`NOT_STAGED`] |
 //! | [`Column::StagedFollowing`] | U32 `[R]` | the prompt token after each staged row's last token (`evoserve::progress::PrepareArgs::staged_following`); [`NO_SLOT`] where the row's own choice comes next | [`NO_SLOT`] |
+//! | [`Column::Bound`] | I64 `[3]` | the bytes of the arena's region it held when the step was staged, which a table entry may name, then the first byte and the end of the mapped step pages the runner's token pages lie in (`evoserve::progress::PrepareArgs::bound`) | |
 //!
 //! ## Token ids
 //!
 //! A model whose layers read token ids (`crate::runner::model::TextModel::token_history`) reads the `w`
 //! ids before each row's first token its history declares (`nn::TokenBatch::token_history`),
-//! which the request slots keep (`slots`). A forward reads them from its **id history**,
-//! `[w · rows + tokens]` U32: the context of each of the bucket's rows, gathered by its slot,
-//! then the bucket's token ids. Each row's slot continues from the row's last `w` ids in it,
-//! which [`Column::NextContext`] names: the row's last tokens, preceded by its context's later
-//! ids when it holds fewer than `w`, or, for a row of no token, its own context. The forward
-//! writes them into the slot as the commit advances the slot's other state. A row of a stride
-//! above one commits as many of its tokens as stand, which the host does not know, so a runner
-//! of such a bucket serves no model that reads token ids (`StepRunner::new`).
+//! which the request slots keep on the device (`slots`): the forward gathers each row's by its
+//! slot row ([`Column::SlotRows`]), and the step's commit appends the ids of the positions the
+//! row commits (`evoserve::progress::Commit`), as many as stand of a strided row, so no column
+//! states them and the host never learns them.
 //!
-//! ## State blocks
+//! ## Recurrent state
 //!
-//! A model that keeps a recurrent state keeps each request's state in blocks of the cache's
-//! pool, which its table of the state group names ([`fill_state`]): the live block at
-//! `crate::batch::cache::LIVE`, read and written in place, and a checkpoint at `(b − 1) / page`
-//! for the token count `b` it holds the state after (the block that holds token `b − 1`: a block
-//! boundary, or a prompt's end that a handoff continues from). A row of a stride above one keeps
-//! the state after its token `t` in the block at `LIVE + 1 + t`, its last token's in the live
-//! block itself: the commit copies the state after the last token that stands into the live
-//! block (`copy_rows_batch`), which is no copy when every token stands. A block is named by its
-//! first unit, and its fields' frames by the `K` units from there, `K` the most frames one state
-//! of a field spans (`StepConfig::state_frames`).
+//! A model that keeps a recurrent state keeps each request's state in pages of the arena, which
+//! its row of the state table names (`crate::memory::pool`): `prepare_inputs` reads the row's
+//! live pages and the pages of the checkpoint it keeps from the table of the row's slot, so no
+//! column states them. A row of a stride above one keeps the state after each token in the
+//! rank's token pages, and the commit copies the state after the last token that stands into
+//! the row's live pages (`copy_pages`).
 //!
 //! The scheduler states indices as `i32` with `-1` for "none". On the device an index column
 //! is U32, and what `-1` becomes follows from the kernel that reads the entry:
@@ -94,15 +83,23 @@
 //! ## Cache slots
 //!
 //! A batch names the cache position each token writes its key and value at, `-1` for none
-//! (`Rows::cache_positions`), never a unit. The cache slot is computed here through the rank's
-//! device block table ([`slot_mapping`]): position `p` of a call on slot `s` lies in the block
-//! at position `p / page_size` of the slot's table of the call's cache group, whose run's unit
-//! `u` gives the slot `u · page_size + p % page_size`. A token is written only into an entry
-//! the table states writable: a call one of whose tokens names a position whose entry is
-//! missing or read-only is refused, and none of its tokens writes. A refused call's rows are
-//! laid out on no request slot ([`without_writes`]), so the rows whose cache slots the device
-//! computes from their slot's table write nothing either, and neither does the commit or the
-//! recurrent state of any of its rows.
+//! (`Rows::cache_positions`), never a page. `prepare_inputs` computes every token's cache slot in
+//! each layer on the device, from its row's cache start and the layer's page table. The host
+//! checks a staged call against the rank's tables first ([`refusals`]): a call one of whose
+//! tokens names a position whose entry is missing or read-only is refused, and its rows are laid
+//! out on no request slot ([`without_writes`]), so they gather the padding row of every table,
+//! whose entries name no page, and write nothing; neither does the commit or the recurrent state
+//! of any of its rows.
+//!
+//! Every page `prepare_inputs` turns into an address is checked on the device against
+//! [`Column::Bound`]: a KV page or a state page against the extent of the arena's region it held
+//! when the step was staged (`crate::memory::pool::Extent`), a strided step's token page against
+//! the mapped step pages the runner's state lies in, the arena's own or a spare segment's. A
+//! column, not a word the arena writes, so every replay reads the bounds of its own step, in the
+//! order the worker issued the steps and the arena's changes of segments: a give-back shrinks the
+//! extent before it unmaps a segment, and a restore grows it only once the segment is mapped
+//! again. A page outside them takes no slot and no page, and fails its row's call by name
+//! (`output::deny`).
 //!
 //! ## Request slots
 //!
@@ -125,9 +122,9 @@
 //! the token axis.
 
 use crate::batch::{Columns, Row, Rows};
-use nn::NO_SLOT;
-use tensor::{DType, Tensor};
 use evoserve::sampling::parameters::PARAMETER_COLUMNS;
+use nn::NO_SLOT;
+use tensor::DType;
 
 use crate::batch::columns;
 use crate::error::{Error, Result};
@@ -142,7 +139,6 @@ use strum::{EnumCount, EnumIter, IntoEnumIterator as _};
 #[derive(Clone, Copy, PartialEq, Eq, Debug, EnumCount, EnumIter)]
 pub(crate) enum Column {
     Positions,
-    SlotMapping,
     Targets,
     QueryOffsets,
     Queries,
@@ -154,14 +150,16 @@ pub(crate) enum Column {
     Adjustments,
     Sampled,
     LiveTokens,
-    NextContext,
-    StateBlocks,
-    TokenBlocks,
     Progress,
     Seeds,
     StagedIds,
     StagedFollowing,
+    Bound,
 }
+
+/// The words of [`Column::Bound`]: the arena's held extent, then the first byte and the end of
+/// the mapped step pages.
+pub(crate) const BOUNDS: usize = 3;
 
 /// The fields of a row of [`Column::Sampled`], as `evoserve::progress::CommitArgs::sampled`
 /// states them.
@@ -173,35 +171,31 @@ impl Column {
         match self {
             Self::Positions => DType::I32,
             Self::Parameters => DType::F32,
+            Self::Bound => DType::I64,
             _ => DType::U32,
         }
     }
 
-    /// The bytes of one element: every column's elements are four bytes.
+    /// The bytes of one element: four, but the arena's eight-byte extent.
     const fn element(self) -> u64 {
-        4
+        match self {
+            Self::Bound => 8,
+            _ => 4,
+        }
     }
 
     /// The elements of the column in a layout of `rows` rows, `logits` logits rows and `tokens`
-    /// tokens, for a model that reads `history` ids before each token.
-    const fn elements(
-        self,
-        (rows, logits, tokens): (usize, usize, usize),
-        history: usize,
-    ) -> usize {
+    /// tokens.
+    const fn elements(self, (rows, logits, tokens): (usize, usize, usize)) -> usize {
         match self {
-            Self::Positions
-            | Self::SlotMapping
-            | Self::Targets
-            | Self::TokenBlocks
-            | Self::StagedIds => tokens,
+            Self::Positions | Self::Targets | Self::StagedIds => tokens,
             Self::QueryOffsets => rows + 1,
             Self::LogitsRows | Self::Slots => logits,
             Self::Parameters => logits * PARAMETER_COLUMNS as usize,
             Self::Adjustments => logits * 2,
             Self::Sampled => rows * SAMPLED_FIELDS,
-            Self::NextContext => rows * history,
             Self::LiveTokens => 1,
+            Self::Bound => BOUNDS,
             Self::Progress => rows * PROGRESS_FIELDS,
             Self::Seeds => rows * 2,
             _ => rows,
@@ -225,9 +219,6 @@ pub(crate) struct Layout {
     /// The most tokens a slot's next step holds: the widest stride of the buckets, one for a
     /// runner of packed and decode buckets alone.
     width: usize,
-    /// The ids before a token the model reads (`nn::family::TokenHistory::width`); zero for a
-    /// model that reads no token ids.
-    history: usize,
     /// Each column's offset in the block, by the column's discriminant.
     offsets: [u64; Column::COUNT],
     /// The bytes of the block.
@@ -236,20 +227,15 @@ pub(crate) struct Layout {
 
 impl Layout {
     /// The layout of columns of `rows` rows, `logits` logits rows and `tokens` tokens, for slots
-    /// whose next step holds at most `width` tokens, and a model that reads `history` ids before
-    /// each token.
-    pub(crate) fn new(
-        (rows, logits, tokens): (usize, usize, usize),
-        width: usize,
-        history: usize,
-    ) -> Self {
+    /// whose next step holds at most `width` tokens.
+    pub(crate) fn new((rows, logits, tokens): (usize, usize, usize), width: usize) -> Self {
         let mut offsets = [0; Column::COUNT];
         let mut bytes = 0_u64;
 
         for (offset, column) in offsets.iter_mut().zip(Column::iter()) {
             *offset = bytes;
 
-            let elements = column.elements((rows, logits, tokens), history) as u64;
+            let elements = column.elements((rows, logits, tokens)) as u64;
             bytes += (elements * column.element()).next_multiple_of(ALIGNMENT);
         }
 
@@ -258,23 +244,18 @@ impl Layout {
             logits,
             tokens,
             width,
-            history,
             offsets,
             bytes,
         }
     }
 
-    /// The layout that holds every bucket of `buckets`, for a model that reads `history` ids
-    /// before each token: its width is the widest
-    /// stride among them ([`Bucket::stride`]).
+    /// The layout that holds every bucket of `buckets`: its width is the widest stride among them
+    /// ([`Bucket::stride`]).
     ///
     /// # Errors
     ///
     /// [`Error::Invalid`] for an empty set.
-    pub(crate) fn of<'a>(
-        buckets: impl IntoIterator<Item = &'a Bucket>,
-        history: u32,
-    ) -> Result<Self> {
+    pub(crate) fn of<'a>(buckets: impl IntoIterator<Item = &'a Bucket>) -> Result<Self> {
         let (mut rows, mut logits, mut tokens, mut width) = (0, 0, 0, 1);
         for bucket in buckets {
             rows = rows.max(bucket.rows as usize);
@@ -288,7 +269,7 @@ impl Layout {
                 "a causal runner with no bucket has no input tensor to lay out".into(),
             ));
         }
-        Ok(Self::new((rows, logits, tokens), width, history as usize))
+        Ok(Self::new((rows, logits, tokens), width))
     }
 
     /// The tokens a token column holds.
@@ -300,11 +281,6 @@ impl Layout {
     /// propose after it.
     pub(crate) const fn width(&self) -> usize {
         self.width
-    }
-
-    /// The ids before a token the model reads; zero for a model that reads no token ids.
-    pub(crate) const fn history(&self) -> usize {
-        self.history
     }
 
     /// The logits rows a logits column holds: the most rows a step samples, which the ban mask
@@ -330,7 +306,7 @@ impl Layout {
 
     /// The bytes `column` holds in the block.
     const fn capacity(&self, column: Column) -> usize {
-        let elements = column.elements((self.rows, self.logits, self.tokens), self.history);
+        let elements = column.elements((self.rows, self.logits, self.tokens));
         elements * column.element() as usize
     }
 
@@ -391,35 +367,26 @@ const fn index(value: i32, none: u32) -> u32 {
 
 /// The fields of a row of [`Column::Progress`], as `evoserve::progress::PrepareArgs::rows`
 /// states them.
-pub(crate) const PROGRESS_FIELDS: usize = 8;
+pub(crate) const PROGRESS_FIELDS: usize = 6;
 
 /// A staged id, or a staged cache start, the host leaves to the slot's progress on the device.
 pub(crate) const NOT_STAGED: u32 = u32::MAX;
 
 /// One row of [`Column::Progress`]: the row continues slot row `slot` (the padding row for a row
-/// on no slot), takes `count` tokens from `first` in a span of `extent`, when its ids are staged
-/// `staged` states the draw and cache positions of its first token, and `(state_flags,
-/// state_interval)` governs device-side recurrent-state checkpoint calculation.
+/// on no slot), takes `count` tokens from `first` in a span of `extent`, and when its ids are
+/// staged `staged` states the draw and cache positions of its first token. Where the row keeps a
+/// checkpoint of its recurrent state is the device's: the last block boundary of its tokens whose
+/// column of the slot's state table holds a page of every field.
 pub(crate) const fn progress_row(
     slot: u32,
     (first, count, extent): (u32, u32, u32),
     staged: Option<(u32, u32)>,
-    (state_flags, state_interval): (u32, u32),
 ) -> [u32; PROGRESS_FIELDS] {
     let (draw, start) = match staged {
         Some(staged) => staged,
         None => (0, NOT_STAGED),
     };
-    [
-        slot,
-        first,
-        count,
-        extent,
-        draw,
-        start,
-        state_flags,
-        state_interval,
-    ]
+    [slot, first, count, extent, draw, start]
 }
 
 /// The row request slot `slot` owns in every per-slot buffer of a runner of `slots` request
@@ -443,33 +410,28 @@ fn count(name: &str, value: i32) -> Result<u32> {
         .map_err(|_| Error::Invalid(format!("the batch states a negative {name} of {value}")))
 }
 
-/// A call [`slot_mapping`] refused: its index among the batch's calls, and why.
+/// A call [`refusals`] refused: its index among the batch's calls, and why.
 pub(crate) type Refusal = (usize, String);
 
-/// The cache slot each token of `rows` writes, as [`Column::SlotMapping`] holds it, and the
-/// calls refused for a token whose entry may not be written (module documentation).
+/// The calls of `rows` a staged token of which names an entry it may not write (module
+/// documentation, cache slots), each with its index among the batch's calls and why.
 ///
-/// `tables` is the rank's device block table and `page_size` the tokens of a block of the
-/// calls' cache groups, of which a call may write the first `groups`, the attention groups;
-/// the class of cache group `g` is class `g`. A token at a negative cache
-/// position writes nothing ([`NO_SLOT`]). A token at position `p` of a call on slot `s` writes
-/// `u · page_size + p % page_size`, `u` the unit of the entry at position `p / page_size` of
-/// the slot's table of the call's class, when that entry is writable
-/// ([`BlockTables::writable`]). A call one of whose tokens names an entry that is missing or
-/// read-only is returned among the refusals, with its index and the reason, and none of its
-/// tokens writes.
+/// `tables` is the rank's host tables and `page_size` the positions of a block. A token at a
+/// negative cache position writes nothing. A token at position `p` of a call on slot `s` writes
+/// the block at position `p / page_size` of the slot's table of the call's class, which must be
+/// an entry a batch may write ([`BlockTables::writable`]); a call one of whose tokens names an
+/// entry that is missing or read-only is refused.
 ///
 /// # Errors
 ///
-/// [`Error::Invalid`] for rows whose offsets or calls do not describe its tokens, a call that
-/// writes a cache group past `groups`, or an entry whose block is not one unit: a token's cache
-/// slot names one.
-pub(crate) fn slot_mapping(
+/// [`Error::Invalid`] for rows whose offsets or calls do not describe its tokens, or a call of a
+/// class past `classes`.
+pub(crate) fn refusals(
     rows: &Rows,
     tables: &BlockTables,
     page_size: u32,
-    groups: u32,
-) -> Result<(Vec<u32>, Vec<Refusal>)> {
+    classes: u32,
+) -> Result<Vec<Refusal>> {
     let tokens = rows.tokens();
     if page_size == 0 || rows.cache_positions.len() != tokens {
         return Err(Error::Invalid(format!(
@@ -491,83 +453,47 @@ pub(crate) fn slot_mapping(
             })
     };
 
-    let mut mapping = vec![NO_SLOT; tokens];
     let mut refused = Vec::new();
     for (index, call) in rows.calls.iter().enumerate() {
         let (first, last) = (offset(call.rows.start)?, offset(call.rows.end)?);
-        let class = u8::try_from(call.cache_group).map_err(|_| {
-            Error::Invalid(format!(
-                "call {index} writes cache group {}, which names no class",
-                call.cache_group
-            ))
-        })?;
+        let class = u8::try_from(call.cache_group)
+            .ok()
+            .filter(|_| call.cache_group < classes)
+            .ok_or_else(|| {
+                Error::Invalid(format!(
+                    "call {index} on slot {} writes class {}, and the forward writes {classes}",
+                    call.slot, call.cache_group
+                ))
+            })?;
 
-        // The call's slots, written only once every token of it is known to be writable.
-        let mut written = Vec::with_capacity(last.saturating_sub(first));
-        let mut refusal = None;
         for token in first..last {
             let Ok(position) = u32::try_from(rows.cache_positions[token]) else {
                 continue;
             };
-            if call.cache_group >= groups {
-                return Err(Error::Invalid(format!(
-                    "call {index} on slot {} writes cache group {}, and the forward writes {groups} \
-                     attention groups",
-                    call.slot, call.cache_group
-                )));
-            }
             let block = position / page_size;
-
-            let reason = match tables.run_and_writable(call.slot, class, block) {
-                None => Some("holds no entry"),
-                Some((_, false)) => Some("is read-only"),
-                Some(((_, unit, 1), true)) => {
-                    let slot =
-                        u64::from(unit) * u64::from(page_size) + u64::from(position % page_size);
-                    let slot = u32::try_from(slot)
-                        .ok()
-                        .filter(|slot| *slot != NO_SLOT)
-                        .ok_or_else(|| {
-                            Error::Invalid(format!(
-                                "cache slot {slot} lies outside the slots a cache column \
-                                 addresses"
-                            ))
-                        })?;
-                    written.push((token, slot));
-                    None
-                }
-                Some(((_, _, units), true)) => {
-                    return Err(Error::Invalid(format!(
-                        "the block at position {block} of class {class} of slot {} spans \
-                         {units} units, and a token's cache slot names one",
-                        call.slot
-                    )));
-                }
+            let reason = match (
+                tables.pages(call.slot, class, block).is_empty(),
+                tables.writable(call.slot, class, block),
+            ) {
+                (true, _) => "holds no entry",
+                (false, false) => "is read-only",
+                (false, true) => continue,
             };
-
-            if let Some(reason) = reason {
-                refusal = Some(format!(
+            refused.push((
+                index,
+                format!(
                     "call {index} on slot {} writes cache position {position}, whose block at \
                      position {block} of class {class} {reason}",
                     call.slot
-                ));
-                break;
-            }
-        }
-
-        match refusal {
-            Some(reason) => refused.push((index, reason)),
-            None => {
-                for (token, slot) in written {
-                    mapping[token] = slot;
-                }
-            }
+                ),
+            ));
+            break;
         }
     }
-    Ok((mapping, refused))
+    Ok(refused)
 }
 
-/// `columns` with the calls `refused` names ([`slot_mapping`]) laid out to write nothing: each
+/// `columns` with the calls `refused` names ([`refusals`]) laid out to write nothing: each
 /// such call's rows run on no request slot, its tokens write no cache position, its rows commit
 /// nothing and keep no recurrent-state checkpoint, and no state copy restores its slot.
 ///
@@ -612,13 +538,6 @@ pub(crate) fn without_writes(columns: &Columns, refused: &[Refusal]) -> Result<C
         };
 
         inert.slots[owned.clone()].fill(-1);
-        // The optional row columns are empty when no row of the batch sets them.
-        if let Some(kept) = inert.checkpoints.get_mut(owned.clone()) {
-            kept.fill(0);
-        }
-        if let Some(flags) = inert.state_flags.get_mut(owned.clone()) {
-            flags.fill(0);
-        }
         if let Some(positions) = inert.rows.cache_positions.get_mut(first..last) {
             positions.fill(-1);
         }
@@ -632,10 +551,9 @@ pub(crate) fn without_writes(columns: &Columns, refused: &[Refusal]) -> Result<C
 /// empty when no row bans a token).
 ///
 /// `slots` is the runner's request slots, whose count is also the padding row of the pooled
-/// page tables and of the slot state; `vocabulary` is the width of a logit row. `mapping` is
-/// the cache slot each of the batch's tokens writes: [`slot_mapping`] for a serving step, and
-/// empty for a step that writes none; the bucket's tokens past it write nothing, and a strided
-/// bucket's rows place their tokens on the device.
+/// page tables and of the slot state; `vocabulary` is the width of a logit row; `bound` the
+/// bounds of the step's pages ([`Column::Bound`]): the bytes of the arena's region it holds now,
+/// then the first byte and the end of the mapped step pages.
 ///
 /// # Errors
 ///
@@ -645,12 +563,9 @@ pub(crate) fn without_writes(columns: &Columns, refused: &[Refusal]) -> Result<C
 /// length or offset, or columns the sampler's encoders refuse; [`Error::Invariant`] for a
 /// bucket larger than the layout or a mapping of more tokens than the bucket's.
 pub(crate) fn fill(
-    layout: &Layout,
-    slots: u32,
-    vocabulary: u32,
+    (layout, slots, vocabulary, bound): (&Layout, u32, u32, [u64; BOUNDS]),
     columns: &Columns,
     bucket: &Bucket,
-    mapping: &[u32],
     block: &mut [u8],
 ) -> Result<Vec<u32>> {
     let rows = &columns.rows;
@@ -673,12 +588,6 @@ pub(crate) fn fill(
             "bucket {bucket} is larger than the {} rows, {} logits rows and {} tokens the input \
              tensors hold",
             layout.rows, layout.logits, layout.tokens
-        )));
-    }
-    if mapping.len() > bucket_tokens {
-        return Err(Error::Invariant(format!(
-            "a slot mapping of {} tokens for bucket {bucket}",
-            mapping.len()
         )));
     }
     let spans = spans(rows)?;
@@ -752,13 +661,6 @@ pub(crate) fn fill(
         positions.fill(0);
         if stride == 0 {
             positions[..tokens].copy_from_slice(&rows.positions);
-        }
-    }
-    {
-        let padded = layout.slice_mut::<u32>(block, Column::SlotMapping, bucket_tokens)?;
-        padded.fill(NO_SLOT);
-        if stride == 0 {
-            padded[..mapping.len()].copy_from_slice(mapping);
         }
     }
     {
@@ -838,19 +740,7 @@ pub(crate) fn fill(
                 (0, false) => Some((0, 0)),
                 _ => None,
             };
-            let (state_flags, state_interval) = match ours {
-                true => (
-                    u32::from(columns.state_flags.get(row).copied().unwrap_or(0)),
-                    columns.state_interval,
-                ),
-                false => (0, 0),
-            };
-            progress.extend(progress_row(
-                slot_rows[row],
-                (first, count, extent),
-                staged,
-                (state_flags, state_interval),
-            ));
+            progress.extend(progress_row(slot_rows[row], (first, count, extent), staged));
             seeds.extend([address.key as u32, (address.key >> 32) as u32]);
 
             let penalties = u32::from(ours && columns.penalties.get(row).copied().unwrap_or(false));
@@ -876,6 +766,15 @@ pub(crate) fn fill(
         layout.put(block, Column::Sampled, &sampled)?;
         layout.put(block, Column::StagedFollowing, &following)?;
     }
+
+    // The arena's bounds as the worker issues the step: what its tables' entries and its token
+    // pages may name.
+    let mut bounds = [0_i64; BOUNDS];
+    for (word, held) in bounds.iter_mut().zip(bound) {
+        *word = i64::try_from(held)
+            .map_err(|_| Error::Invariant(format!("an arena bound of {held} bytes")))?;
+    }
+    layout.put(block, Column::Bound, &bounds)?;
 
     // ---- Logits columns: what each logits row samples under ----
 
@@ -949,24 +848,6 @@ pub(crate) fn fill(
         columns::write_adjustments(&biased, &banned, vocabulary, adjustments)?
     };
 
-    // ---- What a row's slot continues from: its token ids ----
-
-    let history_width = layout.history();
-    if history_width > 0 {
-        let w = history_width as u32;
-        let mut next = Vec::with_capacity(bucket_rows * history_width);
-        for (row, &(first, held, _)) in laid.iter().enumerate() {
-            for entry in 0..w {
-                let back = w - entry;
-                next.push(match held.checked_sub(back) {
-                    Some(token) => w * bucket_rows as u32 + first + token,
-                    None => w * row as u32 + w - (back - held),
-                });
-            }
-        }
-        layout.put(block, Column::NextContext, &next)?;
-    }
-
     Ok(masks)
 }
 
@@ -1001,94 +882,6 @@ fn spans(rows: &Rows) -> Result<Vec<(usize, usize)>> {
             Ok((first, end - first))
         })
         .collect()
-}
-
-/// The block of class `class` request slot `slot`'s table holds at `position` in the rank's
-/// device block table, as its first unit, and whether a batch may write it.
-fn block_of(tables: &BlockTables, slot: u32, class: u8, position: u32) -> Option<(u32, bool)> {
-    let (_, first, _) = tables.run(slot, class, position)?;
-
-    Some((first, tables.writable(slot, class, position)))
-}
-
-/// Writes into `block` the state columns of the batch `columns`, a token batch of a model that
-/// keeps a recurrent state, padded to `bucket` (module documentation, state blocks): each state
-/// row's live block from the request's table of the state group, class `class` of the rank's
-/// `tables`, and in a bucket of a stride above one the block each token keeps the state after
-/// it in, its row's last token's the live block. A step's state rows are its rows.
-///
-/// # Errors
-///
-/// [`Error::Invalid`] for a row whose request's table holds no live block or a token's block, or
-/// holds one a batch may not write.
-pub(crate) fn fill_state(
-    layout: &Layout,
-    tables: &BlockTables,
-    class: u8,
-    columns: &Columns,
-    bucket: &Bucket,
-    block: &mut [u8],
-) -> Result<()> {
-    let rows = &columns.rows;
-    let (bucket_rows, bucket_tokens) = (bucket.rows as usize, bucket.tokens as usize);
-    let stride = bucket.stride() as usize;
-    let writable = |slot: u32, position: u32, what: &str| -> Result<u32> {
-        match block_of(tables, slot, class, position) {
-            Some((first, true)) => Ok(first),
-            _ => Err(Error::Invalid(format!(
-                "request slot {slot} holds no writable {what} at position {position} of its \
-                 state table"
-            ))),
-        }
-    };
-
-    let mut live = vec![NO_SLOT; bucket_rows];
-    let mut token_blocks = vec![NO_SLOT; bucket_tokens];
-    let spans = spans(rows)?;
-    for (row, &(_, count)) in spans.iter().enumerate().take(bucket_rows) {
-        let Some(Ok(slot)) = columns.slots.get(row).copied().map(u32::try_from) else {
-            continue;
-        };
-        live[row] = writable(slot, crate::batch::cache::LIVE, "live block")?;
-
-        // The state after a strided row's last token goes into its live block directly: the
-        // recurrent kernels write it there once, and when every token stands the commit's copy
-        // of it into the live block is no copy.
-        if stride > 1 {
-            for ahead in 0..count.min(stride) {
-                token_blocks[row * stride + ahead] = match ahead + 1 == count {
-                    true => live[row],
-                    false => {
-                        let position = crate::batch::cache::LIVE + 1 + ahead as u32;
-                        writable(slot, position, "block of a token's state")?
-                    }
-                };
-            }
-        }
-    }
-
-    layout.put(block, Column::StateBlocks, &live)?;
-    if stride > 1 {
-        layout.put(block, Column::TokenBlocks, &token_blocks)?;
-    }
-    Ok(())
-}
-
-/// Writes into `block` the state columns of an idle step of `bucket` (a capture's, a
-/// rehearsal's or a warm-up's forward): every state row and every token names no block
-/// ([`NO_SLOT`]), so the recurrent kernels read and write no request's state, and the step
-/// changes none.
-///
-/// # Errors
-///
-/// When the layout holds no state columns for the bucket.
-pub(crate) fn idle_state(layout: &Layout, bucket: &Bucket, block: &mut [u8]) -> Result<()> {
-    let (rows, tokens) = (bucket.rows as usize, bucket.tokens as usize);
-    layout.put(block, Column::StateBlocks, &vec![NO_SLOT; rows])?;
-    if bucket.stride() > 1 {
-        layout.put(block, Column::TokenBlocks, &vec![NO_SLOT; tokens])?;
-    }
-    Ok(())
 }
 
 /// The columns of an idle step of `bucket`: a batch of the bucket's size whose rows address no
@@ -1143,41 +936,15 @@ pub(crate) fn idle(bucket: &Bucket, page_size: u32, max_kv_len: u32) -> Columns 
     }
 }
 
-/// The frames of `view`, a field's view of the pool, that one state of `field` spans.
-pub(crate) fn field_frames(view: &Tensor, field: &crate::memory::context::StateField) -> usize {
-    let elements: usize = field.dims.iter().product();
-    let stride = view.dims().get(1).copied().unwrap_or(1).max(1);
-
-    elements.div_ceil(stride)
-}
-
-/// Copies rows of many fields between blocks in one call of `copy_rows_batch`.
-pub(crate) fn copy_rows(
-    views: &[&Tensor],
-    sources: &[&Tensor],
-    into: &Tensor,
-    from: &Tensor,
-) -> Result<()> {
-    let operands = |tensors: &[&Tensor]| -> Result<Vec<ops::Operand>> {
-        tensors
-            .iter()
-            .map(|tensor| Ok(ops::operand(tensor)?))
-            .collect()
-    };
-    ops::call::<ops::rows::CopyRowsBatch>(ops::rows::BatchArgs {
-        views: operands(views)?,
-        sources: operands(sources)?,
-        dst_indices: ops::operand(into)?,
-        src_indices: ops::operand(from)?,
-    })?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::batch::philox::DrawAddress;
     use std::borrow::Cow;
+    use storage::runtime::GroupId;
+
+    /// The arena's extent the tests' steps are staged with.
+    const BOUND: [u64; BOUNDS] = [1 << 40, 1 << 40, 1 << 41];
 
     /// A call of `function` on `slot` owning row `row`.
     fn call(function: &'static str, slot: u32, row: u32) -> Row {
@@ -1227,6 +994,59 @@ mod tests {
             .to_vec()
     }
 
+    /// A staged call that writes a position whose block the slot does not hold, or holds
+    /// read-only, is refused; one whose blocks are its own and writable is not.
+    #[test]
+    fn a_staged_call_is_refused_where_its_block_is_missing_or_read_only() {
+        use storage::runtime::{Completion, OwnerId, Page, Request, RequestId};
+
+        let mut tables = BlockTables::new(GroupId(0), &[(0, 1 << 20)], &[1]);
+        let attach = Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        };
+        tables
+            .map(
+                1,
+                RequestId(0),
+                Some(&attach),
+                &Completion::Attached { slot: 1 },
+            )
+            .unwrap();
+        let grow = Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 16)])],
+        };
+        let place = Completion::Place {
+            owner: OwnerId(1),
+            through: 16,
+            blocks: vec![(
+                0,
+                0,
+                vec![Page {
+                    arena: 0,
+                    offset: 0,
+                    bytes: 4096,
+                }],
+            )],
+        };
+        tables.map(1, RequestId(1), Some(&grow), &place).unwrap();
+
+        // Two staged calls of one token each on slot 1: at position 3 of block 0, and at
+        // position 20 of block 1, which the slot does not hold.
+        let mut columns = progress(&[1, 1]);
+        columns.rows.calls = vec![call("prefill", 1, 0), call("prefill", 1, 1)];
+        columns.rows.cache_positions = vec![3, 20];
+        let refused = refusals(&columns.rows, &tables, 16, 1).unwrap();
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].0, 1);
+        assert!(refused[0].1.contains("holds no entry"), "{refused:?}");
+
+        // A call of a class the forward writes none of is no call to lay out.
+        assert!(refusals(&columns.rows, &tables, 16, 0).is_err());
+    }
+
     /// `Column::Progress` partitions all `0..bucket.tokens` across its rows' `[first, first +
     /// extent)` intervals even when a batch holds fewer rows or fewer tokens than its bucket, so
     /// `prepare_inputs` initializes every padding token past the live tokens: a packed bucket's
@@ -1249,9 +1069,9 @@ mod tests {
             (Bucket::strided("chain", 4, 4, true), progress(&[4, 2])),
         ];
         for (bucket, columns) in cases {
-            let layout = Layout::of([&bucket], 0).unwrap();
+            let layout = Layout::of([&bucket]).unwrap();
             let mut block = vec![0xff; layout.bytes() as usize];
-            fill(&layout, 16, 128, &columns, &bucket, &[], &mut block).unwrap();
+            fill((&layout, 16, 128, BOUND), &columns, &bucket, &mut block).unwrap();
 
             let progress = read(
                 &layout,
@@ -1261,7 +1081,7 @@ mod tests {
             );
             let mut covered = vec![false; bucket.tokens as usize];
             let mut real = 0;
-            for row in progress.chunks_exact(PROGRESS_FIELDS) {
+            for row in progress.as_chunks::<PROGRESS_FIELDS>().0 {
                 let (first, count, extent) = (row[1], row[2], row[3]);
                 real += count;
                 for token in first..first + extent {
@@ -1287,10 +1107,10 @@ mod tests {
     #[test]
     fn a_strided_row_continues_from_the_device_and_every_token_samples() {
         let bucket = Bucket::strided("chain", 4, 4, false);
-        let layout = Layout::of([&bucket], 0).unwrap();
+        let layout = Layout::of([&bucket]).unwrap();
         let mut block = vec![0xff; layout.bytes() as usize];
         let columns = progress(&[4, 2]);
-        fill(&layout, 16, 128, &columns, &bucket, &[7; 6], &mut block).unwrap();
+        fill((&layout, 16, 128, BOUND), &columns, &bucket, &mut block).unwrap();
 
         let laid = read(&layout, &mut block, Column::Progress, 4 * PROGRESS_FIELDS);
         let (rows, _) = laid.as_chunks::<PROGRESS_FIELDS>();
@@ -1305,10 +1125,6 @@ mod tests {
         assert_eq!(
             read(&layout, &mut block, Column::StagedIds, 16),
             [NOT_STAGED; 16]
-        );
-        assert_eq!(
-            read(&layout, &mut block, Column::SlotMapping, 16),
-            [NO_SLOT; 16]
         );
         assert_eq!(
             read(&layout, &mut block, Column::LogitsRows, 16),
@@ -1334,7 +1150,7 @@ mod tests {
         // A row of more tokens than the stride is refused.
         let mut block = vec![0; layout.bytes() as usize];
         let wide = progress(&[5]);
-        assert!(fill(&layout, 16, 128, &wide, &bucket, &[], &mut block).is_err());
+        assert!(fill((&layout, 16, 128, BOUND), &wide, &bucket, &mut block).is_err());
     }
 
     /// A staged row states the prompt token after its last where its request holds it, and a
@@ -1344,7 +1160,7 @@ mod tests {
     #[test]
     fn a_staged_row_states_the_token_after_it_and_samples_its_last() {
         let bucket = Bucket::prefill(4, 64, crate::batch::StepMode::PREFILL_OUTPUT);
-        let layout = Layout::of([&bucket], 0).unwrap();
+        let layout = Layout::of([&bucket]).unwrap();
         let prefill = |following: Vec<i32>| Columns {
             rows: Rows {
                 calls: (0..2).map(|row| call("prefill", row + 1, row)).collect(),
@@ -1368,12 +1184,9 @@ mod tests {
         ] {
             let mut block = vec![0xff; layout.bytes() as usize];
             fill(
-                &layout,
-                16,
-                128,
+                (&layout, 16, 128, BOUND),
                 &prefill(following),
                 &bucket,
-                &[NO_SLOT; 4],
                 &mut block,
             )
             .unwrap();
@@ -1404,9 +1217,9 @@ mod tests {
         assert_eq!(inert.rows.cache_positions, [9, -1]);
 
         let bucket = Bucket::decode(2, true);
-        let layout = Layout::of([&bucket], 0).unwrap();
+        let layout = Layout::of([&bucket]).unwrap();
         let mut block = vec![0; layout.bytes() as usize];
-        fill(&layout, 16, 128, &inert, &bucket, &[], &mut block).unwrap();
+        fill((&layout, 16, 128, BOUND), &inert, &bucket, &mut block).unwrap();
         let progress = read(&layout, &mut block, Column::Progress, 2 * PROGRESS_FIELDS);
         assert_eq!(
             progress[PROGRESS_FIELDS], 16,

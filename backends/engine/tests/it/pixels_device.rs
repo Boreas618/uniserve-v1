@@ -41,7 +41,7 @@ use engine::runner::buckets::Bucket;
 use engine::runner::graphs::{Forward, Graphs};
 use engine::worker::Result;
 use ops::Argument;
-use platform::{DeviceAllocation, DeviceRange, Stream};
+use platform::{DeviceAllocation, Stream};
 use tensor::{DType, Tensor};
 
 use device::{DEVICE, Kernels, TestResult};
@@ -138,24 +138,19 @@ fn upload(
     bytes: &[u8],
     dims: &[usize],
     dtype: DType,
-) -> (DeviceAllocation, Tensor) {
-    let allocation = DeviceAllocation::linear(DEVICE, bytes.len().max(1)).unwrap();
+) -> (std::sync::Arc<DeviceAllocation>, Tensor) {
+    let allocation =
+        std::sync::Arc::new(DeviceAllocation::linear(DEVICE, bytes.len().max(1)).unwrap());
 
-    // SAFETY: the destination is the allocation just made for these bytes, the source this
-    // slice, and the stream is waited for before the slice goes.
-    unsafe {
-        platform::memcpy_async(
-            allocation.address(),
-            bytes.as_ptr() as u64,
-            bytes.len(),
-            stream,
-        )
+    // The destination is the allocation just made for these bytes.
+    let to = allocation.lease().slice(0, bytes.len() as u64).unwrap();
+    platform::copy_from_host(&to, bytes, stream)
+        .unwrap()
+        .wait()
         .unwrap();
-    }
-    stream.synchronize().unwrap();
 
     let tensor = ops::retained(
-        allocation.address(),
+        &allocation.lease(),
         dims,
         dtype,
         &ops::cuda(DEVICE.0 as usize),
@@ -167,7 +162,7 @@ fn upload(
 /// The tensors of one preparation: the frame and the two normalization constants.
 struct Operands {
     tensors: Vec<Tensor>,
-    _memory: Vec<DeviceAllocation>,
+    _memory: Vec<std::sync::Arc<DeviceAllocation>>,
     grid: (usize, usize),
 }
 
@@ -248,18 +243,13 @@ impl Forward for Preparation {
 fn read(stream: &Stream, tensor: &Tensor, elements: usize) -> Vec<f32> {
     let operand = ops::operand(tensor).unwrap();
     let mut bytes = vec![0_u8; elements * 2];
-    // SAFETY: the source is the patches' elements and the destination this vector, which
-    // outlives the synchronization.
-    unsafe {
-        platform::memcpy_async(
-            bytes.as_mut_ptr() as u64,
-            operand.ptr.address(),
-            bytes.len(),
-            stream,
-        )
+    // The source is the patches' elements.
+    let from = operand
+        .lease()
+        .unwrap()
+        .narrow(operand.ptr().address(), bytes.len() as u64)
         .unwrap();
-    }
-    stream.synchronize().unwrap();
+    platform::copy_to_host(&mut bytes, &from, stream).unwrap();
     bytes
         .as_chunks::<2>()
         .0
@@ -303,11 +293,11 @@ fn compare(case: &Case) -> TestResult<f32> {
         .iter()
         .map(|(bytes, dims, dtype)| upload(&stream, bytes, dims, *dtype))
         .unzip();
-    let region = DeviceAllocation::linear(DEVICE, profiled.graphs.peak() as usize)?;
-    let range = DeviceRange::new(
-        platform::DevicePtr::from_address(region.address()),
-        region.len(),
-    );
+    let region = std::sync::Arc::new(DeviceAllocation::linear(
+        DEVICE,
+        profiled.graphs.peak() as usize,
+    )?);
+    let range = region.lease();
     let runner = Preparation {
         operands: Arc::new(Operands {
             tensors,

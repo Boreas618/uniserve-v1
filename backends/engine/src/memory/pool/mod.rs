@@ -1,860 +1,1133 @@
-//! The rank's KV cache: the memory a causal forward reads and writes its keys and values in.
+//! The rank's device arena: the memory every page of a request's contexts lies in, a forward
+//! reads and writes its keys, values and recurrent states in, and the tables that address it.
 //!
-//! "KV cache" is the reference engines' word for it (vLLM's `KVCacheManager`, SGLang's token to
-//! KV pool); the scheduler's side allocates its pages and indexes them by prefix, and this
-//! module is the rank's side. [`KvCacheMemory`] owns:
+//! The buffer pool in the Storage Server places every page of a request's contexts in the
+//! arena of its group's memory, a byte range at a multiple of the page's alignment its allocator
+//! chose (`evoserve::allocator`); its completions reach the rank's host tables
+//! ([`BlockTables`](crate::memory::tables::BlockTables)), whose changes this module writes into
+//! the device tables. [`KvCacheMemory`] owns:
 //!
-//! - the **planes** ([`planes`]): the unit pool's exclusive storage at the host's Storage
-//!   Server, the memory of the cache's buffer pool region, with each plane's initialization
-//!   flag and, for an FP8 cache, its scale, and the index keys of a model whose attention reads
-//!   the tokens an indexer selects;
-//! - the **pooled page tables** ([`tables`]): one per attention group, the device copy of the
-//!   group's entries of the rank's device block table, which a forward gathers its rows from;
+//! - the **arena** ([`arena`]): the region's memory at the host's Storage Server, and the rank's
+//!   step pages after it ([`step`]): the token pages of a strided step, which no request holds;
+//! - the **page tables** ([`tables`]): per appended context `[layers, slots + 1, width]` of page
+//!   indices with the blocks' writable bits, and the state table `[slots + 1, columns, fields]`
+//!   of the overwritten contexts' pages;
+//! - the **per-page state** of each appended context: a written flag per page index, and an F32
+//!   scale per page index of each field stored in E4M3;
 //! - the **attention workspace**, which the paged-attention kernel uses during a forward;
-//! - the **host tier** ([`host`]): the rank's parts of the host regions of the cache groups'
-//!   pages, which pages are loaded from and stored to on the rank's copy stream.
+//! - the **host tier** ([`host`]): the rank's parts of the host regions pages are copied through.
 //!
-//! A model that keeps a recurrent state keeps it in the same pool: a block of the state group is
-//! units of it, over whose cells every field of every recurrent layer lies
-//! ([`CacheLayout::state`]). A request's live state is such a block and so is every checkpoint
-//! of it, one numbering with the pages ([`KvCacheMemory::state_views`]).
-//!
-//! A model reads and writes none of this directly: the runner that holds the cache lends it for
-//! a forward as the blocks of the model's appended context ([`Blocks`]): every layer's planes,
-//! external tensors over this memory, and the rows' block tables; and as the views of its
-//! overwritten contexts' fields, which the batch's state columns address by block.
+//! How every page is laid out is derived from the model's declarations ([`layout`]). A model reads
+//! and writes none of this directly: the runner that holds the arena lends it for a forward, as
+//! the blocks of each appended context ([`Blocks`]) and as the arena's view the overwritten
+//! contexts' kernels address by the page columns `prepare_inputs` states.
 //!
 //! ## Two forms
 //!
-//! [`KvCacheMemory::open`] takes the cache's storage on a device. [`KvCacheMemory::meta`] makes
-//! a cache that holds none: every tensor it lends is a meta tensor of the same shape and
-//! element type, the page tables are kept on the host alone, and what needs a device is a
-//! refusal. A profile run and the host tests compute over the second form.
+//! [`KvCacheMemory::open`] takes the arena's storage on a device. [`KvCacheMemory::meta`] makes
+//! one that holds none: every tensor it lends is a meta tensor of the same shape and element
+//! type, the tables are kept on the host alone, and what needs a device is a refusal. A profile
+//! run and the host tests compute over the second form.
 //!
-//! ## A batch's cache work
+//! ## A batch's page work
 //!
-//! The buffer pool's completions reach the rank's device block table
-//! ([`BlockTables`](crate::memory::tables::BlockTables)), whose runs name the cache's memory by
-//! region ([`CacheRegions`]). The runner that holds the cache issues a batch's cache work on
-//! the worker thread, before the batch's forward, in this order:
+//! The runner that holds the arena issues a batch's page work on the worker thread, before the
+//! batch's forward, in this order:
 //!
-//! 1. [`KvCacheMemory::apply`]: the block table's changes since the last batch, on the batch's
-//!    stream: the units the buffer pool allocated are reset, and the pooled tables' rows that
+//! 1. [`KvCacheMemory::move_pages`]: the moves the buffer pool asked for, each page copied to its
+//!    new place on the batch's stream, behind every batch that read it;
+//! 2. [`KvCacheMemory::apply`]: the host tables' changes since the last batch, on the batch's
+//!    stream: the per-page state of the pages placed since is reset, and the table rows that
 //!    changed are written;
-//! 2. [`KvCacheMemory::copy`]: the copies the batch takes, between runs of the units and of
-//!    the host tier, whose event the batch's end waits for;
-//! 3. the batch's state copies ([`KvCacheMemory::copy_states`]): a checkpoint block copied into
-//!    the live block of the request that continues from it, then the forward.
-//!
-//! The class of cache group `g` is class `g` of the buffer pool, and the classes past the
-//! cache groups are no cache's. Every cache group's class takes its blocks from the pool.
+//! 3. [`KvCacheMemory::copy`]: the copies the batch takes, between the arena and the host tier,
+//!    whose event the batch's end waits for;
+//! 4. the batch's state restores ([`KvCacheMemory::copy_states`]): a checkpoint's pages copied
+//!    into the live pages of the request that continues from it, then the forward.
 //!
 //! ## Two epochs of one region
 //!
-//! Every storage of the planes is keyed by the region's memory, so a cache that another epoch
-//! opens from the region's segment table ([`segments::of_table`]) addresses the same cells:
-//! values, flags, scales and index keys. Nothing of the cache is copied or passed
-//! over at an epoch switch: the buffer pool keeps the two epochs'
-//! blocks apart, and the units it gives an epoch are reset by that epoch's
-//! [`KvCacheMemory::apply`] before a batch writes them.
-//!
-//! ## Index tensors
-//!
-//! Page tables and unit ids are `u32`. A pooled table never holds `nn::NO_SLOT`: a page a row
-//! does not hold names unit 0, the padding unit, because a table entry feeds a gather. The slot
-//! column of a served batch holds `nn::NO_SLOT` where a token writes nothing.
+//! The arena's region memory is keyed by the region's segments, so an arena another epoch opens
+//! from the region's segment table addresses the same bytes. The per-page state, the tables and
+//! the step pages are the rank's own: a page another epoch reads is one the buffer pool shares,
+//! whose content it published.
 
+mod arena;
 mod blocks;
 pub(crate) mod host;
 pub(crate) mod info;
-pub(crate) mod layout;
-mod planes;
+pub mod layout;
 pub mod segments;
+pub(crate) mod step;
 mod tables;
 
 use std::sync::Arc;
 
-use self::info::PrefixCacheInfo;
-use platform::{DeviceId, Event, Stream};
-use storage::runtime::Run;
+use platform::{Behind, CopyBatch, DeviceId, DevicePtr, DeviceRange, Issued, Lease, Stream};
+use storage::runtime::Page;
 use tensor::{DType, Tensor};
 
+use self::arena::Arena;
+pub use self::arena::View;
+pub(crate) use self::arena::{Extent, SplitRelease, SplitRestore};
 pub use self::blocks::Blocks;
-use self::host::{HostPage, HostTier};
-pub use self::layout::{CacheLayout, GroupLayout, StateCells};
-use self::planes::Planes;
-pub(crate) use self::planes::{SplitRelease, SplitRestore};
+use self::host::HostTier;
+pub use self::layout::CacheLayout;
 pub(crate) use self::segments::PlaneSegment;
+pub use self::step::StepCounts;
+use self::step::StepPages;
 use self::tables::PageTables;
 use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::client::StorageClient;
-use crate::memory::exclusive::ExclusiveStorage;
-use crate::memory::lend;
+use crate::memory::exclusive::{CachePlaneRun, ExclusiveStorage};
+use crate::memory::host_pages::HostParts;
 use crate::memory::tables::Change;
 
 /// The bytes the trtllm-gen paged-attention kernel takes as its workspace: what
 /// [`KvCacheConfig::workspace_bytes`] is for a model that attends through it.
 pub(crate) const ATTENTION_WORKSPACE_BYTES: u64 = 512 << 20;
 
-/// A rank's KV cache as it is opened: the model's layout and the capacity the rank resolved
-/// for it.
+/// The neutral FP8 scale, `1.0f32`, as the bits a 32-bit fill writes: what every scale of a page
+/// placed anew holds.
+const UNIT_SCALE: u32 = 1.0_f32.to_bits();
+
+/// A rank's arena as it is opened: the model's layout and the capacity the rank resolved for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KvCacheConfig {
-    /// The cache's layout, validated ([`CacheLayout::validated`]).
+    /// How the model's contexts are laid out in the arena.
     pub layout: Arc<CacheLayout>,
-    /// Units of the pool, the padding unit included.
+    /// Units of the arena's region.
     pub units: u32,
-    /// Request slots: slots `1..=slots` own a row of every pooled table.
+    /// Bytes of one rank's part of a unit: the region's memory is `units · unit_bytes`.
+    pub unit_bytes: u64,
+    /// Request slots: slots `1..=slots` own a row of every table.
     pub slots: u32,
-    /// Pages per row of a pooled table: the pages a request of the model's length holds.
+    /// Blocks per row of a table: the blocks a request of the model's length holds.
     pub width: u32,
-    /// The segments the value planes are made of on a device ([`segments`]), which hold `units`
-    /// units; `None` for planes that are not split.
+    /// The segments the region's memory is made of on a device ([`segments`]), which hold `units`
+    /// units; `None` for an arena that does not split.
     pub segments: Option<Vec<PlaneSegment>>,
     /// The bytes of the attention workspace a forward is lent.
     pub workspace_bytes: u64,
+    /// The step pages the rank keeps after the region's memory.
+    pub step: StepCounts,
 }
 
 impl KvCacheConfig {
-    /// The device bytes the cache holds beside its planes: the pooled page tables and the
-    /// attention workspace.
-    pub(crate) fn fixed_bytes(&self) -> u64 {
-        PageTables::device_bytes(&self.layout, self.slots, self.width) + self.workspace_bytes
+    /// The step pages of this config.
+    fn step_pages(&self) -> StepPages {
+        let region = u64::from(self.units) * self.unit_bytes;
+        StepPages::new(&self.layout, self.step, region)
     }
 
-    /// Checks what the cache's tensors rely on: a workspace, at least one attention group, each
-    /// of pages of one unit that fill a plane, and a pool that holds a state block when the
-    /// layout keeps a state group.
+    /// The device bytes the arena holds beside the region's memory and its per-page state: the
+    /// step pages with theirs, the tables and the attention workspace. The region's per-page state
+    /// grows with its units, which the division counts per unit
+    /// ([`CacheLayout::per_page_bytes`]).
+    pub(crate) fn fixed_bytes(&self) -> u64 {
+        let step = self.step_pages().bytes();
+
+        step + self.layout.per_page_bytes(step)
+            + PageTables::bytes(&self.layout, self.slots, self.width)
+            + self.workspace_bytes
+    }
+
+    /// Checks what the arena's tensors rely on: a class, the attention workspace of an arena of
+    /// appended classes (which attention reads beside its pages), and a region of units. An arena
+    /// of overwritten classes alone (a model whose contexts are no attention layer's keys and
+    /// values, such as a diffusion model's latents) needs no workspace.
     fn check(&self) -> Result<()> {
-        if self.layout.attention_groups() == 0 {
-            return Err(Error::Invalid("a KV cache needs an attention group".into()));
+        if self.layout.classes.is_empty() {
+            return Err(Error::Invalid("an arena needs a context class".into()));
         }
-        // A state block takes units past the padding unit.
-        if self.layout.state_units() >= self.units {
-            return Err(Error::Invalid(format!(
-                "a pool of {} units holds no state block of {} units",
-                self.units,
-                self.layout.state_units()
-            )));
-        }
-        if self.workspace_bytes == 0 {
+        if self.layout.appended().next().is_some() && self.workspace_bytes == 0 {
             return Err(Error::Invalid(
-                "a KV cache needs the attention workspace a forward is lent".into(),
+                "an arena of keys and values needs the attention workspace a forward is lent"
+                    .into(),
             ));
         }
-
-        self.layout.check_attention_pages()
+        if self.units == 0 || self.unit_bytes == 0 {
+            return Err(Error::Invalid("an arena needs units of bytes".into()));
+        }
+        Ok(())
     }
 }
 
-/// The numbers the buffer pool gave the regions the cache's memory is (the response to `Open`):
-/// what tells a run a completion states, `(region, first unit, count)`, as units of the pool
-/// or pages of the host tier.
+/// The numbers the buffer pool gave the regions the arena's memory is (the response to `Open`):
+/// what tells a page a completion states, `(arena, offset, bytes)`, as the device arena or a
+/// host part of the host tier.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CacheRegions {
-    /// The region of the pool's units on the device: unit `u` of it is the pool's unit `u`.
-    pub units: u8,
-    /// Per cache group, the host region of the group's pages: unit `u` of it is the group's host
-    /// page `u`. `None` for a group whose pages have no host copy.
+    /// The device arena's region.
+    pub arena: u8,
+    /// Per class, the host region its pages are copied through; `None` for a class whose pages
+    /// have no host copy.
     pub host: Vec<Option<u8>>,
 }
 
-/// The KV cache of one rank: its planes, page tables, workspace and host tier.
+/// Where a rank's part of the arena's units is stated at a Storage Server (`Place`): the arena's
+/// region by name, the device memory its worker group addresses, and its part (its index in the
+/// group). The runs stated there are the arena's at the time ([`KvCacheMemory::plane_runs`]), so
+/// a change of the segments the arena holds is stated again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Placement {
+    pub region: String,
+    pub memory: String,
+    pub part: u32,
+    /// The endpoint of the rank's host's Storage Server when the scheduler node of another host
+    /// states the rank's units at its own host's server (`PlaceRemote`), as for a peer's rank;
+    /// `None` when the rank places them at its own host's server.
+    pub remote: Option<String>,
+}
+
+/// Step pages a shape of a runner holds of its own ([`KvCacheMemory::shape_pages`]): its token
+/// pages in a spare segment of the arena, every offset a byte of the arena. Clones share the storage, which is freed when the last of them drops: every forward
+/// of the shape, and so every graph captured over the pages, holds one.
+#[derive(Clone, Debug)]
+pub(crate) struct ShapePages {
+    pages: StepPages,
+    /// The arena's view through the pages.
+    view: View,
+    layout: Arc<CacheLayout>,
+    spare: Arc<arena::Spare>,
+}
+
+impl ShapePages {
+    /// The arena's view through the pages: what the shape's forwards address every page by.
+    pub(crate) fn view(&self) -> View {
+        self.view.clone()
+    }
+
+    /// The bytes of storage the pages take.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.spare.bytes()
+    }
+
+    /// The token pages of a strided step of `tokens` tokens, `[fields, tokens]` byte offsets of
+    /// the arena (`StepPages::token_pages`); `None` when the shape holds fewer.
+    pub(crate) fn token_pages(&self, tokens: u32) -> Option<Vec<i64>> {
+        self.pages.token_pages(&self.layout, tokens)
+    }
+
+    /// The first byte and the end of the storage mapped for the pages in their spare segment,
+    /// bytes of the arena: every token page lies whole inside.
+    pub(crate) fn steps(&self) -> (u64, u64) {
+        let first = self.spare.offset();
+        (first, first + self.spare.bytes())
+    }
+}
+
+/// One appended class's per-page state on the device.
+struct PerPage {
+    class: u8,
+    /// `[indices]` U8 written flags.
+    written: Option<Arc<Storage>>,
+    /// `[indices]` F32 of each part stored in E4M3, in the parts' order.
+    scales: Vec<Option<Arc<Storage>>>,
+    /// Page indices at the class's alignment the view holds.
+    indices: usize,
+    /// The alignment a page index counts in.
+    align: u64,
+}
+
+/// The arena of one rank: its storage, tables, per-page state, workspace and host tier.
 pub struct KvCacheMemory {
     config: KvCacheConfig,
-    planes: Planes,
+    arena: Arena,
+    step: StepPages,
     tables: PageTables,
-    /// The regions of the cache's memory, once the buffer pool numbered them
+    per_page: Vec<PerPage>,
+    /// The attention workspace on the device; `None` for an arena that holds no device or no
+    /// appended class.
+    workspace: Option<Arc<Storage>>,
+    /// The regions of the arena's memory, once the buffer pool numbered them
     /// ([`Self::set_regions`]).
     regions: Option<CacheRegions>,
-    /// The attention workspace on the device; `None` for a cache that holds no device.
-    workspace: Option<Arc<Storage>>,
     /// The host tier, once the rank's parts of the host regions are mapped
     /// ([`Self::map_host_parts`]).
     host: Option<HostTier>,
-    /// Per-unit flag indicating that a pool unit may contain raw state bytes whose dtype differs
-    /// from the attention cache's element type and therefore must have its value planes zeroed
-    /// once before reuse as an attention KV page. Always empty when
-    /// `config.layout.state_may_poison_attention()` is `false`.
-    dirty_values: Vec<bool>,
+    /// Where the rank's part of the arena's units is stated at a Storage Server, once its open
+    /// stated it ([`Self::set_placement`]).
+    placement: Option<Placement>,
 }
 
 impl KvCacheMemory {
-    /// Request slots configured for this cache.
+    /// Request slots configured for this arena.
     pub fn slots(&self) -> u32 {
         self.config.slots
     }
 
-    /// Pool units configured for this cache, including the padding unit.
+    /// Units of the arena's region.
     pub fn units(&self) -> u32 {
         self.config.units
     }
 
-    /// Page-table row width configured for this cache.
+    /// Blocks per row of a table.
     pub fn width(&self) -> u32 {
         self.config.width
     }
 
-    /// The plane segments configured for this cache, if any.
+    /// The segments configured for this arena, if any.
     #[cfg(test)]
     pub(crate) fn plane_segments(&self) -> Option<&[PlaneSegment]> {
         self.config.segments.as_deref()
     }
 
-    /// A cache that holds no device: its tensors are meta tensors of the shapes and element
-    /// types the cache of `config` has, its page tables are on the host alone, and its device
-    /// work is refused or does nothing.
+    /// An arena that holds no device: its tensors are meta tensors of the shapes and element
+    /// types the arena of `config` has, its tables are on the host alone, and its device work is
+    /// refused or does nothing.
     ///
     /// # Errors
     ///
-    /// A config whose layout the cache's tensors cannot state.
+    /// A config whose layout the arena's tensors cannot state.
     pub(crate) fn meta(config: KvCacheConfig) -> Result<Self> {
         config.check()?;
+        let step = config.step_pages();
+        let arena = Arena::meta(config.units, config.unit_bytes, step.bytes())?;
+        let tables = PageTables::meta(&config.layout, config.slots, config.width)?;
+        let per_page = per_page(&config.layout, arena.bytes(), None)?;
 
         Ok(Self {
-            planes: Planes::meta(Arc::clone(&config.layout), config.units)?,
-            tables: PageTables::meta(
-                Arc::clone(&config.layout),
-                config.slots,
-                config.width,
-                config.units,
-            )?,
+            config,
+            arena,
+            step,
+            tables,
+            per_page,
             workspace: None,
             regions: None,
+            placement: None,
             host: None,
-            dirty_values: if config.layout.state_may_poison_attention() {
-                vec![true; config.units as usize]
-            } else {
-                Vec::new()
-            },
-            config,
         })
     }
 
-    /// Opens the cache of `config` on `device`: takes its planes from
-    /// `owner` (the rank's Storage Server client, or storage local to the process), addressed by
-    /// `device` and each of `peers` (`Storage::peers`), allocates its page tables and workspace,
-    /// and resets what was created of the planes for this rank on `stream`, which is synchronized
+    /// Opens the arena of `config` on `device`: takes its storage from `owner` (the rank's
+    /// Storage Server client, or storage local to the process), addressed by `device` and each
+    /// of `peers`, its step pages keyed by `epoch`, the rank's own; allocates its tables, its
+    /// per-page state and its workspace on `stream`, which is synchronized
     /// before returning.
     ///
     /// # Errors
     ///
-    /// A config whose layout the cache's tensors cannot state, segments that do not hold the
+    /// A config whose layout the arena's tensors cannot state, segments that do not hold the
     /// config's units, or a storage `owner` or the device refuses.
     pub fn open(
         config: KvCacheConfig,
-        (device, peers): (DeviceId, &[DeviceId]),
+        (device, peers, epoch): (DeviceId, &[DeviceId], u64),
         owner: &dyn ExclusiveStorage,
         stream: &Stream,
     ) -> Result<Self> {
         config.check()?;
+        let step = config.step_pages();
 
-        let planes = Planes::open(
-            Arc::clone(&config.layout),
-            config.units,
+        // Only a model that keeps a recurrent state steps through token pages, which a
+        // generation's shape may need more of than the arena lays out (`Arena::spare`).
+        let spares = !config.layout.fields.is_empty();
+        let arena = Arena::open(
+            (config.units, config.unit_bytes, step.bytes(), spares),
             config.segments.as_deref(),
-            (device, peers),
+            (device, peers, epoch),
             owner,
             stream,
         )?;
         let tables = PageTables::open(
-            Arc::clone(&config.layout),
-            config.slots,
-            config.width,
-            config.units,
-            device,
-            stream,
+            &config.layout,
+            (config.slots, config.width),
+            (device, stream),
+            tables::STAGING_BYTES,
         )?;
-        let workspace = Storage::linear(device, config.workspace_bytes as usize)?;
-
-        let dirty_values = if config.layout.state_may_poison_attention() {
-            vec![true; config.units as usize]
-        } else {
-            Vec::new()
+        let per_page = per_page(&config.layout, arena.bytes(), Some((device, stream)))?;
+        // An arena of no appended class is lent to no attention, so it holds no workspace.
+        let workspace = match config.workspace_bytes {
+            0 => None,
+            bytes => Some(Storage::linear(device, bytes as usize)?),
         };
+
+        stream.synchronize()?;
 
         Ok(Self {
             config,
-            planes,
+            arena,
+            step,
             tables,
-            workspace: Some(workspace),
+            per_page,
+            workspace,
             regions: None,
+            placement: None,
             host: None,
-            dirty_values,
         })
     }
 
-    /// The cache's layout.
+    /// The arena's layout.
     pub(crate) fn layout(&self) -> &Arc<CacheLayout> {
         &self.config.layout
     }
 
-    /// The attention group `group`'s layout.
-    fn attention(&self, group: usize) -> Result<&GroupLayout> {
-        self.config.layout.attention_group(group)
-    }
-
-    /// The pooled page table of attention group `group`, `[slots + 1, width]` U32: row `s - 1`
-    /// of request slot `s` names the unit of each of its logical pages, and the last row, the
-    /// padding row, and every page a slot does not hold name unit 0. A forward gathers its
-    /// batch's rows from it.
-    ///
-    /// # Errors
-    ///
-    /// A group that is no attention group of the cache.
-    pub(crate) fn page_table(&self, group: usize) -> Result<Tensor> {
-        self.attention(group)?;
-        self.tables.table(group)
-    }
-
-    /// The writable bits of attention group `group`'s pooled page table, `[slots + 1, width]`
-    /// U32 (`PageTables::writable_table`): what a kernel that computes write positions on the
-    /// device from the table reads before it writes an entry's block.
-    ///
-    /// # Errors
-    ///
-    /// A group that is no attention group of the cache.
-    pub(crate) fn writable_table(&self, group: usize) -> Result<Tensor> {
-        self.attention(group)?;
-        self.tables.writable_table(group)
-    }
-
-    /// The pooled page table of attention group `group` as the host holds it,
-    /// `[slots + 1, width]` row-major: what the device's table holds once the changes applied
-    /// so far completed.
-    ///
-    /// # Errors
-    ///
-    /// A group that is no attention group of the cache.
-    ///
-    /// The tests' view of the device's tables: no serving path reads it, and a meta cache's
-    /// tables hold no device bytes to read instead.
-    #[cfg(test)]
-    pub(crate) fn host_table(&self, group: usize) -> Result<&[u32]> {
-        self.tables.host_table(group)
+    /// The arena's view: what a kernel addresses its pages through.
+    pub(crate) fn view(&self) -> View {
+        self.arena.view()
     }
 
     /// The attention workspace, `[workspace_bytes]` U8.
-    pub(crate) fn workspace(&self) -> Result<Tensor> {
-        let shape = [self.config.workspace_bytes as usize];
-
-        match &self.workspace {
-            // SAFETY: the cache owns the workspace for as long as it lives, and only the
-            // forwards of the runner that holds the cache, one at a time, address it.
-            Some(storage) => unsafe { storage.external(0, shape.as_slice(), DType::U8) },
-            // SAFETY: a meta tensor has no data and its address is never read.
-            None => unsafe { lend(0, shape.as_slice(), DType::U8, None) },
-        }
-    }
-
-    /// Attention group `group` as a forward is lent it ([`Blocks`]): every layer's planes over
-    /// the group's blocks, a block being a unit, with `tables`, the group's pooled table
-    /// ([`Self::page_table`], `[slots + 1, width]` U32) a step gathers its rows of, their
-    /// writable bits ([`Self::writable_table`]), and the attention workspace.
-    ///
-    /// The planes are over the cache's memory: they are used only while the cache lives.
     ///
     /// # Errors
     ///
-    /// A group that is no attention group of the cache.
-    pub fn lend(&self, group: usize, tables: Tensor) -> Result<Blocks> {
-        let layout = self.attention(group)?;
-        let writable = self.writable_table(group)?;
-        self.planes
-            .blocks(layout, (tables, writable), self.workspace()?)
-    }
+    /// [`Error::Invalid`] for an arena of no appended class, which holds no workspace.
+    pub(crate) fn workspace(&self) -> Result<Tensor> {
+        let shape = [self.config.workspace_bytes as usize];
+        if self.config.workspace_bytes == 0 {
+            return Err(Error::Invalid(
+                "the arena holds no appended class, so it holds no attention workspace".into(),
+            ));
+        }
 
-    /// The cache as the rank reports it to the engine: its layout, units, plane runs and
-    /// segments.
-    pub fn info(&self) -> PrefixCacheInfo {
-        PrefixCacheInfo {
-            plane_runs: self.planes.runs().to_vec(),
-            segments: self
-                .planes
-                .segments()
-                .map(<[_]>::to_vec)
-                .unwrap_or_default(),
-            held_segments: self.planes.held_segments(),
-            ..self.config.layout.info(self.config.units)
+        match &self.workspace {
+            // SAFETY: the arena owns the workspace for as long as it lives, and only the forwards
+            // of the runner that holds the arena, one at a time, address it.
+            Some(storage) => unsafe { storage.external(0, shape.as_slice(), DType::U8) },
+            None => Ok(ops::meta_at(0, shape.as_slice(), DType::U8)?),
         }
     }
 
-    /// The segments the value planes are made of, in unit order; `None` for planes that are not
-    /// split.
+    /// The per-page state of appended class `class`.
+    fn per_page(&self, class: u8) -> Result<&PerPage> {
+        self.per_page
+            .iter()
+            .find(|per_page| per_page.class == class)
+            .ok_or_else(|| Error::Invalid(format!("class {class} is no appended class")))
+    }
+
+    /// The written flags and scales of appended class `class` as a forward is lent them.
+    fn per_page_tensors(&self, class: u8) -> Result<(Tensor, Vec<Option<Tensor>>)> {
+        let per_page = self.per_page(class)?;
+        let tensor = |storage: &Option<Arc<Storage>>, dtype| -> Result<Tensor> {
+            let shape = [per_page.indices];
+            match storage {
+                // SAFETY: the arena owns the storage for as long as it lives; only `apply` and the
+                // kernels the runner launches write it, in stream order.
+                Some(storage) => unsafe { storage.external(0, shape.as_slice(), dtype) },
+                None => Ok(ops::meta_at(0, shape.as_slice(), dtype)?),
+            }
+        };
+
+        let written = tensor(&per_page.written, DType::U8)?;
+        let (_, appended) = self
+            .config
+            .layout
+            .appended()
+            .find(|(held, _)| *held == class)
+            .ok_or_else(|| Error::Invalid(format!("class {class} is no appended class")))?;
+        let scales = appended
+            .parts
+            .iter()
+            .zip(&per_page.scales)
+            .map(|(part, storage)| match part.scaled() {
+                true => tensor(storage, DType::F32).map(Some),
+                false => Ok(None),
+            })
+            .collect::<Result<_>>()?;
+        Ok((written, scales))
+    }
+
+    /// Appended class `class` as a forward is lent it ([`Blocks`]): its page tables
+    /// `[layers, slots + 1, width]`, a step gathering its rows of them, their writable bits, the
+    /// per-page state, the arena's view and the attention workspace.
+    ///
+    /// # Errors
+    ///
+    /// A class that is no appended class of the arena.
+    pub fn blocks(&self, class: u8) -> Result<Blocks> {
+        let appended = self.appended(class)?;
+        let tables = (self.tables.pages(class)?, self.tables.writable(class)?);
+        Ok(Blocks::new(
+            (appended, self.config.layout.positions),
+            vec![self.arena.view()],
+            tables,
+            self.per_page_tensors(class)?,
+            self.workspace()?,
+        ))
+    }
+
+    /// The layout of appended class `class`.
+    fn appended(&self, class: u8) -> Result<Arc<layout::Appended>> {
+        self.config
+            .layout
+            .appended()
+            .find(|(held, _)| *held == class)
+            .map(|(_, appended)| Arc::new(appended.clone()))
+            .ok_or_else(|| Error::Invalid(format!("class {class} is no appended class")))
+    }
+
+    /// The step pages the arena laid out at its open: what a runner's shapes step through unless
+    /// they hold step pages of their own ([`Self::shape_pages`]).
+    pub(crate) fn step_counts(&self) -> StepCounts {
+        self.config.step
+    }
+
+    /// Step pages of `counts` for a shape of a runner that steps through more of them than the
+    /// arena laid out at its open (a generation that starts speculating, or speculates over more
+    /// drafts, of a model that keeps a recurrent state): the token pages in a spare segment of
+    /// the arena's addresses (`Arena::spare`), past every page the arena holds and in the same
+    /// range, which a shape's forwards address through [`ShapePages::view`]. The pages are freed
+    /// when the value drops. Unless `map`, nothing is mapped: the pages of a shape measured over
+    /// meta tensors, laid out where they would lie.
+    ///
+    /// # Errors
+    ///
+    /// The arena's refusal of a spare segment: none reserved or every one held, or storage the
+    /// device does not hold.
+    pub(crate) fn shape_pages(&self, counts: StepCounts, map: bool) -> Result<ShapePages> {
+        let bytes = StepPages::new(&self.config.layout, counts, 0).bytes();
+        let spare = self.arena.spare(bytes, map, counts.tokens)?;
+        let pages = StepPages::new(&self.config.layout, counts, spare.offset());
+        let view = self.arena.view_through(spare.offset() + spare.bytes());
+        let spare = Arc::new(spare);
+        // The shape's view is leased from its spare segment, which holds the arena's storage
+        // too: a graph captured over the view keeps the segment mapped while it can replay.
+        let view = match spare.mapped() {
+            true => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "an owner states the range of its own memory to mint its lease"
+                )]
+                let range = DeviceRange::new(
+                    DevicePtr::from_address(self.arena.address(0)),
+                    usize::try_from(view.bytes())
+                        .map_err(|_| Error::Invalid("step pages past the address space".into()))?,
+                );
+                // SAFETY: the spare keeps the arena's storage and its own segment mapped until
+                // it drops, which the lease defers; the view spans no byte past the segment.
+                view.leased(unsafe { Lease::new(Arc::clone(&spare), range) })
+            }
+            false => view,
+        };
+
+        Ok(ShapePages {
+            pages,
+            view,
+            layout: Arc::clone(&self.config.layout),
+            spare,
+        })
+    }
+
+    /// The state table `[slots + 1, columns, fields]` U32 and the fields' alignments `[fields]`
+    /// U32 (`evoserve::progress::PrepareArgs::state_tables`); `None` for a model of no
+    /// overwritten context.
+    pub(crate) fn state_table(&self) -> Result<Option<(Tensor, Tensor)>> {
+        self.tables.state()
+    }
+
+    /// Slot `slot`'s live state of the overwritten context `context` (its index among the
+    /// model's contexts), a context of one layer of one field: the page the buffer pool placed
+    /// at the slot's column 0, as a tensor of the field's element type and extents over the
+    /// arena. What a media call is lent of the context (`crate::runner::media`).
+    ///
+    /// # Errors
+    ///
+    /// A context the arena holds no overwritten class of, one of several fields, or a slot that
+    /// holds no live page of it.
+    pub(crate) fn live_page(&self, slot: u32, context: usize) -> Result<Tensor> {
+        let layout = &self.config.layout;
+        let (_, overwritten) = layout
+            .class_of(context)
+            .and_then(|class| layout.overwritten().find(|(held, _)| *held == class))
+            .ok_or_else(|| {
+                Error::Invalid(format!(
+                    "context {context} is no overwritten class of the arena"
+                ))
+            })?;
+        let page = match overwritten.layers.as_slice() {
+            [layer] => match layer.as_slice() {
+                [page] => page,
+                _ => {
+                    return Err(Error::Unsupported(format!(
+                        "the overwritten context `{}` keeps {} fields, and a call is lent one",
+                        overwritten.name,
+                        layer.len()
+                    )));
+                }
+            },
+            layers => {
+                return Err(Error::Unsupported(format!(
+                    "the overwritten context `{}` keeps {} layers, and a call is lent one",
+                    overwritten.name,
+                    layers.len()
+                )));
+            }
+        };
+        let index = self.tables.live(slot, overwritten.first)?.ok_or_else(|| {
+            Error::Invalid(format!(
+                "request slot {slot} holds no live page of `{}`",
+                overwritten.name
+            ))
+        })?;
+
+        let offset = u64::from(index) * page.align;
+        let dims = &page.field.dims;
+        let mut strides = vec![1usize; dims.len()];
+        for axis in (0..dims.len().saturating_sub(1)).rev() {
+            strides[axis] = strides[axis + 1] * dims[axis + 1];
+        }
+        self.arena
+            .view()
+            .range(offset, page.bytes)
+            .strided(0, dims, &strides, page.field.dtype)
+    }
+
+    /// The token pages of a strided step of `tokens` tokens, `[fields, tokens]` byte offsets;
+    /// `None` when the rank keeps fewer.
+    pub(crate) fn token_pages(&self, tokens: u32) -> Option<Vec<i64>> {
+        self.step.token_pages(&self.config.layout, tokens)
+    }
+
+    /// The first byte and the end of the arena's own step pages, after the region's memory: the
+    /// step pages part, which the arena maps for as long as it lives.
+    pub(crate) fn steps(&self) -> (u64, u64) {
+        let (first, bytes) = self.step.range;
+        (first, first + bytes)
+    }
+
+    /// Where the Storage Server retains every unit of the region's memory, for copies between
+    /// processes.
+    pub(crate) fn plane_runs(&self) -> &[CachePlaneRun] {
+        self.arena.runs()
+    }
+
+    /// The segments the region's memory is made of, in unit order; `None` for an arena that does
+    /// not split.
     pub fn segments(&self) -> Option<&[crate::memory::pool::info::CacheSegment]> {
-        self.planes.segments()
+        self.arena.segments()
     }
 
-    /// The bytes the planes map on the device; a sleeping rank's segments are not in it.
+    /// The bytes the arena maps on the device; a sleeping rank's segments are not in it.
     pub(crate) fn mapped_bytes(&self) -> u64 {
-        self.planes.mapped_bytes()
+        self.arena.mapped_bytes()
     }
 
-    /// Whether `region` is the pool's region, as [`Self::set_regions`] stated it.
-    fn is_units(&self, region: u8) -> bool {
+    /// The bytes of the region the arena holds now, which a table entry may name, as a handle
+    /// that follows every change of its segments (`arena`, "The held extent").
+    pub(crate) fn extent(&self) -> Extent {
+        self.arena.extent()
+    }
+
+    /// Whether `region` is the arena's, as [`Self::set_regions`] stated it.
+    fn is_arena(&self, region: u8) -> bool {
         self.regions
             .as_ref()
-            .is_some_and(|regions| regions.units == region)
+            .is_some_and(|regions| regions.arena == region)
     }
 
-    /// The segment table of the device region `region` as this rank holds it, with the device
-    /// bytes one unit of its split memory takes, which a segment gives back per unit: the pool's
-    /// value planes (`CacheLayout::split_bytes`). `None` for a region that is none of the
-    /// cache's or whose memory is not split.
+    /// The segment table of the device region `region` as this rank holds it, with the bytes one
+    /// unit takes, which a segment gives back per unit. `None` for a region that is not the
+    /// arena's or whose memory is not split.
     pub(crate) fn segment_table(
         &self,
         region: u8,
     ) -> Option<(crate::memory::pool::info::CacheTable, u64)> {
-        if !self.is_units(region) {
+        if !self.is_arena(region) {
             return None;
         }
-        let (segments, held, unit_bytes) = (
-            self.planes.segments()?,
-            self.planes.held_segments(),
-            self.planes.unit_bytes(),
-        );
         let table = crate::memory::pool::info::CacheTable {
-            segments: segments.to_vec(),
-            held,
+            segments: self.arena.segments()?.to_vec(),
+            held: self.arena.held_segments(),
         };
-        Some((table, unit_bytes))
+        Some((table, self.arena.unit_bytes()))
     }
 
-    /// The device bytes one unit of the pool's planes takes, which a segment gives back per unit
-    /// (`CacheLayout::split_bytes`).
+    /// The bytes one unit of the region takes on this rank, which a segment gives back per unit.
     pub(crate) fn unit_bytes(&self) -> u64 {
-        self.planes.unit_bytes()
+        self.arena.unit_bytes()
     }
 
-    /// The device regions of the cache whose memory is split into segments, by number: the
-    /// pool's. Empty before [`Self::set_regions`].
+    /// The device regions of the arena whose memory is split into segments, by number. Empty
+    /// before [`Self::set_regions`].
     pub(crate) fn split_regions(&self) -> Vec<u8> {
         match &self.regions {
-            Some(regions) if self.planes.segments().is_some() => vec![regions.units],
+            Some(regions) if self.arena.segments().is_some() => vec![regions.arena],
             _ => Vec::new(),
         }
     }
 
-    /// States the regions of the cache's memory, as the buffer pool numbered them in its
-    /// response to `Open`: what [`Self::copy`] tells the runs of a copy by. They are the same
-    /// for the life of the session.
+    /// States the regions of the arena's memory, as the buffer pool numbered them in its
+    /// response to `Open`: what [`Self::copy`] and [`Self::move_pages`] tell a page by.
     ///
     /// # Errors
     ///
-    /// Regions stated for another number of cache groups than the layout's.
+    /// Host regions stated for another number of classes than the layout's.
     pub(crate) fn set_regions(&mut self, regions: CacheRegions) -> Result<()> {
-        let groups = self.config.layout.group_count();
-        if regions.host.len() != groups {
+        let classes = self.config.layout.classes.len();
+        if regions.host.len() != classes {
             return Err(Error::Invalid(format!(
-                "host regions stated for {} cache groups of a cache of {groups}",
+                "host regions stated for {} classes of an arena of {classes}",
                 regions.host.len()
             )));
+        }
+        if let Some(host) = &mut self.host {
+            host.numbered(&regions.host);
         }
         self.regions = Some(regions);
         Ok(())
     }
 
-    /// Whether `region` is memory of the cache, as [`Self::set_regions`] stated it: its units
-    /// or a cache group's host pages. A cache whose regions are not stated holds none.
-    pub(crate) fn holds(&self, region: u8) -> bool {
-        self.regions
-            .as_ref()
-            .is_some_and(|regions| regions.units == region || regions.host.contains(&Some(region)))
+    /// Records where the rank's part of the arena's units is stated, `placement`, which a change
+    /// of the segments the arena holds states again.
+    pub(crate) fn set_placement(&mut self, placement: Placement) {
+        self.placement = Some(placement);
     }
 
-    /// Applies `changes`, the rank's device block table's changes since it was last written
-    /// (`BlockTables::changes`), on `stream` for a cache on a device and with `None` for
-    /// one that holds none: the units of each entry the buffer pool allocated since are reset
-    /// (flags cleared, scales set to one, values left: a block is written before it is read),
-    /// and the attention groups' pooled rows that changed are written. A change of a class
-    /// past the cache groups is no cache's and is skipped, and so is the reset of a state group's
-    /// block, whose fields a forward or a copy writes whole before one reads them.
-    /// Every change is checked before anything is issued.
-    ///
-    /// The order is the one a batch needs: the forward that follows on `stream` reads the
-    /// pooled rows and writes the reset units.
-    ///
-    /// # Errors
-    ///
-    /// A change the pooled tables refuse, a reset of units outside the pool or of the padding
-    /// unit, or a stream stated for a cache that holds no device, or the reverse.
-    pub fn apply(&mut self, changes: &[Change], stream: Option<&Stream>) -> Result<()> {
-        if self.planes.device_id().is_some() != stream.is_some() {
-            return Err(Error::Invalid(
-                "a cache's changes are applied on a stream exactly when it is on a device".into(),
-            ));
-        }
-
-        let groups = self.config.layout.group_count();
-        let state = self.config.layout.state_group();
-        let track_dirty = !self.dirty_values.is_empty();
-        let mut resets = Vec::new();
-        for change in changes {
-            // A state block is written whole by its first forward or copy before one reads it.
-            // When state fields use a different element type than attention KV planes (e.g. F32
-            // state beside a BF16 KV cache), mark those units dirty so recycling them as
-            // attention pages later clears their value planes once.
-            if Some(usize::from(change.class)) == state {
-                if track_dirty && let Some((_, first, count)) = change.run {
-                    let end = (first as usize)
-                        .saturating_add(count as usize)
-                        .min(self.dirty_values.len());
-                    for flag in &mut self.dirty_values[(first as usize).min(end)..end] {
-                        *flag = true;
-                    }
-                }
-                continue;
-            }
-            let Some((_, first, count)) = change.run.filter(|_| change.reset) else {
-                continue;
-            };
-            if usize::from(change.class) >= groups {
-                continue;
-            }
-            if first == 0 || u64::from(first) + u64::from(count) > u64::from(self.config.units) {
-                return Err(Error::Invalid(format!(
-                    "the block at position {} of class {} of request slot {} takes units \
-                     {first}..{} of a pool of units 1..{}",
-                    change.position,
-                    change.class,
-                    change.slot,
-                    u64::from(first) + u64::from(count),
-                    self.config.units
-                )));
-            }
-            resets.push((first, count));
-        }
-
-        // The pooled tables check every change before they write a row.
-        self.tables.apply(changes, stream)?;
-
-        // Reset flags and scales for every newly allocated attention page. Value planes are
-        // zeroed only for units that could hold incompatible state-group bit patterns (such as
-        // F32 state recycled into a BF16 KV cache), avoiding redundant multi-megabyte memsets on
-        // same-dtype hybrid caches (e.g. BF16 state + BF16 KV) and on recycled attention pages.
-        if let Some(stream) = stream {
-            let merged = merge_runs(resets);
-            if !merged.is_empty() {
-                self.planes.set_units_private(&merged, true)?;
-            }
-            for (first, count) in merged {
-                if !track_dirty {
-                    self.planes.reset_units(first, count, false, stream)?;
-                    continue;
-                }
-                let mut cursor = first;
-                let end = first + count;
-                while cursor < end {
-                    let dirty = self.dirty_values[cursor as usize];
-                    let run_start = cursor;
-                    while cursor < end && self.dirty_values[cursor as usize] == dirty {
-                        cursor += 1;
-                    }
-                    self.planes
-                        .reset_units(run_start, cursor - run_start, dirty, stream)?;
-                    // A unit is clean once its value fill was issued: a failed fill leaves it
-                    // dirty, and the changes, which stay stated, fill it again.
-                    if dirty {
-                        self.dirty_values[run_start as usize..cursor as usize].fill(false);
-                    }
-                }
-            }
-        }
-        Ok(())
+    /// Where the rank's part of the arena's units is stated, once its open stated it.
+    pub(crate) fn placement(&self) -> Option<&Placement> {
+        self.placement.as_ref()
     }
 
-    /// Reports whether applying `transitions` requires upgrading any currently-`ReadOnly` mapped
-    /// segment of this cache's device unit region back to `ReadWrite`.
-    pub(crate) fn needs_writable_protections(&self, transitions: &[(Run, bool)]) -> bool {
-        let Some(regions) = self.regions.as_ref() else {
-            return false;
-        };
-        let unit_region = regions.units;
-        let ordered: Vec<(u32, u32, bool)> = transitions
-            .iter()
-            .filter_map(|&((region, first, count), writable)| {
-                (region == unit_region && count > 0).then_some((first, count, writable))
-            })
-            .collect();
-        self.planes.needs_writable_protections(&ordered)
-    }
-
-    /// Applies V1 read-only / read-write hardware protection transitions from
-    /// [`BlockTables::protections`] for runs belonging to this cache's device unit region,
-    /// preserving exact chronological order so a commit followed by a
-    /// private reallocation of the same unit leaves the unit writable. When `apply_readonly` is
-    /// `false`, `ReadWrite -> ReadOnly` downgrades are deferred to
-    /// [`Self::flush_readonly_protections`].
-    pub(crate) fn apply_protections(
-        &mut self,
-        transitions: &[(Run, bool)],
-        apply_readonly: bool,
-    ) -> Result<()> {
-        let Some(regions) = self.regions.as_ref() else {
-            return Ok(());
-        };
-        let unit_region = regions.units;
-        let ordered: Vec<(u32, u32, bool)> = transitions
-            .iter()
-            .filter_map(|&((region, first, count), writable)| {
-                (region == unit_region && count > 0).then_some((first, count, writable))
-            })
-            .collect();
-        self.planes
-            .apply_unit_protections(&ordered, apply_readonly)
-    }
-
-    /// Flushes deferred V1 `ReadWrite -> ReadOnly` segment downgrades at a settled boundary.
-    pub(crate) fn flush_readonly_protections(&mut self) -> Result<()> {
-        self.planes.flush_readonly_protections()
-    }
-
-    /// Maps the cache's host tier: part `part` (the rank's index in its worker group) of each
-    /// cache group's host region at the rank's host's Storage Server through `client`, whose
-    /// copies run on `stream`, the rank's copy stream. `regions` names, per cache group, the host
-    /// region of its pages as the session's layout states it (unit `u` of the region is page `u`
-    /// of the group), or `None` for a group whose pages have no host copy; the open session must
-    /// state them.
-    ///
-    /// # Errors
-    ///
-    /// A cache that holds no device, one whose host tier is mapped already, or regions stated
-    /// for another number of cache groups; the server's refusal.
-    pub(crate) fn map_host_parts(
-        &mut self,
-        client: &StorageClient,
-        (regions, part): (&[Option<&str>], u32),
-        stream: Stream,
-    ) -> Result<()> {
-        let device = self.planes.device_id().ok_or(Error::State(
-            "the cache holds no device: it maps no host tier",
-        ))?;
-        if self.host.is_some() {
-            return Err(Error::State("the cache's host tier is mapped already"));
-        }
-
-        let layout = &self.config.layout;
-        if regions.len() != layout.group_count() {
-            return Err(Error::Invalid(format!(
-                "host regions stated for {} cache groups of a cache of {}",
-                regions.len(),
-                layout.group_count()
-            )));
-        }
-
-        self.host = Some(HostTier::map(
-            client,
-            layout,
-            device,
-            (regions, part),
-            stream,
-        )?);
-        Ok(())
-    }
-
-    /// The page identity of each cache group for weights of `fingerprint`
-    /// (`PrefixCacheInfo::identities`).
-    pub(crate) fn page_identities(&self, fingerprint: &str) -> Vec<storage::Key> {
-        host::page_identities(&self.config.layout, fingerprint)
-    }
-
-    /// The host tier, or the refusal of a cache that maps none.
-    fn host(&self) -> Result<&HostTier> {
-        self.host.as_ref().ok_or_else(|| {
-            Error::Invalid(
-                "a copy reads or writes host pages and the cache maps no host tier".into(),
-            )
+    /// How the rank's part of the arena lays out the pages of its classes, as every place of it
+    /// states it (`storage::protocol::Request::Place`): the ranges of the model's axes each page
+    /// of a class the model splits over the tensor-parallel group holds, by which a handoff
+    /// reshards its pages between replicas of other layouts. `None` for an arena of no such
+    /// class, whose pages move only between replicas of one layout.
+    pub(crate) fn unit_layout(&self) -> Option<::storage::protocol::UnitLayout> {
+        let arena = self.config.layout.arena();
+        (!arena.is_empty()).then(|| ::storage::protocol::UnitLayout {
+            columns: 1,
+            classes: Vec::new(),
+            arena,
         })
     }
 
-    /// Issues `copies`, the copies of the blocks a batch runs, each from a run to a run as the
-    /// buffer pool's `Copy` states them (`BlockTables::start_copy`), on `stream` for a cache on
-    /// a device and with `None` for one that holds none, whose copies are checked and issue
-    /// nothing. Returns the events recorded behind them on each stream they were issued on,
-    /// which the batch's end waits on.
-    ///
-    /// The regions of the runs ([`CacheRegions`]) tell each copy:
-    ///
-    /// - units to units, a clone: every field of each unit is copied, in order, on `stream`
-    ///   ([`Planes::copy_units`]);
-    /// - a group's host page to units, a load, and units to a group's host page, a store: on
-    ///   the copy stream, through the host tier, a state block's as any page's.
-    ///
-    /// A copy writes only its destination, which no table entry names until the copy is
-    /// reported done, and reads a source the buffer pool holds until then: nothing orders it
-    /// against the forwards of the batch. Every copy is checked before anything is issued, and
-    /// when an issue fails after others were issued, the streams are waited for before the
-    /// failure returns.
+    /// Whether `region` is memory of the arena, as [`Self::set_regions`] stated it: the arena
+    /// or a class's host region.
+    pub(crate) fn holds(&self, region: u8) -> bool {
+        self.regions
+            .as_ref()
+            .is_some_and(|regions| regions.arena == region || regions.host.contains(&Some(region)))
+    }
+
+    /// Applies `changes`, the host tables' changes since they were last written
+    /// (`BlockTables::changes`), on `stream` for an arena on a device and with `None` for one
+    /// that holds none: the per-page state of each page placed since is reset (written flags
+    /// cleared, scales set to one), the bytes of those pages are cleared when the layout asks
+    /// for it ([`CacheLayout::clears_placed_pages`]: the attention kernels read a block's
+    /// positions past a row's last), and the table rows that changed are written. A change of a
+    /// class the arena does not hold (a media product, a stored trajectory) is no table's and is
+    /// skipped.
     ///
     /// # Errors
     ///
-    /// A cache whose regions are not stated; a copy between regions that are no cache memory,
-    /// of runs of different units or a host run of more than one page; units outside the pool
-    /// or the padding unit; a host copy on a cache that maps no host tier; a stream stated for a
-    /// cache that holds no device, or the reverse; the driver's refusal.
-    pub(crate) fn copy(
-        &mut self,
-        copies: &[(Run, Run)],
+    /// What the tables refuse; a page past the arena's held extent (a page of a segment it gave
+    /// back, or past its region); a stream stated for an arena that holds no device, or the
+    /// reverse; the driver's refusal.
+    pub fn apply(&mut self, changes: &[Change], stream: Option<&Stream>) -> Result<()> {
+        let classes = self.config.layout.classes.len();
+        let held: Vec<Change> = changes
+            .iter()
+            .filter(|change| usize::from(change.class) < classes)
+            .cloned()
+            .collect();
+
+        // Every page an entry is to name lies in the region's memory the arena holds now, checked
+        // before anything is written: the device refuses an entry past it at every step
+        // (`arena`, "The held extent"), and the host never writes one.
+        let extent = self.arena.held_bytes();
+        for change in &held {
+            for page in change.pages.iter().flatten() {
+                if page
+                    .offset
+                    .checked_add(page.bytes)
+                    .is_none_or(|end| end > extent)
+                {
+                    return Err(Error::Invalid(format!(
+                        "a page of {} bytes at byte {} of class {} of request slot {} lies past \
+                         the arena's held extent of {extent} bytes",
+                        page.bytes, page.offset, change.class, change.slot
+                    )));
+                }
+            }
+        }
+
+        // The resets: a placed block of the region's memory, each page a kernel reads in it at
+        // its place there.
+        let mut resets = Vec::new();
+        let mut cleared: Vec<(u64, u64)> = Vec::new();
+        let clears = self.config.layout.clears_placed_pages();
+        for change in held.iter().filter(|change| change.reset) {
+            let Ok(per_page) = self.per_page(change.class) else {
+                continue;
+            };
+            let offsets = self.config.layout.classes[usize::from(change.class)].offsets();
+            for page in change.pages.iter().flatten() {
+                for offset in &offsets {
+                    let index = (page.offset + offset) / per_page.align;
+                    resets.push((change.class, index as usize));
+                }
+                // The whole block is cleared: every page of it lies inside it.
+                if clears {
+                    cleared.push((page.offset, page.offset + page.bytes));
+                }
+            }
+        }
+
+        if let Some(stream) = stream {
+            let mut filled = Issued::new(stream);
+
+            // One fill per range of side-by-side placed blocks, as for the flags below.
+            for (start, end) in byte_runs(cleared) {
+                let range = self.arena.range(start, end - start)?;
+                filled.join(platform::fill_u8(&range, 0, stream)?)?;
+            }
+
+            // One fill per run of consecutive page indices of a class: a block's pages lie side by
+            // side, so a prefill's thousands of placed pages are a few hundred runs, where a fill
+            // per page issued thousands of driver calls a step.
+            // Each entry of a run is a page index's entry of a storage this value owns, inside it
+            // since every page lies in the arena's view; written before the batch on the same
+            // stream reads it. The fills return their leases behind one point.
+            for (class, first, count) in index_runs(resets) {
+                let per_page = self.per_page(class)?;
+                if let Some(written) = &per_page.written {
+                    let flags = written.lease().slice(first as u64, count as u64)?;
+                    filled.join(platform::fill_u8(&flags, 0, stream)?)?;
+                }
+                for scales in per_page.scales.iter().flatten() {
+                    let scales = scales.lease().slice(4 * first as u64, 4 * count as u64)?;
+                    filled.join(platform::fill_u32(&scales, UNIT_SCALE, stream)?)?;
+                }
+            }
+        }
+        // The memory trace states each entry written, naming the unit its block's pages lie in.
+        if let Some(stream) = stream
+            && platform::trace::wants("entry")
+        {
+            let unit_bytes = self.arena.unit_bytes();
+            for change in &held {
+                let unit = change
+                    .pages
+                    .as_ref()
+                    .and_then(|pages| pages.first())
+                    .map(|page| self.arena.address((page.offset / unit_bytes) * unit_bytes));
+                platform::trace::entry(
+                    stream.raw(),
+                    self.arena.address(0),
+                    (change.class, change.slot, change.position),
+                    unit,
+                );
+            }
+        }
+        self.tables.apply(&held, stream)
+    }
+
+    /// Resets the arena on `stream`: every byte of the region's units it holds to zero, and every
+    /// page's per-page state as a page placed anew holds it (written flags cleared, scales one).
+    /// The resident shadow sandbox begins each probe suite from an arena reset so
+    /// (`process::shadow`), so the serving generation's suite and a candidate's read the same
+    /// memory, a recurrent state's live page starting from zero among it.
+    ///
+    /// # Errors
+    ///
+    /// An arena that holds no device, or the driver's refusal of the fills.
+    pub(crate) fn reset_arena(&self, stream: &Stream) -> Result<()> {
+        // The region's units the arena holds: a segment it gave back is mapped no more.
+        let bytes = self.arena.held_bytes();
+        // The fills span the region's held units and each per-page storage's `indices` entries;
+        // the batches that read them after run on the same stream.
+        let mut filled = platform::fill_u8(&self.arena.range(0, bytes)?, 0, stream)?;
+        for per_page in &self.per_page {
+            let indices = per_page.indices as u64;
+            if let Some(written) = &per_page.written {
+                let flags = written.lease().slice(0, indices)?;
+                filled.join(platform::fill_u8(&flags, 0, stream)?)?;
+            }
+            for scales in per_page.scales.iter().flatten() {
+                let scales = scales.lease().slice(0, 4 * indices)?;
+                filled.join(platform::fill_u32(&scales, UNIT_SCALE, stream)?)?;
+            }
+        }
+        drop(filled);
+        Ok(())
+    }
+
+    /// Copies each page of `moves` to its new place, `(from, to)` in the arena's region, with the
+    /// per-page state of every page in an appended class's block, on `stream`, the batch's:
+    /// behind every batch that read the page before, ahead of the table write that repoints it
+    /// and of every batch that reads it after. Returns the copies behind the point recorded on
+    /// `stream` after them: the moves' own completion, which the device reaches once every copy
+    /// read its source and wrote its destination. Nothing else marks that point: a batch that
+    /// carries the moves may run no device work behind them, so a source may be given out again
+    /// only once this point was passed. An arena of no device checks them, issues nothing and
+    /// returns `None`.
+    ///
+    /// # Errors
+    ///
+    /// A page past the arena's region, two places of other bytes, or the driver's refusal.
+    pub(crate) fn move_pages(
+        &self,
+        moves: &[(Page, Page)],
         stream: Option<&Stream>,
-    ) -> Result<Vec<Event>> {
-        if copies.is_empty() {
-            return Ok(Vec::new());
-        }
-        if self.planes.device_id().is_some() != stream.is_some() {
-            return Err(Error::Invalid(
-                "a cache's copies are issued on a stream exactly when it is on a device".into(),
-            ));
-        }
-        let regions = self.regions.as_ref().ok_or(Error::State(
-            "the regions of the cache's memory are not stated: no copy names its runs",
-        ))?;
-
-        // The group whose host pages `region` holds.
-        let group_of = |regions: &[Option<u8>], region: u8| {
-            regions
-                .iter()
-                .position(|held| *held == Some(region))
-                .map(|group| group as u32)
-        };
-        let page = |run: Run| -> Result<u64> {
-            match run {
-                (_, page, 1) => Ok(u64::from(page)),
-                (region, first, count) => Err(Error::Invalid(format!(
-                    "a host copy names {count} pages from page {first} of region {region}, and \
-                     a block's host copy is one page"
-                ))),
-            }
-        };
-
-        // A device run is the pool's units, of every cache group.
-        let device = |region: u8| region == regions.units;
-        let (mut units, mut loads, mut stores) = (Vec::new(), Vec::new(), Vec::new());
-        for &(from, to) in copies {
-            let (source, destination) = (device(from.0), device(to.0));
-
-            match (source, destination) {
-                (true, true) if from.2 == to.2 => {
-                    units.extend((0..from.2).map(|unit| (from.1 + unit, to.1 + unit)));
-                }
-                (true, true) => {
-                    return Err(Error::Invalid(format!(
-                        "a copy of {} units into {}",
-                        from.2, to.2
-                    )));
-                }
-                (false, true) => {
-                    let block = to.1..to.1 + to.2;
-                    if let Some(group) = group_of(&regions.host, from.0) {
-                        loads.push((group, page(from)?, block));
-                    } else {
-                        return Err(Error::Invalid(format!(
-                            "a copy into the cache's units reads region {}, which is none of \
-                             its host pages",
-                            from.0
-                        )));
-                    }
-                }
-                (true, false) => {
-                    let group = group_of(&regions.host, to.0).ok_or_else(|| {
-                        Error::Invalid(format!(
-                            "a copy of the cache's units writes region {}, which is none of its \
-                             host pages",
-                            to.0
-                        ))
-                    })?;
-                    stores.push((group, page(to)?, from.1..from.1 + from.2));
-                }
-                (false, false) => {
-                    return Err(Error::Invalid(format!(
-                        "a copy from region {} to region {} touches none of the cache's units",
-                        from.0, to.0
-                    )));
-                }
-            }
-        }
-
-        // Every unit is checked before anything is issued: a block of the pool never holds the
-        // padding unit.
-        self.planes.check_copies(&units)?;
-        let paged: Vec<&HostPage> = loads.iter().chain(&stores).collect();
-        for (_, _, block) in &paged {
-            if block.start == 0 || block.end > self.config.units {
+    ) -> Result<Option<Behind>> {
+        let region = self.arena.region_bytes();
+        for (from, to) in moves {
+            if from.bytes != to.bytes
+                || from.offset + from.bytes > region
+                || to.offset + to.bytes > region
+            {
                 return Err(Error::Invalid(format!(
-                    "a host copy names units {}..{} of a pool of units 1..{}",
-                    block.start, block.end, self.config.units
+                    "a move of {} bytes from byte {} to {} bytes at byte {} of an arena of {region}",
+                    from.bytes, from.offset, to.bytes, to.offset
                 )));
             }
         }
-        if !paged.is_empty() {
-            let _ = self.host()?;
-        }
-
         let Some(stream) = stream else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
-        // Any device destination run (device-to-device clone or host-to-device load) will be
-        // written before `Finish` inserts it into the page table; ensure its VMM segments are
-        // writable (`ReadWrite`) ahead of issuing the copy, settling `stream` first if any mapped
-        // segment must flip hardware protection via `cuMemSetAccess`.
-        let dest_runs: Vec<(u32, u32)> = copies
-            .iter()
-            .filter(|&&(_, to)| device(to.0) && to.2 > 0)
-            .map(|&(_, to)| (to.1, to.2))
-            .collect();
-        if !dest_runs.is_empty() {
-            if !self.dirty_values.is_empty() {
-                for &(first, count) in &dest_runs {
-                    let end = (first as usize)
-                        .saturating_add(count as usize)
-                        .min(self.dirty_values.len());
-                    for flag in &mut self.dirty_values[(first as usize).min(end)..end] {
-                        *flag = true;
+
+        // The memory trace states each move as a read of its source and a write of its target
+        // on the batch's stream.
+        for (from, to) in moves {
+            platform::trace::issue(stream.raw(), traced(from), (false, false), true, 0);
+            platform::trace::issue(stream.raw(), traced(to), (true, true), true, 0);
+        }
+        let mut batch = CopyBatch::new();
+        for (from, to) in moves {
+            batch.push(
+                self.arena.range(to.offset, to.bytes)?,
+                self.arena.range(from.offset, from.bytes)?,
+            )?;
+            // A block of an appended class carries the per-page state of each of its layers'
+            // pages: the class is the one whose blocks are of its bytes and alignment.
+            for per_page in &self.per_page {
+                let Some((_, appended)) = self
+                    .config
+                    .layout
+                    .appended()
+                    .find(|(class, _)| *class == per_page.class)
+                else {
+                    continue;
+                };
+                if appended.block_bytes() != from.bytes
+                    || !from.offset.is_multiple_of(appended.align)
+                    || !to.offset.is_multiple_of(appended.align)
+                {
+                    continue;
+                }
+                for layer in 0..appended.layers {
+                    let offset = appended.layer_offset(layer);
+                    let source = (from.offset + offset) / appended.align;
+                    let target = (to.offset + offset) / appended.align;
+                    if let Some(written) = &per_page.written {
+                        let flags = written.lease();
+                        batch.push(flags.slice(target, 1)?, flags.slice(source, 1)?)?;
+                    }
+                    for scales in per_page.scales.iter().flatten() {
+                        let scales = scales.lease();
+                        batch.push(scales.slice(4 * target, 4)?, scales.slice(4 * source, 4)?)?;
                     }
                 }
             }
-            let dest_transitions: Vec<(u32, u32, bool)> = dest_runs
-                .iter()
-                .map(|&(first, count)| (first, count, true))
-                .collect();
-            if self.planes.needs_writable_protections(&dest_transitions) {
-                stream.synchronize()?;
-            }
-            self.planes.set_units_private(&dest_runs, true)?;
         }
-        let host = if paged.is_empty() {
-            None
-        } else {
-            Some(self.host()?)
+        // The stream orders the copies after the batches that read the sources and before those
+        // that read the destinations; the point recorded after them marks their end, which a
+        // source's return waits for.
+        Ok(Some(batch.submit(stream)?.behind()?))
+    }
+
+    /// Issues `restores`, a batch's state restores, each the pages of a checkpoint and the live
+    /// pages of the request that continues from it, field by field: each page copied whole on
+    /// `stream`, before the forward that reads the live pages. An arena of no device checks them
+    /// and issues nothing.
+    ///
+    /// # Errors
+    ///
+    /// A restore of pages of other counts or bytes, a page past the arena's region, a page copied
+    /// into itself, or the driver's refusal.
+    pub(crate) fn copy_states(
+        &self,
+        restores: &[(Vec<Page>, Vec<Page>)],
+        stream: Option<&Stream>,
+    ) -> Result<()> {
+        let region = self.arena.region_bytes();
+        let mut pairs = Vec::new();
+        for (from, to) in restores {
+            if from.len() != to.len() {
+                return Err(Error::Invalid(format!(
+                    "a restore of {} pages into {}",
+                    from.len(),
+                    to.len()
+                )));
+            }
+            for (source, target) in from.iter().zip(to) {
+                if source.bytes != target.bytes
+                    || source.offset == target.offset
+                    || source.offset + source.bytes > region
+                    || target.offset + target.bytes > region
+                {
+                    return Err(Error::Invalid(format!(
+                        "a restore of the page at byte {} into the page at byte {}",
+                        source.offset, target.offset
+                    )));
+                }
+                pairs.push((*source, *target));
+            }
+        }
+        let Some(stream) = stream else {
+            return Ok(());
+        };
+
+        for (source, target) in &pairs {
+            platform::trace::issue(stream.raw(), traced(source), (false, false), false, 0);
+            platform::trace::issue(stream.raw(), traced(target), (true, true), false, 0);
+        }
+        let mut batch = CopyBatch::new();
+        for (source, target) in pairs {
+            batch.push(
+                self.arena.range(target.offset, target.bytes)?,
+                self.arena.range(source.offset, source.bytes)?,
+            )?;
+        }
+        // The sources are checkpoints the buffer pool holds shared, which nothing writes, and the
+        // destinations live pages of the batch's own requests, which the forward that follows on
+        // `stream` reads after the copy; the copies hold their leases until the device passed
+        // them.
+        drop(batch.submit(stream)?);
+        Ok(())
+    }
+
+    /// Takes the rank's part `part` of each class's host region (`regions`, by class: the
+    /// region's name and the bytes of the rank's part of a unit, `None` for a class with no host
+    /// copy) from the process's mappings `mapped`, which map a part through `client` when no
+    /// rank of the process mapped it before; the copies run on `stream`.
+    ///
+    /// # Errors
+    ///
+    /// An arena that holds no device, the server's refusal of a part, or a part the process
+    /// mapped with other bytes of a unit.
+    pub(crate) fn map_host_parts(
+        &mut self,
+        (mapped, client): (&HostParts, &StorageClient),
+        (regions, part): (&[Option<(&str, u64)>], u32),
+        stream: Stream,
+    ) -> Result<()> {
+        let device = self.arena.device_id().ok_or(Error::State(
+            "the arena holds no device to copy host pages with",
+        ))?;
+        let mut host = HostTier::map((mapped, client), device, (regions, part), stream)?;
+        if let Some(stated) = &self.regions {
+            host.numbered(&stated.host);
+        }
+        self.host = Some(host);
+        Ok(())
+    }
+
+    /// Issues `copies`, each from a page to a page of as many bytes, between the arena's region
+    /// and the host tier or inside the region, on the host tier's copy stream (or `stream` for
+    /// copies inside the arena), and returns the copies behind their points, which the batch's
+    /// end waits for. A copy writes
+    /// only its destination, which no table entry names until the copy is reported done, and
+    /// reads a source the buffer pool holds until then: nothing orders it against the forwards of
+    /// the batch.
+    ///
+    /// # Errors
+    ///
+    /// An arena whose regions are not stated; a copy between regions that are no memory of the
+    /// arena, or of pages of other bytes; a host copy on an arena that maps no host tier, or of an
+    /// arena that stores a field in E4M3, whose scales a page's bytes do not carry; a stream
+    /// stated for an arena that holds no device, or the reverse; the driver's refusal.
+    pub(crate) fn copy(
+        &mut self,
+        copies: &[(Page, Page)],
+        stream: Option<&Stream>,
+    ) -> Result<Vec<Behind>> {
+        if copies.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.arena.device_id().is_some() != stream.is_some() {
+            return Err(Error::Invalid(
+                "an arena's copies are issued on a stream exactly when it is on a device".into(),
+            ));
+        }
+        let regions = self.regions.as_ref().ok_or(Error::State(
+            "the regions of the arena's memory are not stated: no copy names its pages",
+        ))?;
+        let arena = u32::from(regions.arena);
+        let scaled = self
+            .config
+            .layout
+            .appended()
+            .any(|(_, appended)| appended.parts.iter().any(|part| part.scaled()));
+
+        // Every copy as `(destination, source, inside the arena)`.
+        let mut issued = Vec::with_capacity(copies.len());
+        for (from, to) in copies {
+            if from.bytes != to.bytes {
+                return Err(Error::Invalid(format!(
+                    "a copy of {} bytes into {}",
+                    from.bytes, to.bytes
+                )));
+            }
+            let place = |page: &Page| -> Result<Lease> {
+                if page.arena == arena {
+                    return self.arena.range(page.offset, page.bytes);
+                }
+                if scaled {
+                    return Err(Error::Unsupported(format!(
+                        "a host copy of region {} of an arena that stores a field in E4M3, whose \
+                         scales a page's bytes do not carry",
+                        page.arena
+                    )));
+                }
+                let host = self.host.as_ref().ok_or(Error::State(
+                    "the arena maps no host tier to copy host pages through",
+                ))?;
+                host.address(page)
+            };
+            let inside = from.arena == arena && to.arena == arena;
+            issued.push((place(to)?, place(from)?, inside));
+        }
+        let Some(stream) = stream else {
+            return Ok(Vec::new());
+        };
+
+        let copy_stream = match &self.host {
+            Some(host) => host.stream(),
+            None => stream,
         };
         let mut events = Vec::with_capacity(2);
-        if !units.is_empty() {
-            let cloned = Event::new(platform::EventFlags::default());
-            let issued = (|| -> Result<()> {
-                self.planes.copy_units(&units, stream)?;
-                cloned.record(stream)?;
-                Ok(())
-            })();
-            if let Err(error) = issued {
-                // The clones issued before the failure end before it is reported.
-                if let Err(waited) = stream.synchronize() {
-                    tracing::error!(%waited, "the batch's stream failed after a copy failed");
+        for (inside, on) in [(true, stream), (false, copy_stream)] {
+            // Copies inside the arena join device storage; the others have a page of the host
+            // tier, page-locked, at one end, which their leases state.
+            let mut batch = CopyBatch::new();
+            for (to, from, held) in &issued {
+                if *held == inside {
+                    batch.push(to.clone(), from.clone())?;
                 }
-                return Err(error);
             }
-            events.push(cloned);
-        }
-
-        if let Some(host) = host {
-            match host.copy(&self.config.layout, &self.planes, &loads, &stores) {
-                Ok(copied) => events.extend(copied),
+            if batch.is_empty() {
+                continue;
+            }
+            for (from, to) in copies {
+                if (from.arena == arena && to.arena == arena) == inside {
+                    platform::trace::issue(on.raw(), traced(from), (false, false), false, 0);
+                    platform::trace::issue(on.raw(), traced(to), (true, true), false, 0);
+                }
+            }
+            let result = (|| -> Result<Behind> {
+                // The host tier's copy stream is timed by events around each issue
+                // (`profiling::copies`): CUPTI records no batch of copies.
+                let timed = (!inside).then(crate::profiling::copies::take_pair);
+                if let Some((started, _)) = &timed {
+                    started.record(on)?;
+                }
+                // The destinations are written by these copies alone until they are reported.
+                let submitted = batch.submit(on)?;
+                if let Some((started, ended)) = timed {
+                    ended.record(on)?;
+                    crate::profiling::copies::record(started, ended);
+                }
+                Ok(submitted.behind()?)
+            })();
+            match result {
+                Ok(copied) => events.push(copied),
                 Err(error) => {
-                    // The host copies settled their own stream; the clones end too before the
-                    // failure is reported.
-                    for event in &events {
-                        if let Err(waited) = event.synchronize() {
-                            tracing::error!(%waited, "a clone failed after a copy failed");
-                        }
+                    // The copies issued before the failure end before it is reported.
+                    for copied in events {
+                        let _ = copied.wait();
                     }
                     return Err(error);
                 }
@@ -863,789 +1136,293 @@ impl KvCacheMemory {
         Ok(events)
     }
 
-    /// Prepares the restoration of the first `limit` given-back segments (or all) of `region`
-    /// so the caller can allocate, publish, and reset them outside the cache lock and worker
-    /// thread, then call [`Self::commit_wake`].
+    /// Snapshots the given-back segments of `region` to create again (up to `limit`, or all).
+    ///
+    /// # Errors
+    ///
+    /// A region that is not the arena's, or an arena that does not split.
     pub(crate) fn prepare_wake(
         &self,
         region: u8,
         limit: Option<u32>,
     ) -> Result<Option<SplitRestore>> {
-        if self.is_units(region) && self.planes.segments().is_some() {
-            return self.planes.prepare_restore(limit);
+        if !self.is_arena(region) {
+            return Err(Error::Invalid(format!(
+                "region {region} is not the arena's"
+            )));
         }
-        Ok(None)
+        self.arena.prepare_restore(limit)
     }
 
-    /// Commits a finished [`SplitRestore`] prepared by [`Self::prepare_wake`].
+    /// Records the segments `[0, held)` of `region` as held once a [`SplitRestore`] ran.
     pub(crate) fn commit_wake(&mut self, region: u8, held: u32) {
-        if self.is_units(region) {
-            self.planes.commit_restore(held);
+        if self.is_arena(region) {
+            self.arena.commit_restore(held);
         }
     }
 
-    /// Marks the segments of `region` from `first` on as withdrawn under the cache lock and
-    /// returns the unmap/Storage-Server work to execute off the worker thread and cache lock.
+    /// Marks the segments of `region` from `first` on as given back, returning the work that
+    /// gives them back.
+    ///
+    /// # Errors
+    ///
+    /// A region that is not the arena's, or an arena that does not split.
     pub(crate) fn detach_release(
         &mut self,
         region: u8,
         first: u32,
     ) -> Result<Option<SplitRelease>> {
-        if self.is_units(region) {
-            return self.planes.detach_release(first);
+        if !self.is_arena(region) {
+            return Err(Error::Invalid(format!(
+                "region {region} is not the arena's"
+            )));
         }
-        Err(Error::Invalid(format!(
-            "region {region} is none of the cache's device regions"
-        )))
+        self.arena.detach_release(first)
     }
 
-    /// Reconciles the held-segment count against actual storage mappings after a failed
-    /// detached [`SplitRelease::run`].
+    /// Reconciles the segments given back with what the storage maps after a failed release.
     pub(crate) fn reconcile_released(&mut self) -> Result<()> {
-        self.planes.reconcile_released()
+        self.arena.reconcile_released()
     }
 
-    /// Resets every unit of the cache on `stream`: its values, initialization flags and scales,
-    /// as a unit the buffer pool allocates is. The resident shadow sandbox's probe suites each
-    /// begin from a cache reset so (`process::shadow`).
-    ///
-    /// # Errors
-    ///
-    /// A cache that holds no device, or the driver's refusal of the fills.
-    pub(crate) fn reset_all_units(&self, stream: &Stream) -> Result<()> {
-        self.planes.reset_units(0, self.config.units, true, stream)
-    }
-
-    /// The fields of the model's overwritten contexts as a forward is lent them: per recurrent
-    /// layer, per field of `fields`, the view `[frames, frame_elements]` of the planes from the
-    /// field's cells on, in which the field of the state block whose first unit is `b` starts at
-    /// element `b · frame_elements` (`Planes::state_views`). `fields` are the model's
-    /// (`crate::memory::context::state_layers`), which the layout's cells were laid for.
-    ///
-    /// # Errors
-    ///
-    /// A cache without a state group, or fields that are not the layout's.
-    pub(crate) fn state_views(
-        &self,
-        fields: &[Vec<crate::memory::context::StateField>],
-    ) -> Result<Vec<Vec<Tensor>>> {
-        if self.config.layout.state_group().is_none() {
-            return Err(Error::Invalid("the cache keeps no state group".into()));
-        }
-        self.planes.state_views(fields)
-    }
-
-    /// The state group's pooled writable checkpoint table, `[slots + 1, width]` U32, or `None`
-    /// for a cache with no state group.
-    pub(crate) fn state_table(&self) -> Result<Option<Tensor>> {
-        self.tables.state_table()
-    }
-
-    /// Issues `copies`, a batch's state copies, each a state block's first unit and the first
-    /// unit of the block it is copied into: every unit of the block whole on `stream`, in stream
-    /// order, before the forward that reads the destination. A cache that holds no device checks
-    /// them and issues nothing.
-    ///
-    /// # Errors
-    ///
-    /// A cache without a state group, a block outside the pool or at the padding unit, a block
-    /// copied into itself, or the driver's refusal.
-    pub(crate) fn copy_states(&self, copies: &[(u32, u32)], stream: Option<&Stream>) -> Result<()> {
-        let units = self.config.layout.state_units();
-        if units == 0 {
-            return Err(Error::Invalid("the cache keeps no state group".into()));
-        }
-
-        let mut pairs = Vec::with_capacity(copies.len() * units as usize);
-        for &(from, to) in copies {
-            for unit in 0..units {
-                pairs.push((from + unit, to + unit));
-            }
-        }
-        self.planes.check_copies(&pairs)?;
-        match stream {
-            // One copy per column and plane of each block's run of units.
-            Some(stream) => self.planes.copy_runs(copies, units, stream),
-            None => Ok(()),
-        }
+    /// The page identity of each class for a model whose weights are `fingerprint`
+    /// ([`CacheLayout::identities`]).
+    pub(crate) fn page_identities(&self, fingerprint: &str) -> Vec<storage::Key> {
+        self.config.layout.identities(fingerprint)
     }
 }
 
-/// Merges adjacent or overlapping `(first, count)` unit runs into sorted disjoint spans.
-fn merge_runs(mut runs: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
-    runs.retain(|&(_, count)| count > 0);
-    runs.sort_unstable();
-    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(runs.len());
-    for (first, count) in runs {
-        let end = first.saturating_add(count);
-        match merged.last_mut() {
-            Some((last_first, last_count)) if last_first.saturating_add(*last_count) >= first => {
-                let last_end = last_first.saturating_add(*last_count).max(end);
-                *last_count = last_end - *last_first;
-            }
-            _ => merged.push((first, count)),
+/// An arena of no device over `contexts`, a model's declarations, in blocks of `positions`
+/// positions with `stored` the element type of its fields kept at every position, of `slots`
+/// request slots and rows of `width` blocks, at the fewest units of [`layout::MAX_ALIGN`] it
+/// serves with: what a profile run and a host test lend a forward, whose tensors are meta
+/// tensors of the served shapes.
+///
+/// # Errors
+///
+/// Declarations the layout cannot state.
+pub fn meta_arena(
+    contexts: &[crate::memory::context::ContextLayout],
+    (positions, stored): (u32, DType),
+    (slots, width): (u32, u32),
+    step: StepCounts,
+) -> Result<KvCacheMemory> {
+    let layout = CacheLayout::new(contexts, positions, stored)?;
+    let unit = layout::MAX_ALIGN;
+    let units = u32::try_from(layout.fewest_bytes().div_ceil(unit).max(1))
+        .map_err(|_| Error::Invalid("an arena of more units than u32".into()))?;
+
+    KvCacheMemory::meta(KvCacheConfig {
+        layout: Arc::new(layout),
+        units,
+        unit_bytes: unit,
+        slots,
+        width,
+        segments: None,
+        workspace_bytes: 1 << 10,
+        step,
+    })
+}
+
+/// The byte ranges `[start, end)` of `pages`, side-by-side and overlapping ranges joined, in
+/// order: each range one fill.
+fn byte_runs(mut pages: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    pages.sort_unstable();
+
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for (start, end) in pages {
+        match runs.last_mut() {
+            Some((_, last)) if start <= *last => *last = (*last).max(end),
+            _ => runs.push((start, end)),
         }
     }
-    merged
+    runs
+}
+
+/// The runs of consecutive page indices among `resets`, `(class, index)` pairs in any order with
+/// repeats: each `(class, first, count)` names the indices `first..first + count` of the class,
+/// every index of `resets` lies in exactly one run, and the runs are ordered by class and index.
+fn index_runs(mut resets: Vec<(u8, usize)>) -> Vec<(u8, usize, usize)> {
+    resets.sort_unstable();
+    resets.dedup();
+
+    let mut runs: Vec<(u8, usize, usize)> = Vec::new();
+    for (class, index) in resets {
+        match runs.last_mut() {
+            Some((held, first, count)) if *held == class && *first + *count == index => {
+                *count += 1;
+            }
+            _ => runs.push((class, index, 1)),
+        }
+    }
+    runs
+}
+
+/// The per-page state of `layout`'s appended classes over a view of `bytes`, on `device`, reset
+/// on its stream (flags zero, scales one), or none for an arena of no device.
+fn per_page(
+    layout: &CacheLayout,
+    bytes: u64,
+    device: Option<(DeviceId, &Stream)>,
+) -> Result<Vec<PerPage>> {
+    layout
+        .appended()
+        .map(|(class, appended)| {
+            let indices = (bytes / appended.align) as usize;
+            let take = |unit: usize, fill: u32| -> Result<Option<Arc<Storage>>> {
+                let Some((device, stream)) = device else {
+                    return Ok(None);
+                };
+                let storage = Storage::linear(device, (indices * unit).max(unit))?;
+                // The fill spans the storage's `indices` entries; the caller drains the stream
+                // before a reader addresses it, and the fill holds the storage until then.
+                let entries = storage.lease().slice(0, (indices * unit) as u64)?;
+                drop(match unit {
+                    1 => platform::fill_u8(&entries, fill as u8, stream)?,
+                    _ => platform::fill_u32(&entries, fill, stream)?,
+                });
+                Ok(Some(storage))
+            };
+
+            let written = take(1, 0)?;
+            let scales = appended
+                .parts
+                .iter()
+                .map(|part| match part.scaled() {
+                    true => take(4, UNIT_SCALE),
+                    false => Ok(None),
+                })
+                .collect::<Result<_>>()?;
+            Ok(PerPage {
+                class,
+                written,
+                scales,
+                indices,
+                align: appended.align,
+            })
+        })
+        .collect()
+}
+
+/// The memory trace's name of `page`: its memory and its first byte.
+fn traced(page: &Page) -> platform::trace::Range {
+    platform::trace::Range::Page {
+        arena: page.arena,
+        offset: page.offset,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::memory::context::StateField;
-    use proto::request::PrefixCacheDtype;
+    use tensor::DType;
 
-    use super::*;
+    use storage::runtime::Page;
 
-    /// The regions the tests number the cache's memory by: its units and the host pages of each
-    /// of up to three groups.
-    const UNITS: u8 = 0;
-    const HOST: [u8; 3] = [4, 5, 6];
+    use super::{KvCacheMemory, StepCounts, meta_arena};
+    use crate::memory::context::{ContextLayout, StateField};
+    use crate::memory::tables::Change;
 
-    /// A model of two attention layers of 4-token pages of one 4-wide head, a recurrent state
-    /// of two layers whose blocks are three units, and a drafter of one layer, over sixteen
-    /// units, two request slots and rows of four pages.
-    fn config() -> KvCacheConfig {
-        let state = vec![
-            vec![StateField {
-                name: "state".to_owned(),
-                dtype: DType::U8,
-                dims: vec![40],
-            }];
-            2
-        ];
-        let layout = CacheLayout::hybrid(4, 2, 1, 4, PrefixCacheDtype::Float8E4m3Fn, &state)
-            .and_then(|layout| layout.with_appended("mtp", 1, 1, 4, 0))
-            .expect("a hybrid layout with a secondary appended group");
-
-        KvCacheConfig {
-            layout: Arc::new(layout),
-            units: 16,
-            slots: 2,
-            width: 4,
-            segments: None,
-            workspace_bytes: 1 << 10,
-        }
+    /// The arena of a model that keeps a recurrent state of two layers of one field each, laid
+    /// out for strided steps of `tokens` tokens.
+    fn arena(tokens: u32) -> KvCacheMemory {
+        let field = StateField {
+            name: "conv".to_owned(),
+            dtype: DType::BF16,
+            dims: vec![2, 128],
+        };
+        let state = ContextLayout::overwritten("state", 0, vec![vec![field]; 2]);
+        meta_arena(&[state], (64, DType::BF16), (4, 2), StepCounts { tokens }).unwrap()
     }
 
-    /// A model of two attention groups of two layers each: full attention and a sliding
-    /// window.
-    fn two_groups() -> KvCacheConfig {
-        let mut layout = CacheLayout::dense(4, 2, 1, 4, PrefixCacheDtype::BFloat16);
-        let mut window = layout.group(0).expect("group 0").clone();
-        window.policy = crate::batch::cache::ContextPolicy::windowed(8);
-        window.layer_ids = vec![2, 3];
-        layout.push_group_for_test(window);
+    /// Step pages a shape holds of its own lie past every byte of the arena, inside the view its
+    /// forwards address them through, one page per field and token, none overlapping another;
+    /// the arena's own step pages keep the counts it was laid out for.
+    #[test]
+    fn a_shape_s_own_step_pages_lie_past_the_arena_in_the_view_it_addresses() {
+        let cache = arena(4);
+        let tokens = 16;
+        let pages = cache.shape_pages(StepCounts { tokens }, false).unwrap();
 
-        KvCacheConfig {
-            layout: Arc::new(layout.validated().expect("two groups of two layers")),
-            units: 16,
-            slots: 2,
-            width: 4,
-            segments: None,
-            workspace_bytes: 1 << 10,
-        }
-    }
-
-    /// The changes that give `slot` the blocks of `units` in `class` from position 0, one unit
-    /// each, allocated and so reset.
-    fn allocated(slot: u32, class: u8, units: &[u32]) -> Vec<Change> {
-        units
+        let fields: Vec<u64> = cache
+            .layout()
+            .fields
             .iter()
-            .enumerate()
-            .map(|(position, unit)| Change {
-                slot,
-                class,
-                position: position as u32,
-                run: Some((UNITS, *unit, 1)),
-                reset: true,
-                writable: true,
-            })
-            .collect()
-    }
-
-    /// The regions of a cache of `groups` cache groups whose pages have host copies: the hybrid
-    /// layout of [`config`] for three and [`two_groups`] for two.
-    fn regions(groups: usize) -> CacheRegions {
-        CacheRegions {
-            units: UNITS,
-            host: HOST[..groups].iter().copied().map(Some).collect(),
-        }
-    }
-
-    /// A cache that holds no device lends meta tensors of the shapes and element types the
-    /// cache on a device has.
-    #[test]
-    fn a_cache_with_no_device_lends_tensors_of_its_shapes() -> Result<()> {
-        let cache = KvCacheMemory::meta(config())?;
-        assert_eq!(
-            cache.workspace()?.device().location(),
-            ops::meta().location()
-        );
-
-        // The attention group: one column per layer, FP8 with a scale and a flag per unit.
-        let blocks = cache.lend(0, cache.page_table(0)?)?;
-        assert_eq!((blocks.block_size, blocks.layers()), (4, 2));
-        for layer in 0..2 {
-            let (key, value) = blocks.planes(layer)?;
-            assert_eq!(key.dims(), [16, 4, 1, 4]);
-            assert_eq!(value.dims(), [16, 4, 1, 4]);
-            assert_eq!(key.dtype(), DType::F8E4M3);
-            let (key_initialized, _) = blocks.flags(layer)?;
-            assert_eq!(key_initialized.dims(), [16, 1, 1, 1]);
-            assert_eq!(key_initialized.dtype(), DType::U8);
-            let scale = blocks.scales(layer)?.1.expect("an FP8 cache states scales");
-            assert_eq!(
-                (scale.dims(), scale.dtype()),
-                (&[16, 1, 1, 1][..], DType::F32)
-            );
-        }
-
-        // The secondary appended group: one layer over the two columns of a unit, blocks of an
-        // attention block's positions, backed by its own pooled page table.
-        let spanned = cache.lend(1, cache.page_table(1)?)?;
-        assert_eq!((spanned.block_size, spanned.layers()), (4, 1));
-        assert_eq!(spanned.planes(0)?.0.dims(), [2 * 16, 4, 1, 4]);
-        assert_eq!(spanned.flags(0)?.0.dims(), [2 * 16, 1, 1, 1]);
-
-        // The pooled table and the workspace.
-        let table = cache.page_table(0)?;
-        assert_eq!((table.dims(), table.dtype()), (&[3, 4][..], DType::U32));
-        let workspace = cache.workspace()?;
-        assert_eq!(
-            (workspace.dims(), workspace.dtype()),
-            (&[1 << 10][..], DType::U8)
-        );
-
-        // The state group (group 2) has no pooled attention table and no attention planes.
-        assert!(cache.page_table(2).is_err());
-        assert!(cache.lend(2, cache.page_table(0)?).is_err());
-        Ok(())
-    }
-
-    /// The recurrent fields are lent as views of the pool's planes, one frame a unit from each
-    /// field's cells on, so a state block's field starts at its first unit's frame; a state
-    /// copy moves every unit of a block, and a cache without a state group lends none.
-    #[test]
-    fn a_state_block_is_lent_as_frames_of_the_pool_planes() -> Result<()> {
-        let cache = KvCacheMemory::meta(config())?;
-        let fields = vec![
-            vec![StateField {
-                name: "state".to_owned(),
-                dtype: DType::U8,
-                dims: vec![40],
-            }];
-            2
-        ];
-
-        // Each field's 40 bytes fill three 16-byte cells of a column of its own, from the block's
-        // first unit: frames of a plane's 16 elements, one per unit of the pool.
-        assert_eq!(cache.layout().state_units(), 3);
-        let views = cache.state_views(&fields)?;
-        assert_eq!(views.len(), 2);
-        for layer in &views {
-            assert_eq!(layer.len(), 1);
-            assert_eq!(
-                (layer[0].dims(), layer[0].dtype()),
-                (&[16, 16][..], DType::U8)
-            );
-        }
-
-        // Fields the layout was not laid for are refused.
-        assert!(cache.state_views(&fields[..1]).is_err());
-
-        // A restore copies the block's three units; a block at the padding unit or past the
-        // pool is refused.
-        cache.copy_states(&[(3, 6)], None)?;
-        assert!(cache.copy_states(&[(0, 6)], None).is_err());
-        assert!(cache.copy_states(&[(3, 14)], None).is_err());
-
-        let stateless = KvCacheMemory::meta(two_groups())?;
-        assert!(stateless.state_views(&fields).is_err());
-        assert!(stateless.copy_states(&[(3, 6)], None).is_err());
-        Ok(())
-    }
-
-    /// A model of two attention groups has a pooled table and planes per group.
-    #[test]
-    fn each_attention_group_has_its_planes_and_its_table() -> Result<()> {
-        let mut cache = KvCacheMemory::meta(two_groups())?;
-
-        for group in 0..2 {
-            assert_eq!(cache.lend(group, cache.page_table(group)?)?.layers(), 2);
-            assert_eq!(cache.page_table(group)?.dims(), [3, 4]);
-        }
-
-        // The groups' rows are apart: slot 1 holds other units in each.
-        let changes = [allocated(1, 0, &[3, 4]), allocated(1, 1, &[9])].concat();
-        cache.apply(&changes, None)?;
-        assert_eq!(cache.host_table(0)?[..4], [3, 4, 0, 0]);
-        assert_eq!(cache.host_table(1)?[..4], [9, 0, 0, 0]);
-        Ok(())
-    }
-
-    /// The pooled table's last row names only the padding unit, whatever the slots hold, and
-    /// slot `s`'s entries are row `s - 1`, which its slot gathers.
-    #[test]
-    fn the_padding_row_names_only_the_padding_unit() -> Result<()> {
-        let mut cache = KvCacheMemory::meta(config())?;
-
-        let changes = [allocated(1, 0, &[5, 6, 7]), allocated(2, 0, &[8])].concat();
-        cache.apply(&changes, None)?;
-        // A slot outside the two the cache holds names no row.
-        assert!(cache.apply(&allocated(3, 0, &[9]), None).is_err());
-
-        let rows = cache.host_table(0)?;
-        let row = |row: usize| &rows[row * 4..(row + 1) * 4];
-        assert_eq!(row(0), [5, 6, 7, 0]);
-        assert_eq!(row(1), [8, 0, 0, 0]);
-        assert_eq!(row(2), [0, 0, 0, 0]);
-        assert!(rows.iter().all(|unit| *unit != nn::NO_SLOT));
-
-        // Entries that left name the padding unit again.
-        let left: Vec<Change> = (0..3)
-            .map(|position| Change {
-                slot: 1,
-                class: 0,
-                position,
-                run: None,
-                reset: false,
-                writable: false,
-            })
+            .map(|page| page.bytes)
             .collect();
-        cache.apply(&left, None)?;
-        assert_eq!(cache.host_table(0)?[..4], [0, 0, 0, 0]);
-        Ok(())
-    }
+        assert_eq!(fields.len(), 2);
+        let arena_end = cache.view().bytes();
+        let view = pages.view();
+        assert!(view.bytes() > arena_end);
+        assert!(pages.bytes() > 0);
 
-    /// A reset is checked before anything is applied: an allocated block of the padding unit
-    /// or past the pool changes nothing. A change of a class past the cache groups is none of
-    /// the cache's.
-    #[test]
-    fn a_reset_of_units_outside_the_pool_is_refused() -> Result<()> {
-        let mut cache = KvCacheMemory::meta(two_groups())?;
-        let reset = |unit: u32, count: u32| Change {
-            slot: 1,
-            class: 0,
-            position: 0,
-            run: Some((UNITS, unit, count)),
-            reset: true,
-            writable: true,
-        };
-
-        for refused in [reset(0, 1), reset(16, 1), reset(15, 2)] {
-            let message = cache
-                .apply(&[refused], None)
-                .expect_err("the reset is refused")
-                .to_string();
-            assert!(message.contains("units 1..16"), "{message}");
-        }
-        assert!(cache.host_table(0)?.iter().all(|unit| *unit == 0));
-
-        let product = Change {
-            class: 9,
-            ..reset(40, 3)
-        };
-        cache.apply(&[product], None)?;
-        Ok(())
-    }
-
-    /// A copy is told by the regions of its runs, and refused whole, naming its regions or
-    /// units and the reason, when one of them is no copy of the cache's memory.
-    #[test]
-    fn a_copy_is_refused_by_its_regions_and_units() -> Result<()> {
-        let mut cache = KvCacheMemory::meta(config())?;
-        let clone = ((UNITS, 3, 1), (UNITS, 4, 1));
-
-        // Runs mean nothing before the regions are stated, which name a host region for each
-        // cache group.
-        let unstated = cache.copy(&[clone], None).err().expect("no regions");
-        assert!(matches!(unstated, Error::State(_)), "{unstated}");
-        assert!(cache.set_regions(regions(2)).is_err());
-        cache.set_regions(regions(3))?;
-
-        let refused = |cache: &mut KvCacheMemory, copy: (Run, Run)| {
-            cache
-                .copy(&[clone, copy], None)
-                .err()
-                .expect("the copy is refused")
-                .to_string()
-        };
-        assert!(refused(&mut cache, ((UNITS, 3, 1), (UNITS, 0, 1))).contains("padding unit"));
-        assert!(
-            refused(&mut cache, ((UNITS, 3, 1), (UNITS, 3, 1)))
-                .contains("the destination is the source")
-        );
-        assert!(refused(&mut cache, ((UNITS, 3, 1), (UNITS, 16, 1))).contains("outside the pool"));
-        assert!(refused(&mut cache, ((UNITS, 3, 2), (UNITS, 6, 1))).contains("2 units into 1"));
-        assert!(refused(&mut cache, ((9, 3, 1), (UNITS, 6, 1))).contains("region 9"));
-        assert!(refused(&mut cache, ((UNITS, 3, 1), (9, 6, 1))).contains("region 9"));
-        assert!(
-            refused(&mut cache, ((HOST[0], 3, 1), (HOST[1], 6, 1))).contains("none of the cache's")
-        );
-        assert!(refused(&mut cache, ((HOST[0], 3, 2), (UNITS, 6, 1))).contains("one page"));
-
-        // A clone moves blocks of the pool of any unit count, a state block of three units as
-        // any; a block's host page lies inside the pool.
-        cache.copy(&[clone, ((UNITS, 5, 3), (UNITS, 8, 3))], None)?;
-        assert!(refused(&mut cache, ((HOST[2], 0, 1), (UNITS, 14, 3))).contains("units 14..17"));
-
-        // A copy through the host tier needs one, a state block's included.
-        let load = cache
-            .copy(&[((HOST[2], 0, 1), (UNITS, 6, 3))], None)
-            .err()
-            .expect("no host tier");
-        assert!(load.to_string().contains("no host tier"), "{load}");
-        Ok(())
-    }
-
-    /// What needs a device is refused by a cache that holds none, and what a profile run reads
-    /// is not.
-    #[test]
-    fn a_cache_with_no_device_refuses_device_work() -> Result<()> {
-        let mut cache = KvCacheMemory::meta(config())?;
-
-        assert_eq!(cache.mapped_bytes(), 0);
-        assert!(cache.segments().is_none());
-        assert!(cache.detach_release(UNITS, 0).is_err());
-
-        cache.set_regions(regions(3))?;
-        assert!(cache.copy(&[], None)?.is_empty());
-        let refused = cache
-            .copy(&[((UNITS, 1, 1), (HOST[0], 0, 1))], None)
-            .err()
-            .expect("no host tier is mapped");
-        assert!(refused.to_string().contains("no host tier"), "{refused}");
-
-        // The report states the layout and no storage.
-        let info = cache.info();
-        assert_eq!((info.num_units, info.groups.len()), (16, 3));
-        assert!(info.plane_runs.is_empty() && info.segments.is_empty());
-        Ok(())
-    }
-
-    /// A runner is built on one thread and moved to the worker thread with the cache it holds.
-    #[test]
-    fn the_cache_moves_to_the_worker_thread() {
-        fn moves<T: Send>() {}
-
-        moves::<KvCacheMemory>();
-    }
-
-    /// A layout the cache's tensors cannot state is refused when the cache is made.
-    #[test]
-    fn a_layout_the_tensors_cannot_state_is_refused() {
-        // An attention page of two units.
-        let mut config = two_groups();
-        let mut layout = (*config.layout).clone();
-        layout.set_units_per_page_for_test(0, 2);
-        config.layout = Arc::new(layout);
-        let refused = KvCacheMemory::meta(config)
-            .err()
-            .expect("a page of two units");
-        assert!(matches!(refused, Error::Unsupported(_)), "{refused}");
-
-        // A pool of the padding unit alone.
-        let mut config = two_groups();
-        config.units = 1;
-        assert!(KvCacheMemory::meta(config).is_err());
-
-        // No request slot.
-        let mut config = two_groups();
-        config.slots = 0;
-        assert!(KvCacheMemory::meta(config).is_err());
-
-        // No attention workspace.
-        let mut config = two_groups();
-        config.workspace_bytes = 0;
-        assert!(KvCacheMemory::meta(config).is_err());
-    }
-
-    /// The fixed bytes are the tables, each attention group's with its writable bits, and the
-    /// workspace.
-    #[test]
-    fn the_fixed_bytes_are_the_tables_and_the_workspace() {
-        let config = two_groups();
-        assert_eq!(config.fixed_bytes(), 2 * (2 * 3 * 4 * 4) + (1 << 10));
-    }
-
-    /// A cache on a device takes its planes from the owner, lends tensors on its GPU, copies a
-    /// unit's bytes into the unit a clone names, mirrors a slot's row on the device and resets
-    /// the units the buffer pool allocated: their flags read as empty.
-    /// On a device, a restore copies a state block whole into another: every field's frames,
-    /// as the views lend them, hold at the destination block what they held at the source, and
-    /// no unit outside the destination block changes.
-    #[test]
-    #[ignore = "requires a GPU"]
-    fn a_state_block_is_restored_whole_through_its_views() -> Result<()> {
-        let device = DeviceId(0);
-        let stream = Stream::new(device)?;
-        let cache = KvCacheMemory::open(
-            config(),
-            (device, &[]),
-            &crate::memory::exclusive::LocalStorage,
-            &stream,
-        )?;
-        let fields = vec![
-            vec![StateField {
-                name: "state".to_owned(),
-                dtype: DType::U8,
-                dims: vec![40],
-            }];
-            2
-        ];
-        let views = cache.state_views(&fields)?;
-        let plane = cache.layout().plane_bytes as usize;
-
-        // The 40 bytes of each layer's field of the block at unit 3, from the view's frame 3 on.
-        let address = |layer: usize, block: u32| -> Result<u64> {
-            let operand = ops::operand(&views[layer][0])?;
-            Ok(operand.ptr.address() + u64::from(block) * plane as u64)
-        };
-        let patterns: Vec<Vec<u8>> = (0..2_u8)
-            .map(|layer| (0..40).map(|at| at * 3 + layer * 101 + 1).collect())
-            .collect();
-        for (layer, pattern) in patterns.iter().enumerate() {
-            // SAFETY: the field's bytes of a block of the pool the cache owns, which nothing
-            // else writes; the host pattern is read before the stream is synchronized.
-            unsafe {
-                platform::memcpy_async(address(layer, 3)?, pattern.as_ptr() as u64, 40, &stream)?
-            };
-        }
-        // Unit 9, past the destination block (units 6..9), is marked to show it is untouched.
-        let marker = vec![0xA5_u8; 40];
-        // SAFETY: as above, the field's bytes from unit 9.
-        unsafe { platform::memcpy_async(address(0, 9)?, marker.as_ptr() as u64, 40, &stream)? };
-        stream.synchronize()?;
-
-        cache.copy_states(&[(3, 6)], Some(&stream))?;
-        stream.synchronize()?;
-
-        let read = |layer: usize, block: u32| -> Result<Vec<u8>> {
-            let mut bytes = vec![0_u8; 40];
-            // SAFETY: the field's bytes of a block, read behind the copy into the host buffer.
-            unsafe {
-                platform::memcpy_async(
-                    bytes.as_mut_ptr() as u64,
-                    address(layer, block)?,
-                    40,
-                    &stream,
-                )?
-            };
-            stream.synchronize()?;
-            Ok(bytes)
-        };
-        for (layer, pattern) in patterns.iter().enumerate() {
-            assert_eq!(&read(layer, 6)?, pattern, "layer {layer}");
-            assert_eq!(
-                &read(layer, 3)?,
-                pattern,
-                "the source of layer {layer} stays"
-            );
-        }
-        assert_eq!(read(0, 9)?, marker);
-
-        // A clone of the block's three units, as the buffer pool's copies name it, moves the
-        // same bytes.
-        let mut cache = cache;
-        cache.set_regions(regions(3))?;
-        for cloned in cache.copy(&[((UNITS, 3, 3), (UNITS, 12, 3))], Some(&stream))? {
-            cloned.synchronize()?;
-        }
-        for (layer, pattern) in patterns.iter().enumerate() {
-            assert_eq!(&read(layer, 12)?, pattern, "the clone of layer {layer}");
-        }
-
-        // The block at unit 3 was a state block of slot 1; given to slot 2's page, unit 4's
-        // values hold zeros again, not the state's bytes.
-        let state_block = Change {
-            slot: 1,
-            class: cache.layout().state_group().expect("a state group") as u8,
-            position: 0,
-            run: Some((UNITS, 3, 3)),
-            reset: true,
-            writable: true,
-        };
-        cache.apply(&[state_block], Some(&stream))?;
-        cache.apply(&allocated(2, 0, &[4]), Some(&stream))?;
-        // Unit 13 received cloned state bytes above without ever entering `cache.apply` as a
-        // state block (the same case as a coalesced import+detach, a failed import, or another
-        // epoch sharing the region): allocating it as an attention page still zeroes its values.
-        cache.apply(&allocated(2, 1, &[13]), Some(&stream))?;
-        stream.synchronize()?;
-        for unit in [4_u32, 13] {
-            let mut page = vec![0xFF_u8; plane];
-            // SAFETY: the key plane of `unit` in column 0, read behind the reset.
-            unsafe {
-                platform::memcpy_async(
-                    page.as_mut_ptr() as u64,
-                    cache.planes.plane_address(0, 0, unit)?,
-                    plane,
-                    &stream,
-                )?
-            };
-            stream.synchronize()?;
-            assert!(page.iter().all(|byte| *byte == 0), "unit {unit}: {page:?}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn adjacent_reset_runs_merge_into_minimal_spans() {
-        assert_eq!(merge_runs(vec![]), vec![]);
-        assert_eq!(
-            merge_runs(vec![(5, 1), (3, 1), (4, 1), (9, 2), (10, 2)]),
-            vec![(3, 3), (9, 3)]
-        );
-    }
-
-    #[test]
-    #[ignore = "requires a GPU"]
-    fn a_cache_on_a_device_lends_its_planes_and_resets_what_it_is_given() -> Result<()> {
-        let device = DeviceId(0);
-        let stream = Stream::new(device)?;
-        let mut cache = KvCacheMemory::open(
-            two_groups(),
-            (device, &[]),
-            &crate::memory::exclusive::LocalStorage,
-            &stream,
-        )?;
-        assert_ne!(
-            cache.workspace()?.device().location(),
-            ops::meta().location()
-        );
-        assert!(cache.mapped_bytes() > 0);
-        assert_eq!(
-            cache.lend(0, cache.page_table(0)?)?.planes(1)?.0.dims(),
-            [16, 4, 1, 4]
-        );
-
-        cache.set_regions(regions(2))?;
-        cache.apply(&allocated(1, 0, &[3, 4]), Some(&stream))?;
-
-        // A clone moves a unit's bytes into the unit its copy names. A column's planes lie unit
-        // after unit, so the key plane of unit 1 in column 0 is the layout's plane bytes (four
-        // tokens of one 4-wide BF16 head, 32 bytes) and the next unit's plane follows it.
-        let plane = cache.layout().plane_bytes as usize;
-        let pattern: Vec<u8> = (0..plane as u8).collect();
-        let (source, destination) = (
-            cache.planes.plane_address(0, 0, 1)?,
-            cache.planes.plane_address(0, 0, 5)?,
-        );
-        // SAFETY: the key plane of unit 1 in column 0, which the cache owns and nothing else
-        // writes; the host pattern is read before the stream is synchronized.
-        unsafe { platform::memcpy_async(source, pattern.as_ptr() as u64, plane, &stream)? };
-        stream.synchronize()?;
-        for cloned in cache.copy(&[((UNITS, 1, 1), (UNITS, 5, 1))], Some(&stream))? {
-            cloned.synchronize()?;
-        }
-        let mut moved = vec![0_u8; plane];
-        // SAFETY: as above, the key plane of unit 5, read behind the copy; the host buffer
-        // holds it.
-        unsafe { platform::memcpy_async(moved.as_mut_ptr() as u64, destination, plane, &stream)? };
-        stream.synchronize()?;
-        assert_eq!(moved, pattern);
-
-        // The device row is the host mirror's.
-        let table = cache.page_table(0)?;
-        let mut device_row = [0_u32; 4];
-        // SAFETY: the row is the first four entries of the pooled table, which the cache owns
-        // and nothing writes after the synchronized change; the host array holds four.
-        unsafe {
-            platform::memcpy_async(
-                device_row.as_mut_ptr() as u64,
-                ops::operand(&table)?.ptr.address(),
-                16,
-                &stream,
-            )?;
-        }
-        stream.synchronize()?;
-        assert_eq!(device_row, cache.host_table(0)?[..4]);
-
-        // A unit a forward initialized is reset when the buffer pool gives it again.
-        let flags = cache.lend(0, cache.page_table(0)?)?.flags(0)?.0;
-        let unit = |unit: u64| -> Result<u8> {
-            let mut flag = [0_u8; 1];
-            // SAFETY: the flag of `unit` in column 0 is one byte of the cache's flag storage,
-            // read behind every write on the stream; the host array holds one.
-            unsafe {
-                platform::memcpy_async(
-                    flag.as_mut_ptr() as u64,
-                    ops::operand(&flags)?.ptr.address() + unit,
-                    1,
-                    &stream,
-                )?;
+        // Every token page as `(first byte, bytes)` of the arena, field by field.
+        let token_pages = pages.token_pages(tokens).unwrap();
+        assert_eq!(token_pages.len(), fields.len() * tokens as usize);
+        let mut held: Vec<(u64, u64)> = Vec::new();
+        for (field, bytes) in fields.iter().enumerate() {
+            let at = field * tokens as usize;
+            for offset in &token_pages[at..at + tokens as usize] {
+                held.push((*offset as u64, *bytes));
             }
-            stream.synchronize()?;
-            Ok(flag[0])
-        };
-        cache.planes.mark_initialized(&[6], &stream)?;
-        assert_eq!(unit(6)?, 1);
-        cache.apply(&allocated(2, 0, &[6]), Some(&stream))?;
-        assert_eq!(unit(6)?, 0);
-        Ok(())
+        }
+        held.sort_unstable();
+        for (first, bytes) in &held {
+            assert!(
+                *first >= arena_end,
+                "a page at {first} within the arena's bytes"
+            );
+            assert!(
+                first + bytes <= view.bytes(),
+                "a page at {first} past the view"
+            );
+        }
+        for pair in held.windows(2) {
+            assert!(pair[0].0 + pair[0].1 <= pair[1].0, "{pair:?} overlap");
+        }
+
+        // The shape's pages hold its counts and no more; the arena's hold what it laid out.
+        assert!(pages.token_pages(tokens + 1).is_none());
+        assert!(cache.token_pages(4).is_some());
+        assert!(cache.token_pages(tokens).is_none());
+        assert_eq!(cache.step_counts().tokens, 4);
     }
 
-    /// A cache whose planes split gives its segments back in a sleep and creates them again in
-    /// a wake, at the same addresses.
+    /// The tables never name a page past the arena's held extent: a change whose block reaches
+    /// past it is refused with every change beside it, and nothing is written; a block inside it
+    /// is written.
     #[test]
-    #[ignore = "requires a GPU"]
-    fn a_sleep_gives_the_segments_back_and_a_wake_restores_them() -> Result<()> {
-        let device = DeviceId(0);
-        let stream = Stream::new(device)?;
-        let local = crate::memory::exclusive::LocalStorage;
-
-        let layout =
-            Arc::new(CacheLayout::dense(64, 2, 2, 256, PrefixCacheDtype::BFloat16).validated()?);
-        let granularity = platform::DeviceAllocation::granularity(device)? as u64;
-        let units =
-            segments::segmented_units(4096, layout.plane_bytes, layout.index_bytes(), granularity);
-        let config = KvCacheConfig {
-            segments: segments::own(
-                1,
-                units,
-                layout.plane_bytes,
-                layout.index_bytes(),
-                granularity,
-            ),
-            layout,
-            units,
-            slots: 2,
-            width: 4,
-            workspace_bytes: 1 << 20,
+    fn a_change_of_a_page_past_the_held_extent_is_refused_and_writes_nothing() {
+        let mut cache = arena(4);
+        let extent = cache.extent().bytes();
+        // An arena that does not split holds its whole region.
+        assert_eq!(extent, cache.arena.region_bytes());
+        let (class, block) = cache
+            .layout()
+            .overwritten()
+            .map(|(class, overwritten)| (class, overwritten.bytes))
+            .next()
+            .unwrap();
+        let change = |slot, offset| Change {
+            slot,
+            class,
+            position: 0,
+            pages: Some(vec![Page {
+                arena: 0,
+                offset,
+                bytes: block,
+            }]),
+            reset: false,
+            writable: true,
         };
-        let mut cache = KvCacheMemory::open(config, (device, &[]), &local, &stream)?;
-        cache.set_regions(CacheRegions {
-            units: UNITS,
-            host: vec![None],
-        })?;
-        let held_of = |cache: &KvCacheMemory| {
-            cache
-                .segment_table(UNITS)
-                .map_or(0, |(table, _)| table.held)
-        };
-        let held = held_of(&cache);
-        let mapped = cache.mapped_bytes();
-        assert!(held > 0);
 
-        // A sleep gives back every segment.
-        if let Some(release) = cache.detach_release(UNITS, 0)? {
-            release.run(&local)?;
-        }
-        assert_eq!(held_of(&cache), 0);
-        assert!(cache.mapped_bytes() < mapped);
+        // The arena's first block, then the block at the extent: the step pages' bytes, which no
+        // table names.
+        let refused = cache.apply(&[change(1, 0), change(2, extent)], None);
+        assert!(refused.is_err());
+        assert_eq!(cache.tables.live(1, 0).unwrap(), None);
+        assert_eq!(cache.tables.live(2, 0).unwrap(), None);
 
-        if let Some(restore) = cache.prepare_wake(UNITS, Some(1))? {
-            let count = restore.count();
-            restore.run(&local, &stream)?;
-            cache.commit_wake(UNITS, count);
-        }
-        assert_eq!(held_of(&cache), 1);
-        if let Some(restore) = cache.prepare_wake(UNITS, None)? {
-            let count = restore.count();
-            restore.run(&local, &stream)?;
-            cache.commit_wake(UNITS, count);
-        }
-        assert_eq!((held_of(&cache), cache.mapped_bytes()), (held, mapped));
-        Ok(())
+        cache.apply(&[change(1, 0)], None).unwrap();
+        assert_eq!(cache.tables.live(1, 0).unwrap(), Some(0));
     }
 }

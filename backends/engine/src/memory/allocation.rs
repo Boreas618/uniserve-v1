@@ -8,13 +8,15 @@
 //!
 //! A forward reads and writes a storage through a tensor: [`Storage::external`] gives the tensor
 //! over a window of a device allocation, which execution lends for the duration of a call
-//! (`ops::external`). The tensor does not keep the allocation alive; its owner does.
+//! (`ops::external`). The tensor holds the storage's lease ([`Storage::lease`]), and so does a
+//! graph captured over it, so the storage is released only once both are gone.
 
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
 
 use platform::{
-    DeviceAllocation, DeviceId, HostRegistration, PeerMapping, Protection, SegmentedMapping,
+    DeviceAllocation, DeviceId, DevicePtr, DeviceRange, HostRegistration, Lease, PeerMapping,
+    Protection, SegmentedMapping,
 };
 use tensor::{DType, Shape, Tensor};
 
@@ -224,6 +226,14 @@ impl Storage {
         Ok(lock(self.segments()?).create(index)?)
     }
 
+    /// Creates `bytes` of storage of this process alone at the start of segment `index`, whose
+    /// reserved length holds them (`SegmentedMapping::create_within`): addresses a segmented
+    /// storage reserves past its retained parts, which its owner maps only while it needs them.
+    /// Released by [`Storage::release_segments`], as a retained segment is.
+    pub(crate) fn create_within(&self, index: usize, bytes: usize) -> Result<()> {
+        Ok(lock(self.segments()?).create_within(index, bytes)?)
+    }
+
     /// Maps each segment of `imports`, an `(index, descriptor)` of storage another process created
     /// and the Storage Server retains, under one entry of the device's context and with one access
     /// grant per run of segments that lie back to back (`SegmentedMapping::import_many`).
@@ -240,12 +250,6 @@ impl Storage {
     /// Whether segment `index` is mapped: one that is not was given back, or was never created.
     pub(crate) fn segment_mapped(&self, index: usize) -> Result<bool> {
         Ok(lock(self.segments()?).is_mapped(index))
-    }
-
-    /// Sets the device access protection (`ReadOnly` on shared-block publish, `ReadWrite` on
-    /// private reallocation) of segment `index` in a segmented mapping (V1).
-    pub(crate) fn protect_segment(&self, index: usize, protection: Protection) -> Result<()> {
-        Ok(lock(self.segments()?).protect_segment(index, protection)?)
     }
 
     /// Maps a **device** allocation the Storage Server retains, `bytes` long, through its
@@ -335,6 +339,33 @@ impl Storage {
         }
     }
 
+    /// A lease of the whole allocation, which shares the storage: device memory, or page-locked
+    /// host memory for host storage. Its memory is unmapped and
+    /// freed only once the last handle and the last lease of it are gone, so a tensor over it, or
+    /// a graph captured over such a tensor, keeps it (`platform::Lease`).
+    ///
+    /// For segmented storage the lease keeps the reservation and the storage's own segments
+    /// mapped until the storage drops; a segment its owner gives back while the storage lives
+    /// ([`Storage::release_segments`]) holds pages a kernel reaches through a device table's
+    /// index, which the buffer pool's rules govern, not a lease.
+    pub(crate) fn lease(self: &Arc<Self>) -> Lease {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "an owner states the range of its own memory to mint its lease"
+        )]
+        let range = DeviceRange::new(DevicePtr::from_address(self.address()), self.bytes());
+        // SAFETY: a storage unmaps and frees its memory in its drop, which the shared handle
+        // defers until the lease's last copy is gone; the segments released before are the
+        // index-addressed pages the documentation above excepts. Host storage is registered
+        // with the driver, page-locked, until the same drop.
+        unsafe {
+            match &self.kind {
+                Kind::HostMapped(_) => Lease::page_locked(Arc::clone(self), range),
+                _ => Lease::new(Arc::clone(self), range),
+            }
+        }
+    }
+
     /// The length of the allocation in bytes.
     pub(crate) fn bytes(&self) -> usize {
         match &self.kind {
@@ -355,14 +386,15 @@ impl Storage {
     /// for host storage, which no kernel addresses, and for an element narrower than a byte,
     /// whose plane is stated as the bytes that hold it.
     ///
+    /// The tensor holds the storage's lease ([`Storage::lease`]).
+    ///
     /// # Safety
     ///
-    /// The caller keeps this storage alive, its window mapped, and the window's bytes unwritten
-    /// by anything but the kernels launched on the tensor, until every tensor over the window
-    /// is dropped and the stream work issued on them, including the replays of a graph captured
-    /// over them, has completed.
+    /// The caller keeps the window's bytes unwritten by anything but the kernels launched on the
+    /// tensor until the stream work issued on it, including the replays of a graph captured over
+    /// it, has completed.
     pub(crate) unsafe fn external(
-        &self,
+        self: &Arc<Self>,
         offset: usize,
         shape: impl Into<Shape>,
         dtype: DType,
@@ -393,55 +425,13 @@ impl Storage {
             ));
         };
 
-        // SAFETY: the window lies inside this allocation, as checked above, and the caller
-        // keeps it valid and unwritten for as long as the tensor's work may read it.
-        let tensor = unsafe {
-            ops::external(
-                self.address() + offset as u64,
-                shape,
-                dtype,
-                &ops::cuda(device.0 as usize),
-            )
-        }?;
+        let bytes = shape.elem_count() as u64 * element;
+        let window = self.lease().narrow(self.address() + offset as u64, bytes)?;
+        // SAFETY: the window lies inside this allocation, as checked above, the tensor holds
+        // its lease, and the caller keeps it unwritten for as long as the tensor's work may read
+        // it.
+        let tensor =
+            unsafe { ops::external(&window, shape, dtype, &ops::cuda(device.0 as usize)) }?;
         Ok(tensor)
-    }
-}
-
-/// Device pool allocation operations provided by [`GraphPool`](super::graph_pool::GraphPool) and
-/// by standalone [`platform::Allocator`] instances in tests.
-pub(crate) trait PoolAllocator {
-    /// The device the pool allocates on.
-    fn device(&self) -> DeviceId;
-
-    /// Allocates `parts` independently releasable parts of `bytes` each from `pool`.
-    fn allocate_parts(
-        &mut self,
-        pool: platform::PoolKind,
-        bytes: usize,
-        parts: usize,
-    ) -> Result<Vec<platform::Buffer>>;
-
-    /// Releases a buffer previously allocated from this pool.
-    fn release(&mut self, buffer: platform::Buffer) -> Result<()>;
-}
-
-impl PoolAllocator for platform::Allocator {
-    fn device(&self) -> DeviceId {
-        platform::Allocator::device(self)
-    }
-
-    fn allocate_parts(
-        &mut self,
-        pool: platform::PoolKind,
-        bytes: usize,
-        parts: usize,
-    ) -> Result<Vec<platform::Buffer>> {
-        Ok(platform::Allocator::allocate_parts(
-            self, pool, bytes, parts,
-        )?)
-    }
-
-    fn release(&mut self, buffer: platform::Buffer) -> Result<()> {
-        Ok(platform::Allocator::release(self, buffer)?)
     }
 }

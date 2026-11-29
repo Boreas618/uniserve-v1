@@ -109,8 +109,6 @@ mod request_probes {
                 histogram("request_inference_time_seconds", 0.085),
                 histogram("request_prompt_tokens", 12.0),
                 histogram("request_generation_tokens", 4.0),
-                counter("prompt_tokens_total", 12.0),
-                counter("generation_tokens_total", 4.0),
                 counter("request_success_total", 1.0),
             ]
         );

@@ -12,8 +12,7 @@ use qwen3_vl::ProcessorConfig;
 use serde_json::{Map, Value, json};
 use evoserve::checkpoint::Checkpoint;
 use evoserve::processor::{
-    Completion, Container, Decoded, Messages, Processor, Prompt as SdkPrompt, Refusal, Served,
-    Video,
+    Completion, Decoded, Messages, Muxing, Processor, Prompt as SdkPrompt, Refusal, Served, Video,
 };
 use evoserve::request::{
     AudioDecode, Capacity, Condition as RecordCondition, Decode, Media, Role, Span, Vision as Seen,
@@ -23,10 +22,10 @@ use evoserve::{Error as SdkError, Result as SdkResult};
 use super::{Vocabulary, VocabularyError};
 use super::prompt::present;
 use super::rules::{
-    Generation, KEYFRAME_ANCHORS, Preparation, PreparedCondition, REFERENCES, ReferenceSizing,
-    SIZE, Vision, VisualRows, audio_clip, check_media, check_references, condition_tiles,
-    frame_count, is_keyframe, reference, reference_image_size, soundtrack, start_offset, task,
-    unstated_length, video_reference,
+    Generation, KEYFRAME_ANCHORS, PROMPT, Preparation, PreparedCondition, REFERENCES,
+    ReferenceSizing, SIZE, Vision, VisualRows, audio_clip, check_media, check_references,
+    condition_tiles, frame_count, is_keyframe, reference, reference_image_size, soundtrack,
+    start_offset, task, unstated_length, video_reference,
 };
 use super::video::{
     AudioClip, AudioMetadata, ConditionInput, ConditionMedia, ConditionRole, FrameRate,
@@ -52,6 +51,10 @@ pub struct H3Processor {
     sizing: ReferenceSizing,
     /// The conditioner's vision processor.
     vision: ProcessorConfig,
+    /// The deployment's longest prompt capacity, in prompt rows (the request's text and its
+    /// references' vision tokens); `None` until a deployment binds the processor
+    /// ([`H3Processor::deployed`]).
+    prompt_capacity: Option<u32>,
 }
 
 impl H3Processor {
@@ -95,6 +98,7 @@ impl H3Processor {
             max_seconds,
             sizing,
             vision,
+            prompt_capacity: None,
         })
     }
 
@@ -469,12 +473,26 @@ impl H3Processor {
 impl H3Processor {
     /// The processor bound to what the deployment `served` serves: the sizes it prepared (a
     /// subset of the resolutions MiniMax-H3 generates, the first a request's that names none),
-    /// its longest output and the condition rows one request may take.
+    /// its longest output, its longest prompt capacity, the condition rows one request may take,
+    /// the tasks of the networks it places (of those the checkpoint presents, the ones
+    /// `served.blocks` names) and the reference sizing its processor options state
+    /// (`served.options`, `mm_processor_kwargs`), which an option the processor does not take
+    /// refuses.
     ///
     /// When the deployment states no condition capacity, a request may take the rows of two
     /// keyframes at the largest resolution it serves: every `fl2va` request fits.
     fn deployed(&self, served: &Served) -> Result<Self, InputError> {
         let mut deployed = self.clone();
+        let options: Map<String, Value> = match served.options.is_empty() {
+            true => Map::new(),
+            false => serde_json::from_slice(&served.options).map_err(|error| {
+                InputError::Internal(format!("invalid mm_processor_kwargs: {error}"))
+            })?,
+        };
+        deployed.sizing = ReferenceSizing::from_options(&options, &self.denoiser.references)
+            .map_err(|message| {
+                InputError::Internal(format!("invalid mm_processor_kwargs: {message}"))
+            })?;
         if !served.sizes.is_empty() {
             deployed.denoiser.resolutions = served
                 .sizes
@@ -524,15 +542,30 @@ impl H3Processor {
                 2 * keyframe * packing.tile_rows.get()
             }
         };
+
+        // A deployment serves the tasks of the networks it places: a release that presents both
+        // networks serves references only where its `transformer_ref` block is placed.
+        deployed
+            .denoiser
+            .tasks
+            .retain(|task| served.blocks.iter().any(|block| block == task.network()));
+        deployed.prompt_capacity = served.text_capacities.iter().copied().max();
         Ok(deployed)
     }
 
     /// The record of a lowered request: what it generates, its prompt and conditions, and the
     /// capacities the deployment `served` computes it in: the smallest of its prompt capacities
-    /// that holds the prompt (the prompt's own length when it states none), the request's own
-    /// condition rows as its rung, the deployment's condition capacity and the frames of its
-    /// longest output.
+    /// that holds the prompt (the prompt's own length when it states none), the smallest
+    /// condition-row rung that holds its conditions ([`ConditionPacking::rung`]), the
+    /// deployment's condition capacity and the frames of its longest output.
     fn record(&self, input: VideoInput, served: &Served) -> Media {
+        let rung = self.denoiser.condition_packing.rung(input.condition_rows);
+        self.record_in(input, served, rung)
+    }
+
+    /// The record of a lowered request computed in the condition-row rung `rung`, which holds its
+    /// conditions ([`Self::record`]).
+    fn record_in(&self, input: VideoInput, served: &Served, rung: u32) -> Media {
         let prompt = u32::try_from(input.prompt_token_ids.len()).unwrap_or(u32::MAX);
         let text_rows = served
             .text_capacities
@@ -565,7 +598,7 @@ impl H3Processor {
             condition_rows: input.condition_rows,
             capacity: Capacity {
                 text_rows,
-                condition_rows: input.condition_rows,
+                condition_rows: rung,
                 max_condition_rows: self.denoiser.condition_packing.capacity,
                 max_frames,
             },
@@ -744,7 +777,9 @@ fn media_facts(facts: &Value) -> Result<MediaMetadata, String> {
 fn refusal(error: InputError) -> Refusal {
     match error {
         InputError::Invalid { param, message } => Refusal::of(param, message),
-        InputError::Capacity { ref param, .. } => Refusal::of(param.clone(), error.to_string()),
+        InputError::Capacity { ref param, .. } | InputError::PromptCapacity { ref param, .. } => {
+            Refusal::of(param.clone(), error.to_string())
+        }
         InputError::Internal(message) => Refusal::new(message),
     }
 }
@@ -778,6 +813,7 @@ impl H3Processor {
             max_seconds,
             sizing,
             vision,
+            prompt_capacity: None,
         }
     }
 
@@ -830,7 +866,23 @@ impl H3Processor {
             });
         }
 
+        // The prompt's rows are the request's text and every vision block of its references:
+        // the deployment computes it in a prompt capacity that holds them all.
         let prompt = present(vocabulary, &generation, &request.prompt)?;
+        let rows = u32::try_from(prompt.token_ids.len()).unwrap_or(u32::MAX);
+        if let Some(capacity) = self.prompt_capacity
+            && rows > capacity
+        {
+            let param = match prompt.vision_spans.is_empty() {
+                true => PROMPT,
+                false => REFERENCES,
+            };
+            return Err(InputError::PromptCapacity {
+                param: param.to_owned(),
+                rows,
+                capacity,
+            });
+        }
         let conditions = generation
             .conditions
             .iter()
@@ -852,6 +904,355 @@ impl H3Processor {
             video_units: FRAMES.units(generation.num_frames),
             condition_rows,
         })
+    }
+
+    /// The requests the base's profile run computes, lowered: at each size it serves, a request
+    /// of its longest length for each task it serves, then the same requests at every shorter
+    /// length the frame rule admits (each length sets the denoiser's sequence extents, which
+    /// select kernels of their own). A `t2va` request states its prompt alone; an
+    /// `fl2va` request both keyframes, images of the size; a `ref2va` request its references,
+    /// each of the largest facts the rules admit (a video of the longest length with its
+    /// soundtrack, an audio track of that length, an image whose short edge is the deployment's
+    /// image edge), added a video, an image and an audio reference in turn while the limits, the
+    /// condition capacity and the longest prompt capacity admit one more of the kind; a video or
+    /// an image they refuse at its largest facts is added at the longest length or the longest
+    /// short edge they hold.
+    ///
+    /// Each request's media are facts alone: what the base's profile run computes the model's
+    /// functions over, reading no medium. `vocabulary` tokenizes the requests' prompt.
+    pub fn dummy_inputs(&self, vocabulary: &dyn Vocabulary) -> Vec<VideoInput> {
+        const PROMPT: &str = "A profile request of the deployment's largest extents.";
+
+        let seconds = self.max_seconds;
+        // A reference is kept up to the generated clip, whose longest is the longest length
+        // aligned up to the frame rule (124 frames at 5 seconds): the longest video and audio
+        // a request can bring last as long as it.
+        let frames = u64::from(
+            frame_count(seconds, seconds)
+                .unwrap_or_else(|_| (seconds * f64::from(FPS)).ceil() as u32),
+        );
+        // At 48 kHz, the commonest rate of a container's audio, the track's resampling to the
+        // model's rate rounds up, as a real track's does (165334 samples of a 124-frame clip):
+        // a track at the model's own rate keeps one sample fewer.
+        let track = AudioMetadata {
+            sample_rate: 48_000,
+            samples: (frames * 48_000).div_ceil(u64::from(FPS)),
+        };
+        let limits = self.denoiser.references;
+        let mut inputs = Vec::new();
+        for served in &self.denoiser.resolutions {
+            let size = served.resolution;
+            let lowered = |references: &[(Reference, MediaMetadata)], length: Length| {
+                let spec = VideoSpec {
+                    prompt: PROMPT.to_owned(),
+                    negative_prompt: None,
+                    size: Some(size),
+                    length: Some(length),
+                    fps: None,
+                    seed: 0,
+                    num_inference_steps: None,
+                    guidance_scale: None,
+                    references: references
+                        .iter()
+                        .map(|(reference_, _)| *reference_)
+                        .collect(),
+                    extra_params_json: Vec::new(),
+                };
+                let media: Vec<MediaMetadata> =
+                    references.iter().map(|(_, facts)| facts.clone()).collect();
+                self.check(&spec)
+                    .and_then(|()| self.process_with(&spec, &media, vocabulary))
+                    .ok()
+            };
+            let reference_of = |kind, frame_index, facts| {
+                (
+                    Reference {
+                        kind,
+                        frame_index,
+                        start_time_seconds: None,
+                    },
+                    facts,
+                )
+            };
+            let image = |short_edge: u32| {
+                let (long, short) = (size.width.max(size.height), size.width.min(size.height));
+                let long_edge = (u64::from(short_edge) * u64::from(long) / u64::from(short)) as u32;
+                let (width, height) = match size.width >= size.height {
+                    true => (long_edge, short_edge),
+                    false => (short_edge, long_edge),
+                };
+                MediaMetadata::Image(ImageMetadata { width, height })
+            };
+
+            let longest = Length::Seconds(seconds);
+            // The references of each task's request at the longest length, which the shorter
+            // clips repeat.
+            let mut variants: Vec<Vec<(Reference, MediaMetadata)>> = Vec::new();
+            if self.denoiser.tasks.contains(&VideoTask::TextToVideoAudio)
+                && let Some(input) = lowered(&[], longest)
+            {
+                inputs.push(input);
+                variants.push(Vec::new());
+            }
+            if self
+                .denoiser
+                .tasks
+                .contains(&VideoTask::FirstLastToVideoAudio)
+            {
+                let keyframe = |frame_index| {
+                    reference_of(
+                        ReferenceKind::Image,
+                        Some(frame_index),
+                        image(size.width.min(size.height)),
+                    )
+                };
+                let keyframes = [keyframe(0), keyframe(-1)];
+                if let Some(input) = lowered(&keyframes, longest) {
+                    inputs.push(input);
+                    variants.push(keyframes.to_vec());
+                }
+            }
+            if self
+                .denoiser
+                .tasks
+                .contains(&VideoTask::ReferenceToVideoAudio)
+            {
+                // A video reference of `frames` frames at the size, with its soundtrack: the
+                // longest length's track, or one as long as a shorter video.
+                let video_of = |video_frames: u64| {
+                    let soundtrack = match video_frames == frames {
+                        true => track,
+                        false => AudioMetadata {
+                            sample_rate: track.sample_rate,
+                            samples: (video_frames * u64::from(track.sample_rate))
+                                .div_ceil(u64::from(FPS)),
+                        },
+                    };
+                    MediaMetadata::Video(VideoMetadata {
+                        display_width: u64::from(size.width),
+                        display_height: u64::from(size.height),
+                        width: size.width,
+                        height: size.height,
+                        frame_rate: FrameRate {
+                            numerator: FPS,
+                            denominator: 1,
+                        },
+                        frames: video_frames,
+                        soundtrack: Some(soundtrack),
+                    })
+                };
+                // An image reference whose short edge is `steps` of the resolution rule's
+                // multiple.
+                let image_of =
+                    |steps: u64| image((steps as u32).saturating_mul(RESOLUTION_RULE.multiple));
+                let mut kinds = vec![
+                    (ReferenceKind::Video, video_of(frames), limits.videos),
+                    (
+                        ReferenceKind::Image,
+                        image(limits.image_short_edge),
+                        limits.images,
+                    ),
+                    (
+                        ReferenceKind::Audio,
+                        MediaMetadata::Audio(track),
+                        limits.audios,
+                    ),
+                ];
+                let mut references = Vec::new();
+                let mut admitted = None;
+                // One more reference of each kind in turn; a kind the limits or the capacity
+                // refuse once is not tried again.
+                while !kinds.is_empty() && references.len() < limits.total as usize {
+                    kinds.retain(|(kind, facts, limit)| {
+                        let taken = references
+                            .iter()
+                            .filter(|(reference_, _): &&(Reference, MediaMetadata)| {
+                                reference_.kind == *kind
+                            })
+                            .count();
+                        if taken >= *limit as usize || references.len() >= limits.total as usize {
+                            return false;
+                        }
+                        references.push(reference_of(*kind, None, facts.clone()));
+                        let mut result = lowered(&references, longest);
+                        // A video or an image of the largest facts the capacities refuse is tried
+                        // at the largest they hold (its vision tokens and condition rows grow
+                        // with a video's frames and an image's short edge), so the profile
+                        // computes a reference of the kind wherever the deployment admits one.
+                        // `extent` counts a video's frames or an image's short edge in steps of
+                        // the resolution rule's multiple.
+                        let scaled: Option<(u64, &dyn Fn(u64) -> MediaMetadata)> = match kind {
+                            ReferenceKind::Video => Some((frames, &video_of)),
+                            ReferenceKind::Image => Some((
+                                u64::from(limits.image_short_edge / RESOLUTION_RULE.multiple),
+                                &image_of,
+                            )),
+                            ReferenceKind::Audio => None,
+                        };
+                        if let (None, Some((largest_extent, facts_at))) = (&result, scaled) {
+                            references.pop();
+                            let (mut held, mut refused) = (0, largest_extent);
+                            let mut largest_held = None;
+                            while held + 1 < refused {
+                                let tried = (held + refused) / 2;
+                                references.push(reference_of(*kind, None, facts_at(tried)));
+                                match lowered(&references, longest) {
+                                    Some(input) => {
+                                        largest_held = Some((tried, input));
+                                        held = tried;
+                                    }
+                                    None => refused = tried,
+                                }
+                                references.pop();
+                            }
+                            let held_facts = match largest_held {
+                                Some((extent, input)) => {
+                                    result = Some(input);
+                                    facts_at(extent)
+                                }
+                                None => facts.clone(),
+                            };
+                            references.push(reference_of(*kind, None, held_facts));
+                        }
+                        match result {
+                            Some(input) => {
+                                admitted = Some(input);
+                                true
+                            }
+                            // An audio track alone is no `ref2va` request: it is tried again
+                            // once a visual reference is admitted.
+                            None if *kind == ReferenceKind::Audio && references.len() == 1 => {
+                                references.pop();
+                                true
+                            }
+                            None => {
+                                references.pop();
+                                false
+                            }
+                        }
+                    });
+                    if references.is_empty() {
+                        break;
+                    }
+                }
+                if let Some(input) = admitted {
+                    inputs.push(input);
+                    variants.push(references);
+                }
+
+                // Each kind's largest admitted single condition alone, whatever references a
+                // request brings beside it, so the profile measures the largest condition a
+                // request's condition calls compute: a video with its soundtrack, an image, and
+                // an audio track beside the smallest image (a `ref2va` request needs a visual
+                // reference). A condition the capacities refuse at its largest facts is taken at
+                // the largest extent they hold: a video's frames, an image's short edge.
+                let smallest_image = reference_of(ReferenceKind::Image, None, image_of(1));
+                // The references beside it, its kind, its largest extent and its facts at an
+                // extent.
+                type Single<'a> = (
+                    &'a [(Reference, MediaMetadata)],
+                    ReferenceKind,
+                    u64,
+                    &'a dyn Fn(u64) -> MediaMetadata,
+                );
+                let singles: [Single<'_>; 3] = [
+                    (&[], ReferenceKind::Video, frames, &video_of),
+                    (
+                        &[],
+                        ReferenceKind::Image,
+                        u64::from(limits.image_short_edge / RESOLUTION_RULE.multiple),
+                        &image_of,
+                    ),
+                    (
+                        std::slice::from_ref(&smallest_image),
+                        ReferenceKind::Audio,
+                        track.samples,
+                        &|samples| {
+                            MediaMetadata::Audio(AudioMetadata {
+                                sample_rate: track.sample_rate,
+                                samples,
+                            })
+                        },
+                    ),
+                ];
+                for (beside, kind, largest, facts_at) in singles {
+                    let limit = match kind {
+                        ReferenceKind::Video => limits.videos,
+                        ReferenceKind::Image => limits.images,
+                        ReferenceKind::Audio => limits.audios,
+                    };
+                    if limit == 0 || beside.len() >= limits.total as usize {
+                        continue;
+                    }
+                    let alone = |extent: u64| {
+                        let mut references = beside.to_vec();
+                        references.push(reference_of(kind, None, facts_at(extent)));
+                        lowered(&references, longest).map(|input| (references, input))
+                    };
+                    let mut taken = alone(largest);
+                    if taken.is_none() {
+                        let (mut held, mut refused) = (0, largest);
+                        while held + 1 < refused {
+                            let tried = (held + refused) / 2;
+                            match alone(tried) {
+                                Some(found) => {
+                                    taken = Some(found);
+                                    held = tried;
+                                }
+                                None => refused = tried,
+                            }
+                        }
+                    }
+                    if let Some((references, input)) = taken {
+                        inputs.push(input);
+                        variants.push(references);
+                    }
+                }
+            }
+
+            // Every shorter clip the frame rule admits, of each task's request: a clip's length
+            // sets the extents of the denoiser's sequence, which select kernels of their own
+            // (the sparse attention's tile selection over its tiles), so the profile computes
+            // each length once and serving launches no kernel it did not compile.
+            let longest_frames = inputs
+                .last()
+                .map_or(0, |input: &VideoInput| input.num_frames);
+            let shorter = (0..)
+                .map(|clips| FRAMES.min_frames + clips * FRAMES.clip_frames)
+                .take_while(|frames| *frames < longest_frames);
+            for frames in shorter {
+                for references in &variants {
+                    inputs.extend(lowered(references, Length::Frames(frames)));
+                }
+            }
+        }
+        inputs
+    }
+
+    /// The records the base's profile run computes ([`Processor::dummy_requests`]): the
+    /// requests without conditions of [`Self::dummy_inputs`] once, and at every condition-row
+    /// rung ([`ConditionPacking::rungs`]) the conditioned ones the rung holds as its capacity,
+    /// recorded in that rung, so the profile compiles and captures every rung a request can be
+    /// computed in.
+    fn dummy_records(&self, vocabulary: &dyn Vocabulary, served: &Served) -> Vec<Media> {
+        let mut records: Vec<Media> = self
+            .dummy_inputs(vocabulary)
+            .into_iter()
+            .filter(|input| input.condition_rows == 0)
+            .map(|input| self.record_in(input, served, 0))
+            .collect();
+        for rung in self.denoiser.condition_packing.rungs() {
+            let mut at_rung = self.clone();
+            at_rung.denoiser.condition_packing.capacity = rung;
+            records.extend(
+                at_rung
+                    .dummy_inputs(vocabulary)
+                    .into_iter()
+                    .filter(|input| input.condition_rows > 0)
+                    .map(|input| self.record_in(input, served, rung)),
+            );
+        }
+        records
     }
 
     /// Capabilities JSON value advertised for this deployment.
@@ -918,8 +1319,16 @@ impl Processor for H3Processor {
             f64::from(config.schedule.shifts.0),
             f64::from(config.schedule.shifts.1),
         );
+        // Each network the checkpoint presents serves its own tasks: the base network
+        // text-to-video and keyframes, the reference-conditioned one references. A student
+        // presents the one network it distils; a release presents both.
+        let networks = crate::config::networks(checkpoint)?;
+        let tasks: Vec<VideoTask> = VideoTask::ALL
+            .into_iter()
+            .filter(|task| networks.iter().any(|network| *network == task.network()))
+            .collect();
         let denoiser = DenoiserInfo {
-            tasks: VideoTask::ALL.to_vec(),
+            tasks,
             schedule_points: config.schedule.num_steps() as u32 + 1,
             video_shift,
             audio_shift,
@@ -948,6 +1357,7 @@ impl Processor for H3Processor {
             max_seconds: MAX_SECONDS,
             sizing,
             vision,
+            prompt_capacity: None,
         })
     }
 
@@ -988,47 +1398,45 @@ impl Processor for H3Processor {
         Ok(deployed.record(input, served))
     }
 
+    /// The largest requests of each task the deployment `served` serves, at each of its sizes,
+    /// lowered as [`Processor::process`] lowers a request ([`H3Processor::dummy_inputs`]).
+    fn dummy_requests(&self, served: &Served) -> SdkResult<Vec<Media>> {
+        let deployed = self
+            .deployed(served)
+            .map_err(|error| SdkError::new(error.to_string()))?;
+        Ok(deployed.dummy_records(&BaseVocabulary, served))
+    }
+
+    /// What the deployment `served` generates: the capabilities of the processor bound to it
+    /// ([`H3Processor::capabilities_value`]).
+    fn capabilities(&self, served: &Served) -> SdkResult<Vec<u8>> {
+        let deployed = self
+            .deployed(served)
+            .map_err(|error| SdkError::new(error.to_string()))?;
+        serde_json::to_vec(&deployed.capabilities_value())
+            .map_err(|error| SdkError::new(error.to_string()))
+    }
+
     /// The MP4 of a generated video: its frames, a count of the frame rule, encoded as one
     /// H.264 unit at [`FPS`], and its stereo soundtrack encoded as AAC at
     /// [`AUDIO_SAMPLE_RATE`], multiplexed into one file. Every MiniMax-H3 output has a
     /// soundtrack.
-    fn mux(&self, decoded: &Decoded) -> SdkResult<Container> {
-        let Decoded {
-            width,
-            height,
-            frames,
-            rgb,
-            pcm,
-        } = decoded;
-
-        if !FRAMES.is_legal(*frames) {
+    fn mux(&self, decoded: &Decoded) -> SdkResult<Muxing> {
+        if !FRAMES.is_legal(decoded.frames) {
             return Err(SdkError::new(format!(
-                "MiniMax-H3 generates a count of frames of the rule 17n + 5, not {frames}"
+                "MiniMax-H3 generates a count of frames of the rule 17n + 5, not {}",
+                decoded.frames
             )));
         }
-        let raster = [*frames, *height, *width, 3]
-            .into_iter()
-            .try_fold(1_usize, |bytes, extent| bytes.checked_mul(extent as usize));
-        if raster != Some(rgb.len()) {
-            return Err(SdkError::new(format!(
-                "{frames} frames of {width}x{height} RGB are not {} bytes",
-                rgb.len()
-            )));
+        if decoded.samples == 0 {
+            return Err(SdkError::new(
+                "every MiniMax-H3 video has a soundtrack, and this one has no sample",
+            ));
         }
-        // A stereo sample is two 16-bit values.
-        if pcm.is_empty() || pcm.len() % 4 != 0 {
-            return Err(SdkError::new(format!(
-                "a MiniMax-H3 soundtrack is whole stereo 16-bit samples, not {} bytes",
-                pcm.len()
-            )));
-        }
-
-        let video = evoserve::media::encode_video(rgb, *width, *height, *frames, FPS)?;
-        let audio = evoserve::media::encode_audio(pcm, AUDIO_SAMPLE_RATE)?;
-        let bytes = evoserve::media::mux_mp4(&[video], &audio, FPS, AUDIO_SAMPLE_RATE)?;
-        Ok(Container {
+        Ok(Muxing {
             content_type: "video/mp4".to_owned(),
-            bytes,
+            frame_rate: FPS,
+            sample_rate: AUDIO_SAMPLE_RATE,
         })
     }
 }
@@ -1072,6 +1480,11 @@ mod tests {
             references: ReferenceLimits::default(),
             condition_packing: ConditionPacking::dense(0),
         }
+    }
+
+    /// The blocks of a deployment that places both denoising networks.
+    fn placed() -> Vec<String> {
+        vec!["transformer".to_owned(), "transformer_ref".to_owned()]
     }
 
     /// The processor of a deployment of [`description`] serving `tasks` for at most
@@ -1213,7 +1626,371 @@ mod tests {
         );
     }
 
-    /// A deployment's longest output must lie within the model's own bounds.
+    /// A deployment states and serves the tasks of the networks it places: of a checkpoint
+    /// that presents both networks, `t2va` and `fl2va` where the base `transformer` is placed,
+    /// `ref2va` where `transformer_ref` is, all three where both are.
+    #[test]
+    fn a_deployment_serves_the_tasks_of_the_networks_it_places() {
+        let processor = processor(&VideoTask::ALL, 5.0).unwrap();
+        let tasks = |blocks: &[&str]| -> Vec<String> {
+            let served = Served {
+                sizes: vec![(1344, 768)],
+                blocks: blocks.iter().map(|block| (*block).to_owned()).collect(),
+                ..Served::default()
+            };
+            let stated = Processor::capabilities(&processor, &served).unwrap();
+            let stated: Value = serde_json::from_slice(&stated).unwrap();
+            serde_json::from_value(stated["tasks"].clone()).unwrap()
+        };
+
+        assert_eq!(
+            tasks(&[
+                "audio_decoder",
+                "text_encoder",
+                "transformer",
+                "video_decoder"
+            ]),
+            ["t2va", "fl2va"]
+        );
+        assert_eq!(
+            tasks(&[
+                "audio_decoder",
+                "text_encoder",
+                "transformer_ref",
+                "video_decoder"
+            ]),
+            ["ref2va"]
+        );
+        assert_eq!(
+            tasks(&["transformer", "transformer_ref"]),
+            ["t2va", "fl2va", "ref2va"]
+        );
+    }
+
+    /// The deployment's processor options take effect: with `enlarge_references` an image
+    /// reference smaller than the reference edge is enlarged to it, so the same request takes
+    /// more prompt and condition rows and the capabilities state the sizing; an option the
+    /// processor does not take refuses the deployment.
+    #[test]
+    fn the_deployment_s_processor_options_size_its_references() {
+        let mut processor = processor(&[VideoTask::ReferenceToVideoAudio], 5.0).unwrap();
+        processor.denoiser.references = REFERENCE_LIMITS;
+        let served = |options: Value| Served {
+            sizes: vec![(1344, 768)],
+            max_seconds: Some(5.0),
+            max_condition_rows: Some(1 << 20),
+            blocks: placed(),
+            options: serde_json::to_vec(&options).unwrap(),
+            ..Served::default()
+        };
+        let mut request = spec(Some((1344, 768)), Some(Length::Seconds(5.0)));
+        request.references.push(Reference {
+            kind: ReferenceKind::Image,
+            frame_index: None,
+            start_time_seconds: None,
+        });
+        let small = [MediaMetadata::Image(ImageMetadata {
+            width: 640,
+            height: 360,
+        })];
+        let lowered = |options: Value| {
+            let deployed = processor.deployed(&served(options)).unwrap();
+            let input = deployed
+                .process_with(&request, &small, &CharacterTokenizer)
+                .unwrap();
+            let stated = deployed.capabilities_value();
+            (
+                input.prompt_token_ids.len(),
+                input.condition_rows,
+                stated["task_references"]["ref2va"]["enlarge_references"].clone(),
+            )
+        };
+
+        let (kept_prompt, kept_rows, kept_stated) = lowered(json!({}));
+        let (enlarged_prompt, enlarged_rows, enlarged_stated) =
+            lowered(json!({"enlarge_references": true}));
+        assert!(
+            enlarged_prompt > kept_prompt && enlarged_rows > kept_rows,
+            "kept {kept_prompt} prompt and {kept_rows} condition rows, enlarged \
+             {enlarged_prompt} and {enlarged_rows}"
+        );
+        assert_eq!((kept_stated, enlarged_stated), (json!(false), json!(true)));
+
+        let refused = processor
+            .deployed(&served(json!({"min_pixels": 1024})))
+            .err()
+            .expect("an option the processor does not take is refused");
+        assert!(
+            refused.to_string().contains("mm_processor_kwargs"),
+            "{refused}"
+        );
+    }
+
+    /// A deployment's condition rows form eight even rungs up to its capacity's whole tiles: a
+    /// request is computed in the smallest rung that holds its conditions, one without
+    /// conditions in none, and a capacity that is not whole tiles tops out at its whole tiles.
+    #[test]
+    fn condition_rows_climb_eight_rungs_of_whole_tiles() {
+        let tiled = ConditionPacking::tiled(16384, 128, [4, 4, 8]).unwrap();
+        let steps: Vec<u32> = (1..=8).map(|step| step * 2048).collect();
+        assert_eq!(tiled.rungs(), steps);
+        assert_eq!(
+            [0, 128, 2048, 2049, 16384].map(|rows| tiled.rung(rows)),
+            [0, 2048, 2048, 4096, 16384]
+        );
+
+        let ragged = ConditionPacking::tiled(7700, 128, [4, 4, 8]).unwrap();
+        let rungs = ragged.rungs();
+        assert_eq!(rungs.last(), Some(&7680));
+        assert!(rungs.iter().all(|rung| rung % 128 == 0), "{rungs:?}");
+        assert_eq!(rungs.len(), 8);
+
+        assert!(ConditionPacking::dense(0).rungs().is_empty());
+    }
+
+    /// The profile's records cover every rung: at each rung of the deployment's condition rows
+    /// a `ref2va` record computed in that rung whose conditions it holds, and a lowered request
+    /// is recorded in the smallest rung that holds its own conditions.
+    #[test]
+    fn the_profile_computes_every_condition_rung() {
+        let mut processor = processor(&[VideoTask::ReferenceToVideoAudio], 5.0).unwrap();
+        processor.denoiser.references = REFERENCE_LIMITS;
+        let served = Served {
+            sizes: vec![(1344, 768)],
+            max_seconds: Some(5.0),
+            text_capacities: vec![1 << 20],
+            max_condition_rows: Some(16384),
+            blocks: placed(),
+            ..Served::default()
+        };
+        let deployed = processor.deployed(&served).unwrap();
+        let rungs = deployed.denoiser.condition_packing.rungs();
+        assert_eq!(rungs.len(), 8);
+
+        let records = deployed.dummy_records(&CharacterTokenizer, &served);
+        for rung in &rungs {
+            assert!(
+                records
+                    .iter()
+                    .any(|record| record.capacity.condition_rows == *rung
+                        && (1..=*rung).contains(&record.condition_rows)),
+                "no record computed in rung {rung}"
+            );
+        }
+        assert!(
+            records
+                .iter()
+                .all(|record| record.condition_rows <= record.capacity.condition_rows)
+        );
+
+        let mut request = spec(Some((1344, 768)), Some(Length::Seconds(5.0)));
+        request.references.push(Reference {
+            kind: ReferenceKind::Image,
+            frame_index: None,
+            start_time_seconds: None,
+        });
+        let picture = [MediaMetadata::Image(ImageMetadata {
+            width: 640,
+            height: 360,
+        })];
+        let input = deployed
+            .process_with(&request, &picture, &CharacterTokenizer)
+            .unwrap();
+        let rows = input.condition_rows;
+        let media = deployed.record(input, &served);
+        let rung = media.capacity.condition_rows;
+        assert!(rungs.contains(&rung), "{rung} of {rungs:?}");
+        assert!(rung >= rows && rungs.iter().all(|lower| *lower >= rung || *lower < rows));
+    }
+
+    /// A prompt is computed in a prompt capacity that holds its text and its references' vision
+    /// tokens: a request whose prompt rows exceed the deployment's longest capacity by one is
+    /// refused naming its references, the rows and the capacity; at the capacity it is served.
+    #[test]
+    fn a_prompt_beyond_the_longest_prompt_capacity_is_refused() {
+        let mut processor = processor(&[VideoTask::ReferenceToVideoAudio], 5.0).unwrap();
+        processor.denoiser.references = REFERENCE_LIMITS;
+        let deployed = |capacity: u32| {
+            let served = Served {
+                sizes: vec![(1344, 768)],
+                max_seconds: Some(5.0),
+                text_capacities: vec![capacity],
+                max_condition_rows: Some(1 << 20),
+                blocks: placed(),
+                ..Served::default()
+            };
+            processor.deployed(&served).unwrap()
+        };
+        let mut request = spec(Some((1344, 768)), Some(Length::Seconds(5.0)));
+        request.references.push(Reference {
+            kind: ReferenceKind::Image,
+            frame_index: None,
+            start_time_seconds: None,
+        });
+        let picture = [MediaMetadata::Image(ImageMetadata {
+            width: 1344,
+            height: 768,
+        })];
+
+        // The request's prompt rows, measured where any prompt fits.
+        let rows = deployed(u32::MAX)
+            .process_with(&request, &picture, &CharacterTokenizer)
+            .unwrap()
+            .prompt_token_ids
+            .len() as u32;
+
+        let refused = deployed(rows - 1)
+            .process_with(&request, &picture, &CharacterTokenizer)
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            InputError::PromptCapacity {
+                param: "input_references".to_owned(),
+                rows,
+                capacity: rows - 1,
+            }
+        );
+        deployed(rows)
+            .process_with(&request, &picture, &CharacterTokenizer)
+            .unwrap();
+    }
+
+    /// The profile's requests are requests the deployment computes: when the longest prompt
+    /// capacity holds half of the largest request's prompt, the `ref2va` requests stop adding
+    /// references at what the capacity holds, and each fits it.
+    #[test]
+    fn the_dummy_inputs_fit_the_longest_prompt_capacity() {
+        let mut processor = processor(&[VideoTask::ReferenceToVideoAudio], 5.0).unwrap();
+        processor.denoiser.references = REFERENCE_LIMITS;
+        let served = |capacity: u32| Served {
+            sizes: vec![(1344, 768)],
+            max_seconds: Some(5.0),
+            text_capacities: vec![capacity],
+            max_condition_rows: Some(1 << 20),
+            blocks: placed(),
+            ..Served::default()
+        };
+        let longest = |capacity: u32| {
+            processor
+                .deployed(&served(capacity))
+                .unwrap()
+                .dummy_inputs(&CharacterTokenizer)
+                .iter()
+                .map(|input| input.prompt_token_ids.len() as u32)
+                .max()
+        };
+
+        // Unbounded, the largest request's prompt; half of it holds fewer references.
+        let unbounded = longest(u32::MAX).unwrap();
+        let capacity = unbounded / 2;
+        let bounded = longest(capacity).expect("a request the capacity holds");
+        assert!(bounded <= capacity, "{bounded} rows, capacity {capacity}");
+    }
+
+    /// The profile's requests: one of each served task at each served size, each of the
+    /// longest length, then the same requests at every shorter length a request may ask for,
+    /// down to the shortest; the `ref2va` one holds references of every kind, its video's
+    /// soundtrack among its conditions, and three more `ref2va` requests each carry one kind's
+    /// largest condition alone.
+    #[test]
+    fn the_dummy_inputs_are_each_tasks_request_at_every_admitted_length() {
+        let mut processor = processor(&VideoTask::ALL, 5.0).unwrap();
+        processor.denoiser.references = REFERENCE_LIMITS;
+        let served = Served {
+            sizes: vec![(1344, 768), (768, 1344)],
+            max_seconds: Some(5.0),
+            text_capacities: vec![4096],
+            max_condition_rows: Some(1 << 20),
+            blocks: placed(),
+            ..Served::default()
+        };
+        let deployed = processor.deployed(&served).unwrap();
+        let inputs = deployed.dummy_inputs(&CharacterTokenizer);
+
+        let longest = frame_count(5.0, 5.0).unwrap();
+        let shortest = frame_count(MIN_SECONDS, 5.0).unwrap();
+        // The longest first, then the shorter ones from the shortest up.
+        let lengths: Vec<u32> = std::iter::once(longest)
+            .chain((shortest..longest).step_by(FRAMES.clip_frames as usize))
+            .collect();
+        assert!(lengths.len() > 1, "a 5-second deployment admits a shorter length");
+        assert_eq!(inputs.len(), 6 * lengths.len() * served.sizes.len());
+        for (size, inputs) in served.sizes.iter().zip(inputs.chunks(6 * lengths.len())) {
+            for (frames, tasks) in lengths.iter().zip(inputs.chunks(6)) {
+                assert!(tasks.iter().all(|input| input.num_frames == *frames
+                    && (input.size.width, input.size.height) == *size));
+                let conditions: Vec<usize> =
+                    tasks.iter().map(|input| input.conditions.len()).collect();
+                assert_eq!(conditions[..2], [0, 2], "at {frames} frames");
+            }
+        }
+        let referenced = &inputs[2].conditions;
+        assert!(referenced.iter().any(|condition| matches!(
+            condition.media,
+            ConditionMedia::Video {
+                soundtrack: Some(_),
+                ..
+            }
+        )));
+        assert!(
+            referenced
+                .iter()
+                .any(|condition| matches!(condition.media, ConditionMedia::Audio(_)))
+        );
+        assert!(
+            referenced
+                .iter()
+                .any(|condition| matches!(condition.media, ConditionMedia::Image(_)))
+        );
+    }
+
+    /// The profile measures the largest condition of each kind a request can bring: its
+    /// records hold a video as long as the longest generated clip with its soundtrack, an image
+    /// at the reference edge, and an audio track as long as that clip, each alone (the audio
+    /// beside the smallest image a `ref2va` request needs).
+    #[test]
+    fn the_profile_records_each_kinds_largest_single_condition() {
+        let mut processor = processor(&[VideoTask::ReferenceToVideoAudio], 5.0).unwrap();
+        processor.denoiser.references = REFERENCE_LIMITS;
+        let served = Served {
+            sizes: vec![(1344, 768)],
+            max_seconds: Some(5.0),
+            text_capacities: vec![1 << 20],
+            max_condition_rows: Some(1 << 22),
+            blocks: placed(),
+            ..Served::default()
+        };
+        let deployed = processor.deployed(&served).unwrap();
+        let records = deployed.dummy_records(&CharacterTokenizer, &served);
+
+        // The longest clip at 5 seconds is 124 frames, 5.1667 s of audio at the model's rate.
+        let frames = frame_count(5.0, 5.0).unwrap();
+        let samples = (u64::from(frames) * u64::from(AUDIO_SAMPLE_RATE)).div_ceil(u64::from(FPS));
+        let alone = |condition: &dyn Fn(&RecordCondition) -> bool| {
+            records.iter().any(|record| match &record.conditions[..] {
+                [only] => condition(only),
+                [image, audio] => image.frames == 1 && condition(audio),
+                _ => false,
+            })
+        };
+        assert!(
+            alone(&|condition| condition.frames == frames && condition.audio_samples > 0),
+            "no record of a {frames}-frame video with its soundtrack alone"
+        );
+        assert!(
+            alone(&|condition| condition.frames == 1
+                && condition.width.min(condition.height) == REFERENCE_LIMITS.image_short_edge),
+            "no record of a {}-pixel image alone",
+            REFERENCE_LIMITS.image_short_edge
+        );
+        assert!(
+            alone(
+                &|condition| condition.frames == 0 && u64::from(condition.audio_samples) == samples
+            ),
+            "no record of {samples} samples of audio beside the smallest image"
+        );
+    }
+
     #[test]
     fn a_deployment_beyond_the_models_duration_is_refused() {
         assert!(processor(&[VideoTask::TextToVideoAudio], MAX_SECONDS + 1.0).is_err());
@@ -1249,161 +2026,37 @@ mod tests {
         ));
     }
 
-    /// The base's media codec as a test plays it at its process boundary (the FFmpeg child):
-    /// each encoded stream names what it was given, and the container names the streams and the
-    /// rates it was given, so a test reads what the processor asked of the codec.
-    struct Codec;
-
-    impl evoserve::objects::MediaObject for Codec {
-        fn decode_image(&self, _bytes: &[u8]) -> SdkResult<(u32, u32, Vec<u8>)> {
-            Err(SdkError::new("muxing decodes no image"))
-        }
-
-        fn probe(&self, _kind: &str, _bytes: &[u8]) -> SdkResult<Vec<u8>> {
-            Err(SdkError::new("muxing probes nothing"))
-        }
-
-        fn resize_image(
-            &self,
-            _rgb: &[u8],
-            _src: (u32, u32),
-            _resized: (u32, u32),
-            _crop: (u32, u32, u32, u32),
-        ) -> SdkResult<Vec<u8>> {
-            Err(SdkError::new("muxing resizes nothing"))
-        }
-
-        fn decode_video(
-            &self,
-            _bytes: &[u8],
-            _fps: u32,
-            _width: u32,
-            _height: u32,
-            _start_frame: u32,
-            _frames: u32,
-        ) -> SdkResult<Vec<u8>> {
-            Err(SdkError::new("muxing decodes no video"))
-        }
-
-        fn decode_audio(
-            &self,
-            _bytes: &[u8],
-            _native_rate: u32,
-            _target_rate: u32,
-            _start_sample: u64,
-            _source_samples: u64,
-            _samples: u64,
-        ) -> SdkResult<Vec<u8>> {
-            Err(SdkError::new("muxing decodes no audio"))
-        }
-
-        fn encode_video(
-            &self,
-            rgb: &[u8],
-            width: u32,
-            height: u32,
-            frames: u32,
-            fps: u32,
-        ) -> SdkResult<Vec<u8>> {
-            Ok(format!("h264 {width}x{height} {frames}@{fps} {}", rgb.len()).into_bytes())
-        }
-
-        fn encode_audio(&self, pcm: &[u8], sample_rate: u32) -> SdkResult<Vec<u8>> {
-            Ok(format!("aac {}@{sample_rate}", pcm.len() / 4).into_bytes())
-        }
-
-        fn mux_mp4(
-            &self,
-            units: &[Vec<u8>],
-            audio: &[u8],
-            frame_rate: u32,
-            audio_rate: u32,
-        ) -> SdkResult<Vec<u8>> {
-            let units: Vec<String> = units
-                .iter()
-                .map(|unit| String::from_utf8_lossy(unit).into_owned())
-                .collect();
-            let audio = String::from_utf8_lossy(audio);
-            Ok(format!(
-                "mp4 [{}] [{audio}] {frame_rate}/{audio_rate}",
-                units.join(",")
-            )
-            .into_bytes())
-        }
-    }
-
-    /// Serves [`Codec`] as the base's `Media` object on the test thread.
-    struct Media;
-
-    impl evoserve::base::test_objects::Dispatcher for Media {
-        fn call(
-            &mut self,
-            _handle: u32,
-            interface: &str,
-            method: u32,
-            input: &[u8],
-        ) -> SdkResult<Vec<u8>> {
-            use evoserve::interface::Interface;
-            assert_eq!(interface, "Media");
-            let mut codec: Box<dyn evoserve::objects::MediaObject> = Box::new(Codec);
-            <dyn evoserve::objects::MediaObject as Interface>::dispatch(&mut *codec, method, input)
-        }
-
-        fn startup(&mut self, interface: &str) -> SdkResult<u32> {
-            assert_eq!(interface, "Media");
-            Ok(1)
-        }
-    }
-
-    /// `decoded` muxed by a deployment's processor through the codec on the test thread.
-    fn muxed(decoded: &Decoded) -> SdkResult<Container> {
-        let processor = processor(&[VideoTask::TextToVideoAudio], 5.0).unwrap();
-        evoserve::base::test_objects::scope(Box::new(Media), || processor.mux(decoded)).1
-    }
-
-    /// A generated video's container is one MP4 of its frames, encoded whole at 24 fps, and its
-    /// stereo soundtrack at 32 kHz; frames off the frame rule, a raster that is not the frames'
-    /// RGB, and a missing or partial soundtrack are refused before anything is encoded.
+    /// A generated video's container is an MP4 of its frames at 24 fps and its stereo
+    /// soundtrack at 32 kHz; frames off the frame rule and a video without a soundtrack are
+    /// refused.
     #[test]
-    fn a_generated_video_is_muxed_with_its_soundtrack_at_the_rates_the_model_generates() {
-        let (width, height, frames) = (64_u32, 32_u32, 124_u32);
-        let samples = 5 * AUDIO_SAMPLE_RATE as usize;
+    fn a_generated_video_is_muxed_at_the_rates_the_model_generates() {
+        let processor = processor(&[VideoTask::TextToVideoAudio], 5.0).unwrap();
         let decoded = Decoded {
-            width,
-            height,
-            frames,
-            rgb: vec![7; (width * height * frames * 3) as usize],
-            pcm: vec![1; samples * 4],
+            width: 64,
+            height: 32,
+            frames: 124,
+            samples: 5 * AUDIO_SAMPLE_RATE,
         };
-        let container = muxed(&decoded).unwrap();
-        assert_eq!(container.content_type, "video/mp4");
         assert_eq!(
-            String::from_utf8(container.bytes).unwrap(),
-            format!(
-                "mp4 [h264 64x32 124@24 {}] [aac {samples}@32000] 24/32000",
-                decoded.rgb.len()
-            )
+            processor.mux(&decoded).unwrap(),
+            Muxing {
+                content_type: "video/mp4".to_owned(),
+                frame_rate: 24,
+                sample_rate: 32_000,
+            }
         );
 
         let off_rule = Decoded {
             frames: 123,
-            rgb: vec![7; (width * height * 123 * 3) as usize],
-            ..decoded.clone()
-        };
-        let short_raster = Decoded {
-            rgb: vec![7; decoded.rgb.len() - 3],
-            ..decoded.clone()
-        };
-        let silent = Decoded {
-            pcm: Vec::new(),
-            ..decoded.clone()
-        };
-        let partial_sample = Decoded {
-            pcm: vec![1; 6],
             ..decoded
         };
-        for refused in [off_rule, short_raster, silent, partial_sample] {
-            assert!(muxed(&refused).is_err(), "{} frames muxed", refused.frames);
+        let silent = Decoded {
+            samples: 0,
+            ..decoded
+        };
+        for refused in [off_rule, silent] {
+            assert!(processor.mux(&refused).is_err(), "{refused:?} muxed");
         }
     }
 
@@ -1566,6 +2219,7 @@ mod tests {
         let served = Served {
             sizes: vec![(1344, 768)],
             text_capacities: vec![4, 1024, 4096],
+            blocks: placed(),
             ..Served::default()
         };
         let media = lowered(&[VideoTask::TextToVideoAudio], &video, &served).unwrap();
@@ -1599,6 +2253,7 @@ mod tests {
         };
         let served = Served {
             sizes: vec![(1344, 768)],
+            blocks: placed(),
             ..Served::default()
         };
         let media = lowered(&[VideoTask::FirstLastToVideoAudio], &video, &served).unwrap();
@@ -1629,6 +2284,7 @@ mod tests {
         };
         let served = Served {
             sizes: vec![(1344, 768)],
+            blocks: placed(),
             ..Served::default()
         };
         let refusal = lowered(&[VideoTask::TextToVideoAudio], &video, &served).unwrap_err();

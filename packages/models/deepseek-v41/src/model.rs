@@ -2,28 +2,31 @@
 
 use std::cell::RefCell;
 
+use evoserve::compute::{Started, collective};
 use layers::nn::{Embedding, HyperStreams, RmsNorm, SinkhornConfig, sample};
 use layers::ops::{
-    Accept, AcceptArgs, INDEX_KEYS, IndexSelect, IndexSelectArgs, KEYS, KvWrite, KvWriteArgs,
-    VALUES, VocabUnpad, VocabUnpadArgs,
+    Accept, AcceptArgs, AllReduceArgmax, AllReduceArgmaxArgs, IndexSelect, IndexSelectArgs, KEYS,
+    KvWrite, KvWriteArgs, VALUES, VocabUnpad, VocabUnpadArgs,
 };
 use layers::prelude::*;
-use evoserve::compute::collective;
 
 use crate::attention::{Attention, Layout, Lent, PLANES, Rope};
 use crate::config::Config;
 use crate::dspark::{Dspark, TARGET_LAYERS};
 use crate::engram::{Engram, Hashing};
 use crate::hyper::{Connection, NormQuant, Spread, Streams};
-use crate::kernels::{
-    DsparkReduceArgmax, DsparkReduceArgmaxArgs, LocalArgmax, LocalArgmaxArgs,
-};
+use crate::kernels::{DsparkReduceArgmax, DsparkReduceArgmaxArgs, LocalArgmax, LocalArgmaxArgs};
 use crate::linear::BlockScaled;
 use crate::moe::Experts;
 
 /// What one request keeps on the device:
 /// - `rows`: 16-plane compact MXFP8/NVFP4 target KV + index key context (`39,936 B/pos`).
-/// - `drafter`: optional 1-plane DSpark 3-stage MXFP8 context (`2,496 B/pos`, sharing `span = 16`).
+/// - `drafter`: the 1-plane DSpark 3-stage MXFP8 context (`2,496 B/pos`, sharing `span = 16`),
+///   the draft cache, declared when the checkpoint carries the drafter, whether or not the
+///   deployment speculates.
+///
+/// Both hold the model's own encoding in BF16 containers (`Context::encoded`): a cache element
+/// type other than BF16 (`kv_cache_config.dtype`) would change the widths its kernels address.
 pub struct DeepseekV41State {
     pub rows: Context,
     pub drafter: Option<Context>,
@@ -39,8 +42,16 @@ impl Contexts for DeepseekV41State {
     }
 }
 
-/// The channels of a position's key and value head in each plane (`MARK = 16` BF16).
+/// The channels of a position's key and value head of a context (`MARK = 16` BF16).
 pub(crate) const MARK: usize = 16;
+
+/// The names of a context's planes, in order: plane `p` is the field `PLANE_FIELDS[p]` of the
+/// context's one layer, so every plane of a block lies in the block's one page and one table
+/// names the pages of them all.
+pub(crate) const PLANE_FIELDS: [&str; PLANES] = [
+    "plane0", "plane1", "plane2", "plane3", "plane4", "plane5", "plane6", "plane7", "plane8",
+    "plane9", "plane10", "plane11", "plane12", "plane13", "plane14", "plane15",
+];
 
 struct Block {
     engram: Option<Engram>,
@@ -58,6 +69,31 @@ struct Step<'a> {
     hashes: Option<Tensor>,
     selection: Option<Tensor>,
     candidates: Option<Tensor>,
+    dedup: Option<(usize, usize, Tensor, Tensor)>,
+}
+
+enum BlockTail<'a> {
+    NextNormQuant {
+        norm: &'a RmsNorm,
+        needs_bf16_x: bool,
+    },
+    FinalNorm(&'a RmsNorm),
+    PostOnly,
+}
+
+/// What a block hands the next: the streams, their spread and the next block's normalized
+/// input when it computed it (boxed: three tensors and a spread against the final norm's one), or
+/// the final normalized rows.
+enum BlockOut {
+    Streams(Box<(Tensor, Spread, Option<NormQuant>)>),
+    Normalized(Tensor),
+}
+
+/// Whether single-group `wq_kv` (`[tokens, hidden]` BF16) dispatches to cuBLASLt `Mxfp8Gemm` on
+/// `sm_100+` (`tokens > 16`) and can consume 1D `128x4` pre-swizzled `VEC32_UE8M0` scales directly
+/// without a standalone `swizzle_a_scale` launch.
+fn preswizzle_wq_kv(tokens: usize, width: usize, sm100: bool) -> bool {
+    sm100 && tokens > 16 && width.is_multiple_of(32)
 }
 
 impl Block {
@@ -66,23 +102,36 @@ impl Block {
         h: &Tensor,
         pre: Option<Spread>,
         pre_input: Option<NormQuant>,
-        next_attn_norm: Option<&RmsNorm>,
+        tail: BlockTail<'_>,
         streams: &Streams,
         step: &mut Step<'_>,
-    ) -> Result<(Tensor, Spread, Option<NormQuant>)> {
+    ) -> Result<BlockOut> {
+        let sm100 = compute::properties().is_ok_and(|p| p.capability >= (10, 0));
         let engram_h = match (&self.engram, &step.hashes) {
             (Some(engram), Some(hashes)) => Some(engram.forward(h, hashes)?),
             _ => None,
         };
         let h_in = engram_h.as_ref().unwrap_or(h);
 
-        let attn_spread = streams.spread(&self.attn_connection, h_in)?;
+        let mut attn_spread = streams.spread(&self.attn_connection, h_in)?;
+        let attn_started =
+            streams.start_spread(&self.attn_connection, h_in, &mut attn_spread)?;
         let (x, x_codes, x_scales) = match (engram_h.is_none(), pre_input) {
             (true, Some(inp)) => inp,
-            _ => streams.read_norm_quant(h_in, pre.as_ref(), &self.attn_norm)?,
+            _ => {
+                let swizzle = preswizzle_wq_kv(h_in.len(), h_in.width(), sm100);
+                let skip_x_out = sm100 && !self.attn.needs_bf16_x();
+                streams.read_norm_quant_opts(
+                    h_in,
+                    pre.as_ref(),
+                    &self.attn_norm,
+                    skip_x_out,
+                    swizzle,
+                )?
+            }
         };
         drop(pre);
-        let f = self.attn.forward_quantized(
+        let mut f = self.attn.forward_quantized_local(
             &x,
             &x_codes,
             &x_scales,
@@ -90,22 +139,61 @@ impl Block {
             step.rope,
             &mut step.selection,
             &mut step.candidates,
+            &mut step.dedup,
+            move || attn_started.map_or(Ok(()), Started::wait),
         )?;
         drop((x, x_codes, x_scales));
-        let (h_mid, x, x_codes, x_scales) =
-            streams.write_and_read_norm_quant(&f, h_in, &attn_spread, &self.ffn_norm)?;
+        let (h_mid, x, x_codes, x_scales) = streams.all_reduce_write_and_read_norm_quant(
+            &mut f,
+            h_in,
+            &attn_spread,
+            &self.ffn_norm,
+            self.attn.reduces(),
+        )?;
         drop((f, engram_h, attn_spread));
 
-        let ffn_spread = streams.spread(&self.ffn_connection, &h_mid)?;
-        let f = self.ffn.forward_quantized(&x, &x_codes, &x_scales)?;
+        let mut ffn_spread = streams.spread(&self.ffn_connection, &h_mid)?;
+        let ffn_started =
+            streams.start_spread(&self.ffn_connection, &h_mid, &mut ffn_spread)?;
+        let mut f = self
+            .ffn
+            .forward_quantized_local(&x, &x_codes, &x_scales, move || {
+                ffn_started.map_or(Ok(()), Started::wait)
+            })?;
         drop((x, x_codes, x_scales));
-        match next_attn_norm {
-            Some(next_norm) => {
-                let (h_next, nx, nc, ns) =
-                    streams.write_and_read_norm_quant(&f, &h_mid, &ffn_spread, next_norm)?;
-                Ok((h_next, ffn_spread, Some((nx, nc, ns))))
+        match tail {
+            BlockTail::NextNormQuant {
+                norm: next_norm,
+                needs_bf16_x,
+            } => {
+                let swizzle = preswizzle_wq_kv(h_mid.len(), h_mid.width(), sm100);
+                let skip_x_out = sm100 && !needs_bf16_x;
+                let (h_next, nx, nc, ns) = streams.all_reduce_write_and_read_norm_quant_opts(
+                    &mut f,
+                    &h_mid,
+                    &ffn_spread,
+                    next_norm,
+                    self.ffn.reduces(),
+                    skip_x_out,
+                    swizzle,
+                )?;
+                Ok(BlockOut::Streams(Box::new((h_next, ffn_spread, Some((nx, nc, ns))))))
             }
-            None => Ok((streams.write(&f, &h_mid, &ffn_spread)?, ffn_spread, None)),
+            BlockTail::FinalNorm(final_norm) => {
+                let normalized = streams.all_reduce_write_and_read_norm(
+                    &mut f,
+                    &h_mid,
+                    &ffn_spread,
+                    final_norm,
+                    self.ffn.reduces(),
+                )?;
+                Ok(BlockOut::Normalized(normalized))
+            }
+            BlockTail::PostOnly => {
+                let h_next =
+                    streams.all_reduce_write(&mut f, &h_mid, &ffn_spread, self.ffn.reduces())?;
+                Ok(BlockOut::Streams(Box::new((h_next, ffn_spread, None))))
+            }
         }
     }
 }
@@ -167,17 +255,16 @@ impl Head {
         let rank_base = self.rank * shard_step;
         let valid_cols = shard_step.min(self.vocabulary.saturating_sub(rank_base));
 
-        let mut local_best = Tensor::temporary(&[count, 2], DType::I32);
-        call::<LocalArgmax>(LocalArgmaxArgs {
-            local_logits: &local_logits,
-            out_best: &mut local_best,
-            valid_cols,
-            rank_base,
-        })?;
-        drop(local_logits);
-
         let mut tokens = Tensor::temporary(&[count], DType::U32);
         if self.ranks == 1 {
+            let mut local_best = Tensor::temporary(&[count, 2], DType::I32);
+            call::<LocalArgmax>(LocalArgmaxArgs {
+                local_logits: &local_logits,
+                out_best: &mut local_best,
+                valid_cols,
+                rank_base,
+            })?;
+            drop(local_logits);
             call::<DsparkReduceArgmax>(DsparkReduceArgmaxArgs {
                 all_best: &local_best,
                 out_tok: &mut tokens,
@@ -185,14 +272,16 @@ impl Head {
                 vocab: self.vocabulary,
             })?;
         } else {
-            let mut all_best = Tensor::temporary(&[count, 2 * self.ranks], DType::I32);
-            collective::all_gather(Axis::Tensor, &local_best, &mut all_best)?;
-            call::<DsparkReduceArgmax>(DsparkReduceArgmaxArgs {
-                all_best: &all_best,
+            call::<AllReduceArgmax>(AllReduceArgmaxArgs {
+                axis: Axis::Tensor.code() as usize,
+                local_logits: &local_logits,
                 out_tok: &mut tokens,
+                valid_cols,
+                rank_base,
                 ranks: self.ranks,
                 vocab: self.vocabulary,
             })?;
+            drop(local_logits);
         }
         Ok(tokens)
     }
@@ -243,13 +332,16 @@ pub struct DeepseekV41 {
     layout: Layout,
     rope: Rope,
     dspark: Option<Dspark>,
+    /// Whether the checkpoint carries the DSpark drafter (`Config::has_dspark`): its draft
+    /// cache is declared whether or not the drafter is loaded, so a kernel generation that
+    /// starts speculating verifies over the layout the epoch laid out.
+    carries_drafter: bool,
 }
 
 impl Model for DeepseekV41 {
     type Contexts = DeepseekV41State;
 
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
-        layers::quantization::Quantization::check_own(checkpoint, "DeepSeek-V4.1")?;
         let config: Config = checkpoint.config()?;
         let weights = checkpoint.weights(DType::Bf16);
         if config.compress_ratios.len() < config.num_hidden_layers {
@@ -290,7 +382,12 @@ impl Model for DeepseekV41 {
         let split = mesh.tensor;
         let ranks = split.parts as usize;
         let head_proj = match ranks {
-            1 => BlockScaled::new(weights.at("head"), hidden, config.vocab_size, Parallel::None)?,
+            1 => BlockScaled::new(
+                weights.at("head"),
+                hidden,
+                config.vocab_size,
+                Parallel::None,
+            )?,
             _ if config.vocab_size.is_multiple_of(ranks) => BlockScaled::new(
                 weights.at("head"),
                 hidden,
@@ -331,25 +428,33 @@ impl Model for DeepseekV41 {
             layout,
             rope,
             dspark,
+            carries_drafter: config.has_dspark(),
         })
     }
 
     fn contexts(&self) -> DeepseekV41State {
-        // Each plane keeps a position's mark, `MARK` channels of one key and value head, and its
-        // row of `plane_width` channels, which the attention reads through `INDEX_KEYS`.
-        let planes = |layers: usize| {
-            Context::append(
-                layers,
-                &[
-                    (KEYS, DType::Bf16, &[1, MARK]),
-                    (VALUES, DType::Bf16, &[1, MARK]),
-                    (INDEX_KEYS, DType::Bf16, &[self.layout.plane_width]),
-                ],
-            )
+        // A context keeps a position's mark, `MARK` channels of one key and value head, and its
+        // row of `plane_width` channels in each of `planes` planes. The planes are the fields of
+        // the context's one layer: a page holds every plane of a block, and the programs read
+        // them all through one table.
+        let width = [self.layout.plane_width];
+        let planes = |planes: usize| {
+            let mut fields = vec![
+                (KEYS, DType::Bf16, &[1, MARK][..]),
+                (VALUES, DType::Bf16, &[1, MARK][..]),
+            ];
+            fields.extend(
+                PLANE_FIELDS[..planes]
+                    .iter()
+                    .map(|name| (*name, DType::Bf16, &width[..])),
+            );
+            Context::append(1, &fields).encoded()
         };
+        // DSpark's entries are a function of the target's hidden state at their own positions
+        // (no `after`), written only by a forward that drafts: the draft cache.
         DeepseekV41State {
             rows: planes(self.layout.planes),
-            drafter: self.dspark.as_ref().map(|_| planes(1)),
+            drafter: self.carries_drafter.then(|| planes(1).draft()),
         }
     }
 
@@ -370,7 +475,7 @@ impl Model for DeepseekV41 {
         let (positions, offsets) = (batch.positions, batch.offsets);
         let embedded = self.embed.forward(ids)?;
         let (tables, slots, planes) = self.place(&embedded, &mut batch.contexts.rows)?;
-        let mut h = self.streams.expand(&embedded)?;
+        let mut h = Some(self.streams.expand(&embedded)?);
         drop(embedded);
 
         let mut step = Step {
@@ -385,6 +490,7 @@ impl Model for DeepseekV41 {
             hashes: None,
             selection: None,
             candidates: None,
+            dedup: None,
         };
         if let Some(hashing) = &self.hashing {
             step.hashes = Some(hashing.hash(ids, positions, offsets)?);
@@ -394,30 +500,56 @@ impl Model for DeepseekV41 {
         let mut captured: [Option<Tensor>; TARGET_LAYERS] = Default::default();
         let mut pre = None;
         let mut pre_input = None;
+        let mut final_normalized = None;
+        let last_layer = self.blocks.len().saturating_sub(1);
         for (layer_id, block) in self.blocks.iter().enumerate() {
-            let next_attn_norm = self
-                .blocks
-                .get(layer_id + 1)
-                .filter(|next_block| next_block.engram.is_none())
-                .map(|next_block| &next_block.attn_norm);
-            let (next, spread, next_input) =
-                block.forward(&h, pre, pre_input, next_attn_norm, &self.streams, &mut step)?;
+            let tail = if layer_id == last_layer {
+                BlockTail::FinalNorm(&self.norm)
+            } else if let Some(next_block) = self.blocks.get(layer_id + 1)
+                && next_block.engram.is_none()
+            {
+                BlockTail::NextNormQuant {
+                    norm: &next_block.attn_norm,
+                    needs_bf16_x: next_block.attn.needs_bf16_x(),
+                }
+            } else {
+                BlockTail::PostOnly
+            };
+            let cur_h = h
+                .take()
+                .ok_or_else(|| Error::new("missing block input streams"))?;
+            let out = block.forward(&cur_h, pre, pre_input, tail, &self.streams, &mut step)?;
             if let Some(dspark) = &self.dspark
                 && let Some(slot) = dspark.target_layers.slot(layer_id)
             {
-                captured[slot] = Some(h);
+                captured[slot] = Some(cur_h);
             }
-            h = next;
-            pre = Some(spread);
-            pre_input = next_input;
+            match out {
+                BlockOut::Streams(streams) => {
+                    let (next, spread, next_input) = *streams;
+                    h = Some(next);
+                    pre = Some(spread);
+                    pre_input = next_input;
+                }
+                BlockOut::Normalized(normed) => {
+                    pre = None;
+                    pre_input = None;
+                    final_normalized = Some(normed);
+                }
+            }
         }
         drop(pre_input);
         drop(step);
 
-        let x = self.streams.read(&h, pre.as_ref())?;
-        drop((h, pre));
-        let normalized = self.norm.forward(&x)?;
-        drop(x);
+        let normalized = match final_normalized {
+            Some(normed) => normed,
+            None => {
+                let cur_h = h.ok_or_else(|| Error::new("missing final streams"))?;
+                let x = self.streams.read(&cur_h, pre.as_ref())?;
+                drop((cur_h, pre));
+                self.norm.forward(&x)?
+            }
+        };
         let chosen = if sampling.shape().len() == 2 && sampling.width() == 0 {
             self.head.greedy_argmax(&normalized, logits_rows)?
         } else {
@@ -433,11 +565,10 @@ impl Model for DeepseekV41 {
         let is_verify = batch.function() == "verify";
         let parents = batch.parents;
         let draws = batch.draws;
-        let drafter_ctx = batch
-            .contexts
-            .drafter
-            .as_mut()
-            .ok_or_else(|| Error::new("DSpark drafter enabled without lent `drafter` context"))?;
+        let drafter_ctx =
+            batch.contexts.drafter.as_mut().ok_or_else(|| {
+                Error::new("DSpark drafter enabled without lent `drafter` context")
+            })?;
         let main_x = dspark.combine_hidden(&captured)?;
         drop(captured);
 
@@ -500,7 +631,8 @@ impl Model for DeepseekV41 {
 }
 
 impl DeepseekV41 {
-    /// Binds all 16 planes of the target context (`rows`), returning `(tables, slots, planes)`.
+    /// Binds all 16 planes of the target context (`rows`), the fields of its one layer, returning
+    /// `(tables, slots, planes)`: the layer's table and slots serve every plane.
     fn place(
         &self,
         embedded: &Tensor,
@@ -512,23 +644,24 @@ impl DeepseekV41 {
             .contiguous()?
             .reshape(&[tokens, 1, MARK])?;
 
+        // The context's one layer: its mark raises the written flag of every page the step's
+        // tokens write, and each plane is a field of those pages.
+        let (past, present) = rows.split();
+        call::<KvWrite>(KvWriteArgs {
+            key: &key,
+            value: &key,
+            past,
+            present,
+            layer: 0,
+        })?;
+
+        let (_, present) = rows.split();
         let mut planes = Vec::with_capacity(PLANES);
         let mut tables = Tensor::unbound();
         let mut slots = Tensor::unbound();
-
-        for layer in 0..PLANES {
-            let (past, present) = rows.split();
-            call::<KvWrite>(KvWriteArgs {
-                key: &key,
-                value: &key,
-                past,
-                present,
-                layer,
-            })?;
-
-            let (_, present) = rows.split();
-            let lent = evoserve::context::pages(present, layer, INDEX_KEYS)?;
-            if layer == 0 {
+        for (plane, name) in PLANE_FIELDS.iter().enumerate() {
+            let lent = evoserve::context::pages(present, 0, name)?;
+            if plane == 0 {
                 tables = lent.tables;
                 slots = lent.slots;
             }

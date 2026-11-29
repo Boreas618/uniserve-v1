@@ -3,10 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use evoserve::mesh::Split;
 use nn::WeightLoader;
 use nn::weights::{Layout, PartBlock, WeightSource};
 use tensor::{DType, Shape, Tensor};
-use evoserve::mesh::Split;
 
 /// Where a model reads its checkpoint's files from: the checkpoint's own directory, each
 /// pipeline component's directory wherever its source put it (an export reads the components it
@@ -32,6 +32,27 @@ impl Files {
             load_format: "safetensors".to_owned(),
             ..Self::default()
         }
+    }
+
+    /// The files of the directory `root` and, for each component directory it does not hold,
+    /// that of `base`, the snapshot of the base release `root` continues: what a processor reads
+    /// of an export that omits its tokenizer and processor.
+    pub(crate) fn over(root: PathBuf, base: Option<PathBuf>) -> Self {
+        let mut files = Self::at(root);
+        let Some(base) = base else {
+            return files;
+        };
+        let held = std::fs::read_dir(&base).into_iter().flatten().flatten();
+        for entry in held {
+            let path = entry.path();
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if path.is_dir() && !files.root.join(&name).is_dir() {
+                files.components.insert(name, path);
+            }
+        }
+        files
     }
 
     /// Sets the deployment weight load format (`"safetensors"` or `"dummy"`).

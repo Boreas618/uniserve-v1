@@ -8,9 +8,11 @@
 //!
 //! Every period it reads the median of the running requests over the last `window`
 //! (`evoserve_scheduler_running_requests`) and the output token rate over the last period
-//! (`generation_tokens_total`, which the base's request probes write). The layout that serves is the one whose sizes the options
-//! state; once it has served for a whole `window`, the rate is averaged into its record for the
-//! range the running requests fall in. When another layout's record in that range averages at
+//! (`generation_tokens_total`, vLLM's counter, which every scheduler advances by the tokens its
+//! steps commit, so the rate is the tokens generated within the period, running requests'
+//! included). The layout that serves is the one whose sizes the options state; once it has
+//! served for a whole `window`, the rate is averaged into its record for the range the running
+//! requests fall in. When another layout's record in that range averages at
 //! least `samples` values and exceeds the serving layout's by more than `margin`, the controller
 //! returns that layout's sizes. Options of no listed layout are the operator's, and the controller
 //! leaves them as they are.
@@ -31,7 +33,7 @@ use evoserve::time::{Duration, secs};
 /// The series of the deployment's running requests.
 pub const RUNNING: &str = "evoserve_scheduler_running_requests";
 
-/// The counter of the deployment's generated tokens.
+/// The counter of the deployment's generated tokens, advanced as the schedulers commit them.
 pub const TOKENS: &str = "generation_tokens_total";
 
 /// The layouts the controller chooses among and how it compares them: the package's

@@ -11,12 +11,13 @@ use evoserve::tensor::{DType, Tensor};
 
 use super::layers::{Linear, Partial, RmsNorm, RowLinear};
 use crate::ops::{
-    ActAndMul, ActAndMulArgs, DenseAttentionVarlen, DenseAttentionVarlenArgs, ModulatedRmsNorm,
-    ModulatedRmsNormArgs, ModulatedRmsNormResidual, ModulatedRmsNormResidualArgs, SparseAttention,
-    SparseAttentionArgs, TensorExt, VsaAddGatedTiles, VsaAddGatedTilesArgs, VsaComposeGatedRows,
-    VsaComposeGatedRowsArgs, VsaCompressPooled, VsaCompressPooledArgs, VsaPrepareTiles,
-    VsaPrepareTilesArgs, VsaScores, VsaScoresArgs, VsaSelectTiles, VsaSelectTilesArgs,
-    VsaZeroPadding, VsaZeroPaddingArgs, activation, made,
+    ActAndMul, ActAndMulArgs, DenseAttentionVarlen, DenseAttentionVarlenArgs, GatedResidual,
+    GatedResidualArgs, ModulatedRmsNorm, ModulatedRmsNormArgs, ModulatedRmsNormResidual,
+    ModulatedRmsNormResidualArgs, SparseAttention, SparseAttentionArgs, TensorExt,
+    VsaAddGatedTiles, VsaAddGatedTilesArgs, VsaComposeGatedRows, VsaComposeGatedRowsArgs,
+    VsaCompressPooled, VsaCompressPooledArgs, VsaPrepareTiles, VsaPrepareTilesArgs, VsaScores,
+    VsaScoresArgs, VsaSelectTiles, VsaSelectTilesArgs, VsaZeroPadding, VsaZeroPaddingArgs,
+    activation, made,
 };
 use crate::quantization::Quantization;
 
@@ -321,9 +322,16 @@ impl AdaLnBlock {
 
         let projected = self.ff.forward(&normalized)?.reduce()?;
         drop(normalized);
-        let gate = stage(5)?.contiguous()?.take(rows, 0)?;
-        let gated = gate.broadcast_mul(&projected)?;
-        residual.broadcast_add(&gated)
+        // `residual + gate[rows] · projected`, the gate's rows read from the table in place.
+        made(|out| {
+            call::<GatedResidual>(GatedResidualArgs {
+                residual: &residual,
+                update: &projected,
+                gate: &stage(5)?,
+                rows,
+                out,
+            })
+        })
     }
 }
 

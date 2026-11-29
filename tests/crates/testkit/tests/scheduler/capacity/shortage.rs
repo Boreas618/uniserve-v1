@@ -1,0 +1,678 @@
+//! Shortage (SD §8.1): what a request whose pages find no room does, and what it takes from the
+//! cache (SD §3.6; BP: `Grow` answered `Shortage`).
+//!
+//! The buffer pool answers a `Grow` whose pages the queue pair's allocator finds no room for,
+//! even after migrating, with `Shortage`: nothing of it is held, its step is dropped and the
+//! request stays ready with the positions the model stated. The scheduler then lends the
+//! schedule's `preempt` the shared blocks it published, and evicts by key each one it names that
+//! no request of the group holds, so that the request's next `Grow` finds their room; no request
+//! ends for it. The reports count the blocks evicted (SD §7.5). When the blocks do not cover the
+//! shortage, the running requests the schedule names give way: each is preempted, giving back
+//! every page it holds, and resumed once its group has room for its record, which it computes
+//! again before it samples on.
+
+use engine::batch::cache::ContextPolicy;
+use proto::request::FinishReason;
+use storage::Key;
+use storage::runtime::{Completion, Request};
+
+use crate::harness::{A, BLOCK, Deployment, Harness, token};
+
+/// The keys of every `Evict` the buffer pool took, in order.
+fn evicted(harness: &Harness) -> Vec<Key> {
+    let taken = harness.taken().into_iter();
+    let evicts = taken.filter_map(|request| match request {
+        Request::Evict { keys } => Some(keys),
+        _ => None,
+    });
+    evicts.flatten().collect()
+}
+
+/// A request that grows past the free pages of its arena is answered `Shortage`, and the blocks
+/// an ended request published, which no request holds, give way: the scheduler evicts them by
+/// key, and the short request grows into their room and runs to its end; the request that
+/// published them ended as it would have, and the reports count the blocks evicted.
+#[test]
+fn a_shortage_evicts_published_blocks_no_request_holds_and_the_request_runs_on() {
+    // Ten blocks of four positions: the first request leaves three published, and the second
+    // needs nine.
+    let mut harness = Deployment::tokens().kv_units(10).build();
+    let cached = harness.submit(token(1, 13, 3));
+    harness.run_until(10, |harness| harness.owner(cached, A).is_some());
+    let owner = harness.owner(cached, A).unwrap();
+    harness.settle(100);
+    let keys = harness.committed(owner);
+    assert_eq!(keys.len(), 3);
+    assert!(evicted(&harness).is_empty());
+
+    let growing = harness.submit(token(2, 5, 30));
+    harness.settle(300);
+    let short = harness.responses().into_iter().any(|response| {
+        matches!(
+            response,
+            (Request::Grow { .. }, Completion::Shortage { .. })
+        )
+    });
+    assert!(short, "its pages found no room");
+    let victims = evicted(&harness);
+    assert!(!victims.is_empty());
+    assert!(victims.iter().all(|key| keys.contains(key)), "{victims:?}");
+    assert!(harness.finished_with(growing, FinishReason::MaxTokens));
+    assert_eq!(harness.tokens(growing).len(), 30);
+    assert!(harness.finished_with(cached, FinishReason::MaxTokens));
+
+    harness.next_report();
+    let counted: u64 = harness
+        .reports()
+        .into_iter()
+        .map(|report| report.evicted_blocks)
+        .sum();
+    assert_eq!(counted, victims.len() as u64);
+}
+
+/// A deployment that caches no prefixes leaves nothing of an ended request in the arena: the
+/// request that the case above finds short (nine blocks of ten, three of them cached) takes its
+/// pages at once, and the pool answers no `Grow` with `Shortage` and evicts nothing.
+#[test]
+fn without_prefix_caching_an_ended_request_leaves_no_block_a_later_request_finds_short() {
+    let mut harness = Deployment::tokens().kv_units(10).build();
+    harness.tune(|tuning| tuning.prefix_caching = false);
+    harness.step();
+    let ended = harness.submit(token(1, 13, 3));
+    harness.settle(100);
+    assert!(harness.finished_with(ended, FinishReason::MaxTokens));
+
+    let growing = harness.submit(token(2, 5, 30));
+    harness.settle(300);
+    let short = harness.responses().into_iter().any(|response| {
+        matches!(
+            response,
+            (Request::Grow { .. }, Completion::Shortage { .. })
+        )
+    });
+    assert!(!short, "{}", harness.summary());
+    assert!(evicted(&harness).is_empty());
+    assert!(harness.finished_with(growing, FinishReason::MaxTokens));
+    assert_eq!(harness.tokens(growing).len(), 30);
+}
+
+/// Two requests that each fit the arena alone but not together: when one is short, the other
+/// is preempted and gives every page it holds back; the short one runs to its end, and the
+/// preempted one is resumed from the blocks it published, computes the rest of its record again
+/// and runs to its end, each sent every token of its budget once. The reports count the
+/// preemption.
+#[test]
+fn a_shortage_preempts_a_running_request_which_resumes_once_there_is_room() {
+    // Eight blocks of four positions; each request reaches 5 + 20 positions, seven blocks.
+    let mut harness = Deployment::tokens().kv_units(8).build();
+    let first = token(1, 5, 20);
+    let mut second = token(2, 5, 20);
+    second.prompt_token_ids = (101..=105).collect();
+    let ids = [harness.submit(first), harness.submit(second)];
+    harness.settle(600);
+
+    for id in ids {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(id).len(), 20);
+    }
+
+    // A request that computes its record again after it decoded was preempted: it resumed
+    // from the blocks it had published, and stages the rest of its record as a prompt.
+    let restarted: Vec<_> = ids
+        .into_iter()
+        .filter(|id| {
+            let functions: Vec<String> = harness
+                .batches_of(*id)
+                .iter()
+                .map(|batch| batch.function.to_string())
+                .collect();
+            let first_decode = functions.iter().position(|function| function == "decode");
+            first_decode.is_some_and(|first| functions[first..].iter().any(|f| f == "prefill"))
+        })
+        .collect();
+    assert_eq!(restarted.len(), 1, "one request gave way");
+    let short = harness.responses().into_iter().any(|response| {
+        matches!(
+            response,
+            (Request::Grow { .. }, Completion::Shortage { .. })
+        )
+    });
+    assert!(short, "its pages found no room");
+
+    harness.next_report();
+    let preempted: u64 = harness
+        .reports()
+        .into_iter()
+        .map(|report| report.preempted_requests)
+        .sum();
+    assert_eq!(preempted, 1);
+}
+
+/// The preemptions the scheduler's reports counted, once it sent its next report.
+fn resumed(harness: &mut Harness) -> usize {
+    harness.next_report();
+    harness
+        .reports()
+        .into_iter()
+        .map(|report| report.preempted_requests)
+        .sum::<u64>() as usize
+}
+
+/// Requests preempted together resume into the room the group's running requests do not still
+/// need, one after another when two of them do not fit together: five requests of 40 to 54
+/// prompt positions and 30 output tokens (18 to 21 blocks of four positions each) on 24 blocks,
+/// where at most one runs at a time once the cache is full. Resumed together, each would fall
+/// short and give way to the other for ever; resumed one at a time, each runs to its end.
+#[test]
+fn requests_preempted_together_resume_one_at_a_time_and_each_runs_to_its_end() {
+    let mut harness = Deployment::tokens().kv_units(24).build();
+    let ids: Vec<_> = (1..=5u64)
+        .map(|i| {
+            let prompt = 40 + (i as u32 % 3) * 7;
+            harness.submit(token(i, prompt, 30))
+        })
+        .collect();
+    harness.run_until(3000, |harness| {
+        ids.iter().all(|id| harness.terminal(*id).is_some())
+    });
+
+    for id in &ids {
+        assert!(
+            harness.finished_with(*id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(*id).len(), 30);
+    }
+    // Each preemption is of a request that then ran on: far fewer than one a step.
+    let preempted = resumed(&mut harness);
+    assert!(preempted < 20, "{preempted} preemptions");
+}
+
+/// With nothing else running on its group, the preempted request at the head of the queue
+/// resumes as soon as its record alone fits: the room the running requests still need, which
+/// holds back a request behind another, never holds back a lone one.
+#[test]
+fn a_lone_preempted_request_resumes_once_its_record_fits() {
+    // Twelve blocks of four positions: the first reaches 40 positions (ten blocks), the second
+    // 28 (seven); together they do not fit, and the second gives way.
+    let mut harness = Deployment::tokens().kv_units(12).build();
+    let first = harness.submit(token(1, 20, 20));
+    let mut second = token(2, 8, 20);
+    second.prompt_token_ids = (101..=108).collect();
+    let second = harness.submit(second);
+    harness.run_until(2000, |harness| {
+        harness.terminal(first).is_some() && harness.terminal(second).is_some()
+    });
+
+    for id in [first, second] {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+    }
+    assert!(resumed(&mut harness) >= 1, "a request gave way and resumed");
+}
+
+/// A request alone whose decode outgrows the whole cache ends where the cache is full, with the
+/// finish reason `cache_capacity`, its tokens sent: its next step needs a block the whole cache
+/// lacks, and no other request or cached block can give way (`FinishReason::CacheCapacity`).
+#[test]
+fn a_request_that_outgrows_the_whole_cache_alone_ends_at_its_capacity() {
+    let mut harness = Deployment::tokens().kv_units(4).build();
+    let id = harness.submit(token(1, 6, 40));
+    harness.settle(200);
+
+    assert!(
+        harness.finished_with(id, FinishReason::CacheCapacity),
+        "{:?}",
+        harness.events(id)
+    );
+    let tokens = harness.tokens(id).len();
+    assert!((1..40).contains(&tokens), "{tokens}");
+}
+
+/// An arena held below the units its region numbers, as one a warm give-back left that stays so,
+/// has no growth outstanding: a request alone whose decode outgrows what it holds ends at its
+/// capacity, as in a cache of that size, rather than wait for units nothing will create.
+#[test]
+fn a_request_outgrowing_an_arena_below_its_numbering_with_no_growth_ends_at_its_capacity() {
+    let mut harness = Deployment::tokens().build();
+    assert_eq!(harness.resize("kv-0", 4), 4);
+    let id = harness.submit(token(1, 6, 40));
+    harness.run_until(200, |harness| harness.terminal(id).is_some());
+
+    assert!(
+        harness.finished_with(id, FinishReason::CacheCapacity),
+        "{:?}",
+        harness.events(id)
+    );
+    let tokens = harness.tokens(id).len();
+    assert!((1..40).contains(&tokens), "{tokens}");
+}
+
+/// A prompt that waits for its arena's growth beside a decoding request takes nothing from it:
+/// the growth brings the room, so the decoding request is never preempted, and both run to
+/// their ends once the arena grew.
+#[test]
+fn a_prompt_waiting_for_growth_preempts_no_running_request() {
+    let mut harness = Deployment::tokens().build();
+    let kv = harness.region("kv-0");
+    assert_eq!(harness.resize("kv-0", 8), 8);
+    let decoding = harness.submit(token(1, 12, 20));
+    harness.run_until(30, |harness| !harness.tokens(decoding).is_empty());
+
+    // Ten blocks of prompt beside the decoding request's: more than the eight units hold. The
+    // arena grows while the decoding request still runs.
+    harness.apply(engine::scheduler::Message::Growing(kv, Some(256)));
+    let waiting = harness.submit(token(2, 40, 2));
+    harness.run(5);
+    assert!(
+        harness.terminal(waiting).is_none(),
+        "{:?}",
+        harness.events(waiting)
+    );
+    assert!(
+        harness.terminal(decoding).is_none(),
+        "{:?}",
+        harness.events(decoding)
+    );
+
+    assert_eq!(harness.resize("kv-0", 256), 256);
+    harness.apply(engine::scheduler::Message::Growing(kv, None));
+    harness.run_until(200, |harness| {
+        harness.terminal(waiting).is_some() && harness.terminal(decoding).is_some()
+    });
+    for id in [decoding, waiting] {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{:?}",
+            harness.events(id)
+        );
+    }
+    harness.next_report();
+    let preempted: u64 = harness
+        .reports()
+        .into_iter()
+        .map(|report| report.preempted_requests)
+        .sum();
+    assert_eq!(preempted, 0);
+}
+
+/// A prompt alone on its group whose pages find no room, with no cached block and no request to
+/// give way and no growth outstanding, is refused for size rather than ask again for room
+/// nothing will free: here a lend holds the rest of the arena for a handoff's import, outside
+/// any request of the scheduler.
+#[test]
+fn a_lone_prompt_nothing_gives_way_to_is_refused_for_size() {
+    let mut harness = Deployment::tokens().kv_units(8).build();
+    // A transferring request lends its prompt's four blocks, which the pool keeps for the lend.
+    let mut lending = token(1, 16, 2);
+    lending.transfer = true;
+    let lending = harness.submit(lending);
+    harness.run_until(50, |harness| harness.terminal(lending).is_some());
+    let (reply, replied) = crossbeam_channel::bounded(1);
+    harness.apply(engine::scheduler::Message::Flush(reply));
+    replied.try_recv().unwrap();
+    harness.run(5);
+
+    // Six blocks of prompt: within the arena's eight units, more than the four the lend leaves.
+    let alone = harness.submit(token(2, 24, 2));
+    harness.run_until(100, |harness| harness.terminal(alone).is_some());
+    assert!(
+        harness.finished_with(alone, FinishReason::Error),
+        "{:?}",
+        harness.events(alone)
+    );
+}
+
+/// Requests whose prompts continue one prompt, served one after another in a cache their cached
+/// blocks fill: each later one maps the shared prefix, and the blocks the earlier ones left that
+/// no request holds give way to its decode, so every one runs to its end.
+#[test]
+fn requests_of_one_prefix_served_in_turn_reclaim_what_the_earlier_ones_left() {
+    let mut harness = Deployment::tokens().kv_units(12).build();
+    let shared = crate::harness::prompt(1, 16);
+    for (id, extra) in [(1u64, 0u32), (2, 4), (3, 4)] {
+        let mut request = token(id, 16 + extra, 16);
+        request.prompt_token_ids = shared
+            .iter()
+            .copied()
+            .chain(crate::harness::prompt(id + 10, extra))
+            .collect();
+        let id = harness.submit(request);
+        harness.run_until(300, |harness| harness.terminal(id).is_some());
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{:?}",
+            harness.events(id)
+        );
+    }
+}
+
+/// Two requests that each fit the arena alone but not together, of which the later arrival,
+/// whose longer prompt reaches its blocks first, is the one short: the schedule names the latest
+/// arrival to give way, which is the short request itself, and the earlier one runs on. The
+/// later one is preempted, resumed once there is room and computes the rest of its record again;
+/// each is sent every token of its budget once.
+#[test]
+fn the_short_request_gives_way_itself_when_the_schedule_names_it() {
+    // Eight blocks of four positions; the requests reach 5 + 20 and 7 + 20 positions.
+    let mut harness = Deployment::tokens().kv_units(8).build();
+    let first = token(1, 5, 20);
+    let mut second = token(2, 7, 20);
+    second.prompt_token_ids = (101..=107).collect();
+    let ids = [harness.submit(first), harness.submit(second)];
+    harness.settle(800);
+
+    for id in ids {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(id).len(), 20);
+    }
+    // A request that computes its record again after it decoded was preempted.
+    let restarted: Vec<_> = ids
+        .into_iter()
+        .filter(|id| {
+            let functions: Vec<String> = harness
+                .batches_of(*id)
+                .iter()
+                .map(|batch| batch.function.to_string())
+                .collect();
+            let first_decode = functions.iter().position(|function| function == "decode");
+            first_decode.is_some_and(|first| functions[first..].iter().any(|f| f == "prefill"))
+        })
+        .collect();
+    assert_eq!(restarted, [ids[1]], "the latest arrival gave way");
+}
+
+/// A group's slot row is given back once the pool takes its owner's `Detach`, which waits for
+/// the stamps of the owner's last batches: a request that arrives as an earlier one of the same
+/// row ends is attached only once the pool has taken that `Detach`, so every attach is answered
+/// with a slot row and the later request runs to its end (BP §9).
+#[test]
+fn a_request_arriving_as_another_leaves_is_attached_once_its_row_is_free() {
+    let mut harness = Deployment::tokens().slots(1).build();
+    // The workers return the first request's stamped `Detach` only later.
+    let first = harness.submit(token(1, 5, 3));
+    harness.fake.hold_detaches();
+    harness.run_until(200, |harness| harness.terminal(first).is_some());
+    let second = harness.submit(token(2, 5, 3));
+    harness.run(20);
+    harness.fake.return_detaches();
+    harness.settle(400);
+
+    assert_eq!(harness.failure(), None);
+    assert!(
+        harness.finished_with(first, FinishReason::MaxTokens),
+        "{:?}",
+        harness.events(first)
+    );
+    assert!(
+        harness.finished_with(second, FinishReason::MaxTokens),
+        "{:?}",
+        harness.events(second)
+    );
+    let unattached: Vec<_> = harness
+        .responses()
+        .into_iter()
+        .filter(|(request, completion)| {
+            matches!(request, Request::Attach { .. })
+                && !matches!(completion, Completion::Attached { .. })
+        })
+        .collect();
+    assert!(unattached.is_empty(), "{unattached:?}");
+}
+
+/// The `Release`s the buffer pool refused, each with the cause it stated.
+fn refused_releases(harness: &Harness) -> Vec<String> {
+    let responses = harness.responses().into_iter();
+    responses
+        .filter_map(|(request, completion)| match (&request, completion) {
+            (Request::Release { .. }, Completion::Refused { cause }) => {
+                Some(format!("{request:?}: {cause:?}"))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Requests on a small arena whose `Grow`s fall short again and again, the pages each short one
+/// gives back reused by the others: the scheduler releases, for a short `Grow`, only the blocks
+/// the pool still holds for the request, never one the pool gave up when it answered short, so
+/// the pool refuses no `Release`. Every request runs to its end, and once all have ended the pool
+/// holds no private block for any of them: nothing a short `Grow` reserved leaks.
+fn short_grows_release_only_what_the_pool_holds(deployment: Deployment) {
+    let mut harness = deployment.kv_units(16).slots(8).build();
+    let ids: Vec<_> = (1..=5u64)
+        .map(|i| harness.submit(token(i, 10 + (i as u32 % 3) * 7, 30)))
+        .collect();
+    harness.run_until(3000, |harness| {
+        ids.iter().all(|id| harness.terminal(*id).is_some())
+    });
+
+    let shorts = harness
+        .responses()
+        .into_iter()
+        .filter(|response| {
+            matches!(
+                response,
+                (Request::Grow { .. }, Completion::Shortage { .. })
+            )
+        })
+        .count();
+    assert!(shorts >= 2, "{shorts} short grows");
+    assert_eq!(refused_releases(&harness), Vec::<String>::new());
+    assert_eq!(harness.failure(), None);
+    for id in &ids {
+        assert!(
+            harness.finished_with(*id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(*id).len(), 30);
+    }
+    harness.settle(50);
+    assert_eq!(harness.held(), 0, "private blocks left in the pool");
+}
+
+#[test]
+fn short_grows_on_a_small_arena_release_only_what_the_pool_holds() {
+    short_grows_release_only_what_the_pool_holds(Deployment::tokens());
+}
+
+/// With speculation each step reserves its drafter's positions past its bound too: a short
+/// `Grow` of a request whose earlier steps landed still releases the drafter's blocks those
+/// placed steps reserved, and only those.
+#[test]
+fn short_speculative_grows_on_a_small_arena_release_only_what_the_pool_holds() {
+    short_grows_release_only_what_the_pool_holds(Deployment::tokens().speculative(2));
+}
+
+/// The requests in the order their last event (`Finished`) was sent.
+fn finish_order(harness: &Harness) -> Vec<proto::request::RequestId> {
+    harness
+        .sent()
+        .filter(|(_, event)| matches!(event, proto::request::Event::Finished { .. }))
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// Requests of priorities 0, 0, 9 and 0 that the cache holds together but not their decodes,
+/// served by the package `reclaim`, which gives way lowest priority first and admits the
+/// waiting requests, those a shortage gave up among them, highest priority first: the requests
+/// a shortage gave up are admitted again in the schedule's order, not in the order they gave
+/// way, so the priority-9 request, the first given up, continues after every priority-0
+/// request that waits with it and ends last. Each request is sent every token of its budget.
+#[test]
+fn preempted_requests_continue_in_the_schedule_s_order_lowest_priority_last() {
+    // Thirty blocks of four positions; each request reaches 24 + 48 positions, eighteen blocks.
+    let mut harness = Deployment::tokens()
+        .kv_units(30)
+        .schedule(crate::execution::schedule::reclaim())
+        .build();
+    let ids: Vec<_> = [0, 0, 9, 0]
+        .into_iter()
+        .enumerate()
+        .map(|(index, priority)| {
+            let mut request = token(index as u64 + 1, 24, 48);
+            request.priority = priority;
+            harness.submit(request)
+        })
+        .collect();
+    harness.run_until(3000, |harness| {
+        ids.iter().all(|id| harness.terminal(*id).is_some())
+    });
+
+    for id in &ids {
+        assert!(
+            harness.finished_with(*id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(*id).len(), 48);
+    }
+    let order = finish_order(&harness);
+    let preempted = resumed(&mut harness);
+    assert!(
+        preempted >= 2,
+        "{preempted} preemptions, finished {order:?}"
+    );
+    assert_eq!(
+        order.last(),
+        Some(&ids[2]),
+        "finished {order:?} after {preempted} preemptions"
+    );
+}
+
+/// The `Grow`s the buffer pool answered `Shortage`.
+fn shortages(harness: &Harness) -> usize {
+    let responses = harness.responses().into_iter();
+    responses
+        .filter(|response| {
+            matches!(
+                response,
+                (Request::Grow { .. }, Completion::Shortage { .. })
+            )
+        })
+        .count()
+}
+
+/// Fills the arena with the published blocks of `count` requests of 27 prompt positions and one
+/// output token, seven blocks each, which no request holds once they ended.
+fn fill_with_unheld_blocks(harness: &mut Harness, count: u64) {
+    let ids: Vec<_> = (1..=count)
+        .map(|id| harness.submit(token(id, 27, 1)))
+        .collect();
+    harness.run_until(500, |harness| {
+        ids.iter().all(|id| harness.terminal(*id).is_some())
+    });
+    for id in ids {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+    }
+    harness.settle(100);
+}
+
+/// A shortage's relief frees what the step lacks and the room one step of the group takes
+/// beside it (its tokens' blocks and a block per running request, SD §4.5): a request decoding
+/// through an arena that unheld cached blocks fill is short once, not at every block it
+/// crosses, and runs to its end.
+#[test]
+fn a_decode_through_a_cache_full_of_unheld_blocks_is_short_once() {
+    // 32 blocks of four positions: four ended requests leave 28 published, four are free. The
+    // decoding request reaches 44 positions (eleven blocks), seven past the free ones; one
+    // relief frees its block and a step's 64 tokens (16 blocks) beside it.
+    let mut harness = Deployment::tokens().kv_units(32).build();
+    fill_with_unheld_blocks(&mut harness, 4);
+    assert_eq!(shortages(&harness), 0);
+
+    let decoding = harness.submit(token(9, 4, 40));
+    harness.run_until(800, |harness| harness.terminal(decoding).is_some());
+
+    assert!(
+        harness.finished_with(decoding, FinishReason::MaxTokens),
+        "{}",
+        harness.summary()
+    );
+    assert_eq!(harness.tokens(decoding).len(), 40);
+    assert_eq!(shortages(&harness), 1, "{}", harness.summary());
+}
+
+/// A model with a recurrent state places, at each block a decode crosses, the appended block
+/// and the checkpoint the step writes: the relief counts the bytes of both, so a request
+/// decoding through an arena that unheld cached blocks and checkpoints fill is short once.
+#[test]
+fn a_recurrent_decode_through_a_cache_full_of_unheld_blocks_is_short_once() {
+    let recurrent = [
+        (ContextPolicy::append(), BLOCK),
+        (ContextPolicy::overwrite(), BLOCK),
+    ];
+    let mut harness = Deployment::tokens().cache(&recurrent).kv_units(48).build();
+    fill_with_unheld_blocks(&mut harness, 4);
+    assert_eq!(shortages(&harness), 0);
+
+    let decoding = harness.submit(token(9, 4, 40));
+    harness.run_until(800, |harness| harness.terminal(decoding).is_some());
+
+    assert!(
+        harness.finished_with(decoding, FinishReason::MaxTokens),
+        "{}",
+        harness.summary()
+    );
+    assert_eq!(harness.tokens(decoding).len(), 40);
+    assert_eq!(shortages(&harness), 1, "{}", harness.summary());
+}
+
+/// Two running requests short of room at once give up one of them, not both: the first shortage
+/// names the request of the greatest priority value to give way, and the second, answered for a
+/// `Grow` the pool took before that room returned, counts the room it gives back and waits for
+/// it rather than name its own request (the architecture's recompute preemption: no extra victim
+/// is named). The request that gave way resumes once the other leaves room; each request is sent
+/// every token of its budget once.
+#[test]
+fn a_mutual_shortage_gives_up_one_request_and_the_other_runs_on() {
+    // Eight blocks of four positions; each request reaches 5 + 20 positions, seven blocks, and
+    // the two are short together once they fill the eight.
+    let mut harness = Deployment::tokens().kv_units(8).build();
+    let mut low = token(1, 5, 20);
+    low.priority = 1;
+    let low = harness.submit(low);
+    let mut high = token(2, 5, 20);
+    high.prompt_token_ids = (101..=105).collect();
+    let high = harness.submit(high);
+    harness.settle(800);
+
+    for id in [low, high] {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(id).len(), 20);
+    }
+    // A request that computes its record again after it decoded was preempted.
+    let restarted = |id| {
+        let functions: Vec<String> = harness
+            .batches_of(id)
+            .iter()
+            .map(|batch| batch.function.to_string())
+            .collect();
+        let first_decode = functions.iter().position(|function| function == "decode");
+        first_decode.is_some_and(|first| functions[first..].iter().any(|f| f == "prefill"))
+    };
+    assert!(restarted(low), "the priority-1 request gave way");
+    assert!(!restarted(high), "the priority-0 request ran on");
+    assert_eq!(resumed(&mut harness), 1);
+}

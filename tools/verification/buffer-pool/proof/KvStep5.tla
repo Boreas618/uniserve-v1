@@ -661,8 +661,8 @@ LEMMA ExecFinish_CopiesOk ==
   <1>6. TasksOk' /\ TrialVisibility'
     <2>1. \A o, p : CopyFor(o, p)' = CopyFor(o, p)
       BY <1>1, <1>2 DEF CopyFor
-    <2>4. \A u : (\E c \in copies' : c.read = u \/ c.write = u)
-                   = (\E c \in copies : c.read = u \/ c.write = u)
+    <2>4. \A u : (\E c2 \in copies' : c2.read = u \/ c2.write = u)
+                   = (\E c1 \in copies : c1.read = u \/ c1.write = u)
       BY <1>1, <1>2
     <2>2. TasksOk'
       <3> SUFFICES ASSUME NEW t \in tasks PROVE TaskOk(t)'

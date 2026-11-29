@@ -7,9 +7,13 @@ One program scores ``BLOCK`` columns of one token's score row::
 
 Column ``g`` is the request's index-key group ``g``, which lies at row
 ``g % GROUPS`` of page ``page_table[rows[t], g // GROUPS]`` of the
-``[pages, GROUPS, WIDTH]`` keys. A program whose columns all lie past the
-token's visible groups stores ``-inf`` alone, so a row costs what its request
-holds rather than the whole table its page table could address.
+``[pages, GROUPS, WIDTH]`` keys, a view of the device arena whose pages lie
+``page_stride`` elements apart and whose groups of a page are contiguous. A
+program whose columns all lie past the token's visible groups stores ``-inf``
+alone, so a row costs what its request holds rather than the whole table its
+page table could address. A group whose table entry names no page
+(``u32::MAX``, the arena's ``NO_PAGE``, which the i32 table reads as -1) is not
+loaded and scores ``-inf``, as a group past the visible ones does.
 
 The scores are ranked and never rounded: the products, the rectification and
 the sum over the heads are FP32 (``input_precision="ieee"``), whatever the
@@ -32,6 +36,7 @@ def _index_scores_kernel(
     visible,
     out,
     max_pages,
+    page_stride,
     HEADS: tl.constexpr,
     HEADS_PAD: tl.constexpr,
     WIDTH: tl.constexpr,
@@ -41,8 +46,9 @@ def _index_scores_kernel(
 ):
     """Score one block of one token's columns.
 
-    ``query`` is ``[tokens, HEADS, WIDTH]`` and ``keys`` ``[pages, GROUPS,
-    WIDTH]``, both contiguous; ``page_table`` is ``[rows, max_pages]``,
+    ``query`` is ``[tokens, HEADS, WIDTH]``, contiguous, and ``keys``
+    ``[pages, GROUPS, WIDTH]``, each page's groups contiguous and the pages
+    ``page_stride`` elements apart; ``page_table`` is ``[rows, max_pages]``,
     ``rows`` and ``visible`` ``[tokens]``; ``out`` is the contiguous
     ``[tokens, max_pages * GROUPS]`` FP32 score rows.
     """
@@ -61,13 +67,15 @@ def _index_scores_kernel(
         page = tl.load(
             page_table + row * max_pages + column // GROUPS, mask=live, other=0
         ).to(tl.int64)
+        live = live & (page >= 0)
+        page = tl.maximum(page, 0)
         lanes = tl.arange(0, WIDTH_PAD)
         within = lanes < WIDTH
 
         # The keys of the block's groups, `[BLOCK, WIDTH_PAD]`.
-        key_rows = page * GROUPS + column % GROUPS
+        key_rows = page * page_stride + (column % GROUPS) * WIDTH
         key = tl.load(
-            keys + key_rows[:, None] * WIDTH + lanes[None, :],
+            keys + key_rows[:, None] + lanes[None, :],
             mask=live[:, None] & within[None, :],
             other=0.0,
         ).to(tl.float32)

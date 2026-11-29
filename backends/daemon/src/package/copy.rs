@@ -6,8 +6,9 @@
 //! the path packages it depends on, their workspaces' manifests, the lockfile, and the toolchain
 //! and cargo configuration of its directory: `compile::package::source`) under its digest
 //! ([`service::source_copy`]), and sends it to every other node before an engine there builds the
-//! module: before each engine's launch on a node and before each generation's preparation
-//! (`proto::process::CopySource`). Every process of a node builds the module of a digest from
+//! module: before each engine's launch on a node, and before each generation's preparation or
+//! program swap (`proto::process::CopySource`, which the updater asks of every host of the
+//! update's engines first). Every process of a node builds the module of a digest from
 //! that node's copy ([`service::module_source`]), so a node builds what the leader read whatever
 //! its own copy of the package holds, an update that changes the module's code reaches every
 //! node, and a rollback or a relaunch builds the source its launch names however the leader's
@@ -118,7 +119,11 @@ pub(crate) fn request(
 /// The leader holds no copy of the source, or no kernel source of a digest the request names.
 pub(crate) fn fill(copy: &mut proto::process::CopySource) -> anyhow::Result<()> {
     if !copy.digest.is_empty() {
-        copy.files = read(&copy.digest)?.into_iter().collect();
+        // The copy placed at the request's root package: the leader's tree of the digest holds
+        // every placement of the source it kept, and the node verifies the files as that one.
+        copy.files = read(&copy.digest, std::path::Path::new(&copy.directory))?
+            .into_iter()
+            .collect();
     }
     for (digest, bytes) in &mut copy.kernels {
         let kept = service::kernel_source(digest).context("naming a kernel source")?;

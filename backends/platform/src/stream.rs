@@ -1,6 +1,6 @@
 //! Streams, capture status and host functions.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::device::DevicePtr;
@@ -157,7 +157,8 @@ impl Drop for OwnedStream {
 
 impl Stream {
     /// Creates a non-blocking stream of default priority in `device`'s
-    /// primary context.
+    /// primary context, kept idle for the next when its last handle drops
+    /// ([`Self::with_priority`]; [`Self::transient`] for one that is not).
     pub fn new(device: DeviceId) -> Result<Self> {
         Self::with_priority(device, 0)
     }
@@ -203,6 +204,40 @@ impl Stream {
             device,
             context: context_handle,
             _created: OwnedStream::reused(raw, &retention, (device, priority)),
+            retention,
+        })
+    }
+
+    /// Creates a non-blocking stream of `device`'s primary context at the default priority that
+    /// is destroyed with its last handle, never kept idle for a later stream: the stream's
+    /// retention of the context ends with it. A process that holds a GPU's context only while it
+    /// has work there (the Transfer Server, `storage_server::transfer::contexts`) makes its
+    /// streams so; a stream kept idle ([`Self::with_priority`]) would keep the context, and its
+    /// device storage, for the rest of the process.
+    ///
+    /// # Errors
+    ///
+    /// When the context cannot be retained or the stream cannot be created.
+    pub fn transient(device: DeviceId) -> Result<Self> {
+        let context = PrimaryContext::retain(device)?;
+        let mut raw = std::ptr::null_mut();
+        in_context(context.raw(), |driver| {
+            // SAFETY: the driver writes a stream handle in the current context.
+            driver.check(
+                unsafe {
+                    (driver.stream_create_with_priority)(&mut raw, sys::CU_STREAM_NON_BLOCKING, 0)
+                },
+                "cuStreamCreateWithPriority",
+            )
+        })?;
+
+        let context_handle = context.raw();
+        let retention = Retention::Primary { _context: context };
+        Ok(Self {
+            raw,
+            device,
+            context: context_handle,
+            _created: OwnedStream::new(raw, &retention),
             retention,
         })
     }
@@ -346,11 +381,18 @@ impl Stream {
     /// Blocks the calling thread until all work queued on the stream completes.
     pub fn synchronize(&self) -> Result<()> {
         let driver = driver()?;
-        // SAFETY: self is a live stream.
+        // The memory trace states the wait as a point behind everything queued, observed.
+        let point = match crate::trace::wants("record") {
+            true => crate::trace::record(self.raw()),
+            false => 0,
+        };
         driver.check(
+            // SAFETY: self is a live stream.
             unsafe { (driver.stream_synchronize)(self.raw) },
             "cuStreamSynchronize",
-        )
+        )?;
+        crate::trace::observe(point);
+        Ok(())
     }
 
     /// Orders later work on this stream after the event's most recent record.
@@ -369,11 +411,16 @@ impl Stream {
         };
 
         let driver = driver()?;
-        // SAFETY: both handles are live; the event Arc is held for the call.
         driver.check(
+            // SAFETY: both handles are live; the event Arc is held for the call.
             unsafe { (driver.stream_wait_event)(self.raw, handle.raw(), flags) },
             "cuStreamWaitEvent",
-        )
+        )?;
+        // A wait captured into a graph orders the graph's nodes, not this stream.
+        if crate::trace::wants("wait") && self.capture_status()? == CaptureStatus::None {
+            crate::trace::wait(self.raw(), event.point.load(Ordering::Acquire));
+        }
+        Ok(())
     }
 
     /// Writes `value` into the 32-bit flag at `address` in stream order
@@ -538,6 +585,9 @@ pub struct Event {
     current: Mutex<Option<Arc<EventHandle>>>,
     /// Records announced and not yet made.
     queued: AtomicUsize,
+    /// The memory trace's number of the most recent record's point (0 for none, and in an
+    /// untraced process): what a wait or an observation of this event names.
+    point: AtomicU64,
 }
 
 impl Event {
@@ -546,6 +596,7 @@ impl Event {
             flags,
             current: Mutex::new(None),
             queued: AtomicUsize::new(0),
+            point: AtomicU64::new(0),
         }
     }
 
@@ -614,11 +665,18 @@ impl Event {
             }
         };
 
-        // SAFETY: both the event and the stream are live and share a context.
         driver.check(
+            // SAFETY: both the event and the stream are live and share a context.
             unsafe { (driver.event_record_with_flags)(handle.raw, stream.handle(), record_flags) },
             "cuEventRecordWithFlags",
-        )
+        )?;
+        // A record under capture is a node of the graph, not a point of the stream; the lock
+        // on `current` orders this point against any other record of the event.
+        if crate::trace::wants("record") && stream.capture_status()? == CaptureStatus::None {
+            self.point
+                .store(crate::trace::record(stream.raw()), Ordering::Release);
+        }
+        Ok(())
     }
 
     /// Whether all work captured by the most recent record has completed.
@@ -628,6 +686,8 @@ impl Event {
         if self.queued.load(Ordering::Acquire) > 0 {
             return Ok(false);
         }
+        // The point read before the query: a later record is observed by a later query.
+        let point = self.point.load(Ordering::Acquire);
         let Some(handle) = self.current() else {
             return Ok(true);
         };
@@ -638,20 +698,25 @@ impl Event {
             return Ok(false);
         }
         driver.check(status, "cuEventQuery")?;
+        crate::trace::observe(point);
         Ok(true)
     }
 
     /// Blocks the calling thread until the most recent record completes.
     pub fn synchronize(&self) -> Result<()> {
+        // The point read before the wait: a later record is observed by a later wait.
+        let point = self.point.load(Ordering::Acquire);
         let Some(handle) = self.current() else {
             return Ok(());
         };
         let driver = driver()?;
-        // SAFETY: the handle is live while the Arc is held.
         driver.check(
+            // SAFETY: the handle is live while the Arc is held.
             unsafe { (driver.event_synchronize)(handle.raw) },
             "cuEventSynchronize",
-        )
+        )?;
+        crate::trace::observe(point);
+        Ok(())
     }
 
     /// Milliseconds between this event's and `end`'s most recent records.
@@ -751,5 +816,126 @@ impl Device {
     /// Creates a new non-blocking stream on this device.
     pub fn stream(&self) -> Result<Stream> {
         Stream::new(self.id)
+    }
+}
+
+/// One position of one stream: an event created for it and recorded once, behind everything
+/// queued on the stream when it was made. It covers exactly that work: unlike an [`Event`], which
+/// a later record moves, a point never names other work than the work it was recorded behind.
+///
+/// The host learns that the device passed it only by observing it ([`Point::wait`],
+/// [`Point::poll`]), which alone make an [`Observed`].
+pub struct Point {
+    /// Shared only with [`Watch`]es, which wait for it and never record it again.
+    event: std::sync::Arc<Event>,
+}
+
+/// A handle that waits for a [`Point`] from another thread or value: it observes the point's
+/// record and can never record the event again, so it names exactly the work the point covers.
+/// Waiting through it makes no [`Observed`]: only the point's owner states an observation.
+#[derive(Clone)]
+pub struct Watch(std::sync::Arc<Event>);
+
+impl std::fmt::Debug for Watch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Watch").finish_non_exhaustive()
+    }
+}
+
+impl Watch {
+    /// Blocks until the device passed the point.
+    ///
+    /// # Errors
+    ///
+    /// A device fault, which the driver reports for the work the point covers.
+    pub fn synchronize(&self) -> Result<()> {
+        self.0.synchronize()
+    }
+
+    /// Whether the device passed the point.
+    ///
+    /// # Errors
+    ///
+    /// A device fault, as [`Watch::synchronize`].
+    pub fn query(&self) -> Result<bool> {
+        self.0.query()
+    }
+}
+
+impl std::fmt::Debug for Point {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Point").finish_non_exhaustive()
+    }
+}
+
+/// The host's observation that the device passed a [`Point`]: every use queued on its stream
+/// before the point ended. Only a point's [`Point::wait`] or [`Point::poll`] makes one.
+#[derive(Debug)]
+pub struct Observed(Point);
+
+impl Observed {
+    /// The point observed.
+    pub fn point(&self) -> &Point {
+        &self.0
+    }
+}
+
+impl Point {
+    /// A point recorded on `stream` behind the work queued on it so far.
+    ///
+    /// # Errors
+    ///
+    /// The driver's refusal to create or record the event, such as on a stream whose context
+    /// faulted.
+    pub fn record(stream: &Stream) -> Result<Self> {
+        let event = Event::new(EventFlags::default());
+        event.record(stream)?;
+        Ok(Self {
+            event: std::sync::Arc::new(event),
+        })
+    }
+
+    /// A handle that waits for this point elsewhere ([`Watch`]).
+    pub fn watch(&self) -> Watch {
+        Watch(std::sync::Arc::clone(&self.event))
+    }
+
+    /// A point recorded on `stream` behind the work queued on it so far, whose wait blocks the
+    /// waiting thread rather than spinning on it: for a thread that waits for long copies.
+    ///
+    /// # Errors
+    ///
+    /// As [`Point::record`].
+    pub fn record_blocking(stream: &Stream) -> Result<Self> {
+        let event = Event::new(EventFlags {
+            blocking: true,
+            ..EventFlags::default()
+        });
+        event.record(stream)?;
+        Ok(Self {
+            event: std::sync::Arc::new(event),
+        })
+    }
+
+    /// Blocks until the device passed the point, and returns the observation.
+    ///
+    /// # Errors
+    ///
+    /// A device fault, which the driver reports for the work the point covers.
+    pub fn wait(self) -> Result<Observed> {
+        self.event.synchronize()?;
+        Ok(Observed(self))
+    }
+
+    /// The observation when the device passed the point; the point again when it has not.
+    ///
+    /// # Errors
+    ///
+    /// A device fault, which the driver reports for the work the point covers.
+    pub fn poll(self) -> Result<std::result::Result<Observed, Self>> {
+        match self.event.query()? {
+            true => Ok(Ok(Observed(self))),
+            false => Ok(Err(self)),
+        }
     }
 }

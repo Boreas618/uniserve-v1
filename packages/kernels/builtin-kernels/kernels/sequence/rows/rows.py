@@ -45,6 +45,9 @@ def _rows_kernel(
     count,
     columns,
     block,
+    inner,
+    outer_stride,
+    row_stride,
     COLUMNS: tl.constexpr,
     REPLACE: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -56,6 +59,11 @@ def _rows_kernel(
     ``COLUMNS`` is the row width, ``REPLACE`` whether the row is copied and not added, ``SKIP``
     whether a negative index stores nothing, and ``BLOCK`` the lanes one program covers. ``count``, ``columns`` and ``block`` are the launch's words: the grid
     names the source row and the column slice.
+
+    The destination's rows are its leading axes, row-major: row ``d`` lies at element
+    ``(d // inner) · outer_stride + (d % inner) · row_stride``, its columns contiguous from there,
+    so a strided view (the blocks of a field of the device arena, each block's rows contiguous and
+    the blocks at the stride of their alignment) takes rows as a contiguous one does.
     """
     dependent_launch.prologue(PDL)
 
@@ -68,7 +76,8 @@ def _rows_kernel(
         # A negative index names no row: every lane of the row is masked out of its store.
         live = live & (destination_row >= 0)
     source = tl.load(source_ptr + row * COLUMNS + lanes, mask=live, other=0.0)
-    target = destination_ptr + destination_row * COLUMNS + lanes
+    place = (destination_row // inner) * outer_stride + (destination_row % inner) * row_stride
+    target = destination_ptr + place + lanes
 
     if REPLACE:
         value = source

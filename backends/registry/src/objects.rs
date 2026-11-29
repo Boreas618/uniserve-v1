@@ -213,11 +213,13 @@ pub trait OperatorBackend: Send + 'static {
         false
     }
 
-    /// Binds shadow outputs in place of `written` before current the candidate side.
+    /// Binds shadow outputs in place of `written`, every tensor the call may write, before the
+    /// candidate side runs; `clobbered`, those among them the call overwrites as scratch, are
+    /// no part of its result and are not compared.
     fn lend(
         &mut self,
         _handles: &mut Handles<ObjectEntry>,
-        _written: &[u32],
+        (_written, _clobbered): (&[u32], &[u32]),
     ) -> std::result::Result<(), String> {
         Err("this host does not compare updates".to_owned())
     }
@@ -366,15 +368,16 @@ pub fn tensor_extra_borrows(
     }
 }
 
-/// Computes the tensor handle borrows for `ModuleObject::launch(grid, arguments)`.
+/// Computes the tensor handle borrows for `ModuleObject::launch(grid, arguments)` and its kin.
 pub fn module_extra_borrows(
     _handle: Handle,
     method: u32,
     input: &[u8],
 ) -> std::result::Result<HandleBorrows, Fault> {
-    // `launch` (0) takes `(grid, arguments)`, `launch_along` (1) `(axis, grid, arguments)`.
+    // `launch` (0) and `start` (2) take `(grid, arguments)`, `launch_along` (1)
+    // `(axis, grid, arguments)`.
     let arguments: Vec<Argument> = match method {
-        0 => {
+        0 | 2 => {
             let (_grid, arguments): ([u64; 3], Vec<Argument>) =
                 evoserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
             arguments
@@ -390,7 +393,7 @@ pub fn module_extra_borrows(
         .iter()
         .filter_map(|arg| match arg {
             Argument::Read(h) => Some((*h, Access::Read)),
-            Argument::Write(h) => Some((*h, Access::Write)),
+            Argument::Write(h) | Argument::Clobber(h) => Some((*h, Access::Write)),
             _ => None,
         })
         .collect();
@@ -423,7 +426,7 @@ pub fn check_operator_arguments(
     for arg in arguments {
         let borrow = match arg {
             Argument::Read(h) => (*h, Access::Read),
-            Argument::Write(h) => (*h, Access::Write),
+            Argument::Write(h) | Argument::Clobber(h) => (*h, Access::Write),
             _ => continue,
         };
         if let Some(vec) = overflow.as_mut() {

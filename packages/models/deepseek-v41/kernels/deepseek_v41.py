@@ -6,10 +6,14 @@ rows of the appended context.
 
 Every tensor is contiguous unless a stride argument states its rows' pitch.
 A request's attention state is one row of ``width`` BF16 elements a position
-of the base's paged context, ``rows`` ``[pages · PAGE, width]``: position
-``p`` of the request whose page table row is ``tables[request]`` lies in row
-``tables[request, p // PAGE] · PAGE + p % PAGE``, and each layer's and each
-source's values lie at their own elements of it. Integer arguments are
+of a plane of the base's paged context, a field of its pages in the device
+arena: ``[pages, PAGE, width]`` whose pages lie ``page_stride`` elements apart
+(the stride of their alignment; a page holds every plane of its block) and
+whose rows of a page are contiguous. Position ``p`` of the request whose page
+table row is ``tables[request]`` lies in row ``h = tables[request, p // PAGE]
+· PAGE + p % PAGE`` (its handle), at element ``(h // PAGE) · page_stride + (h
+% PAGE) · width`` of the plane (its offset), and each layer's and each source's
+values lie at their own elements of it. Integer arguments are
 ``i64``; a block-scaled weight stores one E8M0 exponent byte per block (``2 **
 (e - 127)``), an FP4 weight two E2M1 codes a byte, the element of the even
 column in the low nibble.
@@ -24,11 +28,16 @@ side.
 
 import triton
 import triton.language as tl
+from evoserve_kernels import dependent_launch
 
 # The largest finite E4M3 value, the bound an activation is quantized against.
 FP8_MAX = tl.constexpr(448.0)
 # The largest E2M1 value.
 FP4_MAX = tl.constexpr(6.0)
+
+#: The page-table entry that names no page: `u32::MAX`, the device arena's
+#: `NO_PAGE`, as the tables' u32 read of it.
+NO_PAGE = tl.constexpr(0xFFFFFFFF)
 
 
 @triton.jit
@@ -450,6 +459,7 @@ def route(
     PADDED: tl.constexpr,  # noqa: N803
     TOP: tl.constexpr,  # noqa: N803
     LANES: tl.constexpr,  # noqa: N803
+    PDL: tl.constexpr,  # noqa: N803
 ):
     """One token's routes: its experts and their weights.
 
@@ -460,6 +470,8 @@ def route(
     its weights' FP32 bits. ``PADDED`` is ``EXPERTS`` rounded up to a power
     of two.
     """
+    # The router logits come from the grid before this one.
+    dependent_launch.prologue(PDL)
     token = tl.program_id(0).to(tl.int64)
     experts = tl.arange(0, PADDED)
     real = experts < EXPERTS
@@ -1301,12 +1313,63 @@ def _held(at, pitch, PAGE: tl.constexpr):  # noqa: N803
 
 
 @triton.jit
-def _rows(tables_ptr, request, at, valid, pitch, PAGE: tl.constexpr):  # noqa: N803
-    """The cache rows of a request's positions.
+def _offset(row, page_stride, width, PAGE: tl.constexpr):  # noqa: N803
+    """The element of a plane at which row handle ``row`` begins.
+
+    A handle is a page's index times ``PAGE`` plus a position in the page;
+    the plane's pages lie ``page_stride`` elements apart and a page's rows
+    ``width`` apart.
+    """
+    row = row.to(tl.int64)
+    return (row // PAGE) * page_stride + (row % PAGE) * width
+
+
+@triton.jit
+def _named(
+    tables_ptr,
+    request,
+    at,
+    valid,
+    pitch,
+    PAGE: tl.constexpr,  # noqa: N803
+):
+    """Which ``valid`` positions lie on a page their request's row names.
+
+    An entry that names no page (``NO_PAGE``) holds no key: the arena has no
+    element there, and the entry times the page stride would address past the
+    arena. A row's positions can run past its named pages (a padding row
+    names none), so a reader that attends a position reads it only where
+    this holds.
+    """
+    valid = valid & _held(at, pitch, PAGE)
+    entry = tl.load(
+        tables_ptr
+        + request.to(tl.int64) * pitch
+        + tl.where(valid, at, 0) // PAGE,
+        mask=valid,
+        other=NO_PAGE,
+    )
+    # The entry's bits as u32, whatever integer type the table is lent as.
+    return valid & (entry.to(tl.uint32, bitcast=True) != NO_PAGE)
+
+
+@triton.jit
+def _rows(
+    tables_ptr,
+    request,
+    at,
+    valid,
+    pitch,
+    page_stride,
+    width,
+    PAGE: tl.constexpr,  # noqa: N803
+):
+    """The offsets in a plane (``_offset``) of a request's positions.
 
     A position that is not ``valid``, or that lies past the request's table
-    row (``_held``), reads no entry and names a row of the padding unit; a
-    program that writes skips such a position itself.
+    row (``_held``), reads no entry and names the first row of the arena's
+    first page, whose value no program uses; a program that writes skips such
+    a position itself.
     """
     valid = valid & _held(at, pitch, PAGE)
     at = tl.where(valid, at, 0)
@@ -1315,7 +1378,7 @@ def _rows(tables_ptr, request, at, valid, pitch, PAGE: tl.constexpr):  # noqa: N
         mask=valid,
         other=0,
     ).to(tl.int64)
-    return page * PAGE + (at % PAGE).to(tl.int64)
+    return page * page_stride + (at % PAGE).to(tl.int64) * width
 
 
 @triton.jit
@@ -1334,23 +1397,27 @@ def commit(
     tokens,
     width,
     pitch,
+    page_stride,
     window,
     RATIO: tl.constexpr,  # noqa: N803
     DIM: tl.constexpr,  # noqa: N803
     PAGE: tl.constexpr,  # noqa: N803
     REQUESTS: tl.constexpr,  # noqa: N803
 ):
-    """Write packed MXFP8 window key (528 B) and optional ratio-2 pool."""
+    """Write packed MXFP8 window key (528 B) and optional ratio-2 pool.
+
+    A token writes its row of each plane at its cache slot, the base's slot
+    of its own position (``_offset``), which the base computed from the row's
+    table where the block is writable; a token without one writes nothing.
+    No row is derived from the tables here, so no write reaches a block the
+    base did not give the token.
+    """
     token = tl.program_id(0)
-    request, position, first, writes = _place(
-        token, positions_ptr, offsets_ptr, slots_ptr, requests, tokens, REQUESTS
-    )
-    # A position past the request's table row names none of its blocks: it
-    # writes nothing rather than into a block of another request's row.
-    if (not writes) | (not _held(position, pitch, PAGE)):
+    slot = tl.load(slots_ptr + token).to(tl.int32)
+    if slot < 0:
         return
-    row_idx = _rows(tables_ptr, request, position, True, pitch, PAGE)
-    win_base = (win_plane_ptr + row_idx * width + window).to(
+    row_idx = _offset(slot, page_stride, width, PAGE)
+    win_base = (win_plane_ptr + row_idx + window).to(
         tl.pointer_type(tl.float8e4nv)
     )
     channels = tl.arange(0, DIM)
@@ -1366,12 +1433,8 @@ def commit(
     )
 
     if RATIO > 1:
-        kv_dst = (pool_kv_plane_ptr + row_idx * width).to(
-            tl.pointer_type(tl.float32)
-        )
-        sc_dst = (pool_sc_plane_ptr + row_idx * width).to(
-            tl.pointer_type(tl.float32)
-        )
+        kv_dst = (pool_kv_plane_ptr + row_idx).to(tl.pointer_type(tl.float32))
+        sc_dst = (pool_sc_plane_ptr + row_idx).to(tl.pointer_type(tl.float32))
         tl.store(
             kv_dst + channels,
             tl.load(proj_ptr + token.to(tl.int64) * 2 * DIM + channels),
@@ -1400,6 +1463,7 @@ def compress(
     tokens,
     width,
     pitch,
+    page_stride,
     entry,
     key,
     eps,
@@ -1423,7 +1487,9 @@ def compress(
     )
     # A group whose last position lies past the request's table row writes
     # nothing; its members lie at or before that position, so within the row
-    # when it does.
+    # when it does. The group's entry is written at the last position's cache
+    # slot, the base's slot of that position where its block is writable: no
+    # row of the write is derived from the tables here.
     if (
         ((position + 1) % RATIO != 0)
         | (not writes)
@@ -1431,8 +1497,10 @@ def compress(
     ):
         return
     group = position // RATIO
-    own_idx = _rows(tables_ptr, request, position, True, pitch, PAGE)
-    own = src_plane_ptr + own_idx * width
+    own_idx = _offset(
+        tl.load(slots_ptr + token).to(tl.int32), page_stride, width, PAGE
+    )
+    own = src_plane_ptr + own_idx
     channels = tl.arange(0, DIM)
 
     if RATIO == 1:
@@ -1440,14 +1508,17 @@ def compress(
     else:
         j = tl.arange(0, RATIO)
         members = _rows(
-            tables_ptr, request, group * RATIO + j, j >= 0, pitch, PAGE
+            tables_ptr,
+            request,
+            group * RATIO + j,
+            j >= 0,
+            pitch,
+            page_stride,
+            width,
+            PAGE,
         )
-        kv_ptr = (pool_kv_plane_ptr + members * width).to(
-            tl.pointer_type(tl.float32)
-        )
-        sc_ptr = (pool_sc_plane_ptr + members * width).to(
-            tl.pointer_type(tl.float32)
-        )
+        kv_ptr = (pool_kv_plane_ptr + members).to(tl.pointer_type(tl.float32))
+        sc_ptr = (pool_sc_plane_ptr + members).to(tl.pointer_type(tl.float32))
         kv = tl.load(kv_ptr[:, None] + channels[None, :])
         score = tl.load(sc_ptr[:, None] + channels[None, :])
         weights = tl.exp(score - tl.max(score, axis=0)[None, :])
@@ -1546,6 +1617,7 @@ def index_score_full(
     tokens,
     width,
     pitch,
+    page_stride,
     key,
     capacity,
     scale,
@@ -1601,11 +1673,16 @@ def index_score_full(
         at = start + lanes
         valid = at < visible
         held = _rows(
-            tables_ptr, request, at * RATIO + RATIO - 1, valid, pitch, PAGE
+            tables_ptr,
+            request,
+            at * RATIO + RATIO - 1,
+            valid,
+            pitch,
+            page_stride,
+            width,
+            PAGE,
         )
-        k_base = (src_plane_ptr + held * width + key).to(
-            tl.pointer_type(tl.uint8)
-        )
+        k_base = (src_plane_ptr + held + key).to(tl.pointer_type(tl.uint8))
         k_u8 = tl.load(
             k_base[:, None] + pairs[None, :],
             mask=valid[:, None],
@@ -1812,6 +1889,7 @@ def index_score_candidates(
     tokens,
     width,
     pitch,
+    page_stride,
     key,
     capacity,
     scale,
@@ -1878,11 +1956,11 @@ def index_score_candidates(
             entry_idx * RATIO + RATIO - 1,
             valid,
             pitch,
+            page_stride,
+            width,
             PAGE,
         )
-        k_base = (src_plane_ptr + held * width + key).to(
-            tl.pointer_type(tl.uint8)
-        )
+        k_base = (src_plane_ptr + held + key).to(tl.pointer_type(tl.uint8))
         k_u8 = tl.load(
             k_base[:, None] + pairs[None, :],
             mask=valid[:, None],
@@ -2001,14 +2079,17 @@ def _attend_block(q, k, valid, m, total, acc, scale):
 def _load_mxfp8_kv(
     plane_ptr,
     held,
-    width,
     off,
     valid,
     BLOCK: tl.constexpr,  # noqa: N803
     DIM: tl.constexpr,  # noqa: N803
 ):
-    """Load packed MXFP8 keys (512 E4M3 + 16 UE8M0) as [BLOCK, DIM] BF16."""
-    base = (plane_ptr + held * width + off).to(tl.pointer_type(tl.float8e4nv))
+    """Load packed MXFP8 keys (512 E4M3 + 16 UE8M0) as [BLOCK, DIM] BF16.
+
+    ``held`` is each key's offset in the plane (``_rows``), ``off`` the key's
+    elements within its row.
+    """
+    base = (plane_ptr + held + off).to(tl.pointer_type(tl.float8e4nv))
     channels = tl.arange(0, DIM)
     codes = tl.load(
         base[:, None] + channels[None, :],
@@ -2037,14 +2118,17 @@ def _load_mxfp8_kv(
 def _load_nvfp4_kv(
     plane_ptr,
     held,
-    width,
     off,
     valid,
     BLOCK: tl.constexpr,  # noqa: N803
     DIM: tl.constexpr,  # noqa: N803
 ):
-    """Load packed NVFP4 entries (256 pairs + 32 E4M3) as [BLOCK, DIM] BF16."""
-    base = (plane_ptr + held * width + off).to(tl.pointer_type(tl.uint8))
+    """Load packed NVFP4 entries (256 pairs + 32 E4M3) as [BLOCK, DIM] BF16.
+
+    ``held`` is each entry's offset in the plane (``_rows``), ``off`` the
+    entry's elements within its row.
+    """
+    base = (plane_ptr + held + off).to(tl.pointer_type(tl.uint8))
     pairs = tl.arange(0, DIM // 2)
     packed = tl.load(
         base[:, None] + pairs[None, :],
@@ -2083,6 +2167,7 @@ def attend(
     tokens,
     width,
     pitch,
+    page_stride,
     window,
     entry,
     scale,
@@ -2139,27 +2224,43 @@ def attend(
         if block < win_blocks:
             off = block * BLOCK + lanes
             source = win_start + off
-            valid = off < win_len
-            held = _rows(tables_ptr, request, source, valid, pitch, PAGE)
-            k = _load_mxfp8_kv(
-                win_plane_ptr, held, width, window, valid, BLOCK, DIM
+            valid = _named(
+                tables_ptr, request, source, off < win_len, pitch, PAGE
             )
+            held = _rows(
+                tables_ptr,
+                request,
+                source,
+                valid,
+                pitch,
+                page_stride,
+                width,
+                PAGE,
+            )
+            k = _load_mxfp8_kv(win_plane_ptr, held, window, valid, BLOCK, DIM)
         elif TOPK > 0:
             off = (block - win_blocks) * BLOCK + lanes
             in_bounds = off < n_entries
             group = tl.load(listed + off, mask=in_bounds, other=-1)
-            valid = in_bounds & (group >= 0) & writes
+            valid = _named(
+                tables_ptr,
+                request,
+                group * RATIO + RATIO - 1,
+                in_bounds & (group >= 0) & writes,
+                pitch,
+                PAGE,
+            )
             held = _rows(
                 tables_ptr,
                 request,
                 group * RATIO + RATIO - 1,
                 valid,
                 pitch,
+                page_stride,
+                width,
                 PAGE,
             )
-            k = _load_nvfp4_kv(
-                src_plane_ptr, held, width, entry, valid, BLOCK, DIM
-            )
+            k = _load_nvfp4_kv(src_plane_ptr, held, entry, valid, BLOCK, DIM)
         else:
             valid = lanes < 0
             k = tl.zeros([BLOCK, DIM], dtype=tl.bfloat16)
@@ -2238,6 +2339,7 @@ def engram_hash(
     LAYERS: tl.constexpr,  # noqa: N803
     NGRAM: tl.constexpr,  # noqa: N803
     HEADS: tl.constexpr,  # noqa: N803
+    PER_TOKEN_HISTORY: tl.constexpr,  # noqa: N803
     REQUESTS: tl.constexpr,  # noqa: N803
 ):
     """Each token's engram table rows: the hashes of the n-grams ending at it.
@@ -2249,18 +2351,32 @@ def engram_hash(
     running value is the ``n + 1``-gram's hash, taken modulo each head's
     prime (``primes`` ``[LAYERS, NGRAM - 1, HEADS]``) and offset to its range
     of the table (``starts`` ``[LAYERS, (NGRAM - 1) · HEADS]``). ``out``
-    ``[tokens, LAYERS, (NGRAM - 1) · HEADS]`` I32. The ids before the
-    request's first position of the step are its ``history`` row
-    (``[requests, NGRAM - 1]`` U32, oldest first, the pad token's before the
-    sequence).
+    ``[tokens, LAYERS, (NGRAM - 1) · HEADS]`` I32. When ``PER_TOKEN_HISTORY``
+    is true (decode and speculative verification), ``history`` is
+    ``[tokens, NGRAM - 1]`` U32 giving the exact preceding ids for each token;
+    otherwise it is ``[requests, NGRAM - 1]`` U32 before each request's first
+    position of the step (oldest first, pad before the sequence).
     """
     token = tl.program_id(0).to(tl.int32)
     max_tok = (tokens - 1).to(tl.int32)
-    if requests == tokens:
-        off_t = tl.load(offsets_ptr + token).to(tl.int32)
-        if off_t == token:
-            request = token
-            start = token
+    if PER_TOKEN_HISTORY:
+        history = history_ptr + token.to(tl.int64) * (NGRAM - 1)
+        position = 0
+        first = 0
+    else:
+        if requests == tokens:
+            off_t = tl.load(offsets_ptr + token).to(tl.int32)
+            if off_t == token:
+                request = token
+                start = token
+            else:
+                request = _request(offsets_ptr, requests, token, REQUESTS).to(
+                    tl.int32
+                )
+                start = tl.minimum(
+                    tl.maximum(tl.load(offsets_ptr + request).to(tl.int32), 0),
+                    max_tok,
+                ).to(tl.int32)
         else:
             request = _request(offsets_ptr, requests, token, REQUESTS).to(
                 tl.int32
@@ -2269,15 +2385,9 @@ def engram_hash(
                 tl.maximum(tl.load(offsets_ptr + request).to(tl.int32), 0),
                 max_tok,
             ).to(tl.int32)
-    else:
-        request = _request(offsets_ptr, requests, token, REQUESTS).to(tl.int32)
-        start = tl.minimum(
-            tl.maximum(tl.load(offsets_ptr + request).to(tl.int32), 0),
-            max_tok,
-        ).to(tl.int32)
-    position = tl.maximum(tl.load(positions_ptr + token).to(tl.int32), 0)
-    first = tl.load(positions_ptr + start).to(tl.int32)
-    history = history_ptr + request.to(tl.int64) * (NGRAM - 1)
+        position = tl.maximum(tl.load(positions_ptr + token).to(tl.int32), 0)
+        first = tl.load(positions_ptr + start).to(tl.int32)
+        history = history_ptr + request.to(tl.int64) * (NGRAM - 1)
     cols: tl.constexpr = (NGRAM - 1) * HEADS
     heads = tl.arange(0, HEADS)
 
@@ -2292,6 +2402,7 @@ def engram_hash(
             0,
             vocabulary,
             NGRAM,
+            PER_TOKEN_HISTORY,
         ) * _multiplier(multipliers_ptr, layer * NGRAM)
         for shift in tl.static_range(1, NGRAM):
             normalized = _normalized(
@@ -2304,6 +2415,7 @@ def engram_hash(
                 shift,
                 vocabulary,
                 NGRAM,
+                PER_TOKEN_HISTORY,
             )
             rolling = rolling ^ (
                 normalized * _multiplier(multipliers_ptr, layer * NGRAM + shift)
@@ -2331,19 +2443,27 @@ def _normalized(
     shift,
     vocabulary,
     NGRAM: tl.constexpr,  # noqa: N803
+    PER_TOKEN_HISTORY: tl.constexpr,  # noqa: N803
 ):  # noqa: N803, E501
     """The normalized id ``shift`` positions before a token's.
 
-    From the step's ids at or after the request's first position of the
-    step, else from the request's history row, whose last id is the one
-    before that first position.
+    When ``PER_TOKEN_HISTORY`` is true, ``shift == 0`` reads ``ids[token]``
+    and ``shift >= 1`` reads ``history[NGRAM - 1 - shift]`` directly.
+    Otherwise, reads from the step's ids at or after the request's first
+    position of the step, else from the request's history row.
     """
-    source = position - shift
-    in_step = source >= first
-    back = tl.minimum(tl.maximum(first - source, 1), NGRAM - 1)
-    stepped = tl.load(ids_ptr + tl.maximum(token - shift, 0)).to(tl.int64)
-    earlier = tl.load(history + (NGRAM - 1) - back).to(tl.int64)
-    id = tl.where(in_step, stepped, earlier)
+    if PER_TOKEN_HISTORY:
+        if shift == 0:
+            id = tl.load(ids_ptr + token).to(tl.int64)
+        else:
+            id = tl.load(history + (NGRAM - 1) - shift).to(tl.int64)
+    else:
+        source = position - shift
+        in_step = source >= first
+        back = tl.minimum(tl.maximum(first - source, 1), NGRAM - 1)
+        stepped = tl.load(ids_ptr + tl.maximum(token - shift, 0)).to(tl.int64)
+        earlier = tl.load(history + (NGRAM - 1) - back).to(tl.int64)
+        id = tl.where(in_step, stepped, earlier)
     return tl.load(map_ptr + tl.where((id >= 0) & (id < vocabulary), id, 0)).to(
         tl.int64
     )
@@ -2517,12 +2637,17 @@ def dspark_write_context(
     slots_ptr,
     plane_ptr,
     width,
+    page_stride,
     stage_off,
     eps,
     DIM: tl.constexpr,  # noqa: N803
     ROPE: tl.constexpr,  # noqa: N803
+    PAGE: tl.constexpr,  # noqa: N803
 ):
-    """Norm, RoPE, and MXFP8-quantize DSpark context KV into draft plane."""
+    """Norm, RoPE, and MXFP8-quantize DSpark context KV into draft plane.
+
+    A token's slot is its row handle in the draft plane (``_offset``).
+    """
     token = tl.program_id(0).to(tl.int64)
     slot = tl.load(slots_ptr + token).to(tl.int32)
     if slot < 0:
@@ -2535,7 +2660,7 @@ def dspark_write_context(
     pos = tl.load(positions_ptr + token).to(tl.float32)
     x = _turned(x, pos, freq_ptr, 1.0, 0.0, 1.0, DIM, ROPE, False, False)
     codes, exponent = _e4m3_codes(tl.reshape(x, (1, DIM)), 32)
-    dst = (plane_ptr + slot.to(tl.int64) * width + stage_off).to(
+    dst = (plane_ptr + _offset(slot, page_stride, width, PAGE) + stage_off).to(
         tl.pointer_type(tl.float8e4nv)
     )
     tl.store(dst + channels, tl.reshape(codes, (DIM,)))
@@ -2584,6 +2709,7 @@ def dspark_attend(
     out_ptr,
     width,
     pitch,
+    page_stride,
     stage_off,
     scale,
     D: tl.constexpr,  # noqa: N803
@@ -2619,11 +2745,20 @@ def dspark_attend(
     #    (positions anchor_pos - win_len .. anchor_pos).
     for block in range(0, win_blocks):
         off = block * BLOCK + lanes
-        valid = off < win_len
-        held = _rows(tables_ptr, req, win_start + off, valid, pitch, PAGE)
-        k = _load_mxfp8_kv(
-            draft_plane_ptr, held, width, stage_off, valid, BLOCK, DIM
+        valid = _named(
+            tables_ptr, req, win_start + off, off < win_len, pitch, PAGE
         )
+        held = _rows(
+            tables_ptr,
+            req,
+            win_start + off,
+            valid,
+            pitch,
+            page_stride,
+            width,
+            PAGE,
+        )
+        k = _load_mxfp8_kv(draft_plane_ptr, held, stage_off, valid, BLOCK, DIM)
         m, total, acc = _attend_block(q, k, valid, m, total, acc, scale)
 
     # 2. Non-causal D block keys (all D request tokens attend each other).
