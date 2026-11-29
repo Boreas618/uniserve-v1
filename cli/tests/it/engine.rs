@@ -260,10 +260,12 @@ fn started(
                 node_rank: 0,
                 host: "localhost".to_owned(),
                 address: String::new(),
+                storage_tcp: String::new(),
             }],
             version: proto::ENGINE_INTERFACE.newest(),
             // An engine holds no node lease; only a member daemon is granted one.
             lease_ms: 0,
+            handover_status: None,
         })
         .unwrap();
     let claim: proto::process::Upstream = processes.recv(LONG).unwrap().unwrap();

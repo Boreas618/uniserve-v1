@@ -749,6 +749,8 @@ mod tests {
         assert_eq!(effect(&["a"], &["a", "b"]), Some(Effect::Daemon));
         assert_eq!(effect(&["a", "b"], &["a", "b", "c"]), Some(Effect::Epoch));
         assert_eq!(effect(&["a", "b"], &["a"]), Some(Effect::Epoch));
+        assert_eq!(effect(&["a", "b"], &["b"]), Some(Effect::Daemon));
+        assert_eq!(effect(&["a", "b"], &["b", "a"]), Some(Effect::Daemon));
         assert_eq!(effect(&[], &["a"]), Some(Effect::Epoch));
         assert_eq!(effect(&["a", "b"], &["a", "b"]), None);
 
@@ -770,7 +772,11 @@ mod tests {
         };
         assert!(check(&[], &["a", "b"]).is_ok());
         assert!(check(&["a", "b"], &["a", "c", "b"]).is_ok());
-        let error = check(&["a", "b"], &["b", "a"]).unwrap_err();
+        assert!(check(&["a", "b"], &["b", "a"]).is_ok());
+        assert!(check(&["a", "b"], &["b"]).is_ok());
+        let error = check(&["a", "b"], &["c", "a"]).unwrap_err();
+        assert!(error.to_string().contains("leader is a"), "{error}");
+        let error = check(&["a"], &["b"]).unwrap_err();
         assert!(error.to_string().contains("leader is a"), "{error}");
     }
 

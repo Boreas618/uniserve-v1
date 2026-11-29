@@ -136,6 +136,35 @@ impl ClaimHolder {
         Ok(secret)
     }
 
+    /// The deployment this claim holder serves.
+    pub(crate) fn deployment(&self) -> &str {
+        &self.deployment
+    }
+
+    /// The deployment's peer secret if already issued or received, without generating a new one.
+    pub(crate) fn current_peer_secret(&self) -> Option<storage::protocol::PeerSecret> {
+        self.peer_secret
+    }
+
+    /// Adopts leader storage settings and peer secret when this member daemon promotes to leader,
+    /// keeping the live Storage Server and claim running without restarting them.
+    pub(crate) fn promote_to_leader(
+        &mut self,
+        peer_secret: Option<[u8; 32]>,
+        settings: storage::Settings,
+        remote_pages: bool,
+        address: Option<std::net::IpAddr>,
+    ) {
+        if let Some(secret) = peer_secret {
+            self.peer_secret = Some(storage::protocol::PeerSecret(secret));
+        }
+        self.remote_pages = remote_pages;
+        self.address = address;
+        if let Err(error) = self.configure(&self.deployment.clone(), settings) {
+            tracing::warn!("updating storage settings during leader promotion failed: {error:#}");
+        }
+    }
+
     /// The deployment's default Storage Server settings in wire form, which the leader fills into
     /// any claim that states none so that every node's server starts with them.
     pub(crate) fn default_storage_settings(&self) -> proto::process::StorageSettings {

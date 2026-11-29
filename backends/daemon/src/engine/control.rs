@@ -724,6 +724,43 @@ impl EngineControl {
         }
     }
 
+    /// Adopts an already-running engine world across a planned leader handover: accepts the
+    /// scheduler engine (`processes[0]`) and every peer engine (`processes[1..]`), tagging each
+    /// with its recorded host identity.
+    pub fn adopt_world(
+        &self,
+        processes: &[(String, u64)],
+        next_engine: u64,
+        epoch: u64,
+        stats: StatsSink,
+        abandoned: Option<&Cancellation>,
+    ) -> anyhow::Result<EngineClient> {
+        let ((head_host, head_engine), rest) = processes
+            .split_first()
+            .context("an adopted engine world names no process")?;
+        let scheduler = self
+            .adopt(*head_engine, next_engine, epoch, None, stats, abandoned)?
+            .on_host(head_host);
+        if rest.is_empty() {
+            return Ok(scheduler);
+        }
+        let mut peers = Vec::with_capacity(rest.len());
+        for (peer_host, peer_engine) in rest {
+            let peer = self
+                .adopt(
+                    *peer_engine,
+                    next_engine,
+                    epoch,
+                    None,
+                    Box::new(|_| {}),
+                    abandoned,
+                )?
+                .on_host(peer_host);
+            peers.push(peer);
+        }
+        Ok(scheduler.with_peers(peers))
+    }
+
     /// Executes a cluster-wide node control operation over the daemon's process socket.
     ///
     /// # Errors

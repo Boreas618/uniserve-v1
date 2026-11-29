@@ -372,6 +372,28 @@ impl Supervisor {
         &self.host
     }
 
+    /// The process id of a running supervised process by group, rank, and launch generation.
+    pub(crate) fn pid_of(&self, group: &str, rank: u32, generation: u64) -> Option<u32> {
+        self.children
+            .iter()
+            .find(|(key, _)| key.group == group && key.rank == rank && key.generation == generation)
+            .map(|(_, child)| child.pid)
+    }
+
+    /// Rebinds every locally supervised child's asker to [`Asker::Updater`] when this member
+    /// daemon promotes to leader (the old leader's connection ids no longer exist here).
+    pub(crate) fn rebind_to_updater(&mut self) {
+        let children: Vec<(Key, Child)> = self.children.drain().collect();
+        for (mut key, child) in children {
+            key.asker = Asker::Updater;
+            self.children.insert(key, child);
+        }
+        for ending in &mut self.ending {
+            ending.key.asker = Asker::Updater;
+            ending.report = Asker::Updater;
+        }
+    }
+
     /// Whether any held GPU came from an older daemon image without a retention record.
     pub(crate) fn has_unaccounted_gpus(&self) -> bool {
         self.gpus.has_unaccounted()

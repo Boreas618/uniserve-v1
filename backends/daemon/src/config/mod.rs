@@ -993,36 +993,51 @@ fn storage_effect(
     }
 }
 
-/// How a change of `hosts` from `previous` to `next` takes effect: across the daemon's exec when
-/// it makes the node serving the API, the one node of the deployment so far, the leader of
-/// several, which then binds the sockets the other nodes reach it at (its join listener and its
-/// process socket on its address) and names its node by its entry, the first of `next`; as a new
-/// epoch otherwise, whose engines run on the nodes the configuration places them on. The rest of
-/// a change that adds nodes converges once the daemon's next image serves: its epoch's engines
-/// start on the new nodes as they join the leader.
+/// How a change of `hosts` from `previous` to `next` takes effect:
+/// - `Effect::Daemon` when a single-node deployment grows to several nodes (in-place exec on the
+///   current leader to bind its join and process sockets), or when `hosts[0]` moves to another
+///   joined node (planned leader handover to the new first host).
+/// - `Effect::Epoch` otherwise, when the same leader adds or removes other nodes.
 pub fn hosts_effect(previous: Option<&Vec<String>>, next: &[String]) -> proto::reload::Effect {
     match previous {
         Some(previous) if previous.len() < 2 && next.len() > 1 => proto::reload::Effect::Daemon,
+        Some(previous) if leader_handover_target(previous, next).is_some() => {
+            proto::reload::Effect::Daemon
+        }
         _ => proto::reload::Effect::Epoch,
     }
 }
 
-/// Refuses a change of `hosts` from `previous` to `next` that an update does not make: a change of
-/// the node that serves the API, the first of the hosts of a deployment of several nodes, which
-/// an update keeps as the leader.
+/// Returns the target host (`next[0]`) when changing `hosts` from `previous` to `next` hands
+/// leadership to a different node; `None` when the leader stays the same or no host is named.
+pub fn leader_handover_target(previous: &[String], next: &[String]) -> Option<String> {
+    let current = previous.first()?;
+    let named = next.first()?;
+    (current != named).then(|| named.clone())
+}
+
+/// Refuses a change of `hosts` from `previous` to `next` that cannot be applied safely: handing
+/// leadership (`hosts[0]`) to a host that is not already a member in `previous[1..]`.
 ///
 /// # Errors
 ///
-/// Fails, naming both nodes, when both list several hosts and their first entries differ.
+/// Fails, naming both nodes, when `next[0]` differs from `previous[0]` and is not already a
+/// member listed in `previous[1..]`.
 pub fn check_hosts_change(previous: &[String], next: &[String]) -> anyhow::Result<()> {
-    if let ([leader, _, ..], [named, _, ..]) = (previous, next) {
-        anyhow::ensure!(
-            leader == named,
-            "the deployment's leader is {leader}, the first of its `hosts`, which serves the API \
-             and stays the leader across updates; the package names {named} first: list {leader} \
-             first"
-        );
+    let Some(leader) = previous.first() else {
+        return Ok(());
+    };
+    let Some(named) = next.first() else {
+        return Ok(());
+    };
+    if leader == named {
+        return Ok(());
     }
+    anyhow::ensure!(
+        previous.len() >= 2 && previous[1..].iter().any(|host| host == named),
+        "the deployment's leader is {leader}, and {named} is not a joined member of `hosts`: \
+         first add {named} to `hosts` beside {leader} so its node joins, then move {named} first"
+    );
     Ok(())
 }
 
