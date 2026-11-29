@@ -1,5 +1,6 @@
 //! Core numerical operators for transformer and causal-LM layers.
 
+use evoserve::checkpoint::{Layout, Rows, Tiles};
 use evoserve::kernel::{Arg, Op, listed};
 use evoserve::tensor::Tensor;
 
@@ -154,8 +155,21 @@ impl Op for Embedding {
 
 pub use evoserve::primitives::{Gemm, GemmArgs, WeightOrder};
 
-/// Block-scaled MXFP8 dense product.
+/// Block-scaled MXFP8 dense product: `out[:, g] = (codes[:, g] · a_scale) · (weight[g] ·
+/// w_scale[g])ᵀ` over `groups` channel groups, E4M3 codes with UE8M0 scales of 32 elements.
+///
+/// `w_scale` is either the weight's scales as the checkpoint states them, `[groups · n / b, k /
+/// 32]` for one scale row per `b` weight rows (`b` 1 or 32), which the product arranges into its
+/// tensor cores' layout on every call, or that arrangement itself, made once as the weight loads
+/// ([`Mxfp8Gemm::WEIGHT_SCALES`] of `[groups, n / 32, k / 32]`, viewed 1D): then the product
+/// launches nothing for them.
 pub struct Mxfp8Gemm;
+
+impl Mxfp8Gemm {
+    /// The layout the product reads a weight's 32x32 block scales in without arranging them per
+    /// call: one row per weight row, in the 128x4 scale atom.
+    pub const WEIGHT_SCALES: Layout = Layout::new(Rows::Expanded { block: 32 }, Tiles::Swizzled);
+}
 
 pub struct Mxfp8GemmArgs<'a> {
     pub codes: &'a Tensor,

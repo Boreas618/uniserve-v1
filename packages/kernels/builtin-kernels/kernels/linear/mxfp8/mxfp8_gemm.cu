@@ -8,7 +8,9 @@
 // Scale layout adaptation: cuBLASLt reads block scales in NVIDIA's 128x4 `VEC32_UE8M0`
 // layout, so every call swizzles both operands' scales into that layout on the caller's stream:
 //   - weight scales (`w_scale`, `[groups * (n / w_scale_block_n), k / 32]` U8 UE8M0), expanded
-//     to one scale row per weight row, into `swizzled_w_scale`;
+//     to one scale row per weight row, into `swizzled_w_scale`, unless the load already arranged
+//     them so (`w_scale_block_n == 0`, `Mxfp8Gemm::WEIGHT_SCALES`): a weight's scales do not
+//     change between calls, so a model that holds them arranged launches no swizzle for them;
 //   - activation scales (`a_scale`, `[m, groups * k / 32]` U8 UE8M0) into `swizzled_a_scale`,
 //     with programmatic dependent launch so the swizzle's launch overlaps its producer's tail.
 //     When `a_scale_stride == 0` the producer already wrote the activation scales in the 128x4
@@ -562,7 +564,10 @@ extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
 
   // `a_scale_stride == 0`: the activation scales arrive in cuBLASLt's layout (`mxfp8_gemm.h`).
   const bool pre_swizzled = (call->a_scale_stride == 0);
-  if ((!pre_swizzled && call->swizzled_a_scale == nullptr) || call->swizzled_w_scale == nullptr ||
+  // `w_scale_block_n == 0`: the weight scales arrive in that layout too, arranged at load.
+  const bool w_arranged = (call->w_scale_block_n == 0);
+  if ((!pre_swizzled && call->swizzled_a_scale == nullptr) ||
+      (!w_arranged && call->swizzled_w_scale == nullptr) ||
       call->workspace_bytes < 0 || (call->workspace_bytes > 0 && call->workspace == nullptr)) {
     return fail(call, "the call lends no swizzled scales or a workspace of %lld bytes at %p",
                 static_cast<long long>(call->workspace_bytes), call->workspace);
@@ -645,8 +650,9 @@ extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
   }
 
   // Expand and swizzle the weight scales [groups * (n / block_n), k_sf] ->
-  // [groups, n_pad * k_sf_pad], one scale row per weight row.
-  {
+  // [groups, n_pad * k_sf_pad], one scale row per weight row, unless they arrive so.
+  const void* w_scale_swz = w_arranged ? call->w_scale : call->swizzled_w_scale;
+  if (!w_arranged) {
     const int threads = 256;
     const int blocks = static_cast<int>((w_sf_total + threads - 1) / threads);
     expand_swizzle_w_scale_kernel<<<blocks, threads, 0, stream>>>(
@@ -669,7 +675,7 @@ extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
                call->n,       call->k,              call->a_row_stride,
                call->out_row_stride, call->workspace_bytes};
   Plan* plan = plan_cache().get_or_build(pkey, handle, workspace, call->weight, call->codes,
-                                         call->out, call->swizzled_w_scale,
+                                         call->out, w_scale_swz,
                                          a_scale_swz, stream, capturing, &error);
   if (plan == nullptr) {
     return fail(call, "%s", error.c_str());
@@ -680,7 +686,7 @@ extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
   // This call's operation, over its own scales (`describe`).
   cublasLtMatmulDescOpaque_t operation;
   if (plan->batched) {
-    cublasStatus_t status = describe(&operation, call->swizzled_w_scale, a_scale_swz);
+    cublasStatus_t status = describe(&operation, w_scale_swz, a_scale_swz);
     if (status == CUBLAS_STATUS_SUCCESS) {
       status = cublasLtMatmul(
           handle, &operation, &alpha, call->weight, plan->la, call->codes, plan->lb, &beta,
@@ -700,7 +706,7 @@ extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
     const void* wp = reinterpret_cast<const uint8_t*>(call->weight) +
                      static_cast<size_t>(g) * static_cast<size_t>(call->n) * static_cast<size_t>(call->k);
     const void* wsp =
-        reinterpret_cast<const uint8_t*>(call->swizzled_w_scale) + static_cast<size_t>(g) * w_sf_per_g;
+        reinterpret_cast<const uint8_t*>(w_scale_swz) + static_cast<size_t>(g) * w_sf_per_g;
     const void* ap = reinterpret_cast<const uint8_t*>(call->codes) + static_cast<size_t>(g) * static_cast<size_t>(call->k);
     const void* asp =
         reinterpret_cast<const uint8_t*>(a_scale_swz) + static_cast<size_t>(g) * a_sf_per_g;

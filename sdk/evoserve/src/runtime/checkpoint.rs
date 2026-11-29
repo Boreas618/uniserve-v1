@@ -140,6 +140,11 @@ pub enum Rows {
     /// (`reorder_rows_for_gated_act_gemm`): row `i` of the first half at `2i`, of the second at
     /// `2i + 1`. Rows are a multiple of 32.
     Shuffled { gated: bool },
+    /// Each stored row stated `block` times in turn, so the read holds `block` times the stored
+    /// rows: the block scales of a weight whose scales cover blocks of `block` weight rows, one
+    /// row per weight row, as a block-scaled tensor-core product reads its weight's scales
+    /// (cuBLASLt's `VEC32_UE8M0` operand, the step `expand_swizzle_w_scale` takes per call).
+    Expanded { block: u32 },
 }
 
 /// How the elements of a matrix's rows are stored, in its row order.
@@ -226,12 +231,15 @@ impl Layout {
         }
     }
 
-    /// The extents a read of logical extents `dims` is held in: the last two axes extended to
-    /// the padding's multiples, then to the 128x4 scale tiles' for [`Tiles::Swizzled`]; every
-    /// other axis kept.
+    /// The extents a read of logical extents `dims` is held in: expanded rows multiply the rows,
+    /// the last two axes are extended to the padding's multiples, then to the 128x4 scale tiles'
+    /// for [`Tiles::Swizzled`]; every other axis is kept.
     pub fn extents(self, dims: &[usize]) -> Vec<usize> {
         let mut held = dims.to_vec();
         if let [.., rows, columns] = held.as_mut_slice() {
+            if let Rows::Expanded { block } = self.rows {
+                *rows *= block as usize;
+            }
             (*rows, *columns) = self.padding.whole((*rows, *columns));
             if self.tiles == Tiles::Swizzled {
                 *rows = rows.div_ceil(128) * 128;
@@ -248,10 +256,15 @@ impl std::fmt::Display for Layout {
     /// (`down_swizzled_128x4`), and a padded one ends with its multiples: trtllm-gen's BF16
     /// expert stacks are `up_gate_block_k_padded_128x1` and `down_block_k_padded_1x64`.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let expanded;
         let rows = match self.rows {
             Rows::Stored => "",
             Rows::Shuffled { gated: true } => "up_gate",
             Rows::Shuffled { gated: false } => "down",
+            Rows::Expanded { block } => {
+                expanded = format!("expanded{block}");
+                expanded.as_str()
+            }
         };
         let tiles = match self.tiles {
             Tiles::RowMajor => "row_major",

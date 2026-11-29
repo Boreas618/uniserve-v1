@@ -59,6 +59,11 @@ pub struct BlockScaled {
     weight: Tensor,
     /// `[out / 32, in / 32]` E8M0 for an E4M3 weight.
     scale: Option<Tensor>,
+    /// `scale` as the MXFP8 product reads it without arranging it per call, one row per weight
+    /// row in the 128x4 scale atom ([`Mxfp8Gemm::WEIGHT_SCALES`], `[ceil128(out) · ceil4(in /
+    /// 32)]` U8), arranged once as the weight loads: the single-group products of more rows than
+    /// `BlockLinear` serves read it. `None` for a map read by its caller (`from_parts`).
+    product_scale: Option<Tensor>,
     /// Whether the output is this rank's partial sum, which the group adds.
     reduces: bool,
 }
@@ -72,19 +77,23 @@ impl BlockScaled {
         parallel: Parallel,
     ) -> Result<Self> {
         let weight = weights.at("weight").tensor(&[output, input], parallel)?;
-        let scale = match weight.dtype() {
-            DType::Fp8 => Some(
-                weights
-                    .with_dtype(DType::U8)
-                    .at("scale")
-                    .tensor(&[output / 32, input / 32], parallel)?,
-            ),
-            _ => None,
+        let scales = weights.with_dtype(DType::U8).at("scale");
+        let (scale, product_scale) = match weight.dtype() {
+            DType::Fp8 => {
+                let scale = scales.tensor(&[output / 32, input / 32], parallel)?;
+                let arranged = scales
+                    .layout(Mxfp8Gemm::WEIGHT_SCALES)
+                    .tensor(&[output / 32, input / 32], parallel)?;
+                let elements = arranged.shape().iter().product();
+                (Some(scale), Some(arranged.reshape(&[elements])?))
+            }
+            _ => (None, None),
         };
 
         Ok(Self {
             weight,
             scale,
+            product_scale,
             reduces: matches!(parallel, Parallel::Row(split) if split.parts > 1),
         })
     }
@@ -94,6 +103,7 @@ impl BlockScaled {
         Ok(Self {
             weight,
             scale,
+            product_scale: None,
             reduces: false,
         })
     }
@@ -265,11 +275,17 @@ impl BlockScaled {
                 && dtype == DType::Bf16
                 && scale.len() == self.features() / 32)
         {
+            // A single-group product reads the scales the load arranged; a grouped one arranges
+            // the checkpoint's per call, per group.
+            let w_scale = match (&self.product_scale, groups) {
+                (Some(arranged), 1) => arranged,
+                _ => scale,
+            };
             call::<Mxfp8Gemm>(Mxfp8GemmArgs {
                 codes,
                 a_scale,
                 weight: &self.weight,
-                w_scale: scale,
+                w_scale,
                 groups,
                 out: &mut out,
             })?;

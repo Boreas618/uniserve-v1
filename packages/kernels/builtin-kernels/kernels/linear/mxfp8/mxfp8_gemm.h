@@ -24,7 +24,9 @@ struct EvoserveMxfp8GemmCall {
   const void *a_scale;
   /// `[groups * n, k]` row-major E4M3 weights.
   const void *weight;
-  /// `[groups * (n / w_scale_block_n), k / 32]` row-major U8 UE8M0 weight scales.
+  /// Either `[groups * (n / w_scale_block_n), k / 32]` row-major U8 UE8M0 weight scales
+  /// (`w_scale_block_n > 0`) or 1D `[groups * ceil128(n) * ceil4(k / 32)]` scales already one row
+  /// per weight row in the 128x4 layout, as the load arranged them (`w_scale_block_n == 0`).
   const void *w_scale;
   /// `groups * m_pad * k_sf_pad` bytes of scratch (`m_pad` = `m` rounded up to 128, `k_sf_pad` =
   /// `k / 32` rounded up to 4), the caller's: the activation scales in cuBLASLt's 128x4
@@ -32,7 +34,8 @@ struct EvoserveMxfp8GemmCall {
   /// `a_scale` arrives pre-swizzled (`a_scale_stride == 0`).
   void *swizzled_a_scale;
   /// `groups * n_pad * k_sf_pad` bytes of scratch (`n_pad` = `n` rounded up to 128), the
-  /// caller's: the weight scales, one row per weight row, in the same layout.
+  /// caller's: the weight scales, one row per weight row, in the same layout; unused when
+  /// `w_scale` arrives in it (`w_scale_block_n == 0`).
   void *swizzled_w_scale;
   /// `[workspace_bytes]` bytes of scratch the products may use, the caller's; null when it offers
   /// none.
@@ -49,7 +52,8 @@ struct EvoserveMxfp8GemmCall {
   int64_t a_row_stride;
   /// Elements between consecutive activation scale rows.
   int64_t a_scale_stride;
-  /// Weight rows sharing each weight scale row (`1` for per-row or `32` for 32x32 blocks).
+  /// Weight rows sharing each weight scale row (`1` for per-row or `32` for 32x32 blocks), or
+  /// `0` for weight scales already in cuBLASLt's layout.
   int64_t w_scale_block_n;
   /// Elements between consecutive output rows.
   int64_t out_row_stride;
