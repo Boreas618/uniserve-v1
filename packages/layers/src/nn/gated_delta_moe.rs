@@ -41,7 +41,11 @@ pub const FUSED_SPAN: usize = 4;
 /// to ask (`collective::symmetric_ranks`).
 pub(super) fn fused_device(mesh: &DeviceMesh) -> Result<bool> {
     let expert_tensor = mesh.expert_tensor();
-    Ok(evoserve::compute::properties()?.capability == (10, 0)
+    // A process that serves no GPU states no device properties (a CPU-only profile run): it
+    // serves no fused layer.
+    let sm100 =
+        evoserve::compute::properties().is_ok_and(|properties| properties.capability == (10, 0));
+    Ok(sm100
         && mesh.tensor.parts == 4
         && mesh.experts.parts == 1
         && (expert_tensor.parts, expert_tensor.index) == (mesh.tensor.parts, mesh.tensor.index))
