@@ -100,13 +100,157 @@ struct Idle {
 // SAFETY: as for `OwnedStream`: an idle stream is only handed to the next owner.
 unsafe impl Send for Idle {}
 
+/// Default per-(device, priority) ceiling on retained idle streams when
+/// [`Stream::reserve`] has not requested a higher floor.
+const DEFAULT_IDLE_LIMIT: usize = 64;
+
+/// Idle streams cached for a single `(DeviceId, priority)` key together with
+/// that key's retention ceiling.
+struct IdleBucket<T> {
+    streams: Vec<T>,
+    limit: usize,
+}
+
+impl<T> Default for IdleBucket<T> {
+    fn default() -> Self {
+        Self {
+            streams: Vec::new(),
+            limit: DEFAULT_IDLE_LIMIT,
+        }
+    }
+}
+
+/// Bounded per-(device, priority) idle pool for reusable driver streams.
+struct IdlePool<T> {
+    buckets: std::collections::HashMap<(DeviceId, i32), IdleBucket<T>>,
+}
+
+impl<T> Default for IdlePool<T> {
+    fn default() -> Self {
+        Self {
+            buckets: std::collections::HashMap::new(),
+        }
+    }
+}
+
+impl<T> IdlePool<T> {
+    fn pop(&mut self, key: (DeviceId, i32)) -> Option<T> {
+        self.buckets
+            .get_mut(&key)
+            .and_then(|bucket| bucket.streams.pop())
+    }
+
+    /// Retains a stream created by `make` when `key`'s bucket has room below
+    /// its limit; returns `false` without invoking `make` when the bucket is
+    /// full so the caller destroys the excess stream immediately.
+    fn try_push(&mut self, key: (DeviceId, i32), make: impl FnOnce() -> T) -> bool {
+        let bucket = self.buckets.entry(key).or_default();
+        if bucket.streams.len() < bucket.limit {
+            bucket.streams.push(make());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ensures `key`'s bucket can hold at least `floor` idle streams so
+    /// streams created by [`Stream::reserve`] are never dropped on return.
+    fn raise_limit(&mut self, key: (DeviceId, i32), floor: usize) {
+        let bucket = self.buckets.entry(key).or_default();
+        bucket.limit = bucket.limit.max(floor);
+    }
+
+    /// Removes and returns every retained idle stream across all devices and
+    /// priorities.
+    fn drain_all(&mut self) -> Vec<T> {
+        self.buckets
+            .drain()
+            .flat_map(|(_, bucket)| bucket.streams)
+            .collect()
+    }
+}
+
 /// The process's idle streams by device and asked priority ([`Idle`]). A stream kept here may
 /// still have work queued from its last owner: the next owner's work follows it, as work on one
 /// stream does.
-static IDLE: std::sync::LazyLock<Mutex<IdleStreams>> = std::sync::LazyLock::new(Mutex::default);
+static IDLE: std::sync::LazyLock<Mutex<IdlePool<Idle>>> =
+    std::sync::LazyLock::new(Mutex::default);
 
-/// The idle streams of each device and asked priority ([`IDLE`]).
-type IdleStreams = std::collections::HashMap<(DeviceId, i32), Vec<Idle>>;
+/// Removes every idle stream cached in [`IDLE`], releasing their retained
+/// primary contexts. When called outside process teardown (when
+/// [`crate::reclaim::discarding`] is `false`), each removed stream is also
+/// destroyed through the driver while its context retention is still alive.
+pub(crate) fn clear_idle() {
+    let drained = lock(&IDLE).drain_all();
+    if crate::reclaim::discarding() {
+        return;
+    }
+    if let Ok(driver) = driver() {
+        for idle in drained {
+            // SAFETY: `idle.raw` was created by this process, removed from
+            // `IDLE`, and is destroyed once here while `idle.retention` keeps
+            // its primary context alive.
+            let _ = unsafe { (driver.stream_destroy)(idle.raw) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod idle_pool_tests {
+    use super::{DEFAULT_IDLE_LIMIT, IdlePool};
+    use crate::DeviceId;
+
+    #[test]
+    fn idle_pool_enforces_default_limit_and_reuses_entries() {
+        let mut pool = IdlePool::<usize>::default();
+        let key = (DeviceId(0), 0);
+        let mut created = 0usize;
+
+        for i in 0..(DEFAULT_IDLE_LIMIT + 5) {
+            let kept = pool.try_push(key, || {
+                created += 1;
+                i
+            });
+            assert_eq!(kept, i < DEFAULT_IDLE_LIMIT);
+        }
+        assert_eq!(created, DEFAULT_IDLE_LIMIT);
+        assert_eq!(pool.pop(key), Some(DEFAULT_IDLE_LIMIT - 1));
+        assert!(pool.try_push(key, || 999));
+        assert!(!pool.try_push(key, || 1000));
+    }
+
+    #[test]
+    fn idle_pool_raise_limit_honors_higher_reservation_monotonically() {
+        let mut pool = IdlePool::<usize>::default();
+        let key = (DeviceId(1), -1);
+        let reserved = DEFAULT_IDLE_LIMIT + 16;
+
+        pool.raise_limit(key, reserved);
+        pool.raise_limit(key, 4);
+
+        for i in 0..reserved {
+            assert!(pool.try_push(key, || i));
+        }
+        assert!(!pool.try_push(key, || reserved));
+    }
+
+    #[test]
+    fn idle_pool_drain_all_clears_every_bucket() {
+        let mut pool = IdlePool::<usize>::default();
+        let k0 = (DeviceId(0), 0);
+        let k1 = (DeviceId(1), -1);
+
+        assert!(pool.try_push(k0, || 10));
+        assert!(pool.try_push(k0, || 11));
+        assert!(pool.try_push(k1, || 20));
+
+        let mut drained = pool.drain_all();
+        drained.sort_unstable();
+        assert_eq!(drained, vec![10, 11, 20]);
+        assert_eq!(pool.pop(k0), None);
+        assert_eq!(pool.pop(k1), None);
+    }
+}
 
 // SAFETY: as for `Stream`; the driver accepts `cuStreamDestroy` from any host
 // thread.
@@ -139,11 +283,12 @@ impl Drop for OwnedStream {
         if crate::reclaim::discarding() {
             return;
         }
-        if let Some(key) = self.reuse {
-            lock(&IDLE).entry(key).or_default().push(Idle {
+        if let Some(key) = self.reuse
+            && lock(&IDLE).try_push(key, || Idle {
                 raw: self.raw,
                 retention: self._retention.clone(),
-            });
+            })
+        {
             return;
         }
         if let Ok(driver) = driver() {
@@ -168,7 +313,7 @@ impl Stream {
     /// one an earlier stream of the same device and priority left idle ([`Idle`]):
     /// its last handle's drop keeps it for the next.
     pub fn with_priority(device: DeviceId, priority: i32) -> Result<Self> {
-        let idle = lock(&IDLE).get_mut(&(device, priority)).and_then(Vec::pop);
+        let idle = lock(&IDLE).pop((device, priority));
         if let Some(Idle { raw, retention }) = idle {
             let Retention::Primary { _context: context } = &retention;
             let context = context.raw();
@@ -250,6 +395,7 @@ impl Stream {
     ///
     /// When a stream cannot be created.
     pub fn reserve(device: DeviceId, priority: i32, count: usize) -> Result<()> {
+        lock(&IDLE).raise_limit((device, priority), count);
         let made = (0..count)
             .map(|_| Self::with_priority(device, priority))
             .collect::<Result<Vec<_>>>()?;

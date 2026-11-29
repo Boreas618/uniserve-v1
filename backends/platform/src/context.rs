@@ -220,12 +220,15 @@ impl PrimaryContext {
         *reset_done = true;
 
         // Join `platform`'s own background daemon threads (`cupti-flush` and
-        // `cuda-reclaim`) before calling `cuDevicePrimaryCtxReset_v2`. Joining
-        // `cuda-reclaim` also finishes
-        // any in-flight deferred release and drops any `PrimaryContext` clones
-        // held inside discarded release closures.
+        // `cuda-reclaim`) and drain cached idle streams before calling
+        // `cuDevicePrimaryCtxReset_v2`. Joining `cuda-reclaim` finishes any
+        // in-flight deferred release and drops `PrimaryContext` clones held in
+        // discarded release closures; draining idle streams drops retained
+        // `PrimaryContext` clones and ensures no stale stream handle can be
+        // reused after context destruction.
         crate::cupti::subscriber::shutdown();
         let mut result = crate::reclaim::discard();
+        crate::stream::clear_idle();
 
         let mut count = 0;
         // SAFETY: the driver writes the number of visible devices.
