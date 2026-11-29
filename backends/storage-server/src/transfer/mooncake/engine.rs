@@ -415,7 +415,7 @@ impl Batch {
     /// Returns an error from [`Batch::poll`], or [`Error::TransferTimeout`]; a transfer of the
     /// batch may still run then.
     pub(crate) fn wait(&mut self, expected: Instant, timeout: Duration) -> Result<()> {
-        crate::transfer::transport::wait_poll(expected, timeout, || self.poll())
+        crate::timer::wait_poll(expected, timeout, || self.poll())
     }
 
     /// Frees the batch once every transfer of it ended, waiting [`DROP_FREE_TIMEOUT`] at most;
