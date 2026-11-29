@@ -98,3 +98,10 @@ Each entry is written before the run it names and is not edited afterwards; the 
   - **TLC → Rust (`tlc_drive.py registry`):** `MC_Handles` 25 traces, 843 steps, 11 actions; `MC_Hierarchy` 25 traces, 840 steps, 16 actions; `MC_Combined` 30 traces, 1,156 steps, 17 actions (every action of `Next` the design enables) — 0 mismatches.
   - **Rust-side hazards (`rust_hazards.py registry`):** baseline passes; 11/11 mutations of `core/src/{handles,registry}.rs` break their target property (the same 11 as TLC).
   - **Verus:** `verus.sh` 152 verified, 0 errors; `verus_core.sh` 3,915 verified, 0 errors, as predicted.
+
+## 7. Every module parsed by SANY; `R5_UnregisterFallback`'s temporal step restated (`RegistryStep`, `prove.sh`), 2026-12-01
+
+- **Finding:** SANY, the TLA+ tools' standard front end, rejected `RegistryStep`, which `tlapm` accepted and proved: step `<1>3` of `R5_Guarantee` stated `[](IndInv /\ [Next]_vars) => [][UnregisterAction]_vars`, `[]` applied to an action not of the form `[A]_v`, which is not a TLA formula.
+- **Change:** the step states `[]IndInv /\ [][Next]_vars => [][UnregisterAction]_vars`, the two facts `<1>1` and `<1>2` establish, still by `OtherActionsKeepRemoved` and `PTL`. `tools/verification/scripts/sany.sh` (also `just verify-tla`) parses every module of every model with SANY, failing a module on an error or on a symbol two of its imports declare differently (warnings 4800 and 4801); every `prove.sh` now parses a module this way before proving it and fails it unproved when it does not parse. No model module changed, so the TLC drivers are not rerun.
+- **Run:** `sany.sh registry`; `prove.sh RegistryStep RegistryProof` (rank-4, 16 threads, stretch 6, logs under `artifacts/verification/sany/registry/`).
+- **Outcome:** all 14 modules parsed. `RegistryStep` all 444 obligations proved, `RegistryProof` all 118 (562, as entry 6); tlapm took each obligation whose fingerprint an earlier run had proved from the cache it seeded `proof/.tlacache` with, and proved the rest.

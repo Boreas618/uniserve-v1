@@ -646,6 +646,14 @@ message Drain {
   // runs every one to its end, admitting the queued ones in their turn, and
   // ends none as migratable; `deadline_ms` is not read.
   bool complete = 4;
+  // The epoch that serves next holds its pages in other regions and keeps the
+  // state of the requests in flight (no `Promote.recompute`): a token request
+  // still running at the deadline is not evicted; it computes no step more,
+  // and once its steps in flight landed it lends its committed positions for
+  // the KV cache's lease, ending as migratable with the lend, which its
+  // continuation imports. The engine's `Drained` waits for each such lend's
+  // return, at most one lease.
+  bool lend = 5;
 }
 
 message Promote {

@@ -561,7 +561,7 @@ THEOREM Survival == Spec => C3_Survival
     BY Invariant
   <1>2. Spec => [][Next]_vars
     BY PTL DEF Spec
-  <1>3. [](IndInv /\ [Next]_vars) => [][SurvivalAction]_vars
+  <1>3. []IndInv /\ [][Next]_vars => [][SurvivalAction]_vars
     BY NextSurvival, PTL
   <1> QED
     BY <1>1, <1>2, <1>3, PTL DEF C3_Survival

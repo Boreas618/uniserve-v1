@@ -1,1271 +1,1023 @@
-//! The layout of a rank's KV cache, as the model's cache layers describe it.
+//! The pages of the contexts a model declares, as the rank lays them out in its device arena.
 //!
-//! The cache is one pool of units. A *unit* is the pool's allocation quantum (unit 0 is the
-//! padding unit no page holds); a *column* is a layer's position inside a unit; a *plane* is the
-//! bytes of one field (keys or values) of one column of one unit; a group's page of
-//! `block_size` tokens occupies the group's `units_per_page` units. A cache whose model's
-//! attention reads the tokens an indexer selects keeps a third field beside them, the *index
-//! keys*: one plane per column of every unit, one key per `ratio` tokens of the column's page.
+//! The buffer pool places every block of a request's contexts in the arena of its group: a byte
+//! range at a multiple of the block's alignment, which its allocator chose (`evoserve::allocator`).
+//! A block is one range: the pages a kernel reads lie back to back inside it, each at an offset
+//! the layout fixes, so the pool, its allocator and its tables place, move and copy a block of a
+//! context as one page whatever the model's layer count, and a step's growth asks the allocator
+//! one demand per block. Which pages a block of a context holds, how many bytes each takes, where
+//! it lies in the block and at which alignment a kernel reads it are facts of the model's
+//! declarations alone, derived here once; the block's bytes and alignment are stated to the
+//! buffer pool with the session's classes (`storage::runtime::Class::pages`, one page each):
 //!
-//! A model that keeps a recurrent state per request keeps it in the same pool: the state group's
-//! block is [`CacheLayout::state_units`] consecutive units, and each field of each recurrent
-//! layer lies over consecutive cells of one column of one field's planes ([`StateCells`]), so a
-//! request's live state and every checkpoint of it are blocks of one numbering with the pages. A
-//! field's state in block `b` starts at the plane of the field's column at unit `b + unit`, so a
-//! kernel addresses it by the block's first unit and a block stride of one plane.
+//! | Context | Block | Page |
+//! | --- | --- | --- |
+//! | Appended ([`Appended`]) | `positions` positions of the request: its layers' pages in layer order ([`Appended::layer_offset`]) | One per layer: the layer's entries of every field of the block, each field's part from a multiple of [`PART_ALIGN`] bytes ([`Part`]) |
+//! | Overwritten ([`Overwritten`]) | The request's state: its pages in decreasing alignment, each alignment's in layer and field order ([`Overwritten::page_offset`]) | One per layer and field: one request's state of the field ([`StatePage`]) |
 //!
-//! The model owns the shape of its cache layers, so the layout is derived from it
-//! ([`CacheLayout::dense`], [`CacheLayout::hybrid`], [`CacheLayout::with_index_keys`],
-//! [`CacheLayout::with_draft`]) and checked once ([`CacheLayout::validated`]). How many units
-//! and request slots a rank's cache holds is not part of it: those are the capacity a rank
-//! resolves ([`KvCacheConfig`](super::KvCacheConfig)).
+//! Every page lies at a multiple of its own alignment in the arena: the block lies at a multiple
+//! of the largest of its pages' alignments, an appended block's pages are of one size, and an
+//! overwritten block's pages lie in decreasing alignment, every alignment a power of two that
+//! divides the bytes of every page before it, so no page needs padding before it.
+//!
+//! A page's alignment is the largest power of two dividing its bytes, at most [`MAX_ALIGN`]
+//! ([`align_of`]): a table entry is a page's offset divided by it, so the attention kernels read
+//! an appended context's field of every page through one view of the arena whose blocks lie at
+//! that stride (`evoserve::context::Pages::blocks`), and a recurrent kernel reads a state at its
+//! byte offset (`evoserve::context::Field::pages`).
+//!
+//! The classes are the contexts the arena holds, in declaration order: every appended context
+//! the model's attention pages and every overwritten context. A context keyed by content and a
+//! context of step rows hold no page of the arena.
+//!
+//! A field an appended context keeps at every position is stored in the deployment's cache
+//! element type ([`CacheLayout::new`]'s `stored`), and in E4M3 with one F32 scale per page of the
+//! field ([`Part::scaled`]); a field kept once every several positions (an indexer's keys), and
+//! every field of a context that holds the model's own encoding
+//! (`evoserve::context::Context::encoded`, whose kernels address it by its declared widths),
+//! keep the type the model declared. Every field of an overwritten context keeps its declared
+//! type.
+//!
+//! A field the model splits over the tensor-parallel group (`evoserve::context::Context::shard`)
+//! is described by the ranges of the model's axes its bytes hold ([`CacheLayout::arena`]): a
+//! part's rows are its entries times the extents of the entry's dimensions before the split one,
+//! and each row concatenates the field's slices, an entry of a slice being the extents after
+//! the split dimension in the stored element type. A handoff reshards a page between replicas of
+//! other layouts by it.
 
-use proto::request::PrefixCacheDtype;
-
-use super::info::PrefixCacheInfo;
-use crate::batch::cache::{CacheGroup, ContextPolicy};
-use crate::memory::context::{IndexKeys, StateField};
+use evoserve::context::Shard;
+use storage::protocol::{ArenaClass, ArenaPage, AxisRange, PagePart};
 use tensor::DType;
 
+use crate::batch::cache::ContextPolicy;
 use crate::error::{Error, Result};
+use crate::memory::context::{ContextLayout, StateField};
 
-/// Where one field of one recurrent layer lies in a block of the state group: over the cells of
-/// one column of one field's planes (keys or values), from one unit of the block on, the bytes of
-/// one state of the field filling as many consecutive cells as they need. The cells of one column
-/// of consecutive units are consecutive bytes of the planes, so a block's state of the field is
-/// one contiguous range.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StateCells {
-    /// The planes the field lies in: 0 for the key planes, 1 for the value planes.
-    pub field: u8,
-    /// The column of the planes.
-    pub column: u32,
-    /// The unit of the block the field starts at.
-    pub unit: u32,
-    /// The bytes of one state of the field.
-    pub bytes: u64,
+/// The byte alignment of every field's part in a page, and of every page: a multiple of every
+/// element size and of the widest vector access a kernel makes (`evoserve::context::PAGE_ALIGN`).
+pub const PART_ALIGN: u64 = 256;
+
+/// The largest alignment a page is read at: the device's allocation granularity, beyond which a
+/// larger power of two buys a kernel nothing.
+pub const MAX_ALIGN: u64 = 2 << 20;
+
+/// The alignment of a page of `bytes`: the largest power of two dividing them, at most
+/// [`MAX_ALIGN`]. Zero for a page of no bytes.
+pub fn align_of(bytes: u64) -> u64 {
+    bytes.isolate_lowest_one().min(MAX_ALIGN)
 }
 
-/// One cache group: layers that share a history window and a page shape, the state group, whose
-/// blocks hold the recurrent layers' states, or the draft cache.
+/// One field's part of a page of an appended context: one layer's entries of the field for the
+/// block's positions.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GroupLayout {
-    /// The group's declaration-driven retention policy.
-    pub policy: ContextPolicy,
-    /// Tokens of one page.
-    pub block_size: u32,
-    /// Units one page occupies: one for an attention or a draft group, the units of one block
-    /// for the state group ([`StateCells`]).
-    pub units_per_page: u32,
-    /// This rank's layers in column order: layer `k` lies in column `k % columns` of a page's
-    /// unit `k / columns`.
-    pub layers: Vec<String>,
-    /// The global cache-layer ids of those layers.
-    pub layer_ids: Vec<u32>,
-    /// Where this rank's layers start in the group's layer axis of a transfer between ranks.
-    pub axis_offset: u32,
-    /// The layers of that axis, in global cache-layer order.
-    pub axis_layers: u32,
-    /// Key/value heads this rank stores per layer.
-    pub num_kv_heads: u32,
-    /// Key/value heads of each layer across the tensor-parallel group.
-    pub total_kv_heads: u32,
-    /// The first of them this rank stores.
-    pub kv_head_offset: u32,
-    /// Elements of one head.
-    pub head_dim: u32,
-    /// The element type the group's planes store.
+pub struct Part {
+    /// The field's name as the model declared it, by which a kernel asks for it
+    /// (`evoserve::context::pages`).
+    pub name: String,
+    /// The element type the arena stores the field in.
     pub dtype: DType,
-    /// The element type the group's layers compute in, through which a converted value rounds.
-    pub compute_dtype: DType,
-    /// The index keys each layer keeps beside its keys and values, in `compute_dtype`, as the
-    /// model states them ([`crate::memory::context::Backing::Pages`]); `None` for layers that
-    /// attend every key.
-    pub index_keys: Option<IndexKeys>,
+    /// The extents of one entry of the field.
+    pub dims: Vec<usize>,
+    /// The positions one entry stands for (`evoserve::context::Context::every`).
+    pub every: u32,
+    /// Where the part begins in the page, a multiple of [`PART_ALIGN`].
+    pub offset: u64,
+    /// The bytes of the block's entries of the field.
+    pub bytes: u64,
+    /// How the field is split over the tensor-parallel group, as the model declared it.
+    pub shard: Option<Shard>,
 }
 
-impl GroupLayout {
-    /// Bytes one token of one layer's keys (or values) occupies.
-    pub(crate) fn row_bytes(&self) -> u64 {
-        u64::from(self.num_kv_heads) * u64::from(self.head_dim) * element_bytes(self.dtype)
+impl Part {
+    /// The entries of the field one page holds.
+    pub fn entries(&self, positions: u32) -> usize {
+        (positions / self.every.max(1)) as usize
     }
 
-    /// Bytes the index keys of one layer's `tokens` tokens occupy: one key of the layers'
-    /// compute type per `ratio` tokens. Zero for a group that keeps none.
-    pub(crate) fn index_bytes(&self, tokens: u32) -> u64 {
-        self.index_keys.map_or(0, |keys| {
-            let groups = tokens.checked_div(keys.ratio).unwrap_or(0);
+    /// Whether the field is stored in E4M3, divided by one F32 scale per page.
+    pub fn scaled(&self) -> bool {
+        self.dtype == DType::F8E4M3
+    }
 
-            u64::from(groups) * u64::from(keys.width) * element_bytes(self.compute_dtype)
+    /// The ranges of the model's axes the part holds in a page of `positions` positions; `None`
+    /// for a field the model states no split of.
+    pub fn described(&self, positions: u32) -> Option<PagePart> {
+        let entries = self.entries(positions) as u64;
+        described(&self.dims, self.dtype, entries, self.shard.as_ref()?).map(|part| PagePart {
+            offset: self.offset,
+            scaled: self.scaled(),
+            ..part
         })
     }
+}
 
-    /// Whether the group's blocks hold recurrent states.
-    pub fn state(&self) -> bool {
-        self.policy.is_overwrite()
+/// An appended context's pages: one page per layer and block of `positions` positions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Appended {
+    /// The context's name.
+    pub name: String,
+    /// The layers the rank keeps of the context.
+    pub layers: u32,
+    /// The bytes of one page, every part's included.
+    pub bytes: u64,
+    /// The alignment every page lies at ([`align_of`]).
+    pub align: u64,
+    /// The fields' parts of a page, in declaration order.
+    pub parts: Vec<Part>,
+}
+
+impl Appended {
+    /// The part of field `name`.
+    pub fn part(&self, name: &str) -> Option<&Part> {
+        self.parts.iter().find(|part| part.name == name)
     }
 
-    /// Whether the group holds appended keys and values that the model's attention layers index.
-    pub fn attention(&self) -> bool {
-        self.policy.required_rows()
+    /// The bytes of one block: every layer's page, back to back.
+    pub fn block_bytes(&self) -> u64 {
+        self.bytes * u64::from(self.layers)
+    }
+
+    /// Where layer `layer`'s page lies in a block, in bytes from the block's first: the pages lie
+    /// back to back in layer order.
+    pub fn layer_offset(&self, layer: u32) -> u64 {
+        self.bytes * u64::from(layer)
     }
 }
 
-/// The bytes of one element of `dtype`; zero for an element narrower than a byte, which no
-/// cache plane stores and [`CacheLayout::validated`] refuses.
-fn element_bytes(dtype: DType) -> u64 {
-    ops::abi::bytes(dtype).unwrap_or(0)
+/// One page of an overwritten context: one request's state of one field of one layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatePage {
+    /// The field's declaration: its name, element type and the extents of one state.
+    pub field: StateField,
+    /// The bytes the page takes: the state's, rounded up to [`PART_ALIGN`].
+    pub bytes: u64,
+    /// The alignment it lies at ([`align_of`]).
+    pub align: u64,
+    /// How the field is split over the tensor-parallel group, as the model declared it.
+    pub shard: Option<Shard>,
 }
 
-/// Device bytes one cell, a column of one unit, takes of the fields a forward reads: a key
-/// plane, a value plane and the flag of each, one F32 scale per plane when `quantized`, and
-/// `index_bytes` of index keys.
-fn cell_bytes(plane_bytes: u64, quantized: bool, index_bytes: u64) -> u64 {
-    let scale_bytes = if quantized { 2 * 4 } else { 0 };
-
-    2 * plane_bytes + 2 + scale_bytes + index_bytes
+impl StatePage {
+    /// The ranges of the model's axes the page holds, one state from its first byte; `None` for
+    /// a field the model states no split of.
+    pub fn described(&self) -> Option<PagePart> {
+        described(&self.field.dims, self.field.dtype, 1, self.shard.as_ref()?)
+    }
 }
 
-/// The element type the cache stores for the engine's `dtype`.
-fn stored(dtype: PrefixCacheDtype) -> DType {
-    ops::abi::from_wire(dtype.dtype())
+/// An overwritten context's pages: one page per layer and field, which one block of the context
+/// (the request's state) holds every one of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Overwritten {
+    /// The context's name.
+    pub name: String,
+    /// Each layer's pages, in the layers' and the fields' declaration order.
+    pub layers: Vec<Vec<StatePage>>,
+    /// The index of the context's first page among the layer fields of every overwritten context
+    /// ([`CacheLayout::fields`]): the row of the state tables and of the step's page columns its first
+    /// layer's first field takes.
+    pub first: usize,
+    /// Where each page lies in a block, in bytes from the block's first, in the order of
+    /// [`Self::pages`] ([`state_offsets`]).
+    pub offsets: Vec<u64>,
+    /// The bytes of one block: every page's.
+    pub bytes: u64,
+    /// The alignment a block lies at: the largest of its pages'.
+    pub align: u64,
 }
 
-/// The layout of the unit pool.
+impl Overwritten {
+    /// The context `name`'s pages `layers`, its first page `first` among the layer fields of every
+    /// overwritten context, laid out in one block ([`state_offsets`]).
+    pub fn new(name: String, layers: Vec<Vec<StatePage>>, first: usize) -> Self {
+        let pages: Vec<&StatePage> = layers.iter().flatten().collect();
+        let (offsets, bytes, align) = state_offsets(&pages);
+        Self {
+            name,
+            layers,
+            first,
+            offsets,
+            bytes,
+            align,
+        }
+    }
+
+    /// The pages of one block, layer by layer.
+    pub fn pages(&self) -> impl Iterator<Item = &StatePage> {
+        self.layers.iter().flatten()
+    }
+
+    /// Each distinct field of the context with the element type and extents of one request's
+    /// state of it and the layers that keep it, in declaration order: `"conv bf16 [3, 2048] x 30,
+    /// recurrent f32 [8, 128, 128] x 30"`. The precision a deployment keeps its recurrent states
+    /// in, as the rank states it at its start.
+    pub fn fields(&self) -> String {
+        let mut fields: Vec<(&StateField, usize)> = Vec::new();
+        for page in self.pages() {
+            match fields.iter_mut().find(|(field, _)| **field == page.field) {
+                Some((_, layers)) => *layers += 1,
+                None => fields.push((&page.field, 1)),
+            }
+        }
+
+        fields
+            .iter()
+            .map(|(field, layers)| {
+                format!(
+                    "{} {} {:?} x {layers}",
+                    field.name,
+                    field.dtype.as_str(),
+                    field.dims
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Where field `field` of layer `layer` lies in a block, in bytes from the block's first;
+    /// `None` for a page the context does not hold.
+    pub fn page_offset(&self, layer: usize, field: usize) -> Option<u64> {
+        let fields = self.layers.get(layer)?;
+        if field >= fields.len() {
+            return None;
+        }
+        let before: usize = self.layers[..layer].iter().map(Vec::len).sum();
+        self.offsets.get(before + field).copied()
+    }
+}
+
+/// Where each of `pages` (one block's, layer by layer) lies in the block, the block's bytes and
+/// its alignment: the pages in decreasing alignment, those of one alignment in their order, back
+/// to back. Every alignment is a power of two dividing its page's bytes, so the bytes before a
+/// page are a multiple of every alignment at or below its own and no page is padded; the block's
+/// alignment is the largest page's, so every page lies at a multiple of its own in the arena.
+fn state_offsets(pages: &[&StatePage]) -> (Vec<u64>, u64, u64) {
+    let mut order: Vec<usize> = (0..pages.len()).collect();
+    order.sort_by_key(|&index| std::cmp::Reverse(pages[index].align));
+
+    let mut offsets = vec![0; pages.len()];
+    let mut bytes = 0;
+    for index in order {
+        offsets[index] = bytes;
+        bytes += pages[index].bytes;
+    }
+    let align = pages.iter().map(|page| page.align).max().unwrap_or(0);
+    (offsets, bytes, align)
+}
+
+/// One class of the arena: what one context's block holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Class {
+    Appended(Appended),
+    Overwritten(Overwritten),
+}
+
+impl Class {
+    /// The context's name.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Appended(appended) => &appended.name,
+            Self::Overwritten(overwritten) => &overwritten.name,
+        }
+    }
+
+    /// The pages of one block as the buffer pool places them, `(bytes, alignment)` each
+    /// (`storage::runtime::Class::pages`): the block, one range that holds every page a kernel
+    /// reads ([`Self::offsets`]).
+    pub fn pages(&self) -> Vec<(u64, u64)> {
+        match self {
+            Self::Appended(appended) => vec![(appended.block_bytes(), appended.align)],
+            Self::Overwritten(overwritten) => vec![(overwritten.bytes, overwritten.align)],
+        }
+    }
+
+    /// Where each page a kernel reads lies in a block, in bytes from the block's first: an
+    /// appended context's layer by layer, an overwritten context's layer by layer and each layer's
+    /// fields in order, the order of the device tables' entries.
+    pub fn offsets(&self) -> Vec<u64> {
+        match self {
+            Self::Appended(appended) => (0..appended.layers)
+                .map(|layer| appended.layer_offset(layer))
+                .collect(),
+            Self::Overwritten(overwritten) => overwritten.offsets.clone(),
+        }
+    }
+}
+
+/// How a rank lays the contexts of its model out in its device arena.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CacheLayout {
-    /// Columns of one unit: the greatest common divisor of the groups' layer counts.
-    pub columns: u32,
-    /// Bytes of one plane: one layer's keys (or values) of one page of the first group.
-    pub plane_bytes: u64,
-    /// Whether the planes store FP8 with one scale per plane.
-    pub quantized: bool,
-    /// Device bytes one unit of the pool takes over every column: its planes, flags, scales and
-    /// index keys.
-    pub unit_bytes: u64,
-    /// The stored element type as the engine names it (`PrefixCacheInfo::dtype`).
-    pub dtype: PrefixCacheDtype,
-    /// The groups, attention groups first, then the draft group, the state group last.
-    groups: Vec<GroupLayout>,
-    /// The cells of each field of each recurrent layer in a block of the state group, in the
-    /// model's order of the layers and of each layer's fields; empty without a state group.
-    state: Vec<Vec<StateCells>>,
-    /// The field names corresponding to `state`, hashed into the state group's cache digests so
-    /// incompatible in-place state encodings (such as `KeyValue` vs `ValueKey` layouts of equal
-    /// byte size) never alias retained prefix cache blocks.
-    state_names: Vec<Vec<String>>,
-    /// Distinct element types stored inside the state group's fields; empty without a state group.
-    state_dtypes: Vec<DType>,
+    /// The positions one block of an appended context holds, and between two checkpoints of an
+    /// overwritten one: the deployment's block size.
+    pub positions: u32,
+    /// The classes, in the order of the contexts that declare them: class `c` of the session is
+    /// `classes[c]`.
+    pub classes: Vec<Class>,
+    /// The context each class lays out, by its index among the model's contexts.
+    pub contexts: Vec<usize>,
+    /// Each class's retention and keying policy, as its context declares it.
+    pub policies: Vec<ContextPolicy>,
+    /// Each layer field of the overwritten contexts, in their order: the state table's fields
+    /// axis.
+    pub fields: Vec<StatePage>,
 }
 
 impl CacheLayout {
-    /// How this rank lays its part of a unit out, as it states it to the Storage Server with its
-    /// runs (`storage::protocol::UnitLayout`): the attention groups, each the class of its index
-    /// in the session's layout, which a handoff between replicas reshards by their heads. The
-    /// draft and the state groups are not resharded: a decode replica refills the one, and a
-    /// block of the other copies unit by unit between replicas of one layout.
-    pub(crate) fn unit_layout(&self) -> ::storage::protocol::UnitLayout {
-        let classes = self
-            .groups
-            .iter()
-            .enumerate()
-            .filter(|(_, group)| group.attention())
-            .map(|(class, group)| ::storage::protocol::PageLayout {
-                class: class as u8,
-                block_size: group.block_size,
-                layers: group.layer_ids.clone(),
-                kv_heads: group.num_kv_heads,
-                kv_head_offset: group.kv_head_offset,
-                total_kv_heads: group.total_kv_heads,
-                head_bytes: (u64::from(group.head_dim) * element_bytes(group.dtype)) as u32,
-                quantized: self.quantized,
-                index_bytes: group.index_bytes(group.block_size / self.group_span(group)),
-            })
-            .collect();
-        ::storage::protocol::UnitLayout {
-            columns: self.columns,
-            classes,
-        }
-    }
-
-    /// The cache of one group of `layers` attention layers: one column per layer, each holding
-    /// `block_size` rows of `kv_heads × head_dim` of `dtype`, with a scale per plane when
-    /// `dtype` is FP8.
-    pub fn dense(
-        block_size: u32,
-        layers: u32,
-        kv_heads: u32,
-        head_dim: u32,
-        dtype: PrefixCacheDtype,
-    ) -> Self {
-        let element = stored(dtype);
-        let row_bytes = u64::from(kv_heads) * u64::from(head_dim) * element_bytes(element);
-        let plane_bytes = row_bytes * u64::from(block_size);
-
-        // Every layer writes its own column, so a unit spans every column: a key plane, a value
-        // plane and the two flags of each, and for FP8 one F32 scale per plane.
-        let columns = layers.max(1);
-        let quantized = matches!(dtype, PrefixCacheDtype::Float8E4m3Fn);
-
-        Self {
-            columns,
-            plane_bytes,
-            quantized,
-            unit_bytes: u64::from(columns) * cell_bytes(plane_bytes, quantized, 0),
-            dtype,
-            groups: vec![GroupLayout {
-                policy: ContextPolicy::append(),
-                block_size,
-                units_per_page: 1,
-                layers: (0..layers).map(|layer| format!("layers.{layer}")).collect(),
-                layer_ids: (0..layers).collect(),
-                axis_offset: 0,
-                axis_layers: layers,
-                num_kv_heads: kv_heads,
-                total_kv_heads: kv_heads,
-                kv_head_offset: 0,
-                head_dim,
-                dtype: element,
-                compute_dtype: DType::BF16,
-                index_keys: None,
-            }],
-            state: Vec::new(),
-            state_names: Vec::new(),
-            state_dtypes: Vec::new(),
-        }
-    }
-
-    /// The layout whose attention layers keep the index keys `keys` the model states
-    /// ([`crate::memory::context::Backing::Pages`]): every cell gains one index-key plane beside
-    /// its key and value planes, `block_size / ratio` keys of `width` elements of the layers'
-    /// compute type, whatever the cache stores its keys and values in. The plane has no flag
-    /// and no scale: a reader reads the keys of completed groups alone, which their writer
-    /// stored.
-    ///
-    /// The draft group stores what the first group's planes hold, so a drafter's layers keep
-    /// the same index keys, whether the draft cache is added before or after.
+    /// The layout of `contexts`, a model's declarations, in blocks of `positions` positions, an
+    /// appended context's fields kept at every position stored in `stored`.
     ///
     /// # Errors
     ///
-    /// A layout that keeps index keys already, or index keys the pages do not hold in whole
-    /// ([`Self::validated`]).
-    pub fn with_index_keys(mut self, keys: IndexKeys) -> Result<Self> {
-        if self.groups.iter().any(|group| group.index_keys.is_some()) {
-            return Err(Error::Invalid(
-                "a cache layout states its index keys once".into(),
-            ));
+    /// A block of no positions; an appended context of no layer, of no field, of a field kept
+    /// every number of positions that does not divide a block, or of a field whose element type
+    /// has no whole-byte width; an overwritten context of a field of no bytes; or no class.
+    pub fn new(contexts: &[ContextLayout], positions: u32, stored: DType) -> Result<Self> {
+        if positions == 0 {
+            return Err(Error::Invalid("a block of no positions".into()));
         }
 
-        for group in &mut self.groups {
-            if !group.state() {
-                group.index_keys = Some(keys);
+        let mut classes = Vec::new();
+        let mut indices = Vec::new();
+        let mut policies = Vec::new();
+        let mut fields = Vec::new();
+        for (index, context) in contexts.iter().enumerate() {
+            if context.is_content() || context.ephemeral {
+                continue;
             }
-        }
-        self.unit_bytes += u64::from(self.columns) * self.index_bytes();
-
-        self.validated()
-    }
-
-    /// Bytes of one index-key plane: one layer's index keys of one page of the first group.
-    /// Zero for a cache whose layers keep none.
-    pub fn index_bytes(&self) -> u64 {
-        self.groups
-            .first()
-            .map_or(0, |group| group.index_bytes(group.block_size))
-    }
-
-    /// The shape of the index keys that `pages` pages of `tokens` tokens of one of `group`'s
-    /// layers lend, `[pages, tokens / ratio, width]` in the group's compute type
-    /// ([`crate::memory::pool::Blocks::index_keys`]); `None` for a group that keeps none.
-    ///
-    /// # Errors
-    ///
-    /// When a page's keys do not fill an index-key plane, so the pages would not be the
-    /// planes of consecutive cells.
-    pub(crate) fn index_shape(
-        &self,
-        group: &GroupLayout,
-        pages: usize,
-        tokens: u32,
-    ) -> Result<Option<[usize; 3]>> {
-        let Some(keys) = group.index_keys else {
-            return Ok(None);
-        };
-
-        let bytes = group.index_bytes(tokens);
-        if bytes == 0 || bytes != self.index_bytes() {
-            return Err(Error::Invariant(format!(
-                "the index keys of a page of {tokens} tokens take {bytes} bytes and an \
-                 index-key plane {}",
-                self.index_bytes()
-            )));
-        }
-        Ok(Some([
-            pages,
-            (tokens / keys.ratio) as usize,
-            keys.width as usize,
-        ]))
-    }
-
-    /// The layout, once its fields are checked against each other.
-    ///
-    /// # Errors
-    ///
-    /// When a group has no layers, a page of a group takes no unit or holds no token, a group
-    /// stores an element narrower than a byte, the attention groups' layer counts do not make
-    /// the stated columns, the state group is not the last group or a field of its block lies
-    /// outside the block's cells, the draft group does not lie over one unit, a group's index keys are
-    /// not whole groups of a cell's tokens that fill the cache's index-key plane, or a unit is
-    /// smaller than its planes.
-    pub fn validated(self) -> Result<Self> {
-        if self.groups.is_empty() {
-            return Err(Error::Invalid(
-                "a cache layout needs at least one group".into(),
-            ));
-        }
-
-        for group in &self.groups {
-            if group.layers.is_empty() || group.layers.len() != group.layer_ids.len() {
-                return Err(Error::Invalid(format!(
-                    "cache group {:?} needs one global id per layer",
-                    group.layers
-                )));
-            }
-            if group.units_per_page == 0 || group.block_size == 0 {
-                return Err(Error::Invalid(format!(
-                    "cache group {:?} needs a page of at least one token and one unit",
-                    group.layers
-                )));
-            }
-            if element_bytes(group.dtype) == 0 {
-                return Err(Error::Invalid(format!(
-                    "cache group {:?} stores {}, which has no whole-byte element",
-                    group.layers,
-                    ops::abi::name(group.dtype)
-                )));
-            }
-            if group.kv_head_offset + group.num_kv_heads > group.total_kv_heads {
-                return Err(Error::Invalid(format!(
-                    "cache group {:?} stores heads it does not have",
-                    group.layers
-                )));
-            }
-            if group.axis_offset + group.layers.len() as u32 > group.axis_layers {
-                return Err(Error::Invalid(format!(
-                    "cache group {:?} lies outside its transfer layer axis",
-                    group.layers
-                )));
-            }
-            self.check_index_keys(group)?;
-        }
-
-        if let Some((last, rest)) = self.groups.split_last()
-            && rest.iter().any(GroupLayout::state)
-        {
-            return Err(Error::Invalid(format!(
-                "the state group must be the last cache group, which is {:?}",
-                last.layers
-            )));
-        }
-        if let Some(state) = self.groups.iter().find(|group| group.state()) {
-            let units = u64::from(state.units_per_page);
-            let outside = self.state.iter().flatten().find(|cells| {
-                cells.field > 1
-                    || cells.column >= self.columns
-                    || u64::from(cells.unit) + cells.bytes.div_ceil(self.plane_bytes.max(1)) > units
-            });
-            if let Some(cells) = outside {
-                return Err(Error::Invalid(format!(
-                    "a field of the state group's block lies at {cells:?}, outside a block of \
-                     {units} units of {} columns",
-                    self.columns
-                )));
-            }
-        } else if !self.state.is_empty() {
-            return Err(Error::Invalid(
-                "a cache layout lays state fields out without a state group".into(),
-            ));
-        }
-
-        // Secondary appended groups with fewer layers than `columns` span `span > 1` columns per
-        // layer inside one unit (`with_appended`), and the state group's fields pack into the
-        // cells the planes hold anyway, so neither bounds the pool's column count.
-        let base_block = self.groups[0].block_size;
-        let columns = self
-            .groups
-            .iter()
-            .filter(|group| group.attention() && group.block_size <= base_block)
-            .fold(0, |columns, group| gcd(columns, group.layers.len() as u32));
-        for group in self
-            .groups
-            .iter()
-            .filter(|group| group.attention() && group.block_size > base_block)
-        {
-            let layers = group.layers.len() as u32;
-            let span = span_of(self.columns, layers);
-            if layers > self.columns
-                || group.units_per_page != 1
-                || group.block_size != base_block * span
-            {
-                return Err(Error::Invalid(format!(
-                    "spanned appended group {:?} of {layers} layers (block {}, {} units/page) \
-                     disagrees with {} columns and base block {base_block}",
-                    group.layers, group.block_size, group.units_per_page, self.columns
-                )));
-            }
-        }
-        if self.columns != columns {
-            return Err(Error::Invalid(format!(
-                "the cache layout's {} columns disagree with its groups' {columns}",
-                self.columns
-            )));
-        }
-
-        let column_bytes = self.plane_bytes + self.index_bytes();
-        if self.plane_bytes == 0 || self.unit_bytes < u64::from(self.columns) * column_bytes {
-            return Err(Error::Invalid(
-                "a cache unit holds at least one plane and the index keys of every column".into(),
-            ));
-        }
-        Ok(self)
-    }
-
-    /// Checks the index keys `group` keeps, when it keeps any: one key per `ratio` tokens of
-    /// the tokens a cell holds of one of its layers, in bytes the index-key plane of every cell
-    /// of the cache.
-    fn check_index_keys(&self, group: &GroupLayout) -> Result<()> {
-        let Some(keys) = group.index_keys else {
-            return Ok(());
-        };
-        if group.state() {
-            return Err(Error::Invalid(
-                "the state group's blocks hold states and no index keys".into(),
-            ));
-        }
-
-        // A spanned appended layer's page lies over its span of columns, an unspanned layer's over one.
-        let tokens = group.block_size / self.group_span(group);
-        if keys.width == 0 || keys.ratio == 0 || !tokens.is_multiple_of(keys.ratio) {
-            return Err(Error::Invalid(format!(
-                "cache group {:?} keeps index keys of {} elements per {} tokens, and a cell \
-                 holds {tokens} tokens",
-                group.layers, keys.width, keys.ratio
-            )));
-        }
-
-        let bytes = group.index_bytes(tokens);
-        if bytes == 0 || bytes != self.index_bytes() {
-            return Err(Error::Invalid(format!(
-                "cache group {:?} keeps {bytes} bytes of index keys a cell, and the cache's \
-                 index-key plane is {} bytes",
-                group.layers,
-                self.index_bytes()
-            )));
-        }
-        Ok(())
-    }
-
-    /// The device bytes one unit of the pool holds over every column in the planes a device
-    /// cache splits into segments: both value planes and, when the layout keeps them, the
-    /// index-key plane, which a segment's release gives back and its creation takes
-    /// (`crate::memory::pool::segments`). The flags and scales of a unit are no part of it.
-    pub fn split_bytes(&self) -> u64 {
-        u64::from(self.columns) * (2 * self.plane_bytes + self.index_bytes())
-    }
-
-    /// The units of one block of the state group: the fewest over whose cells every field of
-    /// every recurrent layer lies ([`Self::hybrid`]). Zero for a cache that keeps no state group.
-    pub fn state_units(&self) -> u32 {
-        self.state_group()
-            .map_or(0, |group| self.groups[group].units_per_page)
-    }
-
-    /// The cache as the rank reports it to the engine, for a pool of `num_units` units. The
-    /// rank fills in what it learns later: its segments, identities and endpoint.
-    pub fn info(&self, num_units: u32) -> PrefixCacheInfo {
-        PrefixCacheInfo {
-            num_units,
-            dtype: self.dtype,
-            groups: self
-                .groups
-                .iter()
-                .map(|group| CacheGroup {
-                    policy: group.policy,
-                    block_size: group.block_size,
-                    units_per_page: group.units_per_page,
-                    layer_ids: group.layer_ids.clone(),
-                    num_kv_heads: group.num_kv_heads,
-                    total_kv_heads: group.total_kv_heads,
-                    kv_head_offset: group.kv_head_offset,
-                    head_dim: group.head_dim,
-                })
-                .collect(),
-            plane_runs: Vec::new(),
-            scratch_units: 0,
-            segments: Vec::new(),
-            held_segments: 0,
-            inherited_start: 0,
-            inherited_units: 0,
-        }
-    }
-
-    /// The units of the pool a capacity of `tokens` tokens takes: the whole pages of those
-    /// tokens in every attention group. The draft group's pages take units the capacity holds as
-    /// far as they are free, and a request's state blocks are counted per request.
-    pub fn token_units(&self, tokens: u64) -> u64 {
-        self.groups
-            .iter()
-            .filter(|group| group.attention())
-            .map(|group| tokens / u64::from(group.block_size) * u64::from(group.units_per_page))
-            .sum()
-    }
-
-    /// Planes of one field one page of `group` spans in the pool: every column of every unit of
-    /// the page.
-    pub(crate) fn page_planes(&self, group: &GroupLayout) -> u64 {
-        u64::from(group.units_per_page) * u64::from(self.columns)
-    }
-
-    /// The cache of a model of `layers` attention layers and the overwritten contexts' layers
-    /// `state`, each layer's fields in the model's order of them
-    /// ([`crate::memory::context::state_layers`]): one attention group as [`Self::dense`] lays
-    /// it out, and the state group after it, whose block of [`Self::state_units`] units of the
-    /// same pool holds one state of every recurrent layer.
-    ///
-    /// The block's cells are `2 · columns` runs of `units` cells, one per field of the planes and
-    /// column, in that order; the fields of every layer, in order, fill them one after another,
-    /// each from a cell boundary over the cells its bytes need, a field that would cross the end
-    /// of a run starting the next. The block is the fewest units for which every field fits.
-    ///
-    /// # Errors
-    ///
-    /// No attention layer, no recurrent layer, a layer that keeps no field, or a field of no
-    /// bytes.
-    pub fn hybrid(
-        block_size: u32,
-        layers: u32,
-        kv_heads: u32,
-        head_dim: u32,
-        dtype: PrefixCacheDtype,
-        state: &[Vec<StateField>],
-    ) -> Result<Self> {
-        let recurrent = state.len() as u32;
-        let fieldless = state.iter().any(Vec::is_empty);
-        if layers == 0 || recurrent == 0 || fieldless {
-            return Err(Error::Invalid(format!(
-                "a hybrid cache of {layers} attention layers and {recurrent} recurrent layers, \
-                 each of which keeps a field"
-            )));
-        }
-
-        let mut layout = Self::dense(block_size, layers, kv_heads, head_dim, dtype);
-
-        // The cells each field fills, in the model's order of the layers and their fields.
-        let mut cells: Vec<Vec<u64>> = Vec::with_capacity(state.len());
-        let mut names: Vec<Vec<String>> = Vec::with_capacity(state.len());
-        let mut dtypes: Vec<DType> = Vec::new();
-        for fields in state {
-            let mut held = Vec::with_capacity(fields.len());
-            let mut layer_names = Vec::with_capacity(fields.len());
-            for field in fields {
-                let bytes = field.bytes()?;
-                if bytes == 0 {
-                    return Err(Error::Invalid(format!(
-                        "the recurrent state's field {} holds no byte",
-                        field.name
-                    )));
-                }
-                held.push(bytes);
-                layer_names.push(field.name.clone());
-                if !dtypes.contains(&field.dtype) {
-                    dtypes.push(field.dtype);
-                }
-            }
-            cells.push(held);
-            names.push(layer_names);
-        }
-
-        // The fewest units a block of which holds every field: at least the widest field's
-        // cells, and at least the cells of all over the runs of a unit's cells.
-        let plane = layout.plane_bytes.max(1);
-        let runs = 2 * u64::from(layout.columns);
-        let widest = cells
-            .iter()
-            .flatten()
-            .map(|bytes| bytes.div_ceil(plane))
-            .max();
-        let total: u64 = cells
-            .iter()
-            .flatten()
-            .map(|bytes| bytes.div_ceil(plane))
-            .sum();
-        let mut units = widest.unwrap_or(1).max(total.div_ceil(runs));
-        let placed = loop {
-            if let Some(placed) = fill(&cells, (plane, runs, layout.columns), units) {
-                break placed;
-            }
-            units += 1;
-        };
-        let units = u32::try_from(units).map_err(|_| {
-            Error::Invalid("a state block of more units than a pool numbers".into())
-        })?;
-        layout.state = placed;
-        layout.state_names = names;
-        layout.state_dtypes = dtypes;
-
-        layout.groups.push(GroupLayout {
-            policy: ContextPolicy::overwrite(),
-            block_size,
-            units_per_page: units,
-            layers: (0..recurrent)
-                .map(|layer| format!("recurrent.{layer}"))
-                .collect(),
-            layer_ids: (layers..layers + recurrent).collect(),
-            axis_offset: 0,
-            axis_layers: recurrent,
-            // A state block holds bytes: one head of one element per layer.
-            num_kv_heads: 1,
-            total_kv_heads: 1,
-            kv_head_offset: 0,
-            head_dim: 1,
-            dtype: DType::BF16,
-            compute_dtype: DType::BF16,
-            index_keys: None,
-        });
-
-        layout.validated()
-    }
-
-    /// Adds a secondary appended attention-plane context (such as an embedded MTP or DSpark KV
-    /// context) to the pool before the state group, whose entries also depend on the `after`
-    /// input positions after their own (`ContextPolicy::after`).
-    ///
-    /// When `layers < self.columns`, each layer spans `span = span_of(self.columns, layers)`
-    /// columns of a unit so a single unit stores `first.block_size * span` logical positions
-    /// without wasting columns; its pooled page table expands each logical page into `span`
-    /// consecutive sub-page entries of `first.block_size` tokens.
-    pub fn with_appended(
-        mut self,
-        name: &str,
-        layers: u32,
-        kv_heads: u32,
-        head_dim: u32,
-        after: u32,
-    ) -> Result<Self> {
-        let first = self
-            .groups
-            .first()
-            .cloned()
-            .ok_or_else(|| Error::Invalid("an appended group beside no primary group".into()))?;
-        if layers == 0 || layers > self.columns {
-            return Err(Error::Invalid(format!(
-                "appended context `{name}` has {layers} layers over a cache of {} columns",
-                self.columns
-            )));
-        }
-        if kv_heads != first.num_kv_heads || head_dim != first.head_dim {
-            return Err(Error::Invalid(format!(
-                "appended context `{name}` has {kv_heads} heads of {head_dim} over planes of {} \
-                 heads of {}",
-                first.num_kv_heads, first.head_dim
-            )));
-        }
-
-        let span = span_of(self.columns, layers);
-        let ids = self
-            .groups
-            .iter()
-            .flat_map(|group| group.layer_ids.iter().copied())
-            .max()
-            .map_or(0, |id| id + 1);
-        let added = GroupLayout {
-            policy: ContextPolicy::append().after(after),
-            block_size: first.block_size * span,
-            units_per_page: 1,
-            layers: (0..layers).map(|layer| format!("{name}.{layer}")).collect(),
-            layer_ids: (ids..ids + layers).collect(),
-            axis_offset: 0,
-            axis_layers: layers,
-            ..first
-        };
-
-        let at = self
-            .groups
-            .iter()
-            .position(GroupLayout::state)
-            .unwrap_or(self.groups.len());
-        self.groups.insert(at, added);
-        self.validated()
-    }
-
-    /// Columns of one unit that each layer of `group` spans (`1` for primary/unspanned groups,
-    /// `group.block_size / first.block_size` for spanned secondary appended groups).
-    pub fn group_span(&self, group: &GroupLayout) -> u32 {
-        let Some(first) = self.groups.first() else {
-            return 1;
-        };
-        if !group.attention() || group.block_size <= first.block_size {
-            1
-        } else {
-            group.block_size / first.block_size
-        }
-    }
-
-    /// The state group's index, when the layout holds one.
-    pub fn state_group(&self) -> Option<usize> {
-        self.groups.iter().position(GroupLayout::state)
-    }
-
-    /// Whether raw bytes written by any recurrent state field could decode as non-finite values
-    /// (such as NaN) when a recycled pool unit is reused as an attention KV page.
-    ///
-    /// When every recurrent state field shares the same floating-point element type as every
-    /// attention group (for example, BF16 GDN/conv state with a BF16 KV cache), finite state
-    /// tensors already consist solely of finite values in the attention cache's element type, so
-    /// recycling a unit does not require zeroing its value planes.
-    pub(crate) fn state_may_poison_attention(&self) -> bool {
-        if self.state_group().is_none() {
-            return false;
-        }
-        !self
-            .groups
-            .iter()
-            .filter(|group| group.attention())
-            .all(|group| {
-                self.state_dtypes
+            let class = if context.is_overwrite() {
+                let layers = context
+                    .fields
                     .iter()
-                    .all(|&state_dtype| state_dtype == group.dtype)
-            })
+                    .map(|layer| {
+                        layer
+                            .iter()
+                            .enumerate()
+                            .map(|(index, field)| {
+                                state_page(
+                                    field,
+                                    context.shards.get(index).and_then(Option::as_ref),
+                                )
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let overwritten = Overwritten::new(context.name.clone(), layers, fields.len());
+                fields.extend(overwritten.pages().cloned());
+                Class::Overwritten(overwritten)
+            } else if context.is_paged() {
+                Class::Appended(appended(context, positions, stored)?)
+            } else {
+                continue;
+            };
+            classes.push(class);
+            indices.push(index);
+            policies.push(policy(context));
+        }
+        if classes.is_empty() {
+            return Err(Error::Invalid(
+                "the model declares no context the arena holds".into(),
+            ));
+        }
+
+        Ok(Self {
+            positions,
+            classes,
+            contexts: indices,
+            policies,
+            fields,
+        })
     }
 
-    /// How many attention groups the layout holds, which the model's attention layers index:
-    /// they come first, before the optional state group.
-    pub fn attention_groups(&self) -> usize {
-        self.groups.iter().filter(|group| group.attention()).count()
-    }
-
-    /// How many cache groups the layout holds in total.
-    pub fn group_count(&self) -> usize {
-        self.groups.len()
-    }
-
-    /// The cache group at `index`, when present.
-    pub fn group(&self, index: usize) -> Option<&GroupLayout> {
-        self.groups.get(index)
-    }
-
-    /// Each cache group's policy and block size, in class order (`Capacity::cache_groups`).
+    /// Each class's policy and the positions of one of its blocks, in class order
+    /// (`crate::batch::Capacity::cache_groups`).
     pub fn cache_groups(&self) -> Vec<(ContextPolicy, u32)> {
-        self.groups
+        self.policies
             .iter()
-            .map(|group| (group.policy, group.block_size))
+            .map(|policy| (*policy, self.positions))
             .collect()
     }
 
-    /// How many groups may be stored in the host tier.
-    pub(crate) fn stored_groups(&self) -> usize {
-        self.groups.len()
-    }
-
-    /// The fewest units a cache of this layout serves with: the padding unit and one page of every
-    /// cache group, the state group's page being one state block.
-    pub(crate) fn fewest_units(&self) -> u32 {
-        1 + self
-            .groups
+    /// The class of the context `index` names among the model's, if the arena holds it.
+    pub fn class_of(&self, index: usize) -> Option<u8> {
+        self.contexts
             .iter()
-            .map(|group| group.units_per_page)
-            .sum::<u32>()
+            .position(|&context| context == index)
+            .and_then(|class| u8::try_from(class).ok())
     }
 
-    /// The widest recurrent state field's span in planes (frames) inside a state block.
-    pub(crate) fn state_frames(&self) -> u32 {
-        self.state
+    /// The appended classes, each with its class number.
+    pub fn appended(&self) -> impl Iterator<Item = (u8, &Appended)> {
+        self.classes
             .iter()
-            .flatten()
-            .map(|cells| cells.bytes.div_ceil(self.plane_bytes.max(1)) as u32)
-            .max()
-            .unwrap_or(0)
+            .enumerate()
+            .filter_map(|(class, layout)| match layout {
+                Class::Appended(appended) => Some((class as u8, appended)),
+                Class::Overwritten(_) => None,
+            })
     }
 
-    /// Checks that every attention group lays one page over one unit whose per-column sub-page
-    /// fills one plane.
-    pub(crate) fn check_attention_pages(&self) -> Result<()> {
-        for (index, group) in self.groups.iter().enumerate() {
-            if !group.attention() {
-                continue;
-            }
-            if group.units_per_page != 1 {
-                return Err(Error::Unsupported(format!(
-                    "attention group {index} lays a page over {} units, and a token's cache \
-                     slot and a page-table entry name one",
-                    group.units_per_page
-                )));
-            }
-            let sub_page = group.block_size / self.group_span(group);
-            if u64::from(sub_page) * group.row_bytes() != self.plane_bytes {
-                return Err(Error::Invalid(format!(
-                    "attention group {index}'s sub-page of {sub_page} tokens of {} bytes does \
-                     not fill a plane of {} bytes",
-                    group.row_bytes(),
-                    self.plane_bytes
-                )));
-            }
-        }
-        Ok(())
+    /// Whether a page an appended class is placed on must be cleared before a batch reads it.
+    ///
+    /// The attention kernels read a block's page whole, past a row's last written position, and
+    /// mask those positions with zero weights; a non-finite value there still poisons the sum
+    /// (`0 · NaN`). A page that held the class's own entries before holds finite values of its
+    /// element type, but one whose bytes last held a recurrent state (an F32 matrix read as BF16
+    /// halves) or a field of another element type can hold NaN or infinity. So a placed page is
+    /// cleared when the arena also keeps an overwritten context or appended fields of more than
+    /// one element type, the condition under which vLLM zeroes its newly allocated attention
+    /// blocks (`KVCacheConfig::needs_kv_cache_zeroing`: Mamba layers or mixed-precision KV).
+    pub fn clears_placed_pages(&self) -> bool {
+        let mut dtypes = self
+            .appended()
+            .flat_map(|(_, appended)| appended.parts.iter().map(|part| part.dtype));
+        let first = dtypes.next();
+
+        self.overwritten().next().is_some() || dtypes.any(|dtype| Some(dtype) != first)
     }
 
-    /// The attention group `group`'s layout.
-    pub(crate) fn attention_group(&self, group: usize) -> Result<&GroupLayout> {
-        self.groups
-            .get(group)
-            .filter(|layout| layout.attention())
-            .ok_or_else(|| Error::Invalid(format!("the cache has no attention group {group}")))
+    /// The overwritten classes, each with its class number.
+    pub fn overwritten(&self) -> impl Iterator<Item = (u8, &Overwritten)> {
+        self.classes
+            .iter()
+            .enumerate()
+            .filter_map(|(class, layout)| match layout {
+                Class::Overwritten(overwritten) => Some((class as u8, overwritten)),
+                Class::Appended(_) => None,
+            })
     }
 
-    /// Appends the state group's block shape, field cell locations, and field names to `digest`.
-    pub(crate) fn hash_state(&self, digest: &mut ::storage::key::Digest, group: &GroupLayout) {
-        if group.state() {
-            digest.text("state-cells");
-            digest.number(u64::from(group.units_per_page));
-            for cells in self.state.iter().flatten() {
-                digest.numbers(&[
-                    u64::from(cells.field),
-                    u64::from(cells.column),
-                    u64::from(cells.unit),
-                    cells.bytes,
-                ]);
+    /// Per class whose every field the model splits over the tensor-parallel group, the ranges
+    /// of the model's axes each page of a block holds, in the order [`Class::pages`] states the
+    /// pages (`storage::protocol::UnitLayout::arena`). A class of a field the model states no
+    /// split of is left out: its pages move only between replicas of one layout.
+    pub fn arena(&self) -> Vec<ArenaClass> {
+        self.classes
+            .iter()
+            .enumerate()
+            .filter_map(|(class, layout)| {
+                // One page, the block: each layer's parts at their place in it.
+                let page = match layout {
+                    Class::Appended(appended) => {
+                        let mut parts = Vec::new();
+                        for layer in 0..appended.layers {
+                            for part in &appended.parts {
+                                let mut described = part.described(self.positions)?;
+                                described.offset += appended.layer_offset(layer);
+                                parts.push(described);
+                            }
+                        }
+                        ArenaPage {
+                            bytes: appended.block_bytes(),
+                            parts,
+                        }
+                    }
+                    Class::Overwritten(overwritten) => {
+                        let parts = overwritten
+                            .pages()
+                            .zip(&overwritten.offsets)
+                            .map(|(page, &offset)| {
+                                let mut described = page.described()?;
+                                described.offset += offset;
+                                Some(described)
+                            })
+                            .collect::<Option<Vec<_>>>()?;
+                        ArenaPage {
+                            bytes: overwritten.bytes,
+                            parts,
+                        }
+                    }
+                };
+                let pages = vec![page];
+                Some(ArenaClass {
+                    class: u8::try_from(class).ok()?,
+                    pages,
+                })
+            })
+            .collect()
+    }
+
+    /// The bytes one request's state takes over every overwritten context: one block of each.
+    pub fn state_bytes(&self) -> u64 {
+        self.overwritten()
+            .map(|(_, overwritten)| overwritten.bytes)
+            .sum()
+    }
+
+    /// The bytes one block of every appended context takes: what `positions` positions of a
+    /// request cost the arena.
+    pub fn block_bytes(&self) -> u64 {
+        self.appended()
+            .map(|(_, appended)| appended.bytes * u64::from(appended.layers))
+            .sum()
+    }
+
+    /// The bytes the fewest requests an arena serves with take: one block of every appended
+    /// context and one request's state.
+    pub fn fewest_bytes(&self) -> u64 {
+        self.block_bytes() + self.state_bytes()
+    }
+
+    /// The device bytes the per-page state takes for `bytes` of arena: per appended context, a
+    /// written flag per page index at its alignment and an F32 scale per page index of each field
+    /// stored in E4M3 (`crate::memory::pool`), rounded up.
+    pub fn per_page_bytes(&self, bytes: u64) -> u64 {
+        self.appended()
+            .map(|(_, appended)| {
+                let scaled = appended.parts.iter().filter(|part| part.scaled()).count() as u64;
+                bytes.div_ceil(appended.align.max(1)) * (1 + 4 * scaled)
+            })
+            .sum()
+    }
+
+    /// A digest of the layout: what lays every page of every class out, by which two epochs that
+    /// lay their pages out alike name one arena.
+    pub fn digest(&self, digest: &mut ::storage::key::Digest) {
+        digest.number(u64::from(self.positions));
+        for class in &self.classes {
+            // The block the pool places and where each page lies in it.
+            for (bytes, align) in class.pages() {
+                digest.numbers(&[bytes, align]);
             }
-            if !self.state_names.is_empty() {
-                digest.text("state-names");
-                for name in self.state_names.iter().flatten() {
-                    digest.text(name);
+            digest.numbers(&class.offsets());
+            match class {
+                Class::Appended(appended) => {
+                    digest.text(&appended.name);
+                    digest.numbers(&[u64::from(appended.layers), appended.bytes, appended.align]);
+                    for part in &appended.parts {
+                        digest.text(&part.name);
+                        digest.text(ops::abi::name(part.dtype));
+                        digest.numbers(&[
+                            u64::from(part.every),
+                            part.offset,
+                            part.bytes,
+                            part.dims.len() as u64,
+                        ]);
+                        digest.numbers(&part.dims.iter().map(|&d| d as u64).collect::<Vec<_>>());
+                    }
+                }
+                Class::Overwritten(overwritten) => {
+                    digest.text(&overwritten.name);
+                    for page in overwritten.pages() {
+                        digest.text(&page.field.name);
+                        digest.text(ops::abi::name(page.field.dtype));
+                        digest.numbers(&[page.bytes, page.align]);
+                        digest.numbers(
+                            &page
+                                .field
+                                .dims
+                                .iter()
+                                .map(|&d| d as u64)
+                                .collect::<Vec<_>>(),
+                        );
+                    }
                 }
             }
         }
-    }
-
-    /// Builds each recurrent layer's field views over `units` units of the pool via `lend`.
-    pub(crate) fn state_views(
-        &self,
-        fields: &[Vec<StateField>],
-        units: u32,
-        mut lend: impl FnMut(usize, u64, [usize; 2], DType) -> Result<tensor::Tensor>,
-    ) -> Result<Vec<Vec<tensor::Tensor>>> {
-        let state = &self.state;
-        if fields.len() != state.len()
-            || fields
-                .iter()
-                .zip(state)
-                .any(|(fields, cells)| fields.len() != cells.len())
-        {
-            return Err(Error::Invariant(format!(
-                "the state fields of {} layers lie over the cells of {} layers",
-                fields.len(),
-                state.len()
-            )));
-        }
-
-        let plane = self.plane_bytes;
-        let mut views = Vec::with_capacity(state.len());
-        for (fields, cells) in fields.iter().zip(state) {
-            let mut layer = Vec::with_capacity(fields.len());
-            for (field, cells) in fields.iter().zip(cells) {
-                let element = ops::abi::bytes(field.dtype).unwrap_or(0);
-                if element == 0 || !plane.is_multiple_of(element) || field.bytes()? != cells.bytes {
-                    return Err(Error::Invariant(format!(
-                        "the state field {} of {} {:?} lies over {cells:?} of planes of {plane} \
-                         bytes",
-                        field.name,
-                        ops::abi::name(field.dtype),
-                        field.dims
-                    )));
-                }
-                let frames = units.saturating_sub(cells.unit) as usize;
-                let shape = [frames, (plane / element) as usize];
-                let cell = u64::from(cells.column) * u64::from(units) + u64::from(cells.unit);
-                layer.push(lend(
-                    usize::from(cells.field),
-                    cell * plane,
-                    shape,
-                    field.dtype,
-                )?);
-            }
-            views.push(layer);
-        }
-        Ok(views)
-    }
-
-    /// Appends a group in unit tests.
-    #[cfg(test)]
-    pub(crate) fn push_group_for_test(&mut self, group: GroupLayout) {
-        self.groups.push(group);
-    }
-
-    /// Sets `units_per_page` of `group` in unit tests.
-    #[cfg(test)]
-    pub(crate) fn set_units_per_page_for_test(&mut self, group: usize, units: u32) {
-        self.groups[group].units_per_page = units;
     }
 }
 
-/// The cells of each field of `cells` (each layer's fields' bytes) in a state block of `units`
-/// units ([`CacheLayout::hybrid`]): `runs` runs of `units` cells of `plane` bytes, the key
-/// planes' columns then the value planes'. The fields are taken widest first, each into the first
-/// run with room for it, so the narrow ones fill what the wide ones leave. `None` when the fields
-/// do not fit.
-fn fill(
-    cells: &[Vec<u64>],
-    (plane, runs, columns): (u64, u64, u32),
-    units: u64,
-) -> Option<Vec<Vec<StateCells>>> {
-    let mut order: Vec<(usize, usize, u64)> = cells
+impl CacheLayout {
+    /// Adds the logical content of class `class`'s blocks to `digest`: the positions of a block,
+    /// the context's retention, and each page's fields with their entries' extents, without the
+    /// element types they are stored in. Two representations of one prompt's pages computed by
+    /// one model hold the same content.
+    fn content(&self, digest: &mut ::storage::key::Digest, class: usize) {
+        digest.number(u64::from(self.positions));
+        let policy = self.policies[class];
+        digest.number(u64::from(policy.window().unwrap_or(0)));
+        digest.number(u64::from(policy.after));
+        match &self.classes[class] {
+            Class::Appended(appended) => {
+                digest.text("appended");
+                digest.number(u64::from(appended.layers));
+                for part in &appended.parts {
+                    digest.text(&part.name);
+                    digest.number(u64::from(part.every));
+                    digest.numbers(&part.dims.iter().map(|&d| d as u64).collect::<Vec<_>>());
+                }
+            }
+            Class::Overwritten(overwritten) => {
+                digest.text("overwritten");
+                for page in overwritten.pages() {
+                    digest.text(&page.field.name);
+                    digest.text(ops::abi::name(page.field.dtype));
+                    digest.numbers(
+                        &page
+                            .field
+                            .dims
+                            .iter()
+                            .map(|&d| d as u64)
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            }
+        }
+    }
+
+    /// The digests the buffer pool's class `class` states for blocks split over `ranks` tensor
+    /// ranks (`storage::runtime::Class::{tensors, encoding}`): the logical content of its pages,
+    /// and their byte layout on every rank with the number of ranks.
+    pub fn class_digests(&self, class: usize, ranks: u32) -> ([u8; 32], [u8; 32]) {
+        let mut content = ::storage::key::Digest::new(b"evoserve-page-content-layout");
+        self.content(&mut content, class);
+
+        let mut encoding = ::storage::key::Digest::new(b"evoserve-page-class-encoding");
+        self.content(&mut encoding, class);
+        if let Class::Appended(appended) = &self.classes[class] {
+            for part in &appended.parts {
+                digest_part(&mut encoding, part);
+            }
+            encoding.numbers(&[appended.bytes, appended.align]);
+        }
+        // Where each page lies in a block: a block's bytes are its pages' at those places.
+        encoding.numbers(&self.classes[class].offsets());
+        encoding.number(u64::from(ranks));
+        (content.finish(), encoding.finish())
+    }
+
+    /// The page identity of each class for a model whose weights are `fingerprint`: the digest
+    /// of the weights' identity and the class's logical content. The scheduler seeds the class's
+    /// block keys from it (`storage::key::page_seed`), so a page computed by other weights or of
+    /// another shape is another page.
+    pub fn identities(&self, fingerprint: &str) -> Vec<::storage::Key> {
+        (0..self.classes.len())
+            .map(|class| {
+                let mut identity = ::storage::key::Digest::new(b"evoserve-page-identity");
+                identity.text(fingerprint);
+                let (content, _) = self.class_digests(class, 1);
+                identity.bytes(&content);
+                identity.key()
+            })
+            .collect()
+    }
+}
+
+/// Adds how `part` is stored to `digest`: its element type, its place and its bytes.
+fn digest_part(digest: &mut ::storage::key::Digest, part: &Part) {
+    digest.text(ops::abi::name(part.dtype));
+    digest.numbers(&[part.offset, part.bytes]);
+}
+
+/// The retention and keying policy `context` declares.
+fn policy(context: &ContextLayout) -> ContextPolicy {
+    if context.is_overwrite() {
+        return ContextPolicy::overwrite();
+    }
+    let policy = match context.decl.window {
+        0 => ContextPolicy::append(),
+        window => ContextPolicy::windowed(u32::try_from(window).unwrap_or(u32::MAX)),
+    };
+    policy.after(context.after)
+}
+
+/// The rows `entries` entries of a field of `dims` in `dtype` take when split as `shard` states,
+/// from byte 0 of their part, unscaled: an entry's dimensions before the split one times the
+/// entries, each row the shard's slices in order, an entry of a slice the extents after the split
+/// dimension. `None` for an element type of no whole-byte width or a shard of a dimension the
+/// field lacks.
+fn described(dims: &[usize], dtype: DType, entries: u64, shard: &Shard) -> Option<PagePart> {
+    let element = ops::abi::bytes(dtype)?;
+    let (before, after) = (dims.get(..shard.dim)?, dims.get(shard.dim + 1..)?);
+    let rows = entries * before.iter().product::<usize>() as u64;
+    let element = element * after.iter().product::<usize>() as u64;
+    let ranges = shard
+        .slices
         .iter()
         .enumerate()
-        .flat_map(|(layer, fields)| {
-            fields
-                .iter()
-                .enumerate()
-                .map(move |(field, bytes)| (layer, field, bytes.div_ceil(plane)))
+        .map(|(axis, slice)| AxisRange {
+            axis: axis as u32,
+            extent: slice.extent as u64,
+            start: slice.start as u64,
+            count: slice.count as u64,
+            element,
         })
         .collect();
-    // Widest first; among equals, in the model's order, so the layout is the same every time.
-    order.sort_by_key(|&(layer, field, needed)| (std::cmp::Reverse(needed), layer, field));
 
-    let mut used = vec![0_u64; runs as usize];
-    let mut placed: Vec<Vec<Option<StateCells>>> = cells
-        .iter()
-        .map(|fields| vec![None; fields.len()])
-        .collect();
-    for (layer, field, needed) in order {
-        let run = used.iter().position(|taken| taken + needed <= units)?;
-        placed[layer][field] = Some(StateCells {
-            field: u8::from(run as u64 >= u64::from(columns)),
-            column: (run as u64 % u64::from(columns)) as u32,
-            unit: used[run] as u32,
-            bytes: cells[layer][field],
+    Some(PagePart {
+        offset: 0,
+        rows,
+        ranges,
+        scaled: false,
+    })
+}
+
+/// The page of one state of `field`, split over the tensor-parallel group as `shard` states.
+fn state_page(field: &StateField, shard: Option<&Shard>) -> Result<StatePage> {
+    let state = field.bytes()?;
+    if state == 0 {
+        return Err(Error::Invalid(format!(
+            "the state field {} holds no bytes",
+            field.name
+        )));
+    }
+    let bytes = state.next_multiple_of(PART_ALIGN);
+
+    Ok(StatePage {
+        field: field.clone(),
+        bytes,
+        align: align_of(bytes),
+        shard: shard.cloned(),
+    })
+}
+
+/// The pages of the appended context `context`: its first layer's fields, each from a multiple
+/// of [`PART_ALIGN`], a field kept at every position in `stored` unless the context holds the
+/// model's own encoding.
+fn appended(context: &ContextLayout, positions: u32, stored: DType) -> Result<Appended> {
+    let layers = u32::try_from(context.fields.len()).unwrap_or(u32::MAX);
+    let fields = context.fields.first().filter(|fields| !fields.is_empty());
+    let Some(fields) = fields.filter(|_| layers > 0) else {
+        return Err(Error::Invalid(format!(
+            "the appended context {} keeps no layer of fields",
+            context.name
+        )));
+    };
+
+    let mut parts = Vec::with_capacity(fields.len());
+    let mut offset = 0;
+    for (index, field) in fields.iter().enumerate() {
+        let every = context.strides.get(index).copied().unwrap_or(1).max(1);
+        if !positions.is_multiple_of(every) {
+            return Err(Error::Invalid(format!(
+                "the field {} of {} keeps an entry every {every} positions, which a block of \
+                 {positions} does not divide",
+                field.name, context.name
+            )));
+        }
+        let dtype = if every == 1 && !context.encoded {
+            stored
+        } else {
+            field.dtype
+        };
+        let element = ops::abi::bytes(dtype).ok_or_else(|| {
+            Error::Invalid(format!(
+                "the field {} of {} holds {} elements, which have no whole-byte width",
+                field.name,
+                context.name,
+                ops::abi::name(dtype)
+            ))
+        })?;
+        let entry = field.dims.iter().product::<usize>() as u64 * element;
+        let bytes = u64::from(positions / every) * entry;
+
+        parts.push(Part {
+            name: field.name.clone(),
+            dtype,
+            dims: field.dims.clone(),
+            every,
+            offset,
+            bytes,
+            shard: context.shards.get(index).cloned().flatten(),
         });
-        used[run] += needed;
+        offset = (offset + bytes).next_multiple_of(PART_ALIGN);
     }
-    placed
-        .into_iter()
-        .map(|layer| layer.into_iter().collect())
-        .collect()
-}
 
-/// The columns of a unit each of `layers` draft layers lies over: the largest power of two the
-/// columns hold `layers` runs of, so a draft page's tokens are a power of two.
-fn span_of(columns: u32, layers: u32) -> u32 {
-    let share = (columns / layers.max(1)).max(1);
-    1 << (u32::BITS - 1 - share.leading_zeros())
-}
-
-/// The greatest common divisor of two counts; `gcd(0, n) == n`.
-fn gcd(left: u32, right: u32) -> u32 {
-    if right == 0 {
-        left
-    } else {
-        gcd(right, left % right)
-    }
+    Ok(Appended {
+        name: context.name.clone(),
+        layers,
+        bytes: offset,
+        align: align_of(offset),
+        parts,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A recurrent state of thirty layers: a 48 KiB convolution window and 2 MiB of state.
-    fn state() -> Vec<Vec<StateField>> {
-        vec![
-            vec![
-                StateField {
-                    name: "conv".to_owned(),
-                    dtype: DType::BF16,
-                    dims: vec![3, 8192],
-                },
-                StateField {
-                    name: "recurrent".to_owned(),
-                    dtype: DType::F32,
-                    dims: vec![32, 128, 128],
-                },
-            ];
-            30
-        ]
+    fn field(name: &str, dtype: DType, dims: &[usize]) -> StateField {
+        StateField {
+            name: name.to_owned(),
+            dtype,
+            dims: dims.to_vec(),
+        }
     }
 
-    /// A hybrid cache whose recurrent fields share the attention cache's BF16 element type
-    /// cannot leave non-finite bit patterns when units are recycled, while F32 state beside a
-    /// BF16 attention cache can.
-    #[test]
-    fn state_may_poison_attention_tracks_element_type_mismatch() {
-        let dense = CacheLayout::dense(128, 12, 2, 256, PrefixCacheDtype::BFloat16)
-            .validated()
-            .expect("dense layout");
-        assert!(!dense.state_may_poison_attention());
-
-        let f32_hybrid = CacheLayout::hybrid(128, 12, 2, 256, PrefixCacheDtype::BFloat16, &state())
-            .expect("f32 hybrid layout");
-        assert!(f32_hybrid.state_may_poison_attention());
-
-        let bf16_state = vec![
-            vec![
-                StateField {
-                    name: "conv".to_owned(),
-                    dtype: DType::BF16,
-                    dims: vec![3, 2048],
-                },
-                StateField {
-                    name: "recurrent".to_owned(),
-                    dtype: DType::BF16,
-                    dims: vec![8, 128, 128],
-                },
-            ];
-            30
+    fn keys_values(layers: u32, heads: usize, dim: usize) -> ContextLayout {
+        let fields = vec![
+            field("keys", DType::BF16, &[heads, dim]),
+            field("values", DType::BF16, &[heads, dim]),
         ];
-        let bf16_hybrid =
-            CacheLayout::hybrid(128, 12, 2, 256, PrefixCacheDtype::BFloat16, &bf16_state)
-                .expect("bf16 hybrid layout");
-        assert!(!bf16_hybrid.state_may_poison_attention());
+        ContextLayout::appended_planes("kv", (0, 0), layers, fields)
     }
 
-    /// A hybrid cache of ten attention layers and thirty recurrent ones lays one state of every
-    /// recurrent layer over the cells of one block of the pool: the fewest units whose twenty
-    /// runs of cells (two planes of ten columns) hold every field whole, no two fields sharing a
-    /// cell, and a unit of the pool stays a dense cache's.
+    /// Qwen3.6's attention context at one rank: 64 positions of two heads of 256 keep 64 KiB of
+    /// keys and 64 KiB of values a layer, one 128 KiB page aligned at its size; a block holds the
+    /// ten layers' pages back to back, placed as one range at the pages' alignment.
     #[test]
-    fn a_hybrid_cache_lays_each_state_field_over_cells_of_one_block() -> Result<()> {
-        let state = state();
-        let layout = CacheLayout::hybrid(64, 10, 2, 256, PrefixCacheDtype::BFloat16, &state)?;
+    fn an_attention_page_holds_its_layer_s_keys_then_values_aligned_at_its_size() {
+        let layout = CacheLayout::new(&[keys_values(10, 2, 256)], 64, DType::BF16).unwrap();
+        let Class::Appended(appended) = &layout.classes[0] else {
+            panic!("an appended class");
+        };
 
-        // A key plane is 64 tokens of two 256-wide BF16 heads: 64 KiB.
-        assert_eq!(layout.plane_bytes, 64 << 10);
-        assert_eq!(layout.columns, 10);
-        assert_eq!(layout.groups.len(), 2);
-        assert_eq!(layout.state_group(), Some(1));
-        assert_eq!(layout.attention_groups(), 1);
-
-        // A matrix takes thirty-two cells, so a run holds two of them at 64 units and one at
-        // fewer: thirty matrices over twenty runs need 64 units, which leave room for every
-        // window.
-        assert_eq!(layout.state_units(), 64);
-        assert_eq!(layout.groups[1].units_per_page, 64);
-        let mut taken = std::collections::BTreeSet::new();
-        for (layer, fields) in layout.state.iter().enumerate() {
-            for (cells, field) in fields.iter().zip(&state[layer]) {
-                assert_eq!(cells.bytes, field.bytes()?);
-                let needed = cells.bytes.div_ceil(layout.plane_bytes) as u32;
-                assert!(cells.unit + needed <= 64, "{cells:?}");
-                for unit in cells.unit..cells.unit + needed {
-                    assert!(taken.insert((cells.field, cells.column, unit)), "{cells:?}");
-                }
-            }
-        }
-
-        // A unit of the pool is a dense cache's: its keys and values.
-        let dense = CacheLayout::dense(64, 10, 2, 256, PrefixCacheDtype::BFloat16);
-        assert_eq!(layout.unit_bytes, dense.unit_bytes);
-        assert_eq!(layout.split_bytes(), 2 * 10 * layout.plane_bytes);
-        assert_eq!(dense.state_units(), 0);
-        Ok(())
-    }
-
-    /// A secondary appended context of one layer lies over eight of a unit's ten columns: its
-    /// pages hold 512 tokens in one unit, before the state group, and leave the cache's columns
-    /// and units as they were.
-    #[test]
-    fn a_spanned_appended_group_lies_over_the_columns_of_one_unit() -> Result<()> {
-        let hybrid = || CacheLayout::hybrid(64, 10, 2, 256, PrefixCacheDtype::BFloat16, &state());
-        let unit_bytes = hybrid()?.unit_bytes;
-
-        let added = hybrid()?.with_appended("mtp", 1, 2, 256, 0)?;
-        assert_eq!(added.columns, 10);
-        assert_eq!(added.unit_bytes, unit_bytes);
-        assert_eq!(added.attention_groups(), 2);
-        assert_eq!(added.state_group(), Some(2));
-        assert_eq!(added.group_span(&added.groups[1]), 8);
-
-        let mtp = &added.groups[1];
-        assert_eq!((mtp.block_size, mtp.units_per_page), (512, 1));
-        assert_eq!(mtp.layer_ids, vec![40]);
-
-        // Two layers lie over four columns each; more layers than columns lie over none.
-        let two = hybrid()?.with_appended("mtp", 2, 2, 256, 0)?;
-        assert_eq!(two.group_span(&two.groups[1]), 4);
-        assert!(hybrid()?.with_appended("mtp", 11, 2, 256, 0).is_err());
-        // Secondary appended contexts store the heads the cache's planes hold.
-        assert!(hybrid()?.with_appended("mtp", 1, 4, 256, 0).is_err());
-        Ok(())
-    }
-
-    /// A dense cache has one column per layer, and a unit spans every column: each column's key
-    /// and value plane and its two flags.
-    #[test]
-    fn a_dense_cache_spans_every_column_in_its_unit() -> Result<()> {
-        let (layers, block_size, kv_heads, head_dim) = (48, 16, 4, 128);
-        let layout = CacheLayout::dense(
-            block_size,
-            layers,
-            kv_heads,
-            head_dim,
-            PrefixCacheDtype::BFloat16,
-        )
-        .validated()?;
-
-        let plane = u64::from(kv_heads) * u64::from(head_dim) * 2 * u64::from(block_size);
-        assert_eq!(layout.columns, layers);
-        assert_eq!(layout.plane_bytes, plane);
-        assert_eq!(layout.unit_bytes, u64::from(layers) * (2 * plane + 2));
-
-        // An FP8 cache stores one byte per element and one F32 scale per plane.
-        let fp8 = CacheLayout::dense(
-            block_size,
-            layers,
-            kv_heads,
-            head_dim,
-            PrefixCacheDtype::Float8E4m3Fn,
-        )
-        .validated()?;
-        assert_eq!(fp8.plane_bytes, plane / 2);
-        assert_eq!(fp8.unit_bytes, u64::from(layers) * (plane + 2 + 8));
-        Ok(())
-    }
-
-    /// Index keys of 128 elements per four tokens, as a model's cache shape states them.
-    const KEYS: IndexKeys = IndexKeys {
-        width: 128,
-        ratio: 4,
-    };
-
-    /// A cache whose layers keep index keys holds one more plane per cell: sixteen keys of 128
-    /// BF16 elements for a page of 64 tokens, whatever the cache stores its keys and values in,
-    /// and nothing else of the layout moves.
-    #[test]
-    fn index_keys_add_one_plane_to_every_cell() -> Result<()> {
-        let dense = |dtype| CacheLayout::dense(64, 10, 2, 256, dtype);
-        let index_plane = 16 * 128 * 2;
-
-        for dtype in [PrefixCacheDtype::BFloat16, PrefixCacheDtype::Float8E4m3Fn] {
-            let without = dense(dtype).validated()?;
-            assert_eq!(without.index_bytes(), 0);
-            assert_eq!(without.groups[0].index_keys, None);
-
-            let keyed = dense(dtype).with_index_keys(KEYS)?;
-            assert_eq!(keyed.index_bytes(), index_plane);
-            assert_eq!(keyed.groups[0].index_keys, Some(KEYS));
-            assert_eq!(keyed.unit_bytes, without.unit_bytes + 10 * index_plane);
-            assert_eq!(
-                keyed.split_bytes(),
-                10 * (2 * keyed.plane_bytes + index_plane)
-            );
-            assert_eq!(
-                keyed.unit_bytes - keyed.split_bytes(),
-                without.unit_bytes - without.split_bytes()
-            );
-            assert_eq!(
-                (keyed.columns, keyed.plane_bytes, keyed.quantized),
-                (without.columns, without.plane_bytes, without.quantized)
-            );
-        }
-
-        // The state group's blocks hold states alone, over the cells they had.
-        let state = state();
-        let hybrid = CacheLayout::hybrid(64, 10, 2, 256, PrefixCacheDtype::BFloat16, &state)?;
-        let keyed = hybrid.clone().with_index_keys(KEYS)?;
-        assert_eq!(keyed.unit_bytes, hybrid.unit_bytes + 10 * index_plane);
-        assert_eq!(keyed.groups[1].index_keys, None);
-        assert_eq!(keyed.state, hybrid.state);
-        assert_eq!(keyed.token_units(640), hybrid.token_units(640));
-        assert_eq!(keyed.state_units(), hybrid.state_units());
-        Ok(())
-    }
-
-    /// A spanned appended group keeps the index keys of the cache's cells, whichever of the
-    /// appended group and the index keys the layout gains first.
-    #[test]
-    fn a_spanned_appended_group_keeps_the_index_keys_of_its_cells() -> Result<()> {
-        let hybrid = || CacheLayout::hybrid(64, 10, 2, 256, PrefixCacheDtype::BFloat16, &state());
-
-        let keyed_first = hybrid()?
-            .with_index_keys(KEYS)?
-            .with_appended("mtp", 1, 2, 256, 0)?;
-        let appended_first = hybrid()?
-            .with_appended("mtp", 1, 2, 256, 0)?
-            .with_index_keys(KEYS)?;
-        assert_eq!(keyed_first, appended_first);
-
-        let mtp = &keyed_first.groups[1];
-        assert!(mtp.attention());
-        assert_eq!(mtp.index_keys, Some(KEYS));
+        assert_eq!((appended.bytes, appended.align), (128 << 10, 128 << 10));
+        assert_eq!(appended.parts[1].offset, 64 << 10);
         assert_eq!(
-            keyed_first.unit_bytes,
-            hybrid()?.with_index_keys(KEYS)?.unit_bytes
+            layout.classes[0].pages(),
+            vec![(10 * (128 << 10), 128 << 10)]
         );
-        Ok(())
+        let offsets: Vec<u64> = (0..10).map(|layer| layer * (128 << 10)).collect();
+        assert_eq!(layout.classes[0].offsets(), offsets);
     }
 
-    /// Index keys are whole groups of a page's tokens, stated once.
+    /// An FP8 cache stores the fields kept at every position in E4M3, and an indexer's keys,
+    /// kept once every four positions, in the type the model declared, after the values from a
+    /// multiple of 256 bytes; the page's alignment is the largest power of two dividing it.
     #[test]
-    fn index_keys_a_page_does_not_hold_are_refused() -> Result<()> {
-        let dense = |dtype| CacheLayout::dense(64, 4, 2, 128, dtype);
-        let bf16 = || dense(PrefixCacheDtype::BFloat16);
-        let keys = |width, ratio| IndexKeys { width, ratio };
+    fn an_e4m3_page_keeps_its_index_keys_declared_after_its_values() {
+        let mut context = keys_values(2, 3, 64);
+        context.fields = vec![
+            vec![
+                field("keys", DType::BF16, &[3, 64]),
+                field("values", DType::BF16, &[3, 64]),
+                field("index", DType::BF16, &[100]),
+            ];
+            2
+        ];
+        context.strides = vec![1, 1, 4];
+        let layout = CacheLayout::new(&[context], 16, DType::F8E4M3).unwrap();
+        let Class::Appended(appended) = &layout.classes[0] else {
+            panic!("an appended class");
+        };
 
-        // Five tokens a key do not divide a page of 64, and a key has elements.
-        assert!(bf16().with_index_keys(keys(128, 5)).is_err());
-        assert!(bf16().with_index_keys(keys(128, 0)).is_err());
-        assert!(bf16().with_index_keys(keys(0, 4)).is_err());
-        assert!(bf16().with_index_keys(KEYS)?.with_index_keys(KEYS).is_err());
-        Ok(())
+        let [keys, values, index] = &appended.parts[..] else {
+            panic!("three parts");
+        };
+        assert!(keys.scaled() && values.scaled() && !index.scaled());
+        assert_eq!(
+            (keys.bytes, values.offset, values.bytes),
+            (3072, 3072, 3072)
+        );
+        // Four entries of 100 BF16 elements, from the first multiple of 256 after the values.
+        assert_eq!((index.offset, index.bytes), (6144, 800));
+        assert_eq!(appended.bytes, 7168);
+        assert_eq!(appended.align, 1024);
     }
 
-    /// The layout's own fields are checked against its groups.
+    /// A field the model splits over the tensor-parallel group is described by the ranges of
+    /// the model's axes its rows hold: an attention plane's row is a position's slice of heads,
+    /// each a head's elements in the stored type (FP8 marked as scaled); a convolution window's
+    /// row is an input's three channel slices; a delta rule's matrices one row of the rank's
+    /// heads. A context of a field the model does not split describes no page.
     #[test]
-    fn a_layout_whose_fields_disagree_is_refused() {
-        let dense = || CacheLayout::dense(16, 4, 2, 8, PrefixCacheDtype::BFloat16);
-        assert!(dense().validated().is_ok());
+    fn a_split_field_is_described_by_its_rows_and_ranges_of_the_model_s_axes() {
+        use evoserve::context::Slice;
 
-        let mut columns = dense();
-        columns.columns = 3;
-        assert!(columns.validated().is_err());
+        let slice = |extent, start, count| Slice {
+            extent,
+            start,
+            count,
+        };
+        let range = |axis, extent, start, count, element| AxisRange {
+            axis,
+            extent,
+            start,
+            count,
+            element,
+        };
+        let heads = slice(8, 2, 2);
+        let shard = |dim, slices: &[Slice]| {
+            Some(Shard {
+                dim,
+                slices: slices.to_vec(),
+            })
+        };
+        let attention = keys_values(2, 2, 64).shards(vec![shard(0, &[heads]); 2]);
+        let recurrent = ContextLayout::overwritten(
+            "gdn",
+            0,
+            vec![
+                vec![
+                    field("conv", DType::BF16, &[3, 100]),
+                    field("matrix", DType::F32, &[2, 128, 128]),
+                ];
+                2
+            ],
+        )
+        .shards(vec![
+            shard(
+                1,
+                &[slice(40, 20, 20), slice(40, 20, 20), slice(120, 60, 60)],
+            ),
+            shard(0, &[slice(4, 2, 2)]),
+        ]);
+        let unsplit =
+            ContextLayout::overwritten("ple", 0, vec![vec![field("conv", DType::BF16, &[3, 100])]]);
 
-        let mut heads = dense();
-        heads.groups[0].kv_head_offset = 1;
-        assert!(heads.validated().is_err());
+        let layout = CacheLayout::new(&[attention, recurrent, unsplit], 16, DType::F8E4M3).unwrap();
+        let arena = layout.arena();
 
-        let mut units = dense();
-        units.groups[0].units_per_page = 0;
-        assert!(units.validated().is_err());
+        assert_eq!(
+            arena.iter().map(|class| class.class).collect::<Vec<_>>(),
+            [0, 1]
+        );
+        // One block of two layers' pages of 4096 bytes, each sixteen positions of two E4M3 heads
+        // of 64 elements a plane.
+        let plane = |offset| PagePart {
+            offset,
+            rows: 16,
+            ranges: vec![range(0, 8, 2, 2, 64)],
+            scaled: true,
+        };
+        let page = ArenaPage {
+            bytes: 8192,
+            parts: vec![plane(0), plane(2048), plane(4096), plane(6144)],
+        };
+        assert_eq!(arena[0].pages, vec![page]);
 
-        let mut ids = dense();
-        ids.groups[0].layer_ids.pop();
-        assert!(ids.validated().is_err());
-
-        let mut small = dense();
-        small.unit_bytes = small.plane_bytes;
-        assert!(small.validated().is_err());
-
-        let mut none = dense();
-        none.groups.clear();
-        assert!(none.validated().is_err());
+        // One block of a layer's window then its matrices, layer after layer: the matrices of
+        // 128 KiB first in the block, then the windows of 768 bytes.
+        let window = |offset| PagePart {
+            offset,
+            rows: 3,
+            ranges: vec![
+                range(0, 40, 20, 20, 2),
+                range(1, 40, 20, 20, 2),
+                range(2, 120, 60, 60, 2),
+            ],
+            scaled: false,
+        };
+        let matrices = |offset| PagePart {
+            offset,
+            rows: 1,
+            ranges: vec![range(0, 4, 2, 2, 128 * 128 * 4)],
+            scaled: false,
+        };
+        let block = ArenaPage {
+            bytes: 2 * 131_072 + 2 * 768,
+            parts: vec![
+                window(262_144),
+                matrices(0),
+                window(262_144 + 768),
+                matrices(131_072),
+            ],
+        };
+        assert_eq!(arena[1].pages, vec![block]);
+        assert_eq!(arena[1].pages[0].parts[0].row_bytes(), 200);
     }
 
-    /// A token capacity takes whole pages of every attention group (including spanned appended
-    /// contexts), and nothing of the state region.
+    /// An overwritten context keeps one page per layer and field, each rounded to 256 bytes, in one
+    /// block whose pages lie in decreasing alignment, each at a multiple of its own, and its
+    /// fields follow the earlier overwritten contexts' on the state tables' axis.
     #[test]
-    fn a_token_capacity_counts_the_attention_pages_alone() -> Result<()> {
-        let layout = CacheLayout::hybrid(64, 10, 2, 256, PrefixCacheDtype::BFloat16, &state())?
-            .with_appended("mtp", 1, 2, 256, 0)?;
+    fn an_overwritten_context_keeps_a_page_per_layer_field() {
+        let conv = field("conv", DType::BF16, &[3, 100]);
+        let matrix = field("matrix", DType::F32, &[2, 128, 128]);
+        let contexts = [
+            ContextLayout::overwritten("gdn", 0, vec![vec![conv.clone(), matrix.clone()]; 3]),
+            keys_values(1, 1, 64),
+            ContextLayout::overwritten("ple", 0, vec![vec![conv.clone()]]),
+        ];
+        let layout = CacheLayout::new(&contexts, 64, DType::BF16).unwrap();
 
-        // 640 tokens are 10 primary pages (64 tokens each) plus 1 spanned mtp page (512 tokens).
-        assert_eq!(layout.token_units(640), 11);
-        assert_eq!(layout.token_units(700), 11);
-        Ok(())
+        assert_eq!(layout.contexts, vec![0, 1, 2]);
+        assert_eq!(layout.fields.len(), 7);
+        assert_eq!(
+            layout.classes[0].pages(),
+            [(3 * 768 + 3 * 131_072, 131_072)]
+        );
+        // The three matrices first, then the three windows, each layer's in order.
+        let Class::Overwritten(gdn) = &layout.classes[0] else {
+            panic!("an overwritten class");
+        };
+        let matrices = 3 * 131_072;
+        assert_eq!(
+            gdn.offsets,
+            [
+                matrices,
+                0,
+                matrices + 768,
+                131_072,
+                matrices + 2 * 768,
+                2 * 131_072
+            ]
+        );
+        assert_eq!(gdn.page_offset(1, 1), Some(131_072));
+        assert_eq!(gdn.page_offset(3, 0), None);
+        let Class::Overwritten(ple) = &layout.classes[2] else {
+            panic!("an overwritten class");
+        };
+        assert_eq!(ple.first, 6);
+        assert_eq!(layout.state_bytes(), 4 * 768 + 3 * 131_072);
     }
 
-    /// A state block too short for the cells its fields lie over is refused.
     #[test]
-    fn a_state_block_holds_the_cells_of_every_field() -> Result<()> {
-        let mut layout = CacheLayout::hybrid(64, 10, 2, 256, PrefixCacheDtype::BFloat16, &state())?;
-        layout.groups[1].units_per_page = 32;
-        assert!(layout.validated().is_err());
-        Ok(())
+    fn an_overwritten_context_states_each_field_s_element_type_once() {
+        let fields = vec![
+            vec![
+                field("conv", DType::BF16, &[3, 100]),
+                field("recurrent", DType::F32, &[2, 128, 128]),
+            ];
+            3
+        ];
+        let contexts = [ContextLayout::overwritten("gdn", 0, fields)];
+        let layout = CacheLayout::new(&contexts, 64, DType::BF16).unwrap();
+
+        let (_, gdn) = layout.overwritten().next().unwrap();
+        assert_eq!(
+            gdn.fields(),
+            "conv bf16 [3, 100] x 3, recurrent f32 [2, 128, 128] x 3"
+        );
     }
 }

@@ -12,6 +12,7 @@
 
 use std::ops::Range;
 
+use evoserve::primitives::{RgbBytes, RgbBytesArgs};
 use layers::nn::{Linear, Rotary};
 use layers::ops::{
     DenseAttentionVarlen, DenseAttentionVarlenArgs, Gemm, GemmArgs, GridPositions,
@@ -19,6 +20,8 @@ use layers::ops::{
     ScaledResidualLayerNormArgs, ScaledResidualRmsNorm, ScaledResidualRmsNormArgs, StitchTiles,
     StitchTilesArgs, ValueFirstSwiglu, ValueFirstSwigluArgs, made,
 };
+use evoserve::compute::collective;
+use evoserve::mesh::{Axis, Split};
 use layers::prelude::*;
 use layers::quantization::Quantization;
 use serde::Deserialize;
@@ -27,7 +30,30 @@ use crate::config::sidecar;
 
 /// The decoder's projections compute in FP16, its stream in FP32.
 const ACTIVATION: DType = DType::F16;
+
+/// The element type of a decoded raster ([`VideoDecoder::raster`]): the decoder's activations'.
+pub(crate) const RASTER: DType = ACTIVATION;
+
+/// The ImageNet statistics the video VAE's pixels are normalized by, each channel's mean and
+/// deviation in RGB order: what a decoded raster is de-normalized by into bytes.
+const PIXEL_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+const PIXEL_STD: [f32; 3] = [0.229, 0.224, 0.225];
 const STREAM: DType = DType::F32;
+
+/// The encoder's pixels of `frames`, a condition's decoded frames (`[frames, rows, columns, 3]`
+/// 8-bit RGB): `[3, frames, rows, columns]` FP32, each byte scaled to `[0, 1]` and normalized by
+/// the ImageNet statistics, the inverse of the decoder's packing ([`VideoDecoder::rgb`]).
+pub(crate) fn normalized(frames: &Tensor) -> Result<Tensor> {
+    let planes = frames
+        .permute(&[3, 0, 1, 2])?
+        .contiguous()?
+        .to_dtype(DType::F32)?
+        .affine(1.0 / 255.0, 0.0)?;
+    let channels = [PIXEL_MEAN.len(), 1, 1, 1];
+    let mean = Tensor::host(&PIXEL_MEAN, &channels)?.to_device(frames)?;
+    let std = Tensor::host(&PIXEL_STD, &channels)?.to_device(frames)?;
+    planes.broadcast_sub(&mean)?.broadcast_div(&std)
+}
 
 /// The tiles a raster is decoded in: 256-pixel tiles whose neighbours share at least 64 pixels.
 const TILE: usize = 256;
@@ -355,14 +381,20 @@ pub(crate) struct VideoDecoder {
     proj_out: Linear,
     rotary: Rotary,
     config: VideoVaeConfig,
+    /// This rank's share of each clip's tiles: the decoder block's all-gather split. A clip's
+    /// tiles decode independently, so each rank of the block decodes its share and the rasters
+    /// are gathered to every rank, which stitches them.
+    tiles: Split,
 }
 
 impl VideoDecoder {
-    /// The decoder at `weights` (the VAE's directory).
+    /// The decoder at `weights` (the VAE's directory), decoding the share `tiles` of each
+    /// clip's tiles.
     pub(crate) fn new(
         config: VideoVaeConfig,
         weights: &Weights<'_>,
         quantization: &Quantization,
+        tiles: Split,
     ) -> Result<Self> {
         let decoder = weights.at("decoder");
         let channels = config.latent_channels as usize;
@@ -430,6 +462,50 @@ impl VideoDecoder {
             )?,
             rotary: Rotary::repeated(config.rope_theta, config.rotated as usize, 3)?,
             config,
+            tiles,
+        })
+    }
+
+    /// The rows of a clip's latent block of `(frames, height, width)` latent cells: one per
+    /// voxel of each of its tiles, a voxel in an overlap once per tile that holds it
+    /// ([`Self::gather`]).
+    pub(crate) fn block_rows(&self, (frames, height, width): (usize, usize, usize)) -> usize {
+        let spatial = self.config.spatial as usize;
+        let rows = tile_ranges(height * spatial, spatial, spatial);
+        let columns = tile_ranges(width * spatial, spatial, spatial);
+
+        tile_voxels(&rows, &columns, (frames, height, width)).len()
+    }
+
+    /// The latent channels of a block's row.
+    pub(crate) fn latent_channels(&self) -> usize {
+        self.config.latent_channels as usize
+    }
+
+    /// The extents of the raster a clip of `(frames, height, width)` latent cells decodes to
+    /// ([`Self::decode`]): `[channels, frames, rows, columns]` in pixels, of [`RASTER`] elements.
+    pub(crate) fn raster(&self, (frames, height, width): (usize, usize, usize)) -> [usize; 4] {
+        let config = &self.config;
+        [
+            config.out_channels as usize,
+            frames * config.temporal as usize,
+            height * config.spatial as usize,
+            width * config.spatial as usize,
+        ]
+    }
+
+    /// Packs `frames`, a run of a decoded raster (`[3, frames, rows, columns]`, normalized by
+    /// the ImageNet statistics the VAE's pixels are written in), into `out`, `[frames, rows,
+    /// columns, 3]` 8-bit RGB, de-normalized and rounded as [`RgbBytes`] states.
+    pub(crate) fn rgb(&self, frames: &Tensor, out: &mut Tensor) -> Result<()> {
+        let mean = Tensor::host(&PIXEL_MEAN, &[PIXEL_MEAN.len()])?.to_device(frames)?;
+        let std = Tensor::host(&PIXEL_STD, &[PIXEL_STD.len()])?.to_device(frames)?;
+
+        call::<RgbBytes>(RgbBytesArgs {
+            input: frames,
+            mean: &mean,
+            std: &std,
+            out,
         })
     }
 
@@ -472,11 +548,28 @@ impl VideoDecoder {
 
         let rows = tile_ranges(height * spatial, spatial, 1);
         let columns = tile_ranges(width * spatial, spatial, 1);
-        let tiles = rows.len() * columns.len();
+        let all_tiles = rows.len() * columns.len();
         let tile = [frames, rows[0].len() / spatial, columns[0].len() / spatial];
         let voxels = tile.iter().product::<usize>();
         let suffix = config.registers as usize + 1;
         let sequence = voxels + suffix;
+
+        // This rank's share of the clip's tiles: `tiles` of them from tile `first`, every rank
+        // decoding as many (a share past the clip's last tile decodes zero latents, which the
+        // gather below drops) so the gathered rasters are equal parts.
+        let parts = self.tiles.parts.max(1) as usize;
+        let tiles = all_tiles.div_ceil(parts);
+        let first = (self.tiles.index as usize * tiles).min(all_tiles);
+        let held = tiles.min(all_tiles - first);
+        let own = latents.narrow(0, first * voxels, held * voxels)?;
+        let latents = match held < tiles {
+            false => own,
+            true => {
+                let missing = latents.zeros_on(&[(tiles - held) * voxels, latents.shape()[1]], latents.dtype())?;
+                concat(&[&own, &missing], 0)?
+            }
+        };
+        let latents = &latents;
 
         // The latents restore in FP32 and round once into the FP16 projections; the
         // post-quantization product rounds before its bias joins it.
@@ -516,8 +609,9 @@ impl VideoDecoder {
             .reshape(&[tiles * sequence, hidden_width])?;
         drop((voxel_rows, register_rows, zero_rows, embedded));
 
-        // One tile's token positions (the voxels' cell centres, then zeros) and the row offsets
-        // of the tiles' sequences.
+        // One tile's token positions (the voxels' cell centres, each axis normalized to
+        // `[-1, 1)` over the tile and scaled to an angle by 2π, then zeros for the trailing
+        // tokens) and the row offsets of the tiles' sequences.
         let grid = made(|out| {
             call::<GridPositions>(GridPositionsArgs {
                 frames,
@@ -606,6 +700,19 @@ impl VideoDecoder {
                 tile_height * spatial,
                 tile_width * spatial,
             ])?;
+
+        // Every rank's share, in tile order, on every rank of the split.
+        let rasters = match parts {
+            1 => rasters,
+            _ => {
+                let part = rasters.contiguous()?;
+                let mut shape = part.shape();
+                shape[0] *= parts;
+                let mut gathered = Tensor::temporary(&shape, part.dtype());
+                collective::all_gather(Axis::Gather, &part, &mut gathered)?;
+                gathered.narrow(0, 0, all_tiles)?
+            }
+        };
 
         // The tiles fade over their seams in FP16 and are set in place.
         let (rows, columns) = (ranges_text(&rows), ranges_text(&columns));

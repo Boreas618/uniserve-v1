@@ -455,7 +455,13 @@ impl Kernel<Mxfp8Gemm> for BuiltinMxfp8Gemm {
                 a.groups
             )));
         }
+        if !k.is_multiple_of(32) {
+            return Err(Error::new(format!(
+                "mxfp8_gemm contraction width {k} must be a multiple of 32"
+            )));
+        }
         let n = total_n / a.groups;
+        let k_sf = k / 32;
         let w_scale_rows = a.w_scale.len();
         let w_scale_block_n = if w_scale_rows == total_n {
             1usize
@@ -467,12 +473,46 @@ impl Kernel<Mxfp8Gemm> for BuiltinMxfp8Gemm {
             )));
         };
 
+        // Accept either row-major ND `[..., groups * k_sf]` activation scales (swizzled on stream)
+        // or pre-swizzled 1D `[groups * ceil128(m) * ceil4(k_sf)]` NVIDIA 128x4 `VEC32_UE8M0`
+        // scales (`a_scale_stride == 0` signals `mxfp8_gemm.cu` to skip `swizzle_a_scale`).
+        let a_scale_shape = a.a_scale.shape();
+        let a_scale_stride = if a_scale_shape.len() == 1 {
+            let expected = a.groups * m.next_multiple_of(128) * k_sf.next_multiple_of(4);
+            if a_scale_shape[0] != expected || a.a_scale.dtype() != DType::U8 {
+                return Err(Error::new(format!(
+                    "mxfp8_gemm pre-swizzled 1D a_scale mismatch: got {:?} ({}), expected [{expected}] (u8)",
+                    a_scale_shape,
+                    a.a_scale.dtype().name()
+                )));
+            }
+            0usize
+        } else {
+            if rows(&a_scale_shape) != m
+                || a.a_scale.width() != a.groups * k_sf
+                || a.a_scale.dtype() != DType::U8
+            {
+                return Err(Error::new(format!(
+                    "mxfp8_gemm a_scale mismatch: got {:?} ({}), expected [{m}, {}] (u8)",
+                    a_scale_shape,
+                    a.a_scale.dtype().name(),
+                    a.groups * k_sf
+                )));
+            }
+            let stride = row_stride(a.a_scale);
+            if stride == 0 {
+                return Err(Error::new(
+                    "mxfp8_gemm non-1D a_scale must have non-zero row stride",
+                ));
+            }
+            stride
+        };
+
         let constants: [Constant; 2] = [
             ("EVOSERVE_OUTPUT_TYPE", Value::Text(out_type)),
             ("EVOSERVE_OUTPUT_BYTES", Value::Integer(out_bytes)),
         ];
         let a_row_stride = row_stride(a.codes);
-        let a_scale_stride = row_stride(a.a_scale);
         let out_row_stride = row_stride(a.out);
 
         // The module's device scratch is this forward's (`mxfp8_gemm.h`): both operands' scales

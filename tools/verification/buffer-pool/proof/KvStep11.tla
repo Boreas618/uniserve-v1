@@ -183,7 +183,7 @@ ReplicateWait(r) ==
 Answer(r) == [g |-> r.to, o |-> r.o, p |-> r.p, u |-> Named(r), w |-> FALSE]
 
 (* What R1 and R8 require of a crossing for it to be taken.                *)
-Taken(r) ==
+CrossingTaken(r) ==
     /\ ostate[r.o] = "live"
     /\ table[r.o][r.p] # Empty
     /\ OwnerEpoch[r.o] = r.e /\ ~Moving(r.o) /\ r.to \in ReadersOf(r.o) /\ GroupEpoch[r.to] = r.e
@@ -193,10 +193,10 @@ LEMMA TakeReplicate_Effect ==
   ASSUME NEW r \in requests, TakeReplicate(r)
   PROVE  /\ r.kind = "replicate" /\ r.sg \subseteq r.by
          /\ requests' = requests \ {r}
-         /\ \/ /\ ~Taken(r)
+         /\ \/ /\ ~CrossingTaken(r)
                /\ handoff' = Kept(r)
                /\ UNCHANGED <<deferred, dbt>>
-            \/ /\ Taken(r) /\ Mem(r.to) \in valid[Named(r)]
+            \/ /\ CrossingTaken(r) /\ Mem(r.to) \in valid[Named(r)]
                /\ UNCHANGED deferred
                /\ \/ /\ Eager
                      /\ handoff' = Kept(r)
@@ -206,13 +206,13 @@ LEMMA TakeReplicate_Effect ==
                   \/ /\ ~Eager
                      /\ handoff' = Kept(r) \cup {Answer(r)}
                      /\ dbt' = dbt
-            \/ /\ Taken(r) /\ Mem(r.to) \notin valid[Named(r)]
+            \/ /\ CrossingTaken(r) /\ Mem(r.to) \notin valid[Named(r)]
                /\ deferred' = deferred \cup {ReplicateWait(r)}
                /\ handoff' = Kept(r)
                /\ UNCHANGED dbt
          /\ UNCHANGED <<free, ostate, ogroup, oslot, table, cache, hcache, copies, ncopy, tasks,
                         trial, member, valid, vis, launched, inflight, alloc, sharedKey>>
-  BY DEF TakeReplicate, Submittable, StampGroups, Named, ReplicateWait, Answer, Taken, OwnSession,
+  BY DEF TakeReplicate, Submittable, StampGroups, Named, ReplicateWait, Answer, CrossingTaken, OwnSession,
          On, AllRules
 
 (* What IndInv says of the owner and the block a crossing that is taken    *)
@@ -220,7 +220,7 @@ LEMMA TakeReplicate_Effect ==
 (* table at that position alone if private, valid in its group's memory,  *)
 (* no new block of a copy, and no group may write it.                     *)
 LEMMA TakeReplicate_Facts ==
-  ASSUME IndInv, NEW r \in requests, TakeReplicate(r), Taken(r)
+  ASSUME IndInv, NEW r \in requests, TakeReplicate(r), CrossingTaken(r)
   PROVE  /\ r.o \in Owners /\ r.p \in Positions /\ r.to \in Groups /\ r.after \in Stamps
          /\ Live(r.o) /\ ogroup[r.o] \in Groups /\ OwnerEpoch[r.o] \notin lost
          /\ GroupEpoch[r.to] = OwnerEpoch[r.o] /\ r.e = OwnerEpoch[r.o]
@@ -246,12 +246,12 @@ LEMMA TakeReplicate_Facts ==
     BY TakeReplicate_Effect, RequestTypes DEF RequestTyped
   <1>2. /\ Live(r.o) /\ ogroup[r.o] \in Groups /\ OwnerEpoch[r.o] \notin lost
         /\ GroupEpoch[r.to] = OwnerEpoch[r.o] /\ r.e = OwnerEpoch[r.o]
-    BY <1>1 DEF Taken, IndInv, OwnersOk, Live
+    BY <1>1 DEF CrossingTaken, IndInv, OwnersOk, Live
   <1>3. /\ Named(r) \in Units /\ Mem(ogroup[r.o]) \in valid[Named(r)]
         /\ table[r.o][r.p].k = "private" => alloc[Named(r)] = r.o
         /\ table[r.o][r.p].k = "shared" => alloc[Named(r)] = "shared"
         /\ table[r.o][r.p].k \in {"private", "shared"}
-    BY <1>0, <1>1 DEF Taken, IndInv, Tables, OwnerTyped, Named, Empty, Private, Shared
+    BY <1>0, <1>1 DEF CrossingTaken, IndInv, Tables, OwnerTyped, Named, Empty, Private, Shared
   <1>4. Held(Named(r)) /\ Named(r) \notin free
     BY <1>1 DEF Held, HeldIn, Named, IndInv, FreeClean
   <1>5. alloc[Named(r)] = r.o =>
@@ -293,14 +293,14 @@ LEMMA TakeReplicate_Facts ==
       <3> QED
         BY <1>0, <1>3, <3>1, <3>2 DEF UnitTyped
     <2> QED
-      BY <2>1, <2>2 DEF Taken
+      BY <2>1, <2>2 DEF CrossingTaken
   <1>7. \A c \in copies : ~c.fill => c.write # Named(r)
     BY <1>1, <1>3 DEF IndInv, CopiesOk, Named
   <1>8. \A c \in copies : c.o = r.o => c.p # r.p \/ c.kind \in {"save", "restore", "store"}
     <2> SUFFICES ASSUME NEW c \in copies, c.o = r.o, c.kind \in {"clone", "load"} PROVE c.p # r.p
       BY DEF IndInv, CopiesOk
     <2> QED
-      BY <1>1 DEF Taken, IndInv, CopiesOk
+      BY <1>1 DEF CrossingTaken, IndInv, CopiesOk
   <1>9. /\ \A g \in Groups, p \in Rows : (dbt[g][r.o][p].u # NONE /\ FreezesRow(r, r.o, p))
                                             => ~dbt[g][r.o][p].w
         /\ \A b \in inflight : b.g \in r.sg => b.g \in r.by
@@ -326,7 +326,7 @@ LEMMA TakeReplicate_Refuse ==
 (* at once and the group is handed the entry, read only.                  *)
 LEMMA TakeReplicate_Answer ==
   ASSUME IndInv, NEW r \in requests, TakeReplicate(r), UNCHANGED rare,
-         Taken(r), Mem(r.to) \in valid[Named(r)], UNCHANGED deferred,
+         CrossingTaken(r), Mem(r.to) \in valid[Named(r)], UNCHANGED deferred,
          \/ /\ Eager
             /\ handoff' = Kept(r)
             /\ dbt' = IF \E x \in requests' : Names(x, Answer(r))
@@ -349,7 +349,7 @@ LEMMA TakeReplicate_Answer ==
         /\ Live(r.o) /\ OwnerEpoch[r.o] \notin lost /\ GroupEpoch[r.to] = OwnerEpoch[r.o]
         /\ r.e = OwnerEpoch[r.o] /\ ~Moving(r.o) /\ r.to \in ReadersOf(r.o)
         /\ Named(r) \in Units
-    BY TakeReplicate_Facts DEF Taken
+    BY TakeReplicate_Facts DEF CrossingTaken
   <1>3. /\ h.g = r.to /\ h.o = r.o /\ h.p = r.p /\ h.u = Named(r) /\ ~h.w
         /\ h.p \in Rows /\ h.u \in AllUnits
         /\ ReaderRow(h.g, h.o, h.p, h.u, h.w)
@@ -499,7 +499,7 @@ LEMMA TakeReplicate_Answer ==
 (* write any more and which no batch in flight writes beyond the stamps.   *)
 LEMMA TakeReplicate_Wait ==
   ASSUME IndInv, NEW r \in requests, TakeReplicate(r), UNCHANGED rare,
-         Taken(r), Mem(r.to) \notin valid[Named(r)],
+         CrossingTaken(r), Mem(r.to) \notin valid[Named(r)],
          deferred' = deferred \cup {ReplicateWait(r)}, handoff' = Kept(r), UNCHANGED dbt
   PROVE  IndInv'
   <1> DEFINE u == Named(r)
@@ -531,7 +531,7 @@ LEMMA TakeReplicate_Wait ==
         /\ \A c \in copies : ~c.fill => c.write # u
         /\ \A g \in Groups, p \in Rows : (dbt[g][r.o][p].u # NONE /\ FreezesRow(r, r.o, p))
                                            => ~dbt[g][r.o][p].w
-    BY TakeReplicate_Facts DEF Taken
+    BY TakeReplicate_Facts DEF CrossingTaken
   <1>3. /\ nd.kind = "replicate" /\ nd.units = {u} /\ nd.after = r.after /\ nd.o = r.o
         /\ nd.p = r.p /\ nd.k = NONE /\ nd.c = 0 /\ nd.g = ogroup[r.o] /\ nd.to = r.to
     BY <1>a DEF ReplicateWait, Named

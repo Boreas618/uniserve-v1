@@ -28,6 +28,8 @@ pub(crate) enum Arrival<'a> {
 /// What a test's scripted engine received ([`scripted_client`]).
 pub(crate) struct ScriptedEngine {
     pub(crate) submitted: Receiver<proto::request::Request>,
+    /// The media each submission carried beside its frame, in order, by submission.
+    pub(crate) media: Receiver<Vec<Vec<u8>>>,
     pub(crate) commands: Receiver<wire::Command>,
     /// Each call of the deployment's controllers, as the engine received it.
     pub(crate) tuned: Receiver<wire::TuneControllers>,
@@ -37,7 +39,28 @@ pub(crate) struct ScriptedEngine {
 /// elsewhere: `REPLY <address>\n` ([`scripted_client`]).
 pub(crate) const REPLY: &[u8] = b"REPLY ";
 
-/// How often the controllers a scripted engine stands for are due ([`scripted_client`]).
+/// The line a scripted engine's handler takes for a compute request answered on its own
+/// connection, as one document: `COMPUTE\n` ([`scripted_client`]).
+pub(crate) const COMPUTE: &[u8] = b"COMPUTE\n";
+
+/// The prefix of the bytes a scripted engine's handler takes for a video request naming its
+/// references by URL, one per line after it: `MEDIA\n<url>\n...` ([`scripted_client`]). The
+/// handler asks the daemon for them (`FetchMedia`) and responds with the media that came with
+/// the answer, one after another, or with the answer's refusal, `REFUSED <position> <error>`.
+pub(crate) const MEDIA: &[u8] = b"MEDIA\n";
+
+/// The request a scripted engine's handler lowers a compute request to: as the engine's handler
+/// does, it carries the trace id the daemon handed with the request's bytes.
+fn lowered(trace: u64) -> proto::request::Request {
+    let mut request = video_jobs::request();
+    if let proto::request::Request::Generation(generation) = &mut request {
+        generation.trace = trace;
+    }
+    request
+}
+
+/// How often the controllers a scripted engine stands for are due, unless its test states
+/// another period ([`scripted_client`], [`scripted_client_with`]).
 pub(crate) const SCRIPTED_PERIOD: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Default test engine info.
@@ -74,10 +97,13 @@ pub(crate) fn unsupervised(engine: u64) -> EngineProcess {
 
 /// The daemon's process socket as a test plays it, at a socket of a directory of its own: it
 /// welcomes every connection and responds to each stop of an engine process once `stop` returned
-/// for its launch number, with the error `stop` returns, if any. Every other request is
-/// responded to with an error.
+/// for its launch number, with the error `stop` returns, if any, and holds every claim it is
+/// asked for ([`Self::claims`]). Every other request is responded to with an error.
 pub(crate) struct Supervision {
     pub(crate) processes: ProcessSocket,
+    /// The process socket's endpoint, as an engine control names it.
+    pub(crate) endpoint: service::Endpoint,
+    claims: Arc<std::sync::Mutex<Vec<proto::process::Claim>>>,
     _directory: tempfile::TempDir,
 }
 
@@ -88,6 +114,8 @@ impl Supervision {
         let directory = tempfile::tempdir().expect("a directory for the process socket");
         let path = directory.path().join("processes.sock");
         let listener = std::os::unix::net::UnixListener::bind(&path).expect("a process socket");
+        let claims = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let held = Arc::clone(&claims);
         std::thread::Builder::new()
             .name("test-supervision".into())
             .spawn(move || {
@@ -128,7 +156,15 @@ impl Supervision {
                                 }
                                 Err(error) => responded.error = error,
                             },
-                            _ => responded.error = "the test serves stops alone".to_owned(),
+                            Some(request::Kind::Claim(claim)) => {
+                                service::lock(&held).push(claim);
+                                responded.kind =
+                                    Some(reply::Kind::Claimed(proto::process::Claimed::default()));
+                            }
+                            _ => {
+                                responded.error =
+                                    "the test serves stops and claims alone".to_owned();
+                            }
                         }
                         let message = proto::process::Downstream {
                             kind: Some(downstream::Kind::Reply(responded)),
@@ -142,9 +178,36 @@ impl Supervision {
             .expect("start the test's supervision");
         Self {
             processes: ProcessSocket::new(service::Endpoint::unix(&path), "test".to_owned()),
+            endpoint: service::Endpoint::unix(&path),
+            claims,
             _directory: directory,
         }
     }
+
+    /// Every claim the socket was asked for, in order.
+    pub(crate) fn claims(&self) -> Vec<proto::process::Claim> {
+        service::lock(&self.claims).clone()
+    }
+}
+
+/// A client of a parked engine of epoch `epoch` and the engine's end of its request link, over
+/// which a test states what the engine does, as a promoted target states `Serving` there.
+pub(crate) fn parked_client(epoch: u64) -> (EngineClient, Connection) {
+    let (daemon, engine) = UnixStream::pair().expect("a socket pair");
+    let reader = Connection::new(daemon).expect("the daemon's end of the request link");
+    let writer = reader.writer().expect("a write half of the request link");
+    let client = EngineClient::new(
+        reader,
+        writer,
+        epoch,
+        engine_info(),
+        EngineState::Parked,
+        Box::new(|_| {}),
+        unsupervised(1),
+    )
+    .expect("a client");
+    let engine = Connection::new(engine).expect("the engine's end of the request link");
+    (client, engine)
 }
 
 /// A client of a serving engine of epoch `epoch` driven by `script` over a socket pair.
@@ -152,13 +215,15 @@ pub(crate) fn scripted_client(
     epoch: u64,
     script: impl Fn(Arrival<'_>) -> Vec<Event> + Send + 'static,
 ) -> (EngineClient, ScriptedEngine) {
-    scripted_client_with(epoch, engine_info(), script)
+    scripted_client_with(epoch, engine_info(), SCRIPTED_PERIOD, script)
 }
 
-/// A client of a serving engine of epoch `epoch`, serving `info`, driven by `script`.
+/// A client of a serving engine of epoch `epoch`, serving `info`, whose controllers are due
+/// every `controller_period`, driven by `script`.
 pub(crate) fn scripted_client_with(
     epoch: u64,
     info: EngineInfo,
+    controller_period: std::time::Duration,
     script: impl Fn(Arrival<'_>) -> Vec<Event> + Send + 'static,
 ) -> (EngineClient, ScriptedEngine) {
     let (daemon, engine) = UnixStream::pair().expect("a socket pair");
@@ -167,6 +232,7 @@ pub(crate) fn scripted_client_with(
     let mut engine = Connection::new(engine).expect("the engine's end of the request link");
 
     let (submissions, submitted) = std::sync::mpsc::channel();
+    let (carried, media) = std::sync::mpsc::channel();
     let (commanded, commands) = std::sync::mpsc::channel();
     let (tunes, tuned) = std::sync::mpsc::channel();
     std::thread::Builder::new()
@@ -195,9 +261,22 @@ pub(crate) fn scripted_client_with(
                     write(engine, wire::from_engine::Kind::Event(event))
                 })
             };
-            while let Ok((frame, _)) = engine.recv_next_with::<wire::ToEngine>() {
+            while let Ok((frame, descriptors)) = engine.recv_next_with::<wire::ToEngine>() {
+                // The media that rode the frame, as an engine on this host maps them.
+                let mapped: Vec<Vec<u8>> = descriptors
+                    .into_iter()
+                    .map(|descriptor| {
+                        use proto::request::ArtifactMedia as _;
+
+                        proto::MappedMedia::whole(descriptor)
+                            .expect("a medium the daemon sealed")
+                            .bytes()
+                            .to_vec()
+                    })
+                    .collect();
                 let written = match frame.kind {
                     Some(wire::to_engine::Kind::Submit(submit)) => {
+                        let _ = carried.send(mapped);
                         submit.requests.into_iter().try_for_each(|request| {
                             let id = RequestId(request.id);
                             let request = proto::request::Request::from_wire(request)
@@ -307,7 +386,7 @@ pub(crate) fn scripted_client_with(
                                 consumed: end as u64 + 1,
                                 response: b"ACK\n".to_vec(),
                                 compute: Some(wire::ComputeTask {
-                                    request: video_jobs::request().encode_wire(),
+                                    request: lowered(handle.trace).encode_wire(),
                                     session: b"reply".to_vec(),
                                     streamed: true,
                                     reply_to: Some(wire::ReplyTo {
@@ -329,6 +408,87 @@ pub(crate) fn scripted_client_with(
                         let operated = wire::Operated {
                             id: handle.id,
                             reports: Some(wire::operated::Reports::HandledBytes(handled)),
+                            ..Default::default()
+                        };
+                        write(&mut engine, wire::from_engine::Kind::Operated(operated))
+                    }
+                    // A video request whose references the daemon resolves: the handler's ask.
+                    Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                        kind: Some(wire::engine_command::Kind::HandleBytes(handle)),
+                    })) if handle.input.starts_with(MEDIA) => {
+                        let urls = String::from_utf8_lossy(&handle.input[MEDIA.len()..])
+                            .lines()
+                            .map(str::to_owned)
+                            .collect();
+                        let operated = wire::Operated {
+                            id: handle.id,
+                            reports: Some(wire::operated::Reports::FetchMedia(wire::FetchMedia {
+                                urls,
+                                inline_bytes: 0,
+                            })),
+                            ..Default::default()
+                        };
+                        write(&mut engine, wire::from_engine::Kind::Operated(operated))
+                    }
+                    // The answer to that ask: the response holds the media that came with it.
+                    Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                        kind: Some(wire::engine_command::Kind::MediaFetched(fetched)),
+                    })) => {
+                        let response = if fetched.error.is_empty() {
+                            mapped.concat()
+                        } else {
+                            format!("REFUSED {} {}", fetched.refused, fetched.error).into_bytes()
+                        };
+                        let handled = wire::HandledBytes {
+                            consumed: 1,
+                            response,
+                            ..Default::default()
+                        };
+                        let operated = wire::Operated {
+                            id: fetched.id,
+                            reports: Some(wire::operated::Reports::HandledBytes(handled)),
+                            ..Default::default()
+                        };
+                        write(&mut engine, wire::from_engine::Kind::Operated(operated))
+                    }
+                    // A line `COMPUTE`: a compute request whose whole response the handler formats
+                    // on its connection once its request ended.
+                    Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                        kind: Some(wire::engine_command::Kind::HandleBytes(handle)),
+                    })) if handle.input.starts_with(COMPUTE) => {
+                        let handled = wire::HandledBytes {
+                            consumed: COMPUTE.len() as u64,
+                            compute: Some(wire::ComputeTask {
+                                request: lowered(handle.trace).encode_wire(),
+                                session: b"compute".to_vec(),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        };
+                        let operated = wire::Operated {
+                            id: handle.id,
+                            reports: Some(wire::operated::Reports::HandledBytes(handled)),
+                            ..Default::default()
+                        };
+                        write(&mut engine, wire::from_engine::Kind::Operated(operated))
+                    }
+                    // A read of the engine's spans, which it answers as an engine reads its
+                    // processes' rings: those of this process, which the test's daemon shares,
+                    // so the daemon's own stages are read through the engine.
+                    Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                        kind: Some(wire::engine_command::Kind::ReadSpans(read)),
+                    })) => {
+                        let spans = service::span::spans(&service::span::records());
+                        let (spans, next) =
+                            service::span::page(spans, read.since, proto::SPAN_PAGE_BYTES)
+                                .expect("the spans encode");
+                        let operated = wire::Operated {
+                            id: read.id,
+                            reports: Some(wire::operated::Reports::Spans(wire::Spans {
+                                spans,
+                                epoch,
+                                next,
+                            })),
                             ..Default::default()
                         };
                         write(&mut engine, wire::from_engine::Kind::Operated(operated))
@@ -483,7 +643,7 @@ pub(crate) fn scripted_client_with(
                         write(&mut engine, wire::from_engine::Kind::Operated(operated))
                     }
                     // The deployment's controllers this engine stands for are one, `stepping`, due
-                    // every `SCRIPTED_PERIOD`, which asks for one more running request for each
+                    // every `controller_period`, which asks for one more running request for each
                     // lifecycle event a call lends and answers nothing to a call that lends none.
                     Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
                         kind: Some(wire::engine_command::Kind::TuneControllers(tune)),
@@ -496,7 +656,8 @@ pub(crate) fn scripted_client_with(
                                 u32::try_from(tune.events.len()).unwrap_or(u32::MAX);
                             evoserve::abi::encode(&options).expect("the options encode")
                         });
-                        let period = u64::try_from(SCRIPTED_PERIOD.as_nanos()).unwrap_or(u64::MAX);
+                        let period =
+                            u64::try_from(controller_period.as_nanos()).unwrap_or(u64::MAX);
                         let decision = wire::ControllerDecision {
                             answers: vec![wire::ControllerAnswer {
                                 controller: "stepping".to_owned(),
@@ -555,6 +716,7 @@ pub(crate) fn scripted_client_with(
         client,
         ScriptedEngine {
             submitted,
+            media,
             commands,
             tuned,
         },
@@ -593,8 +755,8 @@ pub(crate) fn leader_serving(
         crate::updates::observe::span(&options.update_config),
     ));
     let (updater, epochs) = test_updater_with_epochs();
-    Leader::new(
-        clients,
+    Leader::new_optional(
+        clients.into_iter().map(Some).collect(),
         &options,
         kind,
         observer,
@@ -807,7 +969,7 @@ pub(crate) fn recorder() -> crate::observation::record::Recorder {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Seen {
     Request(Box<proto::process::request::Kind>),
-    Command(u64, proto::process::command::Kind),
+    Command(u64, Box<proto::process::command::Kind>),
 }
 
 type Sent = Arc<std::sync::Mutex<Receiver<(u64, proto::process::Command)>>>;
@@ -819,7 +981,7 @@ fn take_sent(sent: &Sent, taken: &Taken, timeline: &std::sync::Mutex<Vec<Seen>>)
     let mut timeline = service::lock(timeline);
     while let Ok((engine, command)) = sent.try_recv() {
         if let Some(kind) = &command.kind {
-            timeline.push(Seen::Command(engine, kind.clone()));
+            timeline.push(Seen::Command(engine, Box::new(kind.clone())));
         }
         taken.push_back((engine, command));
     }
@@ -952,12 +1114,25 @@ impl Engines {
     }
 
     pub(crate) fn start_controlled(&mut self, host: &str, generation: u64, build: &str) {
+        self.start_controlled_at(host, generation, build, None);
+    }
+
+    /// Starts engine `generation` on `host` for the daemon's engine control, as the service does
+    /// for a launch that states `epoch`.
+    pub(crate) fn start_controlled_at(
+        &mut self,
+        host: &str,
+        generation: u64,
+        build: &str,
+        epoch: Option<u64>,
+    ) {
         let _ = self.controlled.send(crate::supervision::Start {
             host: host.to_owned(),
             group: "engine".to_owned(),
             rank: 0,
             generation,
             pid: testkit::process::pid(generation),
+            epoch,
         });
         let engine = testkit::process::Engine::serving(generation);
         let _ = self.greetings.send(crate::supervision::Greeting {
@@ -1072,6 +1247,7 @@ impl Engines {
             rank: 0,
             generation,
             pid: testkit::process::pid(generation),
+            epoch: None,
         });
     }
 

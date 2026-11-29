@@ -86,7 +86,7 @@ pub mod process {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, GENERATIONS);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, MEDIA_URLS);
 
 // NAME-PENDING: `FETCH`.
 /// The version of the engine interface in which the handler of an admin request reads the
@@ -154,6 +154,15 @@ pub const CONNECTIONS: u32 = 26;
 /// flight.
 pub const UPDATE_TAGS: u32 = 27;
 
+// NAME-PENDING: `MEDIA_REQUESTS`.
+/// The version of the engine interface in which a request may be a media generation request
+/// (`Request::media`, `MediaRequest`): the record a model's processor lowered from a video
+/// request, its conditions' containers carried with its `Submit` as descriptors (one host) or
+/// `condition_part`s (another host), in condition order. The leader daemon submits a media
+/// request only to an engine whose connection agreed on this version; an engine of an earlier one
+/// answers every video request `501`.
+pub const MEDIA_REQUESTS: u32 = 28;
+
 // NAME-PENDING: `METRICS`.
 /// The version of the engine interface in which the daemon hands a `HandleBytes` no rows of its
 /// observation store and reads none of its request: the handler of every request reads what it
@@ -209,6 +218,25 @@ pub const TARGET_LOST: u32 = 32;
 /// past the one it executes, as its reports state; an engine given none, by a daemon of an
 /// earlier version, numbers it one past every number it prepared or executes.
 pub const GENERATIONS: u32 = 33;
+
+// NAME-PENDING: `HANDLER_SPANS`.
+/// The version of the engine interface in which an engine's spans may be of the `handler`
+/// process (`service::span::Process::Handler`): the stages its protocol handlers and processors
+/// run for a request (`parse`, `fetch`, `template`, `tokenize`, `preprocess`, `detokenize`,
+/// `assemble`), named by the trace id the daemon hands with the request's bytes
+/// (`HandleBytes::trace`). An engine whose connection agreed on an earlier version leaves them
+/// out of every page of `ReadSpans`, whose reader could not decode them.
+pub const HANDLER_SPANS: u32 = 34;
+
+/// The version of the engine interface in which a video request's handler asks the leader daemon
+/// for the references its request names by URL (`file://` under `media_config.directory`,
+/// `http(s)://`), which the daemon resolves under the deployment's media policy
+/// (`media_config`) while the handler waits: the handler reports `FetchMedia` as the response to
+/// the command it answers, and the daemon answers with `MediaFetched`, whose media ride its frame
+/// as descriptors (one host) or precede it as `condition_part`s (another host). On a connection
+/// that agreed on an earlier version a reference named by URL is refused `501`, and only `data:`
+/// references are read.
+pub const MEDIA_URLS: u32 = 35;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the

@@ -36,7 +36,7 @@ use super::prepare::{
 };
 use super::replica::{ControlThrottle, EpochTarget, Replica, Replicas};
 use crate::config::{Config, Stated};
-use crate::engine::client::{EngineClient, EngineOp, EngineReply, Program, Room};
+use crate::engine::client::{EngineClient, EngineOp, EngineReply, Program};
 use crate::engine::control::{EngineControl, LaunchNumbers, NodeOp};
 use crate::epoch::{Change, Epoch};
 use crate::updates::UpdateError;
@@ -476,7 +476,30 @@ impl Leader {
     /// Changes the deployment to `target`, whose package states `stated` and whose checkpoints
     /// resolved to `checkpoints`, as operation `number` of revision `revision`. Every engine the
     /// change launches opens the resolved checkpoints: nothing is resolved again.
+    ///
+    /// A change that starts an update (`Convergence::Update`) renames the deployment to the
+    /// target's served name once that update commits; one that converges in place renames it at
+    /// once.
     pub(crate) async fn apply(
+        &self,
+        target: Config,
+        stated: Stated,
+        checkpoints: &Checkpoints,
+        force: bool,
+        number: u64,
+        revision: u64,
+    ) -> Result<Convergence, UpdateError> {
+        let name = crate::config::served_model_name(&target).to_owned();
+        let applied =
+            Box::pin(self.apply_change(target, stated, checkpoints, force, number, revision)).await;
+        if matches!(applied, Ok(Convergence::Update(_))) && *self.served_model_name() != *name {
+            self.rename_after(number, &name);
+        }
+        applied
+    }
+
+    /// [`Self::apply`] but for the rename of a change an update carries.
+    async fn apply_change(
         &self,
         target: Config,
         stated: Stated,
@@ -545,62 +568,11 @@ impl Leader {
         }
         let options = target.update_config.clone();
         if form == Effect::Epoch {
-            // Probe each serving replica's operations thread with a 1-byte room check (`<1 ms` and
-            // zero KV shrink on a healthy engine, while bypassing the `room == 0` control-thread
-            // fast path). If a predecessor engine's operations thread is unresponsive (cannot
-            // yield KV segments or complete `MakeRoom`), stop that wedged launch and recover into
-            // the target epoch via `recover_closed_replicas`, which has the updater keep the
-            // closed epochs' shared model weights in VRAM once their engines are proven ended.
-            let mut wedged = false;
-            for replica in &replicas {
-                if let Some(client) = replica.client() {
-                    let probe = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        client.operate(EngineOp::ReserveStorage(Room::Each(1))),
-                    )
-                    .await;
-                    if probe.is_err() {
-                        warn!(
-                            replica = replica.ordinal(),
-                            engine = ?client.engine(),
-                            "serving engine operations thread unresponsive; stopping wedged \
-                             engine and recovering into target epoch with retained weights"
-                        );
-                        replica.close_hold(
-                            "recovering unresponsive serving engine into target epoch".to_owned(),
-                        );
-                        if let Some(launch) = client.engine() {
-                            self.updates
-                                .stop_engine(crate::engine::control::ENGINE_GROUP, launch);
-                        }
-                        // The recovery reuses the engine's devices, so it waits for the engine's
-                        // proven end (its reaping), which the daemon's supervision bounds; an end
-                        // that is not proven refuses the update rather than starting beside it.
-                        if let Err(unproven) = client.terminate().await {
-                            return Err(UpdateError::Refused(format!(
-                                "the unresponsive engine of replica {} was not proven ended: \
-                                 {unproven}",
-                                replica.ordinal()
-                            )));
-                        }
-                        wedged = true;
-                    }
-                }
-            }
-            if wedged {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                if Box::pin(self.recover_closed_replicas(
-                    &replicas,
-                    &current,
-                    (&target, &stated, checkpoints),
-                    number,
-                    revision,
-                ))
-                .await?
-                {
-                    return Ok(Convergence::InPlace);
-                }
-            }
+            // A serving engine's operations thread runs its cache operations one after another,
+            // and one may take seconds (a `Grow` that creates the segments a rollback or a commit
+            // gave back): the room this update's targets ask for is made behind it, in its turn.
+            // How long an operation waits says nothing about the engine's life, which its process
+            // states: a lost engine is replaced once its end is proven (`Replica::watch_engine`).
             if current.flush != target.flush {
                 for replica in self.replicas() {
                     if let Some(client) = replica.client() {
@@ -640,11 +612,12 @@ impl Leader {
         }
     }
 
-    /// Whether the serving epoch's engines run another build than this daemon's image.
+    /// Whether the serving epoch's engines run another build than this daemon's image starts
+    /// with its sysroot.
     pub(crate) fn runs_other_build(&self) -> bool {
         self.epochs
             .serving()
-            .is_some_and(|(_, record)| record.config.executable != proto::ENGINE_BUILD)
+            .is_some_and(|(_, record)| record.config.executable != compile::sysroot::engine_build())
     }
 
     /// The per-replica path of a change that starts no update.
@@ -777,52 +750,41 @@ impl Leader {
             || (stated.contains("device_config.device")
                 && target.device_config.device != proto::config::DeviceKind::Cuda)
             || !target.device_config.devices.is_empty();
+        // The closed epochs whose storage the recovery's starts may take room from: those whose
+        // engines the retention proved ended, or why there are none.
+        let mut retired: Result<Vec<u64>, String> =
+            Err("no closed epoch's engines were proven ended".to_owned());
         if !dead_epochs.is_empty() {
             // The updater keeps the weights of the epochs no replica serves only once every
-            // engine of theirs is proven ended, the daemon's process table naming them; an epoch
-            // whose engines it names none of is left as it is, since nothing proves they ended.
-            let rows = self.epochs.processes();
-            let of_dead: Vec<&proto::admin::ManagedProcess> = rows
-                .iter()
-                .filter(|row| {
-                    row.generation != 0
-                        && row.epoch.is_some_and(|epoch| dead_epochs.contains(&epoch))
-                })
-                .collect();
-            let epochs: Vec<u64> = dead_epochs
-                .iter()
-                .copied()
-                .filter(|epoch| of_dead.iter().any(|row| row.epoch == Some(*epoch)))
-                .collect();
-            let engines = of_dead
-                .iter()
-                .map(|row| (row.group.clone(), row.generation))
-                .collect();
-            let ended = of_dead
-                .iter()
-                .filter(|row| {
-                    matches!(
-                        row.state,
-                        proto::admin::ProcessState::Stopped | proto::admin::ProcessState::Failed(_)
-                    )
-                })
-                .map(|row| row.generation)
-                .collect();
+            // engine of theirs is proven ended, its own records of the deployment's launches
+            // naming them (the process table drops an ended process's row); an epoch of no engine
+            // known there is left as it is, since nothing proves its engines ended.
+            let crate::supervision::processes::ClosedEngines {
+                engines,
+                ended,
+                epochs,
+            } = self.updates.closed_engines(&dead_epochs);
             if !epochs.is_empty() {
-                let retained = self.updates.retain(engines, ended, epochs, hosts.clone());
-                match tokio::time::timeout(RETAIN_BOUND, retained).await {
-                    Ok(Ok(Ok(()))) => {}
+                let retained = self
+                    .updates
+                    .retain(engines, ended, epochs.clone(), hosts.clone());
+                retired = match tokio::time::timeout(RETAIN_BOUND, retained).await {
+                    Ok(Ok(Ok(()))) => Ok(epochs),
                     Ok(Ok(Err(reason))) => {
                         warn!(
                             "the weights of closed epochs are not kept before recovery: {reason}"
                         );
+                        Err(format!(
+                            "the closed epochs' weights were not kept ({reason})"
+                        ))
                     }
                     Ok(Err(_)) | Err(_) => {
                         warn!(
                             "the retention of closed epochs' weights did not end before recovery"
                         );
+                        Err("the retention of the closed epochs did not end".to_owned())
                     }
-                }
+                };
             }
         }
 
@@ -868,8 +830,25 @@ impl Leader {
                 .collect(),
             hosts,
         };
+        // Each host's scopes of the recovery's engines, which a retirement there keeps.
+        let mut scopes: BTreeMap<String, Vec<proto::process::Scope>> = BTreeMap::new();
+        for (_, args) in starts.values() {
+            for host in &recovery.hosts {
+                let held = scopes.entry(host.clone()).or_default();
+                for scope in crate::engine::control::host_scopes(&args.engine_config, host) {
+                    if !held.contains(&scope) {
+                        held.push(scope);
+                    }
+                }
+            }
+        }
         let serving = self.epochs.serving().map_or(0, |(epoch, _)| epoch.number());
         let group = crate::engine::control::ENGINE_GROUP.to_owned();
+        // The starts' asks for room are made from the closed epochs' storage while the recovery
+        // starts its replicas ([`Self::make_room`]), and from nothing once it ended.
+        let _making =
+            self.recovery_room
+                .begin(RecoveryRoom::new(number, target_epoch, retired, scopes));
         self.updates
             .apply(Update::recovery(number, next, serving, group, recovery))?;
         let report = Box::pin(self.restart_replicas(number, target, starts)).await?;
@@ -1437,9 +1416,20 @@ impl Leader {
         });
     }
 
-    /// Has every serving engine give back the tail of its KV cache until each GPU `wanted` names
-    /// holds the stated bytes beside everything its quota reserves.
+    /// Makes the room `wanted` asks for. A recovery's start, which no serving epoch stands
+    /// beside, takes it from the storage of the closed epochs the recovery retained
+    /// ([`RecoveryRoom::make`]); an epoch update's target has every serving engine give back the
+    /// tail of its KV cache until each GPU `wanted` names holds the stated bytes beside
+    /// everything its quota reserves.
     async fn make_room(&self, wanted: &core::Room) -> Result<(), String> {
+        if let Some(recovery) = self.recovery_room.of(wanted.update()) {
+            let control = self
+                .replicas()
+                .first()
+                .and_then(|replica| replica.control())
+                .ok_or_else(|| "this leader starts no engine of its own".to_owned())?;
+            return recovery.make(control, wanted.host()).await;
+        }
         let devices: BTreeMap<storage::manifest::Gpu, u64> =
             wanted.devices().iter().copied().collect();
         let mut clients: Vec<Arc<EngineClient>> = Vec::new();
@@ -1458,14 +1448,128 @@ impl Leader {
         // GPUs shrink their KV cache tails in parallel rather than sequentially.
         futures::future::try_join_all(clients.into_iter().map(|client| {
             let devices = devices.clone();
-            async move {
-                client
-                    .operate(EngineOp::ReserveStorage(Room::Devices(devices)))
-                    .await
-            }
+            async move { client.operate(EngineOp::ReserveStorage(devices)).await }
         }))
         .await?;
         Ok(())
+    }
+}
+
+/// The recovery in flight whose starts ask for room, if any ([`Leader::make_room`]).
+#[derive(Default)]
+pub(crate) struct RecoveryRooms(std::sync::Mutex<Option<Arc<RecoveryRoom>>>);
+
+impl RecoveryRooms {
+    /// Makes `room` the recovery whose starts' asks are answered, until the returned guard drops.
+    fn begin(&self, room: RecoveryRoom) -> RecoveryRoomGuard<'_> {
+        *service::lock(&self.0) = Some(Arc::new(room));
+        RecoveryRoomGuard(self)
+    }
+
+    /// The recovery of update `update`, while it starts its replicas.
+    fn of(&self, update: u64) -> Option<Arc<RecoveryRoom>> {
+        service::lock(&self.0)
+            .as_ref()
+            .filter(|room| room.update == update)
+            .cloned()
+    }
+}
+
+/// Ends the recovery's answers to asks for room as the recovery ends.
+struct RecoveryRoomGuard<'a>(&'a RecoveryRooms);
+
+impl Drop for RecoveryRoomGuard<'_> {
+    fn drop(&mut self) {
+        *service::lock(&self.0.0) = None;
+    }
+}
+
+/// Where a recovery's starts take room from: the storage the closed epochs it recovers from
+/// hold on each host. Their engines were proven ended and no replica serves them, so the first
+/// ask on a host retires them there, all at once, by a claim of the recovery's epoch that keeps
+/// the recovery's own scopes on the host; the weights a recovered engine already maps stay, as
+/// its epoch retains them too. Every ask on a host is answered by that one retirement.
+pub(crate) struct RecoveryRoom {
+    /// The recovery's update number.
+    update: u64,
+    /// The epoch the recovery starts its replicas at.
+    epoch: u64,
+    /// The closed epochs to retire, or why none may be.
+    retire: Result<Vec<u64>, String>,
+    /// Each host's scopes of the recovery's engines.
+    scopes: BTreeMap<String, Vec<proto::process::Scope>>,
+    /// Each host's retirement, once its first ask began it.
+    retired: std::sync::Mutex<BTreeMap<String, Arc<Retirement>>>,
+}
+
+/// One host's retirement of the closed epochs: its end, once it ended, which every ask on the
+/// host is answered by.
+type Retirement = tokio::sync::OnceCell<Result<(), String>>;
+
+impl RecoveryRoom {
+    fn new(
+        update: u64,
+        epoch: u64,
+        retire: Result<Vec<u64>, String>,
+        scopes: BTreeMap<String, Vec<proto::process::Scope>>,
+    ) -> Self {
+        Self {
+            update,
+            epoch,
+            retire,
+            scopes,
+            retired: std::sync::Mutex::default(),
+        }
+    }
+
+    /// Makes room on `host` by retiring the closed epochs there, once: an ask that finds the
+    /// retirement begun waits for its end. `Err` says why no room was made.
+    async fn make(&self, control: Arc<EngineControl>, host: &str) -> Result<(), String> {
+        let retire = match &self.retire {
+            Ok(retire) if !retire.is_empty() => retire.clone(),
+            Ok(_) => return Err("the recovery retains no closed epoch's storage".to_owned()),
+            Err(reason) => {
+                return Err(format!(
+                    "no closed epoch's storage gives room for the recovery: {reason}"
+                ));
+            }
+        };
+        let once = Arc::clone(
+            service::lock(&self.retired)
+                .entry(host.to_owned())
+                .or_default(),
+        );
+        let (epoch, scopes) = (
+            self.epoch,
+            self.scopes.get(host).cloned().unwrap_or_default(),
+        );
+        once.get_or_init(|| async {
+            let host = host.to_owned();
+            let ended = retire.clone();
+            let retired = tokio::task::spawn_blocking(move || {
+                control.node_op(NodeOp::RetireEpochs {
+                    host: &host,
+                    epoch,
+                    scopes: &scopes,
+                    retire: &ended,
+                })
+            })
+            .await;
+            match retired {
+                Ok(Ok(_)) => {
+                    info!(
+                        epochs = ?retire,
+                        epoch,
+                        "retired the closed epochs' storage for the recovery's room"
+                    );
+                    Ok(())
+                }
+                Ok(Err(error)) => Err(format!("{error:#}")),
+                Err(error) => Err(format!("the retirement did not end: {error}")),
+            }
+        })
+        .await
+        .clone()
     }
 }
 
@@ -2556,7 +2660,7 @@ mod tests {
         };
         assert!(same(&|_| {}));
         assert!(same(
-            &|target| target.kv_cache.max_tokens = std::num::NonZeroU64::new(4096)
+            &|target| target.kv_cache.arena_bytes = std::num::NonZeroU64::new(1 << 30)
         ));
         assert!(same(
             &|target| target.kv_cache.host_tier = !target.kv_cache.host_tier
@@ -2633,6 +2737,105 @@ mod tests {
             !matches!(moved, Ok(Convergence::Unchanged | Convergence::InPlace)),
             "a change of the slot count is an epoch: {moved:?}"
         );
+    }
+
+    /// An epoch change submitted while the serving engine's operations thread is busy (here an
+    /// engine that answers no cache operation, as one whose thread still creates the segments a
+    /// `Grow` gave it) leaves that engine serving: a busy operations thread is no lost engine,
+    /// and only the engine's end replaces it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_epoch_change_beside_a_busy_operations_thread_keeps_the_serving_engine() {
+        let directory = tempfile::tempdir().unwrap();
+        let leader = serving(directory.path()).await;
+        let replica = Arc::clone(&leader.replicas()[0]);
+        let engine = replica.client().expect("the replica serves an engine");
+
+        let fewer = changed(&leader, |config| {
+            config.max_running_requests = std::num::NonZeroUsize::new(3).unwrap();
+        });
+        let moved = tokio::time::timeout(Duration::from_secs(30), apply(&leader, fewer))
+            .await
+            .expect("the change ends");
+        assert!(
+            !matches!(moved, Ok(Convergence::Unchanged | Convergence::InPlace)),
+            "a change of the slot count is an epoch: {moved:?}"
+        );
+
+        let serving = replica
+            .client()
+            .expect("the replica still serves an engine after the change");
+        assert!(
+            Arc::ptr_eq(&serving, &engine),
+            "the engine that served before the change serves on"
+        );
+        assert!(
+            matches!(replica.status().engine, proto::admin::ServingState::Serving),
+            "the replica serves, not closed: {:?}",
+            replica.status().engine
+        );
+    }
+
+    /// A recovery's starts take their room from the closed epochs it retained: the first ask on a
+    /// host retires them there by a claim of the recovery's epoch that keeps the recovery's scopes
+    /// on the host, and an ask on that host while or after it does waits for that one
+    /// retirement. With no closed epoch proven ended, no room is made and nothing is retired.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recoverys_room_retires_the_closed_epochs_once_per_host() {
+        let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+        let directory = tempfile::tempdir().unwrap();
+        let control = Arc::new(
+            EngineControl::new(
+                &directory.path().join("requests.sock"),
+                supervision.endpoint.to_string(),
+                "host-0".to_owned(),
+                "test".to_owned(),
+            )
+            .unwrap(),
+        );
+        let scope = proto::process::Scope {
+            group: "model".to_owned(),
+            rank: 0,
+        };
+        let room = RecoveryRoom::new(
+            7,
+            3,
+            Ok(vec![1, 2]),
+            BTreeMap::from([("host-0".to_owned(), vec![scope.clone()])]),
+        );
+
+        let (first, second) = tokio::join!(
+            room.make(Arc::clone(&control), "host-0"),
+            room.make(Arc::clone(&control), "host-0")
+        );
+        assert_eq!((first, second), (Ok(()), Ok(())));
+        assert_eq!(room.make(Arc::clone(&control), "host-0").await, Ok(()));
+        let claims = supervision.claims();
+        assert_eq!(claims.len(), 1, "one retirement for the host: {claims:?}");
+        let claim = &claims[0];
+        assert_eq!(
+            (
+                claim.host.as_str(),
+                claim.epoch,
+                claim.scopes.as_slice(),
+                claim.retire.as_slice()
+            ),
+            ("host-0", 3, [scope].as_slice(), [1, 2].as_slice())
+        );
+
+        let unproven = RecoveryRoom::new(
+            7,
+            3,
+            Err("the stop of launch 4 ended without proof".to_owned()),
+            BTreeMap::new(),
+        );
+        let refused = unproven.make(control, "host-0").await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|reason| reason.contains("launch 4")),
+            "{refused:?}"
+        );
+        assert_eq!(supervision.claims().len(), 1, "nothing more retired");
     }
 
     #[tokio::test(flavor = "multi_thread")]

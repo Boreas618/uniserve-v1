@@ -28,17 +28,18 @@
 //! Over a tensor split a rank holds its share of the query heads with their gates and of
 //! `o_proj`'s columns, whose partial products the group sums, and the key/value heads its query
 //! heads read: its share of them, or, when the split exceeds them, the one head its consecutive
-//! ranks share (`Split::over`). The indexer is replicated: every rank selects the same tokens.
+//! ranks share (`layers::nn::kv_split`). The indexer is replicated: every rank selects the same
+//! tokens.
 
-use layers::quantization::Quantization;
-use layers::nn::{Linear, Partial, Rotary, RowLinear, centred_rms_norm as norm};
+use evoserve::context;
+use layers::nn::{Linear, Partial, Rotary, RowLinear, centred_rms_norm as norm, kv_split};
 use layers::ops::{
     ActAndMul, ActAndMulArgs, ApplyRotaryEmb, ApplyRotaryEmbArgs, INDEX_KEYS, IndexPut,
     IndexPutArgs, IndexScores, IndexScoresArgs, IndexedAttention, IndexedAttentionArgs, KvWrite,
     KvWriteArgs, QkNormRope, QkNormRopeArgs, RING_KEYS, RING_POSITIONS, TopK, TopKArgs, activation,
 };
 use layers::prelude::*;
-use evoserve::context;
+use layers::quantization::Quantization;
 
 use crate::config::TextConfig;
 use crate::step::{Columns, int};
@@ -95,13 +96,14 @@ impl Attention {
 
         let tensor = mesh.tensor;
         let parts = tensor.parts as usize;
-        if !config.num_attention_heads.is_multiple_of(parts) {
-            return Err(Error::new(format!(
-                "a tensor split of {parts} does not divide {} query heads",
-                config.num_attention_heads
-            )));
-        }
-        let kv = tensor.over(config.num_key_value_heads)?;
+        // Each rank projects its block of the query heads and the key/value heads they read: a
+        // block of them, or the one head it shares with consecutive ranks when the split
+        // outnumbers them.
+        let kv = kv_split(
+            tensor,
+            config.num_attention_heads,
+            config.num_key_value_heads,
+        )?;
         let column = |split: Split| match split.parts {
             1 => Parallel::None,
             _ => Parallel::Column(split),
@@ -113,14 +115,33 @@ impl Attention {
 
         Ok(Self {
             // A head's query rows and its gate's are adjacent, so a rank's rows are its heads'.
-            q_proj: Linear::new(weights.at("q_proj"), quantization, hidden, 2 * full_q, column(tensor))?,
-            k_proj: Linear::new(weights.at("k_proj"), quantization, hidden, full_kv, column(kv))?,
-            v_proj: Linear::new(weights.at("v_proj"), quantization, hidden, full_kv, column(kv))?,
+            q_proj: Linear::new(
+                weights.at("q_proj"),
+                quantization,
+                hidden,
+                2 * full_q,
+                column(tensor),
+            )?,
+            k_proj: Linear::new(
+                weights.at("k_proj"),
+                quantization,
+                hidden,
+                full_kv,
+                column(kv),
+            )?,
+            v_proj: Linear::new(
+                weights.at("v_proj"),
+                quantization,
+                hidden,
+                full_kv,
+                column(kv),
+            )?,
             o_proj: RowLinear::new(weights.at("o_proj"), quantization, full_q, hidden, tensor)?,
             q_norm: gain(weights.at("q_norm"), config.head_dim)?,
             k_norm: gain(weights.at("k_norm"), config.head_dim)?,
             index_qk_proj: Linear::new(
-                index.at("index_qk_proj"), quantization,
+                index.at("index_qk_proj"),
+                quantization,
                 hidden,
                 index_qk_out,
                 Parallel::None,
@@ -263,43 +284,62 @@ impl Attention {
         let axes = coordinates.shape()[0];
 
         // The layer's index keys, `[blocks, page / ratio, width]`, with the blocks each row holds
-        // and the slot each token writes.
+        // and the slot each token writes. The keys are a view of the device arena: a block's
+        // groups are contiguous and the blocks lie at the stride of their alignment, so a group
+        // is named by its block and its place in it, never by one flat row of the view.
         let (_, present) = kv.split();
         let lent = context::pages(present, layer, INDEX_KEYS)?;
-        let (plane, tables, slots) = (lent.blocks, lent.tables, lent.slots);
-        let (pages, groups) = (plane.shape()[0], plane.shape()[1]);
+        let (mut plane, tables, slots) = (lent.blocks, lent.tables, lent.slots);
+        let groups = plane.shape()[1];
         let (table_entries, max_pages) = (tables.shape()[0], tables.shape()[1]);
 
-        // The rings lie over the base's frames, `[frames, frame_elements]`, viewed here as
-        // `[frames, rows a frame holds, row]`: a request's ring starts at row `block · rows a
-        // frame holds` of the flattened rows, and a coordinate row holds the axes padded to the
-        // lanes the base keeps. Each field's view has frames of its own: it runs from the
-        // field's first cell to the pool's end.
+        // The rings lie in the requests' pages of the device arena (`context::Field`): each
+        // field's view of the arena is viewed here as `[rows, row]`, a coordinate row holding the
+        // axes padded to the lanes the base keeps, and a request's ring is the `capacity` rows
+        // from row `pages[r] / (element_size · row)`. Every page is `PAGE_ALIGN`-byte aligned, so
+        // a page starts on a row when a row's bytes divide that alignment.
         let (_, present) = ring.split();
-        let rows_of = |name: &str, row: usize| -> Result<Tensor> {
-            let frames = context::field(present, layer, name)?.frames;
-            let (count, elements) = (frames.shape()[0], frames.shape()[1]);
-            frames.reshape(&[count, elements / row, row])
-        };
-        let ring_keys = rows_of(RING_KEYS, width)?;
-        let ring_positions = rows_of(RING_POSITIONS, axes.max(1).next_power_of_two())?;
-        let capacity = self.capacity;
-        let (key_frames, key_rows) = (ring_keys.shape()[0], ring_keys.shape()[1]);
-        let (coordinate_frames, coordinate_rows, lanes) = (
-            ring_positions.shape()[0],
-            ring_positions.shape()[1],
-            ring_positions.shape()[2],
-        );
-        let mut ring_keys = ring_keys.reshape(&[key_frames * key_rows, width])?;
-        let mut ring_positions =
-            ring_positions.reshape(&[coordinate_frames * coordinate_rows, lanes])?;
+        let ring_of = |name: &str, row: usize| -> Result<(Tensor, Tensor)> {
+            let field = context::field(present, layer, name)?;
+            let row_bytes = row * field.arena.dtype().size();
+            let rows = field.arena.len() / row;
+            if !context::PAGE_ALIGN.is_multiple_of(row_bytes) || rows > i32::MAX as usize {
+                return Err(Error::new(format!(
+                    "the ring `{name}` of {row_bytes}-byte rows over an arena of {rows} rows: a \
+                     row's bytes divide {} and 32-bit indices address every row",
+                    context::PAGE_ALIGN
+                )));
+            }
 
-        // Integer columns of the step, I32: the token's index in the batch, its position, its
-        // request's state block (negative for none) and its place in its request's entry.
-        let (position, block) = (&columns.position, &columns.block);
-        let token = position.constant(&(0..tokens as i32).collect::<Vec<_>>(), &[tokens])?;
+            // The first ring row of each token's request, I32, −1 for a token of no page (a
+            // padding request, or a token past the last request). `named` is the U8 mask of the
+            // tokens whose request names a page: both comparisons are U8 masks, so their product
+            // is their conjunction, and a U8 mask is what `where_cond` selects by.
+            let page = field.pages.take(&columns.state_entry, 0)?;
+            let first = page
+                .binary(&int(row_bytes as i64, &page)?, Div)?
+                .to_dtype(DType::I32)?;
+            let named = page.scalar(Ge, 0.0)?.binary(&columns.live, Mul)?;
+            let none = int(-1, &first)?.broadcast_as(&[tokens])?;
+            let view = field
+                .arena
+                .narrow(0, 0, rows * row)?
+                .reshape(&[rows, row])?;
+            Ok((view, named.where_cond(&first, &none)?))
+        };
+        let lanes = axes.max(1).next_power_of_two();
+        let (mut ring_keys, key_first) = ring_of(RING_KEYS, width)?;
+        let (mut ring_positions, coordinate_first) = ring_of(RING_POSITIONS, lanes)?;
+        let capacity = self.capacity;
+
+        // Integer columns of the step, I32: the token's index in the batch and its position, and
+        // the first row of its request's rings clamped to a row of the arena, which a token of no
+        // page reads and never keeps.
+        let position = &columns.position;
+        let token = position.arange(tokens, DType::I32)?;
         let constant = |value: usize| int(value as i64, position);
-        let safe_block = block.scalar(Maximum, 0.0)?;
+        let key_start = key_first.scalar(Maximum, 0.0)?;
+        let coordinate_start = coordinate_first.scalar(Maximum, 0.0)?;
 
         // The index queries of every head and the token's raw index key.
         let projected = self.index_qk_proj.forward(hidden)?;
@@ -321,37 +361,37 @@ impl Attention {
         )?;
 
         // The row of the token `back` tokens before each token: this step's row of `step` when
-        // the request's entry reaches that far back, else the ring's row of `ring` (a request's
-        // ring starts at row `block · rows` of the pool's frames). Each source is gathered by
-        // its own rows, so no copy of the ring's view of the pool is made.
+        // the request's entry reaches that far back, else the ring's row of `ring`, whose
+        // request's ring starts at row `start` of the arena's rows. Each source is gathered by
+        // its own rows, so no copy of the ring's view of the arena is made.
         let ring_capacity = constant(capacity)?;
-        let member = |step: &Tensor, ring: &Tensor, back: usize, rows: usize| -> Result<Tensor> {
-            let back = constant(back)?;
-            let earlier = position.binary(&back, Sub)?.scalar(Maximum, 0.0)?;
-            let in_ring = safe_block
-                .binary(&constant(rows)?, Mul)?
-                .binary(&earlier.binary(&ring_capacity, Remainder)?, Add)?
-                .to_dtype(DType::U32)?;
-            let in_step = token
-                .binary(&back, Sub)?
-                .scalar(Maximum, 0.0)?
-                .to_dtype(DType::U32)?;
-            let (from_step, from_ring) = (step.take(&in_step, 0)?, ring.take(&in_ring, 0)?);
-            let width = from_step.shape()[1];
+        let member =
+            |step: &Tensor, ring: &Tensor, back: usize, start: &Tensor| -> Result<Tensor> {
+                let back = constant(back)?;
+                let earlier = position.binary(&back, Sub)?.scalar(Maximum, 0.0)?;
+                let in_ring = start
+                    .binary(&earlier.binary(&ring_capacity, Remainder)?, Add)?
+                    .to_dtype(DType::U32)?;
+                let in_step = token
+                    .binary(&back, Sub)?
+                    .scalar(Maximum, 0.0)?
+                    .to_dtype(DType::U32)?;
+                let (from_step, from_ring) = (step.take(&in_step, 0)?, ring.take(&in_ring, 0)?);
+                let width = from_step.shape()[1];
 
-            columns
-                .leading
-                .binary(&back, Ge)?
-                .reshape(&[tokens, 1])?
-                .broadcast_as(&[tokens, width])?
-                .where_cond(&from_step, &from_ring)
-        };
+                columns
+                    .leading
+                    .binary(&back, Ge)?
+                    .reshape(&[tokens, 1])?
+                    .broadcast_as(&[tokens, width])?
+                    .where_cond(&from_step, &from_ring)
+            };
 
         // The mean of each group's raw keys, in FP32, for every token; only a token that
         // completes a group stores it.
-        let mut pooled = member(&raw_key, &ring_keys, 0, key_rows)?.to_dtype(DType::F32)?;
+        let mut pooled = member(&raw_key, &ring_keys, 0, &key_start)?.to_dtype(DType::F32)?;
         for back in 1..ratio {
-            let earlier = member(&raw_key, &ring_keys, back, key_rows)?.to_dtype(DType::F32)?;
+            let earlier = member(&raw_key, &ring_keys, back, &key_start)?.to_dtype(DType::F32)?;
             pooled = pooled.binary(&earlier, Add)?;
         }
         let pooled = pooled.affine(1.0 / ratio as f32, 0.0)?.to_dtype(dtype)?;
@@ -365,7 +405,7 @@ impl Attention {
             )?,
             false => own,
         };
-        let first = member(&own, &ring_positions, ratio - 1, coordinate_rows)?
+        let first = member(&own, &ring_positions, ratio - 1, &coordinate_start)?
             .narrow(1, 0, axes)?
             .transpose(0, 1)?
             .contiguous()?;
@@ -413,7 +453,7 @@ impl Attention {
             .binary(&written, Mul)?
             .where_cond(&stored_at, &none)?;
         call::<IndexPut>(IndexPutArgs {
-            into: &mut plane.reshape(&[pages * groups, width])?,
+            into: &mut plane,
             at: &stored_at,
             source: &compressed,
         })?;
@@ -421,18 +461,17 @@ impl Attention {
 
         // The ring takes the request's last `capacity` tokens of this step, after the
         // compression has read it.
+        // A token of no page keeps nothing.
         let ring_slot = position.binary(&ring_capacity, Remainder)?;
-        let ring_row = safe_block
-            .binary(&constant(key_rows)?, Mul)?
-            .binary(&ring_slot, Add)?;
-        let coordinate_row = safe_block
-            .binary(&constant(coordinate_rows)?, Mul)?
-            .binary(&ring_slot, Add)?;
-        let kept = block
-            .scalar(Ge, 0.0)?
-            .binary(&columns.trailing.binary(&ring_capacity, Lt)?, Mul)?;
-        let ring_row = kept.where_cond(&ring_row, &none)?;
-        let coordinate_row = kept.where_cond(&coordinate_row, &none)?;
+        let last = columns.trailing.binary(&ring_capacity, Lt)?;
+        let kept_row = |first: &Tensor, start: &Tensor| -> Result<Tensor> {
+            first
+                .scalar(Ge, 0.0)?
+                .binary(&last, Mul)?
+                .where_cond(&start.binary(&ring_slot, Add)?, &none)
+        };
+        let ring_row = kept_row(&key_first, &key_start)?;
+        let coordinate_row = kept_row(&coordinate_first, &coordinate_start)?;
         call::<IndexPut>(IndexPutArgs {
             into: &mut ring_keys,
             at: &ring_row,
@@ -471,12 +510,12 @@ impl Attention {
 
         // The tokens of the selected groups, in rank order; a token that sees fewer groups than
         // it may keep names none past them.
-        let rank = position.constant(
-            &(0..kept_groups as i32).collect::<Vec<_>>(),
-            &[1, kept_groups, 1],
-        )?;
-        let member_of =
-            position.constant(&(0..ratio as i32).collect::<Vec<_>>(), &[1, 1, ratio])?;
+        let rank = position
+            .arange(kept_groups, DType::I32)?
+            .reshape(&[1, kept_groups, 1])?;
+        let member_of = position
+            .arange(ratio, DType::I32)?
+            .reshape(&[1, 1, ratio])?;
         let selected = visible
             .scalar(Minimum, kept_groups as f32)?
             .reshape(&[tokens, 1, 1])?;
@@ -497,10 +536,7 @@ impl Attention {
 
         // The token's own unfinished group: the positions from its first token to the token's.
         let tail = position
-            .constant(
-                &(0..ratio as i32 - 1).collect::<Vec<_>>(),
-                &[1, ratio - 1, 1],
-            )?
+            .arange(ratio - 1, DType::I32)?
             .reshape(&[1, ratio - 1])?;
         let tail_tokens = visible
             .binary(&ratio_i, Mul)?

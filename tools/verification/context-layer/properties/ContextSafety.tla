@@ -32,8 +32,9 @@
 (*   C12 Released   a request holds private positions only through its     *)
 (*                  committed ones and the reservation of its steps in     *)
 (*                  flight: none once it ends or loses them                *)
-(*   C13 Filled     no private block of a running request is filled by its *)
-(*                  committed positions: a commit publishes what it fills  *)
+(*   C13 Filled     no private block of a running request that writes is  *)
+(*                  filled by its committed positions: a commit publishes  *)
+(*                  what it fills                                          *)
 (*   C14 Windowed   a running request holds no block its window passed: a  *)
 (*                  commit drops what leaves the window                    *)
 (*   C15 SaltIsolated a shared block a request holds is named under its    *)
@@ -42,6 +43,22 @@
 (*   C16 TierKeyed  a block the host tier holds holds what its key names,  *)
 (*                  and a prefix or snapshot key there names tokens some    *)
 (*                  request committed                                      *)
+(*   C17 WriteAround a commit of a request of `NoWrite` publishes nothing: *)
+(*                  its group gains no shared block and no key is          *)
+(*                  published                                              *)
+(*   C18 TailPrivate no request holds a tail by reference: a request that  *)
+(*                  continues from a tail writes its own copy, so          *)
+(*                  reclaiming, demoting or moving a tail never touches a  *)
+(*                  request's positions                                    *)
+(*   C19 ShortHeld the private blocks of a request at or past the lowest   *)
+(*                  watermark of its unplaced reservations are those they  *)
+(*                  made private: a shortage or a withdrawal releases only *)
+(*                  blocks the pool holds and drops, unreleased, the ones  *)
+(*                  only an unplaced reservation made private              *)
+(*   C20 OneSnapshot a request holds at most one snapshot of each          *)
+(*                  overwritten context: a commit that snapshots releases  *)
+(*                  the one it held, so what a request holds of a          *)
+(*                  recurrent state does not grow with its record          *)
 (***************************************************************************)
 EXTENDS Contexts
 
@@ -109,10 +126,10 @@ Placement ==
     \A r \in Requests : \A j \in 1 .. Len(steps[r]) :
         steps[r][j].fwd => steps[r][j].placed
 
-\* A shared block of a prefix or a snapshot holds positions some request
-\* committed: a step in flight publishes nothing.
+\* A shared block of a prefix, a snapshot or a tail holds positions some
+\* request committed: a step in flight publishes nothing.
 Published ==
-    \A s \in shared : s[2][3] \in {"prefix", "snapshot"} => s[2][4] \in ever
+    \A s \in shared : s[2][3] \in {"prefix", "snapshot", "tail"} => s[2][4] \in ever
 
 \* A request's record only grows, by tokens the model samples; a reused slot
 \* starts the record of the request that arrives in it.
@@ -136,14 +153,19 @@ Released ==
               \A c \in Appended, k \in Indices :
                   tab[r][c][k] = Own => (k - 1) * B < UpperC(r, c)
 
-\* No private block of a running request lies wholly within its committed
-\* positions: each commit publishes the blocks it fills (or maps the shared
-\* block of the same key), so the blocks below the committed positions are
-\* shared or dropped and a commit changes none of them but those the window
-\* passes.
+\* No private block of a running request that writes lies wholly within its
+\* committed positions unless its key is one some commit published: each commit
+\* publishes the blocks it fills, but one whose key a shared block of the group
+\* holds already stays the request's own (the same content twice) and its key
+\* goes to the pool's commit all the same, so the blocks below the committed
+\* positions are shared, dropped or such duplicates, and a commit changes none
+\* of them but those the window passes. A request of `NoWrite` keeps the blocks
+\* it fills as its own.
 Filled ==
-    \A r \in Running : \A c \in Appended, k \in Indices :
-        tab[r][c][k] = Own => k * B > n[r]
+    \A r \in Running \ NoWrite : \A c \in Appended, k \in Indices :
+        tab[r][c][k] = Own =>
+            \/ k * B > n[r]
+            \/ BlockKey(ver, c, Salt[r], rec[r], k) \in pubs
 
 \* A running request holds no block of an appended context its window passed:
 \* each commit drops the blocks that left the window, so a commit changes only
@@ -165,7 +187,57 @@ SaltIsolated ==
 TierKeyed ==
     \A t \in tier :
         /\ t[2] = KeyContent(t[1])
-        /\ t[1][3] \in {"prefix", "snapshot"} => t[1][4] \in ever
+        /\ t[1][3] \in {"prefix", "snapshot", "tail"} => t[1][4] \in ever
+
+\* A request of `NoWrite` publishes nothing: a commit of it adds no shared
+\* block to its group and no key to those published.
+WriteAround ==
+    [][\A r \in Requests : r \in NoWrite /\ Commit(r) => UNCHANGED <<shared, pubs>>]_vars
+
+\* No request holds a tail by reference: a request that continues from a tail
+\* holds a private copy of it, the only copy it writes, so a tail is never
+\* held and the pool may reclaim, demote or move it whenever it chooses.
+TailPrivate ==
+    \A r \in Requests, c \in Contexts, k \in Indices :
+        IsRef(tab[r][c][k]) => KeyOf(tab[r][c][k])[3] # "tail"
+
+\* Whether a reservation of request r the pool has not placed made block k of
+\* context c private: the pool's placement of it holds that block until the
+\* pool answers, and gives it up when the pool answers short.
+UnplacedGrew(r, c, k) == \E i \in Placing(r) : k \in steps[r][i].grew[c]
+
+\* C19: the private blocks of a running request at or past the lowest
+\* watermark of its unplaced reservations (`ShortMark`) are exactly those its
+\* unplaced reservations made private; every other private block the pool
+\* holds.
+UnplacedOwn ==
+    \A r \in Running : Placing(r) # {} =>
+        \A c \in Appended, k \in Indices :
+            tab[r][c][k] = Own => ((k - 1) * B >= ShortMark(r, c) <=> UnplacedGrew(r, c, k))
+
+\* C19: a shortage hands the pool back only blocks the pool holds, and drops,
+\* without a release, only blocks the reservations it could not place made
+\* private.
+ShortReleasesHeld ==
+    [][\A r \in Requests :
+          Short(r) =>
+              /\ \A x \in ShortReleased(r) : ~UnplacedGrew(r, x[1], x[2])
+              /\ \A x \in ShortDropped(r) : UnplacedGrew(r, x[1], x[2])]_vars
+
+\* C19: a withdrawal hands the pool back at once only blocks the pool holds
+\* whatever it answers, and leaves to the pool's answer only blocks an
+\* unplaced reservation made private.
+WithdrawReleasesHeld ==
+    [][\A r \in Requests :
+          Withdraw(r) =>
+              /\ \A x \in WithdrawReleased(r) : ~UnplacedGrew(r, x[1], x[2])
+              /\ \A x \in WithdrawDropped(r) : UnplacedGrew(r, x[1], x[2])]_vars
+
+\* C20: a request holds at most one snapshot of each overwritten context: its
+\* admission maps one, and a commit that takes one releases the one it held.
+OneSnapshot ==
+    \A r \in Requests, c \in Overwritten, k1, k2 \in Indices :
+        IsRef(tab[r][c][k1]) /\ IsRef(tab[r][c][k2]) => k1 = k2
 
 HandoffKeeps ==
     [][\A r \in Requests :

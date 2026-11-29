@@ -96,13 +96,15 @@ pub fn e4m3_lut(like: &Tensor) -> Result<Tensor> {
     }
 }
 
-/// Exact integer scalar `[1]` in `like`'s integer dtype on its device.
+/// Exact integer scalar `[1]` in `like`'s element type when it is I64 or U32 and I32 otherwise,
+/// filled on the device: a step's captured graph reads no host value for it.
 fn scalar_int(value: i64, like: &Tensor) -> Result<Tensor> {
-    match like.dtype() {
-        DType::I64 => like.constant(&[value], &[1]),
-        DType::U32 => like.constant(&[value as u32], &[1]),
-        _ => like.constant(&[value as i32], &[1]),
-    }
+    let dtype = match like.dtype() {
+        DType::I64 => DType::I64,
+        DType::U32 => DType::U32,
+        _ => DType::I32,
+    };
+    like.full(&[1], dtype, value)
 }
 
 /// Configuration of a hash-based sharded E4M3 [`NgramEmbedding`] table.

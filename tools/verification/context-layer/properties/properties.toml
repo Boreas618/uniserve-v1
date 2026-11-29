@@ -103,7 +103,7 @@ id = "C10"
 name = "Published"
 module = "ContextSafety"
 kind = "invariant"
-states = "A shared block of a prefix or a snapshot holds committed positions only, never one a step's `ahead` wrote"
+states = "A shared block of a prefix, a snapshot or a tail holds committed positions only, never one a step's `ahead` wrote"
 status = "proved"
 proof = "proof/ContextStep.tla"
 theorem = "Safe"
@@ -136,7 +136,7 @@ id = "C13"
 name = "Filled"
 module = "ContextSafety"
 kind = "invariant"
-states = "No private block of a running request is filled by its committed positions: a commit publishes the blocks it fills"
+states = "No private block of a running request that writes is filled by its committed positions: a commit publishes the blocks it fills; a request of `NoWrite` keeps them as its own"
 status = "proved"
 proof = "proof/ContextStep.tla"
 theorem = "Safe"
@@ -169,8 +169,61 @@ id = "C16"
 name = "TierKeyed"
 module = "ContextSafety"
 kind = "invariant"
-states = "A block the host tier holds holds what its key names, and a prefix or snapshot key there names tokens some request committed"
+states = "A block the host tier holds holds what its key names, and a prefix, snapshot or tail key there names tokens some request committed"
 status = "proved"
 proof = "proof/ContextStep.tla"
 theorem = "TierSafe"
 verus = "core/src/contexts/spec.rs::tier_inv"
+
+[[property]]
+id = "C17"
+name = "WriteAround"
+module = "ContextSafety"
+kind = "action"
+states = "A commit of a request of `NoWrite` publishes nothing: its group gains no shared block and no key is published"
+status = "proved"
+proof = "proof/ContextStep.tla"
+theorem = "WriteAroundSafe"
+verus = "core/src/contexts/ops_commit.rs::lemma_commit_writes_around"
+
+[[property]]
+id = "C18"
+name = "TailPrivate"
+module = "ContextSafety"
+kind = "invariant"
+states = "No request holds a tail by reference: a request that continues from a tail writes its own copy, so reclaiming, demoting or moving a tail never touches a request's positions"
+status = "proved"
+proof = "proof/ContextStep.tla"
+theorem = "Safe"
+verus = "core/src/contexts/spec.rs::Contexts::req_inv"
+
+[[property]]
+id = "C19"
+name = "ShortHeld"
+module = "ContextSafety"
+kind = "safety"
+formulas = ["UnplacedOwn", "ShortReleasesHeld", "WithdrawReleasesHeld"]
+states = "The private blocks of a running request at or past the lowest watermark of its unplaced reservations are exactly those they made private, so a shortage releases only blocks the pool holds and drops, without a release, the blocks the pool gave up when it answered short, and a withdrawal releases at once only blocks the pool holds whatever it answers and leaves to the pool's answer the blocks only an unplaced reservation made private"
+violated_by = ["ShortReleasesUnplaced", "WithdrawReleasesUnplaced"]
+status = "checked"
+configurations = ["MC_Mtp"]
+not_proved = """Checked by TLC in a complete search of MC_Mtp (the configuration with a drafter's `ahead` and \
+two steps in flight, log.md entries 26 and 28), and in Verus for the shipped partition (`trim_request`'s \
+ensures); not part of IndInv, so TLAPS does not prove it."""
+verus = "core/src/contexts/ops_reserve.rs::trim_request"
+
+[[property]]
+id = "C20"
+name = "OneSnapshot"
+module = "ContextSafety"
+kind = "invariant"
+states = "A request holds at most one snapshot of each overwritten context: its admission maps one, and a commit that takes one releases the one it held, so what a request holds of a recurrent state does not grow with its record"
+violated_by = ["SnapshotsHeld"]
+status = "checked"
+configurations = ["MC_Snapshots", "MC_Hybrid", "MC_Handoff", "MC_Groups", "MC_Mtp", "MC_Tenants", "MC_Replace", "MC_GroupFault", "MC_Tier", "MC_Disagg", "MC_NoWrite"]
+not_proved = """Checked by TLC in the complete searches of the configurations with an overwritten context (MC_Snapshots \
+the one whose requests commit two block boundaries), and at \
+run time by the Rust-side harness (`rust_hazards.py`); Verus proves the commit's cell rule it rests on \
+(`commit_cell`: a context that takes a snapshot holds it alone); not part of IndInv, so TLAPS does not \
+prove it."""
+verus = "core/src/contexts/spec.rs::commit_cell"

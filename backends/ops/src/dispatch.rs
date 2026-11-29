@@ -7,7 +7,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use compile::Key;
 pub use compile::{Constant, File, Source, Value};
-use platform::{CaptureStatus, DevicePtr, Stream};
+use platform::{CaptureStatus, Stream};
 
 use crate::base::{BREAK, HostWork, Profiler};
 use crate::context::{self, Context};
@@ -185,8 +185,9 @@ pub enum Arg<'a> {
     Read(&'a Operand),
     /// A tensor the kernel writes: its address.
     Write(&'a Operand),
-    /// A device address that is no tensor of the call, such as the scratch a kernel is lent.
-    Pointer(DevicePtr),
+    /// A device address that is no tensor of the call, such as the scratch a kernel is lent:
+    /// the address a view starts at, whatever element type the kernel reads there.
+    Pointer(&'a Operand),
     I32(i32),
     U32(u32),
     I64(i64),
@@ -263,24 +264,72 @@ pub fn module_named(source: &Named, constants: &[(String, Value)]) -> Result<Mod
     let context = context::current("a module")?;
     let generation = generation_of(&context, &source.name())?;
     let key = generation.named_key(source, constants)?;
+    remember_once(&generation, &key, source, constants)?;
+    reached(&context, generation, key, source.name())
+}
+
+/// [`module_named`] of the source and constants `message` names: the bytes a package's kernel
+/// sent for its module (`evoserve::base::module`), which `decode` reads. The context's generation
+/// keys each message once and finds every later one by its bytes
+/// ([`crate::Generation::message_key`]), so a kernel launched at every step costs one digest of
+/// its message, not a decode and a key digest; what the key stands for is remembered as
+/// [`module_named`] remembers it.
+///
+/// # Errors
+///
+/// As [`module_named`]; [`Error::Compile`] with what `decode` refuses of the message.
+pub fn module_message(
+    message: &[u8],
+    decode: impl FnOnce(&[u8]) -> std::result::Result<(Named, Vec<(String, Value)>), String>,
+) -> Result<Module> {
+    let decode = |message: &[u8]| {
+        decode(message).map_err(|error| Error::Compile(format!("a module message: {error}")))
+    };
+    let context = context::current("a module")?;
+    let Some(generation) = context.state().kernels.clone() else {
+        let (source, _) = decode(message)?;
+        return Err(no_generation(&source.name()));
+    };
+    let named = generation.message_key(message, decode)?;
+    remember_once(&generation, &named.key, &named.source, &named.constants)?;
+    reached(&context, generation, named.key.clone(), named.source.name())
+}
+
+/// Remembers what `key`, the key `generation` computed of `source` with `constants`, stands for,
+/// unless it is remembered: a key [`Module::forget_requests`] dropped is remembered again by the
+/// next call that reaches it.
+fn remember_once(
+    generation: &crate::Generation,
+    key: &Key,
+    source: &Named,
+    constants: &[(String, Value)],
+) -> Result<()> {
     if !NAMED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .contains_key(&key)
+        .contains_key(key)
     {
-        let request = generation.named_request(&key, source, constants)?;
-        remember_named(&key, request, (source.clone(), constants.to_vec()));
+        let request = generation.named_request(key, source, constants)?;
+        remember_named(key, request, (source.clone(), constants.to_vec()));
     }
-    reached(&context, generation, key, source.name())
+    Ok(())
 }
 
 /// The generation the installed `context` launches, which keys a module of the source `name`.
 fn generation_of(context: &Context, name: &str) -> Result<Arc<crate::Generation>> {
-    context.state().kernels.clone().ok_or_else(|| {
-        Error::Compile(format!(
-            "{name}: the context's generation states no device a module is compiled for"
-        ))
-    })
+    context
+        .state()
+        .kernels
+        .clone()
+        .ok_or_else(|| no_generation(name))
+}
+
+/// The refusal of a module of the source `name` under a context whose generation states no
+/// device.
+fn no_generation(name: &str) -> Error {
+    Error::Compile(format!(
+        "{name}: the context's generation states no device a module is compiled for"
+    ))
 }
 
 /// The module of `key` a call reached under `context` and its `generation`: recorded among the
@@ -388,11 +437,7 @@ type NamedCall = (Named, Vec<(String, Value)>);
 
 /// Records what `key`, the key of a source a package names, stands for: the compile request of
 /// the files' texts, and the source by name with its constants.
-pub(crate) fn remember_named(
-    key: &Key,
-    request: compile::Request,
-    named: NamedCall,
-) {
+pub(crate) fn remember_named(key: &Key, request: compile::Request, named: NamedCall) {
     REQUESTS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -438,38 +483,139 @@ pub fn request(key: &Key) -> Option<compile::Request> {
 /// other arguments than one call structure; the driver's or the entry's failure.
 pub fn launch(module: &Module, grid: LaunchGrid, arguments: &mut [Arg<'_>]) -> Result<()> {
     let context = context::current("a launch")?;
-
-    // What a capture of this launch bakes into its kernel node: the module, the grid and every
-    // argument's value, folded into the fingerprint of the call recorded (`crate::fingerprint`),
-    // under a meta context as under one that launches. The module folds as its place among the
-    // modules the call reached, whose keys the call's entry names: two forwards whose calls reach
-    // modules compiled from other sources launch them alike when their entries differ in those
-    // keys alone.
-    context::fold_installed(|folder| {
-        folder.module(&module.key);
-        for blocks in grid.blocks {
-            folder.word(u64::from(blocks));
-        }
-        for argument in arguments.iter() {
-            fold_argument(folder, argument);
-        }
-    });
+    fold_launch(module, grid, arguments);
     let Some(stream) = context.stream() else {
-        for argument in arguments.iter() {
-            if let Arg::Write(operand) = argument {
-                context::note_written(operand.dtype, operand.dims(), operand.strides());
-            }
-        }
+        note_written(arguments);
         return Ok(());
     };
+    launch_on_stream(&context, module, grid, arguments, stream)
+}
+
+/// The started launch [`finish`] has nothing to wait for: one that ran on the context's stream,
+/// or that a meta context computed nothing for.
+const INLINE: usize = 0;
+
+/// Starts `module` over `grid` with `arguments` beside the installed context's stream, which
+/// goes on at once, and returns what [`finish`] is given to order the stream after it
+/// (`torch.cuda.Stream` work joined by an event).
+///
+/// The launch runs on the context's branch ([`context::Branch`]), after everything the stream
+/// issued so far; under a capture it is a branch of the graph, joined where it is finished. Its
+/// tensors belong to it until then: the caller neither frees nor writes them, and reads what it
+/// wrote only after [`finish`]. Every started launch is finished before the forward's captured
+/// segment ends ([`graph_break`] refuses a break while one is outstanding).
+///
+/// It runs on the context's stream instead, as [`launch`] does, where a branch would break what
+/// the stream's order guarantees: under a rehearsal (which runs each kernel's first use on a
+/// stream of its own and no other), inside a cut step's parts (whose kernels run one at a time,
+/// [`crate::microbatch`]), and for a launch that reads an offloaded layer (whose slot the stream
+/// marks read behind it, [`crate::offload`]). A meta context launches nothing. Either way the
+/// result is the same numbers.
+///
+/// # Errors
+///
+/// As [`launch`]; [`Error::Platform`] when the branch's stream cannot be made or ordered.
+pub fn start(module: &Module, grid: LaunchGrid, arguments: &mut [Arg<'_>]) -> Result<usize> {
+    let context = context::current("a started launch")?;
+    // A captured branch is another graph than the same launch on the stream: the fingerprint
+    // tells the two apart, so a generation that starts a kernel it launched captures again.
+    context::fold_installed(|folder| folder.text("started"));
+    fold_launch(module, grid, arguments);
+    let Some(stream) = context.stream() else {
+        note_written(arguments);
+        return Ok(INLINE);
+    };
+
+    let cut = context.state().order.is_some();
+    let inline = context.is_rehearsal() || cut || !crate::offload::reads(arguments).is_empty();
+    let branch = match inline {
+        true => None,
+        false => context.branch()?,
+    };
+    let Some(branch) = branch else {
+        launch_on_stream(&context, module, grid, arguments, stream)?;
+        return Ok(INLINE);
+    };
+
     let image = module.image.as_ref().ok_or_else(|| Error::MissingModule {
         name: String::new(),
         key: module.key.to_string(),
     })?;
 
-    // The layers of offloaded stacks the launch reads are in their slots before it, and their
-    // slots are marked read behind it ([`crate::offload`]). A rehearsal copies nothing: it runs
-    // beside the serving stream, whose copies the slots belong to.
+    // A capture keeps the lease of every view the launch takes, and refuses one of no lease.
+    for argument in arguments.iter() {
+        if let Arg::Read(operand) | Arg::Write(operand) | Arg::Pointer(operand) = argument {
+            context::hold_operand(operand)?;
+        }
+    }
+    let end = branch.start(stream, |side| launch_image(image, grid, arguments, side))?;
+    // The value names the end event one past its index, so it never reads as `INLINE`.
+    Ok(end + 1)
+}
+
+/// Orders the installed context's stream after the launch [`start`] returned `started` for:
+/// what it wrote is readable on the stream from here on, and its tensors are the caller's again.
+///
+/// # Errors
+///
+/// [`Error::NoContext`] when no context is installed; [`Error::Unsupported`] for a value no
+/// started launch returned; [`Error::Platform`] when the stream cannot wait.
+pub fn finish(started: usize) -> Result<()> {
+    let context = context::current("finishing a started launch")?;
+    if started == INLINE {
+        return Ok(());
+    }
+    let (Some(stream), Some(branch)) = (context.stream(), context.made_branch()) else {
+        return Err(Error::Unsupported {
+            operation: "finishing a started launch",
+            reason: format!("{started} names no launch started under this context"),
+        });
+    };
+    branch.finish(stream, started - 1)
+}
+
+/// What a capture of a launch bakes into its kernel node, folded into the fingerprint of the call
+/// recorded (`crate::fingerprint`): the module, the grid and every argument's value, under a meta
+/// context as under one that launches. The module folds as its place among the modules the call
+/// reached, whose keys the call's entry names: two forwards whose calls reach modules compiled
+/// from other sources launch them alike when their entries differ in those keys alone.
+fn fold_launch(module: &Module, grid: LaunchGrid, arguments: &[Arg<'_>]) {
+    context::fold_installed(|folder| {
+        folder.module(&module.key);
+        for blocks in grid.blocks {
+            folder.word(u64::from(blocks));
+        }
+        for argument in arguments {
+            fold_argument(folder, argument);
+        }
+    });
+}
+
+/// Notes the layouts a meta context's launch writes, which an update's comparison measures.
+fn note_written(arguments: &[Arg<'_>]) {
+    for argument in arguments {
+        if let Arg::Write(operand) = argument {
+            context::note_written(operand.dtype, operand.dims(), operand.strides());
+        }
+    }
+}
+
+/// Launches `module` on `stream`, the launching `context`'s, with the offloaded layers it reads
+/// in their slots before it and marked read behind it ([`crate::offload`]).
+fn launch_on_stream(
+    context: &context::Context,
+    module: &Module,
+    grid: LaunchGrid,
+    arguments: &mut [Arg<'_>],
+    stream: &platform::Stream,
+) -> Result<()> {
+    let image = module.image.as_ref().ok_or_else(|| Error::MissingModule {
+        name: String::new(),
+        key: module.key.to_string(),
+    })?;
+
+    // A rehearsal copies nothing: it runs beside the serving stream, whose copies the slots
+    // belong to.
     let offloaded = match context.is_rehearsal() {
         true => Vec::new(),
         false => crate::offload::reads(arguments),
@@ -500,7 +646,7 @@ fn launch_image(
                 let name = metadata.parameter_name(position);
                 match argument {
                     Arg::Read(operand) | Arg::Write(operand) => packed.view(name, operand),
-                    Arg::Pointer(pointer) => packed.pointer(name, *pointer),
+                    Arg::Pointer(pointer) => packed.pointer(name, pointer),
                     Arg::I32(value) => packed.i32(name, *value),
                     Arg::U32(value) => packed.u32(name, *value),
                     Arg::I64(value) => packed.i64(name, *value),
@@ -538,7 +684,7 @@ fn fold_argument(folder: &mut context::Folder<'_>, argument: &Arg<'_>) {
     match argument {
         Arg::Read(operand) | Arg::Write(operand) => {
             folder.word(1);
-            folder.address(operand.ptr.address());
+            folder.address(operand.ptr().address());
             folder.text(crate::abi::name(operand.dtype));
             for (dim, stride) in operand.dims().iter().zip(operand.strides()) {
                 folder.word(*dim as u64);
@@ -547,7 +693,7 @@ fn fold_argument(folder: &mut context::Folder<'_>, argument: &Arg<'_>) {
         }
         Arg::Pointer(pointer) => {
             folder.word(2);
-            folder.address(pointer.address());
+            folder.address(pointer.ptr().address());
         }
         Arg::I32(value) => {
             folder.word(3);
@@ -612,11 +758,12 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
     };
 
     let context = context::current("a call")?;
-    let (generation, recording, profiler) = {
+    let (generation, recording, compared, profiler) = {
         let state = context.state();
         (
             state.kernels.clone(),
             state.launches.is_some(),
+            state.uncompared == 0,
             state.profiler.clone(),
         )
     };
@@ -635,7 +782,7 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
 
     // What a compared call's shadow outputs take, the tensors it writes each from an alignment
     // boundary, is counted only when the table will hold it.
-    let shadow = recording.then(|| {
+    let shadow = (recording && compared).then(|| {
         let mut arguments = arguments.clone();
         let written = arguments.written();
         for operand in &written {
@@ -967,7 +1114,7 @@ pub(crate) mod dispatch_tests {
         let _guard = context.enter();
         let _entered = enter(Arc::new(packages));
 
-        let out = crate::Operand::new(
+        let out = crate::Operand::meta(
             platform::DevicePtr::from_address(0x1000),
             tensor::DType::BF16,
             &[3, 50],
@@ -1293,6 +1440,15 @@ pub fn graph_break(work: HostWork) -> Result<()> {
     let Some(stream) = context.stream() else {
         return Ok(());
     };
+    // A break ends the captured segment, which joins no branch still running.
+    if context
+        .made_branch()
+        .is_some_and(|branch| branch.outstanding())
+    {
+        return Err(Error::Break(
+            "a launch started beside the stream is not finished before a graph break".into(),
+        ));
+    }
 
     match taker {
         Some(taker) => taker(work),
@@ -1354,5 +1510,82 @@ mod breaks_tests {
             }
         ));
         assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[cfg(test)]
+mod started_tests {
+    use compile::{Build, File, Key, Source};
+
+    use super::{Arg, Module, finish, start};
+    use crate::kernel::{LaunchGrid, Operand};
+    use crate::{Context, Error};
+
+    /// A module as a meta context holds one: its key alone.
+    fn module() -> Module {
+        const FILES: &[File] = &[File {
+            path: "fill.py",
+            text: "@triton.jit\ndef fill(out_ptr): pass\n",
+        }];
+        let source: Source = Source::Triton {
+            files: FILES,
+            module: "fill",
+            kernel: "fill",
+        };
+        let build = Build {
+            toolchain: "t".to_owned(),
+            target: "sm_100a".to_owned(),
+            device: "NVIDIA GB200".to_owned(),
+        };
+        Module {
+            key: Key::new(&source, &[], &build).unwrap(),
+            image: None,
+        }
+    }
+
+    #[test]
+    fn a_launch_started_with_no_context_installed_names_what_is_missing() {
+        let grid = LaunchGrid::new([1, 1, 1]).unwrap();
+        let refused = start(&module(), grid, &mut []).unwrap_err();
+        assert!(matches!(
+            refused,
+            Error::NoContext {
+                operation: "a started launch"
+            }
+        ));
+    }
+
+    /// A meta context starts nothing, so its started launch is finished at once, and a profile
+    /// run records the layouts the launch writes as a launch's: a contiguous output is one axis.
+    #[test]
+    fn a_meta_context_starts_nothing_and_finishes_at_once() {
+        let context = Context::meta(None);
+        context.record_launches();
+        let _guard = context.enter();
+
+        let out = Operand::meta(
+            platform::DevicePtr::from_address(0x1000),
+            tensor::DType::F32,
+            &[4, 8],
+        );
+        let grid = LaunchGrid::new([4, 1, 1]).unwrap();
+        let started = start(&module(), grid, &mut [Arg::Write(&out)]).unwrap();
+        finish(started).unwrap();
+
+        assert!(
+            context
+                .take_written_layouts()
+                .contains(&(tensor::DType::F32, 1))
+        );
+    }
+
+    /// A value no started launch of the context returned is refused, naming it.
+    #[test]
+    fn finishing_a_launch_the_context_never_started_is_refused() {
+        let context = Context::meta(None);
+        let _guard = context.enter();
+
+        let refused = finish(7).unwrap_err();
+        assert!(matches!(refused, Error::Unsupported { ref reason, .. } if reason.contains('7')));
     }
 }

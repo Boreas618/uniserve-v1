@@ -1,29 +1,27 @@
 //! The scheduler's probe points: the functions of the interfaces the loop
 //! calls, observed by reading the clock around the call.
 //!
-//! - `Schedule::pick`: the step's decision of every group's batch ([`Scheduler::schedule`]), its
+//! - `Schedule::pick`: the step's decision of every group's batch ([`Scheduler::decide`]), its
 //!   span holding the queue it decided over;
 //! - `Runner::run`: a batch's execution, from its submission to its output, its span holding the
-//!   batch's work.
+//!   batch's work;
+//! - `kv.block_event`: a change of a cached block of the first appended context, its span's
+//!   record the JSON the KV event probes read ([`BlockEvent`]).
 //!
 //! A span is recorded only while a probe attached to its function (`crate::probes::attached`),
 //! and passed to the probe thread, so the step never waits for a probe. The request records a
 //! span names state what the scheduler knows of each request.
 
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
-
-use registry::{Closed, Record};
-use service::lock;
 use evoserve::probe::Function;
-use evoserve::request::{Request as View, RequestId as ViewId};
 use evoserve::probe::{Batch as Computed, Work};
+use evoserve::request::{Request as View, RequestId as ViewId};
 use evoserve::schedule::{Group, Queue};
 use evoserve::time::Instant as At;
+use proto::request::RequestId;
+use registry::{Closed, Record};
 
 use super::Scheduler;
-use super::request::{Request, RequestStatus};
+use super::entry::Entry;
 use crate::batch::{Batch, BatchOutput, CallStatus};
 
 /// The function of the step's decision.
@@ -32,22 +30,6 @@ const PICK: &str = "Schedule::pick";
 /// The function of a batch's execution.
 const RUN: &str = "Runner::run";
 
-/// Per-request lifecycle timestamps tracked alongside scheduler observations so probes see actual
-/// admission and last-token emission times rather than arrival time.
-#[derive(Clone, Copy, Debug, Default)]
-struct RequestTimes {
-    admitted_at: Option<u64>,
-    emitted_at: Option<u64>,
-    last_generated: u32,
-}
-
-type RequestTimeKey = (u64, Instant);
-
-fn request_times() -> &'static Mutex<HashMap<RequestTimeKey, RequestTimes>> {
-    static TIMES: OnceLock<Mutex<HashMap<RequestTimeKey, RequestTimes>>> = OnceLock::new();
-    TIMES.get_or_init(Mutex::default)
-}
-
 impl Scheduler {
     /// Whether a probe attached to `Schedule::pick`: the step then records its decision's span.
     pub(super) fn picks_observed() -> bool {
@@ -55,20 +37,21 @@ impl Scheduler {
     }
 
     /// Closes the span of the step's decision, which began at `start` (nanoseconds since the
-    /// UNIX epoch): the queue it decided over, every running and waiting request with its
-    /// record, and the groups.
+    /// UNIX epoch): the queue it decided over, every request the machine holds and every waiting
+    /// one with its record, and the groups.
     pub(super) fn close_pick(&self, start: u64) {
         let end = registry::clock::now();
-        prune_completed_requests(self);
-        let view = |id: &super::RequestId| {
-            let request = self.requests.get(id)?;
-            let group = request.groups.values().next().map(|group| group.0);
+        let view = |id: &RequestId| {
+            let entry = self.cache.get(id)?;
+            let group = self.homes.get(id).copied();
             Some((
-                View::new(ViewId(id.0), group.map(usize::from)),
-                record(request, None),
+                View::new(ViewId(id.0), group),
+                self.record(*id, entry, None),
             ))
         };
-        let running: Vec<(View, Record)> = self.running.iter().filter_map(view).collect();
+        let mut held: Vec<RequestId> = self.homes.keys().copied().collect();
+        held.sort_unstable();
+        let running: Vec<(View, Record)> = held.iter().filter_map(view).collect();
         let waiting: Vec<(View, Record)> = self.waiting.iter().filter_map(view).collect();
         let groups = self
             .groups
@@ -104,7 +87,6 @@ impl Scheduler {
         let end = registry::clock::now();
         let start = end.saturating_sub(roundtrip_us.saturating_mul(1_000));
 
-        // Each request's tokens are its call's rows of a token batch, one row of a media batch.
         let rows = &batch.columns.rows;
         let offset = |row: u32| rows.query_offsets.get(row as usize).copied().unwrap_or(0);
         let mut prefill = 0;
@@ -117,9 +99,9 @@ impl Scheduler {
                     u32::try_from(offset(call.rows.end) - offset(call.rows.start)).unwrap_or(0)
                 });
                 if self
-                    .requests
-                    .get(id)
-                    .is_some_and(|request| request.generated() == 0)
+                    .serving
+                    .view(id.0)
+                    .is_some_and(|view| view.generated == 0)
                 {
                     prefill += tokens;
                 }
@@ -136,14 +118,12 @@ impl Scheduler {
             .iter()
             .enumerate()
             .filter_map(|(index, id)| {
-                let request = self.requests.get(id)?;
-                // `close_run` executes right before `Scheduler::apply_output` appends the call's
-                // accepted tokens to `request`; capture exact token emission timestamps here.
+                let entry = self.cache.get(id)?;
                 let emitted = output.calls.get(index).and_then(|call| {
                     (call.status == CallStatus::Ok && !call.tokens.is_empty())
                         .then_some((end, u32::try_from(call.tokens.len()).unwrap_or(u32::MAX)))
                 });
-                Some(record(request, emitted))
+                Some(self.record(*id, entry, emitted))
             })
             .collect();
         closed.batch = Some(Computed::computed(
@@ -153,155 +133,177 @@ impl Scheduler {
         ));
         crate::probes::close(closed);
     }
-}
 
-/// Drops cached timestamps for requests that are no longer tracked by `scheduler`.
-fn prune_completed_requests(scheduler: &Scheduler) {
-    let mut times = lock(request_times());
-    if times.len() > scheduler.requests.len().saturating_add(64) {
-        times.retain(|(id, arrival), _| {
-            scheduler
-                .requests
-                .get(&super::RequestId(*id))
-                .is_some_and(|request| request.arrival == *arrival)
-        });
+    /// What the base records of request `id`, as a probe reads it: its clocks from its entry, its
+    /// counts from the machine's view of it, with `newly_emitted` tokens at that instant.
+    fn record(&self, id: RequestId, entry: &Entry, newly_emitted: Option<(u64, u32)>) -> Record {
+        let arrived = registry::clock::at(entry.arrival);
+        let admitted = entry
+            .admitted
+            .map_or(arrived, |at| registry::clock::at(at).max(arrived));
+        let view = self.serving.view(id.0);
+        let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
+        let generated = view.map_or(0, |view| count(view.generated));
+        let (emitted_at, added) = match newly_emitted {
+            Some((at, tokens)) => (at.max(admitted), tokens),
+            None => (registry::clock::at(entry.emitted).max(arrived), 0),
+        };
+        Record {
+            id: id.0,
+            priority: entry.input.priority,
+            arrived_at: arrived,
+            admitted_at: admitted,
+            emitted_at,
+            prompt: count(entry.prompt.len()),
+            generated: generated.saturating_add(added),
+            pending: self.serving.stated(id.0).unwrap_or(0),
+        }
     }
 }
 
-/// What the base records of `request`, as a probe reads it.
-///
-/// Tracks `admitted_at` when `request` transitions to `Running`/`Finished` (preserving the
-/// admission instant across subsequent decode steps) and `emitted_at` whenever new tokens are
-/// emitted (`newly_emitted` from `close_run`, or `request.generated()` advancing on later polls).
-fn record(request: &Request, newly_emitted: Option<(u64, u32)>) -> Record {
-    let arrived = registry::clock::at(request.arrival);
-    let progress = registry::clock::at(request.last_progress).max(arrived);
-    let current_generated = request.generated();
-    let (emitted_now, added_tokens) = match newly_emitted {
-        Some((ts, count)) => (Some(ts.max(arrived)), count),
-        None => (None, 0),
-    };
+/// A change of a cached block, as the KV event probes read it from a `kv.block_event` span's
+/// record (`packages/protocols/kv-events` `SpanEvent`): JSON tagged
+/// by `op`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum BlockEvent {
+    /// A block is published under `key` at block `position` of its request's record: `tokens`
+    /// are the block's own tokens, `previous` the key of the block before it, whose offer came
+    /// first.
+    Offer {
+        key: [u8; 32],
+        previous: Option<[u8; 32]>,
+        position: usize,
+        tokens: Vec<u32>,
+        isolation: Option<u64>,
+    },
+    /// The tiers that hold the block (bit 0 the device), as they are now.
+    Changed { key: [u8; 32], tiers: u8 },
+    /// The block's publication ended: a block no tier holds is forgotten.
+    Settled { key: [u8; 32] },
+    /// The events since the last flush are one batch.
+    Flush,
+}
 
-    let (admitted_at, emitted_at) = {
-        let mut times = lock(request_times());
-        let entry = times.entry((request.id.0, request.arrival)).or_default();
+/// The device tier's bit in [`BlockEvent::Changed`].
+pub(super) const DEVICE: u8 = 1;
 
-        if matches!(
-            request.status,
-            RequestStatus::Running | RequestStatus::Finished
-        ) && entry.admitted_at.is_none()
-        {
-            entry.admitted_at = Some(progress);
-        }
+impl BlockEvent {
+    /// The span record of the event.
+    pub(super) fn record(&self) -> Vec<u8> {
+        let value = match self {
+            Self::Offer {
+                key,
+                previous,
+                position,
+                tokens,
+                isolation,
+            } => serde_json::json!({
+                "op": "offer",
+                "key": key,
+                "previous": previous,
+                "position": position,
+                "tokens": tokens,
+                "isolation": isolation,
+            }),
+            Self::Changed { key, tiers } => {
+                serde_json::json!({ "op": "changed", "key": key, "tiers": tiers })
+            }
+            Self::Settled { key } => serde_json::json!({ "op": "settled", "key": key }),
+            Self::Flush => serde_json::json!({ "op": "flush" }),
+        };
+        serde_json::to_vec(&value).unwrap_or_default()
+    }
+}
 
-        let floor = entry.admitted_at.unwrap_or(arrived);
-        if let Some(ts) = emitted_now {
-            entry.emitted_at = Some(ts.max(floor));
-            entry.last_generated = current_generated.saturating_add(added_tokens);
-        } else if current_generated > entry.last_generated {
-            entry.emitted_at = Some(progress.max(floor));
-            entry.last_generated = current_generated;
-        }
+impl Scheduler {
+    /// Whether the scheduler states its blocks' changes: only when the deployment states
+    /// `kv_events_config.endpoint` and a probe attached to `kv.block_event`, so a deployment
+    /// that asks for no KV events spends nothing on them.
+    pub(super) fn block_events_observed(&self) -> bool {
+        self.kv_events && crate::probes::attached(crate::probes::BLOCK_EVENT)
+    }
 
-        (
-            entry.admitted_at.unwrap_or(arrived),
-            entry.emitted_at.unwrap_or(arrived),
-        )
-    };
-
-    let priority = request
-        .generation()
-        .map_or(0, |generation| generation.priority);
-    let pending = request
-        .num_prompt_tokens
-        .saturating_sub(request.num_computed_tokens)
-        .max(u32::from(request.terminal.is_none()));
-
-    Record {
-        id: request.id.0,
-        priority,
-        arrived_at: arrived,
-        admitted_at,
-        emitted_at,
-        prompt: request.num_prompt_tokens,
-        generated: current_generated.saturating_add(added_tokens),
-        pending,
+    /// Closes the span of `event`, now.
+    pub(super) fn close_block_event(&self, event: &BlockEvent) {
+        let now = registry::clock::now();
+        let mut closed = Closed::new(
+            Function::new(crate::probes::BLOCK_EVENT, false),
+            now,
+            now,
+            self.step,
+        );
+        closed.record = event.record();
+        crate::probes::close(closed);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU32;
-    use std::time::Duration;
+    use serde::Deserialize;
 
-    use proto::request::{
-        CachePolicy, GenerationRequest, MultimodalInputs, Request as EngineRequest, RequestId,
-        SamplingParams,
-    };
+    use super::{BlockEvent, DEVICE};
 
-    use super::*;
+    /// The record of a `kv.block_event` span as `packages/protocols/kv-events` reads it
+    /// (`SpanEvent`, tagged by `op`).
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    #[serde(tag = "op", rename_all = "snake_case")]
+    enum Read {
+        Offer {
+            key: [u8; 32],
+            previous: Option<[u8; 32]>,
+            position: usize,
+            tokens: Vec<u32>,
+            isolation: Option<u64>,
+        },
+        Changed {
+            key: [u8; 32],
+            tiers: u8,
+        },
+        Settled {
+            key: [u8; 32],
+        },
+        Flush,
+    }
 
+    /// Every block event's record reads back, field for field, as the KV event probes read a
+    /// `kv.block_event` span's record.
     #[test]
-    fn record_tracks_distinct_arrived_admitted_and_emitted_timestamps() {
-        let arrival = Instant::now() - Duration::from_millis(200);
-        let mut req = Request::new(
-            EngineRequest::Generation(Box::new(GenerationRequest {
-                request_id: RequestId(9_001),
-                trace: 0,
-                prompt_token_ids: vec![1, 2, 3, 4],
-                multimodal_inputs: MultimodalInputs::default(),
-                sampling: SamplingParams::default(),
-                max_und_tokens: 16,
-                priority: 0,
-                cache: CachePolicy::default(),
-                generated_token_ids: Vec::new(),
-                adapter: 0,
-                transfer: false,
-                lend: None,
-            })),
-            1,
-            arrival,
-            NonZeroU32::new(64).unwrap(),
-            0,
-        );
-        req.last_progress = arrival;
-
-        // While waiting, admitted_at and emitted_at both default to arrived_at.
-        let waiting = record(&req, None);
-        assert_eq!(waiting.admitted_at, waiting.arrived_at);
-        assert_eq!(waiting.emitted_at, waiting.arrived_at);
-        assert_eq!(waiting.generated, 0);
-
-        // Admission transitions status to Running and advances last_progress.
-        req.status = RequestStatus::Running;
-        req.last_progress = arrival + Duration::from_millis(50);
-        let admitted = record(&req, None);
-        assert!(
-            admitted.admitted_at > admitted.arrived_at,
-            "admitted_at ({}) must advance past arrived_at ({})",
-            admitted.admitted_at,
-            admitted.arrived_at
-        );
-        assert_eq!(admitted.emitted_at, admitted.arrived_at);
-
-        // First token emission updates emitted_at while keeping admitted_at pinned.
-        let emit1_ns = admitted.admitted_at + 30_000_000;
-        let after_first = record(&req, Some((emit1_ns, 1)));
-        assert_eq!(after_first.admitted_at, admitted.admitted_at);
-        assert_eq!(after_first.emitted_at, emit1_ns);
-        assert_eq!(after_first.generated, 1);
-
-        // Subsequent token emission advances emitted_at without shifting admitted_at.
-        req.token_ids.push(42);
-        req.last_progress = arrival + Duration::from_millis(120);
-        let emit2_ns = emit1_ns + 25_000_000;
-        let after_second = record(&req, Some((emit2_ns, 1)));
-        assert_eq!(after_second.admitted_at, admitted.admitted_at);
-        assert_eq!(after_second.emitted_at, emit2_ns);
-        assert!(after_second.emitted_at > after_first.emitted_at);
-        assert_eq!(after_second.generated, 2);
-
-        // Clean up test key.
-        lock(request_times()).remove(&(req.id.0, req.arrival));
+    fn a_block_event_s_record_is_what_the_kv_event_probes_read() {
+        let key = [7u8; 32];
+        let cases = [
+            (
+                BlockEvent::Offer {
+                    key,
+                    previous: Some([3u8; 32]),
+                    position: 1,
+                    tokens: (5..=8).collect(),
+                    isolation: Some(9),
+                },
+                Read::Offer {
+                    key,
+                    previous: Some([3u8; 32]),
+                    position: 1,
+                    tokens: (5..=8).collect(),
+                    isolation: Some(9),
+                },
+            ),
+            (
+                BlockEvent::Changed { key, tiers: DEVICE },
+                Read::Changed { key, tiers: 1 },
+            ),
+            (BlockEvent::Settled { key }, Read::Settled { key }),
+            (BlockEvent::Flush, Read::Flush),
+        ];
+        for (event, read) in cases {
+            let record = event.record();
+            assert_eq!(serde_json::from_slice::<Read>(&record).unwrap(), read);
+            let value: serde_json::Value = serde_json::from_slice(&record).unwrap();
+            assert!(
+                value
+                    .get("op")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some()
+            );
+        }
     }
 }

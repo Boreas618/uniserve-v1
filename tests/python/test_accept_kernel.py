@@ -254,10 +254,10 @@ def test_a_tree_stands_along_one_path_that_commit_compacts(
     logical = i32([0, 0])
     sampling = i32([0, 0])
     penalties = i32([0] * 64).reshape(1, 64)
-    out = [u32([9]), i32([9]), i32([9]), i32([9] * WIDTH), i32([9] * WIDTH)]
+    out = [u32([9]), i32([9]), i32([9] * WIDTH), i32([9] * WIDTH)]
     tokens = u32(committed[0])
     commit.commit[(1,)](
-        u32([0, 0, WIDTH, WIDTH, 0, NONE, 0, 0]).reshape(1, 8),
+        u32([0, 0, WIDTH, WIDTH, 0, NONE]).reshape(1, 6),
         u32([0, WIDTH, 1]).reshape(1, 3),
         tokens,
         u32(flags[0]),
@@ -266,14 +266,16 @@ def test_a_tree_stands_along_one_path_that_commit_compacts(
         i32([40, 41, 41, 42]),
         i32([41, 42, 42, 43]),
         i32(parents[0]),
-        tokens,
-        tokens,
+        # The ids and the token history a slot keeps on the device, which a
+        # commit without a history (HISTORY = 0) neither reads nor writes.
+        u32([0] * WIDTH),
         lengths,
         future,
         future_parents,
         logical,
         sampling,
         penalties,
+        u32([0] * 2).reshape(2, 1),
         *out,
         1,
         WIDTH,
@@ -282,11 +284,12 @@ def test_a_tree_stands_along_one_path_that_commit_compacts(
         WIDTH=WIDTH,
         STANDS_ALL=False,
         PROPOSES=False,
-        STATES=False,
         BLOCK=WIDTH,
         COLUMNS=WIDTH,
+        HISTORY=0,
+        HISTORY_BLOCK=1,
     )
-    committed_positions, _, _, cache_from, cache_into = out
+    committed_positions, _, cache_from, cache_into = out
     assert ints(committed_positions) == [3]
     assert ints(cache_from) == [-1, 2, 3, -1]
     assert ints(cache_into) == [-1, 1, 2, -1]

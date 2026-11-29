@@ -256,32 +256,25 @@ Drop(units, tbl, slt, cch, hch, dfr, cps) ==
     DropWith(units, tbl, slt, cch, hch, dfr, cps, tasks)
 
 Pinned(u) == \E o \in Owners, p \in Positions : table[o][p] = Shared(u)
-(* Hazard H9: an epoch that adopted another's cache sees its own pins only. *)
-PinnedFor(u, e) ==
-    \E o \in Owners, p \in Positions :
-        table[o][p] = Shared(u) /\ ("H9" \notin Hazards \/ OwnerEpoch[o] = e)
 
 (* R7: eviction takes a shared block without a pin; R2: and with no other  *)
 (* holder.                                                                 *)
-EvictableFor(u, e) ==
+Evictable(u) ==
     /\ \E k \in Keys : cache[k] = u
-    /\ On("R7") => ~PinnedFor(u, e)
+    /\ On("R7") => ~Pinned(u)
     /\ On("R2") => ~\E d \in deferred : u \in d.units
     /\ On("R2") => ~\E c \in copies : u = c.read \/ u = c.write
     /\ On("R2") => ~\E t \in tasks : t.held /\ u \in t.units
 
-Evictable(u) == EvictableFor(u, NONE) /\ (On("R7") => ~Pinned(u))
-
-(* The units of the KV region of owner o's scheduler.                      *)
+(* The units of the KV region of owner o's scheduler: the places of the    *)
+(* arena its scheduler's allocator answers for, one block's pages each.    *)
 RegionUnits(o) == {u \in Units : UnitRegion[u] = GroupRegion[ogroup[o]]}
 
-(* A device unit of region R for a new private block: a free one, or when  *)
-(* the region has none an evictable one, which leaves the cache.           *)
-Obtain(u, R, e) ==
-    \/ u \in free /\ cache' = cache
-    \/ /\ free \cap R = {}
-       /\ EvictableFor(u, e)
-       /\ cache' = [k \in Keys |-> IF cache[k] = u THEN NONE ELSE cache[k]]
+(* A device unit for a new private block: a free one, which the queue      *)
+(* pair's allocator places it at. The pool evicts nothing to make room: a  *)
+(* request it cannot place completes `Shortage`, and the control plane     *)
+(* frees room by `Evict`.                                                  *)
+Obtain(u) == u \in free /\ cache' = cache
 
 (* R8: a copy made by an epoch on trial is pinned, cloned, loaded, restored *)
 (* and stored only for that epoch until the update is committed, and an    *)
@@ -369,7 +362,7 @@ Allocate(o, p) ==
     /\ ostate[o] = "live"
     /\ On("R1") => table[o][p] = Empty /\ ~CopyFor(o, p) /\ ~Moving(o)
     /\ \E u \in RegionUnits(o) :
-         /\ Obtain(u, RegionUnits(o), OwnerEpoch[o])
+         /\ Obtain(u)
          /\ free' = free \ {u}
          /\ table' = [table EXCEPT ![o][p] = Private(u)]
          /\ alloc' = [alloc EXCEPT ![u] = o]
@@ -445,7 +438,7 @@ Clone(o, p, k) ==
     /\ On("R1") => table[o][p] = Empty /\ ~CopyFor(o, p) /\ ~Moving(o)
     /\ IF On("R5")
        THEN /\ \E w \in RegionUnits(o) \ {cache[k]} :
-                 /\ Obtain(w, RegionUnits(o), OwnerEpoch[o])
+                 /\ Obtain(w)
                  /\ free' = free \ {w}
                  /\ alloc' = [alloc EXCEPT ![w] = o]
                  /\ sharedKey' = [sharedKey EXCEPT ![w] = NONE]
@@ -489,7 +482,7 @@ Load(o, p, k) ==
                \* has no device block then, private to the owner otherwise.
                /\ ~pins
                /\ \E w \in RegionUnits(o) \ {cache[k]} :
-                    /\ Obtain(w, RegionUnits(o), OwnerEpoch[o])
+                    /\ Obtain(w)
                     /\ free' = free \ {w}
                     /\ alloc' = [alloc EXCEPT ![w] = o]
                     /\ sharedKey' = [sharedKey EXCEPT ![w] = NONE]
@@ -1068,10 +1061,8 @@ Import(o, ps, l) ==
          LET taken == {w[p] : p \in ps}
              reads == IF l = NONE THEN {} ELSE {table[l][p].u : p \in ps}
          IN /\ \A p, q \in ps : p # q => w[p] # w[q]
-            /\ \/ taken \subseteq free /\ cache' = cache
-               \/ /\ free \cap RegionUnits(o) \subseteq taken
-                  /\ \A u \in taken \ free : EvictableFor(u, OwnerEpoch[o])
-                  /\ cache' = [k \in Keys |-> IF cache[k] \in taken THEN NONE ELSE cache[k]]
+            /\ taken \subseteq free
+            /\ cache' = cache
             /\ free' = free \ taken
             /\ alloc' = [u \in AllUnits |-> IF u \in taken THEN o ELSE alloc[u]]
             /\ sharedKey' = [u \in AllUnits |-> IF u \in taken THEN NONE ELSE sharedKey[u]]

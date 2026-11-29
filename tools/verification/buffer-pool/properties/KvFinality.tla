@@ -36,9 +36,9 @@ GiveUp(c) ==
 (* deferred crossings of one name are one record of `deferred`. A crossing *)
 (* is into a group that reads another's class; a configuration with no    *)
 (* readers has no crossing, and no name of one.                            *)
-Stamps == [Groups -> 0 .. MaxBatch]
 ReadingGroups == UNION {Readers[g] : g \in Groups}
-CrossingNames == IF Crosses THEN Owners \X Positions \X ReadingGroups \X Units \X Stamps ELSE {}
+CrossingNames ==
+    IF Crosses THEN Owners \X Positions \X ReadingGroups \X Units \X [Groups -> 0 .. MaxBatch] ELSE {}
 \* @type: ($def, <<Str, Str, Str, Str, Str -> Int>>) => Bool;
 DeferredAs(d, n) ==
     /\ d.kind = "replicate"

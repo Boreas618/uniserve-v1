@@ -648,6 +648,7 @@ mod tests {
                 device_pages: proto::report::Pages {
                     used: kv_pages,
                     capacity: 100,
+                    reclaimable: 0,
                 },
                 ..proto::report::SchedulerStats::default()
             }),

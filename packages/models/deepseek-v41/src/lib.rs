@@ -1,5 +1,5 @@
 //! DeepSeek-V4.1 as a package: `DeepseekV41ForCausalLM` (DeepSeek-V4.1-Flash), including
-//! two-level 128K sparse indexing, 16-plane compact MXFP8/NVFP4 KV storage, and DSpark 3-layer
+//! two-level sparse indexing, 16-plane compact MXFP8/NVFP4 KV storage, and DSpark 3-layer
 //! speculative drafting (`mtp.{0,1,2}`), whose drafts the base's acceptance verifies.
 
 pub mod attention;

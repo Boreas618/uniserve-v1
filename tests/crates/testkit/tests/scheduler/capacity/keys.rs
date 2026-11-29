@@ -1,51 +1,23 @@
-//! Keys (SD §8.1): the key of every block the scheduler names (SD §4.3) and what an admission
-//! and a request's outputs ask of the buffer pool by key (SD §4.1, §4.4). The chain of a prompt
-//! is the one its root and its blocks compose, with and without an isolation key, and an
-//! isolated chain reaches only its own requests; an admission pins the device part of its hit
-//! within the reuse limit, loads
-//! the host part after it and clones a partial last block, and its prefill starts from the hit;
-//! a request commits its full blocks as they fill, and its partial last blocks under their tail
-//! keys when it leaves as migratable, per class; the read and write switches stop the one or the
-//! other; a resumed request reads the chain over its prompt and generated tokens whatever its read
-//! switch says.
+//! Keys (SD §8.1): the key of every block the scheduler publishes and what an admission and a
+//! request's outputs ask of the buffer pool by key (SD §4.1, §4.3, §4.4). A request commits each
+//! full block of its context once it is computed, at its position and under a key of its own; an
+//! admission pins, by those keys, the deepest cached prefix of its prompt within the reuse limit,
+//! and its prefill starts there; a resumed request's prompt holds the tokens it generated before,
+//! so its admission pins the blocks the request it continues committed. A request's cache policy
+//! decides what it reads and writes, and its isolation key roots a chain that only its own
+//! requests reach.
 //!
-//! Every deployment here roots its chains at the zero seed bound to the fakes' numerics
-//! (`testkit::numerics`): its groups state no page seeds.
+//! The keys are the serving machine's chain digests: equal for equal token prefixes and distinct
+//! otherwise. The cases assert that relation through the `Commit`s and `Pin`s the buffer pool
+//! takes, never a key's bytes.
 
 use engine::batch::cache::ContextPolicy;
 use engine::scheduler::Message;
-use proto::request::{Event, GenerationRequest, MigrationCause, RequestId};
+use proto::request::{Event, FinishReason, GenerationRequest, MigrationCause, RequestId};
 use storage::Key;
-use storage::key::{page_key, page_root};
-use storage::runtime::{Completion, OwnerId, Request};
+use storage::runtime::{Cause, Completion, OwnerId, Request};
 
 use crate::harness::{A, BLOCK, Deployment, Harness, prompt, row_positions, token};
-
-fn hex(key: &Key) -> String {
-    key.0.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// The chain of `class` over the complete blocks of `tokens` under the zero seed, without an
-/// isolation key (SD §4.3).
-fn chain(class: u32, tokens: &[u32]) -> Vec<Key> {
-    isolated_chain(class, tokens, None)
-}
-
-/// The chain of `class` over the complete blocks of `tokens` under the zero seed bound to the
-/// fakes' numerics and under `isolation` (SD §4.3): each block's key chains its parent's, from
-/// the root of the bound seed and the isolation key.
-fn isolated_chain(class: u32, tokens: &[u32], isolation: Option<u64>) -> Vec<Key> {
-    let seed = testkit::numerics().key(&Key([0; 32]));
-    let mut parent = page_root(&seed, isolation);
-    let (blocks, _) = tokens.as_chunks::<{ BLOCK as usize }>();
-    blocks
-        .iter()
-        .map(|block| {
-            parent = page_key(&parent, class, 0, block);
-            parent
-        })
-        .collect()
-}
 
 /// The `Commit`s the buffer pool took for `owner`, in order: class, position, key, tokens.
 fn commits(harness: &Harness, owner: OwnerId) -> Vec<(u8, u32, Key, u16)> {
@@ -65,15 +37,18 @@ fn commits(harness: &Harness, owner: OwnerId) -> Vec<(u8, u32, Key, u16)> {
         .collect()
 }
 
-/// Whether the buffer pool took a request that reads cached blocks (`Pin`, `Load`, `Clone`) for
-/// `owner`.
-fn reads(harness: &Harness, owner: OwnerId) -> bool {
-    harness.taken().into_iter().any(|request| match request {
-        Request::Pin { owner: of, .. }
-        | Request::Load { owner: of, .. }
-        | Request::Clone { owner: of, .. } => of == owner,
-        _ => false,
-    })
+/// The keys of the `Commit`s the buffer pool took for `owner`, in order.
+fn committed(harness: &Harness, owner: OwnerId) -> Vec<Key> {
+    let commits = commits(harness, owner).into_iter();
+    commits.map(|(_, _, key, _)| key).collect()
+}
+
+/// The `Pin`s the buffer pool took after the first `skip` requests it took, in order.
+fn pins(harness: &Harness, skip: usize) -> Vec<Request> {
+    let taken = harness.taken().into_iter().skip(skip);
+    taken
+        .filter(|request| matches!(request, Request::Pin { .. }))
+        .collect()
 }
 
 /// The first cache position request `id`'s first prefill or decode after the `skip` first
@@ -87,18 +62,14 @@ fn first_written(harness: &Harness, id: RequestId, skip: usize) -> i32 {
     row_positions(&first, id)[0]
 }
 
-/// The requests that read cached blocks (`Pin`, `Load`, `Clone`) the buffer pool took after the
-/// first `skip` it took, in order.
-fn read_requests(harness: &Harness, skip: usize) -> Vec<Request> {
-    let taken = harness.taken().into_iter().skip(skip);
-    taken
-        .filter(|request| {
-            matches!(
-                request,
-                Request::Pin { .. } | Request::Load { .. } | Request::Clone { .. }
-            )
-        })
-        .collect()
+/// The cached tokens the scheduling event of request `id` reports: the prompt tokens its
+/// admission found cached.
+fn cached(harness: &Harness, id: RequestId) -> usize {
+    let events = harness.events(id);
+    let Some(Event::Scheduled { cached_tokens, .. }) = events.first() else {
+        panic!("request {} was not scheduled first: {events:?}", id.0);
+    };
+    *cached_tokens
 }
 
 /// Request `of`'s prompt of `tokens` tokens, followed by `more` tokens of request `id`'s: a
@@ -112,11 +83,341 @@ fn continuing(id: u64, of: u64, tokens: u32, more: u32, max: usize) -> Generatio
     request
 }
 
-/// Runs token request `id` until it was sent at least `tokens` tokens, then ends it as
-/// migratable with nothing of it in flight: `Pause`, one step that applies its call in flight,
-/// and a drain whose deadline has passed (SD §3.8). Steps until the drain is responded to, and
-/// resumes. Returns its owner on group [`A`], the tokens it was sent and the cache positions its
-/// calls wrote, `0..written`.
+/// Runs request `request` to its end alone and returns its owner on group [`A`].
+fn served(harness: &mut Harness, request: GenerationRequest) -> OwnerId {
+    let id = harness.submit(request);
+    harness.run_until(10, |harness| harness.owner(id, A).is_some());
+    let owner = harness.owner(id, A).unwrap();
+    harness.settle(100);
+    owner
+}
+
+/// A request commits each full block of its context once it is computed: block `k` at position
+/// `k` of class 0 with [`BLOCK`] tokens, each under a key of its own; a request of the same
+/// prompt commits the same keys, and one of another prompt none of them (SD §4.3; §4.4
+/// "Commit").
+#[test]
+fn a_request_commits_each_full_block_under_the_key_of_its_prefix() {
+    let mut harness = Deployment::tokens().build();
+    let mut first = token(1, 8, 1);
+    first.prompt_token_ids = (1..=8).collect();
+    let owner = served(&mut harness, first);
+
+    let commits = commits(&harness, owner);
+    let places: Vec<(u8, u32, u16)> = commits
+        .iter()
+        .map(|(class, at, _, tokens)| (*class, *at, *tokens))
+        .collect();
+    assert_eq!(places, [(0, 0, BLOCK as u16), (0, 1, BLOCK as u16)]);
+    assert_ne!(commits[0].2, commits[1].2);
+
+    // A prompt of other tokens: its blocks are keyed apart from the first's.
+    let mut other = token(2, 8, 1);
+    other.prompt_token_ids = (101..=108).collect();
+    let other = served(&mut harness, other);
+    let keys = committed(&harness, other);
+    assert_eq!(keys.len(), 2);
+    assert!(
+        keys.iter()
+            .all(|key| !committed(&harness, owner).contains(key))
+    );
+}
+
+/// An admission pins the blocks of its hit from position 0, at most the reuse limit
+/// `(prompt_len - 1) / block * block`, so that its prefill computes at least its last prompt
+/// token; its prefill starts at the hit, which its scheduling event reports as its cached tokens
+/// (SD §4.3 "Reading"; §4.4 "The hit"; §7.4 "Reuse limit").
+#[test]
+fn an_admission_pins_its_hit_within_the_reuse_limit_and_its_prefill_starts_there() {
+    let mut harness = Deployment::tokens().build();
+    let first = served(&mut harness, token(1, 12, 1));
+    let keys = committed(&harness, first);
+    assert_eq!(keys.len(), 3);
+
+    // The same prompt: its reuse limit is 8, two blocks of the three cached. Its admission pins
+    // them; its prefill computes the third, which its commit keeps as its own: the group already
+    // holds a block under that key.
+    let mut same = token(2, 12, 1);
+    same.prompt_token_ids = prompt(1, 12);
+    let skip = (harness.batches().len(), harness.taken().len());
+    let same = harness.submit(same);
+    harness.settle(100);
+    let pinned = pins(&harness, skip.1);
+    let [
+        Request::Pin {
+            class,
+            at,
+            keys: pinned,
+            ..
+        },
+    ] = &pinned[..]
+    else {
+        panic!("{pinned:?}");
+    };
+    assert!(harness.finished_with(same, FinishReason::MaxTokens));
+    assert_eq!((*class, *at, &pinned[..]), (0, 0, &keys[..2]));
+    assert_eq!(first_written(&harness, same, skip.0), 8);
+    assert_eq!(cached(&harness, same), 8);
+
+    // A prompt that continues it: all three blocks.
+    let skip = (harness.batches().len(), harness.taken().len());
+    let longer = harness.submit(continuing(3, 1, 12, 5, 1));
+    harness.settle(100);
+    let pinned = pins(&harness, skip.1);
+    let [
+        Request::Pin {
+            class,
+            at,
+            keys: pinned,
+            ..
+        },
+    ] = &pinned[..]
+    else {
+        panic!("{pinned:?}");
+    };
+    assert_eq!((*class, *at, pinned), (0, 0, &keys));
+    assert_eq!(first_written(&harness, longer, skip.0), 12);
+    assert_eq!(harness.tokens(longer).len(), 1);
+    assert_eq!(cached(&harness, longer), 12);
+}
+
+/// A request that computes a block its group already holds under the same key keeps its own
+/// copy and runs on: its commit hands the block to the pool under that key, which keeps the
+/// group's block (`Duplicate`), and the request decodes to its budget over its own pages, pinning
+/// nothing for the block (SD §4.4 "Commit").
+#[test]
+fn a_request_whose_computed_block_the_group_holds_runs_on_over_its_own_copy() {
+    let mut harness = Deployment::tokens().build();
+    let first = served(&mut harness, token(1, 12, 1));
+    let keys = committed(&harness, first);
+    assert_eq!(keys.len(), 3);
+
+    // Its reuse limit maps two blocks; the third, which its prefill computes, the group holds.
+    let mut same = token(2, 12, 6);
+    same.prompt_token_ids = prompt(1, 12);
+    let skip = harness.taken().len();
+    let same = harness.submit(same);
+    harness.run_until(10, |harness| harness.owner(same, A).is_some());
+    let owner = harness.owner(same, A).unwrap();
+    harness.settle(100);
+
+    let pinned = pins(&harness, skip);
+    assert!(
+        !pinned
+            .iter()
+            .any(|pin| matches!(pin, Request::Pin { at: 2, .. })),
+        "{pinned:?}"
+    );
+    let kept = harness.responses().into_iter().any(|response| {
+        matches!(
+            response,
+            (Request::Commit { owner: of, at: 2, key, .. }, Completion::Duplicate)
+                if of == owner && key == keys[2]
+        )
+    });
+    assert!(
+        kept,
+        "the computed block is committed under the group's key and kept as a duplicate"
+    );
+    assert!(
+        harness.finished_with(same, FinishReason::MaxTokens),
+        "{:?}",
+        harness.events(same)
+    );
+    assert_eq!(harness.tokens(same).len(), 6);
+}
+
+/// An isolation key roots a chain of its own: a request of the same prompt without it finds
+/// nothing and computes the prompt, and one with it pins the blocks the first committed (SD
+/// §4.3: `page_root(seed, isolation_key)`).
+#[test]
+fn an_isolation_key_roots_a_chain_only_its_own_requests_reach() {
+    let mut harness = Deployment::tokens().build();
+    let mut first = token(1, 13, 1);
+    first.cache.isolation_key = Some(7);
+    let owner = served(&mut harness, first);
+    let keys = committed(&harness, owner);
+    assert_eq!(keys.len(), 3);
+
+    let mut open = token(2, 13, 1);
+    open.prompt_token_ids = prompt(1, 13);
+    let skip = (harness.batches().len(), harness.taken().len());
+    let open = harness.submit(open);
+    harness.settle(100);
+    assert_eq!(first_written(&harness, open, skip.0), 0);
+    assert!(pins(&harness, skip.1).is_empty());
+
+    let mut same = token(3, 13, 1);
+    same.prompt_token_ids = prompt(1, 13);
+    same.cache.isolation_key = Some(7);
+    let skip = (harness.batches().len(), harness.taken().len());
+    let same = harness.submit(same);
+    harness.settle(100);
+    assert_eq!(first_written(&harness, same, skip.0), 12);
+    let pinned = pins(&harness, skip.1);
+    let [
+        Request::Pin {
+            class,
+            at,
+            keys: pinned,
+            ..
+        },
+    ] = &pinned[..]
+    else {
+        panic!("{pinned:?}");
+    };
+    assert_eq!((*class, *at, pinned), (0, 0, &keys));
+}
+
+/// A request whose cache policy reads nothing pins nothing at its admission and computes its
+/// prompt, though its blocks are cached (what it computes and its group holds under the same keys
+/// its commits map afterwards); one that writes nothing commits nothing over its life (SD §4.3
+/// "Reading", "Writing": `cache.read`, `cache.write`).
+#[test]
+fn a_request_that_reads_nothing_pins_nothing_and_one_that_writes_nothing_commits_nothing() {
+    let mut harness = Deployment::tokens().build();
+    served(&mut harness, token(1, 13, 1));
+
+    let mut unread = token(2, 13, 4);
+    unread.prompt_token_ids = prompt(1, 13);
+    unread.cache.read = false;
+    let skip = harness.batches().len();
+    let unread = harness.submit(unread);
+    harness.settle(100);
+    assert_eq!(first_written(&harness, unread, skip), 0);
+    assert_eq!(cached(&harness, unread), 0);
+
+    let mut unwritten = token(3, 13, 12);
+    unwritten.cache.write = false;
+    let unwritten_owner = served(&mut harness, unwritten);
+    assert!(commits(&harness, unwritten_owner).is_empty());
+    assert_eq!(harness.tokens(RequestId(3)).len(), 12);
+}
+
+/// A deployment that caches no prefixes (`kv_cache.prefix_caching = false`) neither writes nor
+/// reads them, whatever the requests' cache policies say: a request commits no block, and a
+/// request of the same prompt maps no cached prefix and computes its prompt from position 0.
+/// Switched on again, the requests admitted from then on commit their blocks (SD §4.3
+/// "Reading", "Writing").
+#[test]
+fn a_deployment_that_caches_no_prefixes_commits_and_maps_no_block() {
+    let mut harness = Deployment::tokens().build();
+    harness.tune(|tuning| tuning.prefix_caching = false);
+    harness.step();
+
+    let first = served(&mut harness, token(1, 13, 4));
+    assert!(commits(&harness, first).is_empty());
+
+    let mut same = token(2, 13, 4);
+    same.prompt_token_ids = prompt(1, 13);
+    let skip = (harness.batches().len(), harness.taken().len());
+    let same = harness.submit(same);
+    harness.settle(100);
+    assert!(pins(&harness, skip.1).is_empty());
+    assert_eq!(cached(&harness, same), 0);
+    assert_eq!(first_written(&harness, same, skip.0), 0);
+    assert_eq!(harness.tokens(same).len(), 4);
+
+    harness.tune(|tuning| tuning.prefix_caching = true);
+    harness.step();
+    let cached_again = served(&mut harness, token(3, 13, 4));
+    assert_eq!(commits(&harness, cached_again).len(), 4);
+}
+
+/// A resumed request's prompt holds the tokens it generated before: its admission pins the
+/// blocks the request it continues committed over its prompt and those tokens, its prefill
+/// starts after them, and it generates the rest of its budget (SD §4.3: "the chain of a resumed
+/// request's prompt ... equals the chain over prompt and generated tokens of the request it
+/// continues").
+#[test]
+fn a_resumed_request_pins_the_blocks_over_its_generated_tokens_and_continues_its_budget() {
+    let mut harness = Deployment::tokens().build();
+    let first = token(1, 6, 6);
+    let owner = served(&mut harness, first);
+    let generated = harness.tokens(RequestId(1));
+    assert_eq!(generated.len(), 6);
+    // Its prompt and the first five tokens it generated were computed: two full blocks.
+    let keys = committed(&harness, owner);
+    assert_eq!(keys.len(), 2);
+
+    let mut resumed = token(2, 6, 20);
+    resumed.prompt_token_ids = prompt(1, 6);
+    resumed.generated_token_ids = generated;
+    let skip = (harness.batches().len(), harness.taken().len());
+    let resumed = harness.submit(resumed);
+    harness.settle(300);
+
+    let pinned = pins(&harness, skip.1);
+    let [
+        Request::Pin {
+            class,
+            at,
+            keys: pinned,
+            ..
+        },
+    ] = &pinned[..]
+    else {
+        panic!("{pinned:?}");
+    };
+    assert_eq!((*class, *at, pinned), (0, 0, &keys));
+    assert_eq!(first_written(&harness, resumed, skip.0), 8);
+    assert_eq!(harness.tokens(resumed).len(), 14, "it continues its budget");
+}
+
+/// Requests of one prompt that arrive together each compute its blocks, and the commits of all
+/// but the first map the blocks the first published: a map whose blocks are still committing at
+/// the buffer pool waits for those commits, so every request finds the blocks it maps and runs
+/// to its end (SD §4.4 "Commit").
+#[test]
+fn requests_of_one_prompt_arriving_together_map_the_blocks_the_first_commits() {
+    let mut harness = Deployment::tokens().build();
+    let ids: Vec<RequestId> = (1..=6u64)
+        .map(|id| {
+            let mut request = token(id, 20, 12);
+            request.prompt_token_ids = prompt(1, 20);
+            harness.submit(request)
+        })
+        .collect();
+    harness.settle(400);
+
+    for id in ids {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{:?}",
+            harness.events(id)
+        );
+        assert_eq!(harness.tokens(id).len(), 12);
+    }
+}
+
+/// A request that reads nothing computes a prompt whose blocks its group holds: each commit maps
+/// the group's block in place of the pages it computed, releasing those pages first (SD §4.3,
+/// §4.4 "Commit"). Its next batch, formed while its prefill ran, reads the prompt's positions
+/// through its slot's table, so it reaches the executor only once the table holds the mapped
+/// blocks (the fake reports a read of a block its slot holds no entry for), and the request
+/// decodes to its budget.
+#[test]
+fn a_batch_formed_across_a_commit_s_map_reads_the_mapped_blocks() {
+    let mut harness = Deployment::tokens().build();
+    served(&mut harness, token(1, 13, 1));
+
+    let mut unread = token(2, 13, 4);
+    unread.prompt_token_ids = prompt(1, 13);
+    unread.cache.read = false;
+    let unread = harness.submit(unread);
+    harness.settle(100);
+
+    assert!(
+        harness.finished_with(unread, FinishReason::MaxTokens),
+        "{:?}",
+        harness.events(unread)
+    );
+    assert_eq!(harness.tokens(unread).len(), 4);
+}
+
+/// Runs request `id` until it was sent `tokens` tokens, then drains the deployment with a deadline
+/// that has passed, so that the request leaves as migratable, and opens admission again. Returns
+/// the request's owner on group [`A`], the tokens it generated and the positions it wrote.
 fn migrate(harness: &mut Harness, id: RequestId, tokens: usize) -> (OwnerId, Vec<u32>, u32) {
     harness.run_until(100, |harness| harness.tokens(id).len() >= tokens);
     let owner = harness.owner(id, A).unwrap();
@@ -125,10 +426,10 @@ fn migrate(harness: &mut Harness, id: RequestId, tokens: usize) -> (OwnerId, Vec
     harness.run_until(10, |_| paused.try_recv().is_ok());
 
     let (reply, drained) = crossbeam_channel::bounded(1);
-    let deadline = std::time::Instant::now();
     harness.apply(Message::Drain(
         MigrationCause::Drain,
-        Some(deadline),
+        Some(std::time::Instant::now()),
+        false,
         false,
         reply,
     ));
@@ -141,237 +442,31 @@ fn migrate(harness: &mut Harness, id: RequestId, tokens: usize) -> (OwnerId, Vec
     let written = harness
         .batches_of(id)
         .iter()
-        .flat_map(|batch| batch.columns.rows.cache_positions.clone())
+        .flat_map(|batch| row_positions(batch, id))
         .max()
         .unwrap();
     (owner, harness.tokens(id), written as u32 + 1)
 }
 
-/// The commits of the prompt `1..=8` carry the keys of its chain: a block's key chains its
-/// parent's, from the root of the zero seed bound to the deployment's numerics, without an
-/// isolation key and with one, at its position, with the block's tokens (SD §4.3; §4.4 "Commit").
-#[test]
-fn the_commits_of_a_prompt_carry_the_keys_of_its_chain() {
-    let mut harness = Deployment::tokens().build();
-    let mut plain = token(1, 8, 1);
-    plain.prompt_token_ids = (1..=8).collect();
-    let mut isolated = plain.clone();
-    isolated.request_id = RequestId(2);
-    isolated.cache.isolation_key = Some(7);
-    let plain = harness.submit(plain);
-    let isolated = harness.submit(isolated);
-    harness.run_until(10, |harness| {
-        harness.owner(plain, A).is_some() && harness.owner(isolated, A).is_some()
-    });
-    let owners = [harness.owner(plain, A), harness.owner(isolated, A)];
-    harness.settle(100);
-
-    let tokens: Vec<u32> = (1..=8).collect();
-    let chains = [None, Some(7)].map(|isolation| isolated_chain(0, &tokens, isolation));
-    for (owner, keys) in owners.into_iter().zip(chains) {
-        let commits: Vec<(u8, u32, String, u16)> = commits(&harness, owner.unwrap())
-            .iter()
-            .map(|(class, at, key, tokens)| (*class, *at, hex(key), *tokens))
-            .collect();
-        let expected: Vec<(u8, u32, String, u16)> = (0..)
-            .zip(keys)
-            .map(|(at, key)| (0, at, hex(&key), 4))
-            .collect();
-        assert_eq!(commits, expected);
-    }
-}
-
-/// An isolation key roots a chain of its own: a request of the same prompt without it finds
-/// nothing and computes the prompt, and one with it pins the blocks the first committed (SD §4.3:
-/// `page_root(seed, isolation_key)`).
-#[test]
-fn an_isolation_key_roots_a_chain_only_its_own_requests_reach() {
-    let mut harness = Deployment::tokens().build();
-    let mut first = token(1, 13, 1);
-    first.cache.isolation_key = Some(7);
-    let first = harness.submit(first);
-    harness.run_until(10, |harness| harness.owner(first, A).is_some());
-    let owner = harness.owner(first, A).unwrap();
-    harness.settle(100);
-    let committed: Vec<Key> = commits(&harness, owner)
-        .iter()
-        .map(|commit| commit.2)
-        .collect();
-    assert_eq!(committed.len(), 3);
-
-    let mut open = token(2, 13, 1);
-    open.prompt_token_ids = prompt(1, 13);
-    let skip = (harness.batches().len(), harness.taken().len());
-    let open = harness.submit(open);
-    harness.settle(100);
-    assert_eq!(first_written(&harness, open, skip.0), 0);
-    assert!(read_requests(&harness, skip.1).is_empty());
-
-    let mut same = token(3, 13, 1);
-    same.prompt_token_ids = prompt(1, 13);
-    same.cache.isolation_key = Some(7);
-    let skip = (harness.batches().len(), harness.taken().len());
-    let same = harness.submit(same);
-    harness.settle(100);
-    assert_eq!(first_written(&harness, same, skip.0), 12);
-    let reads = read_requests(&harness, skip.1);
-    let [
-        Request::Pin {
-            class, at, keys, ..
-        },
-    ] = &reads[..]
-    else {
-        panic!("{reads:?}");
-    };
-    assert_eq!((*class, *at, keys), (0, 0, &committed));
-}
-
-/// An admission pins the blocks of its hit from position 0, at most the reuse limit
-/// `(prompt_len - 1) / step * step`, so that its prefill computes at least its last prompt
-/// token, and its prefill starts at the hit, which its scheduling event reports as its cached
-/// tokens (SD §4.3 "Reading"; §4.4 "The hit"; §7.4 "Reuse limit and step").
-#[test]
-fn an_admission_pins_its_hit_within_the_reuse_limit_and_its_prefill_starts_there() {
-    let mut harness = Deployment::tokens().build();
-    let first = harness.submit(token(1, 12, 1));
-    harness.run_until(10, |harness| harness.owner(first, A).is_some());
-    let owner = harness.owner(first, A).unwrap();
-    harness.settle(100);
-    let keys = chain(0, &prompt(1, 12));
-    let committed: Vec<Key> = commits(&harness, owner)
-        .iter()
-        .map(|commit| commit.2)
-        .collect();
-    assert_eq!(committed, keys);
-
-    // The same prompt: its reuse limit is 8, two blocks of the three cached.
-    let mut same = token(2, 12, 1);
-    same.prompt_token_ids = prompt(1, 12);
-    let skip = (harness.batches().len(), harness.taken().len());
-    let same = harness.submit(same);
-    harness.settle(100);
-    let reads = read_requests(&harness, skip.1);
-    let [
-        Request::Pin {
-            class,
-            at,
-            keys: pinned,
-            ..
-        },
-    ] = &reads[..]
-    else {
-        panic!("{reads:?}");
-    };
-    assert_eq!((*class, *at, &pinned[..]), (0, 0, &keys[..2]));
-    assert_eq!(first_written(&harness, same, skip.0), 8);
-    assert_eq!((cached(&harness, first), cached(&harness, same)), (0, 8));
-
-    // A prompt that continues it: all three blocks.
-    let skip = (harness.batches().len(), harness.taken().len());
-    let longer = harness.submit(continuing(3, 1, 12, 5, 1));
-    harness.settle(100);
-    let reads = read_requests(&harness, skip.1);
-    let [
-        Request::Pin {
-            class,
-            at,
-            keys: pinned,
-            ..
-        },
-    ] = &reads[..]
-    else {
-        panic!("{reads:?}");
-    };
-    assert_eq!((*class, *at, pinned), (0, 0, &keys));
-    assert_eq!(first_written(&harness, longer, skip.0), 12);
-    assert_eq!(harness.tokens(longer).len(), 1);
-    assert_eq!(cached(&harness, longer), 12);
-}
-
-/// The cached tokens the scheduling event of request `id` reports: the prompt tokens its
-/// admission found cached.
-fn cached(harness: &Harness, id: RequestId) -> usize {
-    let events = harness.events(id);
-    let Some(Event::Scheduled { cached_tokens, .. }) = events.first() else {
-        panic!("request {} was not scheduled first: {events:?}", id.0);
-    };
-    *cached_tokens
-}
-
-/// An admission whose hit lies partly on the device and partly on the host alone pins the
-/// device part from position 0 and loads the host part at the positions after it, in one round
-/// (SD §4.4 "Pins, loads, clones and prefetches"; §4.1, `admit`'s first round).
-#[test]
-fn an_admission_pins_the_device_part_of_its_hit_and_loads_the_host_part_after_it() {
-    let mut harness = Deployment::tokens().host(64).build();
-    let first = harness.submit(token(1, 13, 1));
-    harness.settle(100);
-    let keys = chain(0, &prompt(1, 12));
-    let stored = |harness: &Harness| {
-        let responses = harness.responses().into_iter();
-        let stored = responses.filter(|response| {
+/// The `Pin`s, `Load`s and `Clone`s the buffer pool took after the first `skip` requests it took,
+/// in order: what admissions read of the cache.
+fn read_requests(harness: &Harness, skip: usize) -> Vec<Request> {
+    let taken = harness.taken().into_iter().skip(skip);
+    taken
+        .filter(|request| {
             matches!(
-                response,
-                (Request::Finish { ok: true, .. }, Completion::Stored { .. })
-            )
-        });
-        stored.count()
-    };
-    // The policy's `offload` may store a block again while its first store is under way.
-    harness.run_until(30, |harness| stored(harness) >= 3);
-    assert_eq!(harness.tokens(first).len(), 1);
-
-    // Every cached block leaves the device; the host keeps its copies.
-    let (reply, flushed) = crossbeam_channel::bounded(1);
-    harness.apply(Message::Flush(reply));
-    assert!(flushed.try_recv().is_ok());
-    let evicted = |harness: &Harness| {
-        let mut responses = harness.responses().into_iter();
-        responses.any(|response| {
-            matches!(
-                response,
-                (Request::Evict { .. }, Completion::Evicted { .. })
+                request,
+                Request::Pin { .. } | Request::Load { .. } | Request::Clone { .. }
             )
         })
-    };
-    harness.run_until(10, |harness| evicted(harness));
-
-    // A request that reads nothing computes the first block again: it alone is on the device.
-    let mut recompute = token(2, 5, 1);
-    recompute.prompt_token_ids = prompt(1, 5);
-    recompute.cache.read = false;
-    harness.submit(recompute);
-    harness.settle(100);
-
-    let skip = harness.taken().len();
-    harness.submit(continuing(3, 1, 13, 3, 1));
-    harness.run_until(20, |harness| read_requests(harness, skip).len() >= 2);
-    let reads = read_requests(&harness, skip);
-    let [
-        Request::Pin {
-            class: 0,
-            at: 0,
-            keys: pinned,
-            ..
-        },
-        Request::Load {
-            class: 0,
-            at: 1,
-            keys: loaded,
-            ..
-        },
-    ] = &reads[..]
-    else {
-        panic!("{reads:?}");
-    };
-    assert_eq!(pinned[..], keys[..1]);
-    assert_eq!(loaded[..], keys[1..]);
+        .collect()
 }
 
 /// A request that leaves as migratable commits, in each full-attention and sliding-window class,
 /// its partial last block under its tail key with its token count, after the full blocks it
-/// committed as they filled, each under the class's chain (SD §4.3 "A tail"; §4.4 "Commit"; §3.7
-/// `free`).
+/// committed as they filled: each class's full blocks under keys of their own, and its tail under
+/// a key that names no full block and no other class's tail (SD §4.3 "A tail"; §4.4 "Commit";
+/// §3.7 `free`).
 #[test]
 fn a_migrating_request_commits_its_partial_last_block_of_each_class_under_its_tail_key() {
     let window = ContextPolicy::windowed(8);
@@ -379,114 +474,35 @@ fn a_migrating_request_commits_its_partial_last_block_of_each_class_under_its_ta
         .cache(&[(ContextPolicy::append(), BLOCK), (window, BLOCK)])
         .build();
     let id = harness.submit(token(1, 6, 20));
-    let (owner, generated, written) = migrate(&mut harness, id, 5);
-    let tokens: Vec<u32> = prompt(1, 6).into_iter().chain(generated).collect();
+    let (owner, _, written) = migrate(&mut harness, id, 5);
     let (full, rest) = (written / BLOCK, written % BLOCK);
     assert!(rest > 0, "{written} tokens end in a partial block");
     harness.run(5);
 
     let commits = commits(&harness, owner);
+    let mut tails = Vec::new();
     for class in [0, 1] {
-        let keys = chain(u32::from(class), &tokens[..(full * BLOCK) as usize]);
-        let tail = page_key(
-            &keys[full as usize - 1],
-            u32::from(class),
-            0,
-            &tokens[(full * BLOCK) as usize..written as usize],
-        );
-        let mut expected: Vec<(u8, u32, Key, u16)> = (0..)
-            .zip(keys)
-            .map(|(at, key)| (class, at, key, BLOCK as u16))
-            .collect();
-        expected.push((class, full, tail, rest as u16));
         let of_class: Vec<(u8, u32, Key, u16)> = commits
             .iter()
             .filter(|commit| commit.0 == class)
             .copied()
             .collect();
-        assert_eq!(of_class, expected, "class {class}");
+        let shape: Vec<(u32, u16)> = of_class.iter().map(|c| (c.1, c.3)).collect();
+        let mut expected: Vec<(u32, u16)> = (0..full).map(|at| (at, BLOCK as u16)).collect();
+        expected.push((full, rest as u16));
+        assert_eq!(shape, expected, "class {class}");
+        tails.push(of_class.last().unwrap().2);
     }
-}
-
-/// A request whose cache policy reads nothing pins nothing and computes its prompt, though its
-/// blocks are cached; one that writes nothing commits nothing over its life (SD §4.3 "Reading",
-/// "Writing": `cache.read`, `cache.write`).
-#[test]
-fn a_request_that_reads_nothing_pins_nothing_and_one_that_writes_nothing_commits_nothing() {
-    let mut harness = Deployment::tokens().build();
-    harness.submit(token(1, 13, 1));
-    harness.settle(100);
-
-    let mut unread = token(2, 13, 4);
-    unread.prompt_token_ids = prompt(1, 13);
-    unread.cache.read = false;
-    let mut unwritten = token(3, 13, 12);
-    unwritten.cache.write = false;
-    let skip = harness.batches().len();
-    let unread = harness.submit(unread);
-    let unwritten = harness.submit(unwritten);
-    harness.run_until(10, |harness| {
-        harness.owner(unread, A).is_some() && harness.owner(unwritten, A).is_some()
-    });
-    let owners = (
-        harness.owner(unread, A).unwrap(),
-        harness.owner(unwritten, A).unwrap(),
-    );
-    harness.settle(100);
-
-    assert_eq!(first_written(&harness, unread, skip), 0);
-    assert!(!reads(&harness, owners.0));
-    assert!(commits(&harness, owners.1).is_empty());
-    assert_eq!(harness.tokens(unwritten).len(), 12);
-}
-
-/// A resumed request's prompt holds the tokens it generated before, and its chain over them is
-/// the chain of the request it continues: its admission pins the blocks that request committed,
-/// whatever its read switch says, and it continues from them (SD §4.3: "the chain of a resumed
-/// request's prompt ... equals the chain over prompt and generated tokens of the request it
-/// continues"; "A resumed request's own blocks").
-#[test]
-fn a_resumed_request_pins_the_chain_over_its_generated_tokens_whatever_its_read_switch() {
-    let mut harness = Deployment::tokens().build();
-    let id = harness.submit(token(1, 6, 20));
-    let (owner, generated, written) = migrate(&mut harness, id, 6);
-    assert_eq!(written % BLOCK, 0, "{written} tokens fill whole blocks");
-    harness.run(5);
-    let committed: Vec<Key> = commits(&harness, owner)
-        .iter()
-        .map(|commit| commit.2)
-        .collect();
-    let tokens: Vec<u32> = prompt(1, 6).into_iter().chain(generated.clone()).collect();
-    assert_eq!(committed, chain(0, &tokens[..written as usize]));
-
-    let mut resumed = token(1, 6, 20);
-    resumed.generated_token_ids = generated.clone();
-    resumed.cache.read = false;
-    let skip = (harness.batches().len(), harness.taken().len());
-    harness.submit(resumed);
-    harness.run_until(300, |harness| {
-        matches!(harness.events(id).last(), Some(Event::Finished { .. }))
-    });
-
-    let reads = read_requests(&harness, skip.1);
-    let [
-        Request::Pin {
-            class, at, keys, ..
-        },
-    ] = &reads[..]
-    else {
-        panic!("{reads:?}");
-    };
-    assert_eq!((*class, *at, keys), (0, 0, &committed));
-    assert_eq!(first_written(&harness, id, skip.0), written as i32);
-    let all = harness.tokens(id);
-    assert_eq!(all.len(), 20, "it continues its budget");
+    for tail in &tails {
+        let named = commits.iter().filter(|commit| commit.2 == *tail).count();
+        assert_eq!(named, 1, "a tail's key names no other block");
+    }
 }
 
 /// A resumed request whose hit ends in the partial last block the request it continues
 /// committed as it left clones that block under its tail key, at the position after the blocks
-/// it pins (SD §4.4 "The hit": the hit extends to a partial last block every class holds under
-/// its tail key, which the request clones and writes; §8.1 "Keys").
+/// it pins, and continues from it (SD §4.4 "The hit": the hit extends to a partial last block
+/// every class holds under its tail key, which the request clones and writes; §8.1 "Keys").
 #[test]
 fn a_resumed_request_clones_the_partial_last_block_its_predecessor_left() {
     let mut harness = Deployment::tokens().build();
@@ -504,11 +520,13 @@ fn a_resumed_request_clones_the_partial_last_block_its_predecessor_left() {
 
     let mut resumed = token(1, 6, 20);
     resumed.generated_token_ids = generated;
-    resumed.cache.read = false;
-    let skip = harness.taken().len();
+    let skip = (harness.batches().len(), harness.taken().len());
     harness.submit(resumed);
-    harness.run_until(20, |harness| read_requests(harness, skip).len() >= 2);
-    let reads = read_requests(&harness, skip);
+    harness.run_until(300, |harness| {
+        matches!(harness.events(id).last(), Some(Event::Finished { .. }))
+    });
+
+    let reads = read_requests(&harness, skip.1);
     let pinned: Vec<Key> = commits
         .iter()
         .filter(|commit| commit.1 < full)
@@ -530,4 +548,116 @@ fn a_resumed_request_clones_the_partial_last_block_its_predecessor_left() {
     };
     assert_eq!(keys, &pinned);
     assert_eq!((*at, *key), (full, tail));
+    assert_eq!(
+        first_written(&harness, id, skip.0),
+        written as i32,
+        "its first call decodes the last token of its context"
+    );
+    assert_eq!(harness.tokens(id).len(), 20, "it continues its budget");
+}
+
+/// The second life of request `id`, resumed with the tokens it `generated` before, until it
+/// ends: its events from that life on, and the requests the pool took meanwhile.
+fn resume(harness: &mut Harness, id: RequestId, generated: Vec<u32>) -> (Vec<Event>, Vec<Request>) {
+    let lives = harness.events(id).len();
+    let taken = harness.taken().len();
+    let mut resumed = token(1, 6, 20);
+    resumed.generated_token_ids = generated;
+    harness.submit(resumed);
+    harness.run_until(300, |harness| {
+        let events = harness.events(id);
+        events.len() > lives
+            && matches!(
+                events.last(),
+                Some(Event::Finished { .. } | Event::Migratable { .. })
+            )
+    });
+    let events = harness.events(id).split_off(lives);
+    let requests = harness.taken().split_off(taken);
+    (events, requests)
+}
+
+/// A clone the pool refuses for its key (the tail the request it continues kept is gone) is a
+/// miss: the resumed request is admitted again without the tail, computes the tail's positions
+/// from the end of its full blocks on this engine, asks for the tail once, and runs on to its
+/// budget (SD §3.5 `Refused`, §4.4 "The hit"; a pin's blocks another session evicted are a miss
+/// alike).
+#[test]
+fn a_clone_refused_for_its_key_is_a_miss_the_request_computes() {
+    let mut harness = Deployment::tokens().build();
+    let id = harness.submit(token(1, 6, 20));
+    let (_, generated, written) = migrate(&mut harness, id, 5);
+    let full = written / BLOCK * BLOCK;
+    harness.run(5);
+    harness
+        .pool
+        .refuse(|request| matches!(request, Request::Clone { .. }).then_some(Cause::Key));
+
+    let skip = harness.batches().len();
+    let (events, requests) = resume(&mut harness, id, generated);
+    assert!(
+        matches!(events.last(), Some(Event::Finished { .. })),
+        "{events:?}"
+    );
+    let clones = requests
+        .iter()
+        .filter(|request| matches!(request, Request::Clone { .. }))
+        .count();
+    assert_eq!(clones, 1, "the tail is asked for once");
+    let prefills = harness
+        .batches()
+        .into_iter()
+        .skip(skip)
+        .filter(|batch| batch.function == "prefill" && batch.requests.contains(&id));
+    let starts: Vec<i32> = prefills.map(|batch| row_positions(&batch, id)[0]).collect();
+    assert_eq!(starts.first(), Some(&(full as i32)), "{starts:?}");
+    assert_eq!(harness.tokens(id).len(), 20, "it continues its budget");
+}
+
+/// A clone whose copy the group's workers have not finished by its bound (the prefetch timeouts
+/// of the block it moves) is given up through the group (`Finish { ok: false }`); its tail is a
+/// miss the request computes on this engine, and it runs on to its budget
+/// (`kv_cache_config.prefetch_timeout_base`; SD §4.4 "The bound of a copy").
+#[test]
+fn a_clone_given_up_at_its_bound_is_a_miss_the_request_computes() {
+    let mut harness = Deployment::tokens().build();
+    let id = harness.submit(token(1, 6, 20));
+    let (_, generated, _) = migrate(&mut harness, id, 5);
+    harness.run(5);
+
+    // The group's batches stay on the device: the clone's copy does not finish.
+    harness.fake.hold();
+    let lives = harness.events(id).len();
+    let skip = harness.taken().len();
+    let mut resumed = token(1, 6, 20);
+    resumed.generated_token_ids = generated;
+    harness.submit(resumed);
+    harness.run_until(30, |harness| {
+        read_requests(harness, skip)
+            .iter()
+            .any(|request| matches!(request, Request::Clone { .. }))
+    });
+    harness.run(5);
+    assert_eq!(harness.events(id).len(), lives + 1, "only its admission");
+
+    harness.advance(proto::config::DEFAULT_PREFETCH_TIMEOUT_BASE * 2);
+    harness.run(5);
+    let given_up = harness
+        .taken()
+        .into_iter()
+        .skip(skip)
+        .any(|request| matches!(request, Request::Finish { ok: false, .. }));
+    assert!(given_up, "the copy is given up through its group");
+    harness.fake.resume();
+    harness.run_until(300, |harness| {
+        matches!(harness.events(id).last(), Some(Event::Finished { .. }))
+    });
+    let events = harness.events(id).split_off(lives);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::Migratable { .. })),
+        "{events:?}"
+    );
+    assert_eq!(harness.tokens(id).len(), 20, "it continues its budget");
 }

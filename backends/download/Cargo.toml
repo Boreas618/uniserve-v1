@@ -1,6 +1,6 @@
 [package]
 name = "download"
-description = "Subprocess backend and pluggable checkpoint sources for checkpoint resolution and downloads"
+description = "Subprocess backend and pluggable checkpoint sources for checkpoint resolution and downloads, and the fetches of the http(s) media video requests name"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -25,7 +25,7 @@ service.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 thiserror-ext.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]

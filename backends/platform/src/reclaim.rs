@@ -12,10 +12,13 @@
 //!   mode would invalidate the capture. The reclaimer thread runs in relaxed
 //!   capture mode, so its calls never interact with other threads' captures.
 //!
-//! The reclaimer does not order releases after device work. Owners guarantee
-//! that no queued or replayable device work still addresses storage when they
-//! drop its last reference (the worker retires storage by events and drains
-//! its streams before shutdown).
+//! A release runs in the order it was queued, and orders itself after device
+//! work only when it waits for it: a captured graph's recording, once dropped,
+//! queues the return of its leases behind a wait for the point recorded after
+//! its last replay on each stream (`ops`), so storage that a lease of it keeps
+//! ([`crate::Lease`]) is released only after every graph over it ended. Other
+//! storage's owners guarantee that no queued device work still addresses it
+//! when they drop its last reference.
 //!
 //! [`flush`] waits for every release queued so far and reports failures; the
 //! worker calls it last during shutdown.
@@ -42,7 +45,7 @@ enum Message {
 static DISCARDING: AtomicBool = AtomicBool::new(false);
 
 /// Whether the process is discarding deferred CUDA releases for exit.
-pub(crate) fn discarding() -> bool {
+pub fn discarding() -> bool {
     DISCARDING.load(Ordering::Acquire)
 }
 
@@ -100,6 +103,7 @@ impl ReclaimerWorker {
         let handle = thread::Builder::new()
             .name(name.into())
             .spawn(move || {
+                ON_RECLAIMER.set(true);
                 init_thread();
                 for message in receiver {
                     match message {
@@ -166,6 +170,14 @@ impl ReclaimerWorker {
 
 static RECLAIMER: OnceLock<Option<ReclaimerWorker>> = OnceLock::new();
 
+thread_local! {
+    /// Whether this thread is a reclaimer's: a release it runs that defers another (the last
+    /// lease of an owner, dropped by a release, drops the owner, whose release defers in turn)
+    /// runs that one at once, inside the first, so a flush that waited for the first waited for
+    /// both.
+    static ON_RECLAIMER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn reclaimer() -> Option<&'static ReclaimerWorker> {
     RECLAIMER
         .get_or_init(|| {
@@ -212,13 +224,24 @@ pub fn relaxed<T>(work: impl FnOnce() -> T) -> T {
     work()
 }
 
-/// Queues `release` on the reclaimer thread. If the thread could not be
-/// started, the release runs on the calling thread instead of leaking.
-pub(crate) fn defer(release: impl FnOnce() -> Result<()> + Send + 'static) {
+/// Queues `release` on the reclaimer thread, behind every release queued
+/// before it, and returns without waiting for it. If the thread could not be
+/// started, the release runs on the calling thread instead of leaking. A
+/// release deferred by a release the reclaimer runs (an owner whose last lease
+/// a release returned) runs at once, inside it, so [`flush`] covers it.
+///
+/// The owner of storage that defers its release guarantees, as for the
+/// platform's own handles, that no queued or replayable device work still
+/// addresses it.
+pub fn defer(release: impl FnOnce() -> Result<()> + Send + 'static) {
     if discarding() {
         return;
     }
     let release: Release = Box::new(release);
+    if ON_RECLAIMER.get() {
+        run_in(&FAILURES, release);
+        return;
+    }
     match reclaimer() {
         Some(worker) => worker.defer_or_run(release, |r| run_in(&FAILURES, r)),
         None => run_in(&FAILURES, release),
@@ -239,7 +262,8 @@ pub(crate) fn discard() -> Result<()> {
     stopped.and(failures)
 }
 
-/// Waits until every release queued before this call has run.
+/// Waits until every release queued before this call has run, and every
+/// release those deferred in turn.
 ///
 /// # Errors
 ///
@@ -262,6 +286,23 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
+
+    /// A release that defers another (an owner whose last lease a release returned) has the
+    /// other run by the time a flush waited for the first.
+    #[test]
+    fn a_flush_covers_the_releases_a_release_defers() {
+        let ran = Arc::new(AtomicUsize::new(0));
+        let inner = Arc::clone(&ran);
+        defer(move || {
+            defer(move || {
+                inner.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            });
+            Ok(())
+        });
+        flush().unwrap();
+        assert_eq!(ran.load(Ordering::Acquire), 1);
+    }
 
     #[test]
     fn flush_succeeds_and_reports_release_failures_on_live_worker() {

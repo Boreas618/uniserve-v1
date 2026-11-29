@@ -150,7 +150,9 @@ async fn revised<T: Send + 'static>(
 ) -> Result<T, ChangeError> {
     tokio::task::spawn_blocking(work)
         .await
-        .map_err(|error| ChangeError::new(format!("the revisions' work did not complete: {error}")))?
+        .map_err(|error| {
+            ChangeError::new(format!("the revisions' work did not complete: {error}"))
+        })?
         .map_err(ChangeError::state)
 }
 
@@ -160,6 +162,22 @@ struct Submission {
     held: CancellationToken,
     connection: Option<OwnedFd>,
     executed: bool,
+}
+
+/// Whether this daemon's image locates another sysroot in an environment that states `named`
+/// than the one it serves with: a command of the same executable that names another sysroot,
+/// or none where this daemon's environment names one.
+///
+/// # Errors
+///
+/// The command's environment names a directory that is no sysroot, which its executable refuses
+/// too, or this daemon locates none.
+fn other_sysroot(named: &compile::sysroot::Named) -> Result<bool, String> {
+    let stated = named.locate().map_err(|error| format!("{error:#}"))?;
+    let own = compile::sysroot::locate().map_err(|error| format!("{error:#}"))?;
+    let canonical =
+        |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Ok(canonical(stated.path()) != canonical(own.path()))
 }
 
 /// Whether `image`, the executable a command ran, is another image than this daemon's.
@@ -173,19 +191,26 @@ fn other_image(image: &std::path::Path) -> bool {
     }
 }
 
-/// Runs this node of `package`'s deployment until `shutdown` is cancelled.
+/// Runs this node of `package`'s deployment until `shutdown` is cancelled: the entry of the
+/// package's `hosts` named `node` when the node is started as one, else the entry that resolves
+/// to an address of this host ([`crate::config::identity`]).
 pub async fn serve(
     package: Package,
+    node: Option<String>,
     ready: Option<service::ReadyFd>,
     shutdown: CancellationToken,
 ) -> Result<()> {
     let deployment = package.name.clone();
     crate::config::validate(&package.config, &package.stated)
         .context("invalid serving configuration")?;
-    let identity = crate::config::identity(&package.config)?;
+    let identity = crate::config::identity(&package.config, node.as_deref())?;
     if !identity.leads() {
         return member(package.config, deployment, identity, ready, shutdown).await;
     }
+    // The leader resolves the media requests name by URL: a media directory it cannot read as
+    // stated fails the start rather than every request that names a file.
+    crate::media::Connector::new(&package.config.media_config)
+        .context("invalid serving configuration")?;
 
     let revisions = Revisions::open(crate::package::revision::directory(&deployment)?)?;
     revisions.abandon()?;
@@ -507,10 +532,11 @@ impl CommandService for Node {
         &self,
         address: String,
         image: PathBuf,
+        sysroot: Option<compile::sysroot::Named>,
         held: CancellationToken,
         connection: Option<OwnedFd>,
     ) -> BoxFuture<'_, Result<Record, String>> {
-        Box::pin(self.submit_package(address, image, held, connection))
+        Box::pin(self.submit_package(address, image, sysroot, held, connection))
     }
 
     fn phases(&self) -> Option<tokio::sync::watch::Receiver<Option<(u64, Phase)>>> {
@@ -577,20 +603,33 @@ impl Node {
         )
     }
 
-    /// Applies the package at `address`, which a command running `image` submitted. When `image`
-    /// is another executable than this daemon's, the package is that image's to read: this daemon
-    /// hands the address to it through an exec ([`Next::Apply`]), and the image reads, validates
+    /// Applies the package at `address`, which a command running `image` in an environment that
+    /// states `sysroot` submitted. When `image` is another executable than this daemon's, or this
+    /// daemon's image locates another sysroot than this daemon's in that environment, the package
+    /// is that image's to read in that sysroot: this daemon hands the address to it through an
+    /// exec ([`Next::Apply`]) with the sysroot the command states, and the image reads, validates
     /// and applies it, so an option it adds is never interpreted by a configuration that lacks
-    /// it. Otherwise this daemon reads and applies it.
+    /// it and the deployment serves the built-in packages, compile environment and engines of the
+    /// command's sysroot. Otherwise this daemon reads and applies it. A command whose environment
+    /// could not be read (`None`) states this daemon's sysroot.
     async fn submit_package(
         &self,
         address: String,
         image: PathBuf,
+        sysroot: Option<compile::sysroot::Named>,
         held: CancellationToken,
         connection: Option<OwnedFd>,
     ) -> Result<Record, String> {
-        if other_image(&image) {
-            return Err(self.hand_submission(address, image, connection).await);
+        let moves = match &sysroot {
+            Some(named) => other_sysroot(named)?,
+            None => false,
+        };
+        if other_image(&image) || moves {
+            let next = sysroot.map_or_else(compile::sysroot::Named::of_process, Ok);
+            return Err(match next {
+                Ok(next) => self.hand_submission(address, image, next, connection).await,
+                Err(error) => format!("{error:#}"),
+            });
         }
         let submission = Submission {
             held,
@@ -635,6 +674,7 @@ impl Node {
         &self,
         address: String,
         image: PathBuf,
+        sysroot: compile::sysroot::Named,
         connection: Option<OwnedFd>,
     ) -> String {
         let _turn = self.applying.lock().await;
@@ -660,6 +700,7 @@ impl Node {
                     None,
                     Next::Apply(submitted),
                     image,
+                    Some(sysroot),
                     Some(own),
                     connection,
                 ))
@@ -905,7 +946,8 @@ impl Node {
         join: Option<(::service::Listener, ::service::Endpoint)>,
     ) -> Result<Option<Deployment>> {
         let token = self.shutdown.clone();
-        let identity = crate::config::identity(&config)?;
+        // The node that brings the deployment up serves its API: the leader, its first host.
+        let identity = crate::config::leader_identity(&config)?;
         let runtime =
             service::RuntimeDirectory::of_user().context("finding the user's runtime directory")?;
         let mut options = crate::supervision::daemon_options(
@@ -1033,9 +1075,17 @@ impl Node {
         let daemon = Arc::new(Mutex::new(daemon));
         status::watch(&leader, self.recorder.clone(), &status_stop);
         leader.spawn_room_maker(&token);
-        // The last lifecycle event the controllers were lent.
+        // The last lifecycle event the controllers were lent. They are lent the events after
+        // `from`, the last one recorded before the deployment serves, so the `serving` event
+        // recorded below reaches them however late their loop's task first runs.
         let (lent_to, lent) = tokio::sync::watch::channel(0);
-        tokio::spawn(Arc::clone(&self).control(Arc::clone(&leader), lent_to, status_stop.clone()));
+        let from = *self.recorder.store().subscribe().borrow();
+        tokio::spawn(Arc::clone(&self).control(
+            Arc::clone(&leader),
+            from,
+            lent_to,
+            status_stop.clone(),
+        ));
         self.recorder
             .store()
             .read_spans(Some(Arc::new(DeploymentSpans(Arc::downgrade(&leader)))));
@@ -1055,6 +1105,12 @@ impl Node {
                 &config.media_config,
             ));
         let in_flight = Arc::new(InFlightTracker::default());
+        // The media the deployment's video requests name by URL resolve under its policy here,
+        // on the leader, where its media directory lies.
+        let media = Arc::new(
+            crate::media::Connector::new(&config.media_config)
+                .context("the deployment's media policy")?,
+        );
         // The bridge handles the connections' bytes from the next engine generation on, which
         // refuses whatever the node's own consumer decided meanwhile (`service_unavailable`).
         let bridge = Bridge::new(
@@ -1064,6 +1120,7 @@ impl Node {
             Arc::clone(&self.active_streams),
             Arc::clone(&in_flight),
             egress_stop.clone(),
+            media,
         );
         self.connections.set_consumer(bridge.consumer());
         let resume = bridge.resume();
@@ -1177,16 +1234,17 @@ impl Node {
         ended
     }
 
-    /// Calls the deployment's controllers while it serves, until `stop`
-    /// ([`controllers::run`], which states in `lent_to` the last event they were lent), and
-    /// submits what each proposes ([`Self::submit_tuned`]), one proposal after another, each
-    /// after the previous ended.
+    /// Calls the deployment's controllers while it serves, until `stop`, lending them the
+    /// lifecycle events after the event `from` ([`controllers::run`], which states in `lent_to`
+    /// the last event they were lent), and submits what each proposes
+    /// ([`Self::submit_tuned`]), one proposal after another, each after the previous ended.
     ///
     /// A proposal made while an update is in flight changes nothing: the controller reads at its
     /// next call what the update did. Nor does one made as the node comes down.
     async fn control(
         self: Arc<Self>,
         leader: Arc<Leader>,
+        from: u64,
         lent_to: tokio::sync::watch::Sender<u64>,
         stop: CancellationToken,
     ) {
@@ -1201,6 +1259,7 @@ impl Node {
         tokio::spawn(controllers::run(
             Arc::clone(&leader),
             self.recorder.store().clone(),
+            from,
             proposals,
             lent_to,
             stop.clone(),
@@ -1726,6 +1785,7 @@ impl Node {
                             Some(config),
                             Next::Converge(change),
                             image,
+                            None,
                             Some(own),
                             connection,
                         ))
@@ -1888,7 +1948,7 @@ impl Node {
     /// the one the handoff goes back to should `previous` refuse it, so the deployment goes on
     /// either way.
     async fn execute_previous(&self, previous: handoff::Previous) {
-        let (previous, _within) = previous.into_parts();
+        let (previous, sysroot, _within) = previous.into_parts();
         let current = self
             .revisions
             .current()
@@ -1912,6 +1972,7 @@ impl Node {
                     Some(current.config),
                     Next::Serve,
                     previous,
+                    sysroot,
                     Some(own),
                     None,
                 ))

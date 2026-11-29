@@ -59,6 +59,13 @@ impl Request {
                 scheduler: None,
                 trace: request.trace,
             },
+            Self::Media(request) => wire::Request {
+                id: request.request_id.0,
+                priority: request.priority,
+                kind: Some(wire::request::Kind::Media(request.as_ref().into())),
+                scheduler: None,
+                trace: request.trace,
+            },
         }
     }
 
@@ -93,6 +100,13 @@ impl Request {
                 generation.priority = request.priority;
                 generation.trace = request.trace;
                 Ok(Self::Generation(Box::new(generation)))
+            }
+            wire::request::Kind::Media(media) => {
+                let mut media = MediaRequest::try_from(media)?;
+                media.request_id = id;
+                media.priority = request.priority;
+                media.trace = request.trace;
+                Ok(Self::Media(Box::new(media)))
             }
         }
     }
@@ -179,6 +193,7 @@ impl TryFrom<wire::MediaRequest> for MediaRequest {
             priority: 0,
             cache,
             media: Media::try_from(request)?,
+            containers: Vec::new(),
         })
     }
 }
@@ -229,16 +244,16 @@ impl From<&Condition> for wire::MediaCondition {
             Role::LastFrame => wire::ConditionRole::LastFrame,
         };
         let decode = match &condition.decode {
-            Decode::Image { resized, crop } => wire::media_condition::Decode::Image(
-                wire::ImageDecode {
+            Decode::Image { resized, crop } => {
+                wire::media_condition::Decode::Image(wire::ImageDecode {
                     resized_width: resized.0,
                     resized_height: resized.1,
                     crop_left: crop.0,
                     crop_top: crop.1,
                     crop_width: crop.2,
                     crop_height: crop.3,
-                },
-            ),
+                })
+            }
             Decode::Video {
                 fps,
                 width,
@@ -263,12 +278,15 @@ impl From<&Condition> for wire::MediaCondition {
             width: condition.width,
             audio_samples: condition.audio_samples,
             decode: Some(decode),
-            vision: condition.vision.as_ref().map(|vision| wire::ConditionVision {
-                grid: vision.grid.to_vec(),
-                width: vision.width,
-                height: vision.height,
-                frames: vision.frames.clone(),
-            }),
+            vision: condition
+                .vision
+                .as_ref()
+                .map(|vision| wire::ConditionVision {
+                    grid: vision.grid.to_vec(),
+                    width: vision.width,
+                    height: vision.height,
+                    frames: vision.frames.clone(),
+                }),
         }
     }
 }

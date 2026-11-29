@@ -8,19 +8,18 @@ use serde::{Deserialize, Serialize};
 
 use super::device::{
     CompileConfig, CudaGraphConfig, DEFAULT_REPORT_PERIOD, DeviceConfig, DeviceKind, GraphOptions,
-    MoeConfig, Package, WorkerConfig, positive,
+    MoeConfig, Package, ShadowBounds, WorkerConfig, positive,
 };
 use super::media::{MediaConfig, VideoConfig};
 use super::serving::{
     DEFAULT_BLOCK_SIZE, DEFAULT_BOUNDARY_INTERVAL, DEFAULT_LEASE, DEFAULT_PREFETCH_TIMEOUT_BASE,
-    DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN, DEFAULT_STATE_INTERVAL, KvCacheConfig, KvEventsConfig,
-    LoadConfig, ProfilingConfig, SpeculativeConfig,
+    DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN, KvCacheConfig, KvEventsConfig, LoadConfig,
+    ProfilingConfig, SpeculativeConfig,
 };
 use super::values;
 use super::worker_group::{WorkerGroupConfig, WorkerGroupRole};
 use crate::request::wire::Predecessor;
 use crate::request::{PrefixCacheDtype, StandbyStorage};
-use evoserve::options::Quantization;
 
 /// Declarative scheduling options (`scheduler_config`) stated in a package's configuration.
 ///
@@ -252,7 +251,8 @@ pub struct SchedulerConfig {
     #[reload(step)]
     pub lease: Duration,
     /// The TCP endpoint of the Storage Server of the scheduler's host, which a handoff's lend
-    /// names; `None` for a server that listens on none. Resolved from the engine's launch.
+    /// names and by which an import tells a lend of this host's pool; `None` for a server that
+    /// listens on none. Resolved from the engine's launch.
     #[serde(skip)]
     #[reload(epoch)]
     pub storage: Option<String>,
@@ -366,9 +366,6 @@ pub struct ModelConfig {
     pub max_model_len: u32,
     /// Element type of parameters and activations.
     pub dtype: crate::request::ModelDtype,
-    /// The precision policy (`quantization`), which the model family interprets when it reads
-    /// the checkpoint; empty serves the checkpoint's own representation.
-    pub quantization: Quantization,
     /// The model's generation requirements, which the engine intersects with its workers'
     /// capacities. The rest of the fields below are read from the checkpoint as well: they keep
     /// their defaults until the leader, and then the engine process, read it.
@@ -414,10 +411,12 @@ pub struct ParallelConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
 #[serde(deny_unknown_fields)]
 pub struct EngineConfig {
-    /// The build the epoch's engines run ([`crate::BUILD`]): the build of the daemon image that
-    /// started them, which every engine reports at its hello. A daemon that moved to an image of
-    /// another build serves the epoch on, and its next update is an epoch, whose engines it starts
-    /// from its own image (`docs/admin.md`, Updates).
+    /// The build the epoch's engines run: the engine build of the daemon image that started them
+    /// ([`crate::ENGINE_BUILD`]) with the sysroot that image serves with
+    /// (`compile::sysroot::engine_build`), which every engine reports at its hello. A daemon that
+    /// moved to an image of another build, or to another sysroot, serves the epoch on, and its
+    /// next update is an epoch, whose engines it starts from its own image (`docs/admin.md`,
+    /// Updates).
     #[reload(epoch)]
     pub executable: String,
     /// The model and its numerical representation.
@@ -467,6 +466,12 @@ pub struct EngineConfig {
     pub speculative: SpeculativeConfig,
     #[reload(epoch)]
     pub video: VideoConfig,
+    /// The options the deployment states for its model's processor (`mm_processor_kwargs`).
+    /// They bind the processor to the deployment, which sizes the requests it admits and the
+    /// largest ones an engine profiles at its start by them, so a change builds a new epoch.
+    #[serde(default)]
+    #[reload(epoch)]
+    pub processor_options: serde_json::Map<String, serde_json::Value>,
     #[reload(fields)]
     pub profiling: ProfilingConfig,
     /// The KV events the schedulers publish, a step value ([`Tuning::kv_events`]).
@@ -553,6 +558,7 @@ impl EngineConfig {
             worker,
             speculative,
             video,
+            processor_options,
             profiling,
             kv_events: _,
             // The deployment's root crate and the built-in packages: a generation captures its
@@ -569,6 +575,7 @@ impl EngineConfig {
             watchdog_timeout: _,
             join_timeout: _,
             compare_timeout: _,
+            shadow: _,
             standby,
             standby_storage,
             report_period: _,
@@ -577,7 +584,7 @@ impl EngineConfig {
             host_queue_depth,
         } = worker;
         let KvCacheConfig {
-            max_tokens,
+            arena_bytes,
             block_size,
             dtype,
             prefix_caching,
@@ -586,7 +593,6 @@ impl EngineConfig {
             host_gib,
             mooncake,
             boundary_interval: _,
-            state_interval: _,
             prefetch_timeout_base: _,
             prefetch_timeout_per_ki_token: _,
             lease: _,
@@ -617,7 +623,7 @@ impl EngineConfig {
             mem_fraction_static: *mem_fraction_static,
             load,
             kv_cache: KvCacheBuildPart {
-                max_tokens: *max_tokens,
+                arena_bytes: *arena_bytes,
                 block_size: *block_size,
                 dtype: *dtype,
                 prefix_caching: *prefix_caching,
@@ -634,6 +640,7 @@ impl EngineConfig {
             host_threads: *host_threads,
             host_queue_depth: *host_queue_depth,
             video,
+            processor_options,
         }
     }
 
@@ -675,12 +682,12 @@ impl EngineConfig {
 }
 
 /// The subset of [`KvCacheConfig`] that shapes an epoch's KV memory layout or storage allocation.
-/// Step-level KV scheduling policies (`boundary_interval`, `state_interval`,
+/// Step-level KV scheduling policies (`boundary_interval`,
 /// `prefetch_timeout_*`, `lease`) are excluded so changing them leaves [`BuildPart::identity`]
 /// unchanged.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct KvCacheBuildPart<'a> {
-    pub max_tokens: Option<NonZeroU64>,
+    pub arena_bytes: Option<NonZeroU64>,
     pub block_size: Option<NonZeroU32>,
     pub dtype: Option<PrefixCacheDtype>,
     pub prefix_caching: bool,
@@ -714,6 +721,7 @@ pub struct BuildPart<'a> {
     pub host_threads: Option<NonZeroUsize>,
     pub host_queue_depth: NonZeroUsize,
     pub video: &'a VideoConfig,
+    pub processor_options: &'a serde_json::Map<String, serde_json::Value>,
 }
 
 /// Encodes `value` as compact canonical JSON with every object's keys sorted lexicographically,
@@ -998,6 +1006,9 @@ pub struct Tuning {
     /// How long the resident shadow sandbox's probe steps of a generation, and a peer's wait for
     /// the generation's staged modules, may take (`worker_config.compare_timeout`).
     pub compare_timeout: Duration,
+    /// The bounds the resident shadow sandbox judges a kernel generation by
+    /// (`worker_config.shadow`).
+    pub shadow: ShadowBounds,
     /// Whether the processes emit their NVTX ranges (`profiling_config.nvtx_ranges`).
     pub nvtx_ranges: bool,
     /// Where and how the schedulers publish their KV events (`kv_events_config`).
@@ -1019,8 +1030,6 @@ pub struct Tuning {
     pub lease: Duration,
     /// Sliding-window offload alignment interval (`kv_cache_config.boundary_interval`).
     pub boundary_interval: NonZeroU32,
-    /// Recurrent-state checkpoint stride (`kv_cache_config.state_interval`).
-    pub state_interval: NonZeroU32,
 }
 
 impl Tuning {
@@ -1045,6 +1054,7 @@ impl Tuning {
             report_period: config.worker.report_period,
             watchdog_timeout: config.worker.watchdog_timeout,
             compare_timeout: config.worker.compare_timeout,
+            shadow: config.worker.shadow,
             nvtx_ranges: config.profiling.nvtx_ranges,
             kv_events: config.kv_events.clone(),
             starvation_timeout: config.scheduler.starvation_timeout,
@@ -1054,7 +1064,6 @@ impl Tuning {
             prefetch_timeout_per_ki_token: config.kv_cache.prefetch_timeout_per_ki_token,
             lease: config.kv_cache.lease,
             boundary_interval: config.kv_cache.boundary_interval,
-            state_interval: config.kv_cache.state_interval,
         }
     }
 
@@ -1080,6 +1089,15 @@ impl Tuning {
             report_period_ms: millis(self.report_period),
             watchdog_timeout_ms: millis(self.watchdog_timeout),
             compare_timeout_ms: millis(self.compare_timeout),
+            shadow: Some(crate::request::wire::ShadowBounds {
+                strict_tolerance: self.shadow.strict_tolerance,
+                logit_ceiling: self.shadow.logit_ceiling,
+                js_max: self.shadow.js_max,
+                l1_mean: self.shadow.l1_mean,
+                top1_dlogp_p95: self.shadow.top1_dlogp_p95,
+                near_tie: self.shadow.near_tie,
+                operator_tolerance: self.shadow.operator_tolerance,
+            }),
             nvtx_ranges: self.nvtx_ranges,
             kv_events_endpoint: self.kv_events.endpoint.clone(),
             kv_events_replay_endpoint: self.kv_events.replay_endpoint.clone(),
@@ -1092,7 +1110,6 @@ impl Tuning {
             prefetch_timeout_per_ki_token_ms: Some(millis(self.prefetch_timeout_per_ki_token)),
             lease_ms: Some(millis(self.lease)),
             boundary_interval: Some(self.boundary_interval.get()),
-            state_interval: Some(self.state_interval.get()),
         }
     }
 
@@ -1113,10 +1130,6 @@ impl Tuning {
             Some(interval) => NonZeroU32::new(interval)?,
             None => DEFAULT_BOUNDARY_INTERVAL,
         };
-        let state_interval = match command.state_interval {
-            Some(interval) => NonZeroU32::new(interval)?,
-            None => DEFAULT_STATE_INTERVAL,
-        };
         Some(Self {
             revision: command.revision,
             chunked_prefill_size: command.chunked_prefill_size.and_then(count),
@@ -1130,6 +1143,18 @@ impl Tuning {
             report_period: Duration::from_millis(command.report_period_ms),
             watchdog_timeout: Duration::from_millis(command.watchdog_timeout_ms),
             compare_timeout: Duration::from_millis(command.compare_timeout_ms),
+            shadow: command
+                .shadow
+                .as_ref()
+                .map_or_else(ShadowBounds::default, |bounds| ShadowBounds {
+                    strict_tolerance: bounds.strict_tolerance,
+                    logit_ceiling: bounds.logit_ceiling,
+                    js_max: bounds.js_max,
+                    l1_mean: bounds.l1_mean,
+                    top1_dlogp_p95: bounds.top1_dlogp_p95,
+                    near_tie: bounds.near_tie,
+                    operator_tolerance: bounds.operator_tolerance,
+                }),
             nvtx_ranges: command.nvtx_ranges,
             kv_events: KvEventsConfig {
                 endpoint: command.kv_events_endpoint.clone(),
@@ -1154,7 +1179,6 @@ impl Tuning {
                 .lease_ms
                 .map_or(DEFAULT_LEASE, Duration::from_millis),
             boundary_interval,
-            state_interval,
         })
     }
 }
@@ -1176,7 +1200,6 @@ mod tests {
                 lora_path: None,
                 max_model_len: 4096,
                 dtype: crate::request::ModelDtype::BFloat16,
-                quantization: Quantization::default(),
                 generation_limits: crate::request::GenerationLimits::default(),
                 bos: 1,
                 eos: vec![2],
@@ -1202,6 +1225,7 @@ mod tests {
             worker: WorkerConfig::default(),
             speculative: SpeculativeConfig::default(),
             video: VideoConfig::default(),
+            processor_options: serde_json::Map::new(),
             profiling: ProfilingConfig::default(),
             kv_events: KvEventsConfig::default(),
             package: None,
@@ -1259,7 +1283,6 @@ mod tests {
         step_policies.kv_cache.prefetch_timeout_per_ki_token = Duration::from_millis(100);
         step_policies.kv_cache.lease = Duration::from_secs(15);
         step_policies.kv_cache.boundary_interval = NonZeroU32::new(32).unwrap();
-        step_policies.kv_cache.state_interval = NonZeroU32::new(128).unwrap();
         assert!(!base.requires_epoch(&step_policies));
         assert_eq!(
             base.build_part().identity(),

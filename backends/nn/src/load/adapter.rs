@@ -445,15 +445,9 @@ pub(crate) fn fused(
         last(&base.shape)
     };
     let decode = |location: &TensorLocation, from: usize, to: usize| -> Result<Vec<f32>> {
-        let bytes = checkpoint.bytes(location)?;
         let width = element_bytes(location)?;
-        let range = bytes.get(from * width..to * width).ok_or_else(|| {
-            Error::weight(
-                &location.tensor,
-                format!("elements {from}..{to} reach past the tensor"),
-            )
-        })?;
-        Ok(ops::values::decode(location.dtype, range)?)
+        let bytes = checkpoint.bytes(location, from * width..to * width)?;
+        Ok(ops::values::decode(location.dtype, &bytes)?)
     };
 
     // The rows each range covers, cut at row boundaries: a range of a row-major tensor is a run

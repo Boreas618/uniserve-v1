@@ -65,6 +65,7 @@ def _page_hits(slots_ptr, start, end, page, page_of, SCAN: tl.constexpr):
         "source_row_stride",
         "page",
         "pages",
+        "page_stride",
         "heads",
         "head_dim",
     ]
@@ -79,6 +80,7 @@ def _kv_write_scaled_kernel(
     source_row_stride,
     page,
     pages,
+    page_stride,
     heads,
     head_dim,
     BLOCK: tl.constexpr,
@@ -88,11 +90,14 @@ def _kv_write_scaled_kernel(
     """Write this launch's rows into their pages, deriving the pages' scales.
 
     ``source`` is ``[tokens, heads · head_dim]`` in full precision, the cache
-    ``[pages, page, heads, head_dim]`` E4M3, ``scales`` and ``initialized`` the
-    page's f32 scale and u8 flag at ``[pages, 1, 1, 1]``, and ``slots`` the flat
+    ``[pages, page, heads, head_dim]`` E4M3 with ``page_stride`` elements
+    between two pages (the pages of a field lie in the device arena at the
+    stride of their alignment, each holding the layer's other fields beside
+    this one) and each page's rows contiguous, ``scales`` and ``initialized``
+    the page's f32 scale and u8 flag, one a page, and ``slots`` the flat
     ``page · page_size + offset`` of each token (``-1`` skips it, and so does a
-    slot past the layer's ``pages`` pages, which lies in another layer). A row
-    is traversed ``BLOCK`` columns at a time and the slots ``SCAN`` at a time.
+    slot past the cache's ``pages`` pages). A row is traversed ``BLOCK``
+    columns at a time and the slots ``SCAN`` at a time.
     Grid: ``[max(tokens, 1), 1, 1]``, one program per token.
     """
     dependent_launch.prologue(PDL)
@@ -101,7 +106,7 @@ def _kv_write_scaled_kernel(
     slot = tl.load(slots_ptr + token, mask=token < tokens, other=-1).to(
         tl.int64
     )
-    # A slot past the layer's pages writes nothing: its token owns no page. No
+    # A slot past the cache's pages writes nothing: its token owns no page. No
     # other token's slot past them names this token's page either.
     slot = tl.where(slot < pages.to(tl.int64) * page, slot, -1)
     page_of = slot // page
@@ -134,7 +139,7 @@ def _kv_write_scaled_kernel(
         last = tl.maximum(last, tl.max(tl.where(hits, index, -1), axis=0))
 
     row = heads * head_dim
-    base = page_of * page * row
+    base = page_of * page_stride.to(tl.int64)
 
     # 1. The page's proposed scale: the maximum |v| over the values this launch
     # brings to it, floored so an all-zero write still has a scale to divide by.

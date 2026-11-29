@@ -7,7 +7,9 @@
 //! While the hold is paused (`paused`), submissions wait
 //! as well, and the requests the engine already serves go on. An epoch switch
 //! holds nothing: new requests go to its target from the target's first
-//! `Serving`, and the serving epoch goes on with what it holds.
+//! `Serving`, and the serving epoch goes on with what it holds. A hold directed
+//! to an engine that does not serve yet lets its waiters through as soon as
+//! that engine states `Serving` on its request link.
 //! A held submission is bounded only by its HTTP request's own timeout and by
 //! its client, whose disconnect drops it.
 
@@ -162,8 +164,9 @@ impl RequestHold {
     /// its scheduler `scheduler`, and returns what `EngineClient::submit`
     /// returns.
     ///
-    /// Waits while no engine is ready: while the hold holds submissions, and
-    /// while its engine is not ready, until the hold changes.
+    /// Waits while no engine is ready: while the hold holds submissions, until
+    /// the hold changes, and while its engine is not ready, until that engine
+    /// serves or the hold changes.
     ///
     /// # Errors
     ///
@@ -195,18 +198,46 @@ impl RequestHold {
         loop {
             let held = *paused.borrow_and_update();
             let current = serving.borrow_and_update().clone();
+            // The states of the engine the hold directs to now. An epoch switch directs the hold
+            // to its target once the update learns that the target's epoch serves, which may be
+            // before the target's own request link states `Serving` (the peers of a group over
+            // several hosts report on links of their own); the hold itself then changes no more,
+            // so a waiter follows the engine's state too and goes to it once it serves. The
+            // receiver is taken before the state is read, so no change between the two is lost.
+            let mut states = match &current {
+                HoldTarget::Engine(client) => Some(client.states()),
+                HoldTarget::Holding | HoldTarget::Closed(_) => None,
+            };
+            let engine_state = states
+                .as_mut()
+                .map(|states| states.borrow_and_update().clone());
             match current {
-                HoldTarget::Engine(client) if !held && client.state() == EngineState::Serving => {
+                HoldTarget::Engine(client)
+                    if !held && engine_state == Some(EngineState::Serving) =>
+                {
                     return Ok((client, previous_epoch.and_then(|epoch| self.kept(epoch))));
                 }
                 HoldTarget::Closed(reason) => return Err(SubmitError::Unavailable(reason)),
-                // An engine that is not ready serves nothing until whoever
+                // An engine that is not ready serves nothing until it serves, or until whoever
                 // watches it replaces it or closes the hold.
                 HoldTarget::Engine(_) | HoldTarget::Holding => {}
             }
+            let engine_changed = async {
+                match states.as_mut() {
+                    // The state's sender lives as long as its client, which the hold keeps while
+                    // it directs to it: once it closes, the hold moved on and `serving` says so.
+                    Some(states) => {
+                        if states.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
             let changed = tokio::select! {
                 changed = serving.changed() => changed,
                 changed = paused.changed() => changed,
+                () = engine_changed => Ok(()),
             };
             if changed.is_err() {
                 return Err(SubmitError::Unavailable(
@@ -222,7 +253,9 @@ mod tests {
     use proto::request::{Event, GenerationRequest, SamplingParams};
 
     use super::*;
-    use crate::test_support::{engine_info, scripted_client, scripted_client_with};
+    use crate::test_support::{
+        SCRIPTED_PERIOD, engine_info, parked_client, scripted_client, scripted_client_with,
+    };
 
     /// A text request that generates until the fake's end of text.
     fn request() -> Request {
@@ -301,6 +334,42 @@ mod tests {
         assert_eq!(hold.submit(request(), None).await.err(), Some(expected));
     }
 
+    /// A hold directed to an engine that does not serve yet, as an epoch switch directs it to a
+    /// target whose `Serving` has not reached its request link, lets its waiters through once
+    /// that engine states `Serving`, although the hold itself changes no more.
+    #[tokio::test]
+    async fn a_waiter_goes_to_the_hold_s_engine_once_it_serves() {
+        let (client, mut link) = parked_client(2);
+        let client = Arc::new(client);
+        let hold = RequestHold::new();
+        hold.set_target(HoldTarget::Engine(Arc::clone(&client)));
+
+        let ready = hold.ready(None);
+        tokio::pin!(ready);
+        assert!(
+            futures::poll!(&mut ready).is_pending(),
+            "a parked engine takes nothing"
+        );
+        assert!(!hold.is_serving());
+
+        let serving = proto::request::wire::State {
+            state: proto::request::wire::EngineState::Serving as i32,
+            info: None,
+            error: String::new(),
+        };
+        link.deliver(&proto::request::wire::FromEngine {
+            kind: Some(proto::request::wire::from_engine::Kind::State(serving)),
+        })
+        .expect("the engine states that it serves");
+
+        let (engine, _) = tokio::time::timeout(std::time::Duration::from_secs(10), ready)
+            .await
+            .expect("the waiter goes on once the engine serves")
+            .expect("the engine serves");
+        assert!(Arc::ptr_eq(&engine, &client));
+        assert!(hold.is_serving());
+    }
+
     /// Requests submitted while the engine is withdrawn wait for the engine
     /// that serves next.
     #[tokio::test]
@@ -354,7 +423,7 @@ mod tests {
         let engine = |epoch, seed: u8| {
             let mut info = engine_info();
             info.prefix_seeds = vec![[seed; 32]];
-            scripted_client_with(epoch, info, |_| Vec::new()).0
+            scripted_client_with(epoch, info, SCRIPTED_PERIOD, |_| Vec::new()).0
         };
         let first = engine(1, 1);
         assert_eq!(StateSeeds::between(&first, &engine(2, 1)), None);

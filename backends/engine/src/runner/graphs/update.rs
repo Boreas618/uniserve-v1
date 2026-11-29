@@ -7,9 +7,9 @@ use std::sync::Arc;
 use ops::allocator::ALIGNMENT;
 use ops::breaks::BREAK;
 use ops::collective::Meet;
-use ops::moe::ExchangeTransport;
+use ops::moe::{ExchangeTransport, ExpertLoad};
 use ops::{Context, Generation, Group};
-use platform::{DeviceAllocation, DeviceRange, Event, Stream};
+use platform::{DeviceAllocation, Event, Lease, Stream};
 use proto::report::KernelLaunch;
 use tensor::backend::Recording;
 use tensor::{Device, Tensor};
@@ -20,22 +20,29 @@ use super::load::Counters;
 use super::{Axes, Bucket, Copies, Costs, Graphs, Recorded, Table};
 use crate::error::{Error, Result};
 
+/// Module images a retarget replaces, each with the image that replaces it.
+type ImagePairs = Vec<(Arc<ops::Image>, Arc<ops::Image>)>;
+
+/// A retarget's cloned graph templates, the images they launch, and the replaced images.
+type Templates = (Box<dyn Recording>, Vec<Arc<ops::Image>>, ImagePairs);
+
 /// The rehearsal region of a runner's standing update room (`docs/configuration.md`): device
 /// memory as large as the runner's region, which a rehearsal of a bucket on the capture thread
 /// ([`Graphs::rehearse`]) computes in, its input tensors at its start and its allocations after
-/// them. A rehearsal takes the lease for its whole use and returns it only once the device passed
-/// what it issued there, so no two rehearsals compute in it at once.
+/// them. A rehearsal takes the region's turn for its whole use and returns it only once the device
+/// passed what it issued there, so no two rehearsals compute in it at once.
 pub(crate) struct RehearsalRegion {
-    pub(super) memory: DeviceAllocation,
-    pub(super) lease: std::sync::Mutex<()>,
+    pub(super) memory: Arc<DeviceAllocation>,
+    /// Held by the rehearsal computing in the region, so no two do at once.
+    pub(super) turn: std::sync::Mutex<()>,
 }
 
 impl RehearsalRegion {
     /// A region of `bytes` bytes of `device`'s memory.
     pub(super) fn new(device: platform::DeviceId, bytes: usize) -> Result<Self> {
         Ok(Self {
-            memory: DeviceAllocation::linear(device, bytes)?,
-            lease: std::sync::Mutex::new(()),
+            memory: Arc::new(DeviceAllocation::linear(device, bytes)?),
+            turn: std::sync::Mutex::new(()),
         })
     }
 }
@@ -49,8 +56,9 @@ pub(super) struct Cuda {
     /// The context that launches: a serving runner's eager forwards compute under it, and graphs beside them capture under it. A rehearsal's graphs derive each rehearsal's
     /// context from it.
     pub(super) launching: Context,
-    /// The runner's region: its input tensors, then its allocator's.
-    pub(super) region: DeviceRange,
+    /// The lease of the runner's region: its input tensors, then its allocator's. Every input
+    /// tensor, every tensor a forward allocates and every graph captured over them holds it.
+    pub(super) region: Lease,
     /// Recorded on the stream behind each replay and eager forward: what a reader of the
     /// outputs waits on.
     pub(super) done: Event,
@@ -62,6 +70,23 @@ pub(super) struct Cuda {
     /// The runner's expert load, which the launching context lends its forwards, once it was
     /// given its routed layers ([`Graphs::set_expert_load`]).
     pub(super) load: RefCell<Option<Counters>>,
+    /// The memory trace's lease of `region`, which these graphs' forwards hold and which is
+    /// given back when the graphs drop.
+    pub(super) lease: platform::trace::Lease,
+}
+
+impl Cuda {
+    /// States, in the memory trace, a forward these graphs issued on their stream over their
+    /// region, holding their lease: called before the point recorded behind it.
+    pub(super) fn traced_forward(&self) {
+        // A forward writes some of its region's bytes, which fills it for no reader, and reads
+        // the device tables written on its stream.
+        platform::trace::step(
+            self.stream.raw(),
+            platform::trace::Range::Address(self.region.ptr().address()),
+            self.lease.id(),
+        );
+    }
 }
 
 /// What changes while a runner serves.
@@ -119,6 +144,33 @@ pub(super) struct State {
     pub(super) pending: HashMap<(Bucket, Option<u64>), u64>,
     /// The operator launches counted from `pending` and not yet taken.
     pub(super) kernels: BTreeMap<KernelLaunch, u64>,
+    /// What the instantiation of a first share of the graphs took of the device, with the kernel
+    /// nodes it covered ([`Graphs::probe`]); `None` before a probe, and for graphs that hold no
+    /// device.
+    pub(super) probed: Option<Probed>,
+}
+
+/// The device bytes the instantiation of some graphs took, both executables of each (the graph's
+/// own and its copy for the standing update room), and the kernel nodes those graphs launch: the
+/// measured cost of a kernel node's instantiation on the device ([`Graphs::probe`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Probed {
+    /// The fall of the device's free memory across the instantiations.
+    pub bytes: u64,
+    /// The kernel nodes of the graphs instantiated.
+    pub nodes: u64,
+}
+
+impl Probed {
+    /// The device bytes the instantiation of graphs of `nodes` kernel nodes takes at the
+    /// measured cost per node, both executables of each.
+    pub fn projected(&self, nodes: u64) -> u64 {
+        if self.nodes == 0 {
+            return 0;
+        }
+        let bytes = u128::from(nodes) * u128::from(self.bytes) / u128::from(self.nodes);
+        u64::try_from(bytes).unwrap_or(u64::MAX)
+    }
 }
 
 /// The step prepared for a bucket ([`Graphs::prepare_inputs`]).
@@ -183,10 +235,6 @@ pub struct Graph {
     /// region ([`Graphs::capture`]): what a later generation's forward of the bucket, a meta
     /// forward over the same region, is compared with ([`needs_generation_capture`]).
     pub(super) prints: Vec<u64>,
-    /// The owners of the tables the captured launches read that a model's load equated with
-    /// another's (`ops::fingerprint`): the graph keeps them, so the memory its kernel nodes
-    /// address outlives the model that loaded it for as long as the graph can replay.
-    pub(super) _retained: Vec<ops::fingerprint::Owner>,
     /// The input copies a replay issues before the launch.
     pub(super) copies: Copies,
     /// The forward's outputs, at the addresses the capture allocated.
@@ -198,6 +246,10 @@ pub struct Graph {
     pub(super) executable: Option<Executable>,
     /// What the capture cost.
     pub(super) costs: Costs,
+    /// Whether the graph is instantiated at its first replay alone, which a start's
+    /// instantiation ([`Graphs::instantiate`]) and the standing update room leave out
+    /// ([`Graphs::install_at_first_replay`]).
+    pub(super) at_first_replay: bool,
 }
 
 /// Off-thread plan for retargeting one serving graph to a new kernel-source generation.
@@ -208,16 +260,13 @@ pub struct Graph {
 pub(crate) struct RetargetPlan {
     table: Table,
     prints: Vec<u64>,
-    retained: Vec<ops::fingerprint::Owner>,
     copies: Copies,
     outputs: Vec<Tensor>,
     next: Arc<Generation>,
     costs: Costs,
-    templates: Option<(
-        Box<dyn Recording>,
-        Vec<Arc<ops::Image>>,
-        Vec<(Arc<ops::Image>, Arc<ops::Image>)>,
-    )>,
+    /// The cloned graph templates, the images they launch and the images the retarget replaces
+    /// in them; `None` for a graph that holds no templates.
+    templates: Option<Templates>,
     pre_instantiate: bool,
 }
 
@@ -242,12 +291,12 @@ impl RetargetPlan {
         let graph = Graph {
             table: self.table,
             prints: self.prints,
-            _retained: self.retained,
             copies: self.copies,
             outputs: self.outputs,
             kernels: self.next,
             executable,
             costs: self.costs,
+            at_first_replay: false,
         };
         Ok((graph, nodes))
     }
@@ -320,7 +369,6 @@ impl Graph {
         Ok(RetargetPlan {
             table,
             prints: self.prints.clone(),
-            retained: self._retained.clone(),
             copies: self.copies.clone(),
             outputs: self.outputs.clone(),
             next: Arc::clone(next),
@@ -345,8 +393,8 @@ fn retargeted_pairs(
     graph: &Graph,
     next: &Generation,
     replaced: &BTreeMap<compile::Key, compile::Key>,
-) -> Result<Option<Vec<(Arc<ops::Image>, Arc<ops::Image>)>>> {
-    let mut pairs: Vec<(Arc<ops::Image>, Arc<ops::Image>)> = Vec::new();
+) -> Result<Option<ImagePairs>> {
+    let mut pairs: ImagePairs = Vec::new();
     for (operator, entry, _) in &graph.table {
         if operator.as_ref() == BREAK {
             continue;
@@ -462,9 +510,24 @@ impl Graphs {
         };
 
         let (counters, load) = Counters::new(layers, &cuda.stream)?;
-        cuda.launching.set_expert_load(Some(load));
+        self.lend_expert_load(load);
         *cuda.load.borrow_mut() = Some(counters);
         Ok(())
+    }
+
+    /// Lends `load` to the forwards of these graphs: those the launching context issues and
+    /// captures, and the meta forwards that state a bucket's launches and their fingerprints
+    /// ([`Graphs::forward_launches`], the captures of graphs that hold no device). The counters'
+    /// addresses are operands of every routed layer's launch, so a meta forward that lent no load
+    /// would state launches other than the graphs captured, and a generation would capture again
+    /// every bucket on the rank that counts the load, and none on the ranks of its group that
+    /// count none. The caller keeps the counters valid for as long as a graph captured under them
+    /// replays ([`Graphs::set_expert_load`]).
+    pub(crate) fn lend_expert_load(&self, load: ExpertLoad) {
+        if let Some(cuda) = &self.device {
+            cuda.launching.set_expert_load(Some(load.clone()));
+        }
+        self.preparing.set_expert_load(Some(load));
     }
 
     /// The tokens each routed layer's experts took in the serving forwards these graphs issued
@@ -507,6 +570,25 @@ impl Graphs {
     /// and the memories of the device's rank launch their own work from it.
     pub fn kernels(&self) -> Arc<Generation> {
         Arc::clone(&self.state.borrow().serving)
+    }
+
+    /// Installs `graph` as [`Graphs::install`] does, to be instantiated at its first replay: a
+    /// start's instantiation of every graph ([`Graphs::instantiate`]) and the standing update
+    /// room leave it out. What a runner installs whose buckets a workload replays few of (a media
+    /// runner's request shapes, each a graph), so only the shapes served take an executable's
+    /// host and device memory, and the first replay of each its instantiation.
+    ///
+    /// # Errors
+    ///
+    /// As [`Graphs::install`].
+    pub(crate) fn install_at_first_replay(
+        &self,
+        bucket: &Bucket,
+        number: u64,
+        mut graph: Graph,
+    ) -> Result<()> {
+        graph.at_first_replay = true;
+        self.install(bucket, number, Some(graph))
     }
 
     /// Installs a captured graph of `bucket` for the generation of `number`, the serving one at
@@ -742,6 +824,13 @@ impl Graphs {
     /// and the kernels only they held, once the device has passed the last batch that replayed
     /// one.
     ///
+    /// The released graphs and buffers go to the process's reclaimer (`platform::reclaim`), and
+    /// the commit does not wait for it: the reclaimer serves every device of the process, and a
+    /// release on another rank's device may synchronize that device (`cuMemFree`), whose next
+    /// batch's collectives wait for this rank's. The process flushes the
+    /// releases and trims the devices' graph memory at a boundary where no rank has a
+    /// collective in flight (`generation::reclaim_at_boundary`).
+    ///
     /// # Errors
     ///
     /// When `number` is not serving on trial, or the device cannot be waited for.
@@ -783,9 +872,8 @@ impl Graphs {
         let committed_tables: Vec<(Bucket, Table)> = state
             .graphs
             .iter()
-            .filter_map(|((bucket, generation), graph)| {
-                (*generation == number).then(|| (bucket.clone(), graph.table.clone()))
-            })
+            .filter(|((_, generation), _)| *generation == number)
+            .map(|((bucket, _), graph)| (bucket.clone(), graph.table.clone()))
             .collect();
         for (bucket, table) in committed_tables {
             state.profiles.insert(bucket, table);
@@ -794,10 +882,6 @@ impl Graphs {
         // The last reference to the kept generation's kernels that no graph holds drops here.
         state.update = Update::Steady;
         drop(state);
-        let _ = platform::reclaim::flush();
-        if let Some(cuda) = &self.device {
-            let _ = cuda.stream.device().trim_graph_memory();
-        }
         Ok(())
     }
 
@@ -805,7 +889,8 @@ impl Graphs {
     /// kept graphs again from the next batch on and its graphs are released; on trial, the kept
     /// generation serves again from the next batch on and the rolled-back generation's graphs
     /// are released. A graph is released once the device has passed the last batch that
-    /// replayed it.
+    /// replayed it, through the process's reclaimer, which the rollback does not wait for (as
+    /// [`Graphs::commit`]).
     ///
     /// # Errors
     ///
@@ -827,10 +912,6 @@ impl Graphs {
             .graphs
             .retain(|(_, generation), _| *generation != number);
         drop(state);
-        let _ = platform::reclaim::flush();
-        if let Some(cuda) = &self.device {
-            let _ = cuda.stream.device().trim_graph_memory();
-        }
         Ok(())
     }
 
@@ -915,7 +996,7 @@ impl Graphs {
             }
         }
         let rehearsal = match &self.device {
-            Some(cuda) if captures => cuda.region.bytes() as u64,
+            Some(cuda) if captures => cuda.region.bytes(),
             _ => 0,
         };
         Ok(graphs + rehearsal)
@@ -1190,6 +1271,7 @@ impl State {
             eager: 0,
             pending: HashMap::new(),
             kernels: BTreeMap::new(),
+            probed: None,
         }
     }
 
@@ -1256,28 +1338,28 @@ impl State {
     }
 }
 
-/// Splits `region`, a runner's region, into the address of its input tensors, at its first
-/// aligned address, and the region of the allocator, which follows them.
+/// Splits `region`, a runner's region, into the lease of its input tensors' block, from its
+/// first aligned address, and the lease of the allocator's region, which follows it.
 ///
 /// # Errors
 ///
 /// When the region cannot hold `inputs` bytes of input tensors.
-pub(super) fn split_region(region: DeviceRange, inputs: u64) -> Result<(u64, DeviceRange)> {
-    let start = region.ptr().address();
+pub(super) fn split_region(region: &Lease, inputs: u64) -> Result<(Lease, Lease)> {
+    let start = region.address();
     let base = start.next_multiple_of(ALIGNMENT);
-    let taken = (base - start) + inputs.next_multiple_of(ALIGNMENT);
-    let rest = (region.bytes() as u64).checked_sub(taken).ok_or_else(|| {
+    let block = inputs.next_multiple_of(ALIGNMENT);
+    let taken = (base - start) + block;
+    let rest = region.bytes().checked_sub(taken).ok_or_else(|| {
         Error::Invalid(format!(
             "a region of {} bytes cannot hold {inputs} bytes of input tensors",
             region.bytes()
         ))
     })?;
 
-    let allocator = DeviceRange::new(
-        platform::DevicePtr::from_address(start + taken),
-        rest as usize,
-    );
-    Ok((base, allocator))
+    Ok((
+        region.narrow(base, block)?,
+        region.narrow(start + taken, rest)?,
+    ))
 }
 
 /// Runs `run`, a step's launches on `stream`, between the step's range markers when the worker
@@ -1325,10 +1407,10 @@ pub(super) fn served<'a>(
 /// A copy starts at the first aligned offset after the one before it ends (`ops::input`), so the
 /// copies of another forward of no more copies and no more bytes in all end within this, however
 /// their sizes fall against the alignment.
-pub(crate) fn input_bound(copies: &[(u64, u64, u64)]) -> u64 {
+pub(crate) fn input_bound(copies: &[ops::InputCopy]) -> u64 {
     copies
         .iter()
-        .map(|(_, _, bytes)| bytes + (ALIGNMENT - 1))
+        .map(|copy| copy.bytes() + (ALIGNMENT - 1))
         .sum()
 }
 

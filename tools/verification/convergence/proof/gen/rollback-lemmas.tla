@@ -1119,10 +1119,21 @@ LEMMA EventsR ==
   <1> QED
     BY <1>3 DEF Events
 
+LEMMA RecoveryRoomR ==
+  ASSUME NEW b, NEW w, WorldR(w, b), NEW e
+  PROVE  WorldR(RecoveryRoom(w, e), b)
+  BY AskR, RefuseRoomR DEF RecoveryRoom, GenCmd
+
+LEMMA RecoveryRoomMadeR ==
+  ASSUME NEW b, NEW w, WorldR(w, b), NEW e, NEW outcome
+  PROVE  WorldR(RecoveryRoomMade(w, e, outcome), b)
+  BY SendR DEF RecoveryRoomMade, GenCmd
+
 LEMMA AdvanceUpdaterR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW es, EventsOK(es), \A j \in 1..Len(es) : EvFact(es[j], b)
   PROVE  WorldR(AdvanceUpdater(w, es), b)
   <1> DEFINE Op(x, e) == IF e.k = "report" THEN RefuseRoom(x, e.launch, e.r) ELSE x
+             RecoveryOp(x, e) == IF e.k = "report" THEN RecoveryRoom(x, e) ELSE x
   <1>1. IsSeq(es)
     BY DEF EventsOK
   <1>2. \A acc : \A j \in 1..Len(es) : WorldR(acc, b) => WorldR(Op(acc, es[j]), b)
@@ -1131,10 +1142,16 @@ LEMMA AdvanceUpdaterR ==
     <2> HIDE DEF Op
     <2> QED
       BY ONLY <1>1, <1>2, WorldR(w, b), FoldInv, IsaM("blast")
+  <1>2a. \A acc : \A j \in 1..Len(es) : WorldR(acc, b) => WorldR(RecoveryOp(acc, es[j]), b)
+    BY RecoveryRoomR
+  <1>3a. WorldR(Fold(es, w, RecoveryOp), b)
+    <2> HIDE DEF RecoveryOp
+    <2> QED
+      BY ONLY <1>1, <1>2a, WorldR(w, b), FoldInv, IsaM("blast")
   <1>4. WorldR(Settle(Progress(ResolveStops(Events(w, es), 0))), b)
     BY EventsR, ResolveStopsR, ProgressR, SettleR
   <1> QED
-    BY <1>3, <1>4 DEF AdvanceUpdater
+    BY <1>3, <1>3a, <1>4 DEF AdvanceUpdater
 
 LEMMA ClaimPreparedR ==
   ASSUME NEW b, NEW w, WorldR(w, b), U(w).phase \in {"preparing", "abandoned"}
@@ -1169,16 +1186,23 @@ LEMMA PrepareEpochR ==
   <1> QED
     BY <1>2, SpawnAskR, ClaimPreparedR DEF PrepareEpoch, c
 
+LEMMA SourcesCopiedR ==
+  ASSUME NEW b, NEW w, WorldR(w, b), U(w).phase = "preparing"
+  PROVE  WorldR(SourcesCopied(w), b)
+  <1>1. IsSeq(U(w).nodes) /\ w.d.active
+    BY WorldFactsR DEF WorldR, RollD, U
+  <1> QED
+    BY <1>1, StartProgramR, PrepareEachR DEF SourcesCopied
+
 LEMMA PrepareGenerationR ==
   ASSUME NEW b, NEW w, WorldR(w, b), U(w).phase = "preparing"
   PROVE  WorldR(PrepareGeneration(w), b)
-  <1> DEFINE u == U(w)
-  <1>1. IsSeq(u.nodes)
-    BY WorldFactsR
-  <1>2. \A hs : WorldR(SetCont(w, [NoCont EXCEPT !.k = "copies", !.hosts = hs, !.next = 2, !.ticket = Ticket(w)]), b)
+  <1>1. \A hs : WorldR(SetCont(w, [NoCont EXCEPT !.k = "copies", !.hosts = hs, !.next = 2, !.ticket = Ticket(w)]), b)
     BY StepContOK, SetContR, ContKinds
+  <1>2. WorldR(SourcesCopied(w), b)
+    BY SourcesCopiedR
   <1> QED
-    BY <1>1, <1>2, AskR, PrepareEachR DEF PrepareGeneration
+    BY <1>1, <1>2, AskR DEF PrepareGeneration
 
 LEMMA SourceCopiedR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW c, ContOK(c), c.k = "copies", NEW ok, w.d.cont.k = "none",
@@ -1191,8 +1215,10 @@ LEMMA SourceCopiedR ==
     BY SetUR, EnterR, SettleR DEF UFields, SeqUFields, TrackedU, SetU
   <1>4. ~Ended(U(w).phase) => WorldR(SetCont(w, [c EXCEPT !.next = c.next + 1, !.ticket = Ticket(w)]), b)
     BY <1>1, SetContR
+  <1>5. ~Ended(U(w).phase) => WorldR(SourcesCopied(w), b)
+    BY SourcesCopiedR DEF Ended
   <1> QED
-    BY <1>2, <1>4, AskR, SettleR, PrepareEachR, WorldFactsR DEF SourceCopied
+    BY <1>2, <1>4, <1>5, AskR, SettleR DEF SourceCopied
 
 LEMMA SpawnedR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW c, c.next \in DOMAIN U(w).launches, NEW ok, NEW lost,
@@ -1434,8 +1460,8 @@ LEMMA HandleDoneR ==
       BY <1>1, <2>1, RelaunchedR
   <1> HIDE DEF w0
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, RecoveryRestartDoneR, RecoveryPublishedR, RetentionKeptR,
-       RetentionStoppedR, ReplyR, RoomMadeR, ProgramDoneR
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, RecoveryRestartDoneR, RecoveryRoomMadeR, RecoveryPublishedR,
+       RetentionKeptR, RetentionStoppedR, ReplyR, RoomMadeR, ProgramDoneR
     DEF HandleDone, w0, DoneKinds
 
 LEMMA CommitUpdateR ==
@@ -1601,12 +1627,18 @@ LEMMA ProgramDeclinedR ==
   ASSUME NEW b, NEW w, WorldR(w, b), U(w).phase = "preparing"
   PROVE  WorldR(ProgramDeclined(w), b)
   <1> DEFINE w0 == SetCont(w, NoCont)
+             w1 == SetU(w0, "program", NoProgram)
   <1>1. WorldR(w0, b) /\ U(w0) = U(w)
     BY SetContR, ContKinds, NoContOK
-  <1>2. WorldR(SetU(w0, "program", NoProgram), b) /\ U(SetU(w0, "program", NoProgram)).phase = "preparing"
+  <1>2. WorldR(w1, b) /\ U(w1).phase = "preparing"
     BY <1>1, SetUProgramR, NoProgramOK DEF NoProgram, SetU, U
+  <1>3. IsSeq(U(w1).nodes) /\ w1.d.active
+    BY <1>2, WorldFactsR DEF WorldR, RollD, U
+  <1>4. ProgramDeclined(w) = PrepareEach(w1, U(w1).nodes)
+    BY DEF ProgramDeclined
+  <1> HIDE DEF w0, w1
   <1> QED
-    BY <1>2, PrepareGenerationR DEF ProgramDeclined
+    BY <1>2, <1>3, <1>4, PrepareEachR
 
 LEMMA ProgramUnbuiltR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW rest, IsSeq(rest)
@@ -1807,7 +1839,7 @@ LEMMA ApplyUpdateR ==
       BY <1>3, <2>0, ActivateR DEF InputFactR
     <2>2. WorldR(w2, b) /\ U(w2).phase = "preparing"
       BY <2>1, RecordR
-    <2>3. ApplyUpdate(w, input) = IF U(w2).program.on THEN StartProgram(w2)
+    <2>3. ApplyUpdate(w, input) = IF U(w2).program.on /\ "ProgramUncopied" \in Hazards THEN StartProgram(w2)
                                   ELSE IF input.form = "epoch" THEN PrepareEpoch(w2)
                                   ELSE PrepareGeneration(w2)
       BY <1>3 DEF ApplyUpdate
@@ -1866,8 +1898,6 @@ THEOREM ActR ==
       BY <1>0, <1>10, <2>1, <2>2 DEF Act, RevisionInputs
   <1>11. CASE input.k = "promote"
     BY <1>0, <1>1, <1>11, PromoteCmdR, ProgramAskR DEF Act, RevisionInputs
-  <1>12. CASE input.k = "stop_engine"
-    BY <1>0, <1>1, <1>12, StopR DEF Act, RevisionInputs
   <1>13. CASE input.k = "retain"
     BY <1>0, <1>1, <1>13, RetainR DEF Act, RevisionInputs, InputOK
   <1>14. CASE input.k \in RevisionInputs
@@ -1879,7 +1909,7 @@ THEOREM ActR ==
       <3> QED
         BY <1>1, <3>1, RevisionFrameR, FrameR DEF U
     <2>3. input.k \notin {"adopt", "apply", "advance", "commit", "rollback", "threshold", "begin_trial",
-                          "done", "promote", "stop_engine", "retain"}
+                          "done", "promote", "retain"}
       BY <1>14 DEF RevisionInputs
     <2>4. Act(x, input) = [[d |-> x, out |-> << >>] EXCEPT !.d = RevisionStep(x, input)]
       BY <1>14, <2>3 DEF Act
@@ -1888,7 +1918,7 @@ THEOREM ActR ==
   <1>15. CASE input.k = "steer"
     BY <1>0, <1>1, <1>15, SteerUpdateR DEF Act, RevisionInputs
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14, <1>15
+    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>13, <1>14, <1>15
     DEF InputKinds
 
 LEMMA AbandonR ==

@@ -27,7 +27,7 @@
 //!    back, the ranks of each KV region give back the tail segments their quotas no longer hold
 //!    beside their warm processes, every rank reserves its warm process in its GPU's quota, and a
 //!    region beside a draining predecessor creates what its quota then holds, which the head
-//!    grants; a stated capacity (`kv_cache_config.max_tokens`) is created whole before the
+//!    grants; a stated arena (`kv_cache_config.arena_bytes`) is created whole before the
 //!    warm-up and refused by name when it does not fit beside the warm processes;
 //! 6. the schedulers are built over the workers, sizing no region: each region keeps the units
 //!    the buffer pool holds for it until the engine is promoted
@@ -74,8 +74,8 @@ use storage::QueuePair;
 use storage::runtime::{GroupId, Open, Opened, Segments};
 
 use super::ranks::{
-    Backing, FIRST_GENERATION, Keys, LoadedRank, Meeting, ModelRunner, Place, Resolved, bind,
-    capacities, group_numbers, layout, load_ranks, open_ranks, served, spawn, standby,
+    Backing, FIRST_GENERATION, Keys, LoadedRank, Meeting, ModelRunner, Place, Placing, Resolved,
+    bind, capacities, group_numbers, layout, load_ranks, open_ranks, served, spawn, standby,
 };
 use super::shapes::{lowered, step_budget};
 use super::{epoch, operations};
@@ -155,6 +155,9 @@ pub(crate) struct SchedulerThread {
     pub(crate) outputs: Receiver<Output>,
     /// The thread the scheduler runs on until it stops.
     pub(crate) thread: JoinHandle<()>,
+    /// Whether the scheduler holds no request, as its last `Output::Idle` stated: a new
+    /// scheduler holds none.
+    pub(crate) idle: bool,
 }
 
 impl Engine {
@@ -322,6 +325,7 @@ impl Engine {
                 inbox,
                 outputs,
                 thread,
+                idle: true,
             });
         }
 
@@ -692,7 +696,7 @@ pub(crate) fn start(
     // engine shares the serving epoch's regions rather than holding its own.
     let shares_regions = shares_regions(&open, &opened, launch.epoch);
     let mut created = open_ranks(&mut ranks, &open, &opened)?;
-    bind(&mut ranks, &open, &opened, true)?;
+    bind(&mut ranks, &open, &opened, Placing::Here)?;
 
     // Range markers and the tracing mode of a graph's launch attach to what a graph captures and
     // instantiates, so they precede the warm-up's captures, whose executables are current at the
@@ -702,6 +706,9 @@ pub(crate) fn start(
     }
     let registers = |group: GroupId| head.completed_registers(group, &pairs);
     let (route, workers) = spawn(&mut ranks, (&open, &opened), &registers, remotes.clone())?;
+    // Until the engine holds the workers, a failure of the start closes all their queues before
+    // any worker is joined: an expert union's workers end together (`Closing`).
+    let closing = crate::worker::Closing::new(&workers);
 
     // A peer's ranks warm up at once with these: the captures of a group's ranks reach its
     // collectives together.
@@ -733,25 +740,41 @@ pub(crate) fn start(
     // peer. A standby commits nothing until it is promoted. A peer kept its media groups' slots
     // before it responded.
     let binding = weight_binding(launch, &model_runner, &ranks, &workers, remotes.clone())?;
-    if !standby(launch) {
-        // Beside a serving epoch that holds the quota, the warm processes may pass it by more
-        // than this start's own segments give back: the serving epoch gives the rest first.
-        // If we share KV regions with that serving epoch, any tail segments it withdrew remain
-        // retained by us until we release them too before reserving our warm process.
-        let asked_warm_room = epoch::ask_warm_room(&head, &binding, room.as_ref())?;
-        epoch::keep_warm_segments(&mut head, &binding)?;
-        if asked_warm_room && shares_regions == Some(true) {
-            epoch::release_withdrawn_shared(&mut head, &binding)?;
+    // Beside a serving epoch that holds the quota, the warm processes may pass it by more than
+    // this start's own segments give back: the serving epoch gives the rest first. If we share
+    // KV regions with that serving epoch, any tail segments it withdrew remain retained by us
+    // until we release them too before reserving our warm process. A standby keeps what it maps
+    // of its predecessor and gives nothing back.
+    let keep_warm = |head: &mut StorageClient| -> Result<()> {
+        if standby(launch) {
+            return Ok(());
         }
+        let asked_warm_room = epoch::ask_warm_room(head, &binding, room.as_ref())?;
+        epoch::keep_warm_segments(head, &binding)?;
+        if asked_warm_room && shares_regions == Some(true) {
+            epoch::release_withdrawn_shared(head, &binding)?;
+        }
+        Ok(())
+    };
+    // The warm processes as the probes project them once every graph is instantiated, here and
+    // on every peer: the segments they leave no room for are given back before the graphs are
+    // instantiated, which the device's memory outside the quota need not hold. Then the warm
+    // processes as they are, which the projection may have missed by a little.
+    keep_warm(&mut head)?;
+    binding
+        .instantiate_graphs()
+        .context("instantiating the warm-up's graphs")?;
+    keep_warm(&mut head)?;
+    if !standby(launch) {
         binding
             .reserve_serving()
             .context("reserving the warm processes in their GPUs' quotas")?;
-        let capacity = launch
+        let arena = launch
             .engine_config
             .kv_cache
-            .max_tokens
+            .arena_bytes
             .map(NonZeroU64::get);
-        epoch::create_fitting(&mut head, &binding, capacity, None)?;
+        epoch::create_fitting(&mut head, &binding, arena, None)?;
     }
 
     // The always-on counters, once the ranks are warm: every stream a runner computes on is
@@ -812,6 +835,7 @@ pub(crate) fn start(
         session,
     )?;
 
+    closing.release();
     engine.workers = workers;
     engine.groups = Some(route);
     engine.binding = binding;
@@ -940,7 +964,10 @@ fn start_peer(
     hosts.open_hosts(&open)?;
 
     let created = open_ranks(&mut ranks, &open, &opened)?;
-    let places = bind(&mut ranks, &open, &opened, false)?;
+    // The scheduler node states where the ranks keep their units at its own host's buffer pool,
+    // naming this host's Storage Server.
+    let endpoint = storage.tcp.clone().unwrap_or_default();
+    let places = bind(&mut ranks, &open, &opened, Placing::Head(&endpoint))?;
 
     // What attaches to the graphs precedes the workers and the warm-up, as on the scheduler node.
     if launch.engine_config.device.device != DeviceKind::Meta {
@@ -953,6 +980,9 @@ fn start_peer(
         &|_| Ok(Vec::new()),
         Vec::new(),
     )?;
+    // Until the engine holds the workers, a failure of the start closes all their queues before
+    // any worker is joined: an expert union's workers end together (`Closing`).
+    let closing = crate::worker::Closing::new(&workers);
     warm_up(&workers)?;
 
     let streams: Vec<(&'static str, platform::Stream)> = ranks
@@ -971,7 +1001,7 @@ fn start_peer(
     drop(ranks);
 
     let placed = MainProcessResponse::Placed {
-        endpoint: storage.tcp.clone().unwrap_or_default(),
+        endpoint,
         created,
         places,
         capacities: capacities.clone(),
@@ -1016,6 +1046,7 @@ fn start_peer(
         ),
     )
     .scheduling;
+    closing.release();
     Ok(Engine {
         schedulers: Vec::new(),
         limits,
@@ -1045,18 +1076,24 @@ fn start_peer(
 
 /// Captures every bucket of every worker's runners, each worker's on its capture thread, all
 /// workers at once, and waits for each: a capture runs nothing, and a rehearsal meets no other
-/// rank, so no worker's warm-up waits for another's.
+/// rank, so no worker's warm-up waits for another's. Each worker then probes the instantiation of
+/// its graphs (`Worker::probe`): it instantiates its largest graphs until the measured fall of
+/// its device's free memory gives the cost of a kernel node's instantiation there.
 ///
 /// The start creates its storage before the warm-up, as much of each GPU's quota as holds it, so
 /// what the warm-up adds to a process (instantiated graphs, the libraries' state) lies in the
 /// device's memory outside the quota until the start gives back what no longer fits beside the
-/// warm process (`epoch::keep_warm_segments`). Where other deployments' storage or other
-/// processes hold that memory, a warm-up allocation fails, and so does the start: the failure
-/// names the bytes the device had free as the warm-up began.
+/// warm process (`epoch::keep_warm_segments`). The graphs' instantiation, both executables of
+/// each graph, can take more than the memory outside the quota holds (an expert union captures
+/// every shape at every step capacity), so the start counts the instantiation the probe projects
+/// in the warm process, gives back the segments it leaves no room for, and only then
+/// instantiates the rest (`WeightBinding::instantiate_graphs`). Where other deployments' storage
+/// or other processes hold the memory outside the quota, a warm-up allocation fails, and so does
+/// the start: the failure names the bytes the device had free as the warm-up began.
 ///
 /// # Errors
 ///
-/// The first worker whose warm-up failed or was cancelled.
+/// The first worker whose warm-up failed or was cancelled, or whose probe the driver refused.
 fn warm_up(workers: &[Arc<Worker>]) -> Result<()> {
     // What each worker's device has free as the warm-up begins: the room its growth has.
     let free: Vec<Option<(i32, u64)>> = workers
@@ -1090,28 +1127,37 @@ fn warm_up(workers: &[Arc<Worker>]) -> Result<()> {
         "every worker captured its buckets"
     );
 
-    // Every graph is instantiated before the ranks serve, each worker on its own thread: no
-    // replay instantiates one on the serving thread, and the bytes of every serving graph are
-    // known when the ranks reserve their standing update rooms (`WeightBinding::reserve_serving`),
-    // which the warm measurement of each process counts the executables in.
+    // Each worker probes on its own thread, all at once.
     let began = std::time::Instant::now();
-    std::thread::scope(|scope| {
-        let instantiations: Vec<_> = workers
+    let probed = std::thread::scope(|scope| {
+        let probes: Vec<_> = workers
             .iter()
-            .map(|worker| scope.spawn(|| worker.instantiate()))
+            .map(|worker| scope.spawn(|| worker.probe()))
             .collect();
-        instantiations
+        probes
             .into_iter()
             .enumerate()
-            .try_for_each(|(index, instantiation)| match instantiation.join() {
-                Ok(result) => result.with_context(|| format!("rank {index}'s graph instantiation")),
-                Err(_) => bail!("rank {index}'s graph instantiation panicked"),
+            .map(|(index, probe)| match probe.join() {
+                Ok(result) => result.with_context(|| format!("rank {index}'s instantiation probe")),
+                Err(_) => bail!("rank {index}'s instantiation probe panicked"),
             })
+            .collect::<Result<Vec<_>>>()
     })?;
+    for (index, probed) in probed.iter().enumerate() {
+        for probe in probed {
+            tracing::info!(
+                rank = index,
+                bytes = probe.bytes,
+                nodes = probe.nodes,
+                bytes_per_node = probe.bytes.checked_div(probe.nodes).unwrap_or(0),
+                "the warm-up's probe measured the instantiation of a kernel node"
+            );
+        }
+    }
     tracing::info!(
         workers = workers.len(),
         elapsed_ms = began.elapsed().as_millis() as u64,
-        "every worker instantiated its graphs"
+        "every worker probed the instantiation of its graphs"
     );
     Ok(())
 }

@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use ops::allocator::ALIGNMENT;
-use platform::{CopyBatch, DeviceId, Event, EventFlags, PinnedBuffer, SourceOrder, Stream};
+use platform::{Behind, CopyBatch, DeviceId, PinnedBuffer, Stream, Watch};
 use tensor::{DType, Tensor};
 
 use crate::error::{Error, Result};
@@ -30,14 +30,15 @@ pub(crate) struct Readback {
     /// serving steps never invoke `cuMemFreeHost` on `cuda-reclaim` while another TP rank is
     /// inside an NCCL collective (which would AB-BA deadlock with `cuMemHostAlloc` on the CUDA
     /// driver memory lock).
-    retired: Vec<PinnedBuffer>,
+    retired: Vec<Arc<PinnedBuffer>>,
 }
 
-/// One turn: its memory, sized for the largest outputs it has held, and the event recorded behind
-/// the copy into it.
+/// One turn: its memory, sized for the largest outputs it has held, and the copy into it behind
+/// the point recorded after it, which holds the turn's memory and the outputs until the read
+/// observed it.
 struct Turn {
-    memory: Option<PinnedBuffer>,
-    event: Arc<Event>,
+    memory: Option<Arc<PinnedBuffer>>,
+    copies: Option<Behind>,
     /// Whether a step's outputs are in flight to this turn or not yet read from it.
     taken: bool,
 }
@@ -133,7 +134,8 @@ impl Readback {
                         "output {index} of the step holds more bytes than the address space"
                     ))
                 })?;
-            let source = ops::operand(output)?.ptr.address();
+            // The output's lease, which the copy holds until the device passed it.
+            let source = crate::runner::span(output, size as u64)?;
 
             layout.push((output.dtype(), output.dims().to_vec(), bytes, size));
             sources.push(source);
@@ -143,25 +145,21 @@ impl Readback {
         }
 
         let turn = self.free_turn(bytes)?;
-        let Turn { memory, event, .. } = &self.turns[turn];
-        let base = memory.as_ref().map_or(0, PinnedBuffer::address);
 
         // The destinations are disjoint ranges of the turn, which no copy in flight writes: the
-        // turn is free.
-        let mut copies = CopyBatch::new(SourceOrder::Stream);
-        for (&(_, _, offset, size), &source) in layout.iter().zip(&sources) {
-            if size > 0 {
-                copies.push(base + offset as u64, source, size);
+        // turn is free. Each source is an output of the step, read in stream order behind it;
+        // the turn is not read before the point recorded behind the copy was passed
+        // (`Readback::read_with`).
+        let mut copies = CopyBatch::new();
+        if let Some(memory) = &self.turns[turn].memory {
+            let memory = memory.lease();
+            for ((_, _, offset, size), source) in layout.iter().zip(sources) {
+                if *size > 0 {
+                    copies.push(memory.slice(*offset as u64, *size as u64)?, source)?;
+                }
             }
         }
-        if !copies.is_empty() {
-            // SAFETY: each source is an output of the step on the stream's device, read in stream
-            // order behind the step; each destination lies inside the turn's page-locked memory,
-            // sized above, which is not read before the event recorded behind the copy completed
-            // (`Readback::read`) nor written by another copy while the turn is taken.
-            unsafe { copies.submit(stream) }?;
-        }
-        event.record(stream)?;
+        self.turns[turn].copies = Some(copies.submit(stream)?.behind()?);
 
         self.turns[turn].taken = true;
         Ok(Pending {
@@ -170,10 +168,18 @@ impl Readback {
         })
     }
 
-    /// The event recorded behind the copy of `pending`: complete once the step and the copy of
-    /// its outputs have completed on the device.
-    pub(crate) fn event(&self, pending: &Pending) -> Arc<Event> {
-        Arc::clone(&self.turns[pending.turn].event)
+    /// A watch of the point recorded behind the copy of `pending`: passed once the step and the
+    /// copy of its outputs have completed on the device.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::State`] once the turn's read observed the point.
+    pub(crate) fn event(&self, pending: &Pending) -> Result<Watch> {
+        self.turns[pending.turn]
+            .copies
+            .as_ref()
+            .and_then(Behind::watch)
+            .ok_or(Error::State("the step's outputs were already read"))
     }
 
     /// Waits for the copy of `pending` and passes zero-copy borrowed slices over the turn's
@@ -185,7 +191,8 @@ impl Readback {
         consume: impl FnOnce(&[HostSlice<'_>]) -> Result<R>,
     ) -> Result<(std::time::Instant, R)> {
         let turn = &mut self.turns[pending.turn];
-        let waited = turn.event.synchronize();
+        // The copy's leases return once its point was observed.
+        let waited = turn.copies.take().map_or(Ok(()), Behind::wait);
         let landed = std::time::Instant::now();
         if let Err(error) = waited {
             turn.taken = false;
@@ -202,7 +209,7 @@ impl Readback {
                 &[]
             } else {
                 // SAFETY: the range lies inside the turn's page-locked memory (`Readback::issue`),
-                // aligned to `ALIGNMENT`, and the event recorded behind the D2H copy completed
+                // aligned to `ALIGNMENT`, and the point recorded behind the D2H copy was passed
                 // above; `turn.taken` stays true until `consume` returns.
                 unsafe { std::slice::from_raw_parts(base.add(*offset), *size) }
             };
@@ -224,7 +231,7 @@ impl Readback {
             None => {
                 self.turns.push(Turn {
                     memory: None,
-                    event: Arc::new(Event::new(EventFlags::default())),
+                    copies: None,
                     taken: false,
                 });
                 self.turns.len() - 1
@@ -234,14 +241,14 @@ impl Readback {
         let held = self.turns[turn]
             .memory
             .as_ref()
-            .map_or(0, PinnedBuffer::len);
+            .map_or(0, |memory| memory.len());
         if bytes > held {
             // Retain the old page-locked buffer until the next quiescent generation boundary
             // (`drain_retired` + `platform::reclaim::flush()`): `cuMemFreeHost` synchronizes the
             // device under the CUDA driver lock and AB-BA deadlocks with TP ranks executing NCCL
             // collectives and another rank calling `cuMemHostAlloc`. Geometric power-of-two sizing
             // bounds total retained memory below the final buffer's size between boundaries.
-            let grown = PinnedBuffer::new(self.device, bytes.next_power_of_two())?;
+            let grown = Arc::new(PinnedBuffer::new(self.device, bytes.next_power_of_two())?);
             if let Some(old) = self.turns[turn].memory.replace(grown) {
                 self.retired.push(old);
             }

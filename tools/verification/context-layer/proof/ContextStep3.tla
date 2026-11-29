@@ -2,8 +2,8 @@
 (***************************************************************************)
 (* Inductive steps of IndInv for the actions that release, trim, move or   *)
 (* reuse a request's contexts and for the catalogue: Discard, Preempt,     *)
-(* Withdraw, Short, Forget, AddRequest, Move, Reclaim, Learned, Fault and  *)
-(* Replace.                                                                *)
+(* Withdraw, Short, Forget, AddRequest, Move, Reclaim, Learned, KeepTail,   *)
+(* Fault and Replace.                                                      *)
 (***************************************************************************)
 EXTENDS ContextProof
 
@@ -31,11 +31,13 @@ LEMMA ReleasedRInv ==
 LEMMA RefOfCell == \A y \in Cell : IsRef(y) => y = Ref(KeyOf(y))
   BY DEF Cell, Ref, IsRef, KeyOf, None, Own
 
-(* RunI reads a request's own variables and the version alone.             *)
+(* RunI reads a request's own variables, the version and the published    *)
+(* keys alone.                                                             *)
 LEMMA RunIFrame ==
   ASSUME NEW x \in Requests, RunI(x),
          rec'[x] = rec[x], n'[x] = n[x], tab'[x] = tab[x], live'[x] = live[x],
-         pval'[x] = pval[x], lval'[x] = lval[x], steps'[x] = steps[x], ver' = ver
+         pval'[x] = pval[x], lval'[x] = lval[x], steps'[x] = steps[x], ver' = ver,
+         pubs \subseteq pubs'
   PROVE  RunI(x)'
   <1>1. Upper(x)' = Upper(x) /\ \A c \in Contexts : UpperC(x, c)' = UpperC(x, c)
     BY DEF Upper, UpperC
@@ -63,11 +65,13 @@ LEMMA RunIFrame ==
   <1> QED
     BY <1>5, <1>6, <1>7, <1>8, <1>9, <1>10 DEF RunI
 
-(* A step that changes no request's variables, nor the version, and whose  *)
-(* next catalogue knows every key a request holds, keeps every RInv.       *)
+(* A step that changes no request's variables, nor the version, drops no  *)
+(* published key, and whose next catalogue knows every key a request      *)
+(* holds, keeps every RInv.                                                *)
 LEMMA AllFrame ==
   ASSUME IndInv,
          UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver>>,
+         pubs \subseteq pubs',
          \A x \in Requests, c \in Contexts, k \in Indices :
              IsRef(tab[x][c][k]) => Known(shared', grp[x], KeyOf(tab[x][c][k]))
   PROVE  \A x \in Requests : RInv(x)'
@@ -189,11 +193,11 @@ THEOREM StepLearned ==
     <2>1. Keyed'
       BY <1>0, <1>1 DEF CatalogInv, Keyed
     <2>2. Published'
-      <3>1. key[3] \in {"prefix", "snapshot"} => key[4] \in ever
+      <3>1. key[3] \in {"prefix", "snapshot", "tail"} => key[4] \in ever
         BY <1>0, <1>1 DEF CatalogInv
       <3> QED
         BY <1>0, <1>1, <3>1 DEF CatalogInv, Published
-    <2>3. \A k2 \in pubs' : k2[3] \in {"prefix", "snapshot"} => k2[4] \in ever'
+    <2>3. \A k2 \in pubs' : k2[3] \in {"prefix", "snapshot", "tail"} => k2[4] \in ever'
       BY <1>0, <1>1 DEF CatalogInv
     <2> QED
       BY <2>1, <2>2, <2>3 DEF CatalogInv
@@ -213,6 +217,224 @@ THEOREM StepLearned ==
     BY <1>1, <1>4, AllFrame
   <1> QED
     BY <1>2, <1>3, <1>5, RInvIndInvPrime
+
+-----------------------------------------------------------------------------
+(* KeepTail: a running request keeps the partial last block of its        *)
+(* committed positions as a tail of each context. Its own variables do not *)
+(* change; the catalogue gains blocks that hold what their keys name and   *)
+(* name committed tokens (TailEver).                                       *)
+
+KtK(r) == n[r] \div B + 1
+
+KtKey(r, c) == TailKey(ver, c, Salt[r], rec[r], n[r])
+
+KtNew(r) == {c \in Contexts : tab[r][c][KtK(r)] = Own /\ ~Found(grp[r], KtKey(r, c))}
+
+KtVal(r, c) == [j \in Slots |-> IF j <= n[r] % B THEN pval[r][c][KtK(r)][j] ELSE Nothing]
+
+LEMMA KeepTailAction ==
+  ASSUME NEW r \in Requests, KeepTail(r)
+  PROVE  /\ phase[r] = "running"
+         /\ r \notin NoWrite
+         /\ TailContexts = Contexts
+         /\ n[r] % B # 0
+         /\ shared' = shared \cup {<<grp[r], KtKey(r, c), KtVal(r, c)>> : c \in KtNew(r)}
+         /\ pubs' = pubs \cup {KtKey(r, c) : c \in KtNew(r)}
+         /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver,
+                        faults, moves, preempts, forgets, ever, tier>>
+  <1>1. "TailAhead" \notin Hazards
+    BY Assumptions DEF Design
+  <1> QED
+    BY <1>1 DEF KeepTail, KtK, KtKey, KtNew, KtVal
+
+(* What a kept tail holds is what its key names: the committed positions   *)
+(* of the partial block, each the content of its prefix.                   *)
+LEMMA KeepTailKeyed ==
+  ASSUME IndInv, NEW r \in Requests, phase[r] = "running", TailContexts = Contexts,
+         n[r] % B # 0, NEW c \in Contexts, tab[r][c][KtK(r)] = Own
+  PROVE  /\ KtKey(r, c) = <<ver, c, "tail", Prefix(rec[r], n[r]), Salt[r]>>
+         /\ KtVal(r, c) = KeyContent(KtKey(r, c))
+  <1>0. TypeInv /\ ReqInv /\ StepInv /\ OwnInv
+    BY DEF IndInv
+  <1>1. r \in Running
+    BY DEF Running
+  <1>2. /\ rec[r] \in Seq(Vocab) /\ n[r] \in Nat /\ n[r] < Len(rec[r])
+        /\ B \in Nat /\ B >= 1 /\ ver \in Nat /\ MaxAhead \in Nat
+        /\ n[r] <= MaxLen
+    BY <1>0, ReqTypes, MaxAheadProps, Assumptions DEF ReqInv, TypeInv, Sizes
+  <1>3. /\ n[r] <= DevN(r) /\ DevN(r) \in 0 .. MaxLen /\ DevRec(r) \in Seq(Vocab)
+        /\ Len(rec[r]) <= Len(DevRec(r)) /\ Prefix(DevRec(r), Len(rec[r])) = rec[r]
+    BY <1>0, <1>1, RanStepBounds
+  <1>4. c \in Appended /\ ~ByContent[c] /\ After[c] = 0
+    BY DEF TailContexts
+  <1>5. /\ KtKey(r, c) = <<ver, c, "tail", Prefix(rec[r], n[r]), Salt[r]>>
+        /\ KeyContent(KtKey(r, c))
+             = [j \in Slots |-> IF j <= n[r] % B
+                                THEN PosContent(ver, c, rec[r], (n[r] \div B) * B + j) ELSE Nothing]
+    BY <1>2, <1>4, TailKeyContent DEF KtKey
+  <1> DEFINE q == n[r] \div B
+             m == n[r] % B
+  <1>6. q \in Nat /\ q * B \in Nat /\ n[r] = q * B + m /\ m \in 1 .. (B - 1)
+    BY <1>2, DivModDef
+  <1>7. KtK(r) = q + 1 /\ KtK(r) - 1 = q
+    BY <1>6 DEF KtK
+  <1> HIDE DEF q, m
+  <1>8. KtK(r) \in Indices
+    <2>1. n[r] \in Nat /\ n[r] >= 1 /\ n[r] <= MaxLen + MaxAhead
+      BY <1>2, <1>6
+    <2>2. BlockOf(n[r]) \in Indices /\ (BlockOf(n[r]) - 1) * B < n[r] /\ n[r] <= BlockOf(n[r]) * B
+          /\ BlockOf(n[r]) \in Nat /\ BlockOf(n[r]) >= 1
+      BY <2>1, BlockSlotProps DEF Indices
+    <2>3. BlockOf(n[r]) - 1 <= q
+      <3> SUFFICES ASSUME BlockOf(n[r]) - 1 > q PROVE FALSE
+        BY <1>6, <2>2
+      <3>1. (BlockOf(n[r]) - 1) * B >= q * B + B
+        BY <1>2, <1>6, <2>2, MulStrictStep
+      <3> QED
+        BY <1>6, <2>2, <3>1
+    <2>4. BlockOf(n[r]) >= q + 1
+      <3> SUFFICES ASSUME BlockOf(n[r]) <= q PROVE FALSE
+        BY <1>6, <2>2
+      <3>1. BlockOf(n[r]) * B <= q * B
+        BY <1>2, <1>6, <2>2, MulLe
+      <3> QED
+        BY <1>6, <2>2, <3>1
+    <2> QED
+      BY <1>6, <1>7, <2>2, <2>3, <2>4
+  <1>9. SUFFICES ASSUME NEW j \in Slots
+                 PROVE  KtVal(r, c)[j]
+                          = IF j <= m THEN PosContent(ver, c, rec[r], q * B + j) ELSE Nothing
+    BY <1>5 DEF KtVal, q, m
+  <1>10. CASE ~(j <= m)
+    BY <1>10 DEF KtVal, m
+  <1>11. CASE j <= m
+    <2> DEFINE i == q * B + j
+    <2>1. j \in Nat /\ j >= 1 /\ i \in Nat /\ i >= 1 /\ i <= n[r]
+      BY <1>6, <1>11 DEF Slots
+    <2>2. i = (KtK(r) - 1) * B + j
+      BY <1>7
+    <2>3. BlockOf(i) = KtK(r) /\ SlotOf(i) = j
+      BY <1>8, <2>2, BlockSlotUnique
+    <2>4. i \in 1 .. DevN(r)
+      <3>1. /\ i \in Nat /\ i >= 1 /\ i <= n[r] /\ n[r] \in Nat
+            /\ n[r] <= DevN(r) /\ DevN(r) \in 0 .. MaxLen
+        BY <1>2, <1>3, <2>1
+      <3> HIDE DEF i
+      <3> QED
+        BY ONLY <3>1
+    <2>5. pval[r][c][KtK(r)][j] = PosContent(ver, c, DevRec(r), i)
+      BY <1>0, <1>1, <1>4, <2>3, <2>4 DEF OwnInv
+    <2>6. PosContent(ver, c, DevRec(r), i) = PosContent(ver, c, rec[r], i)
+      BY <1>2, <1>3, <1>4, <2>1, PosContentExtend
+    <2> QED
+      BY <1>11, <2>5, <2>6 DEF KtVal, m
+  <1> QED
+    BY <1>10, <1>11
+
+THEOREM StepKeepTail ==
+  ASSUME IndInv, TailEver, NEW r \in Requests, KeepTail(r)
+  PROVE  IndInv'
+  <1>0. TypeInv /\ CatalogInv
+    BY DEF IndInv
+  <1>1. /\ phase[r] = "running"
+        /\ TailContexts = Contexts
+        /\ n[r] % B # 0
+        /\ shared' = shared \cup {<<grp[r], KtKey(r, c), KtVal(r, c)>> : c \in KtNew(r)}
+        /\ pubs' = pubs \cup {KtKey(r, c) : c \in KtNew(r)}
+        /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver,
+                       faults, moves, preempts, forgets, ever, tier>>
+    BY KeepTailAction
+  (* Each new key names the request's committed tokens, and its block what *)
+  (* the key names.                                                        *)
+  <1>2. \A c \in KtNew(r) :
+          /\ KtVal(r, c) = KeyContent(KtKey(r, c))
+          /\ KtKey(r, c)[3] = "tail"
+          /\ KtKey(r, c)[4] \in ever
+    <2> SUFFICES ASSUME NEW c \in KtNew(r)
+                 PROVE  /\ KtVal(r, c) = KeyContent(KtKey(r, c))
+                        /\ KtKey(r, c)[3] = "tail"
+                        /\ KtKey(r, c)[4] \in ever
+      OBVIOUS
+    <2>1. c \in Contexts /\ tab[r][c][KtK(r)] = Own
+      BY DEF KtNew
+    <2>2. KtKey(r, c) = <<ver, c, "tail", Prefix(rec[r], n[r]), Salt[r]>>
+          /\ KtVal(r, c) = KeyContent(KtKey(r, c))
+      BY <1>1, <2>1, KeepTailKeyed
+    <2>3. Prefix(rec[r], n[r]) \in ever
+      <3>1. n[r] \in Nat /\ B \in Nat /\ B >= 1
+        BY <1>0, ReqTypes, Assumptions DEF Sizes
+      <3>2. n[r] > 0
+        <4> SUFFICES ASSUME n[r] = 0 PROVE FALSE
+          BY <3>1
+        <4>1. 0 % B = 0
+          BY <3>1
+        <4> QED
+          BY <1>1, <4>1
+      <3>3. r \in Running /\ Contexts # {}
+        BY <1>1, <2>1 DEF Running
+      <3> QED
+        BY <1>1, <3>2, <3>3 DEF TailEver
+    <2> QED
+      BY <2>2, <2>3
+  <1>3. TypeInv'
+    BY <1>0, <1>1 DEF TypeInv
+  <1>4. CatalogInv'
+    <2>1. Keyed'
+      <3> SUFFICES ASSUME NEW s \in shared' PROVE s[3] = KeyContent(s[2])
+        BY DEF Keyed
+      <3>1. CASE s \in shared
+        BY <1>0, <3>1 DEF CatalogInv, Keyed
+      <3>2. CASE s \notin shared
+        <4>1. PICK c \in KtNew(r) : s = <<grp[r], KtKey(r, c), KtVal(r, c)>>
+          BY <1>1, <3>2
+        <4> QED
+          BY <1>2, <4>1
+      <3> QED
+        BY <3>1, <3>2
+    <2>2. Published'
+      <3> SUFFICES ASSUME NEW s \in shared', s[2][3] \in {"prefix", "snapshot", "tail"}
+                   PROVE  s[2][4] \in ever'
+        BY DEF Published
+      <3>1. CASE s \in shared
+        BY <1>0, <1>1, <3>1 DEF CatalogInv, Published
+      <3>2. CASE s \notin shared
+        <4>1. PICK c \in KtNew(r) : s = <<grp[r], KtKey(r, c), KtVal(r, c)>>
+          BY <1>1, <3>2
+        <4> QED
+          BY <1>1, <1>2, <4>1
+      <3> QED
+        BY <3>1, <3>2
+    <2>3. \A k2 \in pubs' : k2[3] \in {"prefix", "snapshot", "tail"} => k2[4] \in ever'
+      <3> SUFFICES ASSUME NEW k2 \in pubs', k2[3] \in {"prefix", "snapshot", "tail"}
+                   PROVE  k2[4] \in ever'
+        OBVIOUS
+      <3>1. CASE k2 \in pubs
+        BY <1>0, <1>1, <3>1 DEF CatalogInv
+      <3>2. CASE k2 \notin pubs
+        <4>1. PICK c \in KtNew(r) : k2 = KtKey(r, c)
+          BY <1>1, <3>2
+        <4> QED
+          BY <1>1, <1>2, <4>1
+      <3> QED
+        BY <3>1, <3>2
+    <2> QED
+      BY <2>1, <2>2, <2>3 DEF CatalogInv
+  <1>5. \A x \in Requests, c \in Contexts, k \in Indices :
+          IsRef(tab[x][c][k]) => Known(shared', grp[x], KeyOf(tab[x][c][k]))
+    <2> SUFFICES ASSUME NEW x \in Requests, NEW c \in Contexts, NEW k \in Indices,
+                        IsRef(tab[x][c][k])
+                 PROVE  Known(shared', grp[x], KeyOf(tab[x][c][k]))
+      OBVIOUS
+    <2>1. RInv(x)
+      BY IndInvRInv
+    <2>2. Found(grp[x], KeyOf(tab[x][c][k]))
+      BY <2>1 DEF RInv, IsoI
+    <2> QED
+      BY <1>1, <2>2 DEF Found, Lookup, Known
+  <1>6. \A x \in Requests : RInv(x)'
+    BY <1>1, <1>5, AllFrame
+  <1> QED
+    BY <1>3, <1>4, <1>6, RInvIndInvPrime
 
 -----------------------------------------------------------------------------
 (* Reclaim: a shared block no request of its group holds is taken.         *)
@@ -764,10 +986,13 @@ LEMMA TrimStep ==
         BY <2>2, <3>1, <3>2, <3>4
     <2> QED
       BY <1>4, <2>1, <2>2, <2>3
-  (* Trimming only clears cells, at an unchanged committed position. *)
+  (* Trimming only clears cells, at an unchanged committed position and    *)
+  (* record.                                                               *)
   <1>23a. FillI(r)'
-    <2> SUFFICES ASSUME NEW c \in Appended, NEW k \in Indices, t[c][k] = Own
-                 PROVE  k * B > n[r]
+    <2> SUFFICES ASSUME r \notin NoWrite,
+                        NEW c \in Appended, NEW k \in Indices, t[c][k] = Own
+                 PROVE  \/ k * B > n[r]
+                        \/ BlockKey(ver, c, Salt[r], rec[r], k) \in pubs
       BY <1>8 DEF FillI
     <2>1. c \in Contexts
       BY DEF Appended
@@ -917,8 +1142,8 @@ THEOREM StepMove ==
         BY <1>R, <3>1, <3>2 DEF RInv, IsoI
     <2>2. \A key \in held : ValOf(grp[r], key) = KeyContent(key)
       BY <1>0, <2>1, ValOfKeyed DEF CatalogInv
-    <2>3. \A key \in held : key[3] \in {"prefix", "snapshot"} => key[4] \in ever
-      <3> SUFFICES ASSUME NEW key \in held, key[3] \in {"prefix", "snapshot"}
+    <2>3. \A key \in held : key[3] \in {"prefix", "snapshot", "tail"} => key[4] \in ever
+      <3> SUFFICES ASSUME NEW key \in held, key[3] \in {"prefix", "snapshot", "tail"}
                    PROVE  key[4] \in ever
         OBVIOUS
       <3>1. PICK s \in shared : s[1] = grp[r] /\ s[2] = key
@@ -942,7 +1167,7 @@ THEOREM StepMove ==
         <4> QED
           BY <4>1, <4>2
       <3>2. Published'
-        <4> SUFFICES ASSUME NEW s \in shared', s[2][3] \in {"prefix", "snapshot"}
+        <4> SUFFICES ASSUME NEW s \in shared', s[2][3] \in {"prefix", "snapshot", "tail"}
                      PROVE  s[2][4] \in ever
           BY <1>1 DEF Published
         <4>1. CASE s \in shared
@@ -954,7 +1179,7 @@ THEOREM StepMove ==
             BY <2>3, <5>1
         <4> QED
           BY <4>1, <4>2
-      <3>3. \A k2 \in pubs' : k2[3] \in {"prefix", "snapshot"} => k2[4] \in ever'
+      <3>3. \A k2 \in pubs' : k2[3] \in {"prefix", "snapshot", "tail"} => k2[4] \in ever'
         BY <1>0, <1>1 DEF CatalogInv
       <3> QED
         BY <3>1, <3>2, <3>3 DEF CatalogInv
@@ -1033,7 +1258,7 @@ LEMMA FaultKept ==
          Ran(r) = {} \/ Overwritten = {},
          phase'[r] = "running", n'[r] = n[r], steps'[r] = <<>>, rec'[r] = rec[r],
          grp'[r] = grp[r], live'[r] = live[r], lval'[r] = lval[r], ver' = ver,
-         shared' = shared, FaultTabOK(r), FaultPvalOK(r)
+         pubs' = pubs, shared' = shared, FaultTabOK(r), FaultPvalOK(r)
   PROVE  RInv(r)'
   <1>0. TypeInv /\ ReqInv /\ StepInv
     BY DEF IndInv
@@ -1216,10 +1441,13 @@ LEMMA FaultKept ==
       BY <1>1, <2>2 DEF Appended
     <2> QED
       BY <1>T, <2>1, <2>2, <2>3
-  (* A lost step only clears cells, at an unchanged committed position. *)
+  (* A lost step only clears cells, at an unchanged committed position and *)
+  (* record.                                                                *)
   <1>17. FillI(r)'
-    <2> SUFFICES ASSUME NEW c \in Appended, NEW k \in Indices, tab'[r][c][k] = Own
-                 PROVE  k * B > n[r]
+    <2> SUFFICES ASSUME r \notin NoWrite,
+                        NEW c \in Appended, NEW k \in Indices, tab'[r][c][k] = Own
+                 PROVE  \/ k * B > n[r]
+                        \/ BlockKey(ver, c, Salt[r], rec[r], k) \in pubs
       BY DEF FillI
     <2>1. c \in Contexts /\ tab[r][c][k] = Own
       <3>1. c \in Contexts
@@ -1452,14 +1680,14 @@ THEOREM StepFault ==
     BY <1>8, <1>9, <1>10, RInvIndInvPrime
 
 -----------------------------------------------------------------------------
-(* The host tier: Store, Load and Demote change the catalogue and the tier *)
-(* alone; Load and Store read the tier's TierKeyed (C16).                  *)
+(* The host tier: Store, Load, Demote and TierLearned change the catalogue *)
+(* and the tier alone; Load and Store read the tier's TierKeyed (C16).     *)
 
 (* A block the tier holds under a key holds what the key names.            *)
 LEMMA TierValKeyed ==
   ASSUME TierKeyed, NEW key, InTier(key)
   PROVE  TierVal(key) = KeyContent(key)
-         /\ (key[3] \in {"prefix", "snapshot"} => key[4] \in ever)
+         /\ (key[3] \in {"prefix", "snapshot", "tail"} => key[4] \in ever)
   <1>1. PICK t \in tier : t[1] = key
     BY DEF InTier
   <1>2. (CHOOSE u \in tier : u[1] = key) \in tier /\ (CHOOSE u \in tier : u[1] = key)[1] = key
@@ -1472,7 +1700,7 @@ LEMMA TierValKeyed ==
 LEMMA FoundKeyed ==
   ASSUME CatalogInv, NEW g, NEW key, Found(g, key)
   PROVE  ValOf(g, key) = KeyContent(key)
-         /\ (key[3] \in {"prefix", "snapshot"} => key[4] \in ever)
+         /\ (key[3] \in {"prefix", "snapshot", "tail"} => key[4] \in ever)
   <1>1. ValOf(g, key) = KeyContent(key)
     BY ValOfKeyed DEF CatalogInv
   <1>2. PICK s \in shared : s[1] = g /\ s[2] = key
@@ -1515,7 +1743,7 @@ THEOREM StepStore ==
     BY DEF Store
   <1>2. IndInv'
     BY <1>1, CatalogKept
-  <1>3. ValOf(g, key) = KeyContent(key) /\ (key[3] \in {"prefix", "snapshot"} => key[4] \in ever)
+  <1>3. ValOf(g, key) = KeyContent(key) /\ (key[3] \in {"prefix", "snapshot", "tail"} => key[4] \in ever)
     BY <1>1, FoundKeyed DEF IndInv
   <1>4. TierKeyed'
     BY <1>1, <1>3 DEF TierKeyed
@@ -1533,7 +1761,7 @@ THEOREM StepLoad ==
         /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, ver,
                        faults, moves, preempts, forgets, ever, pubs, tier>>
     BY DEF Load
-  <1>T. TierVal(key) = KeyContent(key) /\ (key[3] \in {"prefix", "snapshot"} => key[4] \in ever)
+  <1>T. TierVal(key) = KeyContent(key) /\ (key[3] \in {"prefix", "snapshot", "tail"} => key[4] \in ever)
     BY <1>1, TierValKeyed
   <1>2. TypeInv'
     BY <1>0, <1>1 DEF TypeInv
@@ -1542,7 +1770,7 @@ THEOREM StepLoad ==
       BY <1>0, <1>1, <1>T DEF CatalogInv, Keyed
     <2>2. Published'
       BY <1>0, <1>1, <1>T DEF CatalogInv, Published
-    <2>3. \A k2 \in pubs' : k2[3] \in {"prefix", "snapshot"} => k2[4] \in ever'
+    <2>3. \A k2 \in pubs' : k2[3] \in {"prefix", "snapshot", "tail"} => k2[4] \in ever'
       BY <1>0, <1>1 DEF CatalogInv
     <2> QED
       BY <2>1, <2>2, <2>3 DEF CatalogInv
@@ -1620,12 +1848,31 @@ THEOREM StepDemote ==
   <1>5. \A x \in Requests : RInv(x)'
     BY <1>1, <1>4, AllFrame
   <1>6. TierKeyed'
-    <2>1. ValOf(g, key) = KeyContent(key) /\ (key[3] \in {"prefix", "snapshot"} => key[4] \in ever)
+    <2>1. ValOf(g, key) = KeyContent(key) /\ (key[3] \in {"prefix", "snapshot", "tail"} => key[4] \in ever)
       BY <1>0, <1>1, FoundKeyed
     <2> QED
       BY <1>1, <2>1 DEF TierKeyed
   <1> QED
     BY <1>2, <1>3, <1>5, <1>6, RInvIndInvPrime
+
+(* TierLearned: the pool states its tier holds a block under a key some   *)
+(* request published; the tier gains the content the key names.           *)
+THEOREM StepTierLearned ==
+  ASSUME IndInv, TierKeyed, NEW key, TierLearned(key)
+  PROVE  IndInv' /\ TierKeyed'
+  <1>1. /\ key \in pubs
+        /\ tier' = tier \cup {<<key, KeyContent(key)>>}
+        /\ UNCHANGED <<phase, rec, n, grp, tab, live, pval, lval, steps, shared, ver,
+                       faults, moves, preempts, forgets, ever, pubs>>
+    BY DEF TierLearned
+  <1>2. IndInv'
+    BY <1>1, CatalogKept
+  <1>3. key[3] \in {"prefix", "snapshot", "tail"} => key[4] \in ever
+    BY <1>1 DEF IndInv, CatalogInv
+  <1>4. TierKeyed'
+    BY <1>1, <1>3 DEF TierKeyed
+  <1> QED
+    BY <1>2, <1>4
 
 (* Under the design no hazard's admission runs.                            *)
 LEMMA NoAdmitHit ==

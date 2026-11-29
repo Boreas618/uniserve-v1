@@ -105,6 +105,8 @@ pub(super) const LOST: u8 = 26;
 pub(super) const BORROWER_GONE: u8 = 27;
 #[cfg(feature = "verification")]
 pub(super) const REVOKED: u8 = 28;
+#[cfg(feature = "verification")]
+pub(super) const RETIRE_REGION: u8 = 29;
 
 /// An input the buffer pool's thread acts on, as a trace records it.
 #[cfg_attr(
@@ -157,6 +159,17 @@ pub(crate) enum Input {
     BorrowerGone(u64),
     /// The revocation of a connection's borrow of a session's owner's lend is answered.
     Revoked(u64, (ClientId, OwnerId)),
+    /// The host region of this name, which no session names, is retired
+    /// ([`BufferPool::retire_region`]): the host tiers outgrew their share of the host's memory.
+    RetireRegion(String),
+}
+
+/// The directory the traces of the node `node` are recorded in under `directory`, the one a
+/// deployment names (`storage_config.buffer_pool_trace`): a directory per node, by its name in the
+/// deployment, so that the Storage Servers of a deployment's several nodes record into one shared
+/// directory apart, whatever their machines' host names.
+pub fn node_directory(directory: &std::path::Path, node: &str) -> std::path::PathBuf {
+    directory.join(node)
 }
 
 #[cfg(feature = "verification")]
@@ -175,10 +188,7 @@ mod recording {
                 Self::Open(client, open, response) => {
                     body.extend_from_slice(&client.to_le_bytes());
                     responded(&mut body, response)?;
-                    body.extend(
-                        rmp_serde::to_vec(open)
-                            .map_err(io::Error::other)?,
-                    );
+                    body.extend(rmp_serde::to_vec(open).map_err(io::Error::other)?);
                     OPEN
                 }
                 Self::Close(client) => {
@@ -276,6 +286,10 @@ mod recording {
                     body.extend_from_slice(&owner.0.to_le_bytes());
                     REVOKED
                 }
+                Self::RetireRegion(region) => {
+                    body.extend_from_slice(region.as_bytes());
+                    RETIRE_REGION
+                }
             };
             Ok((kind, body))
         }
@@ -320,14 +334,6 @@ mod recording {
         Ok(5 + u64::from(length))
     }
 
-    /// The directory this host's traces are recorded in under `directory`, the one a deployment
-    /// names (`storage_config.buffer_pool_trace`): a directory per host, by its name, so that the
-    /// Storage Servers of a deployment's several hosts record into one shared directory apart.
-    pub fn host_directory(directory: &Path) -> PathBuf {
-        let host = crate::host_name().unwrap_or_else(|_| "host".to_owned());
-        directory.join(host)
-    }
-
     /// The files of the trace of `deployment` in `directory`: its inputs, and
     /// the completions beside them. A character of the deployment's name that a
     /// file name may not hold safely is `_` there.
@@ -362,9 +368,8 @@ mod recording {
     }
 
     impl Trace {
-        /// Starts the trace of `pool`, the pool of `deployment`, in this host's directory under
-        /// `directory` ([`host_directory`]):
-        /// its files are appended to, and it begins with the pool's image.
+        /// Starts the trace of `pool`, the pool of `deployment`, in `directory`, the node's
+        /// ([`super::node_directory`]): its files are appended to, and it begins with the pool's image.
         ///
         /// # Errors
         ///
@@ -374,9 +379,8 @@ mod recording {
             deployment: &str,
             pool: &BufferPool,
         ) -> io::Result<Self> {
-            let directory = host_directory(directory);
-            std::fs::create_dir_all(&directory)?;
-            let (inputs, completions) = files(&directory, deployment);
+            std::fs::create_dir_all(directory)?;
+            let (inputs, completions) = files(directory, deployment);
             let open = |path: &Path| OpenOptions::new().create(true).append(true).open(path);
             let inputs = open(&inputs)?;
             let position = inputs.metadata()?.len();
@@ -533,6 +537,7 @@ mod recording {
                 Input::ReleaseBorrows(20, (2, OwnerId(21))),
                 Input::BorrowerGone(20),
                 Input::Revoked(20, (2, OwnerId(21))),
+                Input::RetireRegion("host kv 0 0123456789abcdef".into()),
             ];
             let mut kinds = std::collections::BTreeMap::new();
             for input in inputs {
@@ -551,4 +556,4 @@ mod recording {
 #[cfg(feature = "verification")]
 pub(crate) use recording::Trace;
 #[cfg(feature = "verification")]
-pub use recording::{files, host_directory};
+pub use recording::files;

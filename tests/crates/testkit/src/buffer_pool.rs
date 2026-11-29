@@ -3,8 +3,7 @@
 //!
 //! [`InProcessPool::open`] opens an engine epoch's session as the Storage Server does: the pool
 //! admits the layout, and each scheduler gets a queue pair whose registers hold the `completed`
-//! word of each of its groups, in the order the scheduler lists them, then the three capacity
-//! words of every region its groups and the classes name, by the region's number. The engine's
+//! word of each of its groups, in the order the scheduler lists them. The engine's
 //! end of each queue pair is returned for its scheduler. Each [`InProcessPool::turn`] is one turn
 //! of the server's thread:
 //!
@@ -17,23 +16,31 @@
 //! 4. the pool is told the host's monotonic clock ([`runtime::monotonic_nanos`]), which a
 //!    task's deadline is stated in;
 //! 5. the completions that are due are written, in order, as far as each completion queue has
-//!    room, the rest staying in order for the next turn;
-//! 6. each region's capacity words are written as the pool states them.
+//!    room, the rest staying in order for the next turn.
+//!
+//! As the Storage Server does, the pool's questions to a queue pair's allocator and the moves it
+//! asks for are written under request number 0 (`Completion::Ask`, `Completion::Move`), and
+//! their tokens are held until the scheduler's reply (`Request::Answer`, `Request::Moved`)
+//! consumes one: a reply is an input of the pool, never a request it responds to, and a reply
+//! that names no token held for its queue pair is dropped. Places freed reach the allocator as
+//! `Completion::Freed`, under number 0 too.
 //!
 //! The fake executor of each queue pair is told each request the pool takes and each completion
 //! it writes, which is how it checks what the scheduler hands it ([`crate::executor`]).
 //!
 //! The knobs: completions delayed by a number of turns, reordered, withheld until released; the
-//! pool stopped, so that it takes nothing, writes nothing and a submission queue fills; capacity
-//! words set by the case; tasks that fail; requests refused for a cause the case names. The
+//! pool stopped, so that it takes nothing, writes nothing and a submission queue fills; tasks
+//! that fail; requests refused for a cause the case names. The
 //! records: every request taken and every completion written, in order.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
 
 use storage::runtime::{self, Cause, Completion, GroupId, Open, Opened, Registers, Request};
 use storage::{Key, QueuePair, ServerSettings};
-use storage_server::buffer_pool::{self, BufferPool, ClientId, QueueId};
+use storage_server::buffer_pool::{
+    self, Allocate, BufferPool, ClientId, Input, Migrate, Move, Output, QueueId,
+};
 
 use crate::executor::FakeExecutor;
 
@@ -42,6 +49,12 @@ type Withhold = Box<dyn Fn(&Request, &Completion) -> bool>;
 
 /// Which requests to refuse, and the cause each is refused for.
 type Refuse = Box<dyn Fn(&Request) -> Option<Cause>>;
+
+/// A question the pool asked a queue pair's allocator, held until its answer.
+enum Question {
+    Allocate(Allocate),
+    Migrate(Migrate),
+}
 
 /// A completion produced and not yet written: due at a turn, or withheld until released.
 struct Delayed {
@@ -57,10 +70,9 @@ struct Served {
     queue: QueueId,
     pair: QueuePair,
     executor: FakeExecutor,
-    /// Per group of the scheduler, its id and the register of its `completed` word.
-    completed: Vec<(GroupId, usize)>,
-    /// Per region the scheduler uses, its number and the register of its first capacity word.
-    capacity: Vec<(u8, usize)>,
+    /// Per group of the scheduler, its id, the register of its `completed` word and the value
+    /// the pool was last given.
+    completed: Vec<(GroupId, usize, u64)>,
     /// Completion records that found no room, in order.
     pending: VecDeque<Vec<u8>>,
 }
@@ -78,10 +90,14 @@ pub struct InProcessPool {
     withhold: Option<Withhold>,
     refuse: Option<Refuse>,
     stopped: bool,
-    capacity: HashMap<u8, (u32, u32, u32)>,
     fail_tasks: bool,
     /// The keys the remote store holds, with the tokens of each.
     remote: HashMap<Key, u16>,
+
+    /// The tokens of the questions and of the moves no reply consumed yet, by queue pair and
+    /// number.
+    questions: HashMap<(QueueId, u64), Question>,
+    moves: HashMap<(QueueId, u64), Move>,
 
     requests: HashMap<(QueueId, u64), Request>,
     taken: Vec<(QueueId, runtime::RequestId, Request)>,
@@ -106,9 +122,10 @@ impl InProcessPool {
             withhold: None,
             refuse: None,
             stopped: false,
-            capacity: HashMap::new(),
             fail_tasks: false,
             remote: HashMap::new(),
+            questions: HashMap::new(),
+            moves: HashMap::new(),
             requests: HashMap::new(),
             taken: Vec::new(),
             written: Vec::new(),
@@ -140,7 +157,7 @@ impl InProcessPool {
         let regions = self.pool.admit(client, layout)?;
         self.next_client += 1;
 
-        let made = self.queue_pairs(client, layout, &regions, executors);
+        let made = self.queue_pairs(client, layout, executors);
         let (served, ends, registers) = match made {
             Ok(made) => made,
             Err(error) => {
@@ -166,6 +183,12 @@ impl InProcessPool {
                 registers,
                 session: client,
                 version: None,
+                // A Storage Server's default `storage_config.handoff_transports`.
+                transports: ServerSettings::default()
+                    .handoff_transports
+                    .into_iter()
+                    .map(runtime::transport_code)
+                    .collect(),
             },
             ends,
         ))
@@ -176,36 +199,12 @@ impl InProcessPool {
         &self,
         client: ClientId,
         layout: &Open,
-        regions: &[(u8, u32)],
         executors: Vec<FakeExecutor>,
     ) -> storage::Result<(Vec<Served>, Vec<QueuePair>, Vec<Registers>)> {
-        let number = |index: u8| regions.get(usize::from(index)).map(|(number, _)| *number);
-        let hosts: BTreeSet<u8> = layout
-            .classes
-            .iter()
-            .filter_map(|class| class.host.and_then(|(region, _)| number(region)))
-            .collect();
-
         let (mut served, mut ends, mut registers) = (Vec::new(), Vec::new(), Vec::new());
         for (index, (groups, executor)) in layout.schedulers.iter().zip(executors).enumerate() {
-            // The regions the scheduler uses: its groups' and every class's host region.
-            let mut used = hosts.clone();
-            for group in layout
-                .groups
-                .iter()
-                .filter(|group| groups.contains(&group.id))
-            {
-                let named = group.regions.iter().flatten().chain([&group.slots]);
-                used.extend(named.filter_map(|region| number(*region)));
-            }
             let completed: Vec<u32> = (0..groups.len() as u32).collect();
-            let capacity: Vec<(u8, u32)> = used
-                .iter()
-                .enumerate()
-                .map(|(order, region)| (*region, groups.len() as u32 + 3 * order as u32))
-                .collect();
-
-            let pair = QueuePair::create(self.ring_bytes, groups.len() + 3 * used.len())?;
+            let pair = QueuePair::create(self.ring_bytes, groups.len())?;
             ends.push(QueuePair::open(pair.duplicate()?, true)?);
             served.push(Served {
                 queue: (client, index as u16),
@@ -214,18 +213,11 @@ impl InProcessPool {
                 completed: groups
                     .iter()
                     .zip(0..)
-                    .map(|(group, at)| (*group, at))
-                    .collect(),
-                capacity: capacity
-                    .iter()
-                    .map(|(region, at)| (*region, *at as usize))
+                    .map(|(group, at)| (*group, at, 0))
                     .collect(),
                 pending: VecDeque::new(),
             });
-            registers.push(Registers {
-                completed,
-                capacity,
-            });
+            registers.push(Registers { completed });
         }
         Ok((served, ends, registers))
     }
@@ -239,6 +231,8 @@ impl InProcessPool {
         self.pool.end(client);
         self.queues.retain(|served| served.queue.0 != client);
         self.delayed.retain(|delayed| delayed.queue.0 != client);
+        self.questions.retain(|(queue, _), _| queue.0 != client);
+        self.moves.retain(|(queue, _), _| queue.0 != client);
         true
     }
 
@@ -253,13 +247,17 @@ impl InProcessPool {
         }
         self.turns += 1;
 
-        // 1. The groups' `completed` words, as the fakes' ended batches state them.
-        for served in &self.queues {
-            for &(group, register) in &served.completed {
-                let word = served.pair.register(register);
-                word.store(served.executor.completed(group), Ordering::Release);
-                self.pool
-                    .advance(served.queue.0, group, word.load(Ordering::Acquire));
+        // 1. The groups' `completed` words, as the fakes' ended batches state them; as the
+        //    Storage Server does, the pool is given a word only when it moved.
+        for served in &mut self.queues {
+            for (group, register, last) in &mut served.completed {
+                let word = served.pair.register(*register);
+                word.store(served.executor.completed(*group), Ordering::Release);
+                let completed = word.load(Ordering::Acquire);
+                if completed != *last {
+                    *last = completed;
+                    self.pool.advance(served.queue.0, *group, completed);
+                }
             }
         }
 
@@ -296,43 +294,82 @@ impl InProcessPool {
         while let Some((queue, id, completion)) = self.pool.next_completion() {
             self.produced(queue, id, completion);
         }
+        while let Some(output) = self.pool.next_asked() {
+            self.asked(output);
+        }
         self.write();
 
-        // 6. The capacity words, and the scheduler's doorbell when they changed, as the server's
-        // thread rings it.
-        for served in &self.queues {
-            let mut changed = false;
-            for &(region, register) in &served.capacity {
-                let words = self
-                    .capacity
-                    .get(&region)
-                    .copied()
-                    .unwrap_or_else(|| self.pool.capacity(served.queue, region));
-                let (available, retiring, evictable) = words;
-                for (offset, word) in [available, retiring, evictable].into_iter().enumerate() {
-                    let register = served.pair.register(register + offset);
-                    changed |= register.swap(u64::from(word), Ordering::AcqRel) != u64::from(word);
-                }
-            }
-            if changed {
-                served.pair.notify_registers();
-            }
-        }
         Ok(())
     }
 
-    /// Takes one request of the queue pair at `index`.
+    /// Takes one request of the queue pair at `index`: a reply consumes the token it names, and
+    /// any other request is the pool's to respond to.
     fn take(&mut self, index: usize, id: runtime::RequestId, request: Request) {
         let served = &self.queues[index];
         served.executor.taken(id, &request);
         self.requests.insert((served.queue, id.0), request.clone());
         self.taken.push((served.queue, id, request.clone()));
-        // A refused request changes nothing.
         let queue = served.queue;
+        if matches!(request, Request::Answer { .. } | Request::Moved { .. }) {
+            return self.reply(queue, request);
+        }
+        // A refused request changes nothing.
         if let Some(cause) = self.refuse.as_ref().and_then(|refuse| refuse(&request)) {
             return self.produced(queue, id, Completion::Refused { cause });
         }
         self.pool.take(queue, id, request);
+    }
+
+    /// A scheduler's reply on `queue`: the pool's input made by consuming the token it names, an
+    /// answer to a question or the end of a move. A reply of no token held is dropped.
+    fn reply(&mut self, queue: QueueId, request: Request) {
+        let input = match request {
+            Request::Answer {
+                question,
+                offsets,
+                moves,
+            } => match self.questions.remove(&(queue, question)) {
+                Some(Question::Allocate(asked)) => asked.answer(offsets),
+                Some(Question::Migrate(asked)) => asked.answer(moves),
+                None => return,
+            },
+            Request::Moved { id, ok, after } => match self.moves.remove(&(queue, id)) {
+                Some(moved) => moved.finished(ok, after),
+                None => return,
+            },
+            _ => return,
+        };
+        if let Input::Answer(answer) = input {
+            self.pool.answered(answer);
+        }
+    }
+
+    /// An output the pool gave for a queue pair's allocator, stated to its scheduler under
+    /// request number 0: a question or a move, whose token is held until its reply, or places
+    /// freed. Values the pool refused of an allocator are its own record.
+    fn asked(&mut self, output: Output) {
+        let (queue, completion) = match output {
+            Output::Allocate(question) => {
+                let (queue, stated) = (question.owner(), question.stated());
+                self.questions
+                    .insert((queue, question.id()), Question::Allocate(question));
+                (queue, stated)
+            }
+            Output::Migrate(question) => {
+                let (queue, stated) = (question.owner(), question.stated());
+                self.questions
+                    .insert((queue, question.id()), Question::Migrate(question));
+                (queue, stated)
+            }
+            Output::Move(moved) => {
+                let (queue, stated) = (moved.owner(), moved.stated());
+                self.moves.insert((queue, moved.id()), moved);
+                (queue, stated)
+            }
+            Output::Freed { queue, pages } => (queue, Completion::Freed { pages }),
+            _ => return,
+        };
+        self.produced(queue, runtime::RequestId(0), completion);
     }
 
     /// Runs a task the pool started to its end: a crossing or an import copies everything, a
@@ -469,15 +506,6 @@ impl InProcessPool {
         self.stopped = stopped;
     }
 
-    /// Writes `words` (`available`, `retiring`, `evictable`) for the region numbered `region` in
-    /// every queue pair, or the pool's own again with `None`.
-    pub fn set_capacity(&mut self, region: u8, words: Option<(u32, u32, u32)>) {
-        match words {
-            Some(words) => self.capacity.insert(region, words),
-            None => self.capacity.remove(&region),
-        };
-    }
-
     /// Fails every later task: a transfer, a prefetch or a put copies nothing.
     pub fn fail_tasks(&mut self, fail: bool) {
         self.fail_tasks = fail;
@@ -491,6 +519,13 @@ impl InProcessPool {
     /// Every request taken, in the order taken.
     pub fn requests(&self) -> &[(QueueId, runtime::RequestId, Request)] {
         &self.taken
+    }
+
+    /// The Storage Server of the replica that imported the lend of `session`'s owner `owner`
+    /// returns it, as another host's server does once its import ended
+    /// (`StorageClient::give_back`). Returns whether such a lend stood.
+    pub fn give_back(&mut self, session: ClientId, owner: runtime::OwnerId) -> bool {
+        self.pool.give_back(session, owner)
     }
 
     /// Every completion written into a completion queue, in the order written.
@@ -515,6 +550,19 @@ impl InProcessPool {
         self.pool.region_number(name)
     }
 
+    /// The blocks of the context classes held privately for requests: [`Self::held_blocks`]
+    /// without the slot rows, which a preempted request keeps.
+    pub fn held_context_blocks(&self) -> u32 {
+        self.pool
+            .counts()
+            .iter()
+            .filter(|((_, class, state), _)| {
+                class.is_some() && *state == storage::protocol::BlockState::Private
+            })
+            .map(|(_, blocks)| *blocks)
+            .sum()
+    }
+
     /// Total blocks currently held privately for requests across every region.
     pub fn held_blocks(&self) -> u32 {
         self.pool
@@ -534,7 +582,7 @@ mod tests {
     use engine::batch::{Batch, BatchId, Columns, Row, Rows, Shape, StepMode};
     use engine::executor::Executor;
     use engine::scheduler::Message;
-    use storage::runtime::{Class, Group, OwnerId, Region, Medium, VERSIONS};
+    use storage::runtime::{Class, Context, Group, Medium, OwnerId, Region, VERSIONS};
 
     use super::*;
 
@@ -578,7 +626,8 @@ mod tests {
             epoch: 1,
             trial: false,
             regions: vec![
-                region("units", Medium::Device, 64, 1, 8),
+                // An arena region reserves no unit: a page's offset counts from its first byte.
+                region("units", Medium::Device, 64, 0, 8),
                 region("rows a", Medium::Device, 8, 1, 4),
                 region("rows b", Medium::Device, 8, 1, 4),
                 region("host", Medium::Host, 64, 0, 4),
@@ -588,6 +637,8 @@ mod tests {
                 host: Some((3, 1)),
                 tensors: [0; 32],
                 encoding: [0; 32],
+                context: Some(Context::Appended { positions: 4 }),
+                pages: vec![(64, 64)],
             }],
             trajectory: KV,
             groups: vec![group(A, "gpu 0", 1), group(B, "gpu 1", 2)],
@@ -604,6 +655,15 @@ mod tests {
         opened: Opened,
         messages: Receiver<Message>,
         number: u64,
+        /// The questions the pool asked the allocator (`Completion::Ask`) that the bench has not
+        /// answered, in order.
+        questions: Vec<Completion>,
+        /// The lowest unit [`Bench::ask`] answered a question with: it answers each page with
+        /// the unit below, from the arena's end down.
+        lowest: u64,
+        /// The owners whose lends the pool stated ended (`Completion::Returned`, which responds
+        /// to no request), in order.
+        returned: Vec<OwnerId>,
     }
 
     fn bench(ring_bytes: usize) -> Bench {
@@ -618,6 +678,9 @@ mod tests {
             opened,
             messages,
             number: 0,
+            questions: Vec::new(),
+            lowest: 8,
+            returned: Vec::new(),
         }
     }
 
@@ -631,40 +694,126 @@ mod tests {
             written
         }
 
-        /// Every completion the completion queue holds, in order.
+        /// Every completion the completion queue holds that responds to a request, in order. A
+        /// question to the allocator is kept for the bench to answer, and one that asks for
+        /// nothing is answered at once with nothing, as an allocator does; places freed are the
+        /// allocator's to learn, which the bench keeps no record of; the end of a lend this queue
+        /// pair made responds to no request and is kept in [`Bench::returned`].
         fn read(&mut self) -> Vec<(u64, Completion)> {
             let (mut record, mut read) = (Vec::new(), Vec::new());
             while self.engine.next_completion(&mut record).unwrap() {
                 let (id, completion) = Completion::decode(&record).unwrap();
-                read.push((id.0, completion));
+                match completion {
+                    Completion::Ask {
+                        question, demands, ..
+                    } if demands.is_empty() => {
+                        assert!(self.submit(&Request::Answer {
+                            question,
+                            offsets: Vec::new(),
+                            moves: Vec::new(),
+                        }));
+                    }
+                    asked @ Completion::Ask { .. } => self.questions.push(asked),
+                    Completion::Freed { .. } => {}
+                    Completion::Returned { owner } => self.returned.push(owner),
+                    completion => read.push((id.0, completion)),
+                }
             }
             read
         }
 
-        /// Submits `request`, turns once, and maps its one completion on `group` under `slot`.
+        /// Submits `request`, turns once, and maps its one completion on `group` under `slot`. A
+        /// request whose pages the pool asks the allocator for (an import) has the question
+        /// answered with the arena's last units not yet given, one a page, and is responded to
+        /// within the turns that follow.
         fn ask(&mut self, group: GroupId, slot: u32, request: Request) -> Completion {
             assert!(self.submit(&request));
             self.pool.turn().unwrap();
             let mut read = self.read();
+            for _ in 0..4 {
+                if !read.is_empty() {
+                    break;
+                }
+                for asked in std::mem::take(&mut self.questions) {
+                    let Completion::Ask {
+                        question, demands, ..
+                    } = asked
+                    else {
+                        unreachable!("only questions are kept");
+                    };
+                    let mut offsets = Vec::with_capacity(demands.len());
+                    for _ in &demands {
+                        self.lowest -= 1;
+                        offsets.push(Some(self.lowest * 64));
+                    }
+                    assert!(self.submit(&Request::Answer {
+                        question,
+                        offsets,
+                        moves: Vec::new(),
+                    }));
+                }
+                self.pool.turn().unwrap();
+                read.extend(self.read());
+            }
             assert_eq!(read.len(), 1, "{read:?}");
             let (id, completion) = read.remove(0);
-            if !matches!(completion, Completion::Done | Completion::Full { .. }) {
+            if !matches!(completion, Completion::Done) {
                 let id = runtime::RequestId(id);
-                self.fake.map(group, slot, id, request, completion.clone());
+                self.fake
+                    .map(group, slot, id, Some(request), completion.clone());
             }
             completion
         }
 
-        /// The capacity words of region `region`.
-        fn words(&self, region: u8) -> [u64; 3] {
-            let registers = &self.opened.registers[0];
-            let (_, first) = registers
-                .capacity
-                .iter()
-                .find(|(of, _)| *of == region)
-                .unwrap();
-            let first = *first as usize;
-            [0, 1, 2].map(|offset| self.engine.register(first + offset).load(Ordering::Acquire))
+        /// Grows `owner`'s KV context on `group` through `blocks` blocks of four positions,
+        /// answering the allocator's question the pool asks with consecutive places from
+        /// `first` on, and maps its `Place` under `slot`.
+        fn grow(
+            &mut self,
+            group: GroupId,
+            slot: u32,
+            owner: u64,
+            blocks: u32,
+            first: u64,
+        ) -> Completion {
+            let request = Request::Grow {
+                group,
+                stamp: 1,
+                items: vec![(OwnerId(owner), vec![(KV, blocks * 4)])],
+            };
+            assert!(self.submit(&request));
+            let id = self.number;
+            self.pool.turn().unwrap();
+            let read = self.read();
+            assert!(read.is_empty(), "{read:?}");
+            assert_eq!(self.questions.len(), 1, "{:?}", self.questions);
+            let Completion::Ask {
+                question, demands, ..
+            } = self.questions.remove(0)
+            else {
+                unreachable!("only questions are kept");
+            };
+            let offsets = (0..demands.len() as u64)
+                .map(|at| Some((first + at) * 64))
+                .collect();
+            assert!(self.submit(&Request::Answer {
+                question,
+                offsets,
+                moves: Vec::new(),
+            }));
+            self.pool.turn().unwrap();
+            let mut read = self.read();
+            read.retain(|(number, _)| *number == id);
+            assert_eq!(read.len(), 1, "{read:?}");
+            let (_, completion) = read.remove(0);
+            self.fake.map(
+                group,
+                slot,
+                runtime::RequestId(id),
+                Some(request),
+                completion.clone(),
+            );
+            completion
         }
 
         /// The requests the fake returned in its next message, which must be stamped requests.
@@ -680,16 +829,6 @@ mod tests {
         Request::Attach {
             owner: OwnerId(owner),
             group,
-        }
-    }
-
-    fn allocate(owner: u64, count: u32) -> Request {
-        Request::Allocate {
-            owner: OwnerId(owner),
-            class: KV,
-            at: 0,
-            count,
-            units: 0,
         }
     }
 
@@ -728,20 +867,20 @@ mod tests {
     }
 
     #[test]
-    fn a_request_is_responded_to_at_the_next_turn_and_the_words_state_the_pool() {
+    fn a_request_is_responded_to_at_the_next_turn_and_a_grow_is_placed_where_the_allocator_answers()
+    {
         let mut bench = bench(4096);
-        assert_eq!(bench.words(UNITS), [0, 0, 0], "no turn wrote them yet");
         assert_eq!(
             bench.ask(A, 0, attach(1, A)),
             Completion::Attached { slot: 1 }
         );
-        assert_eq!(bench.words(UNITS), [8, 0, 0]);
 
-        let allocated = bench.ask(A, 1, allocate(1, 2));
-        assert!(matches!(allocated, Completion::Allocated { ref runs, .. } if runs.len() == 2));
-        assert_eq!(bench.words(UNITS), [6, 0, 0]);
-        assert_eq!(bench.pool.requests().len(), 2);
-        assert_eq!(bench.pool.completions().len(), 2);
+        let placed = bench.grow(A, 1, 1, 2, 0);
+        let Completion::Place { blocks, .. } = placed else {
+            panic!("the grow responded {placed:?}");
+        };
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1].2[0].offset, 64);
         assert!(
             bench.fake.violations().is_empty(),
             "{:?}",
@@ -809,21 +948,10 @@ mod tests {
     }
 
     #[test]
-    fn capacity_words_a_case_sets_replace_the_pools_until_it_unsets_them() {
-        let mut bench = bench(4096);
-        bench.pool.set_capacity(UNITS, Some((1, 2, 3)));
-        bench.pool.turn().unwrap();
-        assert_eq!(bench.words(UNITS), [1, 2, 3]);
-        bench.pool.set_capacity(UNITS, None);
-        bench.pool.turn().unwrap();
-        assert_eq!(bench.words(UNITS), [8, 0, 0]);
-    }
-
-    #[test]
     fn a_commit_takes_effect_once_the_groups_completed_word_passes_its_stamp() {
         let mut bench = bench(4096);
         bench.ask(A, 0, attach(1, A));
-        bench.ask(A, 1, allocate(1, 1));
+        bench.grow(A, 1, 1, 1, 0);
 
         // A batch writes the block and is still on the device when the commit is stamped.
         bench.fake.hold();
@@ -840,6 +968,7 @@ mod tests {
         let stamped = bench.stamped();
         assert!(matches!(&stamped[0], Request::Commit { after, .. } if *after == vec![(A, 1)]));
         assert!(bench.submit(&stamped[0]));
+        let number = bench.number;
         bench.pool.turn().unwrap();
         assert!(bench.read().is_empty(), "the commit waits for the batch");
 
@@ -847,7 +976,7 @@ mod tests {
         bench.pool.turn().unwrap();
         let completed = bench.opened.registers[0].completed[0] as usize;
         assert_eq!(bench.engine.register(completed).load(Ordering::Acquire), 1);
-        assert_eq!(bench.read(), vec![(3, Completion::Committed)]);
+        assert_eq!(bench.read(), vec![(number, Completion::Committed)]);
         assert!(
             bench.fake.violations().is_empty(),
             "{:?}",
@@ -859,7 +988,7 @@ mod tests {
     fn an_import_runs_within_the_turn_ends_its_lend_and_a_failed_task_responds_failed() {
         let mut bench = bench(4096);
         bench.ask(A, 0, attach(1, A));
-        bench.ask(A, 1, allocate(1, 2));
+        bench.grow(A, 1, 1, 2, 0);
         let lend = Request::Lend {
             owner: OwnerId(1),
             lease: 60_000_000_000,
@@ -889,10 +1018,15 @@ mod tests {
             trace: 0,
         };
         let imported = bench.ask(B, 1, import(2));
-        let Completion::Imported { runs, .. } = imported else {
+        let Completion::Imported { pages } = imported else {
             panic!("the import responded {imported:?}");
         };
-        assert_eq!(runs.len(), 2);
+        assert_eq!(pages.len(), 2);
+        assert_eq!(
+            bench.returned,
+            vec![OwnerId(1)],
+            "the lend ends with the import, and its lender is told"
+        );
         assert!(bench.fake.entries(B).values().all(|entry| entry.writable));
         assert!(
             bench.fake.violations().is_empty(),
@@ -932,16 +1066,7 @@ mod tests {
         };
         assert!(bench.submit(&prefetch));
         bench.pool.turn().unwrap();
-        assert_eq!(
-            bench.read(),
-            vec![(
-                1,
-                Completion::Prefetched {
-                    found: 2,
-                    evicted: Vec::new()
-                }
-            )]
-        );
+        assert_eq!(bench.read(), vec![(1, Completion::Prefetched { found: 2 })]);
     }
 
     #[test]

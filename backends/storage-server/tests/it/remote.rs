@@ -46,9 +46,14 @@ fn rdma_host(fabric: bool) -> Running {
         nixl_transports: Transports::Rdma,
         ..::storage::ServerSettings::default()
     };
-    let options = storage_server::transfer::Options::of(&settings, Some(calibration(paths)));
+    let options = storage_server::transfer::Options::of(
+        &settings,
+        crate::server::NODE,
+        Some(calibration(paths)),
+    );
     let server = Running::with_children(Some(Children {
         program: helper(),
+        node: crate::server::NODE.to_owned(),
         connector: None,
         transfer: Some(options),
     }));
@@ -315,7 +320,7 @@ mod device {
         let settings = ::storage::Settings::default();
         assert_eq!(settings.server.transfer_calibration, None);
         let destination_host = Running::with_children(Some(
-            storage_server::Children::of(helper(), &settings).unwrap(),
+            storage_server::Children::of(helper(), crate::server::NODE, &settings).unwrap(),
         ));
         let [gpu] = gpus::<1>();
         let uuid = gpu.uuid().unwrap().0;
@@ -1024,9 +1029,14 @@ mod device {
         };
         let calibration = crate::transfer::calibration(paths);
         let settings = ::storage::ServerSettings::default();
-        let options = storage_server::transfer::Options::of(&settings, Some(calibration));
+        let options = storage_server::transfer::Options::of(
+            &settings,
+            crate::server::NODE,
+            Some(calibration),
+        );
         let server = crate::server::Running::with_children(Some(storage_server::Children {
             program: crate::server::helper(),
+            node: crate::server::NODE.to_owned(),
             connector: None,
             transfer: Some(options),
         }));

@@ -34,6 +34,7 @@ enum ReplyKind {
     Bool,
     Devices,
     Tables,
+    Places,
     Count,
     DeviceRooms,
     WarmRooms,
@@ -51,6 +52,7 @@ impl ReplyKind {
             DataOperation::CreateSegments { .. }
             | DataOperation::SegmentTables { .. }
             | DataOperation::Sleep => Self::Tables,
+            DataOperation::Places { .. } => Self::Places,
             DataOperation::FittingSegments { .. } | DataOperation::WarmSegments { .. } => {
                 Self::Count
             }
@@ -62,6 +64,7 @@ impl ReplyKind {
             | DataOperation::SuspendGraphs
             | DataOperation::RestoreGraphs
             | DataOperation::ReserveServing
+            | DataOperation::InstantiateGraphs
             | DataOperation::LoadModules { .. }
             | DataOperation::Reclaim => Self::Unit,
             DataOperation::AwaitModules { .. } => Self::Bool,
@@ -86,6 +89,9 @@ impl ReplyKind {
                 .map_err(decode_err),
             Self::Tables => service::msgpack::decode(bytes)
                 .map(OperatedReply::Tables)
+                .map_err(decode_err),
+            Self::Places => service::msgpack::decode(bytes)
+                .map(OperatedReply::Places)
                 .map_err(decode_err),
             Self::Count => service::msgpack::decode(bytes)
                 .map(OperatedReply::Count)
@@ -366,7 +372,7 @@ fn upstream_link(
                     completion,
                 } => (
                     Some(group),
-                    mapped(route, group, slot, &request, &completion),
+                    mapped(route, group, slot, request.as_deref(), &completion),
                 ),
                 MainProcessRequest::Stamp { group, requests } => (
                     Some(group),
@@ -467,20 +473,26 @@ fn mapped(
     route: &Route,
     group: GroupId,
     slot: u32,
-    request: &[u8],
+    request: Option<&[u8]>,
     completion: &[u8],
 ) -> Result<Submission> {
     let read = |error| Error::transport_source("reading the records of a map", error);
-    let (id, request) = Request::decode(request).map_err(read)?;
     let (responded, completion) = Completion::decode(completion).map_err(read)?;
-    if responded != id {
-        return Err(Error::transport(format!(
-            "a map carries request {} with the completion of request {}",
-            id.0, responded.0
-        )));
-    }
+    let request = match request {
+        Some(request) => {
+            let (id, request) = Request::decode(request).map_err(read)?;
+            if responded != id {
+                return Err(Error::transport(format!(
+                    "a map carries request {} with the completion of request {}",
+                    id.0, responded.0
+                )));
+            }
+            Some(request)
+        }
+        None => None,
+    };
 
-    route.map(group, slot, id, request, completion)
+    route.map(group, slot, responded, request, completion)
 }
 
 #[cfg(test)]
@@ -705,6 +717,7 @@ mod tests {
             registers: Vec::new(),
             session: 0,
             version: None,
+            transports: Vec::new(),
         };
         let created = vec![(
             "kv 0 ab".to_owned(),
@@ -743,6 +756,7 @@ mod tests {
                     quantized: false,
                     index_bytes: 0,
                 }],
+                arena: Vec::new(),
             }),
         )];
         let capacities = vec![(GROUP, capacity())];

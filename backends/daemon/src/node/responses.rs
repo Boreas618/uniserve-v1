@@ -282,15 +282,17 @@ struct FormatResult {
 
 /// Formats a response's next bytes with `op` (`EngineOp::FormatEvents` of a compute response's
 /// events, or `EngineOp::Notify` of a subscription's batch) on a serving engine and writes them
-/// to `conn_id`; `None` when no engine formats them.
+/// to `conn_id`, recording each write as a `send` of the request of trace id `trace` (none for
+/// 0); `None` when no engine formats them.
 async fn send_format(
     leader: &Arc<Leader>,
     recorder: &Recorder,
     conns: &Arc<ConnectionManager>,
     conn_id: evoserve_core::connections::ConnId,
     op: crate::engine::client::EngineOp,
+    trace: u64,
 ) -> Option<FormatResult> {
-    send_format_with(leader, recorder, conns, conn_id, op, None).await
+    send_format_with(leader, recorder, conns, conn_id, op, None, trace).await
 }
 
 /// [`send_format`], writing `body` after the formatted bytes in the same write when the
@@ -303,6 +305,7 @@ async fn send_format_with(
     conn_id: evoserve_core::connections::ConnId,
     op: crate::engine::client::EngineOp,
     body: Option<&[u8]>,
+    trace: u64,
 ) -> Option<FormatResult> {
     // Retry across transient engine deaths (such as trial rollback or standby promotion/relaunch)
     // by awaiting a live serving client via `leader.wait_client()`. The response is written under
@@ -333,6 +336,7 @@ async fn send_format_with(
                 let live = if response.is_empty() {
                     conns.is_live(conn_id)
                 } else {
+                    let _send = service::span::request(service::span::Stage::Send, trace);
                     match conns.respond(conn_id, generation, response) {
                         Ok(()) => true,
                         Err(
@@ -444,7 +448,8 @@ pub(super) async fn drive_subscription(
                 session,
                 events_json: rows,
             };
-            let Some(formatted) = send_format(&leader, &recorder, &conns, conn_id, op).await else {
+            let Some(formatted) = send_format(&leader, &recorder, &conns, conn_id, op, 0).await
+            else {
                 conns.close_connection(conn_id);
                 return;
             };
@@ -571,7 +576,7 @@ pub(super) async fn serve_job(
         return;
     }
     let body = body.as_ref().map(|media| media.bytes.bytes());
-    match send_format_with(&leader, &recorder, &conns, conn_id, op, body).await {
+    match send_format_with(&leader, &recorder, &conns, conn_id, op, body, 0).await {
         Some(formatted) => {
             if creates {
                 recorder.requests().ended(formatted.failed);
@@ -587,6 +592,36 @@ pub(super) async fn serve_job(
             }
         }
     }
+}
+
+/// Gives the media request `request` the containers of its conditions, `conditions` in
+/// condition order as the engine's handler lowered them (`ComputeTask::conditions`): each is held
+/// in a sealed memory file, which every `Submit` of the request, its first and each
+/// continuation's, carries beside its frame. A token request takes none.
+///
+/// # Errors
+///
+/// Containers that do not match the request's conditions in number, or a container the kernel
+/// cannot hold in a memory file.
+pub(crate) fn hold_conditions(
+    request: &mut proto::request::Request,
+    conditions: Vec<Vec<u8>>,
+) -> Result<(), String> {
+    if conditions.len() != request.conditions() {
+        return Err(format!(
+            "the request states {} conditions and its handler lowered {} containers",
+            request.conditions(),
+            conditions.len()
+        ));
+    }
+    if let proto::request::Request::Media(media) = request {
+        media.containers = conditions
+            .iter()
+            .map(|container| proto::MappedMedia::copy(container).map(Arc::new))
+            .collect::<std::io::Result<_>>()
+            .map_err(|error| format!("holding a condition's container: {error}"))?;
+    }
+    Ok(())
 }
 
 /// Records the job `create` states and submits its request on its route among `slot_coords`,
@@ -621,10 +656,12 @@ pub(crate) async fn create_job(
             "a job's creation states no request or no record".to_owned(),
         ));
     };
-    let request = prost::Message::decode(&task.request[..])
+    let mut request = prost::Message::decode(&task.request[..])
         .map_err(|error| error.to_string())
         .and_then(|wire| EngineRequest::from_wire(wire).map_err(|error| error.to_string()))
         .map_err(|error| refused(400, "invalid_request_error", error))?;
+    hold_conditions(&mut request, task.conditions)
+        .map_err(|error| refused(500, "server_error", error))?;
 
     let records = Arc::clone(leader.jobs());
     let (record, cancel) = records.create(record, limits, now)?;
@@ -711,8 +748,11 @@ pub(super) async fn drive_compute_request(
         streamed,
         return_logprobs,
         choices: further,
+        conditions,
         ..
     } = task;
+    // The containers of a media request's conditions, which its every submission carries.
+    let mut conditions = Some(conditions);
     // A refusal fails the response as its first choice's event: the engine formats it as the
     // request's failure.
     let refuse = |session: Vec<u8>, kind: RejectionKind, message: String| {
@@ -721,6 +761,9 @@ pub(super) async fn drive_compute_request(
     };
 
     let mut streams = Vec::with_capacity(1 + further.len());
+    // The trace id the engine's handler stamped on every choice's request: the response's, which
+    // its `send`s name.
+    let mut trace = 0;
     let requests = std::iter::once(request).chain(further.into_iter().map(|choice| choice.request));
     for (bytes, (prefill_target, decode_target)) in requests.zip(routes) {
         let wire_request: wire::Request = match prost::Message::decode(&bytes[..]) {
@@ -732,14 +775,20 @@ pub(super) async fn drive_compute_request(
                 return;
             }
         };
-        let request = match EngineRequest::from_wire(wire_request) {
+        let request = match EngineRequest::from_wire(wire_request)
+            .map_err(|error| error.to_string())
+            .and_then(|mut request| {
+                hold_conditions(&mut request, conditions.take().unwrap_or_default())
+                    .map(|()| request)
+            }) {
             Ok(request) => request,
             Err(error) => {
-                refuse(session, RejectionKind::Invalid, error.to_string()).await;
+                refuse(session, RejectionKind::Invalid, error).await;
                 return;
             }
         };
 
+        trace = request.trace();
         let submit = leader.submit_routed(request, prefill_target, decode_target);
         let submitted = match head_deadline {
             Some(deadline) => match tokio::time::timeout_at(deadline, submit).await {
@@ -754,7 +803,7 @@ pub(super) async fn drive_compute_request(
         match submitted {
             Ok((events, served)) => {
                 let replica = prefill_target.map_or(0, |(r, _)| r as usize);
-                let request = record::Request::new(recorder.clone(), served, arrived);
+                let request = record::Request::new(recorder.clone(), served, arrived, trace);
                 streams.push((Some(events), replica, Some(request)));
             }
             Err(error) => {
@@ -781,6 +830,7 @@ pub(super) async fn drive_compute_request(
         Vec::new(),
         head_deadline,
         arrived,
+        trace,
     )
     .await;
 }
@@ -808,7 +858,7 @@ pub(super) async fn refuse_compute(
             choice: 0,
         }],
     };
-    let _ = send_format(&leader, &recorder, &conns, conn_id, op).await;
+    let _ = send_format(&leader, &recorder, &conns, conn_id, op, 0).await;
     recorder.requests().ended(true);
     conns.response_ended(conn_id);
 }
@@ -848,6 +898,8 @@ pub(super) async fn resume_compute_request(
         stream.choices.clone()
     };
     let mut streams = Vec::with_capacity(handoffs.len());
+    // The trace id the response's requests carry, as their records state it.
+    let mut trace = 0;
     for handoff in handoffs {
         if handoff.ended {
             streams.push((None, handoff.replica, None));
@@ -857,6 +909,9 @@ pub(super) async fn resume_compute_request(
             let wire_req: wire::Request = prost::Message::decode(bytes).ok()?;
             EngineRequest::from_wire(wire_req).ok()
         });
+        if let Some(record) = &record {
+            trace = record.trace();
+        }
         match leader.take_over(
             handoff.replica,
             RequestId(handoff.engine_request),
@@ -866,7 +921,7 @@ pub(super) async fn resume_compute_request(
             Ok(events) => {
                 // The previous image handed the request over unrecorded; this one records it.
                 let at = (u32::try_from(handoff.replica).unwrap_or(u32::MAX), None);
-                let request = record::Request::new(recorder.clone(), at, arrived);
+                let request = record::Request::new(recorder.clone(), at, arrived, trace);
                 streams.push((Some(events), handoff.replica, Some(request)));
             }
             Err(error) => {
@@ -909,14 +964,15 @@ pub(super) async fn resume_compute_request(
         buffered,
         head_deadline,
         arrived,
+        trace,
     )
     .await;
 }
 
 /// Formats a compute response's `choices`' events onto `conn_id` until the response ends: each
 /// batch of events of one choice as it comes when the response streams, every choice's events at
-/// once otherwise; and hands the response over at an exec's pause, with `arrived`, when its
-/// request arrived.
+/// once otherwise, each write a `send` of the request of trace id `trace`; and hands the response
+/// over at an exec's pause, with `arrived`, when its request arrived.
 #[expect(
     clippy::too_many_arguments,
     reason = "drives both fresh and resumed compute event loops with exec-pause handoff support"
@@ -930,6 +986,7 @@ async fn run_compute_loop(
     mut buffered: Vec<proto::request::wire::TimedEvent>,
     head_deadline: Option<tokio::time::Instant>,
     arrived: std::time::SystemTime,
+    trace: u64,
 ) {
     use proto::request::{Event, RequestId, wire};
 
@@ -1079,7 +1136,8 @@ async fn run_compute_loop(
                 session,
                 events: wire_events,
             };
-            let Some(formatted) = send_format(&leader, &recorder, &conns, conn_id, op).await else {
+            let Some(formatted) = send_format(&leader, &recorder, &conns, conn_id, op, trace).await
+            else {
                 choices.cancel();
                 conns.close_connection(conn_id);
                 recorder.requests().ended(true);
@@ -1104,6 +1162,9 @@ async fn run_compute_loop(
     } else {
         // Every choice's events, until every choice ended or one failed.
         let mut collected = buffered;
+        // A media request's artifact, whose bytes follow the handler's response (`Output::Media`):
+        // the event the engine formats states their type and length alone.
+        let mut artifact: Option<std::sync::Arc<dyn proto::request::ArtifactMedia>> = None;
         loop {
             let (choice, ev) =
                 match next_event(&mut choices, &mut pause_rx, head_deadline, &mut spoke).await {
@@ -1136,6 +1197,9 @@ async fn run_compute_loop(
                         ..
                     }
             );
+            if let Event::Artifact(produced) = &ev {
+                artifact = Some(std::sync::Arc::clone(&produced.media));
+            }
             collected.push(timed(choice, clock::now_unix_nanos(), ev));
             if failed {
                 // The response fails with its choice: the others end with it.
@@ -1150,7 +1214,10 @@ async fn run_compute_loop(
             session,
             events: collected,
         };
-        if let Some(formatted) = send_format(&leader, &recorder, &conns, conn_id, op).await {
+        let body = artifact.as_ref().map(|media| media.bytes());
+        if let Some(formatted) =
+            send_format_with(&leader, &recorder, &conns, conn_id, op, body, trace).await
+        {
             recorder.requests().ended(formatted.failed);
             if formatted.live {
                 conns.response_ended(conn_id);

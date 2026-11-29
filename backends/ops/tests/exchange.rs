@@ -34,7 +34,7 @@ use ops::moe::exchange::{
     ExchangeArgs, HostGroup, Lifecycle, Mode, Transport, TransportShape, TransportViews,
 };
 use ops::{Context, Generation, Image, Operand};
-use platform::{DeviceAllocation, DeviceId, DevicePtr, DeviceRange, Stream};
+use platform::{DeviceAllocation, DeviceId, Stream};
 use proto::config::{CompileConfig, positive};
 use tensor::{DType, Device, Tensor};
 
@@ -195,8 +195,7 @@ fn generations((jobs, build): &(Jobs, Arc<Build>), shape: &TransportShape) -> Ve
 struct Rank {
     id: DeviceId,
     stream: Stream,
-    region: DeviceAllocation,
-    held: Vec<DeviceAllocation>,
+    region: Arc<DeviceAllocation>,
 }
 
 impl Rank {
@@ -205,56 +204,48 @@ impl Rank {
         Self {
             id,
             stream: Stream::new(id).unwrap(),
-            region: DeviceAllocation::linear(id, REGION).unwrap(),
-            held: Vec::new(),
+            region: Arc::new(DeviceAllocation::linear(id, REGION).unwrap()),
         }
     }
 
     /// `host` copied to device memory the rank keeps, as a tensor of its device.
-    fn upload(&mut self, host: &Tensor) -> Tensor {
+    fn upload(&self, host: &Tensor) -> Tensor {
         let host = host.contiguous().unwrap();
         let mut bytes = Vec::new();
         host.write_bytes(&mut bytes).unwrap();
-        let allocation = DeviceAllocation::linear(self.id, bytes.len().max(1)).unwrap();
-        self.write(allocation.address(), &bytes);
-        let tensor = ops::retained(
-            allocation.address(),
+        let allocation = Arc::new(DeviceAllocation::linear(self.id, bytes.len().max(1)).unwrap());
+        self.write(
+            &allocation.lease().slice(0, bytes.len() as u64).unwrap(),
+            &bytes,
+        );
+        // The tensor holds the allocation's lease, which keeps it for as long as the tensor.
+        ops::retained(
+            &allocation.lease(),
             host.dims(),
             host.dtype(),
             &ops::cuda(self.id.0 as usize),
         )
-        .unwrap();
-        self.held.push(allocation);
-        tensor
+        .unwrap()
     }
 
-    /// `bytes` written at the device address `address`, waited for.
-    fn write(&self, address: u64, bytes: &[u8]) {
-        // SAFETY: the destination holds `bytes.len()` bytes of this device, and the stream is
-        // waited for before the source goes.
-        unsafe {
-            platform::memcpy_async(address, bytes.as_ptr() as u64, bytes.len(), &self.stream)
-                .unwrap();
-        }
-        self.stream.synchronize().unwrap();
+    /// `bytes` written into the device memory `to` lends, waited for.
+    fn write(&self, to: &platform::Lease, bytes: &[u8]) {
+        platform::copy_from_host(to, bytes, &self.stream)
+            .unwrap()
+            .wait()
+            .unwrap();
     }
 
     /// The bytes of `operand`, once the stream has passed what wrote them.
     fn read(&self, operand: &Operand) -> Vec<u8> {
         let length = operand.byte_len().unwrap() as usize;
         let mut bytes = vec![0_u8; length];
-        // SAFETY: the source is the operand's bytes and the destination this vector, which
-        // outlives the synchronization.
-        unsafe {
-            platform::memcpy_async(
-                bytes.as_mut_ptr() as u64,
-                operand.ptr.address(),
-                length,
-                &self.stream,
-            )
+        let source = operand
+            .lease()
+            .unwrap()
+            .narrow(operand.ptr().address(), length as u64)
             .unwrap();
-        }
-        self.stream.synchronize().unwrap();
+        platform::copy_to_host(&mut bytes, &source, &self.stream).unwrap();
         bytes
     }
 
@@ -269,7 +260,7 @@ impl Rank {
             self.id.0 as usize,
             self.stream.clone(),
             Arc::clone(generation),
-            DeviceRange::new(DevicePtr::from_address(self.region.address()), REGION),
+            self.region.lease(),
         );
         context.set_exchange(Some(transport), None);
         let _guard = context.enter();
@@ -366,7 +357,7 @@ fn lifecycle(transport: &Transport, shape: &TransportShape, group: *const HostGr
 
 /// One rank's alltoall lifecycle: create, the trials, suspend, restore, release.
 fn alltoall_rank(rank: u32, generation: Arc<Generation>, channel: Arc<Channel>) {
-    let mut device = Rank::new(rank);
+    let device = Rank::new(rank);
     let shape = shape(rank, 0);
     let module = Transport::module(&generation, &shape).unwrap();
     let mut member = Box::new(Member {
@@ -479,7 +470,14 @@ fn alltoall_rank(rank: u32, generation: Arc<Generation>, channel: Arc<Channel>) 
             }
         }
         if received > 0 {
-            device.write(views.combined.ptr.address(), &bf16_bytes(&combined));
+            let bytes = bf16_bytes(&combined);
+            let to = views
+                .combined
+                .lease()
+                .unwrap()
+                .narrow(views.combined.ptr().address(), bytes.len() as u64)
+                .unwrap();
+            device.write(&to, &bytes);
         }
         let combine = ExchangeArgs {
             state: Operand::unread(),
@@ -527,7 +525,7 @@ fn alltoall_rank(rank: u32, generation: Arc<Generation>, channel: Arc<Channel>) 
 
     // A transport that cannot suspend refuses the call and keeps its storage; one that suspends
     // keeps the views' addresses through the restore, since a captured graph holds them.
-    let before = (views.states.ptr.address(), views.combined.ptr.address());
+    let before = (views.states.ptr().address(), views.combined.ptr().address());
     let mut call = lifecycle(&transport, &shape, &*group);
     type Entry = unsafe extern "C" fn(*mut Lifecycle, *mut c_void) -> i32;
     // SAFETY: the symbols are the module's lifecycle entries, of the signature the header states.
@@ -560,11 +558,13 @@ fn alltoall_rank(rank: u32, generation: Arc<Generation>, channel: Arc<Channel>) 
         );
         let after = transport.views().unwrap();
         assert_eq!(
-            (after.states.ptr.address(), after.combined.ptr.address()),
+            (after.states.ptr().address(), after.combined.ptr().address()),
             before,
             "rank {rank}: restore moved the views, which a captured graph addresses"
         );
     }
+    // The views lease the transport's memory: they go before its release, as a graph's leases do.
+    drop(views);
     transport.release().unwrap();
     drop(group);
     drop(member);
@@ -631,10 +631,12 @@ fn created_and_released(attention: u32) {
         let transport = Transport::create(module, &*group, shape, &device.stream).unwrap();
         let views = transport.views().unwrap();
         assert_ne!(
-            views.states.ptr.address(),
+            views.states.ptr().address(),
             0,
             "rank {rank}: the transport laid out no rows"
         );
+        // The views lease the transport's memory: they go before its release.
+        drop(views);
         transport.release().unwrap();
         drop(group);
         drop(member);

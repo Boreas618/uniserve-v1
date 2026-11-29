@@ -6,6 +6,12 @@
 // `[rows, shard_stride]` logit shard in BF16/FP16/FP32 and writes `[rows, 2]` I32
 // (8 bytes/row). Gathering only 8 bytes/row across TP ranks replaces full-vocabulary
 // AllGather + VocabUnpad + FP32 Sample (100% bit-exact with full-vocab argmax).
+//
+// Every kernel reads the step's logits or candidates only after `griddepcontrol.wait`, with
+// ordinary coherent loads, so neither input is `__restrict__`: a read-only-path (`__ldg` /
+// `ld.global.nc`) load, which the compiler would otherwise emit for it, may be served from a
+// non-coherent line fetched before the predecessor's writes, and `ptxas` may move it above the
+// wait.
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -70,15 +76,17 @@ __device__ __forceinline__ void warp_and_block_reduce(
 }  // namespace
 
 extern "C" __global__ void evoserve_local_argmax_bf16(
-    const __nv_bfloat16* __restrict__ local_logits,
+    const __nv_bfloat16* local_logits,
     int32_t* __restrict__ out_best,
     int64_t shard_stride,
     int64_t valid_cols,
     int64_t rank_base) {
   const int64_t row = blockIdx.x;
   const int tid = threadIdx.x;
-  const __nv_bfloat16* __restrict__ row_ptr = local_logits + row * shard_stride;
+  const __nv_bfloat16* row_ptr = local_logits + row * shard_stride;
 
+  // Before `griddepcontrol.wait` this grid touches no memory: the logits are produced within the
+  // step, and `out_best` may still be in use by a predecessor until the wait returns.
 #if __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
@@ -90,9 +98,9 @@ extern "C" __global__ void evoserve_local_argmax_bf16(
   int64_t c_start = 0;
   if (aligned16) {
     const int64_t vec_cols = valid_cols >> 3;
-    const uint4* __restrict__ r8 = reinterpret_cast<const uint4*>(row_ptr);
+    const uint4* r8 = reinterpret_cast<const uint4*>(row_ptr);
     for (int64_t vi = tid; vi < vec_cols; vi += kThreads) {
-      uint4 raw = __ldg(r8 + vi);
+      uint4 raw = r8[vi];
       const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&raw);
       uint32_t c0 = static_cast<uint32_t>(rank_base + (vi << 3));
 #pragma unroll
@@ -112,7 +120,7 @@ extern "C" __global__ void evoserve_local_argmax_bf16(
     c_start = vec_cols << 3;
   }
   for (int64_t c = c_start + tid; c < valid_cols; c += kThreads) {
-    float v = __bfloat162float(__ldg(row_ptr + c));
+    float v = __bfloat162float(row_ptr[c]);
     uint32_t gi = static_cast<uint32_t>(rank_base + c);
     if (better_pair(v, gi, best_v, best_i)) {
       best_v = v;
@@ -124,15 +132,17 @@ extern "C" __global__ void evoserve_local_argmax_bf16(
 }
 
 extern "C" __global__ void evoserve_local_argmax_fp16(
-    const __half* __restrict__ local_logits,
+    const __half* local_logits,
     int32_t* __restrict__ out_best,
     int64_t shard_stride,
     int64_t valid_cols,
     int64_t rank_base) {
   const int64_t row = blockIdx.x;
   const int tid = threadIdx.x;
-  const __half* __restrict__ row_ptr = local_logits + row * shard_stride;
+  const __half* row_ptr = local_logits + row * shard_stride;
 
+  // Before `griddepcontrol.wait` this grid touches no memory: the logits are produced within the
+  // step, and `out_best` may still be in use by a predecessor until the wait returns.
 #if __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
@@ -144,9 +154,9 @@ extern "C" __global__ void evoserve_local_argmax_fp16(
   int64_t c_start = 0;
   if (aligned16) {
     const int64_t vec_cols = valid_cols >> 3;
-    const uint4* __restrict__ r8 = reinterpret_cast<const uint4*>(row_ptr);
+    const uint4* r8 = reinterpret_cast<const uint4*>(row_ptr);
     for (int64_t vi = tid; vi < vec_cols; vi += kThreads) {
-      uint4 raw = __ldg(r8 + vi);
+      uint4 raw = r8[vi];
       const __half2* pairs = reinterpret_cast<const __half2*>(&raw);
       uint32_t c0 = static_cast<uint32_t>(rank_base + (vi << 3));
 #pragma unroll
@@ -166,7 +176,7 @@ extern "C" __global__ void evoserve_local_argmax_fp16(
     c_start = vec_cols << 3;
   }
   for (int64_t c = c_start + tid; c < valid_cols; c += kThreads) {
-    float v = __half2float(__ldg(row_ptr + c));
+    float v = __half2float(row_ptr[c]);
     uint32_t gi = static_cast<uint32_t>(rank_base + c);
     if (better_pair(v, gi, best_v, best_i)) {
       best_v = v;
@@ -178,15 +188,17 @@ extern "C" __global__ void evoserve_local_argmax_fp16(
 }
 
 extern "C" __global__ void evoserve_local_argmax_fp32(
-    const float* __restrict__ local_logits,
+    const float* local_logits,
     int32_t* __restrict__ out_best,
     int64_t shard_stride,
     int64_t valid_cols,
     int64_t rank_base) {
   const int64_t row = blockIdx.x;
   const int tid = threadIdx.x;
-  const float* __restrict__ row_ptr = local_logits + row * shard_stride;
+  const float* row_ptr = local_logits + row * shard_stride;
 
+  // Before `griddepcontrol.wait` this grid touches no memory: the logits are produced within the
+  // step, and `out_best` may still be in use by a predecessor until the wait returns.
 #if __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
@@ -198,9 +210,9 @@ extern "C" __global__ void evoserve_local_argmax_fp32(
   int64_t c_start = 0;
   if (aligned16) {
     const int64_t vec_cols = valid_cols >> 2;
-    const float4* __restrict__ r4 = reinterpret_cast<const float4*>(row_ptr);
+    const float4* r4 = reinterpret_cast<const float4*>(row_ptr);
     for (int64_t vi = tid; vi < vec_cols; vi += kThreads) {
-      float4 v = __ldg(r4 + vi);
+      float4 v = r4[vi];
       uint32_t c0 = static_cast<uint32_t>(rank_base + (vi << 2));
       if (better_pair(v.x, c0 + 0u, best_v, best_i)) { best_v = v.x; best_i = c0 + 0u; }
       if (better_pair(v.y, c0 + 1u, best_v, best_i)) { best_v = v.y; best_i = c0 + 1u; }
@@ -210,7 +222,7 @@ extern "C" __global__ void evoserve_local_argmax_fp32(
     c_start = vec_cols << 2;
   }
   for (int64_t c = c_start + tid; c < valid_cols; c += kThreads) {
-    float v = __ldg(row_ptr + c);
+    float v = row_ptr[c];
     uint32_t gi = static_cast<uint32_t>(rank_base + c);
     if (better_pair(v, gi, best_v, best_i)) {
       best_v = v;
@@ -224,7 +236,7 @@ extern "C" __global__ void evoserve_local_argmax_fp32(
 // Grid: (ceil(rows / 32), 1, 1), Block: (32, 1, 1).
 // Reduces rank-major `all_best` `[ranks, rows, 2]` I32 -> `out_tok` `[rows]` U32.
 extern "C" __global__ void evoserve_reduce_argmax(
-    const int32_t* __restrict__ all_best,
+    const int32_t* all_best,
     uint32_t* __restrict__ out_tok,
     int64_t rows,
     int64_t ranks,
@@ -232,6 +244,8 @@ extern "C" __global__ void evoserve_reduce_argmax(
   const int64_t row = static_cast<int64_t>(blockIdx.x) * 32 + threadIdx.x;
   if (row >= rows) return;
 
+  // Before `griddepcontrol.wait` this grid touches no memory: the per-rank candidates are produced
+  // within the step, and `out_tok` may still be in use by a predecessor until the wait returns.
 #if __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif

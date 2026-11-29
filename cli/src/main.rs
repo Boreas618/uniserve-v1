@@ -42,6 +42,12 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 pub(crate) fn shutdown_signal() -> CancellationToken {
     let token = CancellationToken::new();
     let shutdown = token.clone();
+    #[expect(
+        deprecated,
+        reason = "`AsyncFd::new` is deprecated for descriptors it does not own; `wake` is an \
+                  `OwnedFd` the `AsyncFd` owns until it drops it, and its replacement \
+                  `AsyncFd::register` is unsafe, which this crate forbids"
+    )]
     let stopped = service::stop_signals().and_then(|(wake, _)| tokio::io::unix::AsyncFd::new(wake));
     match stopped {
         Ok(wake) => {

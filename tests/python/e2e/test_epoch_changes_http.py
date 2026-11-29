@@ -97,11 +97,12 @@ COUNT = chat.body(
 # A prompt of several blocks, whose blocks the serving epoch commits.
 CACHED_PROMPT = "Describe the sea in one sentence. " * 40
 # Options every deployment of the tests serves with: few captured graphs,
-# so that epochs start while the count streams, and a small KV cache.
+# so that epochs start while the count streams, and a small KV cache: 3 GiB
+# hold 32768 tokens of Qwen3-30B-A3B at 96 KiB each.
 OPTIONS: Config = {
     "model": CHECKPOINTS["qwen3"].model,
     "served_model_name": NAME,
-    "kv_cache_config": {"max_tokens": 32768},
+    "kv_cache_config": {"arena_bytes": 3 << 30},
     "chat_config": {"reasoning_parser": "none"},
     "cuda_graph_config": {
         "prefill_token_sizes": [512],
@@ -215,9 +216,59 @@ def _chat(server: Server, prompt: str, tokens: int = 32) -> str:
     return chat.content(chat.complete(server.base_url, request))
 
 
+#: A greedy response's numerics: each token with its logprob and the
+#: logprobs of the five likeliest tokens in its place.
+Numerics = list[tuple[str, float, list[tuple[str, float]]]]
+
+
+def _numerics(server: Server) -> Numerics:
+    """The numerics of the greedy response to :data:`CACHED_PROMPT`, asked
+    alone (:data:`Numerics`).
+
+    They tell the case's two checkpoints apart where their text does not:
+    both answer the prompt with the same tokens, their weights differing by
+    about 1e-3 of a tensor's norm or less, but the logprobs of those tokens
+    differ by tenths. One checkpoint's are the same to the bit for a request
+    computed or found cached, and in another deployment of it, so two
+    responses of one checkpoint compare equal.
+    """  # noqa: D205
+    request = chat.body(
+        NAME,
+        CACHED_PROMPT,
+        32,
+        temperature=0,
+        logprobs=True,
+        top_logprobs=5,
+        **chat.NO_THINKING,
+    )
+    response = chat.complete(server.base_url, request)
+    return [
+        (
+            entry["token"],
+            entry["logprob"],
+            [(top["token"], top["logprob"]) for top in entry["top_logprobs"]],
+        )
+        for entry in response["choices"][0]["logprobs"]["content"]
+    ]
+
+
+def _numerics_alone(deployments: Deployments, *configs: Config) -> Numerics:
+    """The numerics (:func:`_numerics`) of a deployment of `configs` over
+    :data:`OPTIONS` started for them alone: what a target of the same
+    options responds with once it serves.
+    """  # noqa: D205
+    with _serve(deployments, *configs) as server:
+        return _numerics(server)
+
+
 class Streaming:
     """The count streaming on a thread of its own: the tokens it read, its
     usage, and how many tokens it had read when `mark` was called.
+
+    ``started`` and ``read_at`` (one entry per token) are the host's clock in
+    nanoseconds since the Unix epoch: the clock the case's daemon stamps its
+    events with (:func:`admin.now`), since a case's server runs on the case's
+    host.
 
     ``done`` is the stream's future, which ends with the stream and raises
     what the stream raised.
@@ -226,12 +277,15 @@ class Streaming:
     def __init__(self, server: Server) -> None:
         """Start streaming the count from `server`."""
         self.tokens: list[str] = []
+        self.read_at: list[int] = []
         self.usage: dict[str, Any] | None = None
         self.marked: int | None = None
         self._ended = False
         # Notified with each line the stream reads and when it ends.
         self._changed = threading.Condition()
         executor = ThreadPoolExecutor(max_workers=1)
+        # Read before the request is sent, so the server receives it after.
+        self.started = time.time_ns()
         self.done: Future[None] = executor.submit(self._read, server)
         executor.shutdown(wait=False)
 
@@ -248,8 +302,10 @@ class Streaming:
                     tokens, usage, done = chat.stream_tokens(line)
                     if done:
                         break
+                    read = time.time_ns()
                     with self._changed:
                         self.tokens.extend(tokens)
+                        self.read_at.extend(read for _ in tokens)
                         self.usage = usage or self.usage
                         self._changed.notify_all()
         finally:
@@ -371,6 +427,36 @@ def _on_trial(
         executing = _executing(server, entered.time)
         assert executing == update["epoch"], (executing, update)
         yield Trial(update, executing, response, after, began=entered.time)
+
+
+def _crossing(
+    server: Server, streams: list[Streaming], promoted: int
+) -> tuple[Streaming, admin.Event]:
+    """The count of `streams` in flight when the target was promoted at the
+    moment `promoted` (the update's ``switching`` event), once it ended, and
+    the server's record of it (its ``request`` event).
+
+    `streams` start one after another, so the crossing one is the last that
+    started before the promotion; the server received it after it started
+    and before the promotion (its ``arrival``), so the previous epoch
+    admitted it.
+    """  # noqa: D205
+    crossing = max(
+        (stream for stream in streams if stream.started < promoted),
+        key=lambda stream: stream.started,
+    )
+    crossing.join()
+    served = admin.wait_for(
+        server,
+        "request",
+        lambda event: (
+            crossing.started <= event.fields["arrival"] * 1e9 < promoted
+        ),
+        after=crossing.started,
+        timeout_s=60,
+        what="the crossing count's request event",
+    )
+    return crossing, served
 
 
 def _committed(trial: Trial) -> dict[str, Any]:
@@ -737,13 +823,13 @@ def test_a_resource_change_continues_requests_with_a_smaller_cache(
     changes = {
         "mem_fraction_static": 0.8,
         "device_config": {"queue_depth": 3},
-        "kv_cache_config": {"max_tokens": 32768, "host_gib": 8},
+        "kv_cache_config": {"arena_bytes": 3 << 30, "host_gib": 8},
     }
     # The cache also holds the executor's scratch units. Both capacities must
     # fit the full count beside those units throughout the target's
     # preparation.
     with _serve(
-        deployments, {"kv_cache_config": {"max_tokens": 65536}}, SHORT_TRIAL
+        deployments, {"kv_cache_config": {"arena_bytes": 6 << 30}}, SHORT_TRIAL
     ) as server:
         before = _executing(server)
         streaming = Streaming(server)
@@ -753,7 +839,7 @@ def test_a_resource_change_continues_requests_with_a_smaller_cache(
         configured = admin.current(server).config
         assert configured["mem_fraction_static"] == 0.8
         assert configured["device_config"]["queue_depth"] == 3
-        assert configured["kv_cache_config"]["max_tokens"] == 32768
+        assert configured["kv_cache_config"]["arena_bytes"] == 3 << 30
         assert configured["kv_cache_config"]["host_gib"] == 8
         for stream in streams:
             stream.join()
@@ -922,16 +1008,21 @@ def test_a_change_of_model_files_loads_the_targets_weights(
 ):
     """An epoch change to other model files of the same model loads the
     target's changed weights from them beside the serving epoch's and maps
-    the tensors both checkpoints hold alike; the count streaming meanwhile
-    migrates at the drain's deadline and computes its state again on the
-    target, whose keys reach none of the serving epoch's blocks. The target
-    responds with its weights. The commit leaves its weights alone on the
-    GPU; a rollback, which the loss of the target's main process causes,
-    responds as before on the previous epoch: parked, started again on the
-    weights it kept on the GPU, or on the weights it kept in host storage,
-    which return to the GPU first.
+    the tensors both checkpoints hold alike. A switch to other model files
+    migrates no request: the draining side runs every request it holds to
+    its end (``update_config.drain_s`` reads none of it), so the count the
+    previous epoch admitted before the promotion streams on there past the
+    promotion, uninterrupted, to its own length with its full usage, and the
+    trial begins once it ended; a count started after the promotion streams
+    on the target. The target responds with its weights, as its
+    checkpoint served alone responds (:func:`_numerics`). The commit leaves
+    its weights alone on the GPU; a rollback, which the loss of the target's
+    main process causes, responds as before on the previous epoch: parked,
+    started again on the weights it kept on the GPU, or on the weights it
+    kept in host storage, which return to the GPU first.
     """  # noqa: D205
     change = _model_change()
+    target = _numerics_alone(deployments, WEIGHTS_SHARE, change)
     trial_length = READ_TRIAL if end == "commit" else FAULT_TRIAL
     # A previous epoch kept in host storage moves its weights there and back
     # as Transfer Server copies, which copy by the calibration of the case's
@@ -946,7 +1037,8 @@ def test_a_change_of_model_files_loads_the_targets_weights(
         _kept(previous_epoch),
         calibration=calibration,
     ) as server:
-        original = _chat(server, CACHED_PROMPT)
+        serving = _numerics(server)
+        assert serving != target, "the checkpoints respond alike"
         previous = _executing(server)
         assert _weights_of(server) == {(previous,)}
         streams = [Streaming(server)]
@@ -955,13 +1047,32 @@ def test_a_change_of_model_files_loads_the_targets_weights(
         rolled: dict[str, Any] | None = None
         # The target loads every changed weight before its switch, longer
         # than one count streams: the count starts again whenever it ends, so
-        # the last one is in flight across the switch.
+        # a count is in flight when the target is promoted.
         with _on_trial(server, change, streams) as trial:
-            streaming = streams[-1]
-            streaming.mark()
             epoch = trial.epoch
             update = trial.update
             assert update["shrink"] is False, update
+
+            # The count the previous epoch admitted before the promotion is
+            # judged by events alone, whenever the target loads: its
+            # admission before the promotion, and its tokens after it.
+            promoted = admin.wait_for_log(
+                server, "update", after=trial.after, phase="switching"
+            ).time
+            crossing, served = _crossing(server, streams, promoted)
+            assert any(read > promoted for read in crossing.read_at), (
+                "the crossing count read no token past the promotion"
+            )
+            count = COUNT["max_completion_tokens"]
+            assert served.fields["finish_reason"] == "length", served
+            assert served.fields["output_tokens"] == count, served
+            assert crossing.usage is not None, "the count reported no usage"
+            assert crossing.usage["completion_tokens"] == count, crossing.usage
+
+            # A count started on trial streams on the target.
+            streaming = Streaming(server)
+            streaming.wait_for(EARLY_TOKENS)
+
             if previous_epoch == "host":
                 # The previous epoch's weights the target does not map leave
                 # its GPU for host storage while the target serves, which no
@@ -974,22 +1085,25 @@ def test_a_change_of_model_files_loads_the_targets_weights(
                     "the previous epoch's weights did not move",
                 )
 
-            # The target responds with its own weights. Both epochs hold the
-            # tensors the checkpoints share; the previous epoch keeps its
-            # other weights on the GPU, or in host storage, which leaves no
-            # weights of the previous epoch alone in the GPU's quota.
-            changed = _chat(server, CACHED_PROMPT)
-            assert changed != original, "the checkpoints response alike"
+            # Both epochs hold the tensors the checkpoints share; the
+            # previous epoch keeps its other weights on the GPU, or in host
+            # storage, which leaves no weights of the previous epoch alone in
+            # the GPU's quota.
             shared = {(previous, epoch)}
             if previous_epoch == "host":
                 assert _weights_of(server) - shared == {(epoch,)}
             else:
                 assert _weights_of(server) - shared == {(previous,), (epoch,)}
-            streaming.wait_for(streaming.marked + 32)
 
             if end == "commit":
                 _committed(trial)
             else:
+                # The target responds with its own weights, asked alone once
+                # every count ended: a response sharing its batch may part
+                # from one computed alone.
+                for stream in [*streams, streaming]:
+                    stream.join()
+                assert _numerics(server) == target
                 rolled = _fault(server, trial)
                 print(f"rolled back: {json.dumps(rolled)}")
 
@@ -1009,17 +1123,17 @@ def test_a_change_of_model_files_loads_the_targets_weights(
                 RELEASE_S,
                 "the previous epoch's weights outlived the commit",
             )
-            streaming.join()
-            # The committed epoch responds with the target's weights. Its
-            # response during the trial shared its batch with the count, whose
-            # greedy decoding may part from a response computed alone.
-            assert _chat(server, CACHED_PROMPT) != original
+            for stream in [*streams, streaming]:
+                stream.join()
+            # The committed epoch responds with the target's weights, asked
+            # alone once every count ended.
+            assert _numerics(server) == target
             return
         # The leader's last sample may be the failed target's, taken before
         # the rollback promoted the previous epoch: read one taken after it.
         assert _executing(server, after=admin.now(server)) == previous
         streaming.join()
-        assert _chat(server, CACHED_PROMPT) == original
+        assert _numerics(server) == serving
         server.wait_until(
             lambda: _weights_of(server) == {(previous,)},
             RELEASE_S,
@@ -1052,27 +1166,27 @@ RECOMPUTED: Config = merged(
 )
 
 
-def _rollback_reads_back_evicted_blocks(server: Server, prompt: str) -> None:
+def _rollback_reads_back_evicted_blocks(
+    server: Server, prompt: str, target: Numerics
+) -> None:
     """A change to other model files keeps the layout, so the target shares
     the serving epoch's regions, and changes every key, so it reads none of
-    their blocks. Filling the regions with its own blocks, the target evicts
-    the previous epoch's unpinned blocks, which it learns of from the buffer
-    pool's listing. A rollback, which the loss of the target's main process
-    on trial causes, promotes the previous epoch again, which finds its
-    prompt's blocks in the lower tiers, where its write policy stored them,
-    and responds as before.
+    their blocks. The target responds with its own weights: with `target`,
+    the numerics of its checkpoint served alone. Filling the regions with
+    its own blocks, the target evicts the previous epoch's unpinned blocks,
+    which it learns of from the buffer pool's listing. A rollback, which
+    the loss of the target's main process on trial causes, promotes the
+    previous epoch again, which finds its prompt's blocks in the lower
+    tiers, where its write policy stored them, and responds as before.
     """  # noqa: D205
     original = _chat(server, prompt)
-    # The target serves with its own weights. The two checkpoints, each served
-    # alone, answer LONG_CACHED_PROMPT alike, so the response that tells them
-    # apart is CACHED_PROMPT's, a prefix of either prompt whose blocks the
-    # serving epoch has already stored.
-    told = _chat(server, CACHED_PROMPT)
+    serving = _numerics(server)
+    assert serving != target, "the checkpoints respond alike"
     previous = _executing(server)
 
     with _on_trial(server, _model_change()) as trial:
         assert trial.update["shrink"] is False, trial.update
-        assert _chat(server, CACHED_PROMPT) != told
+        assert _numerics(server) == target
         _fill(server, 0)
         _fault(server, trial)
 
@@ -1089,9 +1203,9 @@ def _rollback_reads_back_evicted_blocks(server: Server, prompt: str) -> None:
 def test_a_rollback_finds_the_blocks_its_target_evicted_in_the_host_tier(
     deployments: Deployments,
 ):
-    _model_change()
+    target = _numerics_alone(deployments, WEIGHTS_SHARE, _model_change())
     with _serve(deployments, WEIGHTS_SHARE, RECOMPUTED) as server:
-        _rollback_reads_back_evicted_blocks(server, CACHED_PROMPT)
+        _rollback_reads_back_evicted_blocks(server, CACHED_PROMPT, target)
 
 
 def test_a_rollback_finds_the_blocks_its_target_evicted_in_the_remote_store(
@@ -1102,7 +1216,7 @@ def test_a_rollback_finds_the_blocks_its_target_evicted_in_the_remote_store(
     admission prefetches what the host tier no longer holds from the remote
     store, and loads it from the host.
     """  # noqa: D205
-    _model_change()
+    target = _numerics_alone(deployments, WEIGHTS_SHARE, _model_change())
     remote = {
         "kv_cache_config": {
             "mooncake": {
@@ -1118,4 +1232,4 @@ def test_a_rollback_finds_the_blocks_its_target_evicted_in_the_remote_store(
         remote,
         host_gib=SMALL_HOST_GIB,
     ) as server:
-        _rollback_reads_back_evicted_blocks(server, LONG_CACHED_PROMPT)
+        _rollback_reads_back_evicted_blocks(server, LONG_CACHED_PROMPT, target)

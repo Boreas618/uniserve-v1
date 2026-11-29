@@ -1,0 +1,97 @@
+# The device interface model
+
+The formal model of the interface between EvoServe's verified core and its backends around device work: what a backend may report to the core about the device, and when an owner may release, unmap or give out again memory the device can still address. Every device operation is a *use* of one named range on one stream, with its access (read or write). A stream runs its items in the order they were issued: uses, *points* (a single record of a fresh event) and waits on another stream's point. The device passes a stream's items one by one and never passes a wait whose point it has not passed; a stream whose device met a sticky error passes nothing more. The host knows that a use ended only by *observing* a point that covers it. Index-addressed ranges (KV and state pages, reached through device tables) are protected by the buffer pool's stamps; directly addressed ranges (runner regions, weights, segments, workspaces) by leases.
+
+The interface's rules are the preconditions of its actions:
+
+| Rule | Action it guards | Statement |
+| --- | --- | --- |
+| completion | `Report(r, n)` | a rank reports batches ended only when every use of them on that rank was observed |
+| order | `Issue(s, ...)` | a use of a range that a use on another stream touches, one of the two writing, is issued only once that use ended, is covered by a wait of the issuing stream, or belongs to a batch its rank reported ended |
+| lease | `Issue`, `Return(l)`, `Unmap(x)` | a use of a direct range holds a live lease of the range's mapping; a lease returns only once every use that held it ended; an owner unmaps a range only while no lease of it is live |
+| address | `Map(x)` | a range is mapped again only once it was unmapped |
+| truth | `Observe(p)` | nothing but an observed point makes a use ended; a point is observed only once the device passed it |
+| tables | `SetEntry`, `GiveBack`, `Grow`, `Pass` | a device-table entry names only a held arena unit; a step reads the entries written on its stream when it runs; a unit is given back only once no entry names it and every step issued while one did ended (the pool's stamps); a unit is mapped again only while no entry names it |
+| contents | `Issue` | a use reads a range only once a write that fills it (every byte; a partial write fills nothing) was issued since the range was mapped (`Map`) or placed for a new holder (`Place`); the read names that write as its source |
+
+## Layout
+
+| Folder | What it holds |
+| --- | --- |
+| `model/` | `DeviceTrace.tla`: a run of the Rust machine as one behaviour of `Device.tla` (each taken input the model's action, each refused input one the model cannot take). `Device.tla`: per stream its items and how many the device passed, the lost streams, every use, point and lease, what each stream waited for (`horizon`), what the host observed (`observed`), the batches each rank reported, and each range's mapping and its number (`epoch`). Actions `Issue`, `Record`, `Wait`, `Pass`, `Lose`, `Observe`, `Report`, `Grant`, `Return`, `Map`, `Release`, `Unmap`, `Place`. Ten hazards switched on by name in `Hazards`, one per known defect class (below) |
+| `properties/` | `DeviceSafety.tla`: what the device does (`NoUnmappedUse`, `ReportCovers`, `NoRace`, `NoUninitRead`) and the rules as state properties (`Truth`, `CompletionRule`, `LeaseRule`); `DeviceWitness.tla`: seven reachability witnesses; `properties.toml` |
+| `configs/` | `MC_Order` (two streams of one rank and one page: completion, order, waits, moves, sticky loss), `MC_Contents` (two streams and one page placed up to twice: reads after writes, stale bytes) and `MC_Lease` (two streams of one rank and one direct range: leases, unmaps and remapping with work in flight), with symmetry over the streams |
+| `scripts/` | `tlc.sh`, `verus.sh` (verifies `core/src/device.rs` in place), `suite.sh` (`design`, `hazards`, `witnesses`, `verus`), `trace.py` (checks the inputs `device-verify` gave the Rust machine as behaviours of `Device.tla`) |
+| `log.md` | Every run with its prediction written beforehand and its recorded outcome |
+
+| Property | States |
+| --- | --- |
+| `NoUnmappedUse` | a use the device has not passed names a range that is mapped, by the mapping it was issued under: no unmapped or reissued address under work in flight |
+| `ReportCovers` | every use of a batch a rank reported ended was passed by the device: a reported end is a device end |
+| `NoRace` | of two uses on two streams that touch one range, one writing, the later passes only after the earlier |
+| `NoStaleEntry` | the device never passed a step over a table entry naming a unit given back, or mapped again since the entry was written |
+| `NoUninitRead` | a read the device passed has as its source a write of the same range under the same mapping or placement, which the device passed before it |
+| `Truth`, `CompletionRule`, `LeaseRule` | the rules as properties of the state: what the host knows ended was passed; every use of a reported batch was observed; a use of a direct range that has not ended holds a live lease of its mapping, and a live lease's range is mapped by it |
+
+| Hazard | Defect class | What the backend does | Violates |
+| --- | --- | --- | --- |
+| `UnawaitedMove` | a host event taken for a device end | reports a batch while its page move's copy is not observed (the page move of a batch with no rows or a failed batch) | `ReportCovers` |
+| `UnawaitedWork` | a host event taken for a device end | reports a batch when the host function returned | `ReportCovers` |
+| `FailedNotLost` | a host event taken for a device end | reports the work of a stream whose device met a sticky error as ended | `ReportCovers` |
+| `EarlyReturn` | a release without the completions of every use | returns a lease before its holder's uses ended (a drop or a retire taken for an end) | `NoUnmappedUse` |
+| `ReleaseOnMessage` | a release without the completions of every use | unmaps a range whose leases are live (a region released on a peer's commit or after a failed rollback) | `NoUnmappedUse` |
+| `ReissueLive` | an address reissued while an old lease lives | maps a retiring range's address again for a new holder | `NoUnmappedUse` |
+| `ReadUnwritten` | the contents rule left out | reads a range no write was issued for since it was mapped or placed | `NoUninitRead` |
+| `PartialFill` | the contents rule left out | takes a partial write (a token's slots of a page) for one that fills the page, so a whole-page read after it is taken | `NoUninitRead` |
+| `StaleContents` | the contents rule left out | takes the previous holder's write of a page as initialising it for the new one (a KV page placed over a freed FP32 state page, read as BF16 through masked attention) | `NoUninitRead` |
+| `GiveBackUncleared` | the tables rule left out | gives a unit back while an entry still names it | `NoStaleEntry` |
+| `UnmapEarly` | the tables rule left out | gives a unit back before the steps issued while an entry named it passed (the arena fault family: a give-back, then a step issued against the larger extent) | `NoStaleEntry` |
+| `GrowReissue` | the tables rule left out | maps a unit again while an entry names it; alone it is no violation (the give-back rule already clears the entries), with `GiveBackUncleared` it violates | `NoStaleEntry` |
+| `UnorderedReuse` | the order rule left out | issues a use on one stream unordered against a conflicting use on another (a host-tier load into a page a move still reads) | `NoRace` |
+
+The page-move defect is also modelled at the buffer pool's level, where a move's source returns under the carrying batch's stamp (`tools/verification/buffer-pool`, hazard `UnawaitedCopy` of `Arena.tla`, property `ReturnedAfterCopy`).
+
+## Running the checks
+
+```bash
+tools/verification/device/scripts/suite.sh                          # design, hazards, witnesses, verus
+tools/verification/device/scripts/verus.sh                          # in-place Verus proof of core/src/device.rs
+tools/verification/device/scripts/tlc.sh MC_Order                   # one configuration
+HAZARDS=UnawaitedMove ONLY="NoUnmappedUse ReportCovers NoRace" tools/verification/device/scripts/tlc.sh MC_Order
+```
+
+The tools and the options of `tlc.sh` and `verus.sh` are those of [Running the checks](../README.md#running-the-checks); TLC's output and Verus's log go to `artifacts/verification/device/`.
+
+## The memory trace and its check
+
+A process that starts with `EVOSERVE_MEMORY_TRACE` naming a directory writes its device operations there, one line each (`memory-<pid>-<start>.trace`, `platform::trace`): the uses each batch of each rank issues (forwards over a runner's region, holding the lease its graphs took of it; page moves, state restores and host-tier copies over pages), every point recorded on a stream and every observation of one (an event's record, synchronize and query, a stream's synchronize), waits of a stream on another's point, each rank's reports (`Sequences::ended`), leases granted and returned (a runner's graphs over their region), and maps, releases and unmaps (the graph pool's allocator and the VMM segments). An untraced process pays one load of a cached flag per hooked operation. Traced runs are GPU suites, end-to-end and live-matrix runs; serving does not trace.
+
+```bash
+cargo build --release -p storage-server --features verification --bin device-verify
+target/release/device-verify check TRACES --steps STEPS [--pool BUFFER_POOL_TRACES]
+tools/verification/device/scripts/trace.py STEPS/*.steps
+```
+
+`device-verify check` replays every trace of a directory on a new `DeviceModel`, record by record, and prints `ok` or `FAIL` with the refusals by rule and the first records refused. The device's progress is not in a trace: before each observation the check passes the observed point's stream up to it (and a waited stream up to its waited point), as late as the observation allows. `--steps` writes each run's inputs, refusals marked, and `trace.py` has TLC follow each as one behaviour of `Device.tla` (`DeviceTrace.tla`), holding every refused input to the model's own refusal and checking `NoUnmappedUse`, `ReportCovers` and `NoRace` in every state. `--pool` joins the traces' reports with the `completed` words of the buffer pool traces under a directory (`storage_config.buffer_pool_trace`): a word above what every rank of its group had reported by then fails.
+
+## What is established
+
+- **Proved in place (Verus, unbounded, zero `assume`/`admit`/`external_body`/`unsafe`/`serde`):** `core/src/device.rs` (`DeviceModel`) verifies in place under `tools/verification/scripts/verus_core.sh` against one `spec fn` per action of `Device.tla` (`spec_issue`, `spec_record`, `spec_wait`, `spec_pass`, `spec_lose`, `spec_observe`, `spec_report`, `spec_grant`, `spec_return`, `spec_map`, `spec_release`, `spec_unmap`, `spec_place`, dispatched by `spec_device_next`): `Machine::take` keeps the inductive invariant and performs `spec_device_next`, a refused input leaving the state and stating the rule it broke. `lemma_inv_implies_device` proves that the invariant implies `NoUnmappedUse`, `ReportCovers`, `NoRace` and `NoUninitRead`. The proof holds for any number of streams, ranks, ranges, uses, points and leases; the Rust machine refuses an input that would take a count to `usize::MAX - 1`, the counterpart of the model's bounds `MaxUses`, `MaxPoints`, `MaxItems` and `MaxLeases`.
+- **Checked (TLC, complete search with symmetry):** every property above holds in `MC_Order` (150,951,633 distinct states), `MC_Lease` (3,105,236) and `MC_Contents` (5,011,074) (`log.md` entry 9).
+- **Each rule is needed:** each of the ten hazards violates the property of what the device does that the table names, with the invariants reduced to those three properties (`log.md` entry 3).
+- **Not vacuous:** each witness is violated: a reported batch with a page move, a range remapped after a lease of it, two conflicting uses ordered by a wait, a page reused by another stream after the batch that used it was reported, a lease returned, a stream lost with work it never passed (`log.md` entry 3).
+
+- **Traced runs (`log.md` entries 5 and 6):** on today's code (engine-half `acf13276a` with the trace), the two page-move GPU regression tests are refused at the report of the batch that carries the move (rule `Completion`: the move's copy has no observed point behind it); on the page-move fix (`69d934c7d`) both traces are taken. The engine's integration GPU tests (17) and unit tests (one process) are taken; they exercise leases of graph regions, their returns and the pool's unmaps, and no page move, peer commit, failed rollback or retire with work in flight. Every run is a behaviour of `Device.tla` (`trace.py`).
+- **Cost (`log.md` entry 7):** without a trace, no measurable cost on the hooked operations (within ±1% of the platform without hooks); with a trace, about 4 µs per record.
+
+## Outside the model
+
+- Whether a backend's operations follow the rules: the backends are not verified. The model is the specification their traces must meet.
+- What a kernel does with an index it reads on the device: a page reached through a device table is named by the use that reads or writes it only when the backend names it.
+- Native code behind FFI (a kernel's body, a library's workspace, NCCL's buffers), whose footprint the model takes from what the backend states.
+- Driver semantics: that a recorded event covers the work issued before it on its stream, that a wait orders a stream after the point it waits, that a query or a synchronize that succeeded means the device passed the point.
+- Time: a use is atomic in the model (it passes in one step), which a race between two uses ordered by neither a wait nor an observation exposes as two orders of their passes.
+- Process boundaries: completions that cross to another process are messages; the model has one process's streams. The join with the buffer pool's trace checks the `completed` words against the reports by time and group, not the pool's releases against each use.
+- Contents the trace does not follow: a read of a range the trace states no write or placement of before it (pages a forward wrote, memory written before the trace began) is preceded by a write the check adds on a stream of its own, counted as untracked contents; the contents rule binds only ranges the trace placed, mapped or wrote.
+- Device tables in the trace: `entry` records state the host's writes of each table entry (`<class>.<slot>.<position>`, the unit of its block's first page) on the runner's stream; forwards are steps that read every entry written on their stream (`tables=1`); a give-back or grow of a unit is the VMM unmap or map of its segment. `device-verify` checks `GiveBack` and `Grow` of these records itself (findings beside the machine's refusals); `DeviceModel` does not hold the tables yet, and `trace.py` does not check them. A step is taken to read every entry of its stream, which is more than a kernel reads.
+- What the trace does not state: rehearsals' forwards (in their rehearsal region), a forward's uses of weights and of pages through the device tables, NCCL's buffers, and a page's extent (pages are named by their memory and first byte, regions by their first address). A use the trace does not state is not checked; a state the trace omits cannot make a refusal.

@@ -53,8 +53,12 @@ pub(crate) const CHANNEL_OPTION: &str = "channel";
 /// What a child is told when it starts: the first message on its channel.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) enum Launch {
-    /// The Mooncake connector, with its settings.
-    Connector(::storage::connector::Settings),
+    /// The Mooncake connector, with its settings, on the node `node` names: the address the
+    /// other nodes' Mooncake clients reach this node's segment at.
+    Connector {
+        node: String,
+        settings: ::storage::connector::Settings,
+    },
     /// The Transfer Server, with its options.
     Transfer(crate::transfer::Options),
 }
@@ -63,7 +67,7 @@ impl Launch {
     /// Which child the launch starts.
     pub(crate) fn child(&self) -> Child {
         match self {
-            Self::Connector(_) => Child::Connector,
+            Self::Connector { .. } => Child::Connector,
             Self::Transfer(_) => Child::TransferServer,
         }
     }
@@ -361,6 +365,9 @@ impl Exec {
 #[derive(Debug, Clone)]
 pub struct Children {
     pub program: Program,
+    /// The node the server serves, by its name in the deployment (an entry of its `hosts`, or
+    /// this host's name for a deployment of one node), which the connector states to Mooncake.
+    pub node: String,
     /// The Mooncake connector's settings; no connector when `None`.
     pub connector: Option<::storage::connector::Settings>,
     /// The Transfer Server's options; no Transfer Server when `None`, so that the server
@@ -369,15 +376,19 @@ pub struct Children {
 }
 
 impl Children {
-    /// The children of a server serving with `settings`, run from `program`: the connector the
-    /// settings state, and the Transfer Server, the server's allocator of device storage, which
+    /// The children of a server serving the node `node` with `settings`, run from `program`: the
+    /// connector the settings state, and the Transfer Server, the server's allocator of device storage, which
     /// copies by the host's calibration the settings name; without one it copies over no path
     /// ([`crate::transfer::Options::calibration`]).
     ///
     /// # Errors
     ///
     /// Fails when the calibration the settings name cannot be read or does not hold together.
-    pub fn of(program: Program, settings: &::storage::Settings) -> Result<Self, crate::Error> {
+    pub fn of(
+        program: Program,
+        node: &str,
+        settings: &::storage::Settings,
+    ) -> Result<Self, crate::Error> {
         let calibration = settings
             .server
             .transfer_calibration
@@ -386,8 +397,13 @@ impl Children {
             .transpose()?;
         Ok(Self {
             program,
+            node: node.to_owned(),
             connector: settings.connector.clone(),
-            transfer: Some(crate::transfer::Options::of(&settings.server, calibration)),
+            transfer: Some(crate::transfer::Options::of(
+                &settings.server,
+                node,
+                calibration,
+            )),
         })
     }
 }
@@ -412,7 +428,13 @@ pub(super) fn supervisors(
     };
     Ok((
         Some(children.program),
-        Process::new(children.connector.map(Launch::Connector), backoff)?,
+        Process::new(
+            children.connector.map(|settings| Launch::Connector {
+                node: children.node,
+                settings,
+            }),
+            backoff,
+        )?,
         Process::new(children.transfer.map(Launch::Transfer), backoff)?,
     ))
 }
@@ -561,6 +583,15 @@ impl Process {
         self.connected_at.is_some()
     }
 
+    /// Whether the child is configured and its initial start after server launch or exec is still
+    /// under way: it has not yet connected and no process of it has ended or failed to start.
+    pub(super) fn starting(&self) -> bool {
+        self.launch.is_some()
+            && self.connected_at.is_none()
+            && self.failures == 0
+            && self.ended.is_none()
+    }
+
     /// Records that the running process said hello on its channel. Its failure streak resets only
     /// once it stays alive for [`Backoff::stability`], so post-handshake crash loops still back
     /// off exponentially.
@@ -707,13 +738,14 @@ pub(crate) fn run(channel: OwnedFd, levels: &service::logging::Levels) -> anyhow
         .context("reading the launch")?
         .context("the server closed the channel before it sent the launch")?;
     let (name, ran) = match launch {
-        Launch::Connector(settings) => {
+        Launch::Connector { node, settings } => {
             service::logging::init(
                 "MooncakeConnector",
                 levels,
                 service::logging::Output::Stderr,
             );
-            let ran = crate::mooncake::run(connection, &settings).map_err(anyhow::Error::from);
+            let ran =
+                crate::mooncake::run(connection, &node, &settings).map_err(anyhow::Error::from);
             ("the Mooncake connector", ran)
         }
         Launch::Transfer(options) => {
@@ -733,14 +765,17 @@ mod tests {
     use super::*;
 
     fn test_launch() -> Launch {
-        Launch::Connector(::storage::connector::Settings {
-            master: "127.0.0.1:1".parse().unwrap(),
-            metadata: ::storage::connector::Metadata::P2pHandshake,
-            transport: ::storage::connector::Transport::Tcp,
-            device: String::new(),
-            segment_gib: 0,
-            events: None,
-        })
+        Launch::Connector {
+            node: "node".to_owned(),
+            settings: ::storage::connector::Settings {
+                master: "127.0.0.1:1".parse().unwrap(),
+                metadata: ::storage::connector::Metadata::P2pHandshake,
+                transport: ::storage::connector::Transport::Tcp,
+                device: String::new(),
+                segment_gib: 0,
+                events: None,
+            },
+        }
     }
 
     /// The waits double from the first with each failure in a row, up to the longest.

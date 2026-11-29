@@ -13,6 +13,25 @@ pub(crate) mod prepare;
 pub(crate) mod replica;
 pub(crate) mod series;
 pub mod standby;
+/// Makes `served` name `name`, logging the name it replaces.
+fn rename(served: &std::sync::Mutex<Arc<str>>, name: Arc<str>) {
+    let former = std::mem::replace(&mut *service::lock(served), Arc::clone(&name));
+    info!(%former, name = %name, "the deployment serves under its new name");
+}
+
+/// Waits for update `number` of `updates` to commit, roll back or be abandoned, and makes
+/// `served` name `name` when it committed: the served name of a change that an update carries.
+pub(crate) async fn rename_at_commit(
+    updates: &Updater,
+    number: u64,
+    served: &std::sync::Mutex<Arc<str>>,
+    name: Arc<str>,
+) {
+    if updates.ended(number).await == Some(proto::admin::Phase::Committed) {
+        rename(served, name);
+    }
+}
+
 #[cfg(test)]
 mod tests;
 pub(crate) mod updates;
@@ -52,7 +71,9 @@ pub enum Task {
 
 /// One deployment served over its engine processes.
 pub struct Leader {
-    served_model_name: std::sync::Mutex<Arc<str>>,
+    /// The name the API serves, which a change renames from the next request on: in place, or
+    /// at the commit of the update that carries it ([`rename_at_commit`]).
+    served_model_name: Arc<std::sync::Mutex<Arc<str>>>,
     model_kind: ModelKind,
     replicas: Arc<Replicas>,
     updates: Arc<Updater>,
@@ -62,6 +83,8 @@ pub struct Leader {
     /// The records of the deployment's background requests, which outlive the epochs that
     /// compute them.
     jobs: Arc<jobs::Jobs>,
+    /// The recovery in flight whose starts take room from the closed epochs' storage.
+    recovery_room: updates::RecoveryRooms,
 }
 
 impl Leader {
@@ -95,15 +118,14 @@ impl Leader {
             .serving_now()
             .into_iter()
             .flat_map(|replica| {
-                replica
-                    .scheduler_slots()
-                    .into_iter()
-                    .map(|(_, slot)| proto::request::wire::ReplicaSlot {
+                replica.scheduler_slots().into_iter().map(|(_, slot)| {
+                    proto::request::wire::ReplicaSlot {
                         replica: slot.replica,
                         scheduler: slot.scheduler,
                         running: u32::try_from(slot.running).unwrap_or(u32::MAX),
                         free: slot.free,
-                    })
+                    }
+                })
             })
             .collect()
     }
@@ -512,27 +534,6 @@ impl Leader {
         Ok(engine)
     }
 
-    /// Serves a model of `model_kind` over the independent engine clients in `clients`.
-    pub(crate) fn new(
-        clients: Vec<Arc<EngineClient>>,
-        options: &Config,
-        model_kind: ModelKind,
-        observer: Arc<Observer>,
-        recorder: Recorder,
-        updates: Arc<Updater>,
-        epochs: Arc<Epochs>,
-    ) -> anyhow::Result<Self> {
-        Self::new_optional(
-            clients.into_iter().map(Some).collect(),
-            options,
-            model_kind,
-            observer,
-            recorder,
-            updates,
-            epochs,
-        )
-    }
-
     /// Serves a model of `model_kind`, the kind its resolved checkpoint's format serves, over
     /// optional independent engine clients (supporting exec recovery of lost engines).
     pub(crate) fn new_optional(
@@ -562,7 +563,7 @@ impl Leader {
             Arc::clone(&epochs),
         );
         Ok(Self {
-            served_model_name: std::sync::Mutex::new(Arc::from(served_model_name)),
+            served_model_name: Arc::new(std::sync::Mutex::new(Arc::from(served_model_name))),
             model_kind,
             replicas,
             updates,
@@ -570,6 +571,7 @@ impl Leader {
             recorder,
             _stats_logger: stats_logger,
             jobs: Arc::default(),
+            recovery_room: updates::RecoveryRooms::default(),
         })
     }
 
@@ -612,8 +614,19 @@ impl Leader {
 
     /// Serves under `name` from the next request on.
     pub(crate) fn rename(&self, name: &str) {
-        let former = std::mem::replace(&mut *service::lock(&self.served_model_name), name.into());
-        info!(%former, name, "the deployment serves under its new name");
+        rename(&self.served_model_name, name.into());
+    }
+
+    /// Serves under `name` from the commit of update `number` on, which runs in the background:
+    /// the change that started the update renames the deployment once its target serves for
+    /// good, and an update that rolls back or is abandoned leaves the name as it was.
+    pub(crate) fn rename_after(&self, number: u64, name: &str) {
+        let (updates, served) = (
+            Arc::clone(&self.updates),
+            Arc::clone(&self.served_model_name),
+        );
+        let name: Arc<str> = name.into();
+        tokio::spawn(async move { rename_at_commit(&updates, number, &served, name).await });
     }
 
     /// The tasks this deployment serves.
@@ -678,7 +691,9 @@ impl Leader {
         let target = replicas
             .get(replica)
             .or_else(|| replicas.first())
-            .ok_or_else(|| SubmitError::Unavailable("no replica available for takeover".to_owned()))?;
+            .ok_or_else(|| {
+                SubmitError::Unavailable("no replica available for takeover".to_owned())
+            })?;
         target.take_over(engine_request, consumed, record)
     }
 

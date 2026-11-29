@@ -10,6 +10,11 @@
 // - `causal_conv1d_prefill_out` + `causal_conv1d_prefill_state`: token-tiled parallel prefill for
 //   long sequences (`per_token == 0 && tokens > rows * 64`), saturating all SMs across both channels
 //   and token tiles.
+//
+// `state_ptr` is the field's view of the whole device arena; a request's window is the page at
+// byte offset `pages_ptr[row]` (`checkpoint_pages_ptr[row]` for its checkpoint, and
+// `token_pages_ptr[token]` for the window after a token of a verification), as
+// `causal_conv1d.py` states the contract.
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -59,6 +64,14 @@ __device__ __forceinline__ float maybe_silu(float x) {
   }
 }
 
+// The element of `state_ptr`, the field's view of the device arena, at which the page at byte
+// offset `page` starts. The page columns hold u64 byte offsets read as `int64_t`: a caller tests
+// `page < 0` (`u64::MAX`, no page) first. Every page is 256-byte aligned, so the division is
+// exact.
+__device__ __forceinline__ int64_t page_elements(int64_t page) {
+  return page / static_cast<int64_t>(sizeof(elem_t));
+}
+
 __device__ __forceinline__ void store_ring_state(
     elem_t* __restrict__ dst_base,
     const float (&hist)[kHistory],
@@ -76,56 +89,32 @@ __device__ __forceinline__ void store_ring_state(
 }  // namespace
 
 // Grid: (ceil(channels / 128), rows, 1), Block: (128, 1, 1).
+//
+// `x` and the row metadata are read after `griddepcontrol.wait` with ordinary coherent loads, so
+// they are not `__restrict__`: the compiler would otherwise turn their reads into read-only-path
+// (`ld.global.nc`) loads, which may be served from a non-coherent line fetched before the
+// predecessor's writes and which `ptxas` may move above the wait.
 extern "C" __global__ void __launch_bounds__(128) causal_conv1d_short(
-    const elem_t* __restrict__ x_ptr,
+    const elem_t* x_ptr,
     const elem_t* __restrict__ weight_ptr,
     elem_t* __restrict__ out_ptr,
-    const int32_t* __restrict__ offsets_ptr,
-    const int32_t* __restrict__ queries_ptr,
-    const int32_t* __restrict__ seq_lens_ptr,
-    const int32_t* __restrict__ blocks_ptr,
-    const int32_t* __restrict__ checkpoints_ptr,
-    const int32_t* __restrict__ checkpoint_blocks_ptr,
-    const int32_t* __restrict__ token_blocks_ptr,
+    const int32_t* offsets_ptr,
+    const int32_t* queries_ptr,
+    const int32_t* seq_lens_ptr,
+    const int64_t* pages_ptr,
+    const int32_t* checkpoints_ptr,
+    const int64_t* checkpoint_pages_ptr,
+    const int64_t* token_pages_ptr,
     elem_t* __restrict__ state_ptr,
     int32_t channels_i32,
     int32_t x_row_stride_i32,
-    int64_t block_stride,
     int32_t per_token) {
   const int64_t ch = static_cast<int64_t>(blockIdx.x) * 128 + threadIdx.x;
   const int64_t channels = static_cast<int64_t>(channels_i32);
   const bool in_bounds = (ch < channels);
-
   const int row = static_cast<int>(blockIdx.y);
-  const int32_t first = offsets_ptr[row];
-  const int32_t count = queries_ptr[row];
 
-  // A step of one stride lays each request's span out whole; the span's tokens past the
-  // request's queries are no request's, and their outputs are finite zeros.
-  if (in_bounds) {
-    for (int32_t i = count; i < offsets_ptr[row + 1] - first; ++i) {
-      out_ptr[static_cast<int64_t>(first + i) * channels + ch] = from_f32(0.0f);
-    }
-  }
-  if (count <= 0) return;
-
-  const int32_t block_id = blocks_ptr[row];
-  if (block_id < 0) {
-    if (in_bounds) {
-      const elem_t zero = from_f32(0.0f);
-      for (int32_t i = 0; i < count; ++i) {
-        out_ptr[static_cast<int64_t>(first + i) * channels + ch] = zero;
-      }
-    }
-    return;
-  }
-
-  const int32_t end = seq_lens_ptr[row];
-  const int32_t start = end - count;
-  const int32_t checkpoint = checkpoints_ptr[row];
-  const int64_t x_row_stride = static_cast<int64_t>(x_row_stride_i32);
-  const int64_t held_at = static_cast<int64_t>(block_id) * block_stride;
-
+  // The conv taps are model parameters: fetch them while the upstream grid drains.
   float w[kWidth];
   if (in_bounds) {
 #if EVOSERVE_DTYPE == 1
@@ -151,6 +140,44 @@ extern "C" __global__ void __launch_bounds__(128) causal_conv1d_short(
 #endif
   }
 
+  // Before `griddepcontrol.wait` this grid reads only model parameters and writes nothing: the
+  // row metadata (offsets, queries, lengths, page columns), `x` and the `WINDOW` state pages are
+  // produced or updated within the step and become visible only after the wait, and `out` and
+  // the state pages may still be in use by a predecessor until then.
+#if __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+  const int32_t first = offsets_ptr[row];
+  const int32_t count = queries_ptr[row];
+
+  // A step of one stride lays each request's span out whole; the span's tokens past the
+  // request's queries are no request's, and their outputs are finite zeros.
+  if (in_bounds) {
+    for (int32_t i = count; i < offsets_ptr[row + 1] - first; ++i) {
+      out_ptr[static_cast<int64_t>(first + i) * channels + ch] = from_f32(0.0f);
+    }
+  }
+  if (count <= 0) return;
+
+  const int64_t page = pages_ptr[row];
+  if (page < 0) {
+    if (in_bounds) {
+      const elem_t zero = from_f32(0.0f);
+      for (int32_t i = 0; i < count; ++i) {
+        out_ptr[static_cast<int64_t>(first + i) * channels + ch] = zero;
+      }
+    }
+    return;
+  }
+
+  const int32_t end = seq_lens_ptr[row];
+  const int32_t start = end - count;
+  const int32_t checkpoint = checkpoints_ptr[row];
+  const int64_t x_row_stride = static_cast<int64_t>(x_row_stride_i32);
+  const int64_t held_at = page_elements(page);
+
+
   // Fast register-specialized path for Qwen3.6's WIDTH=4, DILATION=1 (H=3).
   if constexpr (kWidth == 4 && kDilation == 1) {
     float h0 = 0.0f;
@@ -162,10 +189,6 @@ extern "C" __global__ void __launch_bounds__(128) causal_conv1d_short(
       h1 = to_f32(st[1 * channels + ch]);
       h2 = to_f32(st[2 * channels + ch]);
     }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
 
     if (count <= 4) {
       // Decode / speculative verify fast path (`count in 1..4`): compute and store every
@@ -201,24 +224,24 @@ extern "C" __global__ void __launch_bounds__(128) causal_conv1d_short(
         h1 = h2;
         h2 = xs[i];
         if (per_token != 0) {
-          const int32_t tb = token_blocks_ptr[tok];
-          if (tb >= 0) {
-            elem_t* dst = state_ptr + static_cast<int64_t>(tb) * block_stride;
+          const int64_t token_page = token_pages_ptr[tok];
+          if (token_page >= 0) {
+            elem_t* dst = state_ptr + page_elements(token_page);
             dst[0 * channels + ch] = from_f32(h0);
             dst[1 * channels + ch] = from_f32(h1);
             dst[2 * channels + ch] = from_f32(h2);
           }
         }
         if (checkpoint == start + i + 1) {
-          const int32_t kb = checkpoint_blocks_ptr[row];
-          elem_t* dst = state_ptr + static_cast<int64_t>(kb) * block_stride;
+          const int64_t kept_page = checkpoint_pages_ptr[row];
+          elem_t* dst = state_ptr + page_elements(kept_page);
           dst[0 * channels + ch] = from_f32(h0);
           dst[1 * channels + ch] = from_f32(h1);
           dst[2 * channels + ch] = from_f32(h2);
         }
       }
       const bool already_live =
-          (per_token != 0) && (token_blocks_ptr[static_cast<int64_t>(first + count - 1)] == block_id);
+          (per_token != 0) && (token_pages_ptr[static_cast<int64_t>(first + count - 1)] == page);
       if (!already_live) {
         elem_t* st = state_ptr + held_at;
         st[0 * channels + ch] = from_f32(h0);
@@ -240,17 +263,17 @@ extern "C" __global__ void __launch_bounds__(128) causal_conv1d_short(
         h2 = x_cur;
 
         if (per_token != 0) {
-          const int32_t tb = token_blocks_ptr[tok];
-          if (tb >= 0) {
-            elem_t* dst = state_ptr + static_cast<int64_t>(tb) * block_stride;
+          const int64_t token_page = token_pages_ptr[tok];
+          if (token_page >= 0) {
+            elem_t* dst = state_ptr + page_elements(token_page);
             dst[0 * channels + ch] = from_f32(h0);
             dst[1 * channels + ch] = from_f32(h1);
             dst[2 * channels + ch] = from_f32(h2);
           }
         }
         if (checkpoint == start + i + 1) {
-          const int32_t kb = checkpoint_blocks_ptr[row];
-          elem_t* dst = state_ptr + static_cast<int64_t>(kb) * block_stride;
+          const int64_t kept_page = checkpoint_pages_ptr[row];
+          elem_t* dst = state_ptr + page_elements(kept_page);
           dst[0 * channels + ch] = from_f32(h0);
           dst[1 * channels + ch] = from_f32(h1);
           dst[2 * channels + ch] = from_f32(h2);
@@ -258,7 +281,7 @@ extern "C" __global__ void __launch_bounds__(128) causal_conv1d_short(
       }
 
       const bool already_live =
-          (per_token != 0) && (token_blocks_ptr[static_cast<int64_t>(first + count - 1)] == block_id);
+          (per_token != 0) && (token_pages_ptr[static_cast<int64_t>(first + count - 1)] == page);
       if (!already_live) {
         elem_t* st = state_ptr + held_at;
         st[0 * channels + ch] = from_f32(h0);
@@ -276,9 +299,6 @@ extern "C" __global__ void __launch_bounds__(128) causal_conv1d_short(
   if (!in_bounds) return;
 
   // General WIDTH / DILATION ring buffer path.
-#if __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
   float hist[kHistory];
 #pragma unroll
   for (int j = 0; j < kHistory; ++j) {
@@ -306,21 +326,21 @@ extern "C" __global__ void __launch_bounds__(128) causal_conv1d_short(
     if (head == kHistory) head = 0;
 
     if (per_token != 0) {
-      const int32_t tb = token_blocks_ptr[tok];
-      if (tb >= 0) {
+      const int64_t token_page = token_pages_ptr[tok];
+      if (token_page >= 0) {
         store_ring_state(
-            state_ptr + static_cast<int64_t>(tb) * block_stride, hist, head, channels, ch);
+            state_ptr + page_elements(token_page), hist, head, channels, ch);
       }
     }
     if (checkpoint == start + i + 1) {
-      const int32_t kb = checkpoint_blocks_ptr[row];
+      const int64_t kept_page = checkpoint_pages_ptr[row];
       store_ring_state(
-          state_ptr + static_cast<int64_t>(kb) * block_stride, hist, head, channels, ch);
+          state_ptr + page_elements(kept_page), hist, head, channels, ch);
     }
   }
 
   const bool already_live =
-      (per_token != 0) && (token_blocks_ptr[static_cast<int64_t>(first + count - 1)] == block_id);
+      (per_token != 0) && (token_pages_ptr[static_cast<int64_t>(first + count - 1)] == page);
   if (!already_live) {
     store_ring_state(state_ptr + held_at, hist, head, channels, ch);
   }
@@ -335,11 +355,10 @@ extern "C" __global__ void causal_conv1d_prefill_out(
     const int32_t* __restrict__ offsets_ptr,
     const int32_t* __restrict__ queries_ptr,
     const int32_t* __restrict__ seq_lens_ptr,
-    const int32_t* __restrict__ blocks_ptr,
+    const int64_t* __restrict__ pages_ptr,
     const elem_t* __restrict__ state_ptr,
     int32_t channels_i32,
     int32_t x_row_stride_i32,
-    int64_t block_stride,
     int32_t rows_i32,
     int32_t tokens_i32) {
   const int64_t ch = static_cast<int64_t>(blockIdx.x) * 128 + threadIdx.x;
@@ -398,8 +417,8 @@ extern "C" __global__ void causal_conv1d_prefill_out(
     }
     const int32_t count = queries_ptr[row];
     const int32_t seg_end = (next_first < t_end) ? next_first : t_end;
-    const int32_t block_id = blocks_ptr[row];
-    if (block_id < 0 || t >= first + count) {
+    const int64_t page = pages_ptr[row];
+    if (page < 0 || t >= first + count) {
       // A padding request, or tokens of a span past its request's queries: finite zeros.
       const elem_t zero = from_f32(0.0f);
       for (; t < seg_end; ++t) {
@@ -410,7 +429,7 @@ extern "C" __global__ void causal_conv1d_prefill_out(
 
     const int32_t end = seq_lens_ptr[row];
     const int32_t start = end - count;
-    const int64_t held_at = static_cast<int64_t>(block_id) * block_stride;
+    const int64_t held_at = page_elements(page);
 
     // Seed rolling history ending right before token `t`.
     float hist[kHistory];
@@ -456,20 +475,19 @@ extern "C" __global__ void causal_conv1d_prefill_state(
     const int32_t* __restrict__ offsets_ptr,
     const int32_t* __restrict__ queries_ptr,
     const int32_t* __restrict__ seq_lens_ptr,
-    const int32_t* __restrict__ blocks_ptr,
+    const int64_t* __restrict__ pages_ptr,
     const int32_t* __restrict__ checkpoints_ptr,
-    const int32_t* __restrict__ checkpoint_blocks_ptr,
+    const int64_t* __restrict__ checkpoint_pages_ptr,
     elem_t* __restrict__ state_ptr,
     int32_t channels_i32,
-    int32_t x_row_stride_i32,
-    int64_t block_stride) {
+    int32_t x_row_stride_i32) {
   const int64_t ch = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
   const int64_t channels = static_cast<int64_t>(channels_i32);
   if (ch >= channels) return;
 
   const int row = static_cast<int>(blockIdx.y);
-  const int32_t block_id = blocks_ptr[row];
-  if (block_id < 0) return;
+  const int64_t page = pages_ptr[row];
+  if (page < 0) return;
 
   const int32_t first = offsets_ptr[row];
   const int32_t count = queries_ptr[row];
@@ -477,7 +495,7 @@ extern "C" __global__ void causal_conv1d_prefill_state(
   const int32_t start = end - count;
   const int32_t checkpoint = checkpoints_ptr[row];
   const int64_t x_row_stride = static_cast<int64_t>(x_row_stride_i32);
-  const int64_t held_at = static_cast<int64_t>(block_id) * block_stride;
+  const int64_t held_at = page_elements(page);
 
   // Read both final and checkpoint histories BEFORE writing to `state_ptr + held_at`.
   elem_t final_hist[kHistory];
@@ -512,7 +530,7 @@ extern "C" __global__ void causal_conv1d_prefill_state(
   }
 
   if (keeps) {
-    const int64_t kb = static_cast<int64_t>(checkpoint_blocks_ptr[row]) * block_stride;
+    const int64_t kb = page_elements(checkpoint_pages_ptr[row]);
 #pragma unroll
     for (int j = 0; j < kHistory; ++j) {
       state_ptr[kb + static_cast<int64_t>(j) * channels + ch] = kept_hist[j];

@@ -7,7 +7,7 @@ use std::ffi::c_void;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use platform::Stream;
+use platform::{Lease, Stream};
 use tensor::{DType, DeviceLocation, Tensor};
 
 /// A failure of an operator, a launch, or a tensor operation on the device.
@@ -230,6 +230,14 @@ pub enum Error {
     /// A meta tensor, which has no data, was given to a context that launches.
     #[error("a meta tensor has no data for a launching context to compute on")]
     MetaOperand,
+
+    /// A launch captured over a view of no lease: an address no owner lent, which the graph
+    /// would keep beyond any guarantee that it stays mapped (`platform::Lease`).
+    #[error("a captured launch addresses {address:#x}, which no lease covers")]
+    Unleased {
+        /// The address the view starts at.
+        address: u64,
+    },
 
     /// A device-to-host read of a meta tensor, or under a meta context, which has no stream to
     /// copy on.
@@ -472,12 +480,19 @@ pub const ALIGNMENT: u64 = 256;
 /// An allocator over a device range hands out addresses inside it. An allocator without a range
 /// only counts: its addresses start at zero and mean nothing, and [`Allocator::peak`] is the size
 /// of the region a forward of the same shapes needs.
+///
+/// An allocator over device memory holds the region's lease ([`Allocator::leased`]): every tensor
+/// it allocates views memory of that lease, and a graph captured over them holds it
+/// (`platform::Lease`). An allocator over addresses alone ([`Allocator::new`]) states where a meta
+/// forward's tensors lie and backs none.
 #[derive(Debug)]
 pub struct Allocator {
     /// The region's first address; zero when the allocator only counts.
     base: u64,
     /// The region's size in bytes; unbounded when the allocator only counts.
     capacity: u64,
+    /// The lease of the device memory the region is, for an allocator over device memory.
+    region: Option<Lease>,
     blocks: Mutex<Blocks>,
 }
 
@@ -534,11 +549,30 @@ struct Parts {
 }
 
 impl Allocator {
-    /// The allocator of the `capacity` bytes at device address `base`.
+    /// The allocator of the `capacity` bytes at device address `base`, which no memory backs: a
+    /// meta forward's, whose tensors have addresses and no bytes.
     pub fn new(base: u64, capacity: u64) -> Self {
         Self {
             base,
             capacity,
+            region: None,
+            blocks: Mutex::new(Blocks::default()),
+        }
+    }
+
+    /// The allocator of the device memory `region` lends. Its first address is aligned up to
+    /// [`ALIGNMENT`] and the same bytes are taken off its size: the allocator hands out offsets
+    /// at that granularity, so a region that starts at the pool's own granularity would put
+    /// every tensor of a forward at the same skew, and kernels compiled for aligned tensor
+    /// pointers fault on it.
+    pub fn leased(region: Lease) -> Self {
+        let address = region.address();
+        let base = address.next_multiple_of(ALIGNMENT);
+        let capacity = region.bytes().saturating_sub(base - address);
+        Self {
+            base,
+            capacity,
+            region: Some(region),
             blocks: Mutex::new(Blocks::default()),
         }
     }
@@ -549,9 +583,20 @@ impl Allocator {
     }
 
     /// An empty allocator over this one's region: it hands out the addresses this one does for
-    /// the same sequence of allocations, and shares no block with it.
+    /// the same sequence of allocations, shares no block with it, and holds the same lease.
     pub fn alike(&self) -> Self {
-        Self::new(self.base, self.capacity)
+        Self {
+            base: self.base,
+            capacity: self.capacity,
+            region: self.region.clone(),
+            blocks: Mutex::new(Blocks::default()),
+        }
+    }
+
+    /// The lease of the device memory the allocator hands out; `None` for one that backs no
+    /// memory.
+    pub fn region(&self) -> Option<&Lease> {
+        self.region.as_ref()
     }
 
     /// A block of at least `bytes` bytes: its address, and the reset it belongs to.
@@ -847,6 +892,12 @@ impl Allocation {
     /// The device address of the block's first byte.
     pub(crate) const fn address(&self) -> u64 {
         self.address
+    }
+
+    /// The lease of the memory the block lies in: its allocator's region; `None` for a block of
+    /// an allocator that backs no memory.
+    pub(crate) fn lease(&self) -> Option<&Lease> {
+        self.allocator.region()
     }
 }
 

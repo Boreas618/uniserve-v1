@@ -7,19 +7,10 @@ impl StepRunner {
     /// [`Runner::execute`] but waiting for the copies the batch took.
     fn serve(&mut self, batch: &Batch, tables: &BlockTables) -> Result<BatchOutput> {
         if !batch.media.is_empty() {
-            let content = self.content.as_ref().ok_or_else(|| {
-                Error::Invalid(format!(
-                    "batch {} carries media rows, and this runner has no content context",
-                    batch.id.0
-                ))
-            })?;
-            return content.serve_encode(
-                &self.model,
-                &self.graphs,
-                self.stream.as_ref(),
-                batch,
-                tables,
-            );
+            return Err(Error::Invalid(format!(
+                "batch {} carries media rows, which a token step serves none of",
+                batch.id.0
+            )));
         }
         let started = Instant::now();
 
@@ -87,9 +78,8 @@ impl StepRunner {
 
         // A refused call writes nothing and fails alone; the others are served. Its rows are laid
         // out on no request slot (`columns::without_writes`): the cache slots the device computes
-        // for a row continued from the device come from its slot's table, which nulling the
-        // staged slots alone would leave it writing through.
-        let (mapping, refused) = self.slot_mapping(batch, tables)?;
+        // come from the row's slot's tables, and the padding row's name no page.
+        let refused = self.refusals(batch, tables)?;
         let inert;
         let laid = match refused.is_empty() {
             true => batch,
@@ -103,15 +93,21 @@ impl StepRunner {
                 &inert
             }
         };
+        // A prefill's image blocks are encoded into the content staging first: the encode's eager
+        // run lends the launching context a staging buffer of its own, which the inputs written
+        // below must not share.
+        if !batch.shape.mode.progress {
+            self.place_content(laid)?;
+        }
+
         // When no expert union needs a second staging pass over `self.inputs`, write columns
         // directly into the pinned `InputBuffer` slot, saving host memcpy on wide steps.
         let direct = self.union.is_none();
         let masks = if direct {
-            self.prepare_direct_inputs(laid, &base, tables, &mapping)?
+            self.prepare_direct_inputs(laid, &base)?
         } else {
-            self.fill_inputs(laid, &base, tables, &mapping)?
+            self.fill_inputs(laid, &base)?
         };
-        let images = self.content_copies(batch, tables)?;
 
         // The slot state's writes, ahead of the replay that reads them, from a staging turn no
         // copy in flight reads (`Slots::begin`): a step launched while earlier ones replay does
@@ -121,9 +117,6 @@ impl StepRunner {
             .start(&batch.columns, &batch.new_slots, base.is_decode())?;
         if !masks.is_empty() {
             self.slots.ban(&masks)?;
-        }
-        if !batch.shape.mode.progress {
-            self.place_content(batch, &images)?;
         }
 
         // A refused call's slot is restored from no checkpoint: its rows read no live block.
@@ -236,12 +229,18 @@ struct Stated<'a> {
     /// `[rows, width − 1]` U32 and I32: the tokens the function proposed for each row's next
     /// step and their parents, `None` where it proposed none.
     proposal: Option<&'a (Tensor, Tensor)>,
-    /// `[tokens]`: each token's rotary position, draw position, parent and cache slot, as
-    /// `prepare_inputs` computed them.
-    prepared: (&'a Tensor, &'a Tensor, &'a Tensor, &'a Tensor),
-    /// `[rows]` U32 each row's live state block and `[tokens]` U32 each token's state block, for
-    /// a model that keeps a recurrent state; the second for a stride above one alone.
-    blocks: (Option<&'a Tensor>, Option<&'a Tensor>),
+    /// `[tokens]`: each token's rotary position, draw position and parent, as `prepare_inputs`
+    /// computed them.
+    prepared: (&'a Tensor, &'a Tensor, &'a Tensor),
+    /// `[tokens]` U32: each token's id, as `prepare_inputs` computed it: what a slot's token
+    /// history takes of the positions its row commits.
+    ids: &'a Tensor,
+    /// `[fields, rows]` I64: each row's live page of each layer field, for a model that keeps a
+    /// recurrent state: what the state after each row's last standing token is copied into.
+    state_pages: Option<&'a Tensor>,
+    /// `[fields, tokens]` I64: at a stride above one, the step page each token kept each layer
+    /// field's state in, as `prepare_inputs` checked it: what that state is copied from.
+    step_pages: Option<&'a Tensor>,
 }
 
 /// `tensor`, lent to an operator that takes it when it is bound, or as no tensor.
@@ -274,44 +273,16 @@ fn successors(inputs: &Tensor, parents: &Tensor) -> Result<Tensor> {
         .flatten_all()?)
 }
 
-/// The frames of each block of `blocks`, `[rows]` I32 first units (−1 for none), whose states
-/// span `held` frames: `[rows · held]` I32, block `b`'s frames `b .. b + held` and −1 for each
-/// frame of no block, in row order (`copy_rows_batch`'s indices).
-fn frames(blocks: &Tensor, held: usize) -> Result<Tensor> {
-    if held == 1 {
-        return Ok(blocks.clone());
-    }
-    let rows = blocks.dim(0)?;
-    let device = blocks.device();
-
-    let first = blocks
-        .unsqueeze(1)?
-        .broadcast_as((rows, held))?
-        .contiguous()?;
-    let offsets = Tensor::arange(0_i32, held as i32, device)?
-        .unsqueeze(0)?
-        .broadcast_as((rows, held))?
-        .contiguous()?;
-    let none = Tensor::full(-1_i32, (rows, held), device)?;
-
-    Ok(first
-        .lt(0_i32)?
-        .where_cond(&none, &first.add(&offsets)?)?
-        .flatten_all()?)
-}
-
 impl StepRunner {
     /// Commits a step into its slots' progress, on the step's stream behind its forward: the
-    /// `commit` operator (`evoserve::progress::Commit`) over the step's rows, then, for a step of
+    /// `commit` operator (`evoserve::progress::Commit`) over the step's rows, which also advances
+    /// each slot's token history by the ids its row commits for a model whose layers read them
+    /// (`slots`, the context table), then, for a step of
     /// a stride above one, the moves it states: the standing tokens' entries of every appended
-    /// context (`compact_entries`, each context with the cache slots its own table gives the
-    /// step's tokens) and the state after each row's last standing token into its live block
-    /// (`copy_rows_batch`). Returns `[rows]` U32, the positions each row committed (`u32::MAX`
-    /// for a row error), which the step reads back.
-    ///
-    /// The entries of a context whose blocks carry a scale or index keys are moved as its
-    /// planes alone: a model of such a context proposes chains, whose standing tokens are a
-    /// prefix of their row and move nothing.
+    /// context (`compact_entries`, each context's views with the cache slots `prepare_inputs`
+    /// stated of its layers) and the state after each row's last standing token into its live
+    /// pages (`copy_pages`, from the step's token pages). Returns `[rows]` U32, the positions each
+    /// row committed (`u32::MAX` for a row error), which the step reads back.
     ///
     /// # Errors
     ///
@@ -335,30 +306,10 @@ impl StepRunner {
                 )));
             }
         }
-        let (positions, drawn, parents, slots) = step.prepared;
-        let (live, token) = step.blocks;
-
-        // The cache slot each token writes of every appended context after the first, under its
-        // own table, computed before the commit advances the slots' lengths they are placed by.
-        let strided = step.stride > 1;
-        let placed: Vec<Tensor> = match strided {
-            true => pages
-                .iter()
-                .skip(1)
-                .map(|group| {
-                    let tables = (&group.tables, &group.tables);
-                    let lengths = self.slots.lengths();
-                    Ok(self
-                        .prepare_over((rows, tokens), (lengths, tables, group.block_size), None)?
-                        .slots)
-                })
-                .collect::<Result<_>>()?,
-            false => Vec::new(),
-        };
+        let (positions, drawn, parents) = step.prepared;
 
         let committed = ops::empty(rows, DType::U32)?;
         let state_from = ops::empty(rows, DType::I32)?;
-        let state_into = ops::empty(rows, DType::I32)?;
         let cache_from = ops::empty(tokens, DType::I32)?;
         let cache_into = ops::empty(tokens, DType::I32)?;
         let progress = self.column(Column::Progress, (rows, columns::PROGRESS_FIELDS))?;
@@ -373,17 +324,16 @@ impl StepRunner {
             positions: ops::operand(positions)?,
             drawn: ops::operand(drawn)?,
             parents: ops::operand(parents)?,
-            live_blocks: lent(live)?,
-            token_blocks: lent(token)?,
+            ids: ops::operand(step.ids)?,
             lengths: ops::operand(self.slots.lengths())?,
             future: ops::operand(self.slots.future())?,
             future_parents: ops::operand(self.slots.parents())?,
             logical: ops::operand(self.slots.logical())?,
             sampling: ops::operand(self.slots.sampling())?,
             penalties: ops::operand(self.slots.counts())?,
+            history: lent(self.slots.context())?,
             committed: ops::operand(&committed)?,
             state_from: ops::operand(&state_from)?,
-            state_into: ops::operand(&state_into)?,
             cache_from: ops::operand(&cache_from)?,
             cache_into: ops::operand(&cache_into)?,
             vocabulary: u64::from(self.model.vocabulary()),
@@ -391,22 +341,20 @@ impl StepRunner {
 
         // A row of one token stands as its prefix or not at all, and a staged row stands whole:
         // only a step of a stride above one moves anything.
-        if strided {
-            for (group, slots) in pages.iter().zip(std::iter::once(slots).chain(&placed)) {
-                let mut views = Vec::with_capacity(2 * group.layers());
-                for layer in 0..group.layers() {
-                    let (keys, values) = group.planes(layer)?;
-                    // A plane is `[units, page, …]`, an entry the rest of a position's
-                    // elements.
-                    for plane in [keys, values] {
-                        let &[units, page, ref entry @ ..] = plane.dims() else {
-                            return Err(Error::Invariant(format!(
-                                "a plane of {:?} holds no [units, page, …] entries",
-                                plane.dims()
-                            )));
-                        };
-                        let entry = entry.iter().product::<usize>();
-                        views.push(ops::operand(&plane.reshape((units, page, entry))?)?);
+        if step.stride > 1 {
+            for context in pages {
+                let slots = context.slots.as_ref().ok_or_else(|| {
+                    Error::Invariant(format!(
+                        "the appended context {} of a step states no cache slots",
+                        context.layout.name
+                    ))
+                })?;
+                // Each layer's fields, layer by layer, each `[pages, entries, entry]`.
+                let mut views = Vec::with_capacity(context.layers() * context.layout.parts.len());
+                for layer in 0..context.layers() {
+                    for part in &context.layout.parts {
+                        let (view, ..) = context.entries(layer, &part.name)?;
+                        views.push(ops::operand(&view)?);
                     }
                 }
                 ops::call::<ops::progress::CompactEntries>(ops::progress::CompactEntriesArgs {
@@ -417,32 +365,35 @@ impl StepRunner {
                     from: ops::operand(&cache_from)?,
                 })?;
             }
-            if let Some(views) = self.state.as_ref() {
-                self.restore_state(views, (&state_into, &state_from))?;
+            if let (Some(state), Some(live)) = (self.state.as_ref(), step.state_pages) {
+                let token_pages = step.step_pages.ok_or_else(|| {
+                    Error::Invariant("a strided step whose token pages were not checked".into())
+                })?;
+                copy_pages(state, (live, token_pages), &state_from)?;
             }
         }
         Ok(committed)
     }
+}
 
-    /// Copies, for each row of a step, the state block `from` names into the block `into` names
-    /// (`[rows]` I32 first units, −1 for none), in every field of `views`: each field's frames,
-    /// grouped by the frames one of its states spans and its row bytes, in one
-    /// `copy_rows_batch` call a group.
-    fn restore_state(&self, views: &StateViews, (into, from): (&Tensor, &Tensor)) -> Result<()> {
-        let fields = state_layers(&self.model.contexts());
-        let mut groups: std::collections::BTreeMap<(usize, usize), Vec<&Tensor>> =
-            std::collections::BTreeMap::new();
-        for (view, field) in views.iter().flatten().zip(fields.iter().flatten()) {
-            let held = columns::field_frames(view, field);
-            let row_bytes = view.dims()[1] * view.dtype().size_in_bytes().unwrap_or(0);
-            groups.entry((held, row_bytes)).or_default().push(view);
-        }
-
-        for ((held, _), group) in groups {
-            columns::copy_rows(&group, &[], &frames(into, held)?, &frames(from, held)?)?;
-        }
-        Ok(())
-    }
+/// Copies, for each row `r` whose `pick[r]` is non-negative, the page of every layer field that
+/// column `pick[r]` of `from` names into the page `into[f, r]` names, inside the arena `state`
+/// lends (`copy_pages`): `into` `[fields, rows]` and `from` `[fields, sources]` I64 byte offsets,
+/// `pick` `[rows]` I32.
+pub(super) fn copy_pages(
+    state: &State,
+    (into, from): (&Tensor, &Tensor),
+    pick: &Tensor,
+) -> Result<()> {
+    let arena = state.arena.typed(DType::U8)?;
+    ops::call::<ops::rows::CopyPages>(ops::rows::PagesArgs {
+        arena: ops::operand(&arena)?,
+        into: ops::operand(&into.contiguous()?)?,
+        from: ops::operand(&from.contiguous()?)?,
+        pick: ops::operand(pick)?,
+        bytes: ops::operand(&state.bytes)?,
+    })?;
+    Ok(())
 }
 
 impl StepRunner {
@@ -486,27 +437,39 @@ impl StepRunner {
 
         let (rows, tokens) = (bucket.rows as usize, bucket.tokens as usize);
         let (stride, logits) = (bucket.stride() as usize, bucket.logits() as usize);
-        let state = self.state.as_ref();
-
         // ---- The rows' inputs, from their staged values and their slots' progress ----
         let table_rows = self.column(Column::TableRows, rows)?;
-        let pages = self.gathered_pages(&table_rows)?;
-        let prepared = self.prepare((rows, tokens), &pages[0].tables)?;
+        let mut pages = self.gathered_pages(&table_rows)?;
+        let prepared = self.prepare((rows, tokens, stride), &mut pages)?;
         let Prepared {
+            step_pages,
             ids,
             parents,
             positions,
-            slots: cache_slots,
             draws,
             seq_lens,
+            state_pages,
             checkpoints,
-            checkpoint_blocks,
+            checkpoint_pages,
             refused,
             following,
             drawn,
         } = prepared;
 
-        // Token-history ids for models that read ids before each token: each row's slot's.
+        // The state the step's overwritten contexts read and write: the rows' live pages, with
+        // their checkpoints and, at a stride above one, the step's token pages.
+        let lent_state = match (self.state.as_ref(), state_pages.as_ref()) {
+            (Some(state), Some(live)) => Some(self.state_columns(
+                state,
+                (live, &checkpoints, &checkpoint_pages),
+                (step_pages.as_ref(), stride),
+            )?),
+            _ => None,
+        };
+
+        // The ids before each row's first token, for a model whose layers read them: its slot's
+        // history, gathered before the forward, which the commit then advances in place by the
+        // ids the row commits.
         let contexts = match self.slots.context() {
             Some(table) => Some(table.index_select(&self.column(Column::SlotRows, rows)?, 0)?),
             None => None,
@@ -516,13 +479,7 @@ impl StepRunner {
         let content = self.content.as_ref().filter(|_| stride == 0);
         let query_offsets = self.column(Column::QueryOffsets, rows + 1)?;
         let logits_rows = self.column(Column::LogitsRows, logits)?;
-        let stateful = self.state.is_some();
-        let state_blocks = stateful
-            .then(|| self.column(Column::StateBlocks, rows))
-            .transpose()?;
-        let token_blocks = (stateful && stride > 1)
-            .then(|| self.column(Column::TokenBlocks, tokens))
-            .transpose()?;
+        let stateful = lent_state.is_some();
         let batch = TokenBatch {
             token_ids: contexts.as_ref().map(|_| ids.clone()),
             token_history: contexts.clone(),
@@ -531,7 +488,6 @@ impl StepRunner {
                 None => None,
             },
             positions: positions.clone(),
-            slot_mapping: cache_slots.clone(),
             state_offsets: stateful.then(|| query_offsets.clone()),
             state_lens: stateful.then(|| seq_lens.clone()),
             seq_lens,
@@ -543,10 +499,12 @@ impl StepRunner {
             max_kv_len: self.config.max_kv_len,
             queries: self.column(Column::Queries, rows)?,
             live_tokens: Some(self.column(Column::LiveTokens, 1)?),
-            state_blocks: state_blocks.clone(),
-            checkpoints: stateful.then(|| checkpoints.clone()),
-            checkpoint_blocks: stateful.then(|| checkpoint_blocks.clone()),
-            token_blocks: token_blocks.clone(),
+            state_pages: lent_state.as_ref().map(|lent| lent.pages.clone()),
+            checkpoints: lent_state.as_ref().map(|lent| lent.checkpoints.clone()),
+            checkpoint_pages: lent_state
+                .as_ref()
+                .map(|lent| lent.checkpoint_pages.clone()),
+            token_pages: lent_state.as_ref().and_then(|lent| lent.tokens.clone()),
             parents: Some(parents.clone()),
             draws: Some(draws.clone()),
             following: Some(following.clone()),
@@ -624,7 +582,7 @@ impl StepRunner {
             batch: &batch,
             inputs: (&ids, &batch.logits_rows, &sampling_param),
             pages: &pages,
-            state,
+            state: lent_state.as_ref().map(|lent| &lent.arena),
             exchange: exchange.as_ref(),
             record: &record,
         };
@@ -668,17 +626,12 @@ impl StepRunner {
             chosen: &chosen,
             commit: step_out.commit.as_ref(),
             proposal: step_out.propose.as_ref(),
-            prepared: (&positions, &drawn, &parents, &cache_slots),
-            blocks: (state_blocks.as_ref(), token_blocks.as_ref()),
+            prepared: (&positions, &drawn, &parents),
+            ids: &ids,
+            state_pages: state_pages.as_ref(),
+            step_pages: lent_state.as_ref().and_then(|lent| lent.tokens.as_ref()),
         };
         let committed = self.commit(&step, (rows, tokens), &pages)?;
-
-        // A slot's next row continues from the row's last token ids.
-        if let (Some(table), Some(contexts)) = (self.slots.context(), &contexts) {
-            let index = self.column(Column::NextContext, (rows, table.dim(1)?))?;
-            let slots = self.column(Column::Slots, rows)?;
-            write_rows(table, &slots, &history_ids(contexts, &ids, &index)?)?;
-        }
 
         let mut scores = scores.into_iter();
         let mut outputs = vec![chosen];
@@ -729,15 +682,17 @@ impl Forward for StepRunner {
 
         let idle = columns::idle(bucket, self.config.page_size, self.config.max_kv_len);
         columns::fill(
-            &self.layout,
-            self.config.slots,
-            self.model.vocabulary(),
+            (
+                &self.layout,
+                self.config.slots,
+                self.model.vocabulary(),
+                self.bounds(),
+            ),
             &idle,
             bucket,
-            &[],
             columns,
         )?;
-        self.idle_state(bucket, columns)
+        Ok(())
     }
 
     fn graphs(&self) -> &Graphs {
@@ -747,9 +702,6 @@ impl Forward for StepRunner {
 
 impl Runner for StepRunner {
     fn serves(&self, shape: &BatchShape) -> bool {
-        if shape.is_media() && self.content.is_some() {
-            return true;
-        }
         lock(&self.policy).serves(shape)
     }
 
@@ -792,8 +744,8 @@ impl Runner for StepRunner {
     }
 
     /// The runner's forward over `graphs`: the model, the slot state, the cache and the state
-    /// buffers, the feature buffer and the union's regions are the
-    /// runner's own, which idle inputs address only at their padding rows and pages.
+    /// buffers, the content staging and the union's regions are the runner's own, which idle
+    /// inputs address only at their padding rows and pages.
     fn capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
         let shape = Form {
             model: Arc::clone(&self.model),
@@ -804,6 +756,7 @@ impl Runner for StepRunner {
             buckets: self.buckets.clone(),
             policy: Arc::clone(&self.policy),
             content: self.content.clone(),
+            state: self.state.clone(),
         };
 
         Ok(Box::new(self.instance(shape)))
@@ -822,6 +775,7 @@ impl Runner for StepRunner {
                 buckets: self.buckets.clone(),
                 policy: Arc::clone(&self.policy),
                 content: self.content.clone(),
+                state: self.state.clone(),
             };
             out.push(Box::new(self.instance(shape)) as Box<dyn Forward>);
         }
@@ -872,7 +826,7 @@ impl Runner for StepRunner {
         number: u64,
         (options, model): (&GraphOptions, Option<&crate::runner::model::Model>),
         kernels: Arc<ops::Generation>,
-        (region, values): (Option<platform::DeviceRange>, u64),
+        (region, values): (Option<platform::Lease>, u64),
     ) -> Result<bool> {
         if self.prepared.is_some() || self.kept.is_some() {
             return Err(Error::State(
@@ -918,6 +872,7 @@ impl Runner for StepRunner {
             buckets: prepared.buckets.clone(),
             policy: Arc::clone(&prepared.policy),
             content: prepared.content.clone(),
+            state: prepared.state.clone(),
         };
 
         Ok(Box::new(self.instance(shape)))
@@ -1020,6 +975,9 @@ impl Runner for StepRunner {
 
         shape.graphs.take_over(&self.graphs)?;
         self.exchange(&mut shape);
+        // The shape that serves now reads the slots' next tokens from its own future when the
+        // two hold them apart: they are handed over behind the steps the kept shape launched.
+        shape.slots.carry(&self.slots)?;
         self.kept = Some((number, shape));
         Ok(true)
     }
@@ -1044,8 +1002,12 @@ impl Runner for StepRunner {
             .prepared
             .as_ref()
             .is_some_and(|(prepared, _)| *prepared == number)
+            && let Some((_, shape)) = self.prepared.take()
         {
-            self.prepared = None;
+            // The prepared shape's graphs, and the step pages they address, are released once
+            // the device passed what was issued on them: the preparation's captures.
+            shape.graphs.wait()?;
+            drop(shape);
             return Ok(false);
         }
 
@@ -1053,6 +1015,7 @@ impl Runner for StepRunner {
             Some((kept, mut shape)) if kept == number => {
                 shape.graphs.take_over(&self.graphs)?;
                 self.exchange(&mut shape);
+                shape.slots.carry(&self.slots)?;
                 // The rolled-back shape's graphs are released once the device passed them.
                 shape.graphs.wait()?;
                 drop(shape);
@@ -1077,16 +1040,14 @@ impl Runner for StepRunner {
         // the bucket: the class a step runs follows from its agreement (`execute`).
         let bucket = self.choose(batch)?;
 
-        let (mapping, refused) = self.slot_mapping(batch, tables)?;
+        let refused = self.refusals(batch, tables)?;
         if let Some((_, reason)) = refused.first() {
             return Err(Error::Invalid(format!("batch {}: {reason}", batch.id.0)));
         }
-        let images = self.content_copies(batch, tables)?;
-
-        self.fill(batch, &bucket, tables, &mapping)?;
         if !batch.shape.mode.progress {
-            self.place_content(batch, &images)?;
+            self.place_content(batch)?;
         }
+        self.fill(batch, &bucket)?;
         Ok(bucket)
     }
 
@@ -1116,7 +1077,7 @@ impl Runner for StepRunner {
             "the runner's graphs hold no device to read a step from",
         ))?);
         let landed = Arc::new(Landed::default());
-        let event = lock(&readback).event(&flight.pending);
+        let event = lock(&readback).event(&flight.pending)?;
         let batch_copy_waits = std::mem::take(copy_waits);
         let landing = Landing {
             flight,
@@ -1129,7 +1090,7 @@ impl Runner for StepRunner {
         };
         let watched = match &self.lander {
             Some(lander) => lander.watch(landing),
-            None => Err(landing),
+            None => Err(Box::new(landing)),
         };
 
         // A step no thread lands would never be read: it is read here, which frees its turn,
@@ -1162,9 +1123,7 @@ impl Runner for StepRunner {
         }
 
         let served = self.serve(batch, tables);
-        let needs_local_wait = self.pending_copy_waits.is_some()
-            || self.content.as_ref().is_some_and(ContentState::has_pending);
-        let ended = if needs_local_wait {
+        let ended = if self.pending_copy_waits.is_some() {
             self.wait_copies()
         } else {
             Ok(())
@@ -1193,70 +1152,46 @@ impl Runner for StepRunner {
         }
     }
 
-    fn needs_writable_protection(&mut self, transitions: &[(storage::runtime::Run, bool)]) -> bool {
-        if transitions.is_empty() {
-            return false;
-        }
-        let changes = Cell::new(false);
-        if let Some(hook) = self.page_work.as_mut()
-            && let Err(error) = hook(PageWork::NeedsWritableProtection(transitions, &changes))
-        {
-            tracing::warn!(%error, "the page-work hook did not report V1 protection change");
-        }
-        changes.get()
-    }
-
-    fn protect_blocks(
+    /// Copies the pages of `moves` to their new places through the page-work hook
+    /// ([`PageWork::Moves`]), on the runner's stream ahead of the next batch, and returns the
+    /// wait on their completion.
+    fn move_pages(
         &mut self,
-        transitions: &[(storage::runtime::Run, bool)],
-        apply_readonly: bool,
-    ) -> Result<()> {
-        if transitions.is_empty() && !apply_readonly {
-            return Ok(());
-        }
+        moves: &[(storage::runtime::Page, storage::runtime::Page)],
+    ) -> Result<Option<CopyWait>> {
         match self.page_work.as_mut() {
-            Some(hook) => hook(PageWork::Protect(transitions, apply_readonly)),
-            None => Ok(()),
+            Some(hook) => {
+                let mut copied = None;
+                hook(PageWork::Moves(moves, &mut copied))?;
+                Ok(copied)
+            }
+            None if moves.is_empty() => Ok(None),
+            None => Err(Error::Invalid(format!(
+                "{} moves of pages reach a runner that was given nothing that issues them",
+                moves.len()
+            ))),
         }
     }
 
-    fn flush_readonly_protections(&mut self) -> Result<()> {
-        match self.page_work.as_mut() {
-            Some(hook) => hook(PageWork::FlushReadOnly),
-            None => Ok(()),
-        }
-    }
-
-    /// The cache's memory, asked through the page-work hook ([`PageWork::Holds`]), and for a
-    /// runner lent a feature buffer the rank's media memory, where the encoder outputs lie.
+    /// The cache's memory, asked through the page-work hook ([`PageWork::Holds`]).
     fn maps(&mut self, region: u8) -> bool {
-        let media = self
-            .content
-            .as_ref()
-            .is_some_and(|content| content.holds(region));
-
         let cached = Cell::new(false);
         if let Some(hook) = self.page_work.as_mut()
             && let Err(error) = hook(PageWork::Holds(region, &cached))
         {
             tracing::warn!(region, %error, "the page-work hook does not state the cache's regions");
         }
-        media || cached.get()
+        cached.get()
     }
 
     fn copy(&mut self, copies: &[BlockCopy]) -> Result<()> {
         self.pending_copy_waits = None;
-        let copies = match self.content.as_mut() {
-            Some(content) => content.copy(copies, self.stream.as_ref())?,
-            None => copies.to_vec(),
-        };
-        let copies = copies.as_slice();
         let mut waits = Vec::new();
 
         match self.page_work.as_mut() {
             Some(hook) => hook(PageWork::Copies(copies, &mut waits))?,
             None => {
-                if let Some(copy) = copies.iter().find(|copy| !copy.runs.is_empty()) {
+                if let Some(copy) = copies.iter().find(|copy| !copy.pages.is_empty()) {
                     return Err(Error::Unsupported(format!(
                         "the copies of request {} reach a runner that was given nothing that \
                          issues them",
@@ -1265,9 +1200,7 @@ impl Runner for StepRunner {
                 }
             }
         }
-        if !self.content.as_ref().is_some_and(ContentState::has_pending) {
-            self.pending_copy_waits = Some(waits);
-        }
+        self.pending_copy_waits = Some(waits);
         Ok(())
     }
 
@@ -1277,29 +1210,18 @@ impl Runner for StepRunner {
 
     fn wait_copies(&mut self) -> Result<()> {
         self.pending_copy_waits = None;
-        let ended = match self.page_work.as_mut() {
+        match self.page_work.as_mut() {
             Some(hook) => hook(PageWork::Ended),
             None => Ok(()),
-        };
-        let settled = match self.content.as_mut() {
-            Some(content) => content.settle(self.stream.as_ref()),
-            None => Ok(()),
-        };
-
-        ended?;
-        settled
+        }
     }
 }
 
 /// The buckets a runner of `config` states outside an expert union, and the layout of its
 /// input tensors.
-pub(super) fn stated(
-    config: &StepConfig,
-    model: &crate::package::PackageModel,
-) -> Result<(Buckets, Layout)> {
+pub(super) fn stated(config: &StepConfig) -> Result<(Buckets, Layout)> {
     let buckets = config.buckets.clone();
-    let history = model.token_history().map_or(0, |history| history.width);
-    let layout = Layout::of(buckets.iter(), history)?;
+    let layout = Layout::of(buckets.iter())?;
 
     Ok((buckets, layout))
 }
@@ -1345,8 +1267,8 @@ pub(super) fn refuse_drawn_rows(
     Ok(())
 }
 
-/// Refuses a cache that is not `model`'s layers over `config`'s page size and slots: all appended
-/// attention contexts the model declares of its attention layers' keys and values.
+/// Refuses a cache that is not `model`'s layers over `config`'s page size and slots: the layers of
+/// every appended context the model declares that the arena keeps in pages.
 pub(super) fn check_cache(
     model: &crate::package::PackageModel,
     config: &StepConfig,
@@ -1354,7 +1276,7 @@ pub(super) fn check_cache(
 ) -> Result<()> {
     let declared: u32 = context::all_pages(&model.contexts())
         .into_iter()
-        .map(|(_, (layers, ..))| layers)
+        .map(|(_, layers)| layers)
         .sum();
 
     let layers: usize = cache.iter().map(Blocks::layers).sum();
@@ -1368,16 +1290,17 @@ pub(super) fn check_cache(
 
     for (index, group) in cache.iter().enumerate() {
         let table = &group.tables;
-        let pooled = table.rank() == 2
-            && table.dims()[0] == config.slots as usize + 1
+        let pooled = table.rank() == 3
+            && table.dims()[0] == group.layers()
+            && table.dims()[1] == config.slots as usize + 1
             && table.dtype() == DType::U32;
-        if !pooled || group.block_size != config.page_size {
+        if !pooled || group.positions != config.page_size {
             return Err(Error::Invalid(format!(
-                "group {index} of the cache lends a page table {:?} over pages of {} tokens, \
-                 and the runner gathers u32 rows of {} slots and the padding row over pages of \
-                 {}",
+                "context {index} of the cache lends page tables {:?} over blocks of {} \
+                 positions, and the runner gathers u32 rows of each layer's {} slots and the \
+                 padding row over blocks of {}",
                 table.dims(),
-                group.block_size,
+                group.positions,
                 config.slots,
                 config.page_size
             )));
@@ -1386,62 +1309,41 @@ pub(super) fn check_cache(
     Ok(())
 }
 
-/// Refuses `state`, the views of a recurrent state a runner of `model` is lent, unless they are
-/// a view per field of every layer of the model's overwritten contexts, in order, each
-/// `[frames, frame_elements]` of the field's element type over at least one state of the field:
-/// a forward addresses a block's state by an id no kernel bounds. A model that keeps no state
-/// is lent none.
+/// Refuses `state`, what the arena lends a runner of `model` of a recurrent state, unless the
+/// model keeps one, and its state table states a column of every layer field of the model's
+/// overwritten contexts: a forward addresses each field's page by its row. A model that keeps no
+/// state is lent none.
 pub(super) fn check_state(
     model: &crate::package::PackageModel,
-    state: Option<&StateViews>,
+    state: Option<&State>,
 ) -> Result<()> {
-    let layers = state_layers(&model.contexts());
-    let views = match (layers.is_empty(), state) {
-        (true, None) => return Ok(()),
-        (false, Some(views)) => views,
-        (false, None) => {
-            return Err(Error::Invalid(
-                "the model keeps a recurrent state and the runner was lent none".into(),
-            ));
-        }
-        (true, Some(_)) => {
-            return Err(Error::Invalid(
-                "the runner was lent a recurrent state its model does not keep".into(),
-            ));
-        }
-    };
-
-    let layered = views.len() == layers.len()
-        && views
-            .iter()
-            .zip(&layers)
-            .all(|(layer, fields)| layer.len() == fields.len());
-    if !layered {
-        return Err(Error::Invalid(format!(
-            "the state lends views of {} layers, and {} layers keep a state, each its run's \
-             fields",
-            views.len(),
-            layers.len()
-        )));
-    }
-    for (views, fields) in views.iter().zip(&layers) {
-        for (view, field) in views.iter().zip(fields) {
-            let elements: usize = field.dims.iter().product();
-            let holds = match view.dims() {
-                &[frames, stride] => stride > 0 && frames * stride >= elements,
-                _ => false,
-            };
-            if !holds || view.dtype() != field.dtype {
+    let fields: usize = model
+        .contexts()
+        .iter()
+        .filter(|context| context.is_overwrite())
+        .flat_map(|context| context.fields.iter())
+        .map(Vec::len)
+        .sum();
+    match (fields, state) {
+        (0, None) => Ok(()),
+        (0, Some(_)) => Err(Error::Invalid(
+            "the runner was lent a recurrent state its model does not keep".into(),
+        )),
+        (_, None) => Err(Error::Invalid(
+            "the model keeps a recurrent state and the runner was lent none".into(),
+        )),
+        (fields, Some(state)) => {
+            // `[slots + 1, columns, fields]`: a column's fields side by side.
+            let stated = state.table.dims().get(2).copied();
+            if stated != Some(fields) || state.aligns.dims() != [fields] {
                 return Err(Error::Invalid(format!(
-                    "the view of state field {} is {} {:?}, and a state of it is {} {:?}",
-                    field.name,
-                    ops::abi::name(view.dtype()),
-                    view.dims(),
-                    ops::abi::name(field.dtype),
-                    field.dims
+                    "the state table {:?} with alignments {:?} for a model of {fields} layer \
+                     fields",
+                    state.table.dims(),
+                    state.aligns.dims()
                 )));
             }
+            Ok(())
         }
     }
-    Ok(())
 }

@@ -311,7 +311,7 @@ impl WeightBinding {
             device.0 as usize,
             load_stream.clone(),
             kernels,
-            platform::DeviceRange::new(platform::DevicePtr::from_address(0), 0),
+            platform::Lease::empty(),
         );
 
         let opened = {
@@ -461,3 +461,6 @@ impl WeightBinding {
         first
     }
 }
+
+#[cfg(test)]
+mod tests;

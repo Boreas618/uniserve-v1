@@ -16,56 +16,27 @@
 //!     4. Packs `(d0, d1, d2)` into the step's `[rows, 3]` `Proposal`, which the forward
 //!        returns with the target's tokens (`Outputs::propose`).
 
-use layers::nn::{Embedding, RmsNorm};
-use layers::ops::{INDEX_KEYS, IndexSelect, IndexSelectArgs, KvWrite, KvWriteArgs};
-use layers::prelude::*;
 use evoserve::checkpoint::Selection;
-use evoserve::compute::{self, Arg, Constant, File, Grid, Source, Value, collective};
+use evoserve::compute::Started;
 use evoserve::model::Proposal;
+use layers::nn::{Embedding, RmsNorm};
+use layers::ops::{KvWrite, KvWriteArgs};
+use layers::prelude::*;
 
 use crate::attention::{Rope, WIN_STRIDE_BF16};
 use crate::config::Config;
-use crate::hyper::{Connection, NormQuant, Spread, Streams};
+use crate::hyper::{Connection, NormQuant, Spread, Streams, lamport_reduce_argmax};
 use crate::kernels::{
     DsparkAttend, DsparkAttendArgs, DsparkAttendInvQuant, DsparkAttendInvQuantArgs,
-    DsparkBuildBlock, DsparkBuildBlockArgs, DsparkLocalArgmax, DsparkLocalArgmaxArgs,
-    DsparkReduceArgmax, DsparkReduceArgmaxArgs, DsparkWriteContext, DsparkWriteContextArgs,
-    RopeHeads, RopeHeadsArgs, RopeHeadsInvQuant, RopeHeadsInvQuantArgs, SplitQKvNorm,
-    SplitQKvNormArgs, StreamMeanCat, StreamMeanCatArgs,
+    DsparkBuildBlock, DsparkBuildBlockArgs, DsparkMarkovLocalArgmax, DsparkMarkovLocalArgmaxArgs,
+    DsparkPackProposal3, DsparkPackProposal3Args, DsparkPrepareEntries, DsparkPrepareEntriesArgs,
+    DsparkWriteContextAll, DsparkWriteContextAllArgs, RopeHeads, RopeHeadsArgs, RopeHeadsInvQuant,
+    RopeHeadsInvQuantArgs, SplitQKvNorm, SplitQKvNormArgs, StreamMeanCat, StreamMeanCatArgs,
+    StreamMeanCatQuant, StreamMeanCatQuantArgs,
 };
-use crate::linear::{BlockScaled, quantize};
+use crate::linear::{BlockScaled, quantize_swizzled};
 use crate::model::{Head, MARK};
 use crate::moe::Experts;
-
-const DSPARK_PROPOSE_FILES: &[File] =
-    &[evoserve::kernel_file!("dspark_propose.py", "dspark_propose.py")];
-
-const PREPARE_ENTRIES: Source = Source::Triton {
-    files: DSPARK_PROPOSE_FILES,
-    module: "dspark_propose",
-    kernel: "dspark_prepare_entries",
-};
-
-const PACK_PROPOSAL: Source = Source::Triton {
-    files: DSPARK_PROPOSE_FILES,
-    module: "dspark_propose",
-    kernel: "dspark_pack_proposal",
-};
-
-const U32_PTR: Value = Value::Type {
-    name: "*u32",
-    aligned: false,
-};
-
-const I32_PTR: Value = Value::Type {
-    name: "*i32",
-    aligned: false,
-};
-
-const I64_ARG: Value = Value::Type {
-    name: "i64",
-    aligned: false,
-};
 
 /// Number of speculative draft tokens produced per verification step (`nextn = 3`).
 pub const DRAFT_TOKENS: usize = 3;
@@ -158,35 +129,16 @@ impl DraftAttention {
         })
     }
 
-    /// Writes pre-quantized `main_x`'s context KV for this stage into `draft_plane` at `draft_slots`.
-    fn write_context(
-        &self,
-        main_codes: &Tensor,
-        main_scales: &Tensor,
-        positions: &Tensor,
-        draft_slots: &Tensor,
-        draft_plane: &mut Tensor,
-        rope: &Rope,
-    ) -> Result<()> {
-        let kv = self
-            .wkv
-            .forward_quantized(main_codes, main_scales, 1, DType::Bf16)?;
-        call::<DsparkWriteContext>(DsparkWriteContextArgs {
-            kv: &kv,
-            kv_norm: &self.kv_norm,
-            positions,
-            freq: rope.plain_freq(),
-            slots: draft_slots,
-            plane: draft_plane,
-            stage_off: self.stage_off,
-            eps: self.eps,
-        })
+    fn reduces(&self) -> bool {
+        self.wo_b.reduces()
     }
 
     /// Non-causal block attention over pre-quantized `(x_codes, x_scales)` for the
-    /// `rows * DRAFT_TOKENS` draft tokens over the sliding window plus the block's own keys.
+    /// `rows * DRAFT_TOKENS` draft tokens over the sliding window plus the block's own keys,
+    /// returning this TP rank's pre-allreduce BF16 output. Invokes `before_out` right before
+    /// `wo_b` (after `wo_a`) to preserve the `wo_b` -> Lamport PDL dependency edge.
     #[allow(clippy::too_many_arguments)]
-    fn forward_quantized(
+    fn forward_quantized_local<F>(
         &self,
         x_codes: &Tensor,
         x_scales: &Tensor,
@@ -195,7 +147,11 @@ impl DraftAttention {
         draft_tables: &Tensor,
         draft_plane: &Tensor,
         rope: &Rope,
-    ) -> Result<Tensor> {
+        before_out: F,
+    ) -> Result<Tensor>
+    where
+        F: FnOnce() -> Result<()>,
+    {
         let tokens = x_codes.len();
         let (heads, dim) = (self.heads, self.head_dim);
         let rotation = rope.of(false);
@@ -204,7 +160,20 @@ impl DraftAttention {
             .wq_kv
             .forward_quantized(x_codes, x_scales, 1, DType::Bf16)?;
         let mut qr_codes = Tensor::temporary(&[tokens, self.q_lora_rank], DType::Fp8);
-        let mut qr_scales = Tensor::temporary(&[tokens, self.q_lora_rank / 32], DType::U8);
+        let swizzle_qr_scales = tokens > 16
+            && evoserve::compute::properties()?.capability >= (10, 0)
+            && self.q_lora_rank == 1280
+            && dim == 512
+            && rotation.freq.len() == 32
+            && self.wq_b.is_fp8();
+        let mut qr_scales = if swizzle_qr_scales {
+            Tensor::temporary(
+                &[tokens.next_multiple_of(128) * (self.q_lora_rank / 32).next_multiple_of(4)],
+                DType::U8,
+            )
+        } else {
+            Tensor::temporary(&[tokens, self.q_lora_rank / 32], DType::U8)
+        };
         let mut block_k_codes = Tensor::temporary(&[tokens, dim], DType::Fp8);
         let mut block_k_scales = Tensor::temporary(&[tokens, dim / 32], DType::U8);
         call::<SplitQKvNorm>(SplitQKvNormArgs {
@@ -287,15 +256,17 @@ impl DraftAttention {
                 self.wo_a
                     .forward_quantized_to_mxfp8(&att_codes, &att_scales, self.groups)?;
             drop((att_codes, att_scales));
+            before_out()?;
             return self
                 .wo_b
-                .forward_quantized(&grp_codes, &grp_scales, 1, DType::Bf16);
+                .local_quantized_input(&grp_codes, &grp_scales, 1, DType::Bf16);
         }
         let grouped =
             self.wo_a
                 .forward_quantized(&att_codes, &att_scales, self.groups, DType::Bf16)?;
         drop((att_codes, att_scales));
-        self.wo_b.forward(&grouped, DType::Bf16)
+        before_out()?;
+        self.wo_b.local(&grouped, 1, DType::Bf16)
     }
 }
 
@@ -307,6 +278,18 @@ struct DraftBlock {
     ffn_connection: Connection,
     ffn_norm: RmsNorm,
     ffn: Experts,
+}
+
+enum DraftTail<'a> {
+    NextNormQuant(&'a RmsNorm),
+    FinalNorm(&'a RmsNorm),
+}
+
+/// What a draft block hands the next: the streams, their spread and the next block's normalized
+/// input (boxed, as `BlockOut`), or the final normalized rows.
+enum DraftOut {
+    Streams(Box<(Tensor, Spread, NormQuant)>),
+    Normalized(Tensor),
 }
 
 impl DraftBlock {
@@ -331,21 +314,32 @@ impl DraftBlock {
         h: Tensor,
         pre: Option<Spread>,
         pre_input: Option<NormQuant>,
-        next_attn_norm: Option<&RmsNorm>,
+        tail: DraftTail<'_>,
         streams: &Streams,
         block_pos: &Tensor,
         anchor_pos: &Tensor,
         draft_tables: &Tensor,
         draft_plane: &Tensor,
         rope: &Rope,
-    ) -> Result<(Tensor, Spread, Option<NormQuant>)> {
-        let attn_spread = streams.spread(&self.attn_connection, &h)?;
+    ) -> Result<DraftOut> {
+        let sm100 = evoserve::compute::properties()?.capability >= (10, 0);
+        let swizzle_wq_kv =
+            sm100 && h.len() > 16 && h.width().is_multiple_of(32) && self.attn.wq_kv.is_fp8();
+        let mut attn_spread = streams.spread(&self.attn_connection, &h)?;
+        let attn_started =
+            streams.start_spread(&self.attn_connection, &h, &mut attn_spread)?;
         let (x, x_codes, x_scales) = match pre_input {
             Some(inp) => inp,
-            None => streams.read_norm_quant(&h, pre.as_ref(), &self.attn_norm)?,
+            None => streams.read_norm_quant_opts(
+                &h,
+                pre.as_ref(),
+                &self.attn_norm,
+                sm100,
+                swizzle_wq_kv,
+            )?,
         };
         drop((pre, x));
-        let f = self.attn.forward_quantized(
+        let mut f = self.attn.forward_quantized_local(
             &x_codes,
             &x_scales,
             block_pos,
@@ -353,22 +347,49 @@ impl DraftBlock {
             draft_tables,
             draft_plane,
             rope,
+            move || attn_started.map_or(Ok(()), Started::wait),
         )?;
         drop((x_codes, x_scales));
-        let (h, x, x_codes, x_scales) =
-            streams.write_and_read_norm_quant(&f, &h, &attn_spread, &self.ffn_norm)?;
+        let (h, x, x_codes, x_scales) = streams.all_reduce_write_and_read_norm_quant(
+            &mut f,
+            &h,
+            &attn_spread,
+            &self.ffn_norm,
+            self.attn.reduces(),
+        )?;
         drop((f, attn_spread));
 
-        let ffn_spread = streams.spread(&self.ffn_connection, &h)?;
-        let f = self.ffn.forward_quantized(&x, &x_codes, &x_scales)?;
+        let mut ffn_spread = streams.spread(&self.ffn_connection, &h)?;
+        let ffn_started = streams.start_spread(&self.ffn_connection, &h, &mut ffn_spread)?;
+        let mut f = self
+            .ffn
+            .forward_quantized_local(&x, &x_codes, &x_scales, move || {
+                ffn_started.map_or(Ok(()), Started::wait)
+            })?;
         drop((x, x_codes, x_scales));
-        match next_attn_norm {
-            Some(next_norm) => {
-                let (h_next, nx, nc, ns) =
-                    streams.write_and_read_norm_quant(&f, &h, &ffn_spread, next_norm)?;
-                Ok((h_next, ffn_spread, Some((nx, nc, ns))))
+        match tail {
+            DraftTail::NextNormQuant(next_norm) => {
+                let (h_next, nx, nc, ns) = streams.all_reduce_write_and_read_norm_quant_opts(
+                    &mut f,
+                    &h,
+                    &ffn_spread,
+                    next_norm,
+                    self.ffn.reduces(),
+                    sm100,
+                    swizzle_wq_kv,
+                )?;
+                Ok(DraftOut::Streams(Box::new((h_next, ffn_spread, (nx, nc, ns)))))
             }
-            None => Ok((streams.write(&f, &h, &ffn_spread)?, ffn_spread, None)),
+            DraftTail::FinalNorm(final_norm) => {
+                let normalized = streams.all_reduce_write_and_read_norm(
+                    &mut f,
+                    &h,
+                    &ffn_spread,
+                    final_norm,
+                    self.ffn.reduces(),
+                )?;
+                Ok(DraftOut::Normalized(normalized))
+            }
         }
     }
 }
@@ -426,14 +447,16 @@ pub struct Dspark {
     main_norm: RmsNorm,
     blocks: Vec<DraftBlock>,
     norm: RmsNorm,
-    /// `[vocab_size, dspark_markov_rank]` BF16; indexed via `IndexSelect` so the target's
-    /// `Embedding` remains the sole model embedding table observed by `ShapeHost`.
+    /// `[vocab_size, dspark_markov_rank]` BF16; indexed directly by fused Markov argmax so the
+    /// target's `Embedding` remains the sole model embedding table observed by `ShapeHost`.
     markov_embed: Tensor,
-    markov_head: Head,
+    /// `[local_vocab, dspark_markov_rank]` BF16: this TP rank's `markov_head.head.weight` shard.
+    markov_weight: Tensor,
     /// The target layers whose attention inputs `combine_hidden` reads, by capture slot.
     pub target_layers: TargetLayers,
     noise_token_id: usize,
     hidden_size: usize,
+    eps: f32,
     /// `[depths]` F32 on the device: the rates a verification accepts the drafts by
     /// (`Checkpoint::acceptance`).
     rates: Tensor,
@@ -475,20 +498,15 @@ impl Dspark {
         let ranks = split.parts as usize;
         let hidden = config.hidden_size;
         let markov_rank = config.dspark_markov_rank.unwrap_or(256);
-        let markov_proj = match ranks {
-            1 => BlockScaled::new(
-                mtp2.at("markov_head").at("head"),
-                markov_rank,
-                config.vocab_size,
-                Parallel::None,
-            )?,
-            _ => BlockScaled::new(
-                mtp2.at("markov_head").at("head"),
-                markov_rank,
-                config.vocab_size,
-                Parallel::Column(split),
-            )?,
+        let markov_parallel = match ranks {
+            1 => Parallel::None,
+            _ => Parallel::Column(split),
         };
+        let markov_weight = mtp2
+            .at("markov_head")
+            .at("head")
+            .at("weight")
+            .tensor(&[config.vocab_size, markov_rank], markov_parallel)?;
 
         let markov_embed = mtp2
             .at("markov_head")
@@ -508,10 +526,11 @@ impl Dspark {
             blocks,
             norm: RmsNorm::new(mtp2.at("norm"), hidden, eps)?,
             markov_embed,
-            markov_head: Head::new(markov_proj, config.vocab_size, ranks, split.index as usize),
+            markov_weight,
             target_layers,
             noise_token_id: config.dspark_noise_token_id.unwrap_or(128799) as usize,
             hidden_size: hidden,
+            eps,
             rates,
             drafts: drafts.min(DRAFT_TOKENS),
         })
@@ -541,15 +560,40 @@ impl Dspark {
             )));
         };
         let tokens = h0.len();
-        let mut joined = Tensor::temporary(&[tokens, 3 * self.hidden_size], DType::Bf16);
-        call::<StreamMeanCat>(StreamMeanCatArgs {
-            h0,
-            h1,
-            h2,
-            out: &mut joined,
-        })?;
-        let projected = self.main_proj.forward(&joined, DType::Bf16)?;
-        drop(joined);
+        let projected = if self.main_proj.is_fp8() {
+            let mut codes = Tensor::temporary(&[tokens, 3 * self.hidden_size], DType::Fp8);
+            let swizzle_scales = tokens > 16
+                && evoserve::compute::properties()?.capability >= (10, 0)
+                && h0.shape()[1] == 4
+                && self.hidden_size.is_multiple_of(32);
+            let mut scales = if swizzle_scales {
+                Tensor::temporary(
+                    &[tokens.next_multiple_of(128)
+                        * (3 * self.hidden_size / 32).next_multiple_of(4)],
+                    DType::U8,
+                )
+            } else {
+                Tensor::temporary(&[tokens, 3 * self.hidden_size / 32], DType::U8)
+            };
+            call::<StreamMeanCatQuant>(StreamMeanCatQuantArgs {
+                h0,
+                h1,
+                h2,
+                codes: &mut codes,
+                scales: &mut scales,
+            })?;
+            self.main_proj
+                .forward_quantized(&codes, &scales, 1, DType::Bf16)?
+        } else {
+            let mut joined = Tensor::temporary(&[tokens, 3 * self.hidden_size], DType::Bf16);
+            call::<StreamMeanCat>(StreamMeanCatArgs {
+                h0,
+                h1,
+                h2,
+                out: &mut joined,
+            })?;
+            self.main_proj.forward(&joined, DType::Bf16)?
+        };
         self.main_norm.forward(&projected)
     }
 
@@ -576,48 +620,9 @@ impl Dspark {
         let vocab = target_head.vocabulary();
         let vocab_cap = vocab.saturating_sub(1);
 
-        let mut next_ids = Tensor::temporary(&[tokens], DType::U32);
-        let mut last = Tensor::temporary(&[rows], DType::U32);
-        let is_verify = commit.is_some();
-        let entry_block = if is_verify {
-            (tokens / rows.max(1))
-                .max(DRAFT_TOKENS + 1)
-                .next_power_of_two()
-                .max(4)
-        } else {
-            128
-        };
-        let prep_constants: [Constant; 11] = [
-            ("ids_ptr", U32_PTR),
-            ("offsets_ptr", U32_PTR),
-            ("chosen_ptr", U32_PTR),
-            ("commit_ptr", U32_PTR),
-            ("next_ids_ptr", U32_PTR),
-            ("last_idx_ptr", U32_PTR),
-            ("rows", I64_ARG),
-            ("tokens", I64_ARG),
-            ("vocab_cap", I64_ARG),
-            ("IS_VERIFY", Value::Bool(is_verify)),
-            ("BLOCK", Value::from(entry_block)),
-        ];
-        let prep_module = compute::module(PREPARE_ENTRIES, &prep_constants)?;
-        compute::launch(
-            &prep_module,
-            Grid::linear(rows.max(1)),
-            &mut [
-                Arg::Read(ids),
-                Arg::Read(offsets),
-                Arg::Read(chosen_or_committed),
-                Arg::Read(commit.unwrap_or(ids)),
-                Arg::Write(&mut next_ids),
-                Arg::Write(&mut last),
-                Arg::from(rows),
-                Arg::from(tokens),
-                Arg::from(vocab_cap),
-            ],
-        )?;
-
-        // 1. Bind the single-plane draft cache (`layer = 0`, `MARK = 16`, `width = 1216`).
+        // 1. Bind the single-plane draft cache (`layer = 0`, `MARK = 16`, `width = 1216`): the mark
+        //    raises the written flag of every page the step's tokens write, and the plane is a
+        //    field of those pages, written at the drafter context's own slots.
         let key = main_x
             .narrow(1, 0, MARK)?
             .contiguous()?
@@ -633,22 +638,65 @@ impl Dspark {
         drop(key);
 
         let (_, present) = drafter.split();
-        let lent = evoserve::context::pages(present, 0, INDEX_KEYS)?;
+        let lent = evoserve::context::pages(present, 0, crate::model::PLANE_FIELDS[0])?;
         let (mut draft_plane, draft_tables, draft_slots) = (lent.blocks, lent.tables, lent.slots);
+        let page_size = draft_plane.shape()[1];
 
-        // 2. Quantize `main_x` once and write MXFP8 context keys for all 3 stages.
-        let (main_codes, main_scales) = quantize(main_x)?;
-        for block in &self.blocks {
-            block.attn.write_context(
-                &main_codes,
-                &main_scales,
-                positions,
-                &draft_slots,
-                &mut draft_plane,
-                rope,
-            )?;
-        }
+        // The next ids and each row's last standing index. The operator also resolves slots from
+        // the draft tables; the writes take the base's slots of the drafter context instead.
+        let mut next_ids = Tensor::temporary(&[tokens], DType::U32);
+        let mut last = Tensor::temporary(&[rows], DType::U32);
+        let mut resolved_slots = Tensor::temporary(&[tokens], DType::U32);
+        call::<DsparkPrepareEntries>(DsparkPrepareEntriesArgs {
+            ids,
+            positions,
+            offsets,
+            tables: &draft_tables,
+            chosen: chosen_or_committed,
+            commit: commit.unwrap_or(ids),
+            next_ids: &mut next_ids,
+            last_idx: &mut last,
+            draft_slots: &mut resolved_slots,
+            vocab_cap,
+            page_size,
+            is_verify: usize::from(commit.is_some()),
+        })?;
+
+        drop(resolved_slots);
+
+        // 2. Quantize `main_x` once (with 1D 128x4 pre-swizzled scales when `tokens > 16` on
+        //    sm_100+), project the 3 retained stage `wkv` weights, and write packed MXFP8 context
+        //    keys for all 3 stages in a single PDL CUDA launch (hot-update safe: reuses exact
+        //    boot-opened `wkv` and `kv_norm` tensors without new `Weights::concat`).
+        let (main_codes, main_scales) = quantize_swizzled(main_x)?;
+        let kv0 = self.blocks[0]
+            .attn
+            .wkv
+            .forward_quantized(&main_codes, &main_scales, 1, DType::Bf16)?;
+        let kv1 = self.blocks[1]
+            .attn
+            .wkv
+            .forward_quantized(&main_codes, &main_scales, 1, DType::Bf16)?;
+        let kv2 = self.blocks[2]
+            .attn
+            .wkv
+            .forward_quantized(&main_codes, &main_scales, 1, DType::Bf16)?;
         drop((main_codes, main_scales));
+        call::<DsparkWriteContextAll>(DsparkWriteContextAllArgs {
+            kv0: &kv0,
+            kv1: &kv1,
+            kv2: &kv2,
+            kv_norm0: &self.blocks[0].attn.kv_norm,
+            kv_norm1: &self.blocks[1].attn.kv_norm,
+            kv_norm2: &self.blocks[2].attn.kv_norm,
+            positions,
+            freq: rope.plain_freq(),
+            slots: &draft_slots,
+            plane: &mut draft_plane,
+            stage_stride: WIN_STRIDE_BF16,
+            eps: self.eps,
+        })?;
+        drop((kv0, kv1, kv2));
 
         // 3. Build D-token draft blocks `[anchor, noise, noise]` per request and embed once.
         let mut anchor_ids = Tensor::temporary(&[rows], DType::U32);
@@ -670,29 +718,46 @@ impl Dspark {
 
         let embedded = target_embed.forward(&block_ids)?;
         drop(block_ids);
-        let mut h = streams.expand(&embedded)?;
+        let mut h = Some(streams.expand(&embedded)?);
         drop(embedded);
 
-        // 4. Forward through the 3 DSpark blocks once, fusing adjacent post+reduce+norm+quant.
+        // 4. Forward through the 3 DSpark blocks once, fusing adjacent post+reduce+norm+quant
+        //    and collapsing the final block directly into normalized hidden states.
         let mut pre = None;
         let mut pre_input = None;
+        let mut final_normalized = None;
         for (idx, block) in self.blocks.iter().enumerate() {
-            let next_norm = self.blocks.get(idx + 1).map(|b| &b.attn_norm);
-            let (next, spread, next_input) = block.forward(
-                h,
+            let tail = match self.blocks.get(idx + 1) {
+                Some(next_block) => DraftTail::NextNormQuant(&next_block.attn_norm),
+                None => DraftTail::FinalNorm(&self.norm),
+            };
+            let cur_h = h
+                .take()
+                .ok_or_else(|| Error::new("missing draft block input streams"))?;
+            match block.forward(
+                cur_h,
                 pre,
                 pre_input,
-                next_norm,
+                tail,
                 streams,
                 &block_pos,
                 &anchor_pos,
                 &draft_tables,
                 &draft_plane,
                 rope,
-            )?;
-            h = next;
-            pre = Some(spread);
-            pre_input = next_input;
+            )? {
+                DraftOut::Streams(streams) => {
+                    let (next, spread, next_input) = *streams;
+                    h = Some(next);
+                    pre = Some(spread);
+                    pre_input = Some(next_input);
+                }
+                DraftOut::Normalized(normed) => {
+                    pre = None;
+                    pre_input = None;
+                    final_normalized = Some(normed);
+                }
+            }
         }
         drop(pre_input);
         drop((
@@ -703,12 +768,17 @@ impl Dspark {
             draft_slots,
         ));
 
-        // 5. Collapse streams, project local vocab shards for all `rows * D` block tokens, and run
-        //    the 3-step distributed local-top-1 Markov chain (gathers 8 B/row instead of 397 MB/step).
-        let collapsed = streams.read(&h, pre.as_ref())?;
-        drop((h, pre));
-        let normalized = self.norm.forward(&collapsed)?;
-        drop(collapsed);
+        // 5. Project local vocab shards for all `rows * D` block tokens and run the 3-step
+        //    distributed local-top-1 Markov chain (gathers 8 B/row instead of 397 MB/step).
+        let normalized = match final_normalized {
+            Some(normed) => normed,
+            None => {
+                let cur_h = h.ok_or_else(|| Error::new("missing final draft streams"))?;
+                let collapsed = streams.read(&cur_h, pre.as_ref())?;
+                drop((cur_h, pre));
+                self.norm.forward(&collapsed)?
+            }
+        };
         let local_base = target_head.local_project(&normalized)?;
         drop(normalized);
 
@@ -724,48 +794,20 @@ impl Dspark {
                 0 => &anchor_ids,
                 _ => &drafts[step - 1],
             };
-            let mut mk_emb = Tensor::temporary(
-                &[rows, self.markov_embed.width()],
-                self.markov_embed.dtype(),
-            );
-            call::<IndexSelect>(IndexSelectArgs {
-                x: &self.markov_embed,
-                indices: prev,
-                out: &mut mk_emb,
-            })?;
-            let local_mk = self.markov_head.local_project(&mk_emb)?;
-            drop(mk_emb);
-
             let mut local_best = Tensor::temporary(&[rows, 2], DType::I32);
-            call::<DsparkLocalArgmax>(DsparkLocalArgmaxArgs {
+            call::<DsparkMarkovLocalArgmax>(DsparkMarkovLocalArgmaxArgs {
+                markov_embed: &self.markov_embed,
+                prev_ids: prev,
+                markov_weight: &self.markov_weight,
                 local_base: &local_base,
-                local_mk: &local_mk,
                 out_best: &mut local_best,
                 valid_cols,
                 rank_base,
                 step,
                 drafts: DRAFT_TOKENS,
             })?;
-            drop(local_mk);
 
-            let mut next_tok = Tensor::temporary(&[rows], DType::U32);
-            if ranks == 1 {
-                call::<DsparkReduceArgmax>(DsparkReduceArgmaxArgs {
-                    all_best: &local_best,
-                    out_tok: &mut next_tok,
-                    ranks: 1,
-                    vocab,
-                })?;
-            } else {
-                let mut all_best = Tensor::temporary(&[rows, 2 * ranks], DType::I32);
-                collective::all_gather(Axis::Tensor, &local_best, &mut all_best)?;
-                call::<DsparkReduceArgmax>(DsparkReduceArgmaxArgs {
-                    all_best: &all_best,
-                    out_tok: &mut next_tok,
-                    ranks,
-                    vocab,
-                })?;
-            }
+            let next_tok = lamport_reduce_argmax(&local_best, ranks, vocab)?;
             drafts.push(next_tok);
         }
         drop((local_base, anchor_ids));
@@ -773,33 +815,14 @@ impl Dspark {
         // 6. Pack `[d0, d1, d2]` into `Proposal { tokens: [rows, 3] U32, parents: [rows, 3] I32 }`.
         let mut prop_tokens = Tensor::temporary(&[rows, DRAFT_TOKENS], DType::U32);
         let mut prop_parents = Tensor::temporary(&[rows, DRAFT_TOKENS], DType::I32);
-        let pack_block = 64usize;
-        let pack_constants: [Constant; 9] = [
-            ("draft_ptr", U32_PTR),
-            ("tokens_out_ptr", U32_PTR),
-            ("parents_out_ptr", I32_PTR),
-            ("rows", I64_ARG),
-            ("step", I64_ARG),
-            ("vocab_cap", I64_ARG),
-            ("DRAFTS", Value::from(DRAFT_TOKENS)),
-            ("BLOCK", Value::from(pack_block)),
-            ("num_warps", Value::Integer(1)),
-        ];
-        let pack_module = compute::module(PACK_PROPOSAL, &pack_constants)?;
-        for (step, draft) in drafts.iter().enumerate() {
-            compute::launch(
-                &pack_module,
-                Grid::linear(rows.div_ceil(pack_block).max(1)),
-                &mut [
-                    Arg::Read(draft),
-                    Arg::Write(&mut prop_tokens),
-                    Arg::Write(&mut prop_parents),
-                    Arg::from(rows),
-                    Arg::from(step),
-                    Arg::from(vocab_cap),
-                ],
-            )?;
-        }
+        call::<DsparkPackProposal3>(DsparkPackProposal3Args {
+            d0: &drafts[0],
+            d1: &drafts[1],
+            d2: &drafts[2],
+            tokens_out: &mut prop_tokens,
+            parents_out: &mut prop_parents,
+            vocab_cap,
+        })?;
 
         Ok(Proposal {
             tokens: prop_tokens,

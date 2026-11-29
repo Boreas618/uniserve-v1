@@ -36,7 +36,8 @@ pub struct Storage {
 }
 
 impl Storage {
-    /// Binds `socket` and serves with `settings`, running the server's children from `program`.
+    /// Binds `socket` and serves the node `node` (its name in the deployment) with `settings`,
+    /// running the server's children from `program`.
     ///
     /// # Errors
     ///
@@ -44,6 +45,7 @@ impl Storage {
     /// bound, or the server cannot start.
     pub fn serve(
         socket: &Path,
+        node: &str,
         settings: ::storage::Settings,
         program: Program,
     ) -> anyhow::Result<Self> {
@@ -58,8 +60,8 @@ impl Storage {
                 socket.display()
             ),
         };
-        let children = Children::of(program, &settings)?;
-        let mut server = Server::new(listener, settings.clone(), Some(children))?;
+        let children = Children::of(program, node, &settings)?;
+        let mut server = Server::new(listener, node.to_owned(), settings.clone(), Some(children))?;
         if let Some(endpoint) = &settings.server.tcp {
             let bound = bind_tcp(endpoint)
                 .and_then(|listener| server.listen_tcp(listener))
@@ -74,15 +76,15 @@ impl Storage {
         Self::run(server, lock, record)
     }
 
-    /// Goes on with the server the process's previous image passed on in `handoff`, running its
-    /// children from `program`.
+    /// Goes on with the server of the node `node` the process's previous image passed on in
+    /// `handoff`, running its children from `program`.
     ///
     /// # Errors
     ///
     /// Fails when this build does not read the state ([`Server::thaw`]) or the record cannot be
     /// published.
-    pub fn resume(handoff: Handoff, program: Program) -> anyhow::Result<Self> {
-        let (mut server, lock) = Server::thaw(handoff, Some(program))
+    pub fn resume(handoff: Handoff, node: &str, program: Program) -> anyhow::Result<Self> {
+        let (mut server, lock) = Server::thaw(handoff, node.to_owned(), Some(program))
             .context("going on with the storage server the previous image passed on")?;
         let socket = server.socket()?;
         let record = server.prepare_readiness(&socket, None);

@@ -133,8 +133,6 @@ pub fn printed(config: &Config) -> anyhow::Result<String> {
 mod tests {
     use std::time::Duration;
 
-    use proto::config::{PrecisionMode, WeightFormat};
-
     use super::*;
     use crate::config::{
         engine_config, model, refuse_foreign_options, served_model_name, validate,
@@ -159,7 +157,6 @@ mod tests {
     fn options_read_by_their_types() {
         let (config, _) = parse(&package(
             "[video_config]\ntext_capacities = [1024, 10240]\nsizes = [\"1344x768\"]\n\
-             [quantization]\nmode = \"balanced\"\nmodules = { video_vae = \"bf16\" }\n\
              [moe_config]\nexpert_parallel = true\n\
              [server_config]\nrequest_timeout = \"2m\"\n\
              [admin_config]\nhost = \"0.0.0.0\"\n",
@@ -173,11 +170,6 @@ mod tests {
             Some(vec![1024, 10240])
         );
         assert_eq!(config.video_config.sizes, Some(vec!["1344x768".to_owned()]));
-        assert_eq!(config.quantization.mode, Some(PrecisionMode::Balanced));
-        assert_eq!(
-            config.quantization.modules,
-            [("video_vae".to_owned(), WeightFormat::Bf16)].into()
-        );
         assert!(config.moe_config.expert_parallel);
         assert_eq!(
             config.server_config.request_timeout,
@@ -238,11 +230,6 @@ mod tests {
             ),
             ("max_running_requests = 0\n", "max_running_requests"),
             ("max_batch = 4\n", "max_batch"),
-            ("[quantization]\nmode = \"fastest\"\n", "quantization.mode"),
-            (
-                "[quantization.modules]\nmlp = \"int4\"\n",
-                "quantization.modules.mlp",
-            ),
             ("host_identity = \"host-0\"\n", "host_identity"),
             ("model = \n", "parsing the options"),
         ] {
@@ -251,21 +238,37 @@ mod tests {
         }
     }
 
-    /// A trial's thresholds and the comparison tolerance are the `trial` controller's parameters,
-    /// which a deployment states by registering it in its `main`: a package that states them as
-    /// options is refused, naming the option, rather than served without them.
+    /// A trial's thresholds are the `trial` controller's parameters, which a deployment states by
+    /// registering it in its `main`: a package that states them as options is refused, naming
+    /// the option, rather than served without them.
     #[test]
     fn trial_thresholds_stated_as_options_are_refused() {
+        let text = "[update_config.rollback]\nfailure_rate = 0.1\n";
+        let error = parse(&package(text)).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("rollback"),
+            "{text}: {error:#}"
+        );
+    }
+
+    /// The shadow sandbox's bounds are finite numbers zero or more, the strict bound within the
+    /// ceiling: a package that states otherwise is refused, naming the bound.
+    #[test]
+    fn shadow_bounds_that_bound_nothing_are_refused() {
         for (text, named) in [
-            ("[update_config.rollback]\nfailure_rate = 0.1\n", "rollback"),
+            ("[worker_config.shadow]\njs_max = -0.1\n", "js_max"),
+            ("[worker_config.shadow]\nl1_mean = nan\n", "l1_mean"),
             (
-                "[worker_config]\ncompare_tolerance = 0.01\n",
-                "compare_tolerance",
+                "[worker_config.shadow]\nstrict_tolerance = 0.3\nlogit_ceiling = 0.2\n",
+                "strict_tolerance",
             ),
         ] {
             let error = parse(&package(text)).unwrap_err();
             assert!(format!("{error:#}").contains(named), "{text}: {error:#}");
         }
+        let (config, _) = parse(&package("[worker_config.shadow]\nlogit_ceiling = 0.3\n")).unwrap();
+        assert_eq!(config.worker_config.shadow.logit_ceiling, 0.3);
+        assert_eq!(config.worker_config.shadow.strict_tolerance, 1.6e-2);
     }
 
     /// The stated paths are what the file named, tables and options alike, and nothing it left
@@ -298,8 +301,7 @@ mod tests {
         let (config, _) = parse(&package(
             "served_model_name = \"served\"\nhosts = [\"host-0\", \"host-1\"]\n\
              tensor_parallel_size = 2\ndata_parallel_size = 2\nmax_model_len = 4096\n\
-             mem_fraction_static = 0.5\n\
-             [quantization]\nmode = \"quality\"\nmodules = { mlp = \"bf16\" }\n",
+             mem_fraction_static = 0.5\n",
         ))
         .unwrap();
         let text = printed(&config).unwrap();
@@ -515,25 +517,16 @@ mod tests {
         assert!(unstated.is_err());
     }
 
-    /// The precision policy, expert parallelism, prefix caching and the scheduler budgets reach
-    /// the engine configuration as stated, and unstated budgets stay unstated for the engine to
-    /// default.
+    /// Expert parallelism, prefix caching and the scheduler budgets reach the engine
+    /// configuration as stated, and unstated budgets stay unstated for the engine to default.
     #[test]
     fn grouped_options_reach_the_engine() {
         let (_, engine) = lowered(&package(
-            "[quantization]\nmode = \"performance\"\n\
-             [moe_config]\nexpert_parallel = true\n\
+            "[moe_config]\nexpert_parallel = true\n\
              [kv_cache_config]\nprefix_caching = false\n\
              [scheduler_config]\nchunked_prefill_size = 512\n",
         ))
         .unwrap();
-        assert_eq!(
-            engine.model.quantization,
-            proto::config::Quantization {
-                mode: Some(PrecisionMode::Performance),
-                modules: Default::default(),
-            }
-        );
         assert!(engine.moe.expert_parallel);
         assert!(!engine.kv_cache.prefix_caching);
         assert_eq!(
@@ -541,6 +534,65 @@ mod tests {
             std::num::NonZeroUsize::new(512)
         );
         assert_eq!(engine.max_num_batched_tokens, None);
+    }
+
+    /// An expert union of schedulers lies on one host: one whose one-rank groups span two hosts is
+    /// refused naming both, the same union on one host's GPUs resolves, and dedicated expert
+    /// workers on another host than the attention ranks resolve.
+    #[test]
+    fn an_expert_union_of_schedulers_lies_on_one_host() {
+        let union = |placements: &[&str]| {
+            let groups: String = placements
+                .iter()
+                .enumerate()
+                .map(|(index, ranks)| {
+                    format!(
+                        "[[worker_groups]]\nid = \"model-{index}\"\nranks = [\"{ranks}\"]\n\
+                         queue_depth = 2\n[worker_groups.blocks.model]\n"
+                    )
+                })
+                .collect();
+            package(&format!(
+                "hosts = [\"host-0\", \"host-1\"]\ndata_parallel_size = {}\n\
+                 [admin_config]\njoin = 29731\n\
+                 [moe_config]\nexpert_parallel = true\n{groups}",
+                placements.len()
+            ))
+        };
+
+        let error = lowered(&union(&[
+            "host-0/cuda:0",
+            "host-0/cuda:1",
+            "host-1/cuda:0",
+            "host-1/cuda:1",
+        ]))
+        .expect_err("a union over two hosts resolved");
+        let reason = format!("{error:#}");
+        assert!(
+            reason.contains("host-0, host-1") && reason.contains("one host"),
+            "{reason}"
+        );
+
+        let (_, engine) = lowered(&union(&[
+            "host-1/cuda:0",
+            "host-1/cuda:1",
+            "host-1/cuda:2",
+            "host-1/cuda:3",
+        ]))
+        .unwrap();
+        assert!(engine.expert_union());
+
+        let (_, dedicated) = lowered(&package(
+            "hosts = [\"host-0\", \"host-1\"]\n\
+             [admin_config]\njoin = 29731\n\
+             [moe_config]\nexpert_parallel = true\n\
+             [[worker_groups]]\nid = \"attention\"\nranks = [\"host-0/cuda:0-1\"]\nqueue_depth = 2\n\
+             [worker_groups.blocks.model]\ntensor_parallel_size = 2\n\
+             [[worker_groups]]\nid = \"experts\"\nrole = \"experts\"\nranks = [\"host-1/cuda:0-1\"]\n\
+             queue_depth = 2\n",
+        ))
+        .unwrap();
+        assert!(dedicated.expert_union());
     }
 
     /// Every egress entry is one dialable address: `<host>:<port>` with a port from 1 to 65535,
@@ -655,8 +707,8 @@ mod tests {
         );
     }
 
-    /// A node finds itself in `hosts` by its host name; the first host leads and accepts the
-    /// others at its join port, and a host the list does not name serves none of it.
+    /// A node's place is its entry's position in `hosts`; the first entry leads and accepts the
+    /// others at its join port, and a node the list does not name serves none of it.
     #[test]
     fn a_node_finds_its_place_in_the_hosts() {
         use super::super::Identity;

@@ -57,6 +57,12 @@
 //! runner. Two generations' graphs of a bucket address the same region: only one of them
 //! replays at a time, on the runner's stream.
 //!
+//! The region is lent as a lease (`platform::Lease`): every input tensor, every tensor a forward
+//! allocates, and every graph captured over them hold it, as a capture holds the lease of every
+//! operand its launches name (a weight, a table, the arena, a transport's views). A graph returns
+//! its leases only after the device passed its last replay, so no memory it addresses is released
+//! while it can still run.
+//!
 //! ## Generations
 //!
 //! A new generation of kernels is prepared beside the serving graphs, one bucket at a time, by
@@ -95,11 +101,11 @@ use self::update::{
     check_steady_for_next, first_uses, needs_generation_capture, same_launches, shadowed,
     split_region,
 };
-pub use self::update::{Graph, Launches};
+pub use self::update::{Graph, Launches, Probed};
 pub(crate) use self::update::{RetargetPlan, Retargeted};
 
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -108,7 +114,7 @@ use ops::Generation;
 use ops::allocator::ALIGNMENT;
 use ops::breaks::BREAK;
 use ops::{Context, ContextGuard};
-use platform::{DeviceRange, Event, EventFlags, Stream};
+use platform::{DeviceRange, Event, EventFlags, Issued, Lease, Stream};
 use proto::report::KernelLaunch;
 use tensor::{DType, Device, Shape, Tensor};
 
@@ -125,9 +131,9 @@ pub(crate) type Table = Vec<(Cow<'static, str>, String, String)>;
 /// and its fingerprint (`ops::fingerprint`).
 type Recorded = Vec<(Cow<'static, str>, String, String, u64, u64)>;
 
-/// Input copies: `(offset in a slot's values, device address, bytes)` per copy, in the order the
-/// forward makes them.
-type Copies = Vec<(u64, u64, u64)>;
+/// Input copies, in the order the forward makes them: each from its offset in a slot's values to
+/// its destination ([`ops::InputCopy`]).
+type Copies = Vec<ops::InputCopy>;
 
 /// What a profile run found of each bucket it ran ([`Graphs::profile_run`]): its launch table,
 /// the most one compared call of it carves from a shadow region, and the values area its input
@@ -212,6 +218,25 @@ pub trait Forward: Send {
     fn graphs(&self) -> &Graphs;
 }
 
+/// The device bytes a probe of the warm-up's instantiation measures at least before it stops
+/// ([`Graphs::probe`]): many times the 2 MiB chunks the driver's memory grows by, so that the
+/// cost per kernel node read from it is not the rounding of a few chunks.
+pub const PROBE_BYTES: u64 = 256 << 20;
+
+/// The order in which a probe instantiates `count` graphs sorted by size ([`Graphs::probe`]):
+/// their positions in the bit-reversed order of their binary numbers, so that every prefix of the
+/// order is spread evenly over the sizes (the first half of any prefix of a power of two's length
+/// takes one position from each half of the sorted graphs, a quarter from each quarter, and so
+/// on). However few graphs the probe instantiates, they are a cross-section of all of them.
+pub(crate) fn spread(count: usize) -> Vec<usize> {
+    let bits = usize::BITS - count.saturating_sub(1).leading_zeros();
+    let mut order: Vec<usize> = (0..count).collect();
+    if bits > 0 {
+        order.sort_by_key(|&position| position.reverse_bits() >> (usize::BITS - bits));
+    }
+    order
+}
+
 /// What one capture cost, as the capture thread measured it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Costs {
@@ -249,15 +274,42 @@ pub struct Graphs {
     slots: usize,
     /// Whether these are a rehearsal's graphs ([`Graphs::rehearsal`]).
     rehearses: bool,
-    /// The device address of the runner's input tensors: the start of the runner's region, and
-    /// for a rehearsal's graphs the start of the rehearsal's memory while it rehearses.
-    inputs_at: Cell<u64>,
+    /// The lease of the block of the runner's input tensors: the start of the runner's region,
+    /// and for a rehearsal's graphs the start of the rehearsal's memory while it rehearses;
+    /// `None` for graphs that hold no device, and for a rehearsal's before it rehearses.
+    input_block: RefCell<Option<Lease>>,
     /// Optional local-group spin barrier aligning TP ranks immediately before `cuGraphLaunch`.
     launch_barrier: RefCell<Option<Arc<LaunchBarrier>>>,
+    /// The page-locked buffer eager forwards stage their host values through
+    /// ([`Graphs::run_eager`]): allocated by the first forward that stages and kept for the
+    /// later ones, so serving allocates no page-locked memory a call.
+    eager_staging: RefCell<Option<Arc<platform::PinnedBuffer>>>,
+    /// The device arena the forwards address by index, whose held extent each launch leases
+    /// until the device ran it ([`Graphs::launch_leases`]); `None` for graphs lent no arena.
+    arena: RefCell<Option<crate::memory::pool::Extent>>,
     state: RefCell<State>,
 }
 
 impl Graphs {
+    /// Lends these graphs the device arena their forwards address by index: every replay and
+    /// eager forward leases its held extent as it is issued ([`Graphs::launch_leases`]).
+    pub(crate) fn lend_arena(&self, extent: crate::memory::pool::Extent) {
+        *self.arena.borrow_mut() = Some(extent);
+    }
+
+    /// What a launch on `cuda` holds until the device ran it: the region its context allocates
+    /// from, which outlives these graphs' drop while the launch runs, and the arena's held
+    /// extent, which a give-back of the arena's units waits for. Taken before the launch is
+    /// issued and returned behind a point recorded after it ([`Issued`]).
+    fn launch_leases(&self, cuda: &Cuda) -> Issued {
+        let mut issued = Issued::new(&cuda.stream);
+        issued.hold(cuda.region.clone());
+        if let Some(extent) = self.arena.borrow().as_ref() {
+            issued.hold(extent.lease());
+        }
+        issued
+    }
+
     /// Graphs that hold no device, serving `kernels`: profile runs, and captures and generation
     /// updates without their device steps. `inputs` is the bytes of the runner's input tensors.
     pub fn meta(kernels: Arc<Generation>, inputs: u64) -> Self {
@@ -268,10 +320,18 @@ impl Graphs {
             inputs,
             slots: 2,
             rehearses: false,
-            inputs_at: Cell::new(0),
+            input_block: RefCell::new(None),
             launch_barrier: RefCell::new(None),
+            eager_staging: RefCell::new(None),
+            arena: RefCell::new(None),
             state: RefCell::new(State::new(kernels, None)),
         }
+    }
+
+    /// The device address of the runner's input tensors ([`Graphs::input_block`]); zero when
+    /// they lie nowhere.
+    fn inputs_at(&self) -> Option<Lease> {
+        self.input_block.borrow().clone()
     }
 
     /// Graphs that capture and replay on `stream` with `kernels`.
@@ -283,8 +343,9 @@ impl Graphs {
     /// its input buffer starts with, which takes one more whenever every slot is still read by a
     /// replay's copies in flight.
     ///
-    /// The caller keeps `region` mapped at its address for as long as these graphs, and the
-    /// graphs beside them, exist.
+    /// `region` is the region's lease: every input tensor, every tensor a forward allocates and
+    /// every graph captured over them holds it, so the region stays mapped at its address for as
+    /// long as any of them exists.
     ///
     /// # Errors
     ///
@@ -293,7 +354,7 @@ impl Graphs {
     pub fn new(
         stream: Stream,
         kernels: Arc<Generation>,
-        region: DeviceRange,
+        region: Lease,
         inputs: u64,
         values: u64,
         slots: usize,
@@ -301,9 +362,10 @@ impl Graphs {
         let device = stream.device();
         let ordinal = usize::try_from(device.0)
             .map_err(|_| Error::Invalid(format!("{device} names no GPU ordinal")))?;
-        let (base, allocator) = split_region(region, inputs)?;
+        let (block, allocator) = split_region(&region, inputs)?;
 
         let buffer = InputBuffer::pinned(device, inputs, values, slots)?;
+        let preparing = Context::meta(Some(allocator.range()));
         let cuda = Self::build_cuda(
             Context::new(ordinal, stream.clone(), Arc::clone(&kernels), allocator),
             stream.clone(),
@@ -314,12 +376,14 @@ impl Graphs {
         Ok(Self {
             device: Some(cuda),
             profile: Context::meta(None),
-            preparing: Context::meta(Some(allocator)),
+            preparing,
             inputs,
             slots,
             rehearses: false,
-            inputs_at: Cell::new(base),
+            input_block: RefCell::new(Some(block)),
             launch_barrier: RefCell::new(None),
+            eager_staging: RefCell::new(None),
+            arena: RefCell::new(None),
             state: RefCell::new(State::new(kernels, Some(buffer))),
         })
     }
@@ -346,30 +410,40 @@ impl Graphs {
             let graphs = Self::meta(kernels, self.inputs);
             self.apply_splits(&graphs)?;
             graphs.adopt_profiles(&self.profiles());
+            graphs
+                .preparing
+                .set_expert_load(self.preparing.expert_load());
             return Ok(graphs);
         };
 
         let stream = Stream::new(cuda.stream.device())?;
-        let (base, allocator) = split_region(cuda.region, self.inputs)?;
+        let (block, allocator) = split_region(&cuda.region, self.inputs)?;
         let graphs = Self {
             device: Some(Self::build_cuda(
                 cuda.launching.beside(stream.clone())?,
                 stream,
                 cuda.replays_on.clone(),
-                cuda.region,
+                cuda.region.clone(),
             )),
             profile: Context::meta(None),
-            preparing: Context::meta(Some(allocator)),
+            preparing: Context::meta(Some(allocator.range())),
             inputs: self.inputs,
             slots: 1,
             rehearses: false,
-            inputs_at: Cell::new(base),
+            input_block: RefCell::new(Some(block)),
             launch_barrier: RefCell::new(None),
+            eager_staging: RefCell::new(None),
+            arena: RefCell::new(None),
             state: RefCell::new(State::new(kernels, None)),
         };
         self.apply_splits(&graphs)?;
         // A capture beside these graphs is checked against the launches their profile states.
         graphs.adopt_profiles(&self.profiles());
+        // Their launching context lends the load as it stands (`Context::beside`); their meta
+        // forwards lend the same.
+        graphs
+            .preparing
+            .set_expert_load(self.preparing.expert_load());
         Ok(graphs)
     }
 
@@ -403,7 +477,7 @@ impl Graphs {
             cuda.launching.beside(stream.clone())?,
             stream,
             cuda.replays_on.clone(),
-            cuda.region,
+            cuda.region.clone(),
         );
         *rehearsing.rehearsal.borrow_mut() = Some(memory);
         let graphs = Self {
@@ -414,8 +488,10 @@ impl Graphs {
             slots: 1,
             rehearses: true,
             // No input tensor of a rehearsal's forward lies anywhere until it rehearses.
-            inputs_at: Cell::new(0),
+            input_block: RefCell::new(None),
             launch_barrier: RefCell::new(None),
+            eager_staging: RefCell::new(None),
+            arena: RefCell::new(None),
             state: RefCell::new(State::new(kernels, Some(buffer))),
         };
         self.apply_splits(&graphs)?;
@@ -441,7 +517,8 @@ impl Graphs {
 
         let region = Arc::new(update::RehearsalRegion::new(
             cuda.stream.device(),
-            cuda.region.bytes(),
+            usize::try_from(cuda.region.bytes())
+                .map_err(|_| Error::Invalid("a region past the address space".into()))?,
         )?);
         *held = Some(Arc::clone(&region));
         Ok(region)
@@ -469,7 +546,7 @@ impl Graphs {
     pub fn over(
         &self,
         kernels: Arc<Generation>,
-        region: Option<DeviceRange>,
+        region: Option<Lease>,
         inputs: u64,
         values: u64,
     ) -> Result<Self> {
@@ -477,9 +554,10 @@ impl Graphs {
             return self.measuring(kernels, inputs);
         };
 
-        let region = region.unwrap_or(cuda.region);
-        let (base, allocator) = split_region(region, inputs)?;
+        let region = region.unwrap_or_else(|| cuda.region.clone());
+        let (block, allocator) = split_region(&region, inputs)?;
         let buffer = InputBuffer::pinned(cuda.stream.device(), inputs, values, self.slots)?;
+        let preparing = Context::meta(Some(allocator.range()));
         let launching = cuda.launching.over(allocator)?;
         launching.set_kernels(Arc::clone(&kernels));
 
@@ -491,12 +569,16 @@ impl Graphs {
                 region,
             )),
             profile: Context::meta(None),
-            preparing: Context::meta(Some(allocator)),
+            preparing,
             inputs,
             slots: self.slots,
             rehearses: false,
-            inputs_at: Cell::new(base),
+            input_block: RefCell::new(Some(block)),
             launch_barrier: RefCell::new(self.launch_barrier.borrow().clone()),
+            // A rehearsal's graphs stage through a buffer of their own, made when they first
+            // stage, rather than the serving graphs' buffer a serving call may be using.
+            eager_staging: RefCell::new(None),
+            arena: RefCell::new(None),
             state: RefCell::new(State::new(kernels, Some(buffer))),
         };
         self.apply_splits(&graphs)?;
@@ -527,9 +609,7 @@ impl Graphs {
     /// allocates in, input tensors included ([`Graphs::peak`]). Zero for graphs that hold no
     /// device.
     pub(crate) fn region_bytes(&self) -> u64 {
-        self.device
-            .as_ref()
-            .map_or(0, |cuda| cuda.region.bytes() as u64)
+        self.device.as_ref().map_or(0, |cuda| cuda.region.bytes())
     }
 
     /// The bytes of the runner's input tensors at the start of its region.
@@ -539,9 +619,7 @@ impl Graphs {
 
     /// The base device address of the runner's region; zero for graphs that hold no device.
     pub(crate) fn region_base(&self) -> u64 {
-        self.device
-            .as_ref()
-            .map_or(0, |cuda| cuda.region.ptr().address())
+        self.device.as_ref().map_or(0, |cuda| cuda.region.address())
     }
 
     /// Takes over from `from`, the graphs of the shape the runner served until now, what counts
@@ -566,11 +644,6 @@ impl Graphs {
         self.rehearses
     }
 
-    /// The stream these graphs issue on; `None` for graphs that hold no device.
-    pub(crate) fn stream(&self) -> Option<&Stream> {
-        self.device.as_ref().map(|cuda| &cuda.stream)
-    }
-
     /// The device a runner makes its tensors on: the GPU these graphs issue on, or the meta
     /// device for graphs that hold none.
     pub(crate) fn device(&self) -> Device {
@@ -592,17 +665,20 @@ impl Graphs {
         let shape = shape.into();
         let _ = self.validate_input_range(offset, &shape, dtype)?;
 
-        let address = self
-            .device
-            .as_ref()
-            .map_or(0, |_| self.inputs_at.get() + offset);
+        let block = self.input_block.borrow();
+        let (Some(_), Some(block)) = (&self.device, block.as_ref()) else {
+            return Ok(ops::meta_at(0, shape, dtype)?);
+        };
+        let bytes = (shape.elem_count() as u64)
+            * ops::abi::bytes(dtype).ok_or_else(|| {
+                Error::Invalid(format!("an input of {} elements", ops::abi::name(dtype)))
+            })?;
+        let lease = block.slice(offset, bytes)?;
 
-        // SAFETY: on a GPU the address lies in the input block at the start of the runner's
-        // region, which the caller of `Graphs::new` keeps mapped for as long as these graphs and
-        // the graphs beside them exist and which only the copies the runner's graphs issue
-        // write; or in a rehearsal's memory, which these graphs hold while it rehearses. On the
-        // meta device nothing is read.
-        Ok(unsafe { ops::external(address, shape, dtype, &self.device()) }?)
+        // SAFETY: the lease lies in the input block at the start of the runner's region, or in a
+        // rehearsal's memory while it rehearses, which only the copies the runner's graphs issue
+        // write.
+        Ok(unsafe { ops::external(&lease, shape, dtype, &self.device()) }?)
     }
 
     /// Installs the launching context on this thread until the guard drops: what a runner reads
@@ -750,6 +826,14 @@ impl Graphs {
         }
     }
 
+    /// Makes `kernels` the generation these graphs serve, for graphs that capture nothing and
+    /// keep no generation beside it: the shadow sandbox's, whose eager probe steps state their
+    /// generation each, once a candidate committed. The generation they served before is no
+    /// longer referenced by them, so its modules can be unloaded.
+    pub(crate) fn serve_eagerly(&self, kernels: Arc<Generation>) {
+        self.state.borrow_mut().serving = kernels;
+    }
+
     /// Takes `profiles`, the result of a profile run of the same runner over graphs that hold no
     /// device, as these graphs' own: a bucket's launch table does not depend on where its forward
     /// allocates or on how many units the rank's cache holds, so the start profiles once, before
@@ -815,14 +899,23 @@ impl Graphs {
     ) -> Result<(Launches, u64)> {
         let context = match &self.device {
             Some(cuda) => {
-                let (_, allocator) = split_region(cuda.region, self.inputs)?;
+                let (_, allocator) = split_region(&cuda.region, self.inputs)?;
                 let unbounded = (u64::MAX / 4) as usize;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "a meta context's address space is a value no launch reads"
+                )]
                 Context::meta(Some(DeviceRange::new(allocator.ptr(), unbounded)))
             }
             None => Context::meta(None),
         };
         context.set_axes(self.splits()?)?;
         context.set_kernels(Arc::clone(kernels));
+        // The forward reads the expert load the graphs' captures counted into
+        // ([`Graphs::lend_expert_load`]), so a routed layer's launch fingerprints as the captured
+        // one does: a rank that counts the load (a tensor group's first) and one that counts none
+        // examine a generation alike.
+        context.set_expert_load(self.preparing.expert_load());
         let (table, prints, copies, shadow) = self.meta_forward(&context, runner, bucket, true)?;
         let written = context.take_written_layouts();
         self.keep_profile(bucket, &table, &copies, shadow);
@@ -840,8 +933,8 @@ impl Graphs {
     pub fn holds(&self, peak: u64) -> Result<bool> {
         match &self.device {
             Some(cuda) => {
-                let (_, allocator) = split_region(cuda.region, self.inputs)?;
-                Ok(peak <= allocator.bytes() as u64)
+                let (_, allocator) = split_region(&cuda.region, self.inputs)?;
+                Ok(peak <= allocator.bytes())
             }
             None => Ok(true),
         }
@@ -889,6 +982,122 @@ impl Graphs {
         buckets
     }
 
+    /// Instantiates graphs not yet instantiated, spread evenly over their sizes ([`spread`]),
+    /// both executables of each (the graph's own and the copy [`Graphs::instantiate`] makes for
+    /// the standing update room), until the device's free memory fell by at least
+    /// [`PROBE_BYTES`] or none is left, and
+    /// keeps what that took with the kernel nodes it covered ([`Probed`]): the measured cost of
+    /// a kernel node's instantiation on this device, for this model and these kernels, from which
+    /// the warm-up projects what the rest of its instantiation takes
+    /// ([`Graphs::instantiation_ahead`]) before the start makes room for it. A second probe
+    /// returns the first's figure. `None` for graphs that hold no device.
+    ///
+    /// # Errors
+    ///
+    /// When the driver refuses an instantiation or the device's memory cannot be read.
+    pub fn probe(&self) -> Result<Option<Probed>> {
+        let Some(cuda) = &self.device else {
+            return Ok(None);
+        };
+        let device = cuda.stream.device();
+
+        let mut state = self.state.borrow_mut();
+        if let Some(probed) = state.probed {
+            return Ok(Some(probed));
+        }
+        let mut pending: Vec<&mut Graph> = state
+            .graphs
+            .values_mut()
+            .filter(|graph| !graph.at_first_replay)
+            .filter(|graph| {
+                graph
+                    .executable
+                    .as_ref()
+                    .is_some_and(|executable| executable.renewed().is_none())
+            })
+            .collect();
+        // A cross-section of the graphs, spread evenly over their sizes: what a graph's
+        // instantiation takes a kernel node differs between graphs of different sizes, and the
+        // probe stands for all of them.
+        pending.sort_by_key(|graph| {
+            graph
+                .executable
+                .as_ref()
+                .map_or(0, Executable::kernel_nodes)
+        });
+        let order = spread(pending.len());
+        let mut pending: Vec<Option<&mut Graph>> = pending.into_iter().map(Some).collect();
+
+        let began = device.memory_info()?.free;
+        let mut nodes = 0_u64;
+        // The copies are held until the figure is read, as `instantiate` holds its own; the
+        // driver keeps their memory once they are destroyed, for the instantiations after them.
+        let mut copies = Vec::new();
+        for index in order {
+            let Some(graph) = pending[index].take() else {
+                continue;
+            };
+            let Some(executable) = graph.executable.as_mut() else {
+                continue;
+            };
+            Self::refresh_executable(device, executable, &mut graph.costs)?;
+            let mut copy = executable.clone_templates()?;
+            copy.instantiate()?;
+            copies.push(copy);
+            nodes = nodes.saturating_add(executable.kernel_nodes());
+            if began.saturating_sub(device.memory_info()?.free) >= PROBE_BYTES {
+                break;
+            }
+        }
+        let bytes = began.saturating_sub(device.memory_info()?.free);
+        drop(copies);
+
+        let probed = Probed { bytes, nodes };
+        state.probed = Some(probed);
+        Ok(Some(probed))
+    }
+
+    /// The device bytes the instantiation of every graph not yet instantiated takes, both
+    /// executables of each, at the cost per kernel node the probe measured
+    /// ([`Graphs::probe`]): what the rest of the warm-up's instantiation adds to the process.
+    /// Zero before a probe, once every graph is instantiated, and for graphs that hold no device.
+    pub fn instantiation_ahead(&self) -> u64 {
+        let state = self.state.borrow();
+        let Some(probed) = state.probed else {
+            return 0;
+        };
+        let nodes = state
+            .graphs
+            .values()
+            .filter(|graph| !graph.at_first_replay)
+            .filter_map(|graph| graph.executable.as_ref())
+            .filter(|executable| executable.renewed().is_none())
+            .map(Executable::kernel_nodes)
+            .sum();
+        probed.projected(nodes)
+    }
+
+    /// The graphs the warm-up has yet to instantiate, and the kernel nodes they launch: what a
+    /// start that cannot make room for them names.
+    pub fn instantiation_left(&self) -> (usize, u64) {
+        let state = self.state.borrow();
+        state
+            .graphs
+            .values()
+            .filter(|graph| !graph.at_first_replay)
+            .filter_map(|graph| graph.executable.as_ref())
+            .filter(|executable| executable.renewed().is_none())
+            .fold((0, 0), |(graphs, nodes), executable| {
+                (graphs + 1, nodes + executable.kernel_nodes())
+            })
+    }
+
+    /// What the probe of these graphs' instantiation measured ([`Graphs::probe`]); `None` before
+    /// it, and for graphs that hold no device.
+    pub fn probed(&self) -> Option<Probed> {
+        self.state.borrow().probed
+    }
+
     /// Instantiates every graph these graphs hold that is not instantiated, each measuring the
     /// device bytes its instantiation takes ([`Costs::bytes`]): what a worker does at the end of
     /// its warm-up, before it serves (`Worker::instantiate`). No replay then instantiates a
@@ -907,7 +1116,12 @@ impl Graphs {
         let device = cuda.stream.device();
 
         let mut state = self.state.borrow_mut();
-        for graph in state.graphs.values_mut() {
+        // A graph installed to be instantiated at its first replay is left to it.
+        for graph in state
+            .graphs
+            .values_mut()
+            .filter(|graph| !graph.at_first_replay)
+        {
             if let Some(executable) = graph.executable.as_mut() {
                 Self::refresh_executable(device, executable, &mut graph.costs)?;
             }
@@ -923,6 +1137,7 @@ impl Graphs {
         let copies = state
             .graphs
             .values()
+            .filter(|graph| !graph.at_first_replay)
             .filter_map(|graph| graph.executable.as_ref())
             .map(|executable| {
                 let mut copy = executable.clone_templates()?;
@@ -1039,7 +1254,7 @@ impl Graphs {
 
     /// The input copies of `bucket`'s serving graph, as
     /// `(offset in the slot's values, device address, bytes)`; `None` for an uncaptured bucket.
-    pub fn input_copies(&self, bucket: &Bucket) -> Option<Vec<(u64, u64, u64)>> {
+    pub fn input_copies(&self, bucket: &Bucket) -> Option<Copies> {
         let state = self.state.borrow();
         state.served(bucket).map(|(_, graph)| graph.copies.clone())
     }
@@ -1139,6 +1354,54 @@ impl Graphs {
         Ok(())
     }
 
+    /// Prepares a step of `bucket` as [`Graphs::prepare_inputs_sized`] does, with no bytes of
+    /// input tensors, for a forward whose launches its bucket does not fix alone (a media call,
+    /// whose bucket stands for the request shapes that map to it): the forward runs under the
+    /// meta context with the kernels of the graph it prepares for, recording its launches, and the
+    /// step is prepared only when its launches, their fingerprints and its input copies are the
+    /// ones that graph's capture recorded. Returns whether it was: `false`, with nothing prepared,
+    /// when the bucket holds no graph or the forward launches otherwise, which the caller then
+    /// computes eagerly.
+    ///
+    /// # Errors
+    ///
+    /// What the forward refuses.
+    pub(crate) fn prepare_matching(&self, runner: &dyn Forward, bucket: &Bucket) -> Result<bool> {
+        let chosen = {
+            let state = self.state.borrow();
+            state
+                .chosen(bucket, state.stamp)
+                .map(|(generation, graph)| {
+                    (
+                        generation,
+                        (
+                            graph.table.clone(),
+                            graph.prints.clone(),
+                            graph.copies.clone(),
+                        ),
+                        Arc::clone(&graph.kernels),
+                    )
+                })
+        };
+        let Some((generation, captured, kernels)) = chosen else {
+            return Ok(false);
+        };
+
+        // A slot no replay takes is taken again by the next step: its copies are none.
+        let slot = self.fill_slot_sized(0, |_| Ok(()))?;
+        self.preparing.set_kernels(kernels);
+        self.lend_values(&self.preparing, slot)?;
+        let (table, prints, copies, _) =
+            self.meta_forward(&self.preparing, runner, bucket, true)?;
+        if (table, prints, copies) != captured {
+            return Ok(false);
+        }
+
+        self.state.borrow_mut().prepared =
+            Some(Prepared::Inputs(bucket.clone(), slot, Some(generation), 0));
+        Ok(true)
+    }
+
     /// Issues the step [`Graphs::prepare_inputs`] prepared for `bucket`: the batched copy of
     /// the slot's bytes to the input tensors and to the destinations of the graph's input
     /// copies, then the graph's launch. Returns the graph's output tensors, which hold the
@@ -1186,13 +1449,15 @@ impl Graphs {
         // the commit.
         Self::refresh_executable(cuda.stream.device(), executable, &mut graph.costs)?;
 
-        buffer.issue(
+        // The copies and the launch return their leases behind one point, after the launch.
+        let mut held = self.launch_leases(cuda);
+        held.join(buffer.issue(
             slot,
             &cuda.stream,
-            self.inputs_at.get(),
+            self.inputs_at().as_ref(),
             copy_bytes,
             &graph.copies,
-        )?;
+        )?)?;
         buffer.release(slot, &cuda.stream)?;
 
         // Align all local ranks of a TP group right before `cuGraphLaunch` so Layer-0
@@ -1210,7 +1475,10 @@ impl Graphs {
         if let Some(step_id) = step {
             cuda.launching.sync_step(step_id);
         }
-        bracket(&cuda.stream, step, || executable.launch(&*backend))??;
+        let launched = bracket(&cuda.stream, step, || executable.launch(&*backend));
+        drop(held);
+        launched??;
+        cuda.traced_forward();
         cuda.done.record(&cuda.stream)?;
         *launches += executable.kernel_nodes();
         *replays += 1;
@@ -1275,18 +1543,28 @@ impl Graphs {
         };
         Self::refresh_executable(cuda.stream.device(), executable, &mut graph.costs)?;
 
+        let mut held = self.launch_leases(cuda);
         if let Some(slot) = slot {
             let Some(buffer) = buffer.as_mut() else {
                 return Err(Error::State("the graphs hold no input buffer"));
             };
-            buffer.issue(slot, &cuda.stream, self.inputs_at.get(), 0, &graph.copies)?;
+            held.join(buffer.issue(
+                slot,
+                &cuda.stream,
+                self.inputs_at().as_ref(),
+                0,
+                &graph.copies,
+            )?)?;
             buffer.release(slot, &cuda.stream)?;
         }
 
         let step = step.take();
         let backend = backend(&cuda.stream)?;
         let _guard = cuda.launching.enter();
-        bracket(&cuda.stream, step, || executable.launch(&*backend))??;
+        let launched = bracket(&cuda.stream, step, || executable.launch(&*backend));
+        drop(held);
+        launched??;
+        cuda.traced_forward();
         cuda.done.record(&cuda.stream)?;
         *launches += executable.kernel_nodes();
         *replays += 1;
@@ -1311,8 +1589,14 @@ impl Graphs {
         let cuda = self.cuda()?;
         let (slot, _, copy_bytes) = self.take_prepared(bucket)?;
 
-        self.with_buffer(|buffer| {
-            buffer.issue(slot, &cuda.stream, self.inputs_at.get(), copy_bytes, &[])
+        let copied = self.with_buffer(|buffer| {
+            buffer.issue(
+                slot,
+                &cuda.stream,
+                self.inputs_at().as_ref(),
+                copy_bytes,
+                &[],
+            )
         })?;
         self.lend_values(&cuda.launching, slot)?;
 
@@ -1322,13 +1606,20 @@ impl Graphs {
             state.step.take()
         };
         cuda.launching.reset();
+        // The forward's launches hold the region and the arena until the device ran them, not
+        // until the host call returns.
+        let mut held = self.launch_leases(cuda);
+        held.join(copied)?;
         let outputs = bracket(&cuda.stream, step, || {
             let _guard = cuda.launching.enter();
             runner.forward(bucket)
-        })?;
+        });
+        drop(held);
+        let outputs = outputs?;
 
         // The forward's own copies read the slot, so the slot is free only behind them.
         self.with_buffer(|buffer| buffer.release(slot, &cuda.stream))?;
+        cuda.traced_forward();
         cuda.done.record(&cuda.stream)?;
 
         // A forward that ran launched what the bucket's profile run did.
@@ -1340,8 +1631,9 @@ impl Graphs {
 
     /// Runs an uncaptured closure eagerly under this graph runner's launching context and stream
     /// (falling back to direct execution when these graphs hold no device). When `staging_bytes`
-    /// is positive, lends a temporary page-locked host buffer for async host-to-device copies and
-    /// synchronizes the stream before releasing it.
+    /// is positive, lends the graphs' page-locked staging buffer of at least that many bytes for
+    /// async host-to-device copies and synchronizes the stream before it returns, so the next
+    /// forward may reuse the buffer.
     pub fn run_eager<T>(
         &self,
         staging_bytes: usize,
@@ -1350,26 +1642,44 @@ impl Graphs {
         let Ok(cuda) = self.cuda() else {
             return f().map_err(Error::from);
         };
-        let pinned = (staging_bytes > 0)
-            .then(|| platform::PinnedBuffer::new(cuda.stream.device(), staging_bytes))
-            .transpose()?;
-        if let Some(buf) = &pinned {
+        // The staging buffer outlives the forward: a page-locked allocation of a call's
+        // staging peak costs far more than the call's copies (a second for gigabytes), so it is
+        // made once, at the first forward that stages, and grown only for a larger peak. The
+        // stream is synchronized before this returns, so the next forward reuses it whole.
+        let mut staging = self.eager_staging.borrow_mut();
+        if staging_bytes > 0 && staging.as_ref().is_none_or(|held| held.len() < staging_bytes) {
+            *staging = None;
+            *staging = Some(Arc::new(platform::PinnedBuffer::new(
+                cuda.stream.device(),
+                staging_bytes,
+            )?));
+        }
+        let pinned = staging.as_ref().filter(|_| staging_bytes > 0);
+        if let Some(buf) = pinned {
             // SAFETY: `buf` stays alive and exclusively owned by this context until the stream
-            // synchronizes below and the buffer pointer is cleared.
+            // synchronizes below and the buffer pointer is cleared; the copies from it hold its
+            // lease.
             unsafe {
                 cuda.launching
-                    .set_input_buffer(buf.as_ptr(), buf.len() as u64)
-            };
+                    .set_input_buffer(buf.as_ptr(), buf.len() as u64, Some(buf.lease()))
+            }?;
         }
         cuda.launching.reset();
+        let held = self.launch_leases(cuda);
         let out = {
             let _guard = cuda.launching.enter();
             f().map_err(Error::from)
         };
+        drop(held);
+        // The forward is stated before the synchronize below, which observes it.
+        cuda.traced_forward();
         if pinned.is_some() {
             let synced = cuda.stream.synchronize();
-            // SAFETY: null withdraws the temporary staging buffer once all copies completed.
-            unsafe { cuda.launching.set_input_buffer(std::ptr::null_mut(), 0) };
+            // SAFETY: null withdraws the staging buffer once all copies completed.
+            unsafe {
+                cuda.launching
+                    .set_input_buffer(std::ptr::null_mut(), 0, None)
+            }?;
             synced?;
         }
         cuda.done.record(&cuda.stream)?;
@@ -1403,16 +1713,17 @@ impl Graphs {
     // ---- Capture: the capture thread's graphs ----
 
     /// Constructs the CUDA launching side over `region` with fresh completion and load cells.
-    fn build_cuda(
-        launching: Context,
-        stream: Stream,
-        replays_on: Stream,
-        region: DeviceRange,
-    ) -> Cuda {
+    fn build_cuda(launching: Context, stream: Stream, replays_on: Stream, region: Lease) -> Cuda {
+        // The graphs' recordings give back their leases only after their last replay (`ops`),
+        // so the trace's lease of the region returns behind the graphs' stream.
+        let lease =
+            platform::trace::Lease::grant(platform::trace::Range::Address(region.ptr().address()))
+                .behind(stream.clone());
         Cuda {
             launching,
             stream,
             replays_on,
+            lease,
             region,
             done: Event::new(EventFlags::default()),
             rehearsal: RefCell::new(None),
@@ -1618,17 +1929,18 @@ impl Graphs {
         ))?;
         // The region is the rehearsal's until the device passed what it issued there, which
         // the wait below covers.
-        let _lease = service::lock(&region.lease);
-        let (memory, bytes) = (region.memory.address(), region.memory.len());
-        let region = DeviceRange::new(platform::DevicePtr::from_address(memory), bytes);
-        let (base, allocator) = split_region(region, self.inputs)?;
-        self.inputs_at.set(base);
+        let _turn = service::lock(&region.turn);
+        let memory = region.memory.lease();
+        let (block, allocator) = split_region(&memory, self.inputs)?;
+        *self.input_block.borrow_mut() = Some(block.clone());
 
-        // SAFETY: the range is the allocation these graphs hold, which nothing else addresses.
-        unsafe { platform::memset_d8(memory, 0, bytes, &cuda.stream) }?;
+        // The rehearsal's fill and copies hold the region until the device passed them.
+        let mut held = platform::fill_u8(&memory, 0, &cuda.stream)?;
 
         let slot = self.fill_slot(|columns| runner.idle_inputs(bucket, columns))?;
-        self.with_buffer(|buffer| buffer.issue(slot, &cuda.stream, base, self.inputs, &[]))?;
+        held.join(self.with_buffer(|buffer| {
+            buffer.issue(slot, &cuda.stream, Some(&block), self.inputs, &[])
+        })?)?;
 
         let rehearsal = cuda.launching.rehearsal(cuda.stream.clone(), allocator)?;
         rehearsal.set_kernels(Arc::clone(kernels));
@@ -1692,12 +2004,12 @@ impl Graphs {
             return Ok(Graph {
                 table,
                 prints,
-                _retained: self.preparing.take_referenced(),
                 copies,
                 outputs: Vec::new(),
                 kernels: Arc::clone(kernels),
                 executable: None,
                 costs: Costs::default(),
+                at_first_replay: false,
             });
         };
 
@@ -1726,6 +2038,13 @@ impl Graphs {
         let began = Instant::now();
         let captured = {
             let _guard = cuda.launching.enter();
+            // The memory trace names the arena views this capture takes by the graph.
+            let _traced = platform::trace::capture(
+                cuda.stream.device().0,
+                cuda.region.ptr().address(),
+                bucket,
+                kernels.number(),
+            );
             capture::capture(&*backend, || {
                 // A captured forward carries the range markers of the modules it enters and the
                 // probes of the kernels its generation places, which every replay then runs; the
@@ -1746,8 +2065,6 @@ impl Graphs {
         // fingerprints of the captured launches are those a generation's examination of the
         // bucket states ([`Graphs::examine`]).
         let (table, prints, _) = shadowed(cuda.launching.take_launches());
-        // The equal tables the captured kernel nodes read, which the graph keeps alive.
-        let retained = cuda.launching.take_referenced();
         let copies = cuda.launching.take_input_copies();
         let (recording, outputs) = captured?;
 
@@ -1766,12 +2083,12 @@ impl Graphs {
         Ok(Graph {
             table,
             prints,
-            _retained: retained,
             copies,
             outputs,
             kernels: Arc::clone(kernels),
             executable: Some(executable),
             costs,
+            at_first_replay: false,
         })
     }
 
@@ -1826,8 +2143,15 @@ impl Graphs {
         let cuda = self.cuda()?;
         let serving = Arc::clone(&self.state.borrow().serving);
 
-        self.with_buffer(|buffer| {
-            buffer.issue(slot, &cuda.stream, self.inputs_at.get(), copy_bytes, &[])
+        // The copies hold the slot and the input tensors until the device passed them.
+        let _copied = self.with_buffer(|buffer| {
+            buffer.issue(
+                slot,
+                &cuda.stream,
+                self.inputs_at().as_ref(),
+                copy_bytes,
+                &[],
+            )
         })?;
         self.lend_values(&cuda.launching, slot)?;
 
@@ -1844,6 +2168,7 @@ impl Graphs {
         cuda.launching.set_expert_load(load);
 
         let released = self.with_buffer(|buffer| buffer.release(slot, &cuda.stream));
+        cuda.traced_forward();
         let recorded = cuda.done.record(&cuda.stream);
         let synced = cuda.stream.synchronize();
         let value = result?;
@@ -1859,8 +2184,8 @@ impl Graphs {
     /// candidate under `candidate` writes shadow outputs carved from `comparison`'s region, the
     /// reference under `serving` writes the tensors themselves, and `judge`'s `difference`
     /// kernel measures each pair. The resident shadow sandbox runs it on the probe step whose
-    /// logits left the update's tolerance, to name the operator that diverged. Returns the calls
-    /// compared and the largest difference among them.
+    /// logits left its strict tolerance, to name the operator that diverged. Returns the calls
+    /// compared, the largest difference among them and the function that differed most.
     ///
     /// # Errors
     ///
@@ -1879,15 +2204,22 @@ impl Graphs {
         changed: &[String],
         comparison: &Arc<std::sync::Mutex<ops::Comparison>>,
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
-    ) -> Result<(usize, f32)> {
+    ) -> Result<ops::Compared> {
         self.prepare_inputs(runner, bucket, fill)?;
         let (slot, _, copy_bytes) = self.take_prepared(bucket)?;
         let cuda = self.cuda()?;
         let held = Arc::clone(&self.state.borrow().serving);
 
         ops::comparison::lock(comparison).begin(changed.to_vec(), serving, judge);
-        self.with_buffer(|buffer| {
-            buffer.issue(slot, &cuda.stream, self.inputs_at.get(), copy_bytes, &[])
+        // The copies hold the slot and the input tensors until the device passed them.
+        let _copied = self.with_buffer(|buffer| {
+            buffer.issue(
+                slot,
+                &cuda.stream,
+                self.inputs_at().as_ref(),
+                copy_bytes,
+                &[],
+            )
         })?;
         self.lend_values(&cuda.launching, slot)?;
 
@@ -1905,6 +2237,7 @@ impl Graphs {
         cuda.launching.set_expert_load(load);
 
         let released = self.with_buffer(|buffer| buffer.release(slot, &cuda.stream));
+        cuda.traced_forward();
         let recorded = cuda.done.record(&cuda.stream);
         // The comparison reads every compared call's differences once, behind the forward.
         let compared =
@@ -2011,13 +2344,13 @@ impl Graphs {
 
     /// Lends the values area of `slot` to `context` as its input buffer.
     fn lend_values(&self, context: &Context, slot: usize) -> Result<()> {
-        let (base, bytes) = self.with_buffer(|buffer| Ok(buffer.values_ptr(slot)))?;
+        let (base, bytes, lease) = self.with_buffer(|buffer| buffer.values_ptr(slot))?;
 
         // SAFETY: the area is `bytes` bytes of the ring's memory, which is replaced only by
         // `with_buffer`, before a slot is taken and lent again; nothing but the forwards of
         // this context writes it while the slot is taken, and the slot is taken again only once
-        // the stream has passed the copies that read it.
-        unsafe { context.set_input_buffer(base, bytes) };
+        // the stream has passed the copies that read it. Copies read it through `lease`.
+        unsafe { context.set_input_buffer(base, bytes, lease) }?;
         Ok(())
     }
 

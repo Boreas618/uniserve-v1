@@ -9,25 +9,28 @@
 //! from what the host stages (each row's slot, tokens and extent, a prompt row's tokens and
 //! positions, each row's random stream) the step's token ids, parents, rotary positions, cache
 //! slots, draws and lengths. After the forward, `commit` applies the step's commit flags and
-//! proposal to the progress, and `compact_entries` moves the cache entries of a tree's standing
-//! path that `commit` compacted to a prefix of its row. The progress is the worker's: `ops` names
-//! it, allocates nothing and keeps nothing.
+//! proposal to the progress, the ids before each slot's next token included for a model whose
+//! layers read them, and `compact_entries` moves the cache entries of a tree's standing path that
+//! `commit` compacted to a prefix of its row. The progress is the worker's: `ops` names it,
+//! allocates nothing and keeps nothing.
 
 use crate::Op;
-use crate::kernel::{Argument, Listed};
 use crate::Operand;
+use crate::kernel::{Argument, Listed};
 
-/// A tensor a call reads when the caller lends one: it crosses as the tensor, or as the integer 0
-/// that names no handle, which the package's declaration of the operator reads back as an unbound
-/// tensor (`evoserve::kernel::Arg::read_bound`).
+/// A tensor a call reads, or writes where its field is `#[written]`, when the caller lends one:
+/// it crosses as the tensor, or as the integer 0 that names no handle, which the package's
+/// declaration of the operator reads back as no tensor (`evoserve::kernel::Arg::bound`,
+/// `evoserve::kernel::Arg::bound_mut`).
 #[derive(Clone, Debug, Default)]
 pub struct Lent(pub Option<Operand>);
 
 impl Listed for Lent {
-    fn list<'a>(&'a self, _: bool, into: &mut Vec<Argument<'a>>) {
-        into.push(match &self.0 {
-            Some(operand) => Argument::Read(operand),
-            None => Argument::Integer(0),
+    fn list<'a>(&'a self, written: bool, into: &mut Vec<Argument<'a>>) {
+        into.push(match (&self.0, written) {
+            (Some(operand), true) => Argument::Write(operand),
+            (Some(operand), false) => Argument::Read(operand),
+            (None, _) => Argument::Integer(0),
         });
     }
 }
@@ -46,26 +49,26 @@ pub struct PrepareArgs {
     pub logical: Operand,
     /// `[slots]` i32: the draw position of each slot's first future token.
     pub sampling: Operand,
-    /// `[rows, 8]` u32: each row's slot, first token, tokens, extent in the step's layout, a
-    /// staged row's first draw and cache positions (`u32::MAX` to continue at the slot's length),
-    /// state checkpoint flags (`bit 0 = keep every block`, `bit 1 = keep exact end`), and
-    /// checkpoint interval in tokens.
+    /// `[rows, 6]` u32: each row's slot, first token, tokens, extent in the step's layout, and a
+    /// staged row's first draw and cache positions (`u32::MAX` to continue at the slot's length).
     pub rows: Operand,
     /// `[tokens]` u32: the ids the host stages, `u32::MAX` for a token the device supplies.
     pub staged: Operand,
     /// `[tokens]` i32: the rotary positions of the staged tokens.
     pub staged_positions: Operand,
-    /// `[tokens]` u32: the cache slots of the staged tokens.
-    pub staged_slots: Operand,
-    /// `[rows, pages]` u32: each row's page table, the call's own.
+    /// `[layers, rows, pages]` u32: each row's page table of each layer, the call's own: a page's
+    /// index in the device arena at its alignment, `u32::MAX` for none.
     pub tables: Operand,
-    /// `[rows, pages]` u32: each entry's writable bit, nonzero where a batch may write it.
+    /// `[rows, pages]` u32: each block's writable bit, nonzero where a batch may write it.
     pub writable: Operand,
     /// `[rows, 2]` u32: each row's random stream, the low and high words of its key.
     pub seeds: Operand,
-    /// `[rows, state_pages]` u32: each row's writable state checkpoint block table (`u32::MAX`
-    /// where unmapped or read-only); unread when `state_page == 0`.
+    /// `[rows, columns, fields]` u32: each row's state table of each layer field, column 0 the
+    /// live page and column `k ≥ 1` the page after position `k · page`, each a page's index at
+    /// the field's alignment, `u32::MAX` for none.
     pub state_tables: Operand,
+    /// `[fields]` u32: the byte alignment of each layer field's pages.
+    pub state_aligns: Operand,
     /// `[tokens]` u32: receives each token's id.
     #[written]
     pub ids: Operand,
@@ -75,7 +78,7 @@ pub struct PrepareArgs {
     /// `[tokens]` i32: receives each token's rotary position.
     #[written]
     pub positions: Operand,
-    /// `[tokens]` u32: receives each token's cache slot.
+    /// `[layers, tokens]` u32: receives each token's cache slot in each layer.
     #[written]
     pub slots: Operand,
     /// `[2, tokens]` f32: receives each token's sampling and acceptance draws.
@@ -87,17 +90,21 @@ pub struct PrepareArgs {
     /// `[rows]` u32: receives the token position each row checkpoints its recurrent state at.
     #[written]
     pub checkpoints: Operand,
-    /// `[rows]` u32: receives the physical block each row writes its state checkpoint into.
+    /// `[fields, rows]` i64: receives the byte offset of each row's live page of each layer field,
+    /// `u64::MAX` for none.
     #[written]
-    pub checkpoint_blocks: Operand,
-    /// `[rows]` u32: receives 1 for a row whose device-placed tokens name an entry it may not
-    /// write, 0 otherwise.
+    pub state_pages: Operand,
+    /// `[fields, rows]` i64: receives the byte offset of each row's checkpoint page of each layer
+    /// field, `u64::MAX` for none.
+    #[written]
+    pub checkpoint_pages: Operand,
+    /// `[rows]` u32: receives each row's refusals: bit 0 for a row whose device-placed tokens
+    /// name an entry it may not write, bit 1 for a row an entry of which names a page past
+    /// `bound` or whose token page lies outside the step pages; 0 for none.
     #[written]
     pub refused: Operand,
-    /// The tokens of a page of `tables`.
+    /// The positions of a page of `tables`, and between two columns of `state_tables`.
     pub page: u64,
-    /// The tokens per state checkpoint block of `state_tables`; `0` disables checkpoints.
-    pub state_page: u64,
     /// `[rows]` u32: for a staged row, the prompt token after its last staged token; `u32::MAX`
     /// when the row ends the prompt or continues from the device.
     pub staged_following: Operand,
@@ -109,6 +116,22 @@ pub struct PrepareArgs {
     /// `[tokens]` i32: receives each token's draw position.
     #[written]
     pub drawn: Operand,
+    /// `[3]` i64, read when the operator runs: the bytes of the device arena a table entry may
+    /// name, then the first byte and the end of the mapped step pages.
+    pub bound: Operand,
+    /// `[fields]` i64: the bytes of a page of each layer field.
+    pub state_bytes: Operand,
+    /// `[fields, tokens]` i64: each token's step page of each layer field, of no column for a
+    /// step that keeps none.
+    pub token_pages: Operand,
+    /// `[fields, tokens]` i64: receives each token page inside the step pages, `u64::MAX` for
+    /// one outside them.
+    #[written]
+    pub step_pages: Operand,
+    /// The byte alignment of a page of `tables`.
+    pub align: u64,
+    /// The bytes of a page of `tables`.
+    pub page_bytes: u64,
 }
 
 /// Prepare a step's inputs from the requests' progress.
@@ -127,7 +150,7 @@ impl Op for PrepareInputs {
 #[derive(Clone, ops::Args)]
 #[listed]
 pub struct CommitArgs {
-    /// `[rows, 8]` u32: the step's [`PrepareArgs::rows`]; read for slot (field 0, `u32::MAX` for a
+    /// `[rows, 6]` u32: the step's [`PrepareArgs::rows`]; read for slot (field 0, `u32::MAX` for a
     /// padding row), first token (1), count (2) and staged start (5, `u32::MAX` for a row that
     /// continues from the device).
     pub rows: Operand,
@@ -149,12 +172,9 @@ pub struct CommitArgs {
     pub drawn: Operand,
     /// `[tokens]` i32: each token's parent among its row's ([`PrepareArgs::parents`]).
     pub parents: Operand,
-    /// `[rows]` u32: each row's live state block; unlent for a model without an overwritten
-    /// context.
-    pub live_blocks: Lent,
-    /// `[tokens]` u32: the block holding the state after each token of a row of stride > 1;
-    /// unlent with `live_blocks`, and for a step of stride 1.
-    pub token_blocks: Lent,
+    /// `[tokens]` u32: each token's id ([`PrepareArgs::ids`]): the ids `history` takes of the
+    /// positions a row commits.
+    pub ids: Operand,
     /// `[slots + 1]` i32: each slot's length.
     #[written]
     pub lengths: Operand,
@@ -173,15 +193,19 @@ pub struct CommitArgs {
     /// `[slots, vocabulary]` i32: each slot's penalty counts.
     #[written]
     pub penalties: Operand,
+    /// `[slots + 1, history]` u32: the `history` token ids before each slot's first future token,
+    /// the oldest first, for a model whose layers read the ids before each token: the commit
+    /// appends the ids of the positions each row commits, in order, and keeps the last `history`.
+    /// Unlent for a model that reads no token ids.
+    #[written]
+    pub history: Lent,
     /// `[rows]` u32: receives the positions each row committed, `u32::MAX` for a row error.
     #[written]
     pub committed: Operand,
-    /// `[rows]` i32: receives the state block each row's live state is copied from, −1 for none.
+    /// `[rows]` i32: receives the step token after which each row's state stands, whose pages go
+    /// into the row's live pages, −1 for none.
     #[written]
     pub state_from: Operand,
-    /// `[rows]` i32: receives the live block that copy writes, −1 for none.
-    #[written]
-    pub state_into: Operand,
     /// `[tokens]` i32: receives the step token index each compacted entry moves from, −1 for none.
     #[written]
     pub cache_from: Operand,
@@ -205,13 +229,14 @@ impl Op for Commit {
 #[derive(Clone, ops::Args)]
 #[listed]
 pub struct CompactEntriesArgs {
-    /// One appended context's fields of every layer, each a `[units, page, entry]` view whose entry
-    /// of cache slot `unit · page + offset` is unit-strided: moved in place.
+    /// One appended context's fields of every layer, layer by layer, each a `[units, page, entry]`
+    /// view whose entry of cache slot `unit · page + offset` is unit-strided: moved in place.
     #[written]
     pub views: Vec<Operand>,
-    /// `[rows, 8]` u32: the step's [`PrepareArgs::rows`] (slot, first token, count).
+    /// `[rows, 6]` u32: the step's [`PrepareArgs::rows`] (slot, first token, count).
     pub rows: Operand,
-    /// `[tokens]` u32: the context's cache slot of each token of the step, under its own table.
+    /// `[layers, tokens]` u32: the context's cache slot of each token of the step in each layer,
+    /// under the layer's own table.
     pub slots: Operand,
     /// `[tokens]` i32: the step token index each move writes ([`CommitArgs::cache_into`]).
     pub into: Operand,
@@ -238,11 +263,12 @@ mod tests {
 
     #[test]
     fn a_tensor_the_caller_lends_none_of_crosses_as_no_handle() {
-        // A package's declaration reads the integer 0 back as an unbound tensor and a read as
-        // the tensor (`evoserve::kernel::Arg::bound`).
+        // A package's declaration reads the integer 0 back as no tensor, a read as the tensor
+        // (`evoserve::kernel::Arg::bound`) and a write as the tensor it writes
+        // (`evoserve::kernel::Arg::bound_mut`).
         let (unlent, lent) = (
             Lent(None),
-            Lent(Some(Operand::new(
+            Lent(Some(Operand::meta(
                 DevicePtr::from_address(0x1000),
                 DType::U32,
                 &[4],
@@ -250,11 +276,20 @@ mod tests {
         );
         let mut listed = Vec::new();
         unlent.list(false, &mut listed);
+        unlent.list(true, &mut listed);
+        lent.list(false, &mut listed);
         lent.list(true, &mut listed);
 
-        let [Argument::Integer(0), Argument::Read(read)] = listed[..] else {
-            panic!("an unlent tensor and a lent one crossed as {listed:?}");
+        let [
+            Argument::Integer(0),
+            Argument::Integer(0),
+            Argument::Read(read),
+            Argument::Write(written),
+        ] = listed[..]
+        else {
+            panic!("unlent tensors and lent ones crossed as {listed:?}");
         };
-        assert_eq!(read.ptr.address(), 0x1000);
+        assert_eq!(read.ptr().address(), 0x1000);
+        assert_eq!(written.ptr().address(), 0x1000);
     }
 }

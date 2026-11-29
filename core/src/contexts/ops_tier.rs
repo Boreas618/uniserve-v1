@@ -1,8 +1,10 @@
-//! The host tier: `Store`, `Load` and `Demote` (`Contexts.tla` `Store`, `Load`, `Demote`), and
-//! the query of the tier blocks a waiting request would map once they are loaded.
+//! The host tier: `Store`, `Load`, `Demote` and `TierLearned` (`Contexts.tla` `Store`, `Load`,
+//! `Demote`, `TierLearned`), and the query of the tier blocks a waiting request would map once
+//! they are loaded.
 //!
 //! The tier holds copies of shared blocks whose store completed, under the digests the layer
-//! itself published them under, with their ghost contents. A block of the tier counts in a group
+//! itself published them under, and the blocks the pool states its tier holds (another
+//! scheduler stored them), with their ghost contents. A block of the tier counts in a group
 //! only once the pool loaded it there and the layer took `Load`: admission looks prefixes up in
 //! the group's shared blocks alone (`Start`), so a load that never completed is never counted as
 //! computed (E1 B6), and a request starts from the deepest position every context reaches there
@@ -31,6 +33,7 @@ proof fn lemma_tier_frame(pre: Contexts, post: Contexts)
         spec_same_dims(pre, post),
         post.ver == pre.ver,
         post.ever@ == pre.ever@,
+        post.pubs@ == pre.pubs@,
         spec_shared_same(pre, post),
         post.reqs@ == pre.reqs@,
         tier_wf(post.tier),
@@ -79,7 +82,7 @@ proof fn lemma_tier_insert(pre: Contexts, g: int, x: Key)
         let e = t[d];
         &&& e.val@.len() == b as int
         &&& e.val@ =~= key_content(e.spec_key(), b)
-        &&& (e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot) ==> pre.ever@.contains(e.tokens@)
+        &&& e.form != KeyForm::Content ==> pre.ever@.contains(e.tokens@)
     } by {
         if d == x {
             assert(tier_copy(pre.entry(g, x)).spec_key() == pre.entry(g, x).spec_key());
@@ -205,6 +208,79 @@ proof fn lemma_demote_preserves(pre: Contexts, post: Contexts, block: usize)
     };
 }
 
+/// `TierLearned` preserves the invariant, C7 and C11: the tier gains a block that holds the
+/// content its key names, the key's prefix taken as committed by its publisher (as `Learned`
+/// takes it), and nothing else changes but the committed prefixes, which only grow.
+proof fn lemma_tier_learned_preserves(pre: Contexts, post: Contexts, key: SpecKey, digest: Key)
+    requires
+        pre.state_wf(),
+        tier_wf(post.tier),
+        spec_tier_learned(pre, post, key, digest),
+    ensures
+        post.state_wf(),
+        spec_recorded(pre, post),
+        spec_handoff_keeps(pre, post),
+{
+    reveal(spec_tier_learned);
+    let b = pre.block_size as nat;
+
+    // The state with the committed prefixes grown and the tier as it was: every block it knows
+    // is `pre`'s, so it keeps the invariant.
+    let mid = Contexts { ever: post.ever, ..pre };
+    assert(pre.ever@.subset_of(mid.ever@));
+    assert(mid.shared_inv()) by {
+        assert forall|g: int, d: Key| #[trigger] mid.has(g, d) implies {
+            let e = mid.entry(g, d);
+            &&& e.val@.len() == b as int
+            &&& e.val@ =~= key_content(e.spec_key(), b)
+            &&& e.form != KeyForm::Content ==> mid.ever@.contains(e.tokens@)
+        } by {
+            assert(pre.has(g, d));
+        };
+        assert forall|g1: int, d1: Key, g2: int, d2: Key|
+            #[trigger] mid.has(g1, d1) && #[trigger] mid.has(g2, d2)
+            && mid.entry(g1, d1).id.is_some()
+            && mid.entry(g1, d1).id == mid.entry(g2, d2).id implies g1 == g2 && d1 == d2
+        by {
+            assert(pre.has(g1, d1) && pre.has(g2, d2));
+        };
+    };
+    lemma_holders_kept(pre, mid);
+    lemma_idle_frame(pre, mid);
+
+    // The tier: `pre`'s blocks stay keyed under the grown prefixes, and the new one holds what
+    // its key names.
+    lemma_tier_ever(pre.tier.map_view(), pre.ever@, post.ever@, b);
+    assert(tier_inv(post.tier.map_view(), post.ever@, b)) by {
+        reveal(tier_inv);
+        assert forall|d: Key| #[trigger] post.tier.map_view().contains_key(d) implies {
+            let e = post.tier.map_view()[d];
+            &&& e.val@.len() == b as int
+            &&& e.val@ =~= key_content(e.spec_key(), b)
+            &&& e.form != KeyForm::Content ==> post.ever@.contains(e.tokens@)
+        } by {
+            if d != digest {
+                assert(pre.tier.map_view().contains_key(d));
+                assert(post.tier.map_view()[d] == pre.tier.map_view()[d]);
+            }
+        };
+    };
+
+    assert(spec_shared_same(mid, post)) by {
+        assert forall|gg: int| 0 <= gg < mid.shared@.len() implies #[trigger] spec_group_same(mid, post, gg) by {
+            assert(spec_group_same(pre, post, gg));
+        };
+    };
+    lemma_tier_frame(mid, post);
+
+    assert forall|rr: int| 0 <= rr < pre.reqs@.len() && rr < post.reqs@.len()
+        && (#[trigger] pre.reqs@[rr]).state != RequestState::Free
+        && post.reqs@[rr].state != RequestState::Free implies {
+        &&& post.reqs@[rr].rec@.len() >= pre.reqs@[rr].rec@.len()
+        &&& post.reqs@[rr].rec@.subrange(0, pre.reqs@[rr].rec@.len() as int) =~= pre.reqs@[rr].rec@
+    } by {};
+}
+
 impl Contexts {
     /// `Input::Store`.
     pub(crate) fn store(&mut self, group: usize, block: usize)
@@ -324,6 +400,62 @@ impl Contexts {
         proof {
             lemma_stutter_keeps(*old(self), mid, *self);
             reveal(spec_load);
+        }
+    }
+
+    /// `Input::TierLearned`.
+    pub(crate) fn tier_learned(&mut self, key: BlockKey)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_tier_learned(*old(self), *final(self), key.spec_view(), key.spec_digest())
+                || spec_stutter(*old(self), *final(self)),
+    {
+        proof {
+            reveal(tier_wf);
+        }
+        // A block of another declaration is never looked up again.
+        if key.ver == 0 || key.ver > self.ver || key.ctx >= self.decls.len() {
+            self.emit(Output::Rejected { reason: "tier learned: key out of range" });
+            return;
+        }
+        // A tail is cloned only from the group that kept it; the tier holds none it did not store.
+        if matches!(key.form, KeyForm::Tail) {
+            self.emit(Output::Rejected { reason: "tier learned: a tail" });
+            return;
+        }
+        let digest = key.digest;
+        if self.tier.contains_key(&digest) {
+            self.emit(Output::Rejected { reason: "tier learned: tier holds the digest" });
+            return;
+        }
+
+        // The block holds the content its key names; a prefix or a snapshot is of a prefix its
+        // publisher committed (as `Learned` takes a block the pool states).
+        if !matches!(key.form, KeyForm::Content) {
+            self.ever = Ghost(self.ever@.insert(key.tokens@));
+        }
+        let copy = Shared {
+            ver: key.ver,
+            ctx: key.ctx,
+            form: key.form,
+            id: None,
+            tokens: key.tokens,
+            val: Ghost(key_content(key.spec_view(), self.block_size as nat)),
+        };
+        let _ = self.tier.insert(digest, copy);
+
+        proof {
+            reveal(spec_tier_learned);
+            assert(spec_tier_learned(*old(self), *self, key.spec_view(), key.spec_digest()));
+            lemma_tier_learned_preserves(*old(self), *self, key.spec_view(), key.spec_digest());
+        }
+        let ghost mid = *self;
+        self.emit(Output::TierLearned { digest });
+        proof {
+            lemma_stutter_keeps(*old(self), mid, *self);
+            reveal(spec_tier_learned);
         }
     }
 
@@ -491,13 +623,16 @@ impl Contexts {
         }
     }
 
-    /// The digests of the blocks and snapshots of waiting request `request`'s own keys that its
-    /// group lacks and the host tier holds, through the deepest block-aligned depth every
-    /// context reaches in the group's shared blocks and the tier together; empty when that depth
-    /// is no deeper than the one the group alone gives (`Start`), or the request does not wait.
+    /// The blocks and snapshots of waiting request `request`'s own keys that its group lacks and
+    /// the host tier holds, through the deepest block-aligned depth every context reaches in the
+    /// group's shared blocks and the tier together, as `(context, index, digest)`: the cell of
+    /// the request's table admission maps each to (block `index` of an appended context, the
+    /// snapshot at depth `(index + 1) * B` of an overwritten one, as [`Output::Admitted`] names
+    /// them). Empty when that depth is no deeper than the one the group alone gives (`Start`),
+    /// the request does not wait, or it skips reading the prefix cache.
     /// Once the pool loaded them all (`Input::Load`), admission starts at that depth; loads of
     /// only some of them count nothing deeper than every context reaches.
-    pub fn tier_hits(&self, request: usize) -> (hits: Vec<Key>)
+    pub fn tier_hits(&self, request: usize) -> (hits: Vec<(usize, usize, Key)>)
         requires
             self.wf(),
     {
@@ -505,11 +640,14 @@ impl Contexts {
             reveal(tier_wf);
             assert(self.tier.wf());
         }
-        let mut hits: Vec<Key> = Vec::new();
+        let mut hits: Vec<(usize, usize, Key)> = Vec::new();
         if request >= self.reqs.len() || self.tier.len() == 0 {
             return hits;
         }
-        if !matches!(self.reqs[request].state, RequestState::Waiting) {
+        // A request that skips reading the prefix cache reads none of the tier either.
+        if !matches!(self.reqs[request].state, RequestState::Waiting)
+            || self.reqs[request].skip_reading_prefix_cache
+        {
             return hits;
         }
         let b = self.block_size;
@@ -657,6 +795,7 @@ impl Contexts {
                 self.tier.wf(),
                 nc == self.decls@.len(),
                 (group as int) < self.shared@.len(),
+                target >= 1,
             decreases nc - c,
         {
             let window = self.decls[c].window;
@@ -676,14 +815,15 @@ impl Contexts {
                     }
                     if let Some(x) = self.own_digest(request, c, k) {
                         if !self.shared[group].contains_key(&x) && self.tier.contains_key(&x) {
-                            hits.push(x);
+                            hits.push((c, k, x));
                         }
                     }
                     k = k + 1;
                 }
             } else if let Some(x) = self.own_digest(request, c, target) {
+                // The snapshot at depth `target * B` is the cell at index `target - 1`.
                 if !self.shared[group].contains_key(&x) && self.tier.contains_key(&x) {
-                    hits.push(x);
+                    hits.push((c, target - 1, x));
                 }
             }
             c = c + 1;
@@ -693,4 +833,3 @@ impl Contexts {
 }
 
 } // verus!
-

@@ -10,16 +10,19 @@
 //! are read. The rows are the query's own: nothing is appended to the table, so an SSE stream
 //! of `events` carries none.
 //!
-//! A span's labels are where it ran: `process` (`daemon`, `scheduler`, `worker`, `storage`), the
-//! `replica` of an engine's, the `host` of a daemon's or a Storage Server's, a scheduler's
-//! `scheduler`, and a worker's `group` and `rank`. Its fields are `start` and `end` (nanoseconds since the Unix epoch on the host clock), the
-//! `request` (the trace id the daemon gave the request) or the `batch` (`<epoch>.<batch id>`,
-//! which names one batch in the deployment), its `stage`, and the `bytes` a stage moved.
+//! A span's labels are where it ran: `process` (`daemon`, `handler`, `scheduler`, `worker`,
+//! `storage`), the `replica` of an engine's, the `host` of a daemon's or a Storage Server's, a
+//! scheduler's `scheduler`, and a worker's `group` and `rank`. Its fields are `start` and `end`
+//! (nanoseconds since the Unix epoch on the host clock), the `request` (the trace id the daemon
+//! gave the request, [`next_trace`]) or the `batch` (`<epoch>.<batch id>`, which names one batch
+//! in the deployment), its `stage`, and the `bytes` a stage moved.
 
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use futures::future::BoxFuture;
-use service::span::{Label, Name, Span};
+use service::span::{Label, Name, Process, Span};
 
 use super::{Event, Fields, Kind, Labels};
 
@@ -75,6 +78,18 @@ pub(crate) fn event(span: &Span, place: Place<'_>, revision: u64) -> Event {
         };
         fields.insert("batch".to_owned(), batch.into());
     }
+    // The Storage Server numbers a question or a request with its session ([`service::span::pool_id`]):
+    // `<session>.<number>`, as a batch is qualified by its epoch.
+    let pooled = |id: u64| match span.process {
+        Process::Storage => format!("{}.{}", id >> 32, id & 0xffff_ffff),
+        _ => id.to_string(),
+    };
+    if let Some(question) = span.question {
+        fields.insert("question".to_owned(), pooled(question).into());
+    }
+    if let Some(submission) = span.submission {
+        fields.insert("submission".to_owned(), pooled(submission).into());
+    }
     match &span.name {
         Name::Stage(stage) => {
             fields.insert("stage".to_owned(), stage.clone().into());
@@ -105,6 +120,25 @@ pub(crate) fn since(now: SystemTime, window: Duration) -> u64 {
         })
 }
 
+/// The trace id of the next request the daemon receives: the daemon's start second in the high
+/// 24 of the 48 bits a span names, and a count in the low 24, so the ids of one daemon's life
+/// are distinct and apart from those an earlier daemon gave. Never 0, which names a request
+/// nothing traces.
+pub(crate) fn next_trace() -> u64 {
+    static NEXT: LazyLock<AtomicU64> = LazyLock::new(|| {
+        let seconds = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        AtomicU64::new((seconds & 0xff_ffff) << 24)
+    });
+    loop {
+        let trace = NEXT.fetch_add(1, Ordering::Relaxed) % service::span::IDS;
+        if trace != 0 {
+            return trace;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -124,6 +158,8 @@ mod tests {
             name,
             request: None,
             batch: None,
+            question: None,
+            submission: None,
             bytes: None,
         }
     }
@@ -180,6 +216,47 @@ mod tests {
         assert_eq!(event.fields.get("stage"), Some(&"handoff".into()));
     }
 
+    /// A buffer pool's question names its session and number on the Storage Server's side, and
+    /// its plain number on the scheduler's that answered it, so the two join by the number; a
+    /// request held in the pool names its session and number.
+    #[test]
+    fn a_pool_question_and_its_answer_name_the_question() {
+        let pooled = |stage_name: &str, question: Option<u64>, submission: Option<u64>| Span {
+            question,
+            submission,
+            bytes: Some(1 << 20),
+            ..span(Process::Storage, Label::None, stage(stage_name), 3_000)
+        };
+        let field = |span: &Span, key: &str| {
+            let event = super::event(span, Place::default(), 1);
+            event
+                .fields
+                .get(key)
+                .and_then(|value| value.as_str())
+                .map(str::to_owned)
+        };
+
+        let asked = pooled("question", Some(service::span::pool_id(3, 17)), None);
+        assert_eq!(field(&asked, "question").as_deref(), Some("3.17"));
+        assert_eq!(field(&asked, "bytes").as_deref(), Some("1048576"));
+        assert_eq!(field(&asked, "request"), None);
+
+        let answer = Span {
+            question: Some(17),
+            ..span(
+                Process::Scheduler,
+                Label::Scheduler(0),
+                stage("answer"),
+                3_002,
+            )
+        };
+        assert_eq!(field(&answer, "question").as_deref(), Some("17"));
+
+        let held = pooled("held", None, Some(service::span::pool_id(3, 40)));
+        assert_eq!(field(&held, "submission").as_deref(), Some("3.40"));
+        assert_eq!(field(&held, "question"), None);
+    }
+
     /// A read's window starts its length before now, and at the Unix epoch when it is longer
     /// than the time since.
     #[test]
@@ -216,7 +293,7 @@ mod tests {
         let spans = [
             Span {
                 request: Some(9),
-                ..at(Process::Daemon, Label::None, stage("tokenize"), 100)
+                ..at(Process::Handler, Label::None, stage("tokenize"), 100)
             },
             Span {
                 request: Some(9),

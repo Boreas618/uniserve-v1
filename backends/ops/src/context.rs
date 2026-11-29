@@ -13,7 +13,7 @@ use compile::{Build, Key};
 use platform::nccl::{Communicator, MulticastWindow};
 use platform::{
     Capture, CaptureMode, CaptureStatus, DeviceRange, Event, EventFlags, Function, Graph,
-    GraphExec, GraphNodeKind, Retarget, Stream,
+    GraphExec, GraphNodeKind, Issued, Keeper, Lease, Point, Retarget, Stream,
 };
 use tensor::Tensor;
 use tensor::backend::Recording;
@@ -71,16 +71,33 @@ pub struct Generation {
     /// The kernel sources the packages' kernels name their files in ([`Sources`]): what the key of
     /// a module of a package's kernel is computed from.
     sources: Arc<Sources>,
+    /// The keys of the modules packages' kernels named under this generation, by the message
+    /// that named each ([`Self::message_key`]). A key is a function of the message, `build` and
+    /// `sources` alone, so the memo is this generation's own: it starts empty whenever either
+    /// is set and in every successor, and goes with the generation.
+    message_keys: MessageKeys,
+}
+
+/// The module keys of the messages packages' kernels sent under one generation
+/// ([`Generation::message_key`]): each message's entry under the XXH3 digest of its bytes, the
+/// bytes kept to tell two messages of one digest apart.
+#[derive(Default)]
+struct MessageKeys(Mutex<HashMap<u64, Vec<Arc<MessageKey>>>>);
+
+/// What one message a package's kernel sent names under a generation: the source and constants it
+/// decodes to, and the key of their module.
+pub(crate) struct MessageKey {
+    message: Box<[u8]>,
+    pub(crate) key: Key,
+    pub(crate) source: crate::dispatch::Named,
+    pub(crate) constants: Vec<(String, compile::Value)>,
 }
 
 impl Generation {
     /// The generation numbered `number`, keying its packages' kernels by the process's build
     /// ([`set_build`]) and kernel sources ([`set_sources`]) and holding no module yet.
     pub fn new(number: u64) -> Self {
-        let build = BUILD
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let build = BUILD.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let sources = SOURCES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -91,6 +108,7 @@ impl Generation {
             modules: HashMap::new(),
             build,
             sources,
+            message_keys: MessageKeys::default(),
         }
     }
 
@@ -98,6 +116,7 @@ impl Generation {
     #[must_use]
     pub fn with_build(mut self, build: Arc<Build>) -> Self {
         self.build = Some(build);
+        self.message_keys = MessageKeys::default();
         self
     }
 
@@ -106,6 +125,7 @@ impl Generation {
     #[must_use]
     pub fn with_sources(mut self, sources: Arc<Sources>) -> Self {
         self.sources = sources;
+        self.message_keys = MessageKeys::default();
         self
     }
 
@@ -118,6 +138,17 @@ impl Generation {
     #[must_use]
     pub fn with_modules(mut self, modules: impl IntoIterator<Item = (Key, Arc<Image>)>) -> Self {
         self.modules.extend(modules);
+        self
+    }
+
+    /// This generation without the modules of `keys`: what a successor made with [`Self::next`]
+    /// drops of its predecessor's modules once none of its launches reaches them, so a superseded
+    /// module is not kept loaded by every later generation.
+    #[must_use]
+    pub fn without_modules<'k>(mut self, keys: impl IntoIterator<Item = &'k Key>) -> Self {
+        for key in keys {
+            self.modules.remove(key);
+        }
         self
     }
 
@@ -220,7 +251,10 @@ impl Generation {
     /// # Errors
     ///
     /// [`Error::Compile`] when a remembered call names a file these sources do not hold.
-    pub fn replaced<'k>(&self, keys: impl IntoIterator<Item = &'k Key>) -> Result<BTreeMap<Key, Key>> {
+    pub fn replaced<'k>(
+        &self,
+        keys: impl IntoIterator<Item = &'k Key>,
+    ) -> Result<BTreeMap<Key, Key>> {
         let mut replaced = BTreeMap::new();
         for key in keys {
             let Some((source, constants)) = crate::dispatch::named(key) else {
@@ -296,14 +330,71 @@ impl Generation {
     }
 
     /// The generation numbered `number` with this one's build, sources, and modules: what an
-    /// update adds its modules to ([`Self::with_modules`]).
+    /// update adds its modules to ([`Self::with_modules`]) and drops the ones it supersedes from
+    /// ([`Self::without_modules`]).
     pub fn next(&self, number: u64) -> Generation {
         Generation {
             number,
             modules: self.modules.clone(),
             build: self.build.clone(),
             sources: Arc::clone(&self.sources),
+            message_keys: MessageKeys::default(),
         }
+    }
+
+    /// The key of the module `message` names, the bytes a package's kernel sent for it
+    /// (`evoserve::base::module`), as [`Self::named_key`] computes it of the source and constants
+    /// `decode` reads of the message; with them.
+    ///
+    /// A kernel sends the same message at every launch, and the key is a function of the message,
+    /// this generation's build and its sources: the first message of its bytes is decoded and
+    /// keyed, and every later one is found by the XXH3 digest of its bytes and the bytes
+    /// themselves. That replaces a decode and a key digest over the source's files at each
+    /// launch of a step with one digest of the message.
+    ///
+    /// # Errors
+    ///
+    /// What `decode` refuses of the message; what [`Self::named_key`] refuses of its source.
+    pub(crate) fn message_key(
+        &self,
+        message: &[u8],
+        decode: impl FnOnce(&[u8]) -> Result<(crate::dispatch::Named, Vec<(String, compile::Value)>)>,
+    ) -> Result<Arc<MessageKey>> {
+        let digest = xxhash_rust::xxh3::xxh3_64(message);
+        let found = self
+            .message_keys
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&digest)
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|entry| *entry.message == *message)
+                    .map(Arc::clone)
+            });
+        if let Some(found) = found {
+            return Ok(found);
+        }
+
+        // Keyed outside the lock: two threads that key one message at once compute the same key,
+        // and the second entry is never found (the first stands before it).
+        let (source, constants) = decode(message)?;
+        let key = self.named_key(&source, &constants)?;
+        let entry = Arc::new(MessageKey {
+            message: message.into(),
+            key,
+            source,
+            constants,
+        });
+        self.message_keys
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(digest)
+            .or_default()
+            .push(Arc::clone(&entry));
+        Ok(entry)
     }
 }
 
@@ -372,6 +463,94 @@ mod generation_tests {
         assert_ne!(edited, kept_a.key());
         let request = crate::compute::request(edited).unwrap();
         assert_eq!(request.source.files()[0].text, "one, edited");
+    }
+
+    /// A module message is keyed as the source and constants it names are, under the generation
+    /// of the context it is sent under: the same message keeps its key at every launch under one
+    /// generation, takes the edited file's key under a generation of other sources, and what its
+    /// key stands for is remembered again once forgotten.
+    #[test]
+    fn a_module_message_takes_the_key_of_its_source_under_each_generation() {
+        let build = Arc::new(compile::Build {
+            toolchain: "t".to_owned(),
+            target: "sm_100a".to_owned(),
+            device: "NVIDIA GB200".to_owned(),
+        });
+        let serving = Arc::new(
+            Generation::new(1)
+                .with_build(Arc::clone(&build))
+                .with_sources(Arc::new(Sources::of([("kernels", "c.py", "three")]))),
+        );
+        let named = Named {
+            kind: compile::Kind::Triton,
+            module: "m".to_owned(),
+            kernel: Some("k".to_owned()),
+            files: vec![NamedFile {
+                path: "m.py".to_owned(),
+                package: "kernels".to_owned(),
+                file: "c.py".to_owned(),
+            }],
+        };
+        let constants = vec![("BLOCK".to_owned(), compile::Value::Integer(64))];
+        // The message's bytes stand for the source and constants above, as a package's encoding
+        // of them would.
+        let message = b"m.k over kernels/c.py, BLOCK 64";
+        let decode = |bytes: &[u8]| {
+            assert_eq!(bytes, message);
+            Ok((named.clone(), constants.clone()))
+        };
+
+        let keyed = |generation: &Arc<Generation>| {
+            let context = crate::Context::meta(None);
+            context.set_kernels(Arc::clone(generation));
+            let _guard = context.enter();
+            let first = crate::compute::module_message(message, decode).unwrap();
+            let again = crate::compute::module_message(message, decode).unwrap();
+            let by_source = crate::compute::module_named(&named, &constants).unwrap();
+            assert_eq!(first.key(), again.key());
+            assert_eq!(first.key(), by_source.key());
+            first.key().clone()
+        };
+        let served = keyed(&serving);
+
+        let edited = Arc::new(serving.next(2).with_sources(Arc::new(Sources::of([(
+            "kernels",
+            "c.py",
+            "three, edited",
+        )]))));
+        let replaced = keyed(&edited);
+        assert_ne!(replaced, served);
+        assert_eq!(
+            crate::compute::request(&replaced).unwrap().source.files()[0].text,
+            "three, edited"
+        );
+
+        crate::compute::Module::forget_requests(std::slice::from_ref(&served));
+        assert!(crate::compute::request(&served).is_none());
+        assert_eq!(keyed(&serving), served);
+        assert_eq!(
+            crate::compute::request(&served).unwrap().source.files()[0].text,
+            "three"
+        );
+    }
+
+    /// A message that does not decode is refused with what its decoding refuses.
+    #[test]
+    fn a_module_message_that_does_not_decode_is_refused() {
+        let generation = Arc::new(Generation::new(1).with_build(Arc::new(compile::Build {
+            toolchain: "t".to_owned(),
+            target: "sm_100a".to_owned(),
+            device: "NVIDIA GB200".to_owned(),
+        })));
+        let context = crate::Context::meta(None);
+        context.set_kernels(generation);
+        let _guard = context.enter();
+
+        let refused = crate::compute::module_message(b"?", |_| Err("truncated".to_owned()))
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(refused.contains("truncated"), "{refused}");
     }
 
     /// A kernel the deployment's module registers is held by a generation whose registry covers
@@ -682,6 +861,90 @@ impl Group {
 }
 
 // ---------------------------------------------------------------------------
+// Started launches
+// ---------------------------------------------------------------------------
+
+/// The priority of a context's branch stream: the forward's own, so a started launch shares the
+/// device with the forward's kernels as any of them does.
+const BRANCH_PRIORITY: i32 = 0;
+
+/// The stream a launching context's started launches run on beside its own
+/// ([`crate::compute::start`]), with the events that order it.
+///
+/// A started launch is issued on the branch after everything the context's stream issued so far
+/// (`fork`), and the stream waits for its end (one of `ends`) when the launch is finished
+/// ([`crate::compute::finish`]). Under a capture the two events make the launch a branch of the
+/// captured graph that joins it again where it is finished; outside one they order the two
+/// streams on the device. The branch is the context's alone: a context beside it or a rehearsal
+/// of it makes its own, so two forwards computing at once never share one.
+pub(crate) struct Branch {
+    side: Stream,
+    fork: Event,
+    ends: Vec<Event>,
+    next: AtomicUsize,
+    /// The started launches not yet finished: a graph break refuses to end a captured segment
+    /// that has one, whose branch would not be joined.
+    outstanding: AtomicUsize,
+}
+
+impl Branch {
+    /// A branch on a stream of `device`, taken from the idle streams the worker reserved
+    /// ([`Context::reserve_branch_streams`]) when one is left.
+    fn new(device: platform::DeviceId) -> Result<Self> {
+        Ok(Self {
+            side: Stream::with_priority(device, BRANCH_PRIORITY)?,
+            fork: Event::new(EventFlags::default()),
+            ends: (0..ENDS)
+                .map(|_| Event::new(EventFlags::default()))
+                .collect(),
+            next: AtomicUsize::new(0),
+            outstanding: AtomicUsize::new(0),
+        })
+    }
+
+    /// Runs `issue` on the branch, ordered after everything `stream` issued so far, and returns
+    /// the index of the event that marks its end. The ends are taken in turn as a group's are
+    /// ([`ENDS`]): finishing a launch whose event a later one took waits for that later one,
+    /// which is later on the same branch, so the order still holds.
+    pub(crate) fn start(
+        &self,
+        stream: &Stream,
+        issue: impl FnOnce(&Stream) -> Result<()>,
+    ) -> Result<usize> {
+        self.fork.record(stream)?;
+        self.side.wait_event(&self.fork)?;
+
+        issue(&self.side)?;
+
+        let end = self.next.fetch_add(1, Ordering::Relaxed) % ENDS;
+        self.ends[end].record(&self.side)?;
+        self.outstanding.fetch_add(1, Ordering::AcqRel);
+        Ok(end)
+    }
+
+    /// Orders `stream` after the started launch whose end is `started`.
+    pub(crate) fn finish(&self, stream: &Stream, started: usize) -> Result<()> {
+        let end = self.ends.get(started).ok_or_else(|| Error::Unsupported {
+            operation: "finishing a started launch",
+            reason: format!("{started} names no started launch"),
+        })?;
+        stream.wait_event(end)?;
+        // A launch finished twice leaves the count at zero rather than below it.
+        let _ = self
+            .outstanding
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                held.checked_sub(1)
+            });
+        Ok(())
+    }
+
+    /// Whether a started launch is not finished yet.
+    pub(crate) fn outstanding(&self) -> bool {
+        self.outstanding.load(Ordering::Acquire) > 0
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Execution context
 // ---------------------------------------------------------------------------
 
@@ -707,6 +970,10 @@ pub struct Context {
     /// state's lock by what folds into a call's fingerprint ([`fold_installed`]), which runs for
     /// every kernel operand.
     recording: Arc<AtomicBool>,
+    /// The branch its started launches run on, made at the first one ([`Context::branch`]):
+    /// shared with a context over another region ([`Context::over`]), whose forwards issue on
+    /// the same stream in turn with this one's, and no other.
+    branch: Arc<Mutex<Option<Arc<Branch>>>>,
 }
 
 /// The part of a context that changes: what execution sets between forwards, and what a forward
@@ -723,6 +990,10 @@ pub(crate) struct State {
     /// The comparison of an update's two sides a diagnostic forward computes under
     /// ([`crate::comparison`]).
     pub(crate) comparison: Option<Arc<dyn Any + Send + Sync>>,
+    /// How deep the calls in progress lie inside work no comparison reads
+    /// ([`crate::comparison::without_comparison`]): a call there carves no shadow output, so a
+    /// recorded launch table states none for it.
+    pub(crate) uncompared: u32,
     /// The communicator collectives are issued through: the group of the axis the forward
     /// addresses ([`crate::collective::along`]), the first axis outside any.
     pub(crate) group: Option<Arc<Group>>,
@@ -759,9 +1030,6 @@ pub(crate) struct State {
     /// The fingerprint of each active nested call being recorded, matching `reached`: what its
     /// operands and launches put on the device so far ([`crate::fingerprint`]).
     pub(crate) folding: Vec<u64>,
-    /// The owners of the equal ranges the recorded launches addressed ([`crate::fingerprint`]),
-    /// each once: what a graph of the recorded forward keeps alive.
-    pub(crate) referenced: Vec<crate::fingerprint::Owner>,
     /// The paths of the profiler ranges the forward is inside, outermost first. A range adds its
     /// path only while a launch table is being recorded, the table being its one reader.
     pub(crate) paths: Vec<String>,
@@ -770,15 +1038,19 @@ pub(crate) struct State {
     /// takes, `None` for a call that carries no probe.
     pub(crate) sites: Vec<Option<Site>>,
 
-    /// The page-locked host memory lent as the input buffer: its address and size in bytes.
-    pub(crate) input_memory: Option<(u64, u64)>,
+    /// The host memory lent as the input buffer: its address and size in bytes, and the lease of
+    /// those bytes when they are page-locked memory copies may read.
+    pub(crate) input_memory: Option<(u64, u64, Option<Lease>)>,
+    /// The leases of the copies this forward issued eagerly from the input buffer, returned
+    /// behind a point at the next reset ([`Context::reset`]).
+    pub(crate) input_issued: Option<Issued>,
     /// The first byte of the input buffer no host-to-device copy of this forward has taken.
     pub(crate) input_cursor: u64,
     /// The furthest `input_cursor` any forward reached.
     pub(crate) input_peak: u64,
-    /// The input copies of this forward, as `(buffer offset, device address, bytes)`: the
-    /// host-to-device copies made while the stream was being captured, or under a meta context.
-    pub(crate) input_copies: Vec<(u64, u64, u64)>,
+    /// The input copies of this forward: the host-to-device copies made while the stream was
+    /// being captured, or under a meta context.
+    pub(crate) input_copies: Vec<InputCopy>,
 
     /// The order of a cut step's parts while they compute ([`crate::microbatch`]); `None`
     /// outside one.
@@ -799,7 +1071,11 @@ pub(crate) type Site = (Arc<dyn Profiler>, platform::Stream, u32);
 
 /// One axis of a forward's partition: the group its collectives go through and this rank's place
 /// in it, `None` on an axis the forward is not partitioned along.
-pub(crate) type Axis = (Option<Arc<Group>>, Option<(u64, u64)>, Option<MulticastWindow>);
+pub(crate) type Axis = (
+    Option<Arc<Group>>,
+    Option<(u64, u64)>,
+    Option<MulticastWindow>,
+);
 
 /// This rank's place on one axis of a forward's partition, as [`Context::set_axes`] takes it:
 /// the group the axis's collectives go through (none under a context that issues none), the
@@ -818,7 +1094,9 @@ pub struct Member {
 impl Member {
     /// Member `rank` of `ranks` of `group`, with the multicast memory its communicator lends.
     pub fn new(group: Option<Arc<Group>>, rank: u64, ranks: u64) -> Self {
-        let multicast = group.as_ref().and_then(|group| group.communicator().multicast());
+        let multicast = group
+            .as_ref()
+            .and_then(|group| group.communicator().multicast());
         Self {
             group,
             rank,
@@ -850,22 +1128,17 @@ pub struct ContextGuard<'a> {
 }
 
 impl Context {
-    /// A context that launches: `stream` and `kernels` on GPU `ordinal`, allocating in `region`.
-    ///
-    /// The region is device memory the caller keeps mapped for as long as any tensor of this
-    /// context, or any graph captured under it, is in use.
-    pub fn new(
-        ordinal: usize,
-        stream: Stream,
-        kernels: Arc<Generation>,
-        region: DeviceRange,
-    ) -> Self {
+    /// A context that launches: `stream` and `kernels` on GPU `ordinal`, allocating in the device
+    /// memory `region` lends. Every tensor the context allocates holds the lease, and so does
+    /// every graph captured under it.
+    pub fn new(ordinal: usize, stream: Stream, kernels: Arc<Generation>, region: Lease) -> Self {
         Self {
             device: Some((ordinal, stream)),
-            allocator: Arc::new(allocator(region)),
+            allocator: Arc::new(Allocator::leased(region)),
             state: Arc::new(Mutex::new(State::new(Some(kernels)))),
             rehearsal: false,
             recording: Arc::default(),
+            branch: Arc::default(),
         }
     }
 
@@ -905,7 +1178,7 @@ impl Context {
                     Some(group) => Some(Arc::new(group.beside()?)),
                     None => None,
                 };
-                beside.push((group, *split, *multicast));
+                beside.push((group, *split, multicast.clone()));
             }
 
             // The first axis is the one a forward's collectives go along outside any other.
@@ -923,6 +1196,7 @@ impl Context {
             state: Arc::new(Mutex::new(state)),
             rehearsal: false,
             recording: Arc::default(),
+            branch: Arc::default(),
         })
     }
 
@@ -935,13 +1209,12 @@ impl Context {
     /// break taker, profiler or input buffer, and setting one on either context leaves
     /// the other's as it is.
     ///
-    /// The caller keeps `region` mapped for as long as any tensor of the context, or any graph
-    /// captured under it, is in use.
+    /// The context's tensors, and the graphs captured under it, hold `region`'s lease.
     ///
     /// # Errors
     ///
     /// [`Error::Unsupported`] for a meta context or a rehearsal.
-    pub fn over(&self, region: DeviceRange) -> Result<Self> {
+    pub fn over(&self, region: Lease) -> Result<Self> {
         let device = match &self.device {
             Some(device) if !self.rehearsal => device.clone(),
             _ => {
@@ -957,7 +1230,7 @@ impl Context {
             let mut state = State::new(held.kernels.clone());
             state.group = held.group.clone();
             state.split = held.split;
-            state.multicast = held.multicast;
+            state.multicast = held.multicast.clone();
             state.axes = held.axes.clone();
             state.exchange = held.exchange;
             state.meet = held.meet.clone();
@@ -967,10 +1240,11 @@ impl Context {
 
         Ok(Self {
             device: Some(device),
-            allocator: Arc::new(allocator(region)),
+            allocator: Arc::new(Allocator::leased(region)),
             state: Arc::new(Mutex::new(state)),
             rehearsal: false,
             recording: Arc::default(),
+            branch: Arc::clone(&self.branch),
         })
     }
 
@@ -982,12 +1256,12 @@ impl Context {
     /// happens there, on a stream no serving forward uses, without any rank's device waiting for
     /// another.
     ///
-    /// The caller keeps `region` mapped for as long as a tensor of the rehearsal is in use.
+    /// The rehearsal's tensors hold `region`'s lease.
     ///
     /// # Errors
     ///
     /// [`Error::Unsupported`] for a meta context.
-    pub fn rehearsal(&self, stream: Stream, region: DeviceRange) -> Result<Self> {
+    pub fn rehearsal(&self, stream: Stream, region: Lease) -> Result<Self> {
         let Some((ordinal, _)) = &self.device else {
             return Err(Error::Unsupported {
                 operation: "a rehearsal",
@@ -1001,19 +1275,23 @@ impl Context {
             state.axes = held
                 .axes
                 .iter()
-                .map(|(_, split, multicast)| (None, *split, *multicast))
+                .map(|(_, split, multicast)| (None, *split, multicast.clone()))
                 .collect();
             state.split = state.axes.first().and_then(|(_, split, _)| *split);
-            state.multicast = state.axes.first().and_then(|(_, _, multicast)| *multicast);
+            state.multicast = state
+                .axes
+                .first()
+                .and_then(|(_, _, multicast)| multicast.clone());
             state
         };
 
         Ok(Self {
             device: Some((*ordinal, stream)),
-            allocator: Arc::new(allocator(region)),
+            allocator: Arc::new(Allocator::leased(region)),
             state: Arc::new(Mutex::new(state)),
             rehearsal: true,
             recording: Arc::default(),
+            branch: Arc::default(),
         })
     }
 
@@ -1026,10 +1304,11 @@ impl Context {
         // ([`Context::set_kernels`]): a profile run of a generation sets that generation's.
         Self {
             device: None,
-            allocator: Arc::new(region.map_or_else(Allocator::counting, allocator)),
+            allocator: Arc::new(region.map_or_else(Allocator::counting, addresses)),
             state: Arc::new(Mutex::new(State::new(Some(Arc::new(Generation::new(0)))))),
             rehearsal: false,
             recording: Arc::default(),
+            branch: Arc::default(),
         }
     }
 
@@ -1044,6 +1323,7 @@ impl Context {
             state: Arc::clone(&self.state),
             rehearsal: self.rehearsal,
             recording: Arc::clone(&self.recording),
+            branch: Arc::clone(&self.branch),
         });
         let previous = INSTALLED.with(|slot| slot.replace(Some(installed)));
 
@@ -1064,6 +1344,8 @@ impl Context {
         state.reached.clear();
         state.input_cursor = 0;
         state.input_copies.clear();
+        // The copies the last forward issued return their leases behind one point.
+        drop(state.input_issued.take());
 
         // A forward starts a stretch of offloaded-layer copies that trusts no slot it did not
         // fill itself ([`crate::offload`]).
@@ -1111,20 +1393,43 @@ impl Context {
         self.state().input_peak
     }
 
-    /// Where host-to-device copies write their bytes: page-locked memory of this replay's slot.
+    /// Where host-to-device copies write their bytes: page-locked memory of this replay's slot,
+    /// whose lease `lease` is, or host memory no copy reads (`lease` is `None`), whose copies are
+    /// only recorded or counted.
     ///
     /// A null `base` withdraws the buffer. The cursor is not moved: [`Context::reset`] starts the
     /// forward that fills the buffer.
     ///
+    /// # Errors
+    ///
+    /// [`Error::Platform`] when `lease` does not lend exactly the `bytes` from `base`.
+    ///
     /// # Safety
     ///
-    /// `base` addresses `bytes` bytes of page-locked host memory that stay valid, and that
-    /// nothing but this context's forwards writes, until another buffer is set and every copy
-    /// issued or recorded from this one has completed. While the buffer is set, the caller
+    /// `base` addresses `bytes` bytes of host memory that stay valid, and that nothing but this
+    /// context's forwards writes, until another buffer is set. While the buffer is set, the caller
     /// resets the context only once the copies issued from the buffer have completed: the
-    /// forward after a reset writes where they read.
-    pub unsafe fn set_input_buffer(&self, base: *mut u8, bytes: u64) {
-        self.state().input_memory = (!base.is_null()).then_some((base as u64, bytes));
+    /// forward after a reset writes where they read. The memory stays mapped for as long as a
+    /// copy reads it by the lease, which the copies hold.
+    pub unsafe fn set_input_buffer(
+        &self,
+        base: *mut u8,
+        bytes: u64,
+        lease: Option<Lease>,
+    ) -> Result<()> {
+        if let Some(lease) = &lease
+            && (lease.address() != base as u64 || lease.bytes() != bytes)
+        {
+            return Err(platform::Error::InvalidArgument(format!(
+                "the lease of {} bytes at {:#x} is not the input buffer's {bytes} bytes at {:#x}",
+                lease.bytes(),
+                lease.address(),
+                base as u64
+            ))
+            .into());
+        }
+        self.state().input_memory = (!base.is_null()).then_some((base as u64, bytes, lease));
+        Ok(())
     }
 
     /// Starts the recording of a launch table: `(operator, key, module path, bytes)` per launch,
@@ -1147,7 +1452,6 @@ impl Context {
         state.written_layouts.clear();
         state.reached.clear();
         state.folding.clear();
-        state.referenced.clear();
         self.recording.store(true, Ordering::Release);
     }
 
@@ -1166,17 +1470,9 @@ impl Context {
         std::mem::take(&mut self.state().written_layouts)
     }
 
-    /// The owners of the equal ranges ([`crate::fingerprint::equate`]) the launches of the last
-    /// recording addressed, each once: what a graph captured over that recording keeps alive, so
-    /// the memory it reads outlives the model that computed it.
-    pub fn take_referenced(&self) -> Vec<crate::fingerprint::Owner> {
-        std::mem::take(&mut self.state().referenced)
-    }
-
-    /// The input copies of the forward since the last reset, as
-    /// `(buffer offset, device address, bytes)` in the order the forward made them: those a
-    /// capture recorded, or those a meta forward states a capture of it records.
-    pub fn take_input_copies(&self) -> Vec<(u64, u64, u64)> {
+    /// The input copies of the forward since the last reset, in the order the forward made them:
+    /// those a capture recorded, or those a meta forward states a capture of it records.
+    pub fn take_input_copies(&self) -> Vec<InputCopy> {
         std::mem::take(&mut self.state().input_copies)
     }
 
@@ -1305,7 +1601,7 @@ impl Context {
                     group: None,
                     rank,
                     ranks,
-                    multicast: *multicast,
+                    multicast: multicast.clone(),
                 }
             })
             .collect()
@@ -1384,6 +1680,46 @@ impl Context {
         self.stream()
     }
 
+    /// The branch the context's started launches run on, made on its first use; `None` under a
+    /// meta context, which launches nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Platform`] when the branch's stream cannot be made.
+    pub(crate) fn branch(&self) -> Result<Option<Arc<Branch>>> {
+        let Some((ordinal, _)) = &self.device else {
+            return Ok(None);
+        };
+        let mut held = self.branch.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.is_none() {
+            let device =
+                platform::DeviceId(i32::try_from(*ordinal).map_err(|_| Error::Unsupported {
+                    operation: "a branch stream",
+                    reason: format!("GPU {ordinal} has no driver ordinal"),
+                })?);
+            *held = Some(Arc::new(Branch::new(device)?));
+        }
+        Ok(held.clone())
+    }
+
+    /// The branch made so far, without making one.
+    pub(crate) fn made_branch(&self) -> Option<Arc<Branch>> {
+        self.branch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Makes `count` streams of `device` at a branch's priority and leaves them idle
+    /// ([`Stream::reserve`]): the branches of contexts made beside serving later take them.
+    ///
+    /// # Errors
+    ///
+    /// When a stream cannot be created.
+    pub fn reserve_branch_streams(device: platform::DeviceId, count: usize) -> Result<()> {
+        Ok(Stream::reserve(device, BRANCH_PRIORITY, count)?)
+    }
+
     /// The GPU a launching context's tensors are on; `None` under a meta context.
     pub(crate) fn ordinal(&self) -> Option<usize> {
         self.device.as_ref().map(|(ordinal, _)| *ordinal)
@@ -1417,6 +1753,7 @@ impl State {
             kernels,
             reached: Vec::new(),
             comparison: None,
+            uncompared: 0,
             group: None,
             split: None,
             multicast: None,
@@ -1429,10 +1766,10 @@ impl State {
             launches: None,
             written_layouts: std::collections::HashSet::new(),
             folding: Vec::new(),
-            referenced: Vec::new(),
             paths: Vec::new(),
             sites: Vec::new(),
             input_memory: None,
+            input_issued: None,
             input_cursor: 0,
             input_peak: 0,
             input_copies: Vec::new(),
@@ -1545,19 +1882,9 @@ impl Folder<'_> {
     }
 
     /// Folds the device address `address` as it folds across equal ranges
-    /// ([`crate::fingerprint::canonical`]), and keeps the owner of the range it lies in.
+    /// ([`crate::fingerprint::canonical`]).
     pub(crate) fn address(&mut self, address: u64) {
-        let (canonical, owner) = crate::fingerprint::canonical(address);
-        self.word(canonical);
-        if let Some(owner) = owner
-            && !self
-                .state
-                .referenced
-                .iter()
-                .any(|held| Arc::ptr_eq(held, &owner))
-        {
-            self.state.referenced.push(owner);
-        }
+        self.word(crate::fingerprint::canonical(address));
     }
 }
 
@@ -1610,13 +1937,12 @@ pub(crate) fn current(operation: &'static str) -> Result<Arc<Context>> {
     installed().ok_or(Error::NoContext { operation })
 }
 
-/// The allocator of `region`.
+/// The allocator of a meta forward over the addresses of `region`, which no memory backs.
 ///
 /// The region's first address is aligned up to [`ALIGNMENT`] and the same bytes are taken off its
-/// size: the allocator hands out offsets at that granularity, so a region that starts at the
-/// pool's own granularity would put every tensor of a forward at the same skew, and kernels
-/// compiled for aligned tensor pointers fault on it.
-fn allocator(region: DeviceRange) -> Allocator {
+/// size, as [`Allocator::leased`] aligns a device region, so a meta forward over a runner's region
+/// gives its tensors the addresses a launching forward over it does.
+fn addresses(region: DeviceRange) -> Allocator {
     let address = region.ptr().address();
     let base = address.next_multiple_of(ALIGNMENT);
     let capacity = (region.bytes() as u64).saturating_sub(base - address);
@@ -1801,68 +2127,220 @@ mod expert_load_tests {
 // Input buffer
 // ---------------------------------------------------------------------------
 
-/// Copies `bytes` to the device address `address` by the context installed on this thread.
+/// One host-to-device copy a forward made through the input buffer: `bytes` from byte `offset` of
+/// a slot's values area to the device memory at `address`.
+///
+/// A copy made while the stream was being captured holds the lease of its destination, which the
+/// graph it belongs to keeps for as long as it replays: the copy a replay issues reaches device
+/// memory only through it ([`InputCopy::destination`]). A meta forward's copy states the address
+/// a capture of it takes, which is compared ([`PartialEq`] compares offset, address and bytes)
+/// and never written.
+#[derive(Clone, Debug)]
+pub struct InputCopy {
+    offset: u64,
+    address: u64,
+    bytes: u64,
+    destination: Option<Lease>,
+}
+
+impl PartialEq for InputCopy {
+    fn eq(&self, other: &Self) -> bool {
+        (self.offset, self.address, self.bytes) == (other.offset, other.address, other.bytes)
+    }
+}
+
+impl Eq for InputCopy {}
+
+impl InputCopy {
+    /// The copy's source: its byte offset in a slot's values area.
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// The bytes copied.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// The destination's address, as a value to compare and report.
+    pub fn address(&self) -> u64 {
+        self.address
+    }
+
+    /// The lease of exactly the destination's bytes; `None` for a meta forward's copy, which no
+    /// replay issues.
+    pub fn destination(&self) -> Option<&Lease> {
+        self.destination.as_ref()
+    }
+}
+
+/// Copies `bytes` to the device storage `to` by the context installed on this thread.
 ///
 /// The caller allocated the destination; this reserves the bytes' place in the input buffer,
 /// writes them there, and issues or records the copy as the module documentation states. An
 /// empty slice reserves nothing.
 ///
+/// An eager copy of a launching context that does not fit what is left of the input buffer is
+/// made in pieces ([`copy_in_pieces`]): the buffer's size bounds what one piece carries, not
+/// what a forward copies, so a forward's host values need not fit the buffer the profile sized.
+/// A captured copy, which a replay repeats from its place in the buffer, and a meta context's,
+/// which only measures, still take one place.
+///
+/// The destination is `to`'s storage: its lease under a launching context (the eager copy holds
+/// it until the device passed the copy, a captured one gives it to the recording), its address
+/// alone under a meta context, which writes nothing.
+///
 /// # Errors
 ///
 /// [`Error::NoContext`]; [`Error::NoInputBuffer`] under a context that launches and has no
-/// input buffer; [`Error::InputBufferExhausted`] when the lent memory cannot hold the bytes;
-/// [`Error::Platform`] when the stream cannot be queried or the copy issued.
-///
-/// # Safety
-///
-/// `address` is the first of `bytes.len()` bytes on the context's device that stay valid until
-/// the copy has completed, including the copies execution issues from a recorded input copy.
-/// Under a meta context the address is never written.
-pub(crate) unsafe fn copy_to_device(address: u64, bytes: &[u8]) -> Result<()> {
+/// input buffer, or one no copy may read; [`Error::InputBufferExhausted`] when the lent memory
+/// cannot hold the bytes of a captured or measured copy; [`Error::Unleased`] for a destination
+/// of no lease under a launching context; [`Error::Platform`] when the stream cannot be
+/// queried, waited for or the copy issued.
+pub(crate) fn copy_to_device(to: &crate::backend::CudaStorage, bytes: &[u8]) -> Result<()> {
     let context = current("a host-to-device copy")?;
     if bytes.is_empty() {
         return Ok(());
     }
     let length = bytes.len() as u64;
+    let address = to.address();
 
     // Read before the cursor moves, so a copy that cannot be made leaves the buffer as it was.
     let captured = match context.stream() {
         Some(stream) => Some(stream.capture_status()? != CaptureStatus::None),
         None => None,
     };
-
-    let host = {
-        let mut state = context.state();
-        if captured.is_some() && state.input_memory.is_none() {
-            return Err(Error::NoInputBuffer);
-        }
-
-        let offset = reserve(&mut state, length)?;
-
-        // An eager launching forward issues its copies at once and leaves none for a replay.
-        if captured != Some(false) {
-            state.input_copies.push((offset, address, length));
-        }
-        state.input_memory.map(|(base, _)| base + offset)
+    // A launching context reaches the destination only through its lease.
+    let destination = match captured {
+        Some(_) => Some(
+            to.lease()
+                .ok_or(Error::Unleased { address })?
+                .narrow(address, length)?,
+        ),
+        None => None,
     };
 
-    let Some(host) = host else {
+    let mut state = context.state();
+    if captured.is_some() && state.input_memory.is_none() {
+        return Err(Error::NoInputBuffer);
+    }
+
+    let offset = match reserve(&mut state, length) {
+        Ok(offset) => offset,
+        Err(exhausted) => {
+            return match (context.stream(), captured, &destination) {
+                (Some(stream), Some(false), Some(destination)) => {
+                    copy_in_pieces(&mut state, stream, destination, bytes)
+                }
+                _ => Err(exhausted),
+            };
+        }
+    };
+
+    // An eager launching forward issues its copies at once and leaves none for a replay.
+    if captured != Some(false) {
+        if let Some(destination) = &destination {
+            // The capture keeps the destination for as long as its graph replays the copy.
+            hold(destination);
+        }
+        state.input_copies.push(InputCopy {
+            offset,
+            address,
+            bytes: length,
+            destination,
+        });
+        let Some((base, _, _)) = state.input_memory else {
+            return Ok(());
+        };
+        // SAFETY: as below; a captured copy's bytes wait in the buffer for the replay's copy.
+        unsafe { write_input(base + offset, bytes) };
+        return Ok(());
+    }
+
+    let (Some(stream), Some(destination)) = (context.stream(), destination) else {
         return Ok(());
     };
+    let Some((base, _, Some(memory))) = state.input_memory.clone() else {
+        return Err(Error::NoInputBuffer);
+    };
 
-    // SAFETY: `host` is `length` bytes inside the memory lent by `set_input_buffer`, whose caller
-    // keeps it valid and writes it through this context alone; `reserve` gave these bytes to no
-    // other copy since the reset, and `bytes` holds exactly `length` bytes of its own.
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), host as *mut u8, bytes.len());
+    // SAFETY: `base + offset` is `length` bytes inside the memory lent by `set_input_buffer`,
+    // whose caller keeps it valid and writes it through this context alone; `reserve` gave these
+    // bytes to no other copy since the reset.
+    unsafe { write_input(base + offset, bytes) };
+    let source = memory.slice(offset, length)?;
+    let issued = platform::copy(&destination, &source, stream)?;
+    keep_issued(&mut state, issued)
+}
+
+/// Writes `bytes` at the host address `at`.
+///
+/// # Safety
+///
+/// `at` is the first of `bytes.len()` bytes of the lent input buffer that no copy in flight reads
+/// and nothing else writes.
+unsafe fn write_input(at: u64, bytes: &[u8]) {
+    // SAFETY: forwarded from the caller; `bytes` holds exactly its own bytes.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+}
+
+/// Adds the leases of an eager input copy to those the forward returns at its end.
+fn keep_issued(state: &mut State, issued: Issued) -> Result<()> {
+    match &mut state.input_issued {
+        Some(kept) => Ok(kept.join(issued)?),
+        None => {
+            state.input_issued = Some(issued);
+            Ok(())
+        }
+    }
+}
+
+/// Copies `bytes` to `destination` on `stream` through the context's input buffer, a piece of at
+/// most the buffer's size at a time from its start: the stream is waited for before a piece is
+/// written, so no copy still reads the bytes it overwrites, the copies this forward issued
+/// earlier included. The cursor is left past the last piece, which is still in flight. The
+/// buffer is the forward's alone ([`Context::set_input_buffer`]), and an eager forward's earlier
+/// copies were issued at once, so none of them reads the buffer afterwards.
+fn copy_in_pieces(
+    state: &mut State,
+    stream: &Stream,
+    destination: &Lease,
+    bytes: &[u8],
+) -> Result<()> {
+    let Some((base, capacity, Some(memory))) = state.input_memory.clone() else {
+        return Err(Error::NoInputBuffer);
+    };
+    let piece = usize::try_from(capacity)
+        .unwrap_or(usize::MAX)
+        .min(bytes.len());
+    if piece == 0 {
+        return Err(Error::InputBufferExhausted {
+            needed: bytes.len() as u64,
+            at: 0,
+            capacity,
+        });
     }
 
-    if let (Some(stream), Some(false)) = (context.stream(), captured) {
-        // SAFETY: the source is the page-locked bytes just written, which nothing overwrites
-        // before the next reset, and the caller keeps the destination valid until the copy
-        // completed.
-        unsafe { platform::memcpy_async(address, host, length as usize, stream) }?;
+    let mut written = 0;
+    for chunk in bytes.chunks(piece) {
+        // Every earlier copy out of the buffer has completed before its bytes are overwritten.
+        stream.synchronize()?;
+
+        // SAFETY: `chunk` is at most `capacity` bytes, written at the start of the lent buffer,
+        // which no copy reads any more.
+        unsafe { write_input(base, chunk) };
+        let to = destination.slice(written as u64, chunk.len() as u64)?;
+        let from = memory.slice(0, chunk.len() as u64)?;
+        let issued = platform::copy(&to, &from, stream)?;
+        keep_issued(state, issued)?;
+        written += chunk.len();
     }
+
+    // The last piece is in flight from the buffer's start: later copies of the forward take
+    // places after it.
+    let last = (bytes.len() - 1) % piece + 1;
+    state.input_cursor = last as u64;
+    state.input_peak = state.input_peak.max(capacity.min(bytes.len() as u64));
     Ok(())
 }
 
@@ -1872,7 +2350,10 @@ pub(crate) unsafe fn copy_to_device(address: u64, bytes: &[u8]) -> Result<()> {
 /// destination block is. Lent memory bounds the cursor; with none the cursor only counts.
 fn reserve(state: &mut State, bytes: u64) -> Result<u64> {
     let at = state.input_cursor.next_multiple_of(ALIGNMENT);
-    let capacity = state.input_memory.map_or(u64::MAX, |(_, bytes)| bytes);
+    let capacity = state
+        .input_memory
+        .as_ref()
+        .map_or(u64::MAX, |(_, bytes, _)| *bytes);
 
     let end = at.checked_add(bytes).filter(|end| *end <= capacity).ok_or(
         Error::InputBufferExhausted {
@@ -1890,22 +2371,25 @@ fn reserve(state: &mut State, bytes: u64) -> Result<u64> {
 #[cfg(test)]
 mod input_tests {
     use super::copy_to_device;
+    use crate::backend::CudaStorage;
     use crate::{Context, Error};
 
     /// A device address no meta context writes.
     const UNREAD: u64 = 0x8000;
+
+    /// A meta storage of `bytes` bytes at [`UNREAD`]: what a meta forward copies to.
+    fn unread(bytes: usize) -> CudaStorage {
+        CudaStorage::meta_at(UNREAD, bytes, tensor::DType::U8).unwrap()
+    }
 
     /// Makes the three host-to-device copies of one forward: 3, 300 and 1 bytes.
     fn forward(context: &Context, value: u8) {
         context.reset();
         let _guard = context.enter();
 
-        // SAFETY: the context is meta, so the destination is never written.
-        unsafe {
-            copy_to_device(UNREAD, &[value; 3]).unwrap();
-            copy_to_device(UNREAD, &[value + 1; 300]).unwrap();
-            copy_to_device(UNREAD, &[value + 2; 1]).unwrap();
-        }
+        copy_to_device(&unread(3), &[value; 3]).unwrap();
+        copy_to_device(&unread(300), &[value + 1; 300]).unwrap();
+        copy_to_device(&unread(1), &[value + 2; 1]).unwrap();
     }
 
     #[test]
@@ -1914,7 +2398,8 @@ mod input_tests {
         let mut memory = vec![0_u8; 1024];
         let context = Context::meta(None);
         // SAFETY: `memory` outlives the context's forwards and nothing else writes it meanwhile.
-        unsafe { context.set_input_buffer(memory.as_mut_ptr(), memory.len() as u64) };
+        unsafe { context.set_input_buffer(memory.as_mut_ptr(), memory.len() as u64, None) }
+            .unwrap();
 
         forward(&context, 10);
 
@@ -1927,9 +2412,25 @@ mod input_tests {
         assert_eq!(context.input_peak(), 769);
 
         // A meta context issues nothing and states the input copies a capture would record.
+        let copies: Vec<_> = context
+            .take_input_copies()
+            .iter()
+            .map(|copy| {
+                (
+                    copy.offset(),
+                    copy.address(),
+                    copy.bytes(),
+                    copy.destination().is_none(),
+                )
+            })
+            .collect();
         assert_eq!(
-            context.take_input_copies(),
-            [(0, UNREAD, 3), (256, UNREAD, 300), (768, UNREAD, 1)]
+            copies,
+            [
+                (0, UNREAD, 3, true),
+                (256, UNREAD, 300, true),
+                (768, UNREAD, 1, true)
+            ]
         );
     }
 
@@ -1938,7 +2439,8 @@ mod input_tests {
         let mut memory = vec![0_u8; 1024];
         let context = Context::meta(None);
         // SAFETY: as above.
-        unsafe { context.set_input_buffer(memory.as_mut_ptr(), memory.len() as u64) };
+        unsafe { context.set_input_buffer(memory.as_mut_ptr(), memory.len() as u64, None) }
+            .unwrap();
 
         forward(&context, 10);
         forward(&context, 20);
@@ -1964,14 +2466,12 @@ mod input_tests {
         let mut memory = vec![0_u8; 512];
         let context = Context::meta(None);
         // SAFETY: as above.
-        unsafe { context.set_input_buffer(memory.as_mut_ptr(), memory.len() as u64) };
+        unsafe { context.set_input_buffer(memory.as_mut_ptr(), memory.len() as u64, None) }
+            .unwrap();
         let _guard = context.enter();
 
-        // SAFETY: the context is meta, so the destination is never written.
-        let refused = unsafe {
-            copy_to_device(UNREAD, &[1; 300]).unwrap();
-            copy_to_device(UNREAD, &[2; 300]).unwrap_err()
-        };
+        copy_to_device(&unread(300), &[1; 300]).unwrap();
+        let refused = copy_to_device(&unread(300), &[2; 300]).unwrap_err();
 
         assert!(matches!(
             refused,
@@ -1986,8 +2486,7 @@ mod input_tests {
 
     #[test]
     fn a_copy_with_no_context_installed_names_what_is_missing() {
-        // SAFETY: no context is installed, so nothing is written.
-        let refused = unsafe { copy_to_device(UNREAD, &[1]) }.unwrap_err();
+        let refused = copy_to_device(&unread(1), &[1]).unwrap_err();
         assert!(matches!(
             refused,
             Error::NoContext {
@@ -2006,13 +2505,119 @@ thread_local! {
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
 }
 
-/// One capture in progress: the segment being captured and the segments already ended.
+/// One capture in progress: the segment being captured, the segments already ended, and the
+/// leases of the memory the captured work addresses.
 struct Session {
     stream: Stream,
     /// The driver's capture of the current segment; `None` once a failure ended it.
     capture: Option<Capture>,
     /// The segments a graph break ended, each with the break's host work.
     ended: Vec<(Graph, HostWork)>,
+    /// The leases held ([`hold`]), one per owner, which the recording keeps.
+    leases: Leases,
+}
+
+/// The leases a capture holds, one per owner: the owner keeps every range it lent alive, so a
+/// second lease of the same owner adds nothing.
+#[derive(Default)]
+struct Leases {
+    held: Vec<Lease>,
+    owners: std::collections::HashSet<usize>,
+}
+
+impl Leases {
+    fn hold(&mut self, lease: &Lease) {
+        if self.owners.insert(lease.id()) {
+            self.held.push(lease.clone());
+        }
+    }
+}
+
+/// Holds `lease` for the capture in progress on this thread, if any: the recording the capture
+/// makes keeps it until its last replay ended ([`CudaRecording`]). Outside a capture it does
+/// nothing. Every device operand a forward makes passes its lease here
+/// (`CudaStorage::operand`), and every launch its operands' ([`hold_operand`]).
+pub(crate) fn hold(lease: &Lease) {
+    SESSION.with(|session| {
+        if let Ok(mut session) = session.try_borrow_mut()
+            && let Some(session) = session.as_mut()
+        {
+            session.leases.hold(lease);
+        }
+    });
+}
+
+/// The keeper of the capture in progress on this thread: what a copy or fill recorded into its
+/// graph gives its leases to ([`platform::Recording`]), which the recording the capture makes
+/// keeps until its last replay ended ([`CudaRecording`]).
+pub(crate) struct Captured(());
+
+impl Captured {
+    /// The keeper of this thread's capture.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Platform`] when no capture is in progress on this thread: a copy recorded on a
+    /// stream another thread captures has no recording here to keep its leases.
+    pub(crate) fn current() -> Result<Self> {
+        if !capturing() {
+            return Err(platform::Error::InvalidArgument(
+                "a copy recorded into a graph needs the capture in progress on its thread".into(),
+            )
+            .into());
+        }
+        Ok(Self(()))
+    }
+}
+
+// SAFETY: the session of this thread's capture keeps every lease it accepts in the recording it
+// makes, which returns them only after its last replay ended.
+unsafe impl Keeper for Captured {
+    fn keep(&mut self, lease: Lease) -> platform::Result<()> {
+        SESSION.with(|session| match session.try_borrow_mut() {
+            Ok(mut session) => match session.as_mut() {
+                Some(session) => {
+                    session.leases.hold(&lease);
+                    Ok(())
+                }
+                None => Err(platform::Error::InvalidArgument(
+                    "a copy recorded into a graph after its thread's capture ended".into(),
+                )),
+            },
+            Err(_) => Err(platform::Error::InvalidArgument(
+                "a copy recorded into a graph while its capture is in use".into(),
+            )),
+        })
+    }
+}
+
+/// Whether a capture is in progress on this thread.
+pub(crate) fn capturing() -> bool {
+    SESSION.with(|session| session.try_borrow().is_ok_and(|session| session.is_some()))
+}
+
+/// Holds the lease of `operand`, an argument of a launch, for the capture in progress on this
+/// thread: what keeps a launch from capturing an address no lease covers.
+///
+/// # Errors
+///
+/// [`Error::Unleased`] for an operand of no lease at an address other than zero while a capture
+/// is in progress: an operand over memory no owner lent, whose address the graph would keep
+/// beyond any guarantee that it stays mapped.
+pub(crate) fn hold_operand(operand: &crate::Operand) -> Result<()> {
+    if !capturing() {
+        return Ok(());
+    }
+    match operand.lease() {
+        Some(lease) => {
+            hold(lease);
+            Ok(())
+        }
+        None if operand.ptr().address() == 0 => Ok(()),
+        None => Err(Error::Unleased {
+            address: operand.ptr().address(),
+        }),
+    }
 }
 
 impl Session {
@@ -2059,11 +2664,27 @@ struct Segment {
 }
 
 /// A forward captured on the CUDA device: one graph per stretch between graph breaks, each with
-/// the host work of the break that ends it.
+/// the host work of the break that ends it, and the leases of every range of device memory its
+/// nodes address.
+///
+/// ## Leases
+///
+/// The capture held the lease of every operand its forward made or launched, and of the
+/// context's allocator region (`hold`): the recording keeps them, and so does every copy of its
+/// templates ([`clone_templates`], [`retarget`]), for as long as it can be replayed. Its drop
+/// returns them only after its last replay completed on the device: it records an event on each
+/// stream it was launched on, and the reclaimer waits for those events before it drops the
+/// leases (`platform::reclaim`). A recording never launched returns them at once. An owner whose
+/// release is the drop of its last share therefore releases nothing a replay may still read.
 pub(crate) struct CudaRecording {
     segments: Vec<Segment>,
     /// The kernel nodes of the templates, over every segment: what one replay launches.
     kernel_nodes: u64,
+    /// The leases of the memory the nodes address, one per owner.
+    leases: Vec<Lease>,
+    /// The streams the recording was launched on, each once: what its drop orders the return of
+    /// its leases after.
+    launched: Mutex<Vec<Stream>>,
 }
 
 impl std::fmt::Debug for CudaRecording {
@@ -2072,8 +2693,62 @@ impl std::fmt::Debug for CudaRecording {
             .debug_struct("CudaRecording")
             .field("segments", &self.segments.len())
             .field("kernel_nodes", &self.kernel_nodes)
+            .field("leases", &self.leases.len())
             .finish_non_exhaustive()
     }
+}
+
+impl Drop for CudaRecording {
+    fn drop(&mut self) {
+        // The executables and templates are queued for destruction first; the driver releases an
+        // executable still in flight once it completes.
+        drop(std::mem::take(&mut self.segments));
+
+        let leases = std::mem::take(&mut self.leases);
+        let launched = std::mem::take(
+            &mut *self
+                .launched
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        if leases.is_empty() || launched.is_empty() || platform::reclaim::discarding() {
+            return;
+        }
+
+        // One point per stream marks the recording's last replay there: everything queued on
+        // the stream so far, which every replay of the recording was. A stream on which no point
+        // can be recorded (a context that faulted) is waited for whole instead.
+        let mut marks = Vec::with_capacity(launched.len());
+        for stream in launched {
+            match Point::record(&stream) {
+                Ok(point) => marks.push(Mark::Point(point)),
+                Err(_) => marks.push(Mark::Stream(stream)),
+            }
+        }
+        platform::reclaim::defer(move || {
+            let mut waited = Ok(());
+            for mark in marks {
+                let result = match mark {
+                    Mark::Point(point) => point.wait().map(drop),
+                    Mark::Stream(stream) => stream.synchronize(),
+                };
+                if waited.is_ok() {
+                    waited = result;
+                }
+            }
+            // The leases go whatever the wait reported: a device whose work failed runs none of
+            // it any longer.
+            drop(leases);
+            waited
+        });
+    }
+}
+
+/// What a dropped recording's leases are returned after: a point recorded behind its last
+/// replay on a stream, or the stream itself when no point could be recorded there.
+enum Mark {
+    Point(Point),
+    Stream(Stream),
 }
 
 // SAFETY: the driver's graphs and executables may be used from any thread; host work is `Send`
@@ -2105,10 +2780,17 @@ impl CudaRecording {
                 return false;
             }
 
+            // The context's allocator region is every block a forward's tensors take, and the
+            // destination of the input copies a replay issues before the graph.
+            let mut leases = Leases::default();
+            if let Some(region) = context.allocator.region() {
+                leases.hold(region);
+            }
             *session = Some(Session {
                 stream: stream.clone(),
                 capture: Some(capture),
                 ended: Vec::new(),
+                leases,
             });
             true
         });
@@ -2180,6 +2862,8 @@ impl CudaRecording {
         Ok(Self {
             segments,
             kernel_nodes,
+            leases: session.leases.held,
+            launched: Mutex::default(),
         })
     }
 
@@ -2204,6 +2888,8 @@ impl CudaRecording {
             Self {
                 segments,
                 kernel_nodes: self.kernel_nodes,
+                leases: self.leases.clone(),
+                launched: Mutex::default(),
             },
             replaced,
         ))
@@ -2216,6 +2902,12 @@ impl CudaRecording {
     ///
     /// A recording not instantiated, a launch the driver refuses, or host work that fails.
     pub(crate) fn launch(&self, stream: &Stream) -> Result<()> {
+        {
+            let mut launched = self.launched.lock().unwrap_or_else(PoisonError::into_inner);
+            if !launched.iter().any(|held| held.raw() == stream.raw()) {
+                launched.push(stream.clone());
+            }
+        }
         for segment in &self.segments {
             let exec = segment.exec.as_ref().ok_or(Error::Break(
                 "the recording is replayed before it is instantiated".into(),
@@ -2326,6 +3018,8 @@ pub fn clone_templates(recording: &dyn Recording) -> Result<Box<dyn Recording>> 
     Ok(Box::new(CudaRecording {
         segments,
         kernel_nodes: recording.kernel_nodes,
+        leases: recording.leases.clone(),
+        launched: Mutex::default(),
     }))
 }
 

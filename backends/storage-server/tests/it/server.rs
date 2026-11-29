@@ -30,15 +30,33 @@ pub(crate) fn helper() -> Program {
     .unwrap()
 }
 
-/// The Transfer Server a test's server runs from the helper, with the default settings' options
-/// and `calibration`, which states the GPUs it copies on.
-pub(crate) fn transfer_child(calibration: storage_server::transfer::Calibration) -> Children {
-    let settings = ::storage::ServerSettings::default();
+/// The node a test's server serves, by an address of this host, at which the test's other
+/// servers reach its Transfer Engine.
+pub(crate) const NODE: &str = "127.0.0.1";
+
+/// The Transfer Server a test's server runs from the helper, with the options of the server's
+/// `settings` and `calibration`, which states the GPUs it copies on.
+pub(crate) fn transfer_child(
+    settings: &::storage::ServerSettings,
+    calibration: storage_server::transfer::Calibration,
+) -> Children {
+    transfer_child_of(NODE, settings, calibration)
+}
+
+/// [`transfer_child`] of a server that serves the node `node`: an address of this host at
+/// which other hosts reach its Transfer Engine.
+pub(crate) fn transfer_child_of(
+    node: &str,
+    settings: &::storage::ServerSettings,
+    calibration: storage_server::transfer::Calibration,
+) -> Children {
     Children {
         program: helper(),
+        node: node.to_owned(),
         connector: None,
         transfer: Some(storage_server::transfer::Options::of(
-            &settings,
+            settings,
+            node,
             Some(calibration),
         )),
     }
@@ -64,11 +82,15 @@ impl Running {
         Self::serving(0, |_| {}, children)
     }
 
-    /// A server that runs `children` and accepts other hosts on every address of this host,
-    /// which they reach at this host's name ([`Running::tcp`]).
-    pub(crate) fn reachable(children: Option<Children>) -> Self {
-        let settings = ::storage::Settings::default();
-        Self::listening(settings, |_| {}, children, "0.0.0.0:0")
+    /// A server that serves with `settings`, runs `children` and accepts other hosts on every
+    /// address of this host, serving the node `node`: an address of this host that they reach,
+    /// which it states as its endpoint ([`Running::tcp`]).
+    pub(crate) fn reachable(
+        settings: ::storage::Settings,
+        children: Option<Children>,
+        node: &str,
+    ) -> Self {
+        Self::listening(settings, |_| {}, children, ("0.0.0.0:0", node))
     }
 
     /// A server that `configure` sets up before it serves, with no children.
@@ -123,16 +145,17 @@ impl Running {
         configure: impl FnOnce(&mut Server) + Send + 'static,
         children: Option<Children>,
     ) -> Self {
-        Self::listening(settings, configure, children, "127.0.0.1:0")
+        Self::listening(settings, configure, children, ("127.0.0.1:0", NODE))
     }
 
-    /// A server that accepts other hosts on `bind`: on the loopback address, or on every address
-    /// of this host, which other hosts reach at its name.
+    /// A server that accepts other hosts on `bind` (the loopback address, or every address of
+    /// this host) and serves the node `node`, the address of this host other hosts reach it at,
+    /// which it states as its endpoint with the port it bound.
     fn listening(
         mut settings: ::storage::Settings,
         configure: impl FnOnce(&mut Server) + Send + 'static,
         children: Option<Children>,
-        bind: &str,
+        (bind, node): (&str, &str),
     ) -> Self {
         settings
             .server
@@ -146,16 +169,12 @@ impl Running {
             .unwrap();
         let tcp = std::net::TcpListener::bind(bind).unwrap();
         let bound = tcp.local_addr().unwrap();
-        let address = if bound.ip().is_unspecified() {
-            let host = rustix::system::uname()
-                .nodename()
-                .to_string_lossy()
-                .into_owned();
-            format!("{host}:{}", bound.port())
-        } else {
-            bound.to_string()
+        // An IPv6 address takes brackets before its port.
+        let address = match node.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V6(_)) => format!("[{node}]:{}", bound.port()),
+            _ => format!("{node}:{}", bound.port()),
         };
-        let mut server = Server::new(listener, settings, children).unwrap();
+        let mut server = Server::new(listener, node.to_owned(), settings, children).unwrap();
         configure(&mut server);
         server.listen_tcp(tcp).unwrap();
         let record = server.prepare_readiness(&socket, Some(address.parse().unwrap()));
@@ -209,7 +228,7 @@ impl Running {
             .expect("the server stopped instead of passing itself on");
         self.control = Arc::new(Control::new().unwrap());
         self.thread = Some(Self::serve(Arc::clone(&self.control), move || {
-            Server::thaw(handoff, program).unwrap()
+            Server::thaw(handoff, NODE.to_owned(), program).unwrap()
         }));
     }
 }
@@ -448,9 +467,11 @@ pub(crate) fn stand_in_transfer() -> Children {
     let settings = ::storage::ServerSettings::default();
     Children {
         program: stand_in_program(),
+        node: NODE.to_owned(),
         connector: None,
         transfer: Some(storage_server::transfer::Options::of(
             &settings,
+            NODE,
             Some(crate::transfer::calibration(crate::transfer::Paths::HOST)),
         )),
     }

@@ -1,15 +1,28 @@
-"""The gated delta rule's kernels on a GPU (``packages/kernels/builtin-kernels``).
+"""The gated delta rule's kernels on a GPU.
 
-The operator computes the rule by two algorithms, the recurrence and the chunked rule, and a
-row takes the one its own advance calls for (``gated_delta_rule.py``): a row's outputs and state
-are the same numbers whatever else its step holds and whichever form of the chunked rule's scan
-the step's memory selects. These tests launch the Triton programs as the operator does and
-compare bit for bit.
+The kernels are ``packages/kernels/builtin-kernels``' ``recurrent`` sources.
+The operator computes the rule by two algorithms, the recurrence and the
+chunked rule, and a row takes the one its own advance calls for
+(``gated_delta_rule.py``): a row's outputs and state are the same numbers
+whatever else its step holds and whichever form of the chunked rule's scan
+the step's memory selects. A request's state is a page of the device arena,
+named by its byte offset (``evoserve::context::Field``): the kernels read and
+write exactly the pages a step's columns name, wherever they lie, and leave
+every other byte of the arena as it was.
+
+These tests launch the Triton programs as the operator does, and the CUDA
+recurrence compiled by nvcc as its build states it, and compare bit for bit.
+The reference layout puts page ``i`` at ``i · page_bytes``, the layout of a
+pool of fixed-size blocks; the scattered layout puts the same pages in a
+permuted order at 256-byte-aligned offsets with gaps of noise between them.
 """
 
 from __future__ import annotations
 
+import ctypes
 import importlib.util
+import random
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
@@ -21,38 +34,116 @@ torch = pytest.importorskip("torch")
 pytestmark = [
     pytest.mark.unit,
     pytest.mark.gpu,
-    pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device"),
+    pytest.mark.skipif(
+        not torch.cuda.is_available(), reason="requires a CUDA device"
+    ),
 ]
 
-#: The kernels' source, as the package compiles it.
-SOURCE = (
+#: The kernels' sources, as the package compiles them.
+KERNELS = (
     Path(__file__).resolve().parents[2]
     / "packages"
     / "kernels"
     / "builtin-kernels"
     / "kernels"
     / "recurrent"
-    / "gated_delta_rule.py"
 )
+SOURCE = KERNELS / "gated_delta_rule.py"
+CUDA_SOURCE = KERNELS / "gdn_cuda.cu"
 
-#: Qwen3.6's head widths, over a quarter of its heads (one tensor-parallel rank's share).
+#: Qwen3.6's head widths, over a quarter of its heads (one tensor-parallel
+#: rank's share).
 KEY_HEADS, VALUE_HEADS, KEY_DIM, VALUE_DIM = 2, 4, 128, 128
 
-#: The chunk the operator solves together, and the block-doubling levels of its inverse.
+#: The chunk the operator solves together, and the block-doubling levels of
+#: its inverse.
 CHUNK, LEVELS = 64, 6
 
-#: The recurrence takes every row: a step whose rows advance by one token at most.
+#: The recurrence takes every row: a step whose rows advance by one token at
+#: most.
 UNBOUNDED = 2**31 - 1
+
+#: The alignment of every page in the arena (`evoserve::context::PAGE_ALIGN`).
+PAGE_ALIGN = 256
+
+#: A page column's entry that names no page: `u64::MAX`, which an int64
+#: column holds as −1.
+NO_PAGE = -1
 
 
 @dataclass(frozen=True)
 class Row:
-    """One request of a step: its new tokens end at position ``end`` and its state is block
-    ``block`` of the pool."""
+    """One request of a step.
+
+    Its new tokens end at position ``end``; it continues from the fixture's
+    state ``state`` (``None`` for a padding request, which names no page) and
+    keeps a checkpoint at position ``checkpoint`` (zero for none).
+    """
 
     count: int
     end: int
-    block: int
+    state: int | None
+    checkpoint: int = 0
+
+
+@dataclass
+class Step:
+    """One step's results.
+
+    Every token's output, the arena before and after the step, and the byte
+    offsets of the pages its columns named, by role.
+    """
+
+    out: torch.Tensor
+    arena: torch.Tensor
+    before: torch.Tensor
+    live: list[int]
+    kept: list[int]
+    tokens: list[int]
+
+    def page(self, offset: int, dtype: torch.dtype) -> torch.Tensor:
+        """The bytes of the state the page at ``offset`` holds after the step.
+
+        Compared as bytes: a page the step leaves unwritten holds noise, whose
+        floating-point reading may be a NaN, which equals nothing.
+        """
+        size = VALUE_HEADS * KEY_DIM * VALUE_DIM * dtype.itemsize
+        return self.arena[offset : offset + size]
+
+    def untouched(self, dtype: torch.dtype) -> bool:
+        """Whether every byte outside the pages the step named is as it was."""
+        size = VALUE_HEADS * KEY_DIM * VALUE_DIM * dtype.itemsize
+        outside = torch.ones_like(self.arena, dtype=torch.bool)
+        for offset in self.live + self.kept + self.tokens:
+            if offset >= 0:
+                outside[offset : offset + size] = False
+        return torch.equal(self.arena[outside], self.before[outside])
+
+
+def place(
+    pages: int, page_bytes: int, scattered: bool, seed: int
+) -> tuple[list[int], int]:
+    """Places ``pages`` pages of ``page_bytes`` each in an arena.
+
+    Returns:
+        The byte offset of each page and the arena's bytes: page ``i`` at
+        ``i · stride`` in the reference layout, and in the scattered one in a
+        permuted order, each after a gap of one to eight alignment units.
+    """
+    stride = -(-page_bytes // PAGE_ALIGN) * PAGE_ALIGN
+    if not scattered:
+        return [index * stride for index in range(pages)], pages * stride
+
+    chooser = random.Random(seed)
+    order = list(range(pages))
+    chooser.shuffle(order)
+    offsets = [0] * pages
+    at = 0
+    for index in order:
+        at += chooser.randrange(1, 9) * PAGE_ALIGN
+        offsets[index] = at
+        at += stride
+    return offsets, at + PAGE_ALIGN
 
 
 @pytest.fixture(scope="module")
@@ -67,29 +158,136 @@ def kernels() -> ModuleType:
 
 @pytest.fixture(scope="module")
 def inputs() -> dict[str, torch.Tensor]:
-    """Per-token inputs for every token a test's rows draw from, and every block's state.
+    """Per-token inputs of every position a row draws from, and its states.
 
-    A row's tokens are taken by position from these tables, so a row holds the same inputs in
-    every step it appears in.
+    A row's tokens are taken by position from these tables, so a row holds
+    the same inputs in every step it appears in.
     """
     generator = torch.Generator(device="cuda").manual_seed(0)
     positions = 512
+    width = 2 * KEY_HEADS * KEY_DIM + VALUE_HEADS * VALUE_DIM
 
     def normal(*shape: int, scale: float = 1.0) -> torch.Tensor:
-        return (torch.randn(*shape, device="cuda", generator=generator) * scale).to(
-            torch.bfloat16
-        )
+        values = torch.randn(*shape, device="cuda", generator=generator)
+        return (values * scale).to(torch.bfloat16)
 
+    states = torch.randn(
+        4, VALUE_HEADS, KEY_DIM, VALUE_DIM, device="cuda", generator=generator
+    )
     return {
-        "qkv": normal(positions, 2 * KEY_HEADS * KEY_DIM + VALUE_HEADS * VALUE_DIM),
+        "qkv": normal(positions, width),
         "a": normal(positions, VALUE_HEADS),
         "b": normal(positions, VALUE_HEADS),
         "a_log": normal(VALUE_HEADS, scale=0.5),
         "dt_bias": normal(VALUE_HEADS, scale=0.5),
-        "states": torch.randn(
-            4, VALUE_HEADS, KEY_DIM, VALUE_DIM, device="cuda", generator=generator
-        )
-        * 0.05,
+        "z": normal(positions, VALUE_HEADS * VALUE_DIM),
+        "norm": normal(VALUE_DIM, scale=0.5) + 1.0,
+        "states": states * 0.05,
+    }
+
+
+def _layout(
+    inputs: dict[str, torch.Tensor],
+    rows: list[Row],
+    tokens: int,
+    scattered: bool,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, list[int], list[int], list[int]]:
+    """The arena of a step over ``rows`` of ``tokens`` tokens.
+
+    The arena holds one page a row, one a row's checkpoint, one a token and
+    one the step never names, each holding the same bytes in either layout: a
+    row's page its state, every other its own noise. The scattered layout's
+    gaps hold noise too.
+
+    Returns:
+        The arena's bytes, and the byte offsets of each row's page, each
+        row's checkpoint page and the page after each token (``NO_PAGE`` for
+        none).
+    """
+    page_bytes = VALUE_HEADS * KEY_DIM * VALUE_DIM * dtype.itemsize
+    pages = 2 * len(rows) + tokens + 1
+    seed = len(rows) * 131 + tokens
+    offsets, size = place(pages, page_bytes, scattered, seed)
+
+    generator = torch.Generator(device="cuda").manual_seed(7)
+    arena = torch.randint(
+        0, 256, (size,), dtype=torch.uint8, device="cuda", generator=generator
+    )
+    noise = torch.randint(
+        0, 256, (pages, page_bytes), dtype=torch.uint8, device="cuda",
+        generator=generator,
+    )  # fmt: skip
+    for index, offset in enumerate(offsets):
+        arena[offset : offset + page_bytes] = noise[index]
+    for index, row in enumerate(rows):
+        if row.state is not None:
+            state = inputs["states"][row.state].to(dtype).contiguous()
+            at = offsets[index]
+            arena[at : at + page_bytes] = state.view(torch.uint8).flatten()
+
+    live = [
+        offsets[index] if row.state is not None else NO_PAGE
+        for index, row in enumerate(rows)
+    ]
+    kept = [
+        offsets[len(rows) + index]
+        if row.checkpoint and row.state is not None
+        else NO_PAGE
+        for index, row in enumerate(rows)
+    ]
+    after = offsets[2 * len(rows) : 2 * len(rows) + tokens]
+    return arena, live, kept, after
+
+
+def _columns(rows: list[Row], span: int) -> dict[str, torch.Tensor]:
+    """The span and checkpoint columns of a step over ``rows`` (u32)."""
+
+    def column(values: list[int]) -> torch.Tensor:
+        return torch.tensor(values, dtype=torch.int32, device="cuda")
+
+    offsets = [0]
+    for row in rows:
+        offsets.append(offsets[-1] + (span or row.count))
+    return {
+        "offsets": column(offsets),
+        "queries": column([row.count for row in rows]),
+        "lengths": column([row.end for row in rows]),
+        "checkpoints": column([row.checkpoint for row in rows]),
+    }
+
+
+def _pages(values: list[int]) -> torch.Tensor:
+    """A page column: u64 byte offsets, held as int64."""
+    return torch.tensor(values, dtype=torch.int64, device="cuda")
+
+
+def _activations(
+    inputs: dict[str, torch.Tensor], rows: list[Row], span: int
+) -> dict[str, torch.Tensor]:
+    """The activations of a step over ``rows``.
+
+    A row's tokens are the first of its span; the rest of a span holds no
+    row's tokens, whose inputs are any position's.
+    """
+    picked = []
+    for row in rows:
+        picked.append(torch.arange(row.end - row.count, row.end))
+        picked.append(torch.zeros((span or row.count) - row.count))
+    picked = torch.cat(picked).long().cuda()
+
+    # Queries, keys and values share one row stride with their heads packed in
+    # a row, as the operator requires; the gates share another.
+    qkv = inputs["qkv"][picked].contiguous()
+    keys = KEY_HEADS * KEY_DIM
+    return {
+        "qkv": qkv,
+        "query": qkv[:, :keys],
+        "key": qkv[:, keys : 2 * keys],
+        "value": qkv[:, 2 * keys :],
+        "a": inputs["a"][picked].contiguous(),
+        "b": inputs["b"][picked].contiguous(),
+        "z": inputs["z"][picked].contiguous(),
     }
 
 
@@ -97,148 +295,994 @@ def _step(
     kernels: ModuleType,
     inputs: dict[str, torch.Tensor],
     rows: list[Row],
-    two_stage: bool,
+    two_stage: bool = False,
     span: int = 0,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Every row's outputs and the state pool after one step over ``rows``, launched as the
-    operator launches it: both algorithms over a packed step (``span`` zero), the recurrence
-    alone over a step of one stride, which lays every row's span of ``span`` tokens out whole;
-    the chunked rule's scan in its two-stage form when ``two_stage``."""
-    offsets = [0]
-    for row in rows:
-        offsets.append(offsets[-1] + (span or row.count))
-    tokens = offsets[-1]
-    # A row's tokens are the first of its span; the rest of a span holds no row's tokens,
-    # whose inputs are any position's.
-    picked = torch.cat(
-        [
-            torch.cat(
-                [
-                    torch.arange(row.end - row.count, row.end, device="cuda"),
-                    torch.zeros((span or row.count) - row.count, dtype=torch.long, device="cuda"),
-                ]
-            )
-            for row in rows
-        ]
-    )
+    scattered: bool = True,
+    dtype: torch.dtype = torch.float32,
+) -> Step:
+    """One step over ``rows``, launched as the operator launches it.
 
-    # Queries, keys and values share one row stride with their heads packed in a row, as the
-    # operator requires; the gates share another.
-    qkv = inputs["qkv"][picked].contiguous()
-    query = qkv[:, : KEY_HEADS * KEY_DIM]
-    key = qkv[:, KEY_HEADS * KEY_DIM : 2 * KEY_HEADS * KEY_DIM]
-    value = qkv[:, 2 * KEY_HEADS * KEY_DIM :]
-    a = inputs["a"][picked].contiguous()
-    b = inputs["b"][picked].contiguous()
+    Both algorithms run over a packed step (``span`` zero), the chunked
+    rule's scan in its two-stage form when ``two_stage``; the recurrence alone
+    runs over a step of one stride, which lays every row's span of ``span``
+    tokens out whole and, above one token, keeps the state after each token
+    (a verification).
+    """
+    columns = _columns(rows, span)
+    tokens = int(columns["offsets"][-1])
+    per_token = span > 1
+    arena, live, kept, after = _layout(inputs, rows, tokens, scattered, dtype)
+    before = arena.clone()
 
-    def column(values: list[int]) -> torch.Tensor:
-        return torch.tensor(values, dtype=torch.int32, device="cuda")
+    live_t, kept_t = _pages(live), _pages(kept)
+    token_t = _pages(after if per_token else [NO_PAGE] * tokens)
+    act = _activations(inputs, rows, span)
+    query, key, value = act["query"], act["key"], act["value"]
+    a, b = act["a"], act["b"]
+    a_log, dt_bias = inputs["a_log"], inputs["dt_bias"]
+    offsets, queries = columns["offsets"], columns["queries"]
+    lengths, checkpoints = columns["lengths"], columns["checkpoints"]
+    # The programs address the whole arena in the state's element type.
+    state = arena.view(dtype)
 
-    offsets_t = column(offsets)
-    queries = column([row.count for row in rows])
-    lengths = column([row.end for row in rows])
-    blocks = column([row.block for row in rows])
-    no_checkpoint = column([0] * len(rows))
-    token_blocks = column([-1] * tokens)
-
-    states = inputs["states"].clone()
-    out = torch.empty(tokens, VALUE_HEADS, VALUE_DIM, dtype=torch.bfloat16, device="cuda")
-    row_stride, gate_stride = qkv.stride(0), a.stride(0)
-    block_stride = VALUE_HEADS * KEY_DIM * VALUE_DIM
+    bf16 = {"dtype": torch.bfloat16, "device": "cuda"}
+    out = torch.empty(tokens, VALUE_HEADS, VALUE_DIM, **bf16)
+    row_stride, gate_stride = act["qkv"].stride(0), a.stride(0)
     scale = KEY_DIM**-0.5
     chunked = span == 0
     recurrent_tokens = 1 if chunked else UNBOUNDED
-    grid_rows = len(rows)
+    rows_n = len(rows)
+    heads = {
+        "KEY_HEADS": KEY_HEADS,
+        "VALUE_HEADS": VALUE_HEADS,
+        "KEY_DIM": KEY_DIM,
+        "VALUE_DIM": VALUE_DIM,
+    }
 
     if chunked:
         max_chunks = -(-tokens // CHUNK) + 1
-        w = torch.empty(tokens, VALUE_HEADS, KEY_DIM, dtype=torch.bfloat16, device="cuda")
-        u = torch.empty(tokens, VALUE_HEADS, VALUE_DIM, dtype=torch.bfloat16, device="cuda")
-        gamma = torch.empty(tokens, VALUE_HEADS, dtype=torch.float32, device="cuda")
-        kernels._gdn_chunk_prepare_kernel[(max_chunks, VALUE_HEADS, grid_rows)](
-            key, value, a, b, inputs["a_log"], inputs["dt_bias"], offsets_t, queries, lengths, blocks,
-            w, u, gamma, row_stride, gate_stride, recurrent_tokens,
-            KEY_HEADS=KEY_HEADS, VALUE_HEADS=VALUE_HEADS, KEY_DIM=KEY_DIM, VALUE_DIM=VALUE_DIM,
-            CHUNK=CHUNK, LEVELS=LEVELS, FAST_TF32=True, DOT_MODE=1, num_warps=8,
+        w = torch.empty(tokens, VALUE_HEADS, KEY_DIM, **bf16)
+        u = torch.empty(tokens, VALUE_HEADS, VALUE_DIM, **bf16)
+        gamma = torch.empty(
+            tokens, VALUE_HEADS, dtype=torch.float32, device="cuda"
+        )
+        kernels._gdn_chunk_prepare_kernel[(max_chunks, VALUE_HEADS, rows_n)](
+            key, value, a, b, a_log, dt_bias, offsets, queries, lengths,
+            live_t, w, u, gamma, row_stride, gate_stride, recurrent_tokens,
+            **heads, CHUNK=CHUNK, LEVELS=LEVELS, FAST_TF32=True, DOT_MODE=1,
+            num_warps=8,
         )  # fmt: skip
         if two_stage:
             block = 64
-            kernels._gdn_chunk_recurrence_kernel[(VALUE_DIM // block, VALUE_HEADS, grid_rows)](
-                query, key, w, u, gamma, offsets_t, queries, lengths, blocks, no_checkpoint,
-                no_checkpoint, states, out, row_stride, block_stride, scale, recurrent_tokens,
-                KEY_HEADS=KEY_HEADS, VALUE_HEADS=VALUE_HEADS, KEY_DIM=KEY_DIM,
-                VALUE_DIM=VALUE_DIM, BLOCK=block, CHUNK=CHUNK, VALUE_ROWS=False, DOT_MODE=1,
-                num_warps=8,
+            grid = (VALUE_DIM // block, VALUE_HEADS, rows_n)
+            kernels._gdn_chunk_recurrence_kernel[grid](
+                query, key, w, u, gamma, offsets, queries, lengths, live_t,
+                checkpoints, kept_t, state, out, row_stride, scale,
+                recurrent_tokens, **heads, BLOCK=block, CHUNK=CHUNK,
+                VALUE_ROWS=False, DOT_MODE=1, num_warps=8,
             )  # fmt: skip
         else:
-            slots = tokens // CHUNK + 2 * grid_rows
+            slots = tokens // CHUNK + 2 * rows_n
             chunk_states = torch.empty(
-                slots, VALUE_HEADS, KEY_DIM, VALUE_DIM, dtype=torch.bfloat16, device="cuda"
+                slots, VALUE_HEADS, KEY_DIM, VALUE_DIM, **bf16
             )
             block = 32
-            kernels._gdn_chunk_state_kernel[(VALUE_DIM // block, VALUE_HEADS, grid_rows)](
-                key, w, u, gamma, offsets_t, queries, lengths, blocks, no_checkpoint, no_checkpoint,
-                states, chunk_states, row_stride, block_stride, recurrent_tokens,
-                KEY_HEADS=KEY_HEADS, VALUE_HEADS=VALUE_HEADS, KEY_DIM=KEY_DIM,
-                VALUE_DIM=VALUE_DIM, BLOCK=block, CHUNK=CHUNK, VALUE_ROWS=False, DOT_MODE=1,
-                num_warps=4, num_stages=3,
+            grid = (VALUE_DIM // block, VALUE_HEADS, rows_n)
+            kernels._gdn_chunk_state_kernel[grid](
+                key, w, u, gamma, offsets, queries, lengths, live_t,
+                checkpoints, kept_t, state, chunk_states, row_stride,
+                recurrent_tokens, **heads, BLOCK=block, CHUNK=CHUNK,
+                VALUE_ROWS=False, DOT_MODE=1, num_warps=4, num_stages=3,
             )  # fmt: skip
             block = 64
-            kernels._gdn_chunk_output_kernel[
-                (max_chunks * (VALUE_DIM // block), VALUE_HEADS, grid_rows)
-            ](
-                query, key, u, gamma, chunk_states, offsets_t, queries, lengths, blocks, out,
-                row_stride, scale, recurrent_tokens,
-                KEY_HEADS=KEY_HEADS, VALUE_HEADS=VALUE_HEADS, KEY_DIM=KEY_DIM,
-                VALUE_DIM=VALUE_DIM, BLOCK=block, CHUNK=CHUNK, DOT_MODE=1, num_warps=8,
+            grid = (max_chunks * (VALUE_DIM // block), VALUE_HEADS, rows_n)
+            kernels._gdn_chunk_output_kernel[grid](
+                query, key, u, gamma, chunk_states, offsets, queries, lengths,
+                live_t, out, row_stride, scale, recurrent_tokens, **heads,
+                BLOCK=block, CHUNK=CHUNK, DOT_MODE=1, num_warps=8,
             )  # fmt: skip
 
     block = 64
-    kernels._gated_delta_rule_kernel[(VALUE_DIM // block, VALUE_HEADS, grid_rows)](
-        query, key, value, a, b, inputs["a_log"], inputs["dt_bias"], offsets_t, queries, lengths,
-        blocks, no_checkpoint, no_checkpoint, token_blocks, states, out, row_stride,
-        gate_stride, block_stride, scale, 0, recurrent_tokens, tokens,
-        KEY_HEADS=KEY_HEADS, VALUE_HEADS=VALUE_HEADS, KEY_DIM=KEY_DIM, VALUE_DIM=VALUE_DIM,
+    kernels._gated_delta_rule_kernel[(VALUE_DIM // block, VALUE_HEADS, rows_n)](
+        query, key, value, a, b, a_log, dt_bias, offsets, queries, lengths,
+        live_t, checkpoints, kept_t, token_t, state, out, row_stride,
+        gate_stride, scale, int(per_token), recurrent_tokens, tokens, **heads,
         BLOCK=block, VALUE_ROWS=False, num_warps=4,
     )  # fmt: skip
     torch.cuda.synchronize()
-    return out, states
+    return Step(out, arena, before, live, kept, after if per_token else [])
 
 
-#: A prompt row resuming mid-chunk (positions 70 .. 220 over block 0), and a decode over block 1.
-PROMPT = Row(count=150, end=220, block=0)
-DECODE = Row(count=1, end=301, block=1)
+#: A prompt row resuming mid-chunk (positions 70 .. 220 from state 0) that
+#: keeps a checkpoint at the chunk end 192, a decode from state 1, a padding
+#: request, and a verification of three tokens from state 2 that keeps a
+#: checkpoint after its second token.
+PROMPT = Row(count=150, end=220, state=0, checkpoint=192)
+DECODE = Row(count=1, end=301, state=1)
+PADDING = Row(count=1, end=40, state=None)
+VERIFY = Row(count=3, end=303, state=2, checkpoint=302)
+
+
+def _same_pages(left: Step, right: Step, dtype: torch.dtype) -> None:
+    """Asserts that every page both steps name holds the same bytes."""
+    for role in ("live", "kept", "tokens"):
+        pairs = zip(getattr(left, role), getattr(right, role), strict=True)
+        for ours, theirs in pairs:
+            assert (ours < 0) == (theirs < 0), role
+            if ours >= 0:
+                assert torch.equal(
+                    left.page(ours, dtype), right.page(theirs, dtype)
+                ), role
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.bfloat16], ids=["f32", "bf16"]
+)
+@pytest.mark.parametrize(
+    ("rows", "two_stage", "span"),
+    [
+        ([PROMPT, DECODE, PADDING], False, 0),
+        ([PROMPT, DECODE, PADDING], True, 0),
+        ([VERIFY, PADDING], False, 3),
+    ],
+    ids=["three-stage", "two-stage", "verification"],
+)
+def test_scattered_pages_compute_what_the_block_layout_does(
+    kernels, inputs, rows, two_stage, span, dtype
+):
+    dense = _step(kernels, inputs, rows, two_stage, span, False, dtype)
+    scattered = _step(kernels, inputs, rows, two_stage, span, True, dtype)
+
+    assert torch.equal(dense.out, scattered.out)
+    _same_pages(dense, scattered, dtype)
+    assert scattered.untouched(dtype)
+    # A padding request's outputs are finite zeros.
+    first = sum(span or row.count for row in rows[:-1])
+    padded = scattered.out[first:]
+    assert torch.equal(padded, torch.zeros_like(padded))
 
 
 def test_the_two_scan_forms_compute_the_same_values(kernels, inputs):
-    three_out, three_states = _step(kernels, inputs, [PROMPT, DECODE], two_stage=False)
-    two_out, two_states = _step(kernels, inputs, [PROMPT, DECODE], two_stage=True)
+    three = _step(kernels, inputs, [PROMPT, DECODE], two_stage=False)
+    two = _step(kernels, inputs, [PROMPT, DECODE], two_stage=True)
 
-    assert torch.equal(three_out, two_out)
-    assert torch.equal(three_states, two_states)
+    assert torch.equal(three.out, two.out)
+    _same_pages(three, two, torch.float32)
 
 
 def test_a_prompt_computes_the_same_values_beside_a_decode(kernels, inputs):
-    alone_out, alone_states = _step(kernels, inputs, [PROMPT], two_stage=False)
-    mixed_out, mixed_states = _step(kernels, inputs, [PROMPT, DECODE], two_stage=False)
+    alone = _step(kernels, inputs, [PROMPT])
+    mixed = _step(kernels, inputs, [PROMPT, DECODE])
 
-    assert torch.equal(alone_out, mixed_out[: PROMPT.count])
-    assert torch.equal(alone_states[PROMPT.block], mixed_states[PROMPT.block])
+    assert torch.equal(alone.out, mixed.out[: PROMPT.count])
+    for role in ("live", "kept"):
+        ours, theirs = getattr(alone, role)[0], getattr(mixed, role)[0]
+        assert torch.equal(
+            alone.page(ours, torch.float32), mixed.page(theirs, torch.float32)
+        )
 
 
 def test_a_decode_computes_the_same_values_beside_a_prompt(kernels, inputs):
-    alone_out, alone_states = _step(kernels, inputs, [DECODE], two_stage=False, span=1)
-    mixed_out, mixed_states = _step(kernels, inputs, [PROMPT, DECODE], two_stage=False)
+    alone = _step(kernels, inputs, [DECODE], span=1)
+    mixed = _step(kernels, inputs, [PROMPT, DECODE])
 
-    assert torch.equal(alone_out, mixed_out[PROMPT.count :])
-    assert torch.equal(alone_states[DECODE.block], mixed_states[DECODE.block])
+    assert torch.equal(alone.out, mixed.out[PROMPT.count :])
+    assert torch.equal(
+        alone.page(alone.live[0], torch.float32),
+        mixed.page(mixed.live[1], torch.float32),
+    )
 
 
 def test_a_decode_computes_the_same_values_in_a_wider_stride(kernels, inputs):
-    alone_out, alone_states = _step(kernels, inputs, [DECODE], two_stage=False, span=1)
-    strided_out, strided_states = _step(kernels, inputs, [DECODE], two_stage=False, span=2)
+    alone = _step(kernels, inputs, [DECODE], span=1)
+    strided = _step(kernels, inputs, [DECODE], span=2)
 
-    assert torch.equal(alone_out[0], strided_out[0])
-    assert torch.equal(alone_states[DECODE.block], strided_states[DECODE.block])
+    assert torch.equal(alone.out[0], strided.out[0])
+    assert torch.equal(
+        alone.page(alone.live[0], torch.float32),
+        strided.page(strided.live[0], torch.float32),
+    )
     # The span's token past the row's queries is no row's: a finite zero.
-    assert torch.equal(strided_out[1], torch.zeros_like(strided_out[1]))
+    assert torch.equal(strided.out[1], torch.zeros_like(strided.out[1]))
+
+
+# ---- The CUDA recurrence (`gdn_cuda.cu`) ----
+
+#: The element-type codes of the CUDA build (`gdn_cuda_build.py`).
+CUDA_TYPES = {torch.float32: 0, torch.bfloat16: 1}
+
+#: The value columns one CTA of `gdn_recurrent_kernel` owns.
+TILE_V = 32
+
+
+def _checked(result: tuple) -> object:
+    """The value of a driver call, which must succeed."""
+    error, *values = result
+    assert int(error) == 0, error
+    return values[0] if values else None
+
+
+@pytest.fixture(scope="module")
+def recurrence(tmp_path_factory):
+    """The CUDA recurrence's modules by state layout and state element type.
+
+    Each module holds ``gdn_recurrent_kernel`` and
+    ``gdn_recurrent_norm_kernel``, compiled by nvcc from the package's source
+    with the definitions its build states, once on first use.
+    """
+    from cuda.bindings import driver
+    from torch.utils.cpp_extension import CUDA_HOME
+
+    assert CUDA_HOME is not None, "the CUDA toolkit compiles the program"
+    major, minor = torch.cuda.get_device_capability()
+    directory = tmp_path_factory.mktemp("gdn_cuda")
+    modules: dict[tuple[bool, torch.dtype], object] = {}
+
+    def module(value_rows: bool, dtype: torch.dtype) -> object:
+        if (value_rows, dtype) in modules:
+            return modules[value_rows, dtype]
+
+        cubin = directory / f"gdn_{int(value_rows)}_{CUDA_TYPES[dtype]}.cubin"
+        definitions = {
+            "EVOSERVE_DTYPE": 1,
+            "EVOSERVE_STATE_DTYPE": CUDA_TYPES[dtype],
+            "EVOSERVE_KEY_HEADS": KEY_HEADS,
+            "EVOSERVE_VALUE_HEADS": VALUE_HEADS,
+            "EVOSERVE_KEY_DIM": KEY_DIM,
+            "EVOSERVE_VALUE_DIM": VALUE_DIM,
+            "EVOSERVE_TILE_V": TILE_V,
+            "EVOSERVE_VALUE_ROWS": int(value_rows),
+        }
+        nvcc = Path(CUDA_HOME) / "bin" / "nvcc"
+        subprocess.run(
+            [
+                str(nvcc),
+                "-cubin",
+                f"-arch=sm_{major}{minor}a",
+                "-std=c++20",
+                *[f"-D{name}={value}" for name, value in definitions.items()],
+                str(CUDA_SOURCE),
+                "-o",
+                str(cubin),
+            ],
+            check=True,
+        )
+        # The module loads into torch's primary context, made current by its
+        # first allocation on the device.
+        torch.zeros(1, device="cuda")
+        loaded = _checked(driver.cuModuleLoadData(cubin.read_bytes()))
+        modules[value_rows, dtype] = loaded
+        return loaded
+
+    yield module
+    for loaded in modules.values():
+        _checked(driver.cuModuleUnload(loaded))
+
+
+def _cuda_step(
+    recurrence,
+    inputs: dict[str, torch.Tensor],
+    rows: list[Row],
+    span: int,
+    scattered: bool,
+    kernel: str,
+    value_rows: bool,
+    dtype: torch.dtype,
+) -> Step:
+    """One step of the CUDA recurrence ``kernel`` over ``rows``.
+
+    The rows are laid out at a stride of ``span`` tokens and keep the state
+    after each token when ``span`` is above one. The fused kernel also applies
+    the gated RMS norm to its outputs. A state of value rows reads the
+    fixture's key-row bytes as its own: any state serves.
+    """
+    from cuda.bindings import driver
+
+    columns = _columns(rows, span)
+    tokens = int(columns["offsets"][-1])
+    per_token = span > 1
+    arena, live, kept, after = _layout(inputs, rows, tokens, scattered, dtype)
+    before = arena.clone()
+
+    act = _activations(inputs, rows, span)
+    out = torch.empty(
+        tokens, VALUE_HEADS, VALUE_DIM, dtype=torch.bfloat16, device="cuda"
+    )
+    token_pages = after if per_token else [NO_PAGE] * tokens
+    pointers = [
+        act["query"], act["key"], act["value"], act["a"], act["b"],
+        inputs["a_log"], inputs["dt_bias"], columns["offsets"],
+        columns["queries"], columns["lengths"], _pages(live),
+        columns["checkpoints"], _pages(kept), _pages(token_pages), arena, out,
+    ]  # fmt: skip
+    # Kept alive until the launch completes: the driver reads their addresses.
+    arguments = [(tensor.data_ptr(), ctypes.c_void_p) for tensor in pointers]
+    arguments += [
+        (act["qkv"].stride(0), ctypes.c_int32),
+        (act["a"].stride(0), ctypes.c_int32),
+        (KEY_DIM**-0.5, ctypes.c_float),
+        (int(per_token), ctypes.c_int32),
+        (UNBOUNDED, ctypes.c_int32),
+        (tokens, ctypes.c_int32),
+    ]
+    fused = kernel == "gdn_recurrent_norm_kernel"
+    if fused:
+        arguments += [
+            (act["z"].data_ptr(), ctypes.c_void_p),
+            (inputs["norm"].data_ptr(), ctypes.c_void_p),
+            (act["z"].stride(0), ctypes.c_int32),
+            (1e-6, ctypes.c_float),
+            (0, ctypes.c_int32),
+        ]
+
+    module = recurrence(value_rows, dtype)
+    function = _checked(driver.cuModuleGetFunction(module, kernel.encode()))
+    columns_x = 1 if fused else VALUE_DIM // TILE_V
+    threads = 256 if fused else 128
+    values, types = zip(*arguments, strict=True)
+    stream = torch.cuda.current_stream().cuda_stream
+    _checked(
+        driver.cuLaunchKernel(
+            function, columns_x, VALUE_HEADS, len(rows), threads, 1, 1, 0,
+            stream, (values, types), 0,
+        )
+    )  # fmt: skip
+    torch.cuda.synchronize()
+    return Step(out, arena, before, live, kept, after if per_token else [])
+
+
+@pytest.mark.parametrize(
+    ("kernel", "value_rows", "dtype"),
+    [
+        ("gdn_recurrent_kernel", False, torch.float32),
+        ("gdn_recurrent_kernel", False, torch.bfloat16),
+        ("gdn_recurrent_kernel", True, torch.float32),
+        ("gdn_recurrent_norm_kernel", False, torch.float32),
+    ],
+    ids=["key-rows-f32", "key-rows-bf16", "value-rows-f32", "fused-norm-f32"],
+)
+@pytest.mark.parametrize("span", [1, 3], ids=["decode", "verification"])
+def test_the_cuda_recurrence_over_scattered_pages_matches_the_block_layout(
+    recurrence, inputs, kernel, value_rows, dtype, span
+):
+    rows = [DECODE, PADDING] if span == 1 else [VERIFY, PADDING]
+    step = (recurrence, inputs, rows, span)
+    dense = _cuda_step(*step, False, kernel, value_rows, dtype)
+    scattered = _cuda_step(*step, True, kernel, value_rows, dtype)
+
+    assert torch.equal(dense.out, scattered.out)
+    _same_pages(dense, scattered, dtype)
+    assert scattered.untouched(dtype)
+    # A padding request's outputs are finite zeros.
+    padded = scattered.out[span:]
+    assert torch.equal(padded, torch.zeros_like(padded))
+
+
+# ---- The fused convolution and recurrence (`gdn_conv_recurrent_norm*`) ----
+
+#: The causal convolution's source, whose program the fused kernels replace.
+CONV_SOURCE = KERNELS / "causal_conv1d_cuda.cu"
+
+#: The channels the convolution mixes: the queries', keys' and values'.
+CHANNELS = 2 * KEY_HEADS * KEY_DIM + VALUE_HEADS * VALUE_DIM
+
+#: The value heads that share one key head, whose CTAs form one cluster.
+GROUP = VALUE_HEADS // KEY_HEADS
+
+#: A request that starts at position zero, from no window and no state.
+FRESH = Row(count=1, end=1, state=3)
+
+
+def _nvcc(source: Path, cubin: Path, definitions: dict[str, int]) -> None:
+    """Compiles ``source`` into ``cubin`` for this device, as a build does."""
+    from torch.utils.cpp_extension import CUDA_HOME
+
+    assert CUDA_HOME is not None, "the CUDA toolkit compiles the program"
+    major, minor = torch.cuda.get_device_capability()
+    subprocess.run(
+        [
+            str(Path(CUDA_HOME) / "bin" / "nvcc"),
+            "-cubin",
+            f"-arch=sm_{major}{minor}a",
+            "-std=c++20",
+            *[f"-D{name}={value}" for name, value in definitions.items()],
+            str(source),
+            "-o",
+            str(cubin),
+        ],
+        check=True,
+    )
+
+
+@pytest.fixture(scope="module")
+def fusion(tmp_path_factory):
+    """The modules of the fused kernels and of the two programs they replace.
+
+    ``fusion(name, cluster_v, dtype)`` is the module of ``gdn_cuda.cu`` for
+    the state element type ``dtype`` and ``cluster_v`` CTAs a value head;
+    ``fusion("conv", 1, None)`` the convolution's, for BF16 inputs of four
+    taps and a SiLU.
+    """
+    from cuda.bindings import driver
+
+    directory = tmp_path_factory.mktemp("gdn_fusion")
+    modules: dict[tuple, object] = {}
+
+    def module(name: str, cluster_v: int, dtype: torch.dtype | None) -> object:
+        key = (name, cluster_v, dtype)
+        if key in modules:
+            return modules[key]
+
+        cubin = directory / f"{name}_{cluster_v}_{len(modules)}.cubin"
+        if name == "conv":
+            definitions = {
+                "EVOSERVE_DTYPE": 1,
+                "EVOSERVE_WIDTH": 4,
+                "EVOSERVE_DILATION": 1,
+                "EVOSERVE_ACTIVATION": 1,
+            }
+            _nvcc(CONV_SOURCE, cubin, definitions)
+        else:
+            definitions = {
+                "EVOSERVE_DTYPE": 1,
+                "EVOSERVE_STATE_DTYPE": CUDA_TYPES[dtype],
+                "EVOSERVE_KEY_HEADS": KEY_HEADS,
+                "EVOSERVE_VALUE_HEADS": VALUE_HEADS,
+                "EVOSERVE_KEY_DIM": KEY_DIM,
+                "EVOSERVE_VALUE_DIM": VALUE_DIM,
+                "EVOSERVE_TILE_V": TILE_V,
+                "EVOSERVE_VALUE_ROWS": 0,
+                "EVOSERVE_CLUSTER_V": cluster_v,
+            }
+            _nvcc(CUDA_SOURCE, cubin, definitions)
+        torch.zeros(1, device="cuda")
+        loaded = _checked(driver.cuModuleLoadData(cubin.read_bytes()))
+        modules[key] = loaded
+        return loaded
+
+    yield module
+    for loaded in modules.values():
+        _checked(driver.cuModuleUnload(loaded))
+
+
+def _launch(
+    module, name: str, grid: tuple, threads: int, arguments: list, cluster=1
+) -> None:
+    """Launches ``name`` of ``module`` over ``grid`` in clusters of
+    ``cluster`` CTAs along x, and waits for it.
+    """  # noqa: D205
+    from cuda.bindings import driver
+
+    function = _checked(driver.cuModuleGetFunction(module, name.encode()))
+    values = tuple(
+        value.data_ptr() if isinstance(value, torch.Tensor) else value
+        for value, _ in arguments
+    )
+    types = tuple(kind for _, kind in arguments)
+    config = driver.CUlaunchConfig()
+    config.gridDimX, config.gridDimY, config.gridDimZ = grid
+    config.blockDimX, config.blockDimY, config.blockDimZ = threads, 1, 1
+    config.sharedMemBytes = 0
+    config.hStream = torch.cuda.current_stream().cuda_stream
+    if cluster > 1:
+        attribute = driver.CUlaunchAttribute()
+        attribute.id = (
+            driver.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
+        )
+        attribute.value.clusterDim.x = cluster
+        attribute.value.clusterDim.y = 1
+        attribute.value.clusterDim.z = 1
+        config.attrs = [attribute]
+        config.numAttrs = 1
+    _checked(driver.cuLaunchKernelEx(config, function, (values, types), 0))
+    torch.cuda.synchronize()
+
+
+def _windows(
+    rows: list[Row], tokens: int
+) -> tuple[torch.Tensor, list[int], list[int], list[int]]:
+    """The arena of the convolution's windows, as `_layout` places states.
+
+    A row's page holds a window of its own (three inputs of every channel),
+    every other page and gap noise.
+    """
+    window_bytes = 3 * CHANNELS * 2
+    pages = 2 * len(rows) + tokens + 1
+    offsets, size = place(pages, window_bytes, True, len(rows) * 17 + tokens)
+    generator = torch.Generator(device="cuda").manual_seed(11)
+    arena = torch.randint(
+        0, 256, (size,), dtype=torch.uint8, device="cuda", generator=generator
+    )
+    for index, row in enumerate(rows):
+        if row.state is not None:
+            window = torch.randn(
+                3, CHANNELS, device="cuda", generator=generator
+            ).to(torch.bfloat16)
+            at = offsets[index]
+            arena[at : at + window_bytes] = window.view(torch.uint8).flatten()
+
+    live = [
+        offsets[index] if row.state is not None else NO_PAGE
+        for index, row in enumerate(rows)
+    ]
+    kept = [
+        offsets[len(rows) + index]
+        if row.checkpoint and row.state is not None
+        else NO_PAGE
+        for index, row in enumerate(rows)
+    ]
+    after = offsets[2 * len(rows) : 2 * len(rows) + tokens]
+    return arena, live, kept, after
+
+
+def _fusion_step(
+    fusion, inputs, rows: list[Row], span: int, dtype, cluster_v: int | None
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """One step over ``rows``: the fused kernel with ``cluster_v`` CTAs a
+    value head, or, for ``None``, the convolution and then the recurrence
+    with its norm, the two programs the fused kernel replaces.
+
+    Returns:
+        The outputs, the arena of states and the arena of windows.
+    """  # noqa: D205
+    pointer, i32, f32 = ctypes.c_void_p, ctypes.c_int32, ctypes.c_float
+    columns = _columns(rows, span)
+    tokens = int(columns["offsets"][-1])
+    per_token = span > 1
+    states, live, kept, after = _layout(inputs, rows, tokens, True, dtype)
+    windows, w_live, w_kept, w_after = _windows(rows, tokens)
+    act = _activations(inputs, rows, span)
+    weight = inputs["conv"]
+    out = torch.empty(
+        tokens, VALUE_HEADS, VALUE_DIM, dtype=torch.bfloat16, device="cuda"
+    )
+    token_pages = _pages(after if per_token else [NO_PAGE] * tokens)
+    w_token_pages = _pages(w_after if per_token else [NO_PAGE] * tokens)
+    span_columns = [
+        (columns[name], pointer) for name in ("offsets", "queries", "lengths")
+    ]
+    norm = [
+        (act["z"], pointer),
+        (inputs["norm"], pointer),
+        (act["z"].stride(0), i32),
+        (1e-6, f32),
+        (0, i32),
+    ]
+
+    if cluster_v is None:
+        mixed = torch.empty(
+            tokens, CHANNELS, dtype=torch.bfloat16, device="cuda"
+        )
+        conv = [(act["qkv"], pointer), (weight, pointer), (mixed, pointer)]
+        conv += [*span_columns, (_pages(w_live), pointer)]
+        conv += [(columns["checkpoints"], pointer), (_pages(w_kept), pointer)]
+        conv += [(w_token_pages, pointer), (windows, pointer)]
+        conv += [(CHANNELS, i32), (act["qkv"].stride(0), i32)]
+        conv += [(int(per_token), i32)]
+        _launch(
+            fusion("conv", 1, None),
+            "causal_conv1d_short",
+            (-(-CHANNELS // 128), len(rows), 1),
+            128,
+            conv,
+        )
+
+        keys = KEY_HEADS * KEY_DIM
+        rule = [
+            (mixed[:, :keys], pointer),
+            (mixed[:, keys : 2 * keys], pointer),
+            (mixed[:, 2 * keys :], pointer),
+            (act["a"], pointer),
+            (act["b"], pointer),
+            (inputs["a_log"], pointer),
+            (inputs["dt_bias"], pointer),
+            *span_columns,
+            (_pages(live), pointer),
+            (columns["checkpoints"], pointer),
+            (_pages(kept), pointer),
+            (token_pages, pointer),
+            (states, pointer),
+            (out, pointer),
+            (CHANNELS, i32),
+            (act["a"].stride(0), i32),
+            (KEY_DIM**-0.5, f32),
+            (int(per_token), i32),
+            (UNBOUNDED, i32),
+            (tokens, i32),
+            *norm,
+        ]
+        _launch(
+            fusion("gdn", 1, dtype),
+            "gdn_recurrent_norm_kernel",
+            (1, VALUE_HEADS, len(rows)),
+            256,
+            rule,
+        )
+        return out, states, windows
+
+    fused = [
+        (act["qkv"], pointer),
+        (weight, pointer),
+        (act["a"], pointer),
+        (act["b"], pointer),
+        (inputs["a_log"], pointer),
+        (inputs["dt_bias"], pointer),
+        *span_columns,
+        (_pages(live), pointer),
+        (columns["checkpoints"], pointer),
+        (_pages(kept), pointer),
+        (token_pages, pointer),
+        (states, pointer),
+        (_pages(w_live), pointer),
+        (_pages(w_kept), pointer),
+        (w_token_pages, pointer),
+        (windows, pointer),
+        (out, pointer),
+        (act["qkv"].stride(0), i32),
+        (act["a"].stride(0), i32),
+        (KEY_DIM**-0.5, f32),
+        (int(per_token), i32),
+        (int(per_token), i32),
+        (UNBOUNDED, i32),
+        (tokens, i32),
+        *norm,
+    ]
+    name = "gdn_conv_recurrent_norm_kernel"
+    if cluster_v > 1:
+        name = "gdn_conv_recurrent_norm_cluster_kernel"
+    cluster = cluster_v * GROUP
+    _launch(
+        fusion("gdn", cluster_v, dtype),
+        name,
+        (cluster, KEY_HEADS, len(rows)),
+        256,
+        fused,
+        cluster,
+    )
+    return out, states, windows
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.bfloat16], ids=["f32", "bf16"]
+)
+@pytest.mark.parametrize(
+    ("rows", "span"),
+    [([DECODE, FRESH, PADDING], 1), ([VERIFY, PADDING], 3)],
+    ids=["decode", "verification"],
+)
+@pytest.mark.parametrize("cluster_v", [1, 4], ids=["one-cta", "four-ctas"])
+def test_the_fused_convolution_computes_what_its_two_programs_do(
+    fusion, inputs, rows, span, dtype, cluster_v
+):
+    """The fused kernels compute the convolution and then the recurrence.
+
+    Every window page, the output and every state page hold what the
+    convolution's program followed by the recurrence's write, and the bytes
+    of either arena outside the step's pages stay as they were. One CTA a
+    value head computes every number as the recurrence does, bit for bit; four
+    CTAs a value head sum each key's products in other groups, an FP32
+    reassociation, so their outputs and states agree to the BF16 precision
+    the outputs are rounded to, one unit in the last place.
+    """
+    inputs = dict(inputs)
+    generator = torch.Generator(device="cuda").manual_seed(5)
+    inputs["conv"] = (
+        torch.randn(CHANNELS, 4, device="cuda", generator=generator) * 0.5
+    ).to(torch.bfloat16)
+
+    out, states, windows = _fusion_step(fusion, inputs, rows, span, dtype, None)
+    f_out, f_states, f_windows = _fusion_step(
+        fusion, inputs, rows, span, dtype, cluster_v
+    )
+
+    assert torch.equal(f_windows, windows)
+    if cluster_v == 1:
+        assert torch.equal(f_out, out)
+        assert torch.equal(f_states, states)
+    else:
+        bf16_ulp = 2**-7
+        torch.testing.assert_close(
+            f_out.float(),
+            out.float(),
+            rtol=bf16_ulp,
+            atol=bf16_ulp * out.float().abs().max().item(),
+        )
+        reference = states.view(dtype).float()
+        fused = f_states.view(dtype).float()
+        torch.testing.assert_close(
+            fused,
+            reference,
+            rtol=bf16_ulp,
+            atol=bf16_ulp * reference[reference.isfinite()].abs().max().item(),
+            equal_nan=True,
+        )
+
+
+# ---- The state's precision over a long request ----
+
+#: A long request: prompt steps of the chunked rule, each continuing from the
+#: page the step before it wrote, then one decode step a token on the CUDA
+#: recurrence.
+PROMPT_STEPS, PROMPT_STEP_TOKENS, DECODE_TOKENS = 4, 1024, 4096
+
+#: The decode tokens after which the states are compared.
+MEASURED = (64, 256, 1024, DECODE_TOKENS)
+
+#: Each value head's step size `softplus(a + dt_bias)` at `a = 0`, with
+#: `A_log = 0`: a decay of `exp(−dt)` a token, so the heads remember about
+#: 1000, 100, 10 and 1 tokens. The long memories are those over which a
+#: rounding of the stored state accumulates.
+STEP_SIZES = (1e-3, 1e-2, 1e-1, 1.0)
+
+#: FP32's unit roundoff.
+FP32_UNIT = 2.0**-24
+
+#: The probabilistic rounding-error bound's multiplier (Higham and Mary, "A
+#: New Approach to Probabilistic Rounding Error Analysis", SIAM J. Sci.
+#: Comput. 41(5), 2019, Theorem 2.4): `n` roundings of unit roundoff `u`
+#: perturb a result by at most `λ·√n·u` relative with probability at least
+#: `1 − 2n·exp(−λ²(1 − u)²/2)`, above `1 − 10⁻⁴` here for λ = 7.
+LAMBDA = 7.0
+
+
+@pytest.fixture(scope="module")
+def long_inputs() -> dict[str, torch.Tensor]:
+    """One request's per-token inputs over its prompt and decode, in BF16."""
+    generator = torch.Generator(device="cuda").manual_seed(3)
+    positions = PROMPT_STEPS * PROMPT_STEP_TOKENS + DECODE_TOKENS
+    width = 2 * KEY_HEADS * KEY_DIM + VALUE_HEADS * VALUE_DIM
+
+    def normal(*shape: int, scale: float = 1.0) -> torch.Tensor:
+        values = torch.randn(*shape, device="cuda", generator=generator)
+        return (values * scale).to(torch.bfloat16)
+
+    # `dt_bias` is the softplus' inverse of each head's step size.
+    steps = torch.tensor(STEP_SIZES, dtype=torch.float64, device="cuda")
+    return {
+        "qkv": normal(positions, width),
+        "a": normal(positions, VALUE_HEADS, scale=0.25),
+        "b": normal(positions, VALUE_HEADS),
+        "a_log": torch.zeros(VALUE_HEADS, dtype=torch.bfloat16, device="cuda"),
+        "dt_bias": torch.log(torch.expm1(steps)).to(torch.bfloat16),
+    }
+
+
+def _reference(
+    inputs: dict[str, torch.Tensor], state: torch.Tensor, first: int, last: int
+) -> tuple[torch.Tensor, dict[int, torch.Tensor], torch.Tensor]:
+    """The rule over tokens ``first .. last`` from ``state`` in float64.
+
+    Computes the formula of ``gated_delta_rule.py`` on the BF16 inputs the
+    kernels read, each widened exactly to float64.
+
+    Returns:
+        The state after the last token, the state after each token count of
+        ``MEASURED`` (counted from ``first``), and the largest
+        ``‖S‖_F + ‖v‖₂`` of each head over the tokens: the magnitude the
+        state's rounding errors are relative to.
+    """
+    keys = KEY_HEADS * KEY_DIM
+    group = VALUE_HEADS // KEY_HEADS
+    scale = KEY_DIM**-0.5
+    a_log = inputs["a_log"].double()
+    dt_bias = inputs["dt_bias"].double()
+
+    state = state.double().clone()
+    measured = {}
+    magnitude = torch.zeros(VALUE_HEADS, dtype=torch.float64, device="cuda")
+    for token in range(first, last):
+        row = inputs["qkv"][token].double()
+        q = row[:keys].view(KEY_HEADS, KEY_DIM).repeat_interleave(group, 0)
+        k = row[keys : 2 * keys].view(KEY_HEADS, KEY_DIM)
+        k = k.repeat_interleave(group, 0)
+        v = row[2 * keys :].view(VALUE_HEADS, VALUE_DIM)
+        x = inputs["a"][token].double() + dt_bias
+        softplus = torch.where(x > 20.0, x, torch.log1p(torch.exp(x)))
+        g = -torch.exp(a_log) * softplus
+        beta = torch.sigmoid(inputs["b"][token].double())
+
+        q = q * torch.rsqrt((q * q).sum(-1, keepdim=True) + 1e-6) * scale
+        k = k * torch.rsqrt((k * k).sum(-1, keepdim=True) + 1e-6)
+        state = state * torch.exp(g)[:, None, None]
+        recalled = torch.einsum("hk,hkv->hv", k, state)
+        delta = (v - recalled) * beta[:, None]
+        state = state + k[:, :, None] * delta[:, None, :]
+
+        magnitude = torch.maximum(
+            magnitude, state.flatten(1).norm(dim=1) + v.norm(dim=1)
+        )
+        if token + 1 - first in MEASURED:
+            measured[token + 1 - first] = state.clone()
+    return state, measured, magnitude
+
+
+def _prompt_step(
+    kernels, inputs, arena: torch.Tensor, dtype, start: int, count: int
+) -> None:
+    """One prompt step of ``count`` tokens from position ``start`` on the
+    chunked rule's three stages, as the operator launches them, continuing
+    from and writing the arena's one page.
+    """  # noqa: D205
+    keys = KEY_HEADS * KEY_DIM
+    qkv = inputs["qkv"][start : start + count]
+    a = inputs["a"][start : start + count]
+    b = inputs["b"][start : start + count]
+    query, key, value = (
+        qkv[:, :keys],
+        qkv[:, keys : 2 * keys],
+        qkv[:, 2 * keys :],
+    )
+    columns = _columns([Row(count=count, end=start + count, state=0)], 0)
+    offsets, queries = columns["offsets"], columns["queries"]
+    lengths, checkpoints = columns["lengths"], columns["checkpoints"]
+    live, kept = _pages([0]), _pages([NO_PAGE])
+    state = arena.view(dtype)
+    heads = {
+        "KEY_HEADS": KEY_HEADS,
+        "VALUE_HEADS": VALUE_HEADS,
+        "KEY_DIM": KEY_DIM,
+        "VALUE_DIM": VALUE_DIM,
+    }
+    bf16 = {"dtype": torch.bfloat16, "device": "cuda"}
+    row_stride, gate_stride = qkv.stride(0), a.stride(0)
+
+    max_chunks = -(-count // CHUNK) + 1
+    w = torch.empty(count, VALUE_HEADS, KEY_DIM, **bf16)
+    u = torch.empty(count, VALUE_HEADS, VALUE_DIM, **bf16)
+    gamma = torch.empty(count, VALUE_HEADS, dtype=torch.float32, device="cuda")
+    kernels._gdn_chunk_prepare_kernel[(max_chunks, VALUE_HEADS, 1)](
+        key, value, a, b, inputs["a_log"], inputs["dt_bias"], offsets,
+        queries, lengths, live, w, u, gamma, row_stride, gate_stride, 1,
+        **heads, CHUNK=CHUNK, LEVELS=LEVELS, FAST_TF32=True, DOT_MODE=1,
+        num_warps=8,
+    )  # fmt: skip
+    slots = count // CHUNK + 2
+    chunk_states = torch.empty(slots, VALUE_HEADS, KEY_DIM, VALUE_DIM, **bf16)
+    kernels._gdn_chunk_state_kernel[(VALUE_DIM // 32, VALUE_HEADS, 1)](
+        key, w, u, gamma, offsets, queries, lengths, live, checkpoints, kept,
+        state, chunk_states, row_stride, 1, **heads, BLOCK=32, CHUNK=CHUNK,
+        VALUE_ROWS=False, DOT_MODE=1, num_warps=4, num_stages=3,
+    )  # fmt: skip
+    out = torch.empty(count, VALUE_HEADS, VALUE_DIM, **bf16)
+    grid = (max_chunks * (VALUE_DIM // 64), VALUE_HEADS, 1)
+    kernels._gdn_chunk_output_kernel[grid](
+        query, key, u, gamma, chunk_states, offsets, queries, lengths, live,
+        out, row_stride, KEY_DIM**-0.5, 1, **heads, BLOCK=64, CHUNK=CHUNK,
+        DOT_MODE=1, num_warps=8,
+    )  # fmt: skip
+
+
+def _decode_step(
+    recurrence, inputs, arena: torch.Tensor, dtype, position: int
+) -> None:
+    """One decode step of the token at ``position`` on the CUDA recurrence
+    (``gdn_recurrent_kernel``), advancing the arena's one page in place.
+    """  # noqa: D205
+    from cuda.bindings import driver
+
+    keys = KEY_HEADS * KEY_DIM
+    qkv = inputs["qkv"][position : position + 1]
+    a = inputs["a"][position : position + 1]
+    b = inputs["b"][position : position + 1]
+    columns = _columns([Row(count=1, end=position + 1, state=0)], 0)
+    out = torch.empty(
+        1, VALUE_HEADS, VALUE_DIM, dtype=torch.bfloat16, device="cuda"
+    )
+    pointers = [
+        qkv[:, :keys], qkv[:, keys : 2 * keys], qkv[:, 2 * keys :], a, b,
+        inputs["a_log"], inputs["dt_bias"], columns["offsets"],
+        columns["queries"], columns["lengths"], _pages([0]),
+        columns["checkpoints"], _pages([NO_PAGE]), _pages([NO_PAGE]), arena,
+        out,
+    ]  # fmt: skip
+    arguments = [(tensor.data_ptr(), ctypes.c_void_p) for tensor in pointers]
+    arguments += [
+        (qkv.stride(0), ctypes.c_int32),
+        (a.stride(0), ctypes.c_int32),
+        (KEY_DIM**-0.5, ctypes.c_float),
+        (0, ctypes.c_int32),
+        (UNBOUNDED, ctypes.c_int32),
+        (1, ctypes.c_int32),
+    ]
+    function = _checked(
+        driver.cuModuleGetFunction(
+            recurrence(False, dtype), b"gdn_recurrent_kernel"
+        )
+    )
+    values, types = zip(*arguments, strict=True)
+    stream = torch.cuda.current_stream().cuda_stream
+    _checked(
+        driver.cuLaunchKernel(
+            function, VALUE_DIM // TILE_V, VALUE_HEADS, 1, 128, 1, 1, 0,
+            stream, (values, types), 0,
+        )
+    )  # fmt: skip
+    # The launch reads the tensors' addresses: they live until it completes.
+    torch.cuda.synchronize()
+
+
+def _long_request(kernels, recurrence, inputs, dtype):
+    """The request's prompt and decode with its state stored in ``dtype``.
+
+    Returns:
+        The state after the prompt and after each token count of
+        ``MEASURED`` of the decode, as the page holds them, in float64.
+    """
+    shape = (VALUE_HEADS, KEY_DIM, VALUE_DIM)
+    arena = torch.zeros(
+        VALUE_HEADS * KEY_DIM * VALUE_DIM * dtype.itemsize,
+        dtype=torch.uint8,
+        device="cuda",
+    )
+
+    def page() -> torch.Tensor:
+        return arena.view(dtype).view(shape).double().clone()
+
+    for step in range(PROMPT_STEPS):
+        start = step * PROMPT_STEP_TOKENS
+        _prompt_step(kernels, inputs, arena, dtype, start, PROMPT_STEP_TOKENS)
+    torch.cuda.synchronize()
+    prompted = page()
+
+    first = PROMPT_STEPS * PROMPT_STEP_TOKENS
+    measured = {}
+    for index in range(DECODE_TOKENS):
+        _decode_step(recurrence, inputs, arena, dtype, first + index)
+        if index + 1 in MEASURED:
+            measured[index + 1] = page()
+    return prompted, measured
+
+
+def test_an_fp32_state_tracks_the_float64_rule_where_a_bf16_one_drifts(
+    kernels, recurrence, long_inputs
+):
+    """The state a long request's decode keeps, against the rule in float64.
+
+    The rule's step is non-expansive in the state (`exp(g) ≤ 1`, `β ≤ 1`
+    and `‖k̂‖ ≤ 1` make `exp(g)(I − β k̂k̂ᵀ)` a contraction), so a rounding
+    error of one step is never amplified by later ones, and the error after
+    `T` steps is the sum of the steps' own. A step rounds each state element
+    through a key-length dot product and a few more operations, about
+    `K + 16` roundings relative to `‖S‖_F + ‖v‖`, so by the probabilistic
+    bound an FP32 state stays within `λ·√(T·(K + 16))·u` of the float64 rule,
+    relative to the largest such magnitude. Each decode starts from the state
+    its own prompt left, so only the decode's arithmetic is measured.
+
+    A BF16 state is rounded to eight significant bits after every token; on
+    the head that remembers about a thousand tokens those roundings
+    accumulate beyond what FP32 arithmetic explains, and grow with the
+    decode's length.
+    """
+    first = PROMPT_STEPS * PROMPT_STEP_TOKENS
+    last = first + DECODE_TOKENS
+    zero = torch.zeros(VALUE_HEADS, KEY_DIM, VALUE_DIM, device="cuda")
+    prompted, _, _ = _reference(long_inputs, zero, 0, first)
+
+    errors = {}
+    for dtype in (torch.float32, torch.bfloat16):
+        state, measured = _long_request(kernels, recurrence, long_inputs, dtype)
+        _, reference, magnitude = _reference(long_inputs, state, first, last)
+        prompt_error = (state - prompted).flatten(1).norm(dim=1)
+        print(
+            f"{dtype}: prompt of {first} tokens, ‖ΔS‖_F / ‖S‖_F a head "
+            f"{(prompt_error / prompted.flatten(1).norm(dim=1)).tolist()}"
+        )
+        errors[dtype] = {}
+        for count in MEASURED:
+            error = (measured[count] - reference[count]).flatten(1).norm(dim=1)
+            errors[dtype][count] = error / magnitude
+            print(
+                f"{dtype}: after {count} decode tokens, ‖ΔS‖_F relative a "
+                f"head {errors[dtype][count].tolist()}"
+            )
+
+    bound = LAMBDA * (DECODE_TOKENS * (KEY_DIM + 16)) ** 0.5 * FP32_UNIT
+    print(f"FP32 bound after {DECODE_TOKENS} tokens: {bound:.3e}")
+    for count in MEASURED:
+        bound_at = LAMBDA * (count * (KEY_DIM + 16)) ** 0.5 * FP32_UNIT
+        assert (errors[torch.float32][count] <= bound_at).all(), count
+
+    remembering = STEP_SIZES.index(min(STEP_SIZES))
+    drift = errors[torch.bfloat16]
+    assert drift[DECODE_TOKENS][remembering] > bound
+    assert drift[DECODE_TOKENS][remembering] > drift[MEASURED[0]][remembering]

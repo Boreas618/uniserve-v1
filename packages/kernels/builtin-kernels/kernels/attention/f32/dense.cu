@@ -158,6 +158,14 @@ struct Matrix {
 
 /// The matmul of one product: the operation descriptor, the layouts, the algorithm
 /// cuBLASLt chose for them and the workspace that algorithm asks for.
+///
+/// Every attribute is set when the matmul is built, under the cache's lock, and launches
+/// only read it: the operands and the scale factor reach `cublasLtMatmul` as its
+/// arguments, never through the descriptor. So concurrent launches and captures of one
+/// product share it without synchronization. A per-launch attribute, such as a scale or
+/// bias pointer, would belong in a descriptor of the launch's own, since cuBLASLt reads
+/// the descriptor when it enqueues the product and a shared one written per launch
+/// would race with another thread's enqueue.
 struct Matmul {
   cublasLtMatmulDesc_t operation = nullptr;
   cublasLtMatrixLayout_t a = nullptr;

@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use evoserve::interface::Interface;
-use evoserve::objects::{CheckpointObject, MediaObject};
-use evoserve::processor::{Completion, Messages, Prompt, Refusal};
+use evoserve::objects::{CheckpointObject, MediaObject, VocabularyObject};
+use evoserve::processor::{Completion, Decoded, Messages, Muxing, Prompt, Refusal, Served, Video};
+use evoserve::request::Media as Record;
 use registry::{
     Access, Budget, Extent, Handle, Handles, InterfaceBackend, Module, ObjectEntry, Term,
 };
@@ -24,6 +25,10 @@ const PROCESSOR: &str = "Processor";
 const OPEN: u32 = 0;
 const RENDER: u32 = 1;
 const PARSE: u32 = 2;
+const MUX: u32 = 3;
+const PROCESS: u32 = 4;
+const CAPABILITIES: u32 = 5;
+const DUMMY_REQUESTS: u32 = 6;
 
 /// The generations whose pools stay open: the serving one and those requests in flight still
 /// name, as an update leaves at most one generation on trial beside the kept one.
@@ -74,8 +79,16 @@ impl Modules {
 /// The processors of one checkpoint, by the generation whose modules register them.
 pub(crate) struct Processors {
     checkpoint: PathBuf,
+    /// The snapshot of the base release the checkpoint continues, whose components (its
+    /// tokenizer, its processor) it omits; `None` for a checkpoint that holds every component.
+    base: Option<PathBuf>,
     /// The architecture the checkpoint declares, `None` for one that declares none.
     architecture: Option<String>,
+    /// The checkpoint's vocabulary lent to every instance, read once as the processors open:
+    /// `Some` for a video deployment, whose processor tokenizes prompts of its own
+    /// (`Processor::process`) and holds a tokenizer; `None` for a chat deployment, whose handler
+    /// tokenizes the text its processor renders, so that opening an instance reads no tokenizer.
+    vocabulary: Option<Vocabulary>,
     /// The open pools, the most recently used first.
     pools: Mutex<VecDeque<(Modules, Arc<Pool>)>>,
 }
@@ -84,11 +97,14 @@ impl Processors {
     /// The processors of the checkpoint at `checkpoint`, opened as their generations' requests
     /// arrive. Each instance is lent the engine's media backend ([`HostMedia`]) as the base's
     /// `Media` object, as a charged service, so the time its calls take counts against the
-    /// deadline of the call into the processor.
-    pub(crate) fn new(checkpoint: &Path) -> Self {
+    /// deadline of the call into the processor. A deployment that serves `video` also lends each
+    /// instance the checkpoint's vocabulary ([`Vocabulary`]), which is read here, once.
+    pub(crate) fn new(checkpoint: &Path, base: Option<&Path>, video: bool) -> Self {
         Self {
             checkpoint: checkpoint.to_path_buf(),
+            base: base.map(Path::to_path_buf),
             architecture: super::architecture(checkpoint).ok(),
+            vocabulary: video.then(|| Vocabulary::of(checkpoint, base)).flatten(),
             pools: Mutex::new(VecDeque::new()),
         }
     }
@@ -123,6 +139,49 @@ impl Processors {
         pool.call(PARSE, completion)
     }
 
+    /// The media request `video` lowered by the processor `modules` register under what the
+    /// deployment `served` serves (`Processor::process`): its record, or why the processor
+    /// refuses it.
+    pub(crate) fn process(
+        &self,
+        modules: &Modules,
+        video: &Video,
+        served: &Served,
+    ) -> Result<Result<Record, Refusal>, String> {
+        self.pool(modules)?.call(PROCESS, &(video, served))
+    }
+
+    /// How the processor `modules` register writes `decoded`, a media request's frames and
+    /// soundtrack once its last call ran, into its container (`Processor::mux`).
+    pub(crate) fn mux(&self, modules: &Modules, decoded: &Decoded) -> Result<Muxing, String> {
+        self.pool(modules)?.call(MUX, decoded)
+    }
+
+    /// What the model generates for the deployment `served`, as the processor `modules` register
+    /// states it (`Processor::capabilities`): JSON; `None` for a model that generates no media,
+    /// or a checkpoint no processor is registered for.
+    pub(crate) fn capabilities(&self, modules: &Modules, served: &Served) -> Option<Vec<u8>> {
+        self.pool(modules)
+            .ok()?
+            .call::<_, Vec<u8>>(CAPABILITIES, served)
+            .ok()
+    }
+
+    /// The records of the largest requests the deployment `served` admits, as the processor
+    /// `modules` register states them (`Processor::dummy_requests`): what a media model's profile
+    /// run computes over.
+    ///
+    /// # Errors
+    ///
+    /// A checkpoint no processor is registered for, or the processor's refusal.
+    pub(crate) fn dummy_requests(
+        &self,
+        modules: &Modules,
+        served: &Served,
+    ) -> Result<Vec<evoserve::request::Media>, String> {
+        self.pool(modules)?.call(DUMMY_REQUESTS, served)
+    }
+
     /// Validates that any processor registered for this checkpoint's architecture opens cleanly
     /// in `(builtins, package)`.
     pub(crate) fn check(&self, builtins: &Module, package: Option<&Module>) -> Result<(), String> {
@@ -130,7 +189,10 @@ impl Processors {
             return Ok(());
         };
         let mut objects = crate::stats::objects();
-        objects.register_backend(FileBackend(Files::at(self.checkpoint.clone())));
+        objects.register_backend(FileBackend(Files::over(
+            self.checkpoint.clone(),
+            self.base.clone(),
+        )));
         objects.register_charged_service::<dyn MediaObject>(Box::new(HostMedia), Access::Read);
         let mut registry = Registry::with_builtins(
             &pool.builtins,
@@ -198,6 +260,8 @@ impl Processors {
             package,
             architecture: self.architecture.clone()?,
             checkpoint: self.checkpoint.clone(),
+            base: self.base.clone(),
+            vocabulary: self.vocabulary.clone(),
             idle: Mutex::new(Vec::new()),
         }))
     }
@@ -209,6 +273,10 @@ struct Pool {
     package: Option<Module>,
     architecture: String,
     checkpoint: PathBuf,
+    /// The base release the checkpoint continues ([`Processors::new`]).
+    base: Option<PathBuf>,
+    /// The vocabulary each instance is lent, shared by all of them ([`Processors::new`]).
+    vocabulary: Option<Vocabulary>,
     idle: Mutex<Vec<Instance>>,
 }
 
@@ -252,8 +320,19 @@ impl Pool {
 
     fn open(&self) -> Result<Instance, String> {
         let mut objects = crate::stats::objects();
-        objects.register_backend(FileBackend(Files::at(self.checkpoint.clone())));
+        objects.register_backend(FileBackend(Files::over(
+            self.checkpoint.clone(),
+            self.base.clone(),
+        )));
         objects.register_charged_service::<dyn MediaObject>(Box::new(HostMedia), Access::Read);
+        // A processor that tokenizes prompts of its own (`Processor::process`) reads the
+        // checkpoint's tokenizer, or its base's, parsed once for every instance.
+        if let Some(vocabulary) = &self.vocabulary {
+            objects.register_service::<dyn VocabularyObject>(
+                Box::new(vocabulary.clone()),
+                Access::Read,
+            );
+        }
         let mut registry = Registry::with_builtins(
             &self.builtins,
             self.package.as_ref(),
@@ -277,6 +356,42 @@ impl Pool {
             registry,
             processor,
         })
+    }
+}
+
+/// The checkpoint tokenizer's vocabulary a processor reads (`evoserve::base::vocabulary_encode`):
+/// the `tokenizer.json` of the checkpoint, or of its pipeline's `tokenizer` component, or of the
+/// base release's where the checkpoint is an export that omits it. The parsed tokenizer (a
+/// tokenizer of a large vocabulary is a file of megabytes, read in a fraction of a second) is
+/// shared by every instance that is lent it.
+#[derive(Clone)]
+struct Vocabulary(Arc<tokenizers::Tokenizer>);
+
+impl Vocabulary {
+    /// The vocabulary of the checkpoint at `checkpoint`, over the base release `base` it
+    /// continues; `None` when neither holds a readable tokenizer.
+    fn of(checkpoint: &Path, base: Option<&Path>) -> Option<Self> {
+        std::iter::once(checkpoint)
+            .chain(base)
+            .flat_map(|root| {
+                ["tokenizer.json", "tokenizer/tokenizer.json"].map(|name| root.join(name))
+            })
+            .find(|path| path.is_file())
+            .and_then(|path| tokenizers::Tokenizer::from_file(path).ok())
+            .map(|tokenizer| Self(Arc::new(tokenizer)))
+    }
+}
+
+impl VocabularyObject for Vocabulary {
+    fn token_id(&self, token: &str) -> Option<u32> {
+        self.0.token_to_id(token)
+    }
+
+    fn encode(&self, text: &str) -> evoserve::Result<Vec<u32>> {
+        self.0
+            .encode(text, false)
+            .map(|encoding| encoding.get_ids().to_vec())
+            .map_err(|error| evoserve::Error::new(format!("tokenizing a prompt: {error}")))
     }
 }
 
@@ -322,7 +437,6 @@ impl InterfaceBackend for FileBackend {
                 let (name,): (&str,) = decode_borrowed(input)?;
                 reply(self.0.read(name))
             }
-            6 => registry::ok_reply(&evoserve::options::Quantization::default()),
             other => Err(evoserve::Error::new(format!(
                 "a processor's checkpoint lends its files alone, not method {other} of {}",
                 self.interface()

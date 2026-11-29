@@ -291,13 +291,35 @@ def records(path, begin, end):
                     return
             elif text.startswith("step "):
                 parts = text.split(" ", 3)
-                yield ("step", int(parts[1]), int(parts[2]), parts[3] if len(parts) > 3 else "")
+                stated = parts[3] if len(parts) > 3 else ""
+                yield ("step", int(parts[1]), int(parts[2]), model_input(stated))
             offset = stream.tell()
             line = stream.readline()
 
 
 def fields(text):
     return dict(item.split("=", 1) for item in text.split() if "=" in item)
+
+
+def model_input(text):
+    """A step's input in the model's terms.
+
+    The `Grow` of one owner's KV context through position n is the model's
+    allocation of its positions below n: the allocator places the blocks the
+    owner lacks in the same step.
+    """
+    if not text.startswith("grow "):
+        return text
+    os_field = fields(text).get("os", "")
+    owners = [item for item in os_field.split(",") if item]
+    if len(owners) != 1:
+        return text
+    owner, _, reaches = owners[0].partition("@")
+    class_, _, through = reaches.partition(":")
+    if class_ != "0" or not through.isdigit():
+        return text
+    positions = [str(position) for position in range(int(through))]
+    return f"allocate o={owner} class=0 ps={','.join(positions)}"
 
 
 def stamps(text):
@@ -551,11 +573,10 @@ ARRIVE = {"release", "detach", "commit", "finish", "lend", "replicate"}
 STUTTER = {"victims", "list", "unreadable", "limits", "hold", "release-holds", "grant", "withdraw"}
 OUTSIDE = {"open", "image"}
 ACTS = {"attach": ["Attach"], "allocate": ["Allocate"], "pin": ["Pin"], "clone": ["Clone"],
-        "load": ["Load"], "save": ["Save", "EvictHost"], "restore": ["Restore"], "evict": ["Evict"],
+        "load": ["Load"], "save": ["Save"], "restore": ["Restore"], "evict": ["Evict"],
         # A tick passes the deadlines of tasks and the leases of lends.
         "completed": ["Advance"], "tick": ["Deadline", "GiveBack"], "done": ["PrefetchEnd", "PutEnd"],
         "ended": ["ImportEnd", "ReplicateEnd", "PrefetchEnd", "PutEnd"], "publish": ["CommitUpdate"],
-        # An import takes the room it lacks by evicting, in the one step.
         "import": ["Import"], "borrow": ["Borrow"], "give-back": ["GiveBack"],
         "release-borrows": ["ReleaseBorrow"],
         # A closed connection's borrows stay held until their revocations are answered
@@ -571,9 +592,9 @@ ACTS = {"attach": ["Attach"], "allocate": ["Allocate"], "pin": ["Pin"], "clone":
         # (`regions_closed`): the session's end alone.
         "close-session": ["Lose", "Advance"],
         # A resize of a KV region, a group's slot region or the host region:
-        # a shrink of a KV or host region evicts in the installed order, the
-        # device copies or the host copies of the region it shrinks.
-        "resize": ["Evict", "EvictHost", "Shrink", "Grow"]}
+        # it takes free units from the region or gives it outside ones, and
+        # evicts nothing.
+        "resize": ["Shrink", "Grow"]}
 
 
 def acts(text):
@@ -581,6 +602,8 @@ def acts(text):
     kind, found = text.split(" ")[0], fields(text)
     if kind in OUTSIDE:
         raise Outside(kind)
+    if kind == "grow":
+        raise Outside("a grow of several owners or classes")
     if found.get("class", "0") != "0":
         raise Outside("a class other than 0")
     keys = found.get("ks", "").split(",")
@@ -591,10 +614,9 @@ def acts(text):
     if kind == "store":
         if len(keys) > 1:
             raise Outside("a store of several keys")
-        return {"host": ["Store", "EvictHost"], "remote": ["StoreRemote"]}.get(found["tier"], [])
+        return {"host": ["Store"], "remote": ["StoreRemote"]}.get(found["tier"], [])
     if kind == "prefetch":
-        # A prefetch makes room for its block as a store does, by evicting host copies.
-        return ["Prefetch", "EvictHost"]
+        return ["Prefetch"]
     if kind not in ACTS:
         raise ValueError(f"an input the model has no terms for: {text}")
     return ACTS[kind]
@@ -1325,7 +1347,8 @@ def scan_whole(path):
             continue
         if line.startswith("step "):
             parts = line.split(" ", 3)
-            steps.append((int(parts[1]), int(parts[2]), parts[3] if len(parts) > 3 else ""))
+            text = model_input(parts[3] if len(parts) > 3 else "")
+            steps.append((int(parts[1]), int(parts[2]), text))
         at += 1
     parsed = {}
     windows, outside, unchanged, failures = [], collections.Counter(), 0, []

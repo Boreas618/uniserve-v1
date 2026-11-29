@@ -9,15 +9,18 @@ Per value head ``h`` (reading key head ``h // (value_heads / key_heads)``) and t
 
 with ``S`` the head's ``[key_dim, value_dim]`` state, stored as it is
 (``VALUE_ROWS`` cleared) or transposed, ``[value_dim, key_dim]`` (``VALUE_ROWS``
-set). A block's state is ``[value_heads, …]`` at element ``block · block_stride``
-of ``state``, the field's view of the cache's pool. Row ``r``'s new tokens are
+set). ``state`` is the field's element-type view of the whole device arena, and
+a page column (``pages``, ``checkpoint_pages``, ``token_pages``) holds 64-bit
+byte offsets into it, read as ``int64``: the page at offset ``p`` holds a state
+``[value_heads, …]`` from element ``p / element_size`` of ``state``, and a
+negative offset (``u64::MAX``) names no page. Row ``r``'s new tokens are
 the first ``queries[r]`` of its span ``offsets[r] .. offsets[r + 1]``, at absolute
 positions ``start .. end`` with ``end = seq_lens[r]`` and ``start = end − queries[r]``;
 a row starting at position zero begins from a zero state,
-any other from the state of block ``blocks[r]``, and that block keeps the state
+any other from the state of page ``pages[r]``, and that page keeps the state
 after the row's last token. When ``start < checkpoints[r] ≤ end`` names a
 position the traversal stops at, the state after the token at ``checkpoints[r] −
-1`` also goes into block ``checkpoint_blocks[r]``. A negative block is a padding
+1`` also goes into page ``checkpoint_pages[r]``. A row of no page is a padding
 row: zero output, no state.
 
 Two algorithms compute the rule, and a row takes the one its own advance calls for, whatever
@@ -30,7 +33,7 @@ the recurrence alone over any other (``recurrent_tokens`` then unbounded).
 - The recurrence (``_gated_delta_rule_kernel``, and the CUDA ``gdn_recurrent_kernel`` of the
   same contract) traverses a row's tokens one at a time in FP32: a decode, and every row of a
   step that keeps the state after each token. When ``per_token`` is set, the state after every
-  token ``t`` of the batch goes into block ``token_blocks[t]`` (none for a negative entry), so a
+  token ``t`` of the batch goes into page ``token_pages[t]`` (none for a negative entry), so a
   caller that learns afterwards how many of a row's tokens stand (a speculative verification)
   can take the state after any of them.
 - The chunked rule traverses chunks aligned to absolute multiples of ``CHUNK`` (the first one
@@ -144,6 +147,15 @@ def _decay_and_step(a, b, a_log, dt_bias):
 
 
 @triton.jit
+def _elements(page, state_ptr):
+    """The element of the arena view ``state_ptr`` at which the page at byte offset ``page``
+    starts. ``page`` is a non-negative ``int64``; the base aligns every page to 256 bytes, so
+    the element size divides it exactly."""
+    element_bytes: tl.constexpr = state_ptr.dtype.element_ty.primitive_bitwidth // 8
+    return page // element_bytes
+
+
+@triton.jit
 def _normalized(rows, axis: tl.constexpr):  # noqa: N803
     """``rows`` divided by their l2 norms along ``axis``, with the floor under the root."""
     return rows * tl.rsqrt(tl.sum(rows * rows, axis=axis, keep_dims=True) + _L2_EPSILON)
@@ -158,8 +170,8 @@ def _recurrent(
     b_ptr,
     out_ptr,
     head_ptr,
-    kept_block_ptr,
-    token_blocks_ptr,
+    kept_page_ptr,
+    token_pages_ptr,
     per_token,
     state,
     first,
@@ -170,7 +182,6 @@ def _recurrent(
     key_head,
     columns,
     tile,
-    block_stride,
     a_log,
     dt_bias,
     row_stride,
@@ -183,15 +194,15 @@ def _recurrent(
     """Traverse ``count`` tokens one at a time from ``state``; return the state after the last.
 
     ``tile`` is the offset of each element of the program's ``[key_dim, BLOCK]`` tile in its
-    head's matrix, ``head_ptr`` where that matrix starts in block zero, and ``kept_block_ptr``
-    the row's entry of ``checkpoint_blocks``.
+    head's matrix, ``head_ptr`` where that matrix would start in a page at arena offset zero, and
+    ``kept_page_ptr`` the row's entry of ``checkpoint_pages``.
 
-    The tile's offsets stay 32-bit and every block is a scalar offset from ``head_ptr``, applied
-    where a store needs it: a `[key_dim, BLOCK]` tile of 64-bit offsets or pointers kept live
-    across the loop beside the state (a block's, hoisted out of the loop as invariant) exceeds the
-    register file, and the compiler then keeps the state in local memory: 32 registers and 3416
-    bytes of stack a thread on sm100 with Triton 3.7.1, about ten times the device time of the
-    form below, 255 registers and 104 bytes (``artifacts/stages/7/perf-regression/gdn``).
+    The tile's offsets stay 32-bit and every page is a scalar element offset from ``head_ptr``,
+    applied where a store needs it: a `[key_dim, BLOCK]` tile of 64-bit offsets or pointers kept
+    live across the loop beside the state (a page's, hoisted out of the loop as invariant) exceeds
+    the register file, and the compiler then keeps the state in local memory: 32 registers and
+    3416 bytes of stack a thread on sm100 with Triton 3.7.1, about ten times the device time of
+    the form below, 255 registers and 104 bytes (``artifacts/stages/7/perf-regression/gdn``).
     """
     keys = tl.arange(0, KEY_DIM)
     for index in range(0, count):
@@ -217,15 +228,12 @@ def _recurrent(
         state = state_stored.to(tl.float32)
 
         if checkpoint == start + index + 1:
-            kept = tl.load(kept_block_ptr).to(tl.int64)
-            tl.store(head_ptr + kept * block_stride + tile, state_stored)
+            kept = tl.load(kept_page_ptr)
+            tl.store(head_ptr + _elements(kept, head_ptr) + tile, state_stored)
         if per_token != 0:
-            step = tl.load(token_blocks_ptr + token)
+            step = tl.load(token_pages_ptr + token)
             if step >= 0:
-                tl.store(
-                    head_ptr + step.to(tl.int64) * block_stride + tile,
-                    state_stored,
-                )
+                tl.store(head_ptr + _elements(step, head_ptr) + tile, state_stored)
     return state
 
 
@@ -240,7 +248,7 @@ def _gdn_chunk_prepare_kernel(
     offsets_ptr,
     queries_ptr,
     seq_lens_ptr,
-    blocks_ptr,
+    pages_ptr,
     w_ptr,
     u_ptr,
     gamma_ptr,
@@ -264,8 +272,8 @@ def _gdn_chunk_prepare_kernel(
     head = tl.program_id(1)
     row = tl.program_id(2)
 
-    block_id = tl.load(blocks_ptr + row)
-    if block_id < 0:
+    page = tl.load(pages_ptr + row)
+    if page < 0:
         return
 
     first = tl.load(offsets_ptr + row)
@@ -344,7 +352,7 @@ def _gdn_chunk_prepare_kernel(
     tl.store(gamma_ptr + token * VALUE_HEADS + head, gamma, mask=valid)
 
 
-@triton.jit(do_not_specialize=["row_stride", "block_stride", "recurrent_tokens"])
+@triton.jit(do_not_specialize=["row_stride", "recurrent_tokens"])
 def _gdn_chunk_recurrence_kernel(
     query_ptr,
     key_ptr,
@@ -354,13 +362,12 @@ def _gdn_chunk_recurrence_kernel(
     offsets_ptr,
     queries_ptr,
     seq_lens_ptr,
-    blocks_ptr,
+    pages_ptr,
     checkpoints_ptr,
-    checkpoint_blocks_ptr,
+    checkpoint_pages_ptr,
     state_ptr,
     out_ptr,
     row_stride,
-    block_stride,
     scale,
     recurrent_tokens,
     KEY_HEADS: tl.constexpr,  # noqa: N803
@@ -390,10 +397,10 @@ def _gdn_chunk_recurrence_kernel(
         return
     end = tl.load(seq_lens_ptr + row)
     start = end - count
-    block_id = tl.load(blocks_ptr + row)
+    page = tl.load(pages_ptr + row)
     checkpoint = tl.load(checkpoints_ptr + row)
 
-    if block_id < 0:
+    if page < 0:
         for index in range(0, count):
             token = (first + index).to(tl.int64)
             tl.store(
@@ -407,7 +414,7 @@ def _gdn_chunk_recurrence_kernel(
     else:
         tile = keys[:, None] * VALUE_DIM + columns[None, :]
     head_ptr = state_ptr + head.to(tl.int64) * (KEY_DIM * VALUE_DIM)
-    held_ptr = head_ptr + block_id.to(tl.int64) * block_stride
+    held_ptr = head_ptr + _elements(page, state_ptr)
     if start > 0:
         state = tl.load(held_ptr + tile).to(tl.float32)
     else:
@@ -466,13 +473,13 @@ def _gdn_chunk_recurrence_kernel(
         carried = k * tl.exp(tl.where(valid, last - gamma, 0.0))[:, None]
         state = state * tl.exp(last) + _dot_tc(tl.trans(carried), fresh, DOT_MODE)
         if checkpoint == chunk_end:
-            kept = tl.load(checkpoint_blocks_ptr + row).to(tl.int64)
-            tl.store(head_ptr + kept * block_stride + tile, state.to(state_ptr.dtype.element_ty))
+            kept = tl.load(checkpoint_pages_ptr + row)
+            tl.store(head_ptr + _elements(kept, state_ptr) + tile, state.to(state_ptr.dtype.element_ty))
 
     tl.store(held_ptr + tile, state.to(state_ptr.dtype.element_ty))
 
 
-@triton.jit(do_not_specialize=["row_stride", "block_stride", "recurrent_tokens"])
+@triton.jit(do_not_specialize=["row_stride", "recurrent_tokens"])
 def _gdn_chunk_state_kernel(
     key_ptr,
     w_ptr,
@@ -481,13 +488,12 @@ def _gdn_chunk_state_kernel(
     offsets_ptr,
     queries_ptr,
     seq_lens_ptr,
-    blocks_ptr,
+    pages_ptr,
     checkpoints_ptr,
-    checkpoint_blocks_ptr,
+    checkpoint_pages_ptr,
     state_ptr,
     chunk_states_ptr,
     row_stride,
-    block_stride,
     recurrent_tokens,
     KEY_HEADS: tl.constexpr,  # noqa: N803
     VALUE_HEADS: tl.constexpr,  # noqa: N803
@@ -509,8 +515,8 @@ def _gdn_chunk_state_kernel(
     block = tl.program_id(0)
     head = tl.program_id(1)
     row = tl.program_id(2)
-    block_id = tl.load(blocks_ptr + row)
-    if block_id < 0:
+    page = tl.load(pages_ptr + row)
+    if page < 0:
         return
 
     key_head = head // (VALUE_HEADS // KEY_HEADS)
@@ -531,7 +537,7 @@ def _gdn_chunk_state_kernel(
     else:
         tile = keys[:, None] * VALUE_DIM + columns[None, :]
     head_ptr = state_ptr + head.to(tl.int64) * (KEY_DIM * VALUE_DIM)
-    held_ptr = head_ptr + block_id.to(tl.int64) * block_stride
+    held_ptr = head_ptr + _elements(page, state_ptr)
     if start > 0:
         state = tl.load(held_ptr + tile).to(tl.float32)
     else:
@@ -580,8 +586,8 @@ def _gdn_chunk_state_kernel(
         state = state * tl.exp(last) + _dot_tc(tl.trans(carried), fresh, DOT_MODE)
 
         if checkpoint == chunk_end:
-            kept = tl.load(checkpoint_blocks_ptr + row).to(tl.int64)
-            tl.store(head_ptr + kept * block_stride + tile, state.to(state_ptr.dtype.element_ty))
+            kept = tl.load(checkpoint_pages_ptr + row)
+            tl.store(head_ptr + _elements(kept, state_ptr) + tile, state.to(state_ptr.dtype.element_ty))
         chunk_idx += 1
 
     tl.store(held_ptr + tile, state.to(state_ptr.dtype.element_ty))
@@ -597,7 +603,7 @@ def _gdn_chunk_output_kernel(
     offsets_ptr,
     queries_ptr,
     seq_lens_ptr,
-    blocks_ptr,
+    pages_ptr,
     out_ptr,
     row_stride,
     scale,
@@ -639,9 +645,9 @@ def _gdn_chunk_output_kernel(
     valid = (position >= start) & (position < end)
     token = (first + position - start).to(tl.int64)
 
-    block_id = tl.load(blocks_ptr + row)
+    page = tl.load(pages_ptr + row)
     out_ptrs = out_ptr + (token[:, None] * VALUE_HEADS + head) * VALUE_DIM + columns[None, :]
-    if block_id < 0:
+    if page < 0:
         tl.store(out_ptrs, tl.zeros((CHUNK, BLOCK), dtype=tl.float32), mask=valid[:, None])
         return
 
@@ -687,7 +693,6 @@ def _gdn_chunk_output_kernel(
     do_not_specialize=[
         "row_stride",
         "gate_stride",
-        "block_stride",
         "per_token",
         "recurrent_tokens",
         "tokens",
@@ -704,15 +709,14 @@ def _gated_delta_rule_kernel(
     offsets_ptr,
     queries_ptr,
     seq_lens_ptr,
-    blocks_ptr,
+    pages_ptr,
     checkpoints_ptr,
-    checkpoint_blocks_ptr,
-    token_blocks_ptr,
+    checkpoint_pages_ptr,
+    token_pages_ptr,
     state_ptr,
     out_ptr,
     row_stride,
     gate_stride,
-    block_stride,
     scale,
     per_token,
     recurrent_tokens,
@@ -760,10 +764,10 @@ def _gated_delta_rule_kernel(
             out_ptr + (token * VALUE_HEADS + head) * VALUE_DIM + columns,
             tl.zeros((BLOCK,), dtype=tl.float32),
         )
-    block_id = tl.load(blocks_ptr + row)
+    page = tl.load(pages_ptr + row)
     checkpoint = tl.load(checkpoints_ptr + row)
 
-    if block_id < 0:
+    if page < 0:
         # A padding row: finite zeros in its output, and no state read or written.
         for index in range(0, count):
             token = (first + index).to(tl.int64)
@@ -774,15 +778,15 @@ def _gated_delta_rule_kernel(
     else:
         # This program's `[key_dim, BLOCK]` tile of one head's matrix: element `(k, v)` lies at
         # `k · value_dim + v` of a matrix of key rows and at `v · key_dim + k` of one of value rows.
-        # A block's state starts `block · block_stride` elements into the field's view, and the
-        # head's matrix `head · key_dim · value_dim` elements into it: the row's blocks are scalar
+        # A page's state starts `page / element_size` elements into the arena view, and the head's
+        # matrix `head · key_dim · value_dim` elements into it: the row's pages are scalar
         # pointers to the head's matrix, and the tile's 32-bit offsets address it.
         if VALUE_ROWS:
             tile = keys[:, None] + columns[None, :] * KEY_DIM
         else:
             tile = keys[:, None] * VALUE_DIM + columns[None, :]
         head_ptr = state_ptr + head.to(tl.int64) * (KEY_DIM * VALUE_DIM)
-        held_ptr = head_ptr + block_id.to(tl.int64) * block_stride
+        held_ptr = head_ptr + _elements(page, state_ptr)
         if start > 0:
             state = tl.load(held_ptr + tile).to(tl.float32)
         else:
@@ -798,8 +802,8 @@ def _gated_delta_rule_kernel(
             b_ptr,
             out_ptr,
             head_ptr,
-            checkpoint_blocks_ptr + row,
-            token_blocks_ptr,
+            checkpoint_pages_ptr + row,
+            token_pages_ptr,
             per_token,
             state,
             first,
@@ -810,7 +814,6 @@ def _gated_delta_rule_kernel(
             key_head,
             columns,
             tile,
-            block_stride,
             a_log,
             dt_bias,
             row_stride,
@@ -821,7 +824,7 @@ def _gated_delta_rule_kernel(
             VALUE_DIM,
         )
         # The thread that stores a state element need not be the one that loaded it: every load of
-        # the block's state lands before any store of the new one.
+        # the page's state lands before any store of the new one.
         tl.debug_barrier()
         tl.store(held_ptr + tile, state.to(state_ptr.dtype.element_ty))
 

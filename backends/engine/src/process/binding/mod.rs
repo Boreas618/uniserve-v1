@@ -126,6 +126,9 @@ pub(crate) const KV_POOL: &str = "kv";
 pub(crate) struct Target {
     /// The checkpoint's directory.
     pub checkpoint: PathBuf,
+    /// The snapshot of the base release the checkpoint continues, whose components it omits;
+    /// `None` for a checkpoint that holds every component.
+    pub base: Option<PathBuf>,
     /// Each routed expert layer's logical expert ids in physical slot order, by module path. A
     /// layer this map does not name keeps the checkpoint's order.
     pub experts: BTreeMap<String, Vec<u32>>,
@@ -154,6 +157,7 @@ impl Target {
     ) -> Self {
         Self {
             checkpoint: PathBuf::from(&config.model.model),
+            base: config.model.base.as_ref().map(PathBuf::from),
             experts,
             drafts: config.speculative.num_draft_tokens,
             rejection_sampling: (
@@ -240,7 +244,7 @@ pub(crate) struct Rank {
     pub unattributed: u64,
     /// The graphs part of the rank's standing update room: the device bytes the instantiations
     /// of every graph its runners serve take (`Graphs::update_bytes`), measured once the start
-    /// instantiated them. A generation update that keeps the runners' shapes instantiates its
+    /// instantiated them ([`WeightBinding::instantiate_graphs`]). A generation update that keeps the runners' shapes instantiates its
     /// graphs beside the serving ones in it. The driver holds it from the warm-up on, which
     /// instantiates every graph a second time and releases the copies, whose memory the driver
     /// keeps for later instantiations (`Graphs::instantiate`): the measurement of the process
@@ -1180,6 +1184,40 @@ impl WeightBinding {
             .collect()
     }
 
+    /// Each device on which this process now holds more beside its pools and the Storage
+    /// Server's storages than its ranks reserved there as their warm process
+    /// ([`Self::reserve_serving`]), with the bytes it holds and the bytes reserved: device memory
+    /// the GPU's quota does not count, which the process grew into after its ranks reserved, such
+    /// as kernel modules a generation loaded. Measured as the reservation was ([`measure`]), so
+    /// the caller measures at a quiescent batch boundary once deferred releases are flushed. None
+    /// before the ranks reserved, when no reservation states a budget.
+    ///
+    /// # Errors
+    ///
+    /// When NVML cannot state the process's storage on a device.
+    pub(crate) fn exceeding_reservation(&self) -> Result<Vec<(DeviceId, u64, u64)>> {
+        // The reservation of a device is its first rank's figure: the others reserve none there.
+        let mut reserved: BTreeMap<DeviceId, u64> = BTreeMap::new();
+        for (device, process) in self.warm_processes() {
+            *reserved.entry(device).or_default() += process;
+        }
+        if reserved.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let nvml = Nvml::init()?;
+        let devices = self.device_pools();
+        let mut exceeding = Vec::new();
+        for (device, reservation) in reserved {
+            let (pools, unattributed) = devices.get(&device).cloned().unwrap_or_default();
+            let process = measure(&nvml, device, &pools, unattributed)?;
+            if process > reservation {
+                exceeding.push((device, process, reservation));
+            }
+        }
+        Ok(exceeding)
+    }
+
     /// States `reservation` as `rank`'s process in its GPU's quota.
     fn reserve(&self, rank: &Rank, reservation: &Reservation) -> Result<()> {
         let total = rank.device.memory_info()?.total;
@@ -1387,6 +1425,88 @@ impl WeightBinding {
         Ok(())
     }
 
+    /// Instantiates every graph of the warm-up the probe left, on every rank, the peers' included
+    /// ([`Self::instantiate_here`]), once the start made room for them: the cache segments the
+    /// projected instantiation leaves no room for were given back first
+    /// (`crate::process::epoch::keep_warm_segments`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::instantiate_here`], or a peer's failure.
+    pub(crate) fn instantiate_graphs(&self) -> Result<()> {
+        let responses = self.ask_peers(None, || DataOperation::InstantiateGraphs)?;
+        let here = self.instantiate_here();
+        both(here, expect_unit(responses)).map(drop)
+    }
+
+    /// [`Self::instantiate_graphs`] on this process's ranks, each on its worker, all at once:
+    /// every graph not yet instantiated, both executables of each (`Graphs::instantiate`), so no
+    /// replay instantiates one on the serving thread. Each rank's standing update room is then
+    /// the bytes its graphs' instantiations took ([`Rank::update_reserve`]).
+    ///
+    /// A rank whose device has less free memory than the instantiation is projected to take
+    /// ([`crate::runner::graphs::Graphs::instantiation_ahead`]) instantiates nothing: the start
+    /// fails naming the graphs, their kernel nodes, the measured cost of a node and the device's
+    /// free memory, rather than the driver failing partway.
+    ///
+    /// # Errors
+    ///
+    /// A rank whose device cannot hold its graphs, or whose instantiation the driver refuses.
+    fn instantiate_here(&self) -> Result<()> {
+        let reserves = self.each("instantiating the warm-up's graphs", |_, rank| {
+            let (number, device) = (rank.rank, rank.device);
+            Box::new(move |runners: &mut [Box<dyn Runner>]| {
+                let ahead: u64 = runners
+                    .iter()
+                    .map(|runner| runner.graphs().instantiation_ahead())
+                    .sum();
+                let free = device.memory_info()?.free;
+                if ahead > free {
+                    let (graphs, nodes) = runners
+                        .iter()
+                        .map(|runner| runner.graphs().instantiation_left())
+                        .fold((0, 0), |(graphs, nodes), (more, of)| {
+                            (graphs + more, nodes + of)
+                        });
+                    let probed = runners.iter().find_map(|runner| runner.graphs().probed());
+                    let (measured, over) = probed.map_or((0, 0), |probed| (probed.bytes, probed.nodes));
+                    return Err(Error::Invalid(format!(
+                        "rank {number} cannot instantiate its warm-up's graphs on device {}: {graphs} \
+                         graphs of {nodes} kernel nodes are left, which take {ahead} bytes at the \
+                         {} bytes a kernel node measured ({measured} bytes over {over} nodes, both \
+                         executables of each graph), and the device has {free} bytes free beside \
+                         the cache the start kept",
+                        device.0,
+                        measured.checked_div(over).unwrap_or(0),
+                    )));
+                }
+
+                for runner in runners.iter() {
+                    runner.graphs().instantiate()?;
+                }
+                // What the instantiation took of the device, both executables of each graph,
+                // beside what the probe projected it to take.
+                let took = free.saturating_sub(device.memory_info()?.free);
+                tracing::info!(
+                    rank = number,
+                    device = device.0,
+                    projected = ahead,
+                    took,
+                    "the warm-up instantiated its graphs"
+                );
+                Ok(runners
+                    .iter()
+                    .map(|runner| runner.graphs().update_bytes(None))
+                    .sum::<u64>())
+            })
+        })?;
+
+        for (rank, reserve) in self.ranks.iter().zip(reserves) {
+            lock(rank).update_reserve = reserve;
+        }
+        Ok(())
+    }
+
     /// The runner id of `worker`'s rank whose graph pool region starts at `address`, when the
     /// worker serves a rank of this process and its pool holds that region.
     pub(crate) fn runner_of(
@@ -1417,7 +1537,7 @@ impl WeightBinding {
         runner: crate::runner::RunnerId,
         generation: u64,
         bytes: u64,
-    ) -> Result<platform::DeviceRange> {
+    ) -> Result<platform::Lease> {
         let rank = self
             .ranks
             .iter()
@@ -1509,6 +1629,7 @@ impl WeightBinding {
             Op::SegmentTables { groups, region } => {
                 service::msgpack::encode(&self.segment_tables(&groups, region)?)
             }
+            Op::Places { groups } => service::msgpack::encode(&self.places_here(groups.as_deref())),
             Op::FittingSegments { groups, region } => {
                 service::msgpack::encode(&self.fitting_here(&groups, region)?)
             }
@@ -1529,6 +1650,7 @@ impl WeightBinding {
             Op::SuspendGraphs => service::msgpack::encode(&self.suspend_graphs()?),
             Op::RestoreGraphs => service::msgpack::encode(&self.restore_graphs()?),
             Op::ReserveServing => service::msgpack::encode(&self.reserve_serving()?),
+            Op::InstantiateGraphs => service::msgpack::encode(&self.instantiate_graphs()?),
             Op::CommitExperts { order } => service::msgpack::encode(&self.commit_experts(&order)?),
             Op::ServingOrder => {
                 let wire: Vec<(u8, bool, Vec<String>)> = self

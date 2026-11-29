@@ -459,6 +459,9 @@ impl Server {
             Location::Device { gpu } => {
                 let Some(transfer_server) = self.transfers.client else {
                     self.allocation_failed(allocate);
+                    if self.transfers.starting() {
+                        return Ok(Handling::Wait);
+                    }
                     return Err(super::transfers::unavailable());
                 };
                 self.events.push((

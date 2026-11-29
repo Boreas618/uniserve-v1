@@ -399,7 +399,10 @@ pub open spec fn spec_updater_effect_reply(pre: SpecUpdater, post: SpecUpdater) 
                         &&& !post.active.unwrap().is_epoch
                         &&& post.active.unwrap().stage == Stage::Preparing
                         &&& !post.active.unwrap().back
+                        // The next copy, or, once the last one ended, a generation update's
+                        // preparation or a program update's first program.
                         &&& (post.continuation == SpecContinuation::CopySources
+                            || post.continuation == SpecContinuation::Programs
                             || post.continuation == SpecContinuation::None)
                         &&& post.ended == pre.ended
                     }

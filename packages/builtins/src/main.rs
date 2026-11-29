@@ -3,7 +3,9 @@
 //! it (`proto::config::EngineConfig::builtins`).
 //!
 //! Loaded by `registry` as the base layer of every instance's table; a deployment's own module
-//! registers after it and covers any key by longest prefix or later registration at the same path.
+//! registers after it and covers any key by longest prefix or later registration at the same path,
+//! but the paths of the base's own accounts (`evoserve::kernel::RESERVED`), which the kernel
+//! library registers first here and nothing registers at again.
 
 fn main() {
     builtin_kernels::register();

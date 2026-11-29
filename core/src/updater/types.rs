@@ -375,6 +375,10 @@ pub enum EngineCommand {
         epoch: u64,
         deadline_ms: u64,
         shrink: bool,
+        /// The replica that serves next shares no regions with this one and the update keeps
+        /// the state of the requests in flight (no `recompute`): a request still running at the
+        /// deadline lends its pages for its continuation to import instead of being evicted.
+        lend: bool,
         complete: bool,
     },
     /// The engine grows into what an update's release freed; `update` names that update.
@@ -658,9 +662,6 @@ pub enum Input {
         epochs: Vec<u64>,
         hosts: Vec<String>,
     },
-    /// Stop the engine of launch `launch` of worker group `group`, which the deployment serves
-    /// with no more (a replica whose engine stopped answering), outside an update.
-    StopEngine { group: String, launch: u64 },
     /// The step options of the epoch update in flight change: what the previous epoch keeps,
     /// how migrated requests continue, the drain's deadline, and the thousandths of new requests
     /// the targets take, which change until the previous epoch drains ([`EpochPlan::share`]).

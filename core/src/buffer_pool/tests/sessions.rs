@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::Location;
 
 #[test]
 fn a_copy_made_on_trial_is_visible_to_its_epoch_alone_until_the_update_is_committed() {
@@ -21,14 +22,13 @@ fn a_copy_made_on_trial_is_visible_to_its_epoch_alone_until_the_update_is_commit
             group: GroupId(0),
         },
     );
+    fixture.lease(trial);
     fixture.submit(
         trial,
-        Request::Allocate {
-            owner: OwnerId(1),
-            class: KV,
-            at: 0,
-            count: 1,
-            units: 0,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 1)])],
         },
     );
     let commit = Request::Commit {
@@ -85,14 +85,13 @@ fn a_state_names_each_owner_under_its_session_and_each_epoch_with_its_trial() {
             group: GroupId(0),
         },
     );
+    fixture.lease(trial);
     fixture.submit(
         trial,
-        Request::Allocate {
-            owner: OwnerId(1),
-            class: KV,
-            at: 0,
-            count: 1,
-            units: 0,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 1)])],
         },
     );
     let commit = Request::Commit {
@@ -142,84 +141,6 @@ fn a_state_names_each_owner_under_its_session_and_each_epoch_with_its_trial() {
         .collect();
     assert_eq!(cached.len(), 1, "{state}");
     assert!(cached[0].ends_with(" vd=e2 vh=-"), "{state}");
-}
-
-/// A state in the model's terms states an owner's table of the class 0;
-/// the units it holds in another class, as a draft model's cache pages
-/// taken from the region of the class 0, are stated beside them (`# held`),
-/// so that no unit of that region is neither free nor held in the record.
-#[test]
-fn a_state_marks_the_units_an_owner_holds_in_another_class() {
-    let mut fixture = Fixture::new();
-    // A session whose class 1 takes its blocks from the KV region.
-    let class = |index: u8, units, host| Class {
-        units,
-        host,
-        tensors: [index + 1; 32],
-        encoding: [0; 32],
-    };
-    let classes = vec![
-        class(KV, 1, Some((HOST, 1))),
-        class(1, 1, None),
-        class(2, 0, Some((LATENTS, 0))),
-    ];
-    let regions = vec![vec![UNITS], vec![UNITS], Vec::new()];
-    fixture.pool.open(
-        2,
-        2,
-        false,
-        (classes, 2),
-        vec![(GroupId(0), group(0, 1, regions, PART))],
-    );
-    let queue = (2, 0);
-    fixture.submit(
-        queue,
-        Request::Attach {
-            owner: OwnerId(1),
-            group: GroupId(0),
-        },
-    );
-    let mut taken = Vec::new();
-    for class in [KV, 1] {
-        let id = fixture.submit(
-            queue,
-            Request::Allocate {
-                owner: OwnerId(1),
-                class,
-                at: 0,
-                count: 1,
-                units: 0,
-            },
-        );
-        let Some(Completion::Allocated { runs, .. }) = fixture.response(id) else {
-            panic!("the allocation of the class {class} was refused");
-        };
-        taken.push(format!("{}:{}", runs[0].0, runs[0].1));
-    }
-
-    let mut names = crate::buffer_pool::model::SessionNames::default();
-    names.update(&fixture.pool.open_sessions());
-    let state = fixture
-        .pool
-        .replay_stated(&names, &[(queue, OwnerId(1))], 0);
-    let marked = fixture.pool.replay_classes(&names);
-    let owner = state
-        .lines()
-        .find(|line| line.starts_with("owner e2.1 "))
-        .unwrap();
-    assert!(
-        owner.ends_with(&format!(" p0=private:{}", taken[0])),
-        "{state}"
-    );
-    assert!(!state.contains(&taken[1]), "{state}");
-    assert_eq!(
-        marked
-            .lines()
-            .filter(|line| line.starts_with("# held "))
-            .collect::<Vec<_>>(),
-        [format!("# held e2.1 class=1 {}", taken[1])],
-        "{marked}"
-    );
 }
 
 /// Two sessions of one engine epoch, as an engine and its parked standby
@@ -304,14 +225,13 @@ fn what_a_rolled_back_epoch_made_is_evicted() {
             group: GroupId(0),
         },
     );
+    fixture.lease(trial);
     fixture.submit(
         trial,
-        Request::Allocate {
-            owner: OwnerId(1),
-            class: KV,
-            at: 0,
-            count: 2,
-            units: 0,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 2)])],
         },
     );
     let commit = Request::Commit {
@@ -365,125 +285,38 @@ fn a_lost_engine_s_stamps_count_as_reached_and_its_waiting_commits_are_dropped()
     assert_eq!(fixture.drain_completions().len(), 1);
 }
 
+/// `Resize` of an arena: it shrinks only while no page reaches past its new end, and then gives
+/// the bytes past it back to the quota, from which it grows again.
 #[test]
-fn a_resize_moves_free_units_between_a_region_and_the_quota() {
+fn an_arena_shrinks_only_past_its_pages_and_grows_from_the_quota() {
     let mut fixture = Fixture::new();
-    fixture.cached(1, 1);
-    fixture.attach(2, PREFILL);
-    fixture.allocate(2, 0, 1);
-
-    // A shrink never takes a private block, and a shared one only in the order.
-    let shrink = Request::Resize {
-        region: UNITS,
-        units: 0,
+    fixture.attach(1, PREFILL);
+    assert_eq!(fixture.allocate(1, 0, 1), [1]);
+    let resize = |pages: u64| Request::Resize {
+        arena: u32::from(UNITS),
+        bytes: pages * PAGE,
     };
-    assert_eq!(
-        fixture.ask(shrink.clone()),
-        Some(Completion::Resized {
-            units: 2,
-            evicted: Vec::new()
-        })
-    );
-    fixture.ask(Request::Victims {
-        region: UNITS,
-        keys: vec![key(1)],
-    });
-    assert_eq!(
-        fixture.ask(shrink),
-        Some(Completion::Resized {
-            units: 1,
-            evicted: vec![key(1)]
-        })
-    );
 
-    // Memory is released only where no region holds it: the shrunk units'
-    // bytes can be withdrawn, the private block's cannot.
-    assert!(!fixture.pool.withdraw(0, 128, 64));
-    assert!(fixture.pool.withdraw(0, 192, 128));
-    fixture.pool.grant(0, 192, 128);
+    // Past the first page nothing is held: the arena keeps two pages and gives the rest back.
+    assert_eq!(
+        fixture.ask(resize(2)),
+        Some(Completion::Resized { bytes: 2 * PAGE })
+    );
+    assert!(fixture.pool.withdraw(0, 2 * PAGE, 2 * PAGE));
+    fixture.pool.grant(0, 2 * PAGE, 2 * PAGE);
 
-    // R10: a region of another layout over the same memory grows only by
-    // bytes that left this one.
-    let other = fixture
-        .pool
-        .open_region("other layout", Medium::Device, 0, (128, 128), 0, 0, 2);
-    let grow = Request::Resize {
-        region: other,
-        units: 2,
-    };
+    // The first page reaches past an empty arena: it keeps its bytes.
     assert_eq!(
-        fixture.ask(grow.clone()),
-        Some(Completion::Resized {
-            units: 1,
-            evicted: Vec::new()
-        })
+        fixture.ask(resize(0)),
+        Some(Completion::Resized { bytes: 2 * PAGE })
     );
-    // The first region gets back the two units whose bytes the other does not hold.
-    let back = Request::Resize {
-        region: UNITS,
-        units: 4,
-    };
-    assert_eq!(
-        fixture.ask(back),
-        Some(Completion::Resized {
-            units: 3,
-            evicted: Vec::new()
-        })
-    );
-    assert_eq!(
-        fixture.ask(grow),
-        Some(Completion::Resized {
-            units: 1,
-            evicted: Vec::new()
-        })
-    );
-}
+    assert!(!fixture.pool.withdraw(0, 0, PAGE));
 
-/// A shrink gives back the region's tail past the units it keeps, as the release of its tail
-/// segments needs: a cached block of the order that lies there is evicted though units below it
-/// are free, which stay, and `Tail` names the cached blocks there beforehand.
-#[test]
-fn a_shrink_gives_back_the_tail_where_a_cached_block_lies() {
-    let mut fixture = Fixture::new();
-    // Unit 1 and unit 4 hold cached blocks; units 2 and 3 are free.
-    assert_eq!(fixture.cached(1, 1), 1);
-    fixture.attach(2, PREFILL);
-    assert_eq!(fixture.allocate(2, 0, 2), [2, 3]);
-    assert_eq!(fixture.cached(3, 3), 4);
-    assert_eq!(fixture.detach(2, Vec::new()), Some(Completion::Done));
-    fixture.ask(Request::Victims {
-        region: UNITS,
-        keys: vec![key(1), key(3)],
-    });
-
-    // The two units kept are units 1 and 2: the tail from unit 3 on holds the block of key 3.
-    let tail = Request::Tail {
-        region: UNITS,
-        units: 2,
-    };
+    // It grows back by the bytes the quota holds.
     assert_eq!(
-        fixture.ask(tail.clone()),
-        Some(Completion::Tail { keys: vec![key(3)] })
+        fixture.ask(resize(4)),
+        Some(Completion::Resized { bytes: 4 * PAGE })
     );
-    assert_eq!(
-        fixture.ask(Request::Resize {
-            region: UNITS,
-            units: 2,
-        }),
-        Some(Completion::Resized {
-            units: 2,
-            evicted: vec![key(3)]
-        })
-    );
-    assert_eq!(fixture.free(UNITS), 1);
-    assert_eq!(
-        fixture.ask(tail),
-        Some(Completion::Tail { keys: Vec::new() })
-    );
-
-    // The tail's bytes left every region and can be withdrawn; unit 2's stay in the region.
-    assert!(!fixture.pool.withdraw(0, 2 * 64, 64));
-    assert!(fixture.pool.withdraw(0, 3 * 64, 2 * 64));
 }
 
 #[test]
@@ -502,36 +335,30 @@ fn a_move_s_hold_keeps_a_host_copy_until_it_is_released() {
         );
         fixture.finish(store, true);
     }
-    assert_eq!(fixture.pool.capacity(QUEUE, HOST), (0, 0, 2));
 
     // A key without a host copy is not held; one with a copy is, and a
     // hold is a holder: the copy is no longer evictable.
     let held = fixture.pool.hold(9, &[key(7), key(9)]);
     fixture.checked();
-    assert_eq!(held, [(key(7), (HOST, 0, 1))]);
-    assert_eq!(fixture.pool.capacity(QUEUE, HOST), (0, 0, 1));
+    assert_eq!(held, [(key(7), run(HOST, 0, 1))]);
 
-    // A store that needs room evicts in the installed order and skips it.
-    fixture.ask(Request::Victims {
-        region: HOST,
-        keys: vec![key(7), key(8)],
-    });
+    // A store that needs room evicts nothing for it: the host tier is short.
     fixture.cached(3, 9);
     let store = Request::Store {
         group: PREFILL,
         keys: vec![key(9)],
         tier: Medium::Host,
     };
-    let Some(Completion::Copy { evicted, .. }) = fixture.ask(store) else {
-        panic!("no copy")
-    };
-    assert_eq!(evicted, [key(8)]);
+    assert_eq!(
+        fixture.ask(store),
+        Some(Completion::Shortage { owner: None })
+    );
+    assert_eq!(fixture.pool.hold(10, &[key(7), key(8)]).len(), 2);
 
     // The release ends every hold of the holder; a second finds none.
     assert!(fixture.pool.release_holds(9));
     fixture.checked();
     assert!(!fixture.pool.release_holds(9));
-    assert_eq!(fixture.pool.capacity(QUEUE, HOST), (1, 0, 1));
 }
 
 /// A `Replicate` of the block at `at` of an owner's table of a class, read
@@ -585,10 +412,10 @@ fn a_crossing_waits_for_its_stamps_and_its_task_and_makes_the_block_valid_where_
     assert_eq!(fixture.ask(again), position);
 
     // Due, a task copies the block from the prefill group's memory into the decode group's.
-    fixture.pool.advance(SERVING, PREFILL, 1);
+    fixture.advance(PREFILL, 1);
     fixture.checked();
     assert_eq!(drain_started(&mut fixture.pool), [(QUEUE, crossing)]);
-    let run = vec![(UNITS, unit, 1)];
+    let run = vec![page(unit)];
     assert_eq!(
         fixture.pool.work((QUEUE, crossing)),
         [(
@@ -602,10 +429,7 @@ fn a_crossing_waits_for_its_stamps_and_its_task_and_makes_the_block_valid_where_
     assert_eq!(fixture.ask(lend), refused);
     fixture.pool.ended((QUEUE, crossing), true);
     fixture.checked();
-    let replicated = Some(Completion::Replicated {
-        runs: run.clone(),
-        evicted: Vec::new(),
-    });
+    let replicated = Some(Completion::Replicated { pages: run.clone() });
     assert_eq!(fixture.response(crossing), replicated);
 
     // R5: a crossing into memory that holds the block is responded to at once.
@@ -721,7 +545,7 @@ fn a_detached_owner_s_crossing_holds_its_block_until_its_task_ends() {
     );
     assert_eq!(fixture.detach(2, Vec::new()), Some(Completion::Done));
     assert_eq!(fixture.free(UNITS), 3);
-    fixture.pool.advance(SERVING, PREFILL, 1);
+    fixture.advance(PREFILL, 1);
     fixture.checked();
     assert_eq!(fixture.response(waiting), Some(Completion::Failed));
     assert_eq!(
@@ -761,6 +585,8 @@ fn processes_layout(groups: Vec<crate::storage::Group>) -> crate::storage::Open 
         host,
         tensors: [units as u8; 32],
         encoding: [0; 32],
+        context: None,
+        pages: Vec::new(),
     };
     let schedulers = vec![groups.iter().map(|group| group.id).collect()];
     Open {
@@ -783,6 +609,551 @@ fn processes_layout(groups: Vec<crate::storage::Group>) -> crate::storage::Open 
     }
 }
 
+/// The pool of [`processes`] whose class 0 is an appended context of one KV page a block in the
+/// "units" arena, which admission gives the serving scheduler's ledger.
+fn paged_processes(groups: Vec<crate::storage::Group>) -> BufferPool {
+    let mut pool = BufferPool::new((1_000, 1_000));
+    pool.admit(SERVING, &paged_layout(groups)).unwrap();
+    pool
+}
+
+/// The layout [`paged_processes`] admits.
+fn paged_layout(groups: Vec<crate::storage::Group>) -> crate::storage::Open {
+    let mut layout = processes_layout(groups);
+    layout.classes[0].context = Some(Context::Appended { positions: 1 });
+    layout.classes[0].pages = vec![(PAGE, PAGE)];
+    // The arena's five units are its pages 0 to 4, of which the fixture's allocator gives 1 to 4.
+    layout.regions[0].reserved = 0;
+    layout.regions[0].units = 5;
+    layout.regions[0].limit = 5;
+    layout
+}
+
+/// A fixture over [`paged_processes`] of one group, whose allocator gives out pages 1 to 4 of
+/// the "units" arena.
+fn paged_fixture() -> Fixture {
+    Fixture {
+        pool: paged_processes(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]),
+        number: 0,
+        pending: Vec::new(),
+        free_pages: [(u32::from(UNITS), (1..=4).map(|page| page * PAGE).collect())].into(),
+        groups: BTreeMap::new(),
+    }
+}
+
+/// Admits session `client` of epoch `epoch` with the layout of [`paged_fixture`]: it names the
+/// serving session's arena.
+fn admit_beside(fixture: &mut Fixture, client: u32, epoch: u64) -> Result<(), String> {
+    let mut layout = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
+    layout.epoch = epoch;
+    fixture.pool.admit(client, &layout).map(|_| ())
+}
+
+/// The `Grow` of group 0's next batch of session `client` that extends owner `owner`'s KV context
+/// through position `through`.
+fn grow_of(fixture: &Fixture, client: u32, owner: u64, through: u32) -> Request {
+    Request::Grow {
+        group: GroupId(0),
+        stamp: fixture.pool.group_completed(client, GroupId(0)).unwrap() + 1,
+        items: vec![(OwnerId(owner), vec![(KV, through)])],
+    }
+}
+
+/// The page numbers a `Place` states.
+fn placed(completion: Option<Completion>) -> Vec<u32> {
+    match completion {
+        Some(Completion::Place { blocks, .. }) => blocks
+            .iter()
+            .flat_map(|block| block.2.iter().map(unit_of))
+            .collect(),
+        other => panic!("grow responded {other:?}"),
+    }
+}
+
+/// A session that names an arena another session's queue pair holds the lease of is admitted and
+/// maps it: its steps' pages are placed by the lessee's allocator, and it resizes nothing. Once it
+/// takes the lease, as a standby, a target of the same layout or the previous epoch at a rollback
+/// does when it is promoted, its allocator answers every step of either session, and the previous
+/// lessee, which steps its running requests while it drains, resizes nothing; taking the lease
+/// back (a rollback) turns it round again.
+#[test]
+fn a_session_maps_an_arena_another_holds_and_answers_for_it_once_it_takes_the_lease() {
+    let mut fixture = paged_fixture();
+    fixture.attach(1, GroupId(0));
+    assert_eq!(fixture.allocate(1, 0, 1), [1]);
+
+    admit_beside(&mut fixture, 2, 2).unwrap();
+    let target = (2, 0);
+    let attach = Request::Attach {
+        owner: OwnerId(1),
+        group: GroupId(0),
+    };
+    let id = fixture.submit(target, attach);
+    assert!(matches!(
+        fixture.response(id),
+        Some(Completion::Attached { .. })
+    ));
+    let id = fixture.submit(target, grow_of(&fixture, 2, 1, 1));
+    assert_eq!(placed(fixture.response(id)), [2]);
+    let refused = Some(Completion::Refused {
+        cause: Cause::Class,
+    });
+    let resize = Request::Resize {
+        arena: u32::from(UNITS),
+        bytes: 5 * PAGE,
+    };
+    let id = fixture.submit(target, resize.clone());
+    assert_eq!(fixture.response(id), refused);
+
+    // The promotion: the target resizes the arena, and the serving owner's next page is placed
+    // by the target's allocator.
+    fixture.lease(target);
+    let id = fixture.submit(target, resize.clone());
+    assert_eq!(
+        fixture.response(id),
+        Some(Completion::Resized { bytes: 5 * PAGE })
+    );
+    assert_eq!(fixture.ask(resize.clone()), refused);
+    fixture.number += 1;
+    let step = RequestId(fixture.number);
+    fixture
+        .pool
+        .take(QUEUE, step, grow_of(&fixture, SERVING, 1, 2));
+    let Some(Output::Allocate(question)) = fixture.pool.next_asked() else {
+        panic!("the draining step asks the lessee's allocator")
+    };
+    assert_eq!(question.owner(), target);
+    crate::machine::Machine::take(&mut fixture.pool, question.answer(vec![Some(3 * PAGE)]));
+    assert_eq!(placed(fixture.response(step)), [3]);
+
+    // The rollback: the serving queue pair takes the lease back and resizes the arena again.
+    fixture.lease(QUEUE);
+    assert_eq!(
+        fixture.ask(resize),
+        Some(Completion::Resized { bytes: 5 * PAGE })
+    );
+}
+
+/// A lease that passes while the previous lessee's allocator is asked withdraws the question: the
+/// step that asked it ends short, the previous allocator's answer places nothing, and the next
+/// question goes to the new lessee's allocator with every place the arena holds.
+#[test]
+fn a_lease_withdraws_the_previous_lessee_s_question() {
+    let mut fixture = paged_fixture();
+    fixture.attach(1, GroupId(0));
+    assert_eq!(fixture.allocate(1, 0, 1), [1]);
+    admit_beside(&mut fixture, 2, 2).unwrap();
+    let target = (2, 0);
+
+    // The serving queue pair's step asks its allocator, which has not answered.
+    let step = RequestId(100);
+    fixture
+        .pool
+        .take(QUEUE, step, grow_of(&fixture, SERVING, 1, 2));
+    let Some(Output::Allocate(question)) = fixture.pool.next_asked() else {
+        panic!("the step asks the serving allocator")
+    };
+    assert_eq!(question.owner(), QUEUE);
+
+    let lease = RequestId(101);
+    fixture.pool.take(
+        target,
+        lease,
+        Request::Lease {
+            arena: u32::from(UNITS),
+        },
+    );
+    let completions = fixture.drain_completions();
+    assert!(
+        completions.contains(&(
+            QUEUE,
+            step,
+            Completion::Shortage {
+                owner: Some(OwnerId(1))
+            }
+        )),
+        "{completions:?}"
+    );
+    assert!(
+        completions.contains(&(target, lease, Completion::Done)),
+        "{completions:?}"
+    );
+
+    // The previous allocator answers late: the ledger refuses it, and the page stays free.
+    crate::machine::Machine::take(&mut fixture.pool, question.answer(vec![Some(2 * PAGE)]));
+    assert!(
+        matches!(fixture.pool.next_asked(), Some(Output::Refused { queue, count: 1 }) if queue == target)
+    );
+    assert!(fixture.pool.next_asked().is_none());
+    fixture.checked();
+
+    // The new lessee's first question states the place the arena holds.
+    let attach = Request::Attach {
+        owner: OwnerId(1),
+        group: GroupId(0),
+    };
+    fixture.pool.take(target, RequestId(102), attach);
+    fixture
+        .pool
+        .take(target, RequestId(103), grow_of(&fixture, 2, 1, 1));
+    let Some(Output::Allocate(question)) = fixture.pool.next_asked() else {
+        panic!("the step asks the new lessee's allocator")
+    };
+    assert_eq!(question.owner(), target);
+    assert_eq!(
+        question.held(),
+        Some(
+            &[Page {
+                arena: u32::from(UNITS),
+                offset: PAGE,
+                bytes: PAGE
+            }][..]
+        )
+    );
+}
+
+/// A page live when the lease passed, or placed for a step of another session since, is named by
+/// that session's tables, which the new lessee's moves do not repoint: the ledger refuses its
+/// move, and moves the lessee's own pages.
+#[test]
+fn the_lessee_moves_none_of_the_pages_another_session_s_tables_name() {
+    let mut fixture = paged_fixture();
+    fixture.attach(1, GroupId(0));
+    assert_eq!(fixture.allocate(1, 0, 1), [1]);
+    admit_beside(&mut fixture, 2, 2).unwrap();
+    let target = (2, 0);
+    fixture.lease(target);
+    let attach = Request::Attach {
+        owner: OwnerId(1),
+        group: GroupId(0),
+    };
+    fixture.submit(target, attach);
+    let id = fixture.submit(target, grow_of(&fixture, 2, 1, 1));
+    assert_eq!(placed(fixture.response(id)), [2]);
+    // The serving owner's draining step, placed by the target's allocator.
+    assert_eq!(fixture.allocate(1, 1, 1), [3]);
+
+    // A batch of the target's group ends: the ledger asks the target's allocator for its moves.
+    let page = |unit: u64| Page {
+        arena: u32::from(UNITS),
+        offset: unit * PAGE,
+        bytes: PAGE,
+    };
+    fixture.pool.advance(2, GroupId(0), 1);
+    let Some(Output::Migrate(question)) = fixture.pool.next_asked() else {
+        panic!("a batch's end asks the lessee for its moves")
+    };
+    assert_eq!(question.owner(), target);
+    let moves = vec![
+        (page(1), Location::Page(page(4))),
+        (page(2), Location::Page(page(4))),
+        (page(3), Location::Tier(0)),
+    ];
+    crate::machine::Machine::take(&mut fixture.pool, question.answer(moves));
+    let mut moved = Vec::new();
+    let mut refused = 0;
+    while let Some(output) = fixture.pool.next_asked() {
+        match output {
+            Output::Move(token) => moved.push((token.owner(), token.page())),
+            Output::Refused { count, .. } => refused += count,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!((moved, refused), (vec![(target, page(2))], 2));
+}
+
+/// The lease waits for the end of its lessee's session: a session admitted once the lessee's
+/// session closed (a relaunch, a standby's engine after the serving engine was lost) is granted
+/// it at its admission, and its steps place pages in what the closed session left.
+#[test]
+fn a_session_admitted_after_the_lessee_closed_is_granted_the_lease() {
+    let mut fixture = paged_fixture();
+    fixture.attach(1, GroupId(0));
+    assert_eq!(fixture.allocate(1, 0, 1), [1]);
+    assert_eq!(
+        fixture.commit(1, 0, 7, Vec::new()),
+        Some(Completion::Committed)
+    );
+    fixture.pool.close(SERVING);
+    fixture.checked();
+
+    admit_beside(&mut fixture, 3, 1).unwrap();
+    let relaunch = (3, 0);
+    let attach = Request::Attach {
+        owner: OwnerId(1),
+        group: GroupId(0),
+    };
+    fixture.submit(relaunch, attach);
+    let id = fixture.submit(relaunch, grow_of(&fixture, 3, 1, 1));
+    assert_eq!(placed(fixture.response(id)), [2]);
+}
+
+/// A session that maps an arena keeps its ledger when the lessee's session closes holding no
+/// page there (a lost engine whose blocks were all given up): it takes the lease, and its
+/// allocator places its steps from then on.
+#[test]
+fn a_ledger_stays_while_a_session_that_maps_its_arena_is_open() {
+    let mut fixture = paged_fixture();
+    admit_beside(&mut fixture, 2, 2).unwrap();
+    let survivor = (2, 0);
+    let attach = Request::Attach {
+        owner: OwnerId(1),
+        group: GroupId(0),
+    };
+    fixture.submit(survivor, attach);
+    fixture.pool.close(SERVING);
+    fixture.checked();
+
+    fixture.lease(survivor);
+    let id = fixture.submit(survivor, grow_of(&fixture, 2, 1, 1));
+    assert_eq!(placed(fixture.response(id)), [1]);
+}
+
+/// A move the serving queue pair's allocator named before the lease passed is carried out by the
+/// serving workers, whose tables name the page: a pool resumed from its image (a Storage Server
+/// passing itself on) holds the move's token for them, not for the new lessee, and their end of
+/// it reaches the ledger by the move's number. The block's page is the destination from then on,
+/// and the source returns to the lessee's allocator once the serving batch that read it ended.
+#[test]
+fn a_resumed_move_goes_to_the_queue_pair_whose_allocator_named_it() {
+    let mut fixture = paged_fixture();
+    fixture.attach(1, GroupId(0));
+    assert_eq!(fixture.allocate(1, 0, 1), [1]);
+    assert_eq!(
+        fixture.commit(1, 0, 7, Vec::new()),
+        Some(Completion::Committed)
+    );
+    admit_beside(&mut fixture, 2, 2).unwrap();
+    let target = (2, 0);
+
+    // The serving group's batch ends: its allocator moves the owner's page 1 to page 4.
+    fixture.pool.advance(SERVING, GroupId(0), 1);
+    let Some(Output::Migrate(question)) = fixture.pool.next_asked() else {
+        panic!("a batch's end asks the lessee for its moves")
+    };
+    let moves = vec![(page(1), Location::Page(page(4)))];
+    crate::machine::Machine::take(&mut fixture.pool, question.answer(moves));
+    let Some(Output::Move(named)) = fixture.pool.next_asked() else {
+        panic!("the ledger accepts the move")
+    };
+    assert_eq!(named.owner(), QUEUE);
+    let free = fixture.free_pages.get_mut(&u32::from(UNITS)).unwrap();
+    assert!(free.remove(&(4 * PAGE)));
+
+    // The target is promoted while the page moves, and the Storage Server passes itself on.
+    fixture.lease(target);
+    let image = fixture.pool.to_image().unwrap();
+    let (pool, outstanding) = BufferPool::resume(image).unwrap();
+    fixture.pool = pool;
+    let mut tokens = outstanding.into_iter();
+    let (Some(Output::Move(resumed)), None) = (tokens.next(), tokens.next()) else {
+        panic!("the resumed pool holds the one move in flight")
+    };
+    assert_eq!(
+        (resumed.owner(), resumed.id(), resumed.page(), resumed.to()),
+        (QUEUE, named.id(), page(1), Location::Page(page(4)))
+    );
+
+    // The serving workers end it, their batch 1, which already ended, the last to read the old
+    // place: the old place is free with the end, and the lessee's allocator learns it.
+    crate::machine::Machine::take(
+        &mut fixture.pool,
+        resumed.finished(true, vec![(GroupId(0), 1)]),
+    );
+    assert!(
+        matches!(fixture.pool.next_asked(), Some(Output::Freed { queue, pages }) if queue == target && pages == [page(1)])
+    );
+    assert!(
+        fixture
+            .free_pages
+            .get_mut(&u32::from(UNITS))
+            .unwrap()
+            .insert(PAGE)
+    );
+    fixture.checked();
+
+    // The block's page, as a pin of its key states it, is the move's destination.
+    fixture.attach(2, GroupId(0));
+    assert_eq!(
+        fixture.pin(2, 0, &[7]),
+        Some(Completion::Pinned {
+            blocks: vec![vec![page(4)]],
+            host: 0
+        })
+    );
+}
+
+/// A page another session pinned is named by that session's tables, which no move of the lessee's
+/// repoints: the lessee's allocator moves none of it, and still moves the pages of its own that
+/// no other session pinned.
+#[test]
+fn the_lessee_moves_no_page_another_session_pinned() {
+    let mut fixture = paged_fixture();
+    fixture.attach(1, GroupId(0));
+    // Two steps, so that each block is a page set of its own: the ledger knows a page set as one
+    // block.
+    assert_eq!(fixture.allocate(1, 0, 1), [1]);
+    assert_eq!(fixture.allocate(1, 1, 1), [2]);
+    assert_eq!(
+        fixture.commit(1, 0, 7, Vec::new()),
+        Some(Completion::Committed)
+    );
+    assert_eq!(
+        fixture.commit(1, 1, 8, Vec::new()),
+        Some(Completion::Committed)
+    );
+    admit_beside(&mut fixture, 2, 2).unwrap();
+    let target = (2, 0);
+
+    // The target, which maps the arena without its lease, pins the block of key 7: a prefix hit
+    // across epochs.
+    let attach = Request::Attach {
+        owner: OwnerId(1),
+        group: GroupId(0),
+    };
+    fixture.submit(target, attach);
+    let pin = Request::Pin {
+        owner: OwnerId(1),
+        class: KV,
+        at: 0,
+        keys: vec![key(7)],
+    };
+    let id = fixture.submit(target, pin);
+    assert_eq!(
+        fixture.response(id),
+        Some(Completion::Pinned {
+            blocks: vec![vec![page(1)]],
+            host: 0
+        })
+    );
+
+    // The serving group's batch ends and its allocator moves both pages: the ledger refuses the
+    // move of the page the target pinned.
+    fixture.pool.advance(SERVING, GroupId(0), 1);
+    let Some(Output::Migrate(question)) = fixture.pool.next_asked() else {
+        panic!("a batch's end asks the lessee for its moves")
+    };
+    let moves = vec![
+        (page(1), Location::Page(page(3))),
+        (page(2), Location::Page(page(4))),
+    ];
+    crate::machine::Machine::take(&mut fixture.pool, question.answer(moves));
+    let mut moved = Vec::new();
+    let mut refused = 0;
+    while let Some(output) = fixture.pool.next_asked() {
+        match output {
+            Output::Move(token) => moved.push((token.owner(), token.page())),
+            Output::Refused { count, .. } => refused += count,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!((moved, refused), (vec![(QUEUE, page(2))], 1));
+}
+
+/// A session pins no block a page of which another queue pair's workers move: their tables alone
+/// are repointed at the move's end. The pin stops short of it, as at a key no device copy serves,
+/// and once the move ended it pins the block at its new page.
+#[test]
+fn a_session_pins_no_page_another_queue_pair_moves() {
+    let mut fixture = paged_fixture();
+    fixture.attach(1, GroupId(0));
+    assert_eq!(fixture.allocate(1, 0, 1), [1]);
+    assert_eq!(
+        fixture.commit(1, 0, 7, Vec::new()),
+        Some(Completion::Committed)
+    );
+    admit_beside(&mut fixture, 2, 2).unwrap();
+    let target = (2, 0);
+    let attach = Request::Attach {
+        owner: OwnerId(1),
+        group: GroupId(0),
+    };
+    fixture.submit(target, attach);
+
+    // The serving allocator moves the page of key 7 to page 4.
+    fixture.pool.advance(SERVING, GroupId(0), 1);
+    let Some(Output::Migrate(question)) = fixture.pool.next_asked() else {
+        panic!("a batch's end asks the lessee for its moves")
+    };
+    let moves = vec![(page(1), Location::Page(page(4)))];
+    crate::machine::Machine::take(&mut fixture.pool, question.answer(moves));
+    let Some(Output::Move(moving)) = fixture.pool.next_asked() else {
+        panic!("the ledger accepts the move")
+    };
+    let free = fixture.free_pages.get_mut(&u32::from(UNITS)).unwrap();
+    assert!(free.remove(&(4 * PAGE)));
+
+    let pin = Request::Pin {
+        owner: OwnerId(1),
+        class: KV,
+        at: 0,
+        keys: vec![key(7)],
+    };
+    let id = fixture.submit(target, pin.clone());
+    assert_eq!(
+        fixture.response(id),
+        Some(Completion::Pinned {
+            blocks: Vec::new(),
+            host: 0
+        })
+    );
+
+    // The serving workers end the move: the target pins the block at its new page.
+    crate::machine::Machine::take(
+        &mut fixture.pool,
+        moving.finished(true, vec![(GroupId(0), 1)]),
+    );
+    fixture.checked();
+    let id = fixture.submit(target, pin);
+    assert_eq!(
+        fixture.response(id),
+        Some(Completion::Pinned {
+            blocks: vec![vec![page(4)]],
+            host: 0
+        })
+    );
+}
+
+/// A lease covers a ledger whole: a scheduler whose arenas one ledger holds together with arenas
+/// no ledger holds is refused at its admission, and so is a lease the session cannot map.
+#[test]
+fn a_scheduler_whose_arenas_are_not_one_ledger_s_is_refused() {
+    let mut fixture = paged_fixture();
+    let mut layout = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
+    layout.epoch = 2;
+    // A second group of the scheduler takes its KV pages in an arena of its own.
+    let mut kv = layout.regions[0].clone();
+    kv.name = "units b".into();
+    layout.regions.push(kv);
+    let other = layout.regions.len() as u8 - 1;
+    layout
+        .groups
+        .push(stated(1, "process b", 2, vec![vec![other], vec![4]]));
+    layout.schedulers = vec![vec![GroupId(0), GroupId(1)]];
+    assert_eq!(
+        fixture.pool.admit(2, &layout).map(|_| ()),
+        Err("the arenas of a scheduler are not the arenas of one ledger".to_owned())
+    );
+
+    // A queue pair that holds the lease of a ledger of its own takes no other ledger's.
+    let mut own = paged_layout(vec![stated(0, "process b", 1, vec![vec![0], vec![4]])]);
+    own.epoch = 3;
+    own.regions[0].name = "units c".into();
+    fixture.pool.admit(3, &own).unwrap();
+    let id = fixture.submit(
+        (3, 0),
+        Request::Lease {
+            arena: u32::from(UNITS),
+        },
+    );
+    assert_eq!(
+        fixture.response(id),
+        Some(Completion::Refused {
+            cause: Cause::Class
+        })
+    );
+}
+
 /// A group of [`processes`]' layout.
 fn stated(id: u8, memory: &str, slots: u8, regions: Vec<Vec<u8>>) -> crate::storage::Group {
     crate::storage::Group {
@@ -793,256 +1164,6 @@ fn stated(id: u8, memory: &str, slots: u8, regions: Vec<Vec<u8>>) -> crate::stor
         receives: Vec::new(),
         parts: Vec::new(),
     }
-}
-
-#[test]
-fn a_crossing_takes_a_run_in_the_receiving_region_of_a_memory_where_the_block_has_none() {
-    // The writer backs products in process a; the reader reads them in process b, where it
-    // receives them in that process's product buffer.
-    let writer = stated(0, "process a", 1, vec![vec![0], vec![3]]);
-    let reader = crate::storage::Group {
-        receives: vec![Vec::new(), vec![4]],
-        ..stated(1, "process b", 2, vec![vec![0], Vec::new()])
-    };
-    let mut fixture = Fixture {
-        pool: processes(vec![writer, reader]),
-        number: 0,
-        pending: Vec::new(),
-    };
-    fixture.attach(1, GroupId(0));
-    let allocate = Request::Allocate {
-        owner: OwnerId(1),
-        class: 1,
-        at: 0,
-        count: 1,
-        units: 3,
-    };
-    let allocated = Completion::Allocated {
-        runs: vec![(3, 0, 3)],
-        evicted: Vec::new(),
-    };
-    assert_eq!(fixture.ask(allocate), Some(allocated));
-
-    // All or none: without room in the receiving region nothing changes.
-    let shrink = |units| Request::Resize { region: 4, units };
-    fixture.ask(shrink(2));
-    let crossing = replicate(1, 1, 0, 3, GroupId(1), vec![(GroupId(0), 1)]);
-    assert_eq!(
-        fixture.ask(crossing.clone()),
-        Some(Completion::Full { region: 4 })
-    );
-    assert_eq!((fixture.free(4), fixture.pool.deferred()), (2, false));
-    fixture.ask(shrink(4));
-
-    // A run of the source run's bytes is taken in process b; the task fills it from process a.
-    let crossing = fixture.submit(QUEUE, crossing);
-    assert_eq!((fixture.response(crossing), fixture.free(4)), (None, 1));
-    // R11: the run just taken holds nothing yet, and no crossing reads it.
-    let unwritten = replicate(1, 1, 0, 4, GroupId(0), Vec::new());
-    let refused = Some(Completion::Refused {
-        cause: Cause::Class,
-    });
-    assert_eq!(fixture.ask(unwritten), refused);
-    fixture.pool.advance(SERVING, GroupId(0), 1);
-    fixture.checked();
-    assert_eq!(
-        fixture.pool.work((QUEUE, crossing)),
-        [(
-            None,
-            vec![(3, 0, 3)],
-            vec![(4, 0, 3)],
-            Validity::In(Memories::one(0)),
-            Memories::one(1)
-        )]
-    );
-    fixture.pool.ended((QUEUE, crossing), true);
-    fixture.checked();
-    let runs = vec![(4, 0, 3)];
-    let evicted = Vec::new();
-    assert_eq!(
-        fixture.response(crossing),
-        Some(Completion::Replicated { runs, evicted })
-    );
-
-    // The runs leave with the block.
-    let release = Request::Release {
-        owner: OwnerId(1),
-        class: 1,
-        at: 0,
-        count: 1,
-        after: Vec::new(),
-    };
-    assert_eq!(fixture.ask(release), Some(Completion::Done));
-    assert_eq!((fixture.free(3), fixture.free(4)), (4, 4));
-}
-
-/// A committed block a crossing copied into another process holds a run in each memory: a pin
-/// of it states the one block with both of its runs, and the key after it, which nothing caches,
-/// is not counted as pinned. The runs of one block are never counted against another's key.
-#[test]
-fn a_pin_states_a_block_held_in_two_memories_with_both_of_its_runs() {
-    // The writer caches products in process a; the reader receives them in process b.
-    let writer = stated(0, "process a", 2, vec![vec![0], vec![3]]);
-    let reader = crate::storage::Group {
-        receives: vec![Vec::new(), vec![4]],
-        ..stated(1, "process b", 2, vec![vec![0], Vec::new()])
-    };
-    let mut fixture = Fixture {
-        pool: processes(vec![writer, reader]),
-        number: 0,
-        pending: Vec::new(),
-    };
-    fixture.attach(1, GroupId(0));
-    let allocate = Request::Allocate {
-        owner: OwnerId(1),
-        class: 1,
-        at: 0,
-        count: 1,
-        units: 3,
-    };
-    let allocated = Completion::Allocated {
-        runs: vec![(3, 0, 3)],
-        evicted: Vec::new(),
-    };
-    assert_eq!(fixture.ask(allocate), Some(allocated));
-    let commit = Request::Commit {
-        owner: OwnerId(1),
-        class: 1,
-        at: 0,
-        key: key(8),
-        tokens: 0,
-        after: Vec::new(),
-    };
-    assert_eq!(fixture.ask(commit), Some(Completion::Committed));
-
-    let crossing = fixture.submit(QUEUE, replicate(1, 1, 0, 3, GroupId(1), Vec::new()));
-    fixture.pool.ended((QUEUE, crossing), true);
-    fixture.checked();
-    assert_eq!(
-        fixture.response(crossing),
-        Some(Completion::Replicated {
-            runs: vec![(4, 0, 3)],
-            evicted: Vec::new(),
-        })
-    );
-
-    fixture.attach(2, GroupId(0));
-    let pin = Request::Pin {
-        owner: OwnerId(2),
-        class: 1,
-        at: 0,
-        keys: vec![key(8), key(9)],
-    };
-    assert_eq!(
-        fixture.ask(pin),
-        Some(Completion::Pinned {
-            blocks: vec![vec![(3, 0, 3), (4, 0, 3)]],
-            host: 0,
-        })
-    );
-}
-
-#[test]
-fn a_crossing_names_the_keys_taking_its_receiving_run_evicted() {
-    // The writer backs products in process a; the reader receives them in process b's buffer,
-    // which a third group's committed block, given up and first in the queue pair's order, fills.
-    let writer = stated(0, "process a", 1, vec![vec![0], vec![3]]);
-    let reader = crate::storage::Group {
-        receives: vec![Vec::new(), vec![4]],
-        ..stated(1, "process b", 2, vec![vec![0], Vec::new()])
-    };
-    let cacher = stated(2, "process b", 2, vec![vec![0], vec![4]]);
-    let mut fixture = Fixture {
-        pool: processes(vec![writer, reader, cacher]),
-        number: 0,
-        pending: Vec::new(),
-    };
-    let product = |owner, units| Request::Allocate {
-        owner: OwnerId(owner),
-        class: 1,
-        at: 0,
-        count: 1,
-        units,
-    };
-    fixture.attach(1, GroupId(2));
-    fixture.ask(product(1, 4));
-    let commit = Request::Commit {
-        owner: OwnerId(1),
-        class: 1,
-        at: 0,
-        key: key(9),
-        tokens: 1,
-        after: Vec::new(),
-    };
-    assert_eq!(fixture.ask(commit), Some(Completion::Committed));
-    assert_eq!(fixture.detach(1, Vec::new()), Some(Completion::Done));
-    let victims = Request::Victims {
-        region: 4,
-        keys: vec![key(9)],
-    };
-    assert_eq!(fixture.ask(victims), Some(Completion::Done));
-    assert_eq!(fixture.free(4), 0);
-
-    // The receiving run evicts the cached block, and the crossing's response names its key, once
-    // its task ended.
-    fixture.attach(2, GroupId(0));
-    fixture.ask(product(2, 3));
-    let crossing = fixture.submit(QUEUE, replicate(2, 1, 0, 3, GroupId(1), Vec::new()));
-    assert_eq!(fixture.response(crossing), None);
-    assert!(fixture.listing().is_empty());
-    fixture.pool.ended((QUEUE, crossing), true);
-    fixture.checked();
-    let replicated = Completion::Replicated {
-        runs: vec![(4, 0, 3)],
-        evicted: vec![key(9)],
-    };
-    assert_eq!(fixture.response(crossing), Some(replicated));
-}
-
-#[test]
-fn a_product_backed_in_two_processes_is_valid_where_the_crossing_names_its_written_run() {
-    // The decoder's ranks back products in both processes; the muxer reads them in process a.
-    let decoder = stated(0, "process a", 1, vec![vec![0], vec![3, 4]]);
-    let muxer = stated(1, "process a", 2, vec![vec![0], vec![3]]);
-    let mut fixture = Fixture {
-        pool: processes(vec![decoder, muxer]),
-        number: 0,
-        pending: Vec::new(),
-    };
-    fixture.attach(1, GroupId(0));
-    let allocate = Request::Allocate {
-        owner: OwnerId(1),
-        class: 1,
-        at: 0,
-        count: 1,
-        units: 2,
-    };
-    fixture.ask(allocate);
-
-    // A9: the block's content is in process b, where the rank that decoded it wrote it; the
-    // task copies it into the muxer's process.
-    let crossing = fixture.submit(QUEUE, replicate(1, 1, 0, 4, GroupId(1), Vec::new()));
-    assert_eq!(
-        fixture.pool.work((QUEUE, crossing)),
-        [(
-            None,
-            vec![(4, 0, 2)],
-            vec![(3, 0, 2)],
-            Validity::In(Memories::one(1)),
-            Memories::one(0)
-        )]
-    );
-    fixture.pool.ended((QUEUE, crossing), true);
-    fixture.checked();
-    let replicated = Some(Completion::Replicated {
-        runs: vec![(3, 0, 2)],
-        evicted: Vec::new(),
-    });
-    assert_eq!(fixture.response(crossing), replicated);
-
-    // Both processes hold it now: another crossing is responded to at once.
-    let again = replicate(1, 1, 0, 3, GroupId(1), Vec::new());
-    assert_eq!(fixture.ask(again), replicated);
 }
 
 #[test]
@@ -1066,9 +1187,8 @@ fn a_store_fills_the_host_parts_a_host_copy_lacks() {
     let copy = |group, parts| Completion::Copy {
         group,
         keys: vec![key(7)],
-        from: vec![(UNITS, unit, 1)],
-        to: vec![(HOST, 0, 1)],
-        evicted: Vec::new(),
+        from: vec![page(unit)],
+        to: vec![run(HOST, 0, 1)],
         encodings: None,
         parts: vec![parts],
     };
@@ -1156,7 +1276,6 @@ fn a_host_copy_on_other_host_parts_is_neither_offered_nor_loaded_nor_restored() 
     ));
 }
 
-
 /// Each region an admission states takes a number of its own, a region stated with no unit yet
 /// (a KV region stated before its memory exists) among them; a region's number goes to a new
 /// region only once the region closed with the last session that named it, and a closed region
@@ -1243,9 +1362,11 @@ fn a_listing_states_a_group_numbered_past_eight() {
         .map(|id| stated(id, &format!("gpu {id}"), 1, vec![vec![0]]))
         .collect();
     let mut fixture = Fixture {
-        pool: processes(groups),
+        pool: paged_processes(groups),
         number: 0,
         pending: Vec::new(),
+        free_pages: [(u32::from(UNITS), (1..=4).map(|page| page * PAGE).collect())].into(),
+        groups: BTreeMap::new(),
     };
     let ninth = GroupId(8);
     fixture.attach(1, ninth);
@@ -1267,9 +1388,11 @@ fn a_session_states_groups_numbered_below_the_bits_of_a_set() {
         ids.map(|id| stated(id, "gpu", 1, vec![vec![0]])).collect()
     };
     let mut fixture = Fixture {
-        pool: processes(over_one_memory(0..GROUPS)),
+        pool: paged_processes(over_one_memory(0..GROUPS)),
         number: 0,
         pending: Vec::new(),
+        free_pages: [(u32::from(UNITS), (1..=4).map(|page| page * PAGE).collect())].into(),
+        groups: BTreeMap::new(),
     };
     let last = GroupId(GROUPS - 1);
     fixture.attach(1, last);
@@ -1287,5 +1410,86 @@ fn a_session_states_groups_numbered_below_the_bits_of_a_set() {
         Err(format!(
             "group {GROUPS} is numbered past the {GROUPS} groups a session states"
         ))
+    );
+}
+
+/// The fixture's session with one host copy of each key of `names` in the host KV region, each
+/// key's device block cached without a pin.
+fn host_copies(names: &[u8]) -> Fixture {
+    let mut fixture = Fixture::new();
+    for (owner, name) in (1..).zip(names) {
+        fixture.cached(owner, *name);
+        let store = fixture.submit(
+            QUEUE,
+            Request::Store {
+                group: PREFILL,
+                keys: vec![key(*name)],
+                tier: Medium::Host,
+            },
+        );
+        fixture.finish(store, true);
+    }
+    fixture
+}
+
+/// The keys the pool holds host copies of.
+fn host_keys(pool: &BufferPool) -> usize {
+    pool.holdings()
+        .iter()
+        .filter(|(medium, ..)| *medium == Medium::Host)
+        .map(|(_, keys, _)| keys.len())
+        .sum()
+}
+
+/// A host region retires only once no session names it: its copies leave the cache, its units
+/// leave the region, and nothing holds the region any more.
+#[test]
+fn a_host_region_no_session_names_retires_with_its_copies() {
+    let mut fixture = host_copies(&[7, 8]);
+    assert_eq!(host_keys(&fixture.pool), 2);
+
+    // The serving session names the region: it stays as it is.
+    assert!(!fixture.pool.retire_region(HOST));
+    assert!(!fixture.pool.retired(HOST));
+    assert_eq!(host_keys(&fixture.pool), 2);
+
+    // Once the session ended the region retires at once: only the cache held its copies.
+    fixture.pool.end(SERVING);
+    fixture.checked();
+    assert!(fixture.pool.retire_region(HOST));
+    fixture.checked();
+    assert!(fixture.pool.retired(HOST));
+    assert_eq!(host_keys(&fixture.pool), 0);
+
+    // A device region is no host region to retire.
+    assert!(!fixture.pool.retire_region(UNITS));
+}
+
+/// A closed region drains: a copy something besides the cache held when the region closed leaves
+/// the cache once that holder lets go, and the units its block held leave the region, which is
+/// then retired. Before, the units went back to the closed region's free units and the copy
+/// stayed cached, so the region was never retired and its memory never returned.
+#[test]
+fn a_closed_region_drains_once_the_holders_of_its_blocks_let_go() {
+    let mut fixture = host_copies(&[7]);
+    assert_eq!(fixture.pool.hold(9, &[key(7)]).len(), 1);
+    fixture.pool.end(SERVING);
+    fixture.checked();
+
+    // The hold keeps the copy: the region is closed, and not retired.
+    assert!(!fixture.pool.retire_region(HOST));
+    fixture.checked();
+    assert!(!fixture.pool.retired(HOST));
+    assert_eq!(host_keys(&fixture.pool), 1);
+
+    // The hold's release lets go of the block's last holder but the cache, which lets go too.
+    assert!(fixture.pool.release_holds(9));
+    fixture.checked();
+    assert!(fixture.pool.retired(HOST));
+    assert_eq!(host_keys(&fixture.pool), 0);
+    assert_eq!(
+        fixture.pool.free_units(HOST),
+        0,
+        "no unit stays free in a closed region"
     );
 }

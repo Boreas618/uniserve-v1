@@ -158,6 +158,13 @@ pub(crate) fn condition_order(request: &VideoRequest) -> Vec<usize> {
     keyframes.chain(references).collect()
 }
 
+/// The audio latent steps of a clip of `frames` video frames (a count of the frame rule): its
+/// duration at [`FPS`] in steps of [`AUDIO_LATENTS_PER_SECOND`], rounded half to even.
+pub(crate) fn clip_audio_steps(frames: u32) -> u32 {
+    (f64::from(frames) * f64::from(AUDIO_LATENTS_PER_SECOND) / f64::from(FPS)).round_ties_even()
+        as u32
+}
+
 /// The layout of `request` at the deployment's prompt capacity `text_rows` and the request's
 /// condition rung `condition_rows`.
 pub(crate) fn layout(
@@ -167,8 +174,7 @@ pub(crate) fn layout(
     condition_rows: u32,
 ) -> Layout {
     let frames = FRAMES.align_up(request.frames);
-    let steps = (f64::from(frames) * f64::from(AUDIO_LATENTS_PER_SECOND) / f64::from(FPS))
-        .round_ties_even() as u32;
+    let steps = clip_audio_steps(frames);
     let condition_elements: usize = request
         .conditions
         .iter()

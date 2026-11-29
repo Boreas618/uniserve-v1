@@ -210,14 +210,14 @@ pub(crate) fn close_respond_span_sync(span: RespondSpan) -> Vec<wire::ProbeSampl
         .collect()
 }
 
-/// Closes one `Handler::respond` probe span asynchronously on the engine's probe thread so
-/// steady-state intermediate decode steps do not block `FormatEvents` on a synchronous probe
-/// round-trip; samples flush to the daemon on the next metrics tick.
+/// Closes one `Handler::respond` probe span of a request's tokens on the engine's probe thread
+/// without waiting for it, so no response waits for probe work: the probe thread observes every
+/// such span ([`crate::probes::close_request`]), and its samples leave with the next report.
 pub(crate) fn close_respond_span_async(span: RespondSpan) {
     if !crate::probes::attached("Handler::respond") {
         return;
     }
-    crate::probes::close(build_respond_closed(span));
+    crate::probes::close_request(build_respond_closed(span));
 }
 
 fn build_respond_closed(span: RespondSpan) -> registry::Closed {
@@ -267,7 +267,7 @@ fn emit_respond_spans_for_outputs(request: &Request, outputs: &[Output]) {
 
     if !token_ids.is_empty() {
         let generated = u32::try_from(token_ids.len()).unwrap_or(u32::MAX);
-        crate::probes::close(build_respond_closed(RespondSpan {
+        crate::probes::close_request(build_respond_closed(RespondSpan {
             request_id,
             priority: 0,
             arrived_at: now,
@@ -282,7 +282,7 @@ fn emit_respond_spans_for_outputs(request: &Request, outputs: &[Output]) {
     }
 
     if let Some(usage) = finished_usage {
-        crate::probes::close(build_respond_closed(RespondSpan {
+        crate::probes::close_request(build_respond_closed(RespondSpan {
             request_id,
             priority: 0,
             arrived_at: now,
@@ -518,6 +518,25 @@ pub enum AcceptedFrame {
 pub(crate) struct Subscription {
     pub(crate) key: String,
     pub(crate) request: Request,
+}
+
+/// The session of a synchronous video request (`POST /v1/videos/sync`), which the daemon hands
+/// back with the request's events (`FormatEvents`): the handler that accepted it with the
+/// request, and the facts of what the request generates, which the handler's response states
+/// beside the video as its job's (`evoserve::handler::Job`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct VideoSession {
+    pub(crate) video: Subscription,
+    /// The served model's name.
+    pub(crate) model: String,
+    /// `num_frames` at `fps`, as a decimal string.
+    pub(crate) seconds: String,
+    pub(crate) num_frames: u32,
+    pub(crate) fps: u32,
+    /// The generated raster, `WxH`.
+    pub(crate) size: String,
+    /// The request's inference steps.
+    pub(crate) total_steps: u32,
 }
 
 /// The path of the request-target (RFC 9112, 3.2) of the HTTP/1.1 request at the front of
@@ -1146,8 +1165,9 @@ impl HandlerHost {
     }
 
     /// Formats `outputs` for `request` without emitting an automatic `Handler::respond` probe
-    /// span. Used by `ChatEngine::format_events`, which closes exact per-token and completion
-    /// spans synchronously via [`close_respond_span_sync`].
+    /// span. Used by `ChatEngine::format_events`, which closes exact per-token spans
+    /// asynchronously ([`close_respond_span_async`]) and its completion span synchronously
+    /// ([`close_respond_span_sync`]).
     ///
     /// # Errors
     ///

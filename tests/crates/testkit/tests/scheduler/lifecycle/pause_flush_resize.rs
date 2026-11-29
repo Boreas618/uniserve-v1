@@ -1,19 +1,24 @@
 //! Pause, flush and resize (SD §8.1): the operations the engine runs at a batch boundary (SD
 //! §2.4, §3.1). `Pause` forms no batch and is responded to once nothing is in flight; `Flush` evicts
-//! every cached block the scheduler knows of while the requests it holds keep their state;
-//! `Resize` is responded to at its `Resized` with the units the region reached, which are its
-//! capacity from then on, and the units it asked for bound the region: a shrink that stops short
-//! goes on as the units held past them come free.
+//! every cached block the scheduler published that no request holds, while the requests it holds
+//! keep theirs; `Resize` asks the buffer pool for the arena's new quota in bytes and is responded
+//! to at its `Resized` with the units the arena takes, which bound the pages placed from then on:
+//! an arena shrinks only once no page it holds reaches past its new end. `Bound` makes a lower
+//! quota the arena's at once, places no page past it, and is responded to once the pages past it
+//! left and the arena took it, at its deadline, or when a drain ends it.
+
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, bounded};
-use engine::scheduler::{Message, Output};
-use proto::request::{Event, RejectionKind};
-use storage::runtime::{Completion, Request};
+use engine::scheduler::{Bounded, Message};
+use proto::request::FinishReason;
+use storage::Key;
+use storage::runtime::{Completion, Page, Request};
 
-use crate::harness::{A, Deployment, Harness, sharing, token};
+use crate::harness::{A, BLOCK, Deployment, Harness, KV_UNIT, sharing, token};
 
 /// Sends `Flush` and waits for its reply, which the scheduler sends at once.
-pub(crate) fn flush(harness: &mut Harness) {
+fn flush(harness: &mut Harness) {
     let (reply, replied) = bounded(1);
     harness.apply(Message::Flush(reply));
     replied.try_recv().unwrap();
@@ -55,66 +60,73 @@ fn pause_is_responded_to_once_nothing_is_in_flight_and_forms_nothing_until_resum
     assert_eq!(harness.tokens(id).len(), 20);
 }
 
-/// A flush asks the buffer pool to evict every cached block the scheduler knows of; the blocks a
-/// running request still pins stay, and `cache` keeps the keys `Evicted` does not list: a later
-/// request reads the blocks that stayed, and computes those evicted (SD §2.4 `Flush`, §3.5
-/// `Evicted`).
+/// The keys of every `Evict` the buffer pool took, in order.
+fn evicted(harness: &Harness) -> Vec<Key> {
+    let taken = harness.taken().into_iter();
+    let evicts = taken.filter_map(|request| match request {
+        Request::Evict { keys } => Some(keys),
+        _ => None,
+    });
+    evicts.flatten().collect()
+}
+
+/// A flush evicts every block the scheduler published that no request holds, each under its key;
+/// the blocks a running request holds stay: a later request of the evicted prompt computes it
+/// from its start, and one of the running request's prompt starts past the blocks that stayed (SD
+/// §2.4 `Flush`).
 #[test]
-fn a_flush_evicts_every_known_key_and_cache_keeps_the_keys_evicted_does_not_list() {
+fn a_flush_evicts_the_published_blocks_no_request_holds() {
     let mut harness = Deployment::tokens().build();
     let ended = harness.submit(token(1, 13, 1));
+    harness.run_until(10, |harness| harness.owner(ended, A).is_some());
+    let ended_owner = harness.owner(ended, A).unwrap();
     harness.settle(100);
-    let ended_keys = harness.committed(harness.owner(ended, A).unwrap());
+    let ended_keys = harness.committed(ended_owner);
     assert_eq!(ended_keys.len(), 3);
     let running = harness.submit(token(2, 9, 40));
     harness.run_until(30, |harness| harness.tokens(running).len() >= 2);
     let running_keys = harness.committed(harness.owner(running, A).unwrap());
+    assert!(!running_keys.is_empty());
 
     flush(&mut harness);
     harness.run_until(10, |harness| {
-        harness
-            .responses()
-            .iter()
-            .any(|(request, _)| matches!(request, Request::Evict { .. }))
+        let responses = harness.responses().into_iter();
+        let evictions = responses
+            .filter(|(request, _)| matches!(request, Request::Evict { .. }))
+            .filter(|(_, completion)| matches!(completion, Completion::Evicted { .. }));
+        evictions.count() >= 3
     });
-    let (asked, evicted) = harness
-        .responses()
-        .into_iter()
-        .find_map(|response| match response {
-            (Request::Evict { keys }, Completion::Evicted { keys: evicted }) => {
-                Some((keys, evicted))
-            }
-            _ => None,
-        })
-        .unwrap();
-    for key in ended_keys.iter().chain(&running_keys) {
-        assert!(asked.contains(key), "every known key is named");
-    }
-    let mut gone = ended_keys.clone();
+    let mut gone = evicted(&harness);
     gone.sort_unstable_by_key(|key| key.0);
-    let mut listed = evicted.clone();
-    listed.sort_unstable_by_key(|key| key.0);
-    assert_eq!(listed, gone, "the blocks a request pins stay");
+    let mut expected = ended_keys.clone();
+    expected.sort_unstable_by_key(|key| key.0);
+    assert_eq!(gone, expected, "the blocks a request holds stay");
 
-    // The pinned prompt is read; the evicted one is computed again.
-    let reads_pinned = harness.submit(sharing(3, 2, 9, 2));
-    let reads_evicted = harness.submit(sharing(4, 1, 13, 2));
+    // The evicted prompt is computed again from its start; the held one is read.
+    let skip = harness.batches().len();
+    let reads_evicted = harness.submit(sharing(3, 1, 13, 2));
+    let reads_held = harness.submit(sharing(4, 2, 9, 2));
     harness.settle(200);
-    assert_eq!(harness.first_written(reads_pinned, 0), Some(8));
-    assert_eq!(harness.first_written(reads_evicted, 0), Some(0));
-    let pinned_evicted = harness.taken().into_iter().any(|request| match request {
-        Request::Pin { keys, .. } => keys.iter().any(|key| ended_keys.contains(key)),
-        _ => false,
-    });
-    assert!(!pinned_evicted, "`cache` forgot the evicted keys");
+    let started = |id| {
+        let batches = harness.batches().into_iter().skip(skip);
+        let mut prefills = batches.filter(|batch| batch.requests.contains(&id));
+        let first = prefills.next().expect("a prefill of the request");
+        crate::harness::row_positions(&first, id)[0]
+    };
+    assert_eq!(started(reads_evicted), 0);
+    assert_eq!(started(reads_held), 8);
+    assert!(harness.finished_with(running, FinishReason::MaxTokens));
 }
 
-/// `Resize` is responded to at its `Resized`, with the units the region reached, and those units are
-/// the region's capacity from then on: a prompt the smaller region can never hold is rejected
-/// at its admission, and the same prompt runs once the region is grown back (SD §2.4 `Resize`,
-/// §3.5 `Resized`, `never_fits`).
+/// `Resize` asks the buffer pool for the arena's quota of `units` of its part bytes and is
+/// responded to at its `Resized`, with the units the arena takes; those units bound the pages
+/// placed from then on: with no growth outstanding, a prompt the smaller arena cannot hold but its
+/// numbering does is admitted, as a promoted target's arena at its first segments admits what it
+/// grows to hold, and ends with the pool's refusal for size, computing nothing; the same prompt
+/// runs once the arena grew back
+/// (SD §2.4 `Resize`).
 #[test]
-fn a_resize_is_replied_at_resized_and_the_regions_capacity_changes() {
+fn a_resize_is_replied_at_resized_and_bounds_the_pages_placed() {
     let mut harness = Deployment::tokens().build();
     let kv = harness.region("kv-0");
     let (reply, replied) = bounded(1);
@@ -122,26 +134,29 @@ fn a_resize_is_replied_at_resized_and_the_regions_capacity_changes() {
     assert!(replied.try_recv().is_err(), "replied only at `Resized`");
     harness.run_until(10, |_| !replied.is_empty());
     assert_eq!(replied.try_recv(), Ok(8));
-    let resized = harness
-        .responses()
-        .into_iter()
-        .any(|response| match response {
-            (Request::Resize { region, units: 8 }, Completion::Resized { units: 8, .. }) => {
-                region == kv
-            }
-            _ => false,
-        });
+    let bytes = 8 * KV_UNIT;
+    let resized = harness.responses().into_iter().any(|response| {
+        response
+            == (
+                Request::Resize {
+                    arena: u32::from(kv),
+                    bytes,
+                },
+                Completion::Resized { bytes },
+            )
+    });
     assert!(resized);
 
-    // Ten blocks of prompt, more than the eight units the region holds.
+    // Ten blocks of prompt, more than the eight units the arena holds and fewer than its
+    // numbering spans: it is not rejected at admission.
     let refused = harness.submit(token(1, 40, 2));
     harness.settle(50);
-    let events = harness.events(refused);
-    let [Event::Rejected { kind, message }] = &events[..] else {
-        panic!("{events:?}");
-    };
-    assert_eq!(*kind, RejectionKind::Invalid);
-    assert_eq!(message, "request exceeds total KV capacity");
+    assert!(
+        harness.finished_with(refused, FinishReason::Error),
+        "{:?}",
+        harness.events(refused)
+    );
+    assert!(harness.batches_of(refused).is_empty());
 
     assert_eq!(harness.resize("kv-0", 256), 256);
     let admitted = harness.submit(token(2, 40, 2));
@@ -149,174 +164,632 @@ fn a_resize_is_replied_at_resized_and_the_regions_capacity_changes() {
     assert_eq!(harness.tokens(admitted).len(), 2);
 }
 
-/// A grow that stops short leaves the region declared to hold the units the engine resized it to
-/// (SD §2.4 `Resize`, §3.5 `never_fits`): a request those units hold waits at the head of the
-/// queue rather than being refused against the units the region reached, and runs once the
-/// memory the grow waits for is free and the engine resizes the region again; a request beyond
-/// the declared units is refused at once all the same. This is a rollback's promotion: the epoch
-/// it returns to gave its memory to a target of another layout, grows its regions while the
-/// target still holds that memory, and grows them again as the target's drain gives it back.
+/// While its arena has growth outstanding (`Message::Growing`), as a target's arena after an
+/// epoch switch does, a prompt the arena does not hold yet and holds at the growth's units waits,
+/// computing nothing, and runs to its end once the arena grew; a prompt past those units is
+/// rejected at once.
 #[test]
-fn a_grow_stopped_short_holds_requests_until_the_region_reaches_its_declared_units() {
-    // Eight units of KV region, in chunks of eight tokens (two blocks).
-    let mut harness = Deployment::tokens().kv_units(8).chunk(8).build();
-
-    // The region gives its memory back to a target of another layout, and the engine grows it
-    // again while the target holds that memory.
-    assert_eq!(harness.resize("kv-0", 0), 0);
-    let target = harness.beside("kv-0", 8);
-    assert_eq!(harness.resize("kv-0", 8), 0, "the grow stops short");
-
-    // Ten blocks of prompt, more than the eight declared units; three blocks, which they hold.
-    let refused = harness.submit(token(1, 40, 2));
-    let held = harness.submit(token(2, 12, 2));
-    harness.run(50);
-    let events = harness.events(refused);
-    let [Event::Rejected { kind, message }] = &events[..] else {
-        panic!("{events:?}");
-    };
-    assert_eq!(*kind, RejectionKind::Invalid);
-    assert_eq!(message, "request exceeds total KV capacity");
-    let events = harness.events(held);
-    assert!(
-        events.is_empty(),
-        "the request waits for the region: {events:?}"
-    );
-
-    // The target's drain gives the memory back, and the engine resizes the region again.
-    harness.elsewhere(&[Request::Resize {
-        region: target,
-        units: 0,
-    }]);
-    assert_eq!(harness.resize("kv-0", 8), 8);
-    harness.settle(100);
-    assert_eq!(harness.tokens(held).len(), 2);
-}
-
-/// The units a `Resize` asks for bound the region from then on, whatever its shrink reaches (SD
-/// §2.4 `Resize`): a shrink that a running request's blocks stop short of goes on by itself as
-/// they come free, the scheduler asking the buffer pool again until the region reaches those
-/// units, with no further `Message::Resize` and no `Shrunk`; meanwhile no allocation takes the
-/// units held past the bound, and a request that needs more than the bound is refused at its
-/// admission, since the bound is what the region is declared to hold.
-#[test]
-fn a_shrink_stopped_short_goes_on_as_the_units_held_past_its_bound_come_free() {
+fn a_prompt_within_the_growth_outstanding_waits_for_it_and_runs() {
     let mut harness = Deployment::tokens().build();
     let kv = harness.region("kv-0");
+    assert_eq!(harness.resize("kv-0", 8), 8);
+    harness.apply(Message::Growing(kv, Some(256)));
 
-    // Ten blocks of prompt and room to decode: the request holds more than the four units the
-    // region is resized to while it runs, so the shrink stops short of its blocks.
+    // Ten blocks of prompt: more than the eight units, fewer than the 256 the growth brings.
+    let waiting = harness.submit(token(1, 40, 2));
+    harness.run(50);
+    assert!(
+        harness.terminal(waiting).is_none(),
+        "{:?}",
+        harness.events(waiting)
+    );
+    assert!(harness.batches_of(waiting).is_empty());
+
+    // 257 blocks of prompt, past the units the growth brings.
+    let refused = harness.submit(token(2, 257 * BLOCK, 2));
+    harness.run_until(50, |harness| harness.terminal(refused).is_some());
+    assert!(
+        harness.rejected_for_capacity(refused),
+        "{:?}",
+        harness.events(refused)
+    );
+
+    assert_eq!(harness.resize("kv-0", 256), 256);
+    harness.apply(Message::Growing(kv, None));
+    harness.run_until(100, |harness| harness.terminal(waiting).is_some());
+    assert!(
+        harness.finished_with(waiting, FinishReason::MaxTokens),
+        "{:?}",
+        harness.events(waiting)
+    );
+    assert_eq!(harness.tokens(waiting).len(), 2);
+}
+
+/// A continuation migrated to a promoted target whose arena holds its first segments alone, with
+/// its growth into the predecessor's memory outstanding, is admitted rather than rejected, waits
+/// for the room the rest of its record needs, and runs to its end once the arena grew; so does a
+/// request that arrives fresh beside it.
+#[test]
+fn a_continuation_at_a_promoted_target_s_first_segments_waits_for_its_growth() {
+    let mut harness = Deployment::tokens().build();
+    let kv = harness.region("kv-0");
+    assert_eq!(harness.resize("kv-0", 8), 8);
+    harness.apply(Message::Growing(kv, Some(256)));
+
+    // Ten blocks of record: a prompt of nine and the token its predecessor generated, more than
+    // the eight units the arena holds now.
+    let mut continuation = token(1, 39, 3);
+    continuation.generated_token_ids = vec![7];
+    let migrated = harness.submit(continuation);
+    let fresh = harness.submit(token(2, 40, 2));
+    harness.run(50);
+    for id in [migrated, fresh] {
+        assert!(harness.terminal(id).is_none(), "{:?}", harness.events(id));
+    }
+
+    assert_eq!(harness.resize("kv-0", 256), 256);
+    harness.apply(Message::Growing(kv, None));
+    harness.run_until(200, |harness| {
+        harness.terminal(migrated).is_some() && harness.terminal(fresh).is_some()
+    });
+    assert!(
+        harness.finished_with(migrated, FinishReason::MaxTokens),
+        "{:?}",
+        harness.events(migrated)
+    );
+    assert!(harness.finished_with(fresh, FinishReason::MaxTokens));
+}
+
+/// A prompt that waits for an arena's growth is decided when the growth ends short of it: once
+/// no growth is outstanding and the arena still does not hold it, it ends with an error rather
+/// than wait for room nothing will bring.
+#[test]
+fn a_prompt_waiting_for_growth_that_ends_short_of_it_ends() {
+    let mut harness = Deployment::tokens().build();
+    let kv = harness.region("kv-0");
+    assert_eq!(harness.resize("kv-0", 8), 8);
+    harness.apply(Message::Growing(kv, Some(256)));
+    let waiting = harness.submit(token(1, 40, 2));
+    harness.run(50);
+    assert!(harness.terminal(waiting).is_none());
+
+    // The growth ended at the eight units.
+    harness.apply(Message::Growing(kv, None));
+    harness.run_until(50, |harness| harness.terminal(waiting).is_some());
+    assert!(
+        harness.finished_with(waiting, FinishReason::Error),
+        "{:?}",
+        harness.events(waiting)
+    );
+    assert!(harness.batches_of(waiting).is_empty());
+}
+
+/// An arena shrinks only once no page it holds reaches past its new end: a shrink below the
+/// pages a running request holds leaves the arena as it was, and is responded to with the units
+/// it still takes; once the request ended and a flush evicted the blocks it published, the same
+/// shrink reaches its units (BP: `Resize`).
+#[test]
+fn a_shrink_below_held_pages_keeps_the_arena_until_they_are_gone() {
+    let mut harness = Deployment::tokens().build();
     let running = harness.submit(token(1, 40, 30));
     harness.run_until(20, |harness| !harness.tokens(running).is_empty());
-    let reached = harness.resize("kv-0", 4);
-    assert!(
-        reached > 4,
-        "the shrink stops short of the held blocks: {reached}"
+    assert_eq!(
+        harness.resize("kv-0", 4),
+        256,
+        "its pages reach past four units"
     );
 
-    // Six blocks of prompt: fewer than the region holds after the first shrink, more than its
-    // bound.
-    let refused = harness.submit(token(2, 24, 2));
     harness.settle(200);
+    assert_eq!(harness.tokens(running).len(), 30);
+    flush(&mut harness);
+    harness.run(5);
+    assert_eq!(harness.resize("kv-0", 4), 4);
+}
 
+/// A change of the numerics the batches compute with, at a boundary (a generation's switch),
+/// renames every key the scheduler states: a running request is preempted and resumed, computes
+/// its record again and runs to its end, each token sent once; a request of a prompt a request
+/// committed before the change maps none of those blocks and computes its prompt from the start
+/// (SD §2.4 `Numerics`).
+#[test]
+fn a_change_of_numerics_maps_no_block_computed_before_it() {
+    let mut harness = Deployment::tokens().build();
+    let ended = harness.submit(token(1, 13, 1));
+    harness.settle(100);
+    let running = harness.submit(token(2, 9, 20));
+    harness.run_until(30, |harness| harness.tokens(running).len() >= 2);
+
+    let (reply, replied): (_, Receiver<()>) = bounded(1);
+    harness.apply(Message::Pause(reply));
+    harness.run_until(20, |_| !replied.is_empty());
+    let (reply, renumbered) = bounded(1);
+    let changed = engine::batch::Numerics(storage::key::Digest::new(b"other numerics").key());
+    harness.apply(Message::Numerics(changed, reply));
+    renumbered.try_recv().unwrap();
+    harness.apply(Message::Resume);
+
+    let skip = harness.batches().len();
+    let again = harness.submit(sharing(3, 1, 13, 1));
+    harness.settle(200);
+    assert!(harness.finished_with(ended, FinishReason::MaxTokens));
+    assert!(harness.finished_with(running, FinishReason::MaxTokens));
+    assert_eq!(harness.tokens(running).len(), 20);
+    let first = harness
+        .batches()
+        .into_iter()
+        .skip(skip)
+        .find(|batch| batch.function == "prefill" && batch.requests.contains(&again))
+        .expect("a prefill of the request");
+    assert_eq!(crate::harness::row_positions(&first, again)[0], 0);
+}
+
+/// Requests that map another request's prompt blocks while those blocks' commits are still on
+/// their way to the buffer pool wait to pin them. A change of the numerics at that moment
+/// preempts every request, which gives back every position it holds: its waiting pins go with
+/// them, so none maps the old blocks into its slot after the release, and each request resumes,
+/// computes its record again under the new numerics and runs to its end (the fake device checks
+/// that no batch writes a position its slot holds read-only).
+#[test]
+fn a_change_of_numerics_drops_the_pins_a_preempted_request_waited_to_make() {
+    let mut harness = Deployment::tokens().build();
+    let first = harness.submit(token(1, 13, 30));
+    harness.run_until(60, |harness| !harness.tokens(first).is_empty());
+    // The commits' answers are withheld: the later requests' maps of the first one's blocks
+    // wait for them.
+    harness
+        .pool
+        .withhold(|request, _| matches!(request, Request::Commit { .. }));
+    let ids = [
+        first,
+        harness.submit(sharing(2, 1, 13, 30)),
+        harness.submit(sharing(3, 1, 13, 30)),
+    ];
+    harness.step();
+
+    let (reply, replied): (_, Receiver<()>) = bounded(1);
+    harness.apply(Message::Pause(reply));
+    harness.run_until(40, |_| !replied.is_empty());
+    let (reply, renumbered) = bounded(1);
+    let changed = engine::batch::Numerics(storage::key::Digest::new(b"other numerics").key());
+    harness.apply(Message::Numerics(changed, reply));
+    renumbered.try_recv().unwrap();
+    harness.pool.release();
+    harness.apply(Message::Resume);
+    harness.settle(400);
+
+    for id in ids {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(id).len(), 30);
+    }
+    assert_eq!(harness.failure(), None);
+}
+
+/// A pause that comes after the pool placed one reservation of the decided answer and before it
+/// placed another holds that answer open, and launches nothing of it: the change of the numerics
+/// at its boundary withdraws the answer whole, its placed reservation too, so no step of the old
+/// numerics launches and the replacement of the declarations is taken; both requests resume and
+/// run to their ends.
+#[test]
+fn a_change_of_numerics_withdraws_the_answer_a_pause_split_the_placements_of() {
+    let mut harness = Deployment::tokens().build();
+    let first = harness.submit(token(1, 9, 20));
+    harness.run_until(40, |harness| harness.tokens(first).len() >= 2);
+    let second = harness.submit(token(2, 9, 20));
+    harness.run_until(20, |harness| harness.owner(second, A).is_some());
+    for _ in 0..2 {
+        harness.step();
+    }
+    // The second request's reservations wait at the pool while the first one's are placed.
+    let owner = harness.owner(second, A);
+    harness.pool.withhold(move |request, completion| {
+        matches!(request, Request::Grow { .. })
+            && matches!(
+                completion,
+                Completion::Place { owner: of, .. } | Completion::Shortage { owner: Some(of) }
+                    if Some(*of) == owner
+            )
+    });
+    harness.step();
+    harness.step();
+
+    let (reply, replied): (_, Receiver<()>) = bounded(1);
+    harness.apply(Message::Pause(reply));
+    harness.step();
+    harness.pool.release();
+    harness.run_until(40, |_| !replied.is_empty());
+    let (reply, renumbered) = bounded(1);
+    let changed = engine::batch::Numerics(storage::key::Digest::new(b"other numerics").key());
+    harness.apply(Message::Numerics(changed, reply));
+    renumbered.try_recv().unwrap();
+    harness.apply(Message::Resume);
+    harness.settle(400);
+
+    // The withdrawn reservation's `Grow` was placed and its completion still on its way: the
+    // pool's table held its blocks, so their `Release` was taken, not refused.
+    let refused: Vec<_> = harness
+        .responses()
+        .into_iter()
+        .filter(|(request, completion)| {
+            matches!(request, Request::Release { .. })
+                && matches!(completion, Completion::Refused { .. })
+        })
+        .collect();
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_eq!(harness.failure(), None);
+    for id in [first, second] {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(id).len(), 20);
+    }
+}
+
+/// A row set aside from an answer (`Input::Defer`: its placement was outstanding one measured
+/// step after the answer was asked, and the other rows launched) still holds its reservation
+/// when the numerics change with no answer open (the request beside it ended, and no decision
+/// is taken while paused): the change withdraws it, so the replacement of the declarations is
+/// taken; the request resumes and runs to its end.
+#[test]
+fn a_change_of_numerics_withdraws_a_row_set_aside_while_no_answer_is_open() {
+    let mut harness = Deployment::tokens().build();
+    let first = harness.submit(token(1, 9, 8));
+    let second = harness.submit(token(2, 9, 20));
+    harness.run_until(60, |harness| {
+        harness.tokens(first).len() >= 2 && harness.tokens(second).len() >= 2
+    });
+    // The second request's next placements wait at the pool; the first one's are placed.
+    let owner = harness.owner(second, A);
+    harness.pool.withhold(move |request, completion| {
+        matches!(request, Request::Grow { .. })
+            && matches!(completion, Completion::Place { owner: of, .. } if Some(*of) == owner)
+    });
+    // Its row is set aside, and the first request decodes on without it to its end.
+    harness.run_until(80, |harness| {
+        harness.pool.withheld() > 0 && harness.finished_with(first, FinishReason::MaxTokens)
+    });
+    let held = harness.tokens(second).len();
+
+    // The pause comes first and the placement after it: no decision is taken while paused, so the
+    // placed row stays aside, holding its reservation, with no answer open.
+    let (reply, replied): (_, Receiver<()>) = bounded(1);
+    harness.apply(Message::Pause(reply));
+    harness.step();
+    harness.pool.release();
+    harness.run_until(40, |_| !replied.is_empty());
+    assert_eq!(harness.tokens(second).len(), held, "the aside row launched");
+    let (reply, renumbered) = bounded(1);
+    let changed = engine::batch::Numerics(storage::key::Digest::new(b"other numerics").key());
+    harness.apply(Message::Numerics(changed, reply));
+    renumbered.try_recv().unwrap();
+    assert_eq!(harness.failure(), None);
+    harness.apply(Message::Resume);
+    harness.settle(400);
+
+    let refused: Vec<_> = harness
+        .responses()
+        .into_iter()
+        .filter(|(request, completion)| {
+            matches!(request, Request::Release { .. })
+                && matches!(completion, Completion::Refused { .. })
+        })
+        .collect();
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_eq!(harness.failure(), None);
     assert!(
-        harness.terminal(running).is_some(),
-        "{:?}",
-        harness.events(running)
+        harness.finished_with(second, FinishReason::MaxTokens),
+        "{}",
+        harness.summary()
     );
-    let events = harness.events(refused);
-    let [Event::Rejected { kind, message }] = &events[..] else {
-        panic!("{events:?}");
-    };
-    assert_eq!(*kind, RejectionKind::Invalid);
-    assert_eq!(message, "request exceeds total KV capacity");
+    assert_eq!(harness.tokens(first).len(), 8);
+    assert_eq!(harness.tokens(second).len(), 20);
+}
 
-    // The scheduler asks again by itself as the blocks come free, until a response reaches the
-    // bound.
-    let resized = |harness: &Harness| -> Vec<u32> {
-        harness
-            .responses()
-            .into_iter()
-            .filter_map(|response| match response {
-                (Request::Resize { region, units: 4 }, Completion::Resized { units, .. })
-                    if region == kv =>
-                {
-                    Some(units)
-                }
-                _ => None,
-            })
-            .collect()
-    };
-    harness.run_until(50, |harness| resized(harness).last() == Some(&4));
-    let resized = resized(&harness);
-    assert!(resized.len() > 1, "{resized:?}");
-    assert_eq!(resized.last(), Some(&4), "{resized:?}");
+/// A request whose pin of another request's published blocks is still at the buffer pool when
+/// the numerics change is preempted by the replacement: the pin's answer, read after the
+/// request's release of those positions, enters none of them in the executor's tables, and the
+/// request resumes, computes its record again under the new numerics and runs to its end (the
+/// fake device checks that no completion reaches the tables after a request that gave up its
+/// positions).
+#[test]
+fn a_change_of_numerics_enters_no_block_a_preempted_request_s_pin_answers_late() {
+    let mut harness = Deployment::tokens().build();
+    let first = harness.submit(token(1, 13, 30));
+    harness.run_until(80, |harness| harness.tokens(first).len() >= 3);
+    // The second request's pin of the first one's blocks waits at the pool.
+    harness
+        .pool
+        .withhold(|request, _| matches!(request, Request::Pin { .. }));
+    let second = harness.submit(sharing(2, 1, 13, 30));
+    harness.step();
+
+    let (reply, replied): (_, Receiver<()>) = bounded(1);
+    harness.apply(Message::Pause(reply));
+    harness.run_until(40, |_| !replied.is_empty());
+    let (reply, renumbered) = bounded(1);
+    let changed = engine::batch::Numerics(storage::key::Digest::new(b"other numerics").key());
+    harness.apply(Message::Numerics(changed, reply));
+    renumbered.try_recv().unwrap();
+    harness.pool.release();
+    harness.apply(Message::Resume);
+    harness.settle(400);
+
+    assert_eq!(harness.failure(), None);
+    for id in [first, second] {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(id).len(), 30);
+    }
+}
+
+/// Sends `Bound` of the region `kv-0` to `units`, answered by `deadline` at the latest, and
+/// returns the receiver of its reply.
+fn bound(harness: &mut Harness, units: u32, deadline: Instant) -> Receiver<Bounded> {
+    let kv = harness.region("kv-0");
+    let (reply, replied) = bounded(1);
+    harness.apply(Message::Bound(kv, units, deadline, reply));
+    replied
+}
+
+/// The pages of region `kv-0` the buffer pool placed, from its `skip`th completion on.
+fn placed(harness: &mut Harness, skip: usize) -> Vec<Page> {
+    let kv = u32::from(harness.region("kv-0"));
+    let responses = harness.responses().into_iter().skip(skip);
+    let pages = responses.flat_map(|(_, completion)| match completion {
+        Completion::Place { blocks, .. } => {
+            blocks.into_iter().flat_map(|(_, _, pages)| pages).collect()
+        }
+        _ => Vec::new(),
+    });
+    pages.filter(|page| page.arena == kv).collect()
+}
+
+/// The unit the last byte of `pages` lies in: a bound to it leaves the last page past it.
+fn last_unit(pages: &[Page]) -> u32 {
+    let end = pages
+        .iter()
+        .map(|page| page.offset + page.bytes)
+        .max()
+        .unwrap();
+    u32::try_from((end - 1) / KV_UNIT).unwrap()
+}
+
+/// A bound below cached blocks no request holds evicts them and is responded to once the arena
+/// took it, with the units it holds; it waits for no request (SD §2.4 `Bound`).
+#[test]
+fn a_bound_below_cached_blocks_evicts_them_and_is_reached() {
+    let mut harness = Deployment::tokens().build();
+    for id in 1..=8 {
+        harness.submit(token(id, 64, 1));
+        harness.settle(200);
+    }
+    let units = last_unit(&placed(&mut harness, 0));
+
+    let replied = bound(
+        &mut harness,
+        units,
+        Instant::now() + Duration::from_secs(600),
+    );
+    harness.run_until(50, |_| !replied.is_empty());
+    match replied.try_recv().unwrap() {
+        Bounded::Reached(reached) => assert!(reached <= units, "{reached} > {units}"),
+        other => panic!("{other:?}"),
+    }
     assert!(
-        !harness
-            .outputs()
-            .iter()
-            .any(|output| matches!(output, Output::Shrunk(..)))
+        !evicted(&harness).is_empty(),
+        "the cached blocks were evicted"
     );
 }
 
-/// A bound gives back the region's tail (SD §2.4 `Resize`), as a release of the KV cache's tail
-/// segments needs it: the cached blocks that lie past the bound are evicted while units below
-/// it are free, a demotion first stores them to the host tier, and the bound is reached once a
-/// running request lets go of the blocks it holds there, after which no block lies past it.
+/// A bound below the pages a running request holds waits for it: the request runs to its end,
+/// every page placed from the bound on lies within the bound, and once the request ended the
+/// bound is responded to with units within it; a prompt arriving meanwhile runs within the bound
+/// too (SD §2.4 `Bound`).
 #[test]
-fn a_bound_empties_the_tail_of_cached_and_running_blocks() {
-    // The units past the reserved one the region keeps: of its 256, the 32 lowest.
-    const BOUND: u32 = 32;
-    let mut harness = Deployment::tokens().host(256).build();
-    let kv = harness.region("kv-0");
-
-    // Requests one after another leave their prompts' blocks cached, each request's above the
-    // last's, and a running request holds blocks above them all.
+fn a_bound_waits_for_the_running_request_past_it_and_places_within_it() {
+    let mut harness = Deployment::tokens().build();
     for id in 1..=8 {
         harness.submit(token(id, 64, 1));
         harness.settle(200);
     }
     let running = harness.submit(token(9, 40, 24));
     harness.run_until(30, |harness| harness.tokens(running).len() >= 2);
-    let tail = |harness: &mut Harness| match &harness.elsewhere(&[Request::Tail {
-        region: kv,
-        units: BOUND,
-    }])[..]
-    {
-        [Completion::Tail { keys }] => keys.clone(),
-        other => panic!("{other:?}"),
-    };
-    let cached = tail(&mut harness);
-    assert!(
-        cached.len() > 8,
-        "the cache fills the tail: {}",
-        cached.len()
+    let units = last_unit(&placed(&mut harness, 0));
+
+    let skip = harness.responses().len();
+    let replied = bound(
+        &mut harness,
+        units,
+        Instant::now() + Duration::from_secs(600),
     );
-
-    let (demoted, demotion) = bounded(1);
-    harness.apply(Message::Demote(kv, BOUND, demoted));
-    harness.run_until(100, |_| !demotion.is_empty());
-    demotion.try_recv().unwrap();
-    let listing = match &harness.elsewhere(&[Request::List])[..] {
-        [Completion::Listing { keys }] => keys.clone(),
-        other => panic!("{other:?}"),
-    };
-    for key in &cached {
-        let (.., tiers, _, _) = listing.iter().find(|listed| listed.0 == *key).unwrap();
-        assert_ne!(tiers & 0b10, 0, "a demoted block has a host copy");
-    }
-
-    let (reply, replied) = bounded(1);
-    harness.apply(Message::Bound(kv, BOUND, reply));
     harness.run(5);
     assert!(
         replied.is_empty(),
-        "the running request still holds blocks past the bound"
+        "the running request still holds pages past the bound"
     );
+    let arriving = harness.submit(token(10, 8, 4));
     harness.settle(400);
-    assert!(harness.terminal(running).is_some());
+    assert!(harness.finished_with(running, FinishReason::MaxTokens));
+    assert_eq!(harness.tokens(running).len(), 24);
+    assert!(harness.finished_with(arriving, FinishReason::MaxTokens));
+
     harness.run_until(50, |_| !replied.is_empty());
-    let reached = replied.try_recv().unwrap();
-    assert!(reached <= BOUND, "{reached}");
-    assert_eq!(tail(&mut harness), Vec::new());
+    match replied.try_recv().unwrap() {
+        Bounded::Reached(reached) => assert!(reached <= units, "{reached} > {units}"),
+        other => panic!("{other:?}"),
+    }
+    let bytes = u64::from(units) * KV_UNIT;
+    for page in placed(&mut harness, skip) {
+        assert!(page.offset + page.bytes <= bytes, "{page:?} past {bytes}");
+    }
+}
+
+/// A bound whose deadline passes before the pages past it left is responded to with the units
+/// the arena still holds, the unit its pages reach and the running requests that hold pages past
+/// the bound; the arena keeps its quota, and the request runs to its end.
+#[test]
+fn a_bound_past_its_deadline_states_what_holds_the_units_past_it() {
+    let mut harness = Deployment::tokens().build();
+    let running = harness.submit(token(1, 40, 60));
+    harness.run_until(30, |harness| harness.tokens(running).len() >= 2);
+    let pages = placed(&mut harness, 0);
+    let units = last_unit(&pages);
+    let reach = u32::try_from(
+        pages
+            .iter()
+            .map(|page| page.offset + page.bytes)
+            .max()
+            .unwrap()
+            .div_ceil(KV_UNIT),
+    )
+    .unwrap();
+
+    let replied = bound(&mut harness, units, Instant::now());
+    harness.run_until(5, |_| !replied.is_empty());
+    match replied.try_recv().unwrap() {
+        Bounded::Held {
+            units: held,
+            reach: reached,
+            requests,
+        } => {
+            assert_eq!(held, 256);
+            assert!(reached >= reach, "{reached} < {reach}");
+            assert_eq!(requests, 1);
+        }
+        other => panic!("{other:?}"),
+    }
+    harness.settle(400);
+    assert!(harness.finished_with(running, FinishReason::MaxTokens));
+    assert_eq!(harness.tokens(running).len(), 60);
+}
+
+/// A drain ends every bound: a bound still owed is responded to with the units its region holds.
+#[test]
+fn a_drain_responds_to_the_bounds_it_ends() {
+    let mut harness = Deployment::tokens().build();
+    let running = harness.submit(token(1, 40, 60));
+    harness.run_until(30, |harness| harness.tokens(running).len() >= 2);
+    let units = last_unit(&placed(&mut harness, 0));
+    let replied = bound(
+        &mut harness,
+        units,
+        Instant::now() + Duration::from_secs(600),
+    );
+    harness.run(3);
+    assert!(replied.is_empty());
+
+    let _drained = harness.drain(Instant::now() + Duration::from_secs(600));
+    assert_eq!(replied.try_recv(), Ok(Bounded::Ended(256)));
+}
+
+/// A bound evicts the cached blocks no request holds as it begins, while a running request still
+/// holds pages past it: within the bound those blocks may hold the only room the request can grow
+/// into, and a request that cannot grow never lets its pages past the bound go. The request then
+/// runs to its end and the bound is reached.
+#[test]
+fn a_bound_evicts_the_unheld_cached_blocks_as_it_begins() {
+    let mut harness = Deployment::tokens().build();
+    let mut cached = Vec::new();
+    for id in 1..=3 {
+        let ended = harness.submit(token(id, 64, 1));
+        harness.run_until(10, |harness| harness.owner(ended, A).is_some());
+        let owner = harness.owner(ended, A).unwrap();
+        harness.settle(200);
+        cached.extend(harness.committed(owner));
+    }
+    let running = harness.submit(token(9, 40, 40));
+    harness.run_until(30, |harness| harness.tokens(running).len() >= 2);
+    let units = last_unit(&placed(&mut harness, 0));
+
+    let before = evicted(&harness).len();
+    let replied = bound(
+        &mut harness,
+        units,
+        Instant::now() + Duration::from_secs(600),
+    );
+    harness.run(3);
+    let gone: Vec<Key> = evicted(&harness).into_iter().skip(before).collect();
+    for key in &cached {
+        assert!(
+            gone.contains(key),
+            "{key:?} was not evicted as the bound began"
+        );
+    }
+    assert!(
+        harness.terminal(running).is_none(),
+        "the request still runs"
+    );
+
+    harness.settle(400);
+    assert!(harness.finished_with(running, FinishReason::MaxTokens));
+    harness.run_until(50, |_| !replied.is_empty());
+    match replied.try_recv().unwrap() {
+        Bounded::Reached(reached) => assert!(reached <= units, "{reached} > {units}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A cached block past a bound that every arriving request would map (a prompt prefix they all
+/// share) is let go while they keep arriving: a request admitted while the bound is outstanding
+/// reads no cached block and computes its prompt within the bound, and once the requests that held
+/// places as the bound began ended, the block is evicted and the bound reached. Every request runs
+/// to its end.
+#[test]
+fn a_bound_past_a_prefix_every_arrival_shares_is_reached_while_they_keep_arriving() {
+    let mut harness = Deployment::tokens().build();
+    // Cached blocks of prompts no later request shares fill the arena's low units: the bound's
+    // flush evicts them, and the room they leave within the bound serves the arrivals.
+    for id in 1..=8 {
+        harness.submit(token(id, 64, 1));
+        harness.settle(200);
+    }
+    // The shared prompt's blocks, published past them: the bound ends where they begin.
+    let skip = harness.responses().len();
+    harness.submit(sharing(100, 100, 64, 1));
+    harness.settle(200);
+    let first = placed(&mut harness, skip)
+        .iter()
+        .map(|page| page.offset)
+        .min()
+        .unwrap();
+    let units = u32::try_from(first / KV_UNIT).unwrap();
+
+    // Requests sharing the prompt run as the bound begins, mapping its blocks.
+    let mut sharers = Vec::new();
+    for id in 101..=103 {
+        sharers.push(harness.submit(sharing(id, 100, 64, 16)));
+        harness.run(2);
+    }
+    let replied = bound(
+        &mut harness,
+        units,
+        Instant::now() + Duration::from_secs(600),
+    );
+
+    // Requests sharing the prompt keep arriving, each before the one before it ended.
+    for id in 104..=140 {
+        if !replied.is_empty() {
+            break;
+        }
+        sharers.push(harness.submit(sharing(id, 100, 64, 16)));
+        harness.run(3);
+    }
+    match replied.try_recv() {
+        Ok(Bounded::Reached(reached)) => assert!(reached <= units, "{reached} > {units}"),
+        other => panic!("the bound was not reached while requests kept arriving: {other:?}"),
+    }
+
+    harness.settle(400);
+    for id in sharers {
+        assert!(harness.finished_with(id, FinishReason::MaxTokens), "{id:?}");
+        assert_eq!(harness.tokens(id).len(), 16);
+    }
 }

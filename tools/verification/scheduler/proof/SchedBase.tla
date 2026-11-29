@@ -157,7 +157,7 @@ LEMMA PositionsProp ==
 (* Sequence, SumSeq, Count, and LastVictims helpers.                       *)
 
 LEMMA SumSeqTail ==
-  ASSUME NEW S, NEW q \in Seq(S), q # <<>>, NEW F(_), \A x \in S : F(x) \in Nat
+  ASSUME NEW S, NEW q \in Seq(S), q # <<>>, NEW F(_), \A xx \in S : F(xx) \in Nat
   PROVE  SumSeq(q, F) = F(Head(q)) + SumSeq(Tail(q), F)
   <1>1. Head(q) \in S /\ Tail(q) \in Seq(S) /\ q = <<Head(q)>> \o Tail(q)
     BY HeadTailProperties
@@ -176,12 +176,12 @@ LEMMA SumSeqTail ==
     <2>0b. tq \in Seq(S) BY <1>1
     <2>1. HIDE DEF hq, tq
     <2>2. SumSeq(hq \o tq, F) = SumSeq(hq, F) + SumSeq(tq, F)
-      BY ONLY <2>0a, <2>0b, \A x \in S : F(x) \in Nat, SumSeqConcat, Isa
+      BY ONLY <2>0a, <2>0b, \A xx \in S : F(xx) \in Nat, SumSeqConcat, Isa
     <2> QED BY ONLY <2>2, Isa DEF hq, tq
   <1> QED BY <1>1, <1>3, <1>4
 
 LEMMA SumSeqSubSeqSplit ==
-  ASSUME NEW S, NEW q \in Seq(S), NEW k \in 0..Len(q), NEW F(_), \A x \in S : F(x) \in Nat
+  ASSUME NEW S, NEW q \in Seq(S), NEW k \in 0..Len(q), NEW F(_), \A xx \in S : F(xx) \in Nat
   PROVE  SumSeq(q, F) = SumSeq(SubSeq(q, 1, k), F) + SumSeq(SubSeq(q, k + 1, Len(q)), F)
   <1>1. Len(q) \in Nat BY LenProperties
   <1> DEFINE s1 == SubSeq(q, 1, k)
@@ -216,104 +216,104 @@ LEMMA SumSeqSubSeqSplit ==
     <2>0a. s1 \in Seq(S) BY <1>2
     <2>0b. s2 \in Seq(S) BY <1>3
     <2>1. HIDE DEF s1, s2
-    <2> QED BY ONLY <2>0a, <2>0b, \A x \in S : F(x) \in Nat, SumSeqConcat, Isa
+    <2> QED BY ONLY <2>0a, <2>0b, \A xx \in S : F(xx) \in Nat, SumSeqConcat, Isa
   <1> QED BY <1>4, <1>5
 
 LEMMA CountReqEmpty ==
-  ASSUME NEW x PROVE CountReq(<<>>, x) = 0
+  ASSUME NEW xx PROVE CountReq(<<>>, xx) = 0
   BY ONLY SumSeqEmpty, Isa DEF CountReq
 
 LEMMA CountAnsEmpty ==
-  ASSUME NEW x PROVE CountAns(<<>>, x) = 0
+  ASSUME NEW xx PROVE CountAns(<<>>, xx) = 0
   BY ONLY SumSeqEmpty, Isa DEF CountAns
 
 LEMMA CountReqAppend ==
-  ASSUME NEW S, NEW q \in Seq(S), NEW e \in S, NEW x
-  PROVE  CountReq(Append(q, e), x) = CountReq(q, x) + (IF e = x THEN 1 ELSE 0)
-  <1> DEFINE F(y) == IF y = x THEN 1 ELSE 0
+  ASSUME NEW S, NEW q \in Seq(S), NEW e \in S, NEW xx
+  PROVE  CountReq(Append(q, e), xx) = CountReq(q, xx) + (IF e = xx THEN 1 ELSE 0)
+  <1> DEFINE F(y) == IF y = xx THEN 1 ELSE 0
   <1>1. SumSeq(Append(q, e), F) = SumSeq(q, F) + F(e)
     <2>1. HIDE DEF F
     <2> QED BY ONLY q \in Seq(S), e \in S, SumSeqAppend, Isa
-  <1>2. CountReq(Append(q, e), x) = SumSeq(Append(q, e), F) /\ CountReq(q, x) = SumSeq(q, F)
+  <1>2. CountReq(Append(q, e), xx) = SumSeq(Append(q, e), F) /\ CountReq(q, xx) = SumSeq(q, F)
     BY ONLY Isa DEF CountReq, F
   <1> QED BY ONLY <1>1, <1>2, Isa DEF F
 
 LEMMA CountReqConcat ==
-  ASSUME NEW S, NEW q1 \in Seq(S), NEW q2 \in Seq(S), NEW x
-  PROVE  CountReq(q1 \o q2, x) = CountReq(q1, x) + CountReq(q2, x)
-  <1> DEFINE F(y) == IF y = x THEN 1 ELSE 0
+  ASSUME NEW S, NEW q1 \in Seq(S), NEW q2 \in Seq(S), NEW xx
+  PROVE  CountReq(q1 \o q2, xx) = CountReq(q1, xx) + CountReq(q2, xx)
+  <1> DEFINE F(y) == IF y = xx THEN 1 ELSE 0
   <1>1. \A y \in S : F(y) \in Nat BY DEF F
   <1>2. SumSeq(q1 \o q2, F) = SumSeq(q1, F) + SumSeq(q2, F)
     <2>1. HIDE DEF F
     <2> QED BY ONLY q1 \in Seq(S), q2 \in Seq(S), <1>1, SumSeqConcat, Isa
-  <1>3. CountReq(q1 \o q2, x) = SumSeq(q1 \o q2, F)
-        /\ CountReq(q1, x) = SumSeq(q1, F)
-        /\ CountReq(q2, x) = SumSeq(q2, F)
+  <1>3. CountReq(q1 \o q2, xx) = SumSeq(q1 \o q2, F)
+        /\ CountReq(q1, xx) = SumSeq(q1, F)
+        /\ CountReq(q2, xx) = SumSeq(q2, F)
     BY ONLY Isa DEF CountReq, F
   <1> QED BY ONLY <1>2, <1>3, Isa
 
 LEMMA CountReqTail ==
-  ASSUME NEW S, NEW q \in Seq(S), q # <<>>, NEW x
-  PROVE  CountReq(q, x) = (IF Head(q) = x THEN 1 ELSE 0) + CountReq(Tail(q), x)
-  <1> DEFINE F(y) == IF y = x THEN 1 ELSE 0
+  ASSUME NEW S, NEW q \in Seq(S), q # <<>>, NEW xx
+  PROVE  CountReq(q, xx) = (IF Head(q) = xx THEN 1 ELSE 0) + CountReq(Tail(q), xx)
+  <1> DEFINE F(y) == IF y = xx THEN 1 ELSE 0
   <1>1. \A y \in S : F(y) \in Nat BY DEF F
   <1>2. SumSeq(q, F) = F(Head(q)) + SumSeq(Tail(q), F)
     <2>1. HIDE DEF F
     <2> QED BY ONLY q \in Seq(S), q # <<>>, <1>1, SumSeqTail, Isa
-  <1>3. CountReq(q, x) = SumSeq(q, F) /\ CountReq(Tail(q), x) = SumSeq(Tail(q), F)
+  <1>3. CountReq(q, xx) = SumSeq(q, F) /\ CountReq(Tail(q), xx) = SumSeq(Tail(q), F)
     BY ONLY Isa DEF CountReq, F
   <1> QED BY ONLY <1>2, <1>3, Isa DEF F
 
 LEMMA CountReqRemoveFirst ==
-  ASSUME NEW S, NEW q \in Seq(S), NEW e \in Elems(q), NEW x
-  PROVE  CountReq(RemoveFirst(q, e), x) + (IF e = x THEN 1 ELSE 0) = CountReq(q, x)
-  <1> DEFINE F(y) == IF y = x THEN 1 ELSE 0
+  ASSUME NEW S, NEW q \in Seq(S), NEW e \in Elems(q), NEW xx
+  PROVE  CountReq(RemoveFirst(q, e), xx) + (IF e = xx THEN 1 ELSE 0) = CountReq(q, xx)
+  <1> DEFINE F(y) == IF y = xx THEN 1 ELSE 0
   <1>1. \A y \in S : F(y) \in Nat BY DEF F
   <1>2. SumSeq(RemoveFirst(q, e), F) + F(e) = SumSeq(q, F)
     <2>1. HIDE DEF F
     <2> QED BY ONLY q \in Seq(S), e \in Elems(q), <1>1, RemoveFirstSum, Isa
-  <1>3. CountReq(RemoveFirst(q, e), x) = SumSeq(RemoveFirst(q, e), F) /\ CountReq(q, x) = SumSeq(q, F)
+  <1>3. CountReq(RemoveFirst(q, e), xx) = SumSeq(RemoveFirst(q, e), F) /\ CountReq(q, xx) = SumSeq(q, F)
     BY ONLY Isa DEF CountReq, F
   <1> QED BY ONLY <1>2, <1>3, Isa DEF F
 
 LEMMA CountReqPos ==
-  ASSUME NEW S, NEW q \in Seq(S), NEW x
-  PROVE  CountReq(q, x) \in Nat /\ (CountReq(q, x) > 0 <=> x \in Elems(q))
-  <1> DEFINE P(s) == CountReq(s, x) \in Nat /\ (CountReq(s, x) > 0 <=> x \in Elems(s))
+  ASSUME NEW S, NEW q \in Seq(S), NEW xx
+  PROVE  CountReq(q, xx) \in Nat /\ (CountReq(q, xx) > 0 <=> xx \in Elems(q))
+  <1> DEFINE P(ss) == CountReq(ss, xx) \in Nat /\ (CountReq(ss, xx) > 0 <=> xx \in Elems(ss))
   <1>1. P(<<>>)
-    <2>1. CountReq(<<>>, x) = 0 BY CountReqEmpty
+    <2>1. CountReq(<<>>, xx) = 0 BY CountReqEmpty
     <2>2. Elems(<<>>) = {} BY ElemsEmpty
     <2> QED BY <2>1, <2>2 DEF P
-  <1>2. \A s \in Seq(S), e \in S : P(s) => P(Append(s, e))
-    <2> SUFFICES ASSUME NEW s \in Seq(S), NEW e \in S, P(s) PROVE P(Append(s, e)) OBVIOUS
-    <2>1. CountReq(Append(s, e), x) = CountReq(s, x) + (IF e = x THEN 1 ELSE 0)
+  <1>2. \A ss \in Seq(S), e \in S : P(ss) => P(Append(ss, e))
+    <2> SUFFICES ASSUME NEW ss \in Seq(S), NEW e \in S, P(ss) PROVE P(Append(ss, e)) OBVIOUS
+    <2>1. CountReq(Append(ss, e), xx) = CountReq(ss, xx) + (IF e = xx THEN 1 ELSE 0)
       BY CountReqAppend
-    <2>2. Elems(Append(s, e)) = Elems(s) \cup {e} BY ElemsAppend
+    <2>2. Elems(Append(ss, e)) = Elems(ss) \cup {e} BY ElemsAppend
     <2> QED BY <2>1, <2>2 DEF P
   <1>3. HIDE DEF P
-  <1>4. \A s \in Seq(S) : P(s) BY ONLY <1>1, <1>2, SequencesInductionAppend, Isa
+  <1>4. \A ss \in Seq(S) : P(ss) BY ONLY <1>1, <1>2, SequencesInductionAppend, Isa
   <1> QED BY <1>4 DEF P
 
 LEMMA CountAnsAppend ==
-  ASSUME NEW S, NEW cq0 \in Seq(S), NEW c \in S, NEW x
-  PROVE  CountAns(Append(cq0, c), x) = CountAns(cq0, x) + (IF c.q = x THEN 1 ELSE 0)
-  <1> DEFINE F(y) == IF y.q = x THEN 1 ELSE 0
+  ASSUME NEW S, NEW cq0 \in Seq(S), NEW c \in S, NEW xx
+  PROVE  CountAns(Append(cq0, c), xx) = CountAns(cq0, xx) + (IF c.q = xx THEN 1 ELSE 0)
+  <1> DEFINE F(y) == IF y.q = xx THEN 1 ELSE 0
   <1>1. SumSeq(Append(cq0, c), F) = SumSeq(cq0, F) + F(c)
     <2>1. HIDE DEF F
     <2> QED BY ONLY cq0 \in Seq(S), c \in S, SumSeqAppend, Isa
-  <1>2. CountAns(Append(cq0, c), x) = SumSeq(Append(cq0, c), F) /\ CountAns(cq0, x) = SumSeq(cq0, F)
+  <1>2. CountAns(Append(cq0, c), xx) = SumSeq(Append(cq0, c), F) /\ CountAns(cq0, xx) = SumSeq(cq0, F)
     BY ONLY Isa DEF CountAns, F
   <1> QED BY ONLY <1>1, <1>2, Isa DEF F
 
 LEMMA CountAnsTail ==
-  ASSUME NEW S, NEW cq0 \in Seq(S), cq0 # <<>>, NEW x
-  PROVE  CountAns(cq0, x) = (IF Head(cq0).q = x THEN 1 ELSE 0) + CountAns(Tail(cq0), x)
-  <1> DEFINE F(y) == IF y.q = x THEN 1 ELSE 0
+  ASSUME NEW S, NEW cq0 \in Seq(S), cq0 # <<>>, NEW xx
+  PROVE  CountAns(cq0, xx) = (IF Head(cq0).q = xx THEN 1 ELSE 0) + CountAns(Tail(cq0), xx)
+  <1> DEFINE F(y) == IF y.q = xx THEN 1 ELSE 0
   <1>1. \A y \in S : F(y) \in Nat BY DEF F
   <1>2. SumSeq(cq0, F) = F(Head(cq0)) + SumSeq(Tail(cq0), F)
     <2>1. HIDE DEF F
     <2> QED BY ONLY cq0 \in Seq(S), cq0 # <<>>, <1>1, SumSeqTail, Isa
-  <1>3. CountAns(cq0, x) = SumSeq(cq0, F) /\ CountAns(Tail(cq0), x) = SumSeq(Tail(cq0), F)
+  <1>3. CountAns(cq0, xx) = SumSeq(cq0, F) /\ CountAns(Tail(cq0), xx) = SumSeq(Tail(cq0), F)
     BY ONLY Isa DEF CountAns, F
   <1> QED BY ONLY <1>2, <1>3, Isa DEF F
 

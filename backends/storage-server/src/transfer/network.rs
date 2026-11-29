@@ -108,6 +108,9 @@ const MAX_HOSTS: usize = 256;
 pub(super) struct Network {
     /// The transports the agent takes.
     transports: Transports,
+    /// The node's name in its deployment, which the other nodes' Transfer Engines reach this
+    /// one at.
+    node: String,
     /// The agent, or why it could not start, once something needed it.
     agent: OnceLock<Result<nixl::Agent, String>>,
     /// The Transfer Engine, or why it could not start, once something needed it.
@@ -562,14 +565,16 @@ fn copy(message: String) -> (TaskFailure, String) {
 }
 
 impl Network {
-    /// No agent yet; the agent takes `transports` once it starts.
-    pub(super) fn new(transports: Transports) -> Self {
-        Self::with_max_hosts(transports, MAX_HOSTS)
+    /// No agent yet; the agent takes `transports` once it starts, and the Transfer Engine is
+    /// reached at `node`, the node's name in its deployment.
+    pub(super) fn new(transports: Transports, node: String) -> Self {
+        Self::with_max_hosts(transports, node, MAX_HOSTS)
     }
 
-    fn with_max_hosts(transports: Transports, max_hosts: usize) -> Self {
+    fn with_max_hosts(transports: Transports, node: String, max_hosts: usize) -> Self {
         Self {
             transports,
+            node,
             agent: OnceLock::new(),
             engine: OnceLock::new(),
             hosts: Mutex::new(HostsTable::new(max_hosts)),
@@ -598,17 +603,15 @@ impl Network {
             })
     }
 
-    /// The process's Transfer Engine, started at the first call: other hosts' engines reach it
-    /// at this host's name (as the Mooncake connector names its host) and the port it picks; an
-    /// error says why it cannot start, for every task that needs it.
+    /// The process's Transfer Engine, started at the first call: other nodes' engines reach it
+    /// at the node's name in the deployment, its entry of `hosts` (as the Mooncake connector
+    /// names the node), and the port it picks; an error says why it cannot start, for every task
+    /// that needs it.
     pub(super) fn engine(&self) -> Result<&mooncake::Engine, String> {
         self.engine
             .get_or_init(|| {
-                let host = crate::host_name().map_err(|error| {
-                    format!("naming this host for the Transfer Engine: {error}")
-                })?;
                 let engine = mooncake::Topology::of_host()
-                    .and_then(|topology| mooncake::Engine::new(&host, &topology))
+                    .and_then(|topology| mooncake::Engine::new(&self.node, &topology))
                     .map_err(|error| format!("starting the Transfer Engine: {error}"))?;
                 tracing::info!(segment = engine.name(), "started the Transfer Engine");
                 Ok(engine)
@@ -1369,7 +1372,7 @@ mod tests {
     /// dialing the remote endpoint.
     #[test]
     fn a_cancelled_exposure_bails_before_contacting_the_peer() {
-        let network = Network::new(Transports::Rdma);
+        let network = Network::new(Transports::Rdma, "node".to_owned());
         let cancelled = AtomicBool::new(true);
         let result = network.expose(
             "127.0.0.1:1",
@@ -1386,7 +1389,7 @@ mod tests {
     /// cancellation, even while another task continues holding the peer slot.
     #[test]
     fn a_cancelled_exposure_wakes_immediately_while_peer_is_busy() {
-        let network = Arc::new(Network::new(Transports::Rdma));
+        let network = Arc::new(Network::new(Transports::Rdma, "node".to_owned()));
         network.admit("test".into(), PeerSecret([1; 32]));
         let slot = network.host("127.0.0.1:1");
         let _busy = slot.acquire(None).unwrap();
@@ -1424,7 +1427,7 @@ mod tests {
     /// stops waiting.
     #[test]
     fn exposures_wait_for_room_in_the_peer_staging() {
-        let network = Arc::new(Network::new(Transports::Rdma));
+        let network = Arc::new(Network::new(Transports::Rdma, "node".to_owned()));
         let slot = network.host("127.0.0.1:1");
         let running = AtomicBool::new(false);
         // One exposure larger than the bound goes on alone.
@@ -1464,7 +1467,7 @@ mod tests {
         let endpoint = listener.local_addr().unwrap().to_string();
         drop(listener);
 
-        let network = Network::new(Transports::Rdma);
+        let network = Network::new(Transports::Rdma, "node".to_owned());
         network.admit("test".into(), PeerSecret([1; 32]));
         let cancelled = AtomicBool::new(false);
         let result = network.expose(
@@ -1484,7 +1487,7 @@ mod tests {
     /// Inserting beyond `max_hosts` evicts idle LRU entries while preserving active busy slots.
     #[test]
     fn hosts_table_evicts_lru_idle_entries_beyond_capacity_while_keeping_busy_slots() {
-        let network = Network::with_max_hosts(Transports::Rdma, 2);
+        let network = Network::with_max_hosts(Transports::Rdma, "node".to_owned(), 2);
 
         let slot_a = network.host("host-a:1");
         drop(slot_a);

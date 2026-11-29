@@ -74,6 +74,7 @@ import platform
 import shutil
 import sys
 import tempfile
+import time
 import tomllib
 import zipfile
 from collections.abc import Callable, Iterable
@@ -92,6 +93,18 @@ RETRIES = urllib3.Retry(
 
 #: The seconds one request may take to connect, and to deliver each read.
 TIMEOUT = urllib3.Timeout(connect=30, read=120)
+
+#: The seconds one file's fetch goes on through transient network errors: a
+#: connection that breaks while the body streams, a read that times out, or a
+#: server that keeps failing past :data:`RETRIES`. Each such error resumes the
+#: body from the bytes already written (an HTTP range request), or fetches it
+#: again where the server serves no range, after a pause that grows from one
+#: second to :data:`PAUSE_MAX`; only an error that persists this long fails the
+#: fetch, so a transient one never fails a start or an update.
+PATIENCE = 900.0
+
+#: The longest pause between two attempts of one file's fetch.
+PAUSE_MAX = 30.0
 
 
 class FetchError(RuntimeError):
@@ -499,20 +512,64 @@ def parse_manifest(text: str, where: str) -> dict[str, str]:
 
 
 def _download(url: str, destination: Path) -> None:
-    """Fetches ``url`` into ``destination`` with the :data:`RETRIES` policy."""
+    """Fetches ``url`` into ``destination`` whole.
+
+    Each request follows the :data:`RETRIES` policy, and a transient error
+    (:class:`urllib3.exceptions.HTTPError`: a connection broken or timed out
+    while the body streams, retries exhausted) resumes the body where it broke,
+    for :data:`PATIENCE` seconds. A response the repository gives (a status
+    other than a success) fails at once: asking again repeats it.
+    """
     destination.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + PATIENCE
+    pause = 1.0
     with urllib3.PoolManager(retries=RETRIES, timeout=TIMEOUT) as http:
-        try:
-            response = http.request("GET", url, preload_content=False)
-        except urllib3.exceptions.HTTPError as error:
-            raise FetchError(f"fetching {url}: {error}") from error
-        try:
-            if response.status != 200:
-                raise FetchError(f"fetching {url}: HTTP {response.status}")
-            with destination.open("wb") as stream:
-                shutil.copyfileobj(response, stream)
-        finally:
-            response.release_conn()
+        while True:
+            try:
+                _transfer(http, url, destination)
+                return
+            except urllib3.exceptions.HTTPError as error:
+                if time.monotonic() + pause > deadline:
+                    raise FetchError(
+                        f"fetching {url}: {error}, for {PATIENCE:.0f} s"
+                    ) from error
+                written = (
+                    destination.stat().st_size if destination.exists() else 0
+                )
+                print(
+                    f"fetching {url} broke ({error}); resuming at {written}"
+                    f" bytes in {pause:.0f} s",
+                    file=sys.stderr,
+                )
+                time.sleep(pause)
+                pause = min(pause * 2, PAUSE_MAX)
+
+
+def _transfer(http: urllib3.PoolManager, url: str, destination: Path) -> None:
+    """One request of ``url`` that continues ``destination`` from its length.
+
+    A file with bytes already written asks for the rest (``Range``): a partial
+    response (206) appends to them, a whole one (200, a server that serves no
+    range) writes the file again, and 416 (the range starts at the end) leaves
+    a complete file as it is; whatever the bytes, the caller verifies them
+    against the manifest's digest before the file is used.
+    """
+    written = destination.stat().st_size if destination.exists() else 0
+    headers = {"Range": f"bytes={written}-"} if written else {}
+    response = http.request("GET", url, headers=headers, preload_content=False)
+    try:
+        if written and response.status == 416:
+            return
+        if response.status == 206 and written:
+            mode = "ab"
+        elif response.status == 200:
+            mode = "wb"
+        else:
+            raise FetchError(f"fetching {url}: HTTP {response.status}")
+        with destination.open(mode) as stream:
+            shutil.copyfileobj(response, stream)
+    finally:
+        response.release_conn()
 
 
 def _verified(path: Path, digest: str, where: str) -> None:

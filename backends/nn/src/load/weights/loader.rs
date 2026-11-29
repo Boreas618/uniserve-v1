@@ -574,30 +574,9 @@ impl<'a> WeightLoader<'a> {
         spans_in(source, key, &|name| checkpoint.tensor(name))
     }
 
-    /// The payload bytes of `spans`, concatenated in order.
-    ///
-    /// Consecutive spans of one tensor are read in one [`Checkpoint::payload`] call, so a strided
-    /// shard of an adapter-fused tensor, one span a row, reads the adapter's factors once.
+    /// The payload bytes of `spans`, concatenated in order ([`Checkpoint::gather`]).
     pub(crate) fn gather(&self, spans: &[Span<'_>]) -> Result<Vec<u8>> {
-        let total = spans.iter().map(|(_, range)| range.len()).sum();
-        let mut gathered = Vec::with_capacity(total);
-        let mut at = 0;
-
-        while at < spans.len() {
-            let location = spans[at].0;
-            let run = spans[at..]
-                .iter()
-                .take_while(|(other, _)| std::ptr::eq(*other, location))
-                .count();
-            let ranges = spans[at..at + run]
-                .iter()
-                .map(|(_, range)| (range.start, range.end))
-                .collect::<Vec<_>>();
-
-            gathered.extend(self.checkpoint.payload(location, &ranges)?);
-            at += run;
-        }
-        Ok(gathered)
+        self.checkpoint.gather(spans)
     }
 }
 
@@ -773,28 +752,7 @@ fn spans_in<'l>(
             }
 
             let rows = numel(shape) / row.max(1);
-            let length = stored_bytes(location);
-            let mut spans = Vec::with_capacity(usize::try_from(rows).unwrap_or(0));
-            for index in 0..rows {
-                let begin = start + index * row_stride;
-                let from = usize::try_from(begin * element)
-                    .map_err(|_| Error::weight(tensor, "a gathered row starts past usize::MAX"))?;
-                let to = usize::try_from((begin + row) * element)
-                    .map_err(|_| Error::weight(tensor, "a gathered row ends past usize::MAX"))?;
-
-                if to as u64 > length {
-                    return Err(Error::weight(
-                        tensor,
-                        format!(
-                            "row {index} (elements {begin}..{}) reaches past the tensor's \
-                             {length} bytes",
-                            begin + row,
-                        ),
-                    ));
-                }
-                spans.push((location, from..to));
-            }
-            Ok(spans)
+            row_spans(tensor, location, element, (*start, rows, row, *row_stride))
         }
 
         WeightSource::Blocks { parts, .. } => {
@@ -891,27 +849,55 @@ fn block_spans<'a>(
         ));
     }
 
-    let length = stored_bytes(location);
-    let mut spans = Vec::with_capacity(usize::try_from(block.rows).unwrap_or(0));
-    for row in 0..block.rows {
-        let first = (block.start + row * block.row_stride) * element;
-        let last = first + block.columns * element;
-        let (Ok(from), Ok(to)) = (usize::try_from(first), usize::try_from(last)) else {
-            return Err(Error::weight(name, "a block row is past usize::MAX"));
-        };
+    row_spans(
+        name,
+        location,
+        element,
+        (block.start, block.rows, block.columns, block.row_stride),
+    )
+}
 
+/// The byte ranges of `rows` rows of `columns` elements of `location` (the tensor `name`, of
+/// `element`-byte elements), the first row at element `start` and each `row_stride` elements
+/// after the one before; checked against the tensor's length.
+///
+/// Rows that lie back to back (`row_stride == columns`) are one range. Every load computes its
+/// weights' spans, a meta load included, and a rank's profile run makes many meta loads at
+/// once: a stack of whole tensors (a table stored as hundreds of shards of millions of rows) is
+/// then a range a tensor, not 24 bytes of span a row. Rows apart from each other are a range
+/// a row, which the reads coalesce ([`crate::load::reads`]).
+fn row_spans<'a>(
+    name: &str,
+    location: &'a TensorLocation,
+    element: u64,
+    (start, rows, columns, row_stride): (u64, u64, u64, u64),
+) -> Result<Vec<Span<'a>>> {
+    let length = stored_bytes(location);
+    let range = |first_row: u64, last_row: u64| -> Result<Span<'a>> {
+        let first = (start + first_row * row_stride) * element;
+        let last = (start + last_row * row_stride + columns) * element;
+        let (Ok(from), Ok(to)) = (usize::try_from(first), usize::try_from(last)) else {
+            return Err(Error::weight(name, "a row is past usize::MAX"));
+        };
         if to as u64 > length {
             return Err(Error::weight(
                 name,
                 format!(
-                    "row {row} of the block (bytes {from}..{to}) reaches past the part's {length} \
-                     bytes"
+                    "rows {first_row}..={last_row} (bytes {from}..{to}) reach past the tensor's \
+                     {length} bytes"
                 ),
             ));
         }
-        spans.push((location, from..to));
+        Ok((location, from..to))
+    };
+
+    if rows == 0 {
+        return Ok(Vec::new());
     }
-    Ok(spans)
+    if row_stride == columns {
+        return Ok(vec![range(0, rows - 1)?]);
+    }
+    (0..rows).map(|row| range(row, row)).collect()
 }
 
 /// Validates that logical extents `shape` satisfy all divisibility and rank invariants required
@@ -934,18 +920,20 @@ pub fn check_arrange(tensor: &str, shape: &[usize], layout: Layout) -> Result<()
             format!("layout `{layout}` requires rows ({rows}) % 32 == 0"),
         ));
     }
-    if layout.tiles == Tiles::BlockMajorK && !cols.is_multiple_of(64) {
+    // The tiles arrange the padded matrix.
+    let (_, padded_cols) = layout.padding.whole((rows, cols));
+    if layout.tiles == Tiles::BlockMajorK && !padded_cols.is_multiple_of(64) {
         return Err(Error::weight(
             tensor,
-            format!("layout `{layout}` requires cols ({cols}) % 64 == 0"),
+            format!("layout `{layout}` requires cols ({padded_cols}) % 64 == 0"),
         ));
     }
     Ok(())
 }
 
 /// Arranges row-major tensor bytes of logical extents `shape` and element width `element` bytes
-/// into `layout` (`Rows` permutation followed by `Tiles` packing, parallelized across leading
-/// matrix stacks).
+/// into `layout` (`Rows` permutation, then `Padding` with zeros, then `Tiles` packing,
+/// parallelized across leading matrix stacks). The result holds [`Layout::extents`] of `shape`.
 pub fn arrange(bytes: &[u8], shape: &[usize], element: usize, layout: Layout) -> Result<Vec<u8>> {
     if element == 0 {
         return Err(Error::weight("", "arrange requires non-zero element width"));
@@ -1011,35 +999,39 @@ pub fn arrange(bytes: &[u8], shape: &[usize], element: usize, layout: Layout) ->
         }
     };
 
-    // Step 2: apply tile layout per matrix, parallelizing across leading matrix stacks.
+    // Step 2: apply tile layout per matrix, parallelizing across leading matrix stacks. The
+    // padding's rows and columns are the zeros `out` starts as: each source row lands in the
+    // first `cols` columns of its destination row, and no source row lands past `rows`, so
+    // the tiles below place only the matrix's own elements.
     let src_matrix_bytes = rows * cols * element;
     let dst_matrix_bytes = held_bytes / matrices;
+    let (padded_rows, padded_cols) = layout.padding.whole((rows, cols));
     let mut out = vec![0u8; held_bytes];
 
     let arrange_matrix = |src: &[u8], dst: &mut [u8]| match layout.tiles {
         Tiles::RowMajor => {
-            let row_bytes = cols * element;
+            let (src_row_bytes, dst_row_bytes) = (cols * element, padded_cols * element);
             for (src_r, &dst_r) in dest_rows.iter().enumerate() {
-                dst[dst_r * row_bytes..(dst_r + 1) * row_bytes]
-                    .copy_from_slice(&src[src_r * row_bytes..(src_r + 1) * row_bytes]);
+                dst[dst_r * dst_row_bytes..dst_r * dst_row_bytes + src_row_bytes]
+                    .copy_from_slice(&src[src_r * src_row_bytes..(src_r + 1) * src_row_bytes]);
             }
         }
         Tiles::BlockMajorK => {
+            // `[padded_rows, padded_cols]` held as `[padded_cols / 64, padded_rows, 64]`: a
+            // source row fills its blocks' leading columns, the padding's blocks stay zero.
             const BLOCK_K: usize = 64;
-            let k_blocks = cols / BLOCK_K;
-            let block_bytes = BLOCK_K * element;
             let row_bytes = cols * element;
+            let block_bytes = BLOCK_K * element;
             for (src_r, &dst_r) in dest_rows.iter().enumerate() {
                 let src_row = &src[src_r * row_bytes..(src_r + 1) * row_bytes];
-                for kb in 0..k_blocks {
-                    let dst_off = (kb * rows + dst_r) * block_bytes;
-                    dst[dst_off..dst_off + block_bytes]
-                        .copy_from_slice(&src_row[kb * block_bytes..(kb + 1) * block_bytes]);
+                for (kb, block) in src_row.chunks(block_bytes).enumerate() {
+                    let dst_off = (kb * padded_rows + dst_r) * block_bytes;
+                    dst[dst_off..dst_off + block.len()].copy_from_slice(block);
                 }
             }
         }
         Tiles::Swizzled => {
-            let padded_cols = cols.div_ceil(4) * 4;
+            let padded_cols = padded_cols.div_ceil(4) * 4;
             for (src_r, &dst_r) in dest_rows.iter().enumerate() {
                 let tile_row = (dst_r / 128) * (128 * padded_cols)
                     + (dst_r % 32) * 16

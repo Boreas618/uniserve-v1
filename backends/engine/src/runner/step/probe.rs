@@ -7,9 +7,10 @@
 //! runner's input block ([`StepRunner::probe_inputs`]) and computed by one eager forward that
 //! also projects the logits of every logits row ([`StepRunner::shadow_forward`]). A step commits
 //! as a served step does, so a decode continues from the slots' progress on the device the steps
-//! before it left. When the candidate chooses another token than the serving generation at a
-//! near tie, the sandbox writes the serving generation's token into the slot's next input
-//! ([`StepRunner::set_probe_future`]), so the following steps of both sides read the same tokens.
+//! before it left. When the candidate's next inputs of a slot differ from the serving
+//! generation's (another token chosen at a near tie, or other drafts proposed), the sandbox
+//! writes the serving generation's next inputs into the slot ([`StepRunner::set_probe_futures`]),
+//! so the following steps of both sides read the same tokens.
 //!
 //! A generation of another model is profiled and opened over the same slot state, cache and
 //! communicators ([`StepRunner::profile_shadow_model`], [`StepRunner::remodel_shadow`]).
@@ -65,39 +66,65 @@ impl StepRunner {
         self.slots.start(columns, &new, false)
     }
 
-    /// Writes `token` as the next input of request slot `slot` (the slot's first future token,
-    /// `Slots::future`), on the runner's stream, and waits for the write: the token a decode of
-    /// the slot reads next.
+    /// Writes `futures` as the first next inputs of request slot `slot` (the head of the slot's
+    /// row of the future table, `Slots::future`: the token a decode of the slot reads next, then
+    /// the drafts a verification of it reads after that token), on the runner's stream, and
+    /// waits for the write. The columns past `futures` keep what they hold.
     ///
     /// # Errors
     ///
-    /// A slot the runner holds no state for, or the driver's refusal of the copy.
-    pub(crate) fn set_probe_future(&self, slot: u32, token: u32) -> Result<()> {
+    /// A slot the runner holds no state for, more tokens than the row holds, or the driver's
+    /// refusal of the copy.
+    pub(crate) fn set_probe_futures(&self, slot: u32, futures: &[u32]) -> Result<()> {
         let row = columns::slot_row(slot, self.config.slots)?;
         let Some(stream) = self.stream.as_ref() else {
             return Ok(());
         };
         let future = self.slots.future();
-        let operand = ops::operand(future)?;
-        let stride = future.stride().first().copied().unwrap_or(1) as u64;
-        let address = operand.ptr.address() + u64::from(row) * stride * 4;
-        let bytes = token.to_ne_bytes();
-
-        // SAFETY: `bytes` outlives the stream's synchronization below, and `address` is the first
-        // element of the slot's row of the future table, `[slots + 1, width]` U32 on the stream's
-        // device.
-        unsafe { platform::memcpy_async(address, bytes.as_ptr() as u64, 4, stream)? };
-        stream.synchronize()?;
+        let width = future.dims().get(1).copied().unwrap_or(1);
+        if futures.len() > width {
+            return Err(Error::Invalid(format!(
+                "{} next inputs for a slot whose future row holds {width}",
+                futures.len()
+            )));
+        }
+        // The copy writes the first `futures.len() <= width` elements of the slot's row of the
+        // future table, `[slots + 1, width]` U32.
+        let to = future_row(future, row, width)?.slice(0, std::mem::size_of_val(futures) as u64)?;
+        let bytes: &[u8] = bytemuck::cast_slice(futures);
+        platform::copy_from_host(&to, bytes, stream)?.wait()?;
         Ok(())
     }
 
-    /// Lays out the probe step `columns` of `bucket` in `block`, the runner's input block, over
-    /// `tables`, the sandbox's block tables: each token's cache slot through its row's pages, the
-    /// padded columns, and for a model that keeps a recurrent state each row's state blocks.
+    /// The next inputs of request slot `slot` as the device holds them, after the steps the
+    /// runner's stream ran: the slot's row of the future table, the token a decode reads next
+    /// and the drafts a proposer wrote after it. Empty for a runner of no device stream.
     ///
     /// # Errors
     ///
-    /// A token whose page the tables do not hold, or what the columns' layout refuses.
+    /// A slot the runner holds no state for, or the driver's refusal of the copy.
+    pub(crate) fn probe_futures(&self, slot: u32) -> Result<Vec<u32>> {
+        let row = columns::slot_row(slot, self.config.slots)?;
+        let Some(stream) = self.stream.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let future = self.slots.future();
+        let width = future.dims().get(1).copied().unwrap_or(1);
+        let mut words = vec![0_u32; width];
+        let from = future_row(future, row, width)?;
+        platform::copy_to_host(bytemuck::cast_slice_mut(&mut words), &from, stream)?;
+        Ok(words)
+    }
+
+    /// Lays out the probe step `columns` of `bucket` in `block`, the runner's input block, after
+    /// checking every token against `tables`, the sandbox's block tables: a step's token whose
+    /// block the slot does not hold writable is refused, as a served batch's is. The cache slot of
+    /// every token and each row's state pages are stated on the device from the device tables
+    /// the sandbox wrote (`StepRunner::prepare`), as for a served step.
+    ///
+    /// # Errors
+    ///
+    /// A token the tables refuse, or what the columns' layout refuses.
     pub(crate) fn probe_inputs(
         &self,
         bucket: &Bucket,
@@ -105,7 +132,7 @@ impl StepRunner {
         tables: &BlockTables,
         block: &mut [u8],
     ) -> Result<()> {
-        let (mapping, refused) = columns::slot_mapping(
+        let refused = columns::refusals(
             &columns.rows,
             tables,
             self.config.page_size,
@@ -113,21 +140,20 @@ impl StepRunner {
         )?;
         if let Some(first) = refused.first() {
             return Err(Error::Invariant(format!(
-                "a probe step's token was refused its cache slot: {first:?}"
+                "a probe step's token was refused its block: {first:?}"
             )));
         }
         columns::fill(
-            &self.layout,
-            self.config.slots,
-            self.model.vocabulary(),
+            (
+                &self.layout,
+                self.config.slots,
+                self.model.vocabulary(),
+                self.bounds(),
+            ),
             columns,
             bucket,
-            &mapping,
             block,
         )?;
-        if let Some(class) = self.config.state_class {
-            columns::fill_state(&self.layout, tables, class, columns, bucket, block)?;
-        }
         Ok(())
     }
 
@@ -196,7 +222,7 @@ impl StepRunner {
         &self,
         model: &Arc<crate::package::PackageModel>,
         kernels: Arc<ops::Generation>,
-        (region, values): (Option<platform::DeviceRange>, u64),
+        (region, values): (Option<platform::Lease>, u64),
         profiles: &Profiles,
     ) -> Result<Box<Self>> {
         let graphs = self
@@ -210,4 +236,17 @@ impl StepRunner {
         runner.stream = self.stream.clone();
         Ok(runner)
     }
+}
+
+/// The lease of row `row` of `future`, the future table `[slots + 1, width]` U32: its `width`
+/// elements.
+///
+/// # Errors
+///
+/// A table over memory no owner lent, or a row past it.
+fn future_row(future: &Tensor, row: u32, width: usize) -> Result<platform::Lease> {
+    let stride = future.stride().first().copied().unwrap_or(width) as u64;
+    let start = u64::from(row) * stride * 4;
+    let table = crate::runner::span(future, start + width as u64 * 4)?;
+    Ok(table.slice(start, width as u64 * 4)?)
 }

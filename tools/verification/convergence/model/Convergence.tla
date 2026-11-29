@@ -67,7 +67,6 @@ CONSTANTS
     Leases,         \* the stops whose node the leader may lose under a lease: [k |-> "stop", launch]
     Undeliverable,  \* the launches a command may not reach, each such loss a fault
     Restarts,       \* each replica a recovery may start again: the launch its engine starts at
-    StopEngines,    \* the launches the leader may stop as serving its replica no more
     Retention,      \* the retention of closed epochs' weights the leader may ask for
     Steers,         \* the step options the operator or a controller may set during an update
     MaxReplies,     \* the most ends of effects queued to the daemon at once
@@ -290,19 +289,12 @@ TakeEnd ==
     /\ replies' = Tail(replies)
     /\ UNCHANGED <<next, hellos, reports, issued>> /\ OutsideDaemon
 
-\* The leader stops an engine that serves its replica no more (`Input::StopEngine`).
-StopEngine(l) ==
-    /\ l \in StopEngines /\ [k |-> "stop_engine", launch |-> l] \notin issued
-    /\ DaemonActs([k |-> "stop_engine", launch |-> l], exits)
-    /\ issued' = issued \cup {[k |-> "stop_engine", launch |-> l]}
-    /\ UNCHANGED <<next, hellos, reports, replies>> /\ OutsideDaemon
-
 \* The leader retains the weights of the epochs no replica serves before it recovers closed
 \* replicas (`Input::Retain`): the engines its process table states stopped or failed are
 \* reaped already, which may be fewer than have ended.
 RetainWeights ==
     /\ Retention.engines # << >> /\ [k |-> "retain", launch |-> 0] \notin issued /\ ~d.active
-    /\ \E reaped \in SUBSET {l \in Range(Retention.engines) : eng[l].life \in {"stopped", "exited"}} :
+    /\ \E reaped \in SUBSET {l \in ToSet(Retention.engines) : eng[l].life \in {"stopped", "exited"}} :
           DaemonActs([k |-> "retain", engines |-> Retention.engines, reaped |-> reaped,
                       epochs |-> Retention.epochs, hosts |-> Retention.hosts], exits)
     /\ issued' = issued \cup {[k |-> "retain", launch |-> 0]}
@@ -849,7 +841,6 @@ Next ==
     \/ Wake
     \/ TakeEnd
     \/ RetainWeights
-    \/ \E l \in StopEngines : StopEngine(l)
     \/ \E x \in Executors : Perform(x)
     \/ \E l \in Launches :
           Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l) \/ Undeliver(l)

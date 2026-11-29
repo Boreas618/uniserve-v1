@@ -1,12 +1,12 @@
 //! Compact 16-plane KV context descriptors (`SourceRows`, `Place`), key commit, and compression.
 
-use evoserve::compute::{Arg, Constant, Value};
+use evoserve::compute::{self, Arg, Constant, Grid, Value};
 use evoserve::kernel::{Kernel, Op, listed};
-use evoserve::tensor::Tensor;
+use evoserve::tensor::{DType, Tensor};
 use evoserve::{Result, register};
 
 use super::rope::Rotation;
-use super::{Param, launch, request_lanes, warps};
+use super::{HC_ROPE_QUANT_SM100, Param, is_sm100, launch, request_lanes, warps};
 
 /// Where a compressing source's values lie across the 16-plane compact context layout.
 #[derive(Clone, Copy, Debug)]
@@ -63,6 +63,44 @@ impl SourceRows {
     }
 }
 
+/// The elements between two pages of `plane`, a `[pages, page, width]` field of the context's
+/// pages in the device arena: each page's rows are contiguous, and the pages lie at the stride of
+/// their alignment, a page holding every plane of its block, so the stride is no product of the
+/// plane's extents. A program finds row `index · page + position` of a plane at
+/// `index · page_stride + position · width`.
+///
+/// # Errors
+///
+/// A plane whose rows of a page are not contiguous.
+pub(super) fn page_stride(plane: &Tensor) -> Result<usize> {
+    let (shape, strides) = (plane.shape(), plane.strides());
+    match (&shape[..], &strides[..]) {
+        ([_, _, width], [stride, row, 1]) if row == width => Ok(*stride),
+        _ => Err(evoserve::Error::new(format!(
+            "a plane is [pages, page, width] with each page's rows contiguous, not {shape:?} at \
+             strides {strides:?}"
+        ))),
+    }
+}
+
+/// The one page stride of `planes`, planes of the same pages ([`page_stride`]).
+///
+/// # Errors
+///
+/// A plane whose rows of a page are not contiguous, or planes of different page strides.
+pub(super) fn shared_stride(planes: &[&Tensor]) -> Result<usize> {
+    let mut strides = planes.iter().map(|plane| page_stride(plane));
+    let first = strides.next().transpose()?.unwrap_or(0);
+    for stride in strides {
+        if stride? != first {
+            return Err(evoserve::Error::new(
+                "a launch's planes lie in the same pages, at one page stride",
+            ));
+        }
+    }
+    Ok(first)
+}
+
 /// What a layer's programs read of the step's place in the context.
 #[derive(Clone, Copy)]
 pub struct Place<'a> {
@@ -82,13 +120,14 @@ impl<'a> Place<'a> {
         ]
     }
 
-    pub(super) fn sizes(&self, plane: &Tensor) -> [Param<'a>; 4] {
-        [
+    pub(super) fn sizes(&self, plane: &Tensor) -> Result<[Param<'a>; 5]> {
+        Ok([
             Param::Int("requests", self.offsets.len() - 1),
             Param::Int("tokens", self.positions.len()),
             Param::Int("width", plane.width()),
             Param::Int("pitch", self.tables.width()),
-        ]
+            Param::Int("page_stride", page_stride(plane)?),
+        ])
     }
 
     pub(super) fn constants(&self, plane: &Tensor) -> [Constant; 2] {
@@ -107,7 +146,9 @@ impl<'a> Place<'a> {
         ]
     }
 
-    pub(super) fn from_arguments([tables, slots, positions, offsets]: [Arg<'a>; 4]) -> Result<Self> {
+    pub(super) fn from_arguments(
+        [tables, slots, positions, offsets]: [Arg<'a>; 4],
+    ) -> Result<Self> {
         Ok(Self {
             tables: tables.read()?,
             slots: slots.read()?,
@@ -134,7 +175,8 @@ pub struct CommitArgs<'a> {
 pub struct Commit;
 
 impl Op for Commit {
-    const NAME: &'static str = "commit";
+    // Not `commit`, the base's operator of a step's commit, whose path is reserved.
+    const NAME: &'static str = "window_commit";
     type Args<'a> = CommitArgs<'a>;
 
     fn arguments<'a>(a: &'a mut CommitArgs<'_>) -> Vec<Arg<'a>> {
@@ -192,7 +234,7 @@ impl Kernel<Commit> for CommitKernel {
             return Ok(());
         }
         let [page, lanes] = a.place.constants(a.win_plane);
-        let sizes = a.place.sizes(a.win_plane);
+        let sizes = a.place.sizes(a.win_plane)?;
 
         let mut params = vec![
             Param::Read("key_codes_ptr", a.key_codes),
@@ -318,9 +360,67 @@ impl Kernel<Compress> for CompressKernel {
         if tokens == 0 {
             return Ok(());
         }
-        let [page, lanes] = a.place.constants(a.src_plane);
-        let sizes = a.place.sizes(a.src_plane);
         let source = a.source;
+        if is_sm100()?
+            && matches!(source.ratio, 1 | 2)
+            && dim == 512
+            && a.wk.len() == 128
+            && a.rotation.freq.len() == 32
+            && a.projections.dtype() == DType::F32
+            && a.norm.dtype() == DType::Bf16
+            && a.wk.dtype() == DType::Bf16
+            && a.k_norm.dtype() == DType::Bf16
+            && a.rotation.freq.dtype() == DType::F32
+            && a.src_plane.dtype() == DType::Bf16
+            && a.pool_kv_plane.dtype() == DType::Bf16
+            && a.pool_sc_plane.dtype() == DType::Bf16
+        {
+            let requests = a.place.offsets.len() - 1;
+            let width = a.src_plane.width();
+            let pitch = a.place.tables.width();
+            let page_size = a.src_plane.shape()[1];
+            let page_stride = page_stride(a.src_plane)?;
+            let (factor, low, high) = a.rotation.yarn.unwrap_or((1.0, 0.0, 1.0));
+            let module = compute::module(
+                HC_ROPE_QUANT_SM100,
+                &[
+                    ("kernel", Value::Text("compress_sm100")),
+                    ("ratio", Value::from(source.ratio)),
+                    ("proj", Value::from(a.projections.width())),
+                    ("yarn", Value::Bool(a.rotation.yarn.is_some())),
+                ],
+            )?;
+            let mut args = vec![
+                Arg::Read(a.projections),
+                Arg::Read(a.norm),
+                Arg::Read(a.wk),
+                Arg::Read(a.k_norm),
+                Arg::Read(a.rotation.freq),
+                Arg::Write(a.src_plane),
+                Arg::Read(a.pool_kv_plane),
+                Arg::Read(a.pool_sc_plane),
+                Arg::Read(a.place.tables),
+                Arg::Read(a.place.slots),
+                Arg::Read(a.place.positions),
+                Arg::Read(a.place.offsets),
+                Arg::from(requests),
+                Arg::from(tokens),
+                Arg::from(width),
+                Arg::from(pitch),
+                Arg::from(page_size),
+                Arg::from(page_stride),
+                Arg::from(source.entry_off),
+                Arg::from(source.key_off),
+                Arg::from(a.eps),
+                Arg::from(factor),
+                Arg::from(low),
+                Arg::from(high),
+            ];
+            return compute::launch(&module, Grid::linear(tokens), &mut args);
+        }
+
+        let [page, lanes] = a.place.constants(a.src_plane);
+        let sizes = a.place.sizes(a.src_plane)?;
 
         let mut params = vec![
             Param::Read("proj_ptr", a.projections),
@@ -362,7 +462,9 @@ impl Kernel<Compress> for CompressKernel {
     }
 }
 
+/// Registers the compression kernel. [`CommitKernel`] is launched directly by the fused commit's
+/// fallback (`SplitQKvNormCommit`) and registered at no path: `commit` is the base's own
+/// operator ([`evoserve::kernel::RESERVED`]), whose path no package registers at.
 pub(super) fn register() {
-    register::kernel::<Commit>("", CommitKernel);
     register::kernel::<Compress>("", CompressKernel);
 }

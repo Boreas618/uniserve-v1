@@ -12,6 +12,7 @@ use super::shards::Shards;
 pub use super::shards::{
     CheckpointFile, FileIdentity, Library, Snapshot, Source, Sources, TensorLocation,
 };
+use super::weights::Span;
 use crate::error::{Error, Result};
 
 /// A pipeline's index, as diffusers writes it: the pipeline's class and each component's
@@ -25,7 +26,7 @@ use crate::error::{Error, Result};
 /// The index states each component's layout, not which directory holds it: a modular index's
 /// `pretrained_model_name_or_path` is its exporter's free text, and the released exports name the
 /// base release there for components they hold themselves. Which source holds each component is
-/// the model family's statement, read from the pipeline's manifests ([`Checkpoint::compose`]).
+/// decided by what each source holds ([`PipelineIndex::open`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PipelineIndex {
     /// The file the index was read from, which refusals name.
@@ -129,29 +130,48 @@ impl PipelineIndex {
         self.components.contains_key(name)
     }
 
-    /// The pipeline at `source` composed of every component the index declares that `source`
-    /// holds, each from `source` itself: a stage when its directory holds a shard set of its
-    /// library ([`PipelineIndex::stage`]), a directory of configuration otherwise
-    /// ([`PipelineIndex::directory`]). A declared component `source` does not hold (an export's
-    /// index declares every component of its pipeline class, such as a network it was not
-    /// distilled from) is not part of the pipeline, and a read of it is refused by its name.
+    /// The pipeline at `source`, and of the base release `base` it continues when it is an
+    /// export that omits some of its components, composed of every component the index declares
+    /// that either holds ([`Checkpoint::compose`]), its statements read from `source`'s root:
+    ///
+    /// - a stage from the first of `source` and `base` whose directory of the component holds a
+    ///   shard set of its library ([`PipelineIndex::stage`]): an export's own network, and the
+    ///   base's encoders and decoders, whatever stray configuration the export keeps of them;
+    /// - otherwise a directory of configuration from the first of them that holds the directory
+    ///   ([`PipelineIndex::directory`]): an export's own schedulers, and the base's tokenizer and
+    ///   processor.
+    ///
+    /// A declared component neither holds (an export's index declares every component of its
+    /// pipeline class, such as a network it was not distilled from) is not part of the
+    /// pipeline, and a read of it is refused by its name.
     ///
     /// # Errors
     ///
     /// A stage whose shards do not parse, or a pipeline of no stage.
-    pub fn open(&self, source: &Source) -> Result<Checkpoint> {
+    pub fn open(&self, source: &Source, base: Option<&Source>) -> Result<Checkpoint> {
+        let sources: Vec<&Source> = std::iter::once(source).chain(base).collect();
         let mut stages = BTreeMap::new();
         let mut directories = BTreeMap::new();
         for (name, component) in &self.components {
-            let Ok(directory) = self.directory(name, source) else {
-                continue;
-            };
-            let stored = Library::named(&component.library)
-                .is_some_and(|library| library.declares_shards(directory.directory()));
-            if stored {
-                stages.insert(name.clone(), self.stage(name, source)?);
-            } else {
-                directories.insert(name.clone(), directory);
+            let held: Vec<(&Source, Source)> = sources
+                .iter()
+                .filter_map(|from| Some((*from, self.directory(name, from).ok()?)))
+                .collect();
+            let library = Library::named(&component.library);
+            let stored = held
+                .iter()
+                .find(|(_, directory)| {
+                    library.is_some_and(|library| library.declares_shards(directory.directory()))
+                })
+                .map(|(from, _)| *from);
+            match (stored, held.into_iter().next()) {
+                (Some(from), _) => {
+                    stages.insert(name.clone(), self.stage(name, from)?);
+                }
+                (None, Some((_, directory))) => {
+                    directories.insert(name.clone(), directory);
+                }
+                (None, None) => {}
             }
         }
         Checkpoint::compose(source.clone(), stages, directories)
@@ -213,7 +233,7 @@ impl PipelineIndex {
     }
 }
 
-/// A checkpoint: its mapped shards and the tensors they hold, or a pipeline of components.
+/// A checkpoint: its open shards and the tensors they hold, or a pipeline of components.
 ///
 /// A flat checkpoint is one shard set ([`Checkpoint::open`], [`Checkpoint::shards`]). A
 /// *pipeline* is composed of components ([`Checkpoint::compose`]): the stages that hold weights,
@@ -476,7 +496,7 @@ impl Checkpoint {
     ///
     /// # Errors
     ///
-    /// When the checkpoint holds no tensor of the name.
+    /// When the checkpoint holds no tensor of the name, or its bytes cannot be read.
     pub fn read(&self, name: &str) -> Result<Vec<u8>> {
         let location = self.locate(name)?;
         if let Ok(mut read) = self.read.lock() {
@@ -485,46 +505,63 @@ impl Checkpoint {
 
         let length = usize::try_from(location.bytes.1 - location.bytes.0)
             .map_err(|_| Error::weight(name, "the tensor's bytes are past usize::MAX"))?;
-        self.payload(location, &[(0, length)])
+        self.gather(&[(location, 0..length)])
     }
 
-    /// The bytes `ranges` name of the tensor at `location`, concatenated in order: the shard's own
-    /// bytes, or the fused value of a tensor an attached adapter edits.
+    /// The bytes `spans` name, concatenated in order: each span a byte range within its tensor's
+    /// own bytes, read from its shard, or the fused value of a tensor an attached adapter edits.
     ///
-    /// Each range is a half-open byte range within the tensor's own bytes. Every weight a load
-    /// publishes and every tensor [`Checkpoint::read`] returns is taken through here, so an
-    /// adapter's edit reaches every reader of the tensor, and a tensor no adapter edits is copied
-    /// from its mapping unchanged.
-    pub(crate) fn payload(
-        &self,
-        location: &TensorLocation,
-        ranges: &[(usize, usize)],
-    ) -> Result<Vec<u8>> {
-        if let Some(delta) = self
-            .adapter
-            .as_ref()
-            .and_then(|fusion| fusion.delta(&location.tensor))
-        {
-            return super::adapter::fused(&self.shards, location, delta, ranges);
+    /// Every weight a load publishes and every tensor [`Checkpoint::read`] returns is taken
+    /// through here, so an adapter's edit reaches every reader of the tensor, and a tensor no
+    /// adapter edits is read from its shard unchanged. The spans' reads are issued together, so
+    /// a weight gathered from many tensors (a slice of each of a layer's experts) is read with
+    /// several reads in flight ([`super::reads`]).
+    ///
+    /// # Errors
+    ///
+    /// When a span reaches past its tensor, a read fails, or an adapter's fusion does.
+    pub(crate) fn gather(&self, spans: &[Span<'_>]) -> Result<Vec<u8>> {
+        let total = spans.iter().map(|(_, range)| range.len()).sum();
+        let mut gathered = vec![0_u8; total];
+        let mut pieces = Vec::with_capacity(spans.len());
+        let mut into = 0;
+
+        let mut at = 0;
+        while at < spans.len() {
+            let location = spans[at].0;
+            let run = spans[at..]
+                .iter()
+                .take_while(|(other, _)| std::ptr::eq(*other, location))
+                .count();
+            let run_spans = &spans[at..at + run];
+
+            match self
+                .adapter
+                .as_ref()
+                .and_then(|fusion| fusion.delta(&location.tensor))
+            {
+                // A run of a tensor the adapter edits is fused in one call, which reads the
+                // adapter's factors once for the run.
+                Some(delta) => {
+                    let ranges = run_spans
+                        .iter()
+                        .map(|(_, range)| (range.start, range.end))
+                        .collect::<Vec<_>>();
+                    let fused = super::adapter::fused(&self.shards, location, delta, &ranges)?;
+                    gathered[into..into + fused.len()].copy_from_slice(&fused);
+                    into += fused.len();
+                }
+                None => {
+                    for (_, range) in run_spans {
+                        pieces.push(self.shards.piece(location, range.clone(), into)?);
+                        into += range.len();
+                    }
+                }
+            }
+            at += run;
         }
-        let bytes = self.bytes(location)?;
-        let total = ranges
-            .iter()
-            .map(|(from, to)| to.saturating_sub(*from))
-            .sum();
-        let mut gathered = Vec::with_capacity(total);
-        for &(from, to) in ranges {
-            let range = bytes.get(from..to).ok_or_else(|| {
-                Error::weight(
-                    &location.tensor,
-                    format!(
-                        "bytes {from}..{to} reach past the tensor's {} bytes",
-                        bytes.len()
-                    ),
-                )
-            })?;
-            gathered.extend_from_slice(range);
-        }
+
+        self.shards.read(&pieces, &mut gathered)?;
         Ok(gathered)
     }
 
@@ -595,11 +632,6 @@ impl Checkpoint {
             }
         }
         (read, unread)
-    }
-
-    /// Borrow the bytes of `location` inside its mapped shard.
-    pub fn bytes(&self, location: &TensorLocation) -> Result<&[u8]> {
-        self.shards.bytes(location)
     }
 }
 

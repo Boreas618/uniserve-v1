@@ -27,6 +27,32 @@ pub fn quantize(x: &Tensor) -> Result<(Tensor, Tensor)> {
     Ok((codes, scales))
 }
 
+/// Quantizes `x` `[rows, width]` BF16 directly into 1D `128×4` pre-swizzled `VEC32_UE8M0` scales
+/// when `rows > 16` on `sm_100+` (`Mxfp8Gemm` path, skipping `swizzle_a_scale`), or 2D row-major
+/// scales for `rows <= 16` (`BlockLinear` path).
+pub fn quantize_swizzled(x: &Tensor) -> Result<(Tensor, Tensor)> {
+    let (rows, width) = (x.len(), x.width());
+    let mut codes = Tensor::temporary(&[rows, width], DType::Fp8);
+    let use_swz = rows > 16
+        && width.is_multiple_of(32)
+        && x.dtype() == DType::Bf16
+        && evoserve::compute::properties().is_ok_and(|p| p.capability >= (10, 0));
+    let mut scales = if use_swz {
+        Tensor::temporary(
+            &[rows.next_multiple_of(128) * (width / 32).next_multiple_of(4)],
+            DType::U8,
+        )
+    } else {
+        Tensor::temporary(&[rows, width / 32], DType::U8)
+    };
+    call::<Quantize>(QuantizeArgs {
+        x,
+        codes: &mut codes,
+        scales: &mut scales,
+    })?;
+    Ok((codes, scales))
+}
+
 /// A linear map on one rank.
 pub struct BlockScaled {
     /// `[out_features, in_features]` E4M3 or BF16, as this rank holds it.
@@ -111,15 +137,26 @@ impl BlockScaled {
         let columns = self.features() / groups.max(1);
         if !self.reduces
             && rows > 0
-            && rows <= 128
             && groups > 1
             && columns.is_multiple_of(128)
             && depth.is_multiple_of(128)
-            && depth >= 1024
             && scale.len() == groups * (columns / 32)
         {
             let mut out_codes = Tensor::temporary(&[rows, self.features()], DType::Fp8);
-            let mut out_scales = Tensor::temporary(&[rows, self.features() / 32], DType::U8);
+            // When `rows > 16`, downstream `wo_b` dispatches to cuBLASLt `Mxfp8Gemm`; emit 1D
+            // 128x4 pre-swizzled `VEC32_UE8M0` scales directly on sm_100+ to eliminate 43
+            // `swizzle_a_scale` launches per step while preserving 2D scales for `rows <= 16`.
+            let swizzle_scales = rows > 16
+                && self.features().is_multiple_of(32)
+                && evoserve::compute::properties().is_ok_and(|p| p.capability >= (10, 0));
+            let mut out_scales = if swizzle_scales {
+                Tensor::temporary(
+                    &[rows.next_multiple_of(128) * (self.features() / 32).next_multiple_of(4)],
+                    DType::U8,
+                )
+            } else {
+                Tensor::temporary(&[rows, self.features() / 32], DType::U8)
+            };
             call::<BlockLinearQuant>(BlockLinearQuantArgs {
                 codes,
                 a_scale,
@@ -132,13 +169,17 @@ impl BlockScaled {
             return Ok((out_codes, out_scales));
         }
         let out = self.forward_quantized(codes, a_scale, groups, DType::Bf16)?;
-        quantize(&out)
+        quantize_swizzled(&out)
     }
 
     /// Local `x · weightᵀ` over `groups` groups without tensor-parallel reduction.
     pub fn local(&self, x: &Tensor, groups: usize, dtype: DType) -> Result<Tensor> {
         if let Some(scale) = &self.scale {
-            let (codes, a_scale) = quantize(x)?;
+            let (codes, a_scale) = if groups == 1 && matches!(dtype, DType::Bf16 | DType::F32) {
+                quantize_swizzled(x)?
+            } else {
+                quantize(x)?
+            };
             return self.local_quantized(&codes, &a_scale, scale, groups, dtype);
         }
 
@@ -203,11 +244,22 @@ impl BlockScaled {
         let rows = codes.len();
         let mut out = Tensor::temporary(&[rows, self.features()], dtype);
         let depth = codes.width() / groups.max(1);
+        // On Blackwell sm_100+, route dense 128-aligned BF16 MXFP8 projections up to `rows <= 64`
+        // (BS=1..16 target/DSpark plus TP4-sharded BS=32/64 `indexer.wq_b`) through native
+        // full-PDL `BlockLinear` (consuming 1D 128x4 pre-swizzled `a_scale` natively with zero
+        // transpose), reserving 2SM cuBLASLt `Mxfp8Gemm` for `rows > 64` (BS=32/64/prefill),
+        // non-128-aligned shapes (e.g. `shared_down` K=576), and F32.
+        let max_block_linear_rows =
+            if evoserve::compute::properties().is_ok_and(|p| p.capability >= (10, 0)) {
+                64usize
+            } else {
+                16usize
+            };
         if !codes.is_empty()
             && groups == 1
             && depth.is_multiple_of(32)
             && matches!(dtype, DType::Bf16 | DType::F32)
-            && !(rows <= 16
+            && !(rows <= max_block_linear_rows
                 && self.features().is_multiple_of(128)
                 && depth.is_multiple_of(128)
                 && dtype == DType::Bf16

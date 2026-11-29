@@ -85,8 +85,8 @@ LEMMA LifeKept ==
     BY <1>1, <1>0 DEF vars, engineVars
   <1>2. CASE Apply \/ (\E kind \in {"commit", "rollback", "threshold", "begin_trial"} : Decide(kind))
              \/ (\E s \in Steers : Steer(s))
-             \/ Wake \/ TakeEnd \/ RetainWeights \/ (\E l \in StopEngines : StopEngine(l))
-    BY <1>2, <1>0 DEF Apply, Decide, Steer, Wake, TakeEnd, RetainWeights, StopEngine, OutsideDaemon
+             \/ Wake \/ TakeEnd \/ RetainWeights
+    BY <1>2, <1>0 DEF Apply, Decide, Steer, Wake, TakeEnd, RetainWeights, OutsideDaemon
   <1>3. CASE \E x \in Executors : Perform(x)
     <2> SUFFICES ASSUME NEW x \in Executors, Perform(x) PROVE LiveKept
       BY <1>3
@@ -396,17 +396,17 @@ LEMMA DeliverOneRouted ==
 LEMMA DeliverRouted ==
   ASSUME NEW env, NEW s0, RoutedEnv(env, s0), NEW out, IsSeq(out), \A i \in 1..Len(out) : OutOK(out[i])
   PROVE  RoutedEnv(Deliver(env, out), s0)
-  <1> DEFINE P(x) == RoutedEnv(x, s0)
-  <1>1. \A acc : \A i \in 1..Len(out) : P(acc) => P(DeliverOne(acc, out[i]))
-    BY DeliverOneRouted DEF P
-  <1>2. P(Fold(out, env, DeliverOne))
-    <2>1. P(env)
-      BY DEF P
-    <2> HIDE DEF P
+  <1> DEFINE EnvRouted(x) == RoutedEnv(x, s0)
+  <1>1. \A acc : \A i \in 1..Len(out) : EnvRouted(acc) => EnvRouted(DeliverOne(acc, out[i]))
+    BY DeliverOneRouted DEF EnvRouted
+  <1>2. EnvRouted(Fold(out, env, DeliverOne))
+    <2>1. EnvRouted(env)
+      BY DEF EnvRouted
+    <2> HIDE DEF EnvRouted
     <2> QED
       BY ONLY <1>1, <2>1, IsSeq(out), FoldInv, IsaM("blast")
   <1> QED
-    BY <1>2 DEF Deliver, P
+    BY <1>2 DEF Deliver, EnvRouted
 
 (* A step of the daemon on an input its state and queues make true.        *)
 LEMMA DaemonStep ==
@@ -670,13 +670,6 @@ LEMMA RouteNext ==
       BY Assumptions DEF ConstantsOK, InputS, InputOK, InputKinds
     <2> QED
       BY <2>1, <2>2, <1>2 DEF DaemonActs
-  <1>8. CASE \E l \in StopEngines : StopEngine(l)
-    <2>1. PICK l \in StopEngines : StopEngine(l)
-      BY <1>8
-    <2>2. InputS([k |-> "stop_engine", launch |-> l])
-      BY DEF InputS, InputOK, InputKinds
-    <2> QED
-      BY <2>1, <2>2, <1>2 DEF StopEngine, DaemonActs
   <1>9. CASE \E x \in Executors : Perform(x)
     <2> SUFFICES ASSUME NEW x \in Executors, Perform(x) PROVE RouteEnvInv'
       BY <1>9
@@ -917,7 +910,7 @@ LEMMA RouteNext ==
     <2> QED
       BY <2>1, <1>0, <1>a, <1>b, <1>c DEF RouteEnvInv
   <1> QED
-    BY <1>1, <1>3, <1>4, <1>4a, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
+    BY <1>1, <1>3, <1>4, <1>4a, <1>5, <1>6, <1>7, <1>9, <1>10, <1>11, <1>12 DEF Next
 
 -----------------------------------------------------------------------------
 (* C4.                                                                      *)
@@ -993,13 +986,6 @@ LEMMA RoutedStep ==
       BY Assumptions DEF ConstantsOK, InputS, InputOK, InputKinds
     <2> QED
       BY <2>1, <2>2, <1>a DEF DaemonActs
-  <1>7. CASE \E l \in StopEngines : StopEngine(l)
-    <2>1. PICK l \in StopEngines : StopEngine(l)
-      BY <1>7
-    <2>2. InputS([k |-> "stop_engine", launch |-> l])
-      BY DEF InputS, InputOK, InputKinds
-    <2> QED
-      BY <2>1, <2>2, <1>a DEF StopEngine, DaemonActs
   <1>8. CASE \E x \in Executors : Perform(x)
     BY <1>8 DEF Perform
   <1>9. CASE \E l \in Launches :
@@ -1014,7 +1000,7 @@ LEMMA RoutedStep ==
               \/ \E r \in Replicas : Follow(r) \/ \E x \in Roles : RoleSwitch(r, x)
     BY <1>11 DEF Decode, Finish, Migrate, Arrive, ArriveAt, Follow, RoleSwitch
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>3a, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11 DEF Next
+    BY <1>1, <1>2, <1>3, <1>3a, <1>4, <1>5, <1>6, <1>8, <1>9, <1>10, <1>11 DEF Next
 
 THEOREM RoutedStartedHolds == Spec => RoutedStarted
   <1>1. Inv /\ [Next]_vars

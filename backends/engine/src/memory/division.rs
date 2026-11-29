@@ -169,6 +169,32 @@ pub(crate) fn room_needed(
     for_quota.max(for_free)
 }
 
+/// The bytes a starting rank's weight load may add on its GPU before the rank reserves anything
+/// of its own (step 10 of the start): what the deployment's quota leaves beside every
+/// reservation but the processes' of the rank's `scope` and `epoch` ([`reserved_by`]), with the
+/// Transfer Server's headroom ([`transfer_headroom`]) kept, within the `free` bytes the device
+/// has. A quota of no limit leaves what the device has.
+///
+/// The reservations of the rank's scope and epoch are a lost process's, which the Storage Server
+/// keeps for its relaunch, or a serving rank's beside a standby: the quota counts the processes
+/// of one scope and epoch as their largest reservation, so what the rank's load adds within
+/// them (its process-owned tables, which every load allocates again) takes no more of the
+/// quota, and no serving epoch could give them back. An epoch's first start finds none. The
+/// predecessor's device memory is free only once the driver freed it at its process's exit,
+/// which `free` states.
+pub(crate) fn load_room(quota: &Quota, scope: &Scope, epoch: u64, free: u64) -> u64 {
+    let Some(limit) = quota.limit else {
+        return free;
+    };
+
+    let reserved = quota
+        .usage()
+        .saturating_sub(reserved_by(quota, scope, epoch))
+        .saturating_add(transfer_headroom(quota));
+
+    limit.saturating_sub(reserved).min(free)
+}
+
 /// The bytes the processes of `scope` reserved themselves in `epoch` on the GPU of `quota`: their
 /// graph pools, process storage and staging ([`Item::of_process`]).
 ///
@@ -646,6 +672,56 @@ mod tests {
         assert_eq!(reserved_by(&quota, &scope(1), 1), 2 * GIB);
         assert_eq!(reserved_by(&quota, &scope(2), 1), 0);
         assert_eq!(reserved_by(&quota, &scope(0), 2), 0);
+    }
+
+    /// A relaunch of a lost rank loads into the reservations the Storage Server kept for it. The
+    /// figures are a TP4 rank's whose quota its serving cache had filled: the retained weights,
+    /// the cache's segments, and the lost process's graph pool and process (its process-owned
+    /// tables of 25,622,556,672 bytes among them) leave 36,175,872 bytes of the limit. The
+    /// relaunch's load adds the same tables again, which the lost process's reservations hold.
+    #[test]
+    fn a_relaunched_rank_loads_into_the_reservations_its_lost_process_left() {
+        const LIMIT: u64 = 167_465_385_984;
+        const WEIGHTS: u64 = 55_952_015_360;
+        const POOL: u64 = 759_793_408;
+        const PROCESS: u64 = 29_139_927_040;
+        const LEFT: u64 = 36_175_872;
+        const TABLES: u64 = 25_622_556_672;
+        let segments = LIMIT - WEIGHTS - POOL - PROCESS - LEFT;
+
+        let own = scope(0);
+        let lost = |rank: Scope| {
+            vec![
+                reservation(Item::Weights, None, &[2], WEIGHTS),
+                reservation(Item::CacheSegment, Some(own.clone()), &[2], segments),
+                reservation(Item::GraphPool, Some(rank.clone()), &[2], POOL),
+                reservation(Item::Process, Some(rank), &[2], PROCESS),
+            ]
+        };
+        let full = quota(LIMIT, lost(own.clone()));
+        assert_eq!(full.usage(), LIMIT - LEFT);
+
+        // The lost process's pools and process are the relaunch's to take again: its load fits.
+        let room = load_room(&full, &own, 2, 100 * GIB);
+        assert_eq!(room, LEFT + POOL + PROCESS);
+        assert!(room >= TABLES);
+
+        // The device bounds the figure: the lost process's memory is free only once the driver
+        // freed it at its exit.
+        assert_eq!(load_room(&full, &own, 2, GIB), GIB);
+
+        // Another rank's lost process, or another epoch's, is not this rank's to replace.
+        let other = quota(LIMIT, lost(scope(1)));
+        assert_eq!(load_room(&other, &own, 2, 100 * GIB), LEFT);
+        assert_eq!(load_room(&full, &own, 3, 100 * GIB), LEFT);
+
+        // An epoch's first start finds no reservation of its own; a quota of no limit leaves
+        // what the device has.
+        let fresh = quota(LIMIT, vec![reservation(Item::Weights, None, &[2], WEIGHTS)]);
+        assert_eq!(load_room(&fresh, &own, 2, 200 * GIB), LIMIT - WEIGHTS);
+        let mut unlimited = fresh;
+        unlimited.limit = None;
+        assert_eq!(load_room(&unlimited, &own, 2, 7 * GIB), 7 * GIB);
     }
 
     #[test]

@@ -1,9 +1,11 @@
 //! Single-process NVSwitch multicast memory windows for [`super::Communicator`].
 //!
-//! Allocates one shared `cuMulticastCreate` object (`32 MiB` per GPU) plus a
-//! per-rank zeroed local counter buffer (`4 KiB`) and lends them to collective
-//! kernels via [`MulticastWindow`]. Kernel packages own their multicast
-//! protocols and barrier layouts inside the lent region.
+//! Allocates one shared `cuMulticastCreate` object backed by memory of every
+//! GPU of the team, maps every rank's memory into one team range every device
+//! of the team can load from and store to, plus a per-rank zeroed local counter
+//! buffer (`4 KiB`), and lends them to collective kernels via
+//! [`MulticastWindow`]. Kernel packages own their multicast protocols and
+//! barrier layouts inside the lent region.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -11,10 +13,11 @@ use std::time::{Duration, Instant};
 
 use super::UniqueId;
 use crate::driver::{CuResult, Driver, driver, in_context, reserve_addresses};
+use crate::memory::copy::memset_d8;
 use crate::sys::cuda as sys;
 use crate::{
-    DeviceAllocation, DeviceAttribute, DeviceId, Error, PrimaryContext, Result, Stream, lock,
-    memset_d8, reclaim,
+    DeviceAllocation, DeviceAttribute, DeviceId, DevicePtr, DeviceRange, Error, Lease, Lender,
+    PrimaryContext, Result, Stream, lock, reclaim,
 };
 
 /// Upper bound a rank waits for peers in [`MulticastRank::rendezvous`] before
@@ -89,20 +92,32 @@ impl MulticastApi {
     }
 }
 
-/// One rank's unicast and multicast virtual mappings for a [`MulticastBuffer`].
+/// One rank's memory of a [`MulticastBuffer`] and its mappings.
 struct DeviceSlice {
     context: PrimaryContext,
     dev_handle: i32,
     phys_handle: u64,
+    /// The rank's memory inside the buffer's team range (`team + rank * bytes`),
+    /// 0 until it is mapped there.
     uc_addr: u64,
+    /// The multicast object's address range on this rank's device, 0 until mapped.
     mc_addr: u64,
 }
 
 /// One NVSwitch multicast object backed by per-rank physical memory on every
 /// participating GPU in this process.
+///
+/// The ranks' memories are also mapped side by side into one reserved virtual
+/// range, the team range: rank `r`'s at `team + r * bytes`, each readable and
+/// writable by every device of the team. The process's devices share one
+/// virtual address space, so the same address reaches rank `r`'s memory from
+/// any of them, over NVLink from a peer: what a kernel stores into another
+/// rank's memory (a reduce-scatter's shard, a Lamport slot) goes through it.
 struct MulticastBuffer {
     mc_handle: u64,
     bytes: usize,
+    /// The team range's base, `slices.len() * bytes` bytes, 0 until reserved.
+    team: u64,
     slices: Vec<DeviceSlice>,
 }
 
@@ -173,6 +188,7 @@ impl MulticastBuffer {
         let mut buffer = Self {
             mc_handle,
             bytes,
+            team: 0,
             slices: Vec::with_capacity(devices.len()),
         };
 
@@ -274,33 +290,56 @@ impl MulticastBuffer {
             });
         }
 
-        let mc_handle = buffer.mc_handle;
+        // One reservation holds every rank's memory, rank by rank. It is made in the first
+        // device's context; the range belongs to the process, not to that context.
+        let team_bytes = bytes
+            .checked_mul(devices.len())
+            .ok_or_else(|| Error::invalid("multicast team range size overflow"))?;
+        buffer.team = in_context(buffer.slices[0].context.raw(), |driver| {
+            reserve_addresses(driver, team_bytes, gran)
+        })?;
+
+        // Every device of the team may load from and store to every rank's memory; the
+        // team passed the peer-access check in `MulticastGroup::try_new`.
+        let team_access: Vec<sys::CUmemAccessDesc> = dev_handles
+            .iter()
+            .map(|&handle| {
+                sys::CUmemAccessDesc::device(handle, sys::CU_MEM_ACCESS_FLAGS_PROT_READWRITE)
+            })
+            .collect();
+
+        let (mc_handle, team) = (buffer.mc_handle, buffer.team);
         let mapped: Vec<Result<()>> = std::thread::scope(|scope| {
             let handles: Vec<_> = buffer
                 .slices
                 .iter_mut()
                 .zip(devices.iter().copied())
-                .map(|(slice, device)| {
+                .enumerate()
+                .map(|(rank, (slice, device))| {
+                    let team_access = &team_access;
                     scope.spawn(move || -> Result<()> {
                         let _guard = slice.context.enter()?;
+
+                        // The rank's place in the team range lies inside the reservation
+                        // above, which the buffer frees once every place is unmapped.
+                        let uc_addr = team + (rank * bytes) as u64;
+                        map_and_grant(driver, uc_addr, bytes, slice.phys_handle, team_access)?;
+                        slice.uc_addr = uc_addr;
+
+                        // The multicast mapping is this device's alone: a `multimem` access
+                        // from it reaches every rank.
                         let access = sys::CUmemAccessDesc::device(
                             slice.dev_handle,
                             sys::CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
                         );
-                        let uc_addr = reserve_addresses(driver, bytes, gran)?;
-                        if let Err(err) =
-                            map_and_grant(driver, uc_addr, bytes, slice.phys_handle, &access)
-                        {
-                            // SAFETY: `uc_addr` was reserved above and is unmapped on failure.
-                            let _ = unsafe { (driver.mem_address_free)(uc_addr, bytes) };
-                            return Err(err);
-                        }
-                        slice.uc_addr = uc_addr;
-
                         let mc_addr = reserve_addresses(driver, bytes, gran)?;
-                        if let Err(err) =
-                            map_and_grant(driver, mc_addr, bytes, mc_handle, &access)
-                        {
+                        if let Err(err) = map_and_grant(
+                            driver,
+                            mc_addr,
+                            bytes,
+                            mc_handle,
+                            std::slice::from_ref(&access),
+                        ) {
                             // SAFETY: `mc_addr` was reserved above and is unmapped on failure.
                             let _ = unsafe { (driver.mem_address_free)(mc_addr, bytes) };
                             return Err(err);
@@ -339,6 +378,7 @@ impl Drop for MulticastBuffer {
         }
         let mc_handle = self.mc_handle;
         let bytes = self.bytes;
+        let team = self.team;
         let slices = std::mem::take(&mut self.slices);
         reclaim::defer(move || {
             if reclaim::discarding() {
@@ -368,15 +408,11 @@ impl Drop for MulticastBuffer {
                         ));
                     }
                     if slice.uc_addr != 0 {
-                        // SAFETY: `uc_addr` was mapped by this buffer.
+                        // SAFETY: `uc_addr` is this rank's place in the team range, mapped by
+                        // this buffer; the range itself is freed below.
                         local = local.and(driver.check(
                             unsafe { (driver.mem_unmap)(slice.uc_addr, bytes) },
                             "cuMemUnmap",
-                        ));
-                        // SAFETY: `uc_addr` was reserved by this buffer.
-                        local = local.and(driver.check(
-                            unsafe { (driver.mem_address_free)(slice.uc_addr, bytes) },
-                            "cuMemAddressFree",
                         ));
                     }
                     if let Some(api) = api {
@@ -394,6 +430,23 @@ impl Drop for MulticastBuffer {
                     local
                 });
                 result = result.and(step);
+            }
+
+            if team != 0 && !reclaim::discarding() {
+                let team_bytes = bytes * slices.len();
+                let first = slices.first().map(|slice| slice.context.raw());
+                let free = |driver: &'static Driver| {
+                    driver.check(
+                        // SAFETY: every rank's place in the team range was unmapped above
+                        // and the range was reserved by this buffer.
+                        unsafe { (driver.mem_address_free)(team, team_bytes) },
+                        "cuMemAddressFree",
+                    )
+                };
+                result = result.and(match first {
+                    Some(context) => in_context(context, free),
+                    None => free(driver),
+                });
             }
 
             if !reclaim::discarding() {
@@ -446,6 +499,9 @@ pub(super) struct MulticastRank {
     rank: usize,
     /// The rank's own zeroed memory lent beside the multicast window.
     local: DeviceAllocation,
+    /// What the window's ranges are leased from ([`MulticastRank::window`]): the communicator's
+    /// destruction waits for and refuses while a lease of them is held.
+    pub(super) lender: Lender,
 }
 
 /// The multicast memory a communicator lends the kernels that meet its ranks through it: one
@@ -453,21 +509,38 @@ pub(super) struct MulticastRank {
 /// this rank alone, zeroed when the communicator was created.
 ///
 /// A store or a reduction through `multicast` with a `multimem` instruction reaches the same
-/// offset of every rank's `unicast` memory, and a `multimem` load reduction reads them all. The
-/// memory lives as long as the communicator and the base never reads or resets it: the kernels
-/// own how they divide it and the protocol of their barriers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// offset of every rank's `unicast` memory, and a `multimem` load reduction reads them all. An
+/// ordinary load or store through `peers` reaches one rank's memory: rank `r`'s lies at
+/// `peers + r * bytes`, this rank's own (`unicast`) among them, so a kernel can store a shard
+/// straight into the rank that reduces it. The memory lives as long as the communicator and the
+/// base never reads or resets it: the kernels own how they divide it and the protocol of their
+/// barriers.
+///
+/// Each range comes with its lease, which a tensor lent over it and a graph captured over that
+/// tensor hold; the communicator is destroyed only once none is held.
+#[derive(Clone, Debug)]
 pub struct MulticastWindow {
-    /// This rank's own memory bound to the object.
+    /// This rank's own memory bound to the object: `peers + rank * bytes`.
     pub unicast: u64,
     /// The object's multicast address range on this rank.
     pub multicast: u64,
-    /// The bytes of either.
+    /// Every rank's memory bound to the object, rank by rank, `ranks * bytes` bytes, which this
+    /// rank's device loads from and stores to directly (over NVLink for a peer's).
+    pub peers: u64,
+    /// The ranks whose memory `peers` holds: the communicator's size.
+    pub ranks: usize,
+    /// The bytes of each rank's memory, and of `multicast`.
     pub bytes: usize,
     /// The rank's own zeroed memory.
     pub local: u64,
     /// The bytes of `local`.
     pub local_bytes: usize,
+    /// The lease of `multicast`'s `bytes`.
+    pub multicast_lease: Lease,
+    /// The lease of `peers`' `ranks * bytes`, `unicast`'s among them.
+    pub peers_lease: Lease,
+    /// The lease of `local`'s `local_bytes`.
+    pub local_lease: Lease,
 }
 
 // SAFETY: every field is `Send`; `Communicator` enforces single-thread use.
@@ -513,18 +586,41 @@ impl MulticastRank {
         }
         stream.synchronize()?;
 
-        Ok(Self { group, rank, local })
+        Ok(Self {
+            group,
+            rank,
+            local,
+            lender: Lender::new(),
+        })
     }
 
     /// The multicast memory this rank lends ([`MulticastWindow`]).
     pub(super) fn window(&self) -> MulticastWindow {
-        let slice = &self.group.region.slices[self.rank];
+        let region = &self.group.region;
+        let slice = &region.slices[self.rank];
+        let ranks = region.slices.len();
+        let lease = |address: u64, bytes: usize| {
+            // SAFETY: the ranges are the group's mappings and this rank's allocation, which live
+            // as long as the communicator; its destruction asks the lender first
+            // (`Communicator::destroy`).
+            unsafe {
+                self.lender
+                    .lease(DeviceRange::new(DevicePtr::from_address(address), bytes))
+            }
+        };
         MulticastWindow {
             unicast: slice.uc_addr,
             multicast: slice.mc_addr,
-            bytes: LENT_BYTES,
+            peers: region.team,
+            ranks,
+            // The mapped extent, `LENT_BYTES` rounded up to the allocation granularity: the
+            // stride of `peers`.
+            bytes: region.bytes,
             local: self.local.address(),
             local_bytes: LOCAL_BYTES,
+            multicast_lease: lease(slice.mc_addr, region.bytes),
+            peers_lease: lease(region.team, ranks * region.bytes),
+            local_lease: lease(self.local.address(), LOCAL_BYTES),
         }
     }
 }
@@ -753,12 +849,14 @@ fn wait_condvar_timeout<'a, T>(
         .expect("a thread panicked while it held a multicast rendezvous lock")
 }
 
+/// Maps `handle` at `addr` for `bytes` and grants the access of every descriptor in `access`;
+/// on failure nothing stays mapped and the caller still owns the reservation.
 fn map_and_grant(
     driver: &Driver,
     addr: u64,
     bytes: usize,
     handle: u64,
-    access: &sys::CUmemAccessDesc,
+    access: &[sys::CUmemAccessDesc],
 ) -> Result<()> {
     driver.check(
         // SAFETY: `addr` was reserved for `bytes` and is not yet mapped.
@@ -766,8 +864,8 @@ fn map_and_grant(
         "cuMemMap",
     )?;
     if let Err(err) = driver.check(
-        // SAFETY: `addr` is mapped for `bytes`; `access` points to one descriptor.
-        unsafe { (driver.mem_set_access)(addr, bytes, access, 1) },
+        // SAFETY: `addr` is mapped for `bytes`; `access` holds `access.len()` descriptors.
+        unsafe { (driver.mem_set_access)(addr, bytes, access.as_ptr(), access.len()) },
         "cuMemSetAccess",
     ) {
         // SAFETY: unwind the mapping created immediately above.

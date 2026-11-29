@@ -1,5 +1,6 @@
 mod columns;
 mod images;
 mod prefill;
-mod schedule;
+mod rows;
+pub(crate) mod schedule;
 mod speculation;

@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use nn::family::TextSplit;
 use nn::{ContentBatch, DType, ExpertExchange, MetaWeights, Split, Tensor};
-use nn_testing::text::{self, WORKSPACE_BYTES};
+use nn_testing::text;
 use nn_testing::{Launch, PAGE_TOKENS, Release, meta, record};
 use testkit::assets::{
     QWEN3_6_35B_A3B, QWEN3_6_35B_A3B_NVFP4, QWEN3_8_FLASH_NEXT_NVFP4, QWEN3_30B_A3B,
@@ -35,14 +35,10 @@ use testkit::assets::{
 };
 
 use crate::memory::context::{self, state_layers};
-use crate::memory::pool::{Blocks, CacheLayout, KvCacheConfig, KvCacheMemory};
-use crate::runner::model::StateViews;
+use crate::memory::pool::{Blocks, StepCounts, View, meta_arena};
 
 /// Multiprocessor count of the meta profile fixture's virtual device.
 const PROFILE_MULTIPROCESSORS: u32 = 148;
-
-/// Request slots of the recurrent state's buffers.
-const SLOTS: usize = 8;
 
 /// The index columns of a meta batch of `rows` rows of `tokens` tokens in all, whose rows may
 /// each read `row_pages` pages.
@@ -66,7 +62,6 @@ fn batch_reading(
             decode,
             [
                 meta(tokens, DType::I32),
-                meta(tokens, DType::U32),
                 meta(rows, DType::U32),
                 meta(rows + 1, DType::U32),
                 meta(rows, DType::U32),
@@ -89,71 +84,6 @@ fn batch_reading(
     .expect("meta batch")
 }
 
-/// The meta blocks of an appended context of `layers` layers of `kv_heads` heads of `head_dim`
-/// in `dtype`, with the index keys `index_keys` states, over `blocks` blocks of [`PAGE_TOKENS`]
-/// positions, and the tables of `rows` rows of `row_pages` blocks: what the base lends a step of
-/// a model that declares it.
-/// The views of `layers`' fields a cache on the meta device lends a forward: a pool of the
-/// padding unit and [`SLOTS`] state blocks, laid out beside the appended context `pages` as a
-/// rank lays its cache out, so each field's view has the frames it has when served.
-fn state_views(
-    (layers, kv_heads, head_dim, _): context::KeyValues,
-    fields: &[Vec<crate::memory::context::StateField>],
-) -> StateViews {
-    let layout = CacheLayout::hybrid(
-        PAGE_TOKENS,
-        layers,
-        kv_heads,
-        head_dim,
-        proto::request::PrefixCacheDtype::BFloat16,
-        fields,
-    )
-    .expect("a hybrid layout of the model's contexts");
-    let units = 1 + SLOTS as u32 * layout.state_units();
-    let cache = KvCacheMemory::meta(KvCacheConfig {
-        layout: std::sync::Arc::new(layout),
-        units,
-        slots: SLOTS as u32,
-        width: 1,
-        segments: None,
-        workspace_bytes: 1 << 10,
-    })
-    .expect("a meta cache of the model's contexts");
-    cache
-        .state_views(fields)
-        .expect("the state views of the model's fields")
-}
-
-fn meta_blocks(
-    (layers, kv_heads, head_dim, index_keys): context::KeyValues,
-    dtype: DType,
-    blocks: usize,
-    (rows, row_pages): (usize, usize),
-) -> Blocks {
-    let (layers, kv_heads, head_dim) = (layers as usize, kv_heads as usize, head_dim as usize);
-    let plane = || {
-        meta(
-            (layers, blocks, PAGE_TOKENS as usize, kv_heads, head_dim),
-            dtype,
-        )
-    };
-    let flags = |dtype| meta((layers, blocks, 1, 1, 1), dtype);
-
-    Blocks {
-        tables: meta((rows, row_pages), DType::U32),
-        writable: meta((rows, row_pages), DType::U32),
-        block_size: PAGE_TOKENS,
-        planes: [plane(), plane()],
-        flags: [flags(DType::U8), flags(DType::U8)],
-        scales: (dtype == DType::F8E4M3).then(|| [flags(DType::F32), flags(DType::F32)]),
-        index_keys: index_keys.map(|keys| {
-            let groups = (PAGE_TOKENS / keys.ratio) as usize;
-            meta((layers, blocks, groups, keys.width as usize), dtype)
-        }),
-        workspace: meta(WORKSPACE_BYTES, DType::U8),
-    }
-}
-
 /// One step of `model` over `batch`, recorded at the rank's place `axes` in its group: its
 /// contexts are meta blocks and buffers laid out as the base derives them from the model's
 /// declaration, and `forward` computes the step.
@@ -161,7 +91,7 @@ fn step(
     model: &crate::package::PackageModel,
     batch: &nn::TokenBatch,
     axes: &[Split],
-    forward: impl FnOnce(&nn::TokenBatch, &Tensor, &[Blocks], Option<&StateViews>) -> nn::Result<()>,
+    forward: impl FnOnce(&nn::TokenBatch, &Tensor, &[Blocks], Option<&View>) -> nn::Result<()>,
 ) -> Vec<Launch> {
     recorded_step(model, batch, axes, forward).launches
 }
@@ -172,44 +102,54 @@ fn recorded_step(
     model: &crate::package::PackageModel,
     batch: &nn::TokenBatch,
     axes: &[Split],
-    forward: impl FnOnce(&nn::TokenBatch, &Tensor, &[Blocks], Option<&StateViews>) -> nn::Result<()>,
+    forward: impl FnOnce(&nn::TokenBatch, &Tensor, &[Blocks], Option<&View>) -> nn::Result<()>,
 ) -> nn_testing::Recording {
     let (rows, tokens) = (batch.rows(), batch.tokens());
     let row_pages = (batch.max_kv_len / PAGE_TOKENS) as usize;
     let contexts = model.contexts();
 
     let (stepped, recording) = record(axes, || {
-        let all_pages = context::all_pages(&contexts);
-        let (_, pages) = all_pages.first().copied().ok_or_else(|| {
-            nn::Error::Unsupported("the model declares no context of keys and values".into())
-        })?;
-        let blocks: Vec<Blocks> = all_pages
-            .iter()
-            .map(|&(_, kv)| meta_blocks(kv, model.dtype(), rows * row_pages, (rows, row_pages)))
-            .collect();
-
-        // The overwritten contexts' views as a cache of [`SLOTS`] state blocks lends them, each
-        // field from its own cells on, and the batch's state rows, which are its rows.
-        let layers = state_layers(&contexts);
-        let views: StateViews = match layers.is_empty() {
-            true => Vec::new(),
-            false => state_views(pages, &layers),
+        // The model's contexts as an arena of `rows` slots lends them, each row on its slot,
+        // every token's cache slot in each layer stated, and the batch's state rows its rows.
+        let strided = batch.span() > 1;
+        let step = StepCounts {
+            tokens: if strided { tokens as u32 } else { 0 },
         };
-        let stated = match layers.is_empty() {
-            true => batch.clone(),
-            false => text::with_state(
+        let arena = meta_arena(
+            &contexts,
+            (PAGE_TOKENS, model.dtype()),
+            (rows as u32, row_pages.max(1) as u32),
+            step,
+        )
+        .map_err(|error| nn::Error::Unsupported(error.to_string()))?;
+        let rows_of = meta(rows, DType::U32);
+        let mut blocks = Vec::new();
+        for (class, appended) in arena.layout().appended() {
+            let mut lent = arena
+                .blocks(class)
+                .map_err(|error| nn::Error::Unsupported(error.to_string()))?
+                .gathered(&rows_of)?;
+            lent.slots = Some(meta((appended.layers as usize, tokens), DType::U32));
+            blocks.push(lent);
+        }
+
+        let fields = arena.layout().fields.len();
+        let stated = match fields {
+            0 => batch.clone(),
+            _ => text::with_state(
                 batch.clone(),
                 [
                     meta(rows + 1, DType::U32),
                     meta(rows, DType::U32),
+                    meta((fields, rows), DType::I64),
                     meta(rows, DType::U32),
-                    meta(rows, DType::U32),
-                    meta(rows, DType::U32),
+                    meta((fields, rows), DType::I64),
                 ],
-                None,
+                strided.then(|| meta((fields, tokens), DType::I64)),
             ),
         };
-        let state = (!layers.is_empty()).then_some(&views);
+        let view = arena.view();
+        let state = (fields > 0).then_some(&view);
         forward(&stated, &meta(tokens, DType::U32), &blocks, state)
     });
     stepped.unwrap_or_else(|error| {
@@ -233,12 +173,17 @@ type Model = Arc<crate::package::PackageModel>;
 /// meta store at the mesh the base derives from `split`, as a rank loads it: the model the
 /// root crate `tests/deployments/<root>` registers, built for wasm32, or for no root the base's
 /// built-in package.
-fn loaded(
-    release: Release,
+fn loaded(release: Release, root: Option<&str>, split: &TextSplit) -> nn::Result<Model> {
+    loaded_from(release.checkpoint(), root, split)
+}
+
+/// [`loaded`] over `checkpoint`, opened from wherever it lies.
+fn loaded_from(
+    checkpoint: nn::Checkpoint,
     root: Option<&str>,
     split: &TextSplit,
 ) -> nn::Result<Model> {
-    let checkpoint = release.checkpoint();
+    let checkpoint = Arc::new(checkpoint);
     let store = MetaWeights::new();
 
     let module = root.map(|root| {
@@ -264,17 +209,13 @@ fn loaded(
         (
             &checkpoint,
             // An expert group of one-rank schedulers is an expert union.
-            super::mesh(
-                split,
-                split.experts.size() > 1 && !split.tensor_experts,
-            ),
+            super::mesh(split, split.experts.size() > 1 && !split.tensor_experts),
             (&std::collections::BTreeMap::new(), &[]),
             &nn::family::ExpertOrder::new(),
         ),
         &loader,
         &[],
         "safetensors",
-        &proto::config::Quantization::default(),
         (split.draft_tokens, &[]),
     )
 }
@@ -312,16 +253,17 @@ fn assert_launches_repeat(what: &str, first: &[Launch], second: &[Launch]) {
 
 /// A profile run of `model` at one rank of a split, `what`: a decode and a prefill bucket, each
 /// step recorded at the rank's place `axes` in its group and lent the expert group's exchange
-/// over `exchanged` ranks for a rank of an expert group.
+/// over `exchanged` ranks for a rank of an expert group. Returns the most bytes of host values
+/// any of the steps moved to the device: what a captured graph of the step copies in before
+/// each replay, after a forward under the meta context computed them.
 fn assert_rank_profiles(
     what: &str,
     model: &crate::package::PackageModel,
     axes: &[Split],
     exchanged: Option<u32>,
-) {
-    let routes = model
-        .experts()
-        .map(|shape| (model.dtype(), shape));
+) -> u64 {
+    let routes = model.experts().map(|shape| (model.dtype(), shape));
+    let mut moved = 0;
 
     // A step lends no sampling record: the model's `sample` takes each row's largest logit.
     for (decode, rows, tokens) in [(true, 8_usize, 8_usize), (false, 2, 512)] {
@@ -342,7 +284,7 @@ fn assert_rank_profiles(
                 if decode { "decode" } else { "prefill" }
             ),
             || {
-                let launches = step(model, &batch, axes, |stated, ids, pages, state| {
+                let recording = recorded_step(model, &batch, axes, |stated, ids, pages, state| {
                     let sampling = meta((rows, 4), DType::F32);
                     model
                         .step(
@@ -354,29 +296,25 @@ fn assert_rank_profiles(
                         )
                         .map(drop)
                 });
-                model_launches(what, launches)
+                moved = moved.max(recording.host_bytes);
+                model_launches(what, recording.launches)
             },
         );
     }
+
+    println!("{what}: {moved} bytes of host values a step");
+    moved
 }
 
 /// A profile run of every rank of each split of `splits` of `release`, the package
 /// registered by `root` opened at the mesh the base derives from the rank's place: the shapes
 /// named in `refused` are refused at load, every other one profiles on every rank. An expert
 /// group's ranks exchange their routes.
-fn assert_splits_profile(
-    release: Release,
-    root: &str,
-    splits: &[Shape],
-    refused: &[&str],
-) {
+fn assert_splits_profile(release: Release, root: &str, splits: &[Shape], refused: &[&str]) {
     for (shape, placed, ranks) in splits {
         for rank in 0..*ranks {
             let split = placed(*ranks, rank);
-            let model = match (
-                loaded(release, Some(root), &split),
-                refused.contains(shape),
-            ) {
+            let model = match (loaded(release, Some(root), &split), refused.contains(shape)) {
                 (Ok(model), false) => model,
                 (Err(refusal), true) => {
                     println!("{release} {shape}: refused: {refusal}");
@@ -563,6 +501,73 @@ fn the_qwen3_package_profiles_every_rank_of_every_split() {
     assert_splits_profile(QWEN3_30B_A3B, "qwen3", SPLITS, &[]);
 }
 
+/// Qwen3-30B-A3B split 8 ways, more ranks than its 4 key/value heads, along the tensor axis and
+/// along a Ulysses sequence split under either projection: every rank opens through the Qwen3
+/// package and profiles, each holding its 4 of the 32 query heads and the one key/value head they
+/// read, which it shares with the consecutive rank beside it (rank `r` keeps head `r / 2`), as
+/// its context's keys and values declare. The tensor group splits each expert's 768 intermediate
+/// features into eighths of 96, which the routed product's layouts pad to 128, or holds whole
+/// experts.
+#[test]
+#[ignore = "reads the Hugging Face release Qwen/Qwen3-30B-A3B and builds a package for wasm32"]
+fn the_qwen3_package_replicates_key_value_heads_over_a_larger_split() {
+    use evoserve::context::Slice;
+
+    let shapes: [Shape; 4] = [
+        ("tensor split of 8", tensor_rank, 8),
+        (
+            "tensor split of 8 holding whole experts",
+            tensor_experts_rank,
+            8,
+        ),
+        (
+            "sequence split of 8 gathering rows",
+            sequence_gather_rank,
+            8,
+        ),
+        (
+            "sequence split of 8 exchanging projections",
+            sequence_exchange_rank,
+            8,
+        ),
+    ];
+    for (shape, placed, ranks) in shapes {
+        for rank in 0..ranks {
+            let what = format!("{QWEN3_30B_A3B} {shape}, rank {rank}");
+            let split = placed(ranks, rank);
+            let model = loaded(QWEN3_30B_A3B, Some("qwen3"), &split)
+                .unwrap_or_else(|error| panic!("{what}: {error}"));
+
+            let held = Slice {
+                extent: 4,
+                start: rank as usize / 2,
+                count: 1,
+            };
+            let contexts = model.contexts();
+            let kv = contexts
+                .iter()
+                .find(|context| context.is_paged())
+                .unwrap_or_else(|| panic!("{what}: no appended context"));
+            for shard in &kv.shards {
+                let shard = shard
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{what}: a field of no split"));
+                assert_eq!(
+                    (shard.dim, shard.slices.as_slice()),
+                    (0, &[held][..]),
+                    "{what}"
+                );
+            }
+
+            let axis = [split.tensor, split.sequence.split]
+                .into_iter()
+                .find(|axis| axis.size() > 1)
+                .expect("a split axis");
+            assert_rank_profiles(&what, &model, &[axis], None);
+        }
+    }
+}
+
 /// Every rank of every split of Qwen3.6-35B-A3B profiles through the Qwen3.6 package: the tensor
 /// splits of 2 and 4 (its two key/value heads replicated at 4), with whole experts or split ones;
 /// it refuses the pipeline that does not divide its 40 layers evenly by kind, and every sequence
@@ -641,10 +646,7 @@ fn the_qwen3_package_profiles_an_nvfp4_export() {
 #[ignore = "reads the Hugging Face release Qwen/Qwen3.6-35B-A3B and builds a package for wasm32"]
 fn the_qwen36_package_profiles_its_buckets() {
     let model = model(QWEN3_6_35B_A3B, Some("qwen36"), &TextSplit::WHOLE);
-    assert_eq!(
-        context::pages(&model.contexts()).map(|(layers, ..)| layers),
-        Some(10)
-    );
+    assert_eq!(context::pages(&model.contexts()), Some(10));
     assert!(!state_layers(&model.contexts()).is_empty());
     assert_rank_profiles("Qwen3.6-35B-A3B", &model, &[], None);
 }
@@ -690,6 +692,8 @@ fn the_f16_weights_package_profiles_qwen36() {
 /// the indexer's ring and the PLE convolution's window; its forward reads the ids before each
 /// entry. Each rank of an expert group of two exchanges its routed tokens' hidden states, one
 /// row of the hidden width a token, although its forward returns the hyper-connected streams.
+/// No step moves a host value to the device: a captured graph of one has no input copy, so it
+/// replays without its forward running again under the meta context first.
 #[test]
 #[ignore = "reads the Hugging Face release RadixArk/Qwen3.8-Flash-Next-NVFP4 and builds a package \
             for wasm32"]
@@ -699,19 +703,31 @@ fn the_qwen4_exp_package_profiles_its_buckets() {
         Some("qwen4-exp"),
         &TextSplit::WHOLE,
     );
-    assert!(context::pages(&model.contexts()).is_some_and(|(.., keys)| keys.is_some()));
+    let indexed = model
+        .contexts()
+        .into_iter()
+        .find(|context| context.is_paged());
+    assert!(
+        indexed.is_some_and(|context| context.strides.iter().any(|&every| every > 1)),
+        "the attention context keeps its index keys once every several positions"
+    );
     assert!(model.token_history().is_some());
-    assert_rank_profiles("Qwen3.8 Flash Next", &model, &[], None);
+    let moved = assert_rank_profiles("Qwen3.8 Flash Next", &model, &[], None);
+    assert_eq!(
+        moved, 0,
+        "a step's captured graph has input copies, so its forward runs again before every replay"
+    );
 
     for rank in 0..2 {
         let split = expert_rank(2, rank);
         let ranked = self::model(QWEN3_8_FLASH_NEXT_NVFP4, Some("qwen4-exp"), &split);
-        assert_rank_profiles(
+        let moved = assert_rank_profiles(
             &format!("Qwen3.8 Flash Next, expert rank {rank} of 2"),
             &ranked,
             &[split.experts],
             Some(2),
         );
+        assert_eq!(moved, 0, "expert rank {rank}: a step moves host values");
     }
 }
 
@@ -721,24 +737,26 @@ const WITH_VISION: TextSplit = TextSplit {
     ..TextSplit::WHOLE
 };
 
-/// The Qwen3.6 package's vision tower encodes a 28 x 42 patch grid of 294 rows into its content
-/// fields (`features`, `coordinates`): the same kernels on every run.
+/// The Qwen3.6 package's vision tower encodes a 448 x 672 image, a 28 x 42 patch grid of 294
+/// rows, into its content fields (`features`, `coordinates`): the same kernels on every run.
+///
+/// The package is lent what serving lends it: the frame the base decodes from the client's
+/// bytes, a host `[height, width, 3]` tensor of 8-bit RGB.
 #[test]
 #[ignore = "reads the Hugging Face release Qwen/Qwen3.6-35B-A3B and builds a package for wasm32"]
 fn the_qwen36_package_encodes_an_image() {
     let package = model(QWEN3_6_35B_A3B, Some("qwen36"), &WITH_VISION);
     assert!(package.content_context().is_some());
 
-    let (t, h, w) = (1usize, 28usize, 42usize);
-    let rows = (h / 2) * (w / 2);
-    let tubelet = 3 * 2 * 16 * 16;
-    let elem = package.dtype().size_in_bytes().expect("activation width");
-    let mut payload_bytes = vec![0u8; 12 + t * h * w * tubelet * elem];
-    payload_bytes[0..4].copy_from_slice(&(t as u32).to_le_bytes());
-    payload_bytes[4..8].copy_from_slice(&(h as u32).to_le_bytes());
-    payload_bytes[8..12].copy_from_slice(&(w as u32).to_le_bytes());
-    let payload = Tensor::from_slice(&payload_bytes, payload_bytes.len(), &tensor::Device::Cpu)
-        .expect("host payload");
+    // Sides that are multiples of the checkpoint's 32-pixel merged patch (16-pixel patches
+    // merged 2 x 2) and hold a pixel count inside its processor's bounds, so the processor keeps
+    // the image's size: a grid of 448 / 16 = 28 by 672 / 16 = 42 patches, one row per 2 x 2
+    // merged block.
+    let (height, width) = (448_usize, 672_usize);
+    let rows = (height / 32) * (width / 32);
+    let rgb = vec![0_u8; height * width * 3];
+    let payload =
+        Tensor::from_slice(&rgb, (height, width, 3), &tensor::Device::Cpu).expect("host frame");
 
     profiled("an image of 28x42 patches", || {
         let (encoded, recording) = record(&[], || {
@@ -770,7 +788,10 @@ fn the_qwen36_package_prefills_image_rows() {
     let images = |batch: nn::TokenBatch| nn::TokenBatch {
         content: Some(ContentBatch {
             fields: vec![
-                ("features".to_owned(), meta((tokens, hidden), package.dtype())),
+                (
+                    "features".to_owned(),
+                    meta((tokens, hidden), package.dtype()),
+                ),
                 ("coordinates".to_owned(), meta((tokens, 3), DType::I32)),
             ],
             marks: meta((tokens, 1), DType::U8),
@@ -815,6 +836,124 @@ fn the_qwen36_mtp_package_drafts() {
     let package = model(QWEN3_6_35B_A3B, Some("qwen36"), &split);
     assert_eq!(context::all_pages(&package.contexts()).len(), 2);
     assert_rank_profiles("Qwen3.6-35B-A3B MTP", &package, &[], None);
+}
+
+/// The checkpoint the deployment `tests/deployments/<root>` serves: the directory its manifest
+/// names (`[package.metadata.evoserve] model_dir`), as a transformers checkpoint.
+fn deployment_checkpoint(root: &str) -> nn::Checkpoint {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/deployments")
+        .join(root)
+        .join("Cargo.toml");
+    let text = std::fs::read_to_string(&manifest)
+        .unwrap_or_else(|error| panic!("{}: {error}", manifest.display()));
+    let table: toml::Table = text
+        .parse()
+        .unwrap_or_else(|error| panic!("{}: {error}", manifest.display()));
+    let directory = table
+        .get("package")
+        .and_then(|package| package.get("metadata"))
+        .and_then(|metadata| metadata.get("evoserve"))
+        .and_then(|options| options.get("model_dir"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or_else(|| panic!("{} names no model_dir", manifest.display()));
+
+    nn::Checkpoint::shards(
+        &nn::Source::Local(directory.into()),
+        nn::Library::Transformers,
+    )
+    .unwrap_or_else(|error| panic!("{directory}: {error}"))
+}
+
+/// The DeepSeek-V4.1 package loads and profiles on every rank of the tensor split of four its
+/// deployment serves: its target context, one layer of every plane of its compact layout, is
+/// kept in the arena's pages.
+#[test]
+#[ignore = "reads the checkpoint the deployment tests/deployments/deepseek-v41 names and builds a \
+            package for wasm32"]
+fn the_deepseek_v41_package_profiles_every_tensor_rank() {
+    for rank in 0..4 {
+        let what = format!("DeepSeek-V4.1, tensor rank {rank} of 4");
+        let split = tensor_rank(4, rank);
+        let package = loaded_from(
+            deployment_checkpoint("deepseek-v41"),
+            Some("deepseek-v41"),
+            &split,
+        )
+        .unwrap_or_else(|error| panic!("{what}: the package's model: {error}"));
+        assert_eq!(
+            context::all_pages(&package.contexts()).first(),
+            Some(&("rows", 1)),
+            "{what}"
+        );
+        assert_rank_profiles(&what, &package, &[split.tensor], None);
+    }
+}
+
+/// The DeepSeek-V4.1 package lays out one arena whatever the drafts its rank opens it for: its
+/// DSpark draft cache (`drafter`, whose entries depend on no input after their positions) is
+/// kept in pages beside the target context at no drafts as at three, so a kernel generation that
+/// starts speculating finds its cache group in the layout the epoch laid out. Both contexts hold
+/// the model's own encoding in BF16 containers: a deployment that states an FP8 cache
+/// (`kv_cache_config.dtype`) is refused, naming the option.
+///
+/// Both epochs open one checkpoint, which must hold the drafter's `mtp.*` tensors for the
+/// three-draft rank to load: the directory `DSV41_DRAFTER_CHECKPOINT` names, or the
+/// deployment's.
+#[test]
+#[ignore = "reads a DeepSeek-V4.1 checkpoint that carries its drafter and builds a package for \
+            wasm32"]
+fn the_deepseek_v41_package_lays_out_its_draft_cache_whatever_the_drafts() {
+    use proto::request::PrefixCacheDtype;
+
+    let checkpoint = || match std::env::var("DSV41_DRAFTER_CHECKPOINT") {
+        Ok(directory) => nn::Checkpoint::shards(
+            &nn::Source::Local(directory.clone().into()),
+            nn::Library::Transformers,
+        )
+        .unwrap_or_else(|error| panic!("{directory}: {error}")),
+        Err(_) => deployment_checkpoint("deepseek-v41"),
+    };
+    let opened = |drafts: u32| {
+        let split = TextSplit {
+            drafter: drafts > 0,
+            draft_tokens: drafts,
+            ..tensor_rank(4, 0)
+        };
+        loaded_from(checkpoint(), Some("deepseek-v41"), &split)
+            .unwrap_or_else(|error| panic!("DeepSeek-V4.1 of {drafts} drafts: {error}"))
+    };
+    // The digest of the arena the rank lays out for `model`'s declarations: what names its
+    // device region, which an epoch's generations keep.
+    let laid = |model: &Model| {
+        let contexts = model.contexts();
+        let stored = crate::process::ranks::stored_type(&contexts, model.dtype(), None)
+            .expect("the cache's element type");
+        let layout = crate::memory::pool::CacheLayout::new(&contexts, PAGE_TOKENS, stored)
+            .expect("the arena's layout");
+        let mut digest = storage::key::Digest::new(b"layout");
+        layout.digest(&mut digest);
+        (contexts, digest.finish())
+    };
+
+    let (serving, serving_digest) = laid(&opened(0));
+    let (drafting, drafting_digest) = laid(&opened(DRAFTS));
+    assert_eq!(
+        context::all_pages(&serving),
+        [("rows", 1), ("drafter", 1)],
+        "the draft cache in pages without drafts"
+    );
+    assert_eq!(serving, drafting);
+    assert_eq!(serving_digest, drafting_digest);
+
+    let refusal = crate::process::ranks::stored_type(
+        &serving,
+        DType::BF16,
+        Some(PrefixCacheDtype::Float8E4m3Fn),
+    )
+    .expect_err("an FP8 cache over the model's own encoding")
+    .to_string();
+    assert!(refusal.contains("kv_cache_config.dtype"), "{refusal}");
 }
 
 /// A kernel package's calls name the modules they reach, as the built-in package's do: every

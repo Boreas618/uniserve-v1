@@ -499,8 +499,11 @@ pub struct SegmentedMapping {
     protection: Protection,
     /// Each segment's offset and length, its refcounted physical handle while mapped (shared when
     /// multiple segments map sub-ranges of one exported allocation), and the protection it is
-    /// mapped with.
+    /// mapped with. A mapped segment's length is the bytes mapped at its offset, which a segment
+    /// created within its reserved length ([`Self::create_within`]) holds fewer of.
     segments: Vec<(usize, usize, Option<Arc<u64>>, Protection)>,
+    /// Each segment's reserved length: what an unmapped segment's length returns to.
+    reserved: Vec<usize>,
     /// Each segment's creating handle while this mapping created it and
     /// keeps it mapped, with the fabric handle it exports when it has one.
     created: Vec<Option<Arc<PhysicalAllocation>>>,
@@ -525,7 +528,7 @@ pub struct SegmentedMapping {
 /// creator's device storage ([`created_bytes`]).
 ///
 /// Dropping queues `cuMemRelease`, which needs no current context, to the
-/// [`crate::reclaim`]er.
+/// [`crate::reclaim`]er; [`Self::release`] releases it at once.
 pub struct PhysicalAllocation {
     device: DeviceId,
     /// The creating handle; `None` once taken into a batched teardown
@@ -638,6 +641,33 @@ impl PhysicalAllocation {
         self.fabric
     }
 
+    /// Releases the creating handle on the calling thread (`cuMemRelease`)
+    /// rather than queueing it to the [`crate::reclaim`]er as a drop does:
+    /// once this returns, the allocation's physical storage has left the
+    /// device unless another handle, mapping or descriptor of it still lives
+    /// elsewhere. The calling thread must not be capturing a CUDA graph in
+    /// global mode.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the driver refuses the release; the handle is given up
+    /// either way.
+    pub fn release(mut self) -> Result<()> {
+        let (handle, bytes) = self.take_created();
+        let Some(handle) = handle else {
+            return Ok(());
+        };
+        let driver = driver()?;
+        // SAFETY: the creating handle is this value's own reference, taken out
+        // above so that the drop releases nothing more; `cuMemRelease` needs no
+        // current context.
+        let released = driver.check(unsafe { (driver.mem_release)(handle) }, "cuMemRelease");
+        // As in the drop, the count follows the release attempt so that it
+        // stays aligned with NVML.
+        count_created(self.device, bytes, false);
+        released
+    }
+
     /// Takes the creating handle and its [`CREATED`] byte count out of this
     /// allocation so the caller can release it synchronously or fold it into a
     /// batched range teardown without queueing a separate reclaimer job.
@@ -740,6 +770,7 @@ impl SegmentedMapping {
             access: devices,
             protection: Protection::ReadWrite,
             created: segments.iter().map(|_| None).collect(),
+            reserved: lengths.to_vec(),
             segments,
             range,
         })
@@ -791,6 +822,38 @@ impl SegmentedMapping {
         self.import(index, &descriptor)?;
         self.created[index] = Some(Arc::new(created));
         Ok(descriptor)
+    }
+
+    /// Creates physical storage of `bytes` and maps it at the start of segment `index`, whose
+    /// reserved length holds at least that many: storage of this process alone, which no
+    /// Storage Server retains, sized when it is needed within addresses reserved for the most
+    /// it may take. The rest of the segment's addresses stay unmapped. Releasing the segment
+    /// ([`Self::release`]) unmaps and frees what was created, and the segment may then be
+    /// created again at another size.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the segment is mapped already, `bytes` is no positive multiple of the
+    /// granularity or exceeds the segment's reserved length, or the driver refuses.
+    pub fn create_within(&mut self, index: usize, bytes: usize) -> Result<()> {
+        let (_, length) = self.unmapped(index)?;
+        // What a created allocation's size is a multiple of (`PhysicalAllocation::create`).
+        let granularity = PhysicalAllocation::granularity(self.device)?;
+        if bytes == 0 || !bytes.is_multiple_of(granularity) || bytes > length {
+            return Err(Error::invalid(format!(
+                "segment {index} of {length} bytes cannot hold a part of {bytes} bytes in \
+                 multiples of the {granularity}-byte granularity"
+            )));
+        }
+
+        // The segment is mapped over `bytes` from here on; a failed creation restores its length.
+        self.segments[index].1 = bytes;
+        let created = self.create(index);
+        if created.is_err() {
+            self.segments[index].1 = length;
+        }
+        // No other process maps the storage, so its descriptor is not kept.
+        created.map(drop)
     }
 
     /// The fabric handle of segment `index`, when this mapping created it,
@@ -923,6 +986,7 @@ impl SegmentedMapping {
             }
             self.segments[index].2 = Some(Arc::new(handle));
             self.segments[index].3 = protection;
+            crate::trace::map(crate::trace::Range::Address(address));
             mapped.push((offset, bytes));
         }
         // Release any handles that were already imported in parallel past a failing segment.
@@ -987,6 +1051,7 @@ impl SegmentedMapping {
         for index in 0..self.segments.len() {
             self.release(index)?;
         }
+        self.reserved = segments.iter().map(|&(_, bytes, _, _)| bytes).collect();
         self.segments = segments;
         self.created = self.segments.iter().map(|_| None).collect();
         self.protection = protection;
@@ -1052,9 +1117,11 @@ impl SegmentedMapping {
                 continue;
             };
             let address = self.address + *offset as u64;
-            let bytes = *bytes;
+            let mapped = *bytes;
+            // Unmapped, the segment holds its reserved length again.
+            *bytes = self.reserved[index];
             let created = self.created[index].take();
-            to_release.push((address, bytes, handle, created));
+            to_release.push((address, mapped, handle, created));
         }
         if to_release.is_empty() {
             return Ok(());
@@ -1066,6 +1133,10 @@ impl SegmentedMapping {
                 // SAFETY: the segment was mapped by this mapping.
                 let unmapped =
                     driver.check(unsafe { (driver.mem_unmap)(address, bytes) }, "cuMemUnmap");
+                if unmapped.is_ok() {
+                    crate::trace::release(crate::trace::Range::Address(address));
+                    crate::trace::unmap(crate::trace::Range::Address(address));
+                }
                 result = result.and(unmapped);
                 if let Some(raw) = Arc::into_inner(handle) {
                     // SAFETY: this was the last segment referencing the imported handle.
@@ -1165,6 +1236,7 @@ impl SegmentedMapping {
             return Err(error);
         }
         self.segments[index].2 = Some(Arc::new(handle));
+        crate::trace::map(crate::trace::Range::Address(address));
         self.grant(offset, bytes, self.segments[index].3)
     }
 
@@ -1205,6 +1277,10 @@ impl Drop for SegmentedMapping {
         // segments queues one reclaimer job rather than thousands.
         for (index, (offset, bytes, handle, _)) in self.segments.iter_mut().enumerate() {
             if let Some(handle) = handle.take() {
+                // The memory trace states the segment unmapped when its owner gives it up.
+                let segment = crate::trace::Range::Address(self.address + *offset as u64);
+                crate::trace::release(segment);
+                crate::trace::unmap_dropped(segment);
                 match Arc::into_inner(handle) {
                     Some(raw) => {
                         self.range

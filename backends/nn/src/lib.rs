@@ -40,7 +40,7 @@ mod load;
 pub use load::{adapter, checkpoint, weights};
 
 pub use adapter::{Adapter, Fusion};
-pub use capability::{ContentBatch, ExpertExchange, NO_SLOT, TokenBatch, spans};
+pub use capability::{ContentBatch, ExpertExchange, NO_PAGE, NO_SLOT, TokenBatch, spans};
 pub use checkpoint::{
     Checkpoint, CheckpointFile, FileIdentity, Library, PipelineIndex, Snapshot, Source, Sources,
     TensorLocation,
@@ -49,6 +49,6 @@ pub use collective::Split;
 pub use error::{Error, ModelId, Refusal, Result};
 pub use tensor::{D, DType, Device, IndexOp, Module, Shape, Tensor};
 pub use weights::{
-    Layout, MetaWeights, PartBlock, Provenance, RetainedWeights, Rows, Tiles, VarBuilder,
+    Layout, MetaWeights, Padding, PartBlock, Provenance, RetainedWeights, Rows, Tiles, VarBuilder,
     WeightKey, WeightLoader, WeightSource, arrange, check_arrange,
 };

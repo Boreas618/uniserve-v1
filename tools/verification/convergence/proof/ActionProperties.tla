@@ -23,66 +23,64 @@ RouteDom == DOMAIN route = Replicas
 -----------------------------------------------------------------------------
 (* Every step keeps the routes and the roles but a replica's own.           *)
 
-Kept == UNCHANGED <<route, role>>
+RoutesKept == UNCHANGED <<route, role>>
 
 LEMMA FrameDaemon ==
   ASSUME NEW input, NEW xs, DaemonActs(input, xs), OutsideDaemon
-  PROVE  Kept
-  BY DEF OutsideDaemon, Kept
+  PROVE  RoutesKept
+  BY DEF OutsideDaemon, RoutesKept
 
 LEMMA Frame ==
   ASSUME [Next]_vars
-  PROVE  \/ Kept
+  PROVE  \/ RoutesKept
          \/ \E r \in Replicas : Follow(r)
          \/ \E r \in Replicas, x \in Roles : RoleSwitch(r, x)
   <1>1. CASE UNCHANGED vars
-    BY <1>1 DEF vars, blockVars, Kept
+    BY <1>1 DEF vars, blockVars, RoutesKept
   <1>2. CASE Apply
-    BY <1>2 DEF Apply, OutsideDaemon, Kept
+    BY <1>2 DEF Apply, OutsideDaemon, RoutesKept
   <1>3. CASE \E kind \in {"commit", "rollback", "threshold", "begin_trial"} : Decide(kind)
-    BY <1>3 DEF Decide, OutsideDaemon, Kept
+    BY <1>3 DEF Decide, OutsideDaemon, RoutesKept
   <1>3a. CASE \E st \in Steers : Steer(st)
-    BY <1>3a DEF Steer, OutsideDaemon, Kept
+    BY <1>3a DEF Steer, OutsideDaemon, RoutesKept
   <1>4. CASE Wake
-    BY <1>4 DEF Wake, OutsideDaemon, Kept
+    BY <1>4 DEF Wake, OutsideDaemon, RoutesKept
   <1>5. CASE TakeEnd
-    BY <1>5 DEF TakeEnd, OutsideDaemon, Kept
+    BY <1>5 DEF TakeEnd, OutsideDaemon, RoutesKept
   <1>6. CASE RetainWeights
-    BY <1>6 DEF RetainWeights, OutsideDaemon, Kept
-  <1>7. CASE \E l \in StopEngines : StopEngine(l)
-    BY <1>7 DEF StopEngine, OutsideDaemon, Kept
+    BY <1>6 DEF RetainWeights, OutsideDaemon, RoutesKept
   <1>8. CASE \E x \in Executors : Perform(x)
-    BY <1>8 DEF Perform, Kept
+    BY <1>8 DEF Perform, RoutesKept
   <1>9. CASE \E l \in Launches :
                \/ Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l)
                \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
     <2> SUFFICES ASSUME NEW l \in Launches,
                         \/ Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l)
                         \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
-                 PROVE  Kept
+                 PROVE  RoutesKept
       BY <1>9
     <2>1. CASE Receive(l)
-      BY <2>1 DEF Receive, Kept
+      BY <2>1 DEF Receive, RoutesKept
     <2>2. CASE PrepareEnds(l)
-      BY <2>2 DEF PrepareEnds, blockVars, Kept
+      BY <2>2 DEF PrepareEnds, blockVars, RoutesKept
     <2>3. CASE Fault(l)
-      BY <2>3 DEF Fault, blockVars, Kept
+      BY <2>3 DEF Fault, blockVars, RoutesKept
     <2>4. CASE Lose(l)
-      BY <2>4 DEF Lose, Kept
+      BY <2>4 DEF Lose, RoutesKept
     <2>5. CASE Greet(l)
-      BY <2>5 DEF Greet, blockVars, Kept
+      BY <2>5 DEF Greet, blockVars, RoutesKept
     <2>6. CASE Park(l)
-      BY <2>6 DEF Park, Kept
+      BY <2>6 DEF Park, RoutesKept
     <2>7. CASE Undeliver(l)
-      BY <2>7 DEF Undeliver, blockVars, Kept
+      BY <2>7 DEF Undeliver, blockVars, RoutesKept
     <2>8. CASE GiveBack(l)
-      BY <2>8 DEF GiveBack, Kept
+      BY <2>8 DEF GiveBack, RoutesKept
     <2>9. CASE Drained(l)
-      BY <2>9 DEF Drained, blockVars, Kept
+      BY <2>9 DEF Drained, blockVars, RoutesKept
     <2>10. CASE Run(l)
-      BY <2>10 DEF Run, blockVars, Kept
+      BY <2>10 DEF Run, blockVars, RoutesKept
     <2>11. CASE \E b \in Buckets : Install(l, b)
-      BY <2>11 DEF Install, blockVars, Kept
+      BY <2>11 DEF Install, blockVars, RoutesKept
     <2> QED
       BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8, <2>9, <2>10, <2>11
   <1>10. CASE \E w \in Worlds : \/ SwitchWhole(w) \/ SwitchEnds(w) \/ GoesBack(w)
@@ -90,24 +88,24 @@ LEMMA Frame ==
     <2> SUFFICES ASSUME NEW w \in Worlds,
                         \/ SwitchWhole(w) \/ SwitchEnds(w) \/ GoesBack(w)
                         \/ \E b \in Buckets : SwitchBucket(w, b) \/ Batch(w, b)
-                 PROVE  Kept
+                 PROVE  RoutesKept
       BY <1>10
     <2>1. CASE SwitchWhole(w)
-      BY <2>1 DEF SwitchWhole, blockVars, Kept
+      BY <2>1 DEF SwitchWhole, blockVars, RoutesKept
     <2>2. CASE SwitchEnds(w)
-      BY <2>2 DEF SwitchEnds, blockVars, Kept
+      BY <2>2 DEF SwitchEnds, blockVars, RoutesKept
     <2>3. CASE GoesBack(w)
-      BY <2>3 DEF GoesBack, blockVars, Kept
+      BY <2>3 DEF GoesBack, blockVars, RoutesKept
     <2>4. CASE \E b \in Buckets : SwitchBucket(w, b) \/ Batch(w, b)
-      BY <2>4 DEF SwitchBucket, Batch, blockVars, Kept
+      BY <2>4 DEF SwitchBucket, Batch, blockVars, RoutesKept
     <2> QED
       BY <2>1, <2>2, <2>3, <2>4
   <1>11. CASE \E q \in Requests : \/ Decode(q) \/ Finish(q) \/ Migrate(q) \/ \E r \in Replicas : Arrive(q, r)
-    BY <1>11 DEF Decode, Finish, Migrate, Arrive, ArriveAt, Kept
+    BY <1>11 DEF Decode, Finish, Migrate, Arrive, ArriveAt, RoutesKept
   <1>12. CASE \E r \in Replicas : Follow(r) \/ \E x \in Roles : RoleSwitch(r, x)
     BY <1>12
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>3a, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
+    BY <1>1, <1>2, <1>3, <1>3a, <1>4, <1>5, <1>6, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
 
 -----------------------------------------------------------------------------
 (* The routes stay a function of the replicas.                              *)
@@ -118,8 +116,8 @@ LEMMA RouteDomInit == Init => RouteDom
 LEMMA RouteDomNext == RouteDom /\ [Next]_vars => RouteDom'
   <1> SUFFICES ASSUME RouteDom, [Next]_vars PROVE RouteDom'
     OBVIOUS
-  <1>1. CASE Kept
-    BY <1>1 DEF Kept, RouteDom
+  <1>1. CASE RoutesKept
+    BY <1>1 DEF RoutesKept, RouteDom
   <1>2. CASE \E r \in Replicas : Follow(r)
     BY <1>2 DEF Follow, RouteDom
   <1>3. CASE \E r \in Replicas, x \in Roles : RoleSwitch(r, x)
@@ -136,8 +134,8 @@ THEOREM RouteDomHolds == Spec => []RouteDom
 LEMMA StepRoleOnly ==
   ASSUME [Next]_vars
   PROVE  role' # role => UNCHANGED <<pages, req, route>>
-  <1>1. CASE Kept
-    BY <1>1 DEF Kept
+  <1>1. CASE RoutesKept
+    BY <1>1 DEF RoutesKept
   <1>2. CASE \E r \in Replicas : Follow(r)
     BY <1>2 DEF Follow
   <1>3. CASE \E r \in Replicas, x \in Roles : RoleSwitch(r, x)
@@ -148,8 +146,8 @@ LEMMA StepRoleOnly ==
 LEMMA StepSwitchMovesNoBlock ==
   ASSUME [Next]_vars
   PROVE  route' # route => UNCHANGED pages
-  <1>1. CASE Kept
-    BY <1>1 DEF Kept
+  <1>1. CASE RoutesKept
+    BY <1>1 DEF RoutesKept
   <1>2. CASE \E r \in Replicas : Follow(r)
     BY <1>2 DEF Follow
   <1>3. CASE \E r \in Replicas, x \in Roles : RoleSwitch(r, x)
@@ -168,8 +166,8 @@ LEMMA StepOneAtATime ==
       BY <2>1, FS_EmptySet
   <1>2. CASE route' # route
     <2>1. PICK r \in Replicas : Follow(r)
-      <3>1. ~Kept
-        BY <1>2 DEF Kept
+      <3>1. ~RoutesKept
+        BY <1>2 DEF RoutesKept
       <3>2. ~\E r \in Replicas, x \in Roles : RoleSwitch(r, x)
         BY <1>2 DEF RoleSwitch
       <3> QED

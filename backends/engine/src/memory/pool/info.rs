@@ -1,60 +1,13 @@
-//! What a rank reports of its KV cache planes: their layout, the segments they are made of, and
-//! where each unit's bytes lie for copies between processes.
+//! What a rank reports of its arena: the segments its region's memory is made of, and where each
+//! unit's bytes lie for copies between processes.
 
-use proto::request::PrefixCacheDtype;
 use serde::{Deserialize, Serialize};
 
-use crate::batch::cache::CacheGroup;
+pub(crate) use crate::memory::exclusive::CacheSegment;
 
-/// Physical cache unit pool exposed by a worker that executes AR work.
-///
-/// The pool is `num_units` allocation units, unit zero being the padding
-/// sentinel. Each group's logical pages draw `units_per_page` units from the
-/// one pool, so the scheduler accounts every group's demand in units. Each
-/// group also places this rank's share of the model's logical cache: its
-/// layers by global id and its KV heads by offset.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PrefixCacheInfo {
-    /// Allocation units in the pool, including the unit-zero sentinel.
-    pub num_units: u32,
-    /// Element data type of cache tensors.
-    pub dtype: PrefixCacheDtype,
-    /// Cache groups in table order.
-    pub groups: Vec<CacheGroup>,
-    /// Where the bytes of every unit lie in the rank's retained device
-    /// storage, run by run, for copies between processes (a prefill/decode
-    /// transfer); empty for planes not retained at a Storage Server.
-    #[serde(default)]
-    pub plane_runs: Vec<CachePlaneRun>,
-    /// Units `1..=scratch_units` the rank's warmup lends to its startup
-    /// forwards. A standby worker warms up on them while its predecessor
-    /// serves, so the engine never allocates them.
-    pub scratch_units: u32,
-    /// The segments the rank's value and state planes are made of, in unit order, each
-    /// of whole units that give storage back and are created again whole;
-    /// empty for planes not split.
-    #[serde(default)]
-    pub segments: Vec<CacheSegment>,
-    /// The segments the planes hold, `[0, held_segments)`: the engine
-    /// allocates no unit of the segments after, whose storage was given back.
-    #[serde(default)]
-    pub held_segments: u32,
-    /// The units the planes map read-only from the predecessor epoch's
-    /// planes, `[inherited_start, inherited_start + inherited_units)`: they
-    /// hold the predecessor's pages, which the engine reads once its index
-    /// is imported and allocates only once the predecessor is gone and the
-    /// rank took its storage; zero for planes of their own.
-    #[serde(default)]
-    pub inherited_start: u32,
-    #[serde(default)]
-    pub inherited_units: u32,
-}
-
-pub(crate) use crate::memory::exclusive::{CachePlaneRun, CacheSegment};
-
-/// The exact segments a rank's KV cache planes are made of, and how many of
-/// the leading ones exist: a relaunched rank of the same epoch, or a
-/// standby rank group's, lays its planes out alike and takes them.
+/// The exact segments a rank's arena is made of, and how many of the leading ones exist: a
+/// relaunched rank of the same epoch, or a standby rank group's, lays its arena out alike and
+/// takes them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CacheTable {
     pub segments: Vec<CacheSegment>,

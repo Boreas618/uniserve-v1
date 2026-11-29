@@ -6,14 +6,24 @@
 // for steps whose routes are too few to fill the routed products' smallest tile (`moe.rs`,
 // `Tactic::Routes`).
 //
-// The stacks are in the layout `fused_moe` reads them in (`checkpoint::Layout::BlockMajorK`, the
-// arrangement trtllm-gen's routed BF16 products read): an expert's matrix `[rows, columns]` is
-// stored as `[columns / 64, rows, 64]`, its columns in blocks of 64 elements, each block holding
-// every row, and its rows permuted for the 128-row epilogue tile. A first product's rows
-// `[up (width) | gate (width)]` are first interleaved (up row `c` at `2c`, gate row `c` at
-// `2c + 1`); then within each block of 32 rows, row `r` moves to `(r % 4) · 8 + r / 4`.
+// The products read BF16 or FP16 stacks and activations (the first and second products of each
+// type are one template, `routes_up_gate` and `routes_down`); the down product fused with a
+// shared expert is BF16 alone. The stacks are in the layout `fused_moe` reads them in
+// (`checkpoint::Layout::BlockMajorK`, the arrangement trtllm-gen's routed BF16 products read):
+// an expert's matrix `[rows, columns]` is stored as `[columns / 64, rows, 64]`, its columns in
+// blocks of 64 elements, each block holding every row, and its rows permuted for the 128-row
+// epilogue tile. A first product's rows `[up (width) | gate (width)]` are first interleaved (up
+// row `c` at `2c`, gate row `c` at `2c + 1`); then within each block of 32 rows, row `r` moves to
+// `(r % 4) · 8 + r / 4`.
+//
+// The step-produced operands (activations, slots, route weights, router gate) are read only after
+// `griddepcontrol.wait`, with ordinary coherent loads, so they are not `__restrict__`: the compiler
+// would otherwise turn their reads into read-only-path (`ld.global.nc`) loads, which may be served
+// from a non-coherent line fetched before the predecessor's writes and which `ptxas` may move above
+// the wait. The expert stacks are model weights and keep `__ldg`.
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
 
@@ -33,19 +43,43 @@ __device__ __forceinline__ float halfwarp_reduce_sum(float v) {
     return v;
 }
 
-__device__ __forceinline__ float dot8_bf16(uint4 a, uint4 b) {
-    const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&a);
-    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&b);
+/// The 16-bit element types the per-route products read and write: a pair's widening to FP32
+/// and an FP32 value's rounding to nearest.
+template <typename T>
+struct Element;
+
+template <>
+struct Element<__nv_bfloat16> {
+    using Pair = __nv_bfloat162;
+    __device__ __forceinline__ static float2 widen(Pair v) { return __bfloat1622float2(v); }
+    __device__ __forceinline__ static __nv_bfloat16 narrow(float v) { return __float2bfloat16(v); }
+};
+
+template <>
+struct Element<__half> {
+    using Pair = __half2;
+    __device__ __forceinline__ static float2 widen(Pair v) { return __half22float2(v); }
+    __device__ __forceinline__ static __half narrow(float v) { return __float2half_rn(v); }
+};
+
+/// The FP32 dot product of two vectors of eight `T` elements, summed in element order.
+template <typename T>
+__device__ __forceinline__ float dot8(uint4 a, uint4 b) {
+    using Pair = typename Element<T>::Pair;
+    const Pair* a2 = reinterpret_cast<const Pair*>(&a);
+    const Pair* b2 = reinterpret_cast<const Pair*>(&b);
     float acc = 0.0f;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        float2 fa = __bfloat1622float2(a2[i]);
-        float2 fb = __bfloat1622float2(b2[i]);
+        float2 fa = Element<T>::widen(a2[i]);
+        float2 fb = Element<T>::widen(b2[i]);
         acc = fmaf(fa.x, fb.x, acc);
         acc = fmaf(fa.y, fb.y, acc);
     }
     return acc;
 }
+
+__device__ __forceinline__ float dot8_bf16(uint4 a, uint4 b) { return dot8<__nv_bfloat16>(a, b); }
 
 /// The stored row of logical row `r` of an expert's matrix: its place after the epilogue
 /// tile's permutation of each block of 32 rows (the module documentation).
@@ -58,18 +92,21 @@ __device__ __forceinline__ int32_t stored_row(int32_t r) {
 ///
 ///   gated[route, c] = silu(gate_e[c] · x) · (up_e[c] · x),  x = hidden[route / top]
 ///
-///   hidden:  [tokens, hidden] BF16
-///   up_gate: [held, 2 · intermediate, hidden] BF16 in the stacks' layout
+///   hidden:  [tokens, hidden] T
+///   up_gate: [held, 2 · intermediate, hidden] T in the stacks' layout
 ///   ids:     [tokens · top] U32 slots
-///   gated:   [tokens · top, intermediate] BF16, zeros for a route whose slot is not held
+///   gated:   [tokens · top, intermediate] T, zeros for a route whose slot is not held
+///
+/// `T` is BF16 or FP16 (`Element`); every product and sum is FP32.
 ///
 /// Grid `(ceil(intermediate / 8), tokens · top)`, 256 threads: a warp an output column, the
 /// token's row staged in shared memory (`hidden % 8 == 0`, `hidden · 2` bytes of it).
-extern "C" __global__ void __launch_bounds__(256) evoserve_routes_up_gate_bf16(
-    const __nv_bfloat16* __restrict__ hidden,
-    const __nv_bfloat16* __restrict__ up_gate,
-    const uint32_t* __restrict__ ids,
-    __nv_bfloat16* __restrict__ gated,
+template <typename T>
+__device__ __forceinline__ void routes_up_gate(
+    const T* hidden,
+    const T* __restrict__ up_gate,
+    const uint32_t* ids,
+    T* __restrict__ gated,
     int32_t tokens,
     int32_t top,
     int32_t hidden_size,
@@ -86,8 +123,13 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_routes_up_gate_bf16(
     const int32_t lane = threadIdx.x & 31;
     const int32_t col = blockIdx.x * 8 + warp_id;
 
-    // `hidden` was written before the router GEMM and `topk_softmax`, so stage the token's row
-    // into shared memory before `griddepcontrol.wait` to overlap it with `topk_softmax`'s tail.
+    // A dependent launch may start while earlier kernels of the step still run; the wait makes all
+    // their writes visible. `hidden` and `ids` are produced in the step and the expert weights read
+    // depend on `ids`, so the kernel touches global memory only after it.
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
     extern __shared__ uint4 s_x[];
     const int32_t token = route / top;
     const int32_t vecs = hidden_size >> 3;
@@ -97,14 +139,11 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_routes_up_gate_bf16(
         s_x[i] = x_row[i];
     }
 
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
     const uint32_t expert = ids[route];
     const int32_t local_e = static_cast<int32_t>(expert) - first_expert;
     if (local_e < 0 || local_e >= held_experts) {
         if (lane == 0 && col < intermediate) {
-            gated[static_cast<int64_t>(route) * intermediate + col] = __float2bfloat16(0.0f);
+            gated[static_cast<int64_t>(route) * intermediate + col] = Element<T>::narrow(0.0f);
         }
         return;
     }
@@ -138,10 +177,10 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_routes_up_gate_bf16(
         const uint4 uv1 = __ldg(e_base + (kb1 * rows_m + r_up) * 8 + inner1);
         const uint4 gv1 = __ldg(e_base + (kb1 * rows_m + r_gate) * 8 + inner1);
 
-        up_acc += dot8_bf16(xv0, uv0);
-        gate_acc += dot8_bf16(xv0, gv0);
-        up_acc += dot8_bf16(xv1, uv1);
-        gate_acc += dot8_bf16(xv1, gv1);
+        up_acc += dot8<T>(xv0, uv0);
+        gate_acc += dot8<T>(xv0, gv0);
+        up_acc += dot8<T>(xv1, uv1);
+        gate_acc += dot8<T>(xv1, gv1);
     }
     if (i < vecs) {
         const int64_t kb = static_cast<int64_t>(i >> 3);
@@ -149,8 +188,8 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_routes_up_gate_bf16(
         const uint4 xv = s_x[i];
         const uint4 uv = __ldg(e_base + (kb * rows_m + r_up) * 8 + inner);
         const uint4 gv = __ldg(e_base + (kb * rows_m + r_gate) * 8 + inner);
-        up_acc += dot8_bf16(xv, uv);
-        gate_acc += dot8_bf16(xv, gv);
+        up_acc += dot8<T>(xv, uv);
+        gate_acc += dot8<T>(xv, gv);
     }
 
     up_acc = warp_reduce_sum(up_acc);
@@ -159,7 +198,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_routes_up_gate_bf16(
     if (lane == 0) {
         float silu_g = gate_acc / (1.0f + __expf(-gate_acc));
         gated[static_cast<int64_t>(route) * intermediate + col] =
-            __float2bfloat16(silu_g * up_acc);
+            Element<T>::narrow(silu_g * up_acc);
     }
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
@@ -171,20 +210,21 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_routes_up_gate_bf16(
 ///
 ///   out[t, h] = Σ_k weights[t, k] · down_e[h] · gated[t · top + k]
 ///
-///   gated:   [tokens · top, intermediate] BF16
-///   down:    [held, hidden, intermediate] BF16 in the stacks' layout
+///   gated:   [tokens · top, intermediate] T
+///   down:    [held, hidden, intermediate] T in the stacks' layout
 ///   ids:     [tokens, top] U32 slots
 ///   weights: [tokens, top] F32
-///   out:     [tokens, hidden] BF16
+///   out:     [tokens, hidden] T
 ///
 /// Grid `(ceil(hidden / 16), tokens)`, 256 threads: a half-warp an output channel, the token's
 /// gated rows staged in shared memory (`top · intermediate · 2 + top · 8` bytes).
-extern "C" __global__ void __launch_bounds__(256) evoserve_routes_down_bf16(
-    const __nv_bfloat16* __restrict__ gated,
-    const __nv_bfloat16* __restrict__ down,
-    const uint32_t* __restrict__ ids,
-    const float* __restrict__ weights,
-    __nv_bfloat16* __restrict__ out,
+template <typename T>
+__device__ __forceinline__ void routes_down(
+    const T* gated,
+    const T* __restrict__ down,
+    const uint32_t* ids,
+    const float* weights,
+    T* __restrict__ out,
     int32_t tokens,
     int32_t top,
     int32_t hidden_size,
@@ -200,15 +240,19 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_routes_down_bf16(
     //   uint4  s_gated[top * (intermediate / 8)]
     //   int32  s_local_e[top]
     //   float  s_weights[top]
-    extern __shared__ uint8_t smem[];
+    extern __shared__ uint8_t s_down[];
     const int32_t i_vecs = intermediate >> 3;
     const int32_t total_g_vecs = top * i_vecs;
-    uint4* s_gated = reinterpret_cast<uint4*>(smem);
+    uint4* s_gated = reinterpret_cast<uint4*>(s_down);
     int32_t* s_local_e = reinterpret_cast<int32_t*>(s_gated + total_g_vecs);
     float* s_weights = reinterpret_cast<float*>(s_local_e + top);
 
     const uint4* g_base = reinterpret_cast<const uint4*>(
         gated + static_cast<int64_t>(token) * top * intermediate);
+
+    // A dependent launch may start while earlier kernels of the step still run; the wait makes all
+    // their writes visible. `gated`, `ids` and `weights` are produced in the step, so every global
+    // read follows it.
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
@@ -259,21 +303,21 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_routes_down_bf16(
                                        : make_uint4(0u, 0u, 0u, 0u);
             const uint4 w3 = (e3 >= 0) ? __ldg(down4 + static_cast<int64_t>(e3) * expert_u4 + col_off)
                                        : make_uint4(0u, 0u, 0u, 0u);
-            if (e0 >= 0) lane_total = fmaf(s_weights[r + 0], dot8_bf16(s_gated[(r + 0) * 16 + lane16], w0), lane_total);
-            if (e1 >= 0) lane_total = fmaf(s_weights[r + 1], dot8_bf16(s_gated[(r + 1) * 16 + lane16], w1), lane_total);
-            if (e2 >= 0) lane_total = fmaf(s_weights[r + 2], dot8_bf16(s_gated[(r + 2) * 16 + lane16], w2), lane_total);
-            if (e3 >= 0) lane_total = fmaf(s_weights[r + 3], dot8_bf16(s_gated[(r + 3) * 16 + lane16], w3), lane_total);
+            if (e0 >= 0) lane_total = fmaf(s_weights[r + 0], dot8<T>(s_gated[(r + 0) * 16 + lane16], w0), lane_total);
+            if (e1 >= 0) lane_total = fmaf(s_weights[r + 1], dot8<T>(s_gated[(r + 1) * 16 + lane16], w1), lane_total);
+            if (e2 >= 0) lane_total = fmaf(s_weights[r + 2], dot8<T>(s_gated[(r + 2) * 16 + lane16], w2), lane_total);
+            if (e3 >= 0) lane_total = fmaf(s_weights[r + 3], dot8<T>(s_gated[(r + 3) * 16 + lane16], w3), lane_total);
         }
         for (; r < top; ++r) {
             const int32_t e = s_local_e[r];
             if (e >= 0) {
                 const uint4 wv = __ldg(down4 + static_cast<int64_t>(e) * expert_u4 + col_off);
-                lane_total = fmaf(s_weights[r], dot8_bf16(s_gated[r * 16 + lane16], wv), lane_total);
+                lane_total = fmaf(s_weights[r], dot8<T>(s_gated[r * 16 + lane16], wv), lane_total);
             }
         }
         const float total = halfwarp_reduce_sum(lane_total);
         if (lane16 == 0) {
-            out[static_cast<int64_t>(token) * hidden_size + h] = __float2bfloat16(total);
+            out[static_cast<int64_t>(token) * hidden_size + h] = Element<T>::narrow(total);
         }
 #if __CUDA_ARCH__ >= 900
         asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
@@ -294,19 +338,46 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_routes_down_bf16(
         for (int32_t i = lane16; i < i_vecs; i += 16) {
             const int64_t kb = static_cast<int64_t>(i >> 3);
             const int64_t inner = static_cast<int64_t>(i & 7);
-            acc += dot8_bf16(gr_ptr[i], __ldg(e_base + (kb * rows_m + r_down) * 8 + inner));
+            acc += dot8<T>(gr_ptr[i], __ldg(e_base + (kb * rows_m + r_down) * 8 + inner));
         }
         lane_total = fmaf(s_weights[r], acc, lane_total);
     }
 
     const float total = halfwarp_reduce_sum(lane_total);
     if (lane16 == 0) {
-        out[static_cast<int64_t>(token) * hidden_size + h] = __float2bfloat16(total);
+        out[static_cast<int64_t>(token) * hidden_size + h] = Element<T>::narrow(total);
     }
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 }
+
+// The per-route products' entries, one for each element type of the stacks and activations.
+
+#define EVOSERVE_ROUTES_UP_GATE(name, T)                                                        \
+    extern "C" __global__ void __launch_bounds__(256) name(                                   \
+        const T* hidden, const T* __restrict__ up_gate, const uint32_t* ids,                  \
+        T* __restrict__ gated, int32_t tokens, int32_t top,                                   \
+        int32_t hidden_size, int32_t intermediate, int32_t first_expert,                      \
+        int32_t held_experts) {                                                               \
+        routes_up_gate<T>(hidden, up_gate, ids, gated, tokens, top, hidden_size,              \
+                          intermediate, first_expert, held_experts);                          \
+    }
+
+#define EVOSERVE_ROUTES_DOWN(name, T)                                                           \
+    extern "C" __global__ void __launch_bounds__(256) name(                                   \
+        const T* gated, const T* __restrict__ down, const uint32_t* ids,                      \
+        const float* weights,                                                                 \
+        T* __restrict__ out, int32_t tokens, int32_t top, int32_t hidden_size,                \
+        int32_t intermediate, int32_t first_expert, int32_t held_experts) {                   \
+        routes_down<T>(gated, down, ids, weights, out, tokens, top, hidden_size,              \
+                       intermediate, first_expert, held_experts);                             \
+    }
+
+EVOSERVE_ROUTES_UP_GATE(evoserve_routes_up_gate_bf16, __nv_bfloat16)
+EVOSERVE_ROUTES_UP_GATE(evoserve_routes_up_gate_f16, __half)
+EVOSERVE_ROUTES_DOWN(evoserve_routes_down_bf16, __nv_bfloat16)
+EVOSERVE_ROUTES_DOWN(evoserve_routes_down_f16, __half)
 
 __device__ __forceinline__ float silu_f32_r(float x) {
     return x / (1.0f + __expf(-x));
@@ -335,20 +406,20 @@ __device__ __forceinline__ uint4 silu_mul_u4_r(uint4 gv, uint4 uv) {
 ///   out[t, h] = Σ_k weights[t, k] · (down_e[h] · gated[t · top + k])
 ///             + sigmoid(router_gate[t]) · (shared_down[h] · (silu(shared_gate[t]) ⊙ shared_up[t]))
 ///
-/// Stages the shared expert's gated activation in shared memory before `griddepcontrol.wait`,
-/// overlapping with `evoserve_routes_up_gate_bf16`, and eliminates the separate
-/// `shared_expert_add` kernel launch and output round-trip on small decode/verify batches.
+/// Eliminates the separate `shared_expert_add` kernel launch and output round-trip on small
+/// decode/verify batches. Only the shared down projection's weight row is fetched (into L2) before
+/// `griddepcontrol.wait`; every activation and routing operand is read after it.
 ///
 /// Grid `(ceil(hidden / 16), tokens)`, 256 threads. Dynamic shared memory:
 /// `(top * intermediate + shared_k) * 2 + top * 8 + 4` bytes (rounded up to 16 bytes).
 extern "C" __global__ void __launch_bounds__(256) evoserve_routes_down_shared_bf16(
-    const __nv_bfloat16* __restrict__ gated,
+    const __nv_bfloat16* gated,
     const __nv_bfloat16* __restrict__ down,
-    const uint32_t* __restrict__ ids,
-    const float* __restrict__ weights,
-    const __nv_bfloat16* __restrict__ shared_gate,
-    const __nv_bfloat16* __restrict__ shared_up,
-    const __nv_bfloat16* __restrict__ router_gate,
+    const uint32_t* ids,
+    const float* weights,
+    const __nv_bfloat16* shared_gate,
+    const __nv_bfloat16* shared_up,
+    const __nv_bfloat16* router_gate,
     const __nv_bfloat16* __restrict__ shared_down,
     __nv_bfloat16* __restrict__ out,
     int32_t tokens,
@@ -376,10 +447,30 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_routes_down_shared_bf
     float* s_weights = reinterpret_cast<float*>(s_local_e + top);
     float* s_router_sig = s_weights + top;
 
-    // Stage shared-expert gated activation, router gate, and routing metadata BEFORE
-    // `griddepcontrol.wait`: `shared_*`, `ids`, and `weights` are all complete prior to
-    // `routes_up_gate_bf16`, so their loads and the entire shared-expert down projection overlap
-    // `routes_up_gate_bf16` via Blackwell PDL.
+    const int32_t group_id = threadIdx.x >> 4;   // 0..15
+    const int32_t lane16 = threadIdx.x & 15;     // 0..15
+    const int32_t h = blockIdx.x * 16 + group_id;
+    const bool valid_h = (h < hidden_size);
+    const uint4* sw_row = reinterpret_cast<const uint4*>(
+        shared_down + static_cast<int64_t>(h) * shared_k);
+
+    // The shared down projection's weights are loaded with the model, so the half-warp prefetches
+    // its row into L2 (one 128-byte line, 8 vectors, per lane and step) while the preceding kernel
+    // finishes.
+    if (valid_h) {
+        for (int32_t i = lane16 * 8; i < shared_vecs; i += 16 * 8) {
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(sw_row + i));
+        }
+    }
+
+    // A dependent launch may start while earlier kernels of the step still run; the wait makes all
+    // their writes visible. Before it the kernel may read only what no kernel of the step writes:
+    // the shared expert's activations, the router gate, `ids`, `weights` and `gated` are all
+    // produced in the step, and the routed weights read depend on `ids`, so they follow it.
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
     const bool aligned_gu =
         ((shared_gate_stride & 7) == 0) && ((shared_up_stride & 7) == 0) &&
         ((reinterpret_cast<uintptr_t>(shared_gate) & 15) == 0) &&
@@ -410,19 +501,16 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_routes_down_shared_bf
         s_router_sig[0] = sigmoid_f32_r(
             __bfloat162float(router_gate[static_cast<int64_t>(token) * router_gate_stride]));
     }
+    const uint4* g_base = reinterpret_cast<const uint4*>(
+        gated + static_cast<int64_t>(token) * top * intermediate);
+    for (int32_t i = threadIdx.x; i < total_g_vecs; i += 256) {
+        s_gated[i] = g_base[i];
+    }
     __syncthreads();
 
-    const int32_t group_id = threadIdx.x >> 4;   // 0..15
-    const int32_t lane16 = threadIdx.x & 15;     // 0..15
-    const int32_t h = blockIdx.x * 16 + group_id;
-    const bool valid_h = (h < hidden_size);
-
-    // Compute the sigmoid-gated shared expert down projection and prefetch the first 4 routed
-    // expert weight vectors BEFORE waiting on `routes_up_gate_bf16`.
+    // The sigmoid-gated shared expert down projection.
     float lane_total = 0.0f;
     if (valid_h) {
-        const uint4* sw_row = reinterpret_cast<const uint4*>(
-            shared_down + static_cast<int64_t>(h) * shared_k);
         float sh_acc = 0.0f;
         for (int32_t i = lane16; i < shared_vecs; i += 16) {
             sh_acc += dot8_bf16(s_shared_h[i], __ldg(sw_row + i));
@@ -440,41 +528,13 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_routes_down_shared_bf
     const int64_t expert_u4 = expert_stride >> 3;
     const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
 
-    uint4 pref_w0 = zero4, pref_w1 = zero4, pref_w2 = zero4, pref_w3 = zero4;
-    if (valid_h && i_vecs == 16 && top >= 4) {
-        const int32_t e0 = s_local_e[0];
-        const int32_t e1 = s_local_e[1];
-        const int32_t e2 = s_local_e[2];
-        const int32_t e3 = s_local_e[3];
-        if (e0 >= 0) pref_w0 = __ldg(down4 + static_cast<int64_t>(e0) * expert_u4 + col_off16);
-        if (e1 >= 0) pref_w1 = __ldg(down4 + static_cast<int64_t>(e1) * expert_u4 + col_off16);
-        if (e2 >= 0) pref_w2 = __ldg(down4 + static_cast<int64_t>(e2) * expert_u4 + col_off16);
-        if (e3 >= 0) pref_w3 = __ldg(down4 + static_cast<int64_t>(e3) * expert_u4 + col_off16);
-    }
-
-    const uint4* g_base = reinterpret_cast<const uint4*>(
-        gated + static_cast<int64_t>(token) * top * intermediate);
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
-    for (int32_t i = threadIdx.x; i < total_g_vecs; i += 256) {
-        s_gated[i] = g_base[i];
-    }
-    __syncthreads();
-
     if (!valid_h) {
         return;
     }
 
     if (i_vecs == 16) {
+        // Weight loads issue across batches of 4 routes before their products accumulate.
         int32_t r = 0;
-        if (top >= 4) {
-            if (s_local_e[0] >= 0) lane_total = fmaf(s_weights[0], dot8_bf16(s_gated[0 * 16 + lane16], pref_w0), lane_total);
-            if (s_local_e[1] >= 0) lane_total = fmaf(s_weights[1], dot8_bf16(s_gated[1 * 16 + lane16], pref_w1), lane_total);
-            if (s_local_e[2] >= 0) lane_total = fmaf(s_weights[2], dot8_bf16(s_gated[2 * 16 + lane16], pref_w2), lane_total);
-            if (s_local_e[3] >= 0) lane_total = fmaf(s_weights[3], dot8_bf16(s_gated[3 * 16 + lane16], pref_w3), lane_total);
-            r = 4;
-        }
         for (; r + 3 < top; r += 4) {
             const int32_t e0 = s_local_e[r + 0];
             const int32_t e1 = s_local_e[r + 1];

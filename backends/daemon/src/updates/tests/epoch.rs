@@ -298,6 +298,7 @@ fn a_change_of_the_replica_count_moves_every_replica() {
                         deadline_ms: 5_000,
                         shrink: false,
                         complete,
+                        lend: false,
                     })],
                     "{case}: engine {engine}"
                 );
@@ -457,6 +458,7 @@ fn a_replica_added_beside_a_kept_layout_moves_no_memory_of_it() {
             deadline_ms: 5_000,
             shrink: false,
             complete: false,
+            lend: false,
         })]
     );
     assert_eq!(deployment.status()["shrink"].as_bool(), Some(false));
@@ -665,7 +667,7 @@ fn an_ask_for_room_of_no_target_is_refused() {
         deployment.engines.received(CONTROLLED),
         [command::Kind::Room(process::Room {
             id: 3,
-            refused: "no epoch update prepares this engine".to_owned(),
+            refused: "no update starts or prepares this engine".to_owned(),
         })]
     );
 }
@@ -693,6 +695,7 @@ fn a_target_of_the_same_layout_takes_the_memory_only_when_its_regions_are_its_ow
                 deadline_ms: 5_000,
                 shrink: moves,
                 complete: false,
+                lend: moves,
             })],
             "{shares:?}"
         );
@@ -810,6 +813,7 @@ fn a_rollback_on_trial_promotes_the_previous_epoch_before_the_target_drains() {
             deadline_ms: 5_000,
             shrink: false,
             complete: false,
+            lend: false,
         })
     );
     assert_eq!(deployment.entered(), ["switching", "rolled_back"]);
@@ -1488,6 +1492,44 @@ fn a_change_waits_for_a_committed_update_in_flight_to_end() {
     deployment.engines.run(&deployment.updater, BUILD);
     assert_eq!(deployment.updater.in_flight(), None);
     assert!(matches!(waiting.now_or_never(), Some(Ok(()))));
+}
+
+/// A change an epoch update carries renames the deployment once the update commits: the name
+/// stays the serving one while the update prepares and is on trial, and an update that rolls
+/// back leaves it.
+#[test]
+fn an_epoch_update_renames_the_deployment_once_it_commits() {
+    use futures::FutureExt as _;
+
+    let rename = |deployment: &Deployment, served: &std::sync::Mutex<Arc<str>>| {
+        crate::leader::rename_at_commit(&deployment.updater, 1, served, Arc::from("renamed"))
+            .now_or_never()
+            .is_some()
+    };
+    let name = |served: &std::sync::Mutex<Arc<str>>| served.lock().unwrap().to_string();
+
+    let mut committed = Deployment::new(Refusals::default());
+    let update = committed.epoch(1, PreviousEpoch::Parked, LONG);
+    committed.apply(update);
+    let served = std::sync::Mutex::new(Arc::from("serving"));
+    assert!(!rename(&committed, &served), "the update is on trial");
+    assert_eq!(name(&served), "serving");
+    committed.updater.commit().expect("an update is on trial");
+    committed.run();
+    assert!(rename(&committed, &served), "the update committed");
+    assert_eq!(name(&served), "renamed");
+
+    let mut rolled_back = Deployment::new(Refusals::default());
+    let update = rolled_back.epoch(1, PreviousEpoch::Parked, LONG);
+    rolled_back.apply(update);
+    rolled_back
+        .updater
+        .rollback(decision("worse"))
+        .expect("an update is on trial");
+    rolled_back.run();
+    let served = std::sync::Mutex::new(Arc::from("serving"));
+    assert!(rename(&rolled_back, &served), "the update ended");
+    assert_eq!(name(&served), "serving");
 }
 
 /// The same commit with the node's proof of the stop retires the previous epoch's storage.

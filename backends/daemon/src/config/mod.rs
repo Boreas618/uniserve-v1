@@ -7,7 +7,8 @@
 //! `video_config` for video generation, and so on). [`parse`] reads a package's `config.toml`;
 //! each part of the server reads its own table, and [`Config::engine_config`] resolves what of
 //! it builds the engine processes. No option comes from the command line, and none states which
-//! node serves it: a node finds its place in `hosts` by its own host name ([`Identity`]).
+//! node serves it: a node finds its place in `hosts`, its nodes' addresses, as the entry that
+//! resolves to an address of its own or the entry it is started as ([`node`], [`Identity`]).
 //!
 //! Some options configure what one kind of model serves: the token batch budgets and
 //! `chat_config` configure chat models, and `video_config` and `media_config` configure
@@ -15,6 +16,7 @@
 //! another kind rather than ignoring it ([`Stated::refuse_foreign_options`]).
 
 mod args;
+pub mod node;
 
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -88,7 +90,6 @@ fn scoped_options() -> impl Iterator<Item = (&'static str, Scope)> {
         lora_dir: Of(Kind::Video),
         dtype: Every,
         load_format: Every,
-        quantization: Every,
         mm_processor_kwargs: Every,
         package: Every,
         builtins: Every,
@@ -249,15 +250,10 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[reload(epoch)]
     pub load_format: Option<String>,
-    /// Precision policy: a `mode` and representations selected by module
-    /// under `modules`, which the model family interprets and refuses when
-    /// it does not serve them; empty selects the checkpoint's own
-    /// quantization.
-    #[reload(epoch)]
-    pub quantization: proto::config::Quantization,
     /// Options of the model's multimodal processor; the processor refuses
-    /// one it does not take.
-    #[reload(daemon)]
+    /// one it does not take. The engines' processor sizes requests by them, and an engine
+    /// profiles the largest requests they admit at its start.
+    #[reload(epoch)]
     pub mm_processor_kwargs: serde_json::Map<String, Value>,
     /// The deployment's root package as the engines build it, set by the base when it reads
     /// the package ([`crate::package::Package`]) and never stated: its directory and the digest
@@ -318,10 +314,13 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[reload(by = groups_effect)]
     pub worker_groups: Option<Vec<proto::config::WorkerGroupConfig>>,
-    /// The deployment's nodes, by host name, the leader first: each node runs `evoserve serve`
-    /// with the same package, finds itself in the list by its own host name (`uname -n`), and
-    /// joins the leader at `admin_config.join` of the first host. Empty, the deployment is one
-    /// node on whichever host serves it.
+    /// The deployment's nodes, the leader first, each by its address: a DNS name or an IP
+    /// literal that every other node resolves to reach it, which also names the node in the
+    /// deployment (the ranks a layout places on it, `engine_host`). Each node runs `evoserve
+    /// serve` with the same package, finds itself as the entry that resolves to an address of
+    /// its own, or as the entry it is started as (`--node`) ([`node`]), and joins the leader at
+    /// `admin_config.join` of the first entry. Empty, the deployment is one node on whichever
+    /// host serves it.
     #[reload(epoch)]
     pub hosts: Vec<String>,
     /// Host running the engine and ranks whose configuration omits a host.
@@ -416,7 +415,6 @@ impl Default for Config {
             lora_dir: None,
             dtype: ModelDtype::BFloat16,
             load_format: None,
-            quantization: proto::config::Quantization::default(),
             mm_processor_kwargs: serde_json::Map::new(),
             package: None,
             builtins: None,
@@ -591,8 +589,9 @@ impl Default for UpdateConfig {
 
 /// The configuration this deployment's epoch engines are built from.
 ///
-/// The engines' build is the one this daemon's image starts, [`proto::ENGINE_BUILD`]: a daemon starts every engine
-/// from its own image. An epoch a daemon of another image started states the build its
+/// The engines' build is the one this daemon's image starts with this daemon's sysroot
+/// ([`compile::sysroot::engine_build`]): a daemon starts every engine from its own image, in its
+/// own environment. An epoch a daemon of another image or sysroot started states the build its
 /// engines reported, so a configuration of this build differs from it (`epoch::change`).
 pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineConfig> {
     let engine_host = config
@@ -609,8 +608,8 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
             config.data_parallel_size.get(),
         )?,
     };
-    Ok(proto::config::EngineConfig {
-        executable: proto::ENGINE_BUILD.to_owned(),
+    let engine = proto::config::EngineConfig {
+        executable: compile::sysroot::engine_build(),
         model: proto::config::ModelConfig {
             // The stated sources; the leader resolves each to the directory its engines
             // open when it resolves the checkpoint (`leader::prepare::prepare_engine`).
@@ -622,7 +621,6 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
                 .map(str::to_owned),
             max_model_len: config.max_model_len.map_or(0, NonZeroU32::get),
             dtype: config.dtype,
-            quantization: config.quantization.clone(),
             generation_limits: Default::default(),
             bos: 0,
             eos: Vec::new(),
@@ -654,6 +652,7 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
         worker: config.worker_config.clone(),
         speculative: config.speculative_config.clone(),
         video: config.video_config.clone(),
+        processor_options: config.mm_processor_kwargs.clone(),
         profiling: config.profiling_config.clone(),
         kv_events: config.kv_events_config.clone(),
         package: config.package.clone(),
@@ -661,7 +660,47 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
         // engines run the built-in packages it compiled in, or a test's) names no built-in
         // packages: the empty package, which differs from every package read from a source tree.
         builtins: config.builtins.clone().unwrap_or_default(),
-    })
+    };
+    refuse_split_union(&engine)?;
+    Ok(engine)
+}
+
+/// Refuses an expert union of schedulers (`data_parallel_size` above one with
+/// `moe_config.expert_parallel` and no dedicated expert group) whose ranks lie on several hosts.
+///
+/// The schedulers' workers exchange every routed layer's tokens over NVLink peers
+/// (`docs/expert_parallelism.md`), so the union runs in one engine process on one host, which
+/// holds every member: a host's engine refuses a share of the union. Refused here, the
+/// deployment or the update names the layout before any process starts, rather than failing
+/// once its engines meet.
+///
+/// # Errors
+///
+/// When such a union's ranks lie on more than one host.
+fn refuse_split_union(engine: &proto::config::EngineConfig) -> anyhow::Result<()> {
+    let groups = &engine.parallel.worker_groups;
+    let dedicated = groups
+        .iter()
+        .any(|group| group.role == proto::config::WorkerGroupRole::Experts);
+    if !engine.expert_union() || dedicated {
+        return Ok(());
+    }
+
+    let hosts: std::collections::BTreeSet<&str> = groups
+        .iter()
+        .flat_map(|group| group.ranks.iter())
+        .map(|rank| rank.host.as_str())
+        .collect();
+    anyhow::ensure!(
+        hosts.len() == 1,
+        "the {} schedulers share their routed experts (`moe_config.expert_parallel`) over ranks \
+         on {} hosts ({}): an expert union of schedulers exchanges tokens over one host's \
+         NVLink peers, so its ranks lie on one host",
+        engine.parallel.data_parallel_size,
+        hosts.len(),
+        hosts.into_iter().collect::<Vec<_>>().join(", ")
+    );
+    Ok(())
 }
 
 /// The configured model as it is stated: the repository (`model`) or the
@@ -885,17 +924,47 @@ pub fn validate(config: &Config, stated: &Stated) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// This node's place in the deployment: its own host name found in `hosts`, or, for a
-/// deployment that lists no hosts, the one node on this host.
+/// This node's place in the deployment: the entry of `hosts` it was started as (`stated`,
+/// `evoserve serve --node`), else the one entry that resolves to an address of this host
+/// ([`node::find`]); for a deployment that lists no hosts, the one node on this host.
 ///
 /// # Errors
 ///
-/// Fails when `hosts` lists hosts and this host's name is not one of them.
-pub fn identity(config: &Config) -> anyhow::Result<Identity> {
-    Identity::of(&config.hosts, &this_host(), config.admin_config.join)
+/// Fails when `hosts` lists hosts and this node is none of them, or several of them by address
+/// and it was started as none; when it was started as an entry of a deployment that lists no
+/// hosts; and when the entry of a node of several resolves to no address.
+pub fn identity(config: &Config, stated: Option<&str>) -> anyhow::Result<Identity> {
+    if config.hosts.is_empty() {
+        anyhow::ensure!(
+            stated.is_none(),
+            "this node was started as {}, and the deployment lists no `hosts`: a node is started \
+             as one of its deployment's hosts",
+            stated.unwrap_or_default()
+        );
+        return Identity::of(&[], &this_host(), config.admin_config.join);
+    }
+    let interfaces = node::Interfaces::of_host()?;
+    let entry = node::find(&config.hosts, stated, node::resolve, &interfaces)?;
+    Identity::placed(config, &entry, &interfaces)
 }
 
-/// The leader's host: the first of `hosts`, or this host for a deployment that lists none.
+/// The leader's place in the deployment, on the leader: the node that serves the deployment's
+/// API is its first host, which a later package of the deployment names first too.
+///
+/// # Errors
+///
+/// Fails when the first host of a deployment of several nodes resolves to no address.
+pub fn leader_identity(config: &Config) -> anyhow::Result<Identity> {
+    let interfaces = if config.hosts.len() > 1 {
+        node::Interfaces::of_host()?
+    } else {
+        node::Interfaces::default()
+    };
+    Identity::placed(config, &leader_host(config), &interfaces)
+}
+
+/// The leader's name in the deployment: the first of `hosts`, or this host's for a deployment
+/// that lists none.
 pub fn leader_host(config: &Config) -> String {
     config.hosts.first().cloned().unwrap_or_else(this_host)
 }
@@ -926,11 +995,12 @@ fn groups_effect(
     }
 }
 
-/// A node's place in its deployment: no option states it;
-/// it follows from the package's `hosts` and the host name of the node that serves the package.
+/// A node's place in its deployment: no option states it; it follows from the package's
+/// `hosts` and the entry of them the node is ([`identity`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
-    /// This node's host name, which the ranks a deployment layout places on it name.
+    /// This node's entry of `hosts`, which names it in the deployment: the ranks a layout places
+    /// on it name it, and so does every record of its processes.
     pub host: String,
     /// This node's position in `hosts`; the leader is 0.
     pub rank: u32,
@@ -939,11 +1009,14 @@ pub struct Identity {
     /// The endpoint the leader accepts the other nodes on (`admin_config.join` on the first
     /// host), for a deployment of several nodes.
     pub join: Option<service::Endpoint>,
+    /// The address the other nodes reach this node at, its entry resolved
+    /// ([`node::address`]), for a deployment of several nodes.
+    pub address: Option<std::net::IpAddr>,
 }
 
 impl Identity {
-    /// The place of the node on host `this` in a deployment of `hosts` whose leader accepts
-    /// the others at port `join`.
+    /// The place of the node `this` in a deployment of `hosts` whose leader accepts the others
+    /// at port `join`, without the address it is reached at.
     ///
     /// # Errors
     ///
@@ -955,6 +1028,7 @@ impl Identity {
                 rank: 0,
                 nodes: 1,
                 join: None,
+                address: None,
             });
         };
         let rank = hosts.iter().position(|host| host == this).with_context(|| {
@@ -973,7 +1047,23 @@ impl Identity {
                 host: leader.clone(),
                 port: join,
             }),
+            address: None,
         })
+    }
+
+    /// The place of the node `entry` in the deployment of `config`, with the address of a node
+    /// of several, as this host, whose addresses `interfaces` lists, resolves its entry.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `entry` is not one of `hosts`, or the entry of a node of several resolves to
+    /// no address.
+    fn placed(config: &Config, entry: &str, interfaces: &node::Interfaces) -> anyhow::Result<Self> {
+        let mut identity = Self::of(&config.hosts, entry, config.admin_config.join)?;
+        if identity.nodes > 1 {
+            identity.address = Some(node::address(entry, &node::resolve(entry), interfaces)?);
+        }
+        Ok(identity)
     }
 
     /// Whether this node is the leader, which serves the API, applies every package and runs
@@ -983,8 +1073,8 @@ impl Identity {
     }
 }
 
-/// This host's name, `uname(2)`'s node name: how a node finds itself in `hosts`, and the host a
-/// deployment that lists none runs on.
+/// This host's name, `uname(2)`'s node name: the name of the one node of a deployment that lists
+/// no `hosts`, which names no other node.
 fn this_host() -> String {
     rustix::system::uname()
         .nodename()

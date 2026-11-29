@@ -48,7 +48,7 @@ EventKinds == {"hello", "report", "exit"}
 DoneKinds == {"copy", "spawn", "claim", "keep", "command", "stop", "relaunch", "room", "program",
               "publish", "restart", "revoke"}
 InputKinds == {"adopt", "apply", "advance", "commit", "rollback", "threshold", "begin_trial", "done",
-               "promote", "stop_engine", "retain", "steer"} \cup RevisionInputs
+               "promote", "retain", "steer"} \cup RevisionInputs
 ApplyOK(i) == IsSeq(i.nodes) /\ IsSeq(i.bystanders) /\ IsSeq(i.rhosts) /\ IsSeq(i.standbys) /\ IsSeq(i.replicas)
 EventsOK(es) == IsSeq(es) /\ \A j \in 1..Len(es) : es[j].k \in EventKinds
 InputOK(i) ==
@@ -355,7 +355,7 @@ LEMMA PreviousRecordsSeq ==
 LEMMA HeadsSeq ==
   ASSUME NEW engines, IsSeq(engines), NEW hosts, NEW acc, IsSeq(acc)
   PROVE  IsSeq(Heads(engines, hosts, acc))
-  <1> DEFINE Op(a, e) == IF e.host \in hosts /\ e.head \notin Range(a) THEN Append(a, e.head) ELSE a
+  <1> DEFINE Op(a, e) == IF e.host \in hosts /\ e.head \notin ToSet(a) THEN Append(a, e.head) ELSE a
   <1>1. \A a : \A i \in 1..Len(engines) : IsSeq(a) => IsSeq(Op(a, engines[i]))
     BY IsSeqAppend
   <1>2. IsSeq(Fold(engines, acc, Op))
@@ -897,23 +897,35 @@ LEMMA ProgramBuiltW ==
   <1> QED
     BY <1>6, <1>7, CommitProgramW, SetContW, ProgramsContOK DEF ProgramBuilt, P, st, w1, Op, others, replicas
 
+LEMMA SourcesCopiedW ==
+  ASSUME NEW w, WorldOK(w)
+  PROVE  WorldOK(SourcesCopied(w))
+  <1>1. IsSeq(U(w).nodes)
+    BY WorldFacts
+  <1> QED
+    BY <1>1, StartProgramW, PrepareEachW DEF SourcesCopied
+
 LEMMA PrepareGenerationW ==
   ASSUME NEW w, WorldOK(w)
   PROVE  WorldOK(PrepareGeneration(w))
-  <1> DEFINE u == U(w)
-  <1>1. IsSeq(u.nodes)
-    BY WorldFacts
-  <1>2. IsSeq(Sorted(NodeHosts(u.nodes)))
-    BY <1>1, NodeHostsFinite, SortedSeq
-  <1>3. \A hs : WorldOK(SetCont(w, [NoCont EXCEPT !.k = "copies", !.hosts = hs, !.next = 2, !.ticket = Ticket(w)]))
+  <1>1. \A hs : WorldOK(SetCont(w, [NoCont EXCEPT !.k = "copies", !.hosts = hs, !.next = 2, !.ticket = Ticket(w)]))
     BY StepContOK, SetContW
   <1> QED
-    BY <1>1, <1>3, AskW, PrepareEachW DEF PrepareGeneration
+    BY <1>1, AskW, SourcesCopiedW DEF PrepareGeneration
 
 LEMMA ProgramDeclinedW ==
   ASSUME NEW w, WorldOK(w)
   PROVE  WorldOK(ProgramDeclined(w))
-  BY SetContW, NoContOK, SetUProgramW, NoProgramOK, PrepareGenerationW DEF ProgramDeclined
+  <1> DEFINE w1 == SetU(SetCont(w, NoCont), "program", NoProgram)
+  <1>1. WorldOK(w1)
+    BY SetContW, NoContOK, SetUProgramW, NoProgramOK
+  <1>2. IsSeq(U(w1).nodes)
+    BY <1>1, WorldFacts
+  <1>3. ProgramDeclined(w) = PrepareEach(w1, U(w1).nodes)
+    BY DEF ProgramDeclined
+  <1> HIDE DEF w1
+  <1> QED
+    BY <1>1, <1>2, <1>3, PrepareEachW
 
 LEMMA ProgramUnbuiltW ==
   ASSUME NEW w, WorldOK(w), NEW rest, IsSeq(rest)
@@ -1248,10 +1260,16 @@ LEMMA EventsW ==
   <1> QED
     BY <1>3 DEF Events
 
+LEMMA RecoveryRoomW ==
+  ASSUME NEW w, WorldOK(w), NEW e
+  PROVE  WorldOK(RecoveryRoom(w, e))
+  BY AskW, RefuseRoomW DEF RecoveryRoom
+
 LEMMA AdvanceUpdaterW ==
   ASSUME NEW w, WorldOK(w), NEW es, EventsOK(es)
   PROVE  WorldOK(AdvanceUpdater(w, es))
   <1> DEFINE Op(x, e) == IF e.k = "report" THEN RefuseRoom(x, e.launch, e.r) ELSE x
+             RecoveryOp(x, e) == IF e.k = "report" THEN RecoveryRoom(x, e) ELSE x
   <1>1. IsSeq(es)
     BY DEF EventsOK
   <1>2. \A acc : \A j \in 1..Len(es) : WorldOK(acc) => WorldOK(Op(acc, es[j]))
@@ -1260,10 +1278,16 @@ LEMMA AdvanceUpdaterW ==
     <2> HIDE DEF Op
     <2> QED
       BY ONLY <1>1, <1>2, WorldOK(w), FoldInv, IsaM("blast")
+  <1>2a. \A acc : \A j \in 1..Len(es) : WorldOK(acc) => WorldOK(RecoveryOp(acc, es[j]))
+    BY RecoveryRoomW
+  <1>3a. WorldOK(Fold(es, w, RecoveryOp))
+    <2> HIDE DEF RecoveryOp
+    <2> QED
+      BY ONLY <1>1, <1>2a, WorldOK(w), FoldInv, IsaM("blast")
   <1>4. WorldOK(Settle(Progress(ResolveStops(Events(w, es), 0))))
     BY EventsW, ResolveStopsW, ProgressW, SettleW
   <1> QED
-    BY <1>3, <1>4 DEF AdvanceUpdater
+    BY <1>3, <1>3a, <1>4 DEF AdvanceUpdater
 
 -----------------------------------------------------------------------------
 (* Starting an update.                                                      *)
@@ -1533,7 +1557,7 @@ LEMMA SourceCopiedW ==
   <1>2. WorldOK(Settle(Enter(SetU(w, "failed", TRUE), "abandoned")))
     BY SetUW, EnterW, SettleW DEF UFields, SeqUFields
   <1> QED
-    BY <1>1, <1>2, SetContW, AskW, SettleW, PrepareEachW, WorldFacts DEF SourceCopied
+    BY <1>1, <1>2, SetContW, AskW, SettleW, SourcesCopiedW DEF SourceCopied
 
 LEMMA SpawnedW ==
   ASSUME NEW w, WorldOK(w), NEW c, NEW ok, NEW lost
@@ -1630,6 +1654,11 @@ LEMMA RoomMadeW ==
   PROVE  WorldOK(RoomMade(w, e, outcome))
   BY SendW, AbandonW, SettleW DEF RoomMade
 
+LEMMA RecoveryRoomMadeW ==
+  ASSUME NEW w, WorldOK(w), NEW e, NEW outcome
+  PROVE  WorldOK(RecoveryRoomMade(w, e, outcome))
+  BY SendW DEF RecoveryRoomMade
+
 LEMMA RevocationDoneW ==
   ASSUME NEW w, WorldOK(w), NEW launch, NEW outcome
   PROVE  WorldOK(RevocationDone(w, launch, outcome))
@@ -1650,8 +1679,8 @@ LEMMA HandleDoneW ==
     BY <1>1, UndeliveredW, StopEndedW, RevocationDoneW, ProgressW, SettleW
   <1> HIDE DEF w0
   <1> QED
-    BY <1>1, <1>2, RecoveryRestartDoneW, RecoveryPublishedW, RetentionKeptW, RetentionStoppedW, ReplyW,
-       RelaunchedW, RoomMadeW, ProgramDoneW, RevocationDoneW
+    BY <1>1, <1>2, RecoveryRestartDoneW, RecoveryRoomMadeW, RecoveryPublishedW, RetentionKeptW,
+       RetentionStoppedW, ReplyW, RelaunchedW, RoomMadeW, ProgramDoneW, RevocationDoneW
     DEF HandleDone, w0, DoneKinds
 
 -----------------------------------------------------------------------------
@@ -1746,8 +1775,6 @@ THEOREM ActOK ==
       BY <1>1, <1>10, <2>1, HandleDoneW DEF Act, InputOK, RevisionInputs
   <1>11. CASE input.k = "promote"
     BY <1>1, <1>11, PromoteCmdW, ProgramAskW DEF Act, RevisionInputs
-  <1>12. CASE input.k = "stop_engine"
-    BY <1>1, <1>12, StopW DEF Act, RevisionInputs
   <1>13. CASE input.k = "retain"
     BY <1>1, <1>13, RetainW DEF Act, RevisionInputs, InputOK
   <1>14. CASE input.k \in RevisionInputs
@@ -1756,14 +1783,14 @@ THEOREM ActOK ==
     <2>2. WorldOK([w EXCEPT !.d = RevisionStep(x, input)])
       BY <2>1, IsSeqEmpty DEF WorldOK
     <2>3. input.k \notin {"adopt", "apply", "advance", "commit", "steer", "rollback", "threshold", "begin_trial",
-                          "done", "promote", "stop_engine", "retain"}
+                          "done", "promote", "retain"}
       BY <1>14 DEF RevisionInputs
     <2>4. Act(x, input) = [[d |-> x, out |-> << >>] EXCEPT !.d = RevisionStep(x, input)]
       BY <1>14, <2>3 DEF Act
     <2> QED
       BY <2>2, <2>4
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>6a, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14 DEF InputKinds
+    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>6a, <1>7, <1>8, <1>9, <1>10, <1>11, <1>13, <1>14 DEF InputKinds
 
 THEOREM StepOK ==
   ASSUME NEW x, DaemonOK(x), NEW input, InputOK(input)

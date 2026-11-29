@@ -1,4 +1,4 @@
-//! Admission: `Admit`.
+//! Admission: `Admit`, and the tails it continues from: `KeepTail`.
 //!
 //! A waiting request starts at the deepest block-aligned depth inside its record that every
 //! context reaches in its group (`Contexts.tla` `Start`). There it maps the shared blocks each
@@ -10,16 +10,29 @@
 //! the intersection of the depths every context reaches. Each context's reached depths are
 //! found by one upward scan of the record's block-aligned depths: one digest per block (or
 //! snapshot) and one catalogue lookup each. Mapping then writes only the cells it maps.
+//!
+//! A request that leaves while its committed positions end inside a block (a drain migrates it,
+//! the schedule preempts it) keeps that partial last block of every context as a tail
+//! (`KeepTail`), under a key of the tail's own form over its committed prefix. A request that
+//! continues the same tokens and whose start `d` every context reaches continues further, to the
+//! deepest depth inside the next block at which its group holds a tail of every context: each
+//! context's block at `d` becomes a private copy of the tail (a clone), so only the copy is ever
+//! written and no request holds a tail itself. Only a declaration whose every context is
+//! appended, with neither `content` nor `after`, keeps tails: an overwritten context's value
+//! lies at block boundaries alone.
 
 #[cfg(verus_keep_ghost)]
 use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
 
+use crate::collections::DenseMap;
 use crate::key::Key;
 
-use super::keys::{block_digest, snap_digest};
+use super::keys::{block_digest, snap_digest, tail_digest};
 #[cfg(verus_keep_ghost)]
-use super::keys::{spec_block_digest, spec_chain, spec_snap_digest};
+use super::keys::{spec_block_digest, spec_chain, spec_snap_digest, spec_tail_digest};
+#[cfg(verus_keep_ghost)]
+use super::safety::*;
 #[cfg(verus_keep_ghost)]
 use super::spec::*;
 use super::types::*;
@@ -31,7 +44,8 @@ verus! {
 // ---------------------------------------------------------------------------
 
 /// `d` is `Start(r, g)` of request `r` in its group: block-aligned, inside the record, reached
-/// by every context, and the deepest such depth.
+/// by every context, and the deepest such depth; 0 for a request that skips reading the prefix
+/// cache.
 spec fn spec_start(s: Contexts, r: int, d: int) -> bool {
     let p = s.reqs@[r];
     let b = s.block_size as int;
@@ -40,7 +54,8 @@ spec fn spec_start(s: Contexts, r: int, d: int) -> bool {
     &&& d < s.max_len as int
     &&& d % b == 0
     &&& spec_all_reach(s, r, p.group as int, d)
-    &&& forall|e: int| d < e < p.rec@.len() && e % b == 0
+    &&& p.skip_reading_prefix_cache ==> d == 0
+    &&& !p.skip_reading_prefix_cache ==> forall|e: int| d < e < p.rec@.len() && e % b == 0
         ==> !#[trigger] spec_all_reach(s, r, p.group as int, e)
 }
 
@@ -67,14 +82,17 @@ spec fn shared_under(cell: Cell, bytes: Seq<u8>) -> bool {
 }
 
 /// Whether `cell` is the cell `Admit` gives block `k` of context `c` of a request over the
-/// record `rec` that starts at depth `d` (the cell clause of `spec_admit`).
-spec fn admit_cell(s: Contexts, salt: Seq<u8>, rec: Seq<Token>, inputs: Seq<Placeholder>, c: int, k: int, d: int, cell: Cell) -> bool {
+/// record `rec` that starts at the block-aligned depth `d` and continues from tails to `e` (the
+/// cell clause of `spec_admit`).
+spec fn admit_cell(s: Contexts, salt: Seq<u8>, rec: Seq<Token>, inputs: Seq<Placeholder>, c: int, k: int, d: int, e: int, cell: Cell) -> bool {
     let b = s.block_size as int;
     let decl = s.decls@[c];
     if decl.kind == Kind::Append {
-        if (k + 1) * b <= d && (decl.window == 0 || (k + 1) * b + (decl.window as int) > d) {
+        if (k + 1) * b <= d && (decl.window == 0 || (k + 1) * b + (decl.window as int) > e) {
             exists|x: Key| cell == Cell::Shared(x) && x.0@ == spec_block_digest(
                 s.ver as nat, c as nat, decl.by_content, decl.after as nat, salt, rec, inputs, k, b as nat)
+        } else if e > d && k * b == d {
+            cell == Cell::Own
         } else {
             cell == Cell::Empty
         }
@@ -196,6 +214,41 @@ proof fn lemma_below(i: int, d: int, b: int)
     lemma_aligned(d, b);
     lemma_scale(i / b, d / b, b);
     lemma_scale(i / b + 1, d / b, b);
+}
+
+/// A depth `e` inside the block at the block-aligned depth `d` lies in block `d / b`, whose
+/// start is `d`.
+proof fn lemma_tail_block(d: int, e: int, b: int)
+    requires
+        0 <= d <= e < d + b,
+        1 <= b,
+        d % b == 0,
+    ensures
+        e / b == d / b,
+        (e / b) * b == d,
+{
+    lemma_aligned(d, b);
+    let q = d / b;
+    assert(e == b * q + (e - d)) by (nonlinear_arith)
+        requires q * b == d;
+    lemma_fundamental_div_mod_converse(e, b, q, e - d);
+}
+
+/// The positions `[d, e)` of the block at the block-aligned depth `d` are its first `e - d`
+/// slots.
+proof fn lemma_tail_slot(i: int, d: int, e: int, b: int)
+    requires
+        0 <= d <= i < e < d + b,
+        1 <= b,
+        d % b == 0,
+    ensures
+        block_of(i, b) * b == d,
+        slot_of(i, b) == i - d,
+{
+    lemma_tail_block(d, i, b);
+    lemma_fundamental_div_mod(i, b);
+    assert(slot_of(i, b) == i - d) by (nonlinear_arith)
+        requires i == b * (i / b) + i % b, (i / b) * b == d;
 }
 
 /// No block straddles the block-aligned depth `d` (`step_index(k, d, d, b)` is empty).
@@ -409,8 +462,21 @@ proof fn lemma_shared_exists(cell: Cell, bytes: Seq<u8>)
     }
 }
 
+/// A state whose every context keeps a tail declares no overwritten context.
+proof fn lemma_capable_appended(s: Contexts, c: int)
+    requires
+        spec_tail_capable(s),
+        0 <= c < s.decls@.len(),
+    ensures
+        s.decls@[c].kind == Kind::Append,
+        !s.decls@[c].by_content,
+        s.decls@[c].after == 0,
+{
+}
+
 /// `Admit` keeps `snap_inv`: the snapshot each overwritten context is copied from is the one at
-/// the start, under the request's own snapshot key there.
+/// the start, under the request's own snapshot key there; a request that continues from tails
+/// holds no overwritten context.
 #[verifier::spinoff_prover]
 proof fn lemma_admit_snap_inv(pre: Contexts, post: Contexts, r: usize)
     requires
@@ -425,7 +491,9 @@ proof fn lemma_admit_snap_inv(pre: Contexts, post: Contexts, r: usize)
     let b = pre.block_size as int;
     let nc = pre.decls@.len() as int;
     let ni = pre.num_indices as int;
-    let d = q.n as int;
+    let e = q.n as int;
+    let d = (e / b) * b;
+    lemma_floor(e, b);
     assert forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != ri implies
         #[trigger] post.reqs@[rr] == pre.reqs@[rr]
     by {};
@@ -461,7 +529,7 @@ proof fn lemma_admit_snap_inv(pre: Contexts, post: Contexts, r: usize)
                     0 <= c < nc && pre.decls@[c].kind == Kind::Overwrite && 0 <= k < ni implies
                     match #[trigger] q.tab@[c]@[k] {
                         Cell::Shared(x) => {
-                            &&& (k + 1) * b <= d
+                            &&& (k + 1) * b <= e
                             &&& x.0@ == spec_snap_digest(pre.ver as nat, c as nat, q.salt@, q.rec@, q.inputs@, (k + 1) * b, b as nat)
                         },
                         _ => true,
@@ -475,19 +543,65 @@ proof fn lemma_admit_snap_inv(pre: Contexts, post: Contexts, r: usize)
 
 }
 
-/// `Admit` preserves the invariant, and with it C7 (`HandoffKeeps`), C8 (`FaultKeeps`) and
-/// C11 (`Recorded`): it changes no group, no record and no running request.
-pub(crate) proof fn lemma_admit_preserves(pre: Contexts, post: Contexts, r: usize)
+/// The cells `Admit` gives request `r`: its private cell is each context's block at the start
+/// `d` when it continues from tails to `e`; every shared cell it holds is one its group knows,
+/// below the start for an appended context and read by its window at `e`; a cell that is not
+/// private holds nothing.
+spec fn admitted_cells(pre: Contexts, post: Contexts, r: int) -> bool {
+    let q = post.reqs@[r];
+    let b = pre.block_size as int;
+    let e = q.n as int;
+    let d = (e / b) * b;
+    let g = pre.reqs@[r].group as int;
+    &&& forall|c: int, k: int| 0 <= c < pre.decls@.len() && 0 <= k < pre.num_indices as int ==>
+        match #[trigger] q.tab@[c]@[k] {
+            Cell::Empty => true,
+            Cell::Own => e > d && k * b == d && pre.decls@[c].kind == Kind::Append,
+            Cell::Shared(x) => post.has(g, x) && (pre.decls@[c].kind == Kind::Append ==> {
+                &&& (k + 1) * b <= d
+                &&& pre.decls@[c].window == 0 || (k + 1) * b + (pre.decls@[c].window as int) > e
+            }),
+        }
+    &&& forall|c: int, k: int| 0 <= c < pre.decls@.len() && 0 <= k < pre.num_indices as int
+        && #[trigger] q.tab@[c]@[k] != Cell::Own ==> q.pval@[c][k] =~= blank_val(b as nat)
+}
+
+/// The arithmetic of an admission at `e`: its start `d = (e / b) * b` is block-aligned, `e`
+/// lies in the block at `d`, and a request that continues from tails holds no overwritten
+/// context.
+proof fn lemma_admit_depths(pre: Contexts, post: Contexts, r: usize)
     requires
         pre.state_wf(),
         spec_admit(pre, post, r),
     ensures
-        post.state_wf(),
-        spec_handoff_keeps(pre, post),
-        spec_fault_keeps(pre, post),
-        spec_recorded(pre, post),
+        ({
+            let b = pre.block_size as int;
+            let e = post.reqs@[r as int].n as int;
+            let d = (e / b) * b;
+            &&& 0 <= d <= e < d + b
+            &&& d % b == 0
+            &&& d / b == e / b
+            &&& e < pre.reqs@[r as int].rec@.len()
+            &&& e > d ==> spec_tail_capable(pre)
+        }),
 {
     reveal(spec_admit);
+    let b = pre.block_size as int;
+    let e = post.reqs@[r as int].n as int;
+    lemma_floor(e, b);
+    lemma_depth(e / b, b);
+    assert((e / b + 1) * b == (e / b) * b + b) by (nonlinear_arith);
+}
+
+proof fn lemma_admit_cells(pre: Contexts, post: Contexts, r: usize)
+    requires
+        pre.state_wf(),
+        spec_admit(pre, post, r),
+    ensures
+        admitted_cells(pre, post, r as int),
+{
+    reveal(spec_admit);
+    lemma_admit_depths(pre, post, r);
     let ri = r as int;
     let p = pre.reqs@[ri];
     let q = post.reqs@[ri];
@@ -495,30 +609,21 @@ pub(crate) proof fn lemma_admit_preserves(pre: Contexts, post: Contexts, r: usiz
     let nc = pre.decls@.len() as int;
     let ni = pre.num_indices as int;
     let g = p.group as int;
-    let d = q.n as int;
-
-    // Every group knows the same shared blocks.
+    let e = q.n as int;
+    let d = (e / b) * b;
     assert forall|gg: int, x: Key| #[trigger] post.has(gg, x) == pre.has(gg, x) by {
         if 0 <= gg < pre.shared@.len() {
             assert(spec_group_same(pre, post, gg));
         }
     };
-    assert forall|gg: int, x: Key| pre.has(gg, x) implies
-        #[trigger] post.entry(gg, x) == pre.entry(gg, x)
-    by {
-        assert(spec_group_same(pre, post, gg));
-    };
-    assert forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != ri implies
-        #[trigger] post.reqs@[rr] == pre.reqs@[rr]
-    by {};
-
-    // The admitted request holds no private cell, and every shared cell it holds is one its
-    // group knows, below the start for an appended context.
     assert forall|c: int, k: int| 0 <= c < nc && 0 <= k < ni implies
         match #[trigger] q.tab@[c]@[k] {
             Cell::Empty => true,
-            Cell::Own => false,
-            Cell::Shared(x) => post.has(g, x) && (pre.decls@[c].kind == Kind::Append ==> (k + 1) * b <= d),
+            Cell::Own => e > d && k * b == d && pre.decls@[c].kind == Kind::Append,
+            Cell::Shared(x) => post.has(g, x) && (pre.decls@[c].kind == Kind::Append ==> {
+                &&& (k + 1) * b <= d
+                &&& pre.decls@[c].window == 0 || (k + 1) * b + (pre.decls@[c].window as int) > e
+            }),
         }
     by {
         let decl = pre.decls@[c];
@@ -536,44 +641,228 @@ pub(crate) proof fn lemma_admit_preserves(pre: Contexts, post: Contexts, r: usiz
             _ => {},
         }
     };
+    // Only the clone's block changed its value, and it is private.
+    assert forall|c: int, k: int| 0 <= c < nc && 0 <= k < ni && #[trigger] q.tab@[c]@[k] != Cell::Own implies
+        q.pval@[c][k] =~= blank_val(b as nat)
+    by {
+        assert(p.pval@[c][k] =~= blank_val(b as nat));
+        if e > d && k * b == d {
+            lemma_capable_appended(pre, c);
+            assert((k + 1) * b == d + b) by (nonlinear_arith) requires k * b == d;
+            assert(q.tab@[c]@[k] == Cell::Own);
+        }
+    };
+}
+
+/// `Admit` keeps `step_inv`: the admitted request has no step, and the only block straddling
+/// its committed positions is its clone.
+proof fn lemma_admit_step_inv(pre: Contexts, post: Contexts, r: usize)
+    requires
+        pre.state_wf(),
+        spec_admit(pre, post, r),
+        admitted_cells(pre, post, r as int),
+    ensures
+        post.step_inv(),
+{
+    reveal(spec_admit);
+    reveal(Contexts::step_inv);
+    lemma_admit_depths(pre, post, r);
+    let ri = r as int;
+    let q = post.reqs@[ri];
+    let b = pre.block_size as int;
+    let nc = pre.decls@.len() as int;
+    let ni = pre.num_indices as int;
+    let e = q.n as int;
+    let d = (e / b) * b;
+    assert forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != ri implies
+        #[trigger] post.reqs@[rr] == pre.reqs@[rr]
+    by {};
+    assert forall|c: int, k: int|
+        0 <= c < nc
+        && pre.decls@[c].kind == Kind::Append
+        && 0 <= k < ni
+        && step_index(k, q.n as int, spec_upper_c(q, pre.decls@[c].ahead as nat), b) implies
+        #[trigger] q.tab@[c]@[k] == Cell::Own
+    by {
+        assert(spec_upper_c(q, pre.decls@[c].ahead as nat) == e);
+        if e == d {
+            lemma_no_straddle(k, d, b);
+        } else {
+            // The only block straddling `e` is the one at `d`.
+            lemma_aligned(d, b);
+            assert((d / b + 1) * b == d + b) by (nonlinear_arith) requires (d / b) * b == d;
+            lemma_scale(k, d / b + 1, b);
+            lemma_scale(d / b, k + 1, b);
+            assert(k == d / b);
+            assert(k * b == d);
+            match q.tab@[c]@[k] {
+                Cell::Own => {},
+                _ => {
+                    assert(admit_cell(pre, pre.reqs@[ri].salt@, pre.reqs@[ri].rec@, pre.reqs@[ri].inputs@, c, k, d, e, q.tab@[c]@[k]));
+                },
+            }
+        }
+    };
+}
+
+/// `Admit` keeps `content_inv`: a clone holds the content of the positions `[d, e)` of the
+/// request's own record; an overwritten context's value is the snapshot's at `d = e`.
+proof fn lemma_admit_content_inv(pre: Contexts, post: Contexts, r: usize)
+    requires
+        pre.state_wf(),
+        spec_admit(pre, post, r),
+        admitted_cells(pre, post, r as int),
+    ensures
+        post.content_inv(),
+{
+    reveal(spec_admit);
+    reveal(Contexts::content_inv);
+    lemma_admit_depths(pre, post, r);
+    let ri = r as int;
+    let p = pre.reqs@[ri];
+    let q = post.reqs@[ri];
+    let b = pre.block_size as int;
+    let nc = pre.decls@.len() as int;
+    let ni = pre.num_indices as int;
+    let e = q.n as int;
+    let d = (e / b) * b;
+    assert forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != ri implies
+        #[trigger] post.reqs@[rr] == pre.reqs@[rr]
+    by {};
+    assert forall|c: int, i: int|
+        0 <= c < nc
+        && pre.decls@[c].kind == Kind::Append
+        && 0 <= i < spec_dev_n(q)
+        && #[trigger] q.tab@[c]@[block_of(i, b)] == Cell::Own implies
+        q.pval@[c][block_of(i, b)][slot_of(i, b)] == Some(pos_content(
+            pre.ver as nat,
+            c as nat,
+            pre.decls@[c].by_content,
+            pre.decls@[c].after as nat,
+            spec_dev_rec(q),
+            i,
+        ))
+    by {
+        lemma_block_in_range(i, b, ni);
+        assert(e > d && block_of(i, b) * b == d);
+        if i < d {
+            lemma_below(i, d, b);
+            lemma_scale(i / b, d / b, b);
+            lemma_aligned(d, b);
+        }
+        lemma_tail_slot(i, d, e, b);
+        lemma_capable_appended(pre, c);
+        let v = tail_val(pre.ver as nat, c as nat, p.rec@, d, e, b as nat);
+        assert(q.pval@[c][block_of(i, b)] == v);
+        assert(v[i - d] == Some(pos_content(pre.ver as nat, c as nat, false, 0, p.rec@, i)));
+    };
+    assert forall|c: int| 0 <= c < nc && pre.decls@[c].kind == Kind::Overwrite implies
+        #[trigger] q.lval@[c] == Some(state_at(pre.ver as nat, c as nat, spec_dev_rec(q), spec_dev_n(q)))
+    by {
+        if e > d {
+            lemma_capable_appended(pre, c);
+        }
+    };
+}
+
+/// `Admit` keeps `retained_inv`: every position below `e` the window reads lies in a shared
+/// block below `d` or in the clone.
+proof fn lemma_admit_retained_inv(pre: Contexts, post: Contexts, r: usize)
+    requires
+        pre.state_wf(),
+        spec_admit(pre, post, r),
+        admitted_cells(pre, post, r as int),
+    ensures
+        post.retained_inv(),
+{
+    reveal(spec_admit);
+    reveal(Contexts::retained_inv);
+    lemma_admit_depths(pre, post, r);
+    let ri = r as int;
+    let p = pre.reqs@[ri];
+    let q = post.reqs@[ri];
+    let b = pre.block_size as int;
+    let nc = pre.decls@.len() as int;
+    let ni = pre.num_indices as int;
+    let e = q.n as int;
+    let d = (e / b) * b;
+    assert forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != ri implies
+        #[trigger] post.reqs@[rr] == pre.reqs@[rr]
+    by {};
+    assert forall|c: int, i: int|
+        0 <= c < nc && pre.decls@[c].kind == Kind::Append && 0 <= i < e
+        && reads_pos(pre.decls@[c].window as nat, q.n as nat, i as nat) implies
+        #[trigger] q.tab@[c]@[block_of(i, b)] != Cell::Empty
+    by {
+        if i < d {
+            lemma_below(i, d, b);
+            lemma_scale(i / b + 1, ni, b);
+            lemma_scale(i / b + 1, d / b, b);
+            lemma_aligned(d, b);
+            assert(admit_cell(pre, p.salt@, p.rec@, p.inputs@, c, i / b, d, e, q.tab@[c]@[i / b]));
+        } else {
+            lemma_tail_slot(i, d, e, b);
+            lemma_block_in_range(i, b, ni);
+            assert(admit_cell(pre, p.salt@, p.rec@, p.inputs@, c, i / b, d, e, q.tab@[c]@[i / b]));
+        }
+    };
+}
+
+/// `Admit` preserves the invariant, and with it C7 (`HandoffKeeps`), C8 (`FaultKeeps`) and
+/// C11 (`Recorded`): it changes no group, no record and no running request.
+pub(crate) proof fn lemma_admit_preserves(pre: Contexts, post: Contexts, r: usize)
+    requires
+        pre.state_wf(),
+        spec_admit(pre, post, r),
+    ensures
+        post.state_wf(),
+        spec_handoff_keeps(pre, post),
+        spec_fault_keeps(pre, post),
+        spec_recorded(pre, post),
+{
+    lemma_admit_depths(pre, post, r);
+    lemma_admit_cells(pre, post, r);
+    reveal(spec_admit);
+    let ri = r as int;
+    let q = post.reqs@[ri];
+    let b = pre.block_size as int;
+    let e = q.n as int;
+    let d = (e / b) * b;
+
+    // Every group knows the same shared blocks.
+    assert forall|gg: int, x: Key| #[trigger] post.has(gg, x) == pre.has(gg, x) by {
+        if 0 <= gg < pre.shared@.len() {
+            assert(spec_group_same(pre, post, gg));
+        }
+    };
+    assert forall|gg: int, x: Key| pre.has(gg, x) implies
+        #[trigger] post.entry(gg, x) == pre.entry(gg, x)
+    by {
+        assert(spec_group_same(pre, post, gg));
+    };
+    assert forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != ri implies
+        #[trigger] post.reqs@[rr] == pre.reqs@[rr]
+    by {};
+
+    // A private cell lies in the request's reservation and reaches past its committed
+    // positions.
+    assert forall|c: int, k: int| 0 <= c < pre.decls@.len() && 0 <= k < pre.num_indices as int
+        && #[trigger] q.tab@[c]@[k] == Cell::Own implies {
+        &&& pre.decls@[c].kind == Kind::Append
+        &&& k * b < spec_upper_c(q, pre.decls@[c].ahead as nat)
+        &&& spec_filled_cell(post, q, c, k)
+    } by {
+        assert(spec_upper_c(q, pre.decls@[c].ahead as nat) == e);
+        assert((k + 1) * b == d + b) by (nonlinear_arith) requires k * b == d;
+    };
 
     assert(post.config_wf());
     assert(post.shared_inv());
     assert(post.req_inv());
-
-    assert(post.step_inv()) by {
-        reveal(Contexts::step_inv);
-        assert forall|c: int, k: int| 0 <= c < nc && 0 <= k < ni implies
-            !step_index(k, q.n as int, spec_upper_c(q, pre.decls@[c].ahead as nat), b)
-        by {
-            assert(spec_upper_c(q, pre.decls@[c].ahead as nat) == d);
-            lemma_no_straddle(k, d, b);
-        };
-    };
-
-    assert(post.content_inv()) by {
-        reveal(Contexts::content_inv);
-        assert forall|c: int, i: int| 0 <= c < nc && 0 <= i < d implies
-            #[trigger] q.tab@[c]@[block_of(i, b)] != Cell::Own
-        by {
-            lemma_below(i, d, b);
-            lemma_scale(i / b + 1, ni, b);
-        };
-    };
-
+    lemma_admit_step_inv(pre, post, r);
+    lemma_admit_content_inv(pre, post, r);
     lemma_admit_snap_inv(pre, post, r);
-
-    assert(post.retained_inv()) by {
-        reveal(Contexts::retained_inv);
-        assert forall|c: int, i: int|
-            0 <= c < nc && pre.decls@[c].kind == Kind::Append && 0 <= i < d
-            && reads_pos(pre.decls@[c].window as nat, q.n as nat, i as nat) implies
-            #[trigger] q.tab@[c]@[block_of(i, b)] != Cell::Empty
-        by {
-            lemma_below(i, d, b);
-            lemma_scale(i / b + 1, ni, b);
-        };
-    };
+    lemma_admit_retained_inv(pre, post, r);
 }
 
 /// `Admit` followed by a change of the output queue alone is `Admit`.
@@ -614,17 +903,20 @@ impl Contexts {
             return;
         }
 
-        // A waiting request holds no step and no cell (`req_inv`).
+        // A waiting request holds no step and no cell (`req_inv`). It starts at the deepest
+        // block-aligned depth every context reaches, and continues from the tails its group
+        // holds inside the next block, if every context holds one.
         let d = self.start_depth(request);
+        let e = self.tail_end(request, d);
         let group = self.reqs[request].group;
         let ghost pre = *self;
-        let (mapped, live) = self.map_prefix(request, d);
+        let (mapped, live, cloned) = self.map_prefix(request, d, e);
         proof {
             lemma_admit_preserves(pre, *self, request);
         }
 
         let ghost mid = *self;
-        self.emit(Output::Admitted { request, group, prefix: d, mapped, live });
+        self.emit(Output::Admitted { request, group, prefix: e, mapped, live, cloned });
         proof {
             lemma_admit_stutter(pre, mid, *self, request);
         }
@@ -646,6 +938,20 @@ impl Contexts {
         let len = self.reqs[r].rec.len();
         proof {
             lemma_div_pos_is_pos(len - 1, b as int);
+        }
+
+        // A request that skips reading the prefix cache starts at depth 0, which every context
+        // reaches.
+        if self.reqs[r].skip_reading_prefix_cache {
+            proof {
+                assert forall|cc: int| 0 <= cc < self.decls@.len() implies
+                    #[trigger] spec_reaches(s, r as int, g, cc, 0)
+                by {
+                    lemma_reaches_zero(s, r as int, g, cc);
+                };
+                assert(spec_all_reach(s, r as int, g, 0));
+            }
+            return 0;
         }
 
         // The block-aligned depths inside the record are `0, b, ..., (depths - 1) * b`.
@@ -973,16 +1279,167 @@ impl Contexts {
         }
     }
 
-    /// Admits waiting request `r` at the start depth `d`: its cells become those `Admit` maps,
-    /// in place. Returns the shared cells it maps (`(context, index, digest)`) and the
-    /// overwritten contexts whose private value it holds.
-    fn map_prefix(&mut self, r: usize, d: usize) -> (res: (Vec<(usize, usize, Key)>, Vec<usize>))
+    /// Whether every context the layer declares keeps a tail (`spec_tail_capable`).
+    fn tail_capable(&self) -> (res: bool)
+        ensures
+            res == spec_tail_capable(*self),
+    {
+        let nc = self.decls.len();
+        let mut c: usize = 0;
+        while c < nc
+            invariant
+                c <= nc,
+                nc == self.decls@.len(),
+                forall|cc: int| 0 <= cc < c ==> {
+                    let d = #[trigger] self.decls@[cc];
+                    &&& d.kind == Kind::Append
+                    &&& !d.by_content
+                    &&& d.after == 0
+                },
+            decreases nc - c,
+        {
+            let decl = &self.decls[c];
+            if !matches!(decl.kind, Kind::Append) || decl.by_content || decl.after != 0 {
+                proof {
+                    assert(self.decls@[c as int] == *decl);
+                }
+                return false;
+            }
+            c = c + 1;
+        }
+        true
+    }
+
+    /// Whether the group of request `r` knows, for every context, a tail under the digest of the
+    /// request's own tail key at depth `e`.
+    fn tails_found(&self, r: usize, e: usize) -> (res: bool)
+        requires
+            self.wf(),
+            (r as int) < self.reqs@.len(),
+            self.reqs@[r as int].state != RequestState::Free,
+            (e as int) <= self.reqs@[r as int].rec@.len(),
+        ensures
+            res == forall|c: int| 0 <= c < self.decls@.len() ==> self.found(
+                self.reqs@[r as int].group as int,
+                #[trigger] spec_tail_digest(
+                    self.ver as nat,
+                    c as nat,
+                    self.reqs@[r as int].salt@,
+                    self.reqs@[r as int].rec@,
+                    self.reqs@[r as int].inputs@,
+                    e as int,
+                    self.block_size as nat,
+                ),
+            ),
+    {
+        let req = &self.reqs[r];
+        let ghost g = req.group as int;
+        let nc = self.decls.len();
+        let mut c: usize = 0;
+        while c < nc
+            invariant
+                self.wf(),
+                (r as int) < self.reqs@.len(),
+                *req == self.reqs@[r as int],
+                req.state != RequestState::Free,
+                g == req.group as int,
+                (e as int) <= req.rec@.len(),
+                c <= nc,
+                nc == self.decls@.len(),
+                forall|cc: int| 0 <= cc < c ==> self.found(
+                    g,
+                    #[trigger] spec_tail_digest(self.ver as nat, cc as nat, req.salt@, req.rec@, req.inputs@, e as int, self.block_size as nat),
+                ),
+            decreases nc - c,
+        {
+            let x = tail_digest(self.ver, c, Ghost(req.salt@), req.rec.as_slice(), req.inputs.as_slice(), &req.chain, e, self.block_size);
+            let known = self.shared[req.group].contains_key(&x);
+            proof {
+                lemma_found_key(*self, g, x);
+            }
+            if !known {
+                proof {
+                    let ci = c as int;
+                    let q = self.reqs@[r as int];
+                    assert(!self.found(q.group as int, spec_tail_digest(self.ver as nat, ci as nat, q.salt@, q.rec@, q.inputs@, e as int, self.block_size as nat)));
+                }
+                return false;
+            }
+            c = c + 1;
+        }
+        true
+    }
+
+    /// The depth `e` waiting request `r`, starting at the block-aligned depth `d`, continues to
+    /// from tails: the deepest depth inside the block at `d`, short of the record's last token,
+    /// at which its group knows a tail of every context under the request's own tail key; `d`
+    /// when there is none, every context does not keep a tail, or the request skips reading the
+    /// prefix cache. A tail of a request's own prefix is a migrated or preempted predecessor's
+    /// partial last block (`KeepTail`).
+    fn tail_end(&self, r: usize, d: usize) -> (e: usize)
+        requires
+            self.wf(),
+            (r as int) < self.reqs@.len(),
+            self.reqs@[r as int].state == RequestState::Waiting,
+            spec_start(*self, r as int, d as int),
+        ensures
+            d <= e,
+            (e as int) < self.reqs@[r as int].rec@.len(),
+            (e as int) < (d as int) + (self.block_size as int),
+            e > d ==> spec_tail_hit(*self, r as int, self.reqs@[r as int].group as int, e as int),
+            forall|f: int| e < f < (d as int) + (self.block_size as int) && f < self.reqs@[r as int].rec@.len()
+                ==> !#[trigger] spec_tail_hit(*self, r as int, self.reqs@[r as int].group as int, f),
+    {
+        let ghost g = self.reqs@[r as int].group as int;
+        if self.reqs[r].skip_reading_prefix_cache || !self.tail_capable() {
+            return d;
+        }
+        let len = self.reqs[r].rec.len();
+        let b = self.block_size;
+        // The deepest candidate lies in the block at `d` and short of the record's last token,
+        // which the request's first step computes.
+        let mut f = if d + b - 1 < len - 1 { d + b - 1 } else { len - 1 };
+        while f > d
+            invariant
+                self.wf(),
+                (r as int) < self.reqs@.len(),
+                self.reqs@[r as int].state == RequestState::Waiting,
+                g == self.reqs@[r as int].group as int,
+                len == self.reqs@[r as int].rec@.len(),
+                b == self.block_size,
+                spec_tail_capable(*self),
+                !self.reqs@[r as int].skip_reading_prefix_cache,
+                d <= f,
+                (f as int) < (d as int) + (b as int),
+                (f as int) < len,
+                forall|ff: int| f < ff < (d as int) + (b as int) && ff < len ==> !#[trigger] spec_tail_hit(*self, r as int, g, ff),
+            decreases f,
+        {
+            if self.tails_found(r, f) {
+                return f;
+            }
+            f = f - 1;
+        }
+        d
+    }
+
+    /// Admits waiting request `r` at the start depth `d`, continuing from tails to `e`
+    /// (`tail_end`): its cells become those `Admit` maps, in place. Returns the shared cells it
+    /// maps (`(context, index, digest)`), the overwritten contexts whose private value it holds,
+    /// and the tails it clones (`(context, index, digest)`).
+    fn map_prefix(&mut self, r: usize, d: usize, e: usize) -> (res: (Vec<(usize, usize, Key)>, Vec<usize>, Vec<(usize, usize, Key)>))
         requires
             old(self).wf(),
             (r as int) < old(self).reqs@.len(),
             old(self).reqs@[r as int].state == RequestState::Waiting,
             old(self).reqs@[r as int].steps@.len() == 0,
             spec_start(*old(self), r as int, d as int),
+            d <= e,
+            (e as int) < old(self).reqs@[r as int].rec@.len(),
+            (e as int) < (d as int) + (old(self).block_size as int),
+            e > d ==> spec_tail_hit(*old(self), r as int, old(self).reqs@[r as int].group as int, e as int),
+            forall|f: int| e < f < (d as int) + (old(self).block_size as int) && f < old(self).reqs@[r as int].rec@.len()
+                ==> !#[trigger] spec_tail_hit(*old(self), r as int, old(self).reqs@[r as int].group as int, f),
         ensures
             spec_admit(*old(self), *final(self), r),
             final(self).outputs == old(self).outputs,
@@ -995,6 +1452,8 @@ impl Contexts {
             rec: Vec::new(),
             inputs: Vec::new(),
             salt: Ghost(Seq::empty()),
+            skip_reading_prefix_cache: false,
+            no_write: false,
             n: 0,
             group: 0,
             chain: Vec::new(),
@@ -1005,13 +1464,15 @@ impl Contexts {
             lval: Ghost(Seq::empty()),
         };
         self.reqs.set_and_swap(r, &mut req);
-        let res = self.admit_cells(&mut req, d);
+        let res = self.admit_cells(&mut req, d, e);
         req.state = RequestState::Running;
-        req.n = d;
+        req.n = e;
         self.reqs.set_and_swap(r, &mut req);
 
         proof {
             reveal(spec_admit);
+            lemma_tail_block(d as int, e as int, self.block_size as int);
+            assert(pre.reqs@[r as int].rec@.len() < pre.max_len as int);
             assert forall|gg: int| 0 <= gg < pre.shared@.len() implies
                 #[trigger] spec_group_same(pre, *self, gg)
             by {};
@@ -1020,10 +1481,11 @@ impl Contexts {
     }
 
     /// Sets the cells of request `req` (taken out of its slot, waiting with no cell) to those
-    /// `Admit` gives it at the start depth `d`, and its private overwritten values. Touches only
-    /// the cells it maps. Returns those cells (`(context, index, digest)`) and the overwritten
-    /// contexts.
-    fn admit_cells(&self, req: &mut Request, d: usize) -> (res: (Vec<(usize, usize, Key)>, Vec<usize>))
+    /// `Admit` gives it at the start depth `d`, continuing from tails to `e`, and its private
+    /// overwritten values. Touches only the cells it maps. Returns those cells (`(context,
+    /// index, digest)`), the overwritten contexts, and the tails each context's private block at
+    /// `d` clones (`(context, index, digest)`).
+    fn admit_cells(&self, req: &mut Request, d: usize, e: usize) -> (res: (Vec<(usize, usize, Key)>, Vec<usize>, Vec<(usize, usize, Key)>))
         requires
             self.block_size >= 1,
             (self.num_indices as int) * (self.block_size as int) >= self.max_len as int,
@@ -1039,12 +1501,21 @@ impl Contexts {
             (d as int) < old(req).rec@.len(),
             (d as int) < self.max_len as int,
             (d as int) % (self.block_size as int) == 0,
+            d <= e,
+            (e as int) < old(req).rec@.len(),
+            (e as int) < (d as int) + (self.block_size as int),
+            e > d ==> spec_tail_capable(*self),
         ensures
             final(req).state == old(req).state,
             final(req).n == old(req).n,
             spec_same_record(*final(req), *old(req)),
             final(req).steps@ == old(req).steps@,
-            final(req).pval@ == old(req).pval@,
+            forall|c: int, k: int| 0 <= c < self.decls@.len() && 0 <= k < self.num_indices as int ==>
+                #[trigger] final(req).pval@[c][k] == if e > d && k * (self.block_size as int) == d as int {
+                    tail_val(self.ver as nat, c as nat, old(req).rec@, d as int, e as int, self.block_size as nat)
+                } else {
+                    old(req).pval@[c][k]
+                },
             spec_req_shape(
                 *final(req),
                 self.decls@.len() as int,
@@ -1052,7 +1523,7 @@ impl Contexts {
                 self.block_size as nat,
             ),
             forall|c: int, k: int| 0 <= c < self.decls@.len() && 0 <= k < self.num_indices as int ==>
-                admit_cell(*self, old(req).salt@, old(req).rec@, old(req).inputs@, c, k, d as int, #[trigger] final(req).tab@[c]@[k]),
+                admit_cell(*self, old(req).salt@, old(req).rec@, old(req).inputs@, c, k, d as int, e as int, #[trigger] final(req).tab@[c]@[k]),
             forall|c: int| 0 <= c < self.decls@.len() ==>
                 (#[trigger] final(req).live@[c]) == (self.decls@[c].kind == Kind::Overwrite),
             forall|c: int| 0 <= c < self.decls@.len() ==> #[trigger] final(req).lval@[c]
@@ -1070,12 +1541,14 @@ impl Contexts {
         proof {
             lemma_aligned(d as int, b as int);
             lemma_scale((d / b) as int, ni, b as int);
+            lemma_tail_block(d as int, e as int, b as int);
         }
 
-        // The blocks wholly below the start.
+        // The blocks wholly below the start; a tail continues the block at the start.
         let top = d / b;
         let mut mapped: Vec<(usize, usize, Key)> = Vec::new();
         let mut live: Vec<usize> = Vec::new();
+        let mut cloned: Vec<(usize, usize, Key)> = Vec::new();
         let mut c: usize = 0;
         while c < nc
             invariant
@@ -1086,19 +1559,24 @@ impl Contexts {
                 ni == self.num_indices as int,
                 forall|cc: int| 0 <= cc < nc ==> self.decl_ok(#[trigger] self.decls@[cc]),
                 top as int == (d as int) / (b as int),
+                top as int == (e as int) / (b as int),
                 (top as int) * (b as int) == d as int,
                 (top as int) < ni,
                 (d as int) < p.rec@.len(),
+                d <= e,
+                (e as int) < p.rec@.len(),
+                (e as int) < (d as int) + (b as int),
+                e > d ==> spec_tail_capable(s),
                 spec_chain_ok(p, b as nat),
                 0 <= c <= nc,
                 req.state == p.state,
                 req.n == p.n,
                 spec_same_record(*req, p),
                 req.steps@ == p.steps@,
-                req.pval@ == p.pval@,
                 spec_req_shape(*req, nc as int, ni, b as nat),
+                req.pval@ == p.pval@,
                 forall|cc: int, k: int| 0 <= cc < c && 0 <= k < ni ==>
-                    admit_cell(s, p.salt@, p.rec@, p.inputs@, cc, k, d as int, #[trigger] req.tab@[cc]@[k]),
+                    admit_cell(s, p.salt@, p.rec@, p.inputs@, cc, k, d as int, e as int, #[trigger] req.tab@[cc]@[k]),
                 forall|cc: int, k: int| c <= cc < nc && 0 <= k < ni
                     ==> #[trigger] req.tab@[cc]@[k] == Cell::Empty,
                 forall|cc: int| 0 <= cc < c
@@ -1118,40 +1596,18 @@ impl Contexts {
             req.tab.set_and_swap(c, &mut row);
 
             if matches!(self.decls[c].kind, Kind::Append) {
-                // The window reads block `k` at the start when `(k + 1) * b + w > d`: from
-                // block `lo` on.
-                let w = self.decls[c].window;
-                let lo = if w == 0 || w >= d { 0 } else { (d - w) / b };
-                proof {
-                    if w > 0 && w < d {
-                        lemma_div_is_ordered((d - w) as int, d as int, b as int);
-                    }
-                }
-                self.map_blocks(Ghost(req.salt@), req.rec.as_slice(), req.inputs.as_slice(), &req.chain, c, lo, top, &mut row, &mut mapped);
-                proof {
-                    assert forall|k: int| 0 <= k < ni implies
-                        admit_cell(s, p.salt@, p.rec@, p.inputs@, c as int, k, d as int, #[trigger] row@[k])
-                    by {
-                        lemma_scale(k + 1, top as int, b as int);
-                        lemma_scale(0, k + 1, b as int);
-                        if w > 0 && w < d {
-                            lemma_window(k, b as int, (d - w) as int);
-                        }
-                        if lo <= k < top {
-                            lemma_shared_exists(row@[k], spec_block_digest(
-                                s.ver as nat,
-                                c as nat,
-                                s.decls@[c as int].by_content,
-                                s.decls@[c as int].after as nat,
-                                p.salt@,
-                                p.rec@, p.inputs@,
-                                k,
-                                (s.block_size as int) as nat,
-                            ));
-                        }
-                    };
+                let clone = self.appended_row(Ghost(req.salt@), req.rec.as_slice(), req.inputs.as_slice(), &req.chain, c, d, e, top, &mut row, &mut mapped);
+                if let Some(x) = clone {
+                    cloned.push((c, top, x));
                 }
             } else {
+                // A declaration with an overwritten context keeps no tail: the request starts
+                // at `d`.
+                proof {
+                    if e > d {
+                        assert(s.decls@[c as int].kind == Kind::Append);
+                    }
+                }
                 // The overwritten value is copied from the snapshot at the start (or initial).
                 if d > 0 {
                     proof {
@@ -1169,7 +1625,7 @@ impl Contexts {
                 live.push(c);
                 proof {
                     assert forall|k: int| 0 <= k < ni implies
-                        admit_cell(s, p.salt@, p.rec@, p.inputs@, c as int, k, d as int, #[trigger] row@[k])
+                        admit_cell(s, p.salt@, p.rec@, p.inputs@, c as int, k, d as int, e as int, #[trigger] row@[k])
                     by {
                         lemma_scale(k + 1, top as int, b as int);
                         if d > 0 && k == top - 1 {
@@ -1193,7 +1649,111 @@ impl Contexts {
             }
             c = c + 1;
         }
-        (mapped, live)
+
+        // Each context's block at the start continues as a private copy of the tail its group
+        // holds under the digest of the request's own tail key at `e` (a clone): it holds the
+        // content of the positions `[d, e)`, which that digest names (H1).
+        let ghost clones = Seq::new(nc as nat, |cc: int| Seq::new(ni as nat, |k: int|
+            if e > d && k * (b as int) == d as int {
+                tail_val(s.ver as nat, cc as nat, p.rec@, d as int, e as int, b as nat)
+            } else {
+                p.pval@[cc][k]
+            }
+        ));
+        req.pval = Ghost(clones);
+        proof {
+            assert forall|cc: int, k: int| 0 <= cc < nc && 0 <= k < ni implies
+                (#[trigger] req.pval@[cc][k]).len() == b as int
+            by {};
+        }
+        (mapped, live, cloned)
+    }
+
+    /// The row `Admit` gives appended context `c` of a request over the record `rec` with
+    /// placeholders `inputs`, chain values `chain` under `salt`, starting at the block-aligned
+    /// depth `d` (block `top`) and continuing from tails to `e`: the shared blocks below `d` the
+    /// window reads at `e` (recorded in `mapped`), and the private block at `d` when `e > d`,
+    /// whose tail digest it returns.
+    fn appended_row(
+        &self,
+        Ghost(salt): Ghost<Seq<u8>>,
+        rec: &[Token],
+        inputs: &[Placeholder],
+        chain: &Vec<Key>,
+        c: usize,
+        d: usize,
+        e: usize,
+        top: usize,
+        row: &mut Vec<Cell>,
+        mapped: &mut Vec<(usize, usize, Key)>,
+    ) -> (clone: Option<Key>)
+        requires
+            self.block_size >= 1,
+            (c as int) < self.decls@.len(),
+            self.decls@[c as int].kind == Kind::Append,
+            self.decls@[c as int].after <= 1,
+            (top as int) * (self.block_size as int) == d as int,
+            top as int == (e as int) / (self.block_size as int),
+            (top as int) < old(row)@.len(),
+            old(row)@.len() == self.num_indices as int,
+            forall|k: int| 0 <= k < old(row)@.len() ==> #[trigger] old(row)@[k] == Cell::Empty,
+            d <= e,
+            (e as int) < rec@.len(),
+            (e as int) < (d as int) + (self.block_size as int),
+            chain@.len() == (rec@.len() as int) / (self.block_size as int) + 1,
+            forall|j: int| 0 <= j < chain@.len()
+                ==> (#[trigger] chain@[j]).0@ == spec_chain(salt, rec@, inputs@, j as nat, self.block_size as nat),
+        ensures
+            final(row)@.len() == old(row)@.len(),
+            forall|k: int| 0 <= k < self.num_indices as int ==>
+                admit_cell(*self, salt, rec@, inputs@, c as int, k, d as int, e as int, #[trigger] final(row)@[k]),
+            (e > d) == clone.is_some(),
+    {
+        let b = self.block_size;
+        let ghost ni = self.num_indices as int;
+        // The window reads block `k` at the request's committed positions `e` when
+        // `(k + 1) * b + w > e`: from block `lo` on.
+        let w = self.decls[c].window;
+        let lo = if w == 0 || w >= e { 0 } else { (e - w) / b };
+        proof {
+            if w > 0 && w < e {
+                lemma_div_is_ordered((e - w) as int, e as int, b as int);
+            }
+        }
+        self.map_blocks(Ghost(salt), rec, inputs, chain, c, lo, top, row, mapped);
+
+        let mut clone: Option<Key> = None;
+        if e > d {
+            let x = tail_digest(self.ver, c, Ghost(salt), rec, inputs, chain, e, b);
+            row.set(top, Cell::Own);
+            clone = Some(x);
+        }
+        proof {
+            assert forall|k: int| 0 <= k < ni implies
+                admit_cell(*self, salt, rec@, inputs@, c as int, k, d as int, e as int, #[trigger] row@[k])
+            by {
+                lemma_scale(k + 1, top as int, b as int);
+                lemma_scale(k, top as int, b as int);
+                lemma_scale(0, k + 1, b as int);
+                if w > 0 && w < e {
+                    lemma_window(k, b as int, (e - w) as int);
+                }
+                if lo <= k < top {
+                    lemma_shared_exists(row@[k], spec_block_digest(
+                        self.ver as nat,
+                        c as nat,
+                        self.decls@[c as int].by_content,
+                        self.decls@[c as int].after as nat,
+                        salt,
+                        rec@,
+                        inputs@,
+                        k,
+                        b as nat,
+                    ));
+                }
+            };
+        }
+        clone
     }
 
     /// Maps blocks `lo .. top` of appended context `c` of a request over the record `rec` with
@@ -1284,6 +1844,392 @@ impl Contexts {
             row.set(k, Cell::Shared(x));
             mapped.push((c, k, x));
             k = k + 1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keeping a tail
+// ---------------------------------------------------------------------------
+
+/// A tail over `n` tokens, `n` inside a block, holds the `n - (n / b) * b` positions past the
+/// block's start.
+proof fn lemma_tail_slots(n: int, b: int)
+    requires
+        0 <= n,
+        1 <= b,
+        n % b != 0,
+    ensures
+        tail_slots(n, b) == n - (n / b) * b,
+        0 < n - (n / b) * b < b,
+{
+    lemma_fundamental_div_mod(n, b);
+    lemma_mod_pos_bound(n, b);
+    lemma_fundamental_div_mod(n - 1, b);
+    lemma_mod_pos_bound(n - 1, b);
+    let q = n / b;
+    let m = n % b;
+    // `n - 1 = q * b + (m - 1)` with `0 <= m - 1 < b`: its quotient is `q` and its remainder
+    // `m - 1`.
+    assert(n - 1 == b * q + (m - 1)) by (nonlinear_arith)
+        requires n == b * q + m;
+    lemma_fundamental_div_mod_converse(n - 1, b, q, m - 1);
+    assert(q * b == b * q) by (nonlinear_arith);
+}
+
+/// The tail entry `KeepTail` adds holds what its key names.
+proof fn lemma_tail_entry_keyed(pre: Contexts, p: Request, c: int, e: Shared)
+    requires
+        pre.block_size >= 1,
+        keep_tail_entry(pre, p, c, e),
+        0 < p.n as int <= p.rec@.len(),
+        (p.n as int) % (pre.block_size as int) != 0,
+    ensures
+        e.val@.len() == pre.block_size as int,
+        e.val@ =~= key_content(e.spec_key(), pre.block_size as nat),
+{
+    let b = pre.block_size as int;
+    let n = p.n as int;
+    let d = (n / b) * b;
+    lemma_tail_slots(n, b);
+    let key = e.spec_key();
+    assert(key.tokens.len() == n);
+    assert forall|j: int| 0 <= j < b implies #[trigger] e.val@[j] == key_content(key, b as nat)[j] by {
+        if j < n - d {
+            assert(key.tokens.subrange(0, n - (n - d) + j + 1) =~= p.rec@.subrange(0, d + j + 1));
+        }
+    };
+}
+
+/// `KeepTail` preserves the invariant, C7 and C11: the group gains tails that hold the content
+/// their keys name, of a prefix the request committed, under no identity of the pool, and no
+/// request changes.
+pub(crate) proof fn lemma_keep_tail_preserves(pre: Contexts, post: Contexts, r: usize)
+    requires
+        pre.state_wf(),
+        spec_keep_tail(pre, post, r),
+    ensures
+        post.state_wf(),
+        spec_recorded(pre, post),
+        spec_handoff_keeps(pre, post),
+{
+    reveal(spec_keep_tail);
+    let p = pre.reqs@[r as int];
+    let g = p.group as int;
+    let b = pre.block_size as nat;
+    assert(pre.reqs@[r as int].state == RequestState::Running);
+    assert((p.n as int) < p.rec@.len());
+    assert(p.n as int > 0) by {
+        assert(0int % (b as int) == 0);
+    };
+
+    // Every other group's blocks are unchanged.
+    assert forall|gg: int, x: Key| gg != g && 0 <= gg < pre.shared@.len() implies
+        (#[trigger] post.has(gg, x)) == pre.has(gg, x) && post.entry(gg, x) == pre.entry(gg, x)
+    by {
+        assert(spec_group_same(pre, post, gg));
+    };
+    assert forall|gg: int, x: Key| #[trigger] pre.has(gg, x) implies post.has(gg, x) by {
+        if gg != g {
+            assert(post.has(gg, x) == pre.has(gg, x));
+        }
+    };
+
+    assert forall|gg: int, d: Key| #[trigger] post.has(gg, d) implies {
+        let e = post.entry(gg, d);
+        &&& e.val@.len() == b as int
+        &&& e.val@ =~= key_content(e.spec_key(), b)
+        &&& e.form != KeyForm::Content ==> post.ever@.contains(e.tokens@)
+    } by {
+        if gg != g {
+            assert(post.has(gg, d) == pre.has(gg, d) && post.entry(gg, d) == pre.entry(gg, d));
+            assert(pre.has(gg, d));
+        } else if pre.has(g, d) {
+            assert(post.entry(g, d) == pre.entry(g, d));
+        } else {
+            let c = choose|c: int| 0 <= c < pre.decls@.len() && d.0@ == keep_tail_digest(pre, p, c)
+                && #[trigger] keep_tail_entry(pre, p, c, post.entry(g, d));
+            lemma_tail_entry_keyed(pre, p, c, post.entry(g, d));
+        }
+    };
+    assert forall|g1: int, d1: Key, g2: int, d2: Key|
+        #[trigger] post.has(g1, d1) && #[trigger] post.has(g2, d2)
+        && post.entry(g1, d1).id.is_some()
+        && post.entry(g1, d1).id == post.entry(g2, d2).id implies g1 == g2 && d1 == d2
+    by {
+        // A tail has no identity of the pool: two blocks sharing one are blocks of `pre`.
+        if g1 != g {
+            assert(post.has(g1, d1) == pre.has(g1, d1) && post.entry(g1, d1) == pre.entry(g1, d1));
+        } else if !pre.has(g1, d1) {
+            let c = choose|c: int| 0 <= c < pre.decls@.len() && d1.0@ == keep_tail_digest(pre, p, c)
+                && #[trigger] keep_tail_entry(pre, p, c, post.entry(g1, d1));
+        }
+        if g2 != g {
+            assert(post.has(g2, d2) == pre.has(g2, d2) && post.entry(g2, d2) == pre.entry(g2, d2));
+        } else if !pre.has(g2, d2) {
+            let c = choose|c: int| 0 <= c < pre.decls@.len() && d2.0@ == keep_tail_digest(pre, p, c)
+                && #[trigger] keep_tail_entry(pre, p, c, post.entry(g2, d2));
+        }
+    };
+    assert(post.shared_inv());
+
+    lemma_holders_kept(pre, post);
+    lemma_idle_frame(pre, post);
+
+    assert forall|rr: int| 0 <= rr < pre.reqs@.len() && rr < post.reqs@.len()
+        && (#[trigger] pre.reqs@[rr]).state != RequestState::Free
+        && post.reqs@[rr].state != RequestState::Free implies {
+        &&& post.reqs@[rr].rec@.len() >= pre.reqs@[rr].rec@.len()
+        &&& post.reqs@[rr].rec@.subrange(0, pre.reqs@[rr].rec@.len() as int) =~= pre.reqs@[rr].rec@
+    } by {};
+}
+
+/// `KeepTail` followed by a change of the output queue alone is `KeepTail`.
+proof fn lemma_keep_tail_stutter(pre: Contexts, mid: Contexts, post: Contexts, r: usize)
+    requires
+        spec_keep_tail(pre, mid, r),
+        spec_stutter(mid, post),
+    ensures
+        spec_keep_tail(pre, post, r),
+{
+    reveal(spec_keep_tail);
+    lemma_stutter_keeps(pre, mid, post);
+    assert forall|gg: int| 0 <= gg < pre.shared@.len() && gg != pre.reqs@[r as int].group as int implies
+        #[trigger] spec_group_same(pre, post, gg)
+    by {
+        assert(spec_group_same(pre, mid, gg));
+        assert(spec_group_same(mid, post, gg));
+    };
+}
+
+/// After the tails of the contexts before `c`, group `g` of `post` knows what it knew in `pre`
+/// and the tail of each of those contexts, each new one the tail entry of its context.
+#[verifier::opaque]
+spec fn tails_kept(pre: Contexts, post: Contexts, p: Request, g: int, c: int) -> bool {
+    &&& forall|x: Key| #[trigger] post.has(g, x) <==>
+        (pre.has(g, x) || exists|cc: int| 0 <= cc < c && x.0@ == #[trigger] keep_tail_digest(pre, p, cc))
+    &&& forall|x: Key| pre.has(g, x) ==> #[trigger] post.entry(g, x) == pre.entry(g, x)
+    &&& forall|x: Key| #[trigger] post.has(g, x) && !pre.has(g, x) ==>
+        exists|cc: int| 0 <= cc < c && x.0@ == keep_tail_digest(pre, p, cc)
+            && #[trigger] keep_tail_entry(pre, p, cc, post.entry(g, x))
+}
+
+/// Keeping the tail of context `c`, under digest `x`: the group gains it as the context's tail
+/// entry unless it knew `x` already.
+proof fn lemma_tails_kept_step(
+    pre: Contexts,
+    before: Contexts,
+    after: Contexts,
+    p: Request,
+    g: int,
+    c: int,
+    x: Key,
+    entry: Shared,
+)
+    requires
+        0 <= c,
+        0 <= g < before.shared@.len(),
+        after.shared@.len() == before.shared@.len(),
+        tails_kept(pre, before, p, g, c),
+        x.0@ == keep_tail_digest(pre, p, c),
+        before.has(g, x) ==> after.shared@[g].map_view() == before.shared@[g].map_view(),
+        !before.has(g, x) ==> {
+            &&& after.shared@[g].map_view() == before.shared@[g].map_view().insert(x, entry)
+            &&& keep_tail_entry(pre, p, c, entry)
+        },
+    ensures
+        tails_kept(pre, after, p, g, c + 1),
+{
+    reveal(tails_kept);
+    // The group's catalogue gains `x` at most: every other key keeps its block.
+    assert forall|y: Key| #[trigger] after.has(g, y) == (before.has(g, y) || y == x) by {
+        if y == x && before.has(g, x) {
+            assert(after.shared@[g].map_view() == before.shared@[g].map_view());
+        }
+    };
+    assert forall|y: Key| before.has(g, y) && y != x implies #[trigger] after.entry(g, y) == before.entry(g, y) by {
+        if !before.has(g, x) {
+            assert(after.shared@[g].map_view() == before.shared@[g].map_view().insert(x, entry));
+        }
+    };
+    assert(before.has(g, x) ==> after.entry(g, x) == before.entry(g, x));
+    assert forall|y: Key| #[trigger] after.has(g, y) <==>
+        (pre.has(g, y) || exists|cc: int| 0 <= cc < c + 1 && y.0@ == #[trigger] keep_tail_digest(pre, p, cc))
+    by {
+        if y.0@ == keep_tail_digest(pre, p, c) {
+            assert(y.0@ =~= x.0@);
+            assert(y.0 == x.0);
+            assert(y == x);
+        }
+        if exists|cc: int| 0 <= cc < c + 1 && y.0@ == #[trigger] keep_tail_digest(pre, p, cc) {
+            let cc = choose|cc: int| 0 <= cc < c + 1 && y.0@ == #[trigger] keep_tail_digest(pre, p, cc);
+            if cc == c {
+                assert(y.0@ =~= x.0@);
+                assert(y.0 == x.0);
+                assert(y == x);
+            } else {
+                assert(before.has(g, y));
+            }
+        }
+    };
+    assert forall|y: Key| pre.has(g, y) implies #[trigger] after.entry(g, y) == pre.entry(g, y) by {
+        assert(before.has(g, y));
+        assert(before.entry(g, y) == pre.entry(g, y));
+    };
+    assert forall|y: Key| #[trigger] after.has(g, y) && !pre.has(g, y) implies
+        exists|cc: int| 0 <= cc < c + 1 && y.0@ == keep_tail_digest(pre, p, cc)
+            && #[trigger] keep_tail_entry(pre, p, cc, after.entry(g, y))
+    by {
+        if before.has(g, y) {
+            let cc = choose|cc: int| 0 <= cc < c && y.0@ == keep_tail_digest(pre, p, cc)
+                && #[trigger] keep_tail_entry(pre, p, cc, before.entry(g, y));
+            assert(after.entry(g, y) == before.entry(g, y));
+        } else {
+            assert(y == x);
+            assert(after.entry(g, y) == entry);
+            assert(keep_tail_entry(pre, p, c, after.entry(g, y)));
+        }
+    };
+}
+
+impl Contexts {
+    /// `Input::KeepTail`: running request `request`, whose committed positions end inside a
+    /// block, publishes that partial last block of every context its group does not know as a
+    /// tail, under the digest of its tail key, holding the block's committed positions. The
+    /// request keeps its cells: the blocks stay its own, and the pool keeps a read-only copy
+    /// under the tail's key once it commits it. Emits `TailKept`, or `Rejected` when the request
+    /// is unknown or not running, writes nothing, ends at a block boundary, or a context keeps no
+    /// tail.
+    pub(crate) fn keep_tail(&mut self, request: usize)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_keep_tail(*old(self), *final(self), request) || spec_stutter(*old(self), *final(self)),
+    {
+        if request >= self.reqs.len() {
+            self.emit(Output::Rejected { reason: "keep tail: unknown request" });
+            return;
+        }
+        if !matches!(self.reqs[request].state, RequestState::Running) || self.reqs[request].no_write {
+            self.emit(Output::Rejected { reason: "keep tail: request is not running or writes nothing" });
+            return;
+        }
+        let b = self.block_size;
+        let n = self.reqs[request].n;
+        if n % b == 0 {
+            self.emit(Output::Rejected { reason: "keep tail: committed positions end at a block boundary" });
+            return;
+        }
+        if !self.tail_capable() {
+            self.emit(Output::Rejected { reason: "keep tail: a context keeps no tail" });
+            return;
+        }
+
+        let ghost pre = *self;
+        let ghost p = self.reqs@[request as int];
+        let ghost g = p.group as int;
+        let group = self.reqs[request].group;
+        let index = n / b;
+        proof {
+            assert((p.n as int) < p.rec@.len());
+            lemma_floor(n as int, b as int);
+        }
+        // The block's start: `index * b <= n`.
+        let d = index * b;
+
+        // The request committed its first `n` positions.
+        self.ever = Ghost(self.ever@.insert(p.rec@.subrange(0, n as int)));
+        // Each tail the group did not know goes to the pool under its key.
+        self.pubs = Ghost(keep_tail_pubs(pre, p));
+        proof {
+            reveal(tails_kept);
+            assert(tails_kept(pre, *self, p, g, 0));
+        }
+
+        let mut published: Vec<(usize, usize, BlockKey)> = Vec::new();
+        let nc = self.decls.len();
+        let mut c: usize = 0;
+        while c < nc
+            invariant
+                spec_same_config(pre, *self),
+                self.ver == pre.ver,
+                self.reqs@ == pre.reqs@,
+                self.outputs == pre.outputs,
+                self.ever@ == pre.ever@.insert(p.rec@.subrange(0, p.n as int)),
+                self.pubs@ == keep_tail_pubs(pre, p),
+                (request as int) < pre.reqs@.len(),
+                p == pre.reqs@[request as int],
+                p.state != RequestState::Free,
+                g == p.group as int,
+                group as int == g,
+                0 <= g < pre.shared@.len(),
+                n == p.n,
+                b == pre.block_size,
+                b >= 1,
+                (n as int) < p.rec@.len(),
+                spec_chain_ok(p, b as nat),
+                index as int == (n as int) / (b as int),
+                d as int == (index as int) * (b as int),
+                c <= nc,
+                nc == pre.decls@.len(),
+                spec_shared_same_except(pre, *self, g),
+                tails_kept(pre, *self, p, g, c as int),
+            decreases nc - c,
+        {
+            let req = &self.reqs[request];
+            let x = tail_digest(self.ver, c, Ghost(req.salt@), req.rec.as_slice(), req.inputs.as_slice(), &req.chain, n, b);
+            let ghost before = *self;
+            let known = self.shared[group].contains_key(&x);
+            proof {
+                lemma_found_key(before, g, x);
+            }
+            let tokens = Ghost(p.rec@.subrange(0, n as int));
+            let entry = Shared {
+                ver: self.ver,
+                ctx: c,
+                form: KeyForm::Tail,
+                id: None,
+                tokens,
+                val: Ghost(tail_val(self.ver as nat, c as nat, p.rec@, d as int, n as int, b as nat)),
+            };
+            let ghost kept = entry;
+            if !known {
+                let mut map = DenseMap::new();
+                self.shared.set_and_swap(group, &mut map);
+                let _ = map.insert(x, entry);
+                self.shared.set_and_swap(group, &mut map);
+                published.push((c, index, BlockKey { ver: self.ver, ctx: c, form: KeyForm::Tail, digest: x, tokens }));
+                proof {
+                    assert forall|gg: int| 0 <= gg < self.shared@.len() implies (#[trigger] self.shared@[gg]).wf() by {
+                        if gg != g {
+                            assert(self.shared@[gg] == before.shared@[gg]);
+                        }
+                    };
+                    assert forall|gg: int| 0 <= gg < pre.shared@.len() && gg != g implies
+                        #[trigger] spec_group_same(pre, *self, gg)
+                    by {
+                        assert(self.shared@[gg] == before.shared@[gg]);
+                        assert(spec_group_same(pre, before, gg));
+                    };
+                }
+            }
+            proof {
+                lemma_tails_kept_step(pre, before, *self, p, g, c as int, x, kept);
+            }
+            c = c + 1;
+        }
+
+        proof {
+            reveal(spec_keep_tail);
+            reveal(tails_kept);
+            assert(spec_keep_tail(pre, *self, request));
+            lemma_keep_tail_preserves(pre, *self, request);
+        }
+        let ghost mid = *self;
+        self.emit(Output::TailKept { request, tokens: n - d, published });
+        proof {
+            lemma_keep_tail_stutter(pre, mid, *self, request);
         }
     }
 }

@@ -70,16 +70,16 @@ impl BufferPool {
     /// sorted and joined.
     fn held_memory(&self, space: usize) -> Vec<(u64, u64)> {
         let mut ranges: Vec<(u64, u64)> = self
-.quota
-.get(space)
-.into_iter()
-.flatten()
-.copied()
-.collect();
+            .quota
+            .get(space)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
         for region in self
-.regions
-.iter()
-.filter(|region| usize::from(region.space) == space)
+            .regions
+            .iter()
+            .filter(|region| usize::from(region.space) == space)
         {
             let (mut next, limit) = region.span();
             let bytes = |first: u32, last: u32| {
@@ -110,13 +110,54 @@ impl BufferPool {
         open
     }
 
+    /// A block's places in the design model's terms: each place as `region:unit`, its offset
+    /// counted in the part bytes of the region (or arena) it lies in, `region:first-last` for a
+    /// place of several units, joined by `+`. A region's places are numbered as the region
+    /// numbers its units; an arena reserves none, its unit `i` at offset `i` units.
     fn block_unit_str(&self, bid: BlockId) -> String {
-        let runs: Vec<String> = self
-.block_stated(bid)
-.into_iter()
-.map(|run| format!("{}:{}", run.0, run.1))
-.collect();
-        runs.join("+")
+        let places: Vec<String> = self
+            .block_stated(bid)
+            .into_iter()
+            .map(|place| {
+                let part = self.part_bytes(place.arena as u8);
+                if part == 0 || place.offset % part != 0 || place.bytes % part != 0 {
+                    return format!("{}:@{}+{}", place.arena, place.offset, place.bytes);
+                }
+                let first = place.offset / part;
+                let count = place.bytes / part;
+                if count <= 1 {
+                    format!("{}:{first}", place.arena)
+                } else {
+                    format!("{}:{first}-{}", place.arena, first + count - 1)
+                }
+            })
+            .collect();
+        places.join("+")
+    }
+
+    /// The units of arena region `region` no range of its ledger holds (a live page, bytes a page
+    /// left that wait for their readers, or a move's destination), in the design model's
+    /// numbering; `None` when no ledger holds the region (a region of units).
+    fn arena_free_units(&self, region: u8) -> Option<Vec<u32>> {
+        let lidx = self.arena_ledger(region)?;
+        let part = self.part_bytes(region);
+        let units = self.regions.get(usize::from(region))?.units();
+        let ledger = self.ledgers.val_at(lidx);
+        let arena = ledger
+            .arenas()
+            .iter()
+            .find(|arena| arena.index() == u32::from(region))?;
+        let held = arena.held();
+        let free = (0..units)
+            .filter(|&unit| {
+                let start = u64::from(unit) * part;
+                let end = start + part;
+                !held
+                    .iter()
+                    .any(|range| range.offset < end && start < range.offset + range.bytes)
+            })
+            .collect();
+        Some(free)
     }
 }
 
@@ -133,11 +174,11 @@ impl SessionNames {
     /// order of their clients, and sets aside those of closed sessions.
     pub fn update(&mut self, open: &[(ClientId, u64)]) {
         let closing: Vec<ClientId> = self
-.names
-.keys()
-.filter(|client| open.iter().all(|(id, _)| id != *client))
-.copied()
-.collect();
+            .names
+            .keys()
+            .filter(|client| open.iter().all(|(id, _)| id != *client))
+            .copied()
+            .collect();
         for client in closing {
             if let Some(name) = self.names.remove(&client) {
                 self.closed.insert(client, name);
@@ -162,15 +203,15 @@ impl SessionNames {
     pub fn of(&self, epoch: Option<u64>, client: ClientId) -> String {
         match epoch {
             None => self
-.closed
-.get(&client)
-.cloned()
-.unwrap_or_else(|| "e?".to_owned()),
+                .closed
+                .get(&client)
+                .cloned()
+                .unwrap_or_else(|| "e?".to_owned()),
             Some(epoch) => self
-.names
-.get(&client)
-.cloned()
-.unwrap_or_else(|| format!("e{epoch}")),
+                .names
+                .get(&client)
+                .cloned()
+                .unwrap_or_else(|| format!("e{epoch}")),
         }
     }
 }
@@ -185,15 +226,15 @@ pub fn stated_request(request: &Request, session: &str, of: &dyn Fn(ClientId) ->
     };
     let after = |stamps: &Stamps| {
         let named: Vec<String> = stamps
-.iter()
-.map(|(group, at)| format!("{session}.g{}:{at}", group.0))
-.collect();
+            .iter()
+            .map(|(group, at)| format!("{session}.g{}:{at}", group.0))
+            .collect();
         named.join(",")
     };
     let span = |at: u32, count: usize| {
         let named: Vec<String> = (0..count as u32)
-.map(|offset| (at + offset).to_string())
-.collect();
+            .map(|offset| (at + offset).to_string())
+            .collect();
         named.join(",")
     };
     let text = match request {
@@ -204,19 +245,23 @@ pub fn stated_request(request: &Request, session: &str, of: &dyn Fn(ClientId) ->
             owner,
             after: stamps,
         } => format!("detach o={} after={}", owned(owner), after(stamps)),
-        Request::Allocate {
-            owner,
-            class,
-            at,
-            count,
-..
-        } => {
-            format!(
-                "allocate o={} class={class} ps={}",
-                owned(owner),
-                span(*at, *count as usize)
-            )
+        Request::Grow { group, items, .. } => {
+            let owners: Vec<String> = items
+                .iter()
+                .map(|(owner, reaches)| {
+                    let reached: Vec<String> = reaches
+                        .iter()
+                        .map(|(class, through)| format!("{class}:{through}"))
+                        .collect();
+                    format!("{}@{}", owned(owner), reached.join("+"))
+                })
+                .collect();
+            format!("grow g={session}.g{} os={}", group.0, owners.join(","))
         }
+        Request::Answer { question, .. } => format!("answer q={question}"),
+        Request::Moved { id, ok, .. } => format!("moved m={id} ok={ok}"),
+        Request::Instance => "instance".into(),
+        Request::Lease { arena } => format!("lease a={arena}"),
         Request::Pin {
             owner,
             class,
@@ -246,7 +291,7 @@ pub fn stated_request(request: &Request, session: &str, of: &dyn Fn(ClientId) ->
             at,
             key,
             after: stamps,
-..
+            ..
         } => format!(
             "commit o={} class={class} ps={at} ks={} after={}",
             owned(owner),
@@ -268,25 +313,25 @@ pub fn stated_request(request: &Request, session: &str, of: &dyn Fn(ClientId) ->
         Request::Lend {
             owner,
             after: stamps,
-..
+            ..
         } => format!("lend o={} after={}", owned(owner), after(stamps)),
         Request::Import {
             owner,
             tables,
             lender,
-..
+            ..
         } => {
             let class = tables
-.iter()
-.map(|(class,..)| *class)
-.find(|class| *class != 0)
-.unwrap_or(0);
+                .iter()
+                .map(|(class, ..)| *class)
+                .find(|class| *class != 0)
+                .unwrap_or(0);
             let positions: Vec<String> = tables
-.iter()
-.filter(|(class,..)| *class == 0)
-.flat_map(|(_, at, count)| *at..at.saturating_add(*count))
-.map(|position| position.to_string())
-.collect();
+                .iter()
+                .filter(|(class, ..)| *class == 0)
+                .flat_map(|(_, at, count)| *at..at.saturating_add(*count))
+                .map(|position| position.to_string())
+                .collect();
             let lent = if lender.endpoint.is_none() {
                 format!("{}.{}", of(lender.session), lender.owner.0)
             } else {
@@ -299,10 +344,8 @@ pub fn stated_request(request: &Request, session: &str, of: &dyn Fn(ClientId) ->
             )
         }
         Request::Evict { keys: named } => format!("evict ks={}", keys(named)),
-        Request::Victims {.. } => "victims".into(),
         Request::List => "list".into(),
-        Request::Resize {.. } => "resize".into(),
-        Request::Tail {.. } => "tail".into(),
+        Request::Resize { .. } => "resize".into(),
         Request::Load {
             owner,
             class,
@@ -330,18 +373,18 @@ pub fn stated_request(request: &Request, session: &str, of: &dyn Fn(ClientId) ->
                 keys(named)
             )
         }
-        Request::Save { owner, key,.. } => format!("save o={} ks={}", owned(owner), keys(&[*key])),
+        Request::Save { owner, key, .. } => format!("save o={} ks={}", owned(owner), keys(&[*key])),
         Request::Restore { owner, key } => {
             format!("restore o={} ks={}", owned(owner), keys(&[*key]))
         }
         Request::Finish {
-            ok, after: stamps,..
+            ok, after: stamps, ..
         } => format!("finish ok={} after={}", u8::from(*ok), after(stamps)),
         Request::Prefetch {
             group,
             class,
             keys: named,
-..
+            ..
         } => {
             format!(
                 "prefetch g={session}.g{} class={class} ks={}",
@@ -355,7 +398,7 @@ pub fn stated_request(request: &Request, session: &str, of: &dyn Fn(ClientId) ->
             at,
             group,
             after: stamps,
-..
+            ..
         } => format!(
             "replicate o={} class={class} ps={at} to={session}.g{} after={}",
             owned(owner),
@@ -370,21 +413,21 @@ impl BufferPool {
     /// What a state in the model's terms leaves out and the model has no terms for.
     pub fn replay_classes(&self, names: &SessionNames) -> String {
         let classes: BTreeMap<String, u8> = self
-.cache
-.iter()
-.filter(|(_, entry)| entry.class != 0)
-.map(|(key, entry)| (key.hex(), entry.class))
-.collect();
+            .cache
+            .iter()
+            .filter(|(_, entry)| entry.class != 0)
+            .map(|(key, entry)| (key.hex(), entry.class))
+            .collect();
         let mut lines: Vec<String> = classes
-.into_iter()
-.map(|(key, class)| format!("# class {key} {class}"))
-.collect();
+            .into_iter()
+            .map(|(key, class)| format!("# class {key} {class}"))
+            .collect();
         let mut copies: Vec<String> = self
-.cache
-.iter()
-.filter(|(_, entry)| entry.device.len() > 1)
-.map(|(key, entry)| format!("# device {} {}", key.hex(), entry.device.len()))
-.collect();
+            .cache
+            .iter()
+            .filter(|(_, entry)| entry.device.len() > 1)
+            .map(|(key, entry)| format!("# device {} {}", key.hex(), entry.device.len()))
+            .collect();
         copies.sort_unstable();
         lines.extend(copies);
         let mut held = Vec::new();
@@ -394,13 +437,10 @@ impl BufferPool {
             }
             for (class, table) in owner.tables.iter().enumerate().skip(1) {
                 let units: Vec<String> = table
-.iter()
-.flat_map(|(_, entry)| self.block_stated(entry.block_id()))
-.map(|(region, first, count)| match count {
-                        1 => format!("{region}:{first}"),
-                        _ => format!("{region}:{first}-{}", first + count - 1),
-                    })
-.collect();
+                    .iter()
+                    .flat_map(|(_, entry)| self.block_stated(entry.block_id()))
+                    .map(|place| format!("{}:{}+{}", place.arena, place.offset, place.bytes))
+                    .collect();
                 if !units.is_empty() {
                     held.push(format!(
                         "# held {}.{} class={class} {}",
@@ -423,22 +463,22 @@ impl BufferPool {
         }
         let mut text = String::new();
         let groups: BTreeMap<(u64, ClientId, u8), _> = self
-.groups
-.iter()
-.filter_map(|((client, group), found)| {
+            .groups
+            .iter()
+            .filter_map(|((client, group), found)| {
                 let epoch = self.epoch(*client)?;
                 Some(((epoch, *client, group.0), found))
             })
-.collect();
+            .collect();
         let mut named = BTreeSet::new();
         for ((_, client, group), found) in groups {
             let kv: Vec<u8> = found
-.regions
-.first()
-.into_iter()
-.flatten()
-.copied()
-.collect();
+                .regions
+                .first()
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect();
             named.extend(kv.iter().copied());
             named.insert(found.slots);
             let kv: Vec<String> = kv.iter().map(u8::to_string).collect();
@@ -455,10 +495,10 @@ impl BufferPool {
             );
         }
         let mut sessions: Vec<(u64, ClientId)> = self
-.sessions
-.iter()
-.map(|(&client, &epoch)| (epoch, client))
-.collect();
+            .sessions
+            .iter()
+            .map(|(&client, &epoch)| (epoch, client))
+            .collect();
         sessions.sort_unstable();
         for (_, client) in sessions {
             let _ = writeln!(
@@ -468,14 +508,14 @@ impl BufferPool {
             );
         }
         let hosts: BTreeSet<u8> = self
-.classes
-.iter()
-.flat_map(|(_, (classes, _))| {
+            .classes
+            .iter()
+            .flat_map(|(_, (classes, _))| {
                 classes
-.iter()
-.filter_map(|class| class.host.map(|(region, _)| region))
+                    .iter()
+                    .filter_map(|class| class.host.map(|(region, _)| region))
             })
-.collect();
+            .collect();
         for region in &hosts {
             let _ = writeln!(text, "layout host {region}");
         }
@@ -513,15 +553,15 @@ impl BufferPool {
             format!("{}.{}", names.of(self.epoch(client), client), owner.0)
         };
         let completed: BTreeMap<String, u64> = self
-.groups
-.iter()
-.filter(|((client, _), _)| self.has_session(*client))
-.map(|((client, group), found)| (group_name(*client, *group), found.completed))
-.collect();
+            .groups
+            .iter()
+            .filter(|((client, _), _)| self.has_session(*client))
+            .map(|((client, group), found)| (group_name(*client, *group), found.completed))
+            .collect();
         lines.push(
             completed
-.iter()
-.fold("completed".to_owned(), |line, (group, at)| {
+                .iter()
+                .fold("completed".to_owned(), |line, (group, at)| {
                     format!("{line} {group}={at}")
                 }),
         );
@@ -536,11 +576,11 @@ impl BufferPool {
             lines.push(format!("epoch {name} open trial={}", trial(epoch)));
         }
         let mut closed: BTreeSet<u64> = self
-.trial
-.iter()
-.filter(|(_, is_trial)| **is_trial)
-.map(|(&epoch, _)| epoch)
-.collect();
+            .trial
+            .iter()
+            .filter(|(_, is_trial)| **is_trial)
+            .map(|(&epoch, _)| epoch)
+            .collect();
         for (_, entry) in self.cache.iter() {
             for &(_, maker) in &entry.device {
                 if let Some(ep) = maker {
@@ -559,12 +599,17 @@ impl BufferPool {
 
         let mut free = Vec::new();
         for (id, region) in self.regions.iter().enumerate() {
-            let mut runs: Vec<(u32, u32)> = region
-.free_slice()
-.iter()
-.filter(|run| run.count() > 0)
-.map(|run| (run.first(), run.first() + run.count() - 1))
-.collect();
+            // An arena's units are free where its ledger holds no range; a unit region's are its
+            // free runs.
+            let mut runs: Vec<(u32, u32)> = match self.arena_free_units(id as u8) {
+                Some(units) => units.into_iter().map(|unit| (unit, unit)).collect(),
+                None => region
+                    .free_slice()
+                    .iter()
+                    .filter(|run| run.count() > 0)
+                    .map(|run| (run.first(), run.first() + run.count() - 1))
+                    .collect(),
+            };
             runs.sort_unstable();
             let mut joined: Vec<(u32, u32)> = Vec::with_capacity(runs.len());
             for (first, last) in runs {
@@ -628,7 +673,7 @@ impl BufferPool {
         }
         for (_, group) in self.groups.iter() {
             for (_, work) in &group.deferred {
-                if let Deferred::Commit { block,.. } = work {
+                if let Deferred::Commit { block, .. } = work {
                     note(*block);
                 }
             }
@@ -641,23 +686,23 @@ impl BufferPool {
                 note(bid);
             }
             let device = entry
-.device
-.first()
-.map_or("-".to_owned(), |&(bid, _)| unit(bid));
+                .device
+                .first()
+                .map_or("-".to_owned(), |&(bid, _)| unit(bid));
             let host = entry
-.host
-.as_ref()
-.map_or("-".to_owned(), |&(bid,..)| unit(bid));
+                .host
+                .as_ref()
+                .map_or("-".to_owned(), |&(bid, ..)| unit(bid));
             let maker =
                 |maker: Option<u64>| maker.map_or("-".to_owned(), |epoch| format!("e{epoch}"));
             let made = entry
-.device
-.first()
-.map_or("-".to_owned(), |&(_, of)| maker(of));
+                .device
+                .first()
+                .map_or("-".to_owned(), |&(_, of)| maker(of));
             let host_made = entry
-.host
-.as_ref()
-.map_or("-".to_owned(), |&(_, of, _)| maker(of));
+                .host
+                .as_ref()
+                .map_or("-".to_owned(), |&(_, of, _)| maker(of));
             lines.push(format!(
                 "key {} d={device} h={host} remote={} vd={made} vh={host_made}",
                 key.hex(),
@@ -666,13 +711,13 @@ impl BufferPool {
         }
         lines.extend(
             valid
-.into_iter()
-.map(|(unit, memories)| format!("valid {unit} {memories}").trim_end().to_owned()),
+                .into_iter()
+                .map(|(unit, memories)| format!("valid {unit} {memories}").trim_end().to_owned()),
         );
 
         let copy_line = |client: ClientId, copy: &Copy| {
             let key = match &copy.to {
-                Target::Owner { key: Some(key),.. } | Target::Entry { key,.. } => key.hex(),
+                Target::Owner { key: Some(key), .. } | Target::Entry { key, .. } => key.hex(),
                 _ => "-".to_owned(),
             };
             let (kind, owner, position, memory) = match copy.to {
@@ -680,7 +725,7 @@ impl BufferPool {
                     owner,
                     at,
                     key: None,
-..
+                    ..
                 } => (
                     "clone",
                     owner_name(client, owner),
@@ -691,7 +736,7 @@ impl BufferPool {
                     owner,
                     at,
                     key: Some(_),
-..
+                    ..
                 } => (
                     "load",
                     owner_name(client, owner),
@@ -704,17 +749,14 @@ impl BufferPool {
                     "-".to_owned(),
                     Memories::NONE,
                 ),
-                Target::Entry {.. }
+                Target::Entry { .. }
                     if copy
-.reads
-.first()
-.is_some_and(|&bid| self.block_class(bid).is_none()) =>
+                        .reads
+                        .first()
+                        .is_some_and(|&bid| self.block_class(bid).is_none()) =>
                 {
                     let read0 = copy.reads[0];
-                    let owner = self
-.owners
-.iter()
-.find(|(_, owner)| owner.slot == read0);
+                    let owner = self.owners.iter().find(|(_, owner)| owner.slot == read0);
                     let owner =
                         owner.map_or("-".to_owned(), |((of, owner), _)| owner_name(*of, *owner));
                     ("save", owner, "-".to_owned(), Memories::NONE)
@@ -722,9 +764,9 @@ impl BufferPool {
                 _ => ("store", "-".to_owned(), "-".to_owned(), Memories::NONE),
             };
             let memory = memory
-.iter()
-.next()
-.map_or("-".to_owned(), |memory| format!("m{memory}"));
+                .iter()
+                .next()
+                .map_or("-".to_owned(), |memory| format!("m{memory}"));
             let parts = if matches!(kind, "store" | "save") {
                 bits(copy.memory)
             } else {
@@ -740,18 +782,16 @@ impl BufferPool {
         };
 
         let pending = |client: ClientId, at: (GroupId, u64), rest: &Stamps| {
-            let completed = |group: GroupId| {
-                self.group_completed(client, group).unwrap_or(0)
-            };
+            let completed = |group: GroupId| self.group_completed(client, group).unwrap_or(0);
             let waits: BTreeMap<String, u64> = std::iter::once(at)
-.chain(rest.iter().copied())
-.filter(|(group, stamp)| *stamp > completed(*group))
-.map(|(group, stamp)| (group_name(client, group), stamp))
-.collect();
+                .chain(rest.iter().copied())
+                .filter(|(group, stamp)| *stamp > completed(*group))
+                .map(|(group, stamp)| (group_name(client, group), stamp))
+                .collect();
             let named: Vec<String> = waits
-.into_iter()
-.map(|(group, stamp)| format!("{group}:{stamp}"))
-.collect();
+                .into_iter()
+                .map(|(group, stamp)| format!("{group}:{stamp}"))
+                .collect();
             named.join(",")
         };
 
@@ -773,7 +813,7 @@ impl BufferPool {
                         block,
                         key,
                         rest,
-..
+                        ..
                     } => lines.push(format!(
                         "commit o={} p={position} u={} k={} after={}",
                         owner_name(*client, *owner),
@@ -786,11 +826,11 @@ impl BufferPool {
                         copy,
                         ok,
                         rest,
-..
+                        ..
                     } => {
                         let copies = self
-.copies_find((*queue, *copy))
-.map_or(&[][..], |idx| self.copies.val_at(idx).as_slice());
+                            .copies_find((*queue, *copy))
+                            .map_or(&[][..], |idx| self.copies.val_at(idx).as_slice());
                         let after = pending(*client, at, rest);
                         lines.extend(copies.iter().map(|copy| {
                             format!(
@@ -800,7 +840,7 @@ impl BufferPool {
                             )
                         }));
                     }
-                    Deferred::Lend { owner, rest,.. } => lines.push(format!(
+                    Deferred::Lend { owner, rest, .. } => lines.push(format!(
                         "lend o={} after={}",
                         owner_name(*client, *owner),
                         pending(*client, at, rest)
@@ -811,7 +851,7 @@ impl BufferPool {
                         block,
                         to,
                         rest,
-..
+                        ..
                     } => lines.push(format!(
                         "replicate o={} p={position} to={} u={} after={}",
                         owner_name(*client, *owner),
@@ -832,8 +872,8 @@ impl BufferPool {
             let held: BTreeSet<String> = blocks.iter().copied().map(&unit).collect();
             lines.push(
                 format!("borrow o={} {}", owner_name(*client, *owner), units(held))
-.trim_end()
-.to_owned(),
+                    .trim_end()
+                    .to_owned(),
             );
         }
 
@@ -844,7 +884,7 @@ impl BufferPool {
                 let mut line = format!("task import o={}", owner_name(task.0.0, importing.owner));
                 let mut reads = BTreeSet::new();
                 for copy in copies {
-                    if let Target::Import { class, at,.. } = copy.to {
+                    if let Target::Import { class, at, .. } = copy.to {
                         let place = if class == 0 {
                             format!("p{at}")
                         } else {
@@ -865,18 +905,41 @@ impl BufferPool {
                 continue;
             }
             match copies.first().map(|copy| &copy.to) {
+                // An import whose executor was lost: answered `Failed` and its importing record
+                // gone, its copies keep what they read and write until its end (R9).
+                Some(Target::Import { .. }) => {
+                    let reads: BTreeSet<String> = copies
+                        .iter()
+                        .flat_map(|copy| copy.reads.iter().copied().map(&unit))
+                        .collect();
+                    let writes: BTreeSet<String> =
+                        copies.iter().map(|copy| unit(copy.write)).collect();
+                    let joined = |set: BTreeSet<String>| {
+                        if set.is_empty() {
+                            "-".to_owned()
+                        } else {
+                            set.into_iter().collect::<Vec<_>>().join(",")
+                        }
+                    };
+                    lines.push(format!(
+                        "task lost reads={} writes={} s={}",
+                        joined(reads),
+                        joined(writes),
+                        names.of(self.epoch(task.0.0), task.0.0)
+                    ));
+                }
                 Some(Target::Memory {
-                    owner, at, group,..
+                    owner, at, group, ..
                 }) => lines.push(format!(
                     "task replicate o={} p={at} to={} u={}",
                     owner_name(task.0.0, *owner),
                     group_name(task.0.0, *group),
                     unit(copies[0].write)
                 )),
-                Some(Target::Entry { remote,.. }) if copies[0].deadline.is_some() => {
+                Some(Target::Entry { remote, .. }) if copies[0].deadline.is_some() => {
                     let kind = if *remote { "put" } else { "prefetch" };
                     for copy in copies {
-                        if let Target::Entry { key,.. } = &copy.to {
+                        if let Target::Entry { key, .. } = &copy.to {
                             let asked = if *remote {
                                 "-".to_owned()
                             } else {
@@ -893,8 +956,8 @@ impl BufferPool {
                 }
                 _ => lines.extend(
                     copies
-.iter()
-.map(|copy| format!("copy {}", copy_line(task.0.0, copy))),
+                        .iter()
+                        .map(|copy| format!("copy {}", copy_line(task.0.0, copy))),
                 ),
             }
         }
@@ -969,7 +1032,7 @@ impl BufferPool {
     /// The `completed` word last read for `group` of `client`, if open.
     pub fn group_completed(&self, client: ClientId, group: GroupId) -> Option<u64> {
         self.groups_find(client, group)
-.map(|idx| self.groups.val_at(idx).completed)
+            .map(|idx| self.groups.val_at(idx).completed)
     }
 
     /// Forces `completed` for `group` of `client` (used to forge an illegal transition).
@@ -1007,6 +1070,18 @@ impl BufferPool {
         self.imports_find(*task).is_some()
     }
 
+    /// Whether `task` is an import whose executor was lost: answered, it holds its copies until
+    /// its end.
+    pub fn lost_import(&self, task: &((u32, u16), crate::storage::RequestId)) -> bool {
+        self.imports_find(*task).is_none()
+            && self.copies_find(*task).is_some_and(|idx| {
+                matches!(
+                    self.copies.val_at(idx).first().map(|copy| &copy.to),
+                    Some(Target::Import { .. })
+                )
+            })
+    }
+
     /// Copies in flight by the request that started each: worker copies (`tasks == false`) or
     /// tasks (`tasks == true`, including empty imports).
     pub fn in_flight(&self, tasks: bool) -> Vec<((u32, u16), crate::storage::RequestId)> {
@@ -1019,11 +1094,11 @@ impl BufferPool {
             }
         };
         let mut found: Vec<_> = self
-.copies
-.iter()
-.filter(|(id, copies)| of_kind(id, copies))
-.map(|(id, _)| *id)
-.collect();
+            .copies
+            .iter()
+            .filter(|(id, copies)| of_kind(id, copies))
+            .map(|(id, _)| *id)
+            .collect();
         found.sort_unstable();
         found
     }
@@ -1034,9 +1109,9 @@ impl BufferPool {
             matches!(
                 copies.first(),
                 Some(Copy {
-                    to: Target::Entry {.. },
+                    to: Target::Entry { .. },
                     deadline: Some(_),
-..
+                    ..
                 })
             )
         };
@@ -1071,10 +1146,9 @@ impl BufferPool {
         self.open(client, epoch, trial, classes, groups);
     }
 
-    /// Runs `settle` and `settle_counts` directly (used by forged-transition verification).
+    /// Runs `settle` directly (used by forged-transition verification).
     pub fn settle_for_verification(&mut self) {
         self.settle();
-        self.settle_counts();
     }
 
     /// Returns a pure-Rust snapshot of owners, cache, lends, and imports for data-plane checking.
@@ -1097,36 +1171,36 @@ impl BufferPool {
         let mut cache = Vec::new();
         for (key, entry) in self.cache.iter() {
             let device: Vec<String> = entry
-.device
-.iter()
-.map(|&(bid, _)| self.block_unit_str(bid))
-.collect();
-            let host = entry.host.map(|(bid,..)| self.block_unit_str(bid));
+                .device
+                .iter()
+                .map(|&(bid, _)| self.block_unit_str(bid))
+                .collect();
+            let host = entry.host.map(|(bid, ..)| self.block_unit_str(bid));
             cache.push((key.hex(), entry.class, device, host, entry.remote));
         }
         let lends = self
-.lends
-.iter()
-.map(|(&(client, owner), &end)| (format!("{client}.{}", owner.0), end))
-.collect();
+            .lends
+            .iter()
+            .map(|(&(client, owner), &(end, _))| (format!("{client}.{}", owner.0), end))
+            .collect();
         let mut imports = Vec::new();
         for (&(queue, request), importing) in self.imports.iter() {
             let copies = self
-.copies_find((queue, request))
-.into_iter()
-.flat_map(|idx| self.copies.val_at(idx).iter())
-.filter_map(|copy| match copy.to {
-                    Target::Import { class, at,.. } => {
+                .copies_find((queue, request))
+                .into_iter()
+                .flat_map(|idx| self.copies.val_at(idx).iter())
+                .filter_map(|copy| match copy.to {
+                    Target::Import { class, at, .. } => {
                         let reads: Vec<String> = copy
-.reads
-.iter()
-.map(|&bid| self.block_unit_str(bid))
-.collect();
+                            .reads
+                            .iter()
+                            .map(|&bid| self.block_unit_str(bid))
+                            .collect();
                         Some((class, at, self.block_unit_str(copy.write), reads))
                     }
                     _ => None,
                 })
-.collect();
+                .collect();
             imports.push((
                 format!("{}.{}.{}", queue.0, queue.1, request.0),
                 format!("{}.{}", queue.0, importing.owner.0),
@@ -1149,30 +1223,36 @@ impl BufferPool {
     /// Returns a pure-Rust layout snapshot of sessions, groups, and regions for data-plane checking.
     pub fn plane_layout_snapshot(&self) -> PlaneLayout {
         let sessions = self
-.sessions
-.iter()
-.map(|(&client, &epoch)| (client.to_string(), epoch))
-.collect();
+            .sessions
+            .iter()
+            .map(|(&client, &epoch)| (client.to_string(), epoch))
+            .collect();
         let groups = self
-.groups
-.iter()
-.map(|((client, group), found)| {
+            .groups
+            .iter()
+            .map(|((client, group), found)| {
                 let memory = self
-.memories
-.get(usize::from(found.memory))
-.map_or_else(String::new, |(name, _)| name.clone());
+                    .memories
+                    .get(usize::from(found.memory))
+                    .map_or_else(String::new, |(name, _)| name.clone());
                 (format!("{client}.{}", group.0), memory)
             })
-.collect();
+            .collect();
         let regions = self
-.regions
-.iter()
-.enumerate()
-.map(|(number, region)| {
+            .regions
+            .iter()
+            .enumerate()
+            .map(|(number, region)| {
                 let space = self.spaces.get(usize::from(region.space)).cloned();
-                (number, region.name.clone(), region.tier, space, region.unit_bytes)
+                (
+                    number,
+                    region.name.clone(),
+                    region.tier,
+                    space,
+                    region.unit_bytes,
+                )
             })
-.collect();
+            .collect();
         PlaneLayout {
             sessions,
             groups,

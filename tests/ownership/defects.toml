@@ -488,7 +488,7 @@ baseline_by = "buffer pool (R3: a release ends the owner's reference; the last r
 baseline_evidence = "A block is reclaimed by its last reference (core/src/buffer_pool/mod.rs:3857 at caef3cf93)."
 now = "ledger-refusal"
 fault = "buffer pool: the release ends only the releasing owner's reference; the cached block stays held, readable by key, and no allocation hands it out"
-now_evidence = "core/src/buffer_pool/mod.rs:4093."
+now_evidence = "A block is reclaimed by its last reference and its pages return to its ledger only then (core/src/buffer_pool/mod.rs `reclaim`); a grow past the free pages is a `Shortage` (core/src/buffer_pool/pages.rs `grow`)."
 tests = ["test:kvguard::b11_releasing_a_cached_block_ends_only_the_owner_s_reference"]
 
 [[defect]]
@@ -505,9 +505,9 @@ baseline = "refused"
 baseline_by = "buffer pool (Cause::Position)"
 baseline_evidence = "An allocation at an occupied position is refused (core/src/buffer_pool/mod.rs:4371 at caef3cf93)."
 now = "ledger-refusal"
-fault = "buffer pool: Completion::Refused { cause: Position }"
-now_evidence = "core/src/buffer_pool/mod.rs:4622."
-tests = ["test:kvguard::b12_an_allocation_at_a_position_the_owner_holds_is_refused"]
+fault = "buffer pool: a `Grow` names positions, so a step through positions the owner holds places no block again (`Place` with no blocks); an allocator offset onto a page the arena holds is refused (`Output::Refused`) and the block finds no room (`Shortage`)"
+now_evidence = "core/src/buffer_pool/pages.rs `grow` asks only the blocks the owner does not hold; core/src/buffer_pool/arena.rs `answered` checks every offset against I1 (held ranges pairwise disjoint)."
+tests = ["test:kvguard::b12_a_block_is_never_placed_where_a_block_is_held"]
 
 [[defect]]
 id = "B13"
@@ -578,7 +578,7 @@ baseline_by = "buffer pool (Cause::Position)"
 baseline_evidence = "A release of an empty position is refused (core/src/buffer_pool/mod.rs:4718 at caef3cf93)."
 now = "ledger-refusal"
 fault = "buffer pool: Completion::Refused { cause: Position }"
-now_evidence = "core/src/buffer_pool/mod.rs:4979."
+now_evidence = "core/src/buffer_pool/mod.rs `release`."
 tests = ["test:kvguard::b16_a_second_release_of_a_block_is_refused"]
 
 [[defect]]
@@ -596,7 +596,7 @@ baseline_by = "buffer pool (eviction leaves held blocks)"
 baseline_evidence = "An eviction removes only blocks no owner holds (core/src/buffer_pool/mod.rs:5413 at caef3cf93)."
 now = "ledger-refusal"
 fault = "buffer pool: Completion::Evicted { keys: [] } for a held block, which stays"
-now_evidence = "core/src/buffer_pool/mod.rs:5693."
+now_evidence = "core/src/buffer_pool/mod.rs `evict`."
 tests = ["test:kvguard::b17_eviction_leaves_a_held_block_in_place"]
 
 [[defect]]
@@ -701,7 +701,7 @@ baseline_by = "buffer pool (Cause::Position)"
 baseline_evidence = "A release of positions the owner does not hold is refused (core/src/buffer_pool/mod.rs:4718 at caef3cf93)."
 now = "ledger-refusal"
 fault = "buffer pool: Completion::Refused { cause: Position }"
-now_evidence = "core/src/buffer_pool/mod.rs:4979."
+now_evidence = "core/src/buffer_pool/mod.rs `release`."
 tests = ["test:kvguard::b23_a_release_past_the_owner_s_blocks_is_refused"]
 
 [[defect]]

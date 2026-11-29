@@ -48,6 +48,12 @@ fi
 export TMPDIR=${TLAPS_TMPDIR:-$logs/tmp}
 mkdir -p "$TMPDIR"
 
+# A module that SANY does not parse is not proved (`tla_parse` of env.sh).
+if ! parsed=$(tla_parse "$here" "$module"); then
+    printf '%s\n' "$parsed" | tee "$status"
+    exit 1
+fi
+
 cd "$here/proof"
 setsid tlapm -I ../model -I ../properties --threads "${THREADS:-16}" --stretch "${STRETCH:-4}" \
     --smt-logic ALL "${range[@]}" --solver "$here/scripts/z3-capped.sh \"\$file\"" "$module.tla" \

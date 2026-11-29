@@ -13,6 +13,16 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// behind `Arc` for that reason.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum Error {
+    /// An owner's release of memory that a lease of it still holds ([`crate::Lender`]): a graph
+    /// captured over it, or a tensor or operand over it, still exists. The memory stays mapped.
+    #[error("{what} is still held by {leases} leases and stays mapped")]
+    Leased {
+        /// What the release would have freed.
+        what: &'static str,
+        /// The leases held when it was asked.
+        leases: usize,
+    },
+
     /// A shared library could not be opened (for example, no NVIDIA driver).
     #[error("cannot load {library}: {source}")]
     Load {
@@ -76,7 +86,7 @@ pub enum Error {
     Nccl {
         call: &'static str,
         code: i32,
-        message: &'static str,
+        message: String,
     },
 
     /// An NVML call returned an `nvmlReturn_t` other than `NVML_SUCCESS`.
@@ -131,7 +141,6 @@ pub enum Error {
     /// completing a [`crate::reclaim::flush`].
     #[error("the cuda-reclaim background thread exited unexpectedly")]
     ReclaimThreadExited,
-
 }
 
 /// Driver results after which the process cannot continue using CUDA.

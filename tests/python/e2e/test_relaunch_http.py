@@ -38,6 +38,14 @@ the parked standby's (``evoserve_replica_standby_generation``), which a
 promotion makes the serving one; the ``process`` events name the process of
 each launch generation. Each test's deployment runs a Storage Server of its
 own.
+
+A relaunch starts on what its lost predecessor held. The Storage Server
+keeps a lost process's reservations of its GPU's quota (its graph pool and
+its process storage) for the process that replaces it, and the relaunch
+loads into them: when the predecessor's cache had grown to the quota's
+limit, the tables the relaunch's load allocates in its own process (dummy
+weights, ``load_format = "dummy"``) fit only in that held reservation, and
+no serving epoch is left to give room back.
 """
 
 from __future__ import annotations
@@ -45,6 +53,7 @@ from __future__ import annotations
 import os
 import signal
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -52,7 +61,7 @@ import pytest
 from evoserve_testing import admin, chat, client
 from evoserve_testing.assets import CHECKPOINTS
 from evoserve_testing.deployments import Deployments
-from evoserve_testing.packages import Config, merged
+from evoserve_testing.packages import LOCK, Config, merged, package_dir
 
 pytestmark = [pytest.mark.e2e, pytest.mark.gpu, pytest.mark.model("qwen3")]
 
@@ -74,11 +83,12 @@ COUNT = chat.body(
 )
 
 #: Qwen3 under :data:`NAME` with few captured graphs, so that an engine
-#: starts again while the count streams, and a small KV cache.
+#: starts again while the count streams, and a small KV cache: 3 GiB hold
+#: 32768 tokens of 96 KiB.
 OPTIONS: dict[str, Any] = {
     "model": CHECKPOINTS["qwen3"].model,
     "served_model_name": NAME,
-    "kv_cache_config": {"max_tokens": 32768},
+    "kv_cache_config": {"arena_bytes": 3 << 30},
     "chat_config": {"reasoning_parser": "none"},
     "cuda_graph_config": {
         "prefill_token_sizes": [512],
@@ -192,6 +202,114 @@ def test_a_request_continues_after_its_engine_process_is_lost(
         None,
         killed.before.generation,
     ), (killed.before, killed.after)
+
+
+#: Qwen3 over dummy weights, which the deployment's package registers at
+#: ``load/dummy`` (``tests/packages/mock``): each load fills its weights in
+#: tables of its own process rather than mapping weights the Storage Server
+#: retains, and its cache, of no stated size, grows to what the GPU's quota
+#: leaves.
+FILLED: dict[str, Any] = {
+    "model": CHECKPOINTS["qwen3"].model,
+    "served_model_name": NAME,
+    "load_format": "dummy",
+    "chat_config": {"reasoning_parser": "none"},
+    "cuda_graph_config": OPTIONS["cuda_graph_config"],
+}
+
+#: The package's ``src/main.rs``: dummy weights alone, the model and its
+#: sampling the base's.
+DUMMY_WEIGHTS_MAIN = "fn main() {\n    mock::weights(42);\n}\n"
+
+#: The tokens the request through the kill generates: dummy weights draw any
+#: token, so the request ignores the end of sequence and generates them all.
+FILLED_TOKENS = 1024
+
+#: A request through the kill of an engine over :data:`FILLED`.
+FILLED_COUNT = chat.body(
+    NAME,
+    "Count from 1 to 5000.",
+    FILLED_TOKENS,
+    logprobs=True,
+    ignore_eos=True,
+    **chat.GREEDY,
+)
+
+
+def _left(server: Any) -> tuple[float, float]:
+    """What replica 0's GPU quota leaves, and what the process storage of
+    its engine reserves there, in bytes.
+    """  # noqa: D205
+    (limit,) = admin.gauge(server, "evoserve_gpu_quota_bytes")
+    reserved = admin.gauge(
+        server, "evoserve_gpu_reserved_bytes", gpu=limit.labels["gpu"]
+    )
+    process = sum(
+        sample.value
+        for sample in reserved
+        if sample.labels["item"] == "process"
+    )
+    return limit.value - sum(sample.value for sample in reserved), process
+
+
+def test_a_lost_engine_whose_cache_filled_its_quota_is_relaunched(
+    deployments: Deployments, repository: Path
+):
+    dependencies = {
+        "mock": {"path": str(package_dir(repository, "mock"))},
+        "evoserve": {"path": str(package_dir(repository, "evoserve"))},
+    }
+    with deployments.serve(
+        FILLED,
+        dependencies=dependencies,
+        main=DUMMY_WEIGHTS_MAIN,
+        lock=repository / LOCK,
+    ) as server:
+        # The cache took what the quota left: less than the process storage
+        # the relaunch's load allocates again.
+        left, process = _left(server)
+        assert 0 < process and left < process, (left, process)
+
+        # A request admitted before the kill migrates on the loss and waits
+        # in the leader's hold while the daemon starts another engine, which
+        # continues it; a relaunch that fails closes the hold, and the
+        # stream ends with its reason. Every token it generates is one the
+        # sampler drew, end-of-sequence included, until the bound.
+        before = admin.replica(server)
+        engine = admin.serving_engine(server)["pid"]
+        streamed: list[str] = []
+        usage = None
+        lines: list[str] = []
+        with httpx.stream(
+            "POST",
+            f"{server.base_url}/v1/chat/completions",
+            json=chat.stream_options(FILLED_COUNT),
+            timeout=server.scaled(KILL_GAP_S),
+        ) as response:
+            response.raise_for_status()
+            killed = False
+            for line in response.iter_lines():
+                lines = [*lines[-4:], line]
+                tokens, line_usage, done = chat.stream_tokens(line)
+                if done:
+                    break
+                streamed.extend(tokens)
+                usage = line_usage or usage
+                if not killed and len(streamed) >= EARLY_TOKENS:
+                    os.kill(engine, signal.SIGKILL)
+                    killed = True
+        assert killed, lines
+        assert len(streamed) == FILLED_TOKENS, (len(streamed), lines)
+        assert usage is not None, lines
+        assert usage["completion_tokens"] == FILLED_TOKENS, usage
+
+        # Another engine process serves.
+        after = admin.replica(server, after=admin.now(server))
+        assert after.state == "serving", after
+        assert after.generation not in (None, before.generation), (
+            before,
+            after,
+        )
 
 
 def _expert_epoch(topology: str) -> dict[str, Any]:

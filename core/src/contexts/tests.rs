@@ -51,6 +51,24 @@ fn add_salted(m: &mut Contexts, home: usize, prompt: Vec<Token>, salt: Vec<u8>) 
         prompt,
         inputs: Vec::new(),
         salt,
+        skip_reading_prefix_cache: false,
+        no_write: false,
+    };
+    match take(m, input).as_slice() {
+        [Output::Added { request }] => *request,
+        other => panic!("expected Added, got {other:?}"),
+    }
+}
+
+/// Adds a request that writes nothing to the prefix cache.
+fn add_no_write(m: &mut Contexts, home: usize, prompt: Vec<Token>) -> usize {
+    let input = Input::AddRequest {
+        home,
+        prompt,
+        inputs: Vec::new(),
+        salt: Vec::new(),
+        skip_reading_prefix_cache: false,
+        no_write: true,
     };
     match take(m, input).as_slice() {
         [Output::Added { request }] => *request,
@@ -84,12 +102,11 @@ fn forward(m: &mut Contexts, request: usize, tokens: Vec<Token>) {
     assert_eq!(out, vec![Output::Forwarded { request }]);
 }
 
-/// What a commit reported: the committed position, the keys it published, the shared blocks
-/// it mapped, and the cells it released.
+/// What a commit reported: the committed position, the keys it handed the pool, and the cells
+/// it released.
 struct Landed {
     committed_pos: usize,
     published: Vec<(usize, usize, BlockKey)>,
-    mapped: Vec<(usize, usize, Key)>,
     released: Vec<(usize, usize)>,
 }
 
@@ -101,13 +118,11 @@ fn commit(m: &mut Contexts, request: usize, snapshots: Vec<usize>) -> Landed {
         Some(Output::Committed {
             committed_pos,
             published,
-            mapped,
             released,
             ..
         }) => Landed {
             committed_pos,
             published,
-            mapped,
             released,
         },
         other => panic!("expected Committed, got {other:?}"),
@@ -201,10 +216,10 @@ fn requests_of_different_salts_share_no_block_or_snapshot() {
     let b = add_salted(&mut m, 0, prompt.clone(), b"tenant-b".to_vec());
     assert_eq!(admit_request(&mut m, b), (0, Vec::new()));
     let landed_b = step(&mut m, b, 4, Vec::new());
+    assert!(!landed_b.published.is_empty());
     for (_, _, key) in &landed_b.published {
         assert!(!published.contains(&key.digest));
     }
-    assert!(landed_b.mapped.is_empty());
 
     // The same prompt under the first salt starts after the four positions it published,
     // mapping its four blocks and its snapshot.
@@ -215,6 +230,50 @@ fn requests_of_different_salts_share_no_block_or_snapshot() {
     for (_, _, digest) in &mapped {
         assert!(published.contains(digest));
     }
+}
+
+/// A request that writes nothing publishes nothing: the blocks its commits fill stay its own, a
+/// snapshot listed for it is refused, and a later request of its prompt maps nothing of it. It
+/// still maps what the cache holds.
+#[test]
+fn a_request_that_writes_nothing_keeps_the_blocks_it_fills() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent()], 1);
+    let prompt = vec![1, 2, 3, 4, 5];
+    let unwritten = add_no_write(&mut m, 0, prompt.clone());
+    assert_eq!(admit_request(&mut m, unwritten), (0, Vec::new()));
+
+    // Positions 0..4 fill blocks 0 and 1 and cross the boundary at 4.
+    let top = pick(&mut m, unwritten, 4);
+    place(&mut m, unwritten, top);
+    forward(&mut m, unwritten, Vec::new());
+    let snapshot = take(
+        &mut m,
+        Input::Commit {
+            request: unwritten,
+            snapshots: vec![1],
+        },
+    );
+    assert!(refused(&snapshot));
+    let landed = commit(&mut m, unwritten, Vec::new());
+    assert_eq!(landed.committed_pos, 4);
+    assert!(landed.published.is_empty());
+    assert_eq!(cell(&m, unwritten, 0, 0), Cell::Own);
+    assert_eq!(cell(&m, unwritten, 0, 1), Cell::Own);
+    assert!(catalogue(&m, 0).is_empty());
+
+    // A request of the same prompt finds nothing cached and publishes what it fills, the
+    // snapshot at 4 included.
+    let writer = add(&mut m, 0, prompt.clone());
+    assert_eq!(admit_request(&mut m, writer), (0, Vec::new()));
+    let top = pick(&mut m, writer, 4);
+    place(&mut m, writer, top);
+    forward(&mut m, writer, Vec::new());
+    assert_eq!(commit(&mut m, writer, vec![1]).published.len(), 3);
+
+    // A request that writes nothing maps what the cache holds.
+    let reader = add_no_write(&mut m, 0, prompt);
+    let (prefix, mapped) = admit_request(&mut m, reader);
+    assert_eq!((prefix, mapped.len()), (4, 3));
 }
 
 #[test]
@@ -246,6 +305,55 @@ fn after_one_keys_cover_the_token_after_the_block() {
     assert_eq!(after_differs, (0, Vec::new()));
     assert_eq!(after_same.0, 2);
     assert_eq!(after_same.1.len(), 1);
+}
+
+/// The caller lists the overwritten contexts it snapshots on every commit: a step whose kept
+/// positions cross a block boundary takes their snapshots there, and one that crosses none (all
+/// its drafts past the boundary rejected, or a decode step inside a block) takes none and still
+/// commits.
+#[test]
+fn a_commit_that_crosses_no_boundary_takes_no_snapshot() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent()], 1);
+    let a = add(&mut m, 0, vec![1, 2, 3]);
+    admit_request(&mut m, a);
+    let snapshot = |landed: &Landed| landed.published.iter().any(|(c, _, _)| *c == 1);
+
+    // Positions 0..2 cross the boundary at 2: the snapshot there.
+    let top = pick(&mut m, a, 2);
+    place(&mut m, a, top);
+    forward(&mut m, a, Vec::new());
+    assert!(snapshot(&commit(&mut m, a, vec![1])));
+
+    // Bound 3 from position 2 computes through 5, past the boundary at 4, but both proposals are
+    // rejected: position 2 alone stands, no boundary is crossed, and nothing is snapshotted.
+    let top = pick(&mut m, a, 3);
+    assert_eq!(top, 5);
+    place(&mut m, a, top);
+    forward(&mut m, a, vec![9]);
+    let landed = commit(&mut m, a, vec![1]);
+    assert_eq!(landed.committed_pos, 3);
+    assert!(!snapshot(&landed));
+
+    // The next step stands through 4 and crosses the boundary there.
+    let top = pick(&mut m, a, 1);
+    place(&mut m, a, top);
+    forward(&mut m, a, vec![10]);
+    let landed = commit(&mut m, a, vec![1]);
+    assert_eq!(landed.committed_pos, 4);
+    assert!(snapshot(&landed));
+
+    // A context the caller lists must be overwritten.
+    let top = pick(&mut m, a, 1);
+    place(&mut m, a, top);
+    forward(&mut m, a, vec![11]);
+    let refused_kv = take(
+        &mut m,
+        Input::Commit {
+            request: a,
+            snapshots: vec![0],
+        },
+    );
+    assert!(refused(&refused_kv));
 }
 
 #[test]
@@ -281,30 +389,48 @@ fn commit_keeps_only_the_positions_that_stood() {
 }
 
 #[test]
-fn commit_publishes_filled_blocks_and_dedups_an_identical_prompt() {
+fn a_commit_hands_the_pool_a_duplicate_once_and_keeps_it_the_requests_own() {
     let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
-    let a = add(&mut m, 0, vec![1, 2, 3, 4, 5]);
-    let b = add(&mut m, 0, vec![1, 2, 3, 4, 5]);
+    let a = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6, 7]);
+    let b = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6, 7]);
     // Both start before either published anything.
     assert_eq!(admit_request(&mut m, a), (0, Vec::new()));
     assert_eq!(admit_request(&mut m, b), (0, Vec::new()));
 
     let first = step(&mut m, a, 4, Vec::new());
     assert_eq!(first.published.len(), 2);
-    assert!(first.mapped.is_empty());
+    assert_eq!(cell(&m, a, 0, 0), Cell::Shared(first.published[0].2.digest));
 
-    // The second request's filled blocks are under keys the group holds: it maps those
-    // blocks and its own positions there are released, publishing nothing new.
+    // The second request's filled blocks are under keys the group holds: it hands the pool
+    // its own copies under the same keys, and they stay its own cells, holding the same
+    // positions; it releases nothing and the catalogue gains nothing.
     let second = step(&mut m, b, 4, Vec::new());
-    assert!(second.published.is_empty());
-    let digests: Vec<(usize, usize, Key)> = first
-        .published
-        .iter()
-        .map(|(c, k, key)| (*c, *k, key.digest))
-        .collect();
-    assert_eq!(second.mapped, digests);
-    assert_eq!(m.requests()[b].tab[0][..2], m.requests()[a].tab[0][..2]);
+    assert_eq!(second.published, first.published);
+    assert!(second.released.is_empty());
+    assert_eq!(cell(&m, b, 0, 0), Cell::Own);
+    assert_eq!(cell(&m, b, 0, 1), Cell::Own);
     assert_eq!(catalogue(&m, 0).len(), 2);
+
+    // A later commit neither hands the pool the duplicates again nor gives them up.
+    let third = step(&mut m, b, 2, Vec::new());
+    assert_eq!(third.committed_pos, 6);
+    assert!(third.published.iter().all(|(_, k, _)| *k >= 2));
+    assert_eq!(cell(&m, b, 0, 0), Cell::Own);
+    assert_eq!(cell(&m, b, 0, 1), Cell::Own);
+
+    // The pool's answer to a duplicate's commit names the block it kept under the key: a known
+    // block takes that identity even when it has one; an identity another block holds is
+    // refused.
+    let key = first.published[0].2.clone();
+    let other = first.published[1].2.clone();
+    for (block, key) in [(10, key.clone()), (11, other.clone()), (10, key.clone()), (12, key.clone())] {
+        let digest = key.digest;
+        assert_eq!(
+            take(&mut m, Input::Learned { group: 0, block, key }),
+            vec![Output::Learned { group: 0, block, digest }]
+        );
+    }
+    assert!(refused(&take(&mut m, Input::Learned { group: 0, block: 12, key: other })));
 }
 
 #[test]
@@ -410,7 +536,7 @@ fn ahead_reserves_past_the_bound_until_no_step_stays() {
 }
 
 #[test]
-fn withdraw_and_short_release_their_reservations() {
+fn withdraw_and_short_release_only_the_reservations_the_pool_placed() {
     let mut m = Contexts::new(2, 16, 4, 2, vec![mtp()], 1);
     let a = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6, 7]);
     admit_request(&mut m, a);
@@ -418,22 +544,26 @@ fn withdraw_and_short_release_their_reservations() {
     pick(&mut m, a, 2);
     assert_eq!(cell(&m, a, 0, 2), Cell::Own);
 
-    // Withdrawing the newest step releases what it alone reserved; the first keeps its
-    // drafter's position 2 (cell 1).
+    // Withdrawing the newest step, which the pool has not placed, empties what it alone
+    // reserved; the first keeps its drafter's position 2 (cell 1). Cell 2 only an unplaced
+    // reservation made private: the pool holds it until it answers that reservation's `Grow`,
+    // and gives it up if it answers short, so it is dropped, not released.
     let out = take(&mut m, Input::Withdraw { request: a });
     assert_eq!(
         out,
         vec![Output::Withdrawn {
             request: a,
             steps: 1,
-            released: vec![(0, 2)]
+            released: Vec::new(),
+            dropped: vec![(0, 2)],
         }]
     );
     assert_eq!((m.in_flight(a), m.upper(a)), (1, 2));
     assert_eq!(cell(&m, a, 0, 1), Cell::Own);
 
     // The pool places the first step but cannot place the second: Short drops the unplaced
-    // one and its positions, and keeps the placed one.
+    // one and its positions, and keeps the placed one. Cell 2 only the dropped reservation
+    // reserved, and the pool gave it up when it answered short: it is dropped, not released.
     pick(&mut m, a, 2);
     place(&mut m, a, first);
     let out = take(&mut m, Input::Short { request: a });
@@ -442,7 +572,8 @@ fn withdraw_and_short_release_their_reservations() {
         vec![Output::Withdrawn {
             request: a,
             steps: 1,
-            released: vec![(0, 2)]
+            released: Vec::new(),
+            dropped: vec![(0, 2)],
         }]
     );
     assert_eq!(m.in_flight(a), 1);
@@ -453,7 +584,8 @@ fn withdraw_and_short_release_their_reservations() {
     assert!(refused(&take(&mut m, Input::Withdraw { request: a })));
     commit(&mut m, a, Vec::new());
 
-    // Withdrawing the only step releases its whole reservation, the drafter's included.
+    // Withdrawing the only step, unplaced, drops its whole reservation, the drafter's
+    // included; withdrawing it once placed releases the same cells.
     pick(&mut m, a, 2);
     let out = take(&mut m, Input::Withdraw { request: a });
     assert_eq!(
@@ -461,13 +593,110 @@ fn withdraw_and_short_release_their_reservations() {
         vec![Output::Withdrawn {
             request: a,
             steps: 1,
-            released: vec![(0, 1), (0, 2)]
+            released: Vec::new(),
+            dropped: vec![(0, 1), (0, 2)],
+        }]
+    );
+    let placed = pick(&mut m, a, 2);
+    place(&mut m, a, placed);
+    let out = take(&mut m, Input::Withdraw { request: a });
+    assert_eq!(
+        out,
+        vec![Output::Withdrawn {
+            request: a,
+            steps: 1,
+            released: vec![(0, 1), (0, 2)],
+            dropped: Vec::new(),
         }]
     );
     assert!(
         m.requests()[a].tab[0][1..]
             .iter()
             .all(|c| *c == Cell::Empty)
+    );
+}
+
+/// A Short with no step left in flight releases the positions an earlier, placed step reserved
+/// through its drafter's `ahead` (the pool holds their pages), and only drops the cells the
+/// short reservation itself reserved (the pool gave them up when it answered short).
+#[test]
+fn short_releases_only_what_the_pool_placed() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![mtp()], 1);
+    let a = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6, 7]);
+    admit_request(&mut m, a);
+
+    // The first step reserves positions 0 .. 2 and its drafter's position 2 (cells 0 and 1),
+    // and the pool places it. The second reserves 2 .. 4 and position 4: cell 2 is its own.
+    let first = pick(&mut m, a, 2);
+    place(&mut m, a, first);
+    pick(&mut m, a, 2);
+    assert_eq!(cell(&m, a, 0, 2), Cell::Own);
+
+    // The first lands at position 2: the second still reserves through position 4.
+    forward(&mut m, a, Vec::new());
+    let landed = commit(&mut m, a, Vec::new());
+    assert_eq!(landed.committed_pos, 2);
+    assert!(landed.released.is_empty());
+
+    // The pool cannot place the second. Cell 1 (the first step's drafter's position) the pool
+    // holds and is released; cell 2 only the short reservation reserved and is dropped.
+    let out = take(&mut m, Input::Short { request: a });
+    assert_eq!(
+        out,
+        vec![Output::Withdrawn {
+            request: a,
+            steps: 1,
+            released: vec![(0, 1)],
+            dropped: vec![(0, 2)],
+        }]
+    );
+    assert_eq!(m.in_flight(a), 0);
+    assert!(
+        m.requests()[a].tab[0][1..]
+            .iter()
+            .all(|c| *c == Cell::Empty)
+    );
+}
+
+/// When several unplaced reservations are dropped, a later one may start below an earlier
+/// one (a commit between them shortened the reservation): what Short drops starts at the
+/// lowest of their watermarks, so a block a later reservation took back after a commit released
+/// it is dropped too.
+#[test]
+fn short_drops_from_the_lowest_watermark() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![mtp()], 1);
+    let a = add(&mut m, 0, vec![1]);
+    admit_request(&mut m, a);
+
+    // The first step reserves positions 0 .. 4 and position 4 (cells 0, 1 and 2) and is placed;
+    // the second reserves 4 .. 5 and position 5, within cell 2: its watermark is 5.
+    let first = pick(&mut m, a, 4);
+    place(&mut m, a, first);
+    pick(&mut m, a, 1);
+
+    // The first lands at position 1, past the one-token record: the reservation now ends at
+    // position 2 and its drafter's 3, so cell 2 is released.
+    forward(&mut m, a, vec![9]);
+    let landed = commit(&mut m, a, Vec::new());
+    assert_eq!(landed.committed_pos, 1);
+    assert_eq!(landed.released, [(0, 2)]);
+
+    // A third step reserves positions 2 .. 5 and position 5 from watermark 3: cell 2 is its own
+    // again, below the second step's watermark.
+    pick(&mut m, a, 3);
+    assert_eq!(cell(&m, a, 0, 2), Cell::Own);
+
+    // The pool cannot place either. Cell 1, held since the first step, is released; cell 2,
+    // which only the third reserved, is dropped.
+    let out = take(&mut m, Input::Short { request: a });
+    assert_eq!(
+        out,
+        vec![Output::Withdrawn {
+            request: a,
+            steps: 2,
+            released: vec![(0, 1)],
+            dropped: vec![(0, 2)],
+        }]
     );
 }
 
@@ -971,7 +1200,7 @@ fn a_demoted_block_counts_for_a_request_only_once_the_pool_loaded_it() {
 
     // A request of the same prefix would map it once loaded; admitted before, it maps nothing.
     let b = add(&mut m, 0, vec![1, 2, 4]);
-    assert_eq!(m.tier_hits(b), vec![digest]);
+    assert_eq!(m.tier_hits(b), vec![(0, 0, digest)]);
     assert_eq!(admit_request(&mut m, b), (0, Vec::new()));
 
     // Loaded into the group, the block maps for the next request.
@@ -1012,6 +1241,67 @@ fn a_demoted_block_counts_for_a_request_only_once_the_pool_loaded_it() {
             block: 11
         }
     )));
+}
+
+/// A block the pool states its host tier holds (another scheduler stored it) counts as a block
+/// this layer stored: a request of its prefix is told to load it, and once the pool loaded it,
+/// admission maps it. A statement of a digest the tier holds, of a key of another declaration,
+/// or of a tail is refused and changes nothing.
+#[test]
+fn a_block_the_tier_holds_for_another_scheduler_loads_as_a_stored_one() {
+    // Another scheduler's layer publishes the block of the prompt's first two positions.
+    let mut other = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let a = add(&mut other, 0, vec![1, 2, 3]);
+    admit_request(&mut other, a);
+    let key = step(&mut other, a, 2, Vec::new()).published[0].2.clone();
+    let (digest, form) = (key.digest, key.form);
+
+    // This layer knows nothing of it until the pool states its tier holds it.
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let b = add(&mut m, 0, vec![1, 2, 4]);
+    assert!(m.tier_hits(b).is_empty());
+    let out = take(
+        &mut m,
+        Input::TierLearned {
+            key: BlockKey::stated(1, 0, form, digest),
+        },
+    );
+    assert_eq!(out, vec![Output::TierLearned { digest }]);
+    assert!(catalogue(&m, 0).is_empty());
+    assert_eq!(m.tier_hits(b), vec![(0, 0, digest)]);
+
+    // Refused, changing nothing: the digest again, a version not in effect, an undeclared
+    // context, and a tail.
+    for key in [
+        BlockKey::stated(1, 0, form, digest),
+        BlockKey::stated(0, 0, form, Key([9; 32])),
+        BlockKey::stated(2, 0, form, Key([9; 32])),
+        BlockKey::stated(1, 1, form, Key([9; 32])),
+        BlockKey::stated(1, 0, KeyForm::Tail, Key([9; 32])),
+    ] {
+        assert!(refused(&take(&mut m, Input::TierLearned { key })));
+    }
+    assert_eq!(m.tier_blocks().len(), 1);
+
+    // Loaded into the group, it maps for the waiting request.
+    let out = take(
+        &mut m,
+        Input::Load {
+            group: 0,
+            block: 11,
+            digest,
+        },
+    );
+    assert_eq!(
+        out,
+        vec![Output::Loaded {
+            group: 0,
+            block: 11,
+            digest
+        }]
+    );
+    assert!(m.tier_hits(b).is_empty());
+    assert_eq!(admit_request(&mut m, b), (2, vec![(0, 0, digest)]));
 }
 
 #[test]
@@ -1131,4 +1421,78 @@ fn an_import_lands_as_a_step_and_publishes_under_its_own_keys() {
     let (prefix, mapped) = admit_request(&mut m, b);
     assert_eq!(prefix, 4);
     assert_eq!(mapped.len(), 3);
+}
+
+/// A running request whose committed positions end inside a block keeps that partial block as a
+/// tail, which no request holds; a request that continues its tokens maps the full blocks and
+/// starts past the tail in a private copy of it, from which it steps on. A declaration with an
+/// overwritten context, and a request that ends at a block boundary, keep no tail.
+#[test]
+fn a_continuation_clones_the_tail_its_predecessor_kept() {
+    let mut m = Contexts::new(4, 32, 8, 2, vec![kv()], 1);
+    let a = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6]);
+    admit_request(&mut m, a);
+    let landed = step(&mut m, a, 6, vec![7]);
+    assert_eq!(landed.committed_pos, 6);
+    let full = landed.published[0].2.digest;
+
+    // Six positions: block 0 full, block 1 holding two.
+    let tail = match take(&mut m, Input::KeepTail { request: a }).as_slice() {
+        [
+            Output::TailKept {
+                tokens: 2,
+                published,
+                ..
+            },
+        ] => match published.as_slice() {
+            [(0, 1, key)] => {
+                assert_eq!(key.form, KeyForm::Tail);
+                key.digest
+            }
+            other => panic!("expected one tail, got {other:?}"),
+        },
+        other => panic!("expected TailKept, got {other:?}"),
+    };
+    assert_ne!(tail, full);
+    assert_eq!(
+        cell(&m, a, 0, 1),
+        Cell::Own,
+        "the tail stays the request's own block"
+    );
+    assert!(matches!(
+        take(&mut m, Input::KeepTail { request: a }).as_slice(),
+        [Output::TailKept { published, .. }] if published.is_empty()
+    ));
+    take(&mut m, Input::Discard { request: a });
+
+    // Its continuation holds its prompt and the token it generated.
+    let b = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6, 7]);
+    match take(&mut m, Input::Admit { request: b }).as_slice() {
+        [
+            Output::Admitted {
+                prefix,
+                mapped,
+                cloned,
+                ..
+            },
+        ] => {
+            assert_eq!(*prefix, 6);
+            assert_eq!(mapped, &vec![(0, 0, full)]);
+            assert_eq!(cloned, &vec![(0, 1, tail)]);
+        }
+        other => panic!("expected Admitted, got {other:?}"),
+    }
+    assert_eq!(cell(&m, b, 0, 1), Cell::Own, "the clone is private");
+    assert_eq!(step(&mut m, b, 1, vec![8]).committed_pos, 7);
+
+    // A block boundary leaves no partial block; an overwritten context takes no tail.
+    let c = add(&mut m, 0, vec![9, 9, 9, 9, 9]);
+    admit_request(&mut m, c);
+    step(&mut m, c, 4, Vec::new());
+    assert!(refused(&take(&mut m, Input::KeepTail { request: c })));
+    let mut hybrid = Contexts::new(4, 32, 8, 2, vec![kv(), recurrent()], 1);
+    let h = add(&mut hybrid, 0, vec![1, 2, 3, 4, 5, 6]);
+    admit_request(&mut hybrid, h);
+    step(&mut hybrid, h, 6, vec![7]);
+    assert!(refused(&take(&mut hybrid, Input::KeepTail { request: h })));
 }

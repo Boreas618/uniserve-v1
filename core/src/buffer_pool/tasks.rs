@@ -14,9 +14,7 @@ use vstd::prelude::*;
 use crate::key::Key;
 use crate::storage::{Cause, Completion, GroupId, OwnerId, RequestId, Stamps};
 
-use super::util::{
-    clone_vec_key, clone_vec_u8, contains_u8, div_ceil_u64, sat_add_u64, sort_deadline_tasks,
-};
+use super::util::{clone_vec_u8, contains_u8, div_ceil_u64, sat_add_u64, sort_deadline_tasks};
 use super::{
     BlockId, BufferPool, ClientId, Copy, Deadline, Deferred, Encoding, Held, Memories, QueueId,
     Taken, Target, Validity,
@@ -24,8 +22,8 @@ use super::{
 
 verus! {
 
-/// Runs of units as a completion states them.
-pub(crate) type Runs = Vec<crate::storage::Run>;
+/// Places as a completion states them.
+pub(crate) type Runs = Vec<crate::storage::Page>;
 
 /// Whether `tasks` lists `task`.
 fn lists_task(tasks: &[(QueueId, RequestId)], task: (QueueId, RequestId)) -> bool {
@@ -88,10 +86,10 @@ impl BufferPool {
                         decreases stated@.len() - k,
                     {
                         let r = stated[k];
-                        if r.0 == from {
+                        if r.arena == from as u32 {
                             reads.push(r);
                         }
-                        if self.lies_in(r.0, copy.memory).meets(copy.memory) {
+                        if r.arena <= 255 && self.lies_in(r.arena as u8, copy.memory).meets(copy.memory) {
                             writes.push(r);
                         }
                         k = k + 1;
@@ -248,10 +246,11 @@ impl BufferPool {
             decreases stated@.len() - i,
         {
             let r = stated[i];
+            let region = if r.arena <= 255 { r.arena as u8 } else { 255 };
             let in_reg = (class as usize) < self.groups.val_at(gidx).regions.len()
-                && contains_u8(self.groups.val_at(gidx).regions[class as usize].as_slice(), r.0);
+                && contains_u8(self.groups.val_at(gidx).regions[class as usize].as_slice(), region);
             let in_rec = (class as usize) < self.groups.val_at(gidx).receives.len()
-                && contains_u8(self.groups.val_at(gidx).receives[class as usize].as_slice(), r.0);
+                && contains_u8(self.groups.val_at(gidx).receives[class as usize].as_slice(), region);
             if in_reg || in_rec {
                 out.push(r);
             }
@@ -375,32 +374,25 @@ impl BufferPool {
 
         // R5: target memories the group reads the class in that do not hold the block.
         let targets = valid.lacking(self.reading(client, group, class));
+        // The bytes of one rank's part of what the block holds in region `from`.
         let stated = self.block_stated(block_id);
-        let mut source_units: u32 = 0;
+        let mut bytes: u64 = 0;
         let mut si: usize = 0;
         while si < stated.len()
             invariant
                 0 <= si <= stated@.len(),
             decreases stated@.len() - si,
         {
-            if stated[si].0 == from {
-                source_units = stated[si].2;
-                break;
+            if stated[si].arena == from as u32 {
+                bytes = super::util::sat_add_u64(bytes, stated[si].bytes);
             }
             si = si + 1;
         }
         if (from as usize) >= self.regions.len() {
             return Err(Cause::Class);
         }
-        let from_unit_bytes = self.regions[from as usize].unit_bytes;
-        let bytes = match super::util::checked_mul_u64(source_units as u64, from_unit_bytes) {
-            Some(b) => b,
-            None => return Err(Cause::Size),
-        };
 
-        let mut skip: Vec<BlockId> = Vec::new();
-        skip.push(block_id);
-        let mut taken: Vec<(u8, u32, Vec<Key>)> = Vec::new();
+        let mut taken: Vec<(u8, u32)> = Vec::new();
         let target_list = targets.each_vec();
         let mut ti: usize = 0;
         while ti < target_list.len()
@@ -452,27 +444,25 @@ impl BufferPool {
             if (region as usize) >= self.regions.len() {
                 return Err(Cause::Class);
             }
-            let unit_bytes = self.regions[region as usize].unit_bytes;
-            if unit_bytes == 0 {
+            let part_bytes = self.regions[region as usize].part_bytes;
+            if part_bytes == 0 {
                 return Err(Cause::Size);
             }
-            let sz = div_ceil_u64(bytes, unit_bytes);
+            let sz = div_ceil_u64(bytes, part_bytes);
             if sz > u32::MAX as u64 {
                 return Err(Cause::Size);
             }
             let size = sz as u32;
-            let evicted = match self.room(queue, region, 1, size, skip.as_slice()) {
-                Some(keys) => keys,
-                None => return Ok(Some(Completion::Full { region })),
-            };
-            taken.push((region, size, evicted));
+            // A receiving region's run takes its free units: the crossing waits for none.
+            if size > 0 && !self.regions[region as usize].holds_free_run(size) {
+                return Ok(Some(Completion::Shortage { owner: Some(owner) }));
+            }
+            taken.push((region, size));
             ti = ti + 1;
         }
 
         self.set_block_valid(block_id, valid);
-        let mut evicted: Vec<Key> = Vec::new();
         if taken.len() > 0 {
-            self.uncount(block_id);
             let mut tk: usize = 0;
             while tk < taken.len()
                 invariant
@@ -485,37 +475,20 @@ impl BufferPool {
             {
                 let region = taken[tk].0;
                 let size = taken[tk].1;
-                let keys = clone_vec_key(&taken[tk].2);
-                let mut ki: usize = 0;
-                while ki < keys.len()
-                    invariant
-                        self.inv(),
-                        super::keeps_outputs(*old(self), *self),
-                        self.now == old(self).now,
-                        self.regions@.len() == old(self).regions@.len(),
-                        0 <= ki <= keys@.len(),
-                    decreases keys@.len() - ki,
-                {
-                    let _ = self.evict_in(&keys[ki], region);
-                    evicted.push(keys[ki]);
-                    ki = ki + 1;
-                }
                 if size > 0 {
                     let _ = self.take_and_append_run(block_id, region, size);
                 }
                 tk = tk + 1;
             }
-            self.touch(block_id);
         }
         if targets.is_empty() {
-            let runs = self.read_runs(client, group, class, block_id);
-            return Ok(Some(Completion::Replicated { runs, evicted }));
+            let pages = self.read_runs(client, group, class, block_id);
+            return Ok(Some(Completion::Replicated { pages }));
         }
-        self.responses_insert((queue, id), evicted);
+        self.responses_insert((queue, id), Vec::new());
 
         // The crossing holds the block while it waits, as a release does.
         self.retain_block(block_id);
-        self.touch(block_id);
         let crossing = Deferred::Replicate {
             queue,
             request: id,
@@ -605,14 +578,10 @@ impl BufferPool {
         };
         let targets = self.block_valid(block_id).lacking(reading);
         if !held || targets.is_empty() {
-            let evicted = match self.responses_remove((queue, request)) {
-                Some(keys) => keys,
-                None => Vec::new(),
-            };
+            let _ = self.responses_remove((queue, request));
             let completion = if held {
                 Completion::Replicated {
-                    runs: self.read_runs(client, to, class, block_id),
-                    evicted,
+                    pages: self.read_runs(client, to, class, block_id),
                 }
             } else {
                 Completion::Failed
@@ -671,7 +640,7 @@ impl BufferPool {
         client: ClientId,
         copies: &[Copy],
         (owner, class, at): (OwnerId, u8, u32),
-        (group, evicted): (GroupId, Vec<Key>),
+        group: GroupId,
         ok: bool,
     ) -> (res: Completion)
         requires
@@ -713,8 +682,7 @@ impl BufferPool {
         };
         if ok && held {
             Completion::Replicated {
-                runs: self.read_runs(client, group, class, block_id),
-                evicted,
+                pages: self.read_runs(client, group, class, block_id),
             }
         } else {
             Completion::Failed
@@ -839,30 +807,13 @@ impl BufferPool {
             ki = ki + 1;
         }
 
-        let mut evicted: Vec<Key> = Vec::new();
-        while wanted.len() > 0
-            invariant
-                self.inv(),
-                super::keeps_outputs(*old(self), *self),
-            decreases wanted@.len(),
-        {
-            let count = if wanted.len() > u32::MAX as usize {
-                u32::MAX
-            } else {
-                wanted.len() as u32
-            };
-            if let Some(ev) = self.room(queue, region, count, size, skip.as_slice()) {
-                evicted = ev;
-                break;
-            }
-            let _ = wanted.pop();
-        }
+        // The leading keys the host region's free runs hold blocks for are fetched.
         let count = if wanted.len() > u32::MAX as usize {
             u32::MAX
         } else {
             wanted.len() as u32
         };
-        let blocks = self.obtain(region, class, count, size, evicted.as_slice(), Validity::NOWHERE);
+        let blocks = self.obtain(region, class, count, size, Validity::NOWHERE);
 
         let mut copies: Vec<Copy> = Vec::new();
         let n = if wanted.len() < blocks.len() {
@@ -913,32 +864,13 @@ impl BufferPool {
             };
             return Ok(Some(Completion::Prefetched {
                 found: found_u32,
-                evicted,
             }));
         }
 
         self.hold_copies((queue, id), copies);
         self.responses_insert((queue, id), found);
-        self.evictions_insert((queue, id), evicted);
         self.started.push_back((queue, id));
         Ok(None)
-    }
-
-    /// The response to the prefetch `task`, which found `found` leading keys.
-    fn prefetched(&mut self, task: (QueueId, RequestId), found: u32) -> (res: Completion)
-        requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-            super::keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-    {
-        let evicted = match self.evictions_remove(task) {
-            Some(keys) => keys,
-            None => Vec::new(),
-        };
-        Completion::Prefetched { found, evicted }
     }
 
     /// `Store` to the remote store.
@@ -1175,12 +1107,11 @@ impl BufferPool {
                     } else {
                         keys.len() as u32
                     };
-                    self.prefetched(task, n)
+                    Completion::Prefetched { found: n }
                 };
                 self.complete(task.0, task.1, completion);
             }
         }
-        self.settle_counts();
     }
 
     /// A5: a task is over and touches its blocks no more. R9: what it held
@@ -1219,15 +1150,11 @@ impl BufferPool {
                     ..
                 } => {
                     let had_response = response.is_some();
-                    let evicted = match response {
-                        Some(keys) => keys,
-                        None => Vec::new(),
-                    };
                     let comp = self.replicated(
                         task.0.0,
                         copies.as_slice(),
                         (owner, class, at),
-                        (group, evicted),
+                        group,
                         ok,
                     );
                     if had_response {
@@ -1247,7 +1174,7 @@ impl BufferPool {
                         } else {
                             keys.len() as u32
                         };
-                        Some(self.prefetched(task, n))
+                        Some(Completion::Prefetched { found: n })
                     }
                     None => None,
                 },
@@ -1275,7 +1202,6 @@ impl BufferPool {
         }
         self.sweep();
         self.settle();
-        self.settle_counts();
     }
 
     /// Tells the buffer pool the time. A task past its deadline is told to stop.
@@ -1330,7 +1256,8 @@ impl BufferPool {
             self.pass_deadline((due[di].1.0, RequestId(due[di].1.1)));
             di = di + 1;
         }
-        self.settle_counts();
+        // The pages of a lend whose lease passed return now.
+        self.return_due();
         passed || expired
     }
 
@@ -1378,7 +1305,6 @@ impl BufferPool {
             }
             self.settle();
         }
-        self.settle_counts();
     }
 
     /// The deadline of `task` passes: the task is told to stop, and its request is answered with
@@ -1432,7 +1358,7 @@ impl BufferPool {
                     } else {
                         keys.len() as u32
                     };
-                    Some(self.prefetched(task, n))
+                    Some(Completion::Prefetched { found: n })
                 }
                 None => None,
             },

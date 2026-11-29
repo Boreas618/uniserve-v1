@@ -1,7 +1,7 @@
 //! The engine's account of what its checks cost: the ledger operations a scheduler performs on
-//! the verified core (`core_driver`), the decisions it lends its schedule and model across the
-//! WebAssembly boundary (`package`), and the routing decisions the engine process lends the
-//! deployment's schedule for each request it lowers (`process::router`).
+//! the serving machine (its inputs, `serving`), the decisions it lends its schedule and model
+//! across the WebAssembly boundary (`package`), and the routing decisions the engine process
+//! lends the deployment's schedule for each request it lowers (`process::router`).
 //!
 //! For every kind of entry the account counts its calls, the units each call consumed (for a
 //! ledger operation the inputs the core's machines took, for a decision the fuel, the WebAssembly
@@ -31,55 +31,98 @@ use std::time::Instant;
 
 use proto::report::Sample;
 
-/// The ledger operations the scheduler performs on the verified core, one per method of the
-/// driver the serving path calls.
+/// The ledger operations the scheduler performs on the verified core: the inputs of the serving
+/// machine (`evoserve_core::serving::Input`) and its decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Operation {
-    /// A request arrived: its record admitted and mounted, its demand stated.
+    /// A request arrived: registered, admitted and mounted in the three machines.
     Arrive,
-    /// The prompt prefix a request reused from the cache, committed as it was admitted.
-    Admitted,
-    /// The step clock: the core puts the step's question.
-    Step,
-    /// One call of a step checked against the core's scheduler before the step holds it.
-    Check,
-    /// The step's answer applied, and each accepted call's in-flight bound launched.
-    Launch,
-    /// A native batch ended: the core's batch of its group ends with its last part.
+    /// A request's client cancelled it.
+    Cancel,
+    /// The step clock.
+    Tick,
+    /// The pool asked to reclaim a shared block.
+    Reclaim,
+    /// The model's answer about a request's next step.
+    Answer,
+    /// The pool's answer to a step's reservation.
+    Grown,
+    /// A launched step ended: each row's commit.
     Finish,
-    /// A finished token step committed to its request's record.
-    Commit,
-    /// A request retired from both machines.
-    Discard,
-    /// A request's verified progress read for the schedule's view of it. Its time is inside the
-    /// boundary's `views`; the account counts the reads alone.
-    Progress,
+    /// The identities of published blocks.
+    Learn,
+    /// The step's decision, the schedule's `pick` included.
+    Decide,
+    /// A running request gave up its positions.
+    Preempt,
+    /// A preempted request was admitted again.
+    Resume,
+    /// The scheduler began draining, or admits again.
+    Drain,
+    /// A request moved to another group.
+    Move,
+    /// The identities of the shared blocks a move copied.
+    Migrated,
+    /// The context declarations were replaced (a generation's numerics).
+    Replace,
+    /// A group lost its launched steps.
+    Lost,
+    /// A shared block's copy to the host tier was asked (a store or a demotion), or completed.
+    Store,
+    /// Blocks of the host tier were asked into a group ahead of their requests, or loaded.
+    Load,
+    /// A request's positions were lent to another host, or the lend ended.
+    Lend,
+    /// A request's positions computed on another host were imported.
+    Import,
 }
 
 impl Operation {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 20] = [
         Self::Arrive,
-        Self::Admitted,
-        Self::Step,
-        Self::Check,
-        Self::Launch,
+        Self::Cancel,
+        Self::Tick,
+        Self::Reclaim,
+        Self::Answer,
+        Self::Grown,
         Self::Finish,
-        Self::Commit,
-        Self::Discard,
-        Self::Progress,
+        Self::Learn,
+        Self::Decide,
+        Self::Preempt,
+        Self::Resume,
+        Self::Drain,
+        Self::Move,
+        Self::Migrated,
+        Self::Replace,
+        Self::Lost,
+        Self::Store,
+        Self::Load,
+        Self::Lend,
+        Self::Import,
     ];
 
     fn name(self) -> &'static str {
         match self {
             Self::Arrive => "arrive",
-            Self::Admitted => "admitted",
-            Self::Step => "step",
-            Self::Check => "check",
-            Self::Launch => "launch",
+            Self::Cancel => "cancel",
+            Self::Tick => "tick",
+            Self::Reclaim => "reclaim",
+            Self::Answer => "answer",
+            Self::Grown => "grown",
             Self::Finish => "finish",
-            Self::Commit => "commit",
-            Self::Discard => "discard",
-            Self::Progress => "progress",
+            Self::Learn => "learn",
+            Self::Decide => "decide",
+            Self::Preempt => "preempt",
+            Self::Resume => "resume",
+            Self::Drain => "drain",
+            Self::Move => "move",
+            Self::Migrated => "migrated",
+            Self::Replace => "replace",
+            Self::Lost => "lost",
+            Self::Store => "store",
+            Self::Load => "load",
+            Self::Lend => "lend",
+            Self::Import => "import",
         }
     }
 }
@@ -150,7 +193,7 @@ impl Tally {
     }
 }
 
-/// The ledger operations' account, held by the core's driver.
+/// The ledger operations' account, held by the scheduler.
 #[derive(Debug, Default)]
 pub(super) struct Ledger {
     tallies: [Tally; Operation::ALL.len()],
@@ -160,11 +203,6 @@ impl Ledger {
     /// Adds one call of `operation` that took `inputs` machine inputs and ran since `started`.
     pub(super) fn add(&self, operation: Operation, inputs: u64, started: Instant) {
         self.tallies[operation as usize].add(inputs, nanos(started));
-    }
-
-    /// Counts one call of `operation` whose time is accounted elsewhere.
-    pub(super) fn count(&self, operation: Operation) {
-        self.tallies[operation as usize].add(0, 0);
     }
 
     /// The samples of what accumulated since the last report, leaving the account empty.
@@ -293,9 +331,9 @@ mod tests {
     fn a_report_takes_what_accumulated_since_the_last() {
         let ledger = Ledger::default();
         let started = Instant::now();
-        ledger.add(Operation::Check, 1, started);
-        ledger.add(Operation::Check, 2, started);
-        ledger.count(Operation::Progress);
+        ledger.add(Operation::Arrive, 1, started);
+        ledger.add(Operation::Arrive, 2, started);
+        ledger.add(Operation::Tick, 0, started);
 
         let samples = ledger.samples();
         let value = |name: &str, operation: &str| {
@@ -305,18 +343,12 @@ mod tests {
                 .map(|sample| sample.value)
         };
         assert_eq!(
-            value("evoserve_ledger_operations_total", "check"),
+            value("evoserve_ledger_operations_total", "arrive"),
             Some(2.0)
         );
-        assert_eq!(value("evoserve_ledger_inputs_total", "check"), Some(3.0));
-        assert_eq!(
-            value("evoserve_ledger_operations_total", "progress"),
-            Some(1.0)
-        );
-        assert_eq!(
-            value("evoserve_ledger_seconds_total", "progress"),
-            Some(0.0)
-        );
+        assert_eq!(value("evoserve_ledger_inputs_total", "arrive"), Some(3.0));
+        assert_eq!(value("evoserve_ledger_operations_total", "tick"), Some(1.0));
+        assert_eq!(value("evoserve_ledger_inputs_total", "tick"), Some(0.0));
         assert!(ledger.samples().iter().all(|sample| sample.value == 0.0));
     }
 }

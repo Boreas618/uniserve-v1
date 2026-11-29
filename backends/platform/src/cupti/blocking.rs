@@ -201,7 +201,8 @@ impl Drop for Watched {
 mod tests {
     use super::*;
     use crate::cupti::activity::StreamActivity;
-    use crate::{DeviceAllocation, DeviceId, Stream, lock, memset_d8};
+    use crate::memory::copy::memset_d8;
+    use crate::{DeviceAllocation, DeviceId, Stream, lock};
 
     #[test]
     #[ignore = "requires a CUDA device"]

@@ -7,7 +7,7 @@
 # `Convergence`, and E3), StreamInvariant (C2's engine streams), and RouteInvariant and
 # RoutedStartedProof (C4). Each runs in proof/, which keeps the fingerprints of proved obligations
 # (.tlacache), with model/ and properties/ on its include path, and writes its log to
-# proof/<module>.log. RouteInvariant's tlapm alone grows to about 70 GB: prove-capped.sh proves
+# proof/<module>.log; a module SANY does not parse fails unproved. RouteInvariant's tlapm alone grows to about 70 GB: prove-capped.sh proves
 # one module under a memory cap.
 set -u
 ulimit -c 0
@@ -20,6 +20,12 @@ modules=${*:-RevisionsProof ActionProperties FoldLemmas UpdaterTypeInvariant Con
 cd "$here/proof"
 status=0
 for module in $modules; do
+    # A module that SANY does not parse is not proved (`tla_parse` of env.sh).
+    if ! parsed=$(tla_parse "$here" "$module"); then
+        printf '%s\n' "$parsed"
+        status=1
+        continue
+    fi
     tlapm -I ../model -I ../properties --threads "${TLAPS_THREADS:-8}" --stretch "${TLAPS_STRETCH:-2}" \
         --smt-logic ALL ${TLAPS_METHOD:+--method "$TLAPS_METHOD"} \
         --solver "$here/scripts/z3-capped.sh \"\$file\"" "$module.tla" > "$module.log" 2>&1

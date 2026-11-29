@@ -79,15 +79,16 @@ pub trait Processor: Sized + 'static {
     /// Text that breaks the format the model writes in, such as a malformed tool call.
     fn parse(&self, completion: &Completion) -> Result<Vec<u8>>;
 
-    // NAME-PENDING: `mux`, `Decoded`, `Container`.
-    /// Writes what a media model's decoders generated for one request into its container: the
-    /// frames and the soundtrack ([`Decoded`]), encoded at the rates the model generates them and
-    /// multiplexed into one file, through the base's media object (`evoserve::media`).
+    // NAME-PENDING: `mux`, `Decoded`, `Muxing`.
+    /// How the base writes what a media model's decoders generated for one request into its
+    /// container ([`Muxing`]): the container's media type and the rates its frames and soundtrack
+    /// ([`Decoded`]) are encoded at. The base encodes and multiplexes them itself, so a
+    /// request's frames, which may exceed a package's memory, never pass through the processor.
     ///
     /// # Errors
     ///
     /// A model that generates no media (the default), or media its decoders do not produce.
-    fn mux(&self, decoded: &Decoded) -> Result<Container> {
+    fn mux(&self, decoded: &Decoded) -> Result<Muxing> {
         let _ = decoded;
         Err(Error::new("the model generates no media"))
     }
@@ -105,6 +106,41 @@ pub trait Processor: Sized + 'static {
     fn process(&self, video: &Video, served: &Served) -> std::result::Result<Media, Refusal> {
         let _ = (video, served);
         Err(Refusal::new("the model generates no media"))
+    }
+
+    /// What the model generates for the deployment `served`, as JSON: its tasks, sizes,
+    /// lengths and schedule, which the base states to the deployment's handlers as the video
+    /// model's capabilities (`evoserve::handler`'s capabilities, `video.model`).
+    ///
+    /// # Errors
+    ///
+    /// A deployment the model does not serve; the default states none, for a model that
+    /// generates no media.
+    fn capabilities(&self, served: &Served) -> Result<Vec<u8>> {
+        let _ = served;
+        Err(Error::new("the model generates no media"))
+    }
+
+    // NAME-PENDING: `dummy_requests` (vLLM's profiling inputs, `get_dummy_processor_inputs`).
+    /// The records of the requests the deployment `served` admits that the base's profile run
+    /// computes the model's functions over, on the meta device, to measure the memory a
+    /// request's calls and buffers take and the kernels they launch: the largest, one of each
+    /// kind of conditioning it serves at each of its sizes, and the same requests at every
+    /// shorter length the model admits, since a length sets extents a kernel may be compiled
+    /// for. A kernel no record launched is not compiled, and a request that needs it fails, so
+    /// the records span every extent a request can take. Each record is as
+    /// [`Processor::process`] lowers a request, its media's facts the largest the deployment
+    /// admits at its length; no medium is read. The profile computes every call of a record's
+    /// plan once per size and kind, and each function once in another prompt capacity or at
+    /// another length.
+    ///
+    /// # Errors
+    ///
+    /// A deployment the model does not serve; the default states none, for a model that
+    /// generates no media.
+    fn dummy_requests(&self, served: &Served) -> Result<Vec<Media>> {
+        let _ = served;
+        Err(Error::new("the model generates no media"))
     }
 }
 
@@ -155,37 +191,46 @@ pub enum ReferenceKind {
 /// What the deployment serves media requests in, from its options (`video_config`): the sizes
 /// it prepared (the first is a request's that names none), its longest output, the prompt
 /// capacities it captured, and the most condition rows a request may take; `None` where the
-/// deployment states nothing and the model's own bound applies.
+/// deployment states nothing and the model's own bound applies. `blocks` names the blocks its
+/// worker groups place: a model serves the requests of the networks these blocks compute, which
+/// may be fewer than its checkpoint presents. `options` are the options the deployment states
+/// for the processor (`mm_processor_kwargs`), a JSON object, empty when it states none, as a
+/// request's `extra_params` are; a processor refuses one it does not take.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Served {
     pub sizes: Vec<(u32, u32)>,
     pub max_seconds: Option<f64>,
     pub text_capacities: Vec<u32>,
     pub max_condition_rows: Option<u32>,
+    pub blocks: Vec<String>,
+    pub options: Vec<u8>,
 }
 
-/// What a media model's decoders generated for one request, packed into the formats the base
-/// encodes (`evoserve::primitives::RgbBytes`, `PcmInterleave`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// What a media model's decoders generated for one request, in the formats the base encodes
+/// (`evoserve::primitives::RgbBytes`, `PcmInterleave`): its frames' extents and its
+/// soundtrack's samples. The base holds the frames and samples themselves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Decoded {
     /// The frames' width and height, in pixels.
     pub width: u32,
     pub height: u32,
-    /// The frames, in timeline order.
+    /// The frames, `[frames, height, width, 3]` 8-bit RGB, in timeline order.
     pub frames: u32,
-    /// `[frames, height, width, 3]` 8-bit RGB.
-    pub rgb: Vec<u8>,
-    /// The soundtrack: interleaved stereo 16-bit little-endian PCM; empty for a model that
-    /// generates none.
-    pub pcm: Vec<u8>,
+    /// The soundtrack's samples of each of its two channels (interleaved stereo 16-bit PCM);
+    /// zero for a model that generates none.
+    pub samples: u32,
 }
 
-/// A request's media as a client downloads it: a container's bytes and its media type.
+/// How the base writes a request's decoded media into its container ([`Processor::mux`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Container {
-    /// The container's media type (`video/mp4`).
+pub struct Muxing {
+    /// The container's media type: `video/mp4`, H.264 video and AAC audio, the base's one
+    /// container.
     pub content_type: String,
-    pub bytes: Vec<u8>,
+    /// The frames per second the frames are encoded at.
+    pub frame_rate: u32,
+    /// The samples per second of each channel the soundtrack is encoded at.
+    pub sample_rate: u32,
 }
 
 /// A conversation to render, as JSON: `messages` as the client sent them; `tools`, the tools
@@ -353,7 +398,7 @@ pub trait Processing {
     fn parse(&self, processor: &dyn Any, completion: &Completion) -> Result<Vec<u8>>;
 
     /// `Processor::mux` of the opened processor.
-    fn mux(&self, processor: &dyn Any, decoded: &Decoded) -> Result<Container>;
+    fn mux(&self, processor: &dyn Any, decoded: &Decoded) -> Result<Muxing>;
 
     /// `Processor::process` of the opened processor.
     fn process(
@@ -362,12 +407,28 @@ pub trait Processing {
         video: &Video,
         served: &Served,
     ) -> Result<std::result::Result<Media, Refusal>>;
+
+    /// `Processor::capabilities` of the opened processor.
+    fn capabilities(&self, processor: &dyn Any, served: &Served) -> Result<Vec<u8>>;
+
+    /// `Processor::dummy_requests` of the opened processor.
+    fn dummy_requests(&self, processor: &dyn Any, served: &Served) -> Result<Vec<Media>>;
 }
 
 impl Interface for dyn Processing {
     const NAME: &'static str = "Processor";
-    const METHODS: &'static [&'static str] = &["open", "render", "parse", "mux", "process"];
+    const METHODS: &'static [&'static str] = &[
+        "open",
+        "render",
+        "parse",
+        "mux",
+        "process",
+        "capabilities",
+        "dummy_requests",
+    ];
     const ACCESS: &'static [interface::Access] = &[
+        interface::Access::Read,
+        interface::Access::Read,
         interface::Access::Read,
         interface::Access::Read,
         interface::Access::Read,
@@ -399,7 +460,7 @@ impl Interface for dyn Processing {
                 output(&processing.parse(opened(processor), &completion)?)
             }
 
-            // mux(processor, decoded) -> the container.
+            // mux(processor, decoded) -> how the base writes the container.
             3 => {
                 let (processor, decoded): (u64, Decoded) = abi::decode(input)?;
 
@@ -411,6 +472,20 @@ impl Interface for dyn Processing {
                 let (processor, (video, served)): (u64, (Video, Served)) = abi::decode(input)?;
 
                 output(&processing.process(opened(processor), &video, &served)?)
+            }
+
+            // capabilities(processor, served) -> what the model generates, as JSON.
+            5 => {
+                let (processor, served): (u64, Served) = abi::decode(input)?;
+
+                output(&processing.capabilities(opened(processor), &served)?)
+            }
+
+            // dummy_requests(processor, served) -> the records of the largest requests.
+            6 => {
+                let (processor, served): (u64, Served) = abi::decode(input)?;
+
+                output(&processing.dummy_requests(opened(processor), &served)?)
             }
 
             other => Err(unknown(Self::NAME, other)),
@@ -462,7 +537,7 @@ impl<P: Processor> Processing for Typed<P> {
         Self::processor(processor)?.parse(completion)
     }
 
-    fn mux(&self, processor: &dyn Any, decoded: &Decoded) -> Result<Container> {
+    fn mux(&self, processor: &dyn Any, decoded: &Decoded) -> Result<Muxing> {
         Self::processor(processor)?.mux(decoded)
     }
 
@@ -473,6 +548,14 @@ impl<P: Processor> Processing for Typed<P> {
         served: &Served,
     ) -> Result<std::result::Result<Media, Refusal>> {
         Ok(Self::processor(processor)?.process(video, served))
+    }
+
+    fn capabilities(&self, processor: &dyn Any, served: &Served) -> Result<Vec<u8>> {
+        Self::processor(processor)?.capabilities(served)
+    }
+
+    fn dummy_requests(&self, processor: &dyn Any, served: &Served) -> Result<Vec<Media>> {
+        Self::processor(processor)?.dummy_requests(served)
     }
 }
 
@@ -551,5 +634,52 @@ mod tests {
 
         let refusal = rendered(b"").unwrap_err();
         assert_eq!(refusal.param.as_deref(), Some("messages"));
+    }
+
+    /// A processor that states the deployment's processor options as its capabilities.
+    struct Optioned;
+
+    impl Processor for Optioned {
+        fn open(_checkpoint: &Checkpoint) -> Result<Self> {
+            Ok(Self)
+        }
+
+        fn render(&self, _messages: &Messages) -> std::result::Result<Prompt, Refusal> {
+            Err(Refusal::new("no conversation"))
+        }
+
+        fn parse(&self, _completion: &Completion) -> Result<Vec<u8>> {
+            Ok(b"{}".to_vec())
+        }
+
+        fn capabilities(&self, served: &Served) -> Result<Vec<u8>> {
+            Ok(served.options.clone())
+        }
+    }
+
+    /// The deployment's processor options reach the processor through the interface's
+    /// dispatch as the deployment states them, nested values included.
+    #[test]
+    fn a_deployment_s_processor_options_reach_the_processor() {
+        let mut typed = Typed::<Optioned>::new();
+        let processing: &mut dyn Processing = &mut typed;
+        let checkpoint = abi::encode(&0_u32).unwrap();
+        let opened = <dyn Processing as Interface>::dispatch(processing, 0, &checkpoint).unwrap();
+        let handle = abi::decode::<std::result::Result<u64, String>>(&opened)
+            .unwrap()
+            .unwrap();
+
+        let options = br#"{"enlarge_references":true,"sizes":{"short_edge":1024}}"#.to_vec();
+        let served = Served {
+            sizes: vec![(1344, 768)],
+            options: options.clone(),
+            ..Served::default()
+        };
+        let input = abi::encode(&(handle, served)).unwrap();
+        let reply = <dyn Processing as Interface>::dispatch(processing, 5, &input).unwrap();
+        let stated = abi::decode::<std::result::Result<Vec<u8>, String>>(&reply)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stated, options);
     }
 }

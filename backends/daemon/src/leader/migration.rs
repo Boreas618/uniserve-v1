@@ -15,9 +15,8 @@
 //!
 //! - a token request's generated tokens, every one its engine counted, in
 //!   order (`GenerationRequest::generated_token_ids`);
-//! - the stored steps of a video request's trajectory and the engine's
-//!   record of where they lie (`Trajectory::denoised_steps`,
-//!   `Trajectory::stored_layout`).
+//! - a media request's computed calls, whose trajectory the engine that serves
+//!   next finds by key.
 //!
 //! These facts, with the request's seed and the position its contexts reached, are the
 //! request's record, which the daemon, the node's state-holding
@@ -72,14 +71,13 @@
 //! video request the identity that keys its stored trajectories
 //! (`Trajectory::id`) when it is first submitted.
 
-use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, ready};
 use std::time::Instant;
 
 use proto::request::{
-    CacheResume, Event, GenerationRequest, Lend, MigrationCause, Request, RequestId,
+    CachePolicy, CacheResume, Event, GenerationRequest, Lend, MigrationCause, Request, RequestId,
 };
 
 use super::replica::Replicas;
@@ -152,8 +150,10 @@ impl Migrator {
         scheduler: Option<u32>,
         decode: Option<Next>,
     ) -> Result<(RequestEvents, Option<u32>), SubmitError> {
-        let Request::Generation(generation) = &mut request;
-        generation.transfer = decode.is_some();
+        // A token request transfers to its decode replica; a media request has no handoff.
+        if let Request::Generation(generation) = &mut request {
+            generation.transfer = decode.is_some();
+        }
         let record = request.clone();
         let (stream, scheduler) = self.hold.submit(request, scheduler).await?;
         let events = RequestEvents {
@@ -192,8 +192,9 @@ pub enum Step {
 /// Makes `record`, a request's record, the continuation `migration` submits, and returns it: a
 /// token request with the tokens it committed and the position its contexts reached
 /// (`num_computed_tokens`), its previous life's private pages named by `provenance` (none for a
-/// request its engine did not admit) unless an earlier migration named them already; a video
-/// request naming the trajectory steps its engine stored and its record of where they lie.
+/// request its engine did not admit) unless an earlier migration named them already; a media
+/// request with the calls it computed (`num_computed_tokens`, its positions) and its previous
+/// life's pages named the same way, whose trajectory the engine that serves next finds by key.
 /// `kept` is the state an epoch change keeps of the requests in flight (`in_flight = keep`),
 /// which the request continues with when the epoch that serves next computes other numerics.
 /// The next migration continues from what this one submits.
@@ -235,6 +236,16 @@ fn continuation(
                 "a request migrated to the engine that serves next"
             );
         }
+        // A media request continues from the calls its previous life computed: the engine that
+        // serves next finds their trajectory by key and computes the rest.
+        Request::Media(request) => {
+            reach_cache(&mut request.cache, provenance, num_computed_tokens);
+            tracing::info!(
+                ?cause,
+                num_computed_calls = num_computed_tokens,
+                "a media request migrated to the engine that serves next"
+            );
+        }
     }
     record.clone()
 }
@@ -247,11 +258,18 @@ fn reach(
     provenance: Option<CacheResume>,
     num_computed_tokens: u32,
 ) {
-    if request.cache.resume.is_none() {
-        request.cache.resume = provenance;
+    reach_cache(&mut request.cache, provenance, num_computed_tokens);
+}
+
+/// States in a request's cache policy the private pages its previous life computed, by
+/// `provenance` unless an earlier life named them already, and the positions it reached (a
+/// media request's: its calls), which never go back.
+fn reach_cache(cache: &mut CachePolicy, provenance: Option<CacheResume>, num_computed: u32) {
+    if cache.resume.is_none() {
+        cache.resume = provenance;
     }
-    if let Some(resume) = &mut request.cache.resume {
-        resume.num_computed_tokens = resume.num_computed_tokens.max(num_computed_tokens);
+    if let Some(resume) = &mut cache.resume {
+        resume.num_computed_tokens = resume.num_computed_tokens.max(num_computed);
     }
 }
 
@@ -259,14 +277,6 @@ fn reach(
 /// (`Event::Migratable`).
 struct Migration {
     cause: MigrationCause,
-    /// How many steps of a video request's trajectory its engine stored when
-    /// it ended the request at a step boundary; zero when it stored none, as
-    /// the request interface states none.
-    denoised_steps: u32,
-    /// Where the engine put the stored trajectory's pages and how each stored
-    /// rank laid its part out (`Trajectory::stored_layout`); opaque to the
-    /// daemon.
-    stored_layout: Vec<u8>,
     /// The KV a prefill replica lent at a handoff, which the continuation
     /// imports.
     lend: Option<Lend>,
@@ -349,13 +359,10 @@ impl Migrator {
         consumed: u64,
         record: Option<Request>,
     ) -> RequestEvents {
-        let num_computed_tokens = match &record {
-            Some(Request::Generation(request)) => request
-                .cache
-                .resume
-                .map_or(0, |resume| resume.num_computed_tokens),
-            None => 0,
-        };
+        let num_computed_tokens = record
+            .as_ref()
+            .and_then(|record| record.cache().resume)
+            .map_or(0, |resume| resume.num_computed_tokens);
         RequestEvents {
             stream,
             hold: record.as_ref().map(|_| Arc::clone(&self.hold)),
@@ -402,18 +409,10 @@ impl RequestEvents {
     /// what the consumer receives of it otherwise ([`Self::unrepeated`]).
     fn pends(&mut self, event: Event) -> Option<Event> {
         match event {
-            Event::Migratable {
-                cause,
-                denoised_steps,
-                stored_layout,
-                lend,
-            } => {
-                self.pending = Some(Pending::Migration(Migration {
-                    cause,
-                    denoised_steps,
-                    stored_layout,
-                    lend,
-                }));
+            // A media request's continuation finds its trajectory by key: the stored steps
+            // the event states are not part of its record.
+            Event::Migratable { cause, lend, .. } => {
+                self.pending = Some(Pending::Migration(Migration { cause, lend }));
                 None
             }
             // The record's alone: its consumer reads tokens and scores.
@@ -618,10 +617,13 @@ impl RequestEvents {
                 // token) hands its KV off as a new request does when its route names a decode
                 // replica; a continuation carrying tokens or a lend is generated where admitted.
                 let transfer = target.decode.is_some();
-                let Request::Generation(record) = request;
-                record.transfer = transfer;
-                let Request::Generation(submitted) = &mut continuation;
-                submitted.transfer = transfer;
+                // A media request is never a handoff's: it carries no KV to hand off.
+                if let Request::Generation(record) = request {
+                    record.transfer = transfer;
+                }
+                if let Request::Generation(submitted) = &mut continuation {
+                    submitted.transfer = transfer;
+                }
                 *hold = Arc::clone(&target.first.hold);
                 self.decode = target.decode;
                 let (client, _) =
@@ -726,7 +728,7 @@ impl RequestEvents {
     pub fn progress(&self) -> (u64, u64) {
         let tokens = match &self.request {
             Some(Request::Generation(generation)) => generation.generated_token_ids.len() as u64,
-            None => 0,
+            Some(Request::Media(_)) | None => 0,
         };
         (self.stream.consumed(), tokens)
     }
@@ -736,9 +738,8 @@ impl RequestEvents {
         // The record is the request interface's own message, the one the handoff schema names
         // (`evoserve.request.Request`), stating the private pages and the position reached.
         let mut record = self.request.clone()?;
-        let Request::Generation(request) = &mut record;
-        reach(
-            request,
+        reach_cache(
+            record.cache_mut(),
             self.stream.cache_resume(),
             self.num_computed_tokens,
         );
@@ -1377,5 +1378,47 @@ mod tests {
         assert!(!continued.transfer);
         assert_eq!(continued.lend, Some(lend()));
         assert_eq!(continued.generated_token_ids, [u32::from(b'a')]);
+    }
+
+    /// A media request continues from the calls its previous life computed, its pages named by
+    /// the provenance its engine stated, and never from fewer calls than an earlier life
+    /// reached.
+    #[test]
+    fn a_media_request_continues_from_the_calls_it_computed() {
+        let mut record = Request::Media(Box::new(proto::request::MediaRequest {
+            request_id: RequestId(3),
+            trace: 0,
+            priority: 0,
+            media: evoserve::request::Media::default(),
+            cache: CachePolicy::default(),
+            containers: Vec::new(),
+        }));
+        let drained = Migration {
+            cause: MigrationCause::Drain,
+            lend: None,
+        };
+        let provenance = CacheResume {
+            epoch: 4,
+            request_id: 17,
+            num_computed_tokens: 0,
+        };
+
+        let first = continuation(&mut record, &drained, None, Some(provenance), 9);
+        assert_eq!(
+            first.cache().resume,
+            Some(CacheResume {
+                num_computed_tokens: 9,
+                ..provenance
+            })
+        );
+
+        let later = continuation(&mut record, &drained, None, None, 5);
+        assert_eq!(
+            later
+                .cache()
+                .resume
+                .map(|resume| resume.num_computed_tokens),
+            Some(9)
+        );
     }
 }

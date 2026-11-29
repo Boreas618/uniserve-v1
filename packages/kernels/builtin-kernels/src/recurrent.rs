@@ -2,25 +2,28 @@
 //!
 //! A recurrent layer keeps its state in a field of the layer's overwritten context. The base lends
 //! that field for the step through [`context::field`], by the name the model declared it under:
-//! the pool's frames, each request's block and checkpoint, and in a verification the block after
-//! each token. These kernels compute on the lent tensors with the modules they compile here, so
-//! the base knows neither operator, and a change of either kernel is a change of this package.
+//! the field's view of the device arena, each request's page and checkpoint page, and in a
+//! verification the page after each token. These kernels compute on the lent tensors with the
+//! modules they compile here, so the base knows neither operator, and a change of either kernel
+//! is a change of this package.
 //!
-//! A request's state is block `b` of the field's `[frames, frame_elements]` view, starting at
-//! element `b · frame_elements`. Its new tokens are `offsets[r] .. offsets[r + 1]` of the step; one
-//! that starts at position zero begins from a zero state, any other from its block's.
+//! A request's state is the page at byte offset `pages[r]` of the arena, starting at element
+//! `pages[r] / element_size` of the field's 1-D view of it ([`Field`]). Its new tokens are
+//! `offsets[r] .. offsets[r + 1]` of the step; one that starts at position zero begins from a
+//! zero state, any other from its page's. The programs read every page column as `int64`, a
+//! negative offset ([`context::NO_PAGE`]) naming no page.
 
-use layers::ops::{
-    CausalConv1d, CausalConv1dArgs, GatedDelta, GatedDeltaArgs, GatedDeltaRule, GatedDeltaRuleArgs,
-    GatedRmsNorm, GatedRmsNormArgs, MATRICES, WINDOW, axes::VALUE_KEY,
-};
 use evoserve::compute::{self, Arg, File, Grid, Source, Value};
 use evoserve::context::{self, Field};
 use evoserve::kernel::{Kernel, call};
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, register};
+use layers::ops::{
+    CausalConv1d, CausalConv1dArgs, GatedDelta, GatedDeltaArgs, GatedDeltaRule, GatedDeltaRuleArgs,
+    GatedRmsNorm, GatedRmsNormArgs, MATRICES, WINDOW, axes::VALUE_KEY,
+};
 
-use crate::triton::{F32_ARG, I32_ARG, I32_PTR_UNALIGNED, I64_ARG, ptr, ptr_unaligned};
+use crate::triton::{F32_ARG, I32_ARG, I32_PTR_UNALIGNED, I64_PTR_UNALIGNED, ptr, ptr_unaligned};
 
 /// The tokens one chunk of the chunked rule solves together. A page of the context must hold
 /// whole chunks, so that every checkpoint, which lies at a page boundary, ends a chunk.
@@ -36,6 +39,10 @@ const CONV_BLOCK: usize = 256;
 
 /// The tokens one Triton convolution program traverses at a time.
 const CONV_TOKENS: usize = 16;
+
+/// The most CTAs one thread-block cluster of the fused convolution and rule holds: the portable
+/// cluster size, which every architecture with clusters schedules without opting in.
+const MAX_CLUSTER: usize = 8;
 
 /// The chunk-state table's bound, in `chunk slots × value heads`: above it the chunked rule runs
 /// its two-stage form, which keeps no per-chunk state (at 128 × 128 BF16 states the table spans
@@ -92,19 +99,25 @@ fn cuda_element(dtype: DType) -> Option<&'static str> {
     }
 }
 
-/// The requests of a lent field, its columns checked against each other.
+/// The requests of a lent field, its columns checked against each other: the u32 span and
+/// checkpoint columns and the I64 page columns, one entry a request and the offsets one more.
 fn requests(operator: &str, field: &Field) -> Result<usize> {
     let count = field.lengths.len();
-    for (name, column, length) in [
-        ("offsets", &field.offsets, count + 1),
-        ("lengths", &field.lengths, count),
-        ("blocks", &field.blocks, count),
-        ("checkpoints", &field.checkpoints, count),
-        ("checkpoint_blocks", &field.checkpoint_blocks, count),
+    for (name, column, length, dtype) in [
+        ("offsets", &field.offsets, count + 1, DType::U32),
+        ("lengths", &field.lengths, count, DType::U32),
+        ("checkpoints", &field.checkpoints, count, DType::U32),
+        ("pages", &field.pages, count, DType::I64),
+        (
+            "checkpoint_pages",
+            &field.checkpoint_pages,
+            count,
+            DType::I64,
+        ),
     ] {
-        if column.shape() != [length] || column.dtype() != DType::U32 {
+        if column.shape() != [length] || column.dtype() != dtype {
             return Err(Error::new(format!(
-                "{operator}: the field's {name} is {:?} of {:?}, [{length}] u32 expected",
+                "{operator}: the field's {name} is {:?} of {:?}, [{length}] {dtype:?} expected",
                 column.shape(),
                 column.dtype()
             )));
@@ -118,48 +131,50 @@ fn requests(operator: &str, field: &Field) -> Result<usize> {
     Ok(count)
 }
 
-/// The block stride of a field's frames, `frame_elements`, checked to hold one state of
-/// `elements` elements of `dtype` from any block.
-fn frame_stride(operator: &str, frames: &Tensor, dtype: DType, elements: usize) -> Result<usize> {
-    let shape = frames.shape();
-    let [count, stride] = shape[..] else {
+/// Checks the field's view of the arena: one contiguous axis of `dtype`, long enough to hold one
+/// state of `elements` elements. The pages themselves are device columns the programs read; the
+/// base places every page whole inside the arena.
+fn arena(operator: &str, arena: &Tensor, dtype: DType, elements: usize) -> Result<()> {
+    let shape = arena.shape();
+    let [length] = shape[..] else {
         return Err(Error::new(format!(
-            "{operator}: the frames are {shape:?}, [frames, frame_elements] expected"
+            "{operator}: the arena is {shape:?}, [arena_bytes / element_size] expected"
         )));
     };
-    if frames.dtype() != dtype || frames.strides() != [stride, 1] {
+    if arena.dtype() != dtype || arena.strides() != [1] {
         return Err(Error::new(format!(
-            "{operator}: the frames hold {:?} at strides {:?}, contiguous {dtype:?} expected",
-            frames.dtype(),
-            frames.strides()
+            "{operator}: the arena holds {:?} at strides {:?}, contiguous {dtype:?} expected",
+            arena.dtype(),
+            arena.strides()
         )));
     }
-    if stride == 0 || count * stride < elements {
+    if length < elements {
         return Err(Error::new(format!(
-            "{operator}: {count} frames of {stride} elements hold no state of {elements} elements"
+            "{operator}: an arena of {length} elements holds no state of {elements} elements"
         )));
     }
-    Ok(stride)
+    Ok(())
 }
 
-/// The block-after-each-token column a program reads, and the flag that tells it to: the lent
-/// column in a verification, otherwise the blocks column, which the program then never reads.
-fn token_blocks<'f>(
+/// The page-after-each-token column a program reads, and the flag that tells it to: the lent
+/// column in a verification, otherwise the pages column, which the program then never reads.
+fn token_pages<'f>(
     operator: &str,
-    (token_blocks, blocks): (&'f Tensor, &'f Tensor),
+    (token_pages, pages): (&'f Tensor, &'f Tensor),
     tokens: usize,
 ) -> Result<(&'f Tensor, usize)> {
     // Handle zero is the unbound tensor: the step keeps no state after each token.
-    if token_blocks.handle() == 0 {
-        return Ok((blocks, 0));
+    if token_pages.handle() == 0 {
+        return Ok((pages, 0));
     }
-    if token_blocks.shape() != [tokens] {
+    if token_pages.shape() != [tokens] || token_pages.dtype() != DType::I64 {
         return Err(Error::new(format!(
-            "{operator}: the field names blocks for {:?} tokens of a step of {tokens}",
-            token_blocks.shape()
+            "{operator}: the field names pages for {:?} tokens of {:?}, [{tokens}] I64 expected",
+            token_pages.shape(),
+            token_pages.dtype()
         )));
     }
-    Ok((token_blocks, 1))
+    Ok((token_pages, 1))
 }
 
 /// Checks that the caller's output, which the programs write row after row, is a contiguous
@@ -230,11 +245,11 @@ impl Kernel<CausalConv1d> for BuiltinCausalConv1d {
 
         let mut field = context::field(a.present, a.layer, WINDOW)?;
         let rows = requests(NAME, &field)?;
-        // A block's window is the history, `(width − 1) · dilation` inputs of every channel.
+        // A page's window is the history, `(width − 1) · dilation` inputs of every channel.
         let history = (width - 1) * a.dilation;
-        let block_stride = frame_stride(NAME, &field.frames, dtype, history * channels)?;
-        let (token_blocks, per_token) =
-            token_blocks(NAME, (&field.token_blocks, &field.blocks), tokens)?;
+        arena(NAME, &field.arena, dtype, history * channels)?;
+        let (token_pages, per_token) =
+            token_pages(NAME, (&field.token_pages, &field.pages), tokens)?;
         let row_stride = a.x.strides()[0];
         addressable(NAME, row_stride.max(tokens * channels))?;
 
@@ -266,11 +281,10 @@ impl Kernel<CausalConv1d> for BuiltinCausalConv1d {
                         Arg::Read(&field.offsets),
                         Arg::Read(&field.queries),
                         Arg::Read(&field.lengths),
-                        Arg::Read(&field.blocks),
-                        Arg::Read(&field.frames),
+                        Arg::Read(&field.pages),
+                        Arg::Read(&field.arena),
                         Arg::from(channels),
                         Arg::from(row_stride),
-                        Arg::from(block_stride),
                         Arg::from(rows),
                         Arg::from(tokens),
                     ],
@@ -286,13 +300,12 @@ impl Kernel<CausalConv1d> for BuiltinCausalConv1d {
                         Arg::Read(&field.offsets),
                         Arg::Read(&field.queries),
                         Arg::Read(&field.lengths),
-                        Arg::Read(&field.blocks),
+                        Arg::Read(&field.pages),
                         Arg::Read(&field.checkpoints),
-                        Arg::Read(&field.checkpoint_blocks),
-                        Arg::Write(&mut field.frames),
+                        Arg::Read(&field.checkpoint_pages),
+                        Arg::Write(&mut field.arena),
                         Arg::from(channels),
                         Arg::from(row_stride),
-                        Arg::from(block_stride),
                     ],
                 );
             }
@@ -308,14 +321,13 @@ impl Kernel<CausalConv1d> for BuiltinCausalConv1d {
                     Arg::Read(&field.offsets),
                     Arg::Read(&field.queries),
                     Arg::Read(&field.lengths),
-                    Arg::Read(&field.blocks),
+                    Arg::Read(&field.pages),
                     Arg::Read(&field.checkpoints),
-                    Arg::Read(&field.checkpoint_blocks),
-                    Arg::Read(token_blocks),
-                    Arg::Write(&mut field.frames),
+                    Arg::Read(&field.checkpoint_pages),
+                    Arg::Read(token_pages),
+                    Arg::Write(&mut field.arena),
                     Arg::from(channels),
                     Arg::from(row_stride),
-                    Arg::from(block_stride),
                     Arg::from(per_token),
                 ],
             );
@@ -334,13 +346,12 @@ impl Kernel<CausalConv1d> for BuiltinCausalConv1d {
                 ("offsets_ptr", I32_PTR_UNALIGNED),
                 ("queries_ptr", I32_PTR_UNALIGNED),
                 ("seq_lens_ptr", I32_PTR_UNALIGNED),
-                ("blocks_ptr", I32_PTR_UNALIGNED),
+                ("pages_ptr", I64_PTR_UNALIGNED),
                 ("checkpoints_ptr", I32_PTR_UNALIGNED),
-                ("checkpoint_blocks_ptr", I32_PTR_UNALIGNED),
-                ("token_blocks_ptr", I32_PTR_UNALIGNED),
+                ("checkpoint_pages_ptr", I64_PTR_UNALIGNED),
+                ("token_pages_ptr", I64_PTR_UNALIGNED),
                 ("state_ptr", ptr(dtype)),
                 ("x_row_stride", I32_ARG),
-                ("block_stride", I64_ARG),
                 ("per_token", I32_ARG),
                 ("CHANNELS", Value::from(channels)),
                 ("WIDTH", Value::from(width)),
@@ -362,13 +373,12 @@ impl Kernel<CausalConv1d> for BuiltinCausalConv1d {
                 Arg::Read(&field.offsets),
                 Arg::Read(&field.queries),
                 Arg::Read(&field.lengths),
-                Arg::Read(&field.blocks),
+                Arg::Read(&field.pages),
                 Arg::Read(&field.checkpoints),
-                Arg::Read(&field.checkpoint_blocks),
-                Arg::Read(token_blocks),
-                Arg::Write(&mut field.frames),
+                Arg::Read(&field.checkpoint_pages),
+                Arg::Read(token_pages),
+                Arg::Write(&mut field.arena),
                 Arg::from(row_stride),
-                Arg::from(block_stride),
                 Arg::from(per_token),
             ],
         )
@@ -456,19 +466,19 @@ impl Kernel<GatedDeltaRule> for BuiltinGatedDeltaRule {
         let value_rows = a.axes == VALUE_KEY;
         let mut field = context::field(a.present, a.layer, MATRICES)?;
         let rows = requests(NAME, &field)?;
-        let state_dtype = field.frames.dtype();
+        let state_dtype = field.arena.dtype();
         let state_element = match state_dtype {
             DType::F32 => "fp32",
             DType::Bf16 => "bf16",
             other => {
                 return Err(Error::new(format!(
-                    "{NAME}: {other:?} recurrent state frames are not supported (f32 or bf16 expected)"
+                    "{NAME}: {other:?} recurrent states are not supported (f32 or bf16 expected)"
                 )));
             }
         };
         let elements = value_heads * key_dim * value_dim;
-        let block_stride = frame_stride(NAME, &field.frames, state_dtype, elements)?;
-        let (_, per_token) = token_blocks(NAME, (&field.token_blocks, &field.blocks), tokens)?;
+        arena(NAME, &field.arena, state_dtype, elements)?;
+        let (_, per_token) = token_pages(NAME, (&field.token_pages, &field.pages), tokens)?;
         // The query is scaled by the inverse square root of its width before it reads the state.
         let scale = (key_dim as f32).sqrt().recip();
 
@@ -485,7 +495,7 @@ impl Kernel<GatedDeltaRule> for BuiltinGatedDeltaRule {
         let recurrent_tokens = if chunked { 1 } else { i32::MAX as usize };
 
         if chunked {
-            let strides = (rows, row_stride, gate_stride, block_stride);
+            let strides = (rows, row_stride, gate_stride);
             chunked_rule(
                 &mut a,
                 &mut field,
@@ -494,7 +504,7 @@ impl Kernel<GatedDeltaRule> for BuiltinGatedDeltaRule {
                 (scale, recurrent_tokens),
             )?;
         }
-        let (token_blocks, _) = token_blocks(NAME, (&field.token_blocks, &field.blocks), tokens)?;
+        let (token_pages, _) = token_pages(NAME, (&field.token_pages, &field.pages), tokens)?;
 
         if key_dim == 128 && value_dim.is_multiple_of(32) {
             // Size TILE_V in {32, 16, 8} so the grid `(value_dim / tile) * rows * value_heads`
@@ -535,15 +545,14 @@ impl Kernel<GatedDeltaRule> for BuiltinGatedDeltaRule {
                     Arg::Read(&field.offsets),
                     Arg::Read(&field.queries),
                     Arg::Read(&field.lengths),
-                    Arg::Read(&field.blocks),
+                    Arg::Read(&field.pages),
                     Arg::Read(&field.checkpoints),
-                    Arg::Read(&field.checkpoint_blocks),
-                    Arg::Read(token_blocks),
-                    Arg::Write(&mut field.frames),
+                    Arg::Read(&field.checkpoint_pages),
+                    Arg::Read(token_pages),
+                    Arg::Write(&mut field.arena),
                     Arg::Write(&mut *a.out),
                     Arg::from(row_stride),
                     Arg::from(gate_stride),
-                    Arg::from(block_stride),
                     Arg::from(scale),
                     Arg::from(per_token),
                     Arg::from(recurrent_tokens),
@@ -566,15 +575,14 @@ impl Kernel<GatedDeltaRule> for BuiltinGatedDeltaRule {
                 ("offsets_ptr", I32_PTR_UNALIGNED),
                 ("queries_ptr", I32_PTR_UNALIGNED),
                 ("seq_lens_ptr", I32_PTR_UNALIGNED),
-                ("blocks_ptr", I32_PTR_UNALIGNED),
+                ("pages_ptr", I64_PTR_UNALIGNED),
                 ("checkpoints_ptr", I32_PTR_UNALIGNED),
-                ("checkpoint_blocks_ptr", I32_PTR_UNALIGNED),
-                ("token_blocks_ptr", I32_PTR_UNALIGNED),
+                ("checkpoint_pages_ptr", I64_PTR_UNALIGNED),
+                ("token_pages_ptr", I64_PTR_UNALIGNED),
                 ("state_ptr", ptr(state_dtype)),
                 ("out_ptr", ptr(dtype)),
                 ("row_stride", I32_ARG),
                 ("gate_stride", I32_ARG),
-                ("block_stride", I64_ARG),
                 ("scale", F32_ARG),
                 ("per_token", I32_ARG),
                 ("recurrent_tokens", I32_ARG),
@@ -602,15 +610,14 @@ impl Kernel<GatedDeltaRule> for BuiltinGatedDeltaRule {
                 Arg::Read(&field.offsets),
                 Arg::Read(&field.queries),
                 Arg::Read(&field.lengths),
-                Arg::Read(&field.blocks),
+                Arg::Read(&field.pages),
                 Arg::Read(&field.checkpoints),
-                Arg::Read(&field.checkpoint_blocks),
-                Arg::Read(token_blocks),
-                Arg::Write(&mut field.frames),
+                Arg::Read(&field.checkpoint_pages),
+                Arg::Read(token_pages),
+                Arg::Write(&mut field.arena),
                 Arg::Write(&mut *a.out),
                 Arg::from(row_stride),
                 Arg::from(gate_stride),
-                Arg::from(block_stride),
                 Arg::from(scale),
                 Arg::from(per_token),
                 Arg::from(recurrent_tokens),
@@ -627,7 +634,7 @@ fn chunked_rule(
     a: &mut GatedDeltaRuleArgs<'_>,
     field: &mut Field,
     state_dtype: DType,
-    (rows, row_stride, gate_stride, block_stride): (usize, usize, usize, usize),
+    (rows, row_stride, gate_stride): (usize, usize, usize),
     (scale, recurrent_tokens): (f32, usize),
 ) -> Result<()> {
     let dtype = a.query.dtype();
@@ -678,7 +685,7 @@ fn chunked_rule(
             ("offsets_ptr", I32_PTR_UNALIGNED),
             ("queries_ptr", I32_PTR_UNALIGNED),
             ("seq_lens_ptr", I32_PTR_UNALIGNED),
-            ("blocks_ptr", I32_PTR_UNALIGNED),
+            ("pages_ptr", I64_PTR_UNALIGNED),
             ("w_ptr", ptr(dtype)),
             ("u_ptr", ptr(dtype)),
             ("gamma_ptr", ptr_unaligned(DType::F32)),
@@ -709,7 +716,7 @@ fn chunked_rule(
             Arg::Read(&field.offsets),
             Arg::Read(&field.queries),
             Arg::Read(&field.lengths),
-            Arg::Read(&field.blocks),
+            Arg::Read(&field.pages),
             Arg::Write(&mut chunk_w),
             Arg::Write(&mut chunk_u),
             Arg::Write(&mut chunk_gamma),
@@ -727,8 +734,8 @@ fn chunked_rule(
         // Size stage two's value block so active CTAs cover the device's multiprocessors: by heads
         // alone on long single-sequence steps, and by heads * rows on shorter batched steps.
         let sms = usize::try_from(compute::properties()?.multiprocessors)
-        .unwrap_or(1)
-        .max(1);
+            .unwrap_or(1)
+            .max(1);
         let active_heads = if tokens >= CHUNK * 64 {
             value_heads
         } else {
@@ -749,13 +756,12 @@ fn chunked_rule(
                 ("offsets_ptr", I32_PTR_UNALIGNED),
                 ("queries_ptr", I32_PTR_UNALIGNED),
                 ("seq_lens_ptr", I32_PTR_UNALIGNED),
-                ("blocks_ptr", I32_PTR_UNALIGNED),
+                ("pages_ptr", I64_PTR_UNALIGNED),
                 ("checkpoints_ptr", I32_PTR_UNALIGNED),
-                ("checkpoint_blocks_ptr", I32_PTR_UNALIGNED),
+                ("checkpoint_pages_ptr", I64_PTR_UNALIGNED),
                 ("state_ptr", ptr(state_dtype)),
                 ("chunk_states_ptr", ptr(dtype)),
                 ("row_stride", I32_ARG),
-                ("block_stride", I64_ARG),
                 ("recurrent_tokens", I32_ARG),
                 common("KEY_HEADS"),
                 common("VALUE_HEADS"),
@@ -783,13 +789,12 @@ fn chunked_rule(
                 Arg::Read(&field.offsets),
                 Arg::Read(&field.queries),
                 Arg::Read(&field.lengths),
-                Arg::Read(&field.blocks),
+                Arg::Read(&field.pages),
                 Arg::Read(&field.checkpoints),
-                Arg::Read(&field.checkpoint_blocks),
-                Arg::Write(&mut field.frames),
+                Arg::Read(&field.checkpoint_pages),
+                Arg::Write(&mut field.arena),
                 Arg::Write(&mut chunk_states),
                 Arg::from(row_stride),
-                Arg::from(block_stride),
                 Arg::from(recurrent_tokens),
             ],
         )?;
@@ -806,7 +811,7 @@ fn chunked_rule(
                 ("offsets_ptr", I32_PTR_UNALIGNED),
                 ("queries_ptr", I32_PTR_UNALIGNED),
                 ("seq_lens_ptr", I32_PTR_UNALIGNED),
-                ("blocks_ptr", I32_PTR_UNALIGNED),
+                ("pages_ptr", I64_PTR_UNALIGNED),
                 ("out_ptr", ptr(dtype)),
                 ("row_stride", I32_ARG),
                 ("scale", F32_ARG),
@@ -833,7 +838,7 @@ fn chunked_rule(
                 Arg::Read(&field.offsets),
                 Arg::Read(&field.queries),
                 Arg::Read(&field.lengths),
-                Arg::Read(&field.blocks),
+                Arg::Read(&field.pages),
                 Arg::Write(&mut *a.out),
                 Arg::from(row_stride),
                 Arg::from(scale),
@@ -854,13 +859,12 @@ fn chunked_rule(
             ("offsets_ptr", I32_PTR_UNALIGNED),
             ("queries_ptr", I32_PTR_UNALIGNED),
             ("seq_lens_ptr", I32_PTR_UNALIGNED),
-            ("blocks_ptr", I32_PTR_UNALIGNED),
+            ("pages_ptr", I64_PTR_UNALIGNED),
             ("checkpoints_ptr", I32_PTR_UNALIGNED),
-            ("checkpoint_blocks_ptr", I32_PTR_UNALIGNED),
+            ("checkpoint_pages_ptr", I64_PTR_UNALIGNED),
             ("state_ptr", ptr(state_dtype)),
             ("out_ptr", ptr(dtype)),
             ("row_stride", I32_ARG),
-            ("block_stride", I64_ARG),
             ("scale", F32_ARG),
             ("recurrent_tokens", I32_ARG),
             common("KEY_HEADS"),
@@ -886,13 +890,12 @@ fn chunked_rule(
             Arg::Read(&field.offsets),
             Arg::Read(&field.queries),
             Arg::Read(&field.lengths),
-            Arg::Read(&field.blocks),
+            Arg::Read(&field.pages),
             Arg::Read(&field.checkpoints),
-            Arg::Read(&field.checkpoint_blocks),
-            Arg::Write(&mut field.frames),
+            Arg::Read(&field.checkpoint_pages),
+            Arg::Write(&mut field.arena),
             Arg::Write(&mut *a.out),
             Arg::from(row_stride),
-            Arg::from(block_stride),
             Arg::from(scale),
             Arg::from(recurrent_tokens),
         ],
@@ -979,40 +982,48 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
             )?;
             let mut matrices = context::field(a.present, a.layer, MATRICES)?;
             let rows = requests(NAME, &matrices)?;
-            let state_dtype = matrices.frames.dtype();
+            let state_dtype = matrices.arena.dtype();
             let state_element = match state_dtype {
                 DType::F32 => Some("fp32"),
                 DType::Bf16 => Some("bf16"),
                 _ => None,
             };
-            let (_, per_token) =
-                token_blocks(NAME, (&matrices.token_blocks, &matrices.blocks), tokens)?;
+            let (mat_pages, per_token) =
+                token_pages(NAME, (&matrices.token_pages, &matrices.pages), tokens)?;
             let chunked =
                 per_token == 0 && matrices.span == 0 && matrices.page.is_multiple_of(CHUNK);
-            if !chunked && rows * key_heads <= 16_384 && let Some(state_element) = state_element {
+            // The CTAs of one key head form one thread-block cluster (the kernels' comments):
+            // its value heads, each split over `cluster_v` CTAs, within the portable cluster
+            // size.
+            let group = value_heads / key_heads;
+            if !chunked
+                && group <= MAX_CLUSTER
+                && let Some(state_element) = state_element
+            {
                 let mut window = context::field(a.present, a.layer, WINDOW)?;
-                if requests(NAME, &window)? == rows && window.frames.dtype() == dtype {
+                if requests(NAME, &window)? == rows && window.arena.dtype() == dtype {
                     let elements = value_heads * key_dim * value_dim;
-                    let block_stride = frame_stride(NAME, &matrices.frames, state_dtype, elements)?;
-                    let conv_block_stride =
-                        frame_stride(NAME, &window.frames, dtype, (conv_width - 1) * channels)?;
+                    arena(NAME, &matrices.arena, state_dtype, elements)?;
+                    arena(NAME, &window.arena, dtype, (conv_width - 1) * channels)?;
                     let scale = (key_dim as f32).sqrt().recip();
                     contiguous_output(NAME, a.out, &[tokens, value_heads, value_dim], dtype)?;
-                    let (mat_tb, _) =
-                        token_blocks(NAME, (&matrices.token_blocks, &matrices.blocks), tokens)?;
-                    let (conv_tb, conv_per_token) =
-                        token_blocks(NAME, (&window.token_blocks, &window.blocks), tokens)?;
-                    // Split `V = 128` across a 4-CTA hardware thread-block cluster with full
+                    let (conv_pages, conv_per_token) =
+                        token_pages(NAME, (&window.token_pages, &window.pages), tokens)?;
+                    // Split `V = 128` of each value head across 4 CTAs of the cluster with full
                     // 64-bit `uint2` (`kVecV = 4`) coalesced state I/O and batched end-of-step
                     // DSMEM RMSNorm (only 2 cluster barriers total for `count <= 8`) when
                     // `rows * value_heads` severely under-subscribes the GPU's SMs
-                    // (`pairs * 8 <= sms`, e.g. BS=1..2). Wider batches (`BS >= 8`) run on the
-                    // single-CTA `gdn_conv_recurrent_norm_kernel` without inter-CTA sync overhead.
+                    // (`pairs * 8 <= sms`, e.g. BS=1..2). Wider batches (`BS >= 8`) run one CTA
+                    // a value head in `gdn_conv_recurrent_norm_kernel`.
                     let sms = usize::try_from(compute::properties()?.multiprocessors)
                         .unwrap_or(1)
                         .max(1);
                     let pairs = rows * value_heads;
-                    let cluster_v = if pairs * 8 <= sms { 4usize } else { 1usize };
+                    let cluster_v = if pairs * 8 <= sms && 4 * group <= MAX_CLUSTER {
+                        4usize
+                    } else {
+                        1usize
+                    };
                     let kernel_name = if cluster_v > 1 {
                         "gdn_conv_recurrent_norm_cluster_kernel"
                     } else {
@@ -1035,7 +1046,7 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
                     )?;
                     return compute::launch(
                         &module,
-                        Grid::new([cluster_v, value_heads, rows]),
+                        Grid::new([cluster_v * group, key_heads, rows]),
                         &mut [
                             Arg::Read(a.qkv),
                             Arg::Read(a.conv_weight),
@@ -1046,20 +1057,18 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
                             Arg::Read(&matrices.offsets),
                             Arg::Read(&matrices.queries),
                             Arg::Read(&matrices.lengths),
-                            Arg::Read(&matrices.blocks),
+                            Arg::Read(&matrices.pages),
                             Arg::Read(&matrices.checkpoints),
-                            Arg::Read(&matrices.checkpoint_blocks),
-                            Arg::Read(mat_tb),
-                            Arg::Write(&mut matrices.frames),
-                            Arg::Read(&window.blocks),
-                            Arg::Read(&window.checkpoint_blocks),
-                            Arg::Read(conv_tb),
-                            Arg::Write(&mut window.frames),
+                            Arg::Read(&matrices.checkpoint_pages),
+                            Arg::Read(mat_pages),
+                            Arg::Write(&mut matrices.arena),
+                            Arg::Read(&window.pages),
+                            Arg::Read(&window.checkpoint_pages),
+                            Arg::Read(conv_pages),
+                            Arg::Write(&mut window.arena),
                             Arg::Write(&mut *a.out),
                             Arg::from(qkv_stride),
                             Arg::from(gate_stride),
-                            Arg::from(block_stride),
-                            Arg::from(conv_block_stride),
                             Arg::from(scale),
                             Arg::from(per_token),
                             Arg::from(conv_per_token),
@@ -1107,23 +1116,23 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
             )?;
             let mut matrices = context::field(a.present, a.layer, MATRICES)?;
             let rows = requests(NAME, &matrices)?;
-            let state_dtype = matrices.frames.dtype();
+            let state_dtype = matrices.arena.dtype();
             let state_element = match state_dtype {
                 DType::F32 => Some("fp32"),
                 DType::Bf16 => Some("bf16"),
                 _ => None,
             };
             let (_, per_token) =
-                token_blocks(NAME, (&matrices.token_blocks, &matrices.blocks), tokens)?;
+                token_pages(NAME, (&matrices.token_pages, &matrices.pages), tokens)?;
             let chunked =
                 per_token == 0 && matrices.span == 0 && matrices.page.is_multiple_of(CHUNK);
             if !chunked && let Some(state_element) = state_element {
                 let elements = value_heads * key_dim * value_dim;
-                let block_stride = frame_stride(NAME, &matrices.frames, state_dtype, elements)?;
+                arena(NAME, &matrices.arena, state_dtype, elements)?;
                 let scale = (key_dim as f32).sqrt().recip();
                 contiguous_output(NAME, a.out, &[tokens, value_heads, value_dim], dtype)?;
-                let (token_blocks, _) =
-                    token_blocks(NAME, (&matrices.token_blocks, &matrices.blocks), tokens)?;
+                let (token_pages, _) =
+                    token_pages(NAME, (&matrices.token_pages, &matrices.pages), tokens)?;
                 let module = compute::module(
                     RULE_CUDA,
                     &[
@@ -1152,15 +1161,14 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
                         Arg::Read(&matrices.offsets),
                         Arg::Read(&matrices.queries),
                         Arg::Read(&matrices.lengths),
-                        Arg::Read(&matrices.blocks),
+                        Arg::Read(&matrices.pages),
                         Arg::Read(&matrices.checkpoints),
-                        Arg::Read(&matrices.checkpoint_blocks),
-                        Arg::Read(token_blocks),
-                        Arg::Write(&mut matrices.frames),
+                        Arg::Read(&matrices.checkpoint_pages),
+                        Arg::Read(token_pages),
+                        Arg::Write(&mut matrices.arena),
                         Arg::Write(&mut *a.out),
                         Arg::from(row_stride),
                         Arg::from(gate_stride),
-                        Arg::from(block_stride),
                         Arg::from(scale),
                         Arg::from(per_token),
                         Arg::from(i32::MAX as usize),

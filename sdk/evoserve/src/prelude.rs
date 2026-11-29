@@ -3,12 +3,14 @@
 pub use crate::allocator::Allocator;
 pub use crate::checkpoint::{Checkpoint, Load, LoadArgs, Weights};
 pub use crate::compute::{self, Grid, Source, collective, launch, module};
-pub use crate::context::Context;
+pub use crate::context::{Context, Slice};
 pub use crate::controller::Controller;
 pub use crate::kernel::{Kernel, Op, call};
 pub use crate::kv::KvPolicy;
 pub use crate::mesh::{Axis, DeviceMesh, Parallel, Split};
-pub use crate::model::{Batch, Block, Contexts, Forward, Model, Outputs, Partition};
+pub use crate::model::{
+    Batch, Block, Contexts, Decoding, Forward, Model, Outputs, Partition, Workspace,
+};
 pub use crate::options::Options;
 pub use crate::probe::{Function, Probe, RangeMarker, RangeMarkerArgs, Span};
 pub use crate::register;

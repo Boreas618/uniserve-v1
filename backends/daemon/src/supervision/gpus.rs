@@ -341,6 +341,9 @@ mod tests {
     fn a_claim_of_another_process_ends_with_its_exit() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(NODE);
+        // The registration makes the file, which the holder opens without creating it, so it
+        // exists before the holder starts.
+        let mut claims = Gpus::open(&path, "this").unwrap();
         // A process of its own takes the lock of GPU 0's slot as a daemon's claim does, and
         // holds it until it reads its standard input's end.
         let mut holder = std::process::Command::new("python3")
@@ -358,8 +361,6 @@ mod tests {
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        // The file exists before the holder opens it.
-        let mut claims = Gpus::open(&path, "this").unwrap();
         let mut line = String::new();
         std::io::BufRead::read_line(
             &mut std::io::BufReader::new(holder.stdout.take().unwrap()),

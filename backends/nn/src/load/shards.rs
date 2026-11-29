@@ -1,10 +1,10 @@
 //! A checkpoint: its safetensors shards, the tensors they hold, and the identity of every file.
 //!
 //! The loader never converts a checkpoint's weights in place and never holds a whole shard in host
-//! memory: each shard is mapped read-only ([`Mapping`]), the `safetensors` crate parses its header
-//! through `read_metadata`, and one tensor's bytes are copied when a weight is converted. A shard is
-//! mapped for the life of the [`Checkpoint`], which is the model's life; the mapping costs virtual
-//! address space, not resident memory.
+//! memory: each shard is opened for the life of the [`Checkpoint`], which is the model's life, the
+//! `safetensors` crate parses its header through `read_metadata` over a read-only mapping of the
+//! file made for the parse alone ([`Mapping`]), and a weight's bytes are read when it is
+//! converted, by positioned reads of the byte ranges it is gathered from ([`super::reads`]).
 //!
 //! **The format is read by the format's own crate, and the element type is ours.** `safetensors`
 //! parses the header and checks each tensor's byte range against its extents and element width,
@@ -30,6 +30,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
+use std::ops::Range;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -40,6 +41,7 @@ use service::Mapping;
 use tensor::nditer::MAX_DIMS;
 use tensor::{DType, Shape};
 
+use super::reads::{self, Piece, Shard};
 use crate::error::{Error, Result};
 
 /// The bytes of a shard before its header's JSON body: the body's length, as a `u64`.
@@ -234,7 +236,7 @@ impl std::fmt::Display for FileIdentity {
     }
 }
 
-/// One mapped safetensors shard.
+/// One open safetensors shard.
 pub struct CheckpointFile {
     path: PathBuf,
     identity: FileIdentity,
@@ -242,7 +244,8 @@ pub struct CheckpointFile {
     header: u64,
     /// The header's `__metadata__` block: the exporter's free-form statements about the file.
     metadata: BTreeMap<String, String>,
-    map: Mapping,
+    /// The file, open for reading; a checkpoint is not rewritten while a model serves from it.
+    file: File,
 }
 
 impl CheckpointFile {
@@ -368,7 +371,7 @@ impl Library {
     }
 }
 
-/// Raw mapped safetensors shards and their tensor index, before any adapter fusion or pipeline
+/// Raw open safetensors shards and their tensor index, before any adapter fusion or pipeline
 /// composition.
 pub(crate) struct Shards {
     pub(crate) source: Source,
@@ -396,7 +399,9 @@ impl Shards {
                 path: path.clone(),
                 source,
             })?;
-            // A checkpoint is not rewritten while a model serves from it (`Mapping::file`).
+            // The format's crate checks the header against the whole file's length, so it parses
+            // a mapping of the file; the parse touches the header's pages alone, and the mapping
+            // ends with it. A checkpoint is not rewritten while it is open (`Mapping::file`).
             let map = Mapping::file(&file).map_err(|source| Error::Io {
                 path: path.clone(),
                 source,
@@ -410,6 +415,7 @@ impl Shards {
 
             let header = HEADER_PREFIX + length as u64;
             let payload = map.len() as u64 - header;
+            drop(map);
 
             let metadata = stated
                 .metadata()
@@ -432,7 +438,7 @@ impl Shards {
                 identity,
                 header,
                 metadata,
-                map,
+                file,
             });
         }
 
@@ -479,35 +485,67 @@ impl Shards {
         (self.files, self.tensors)
     }
 
-    /// Borrow the bytes of `location` inside its mapped shard.
-    pub(crate) fn bytes(&self, location: &TensorLocation) -> Result<&[u8]> {
+    /// The piece of a gather that copies the bytes `range` of `location`, a range within the
+    /// tensor's own bytes, to byte `into` of the gather's destination.
+    ///
+    /// # Errors
+    ///
+    /// When the range reaches past the tensor's bytes.
+    pub(crate) fn piece(
+        &self,
+        location: &TensorLocation,
+        range: Range<usize>,
+        into: usize,
+    ) -> Result<Piece> {
+        let length = location.bytes.1 - location.bytes.0;
+        if range.start > range.end || range.end as u64 > length {
+            return Err(Error::weight(
+                &location.tensor,
+                format!(
+                    "bytes {}..{} reach past the tensor's {length} bytes",
+                    range.start, range.end
+                ),
+            ));
+        }
+
+        // The header's checks bound every tensor's bytes within its shard's payload
+        // (`header_tensors`), so the offset is a byte of the file.
         let file = &self.files[location.file];
-        let start = file
-            .header
-            .checked_add(location.bytes.0)
-            .ok_or_else(|| Error::Checkpoint {
-                path: file.path.clone(),
-                problem: format!("tensor `{}` starts past u64::MAX", location.tensor),
-            })?;
-        let end = file
-            .header
-            .checked_add(location.bytes.1)
-            .ok_or_else(|| Error::Checkpoint {
-                path: file.path.clone(),
-                problem: format!("tensor `{}` ends past u64::MAX", location.tensor),
-            })?;
-        let range = usize::try_from(start)
-            .ok()
-            .zip(usize::try_from(end).ok())
-            .and_then(|(start, end)| file.map.get(start..end));
-        range.ok_or_else(|| Error::Checkpoint {
-            path: file.path.clone(),
-            problem: format!(
-                "tensor `{}` claims bytes {start}..{end} of a {}-byte shard",
-                location.tensor,
-                file.map.len()
-            ),
+        Ok(Piece {
+            shard: location.file,
+            offset: file.header + location.bytes.0 + range.start as u64,
+            length: range.len(),
+            into,
         })
+    }
+
+    /// Copies `pieces` from the shards into `into`, each at its place ([`reads::read`]).
+    ///
+    /// # Errors
+    ///
+    /// When a read fails or a shard is shorter than its header states.
+    pub(crate) fn read(&self, pieces: &[Piece], into: &mut [u8]) -> Result<()> {
+        let shards = self
+            .files
+            .iter()
+            .map(|file| Shard {
+                file: &file.file,
+                path: &file.path,
+            })
+            .collect::<Vec<_>>();
+        reads::read(&shards, pieces, into)
+    }
+
+    /// The bytes `range` of `location`, a range within the tensor's own bytes.
+    ///
+    /// # Errors
+    ///
+    /// When the range reaches past the tensor's bytes, or the read fails.
+    pub(crate) fn bytes(&self, location: &TensorLocation, range: Range<usize>) -> Result<Vec<u8>> {
+        let piece = self.piece(location, range, 0)?;
+        let mut bytes = vec![0_u8; piece.length];
+        self.read(&[piece], &mut bytes)?;
+        Ok(bytes)
     }
 }
 

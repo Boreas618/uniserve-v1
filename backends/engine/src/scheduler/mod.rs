@@ -1,89 +1,70 @@
-//! The scheduler of one data-parallel rank.
+//! The scheduler of one data-parallel rank: the backend of the serving machine.
 //!
-//! One [`Scheduler`] runs on its own thread: vLLM's scheduler, with one [`Request`] row per
-//! request, one `schedule` that visits the running requests and then the waiting queue, and one
-//! `update` that applies a batch's output. Everything that reaches its thread arrives as a
-//! [`Message`] on one channel, everything it reports leaves as an [`Output`], and the batches it
-//! forms go to the [`Executor`] of its worker groups. Every memory a request holds is a block of
-//! the buffer pool, which the scheduler programs through its queue
-//! pair: it writes requests into the submission queue and reads their completions, both in
-//! shared memory, and never waits for one (SD §3.1, §4.1; BP §9, §11).
+//! One [`Scheduler`] runs on its own thread. The verified serving machine
+//! (`evoserve_core::serving::Serving`) decides every request's life: its admission, the positions
+//! of each step, the pages each step reserves, what each step's end commits, publishes, maps and
+//! releases, the tokens its client is told, and its end. The scheduler performs the machine's
+//! outputs and returns every completion as an input ([`serving`]); it keeps no table that decides
+//! anything. What reaches its thread arrives as a [`Message`] on one channel, what it reports
+//! leaves as an [`Output`], the batches it forms go to the [`Executor`] of its worker groups, and
+//! the buffer pool is programmed through its queue pair ([`queue`]), whose completions it reads
+//! and never waits for (SD §3.1, §4.1; BP §9, §11).
 //!
-//! This file holds the scheduler's state (SD §2.1, §2.5), the messages in and out (§2.4, §2.5),
-//! the executor interface (§2.1), the constructor with the startup checks (§7.1), the step loop
-//! (§3.1) and the scheduler's end of the queue pair (§3.1, §3.5).
+//! - [`serving`]: arrival and admission, the step's decision lent to the schedule package, and
+//!   every output of the machine as its effect, every completion as an input.
+//! - [`rows`]: a launched step's rows as token batches.
+//! - [`queue`]: the queue-pair executor (stamps, room, slots).
+//! - [`allocator`]: the queue pair's allocator package, answering the pool's questions.
+//! - [`package`]: the schedule package and the model's `next`.
+//! - [`entry`]: the execution cache of immutable request inputs.
 //!
 //! The loop, [`Scheduler::run`], is vLLM's `EngineCore.run_busy_loop`: each pass applies every
 //! message that arrived ([`Scheduler::apply`]) and takes one [`Scheduler::step`], which reads the
-//! completion queue and the capacity words once, schedules, hands the batches to the executor and
-//! writes the step's requests into the submission queue. The loop's one blocking call is the
-//! wait taken only after a step that formed no batch, until the next message, the next
-//! starvation or drain deadline, the next statistics second, or, while the buffer pool owes
-//! responds, requests wait for room or a request waits for units, the buffer pool's ring of the
-//! queue pair's doorbell (`storage::queue`), which it rings only while the scheduler sleeps.
-//!
-//! - `submit` takes a request for the buffer pool. A request the workers first apply to their
-//!   device block tables (`Release`, `Detach`, `Commit`, `Lend`, `Replicate`, and the
-//!   `Finish` that gives a copy up) waits in `stamping` until every group whose tables may hold
-//!   its entries stamped it (BP §9, obligation 2); a request that names positions such a
-//!   `Release` frees waits behind it; every other request is held in order. A further `Allocate`
-//!   of an owner and class whose `Allocate` is still held raises that one's count (BP §10, F5).
-//! - `post` writes the held requests in order while the submission queue has room and the
-//!   completion queue has room for a completion of every request outstanding. A request's number
-//!   is drawn as it is written, so the numbers rise in the order the buffer pool takes the
-//!   requests, which it requires (BP §7, R1).
-//! - `next_completion` reads the completion queue, matches each completion to its request by
-//!   number, has the KV decisions learn what it states of the cache ([`Kv::learn`]), drops what
-//!   belongs to a forgotten owner (but a `Committed`, which outlives its owner's `Detach`) or to
-//!   entries a later stamped request names (BP §9, obligation 1), and hands every completion that
-//!   gives entries to the executor (`Executor::map`) before the scheduler applies it. A `Copy` it
-//!   hands over is recorded in `copies` until the executor returns its `Finish`, or the step
-//!   gives it up at its bound (SD §4.4).
-//! - `read_capacity` reads the capacity words of every region into the KV decisions.
-//!
-//! The KV decisions are a type of their own, [`Kv`] (`kv/`), which
-//! owns what the scheduler knows of the buffer pool's cache and regions and decides what each
-//! request asks of them; the scheduler states its requests, groups and step to it and submits
-//! what it returns. The scheduling, admission, update, drain, policy and statistics rules are
-//! `impl Scheduler` blocks of the sibling files (SD §6).
+//! completion queue, admits, lends the step's decision and writes the step's requests into the
+//! submission queue. The loop blocks only after a step that formed no batch, until the next
+//! message, the next statistics second, or the buffer pool's ring of the queue pair's doorbell.
 
-mod control;
-mod core_driver;
+mod allocator;
+mod bounds;
 pub(crate) mod cost;
+mod entry;
 mod group;
-mod kv;
+mod holding;
+mod images;
+mod media;
 mod package;
 mod probes;
 mod queue;
-mod request;
 mod rows;
-mod schedule;
+mod serving;
+mod spans;
 mod stats;
 pub(crate) use stats::STATS_PERIOD;
 #[cfg(test)]
 pub(crate) mod tests;
 mod types;
-mod update;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::Instant;
-
-use crate::batch::{Capacity, Generations, Numerics};
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
+use evoserve_core::Machine as _;
+use evoserve_core::contexts::{ContextDecl, Kind};
+use evoserve_core::scheduler::Budget as CoreBudget;
+use evoserve_core::serving::{Grow, Input, Serving};
 use proto::config::{SchedulerConfig, Tuning, WorkerGroupConfig};
 use proto::report::SchedulerStats;
-use proto::request::{
-    Event, FinishReason, GenerationLimits, MigrationCause, RequestId, StopReason,
-};
-use storage::runtime::{self, Completion, GroupId, Medium, OwnerId};
-use storage::{Interest, Key, QueuePair, Signals};
+use proto::request::{Event, FinishReason, GenerationLimits, MigrationCause, RequestId};
+use storage::runtime::{self, GroupId, OwnerId};
+use storage::{Interest, QueuePair, Signals};
 
+use crate::batch::{BatchId, Capacity, Generations, Numerics};
+
+use entry::Entry;
 pub(crate) use group::WorkerGroup;
 use group::resolved;
-use kv::Kv;
 pub use package::Fault;
 pub(crate) use package::ISOLATION_KEY;
 use package::Schedule;
@@ -91,15 +72,89 @@ pub use package::{Preparation, Prepared};
 /// A schedule's object table, which the process's tests read beside every other host's.
 #[cfg(test)]
 pub(crate) use package::{Records, objects};
-pub(crate) use request::{Blocks, Request, RequestStatus};
-use schedule::Deferred;
+use queue::{ClassShape, Pair};
+use serving::{Blocks, Launched, Moving, Pinning, Publishing};
 pub(crate) use types::Budget;
-pub use types::{Ceilings, Error, Executor, GraphLimits, Message, Output, ceilings};
-use types::{ENCODER_IDENTITIES, Relay, agreed, differ, monotonic_nanos, trace_view, unix_secs};
+use types::Relay;
+pub use types::{Bounded, Ceilings, Error, Executor, GraphLimits, Message, Output, ceilings};
+
+/// The time the scheduler's own bounds are read on: the bound of a placement the pool withholds
+/// ([`Scheduler::defer_withheld`]). A serving scheduler reads the wall clock; a scheduler driven
+/// step by step, as a test harness drives it, reads a time its driver advances
+/// ([`Clock::driven`]), so its decisions do not depend on how fast the host runs it.
+#[derive(Clone, Debug, Default)]
+pub struct Clock {
+    /// The driven time: its start and the nanoseconds advanced since; `None` for the wall clock.
+    driven: Option<(Instant, Arc<std::sync::atomic::AtomicU64>)>,
+}
+
+impl Clock {
+    /// A clock its holder advances ([`Clock::advance`]), starting now.
+    pub fn driven() -> Self {
+        Self {
+            driven: Some((Instant::now(), Arc::default())),
+        }
+    }
+
+    /// Advances a driven clock by `by`; the wall clock advances by itself.
+    pub fn advance(&self, by: Duration) {
+        if let Some((_, nanos)) = &self.driven {
+            let by = u64::try_from(by.as_nanos()).unwrap_or(u64::MAX);
+            nanos.fetch_add(by, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The time now.
+    pub fn now(&self) -> Instant {
+        match &self.driven {
+            Some((start, nanos)) => {
+                *start + Duration::from_nanos(nanos.load(std::sync::atomic::Ordering::Relaxed))
+            }
+            None => Instant::now(),
+        }
+    }
+}
 
 /// The bytes of a record's length word in a ring of a queue pair (`storage::queue`): a ring of
 /// `max_record()` bytes of record holds that many more.
 const LENGTH_WORD: usize = 8;
+
+/// How long the loop sleeps at most while a drain is under way, so that the machine's tick reaches
+/// the drain's deadline in time.
+const DRAIN_TICK: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// A drain under way (`Message::Drain`): the machine admits nothing and evicts what it holds at
+/// the deadline, or lends what still runs then; the reply is owed once it holds no request and
+/// every lend it made ended, and with `shrink` once every arena of the scheduler's groups
+/// answered its shrink to nothing.
+struct Drain {
+    reply: Sender<()>,
+    /// What a request that leaves migrates for.
+    cause: MigrationCause,
+    /// The owners of the drain's lends that stand. A lent request ends here once its lend takes
+    /// effect, but the replica that continues it still imports its pages, which the lend's owner
+    /// holds as long as the lend stands, and the session that holds the owner must stay open
+    /// until then: the reply waits until the pool tells that each lend ended
+    /// (`Completion::Returned`), its importer having returned it or its lease having passed: the
+    /// reply comes at most one lease after the last lend.
+    lent: HashSet<OwnerId>,
+    /// Whether the drain gives the arenas' memory back.
+    shrink: bool,
+    /// The arenas whose shrink the pool has not answered; `None` before the shrink began.
+    shrinking: Option<Vec<u32>>,
+    /// The arenas a give-back is resizing while requests still run ([`Scheduler::give_back`]).
+    giving: Vec<u32>,
+}
+
+/// What the `Resized` of a `Resize` the scheduler submitted is owed to.
+enum Owed {
+    /// A `Message::Resize`'s reply: the units the arena reached.
+    Reply(Sender<u32>),
+    /// A shrinking drain's give-back or final shrink ([`Scheduler::give_back`]).
+    Drain,
+    /// A bound's shrink toward it ([`Scheduler::approach_bounds`]).
+    Bound,
+}
 
 /// The scheduler state for one data-parallel rank.
 pub struct Scheduler {
@@ -107,206 +162,302 @@ pub struct Scheduler {
     /// The configuration `config` was resolved from against the groups ([`resolved`]), which a
     /// kernel generation's graphs replace ([`Scheduler::set_graphs`]).
     stated: SchedulerConfig,
-    /// The engine's current step values, which every scheduler of the engine shares and the
-    /// control thread replaces when a change of them arrives (`Tune`).
+    /// The engine's current step values, which the control thread replaces (`Tune`).
     tuning: Arc<ArcSwap<Tuning>>,
     /// What the step that runs may assemble: the snapshot of `tuning` it began with, lowered to
     /// the ceilings ([`Budget::of`]).
     budget: Budget,
-    /// What the groups' workers captured bounds a step to, and the bounds of the policy's limits.
+    /// What the groups' workers captured bounds a step to.
     ceilings: Ceilings,
-    /// The generation limits requests are checked against at their arrival: the model's sizing
-    /// facts lowered to what the groups' workers hold (SD §7.1), with the features the groups'
-    /// phases serve.
+    /// The generation limits requests are checked against at their arrival (SD §7.1).
     limits: GenerationLimits,
     /// The engine epoch of the session, which names the private continuation of a token request
     /// that arrives without one (`cache.resume`, SD §3.2).
     epoch: u64,
-    /// The engine's session in its host's buffer pool, which a lend names.
-    session: u32,
-    requests: HashMap<RequestId, Request>,
-    waiting: VecDeque<RequestId>,
-    /// Each `Prefetch` an admission asked whose response has not been read, with the request
-    /// whose admission asked it, in the order asked. A prefetch acts for no owner, and the
-    /// admissions waiting at once may read the same keys, so its response is applied to the
-    /// admission that asked it and to no other (`Scheduler::prefetched`).
-    prefetches: Vec<(RequestId, runtime::Request)>,
-    running: Vec<RequestId>,
+    /// The longest sequence a request may reach.
+    max_len: usize,
     groups: Vec<WorkerGroup>,
 
-    /// This scheduler's end of its queue pair with the buffer pool: it writes the submission
-    /// queue and reads the completion queue.
-    queue: QueuePair,
-    /// What the buffer pool had published to this end when the last step began to read the
-    /// pair: the loop sleeps on the pair's doorbell only while nothing arrived since
-    /// ([`Scheduler::run`]).
-    seen: Signals,
-    /// Requests the submission queue had no room for, in the order they are to be written.
-    held: Vec<runtime::Request>,
-    /// Requests passed to the executor for the groups' stamps, by the number they were passed
-    /// under: each with the stamps it has gathered (in its `after`), the count of groups still to
-    /// stamp it, and the requests that must follow it into the submission queue.
-    stamping: HashMap<u64, (runtime::Request, u8, Vec<runtime::Request>)>,
-    /// Requests queued to be handed to `Executor::stamp` in a single coalesced batch per group,
-    /// flushed before any `Executor::map`, `Executor::submit`, `Scheduler::post`, or end of `update`.
-    pending_stamps: Vec<(GroupId, Vec<runtime::Request>)>,
-    /// Whether `hand()` coalesces stamps into `pending_stamps` (enabled inside `update()` and
-    /// `step()` so direct unit-test calls observe immediate stamps while production steps batch).
-    batch_stamps: bool,
-    /// Every request written into the submission queue whose completion has not been read, by its
-    /// number, with the owner it acts for and the bytes of the completion queue its response may
-    /// take, bounded when it was written (`response_bytes`): what bounds a response (its owner's
-    /// attachment, the keys `cache` holds) may be gone before the response is read. A request
-    /// responded to with `Copy` stays, owing what it owed, until the response to its `Finish`.
-    outstanding: HashMap<u64, (Option<OwnerId>, runtime::Request, usize)>,
-    /// The counter every number of this queue pair is drawn from: the number `post` writes a
-    /// request under, and the number a request waits for its stamps under. Starts at 1, since
-    /// the buffer pool takes only numbers above every one it took.
-    next_submission: u64,
+    /// The serving machine: every decision of the requests' lives.
+    serving: Serving,
+    /// What the machine's inputs cost (`cost`).
+    ledger: cost::Ledger,
+    /// The execution cache: each request's immutable inputs, from its arrival to its `Forget`.
+    cache: HashMap<RequestId, Entry>,
+    /// The running requests holding each shared block, per group, kept as the machine's
+    /// tables change ([`holding::Holding`]): read every step, through `&self`.
+    holding: std::cell::RefCell<holding::Holding>,
+    /// The requests that arrived and wait for a slot, in arrival order.
+    waiting: VecDeque<RequestId>,
+    /// Requests of the daemon that took the id of a warm-up request still held, with their event
+    /// windows: each arrives once that warm-up request is forgotten.
+    behind_warm_up: Vec<(
+        proto::request::Request,
+        std::num::NonZeroU32,
+        Vec<Arc<proto::MappedMedia>>,
+    )>,
+    /// The home group (its index in `groups`) of each request the machine holds.
+    homes: HashMap<RequestId, usize>,
+    /// Whether the scheduler held no request when its last step ended, as it last reported
+    /// ([`Output::Idle`], [`Scheduler::report_idle`]).
+    idle: bool,
+    /// The function table: a step's function by the number the machine records it under.
+    functions: Vec<String>,
+    /// The machine's reservations the pool has not answered, by the owner whose pages they grow.
+    growing: HashMap<OwnerId, Grow>,
+    /// When each owner's reservation in `growing` was asked of the pool, in nanoseconds of
+    /// `service::span::now`: the start of its request's `grow` timeline stage.
+    grow_asked: HashMap<OwnerId, u64>,
+    /// When the open answer's reservations were asked of the pool, while an answer is open: a
+    /// row the pool has not placed one step later is set aside ([`Scheduler::defer_withheld`]).
+    answer_asked: Option<Instant>,
+    /// The same instant in nanoseconds of `service::span::now`: the start of the `place` stage of
+    /// each batch the answer launches.
+    answer_asked_ns: u64,
+    /// When each batch in a group's queue was formed (nanoseconds of `service::span::now`), until
+    /// it is submitted: its `queued` stage.
+    queued_at: HashMap<u64, u64>,
+    /// The time the scheduler's bounds are read on ([`Clock`]).
+    clock: Clock,
+    /// The `Migratable` terminal of each request that left while commits of its owner were on
+    /// their way to the buffer pool, sent once the last of them completed
+    /// ([`Scheduler::send_migrations`]): the daemon admits the request on the engine that serves
+    /// next as soon as it reads the terminal, and that admission looks up the blocks committed.
+    migrations: HashMap<RequestId, (OwnerId, Event)>,
+    /// The machine's `Lend` of each owner whose lend the pool has not answered: P/D's lender.
+    lending: HashMap<OwnerId, evoserve_core::serving::Lend>,
+    /// The machine's `Import` of each owner whose import the pool has not answered: P/D's
+    /// borrower.
+    importing: HashMap<OwnerId, evoserve_core::serving::Import>,
+    /// The request of each import in `importing`, by owner, with its group's index, the
+    /// positions `top` it fills, when the import began, and when the pool took it, if it did:
+    /// one not submitted waits for its group's arenas to hold its pages (an arena's growth
+    /// outstanding, a release), and one the pool answers short waits again
+    /// ([`Scheduler::submit_roomed_imports`]). The log of its landing measures from both.
+    import_rooms: HashMap<OwnerId, (runtime::Request, usize, usize, Instant, Option<Instant>)>,
+    /// The transports the session's Storage Server crosses hosts by in a handoff, the first
+    /// preferred, as it stated them when the session opened (`storage_config.handoff_transports`):
+    /// an import reads the lent pages over the first.
+    transports: Vec<runtime::TransportCode>,
+    /// The scheduler's session with the buffer pool, which a lend names to its importer.
+    session: u32,
+    /// The moves between groups under way, by the new owner (`Migrate`).
+    moving: HashMap<OwnerId, Moving>,
+    /// The blocks of the first appended context a `Publish` named in this pass, whose events
+    /// are stated once the pass's tokens are recorded: request, context, index and key.
+    offers: Vec<(RequestId, usize, usize, storage::Key)>,
+    /// Whether this pass stated a block's event, which a `flush` event then closes.
+    block_events: bool,
+    /// Whether the deployment asks for KV events (`kv_events_config.endpoint`, a step value):
+    /// only then does the scheduler state its blocks' changes ([`Scheduler::block_events_observed`]).
+    kv_events: bool,
+    /// The runs of shared blocks maps named that wait for their keys' commits at the pool.
+    pinning: Vec<Pinning>,
+    /// The owners whose slot row is on its way back to the pool, each with the index of its home
+    /// group: a forgotten owner's, given back once the pool takes its `Detach` (which waits for
+    /// the stamps of the owner's last batches), and a moved request's old owner's, given back
+    /// once the pool takes the import it lent to. The group counts the owner held until then
+    /// ([`Scheduler::admit`] attaches no new owner to that row before).
+    detaching: HashMap<OwnerId, usize>,
+    /// Each tail's clone the pool is copying, by the number of its `Clone`: the owner it fills,
+    /// the class and position of the tail and its key. The copy's `Finish` names that number
+    /// ([`Scheduler::copied`]).
+    cloning: HashMap<u64, (OwnerId, u8, u32, storage::Key)>,
+    /// The `List`s the machine asked, in the order submitted: the pool answers each with the
+    /// blocks it holds, in that order ([`Scheduler::listed`]).
+    listing: std::collections::VecDeque<evoserve_core::serving::List>,
+    /// Reservations the pool placed while the scheduler was paused, given to the machine at
+    /// `Resume`: their answer launches no batch before then.
+    deferred_places: Vec<Grow>,
+    /// The launched steps whose batches have not all returned, by their key.
+    launched: HashMap<u64, Launched>,
+    /// Each batch in flight: its launched step's key and the positions of its rows there.
+    batches: HashMap<BatchId, (u64, Vec<usize>)>,
+    /// The `Publish`es whose commits the pool has not all answered.
+    publishing: Vec<Publishing>,
+    /// The identities of the published blocks.
+    blocks: Blocks,
+    /// The reclaims the machine granted so far.
+    granted: u64,
+    /// The keys of granted reclaims the buffer pool kept: a block a request just released stays
+    /// retained in the pool until the batches its `Release` was stamped behind complete, and an
+    /// `Evict` that reaches the pool before then leaves the key cached. The machine has forgotten
+    /// these blocks, so the scheduler keeps every such key until the pool evicts it, asking again
+    /// whenever a holder may have let go: a batch completed (behind which releases retire) or
+    /// the pool freed places ([`Scheduler::evict_kept`]); otherwise their pages stay out of every
+    /// grow. A shrinking drain waits for them as for its stores.
+    kept: Vec<storage::Key>,
+    /// The kept keys asked again while no batch was in flight since a batch last completed or the
+    /// pool last freed places: one such asking covers a pool turn that read the eviction before
+    /// the groups' last completed words.
+    asked_idle: HashSet<storage::Key>,
+    /// The kept keys the pool kept again after such an asking: no release of the scheduler's
+    /// retires behind them any more, so something else holds the block (a copy, a lend, another
+    /// group's pin), and no room waits for them ([`Scheduler::returning`]). Each is asked again
+    /// at the next completed batch or freed places, and before a drain's shrink to nothing
+    /// ([`Scheduler::evict_kept`]), until the pool evicts it.
+    aside: Vec<storage::Key>,
+    /// The running requests a shortage named to give way while a step of theirs was in flight:
+    /// each forms no further step, and is preempted once its steps in flight end
+    /// ([`Scheduler::preempt_yielding`]).
+    yielding: HashSet<RequestId>,
+    /// The bytes per arena requests of a group gave back by giving way to a shortage while each
+    /// of the group's outstanding reservations waited for the pool's answer, by the owner it
+    /// grows. The pool answers such a reservation without that room, so a shortage it answers
+    /// counts those bytes as freed instead of naming a further victim ([`Scheduler::relieve`]).
+    credited: HashMap<OwnerId, HashMap<u32, u64>>,
+    /// Since when each ready request has been passed over by every decision lent it while a group
+    /// had room (`SchedulerConfig::starvation_timeout`, [`Scheduler::judge_starvation`]).
+    passed_over: HashMap<RequestId, Instant>,
+    /// The context class of each of the model's contexts, by the context's index in the
+    /// machine's declarations.
+    contexts: Vec<u8>,
+    /// The classes of the overwritten contexts.
+    overwritten: Vec<u8>,
+    /// The context classes the session gives a host tier: their blocks are stored to it.
+    hosted: Vec<u8>,
+    /// The keys the write policy offered to the host tier, each once ([`Scheduler::offer`]).
+    offered: HashSet<storage::Key>,
+    /// The machine's `Store`s the pool has not answered, each by the key it copies.
+    storing: Vec<evoserve_core::serving::Store>,
+    /// The keys of each host-tier store's copy the workers carry out, by the number of its
+    /// `Store`: the copy's `Finish` names that number.
+    store_copies: HashMap<u64, Vec<storage::Key>>,
+    /// The keys of granted reclaims whose block a host-tier store still copies: the pool keeps
+    /// a block a copy reads, so each is evicted once its store ended ([`Scheduler::stored`]).
+    behind_stores: Vec<storage::Key>,
+    /// The admission maps' pins the pool has not answered, by owner, class and first
+    /// position: the request forms no step until they are answered, so that a pin the pool
+    /// answers short finds it idle ([`Scheduler::map_settled`]).
+    mapping_pins: HashSet<(OwnerId, u8, u32)>,
+    /// The positions, by owner, of `(class, first, end)` that an admission map's pin named and
+    /// the pool did not pin: a release of the owner leaves them out.
+    unpinned: HashMap<OwnerId, Vec<(u8, u32, u32)>>,
+    /// The machine's identities of blocks whose device copies the pool no longer holds (another
+    /// session evicted them): their reclaim forgets them without an `Evict`.
+    vanished: HashSet<usize>,
+    /// The machine's `Load`s whose blocks the pool has not all answered.
+    loading: Vec<serving::Loading>,
+    /// The machine's `Load`s not yet asked of the pool, in the order the machine gave them:
+    /// each starts once its group has room for its request ([`Scheduler::start_loads`]).
+    loads_waiting: VecDeque<evoserve_core::serving::Load>,
+    /// The owner and position each host-tier load's copy fills, by the number of its `Load`:
+    /// the copy's `Finish` names that number.
+    load_copies: HashMap<u64, (OwnerId, u8, u32)>,
+    /// Whether the scheduler learned the pool's catalogue once (a `List` answered): until then
+    /// every arrival may find blocks an engine before this one left in the pool.
+    listed_once: bool,
+    /// Whether the scheduler drained since it last learned the pool's catalogue: while another
+    /// epoch served, a session sharing the pool may have evicted blocks the machine still knows,
+    /// so the first arrival after the scheduler serves again lists the catalogue, and the
+    /// machine forgets what the pool no longer holds ([`Scheduler::listed`]).
+    relist: bool,
+    /// A `Demote`'s reply and the keys it waits for: sent, with the blocks demoted, once every
+    /// store it issued ended.
+    demoting: Option<(Sender<u32>, HashSet<storage::Key>, u32)>,
+    /// The sliding window of each context, in positions (0 for a context that keeps every
+    /// position), by the context's index in the machine's declarations.
+    windows: Vec<usize>,
+    /// The requests the scheduler preempted, for room or by a replacement of the declarations,
+    /// and has not admitted again: each is lent to the decisions as a waiting request until one
+    /// names it while its group has room ([`Scheduler::readmit`]). An arrival whose admission
+    /// waits (for its map or its host loads) waits in the machine too, and is not one of them.
+    preempted: HashSet<RequestId>,
+    /// The groups a reservation found short since the last decision: none of their preempted
+    /// requests resumes at the next ([`Scheduler::readmit`]).
+    shortages: std::collections::HashSet<usize>,
+    /// The groups the last step passed moves to, each with the group's batches submitted then:
+    /// a group that forms no batch in the next step is given one of no rows to carry them
+    /// ([`Scheduler::carry`]).
+    carriers: Vec<(runtime::GroupId, u64)>,
+    /// The session layout's classes.
+    layout_classes: Vec<runtime::Class>,
+    /// The positions of a block of the appended contexts.
+    block_size: usize,
 
-    /// Where this queue pair's registers lie: per region it uses, by number, the first of its
-    /// three capacity words.
-    registers: runtime::Registers,
-    /// The KV decisions: what the scheduler knows of the buffer pool's cache and regions, and
-    /// what each request asks of them (`kv`).
-    kv: Kv,
-    /// The request each live owner is for.
-    owners: HashMap<OwnerId, RequestId>,
+    /// This scheduler's end of its queue pair with the buffer pool.
+    pair: Pair,
+    /// What the buffer pool had published to this end when the last step began to read the
+    /// pair: the loop sleeps on the doorbell only while nothing arrived since.
+    seen: Signals,
+    /// The queue pair's allocator.
+    allocator: allocator::Allocator,
     /// The counter owners are drawn from: the scheduler's data-parallel rank in the top 16 bits.
     next_owner: u64,
-    /// Running requests whose next call waits for units of a region since their last shortage:
-    /// per request, the region (by index), the units its `available` must show before the
-    /// request asks again, and what was on its way back to the region when the request was short
-    /// ([`Scheduler::given_back`]), which the request waits for instead of taking further victims
-    /// (SD §3.6). What is given back to the region later, or to another region, is no reason to
-    /// wait: under a steady load something always is.
-    short: HashMap<RequestId, (usize, u32, Vec<runtime::Request>)>,
-    /// The copies the groups' workers hold, by the number of the request responded to with `Copy` (a
-    /// `Load`, a `Clone`, a `Store` to the host, a `Save` or a `Restore`): the group whose
-    /// workers run it, and the moment the scheduler gives it up (SD §4.4 "The bound of a
-    /// copy"). A copy enters when its `Copy` is passed to the executor and leaves when the
-    /// executor returns its `Finish` or the scheduler gives it up: a group with an entry is sent
-    /// an empty batch when the step forms none for it (SD §2.1).
-    copies: HashMap<u64, (GroupId, Instant)>,
-    /// Completions that give entries, read before the `Attached` that states the slot row they
-    /// are written under: by the owner of the attachment whose slot they wait for, each with the
-    /// group it is passed to and the number, request and completion `Executor::map` takes. The
-    /// buffer pool may respond to an admission's requests in any order, and a worker writes a
-    /// completion's entries under the slot it is passed (SD §2.1 `Executor`, §3.1). They are
-    /// passed on when that `Attached` is read, and dropped with the owners they concern.
-    unmapped: HashMap<OwnerId, Vec<(GroupId, runtime::RequestId, runtime::Request, Completion)>>,
-    /// Per region, whether a request whose end gives units back was responded to since the region's
-    /// last `Resize` was submitted ([`Scheduler::gives_back`]). The buffer pool writes a
-    /// completion before the capacity words its request changed, so the words read with such an
-    /// response may not show its units yet; a drain that gives memory back owes such a region one
-    /// more `Resize`, whose response is read with words that do (SD §3.8).
-    released: Vec<bool>,
+    /// The medium of each region of the session, by its position in the session layout.
+    layout_regions: Vec<runtime::Medium>,
+    /// The number the buffer pool gave each region of the session layout, by the region's
+    /// position in the layout: the arena a page names, the region a `Resize` names.
+    region_numbers: Vec<u8>,
+    /// The part bytes of each region, by number: what a region's units are stated in.
+    part_bytes: HashMap<u32, u64>,
+    /// The bytes each region's numbering spans, by number (`limit - reserved` units of its part
+    /// bytes): the most its arena ever holds in this epoch, as a target's grows into the memory
+    /// its predecessor gives back. A prompt past it is one this epoch can never hold.
+    numbered_bytes: HashMap<u32, u64>,
+    /// The bytes each arena with growth outstanding reaches through it, by number
+    /// (`Message::Growing`): a target's arena after an epoch switch while the serving epoch's
+    /// memory returns, an arena whose segments the engine creates. A context the arena does not
+    /// hold yet and holds at that size waits; once no growth is outstanding the arena reaches
+    /// what it holds, and a context past it is refused for size or ends at capacity.
+    growth: HashMap<u32, u64>,
+    /// Each `Resize` the pool has not answered, in the order submitted, by arena, with what its
+    /// `Resized` is owed to: the pool answers an arena's resizes in that order.
+    resizing: Vec<(u32, Owed)>,
+    /// The bounds the scheduler waits for its regions to reach (`Message::Bound`), one per arena.
+    bounds: Vec<bounds::Bound>,
 
     /// The schedule every step calls (`package`).
     schedule: Schedule,
-    /// Verified `evoserve-core` state machines (`Scheduler` + `Requests`) driven directly on
-    /// every arrival, batch validation/launch, commit, and retirement.
-    core: core_driver::CoreDriver,
-    /// The step time measured at each shape the groups' runners serve, in microseconds: the
-    /// device time of the batches of that shape, smoothed over the last few
-    /// ([`Scheduler::measure_step`]); a schedule reads it in its budget's buckets.
+    /// The step time measured at each shape the groups' runners serve, in microseconds.
     step_times: HashMap<(String, u32, u32), u64>,
-    /// What the model said each request computes next (`Model::next`), with how far the request
-    /// had come when it was asked ([`Request::computed`]) and its `(computed, in_flight)` in the
-    /// core's record then; a request is asked again once either changed. Empty for a scheduler
-    /// that asks no model ([`Scheduler::serve_model`]).
-    next: HashMap<RequestId, ((request::Progress, (u32, u32)), Option<evoserve::model::Forward>)>,
     executor: Box<dyn Executor>,
     output: Sender<Output>,
-    /// While `update` applies a batch's output, the events it has produced, which leave together
-    /// as one `Output::Events` once it ends; `None` outside `update`, where each event leaves as
-    /// it happens. Every other output leaves after the events produced before it.
+    /// While a batch's output is applied, the events it produced, which leave together.
     outbox: Option<Vec<(RequestId, Event)>>,
-    /// The `Migratable` terminals of requests that left with tail commits still on their way to
-    /// the buffer pool, each with how many of them have not completed, and the request each of
-    /// those commits, by owner and key, belongs to ([`Scheduler::release`]). A terminal is sent
-    /// once its last commit completed: the daemon then admits the request on the target, whose
-    /// lookup finds every block the request committed.
-    migrations: HashMap<RequestId, (Event, usize)>,
-    migration_commits: HashMap<(OwnerId, Key), RequestId>,
     stats: SchedulerStats,
-    /// When `stats` started counting: the scheduler's start, then its last `Output::Stats`.
+    /// The tokens committed since `stats` started counting, which leave as vLLM's token counters
+    /// (`stats::Committed`).
+    committed: stats::Committed,
+    /// When `stats` started counting.
     published: Instant,
     /// The kernel and schedule generations batches are stamped with.
     generations: Arc<Generations>,
+    /// The numerics the batches compute with, which every key the machine names covers: a
+    /// change replaces the machine's declarations (`Input::Replace`), so no block computed
+    /// under the earlier numerics is mapped again.
+    numerics: Numerics,
     paused: bool,
-    /// Whether the scheduler stopped, on a fault (`fail`), once a `Shutdown` settled
-    /// ([`Scheduler::settle_shutdown`]), or when the inbox lost its last sender: it takes no
-    /// message and no step from then on, and its loop ends.
+    /// Whether the scheduler stopped: it takes no message and no step from then on.
     stopped: bool,
-    /// Whether `Shutdown` arrived: every request has ended, and the scheduler takes steps only
-    /// until the copies its workers hold and the stores to the host it offered have ended (BP
-    /// §20: host copies in flight get a grace time at shutdown). It offers no other store, and
-    /// a pause does not hold the batches that run the copies.
-    closing: bool,
     /// The replies owed to `Pause` once nothing is in flight.
     boundary: Vec<Sender<()>>,
-    /// The reply, cause, deadline (none for a complete drain) and whether memory is given back,
-    /// of a drain under way.
-    draining: Option<(Sender<()>, MigrationCause, Option<Instant>, bool)>,
-    /// The warm-up requests the scheduler holds, by the id it gave each, with the daemon's request
-    /// of the same id that arrived meanwhile, which waits until the warm-up request is forgotten
-    /// ([`Scheduler::warm_up`]).
-    warm_ups: HashMap<RequestId, Option<Deferred>>,
-    /// The region, by number, of each `Resize` outstanding that is not a drain's, in the order
-    /// submitted, with the reply owed at its `Resized` with the units the region reached: the
-    /// engine's, or none for the scheduler's own shrink toward the region's bound. The buffer
-    /// pool responds to the `Resize`s of one queue pair in the order it takes them.
-    resizing: Vec<(u8, Option<Sender<u32>>)>,
-    /// The replies owed to `Message::Bound`, each with its region by number: responded once a
-    /// `Resized` states that the region holds no more than its bound, or when a drain ends the
-    /// bound.
-    bounded: Vec<(u8, Sender<u32>)>,
-    /// Regions for which the `Message::Bound` shrink fallback has already issued a `Tail -> Evict`
-    /// pass since the last bound or release, preventing repeated queries when tail units are pinned.
-    tail_evicted: std::collections::HashSet<u8>,
-    /// The `Tail` requests currently outstanding, each with its region by number, in the order
-    /// submitted: either a `Message::Demote` offloading tail blocks to host, or a `Message::Bound`
-    /// shrink evicting unpinned cached tail blocks outside the installed `Victims` head before
-    /// re-issuing `Resize`. The buffer pool responds to the requests of one queue pair in FIFO order.
-    tails: Vec<(u8, control::TailReply)>,
-    /// The replies owed to `Message::Demote`: the keys of the host stores each demotion issued
-    /// and the blocks it demoted, responded once no store of those keys is held or outstanding.
-    demoting: Vec<(std::collections::HashSet<storage::Key>, u32, Sender<u32>)>,
+    /// The drain under way, from its `Drain` to its reply.
+    draining: Option<Drain>,
     next_batch: u64,
     step: u64,
-    /// The scheduler's data-parallel rank, its index in the session, which its spans name and
-    /// whose role the step values state.
+    /// The scheduler's data-parallel rank, its index in the session.
     index: u32,
+    /// Its number across the deployment.
+    ordinal: u32,
 }
 
 impl Scheduler {
     /// A scheduler of the session the engine opened with `layout` and that `opened` responded:
-    /// the `scheduler`-th of `layout.schedulers`, which is its data-parallel rank, on its end of
-    /// its queue pair. `groups` are its worker groups' configurations and the capacities their
-    /// workers stated, in the order `layout.schedulers` lists its groups. `limits` are the
-    /// generation limits the engine resolved for the deployment; their features are the ones the
-    /// groups' phases serve.
+    /// the `scheduler`-th of `layout.schedulers`, on its end of its queue pair. `groups` are its
+    /// worker groups' configurations and the capacities their workers stated, in the order
+    /// `layout.schedulers` lists them. `limits` are the generation limits the engine resolved.
     ///
-    /// The scheduler's limits are `config`'s, lowered to what the workers hold (SD §7.1): the
-    /// running requests to the slots the groups hold for them, a step's tokens to the widest
-    /// prefill bucket the workers captured and its calls to their largest bucket's rows. Its
-    /// policy is `module` over `builtins`, the first generation's deployment module and built-in
-    /// packages' module, constructed from the package's `parameters` and instantiated on the
-    /// scheduler's own snapshot, as every later generation's is (SD §3.9, §5.2): the groups and
-    /// the phases they serve, with no request and no cached block; its limits are checked against
-    /// what the workers captured. Every key it names is bound to `numerics`, what the first
-    /// generation's kernels compute with, until a `Message::Numerics` names others. Its first
-    /// request to the buffer pool is `List`, which teaches it the cached blocks its session can
-    /// reach (SD §4.5).
+    /// Its serving machine holds the model's contexts as the session's context classes state them
+    /// (class `c` the workers' cache group `c`); its schedule and its allocator are `module`'s
+    /// over `builtins`, the first generation's modules.
     ///
     /// # Errors
     ///
-    /// [`Error::Storage`] when the layout and its response do not state this scheduler: no such
-    /// scheduler, other groups than `groups`, or regions and registers that do not match.
-    /// [`Error::InvalidRequest`] for a deployment the startup checks refuse ([`resolved`]).
-    /// [`Error::Policy`] when the policy does not instantiate, or declares limits outside the
-    /// ceilings of the workers' captures.
+    /// [`Error::Storage`] when the layout and its response do not state this scheduler;
+    /// [`Error::InvalidRequest`] for a deployment the startup checks refuse ([`resolved`]) or
+    /// whose contexts the machine cannot run; [`Error::Schedule`] when the schedule or the
+    /// allocator does not instantiate.
     #[expect(
         clippy::too_many_arguments,
         reason = "the scheduler's parts come from five owners: the configuration, the session \
@@ -330,11 +481,6 @@ impl Scheduler {
         let stated = layout.schedulers.get(scheduler).ok_or_else(|| {
             Error::Storage(format!("the session states no scheduler {scheduler}"))
         })?;
-        let registers = opened.registers.get(scheduler).cloned().ok_or_else(|| {
-            Error::Storage(format!(
-                "the session states no registers of scheduler {scheduler}"
-            ))
-        })?;
         if stated.len() != groups.len() {
             return Err(Error::Storage(format!(
                 "scheduler {scheduler} has {} groups and the session states {}",
@@ -342,15 +488,7 @@ impl Scheduler {
                 stated.len()
             )));
         }
-        if opened.regions.len() != layout.regions.len() {
-            return Err(Error::Storage(format!(
-                "the session states {} regions and its response {}",
-                layout.regions.len(),
-                opened.regions.len()
-            )));
-        }
 
-        // Each worker group with the layout the session states for it.
         let mut workers = Vec::with_capacity(groups.len());
         for ((config, capacity), id) in groups.into_iter().zip(stated) {
             let group = layout
@@ -358,35 +496,154 @@ impl Scheduler {
                 .iter()
                 .find(|group| group.id == *id)
                 .ok_or_else(|| Error::Storage(format!("the session states no group {}", id.0)))?;
-            workers.push(WorkerGroup::new(config, capacity, group.clone())?);
+            workers.push(WorkerGroup::new(config, capacity, group.clone()));
         }
         let given = config.clone();
         let config = resolved(config, &workers)?;
-
         let bounds = ceilings(workers.iter().map(|worker| &worker.capacity));
-        let schedule =
-            Schedule::new(builtins, module, config.schedule_fuel.get()).map_err(Error::Schedule)?;
         let budget = Budget::of(&tuning.load(), &bounds, &config);
+        let fuel = config.schedule_fuel.get();
+        let schedule =
+            Schedule::new(builtins.clone(), module.clone(), fuel).map_err(Error::Schedule)?;
 
-        // Owner numbers carry the data-parallel rank in their top 16 bits, so the schedulers of
-        // one session never draw the same owner; the buffer pool takes an owner number only
+        // The model's contexts: the session's context classes, each with the workers' policy of
+        // its cache group.
+        let capacity = workers
+            .iter()
+            .map(|worker| &worker.capacity)
+            .find(|capacity| !capacity.cache_groups.is_empty())
+            .cloned()
+            .unwrap_or_default();
+        let (decls, contexts, overwritten, block_size) = declarations(&layout.classes, &capacity)?;
+        let windows = decls.iter().map(|decl| decl.window).collect();
+        let max_len = workers
+            .iter()
+            .map(|worker| worker.capacity.max_model_len as usize)
+            .max()
+            .unwrap_or(0);
+        let window = workers
+            .iter()
+            .map(|worker| worker.capacity.call_window)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let queue_depth = workers
+            .iter()
+            .map(|worker| u32::try_from(worker.config.queue_depth).unwrap_or(u32::MAX))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let core_budget = CoreBudget {
+            tokens: bounds.tokens.max(1),
+            requests: u32::try_from(bounds.rows).unwrap_or(u32::MAX).max(1),
+            queue_depth,
+            call_window: window,
+        };
+        let groups_count = u32::try_from(workers.len()).unwrap_or(u32::MAX);
+        // The machine counts no steps against a ready request: the scheduler bounds how long
+        // the serving schedule may pass one over by time (`starvation_timeout`,
+        // [`Scheduler::judge_starvation`]).
+        let stall = u32::MAX;
+        let serving = Serving::try_new(
+            groups_count,
+            core_budget,
+            stall,
+            block_size,
+            max_len,
+            bounds.tokens.max(1) as usize,
+            decls,
+            // Every overwritten context is snapshotted at the block boundary a commit crosses:
+            // the snapshot after `k` blocks lives in the page at position `k` of the context's
+            // table, which the step's `Grow` places as the checkpoint its reach names.
+            overwritten
+                .iter()
+                .filter_map(|class| contexts.iter().position(|c| c == class))
+                .collect(),
+        )
+        .ok_or_else(|| {
+            Error::InvalidRequest(
+                "the serving machine cannot run the model's contexts at these sizes".into(),
+            )
+        })?;
+
+        let records = schedule.records();
+        let arenas = allocator::arenas(layout, opened);
+        let class_contexts = (0..layout.classes.len())
+            .map(|class| contexts.iter().position(|c| usize::from(*c) == class))
+            .collect();
+        let allocator =
+            allocator::Allocator::new((builtins, module), records, fuel, arenas, class_contexts)
+                .map_err(Error::Schedule)?;
+
+        // The pool's number of each region of the layout, by its position there.
+        let region_numbers: Vec<u8> = opened.regions.iter().map(|&(number, _)| number).collect();
+        let number = |region: u8| {
+            u32::from(
+                region_numbers
+                    .get(usize::from(region))
+                    .copied()
+                    .unwrap_or(region),
+            )
+        };
+
+        // Each arena's group: the group whose context classes take their pages there.
+        let mut arena_groups = HashMap::new();
+        for worker in &workers {
+            for regions in &worker.layout.regions {
+                for &region in regions {
+                    arena_groups.insert(number(region), worker.id());
+                }
+            }
+        }
+        let shapes = layout
+            .classes
+            .iter()
+            .map(|class| {
+                class.context.map(|context| ClassShape {
+                    pages: class.pages.len(),
+                    positions: match context {
+                        runtime::Context::Appended { positions } => Some(positions),
+                        runtime::Context::Overwritten => None,
+                    },
+                })
+            })
+            .collect();
+        let part_bytes = layout
+            .regions
+            .iter()
+            .enumerate()
+            .map(|(index, region)| (number(index as u8), region.part_bytes))
+            .collect();
+        let numbered_bytes = layout
+            .regions
+            .iter()
+            .enumerate()
+            .map(|(index, region)| {
+                let units = region.limit.saturating_sub(region.reserved);
+                (
+                    number(index as u8),
+                    u64::from(units).saturating_mul(region.part_bytes),
+                )
+            })
+            .collect();
+        // The context classes whose blocks the session gives a host tier to copy to.
+        let hosted: Vec<u8> = (0u8..)
+            .zip(&layout.classes)
+            .filter(|(_, class)| class.context.is_some() && class.host.is_some())
+            .map(|(number, _)| number)
+            .collect();
+
+        let limits = GenerationLimits {
+            features: group::served_features(&workers),
+            ..limits
+        };
+        // Owner and batch numbers carry the data-parallel rank in their top bits, so the
+        // schedulers of one session never draw the same one; the pool takes an owner number only
         // above every one it took, so neither counter starts at 0.
         let rank = u64::try_from(scheduler).unwrap_or(u64::MAX) & 0xffff;
         let index = u32::try_from(rank).unwrap_or(u32::MAX);
-        let kv = Kv::new(
-            layout,
-            opened,
-            &registers,
-            queue.max_record(),
-            &workers,
-            (index, numerics),
-        )?;
-        let limits = GenerationLimits {
-            features: request::served_features(&workers),
-            ..limits
-        };
-        let core = core_driver::CoreDriver::new(&workers, bounds.tokens, bounds.rows);
-        let mut scheduler = Self {
+        let kv_events = tuning.load().kv_events.endpoint.is_some();
+        Ok(Self {
             config,
             stated: given,
             tuning,
@@ -394,107 +651,200 @@ impl Scheduler {
             ceilings: bounds,
             limits,
             epoch: layout.epoch,
-            session: opened.session,
-            requests: HashMap::new(),
-            waiting: VecDeque::new(),
-            prefetches: Vec::new(),
-            running: Vec::new(),
+            max_len,
             groups: workers,
-            queue,
+            serving,
+            ledger: cost::Ledger::default(),
+            cache: HashMap::new(),
+            holding: std::cell::RefCell::default(),
+            waiting: VecDeque::new(),
+            behind_warm_up: Vec::new(),
+            homes: HashMap::new(),
+            idle: true,
+            functions: Vec::new(),
+            growing: HashMap::new(),
+            grow_asked: HashMap::new(),
+            answer_asked: None,
+            answer_asked_ns: 0,
+            queued_at: HashMap::new(),
+            clock: Clock::default(),
+            migrations: HashMap::new(),
+            deferred_places: Vec::new(),
+            launched: HashMap::new(),
+            batches: HashMap::new(),
+            publishing: Vec::new(),
+            blocks: Blocks::default(),
+            granted: 0,
+            kept: Vec::new(),
+            asked_idle: HashSet::new(),
+            aside: Vec::new(),
+            yielding: HashSet::new(),
+            credited: HashMap::new(),
+            passed_over: HashMap::new(),
+            contexts,
+            overwritten,
+            hosted,
+            offered: HashSet::new(),
+            storing: Vec::new(),
+            store_copies: HashMap::new(),
+            behind_stores: Vec::new(),
+            mapping_pins: HashSet::new(),
+            unpinned: HashMap::new(),
+            vanished: HashSet::new(),
+            loads_waiting: VecDeque::new(),
+            loading: Vec::new(),
+            load_copies: HashMap::new(),
+            listed_once: false,
+            relist: false,
+            demoting: None,
+            windows,
+            preempted: HashSet::new(),
+            shortages: std::collections::HashSet::new(),
+            carriers: Vec::new(),
+            layout_classes: layout.classes.clone(),
+            block_size,
+            pair: Pair::new(queue, arena_groups, shapes),
             seen: Signals::default(),
-            held: Vec::new(),
-            stamping: HashMap::new(),
-            pending_stamps: Vec::new(),
-            batch_stamps: false,
-            outstanding: HashMap::new(),
-            next_submission: 1,
-            registers,
-            kv,
-            owners: HashMap::new(),
+            allocator,
             next_owner: (rank << 48) + 1,
-            short: HashMap::new(),
-            copies: HashMap::new(),
-            unmapped: HashMap::new(),
-            released: vec![false; layout.regions.len()],
+            lending: HashMap::new(),
+            importing: HashMap::new(),
+            import_rooms: HashMap::new(),
+            transports: opened.transports.clone(),
+            session: opened.session,
+            moving: HashMap::new(),
+            offers: Vec::new(),
+            block_events: false,
+            kv_events,
+            pinning: Vec::new(),
+            detaching: HashMap::new(),
+            cloning: HashMap::new(),
+            listing: std::collections::VecDeque::new(),
+            layout_regions: layout.regions.iter().map(|region| region.tier).collect(),
+            region_numbers,
+            part_bytes,
+            numbered_bytes,
+            growth: HashMap::new(),
+            resizing: Vec::new(),
+            bounds: Vec::new(),
             schedule,
-            core,
             step_times: HashMap::new(),
-            next: HashMap::new(),
             executor,
             output,
             outbox: None,
-            migrations: HashMap::new(),
-            migration_commits: HashMap::new(),
             stats: stats::empty(),
+            committed: stats::Committed::default(),
             published: Instant::now(),
             generations,
+            numerics,
             paused: false,
             stopped: false,
-            closing: false,
             boundary: Vec::new(),
             draining: None,
-            warm_ups: HashMap::new(),
-            resizing: Vec::new(),
-            bounded: Vec::new(),
-            tail_evicted: std::collections::HashSet::new(),
-            tails: Vec::new(),
-            demoting: Vec::new(),
-            // Batch numbers carry the data-parallel rank from bit 40, so the batches of one
-            // process's schedulers, and the spans that name them, never share a number.
             next_batch: rank << 40,
             step: 0,
             index,
-        };
-
-        // Written at the first step; nothing is scheduled before its `Listing` but what the
-        // scheduler commits itself, which `cache` holds exactly.
-        scheduler.submit(runtime::Request::List);
-        Ok(scheduler)
+            ordinal: index,
+        })
     }
 
-    /// The generation limits requests are checked against at their arrival: the engine's, with
-    /// the features this scheduler's groups serve.
+    /// The generation limits requests are checked against at their arrival.
     pub(crate) fn limits(&self) -> &GenerationLimits {
         &self.limits
     }
 
-    /// The requests this scheduler runs at once: the deployment's `max_running_requests`, within
-    /// the slots its groups hold.
+    /// The requests this scheduler runs at once.
     pub(crate) fn max_running_requests(&self) -> usize {
         self.config.max_running_requests
     }
 
-    /// Numbers the scheduler `ordinal` across the deployment (`EngineArgs::replica` plus its
-    /// index in its engine): the offset of the ports its own endpoints bind
-    /// (`kv_events_config.endpoint`) and the rank its KV event batches state. Its index in its
-    /// engine until numbered.
+    /// Numbers the scheduler `ordinal` across the deployment.
     pub(crate) fn number(&mut self, ordinal: u32) {
-        self.kv.set_ordinal(ordinal);
+        self.ordinal = ordinal;
     }
 }
 
-/// The step loop and the messages it applies (SD §3.1, §2.4): vLLM's `EngineCore.run_busy_loop`,
-/// `_handle_client_request` and `step_with_batch_queue`.
+/// What [`declarations`] states: the machine's context declarations, the class of each context,
+/// the overwritten contexts' classes, and the positions of a block.
+type Declared = (Vec<ContextDecl>, Vec<u8>, Vec<u8>, usize);
+
+/// The machine's declarations of the model's contexts: one per context class of the session
+/// (`classes`), in class order, with the retention the workers state for its cache group
+/// (`capacity`); the class of each context, the overwritten contexts' classes, and the positions
+/// of a block, which every appended class shares.
+///
+/// # Errors
+///
+/// [`Error::InvalidRequest`] when the appended classes state different block sizes.
+fn declarations(classes: &[runtime::Class], capacity: &Capacity) -> Result<Declared, Error> {
+    let mut decls = Vec::new();
+    let mut contexts = Vec::new();
+    let mut overwritten = Vec::new();
+    let mut block_size: Option<u32> = None;
+    for (number, class) in classes.iter().enumerate() {
+        let Some(context) = class.context else {
+            continue;
+        };
+        let number = u8::try_from(number)
+            .map_err(|_| Error::InvalidRequest("more than 256 context classes".into()))?;
+        let policy = capacity
+            .cache_groups
+            .get(usize::from(number))
+            .map(|(policy, _)| *policy)
+            .unwrap_or_default();
+        let bytes: u64 = class.pages.iter().map(|(bytes, _)| *bytes).sum();
+        let (kind, per_position) = match context {
+            runtime::Context::Appended { positions } => {
+                if block_size.is_some_and(|known| known != positions) {
+                    return Err(Error::InvalidRequest(format!(
+                        "context class {number} holds {positions} positions a block and another \
+                         class {}",
+                        block_size.unwrap_or(0)
+                    )));
+                }
+                block_size = Some(positions);
+                (Kind::Append, bytes / u64::from(positions.max(1)))
+            }
+            runtime::Context::Overwritten => {
+                overwritten.push(number);
+                (Kind::Overwrite, bytes)
+            }
+        };
+        decls.push(ContextDecl {
+            name: format!("class{number}"),
+            kind,
+            window: policy.window as usize,
+            by_content: policy.by_content,
+            bytes_per_position: per_position,
+            ahead: 0,
+            after: if kind == Kind::Append {
+                policy.after as usize
+            } else {
+                0
+            },
+        });
+        contexts.push(number);
+    }
+    Ok((
+        decls,
+        contexts,
+        overwritten,
+        block_size.unwrap_or(1) as usize,
+    ))
+}
+
+/// The step loop and the messages it applies (SD §3.1, §2.4).
 impl Scheduler {
     /// Runs the scheduler on the calling thread until it stops: at `Shutdown`, at a fault, which
-    /// it reports as `Output::Failed`, or once no sender of `inbox` is left, which is a shutdown.
+    /// it reports as `Output::Failed`, or once no sender of `inbox` is left.
     ///
-    /// Each pass applies every message that arrived ([`Scheduler::apply`]) and takes one
-    /// [`Scheduler::step`]. It blocks only after a step that formed no batch: a formed batch may
-    /// have left room for another (a pipelined decode), which the next pass finds without
-    /// waiting. It then declares on the queue pair what it waits for there
-    /// ([`Scheduler::interest`], [`QueuePair::arm`]) and waits until the next message, the
-    /// buffer pool's ring of its doorbell, or the next deadline of [`Scheduler::next_deadline`];
-    /// when the buffer pool published something it waits for since the step looked, it takes the
-    /// next pass at once instead.
-    ///
-    /// The doorbell reaches the loop as a message of its own channel: a relay thread blocks on
-    /// the doorbell's descriptor, which the inbox cannot be waited on with, and forwards each
-    /// ring ([`Relay`]). A relay that cannot start is a fault of the scheduler.
+    /// Each pass applies every message that arrived and takes one [`Scheduler::step`]. It blocks
+    /// only after a step that formed no batch: it then declares on the queue pair what it waits
+    /// for there ([`Scheduler::interest`]) and waits until the next message, the buffer pool's
+    /// ring of its doorbell (forwarded by a [`Relay`]), or the next statistics second.
     pub(crate) fn run(mut self, inbox: Receiver<Message>) {
-        // The spans this thread records name the scheduler.
         service::span::label(service::span::Label::Scheduler(self.index));
-        let relay = match Relay::start(&self.queue) {
+        let relay = match Relay::start(self.pair.queue()) {
             Ok(relay) => relay,
             Err(error) => {
                 self.fail(Error::Storage(format!(
@@ -519,9 +869,7 @@ impl Scheduler {
                     recv(relay.rings) -> _ => Ok(None),
                     default(deadline.saturating_duration_since(Instant::now())) => Ok(None),
                 };
-                // Whatever ended the wait, the buffer pool rings for nothing more until the
-                // next declaration.
-                self.queue.disarm();
+                self.pair.queue().disarm();
                 match received {
                     Ok(message) => message,
                     Err(_) => return self.abandon(),
@@ -535,56 +883,63 @@ impl Scheduler {
                 }
             }
             let formed = self.step();
-            // A step that formed no batch is followed by a wait, unless the buffer pool published
-            // something the scheduler waits for since the step looked at the pair.
-            ready = formed || (!self.stopped && !self.queue.arm(self.interest(), self.seen));
+            // Moves past this step's copy budget start in the next one, which does not wait.
+            ready = formed
+                || self.pair.moving()
+                || (!self.stopped && !self.pair.queue().arm(self.interest(), self.seen));
         }
     }
 
-    /// Applies one message of the inbox, as [`Scheduler::run`] does with each. A stopped scheduler
-    /// takes none.
-    ///
-    /// A reply whose receiver has gone is dropped: its sender stopped waiting for it.
+    /// Applies one message of the inbox. A stopped scheduler takes none; a reply whose receiver
+    /// has gone is dropped.
     pub fn apply(&mut self, message: Message) {
         if self.stopped {
             return;
         }
-
         match message {
-            Message::AddRequest(input, window) => self.add_request(input, window),
-            Message::WarmUp(input, window) => self.warm_up(*input, window),
-            // The daemon's messages name its own requests: never a warm-up request, whose id a
-            // request of the daemon may take only once it waits for the warm-up's end.
-            Message::Cancel(id, reason) => match self.warm_ups.get_mut(&id) {
-                Some(Some(deferred)) => deferred.ended = Some(reason),
-                Some(None) => {}
-                None => self.cancel(id, reason),
-            },
-            Message::Consumed(id, events) if !self.warm_ups.contains_key(&id) => {
-                self.consumed(id, events);
+            Message::AddRequest(input, window, conditions) => {
+                self.arrive(input, window, false, conditions);
             }
-            Message::Consumed(..) => {}
-            // The requests of each completed batch advance.
-            Message::Output(batch, output) => self.update(batch, output),
-            // The executor's stamped requests join the step's requests, behind those held.
-            Message::Submit(requests) => self.stamped(requests),
+            Message::WarmUp(input, window) => self.warm_up(*input, window),
+            Message::Cancel(id, reason) => self.cancel(id, reason),
+            Message::Consumed(id, events) => self.consumed(id, events),
+            Message::Output(batch, output) => {
+                let started = service::span::now();
+                let id = batch.id.0;
+                self.outbox = Some(Vec::new());
+                self.update(batch, output);
+                self.flush_outbox();
+                spans::applied(id, started);
+            }
+            Message::Submit(requests) => self.pair.stamped(requests),
             Message::Failed(error) => self.fail(error),
-            Message::Path(id, path) => self.routed(id, path),
             Message::Pause(reply) => {
                 self.paused = true;
                 self.boundary.push(reply);
             }
-            Message::Resume => {
-                self.paused = false;
-                self.draining = None;
-            }
-            Message::Drain(cause, deadline, shrink, reply) => {
-                self.drain(cause, deadline, shrink, reply);
+            Message::Resume => self.resume(),
+            Message::Drain(cause, deadline, shrink, lend, reply) => {
+                self.relist = true;
+                self.draining = Some(Drain {
+                    reply,
+                    cause,
+                    lent: HashSet::new(),
+                    shrink,
+                    shrinking: None,
+                    giving: Vec::new(),
+                });
+                self.end_waiting(cause);
+                // The drain ends every bound: the epoch's memory is given back or handed on.
+                self.end_bounds(None);
+                let deadline = deadline.map(registry::clock::at);
+                self.take(Input::Drain { deadline, lend });
+                self.perform();
+                self.give_back();
+                self.respond_to_drain();
             }
             Message::Prepare(reply) => {
                 let _ = reply.send(self.schedule.preparation());
             }
-            // The time a switch and a commit hold this scheduler's thread between two steps.
             Message::SetSchedule(prepared, reply) => {
                 let switched = service::logging::timed("switch", || {
                     self.schedule.switch(*prepared).map_err(Error::Schedule)
@@ -598,8 +953,7 @@ impl Scheduler {
                 service::logging::timed("commit", || self.schedule.commit());
             }
             Message::Numerics(numerics, reply) => {
-                self.kv
-                    .renumber(numerics, self.requests.values_mut(), &self.groups);
+                self.renumber(numerics);
                 let _ = reply.send(());
             }
             Message::SetGraphs(limits, reply) => {
@@ -615,35 +969,47 @@ impl Scheduler {
                 self.flush();
                 let _ = reply.send(());
             }
-            Message::Resize(region, units, reply) => self.resize(region, units, reply),
-            Message::Bound(region, units, reply) => self.bound(region, units, reply),
-            Message::Demote(region, units, reply) => self.demote(region, units, reply),
+            Message::Resize(region, units, reply) => {
+                // A new quota of the region ends its bound.
+                self.end_bounds(Some(u32::from(region)));
+                self.resize(region, units, reply);
+            }
+            Message::Bound(region, units, deadline, reply) => {
+                self.bound(region, units, deadline, reply);
+            }
+            Message::Growing(region, units) => {
+                // The region by the pool's number, as `Resize` names it.
+                let arena = u32::from(region);
+                match units {
+                    Some(units) => {
+                        let part = self.part_bytes.get(&arena).copied().unwrap_or(0);
+                        self.growth
+                            .insert(arena, u64::from(units).saturating_mul(part));
+                    }
+                    None => {
+                        self.growth.remove(&arena);
+                    }
+                }
+            }
+            // Before a region gives memory back, every cached block the write policy has not
+            // stored yet goes to the host tier; the reply waits for those stores.
+            Message::Demote(_, _, reply) => self.demote(reply),
             Message::Shutdown => self.shutdown(),
         }
+        self.pair.flush(self.executor.as_ref());
     }
 
-    /// Forms every batch from the next step on within `limits`, a kernel generation's graphs:
-    /// each group the limits name captured their shapes, which bound its batches' rows and its
-    /// call window; the scheduler's configuration is `limits`' lowered to the groups again, so
-    /// the step's tokens and calls and the graph tiers are the generation's, and so are the
-    /// drafts of a verification, which no request held here exceeds from now on; the ceilings
-    /// follow the shapes; and a request may ask for the generation's candidates at a position.
-    /// Each group serves the phases the limits state for it, so its decode steps are
-    /// verifications under drafts and decodes under none; a generation of no drafts gives up
-    /// every request's draft cache, which no step reads from then on. A configuration the
-    /// groups refuse leaves the one that served, which the generation's preparation checked.
+    /// Forms every batch from the next step on within `limits`, a kernel generation's graphs: the
+    /// groups' captured shapes and functions, and the configuration lowered to the groups again.
+    /// Every answer of the model that has not launched is taken back and asked again over them
+    /// ([`Scheduler::invalidate_answers`]).
     fn set_graphs(&mut self, limits: &GraphLimits) {
-        let speculated = self.config.draft_tokens > 0;
         for group in &mut self.groups {
-            if let Some((_, functions)) = limits
-                .functions
-                .iter()
-                .find(|(id, _)| *id == group.layout.id)
+            if let Some((_, functions)) = limits.functions.iter().find(|(id, _)| *id == group.id())
             {
                 group.capacity.functions.clone_from(functions);
             }
-            let Some((_, buckets)) = limits.buckets.iter().find(|(id, _)| *id == group.layout.id)
-            else {
+            let Some((_, buckets)) = limits.buckets.iter().find(|(id, _)| *id == group.id()) else {
                 continue;
             };
             if group.capacity.buckets != *buckets {
@@ -658,12 +1024,8 @@ impl Scheduler {
                 }
             }
         }
-
         let mut stated = limits.config.clone();
         stated.report_period = self.config.report_period;
-        // `storage` is resolved from the engine's launch rather than the wire config (`#[serde(skip)]`);
-        // preserve it across generation switches so cross-host handoff lends keep naming this host's
-        // Storage Server endpoint.
         stated.storage = self.config.storage.clone();
         match resolved(stated.clone(), &self.groups) {
             Ok(config) => {
@@ -675,978 +1037,724 @@ impl Scheduler {
             }
         }
         self.ceilings = ceilings(self.groups.iter().map(|group| &group.capacity));
-        self.core
-            .reset_ceilings(&self.groups, self.ceilings.tokens, self.ceilings.rows);
         self.limits.max_logprobs = limits.max_logprobs;
-
-        // A verification carries at most the generation's drafts, which its graphs hold.
         let drafts = u32::try_from(self.config.draft_tokens).unwrap_or(u32::MAX);
-        for request in self.requests.values_mut() {
-            request.draft_limit = request.draft_limit.min(drafts);
-        }
         self.schedule.set_drafts(drafts);
-        self.replace_steps();
-        let _ = speculated;
+
+        // The answers given before name the functions and widths of the graphs replaced: none
+        // launches from here on, and each request is asked again over the graphs now.
+        self.invalidate_answers();
     }
 
-    /// Places every request whose progress steps ran on a group that now serves them under a
-    /// different progress function on that function of the same group, which holds its slot and
-    /// its cache.
-    fn replace_steps(&mut self) {
-        let groups = &self.groups;
-        for request in self.requests.values_mut() {
-            let stale: Vec<(String, GroupId, String)> = request
-                .groups
-                .iter()
-                .filter_map(|(from, &group_id)| {
-                    let group = groups.iter().find(|group| group.id() == group_id)?;
-                    if group.serves(from) {
-                        return None;
-                    }
-                    let to = group.capacity.progress_function()?;
-                    if request.groups.contains_key(to) {
-                        return None;
-                    }
-                    Some((from.clone(), group_id, to.to_owned()))
-                })
-                .collect();
-            for (from, group_id, to) in stale {
-                request.groups.remove(&from);
-                request.groups.insert(to, group_id);
-            }
-        }
-    }
-
-    /// Takes every step-level policy value of `tuning` the scheduler keeps beside the step's
-    /// budget: report period, starvation timeout, prefetch threshold and timeouts, handoff lease,
-    /// schedule fuel, KV checkpoint/boundary intervals, KV events publishing, and each group's
-    /// queue depth with its call window (`crate::memory::division::call_window`). A group that has
-    /// more batches in flight than its new depth submits none until they end.
+    /// Takes the step values of `tuning` the scheduler keeps beside the step's budget: the report
+    /// period, the schedule's fuel, which the allocator's calls share, and whether the deployment
+    /// asks for KV events.
     fn retune(&mut self, tuning: &Tuning) {
+        self.kv_events = tuning.kv_events.endpoint.is_some();
         self.config.report_period = tuning.report_period;
         self.config.starvation_timeout = tuning.starvation_timeout;
-        self.config.prefetch_min_tokens = tuning.prefetch_min_tokens;
         self.config.schedule_fuel = tuning.schedule_fuel;
         self.schedule.set_fuel(tuning.schedule_fuel.get());
-        self.config.prefetch_timeout_base = tuning.prefetch_timeout_base;
-        self.config.prefetch_timeout_per_ki_token = tuning.prefetch_timeout_per_ki_token;
-        self.config.lease = tuning.lease;
-        self.kv.configure_events(&tuning.kv_events);
-        let mut queue_depth_changed = false;
-        for group in &mut self.groups {
-            if let Some(kv) = group.capacity.kv_cache.as_mut() {
-                kv.boundary_interval = tuning.boundary_interval;
-                kv.state_interval = tuning.state_interval;
-            }
-            let Some(depth) = tuning.queue_depths.get(group.config.id.0.as_str()) else {
-                continue;
-            };
-            if group.config.queue_depth == depth.get() {
-                continue;
-            }
-            group.config.queue_depth = depth.get();
-            queue_depth_changed = true;
-            let calls = group.capacity.buckets.iter().map(|shape| shape.rows).max();
-            let window = crate::memory::division::call_window(
-                depth.get(),
-                calls.unwrap_or(1).max(1) as usize,
-            );
-            if let Ok(window) = window {
-                group.capacity.call_window = u32::try_from(window).unwrap_or(u32::MAX);
-            }
-        }
-        if queue_depth_changed {
-            self.core
-                .reset_ceilings(&self.groups, self.ceilings.tokens, self.ceilings.rows);
-        }
+        self.allocator.set_fuel(tuning.schedule_fuel.get());
     }
 
     /// One step after the messages, which waits for nothing:
     ///
-    /// 1. every completion the buffer pool wrote is applied as it is read, the capacity words of
-    ///    every region are read (SD §4.1), and every copy past its bound is given up (§4.4);
-    /// 2. unless the scheduler is paused, `schedule` assembles the batches that fit now, and each
-    ///    is passed to the executor; the eviction order of each region whose installed head no
-    ///    longer covers what the step's requests take is installed, ahead of them;
-    /// 3. the step's requests are written into the submission queue as far as it and the
-    ///    completion queue have room;
-    /// 4. a drain's deadline ends what it ends, a region past its bound is asked to shrink again
-    ///    once something there may leave ([`Scheduler::shrink_to_bounds`]), `Pause` and `Drain`
-    ///    are responded to once due ([`Scheduler::reply_at_boundary`]), and the statistics leave once
-    ///    a second has passed.
+    /// 1. every completion the buffer pool wrote is applied as it is read;
+    /// 2. unless paused, the waiting requests reach the machine while their groups have slots
+    ///    (those that contend for the slots as the schedule's answer names them), and the machine
+    ///    lends the step's decision to the schedule;
+    /// 3. the step's requests are written into the submission queue as far as there is room;
+    /// 4. `Pause` and a drain are responded to once due, and the statistics leave once a report
+    ///    period passed.
     ///
-    /// True when it formed a batch. A stopped scheduler takes no step.
+    /// True when it formed a batch.
     pub fn step(&mut self) -> bool {
         if self.stopped {
             return false;
         }
         let _range = crate::profiling::ranges::range(c"evoserve.scheduler.step", None);
-
-        // The step values this step reads, whatever arrives while it runs: the snapshot the
-        // control thread replaces is taken once here.
         let tuning = self.tuning.load_full();
         self.budget = Budget::of(&tuning, &self.ceilings, &self.config);
         self.retune(&tuning);
-        self.respond_to_demotions();
+        self.seen = self.pair.queue().signals();
+        self.expire_bounds();
 
-        // What the buffer pool published before this look at the pair: anything it publishes
-        // later keeps the loop from sleeping after the step (`run`).
-        self.seen = self.queue.signals();
-
-        // The running requests before the completions, of which the step's trace states the
-        // admissions they end (`schedule::STEPS`).
-        self.batch_stamps = true;
-        let running = self.running.len();
+        // The bounds of the copies under way are read on the scheduler's clock.
+        self.pair.set_bounds(
+            self.clock.now(),
+            self.config.prefetch_timeout_base,
+            self.config.prefetch_timeout_per_ki_token,
+        );
         loop {
-            let (id, owner, request, completion) = match self.next_completion() {
-                Ok(Some(entry)) => entry,
+            let read = service::span::now();
+            let response = match self.pair.next_completion(self.executor.as_ref()) {
+                Ok(Some(response)) => response,
                 Ok(None) => break,
                 Err(error) => {
-                    self.batch_stamps = false;
-                    self.flush_stamps();
                     self.fail(error);
                     return false;
                 }
             };
-            self.responded(id, owner, request, completion);
+            let (number, request, completion) = response;
+            let applied = service::span::now();
+            self.copied(number, request.as_ref(), &completion);
+            self.responded(request, completion);
+            spans::completion(number.0, read, applied);
             if self.stopped {
-                self.batch_stamps = false;
-                self.flush_stamps();
                 return false;
             }
         }
-        self.read_capacity();
-        let now = Instant::now();
-        self.give_up_late_copies(now);
-        // A request whose prompt a prefill replica computed for another replica hands its KV off
-        // once nothing of it is in flight.
-        self.start_handoffs();
 
-        let admitted = self.running.len().saturating_sub(running);
-        // A closing scheduler forms the batches that run its copies whether or not it is paused:
-        // it holds no request, and a parked epoch's stores end only so.
-        let batches = if self.paused && !self.closing {
-            Vec::new()
-        } else {
+        // A copy past its bound is given up through its group's workers: the request it holds
+        // computes those tokens, or migrates, as the copy's failed answer then decides.
+        if self.pair.give_up_late_copies() > 0 {
+            self.pair.flush(self.executor.as_ref());
+        }
+        // An import waiting for room is submitted once its group's arenas hold its pages.
+        self.submit_roomed_imports();
+
+        // The machine's time: a drain's deadline is stated on the same clock.
+        self.take(Input::Tick {
+            now: registry::clock::now(),
+        });
+        self.perform();
+        self.respond_to_drain();
+
+        let submitted = self.submitted();
+        if !self.paused {
             self.step += 1;
-            // What the step can form of each request, judged before the policy is asked, and
-            // what it then formed.
-            self.judge_calls();
-            let ready = self.ready_with_room();
-            let view = self.kv.observed();
+            self.preempt_yielding();
+            // The loads that wait and the preempted requests the decision names start, in turn,
+            // into the room their groups' running requests and loads under way leave
+            // ([`Scheduler::spare_positions`]); neither on a group a shortage found short since
+            // the last round, whose shortages end with the decision.
+            self.start_loads();
+            self.admit();
+            // A `Schedule::pick` span is a call of the schedule's pick: a step that asked the
+            // schedule nothing closes none.
             let picked = Self::picks_observed().then(registry::clock::now);
-            let batches = self.schedule();
-            if let Some(start) = picked {
+            let asked = self.decide();
+            if let Some(start) = picked
+                && asked
+            {
                 self.close_pick(start);
             }
-            // A schedule that faulted decided nothing: its step is rolled back or fails.
-            let responded = !self.stopped && self.schedule.recoverable();
-            trace_view((self.index, self.step), (ready, responded), &view, &batches);
-            batches
-        };
-        self.batch_stamps = false;
-        self.flush_stamps();
-        if self.stopped {
-            return false;
+            self.shortages.clear();
+            self.defer_withheld();
         }
-        self.trace_step(now, admitted, &batches);
-        // The eviction order goes ahead of the step's requests: `available` counts the units of
-        // the order beyond the installed head, which the step's requests may take only once the
-        // buffer pool has taken a `Victims` that names them (SD §4.5).
-        self.install_victims();
-        let formed = !batches.is_empty();
-        for batch in batches {
-            if let Some(group) = self.group_index(batch.group) {
-                self.groups[group].occupancy.submit_batch();
-            }
-            self.count_submitted(&batch, now);
-            self.executor.submit(batch);
-        }
+        let formed = self.submitted() > submitted;
 
-        if let Err(error) = self.post() {
+        // The moves the last step passed a group are carried out by the group's next batch: one
+        // this step formed, or, when it formed none, a batch of no rows.
+        for (group, before) in std::mem::take(&mut self.carriers) {
+            let formed = self
+                .group_index(group)
+                .is_some_and(|index| self.groups[index].submitted > before);
+            if !formed {
+                self.carry(group);
+            }
+        }
+        self.pair.flush(self.executor.as_ref());
+        let moving = self
+            .pair
+            .start_moves(self.executor.as_ref(), self.budget.copy_budget);
+        for group in moving {
+            let submitted = self
+                .group_index(group)
+                .map_or(0, |index| self.groups[index].submitted);
+            self.carriers.push((group, submitted));
+        }
+        if let Err(error) = self.pair.post() {
             self.fail(error);
             return false;
         }
-        self.drain_due(now);
-        self.shrink_to_bounds();
         self.reply_at_boundary();
-        self.publish_stats(now);
-        // What the step changed of the cache leaves as one batch of KV events.
-        self.kv.flush_events();
-        self.settle_shutdown();
+        self.report_idle();
+        self.publish_stats(Instant::now());
         formed
     }
 
-    /// Judges, before the step asks the policy, whether the step can form each running token
-    /// request's next call as far as the request itself goes ([`Request::callable`]): the blocks
-    /// the call writes are held and writable, and its consumer's window holds the call's events.
-    /// A request whose judgement changed is marked, so that the view the policy is told states
-    /// its call only while the step can form it. A request with no token call ahead is callable.
-    /// A running request ready for its next token call, which the step leaves out because a block
-    /// the call writes has not arrived, is counted (`calls_without_blocks`, SD §7.5); one that
-    /// waits for a response of its admission or its transfer is not running.
-    fn judge_calls(&mut self) {
-        let step = self.kv_step();
-        let mut changed = Vec::new();
-        let mut without_blocks = 0;
-        for id in &self.running {
-            let Some(request) = self.requests.get(id) else {
-                continue;
-            };
-            if request.status != RequestStatus::Running {
-                continue;
-            }
-            let call = request
-                .generation()
-                .and_then(|_| kv::next_call(request, &step));
-            let (holds, room) = call.map_or((true, true), |(function, start, end)| {
-                // The tokens the step charges the call (`charge`): a verification's are its token
-                // and its drafts, beyond which its proposals write (`holds_blocks_for`).
-                let tokens = if self
-                    .groups
-                    .iter()
-                    .any(|group| group.capacity.is_verify(function))
-                {
-                    1 + request.drafts()
-                } else {
-                    end.saturating_sub(start)
-                };
-                let call = (function, tokens);
-                let holds = kv::holds_blocks_for(request, call, &self.groups, &self.config);
-                (holds, request.has_event_room(function, &self.groups))
-            });
-            // A token call the request is ready for, left out for want of its blocks: the policy
-            // is not told it (`view::view`).
-            let ready = request.ready_functions(&self.groups).next();
-            if !holds && ready.is_some_and(|f| request::is_token_call(f, &self.groups)) {
-                without_blocks += 1;
-            }
-            let callable = holds && room;
-            if callable != request.callable {
-                changed.push((*id, callable));
-            }
-        }
-        for _ in 0..without_blocks {
-            self.count_without_blocks();
-        }
-        for (id, callable) in changed {
-            if let Some(request) = self.requests.get_mut(&id) {
-                request.callable = callable;
-            }
+    /// Reports [`Output::Idle`] when the step changed whether the scheduler holds any request:
+    /// one that arrived and waits for a slot, one behind a warm-up request, one the machine
+    /// holds, or one whose inputs the execution cache keeps until its `Forget`. The engine gives
+    /// the GPUs to its shadow sandbox's baseline only while every scheduler is idle
+    /// (`process::shadow`).
+    fn report_idle(&mut self) {
+        let idle = self.cache.is_empty()
+            && self.waiting.is_empty()
+            && self.behind_warm_up.is_empty()
+            && self.homes.is_empty();
+        if idle != self.idle {
+            self.idle = idle;
+            self.emit(Output::Idle(idle));
         }
     }
 
-    /// The running requests that are ready and have room in this step: a call ready by their
-    /// own state (`Request::ready_phases`), the room its consumer's window and its group's queue
-    /// and stage have for it, and for a token call the blocks it writes held and writable. A
-    /// step that finds one forms a batch (`tools/verification/scheduler`, S2).
-    fn ready_with_room(&self) -> usize {
-        let ready = |request: &&Request| {
-            let Some(function) = request.ready_functions(&self.groups).next() else {
-                return false;
-            };
-            let group = request
-                .groups
-                .get(function)
-                .and_then(|group| self.group(*group));
-            let room = group.is_some_and(|group| {
-                schedule::queue_open(group) && request.group_has_room(function, group)
-            });
-            room && request.has_event_room(function, &self.groups)
-                && (!request::is_token_call(function, &self.groups) || request.callable)
-        };
-        self.running
-            .iter()
-            .filter_map(|id| self.requests.get(id))
-            .filter(ready)
-            .count()
+    /// The batches submitted to every group so far.
+    fn submitted(&self) -> u64 {
+        self.groups.iter().map(|group| group.submitted).sum()
     }
 
     /// Until when the loop may block after a step that formed no batch: the next statistics
-    /// second; while a step can judge starvation, the moment the first running request passes its
-    /// starvation bound (the policy's `timeout` from its last progress); a drain's deadline still
-    /// ahead; and the earliest bound of a copy in flight. What changes on the queue pair rings the
+    /// second, and a drain's deadline still ahead. What changes on the queue pair rings the
     /// doorbell instead ([`Scheduler::interest`]).
-    ///
-    /// A step judges starvation only while it schedules: unpaused, with room in some group's
-    /// queue (`schedule`). Otherwise the bound waits for the message that makes the next step
-    /// judge it: the output of a batch, which frees its group's queue, or `Resume`.
     fn next_deadline(&self) -> Instant {
         let now = Instant::now();
         let mut deadline = self.stats_due();
-
-        let judges = !self.paused && self.groups.iter().any(schedule::queue_open);
-        // A request waiting for the buffer pool's import or lend is exempt from the bound.
-        let timeout = self.config.starvation_timeout;
-        let starves = self
-            .running
-            .iter()
-            .filter_map(|id| self.requests.get(id))
-            .filter(|request| request.status == RequestStatus::Running)
-            .filter_map(|request| request.last_progress.checked_add(timeout))
-            .min();
-        if let Some(starves) = starves.filter(|_| judges) {
-            deadline = deadline.min(starves);
+        // A drain evicts at its deadline, which the machine reads at the next step's tick: the
+        // loop wakes at least every tick period while one is under way.
+        if self.draining.is_some() {
+            deadline = deadline.min(now + DRAIN_TICK);
         }
-
-        // A deadline already passed was met by the step that just ran.
-        if let Some((_, _, Some(due), _)) = &self.draining
-            && *due > now
-        {
-            deadline = deadline.min(*due);
+        // A bound still owed is answered at its deadline.
+        if let Some(due) = self.bounds_due() {
+            deadline = deadline.min(due);
         }
-
-        // A copy passed to the executor is given up at its bound if it has not finished by then
-        // (`give_up_late_copies`).
-        if let Some(bound) = self.copies.values().map(|&(_, bound)| bound).min() {
-            deadline = deadline.min(bound);
+        // A row the pool withholds is set aside once the open answer waited a step for it.
+        if let Some(due) = self.withheld_due() {
+            deadline = deadline.min(due);
+        }
+        // A copy past its bound is given up.
+        if let Some(due) = self.pair.copy_due() {
+            let left = due.saturating_duration_since(self.clock.now());
+            deadline = deadline.min(Instant::now() + left);
         }
         deadline
     }
 
-    /// What the loop waits for on the queue pair while it sleeps (BP §9, doorbells): what
-    /// changes there without a message to wake the loop. Completions while the buffer pool owes
-    /// responses to requests written; room in the submission queue while requests are held for it
-    /// (a request held for room in the completion queue waits for the responses outstanding); and,
-    /// unless the scheduler is paused, the capacity words while a request may wait for units of
-    /// a region: one in the waiting queue, whose admission waits for `available`, or a running
-    /// request with no call in flight, which may wait for the units its next call needs. Nothing
-    /// otherwise, and the buffer pool then rings for nothing.
+    /// What the loop waits for on the queue pair while it sleeps: completions while the pool owes
+    /// responses or the end of a drain's lend, room in the submission queue while requests are
+    /// held for it.
     fn interest(&self) -> Interest {
         let mut interest = Interest::empty();
-        if !self.outstanding.is_empty() {
+        let lent = self
+            .draining
+            .as_ref()
+            .is_some_and(|drain| !drain.lent.is_empty());
+        if self.pair.owes() || lent {
             interest |= Interest::RECORDS;
         }
-        if !self.held.is_empty() {
+        if self.pair.holds() {
             interest |= Interest::ROOM;
-        }
-        let units = !self.paused
-            && (!self.waiting.is_empty()
-                || self
-                    .running
-                    .iter()
-                    .filter_map(|id| self.requests.get(id))
-                    .any(Request::idle));
-        if units {
-            interest |= Interest::REGISTERS;
         }
         interest
     }
 
-    /// Responds with `Pause` once the scheduler is paused and no group has a batch in flight, and a
-    /// drain once no request remains (SD §3.8): with `shrink`, also once no request of the
-    /// scheduler that gives units back ([`Scheduler::gives_back`]) is held, being stamped or
-    /// outstanding, and every device region responded to a `Resize` submitted after the last such
-    /// request was responded to, so that the capacity words read with that response show what it gave
-    /// back (the shrink submits one whenever a region has none outstanding and something to give,
-    /// `drain.rs`). A migratable request's last blocks, committed as it leaves and stored to the
-    /// host by the write policy, are therefore taken by the drain's shrink once their stores end,
-    /// and a drain to sleep leaves its regions with no unit of theirs.
-    ///
-    /// A drained scheduler then forms no batch until `Resume`, as if paused: it admits nothing,
-    /// as the drain stated, and has nothing else to run.
+    /// Responds to `Pause` once paused, no group has a batch in flight, and the pool answered
+    /// every `Grow`: a placement read while paused waits for `Resume` (or is dropped by a change
+    /// of numerics), while one still at the pool leaves the machine's decision open, under which
+    /// it takes no replacement of its declarations.
     fn reply_at_boundary(&mut self) {
         let idle = self
             .groups
             .iter()
-            .all(|group| group.occupancy.in_flight() == 0);
+            .all(|group| group.in_flight == 0 && group.queued.is_empty())
+            && self.growing.is_empty();
         if self.paused && idle {
             for reply in self.boundary.drain(..) {
                 let _ = reply.send(());
             }
         }
+    }
 
-        let Some((_, _, _, shrink)) = &self.draining else {
+    /// Ends every waiting request of a drain: it leaves this engine as migratable for `cause`,
+    /// having computed nothing here.
+    fn end_waiting(&mut self, cause: MigrationCause) {
+        for id in std::mem::take(&mut self.waiting) {
+            if let Some(entry) = self.cache.remove(&id)
+                && !entry.warm_up
+            {
+                self.send_event(id, types::migratable(cause));
+            }
+        }
+    }
+
+    /// `Resume`: the scheduler forms batches again and admits again; the placements it was given
+    /// while paused launch their answer now.
+    fn resume(&mut self) {
+        self.paused = false;
+        self.draining = None;
+        self.take(Input::Uncordon);
+        for grow in std::mem::take(&mut self.deferred_places) {
+            self.take(grow.placed());
+        }
+        self.perform();
+    }
+
+    /// Responds to a drain once the machine holds no request (`Serving::drained`), none waits
+    /// and every lend the drain made ended; with `shrink`, it first evicts every published block
+    /// no request holds and asks the pool to shrink every arena of the scheduler's groups to
+    /// nothing, and responds once each answered (an arena keeps what pages still hold).
+    pub(super) fn respond_to_drain(&mut self) {
+        let Some(drain) = &self.draining else {
             return;
         };
-        let given_back = !*shrink || (!self.giving_back() && !self.released.contains(&true));
-        if self.requests.is_empty()
-            && given_back
-            && let Some((reply, ..)) = self.draining.take()
+        // Every terminal is sent before the reply: a migration that waits for its commits too.
+        // The host tier's stores still copying are given their time: the next epoch loads what
+        // they store. So are the blocks the pool kept for a release still retiring, and every
+        // eviction still unanswered: their pages leave once the release retired and they are
+        // evicted again, before the shrink to nothing.
+        if !self.serving.drained()
+            || !self.waiting.is_empty()
+            || !self.migrations.is_empty()
+            || !self.storing.is_empty()
+            || !self.kept.is_empty()
+            || self.pair.evicting()
         {
+            return;
+        }
+        // The pages a lend holds are given back to the arenas only once it ends, so the shrink
+        // waits for that too.
+        if !drain.lent.is_empty() {
+            return;
+        }
+        if drain.shrink {
+            match &drain.shrinking {
+                None => {
+                    let arenas = self.context_arenas();
+                    if let Some(drain) = self.draining.as_mut() {
+                        drain.shrinking = Some(arenas.clone());
+                    }
+                    self.flush();
+                    // The blocks set aside are asked once more before the shrink.
+                    self.evict_kept();
+                    for arena in arenas {
+                        self.submit_resize(arena, 0, Owed::Drain);
+                    }
+                    return;
+                }
+                Some(pending) if !pending.is_empty() => return,
+                Some(_) => {}
+            }
+        }
+        if let Some(drain) = self.draining.take() {
             self.paused = true;
-            let _ = reply.send(());
+            let _ = drain.reply.send(());
         }
     }
 
-    /// Whether the end of `request` may give units of the scheduler's regions back: what its
-    /// response, or the end of its copies, releases or leaves unpinned and evictable. A `Detach`,
-    /// a `Release` and an `Evict`; a `Commit`, whose block is shared and unpinned once its owner
-    /// has left (a migratable request's last blocks); a `Lend`, whose owner's blocks return once
-    /// its lend ends; an `Import`, whose blocks return when its task fails; and every copy the
-    /// engine runs, whose blocks the buffer pool holds until
-    /// its `Finish` (a `Store` to the host reads its block's device copy). A `Store` to the
-    /// remote store and a `Prefetch` read and fill the host tier alone.
-    fn gives_back(request: &runtime::Request) -> bool {
-        match request {
-            runtime::Request::Detach { .. }
-            | runtime::Request::Release { .. }
-            | runtime::Request::Evict { .. }
-            | runtime::Request::Commit { .. }
-            | runtime::Request::Lend { .. }
-            | runtime::Request::Import { .. }
-            | runtime::Request::Load { .. }
-            | runtime::Request::Clone { .. }
-            | runtime::Request::Save { .. }
-            | runtime::Request::Restore { .. }
-            | runtime::Request::Finish { .. }
-            | runtime::Request::Replicate { .. } => true,
-            runtime::Request::Store { tier, .. } => *tier == Medium::Host,
-            runtime::Request::Attach { .. }
-            | runtime::Request::Allocate { .. }
-            | runtime::Request::Pin { .. }
-            | runtime::Request::Victims { .. }
-            | runtime::Request::Prefetch { .. }
-            | runtime::Request::List
-            | runtime::Request::Tail { .. }
-            | runtime::Request::Resize { .. } => false,
-        }
-    }
-
-    /// Whether a request of this scheduler that gives units back ([`Self::gives_back`]) or a
-    /// `Resize` is still to be taken or responded: held, being stamped, waiting behind a request
-    /// being stamped, or outstanding.
-    fn giving_back(&self) -> bool {
-        let pending = |request: &runtime::Request| {
-            Self::gives_back(request) || matches!(request, runtime::Request::Resize { .. })
+    /// Gives the context arenas' memory back while a drain to an epoch of another layout
+    /// (`shrink`) waits for its requests to end, one finished request at a time: the cached
+    /// blocks no request holds are evicted (`flush`), and each arena is asked to keep only the
+    /// bytes its places reach and the pages its running requests may still take, each block of
+    /// their remaining positions in each of the arena's classes. Called as the drain begins and
+    /// as the pool frees places; an arena with a resize under way is asked again once answered.
+    /// The final shrink to nothing, once no request remains, is [`Scheduler::respond_to_drain`]'s.
+    pub(super) fn give_back(&mut self) {
+        let Some(drain) = self.draining.as_ref().filter(|drain| drain.shrink) else {
+            return;
         };
-        let stamping = self
-            .stamping
-            .values()
-            .any(|(request, _, following)| pending(request) || following.iter().any(pending));
-        stamping
-            || self.held.iter().any(pending)
-            || self
-                .outstanding
-                .values()
-                .any(|(_, request, _)| pending(request))
-    }
-
-    /// `Flush` (SD §2.4): every cached block the scheduler knows of is evicted; the requests it
-    /// holds continue with what they hold ([`Kv::flush`]).
-    fn flush(&mut self) {
-        for evict in self.kv.flush() {
-            self.submit(evict);
+        if drain.shrinking.is_some() {
+            return;
+        }
+        self.flush();
+        let block = self.block_size.max(1);
+        // The positions each running request may still take, as blocks of its classes.
+        let remaining: usize = self
+            .cache
+            .iter()
+            .filter(|(_, entry)| !entry.ended)
+            .map(|(id, entry)| {
+                let total = entry
+                    .prompt
+                    .len()
+                    .saturating_add(entry.input.max_und_tokens);
+                let computed = self.serving.view(id.0).map_or(0, |view| view.computed);
+                total.saturating_sub(computed).div_ceil(block)
+            })
+            .sum();
+        for arena in self.context_arenas() {
+            // One resize of an arena is in flight at a time, whoever asked it.
+            if self.resizing(arena) {
+                continue;
+            }
+            let part = self.part_bytes.get(&arena).copied().unwrap_or(0);
+            if part == 0 {
+                continue;
+            }
+            // The bytes one more block of every class of the scheduler's groups whose pages lie
+            // in the arena takes there: each of its pages (an appended context's block holds a
+            // page per layer).
+            let mut block_bytes: u64 = 0;
+            for group in &self.groups {
+                for &class in &self.contexts {
+                    if group
+                        .regions(class)
+                        .iter()
+                        .any(|region| self.arena(*region) == arena)
+                    {
+                        let pages = self
+                            .layout_classes
+                            .get(usize::from(class))
+                            .map_or(0, |shape| shape.pages.iter().map(|(bytes, _)| *bytes).sum());
+                        block_bytes = block_bytes.saturating_add(pages);
+                    }
+                }
+            }
+            let (held, bytes) = self.allocator.usage(arena);
+            let (reach, _) = self.allocator.reach(arena);
+            let future = (remaining as u64).saturating_mul(block_bytes);
+            let keep = reach.max(held.saturating_add(future));
+            let target = keep.div_ceil(part).saturating_mul(part);
+            if target < bytes {
+                if let Some(drain) = self.draining.as_mut() {
+                    drain.giving.push(arena);
+                }
+                self.submit_resize(arena, target, Owed::Drain);
+            }
         }
     }
 
-    /// Stops the scheduler on a fault it cannot recover from (SD §3.7). A `Finished` held for the
-    /// daemon's decoder is sent as it is, since that generation ended; then `Output::Failed`
-    /// tells the engine; then every request whose terminal has not been sent leaves as
-    /// `Migratable { Loss }`, which the daemon resubmits to the engine that serves next: the
-    /// engine tells its daemons that it failed before any request leaves it, so that none is
-    /// submitted to it again. Each request gives up what it holds as far as the workers still
-    /// take it, and the loop ends. A failed executor cannot stamp its group's `Detach`: the
-    /// buffer pool detaches the epoch's owners when its session closes (BP §12.4). Called once;
-    /// later faults are dropped.
+    /// The arenas the scheduler's groups take context pages from, by number, each once.
+    fn context_arenas(&self) -> Vec<u32> {
+        let mut arenas: Vec<u32> = Vec::new();
+        for group in &self.groups {
+            for &class in &self.contexts {
+                for &region in group.regions(class) {
+                    let arena = self.arena(region);
+                    if !arenas.contains(&arena) {
+                        arenas.push(arena);
+                    }
+                }
+            }
+        }
+        arenas
+    }
+
+    /// The arena the buffer pool numbers the layout's region `region` (a group's region of a
+    /// class names its position in the session layout).
+    pub(super) fn arena(&self, region: u8) -> u32 {
+        u32::from(
+            self.region_numbers
+                .get(usize::from(region))
+                .copied()
+                .unwrap_or(region),
+        )
+    }
+
+    /// A generation's switch, commit or rollback at a boundary of the scheduler: the batches
+    /// compute with `numerics` from the next on. When they differ from the scheduler's, the
+    /// machine's declarations are replaced (`Input::Replace`), which renames every key it states
+    /// so that no block computed under the earlier numerics is mapped again: the answer whose
+    /// placements a pause held back is withdrawn whole first (none of its steps launched), and
+    /// so are the rows set aside from earlier answers; every running request is preempted by the
+    /// replacement, and each is resumed at once, while its group has room for its record
+    /// ([`Scheduler::readmit`]), and computes its record again; one without room waits to be
+    /// admitted again by a decision, as a request preempted for room does. A refused replacement
+    /// would leave blocks of other numerics mappable, so it fails the scheduler.
+    fn renumber(&mut self, numerics: Numerics) {
+        if self.numerics == numerics {
+            return;
+        }
+        self.numerics = numerics;
+        // The open answer leaves whole: some of its reservations may have been placed before the
+        // pause and given to the machine, others after it and held back, and shorting the latter
+        // alone would leave the former all placed and launch them under the old numerics. The
+        // machine keeps the cells only a withdrawn reservation it saw unplaced reserved until the
+        // pool's answer, so the placements held back are given to it after the withdrawal: the
+        // pool holds their blocks, which it then releases. Rows set aside from an earlier answer
+        // (`Input::Defer`) hold their reservations while no answer is open, and the replacement
+        // takes only a machine with none reserved, so they leave by the same withdrawal.
+        let placed = std::mem::take(&mut self.deferred_places);
+        if self.serving.deciding() || !self.serving.aside().is_empty() {
+            self.take(Input::Withdraw);
+        }
+        for grow in placed {
+            self.take(grow.placed());
+        }
+        self.perform();
+
+        let waiting: HashSet<u64> = self.serving.preempted().into_iter().collect();
+        let refused = self.serving.refusals();
+        self.take(Input::Replace {
+            decls: None,
+            snapshots: None,
+        });
+        if self.serving.refusals() > refused {
+            return self.fail(Error::InvalidRequest(
+                "the serving machine refused to replace its declarations at a change of the \
+                 numerics its keys cover"
+                    .into(),
+            ));
+        }
+        self.perform();
+        // The requests the replacement preempted ran a moment ago: they continue in slot order.
+        let replaced: Vec<RequestId> = self
+            .serving
+            .preempted()
+            .into_iter()
+            .filter(|request| !waiting.contains(request))
+            .map(RequestId)
+            .collect();
+        self.preempted.extend(replaced.iter().copied());
+        self.readmit(replaced);
+    }
+
+    /// `Demote`: every published block the host tier does not hold yet (one the write policy
+    /// has not offered) is stored there, and the reply, the blocks stored, waits until those
+    /// stores ended. A deployment without a host tier demotes nothing.
+    fn demote(&mut self, reply: Sender<u32>) {
+        if self.hosted.is_empty() {
+            let _ = reply.send(0);
+            return;
+        }
+        if let Some((earlier, _, demoted)) = self.demoting.take() {
+            let _ = earlier.send(demoted);
+        }
+        self.demoting = Some((reply, HashSet::new(), 0));
+        let unoffered: Vec<(usize, storage::Key)> = self
+            .blocks
+            .published_keys()
+            .into_iter()
+            .filter(|(_, key)| !self.offered.contains(key))
+            .collect();
+        for (block, key) in unoffered {
+            self.offered.insert(key);
+            self.take(Input::Store { block });
+        }
+        self.perform();
+        self.reply_to_demote();
+    }
+
+    /// `Flush`: every block the scheduler published that no request holds is reclaimed (the
+    /// machine grants each no request of its group holds) and evicted.
+    fn flush(&mut self) {
+        let ids = self.blocks.published();
+        for block in ids {
+            self.take(Input::Reclaim { block });
+        }
+        self.perform();
+    }
+
+    /// `Resize`: the region's arena takes `units` of its part bytes; the reply is the units it
+    /// reached, at its `Resized`. A promotion resizes the scheduler's arenas: its queue pair first
+    /// takes the lease of the arena's ledger (`Lease`, which changes nothing when it holds it), so
+    /// that the resize is the lessee's and its steps place the arena's pages from now on, as a
+    /// standby's, a target's or, at a rollback, the previous epoch's engine does.
+    fn resize(&mut self, region: u8, units: u32, reply: Sender<u32>) {
+        let arena = u32::from(region);
+        let part = self.part_bytes.get(&arena).copied().unwrap_or(0);
+        // The arena's ledger is leased to one queue pair at a time: a promotion takes the lease
+        // of the arenas its scheduler's contexts take pages from; a region no ledger holds (the
+        // slot rows) has none to take.
+        if self.context_arenas().contains(&arena) {
+            self.pair.submit(runtime::Request::Lease { arena });
+        }
+        self.submit_resize(
+            arena,
+            u64::from(units).saturating_mul(part),
+            Owed::Reply(reply),
+        );
+    }
+
+    /// Submits `Resize { arena, bytes }` to the pool, its `Resized` owed to `owed`.
+    fn submit_resize(&mut self, arena: u32, bytes: u64, owed: Owed) {
+        self.pair.submit(runtime::Request::Resize { arena, bytes });
+        self.resizing.push((arena, owed));
+    }
+
+    /// Whether a `Resize` of `arena` is still unanswered.
+    fn resizing(&self, arena: u32) -> bool {
+        self.resizing.iter().any(|(known, _)| *known == arena)
+    }
+
+    /// The `Resized` of the first unanswered `Resize` of `arena`, which takes `bytes`: a
+    /// `Message::Resize`'s reply is the units they hold; a shrinking drain's resize is reported as
+    /// `Output::Shrunk` with those units, so the engine withdraws the segments past them as the
+    /// drain gives memory back. Every `Resized` states the arena's bytes to its bound, which it
+    /// may have reached.
+    fn resized(&mut self, arena: u32, bytes: u64) {
+        let part = self.part_bytes.get(&arena).copied().unwrap_or(0).max(1);
+        let units = u32::try_from(bytes / part).unwrap_or(u32::MAX);
+        let owed = self
+            .resizing
+            .iter()
+            .position(|(known, _)| *known == arena)
+            .map(|position| self.resizing.remove(position).1);
+        match owed {
+            Some(Owed::Reply(reply)) => {
+                let _ = reply.send(units);
+            }
+            Some(Owed::Drain) => {
+                // A drain that ended before its resize was answered (a `Resume`) reports none.
+                if let Some(drain) = self.draining.as_mut().filter(|drain| drain.shrink) {
+                    // The pool answers an arena's resizes in the order they were taken: a
+                    // give-back submitted before the final shrink is answered first.
+                    if let Some(position) = drain.giving.iter().position(|known| *known == arena) {
+                        drain.giving.remove(position);
+                    } else if let Some(pending) = drain.shrinking.as_mut()
+                        && let Some(position) = pending.iter().position(|known| *known == arena)
+                    {
+                        pending.remove(position);
+                    }
+                    if let Ok(region) = u8::try_from(arena) {
+                        self.emit(Output::Shrunk(region, units));
+                    }
+                    self.give_back();
+                    self.respond_to_drain();
+                }
+            }
+            Some(Owed::Bound) | None => {}
+        }
+        self.bound_resized(arena, bytes);
+    }
+
+    /// Stops the scheduler on a fault it cannot recover from (SD §3.7): `Output::Failed` tells
+    /// the engine, then every request whose terminal was not sent leaves as
+    /// `Migratable { Loss }`, which the daemon resubmits to the engine that serves next. The
+    /// buffer pool detaches the epoch's owners when its session closes (BP §12.4). Called once.
     pub(super) fn fail(&mut self, error: Error) {
         if self.stopped {
             return;
         }
         self.stopped = true;
-
-        let ids: Vec<RequestId> = self.requests.keys().copied().collect();
-        let mut lost = Vec::new();
-        for id in ids {
-            let Some(request) = self.requests.get_mut(&id) else {
-                continue;
-            };
-            let held = request.terminal.take();
-            let sent = request.status == RequestStatus::Finished && held.is_none();
-            request.status = RequestStatus::Finished;
-
-            match held {
-                Some(finished @ Event::Finished { .. }) => self.send(id, finished),
-                _ if !sent => lost.push(id),
-                _ => {}
-            }
-            self.free(id);
-        }
-
-        // An engine that no longer listens has stopped this scheduler's epoch already.
+        self.flush_outbox();
         self.emit(Output::Failed(error));
-        for id in lost {
-            self.send(id, types::migratable(MigrationCause::Loss));
-        }
-
-        // A migration whose tail commits had not completed leaves too: nothing completes them
-        // any more, and its request continues from what the buffer pool holds.
-        let held: Vec<(RequestId, Event)> = self
-            .migrations
-            .drain()
-            .map(|(id, (event, _))| (id, event))
+        let lost: Vec<RequestId> = self
+            .cache
+            .iter()
+            .filter(|(_, entry)| !entry.ended && !entry.warm_up)
+            .map(|(id, _)| *id)
             .collect();
-        self.migration_commits.clear();
-        for (id, event) in held {
-            self.send(id, event);
+        let behind = std::mem::take(&mut self.behind_warm_up)
+            .into_iter()
+            .map(|(input, ..)| input.request_id());
+        for id in lost.into_iter().chain(behind) {
+            let _ = self.output.send(Output::Events(vec![(
+                id,
+                types::migratable(MigrationCause::Loss),
+            )]));
         }
+        // A migration whose commits had not completed leaves too: nothing completes them any
+        // more, and its request continues from what the buffer pool holds.
+        for (id, (_, event)) in self.migrations.drain() {
+            let _ = self.output.send(Output::Events(vec![(id, event)]));
+        }
+        self.cache.clear();
+        self.waiting.clear();
     }
 
-    /// `Shutdown`: every request the scheduler holds ends, aborted, at once
-    /// (`S/control.rs:73-102`), and the scheduler stops once the copies its workers hold and the
-    /// stores to the host it offered have ended ([`Scheduler::settle_shutdown`]): the host copies
-    /// in flight get their grace time (BP §20). The steps go on meanwhile, paused or not, to read
-    /// the responses and hand the copies to the workers, but offer nothing more to the host; each
-    /// copy's own bound ends the wait for it (SD §4.4).
+    /// `Shutdown`: every request ends, aborted, and the scheduler stops.
     fn shutdown(&mut self) {
         self.abort_all();
-        self.closing = true;
-        self.settle_shutdown();
+        self.stopped = true;
     }
 
-    /// No sender of the inbox is left: the engine that owns the scheduler has gone, and no step
-    /// of its workers runs a copy any more. Every request ends, aborted, and the scheduler stops
-    /// at once.
+    /// No sender of the inbox is left: the engine has gone. Every request ends, aborted.
     fn abandon(&mut self) {
         self.abort_all();
         self.stopped = true;
     }
 
-    /// Ends every request the scheduler holds, aborted. A terminal still held, behind calls in
-    /// flight or the daemon's decoder, is sent now: the request computes nothing more.
+    /// Ends every request the scheduler holds, aborted, and writes what their ends ask of the
+    /// pool as far as it takes it.
     fn abort_all(&mut self) {
-        let ids: Vec<RequestId> = self.requests.keys().copied().collect();
+        let ids: Vec<RequestId> = self.cache.keys().copied().collect();
         for id in ids {
             self.cancel(id, FinishReason::Aborted);
-            if let Some(terminal) = self
-                .requests
-                .get_mut(&id)
-                .and_then(|request| request.terminal.take())
-            {
-                self.send(id, terminal);
-            }
         }
-    }
-
-    /// Stops a closing scheduler once nothing it waits for at shutdown is left: no copy its
-    /// workers hold, and no `Store` to the host and no copy's `Finish` held, being stamped or
-    /// outstanding. A `Store` is responded to with `Copy`, its copy runs, and the copy's `Finish` is
-    /// responded with what was stored.
-    fn settle_shutdown(&mut self) {
-        let waits = |request: &runtime::Request| {
-            matches!(
-                request,
-                runtime::Request::Store {
-                    tier: Medium::Host,
-                    ..
-                } | runtime::Request::Finish { .. }
-            )
-        };
-        let storing = !self.copies.is_empty()
-            || self.held.iter().any(waits)
-            || self
-                .stamping
-                .values()
-                .any(|(request, _, following)| waits(request) || following.iter().any(waits))
-            || self
-                .outstanding
-                .values()
-                .any(|(_, request, _)| waits(request));
-        if self.closing && !storing {
-            self.stopped = true;
+        // A request behind a warm-up request was never held here: it ends, aborted, computed
+        // nothing.
+        for (input, ..) in std::mem::take(&mut self.behind_warm_up) {
+            let id = input.request_id();
+            let (prompt_tokens, completion_tokens) = match &input {
+                proto::request::Request::Generation(request) => (
+                    request.prompt_token_ids.len(),
+                    request.generated_token_ids.len(),
+                ),
+                proto::request::Request::Media(_) => (0, 0),
+            };
+            let event = Event::Finished {
+                reason: FinishReason::Aborted,
+                stop_reason: None,
+                prompt_tokens,
+                completion_tokens,
+            };
+            let _ = self.output.send(Output::Events(vec![(id, event)]));
         }
-    }
-}
-
-/// The ends of a request (SD §3.7, §3.8).
-impl Scheduler {
-    /// The worker group `id`.
-    pub(super) fn group(&self, id: GroupId) -> Option<&WorkerGroup> {
-        self.groups.iter().find(|group| group.id() == id)
+        self.pair.flush(self.executor.as_ref());
+        let _ = self.pair.post();
     }
 
-    /// The request `owner` is for.
-    pub(super) fn request_of(&self, owner: OwnerId) -> Option<&Request> {
-        self.owners.get(&owner).and_then(|id| self.requests.get(id))
-    }
-
-    /// Ends a request with `terminal`, once: it leaves the queues, and its
-    /// terminal and its blocks are given up as soon as each may be (`release`). A request still
-    /// waiting, or admitting, has nothing in flight and is gone at once.
-    pub(super) fn finish(&mut self, id: RequestId, terminal: Event) {
-        let Some(request) = self.requests.get_mut(&id) else {
-            return;
-        };
-        if request.status == RequestStatus::Finished {
-            return;
-        }
-        request.status = RequestStatus::Finished;
-        request.queued = false;
-        request.terminal = Some(terminal);
-
-        self.waiting.retain(|waiting| *waiting != id);
-        self.running.retain(|running| *running != id);
-        self.release(id);
-    }
-
-    /// Sends a finished request's terminal event and frees what it holds, each as soon as it may:
-    /// called by `finish`, by `update` when a finished request's call returns, by `acknowledge`
-    /// and by `cancel`.
-    ///
-    /// A `Migratable` waits for the calls in flight, since the request may come back under the
-    /// same id; a `Finished` under stop strings waits for the daemon's decoder to pass every
-    /// output token, which may turn it into a `Stop`. Once no call of the request is in flight
-    /// and its terminal is sent, its blocks are given up and the request is forgotten.
-    pub(super) fn release(&mut self, id: RequestId) {
-        let Some(request) = self.requests.get(&id) else {
-            return;
-        };
-        let idle = request.idle();
-
-        let held = matches!(&request.terminal, Some(Event::Migratable { .. })) && !idle;
-        if held {
-            return;
-        }
-
-        // `free` reads the terminal, which commits a migratable request's tails, so the blocks
-        // are given up before it is sent.
-        let committing = if idle { self.free(id) } else { Vec::new() };
-        if let Some(event) = self
-            .requests
-            .get_mut(&id)
-            .and_then(|request| request.terminal.take())
+    /// Sends the events a batch's output produced together.
+    fn flush_outbox(&mut self) {
+        if let Some(events) = self.outbox.take()
+            && !events.is_empty()
         {
-            // A migratable request's tail commits reach the buffer pool through its workers'
-            // stamps, after this step; the target admits the request as soon as the daemon reads
-            // its terminal, and looks its blocks up there. The terminal therefore waits for the
-            // commits' completions (`migration_committed`), so that lookup finds them.
-            if committing.is_empty() {
-                self.send(id, event);
-            } else {
-                self.migrations.insert(id, (event, committing.len()));
-                for commit in committing {
-                    self.migration_commits.insert(commit, id);
-                }
-            }
-        }
-        if idle {
-            self.forget(id);
+            let _ = self.output.send(Output::Events(events));
         }
     }
 
-    /// Counts the completion of the commit of `key` by `owner`; when it is the last a held
-    /// migration waits for, sends that migration's terminal ([`Scheduler::release`]).
-    pub(super) fn migration_committed(&mut self, owner: OwnerId, key: Key) {
-        let Some(id) = self.migration_commits.remove(&(owner, key)) else {
-            return;
-        };
-        let Some((_, left)) = self.migrations.get_mut(&id) else {
-            return;
-        };
-        *left = left.saturating_sub(1);
-        if *left == 0
-            && let Some((event, _)) = self.migrations.remove(&id)
-        {
-            self.send(id, event);
-        }
-    }
-
-    /// Gives up everything a request holds, once no call of it is in flight (SD §3.7): for a
-    /// request whose terminal, not yet sent, is a `Migratable`, the `Commit` of each partial last
-    /// block under its tail key first (§4.3); then the pins `cache` counts for it, and each
-    /// owner's `Detach`, which every worker whose device block tables hold the owner's entries
-    /// stamps (§3.1). A `Detach` the buffer pool takes while a `Commit` waits for its stamps does
-    /// not cancel the commit. Returns the owner and key of each tail commit submitted.
-    pub(super) fn free(&mut self, id: RequestId) -> Vec<(OwnerId, Key)> {
-        let migrates = self
-            .requests
-            .get(&id)
-            .is_some_and(|request| matches!(request.terminal, Some(Event::Migratable { .. })));
-        let committing = if migrates {
-            self.commit_tails(id)
-        } else {
-            Vec::new()
-        };
-        self.detach(id);
-        committing
-    }
-
-    /// Gives up the pins `cache` counts for request `id` and submits each of its owners'
-    /// `Detach`, which every worker whose device block tables hold the owner's entries stamps
-    /// (§3.1). `submit` finds those groups from the request's attachments, which the caller
-    /// clears only after this.
-    fn detach(&mut self, id: RequestId) {
-        let Some(request) = self.requests.get(&id) else {
-            return;
-        };
-        let keys = held_keys(request);
-        let owners: Vec<OwnerId> = request
-            .attachments
-            .iter()
-            .map(|&(_, owner, _, _)| owner)
-            .collect();
-
-        self.unpin(id, &keys);
-        for owner in owners {
-            self.submit(runtime::Request::Detach {
-                owner,
-                after: Vec::new(),
-            });
-        }
-    }
-
-    /// Ends a request on the daemon's word (SD §3.8): a waiting one is gone at once, a running one
-    /// ends now and its calls in flight run on with their outputs dropped. A stop string the
-    /// daemon's decoder matched after the request finished by itself turns the `Finished` it holds
-    /// into a `Stop`, which is then sent.
-    pub(super) fn cancel(&mut self, id: RequestId, reason: FinishReason) {
-        let Some(request) = self.requests.get_mut(&id) else {
-            return;
-        };
-        if request.status != RequestStatus::Finished {
-            return self.finish(id, self.finished(id, reason, None));
-        }
-
-        if reason == FinishReason::Stop
-            && let Some(Event::Finished {
-                reason: held,
-                stop_reason,
-                ..
-            }) = &mut request.terminal
-        {
-            *held = FinishReason::Stop;
-            *stop_reason = None;
-            self.release(id);
-        }
-    }
-
-    /// Events of a request its consumer took: their credit returns, up to the consumer's window.
-    pub(super) fn consumed(&mut self, id: RequestId, events: u32) {
-        if let Some(request) = self.requests.get_mut(&id) {
-            request.event_credit = request
-                .event_credit
-                .saturating_add(events)
-                .min(request.event_window);
-        }
-    }
-
-    /// Sends a request's event to the daemon, one event of its consumer's credit: with the rest of
-    /// the batch output's events while `update` applies one, and at once otherwise. The events of
-    /// a warm-up request are dropped (SD §3.2).
-    pub(super) fn send(&mut self, id: RequestId, event: Event) {
-        if self.warm_ups.contains_key(&id) {
-            return;
-        }
-        if let Some(request) = self.requests.get_mut(&id) {
-            request.event_credit = request.event_credit.saturating_sub(1);
-        }
-        match &mut self.outbox {
-            Some(events) => events.push((id, event)),
-            // An engine that no longer listens has stopped this scheduler's epoch.
-            None => {
-                let _ = self.output.send(Output::Events(vec![(id, event)]));
-            }
-        }
-    }
-
-    /// Sends an output other than a request's event, after the events `update` has produced so
-    /// far: the engine reads the outputs in the order they happened.
+    /// Sends an output other than a request's event, after the events produced so far.
     pub(super) fn emit(&mut self, output: Output) {
         if let Some(events) = self.outbox.as_mut().filter(|events| !events.is_empty()) {
             let events = std::mem::take(events);
             let _ = self.output.send(Output::Events(events));
         }
-        // An engine that no longer listens has stopped this scheduler's epoch.
         let _ = self.output.send(output);
     }
 
-    /// The `Finished` event of request `id` for `reason` (SD §2.2 usage): its prompt as it was
-    /// submitted, and for a token request admitted here every token it generated, those a resumed
-    /// request brought included; a request that never left the waiting queue generated none here.
-    pub(super) fn finished(
-        &self,
-        id: RequestId,
-        reason: FinishReason,
-        stop_reason: Option<StopReason>,
-    ) -> Event {
-        let (prompt_tokens, completion_tokens) = self.requests.get(&id).map_or((0, 0), |request| {
-            let proto::request::Request::Generation(input) = &request.input;
-            let generated = if request.queued {
-                0
-            } else {
-                request.generated() as usize
-            };
-            (input.prompt_token_ids.len(), generated)
-        });
-        Event::Finished {
-            reason,
-            stop_reason,
-            prompt_tokens,
-            completion_tokens,
+    /// Gives `input` to the serving machine, its cost accounted.
+    pub(super) fn take(&mut self, input: Input) {
+        // An input that may change a running request's table: one that names the request marks
+        // it, one that may change any table marks them all; the step's answers, placements and
+        // ends change positions only ([`holding::Holding`]).
+        match &input {
+            Input::Cancelled { request }
+            | Input::Preempt { request }
+            | Input::Resume { request }
+            | Input::Defer { request }
+            | Input::MoveGroup { request, .. }
+            | Input::Lend { request } => self.holding.get_mut().touch(RequestId(*request)),
+            Input::Arrived(_)
+            | Input::Tick { .. }
+            | Input::Nexted(_)
+            | Input::Grown(_)
+            | Input::Finished(_)
+            | Input::Learned(_)
+            | Input::Store { .. }
+            | Input::Demote { .. }
+            | Input::Stored(_)
+            | Input::Prefetch { .. }
+            | Input::Uncordon => {}
+            _ => self.holding.get_mut().touch_all(),
         }
-    }
-
-    /// Returns an admission to the waiting queue at its place (SD §3.5 `Full`, §3.6): placed
-    /// nowhere, with nothing held, scheduled or counted. Its pins are given up and every owner of
-    /// the admission is detached, so every later completion of the admission is dropped; its next
-    /// admission draws new owners.
-    pub(super) fn requeue(&mut self, id: RequestId) {
-        self.detach(id);
-        self.leave_groups(id);
-
-        if let Some(request) = self.requests.get_mut(&id) {
-            request.status = RequestStatus::Waiting;
-            request.pending = 0;
-            request.groups.clear();
-            request.attachments.clear();
-            request.blocks.clear();
-            (request.live, request.live_asked) = (0, 0);
-            request.num_cached_tokens = 0;
-            request.num_host_tokens = 0;
-            request.num_encoded_inputs = 0;
-            for encoding in &mut request.encodings {
-                encoding.1 = None;
+        let operation = match &input {
+            Input::Arrived(_) => cost::Operation::Arrive,
+            Input::Cancelled { .. } => cost::Operation::Cancel,
+            Input::Tick { .. } => cost::Operation::Tick,
+            Input::Reclaim { .. } => cost::Operation::Reclaim,
+            Input::Nexted(_) => cost::Operation::Answer,
+            Input::Grown(_) | Input::Defer { .. } => cost::Operation::Grown,
+            Input::Finished(_) => cost::Operation::Finish,
+            Input::Learned(_) | Input::Listed(_) => cost::Operation::Learn,
+            Input::Preempt { .. } => cost::Operation::Preempt,
+            Input::Resume { .. } => cost::Operation::Resume,
+            Input::Drain { .. } | Input::Uncordon | Input::Withdraw | Input::Invalidate => {
+                cost::Operation::Drain
             }
-            request.unpinned.clear();
-            self.kv.requeued(request);
-        }
-    }
-
-    /// Takes a request out of the scheduler: off every group it is placed on, and its owners out
-    /// of `owners`.
-    fn forget(&mut self, id: RequestId) {
-        self.core.on_discard(id);
-        self.kv.forget(id);
-        self.leave_groups(id);
-        if let Some(request) = self.requests.remove(&id) {
-            for (_, owner, _, _) in &request.attachments {
-                self.owners.remove(owner);
-            }
-        }
-        self.waiting.retain(|waiting| *waiting != id);
-        self.running.retain(|running| *running != id);
-        self.warmed(id);
-    }
-
-    /// Takes a request off each group it is placed on, once per group, as its `groups` reads.
-    fn leave_groups(&mut self, id: RequestId) {
-        let Some(request) = self.requests.get(&id) else {
-            return;
+            Input::MoveGroup { .. } => cost::Operation::Move,
+            Input::Migrated(_) => cost::Operation::Migrated,
+            Input::Replace { .. } => cost::Operation::Replace,
+            Input::Lost(_) => cost::Operation::Lost,
+            Input::Store { .. } | Input::Demote { .. } | Input::Stored(_) => cost::Operation::Store,
+            Input::Prefetch { .. } | Input::Loaded(_) => cost::Operation::Load,
+            Input::Lend { .. } | Input::Lent(_) => cost::Operation::Lend,
+            Input::Imported(_) => cost::Operation::Import,
         };
-        let mut placed: Vec<GroupId> = Vec::new();
-        for &group in request.groups.values() {
-            if !placed.contains(&group) {
-                placed.push(group);
-            }
-        }
-        for group in placed {
-            if let Some(index) = self.groups.iter().position(|entry| entry.id() == group) {
-                request.leave_group(&mut self.groups[index]);
-            }
-        }
-    }
-}
-
-impl Scheduler {
-    /// The last response of an admission arrived and its entries hold what its first call needs: it
-    /// runs from its hit, and its draft cache from the draft blocks its hit pinned (SD §3.5,
-    /// §4.4); its queue wait and hit are counted (§7.5).
-    pub(super) fn admitted(&mut self, id: RequestId) {
-        let now = Instant::now();
-        let Some(request) = self.requests.get_mut(&id) else {
-            return;
-        };
-        request.num_computed_tokens = request.num_cached_tokens;
-        request.status = RequestStatus::Running;
-        request.queued = false;
-        request.last_progress = now;
-        self.kv.admitted(request, &self.groups);
-        let cached_tokens = request.num_cached_tokens;
-        let trace = request.input.trace();
-        if trace != 0 {
-            service::span::end(service::span::Stage::Admit, trace);
-        }
-        tracing::debug!(
-            target: types::STEPS,
-            step = self.step,
-            request = id.0,
-            waited_us = now.saturating_duration_since(request.arrival).as_micros(),
-            "an admission ended: the request runs"
-        );
-        let queued_at = unix_secs(request.arrival);
-        self.core.on_admitted(id, cached_tokens);
-        // The hit is final here: every response of the admission arrived.
-        let cached_tokens = request.num_cached_tokens as usize;
-        self.waiting.retain(|waiting| *waiting != id);
-        self.running.push(id);
-
-        self.count_admitted(id, now);
-        self.send(
-            id,
-            Event::Scheduled {
-                queued_at,
-                scheduled_at: unix_secs(now),
-                cached_tokens,
-            },
-        );
+        let started = Instant::now();
+        self.serving.take(input);
+        self.ledger.add(operation, 1, started);
     }
 
-    /// One more response of an admission arrived. At the last, the request is admitted when its
-    /// entries hold its first call and low watermark (`settled`); otherwise the next step's
-    /// `admit` asks for the rest in one more round, which makes the hit final (§4.4).
-    pub(super) fn response_arrived(&mut self, id: RequestId) {
-        let Some(row) = self.requests.get_mut(&id) else {
-            return;
-        };
-        row.pending = row.pending.saturating_sub(1);
-        if row.pending > 0 {
-            return;
-        }
-
-        let settled = self
-            .requests
-            .get(&id)
-            .is_some_and(|row| kv::settled(row, &self.groups, &self.budget));
-        if settled {
-            self.admitted(id);
-        }
+    /// The worker group `id`.
+    pub(super) fn group(&self, id: GroupId) -> Option<&WorkerGroup> {
+        self.groups.iter().find(|group| group.id() == id)
     }
 
-    /// for the transfer of its blocks to the group that decodes it.
-    pub(super) fn is_running(&self, id: RequestId) -> bool {
-        self.requests.get(&id).is_some_and(|request| {
-            matches!(
-                request.status,
-                RequestStatus::Running | RequestStatus::WaitingForRemoteKvs
-            ) && !request.queued
-        })
+    /// The index in `groups` of the group the session numbers `id`.
+    pub(super) fn group_index(&self, id: GroupId) -> Option<usize> {
+        self.groups.iter().position(|group| group.id() == id)
     }
-
-    /// Marks a warm-up request complete and delivers any deferred arrival waiting behind it.
-    pub(super) fn warmed(&mut self, id: RequestId) {
-        let Some(deferred) = self.warm_ups.remove(&id) else {
-            return;
-        };
-        if let Some(Deferred {
-            input,
-            window,
-            ended,
-        }) = deferred
-        {
-            self.arrive(input, window);
-            if let Some(reason) = ended {
-                self.cancel(id, reason);
-            }
-        }
-    }
-}
-
-/// The keys of the shared blocks a request holds, whose pins `cache` counts: per cache group (class
-/// `c` is cache group `c`), its key chain's blocks from `first` to `shared`, and every encoder
-/// output it holds.
-fn held_keys(request: &Request) -> Vec<Key> {
-    let mut keys = Vec::new();
-    for (blocks, chain) in request.blocks.iter().zip(&request.keys) {
-        let end = (blocks.shared as usize).min(chain.len());
-        let start = (blocks.first as usize).min(end);
-        keys.extend_from_slice(&chain[start..end]);
-    }
-    keys.extend(
-        request
-            .encodings
-            .iter()
-            .filter(|(_, position)| position.is_some())
-            .map(|(key, _)| *key),
-    );
-    keys
 }

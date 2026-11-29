@@ -31,6 +31,9 @@ ops-derive.workspace = true
 # The vocabulary of the tensor primitives a package's kernels compute (`evoserve::primitives`): the
 # functions an elementwise, an index and a reduce call name, which cross the module boundary.
 evoserve.workspace = true
+# The digest a generation finds the key of a package kernel's module message by
+# (`Generation::message_key`).
+xxhash-rust.workspace = true
 
 [dev-dependencies]
 cbindgen.workspace = true

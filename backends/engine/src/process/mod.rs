@@ -52,8 +52,9 @@ mod router;
 mod shadow;
 mod shapes;
 pub(crate) mod start;
+mod video;
 
-pub(crate) use self::shadow::{run_shadow_worker, unlink_own_nccl_files};
+pub(crate) use self::shadow::run_shadow_worker;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::NonZeroU32;
@@ -83,6 +84,15 @@ pub use start::Engine;
 
 use crate::scheduler::Output;
 use proto::config::Tuning;
+
+/// The daemon's answer to an ask a request's handler made while it handles the request.
+enum Answer {
+    /// The rows of a cursor (`wire::Fetch`).
+    Rows(wire::FetchResponse),
+    /// The media a video request names by URL (`wire::FetchMedia`), which came beside the
+    /// answer's frame.
+    Media(wire::MediaFetched, Vec<Arc<proto::MappedMedia>>),
+}
 
 /// Builds the started epoch from the launch: the binary's rank start, or a test's fakes. It
 /// runs on a thread of its own while the control thread serves.
@@ -155,7 +165,8 @@ enum Completed {
     Operated {
         front: usize,
         id: u64,
-        result: Result<Option<wire::operated::Reports>>,
+        /// Boxed: an operation's reports are several times the size of every other completion.
+        result: Box<Result<Option<wire::operated::Reports>>>,
     },
     FractionsLowered {
         front: usize,
@@ -408,8 +419,15 @@ struct PooledHandler<'a> {
 }
 
 impl PooledHandler<'_> {
-    fn get_mut(&mut self) -> &mut handlers::HandlerHost {
-        self.host.as_mut().expect("pooled handler present")
+    /// The host checked out. It is present from the checkout until the guard is dropped.
+    ///
+    /// # Errors
+    ///
+    /// A guard whose host was already given back.
+    fn get_mut(&mut self) -> Result<&mut handlers::HandlerHost> {
+        self.host
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("the pooled handler host was already given back"))
     }
 
     /// Drops the instance after a fault its fallback did not answer; the handlers it disabled
@@ -888,6 +906,133 @@ fn job_outputs(format: wire::FormatJob) -> Vec<evoserve::handler::Output> {
     outputs
 }
 
+/// The response of a synchronous video request to its events (`FormatEvents` of a
+/// [`handlers::VideoSession`]): its job's record, advanced by the events (its phase and steps,
+/// completed once it finished), then the video its `Artifact` carries, whose bytes the daemon
+/// writes after the handler's; or the request's failure.
+///
+/// # Errors
+///
+/// An event that does not decode, or a handler that cannot be checked out or that fails.
+fn format_video(
+    handlers: &HandlerPool,
+    (builtins, package): (&proto::config::Package, Option<&proto::config::Package>),
+    session: handlers::VideoSession,
+    events: Vec<wire::TimedEvent>,
+) -> Result<Option<wire::operated::Reports>> {
+    use evoserve::handler::{Failure, Output};
+    use proto::request::{Event, FinishReason, RejectionKind};
+
+    let handlers::VideoSession {
+        video,
+        model,
+        seconds,
+        num_frames,
+        fps,
+        size,
+        total_steps,
+    } = session;
+    let mut job = job_of(wire::JobRecord {
+        model,
+        seconds,
+        num_frames,
+        fps,
+        size,
+        total_steps,
+        ..wire::JobRecord::default()
+    });
+    let mut media = None;
+    let mut failure = None;
+    for timed in events {
+        let Some(event) = timed.event else {
+            continue;
+        };
+        // The artifact's bytes stay the daemon's, which it writes after the response: the event
+        // states their media type and length.
+        if let Some(wire::event::Kind::Artifact(artifact)) = &event.kind {
+            media = Some(Output::Media {
+                content_type: artifact.content_type.clone(),
+                length: artifact.bytes,
+            });
+            continue;
+        }
+        let (_, event) = Event::from_wire(event, None)
+            .map_err(|err| anyhow::anyhow!("decoding a video request's event: {err}"))?;
+        match event {
+            Event::MediaProgress {
+                phase,
+                completed_steps,
+            } => {
+                job.phase = Some(phase);
+                job.completed_steps = completed_steps;
+                job.status = evoserve::handler::JobStatus::InProgress;
+            }
+            Event::Finished {
+                reason: FinishReason::Completed,
+                ..
+            } => {
+                job.status = evoserve::handler::JobStatus::Completed;
+                job.completed_steps = job.total_steps;
+            }
+            Event::Rejected { kind, message } => {
+                let (status, code) = match kind {
+                    RejectionKind::Invalid => (400, "invalid_request_error"),
+                    _ => (503, "server_error"),
+                };
+                failure.get_or_insert(Failure {
+                    status,
+                    code: code.to_owned(),
+                    message,
+                    param: None,
+                });
+            }
+            Event::Error { message } => {
+                failure.get_or_insert(Failure {
+                    status: 500,
+                    code: "server_error".to_owned(),
+                    message,
+                    param: None,
+                });
+            }
+            Event::Finished { reason, .. } => {
+                failure.get_or_insert(Failure {
+                    status: 500,
+                    code: "server_error".to_owned(),
+                    message: format!("the video request ended with {reason:?} and no video"),
+                    param: None,
+                });
+            }
+            _ => {}
+        }
+    }
+    let failed = failure.is_some() || media.is_none();
+    let outputs = match (failure, media) {
+        (Some(failure), _) => vec![Output::Failed(failure)],
+        (None, Some(media)) => vec![Output::Job(Box::new(job)), media],
+        (None, None) => vec![Output::Failed(Failure {
+            status: 500,
+            code: "server_error".to_owned(),
+            message: "the video request ended with no video".to_owned(),
+            param: None,
+        })],
+    };
+
+    let mut pooled = handlers.checkout(builtins, package, handlers::HandlerContext::default())?;
+    let response = pooled
+        .get_mut()?
+        .respond(&video.key, &video.request, &outputs)
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    Ok(Some(wire::operated::Reports::FormattedEvents(
+        wire::FormattedEvents {
+            session: Vec::new(),
+            response: response.bytes,
+            finished: true,
+            failed,
+            samples: Vec::new(),
+        },
+    )))
+}
+
 /// Refuses a launch that states no epoch or host, or a world whose inherited sockets disagree
 /// with the role it states, by name rather than at the claim or the first collective.
 fn check(launch: &EngineArgs) -> Result<()> {
@@ -1042,14 +1187,15 @@ pub(crate) struct MainProcess {
     /// Engine-hosted wasm protocol `Handler` pool (inference pool + isolated `/metrics`/`/admin`
     /// host), lazily instantiated over `evoserve-builtins` and the deployment's module.
     handlers: Arc<HandlerPool>,
-    /// The handlers waiting for the rows they fetched (`wire::Fetch`), by the id of the command
-    /// whose response was their fetch, each with the front the response comes from: a
-    /// `FetchResponse` naming that id resumes the handler, and the front's close fails it.
+    /// The handlers waiting for what they asked the daemon (the rows of a `wire::Fetch`, the
+    /// media of a `wire::FetchMedia`), by the id of the command whose response was their ask,
+    /// each with the front the answer comes from: a `FetchResponse` or `MediaFetched` naming that
+    /// id resumes the handler, and the front's close fails it.
     #[expect(
         clippy::type_complexity,
-        reason = "each waiting handler's front and the channel its rows arrive on, by command id"
+        reason = "each waiting handler's front and the channel its answer arrives on, by command id"
     )]
-    fetches: Arc<std::sync::Mutex<HashMap<u64, (usize, Sender<wire::FetchResponse>)>>>,
+    fetches: Arc<std::sync::Mutex<HashMap<u64, (usize, Sender<Answer>)>>>,
     /// Engine-hosted wasm `Controller` runtime, lazily opened over
     /// `evoserve-builtins` and the deployment's module when `TuneControllers` arrives.
     controller: Arc<std::sync::Mutex<Option<controllers::ControllerHost>>>,
@@ -1233,11 +1379,47 @@ impl MainProcess {
 
     /// Relays the start's ask for `devices`'s room to the daemon as `RoomWanted`, its response to
     /// go to `response` once the daemon's `Room` names it.
+    ///
+    /// A serving engine that prepares a generation makes the room the generation's load asks for
+    /// (a retained weight of a new layout, say) itself, as it makes its new graphs' room: its own
+    /// KV cache gives back the tail segments each named GPU's quota lacks, under the rules every
+    /// `MakeRoom` follows ([`operations::make_room`]), and grows back into them once the update
+    /// ends ([`Self::grow_after_update`]). The daemon gives a serving engine no room of another
+    /// engine's for its own update.
     fn want_room(
         &mut self,
         devices: Vec<crate::memory::room::DeviceRoom>,
         response: Sender<std::result::Result<(), String>>,
     ) {
+        if let Update::Preparing(generation) = self.update
+            && let Ok((schedulers, head, binding)) = self.segment_parts()
+        {
+            let lacking: BTreeMap<[u8; 16], u64> = devices.into_iter().collect();
+            tracing::info!(
+                generation,
+                ?lacking,
+                "the KV cache gives room to a generation's load"
+            );
+            let bound = self.launch.engine_config.worker.compare_timeout;
+            let job = Box::new(move || {
+                operations::make_room(&schedulers, &head, &binding, (0, &lacking), true, bound)
+            });
+            let (reply, replied) = crossbeam_channel::bounded(1);
+            self.make_room(generation, job, reply);
+            // The load waits on its own thread; the control thread goes on.
+            let forwarded = std::thread::Builder::new()
+                .name("engine-room".to_owned())
+                .spawn(move || {
+                    let made = replied.recv().unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!("the engine ended before making room"))
+                    });
+                    let _ = response.send(made.map_err(|error| format!("{error:#}")));
+                });
+            if let Err(error) = forwarded {
+                tracing::warn!(%error, "the response to a generation's ask for room has no thread");
+            }
+            return;
+        }
         let id = self.next_room;
         self.next_room += 1;
         tracing::info!(id, devices = ?devices, "the start asks the daemon for room in its GPUs' quotas");
@@ -1277,6 +1459,9 @@ impl MainProcess {
         let probes = Arc::clone(&self.next_request);
         let agreed = self.agreed;
         let arrived_at = registry::clock::now();
+        // The trace id the daemon gave the request the bytes may complete: every stage of its
+        // handling here names it, and so does every request it lowers to (0: none is recorded).
+        let trace = req.trace;
 
         // An admin request, or a `/metrics` request whose rows a daemon of an interface before
         // `proto::METRICS` handed with it, runs on the admin worker.
@@ -1317,15 +1502,24 @@ impl MainProcess {
                     let sent = control.send(Completed::Operated {
                         front,
                         id: asked,
-                        result: Ok(Some(wire::operated::Reports::Fetch(fetch))),
+                        result: Box::new(Ok(Some(wire::operated::Reports::Fetch(fetch)))),
                     });
                     if sent.is_err() {
                         service::lock(&fetches).remove(&asked);
                         return Err("the engine's control thread ended".to_owned());
                     }
-                    let response = answered.recv().map_err(|_| {
-                        "the daemon's link closed before it answered the fetch".to_owned()
-                    })?;
+                    let response = match answered.recv() {
+                        Ok(Answer::Rows(response)) => response,
+                        Ok(Answer::Media(fetched, _)) => {
+                            reply_to.store(fetched.id, Ordering::Release);
+                            return Err("the daemon answered a fetch with media".to_owned());
+                        }
+                        Err(_) => {
+                            return Err(
+                                "the daemon's link closed before it answered the fetch".to_owned()
+                            );
+                        }
+                    };
                     reply_to.store(response.id, Ordering::Release);
                     if response.error.is_empty() {
                         Ok(response.rows)
@@ -1335,12 +1529,83 @@ impl MainProcess {
                 },
             ))
         };
+        // A video request's references named by URL are the leader daemon's to resolve: the
+        // handler reports a `FetchMedia` as the response to the command `reply_to` names, waits
+        // on its thread for the `MediaFetched` that answers it, with the media beside it, and
+        // makes that answer the command its next response answers.
+        let resolve_media = {
+            let fetches = Arc::clone(&self.fetches);
+            let control = self.completed.0.clone();
+            let reply_to = Arc::clone(&reply_to);
+            move |remote: video::Remote| -> std::result::Result<Vec<Vec<u8>>, video::Unresolved> {
+                let failed = |message: String| {
+                    video::Unresolved::Failed(evoserve::handler::Failure {
+                        status: 500,
+                        code: "server_error".to_owned(),
+                        message,
+                        param: None,
+                    })
+                };
+                if agreed.0 < proto::MEDIA_URLS {
+                    return Err(video::Unresolved::Failed(evoserve::handler::Failure {
+                        status: 501,
+                        code: "unsupported_action".to_owned(),
+                        message: "this deployment's daemon resolves no media URL; send each \
+                                  reference as a base64 `data:` URL"
+                            .to_owned(),
+                        param: None,
+                    }));
+                }
+                let asked = reply_to.load(Ordering::Acquire);
+                let (answer, answered) = crossbeam_channel::bounded(1);
+                // Registered before the ask is sent, so an answer that arrives at once finds it.
+                service::lock(&fetches).insert(asked, (front, answer));
+                let fetch = wire::FetchMedia {
+                    urls: remote.urls,
+                    inline_bytes: remote.inline_bytes,
+                };
+                let sent = control.send(Completed::Operated {
+                    front,
+                    id: asked,
+                    result: Box::new(Ok(Some(wire::operated::Reports::FetchMedia(fetch)))),
+                });
+                if sent.is_err() {
+                    service::lock(&fetches).remove(&asked);
+                    return Err(failed("the engine's control thread ended".to_owned()));
+                }
+                let (fetched, media) = match answered.recv() {
+                    Ok(Answer::Media(fetched, media)) => (fetched, media),
+                    Ok(Answer::Rows(response)) => {
+                        reply_to.store(response.id, Ordering::Release);
+                        return Err(failed("the daemon answered media with rows".to_owned()));
+                    }
+                    Err(_) => {
+                        return Err(failed(
+                            "the daemon's link closed before it resolved the media".to_owned(),
+                        ));
+                    }
+                };
+                reply_to.store(fetched.id, Ordering::Release);
+                if !fetched.error.is_empty() {
+                    return Err(video::Unresolved::Refused {
+                        position: usize::try_from(fetched.refused).unwrap_or(usize::MAX),
+                        message: fetched.error,
+                    });
+                }
+                Ok(media.iter().map(|medium| medium.bytes().to_vec()).collect())
+            }
+        };
         let job_reply_to = Arc::clone(&reply_to);
         let job: Job = Box::new(move || {
+            // The request is the pooled thread's while it handles it: a service its packages call
+            // meanwhile (the media a processor reads) records its stages under the request's id.
+            let _attached = service::span::attach(trace);
             let result = (|| -> Result<Option<wire::operated::Reports>> {
+                let capabilities =
+                    video::capabilities(req.capabilities, chat.media(), &modules, &engine_config);
                 let context = handlers::HandlerContext {
                     models: req.models,
-                    capabilities: req.capabilities,
+                    capabilities,
                     stats_json: req.stats_json,
                     events_json: Vec::new(),
                     fetch,
@@ -1360,6 +1625,7 @@ impl MainProcess {
                     max_request_head: usize::try_from(req.max_request_head).unwrap_or(0),
                 };
                 let mut pooled_host: Option<PooledHandler<'_>> = None;
+                let parsing = service::span::now();
                 let accepted = if is_observability && !is_query {
                     handlers.with_admin(&builtins, package.as_ref(), context, |host| {
                         host.accept_with(&req.input, &policy)
@@ -1370,22 +1636,29 @@ impl MainProcess {
                     } else {
                         handlers.checkout(&builtins, package.as_ref(), context)?
                     };
-                    match pooled.get_mut().accept_with(&req.input, &policy) {
+                    match pooled.get_mut()?.accept_with(&req.input, &policy) {
                         Ok(frame) => {
                             pooled_host = Some(pooled);
                             frame
                         }
                         Err(err) => {
-                            if matches!(
-                                err,
-                                registry::Error::Fault(_) | registry::Error::Ended(_)
-                            ) {
+                            if matches!(err, registry::Error::Fault(_) | registry::Error::Ended(_))
+                            {
                                 pooled.discard();
                             }
                             return Err(anyhow::anyhow!("{err}"));
                         }
                     }
                 };
+                // The handler framed and parsed a request: bytes that complete none parse nothing.
+                if trace != 0 && !matches!(accepted, handlers::AcceptedFrame::NeedMore) {
+                    service::span::interval(
+                        service::span::Stage::Parse,
+                        trace,
+                        parsing,
+                        service::span::now(),
+                    );
+                }
                 let handled = match accepted {
                     handlers::AcceptedFrame::NeedMore => wire::HandledBytes {
                         need_more: true,
@@ -1431,7 +1704,7 @@ impl MainProcess {
                                 handlers::HandlerContext::default(),
                             )?,
                         };
-                        let host = pooled.get_mut();
+                        let host = pooled.get_mut()?;
                         let respond_failed =
                             |host: &mut handlers::HandlerHost,
                              key: &str,
@@ -1518,6 +1791,159 @@ impl MainProcess {
                                 },
                             )));
                         }
+                        // A video request lowers through its model's processor into one media
+                        // request: a background one becomes a job of the leader daemon, which
+                        // keeps its record; a synchronous one is computed as any request.
+                        if let Some(evoserve::request::Action::Video { content_type, body }) =
+                            request.action()
+                        {
+                            if agreed.0 < proto::MEDIA_REQUESTS
+                                || (request.is_background() && agreed.0 < proto::JOBS)
+                            {
+                                let failure = evoserve::handler::Failure {
+                                    status: 501,
+                                    code: "unsupported_action".to_owned(),
+                                    message: "this deployment's daemon submits no media request"
+                                        .to_owned(),
+                                    param: None,
+                                };
+                                return Ok(Some(wire::operated::Reports::HandledBytes(
+                                    respond_failed(host, &key, &request, failure)?,
+                                )));
+                            }
+                            let (processors, max_model_len) = chat.media();
+                            let lowered = video::served(&engine_config, max_model_len)
+                                .map_err(|message| evoserve::handler::Failure {
+                                    status: 500,
+                                    code: "server_error".to_owned(),
+                                    message,
+                                    param: None,
+                                })
+                                .and_then(|served| {
+                                    // A request that states no seed draws one: the arrival
+                                    // instant, apart from any other request's by its count.
+                                    let parse =
+                                        service::span::request(service::span::Stage::Parse, trace);
+                                    let parsed = video::parse(
+                                        content_type,
+                                        body,
+                                        || {
+                                            arrived_at.rotate_left(17)
+                                                ^ probes.fetch_add(1, Ordering::Relaxed)
+                                        },
+                                        &engine_config.media,
+                                        resolve_media,
+                                    )?;
+                                    drop(parse);
+                                    // The processor lowers the video's conditions: each medium
+                                    // it reads and each image it resizes is a stage of the
+                                    // request (`fetch`, `preprocess`; `crate::package::media`).
+                                    video::lower(processors, &modules, parsed, &served, None)
+                                });
+                            let mut lowered = match lowered {
+                                Ok(lowered) => lowered,
+                                Err(failure) => {
+                                    return Ok(Some(wire::operated::Reports::HandledBytes(
+                                        respond_failed(host, &key, &request, failure)?,
+                                    )));
+                                }
+                            };
+                            lowered.request.trace = trace;
+                            // The deployment's routing program places token requests by their
+                            // prompts' cached prefixes; a media request names no slot, and the
+                            // leader's route of it (`Route`) takes the scheduler of the fewest
+                            // running requests.
+                            let (prefill_slot, decode_slot) = (None, None);
+                            let background = request.is_background();
+                            let media = &lowered.request.media;
+                            let record = wire::JobRecord {
+                                model: lowered.model.clone().unwrap_or_default(),
+                                seconds: format!(
+                                    "{}",
+                                    f64::from(media.frames) / f64::from(media.fps.max(1))
+                                ),
+                                num_frames: media.frames,
+                                fps: media.fps,
+                                size: format!("{}x{}", media.width, media.height),
+                                total_steps: lowered.request.total_steps(),
+                                ..wire::JobRecord::default()
+                            };
+                            // A video request answers where its handler named, as a token
+                            // request does (`Request::reply_to`).
+                            let reply_to = request.replies_to().map(|reply_to| wire::ReplyTo {
+                                address: reply_to.address.clone(),
+                                preamble: reply_to.preamble.clone(),
+                            });
+                            let subscription = handlers::Subscription {
+                                key,
+                                request: request.accepted(),
+                            };
+                            // A job's records are the daemon's; a synchronous request's response
+                            // states its record's facts, which its session carries.
+                            let session = if background {
+                                service::msgpack::encode(&subscription)
+                            } else {
+                                service::msgpack::encode(&handlers::VideoSession {
+                                    video: subscription,
+                                    model: record.model.clone(),
+                                    seconds: record.seconds.clone(),
+                                    num_frames: record.num_frames,
+                                    fps: record.fps,
+                                    size: record.size.clone(),
+                                    total_steps: record.total_steps,
+                                })
+                            }
+                            .map_err(|err| anyhow::anyhow!("encoding a video session: {err}"))?;
+                            let task = wire::ComputeTask {
+                                request: proto::request::Request::from(lowered.request)
+                                    .encode_wire(),
+                                session: session.clone(),
+                                streamed: false,
+                                return_logprobs: false,
+                                prefill_slot,
+                                decode_slot,
+                                choices: Vec::new(),
+                                reply_to,
+                                conditions: lowered.conditions,
+                            };
+                            let handled = if background {
+                                wire::HandledBytes {
+                                    need_more: false,
+                                    need_bytes: 0,
+                                    consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
+                                    response: Vec::new(),
+                                    close_after: false,
+                                    compute: None,
+                                    subscription: None,
+                                    job: Some(wire::JobRequest {
+                                        session,
+                                        kind: Some(wire::job_request::Kind::Create(
+                                            wire::JobCreate {
+                                                task: Some(task),
+                                                record: Some(record),
+                                            },
+                                        )),
+                                    }),
+                                }
+                            } else {
+                                wire::HandledBytes {
+                                    need_more: false,
+                                    need_bytes: 0,
+                                    consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
+                                    response: Vec::new(),
+                                    close_after: false,
+                                    compute: Some(task),
+                                    subscription: None,
+                                    job: None,
+                                }
+                            };
+                            return Ok(Some(wire::operated::Reports::HandledBytes(handled)));
+                        }
+                        // A chat request renders its messages into one choice and a
+                        // completion tokenizes its prompts into one choice per prompt and
+                        // sample; every choice lowers into a generation request of its own,
+                        // which the rest of this path routes, submits and formats alike. The
+                        // daemon's engine client names each request as it submits it.
                         // A generation renders a conversation or tokenizes a text into each
                         // prompt's tokens, and computes each prompt once per sample; every
                         // choice lowers into a generation request of its own, which the rest of
@@ -1528,6 +1954,7 @@ impl MainProcess {
                                 &modules,
                                 generate,
                                 RequestId(0),
+                                trace,
                                 limits.as_ref(),
                                 fallback_max_logprobs,
                             ),
@@ -1574,11 +2001,15 @@ impl MainProcess {
                             req.slots.iter().map(router::Slot::from).collect();
                         let mut return_logprobs = false;
                         let mut prepare = |lowered: chat::LoweredChatRequest| {
+                            // The route the lowering proposes is asked once: a request it leaves
+                            // unrouted waits at the leader, which counts its wait under the
+                            // waiter number it gives it.
                             let route = service::lock(&router_slot).route(
                                 &engine_config,
                                 (&builtins, package.as_ref()),
                                 &lowered.generation,
                                 &slots,
+                                None,
                             );
                             let (prefill_slot, decode_slot) = match route {
                                 Some((prefill, decode)) => {
@@ -1629,6 +2060,7 @@ impl MainProcess {
                                 decode_slot: first_task.decode_slot,
                                 choices: tasks,
                                 reply_to,
+                                conditions: Vec::new(),
                             }),
                             subscription: None,
                             job: None,
@@ -1645,7 +2077,7 @@ impl MainProcess {
             Completed::Operated {
                 front,
                 id: job_reply_to.load(Ordering::Acquire),
-                result,
+                result: Box::new(result),
             }
         });
         if is_query {
@@ -1671,16 +2103,35 @@ impl MainProcess {
 
     /// `FetchResponse`: resumes the handler that waits for the rows it fetched.
     fn fetch_response(&mut self, front: usize, response: wire::FetchResponse) {
-        let waiting = service::lock(&self.fetches).remove(&response.correlation_id);
+        let (id, correlation_id) = (response.id, response.correlation_id);
+        self.answer(front, id, correlation_id, Answer::Rows(response));
+    }
+
+    /// `MediaFetched`: resumes the handler that waits for the media its request names by URL,
+    /// `media` the media that came with the answer, in the order the handler named them.
+    fn media_fetched(
+        &mut self,
+        front: usize,
+        fetched: wire::MediaFetched,
+        media: Vec<Arc<proto::MappedMedia>>,
+    ) {
+        let (id, correlation_id) = (fetched.id, fetched.correlation_id);
+        self.answer(front, id, correlation_id, Answer::Media(fetched, media));
+    }
+
+    /// Hands `answer` (command `id`) to the handler that waits for the answer to the ask it
+    /// reported as the response to command `correlation_id`.
+    fn answer(&mut self, front: usize, id: u64, correlation_id: u64, answer: Answer) {
+        let waiting = service::lock(&self.fetches).remove(&correlation_id);
         match waiting {
-            Some((_, answer)) => {
-                let _ = answer.send(response);
+            Some((_, waiter)) => {
+                let _ = waiter.send(answer);
             }
             None => tracing::warn!(
                 front,
-                id = response.id,
-                correlation_id = response.correlation_id,
-                "a fetch's response that no handler waits for"
+                id,
+                correlation_id,
+                "an answer to an ask that no handler waits for"
             ),
         }
     }
@@ -1691,12 +2142,23 @@ impl MainProcess {
     fn format_events(&mut self, front: usize, req: wire::FormatEvents) {
         let handlers = Arc::clone(&self.handlers);
         let (builtins, package) = (self.options.builtins.clone(), self.options.package.clone());
-        let fallback_modules =
-            crate::package::processor::Modules::of(&builtins, package.as_ref());
+        let fallback_modules = crate::package::processor::Modules::of(&builtins, package.as_ref());
         let chat = self.chat_engine();
 
         self.work_pooled(Box::new(move || {
             let result = (|| -> Result<Option<wire::operated::Reports>> {
+                // A synchronous video request's events are its job's: the handler responds to
+                // its record and its video once they ended.
+                if let Ok(video) =
+                    service::msgpack::decode::<handlers::VideoSession>(&req.session)
+                {
+                    return format_video(
+                        &handlers,
+                        (&builtins, package.as_ref()),
+                        video,
+                        req.events.clone(),
+                    );
+                }
                 let mut session: chat::ChatFormatSession =
                     service::msgpack::decode(&req.session)
                         .map_err(|err| anyhow::anyhow!("decoding chat session: {err}"))?;
@@ -1724,6 +2186,7 @@ impl MainProcess {
                         .map_err(|err| err.to_string())?;
                     match pooled
                         .get_mut()
+                        .map_err(|err| err.to_string())?
                         .respond_without_probe(key, request, outputs)
                     {
                         Ok(resp) => Ok(resp),
@@ -1756,7 +2219,7 @@ impl MainProcess {
             Completed::Operated {
                 front,
                 id: req.id,
-                result,
+                result: Box::new(result),
             }
         }));
     }
@@ -1771,16 +2234,27 @@ impl MainProcess {
 
         self.work_pooled(Box::new(move || {
             let result = (|| -> Result<Option<wire::operated::Reports>> {
-                let proto::request::Request::Generation(request) =
-                    proto::request::Request::decode_wire(&req.request)
-                        .map_err(|err| anyhow::anyhow!("the routed request: {err}"))?;
+                let decoded = proto::request::Request::decode_wire(&req.request)
+                    .map_err(|err| anyhow::anyhow!("the routed request: {err}"))?;
                 let slots: Vec<router::Slot> = req.slots.iter().map(router::Slot::from).collect();
-                let routed = service::lock(&router).route(
-                    &engine_config,
-                    (&builtins, package.as_ref()),
-                    &request,
-                    &slots,
-                );
+                // The routing program places a token request by its prompt's cached prefix; a
+                // media request reads no cached block, so it goes to the scheduler of the
+                // fewest running requests, the first of them on a tie.
+                let routed = match &decoded {
+                    proto::request::Request::Generation(request) => service::lock(&router)
+                        .route(
+                            &engine_config,
+                            (&builtins, package.as_ref()),
+                            request,
+                            &slots,
+                            Some(req.waiter),
+                        ),
+                    proto::request::Request::Media(_) => slots
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, slot)| slot.running)
+                        .map(|(index, _)| (index, index)),
+                };
                 let index = |slot: usize| u32::try_from(slot).ok();
                 Ok(Some(wire::operated::Reports::Routed(wire::Routed {
                     prefill_slot: routed.and_then(|(prefill, _)| index(prefill)),
@@ -1790,7 +2264,7 @@ impl MainProcess {
             Completed::Operated {
                 front,
                 id: req.id,
-                result,
+                result: Box::new(result),
             }
         }));
     }
@@ -1817,7 +2291,7 @@ impl MainProcess {
                     handlers::HandlerContext::default(),
                 )?;
                 let response = pooled
-                    .get_mut()
+                    .get_mut()?
                     .respond(&key, &request, &outputs)
                     .map_err(|err| anyhow::anyhow!("{err}"))?;
                 Ok(Some(wire::operated::Reports::FormattedEvents(
@@ -1830,7 +2304,11 @@ impl MainProcess {
                     },
                 )))
             })();
-            Completed::Operated { front, id, result }
+            Completed::Operated {
+                front,
+                id,
+                result: Box::new(result),
+            }
         }));
     }
 
@@ -1876,7 +2354,7 @@ impl MainProcess {
             Completed::Operated {
                 front,
                 id: req.id,
-                result,
+                result: Box::new(result),
             }
         });
         if self.admin_pool.send(job).is_err() {
@@ -2052,7 +2530,7 @@ impl MainProcess {
                 }
             },
             Completed::Attached { address, result } => self.attached(&address, result),
-            Completed::Operated { front, id, result } => self.operated(front, id, result),
+            Completed::Operated { front, id, result } => self.operated(front, id, *result),
             Completed::FractionsLowered {
                 front,
                 id,
@@ -2093,6 +2571,10 @@ impl MainProcess {
                 Some(wire::to_engine::Kind::Command(command)) => {
                     self.request_command(front, command);
                 }
+                // The media a handler's `FetchMedia` asked for come with their answer's frame.
+                Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(engine_command::Kind::MediaFetched(fetched)),
+                })) => self.media_fetched(front, fetched, media),
                 Some(wire::to_engine::Kind::Engine(command)) => {
                     self.engine_command(front, command);
                 }
@@ -2178,7 +2660,7 @@ impl MainProcess {
             }
             Output::NumericalFault(batch, requests) => self.numerical_fault(batch, requests),
             Output::Shrunk(region, units) => self.shrunk(region, units),
-            Output::Handoff(request, handoff) => self.handoff(scheduler, request, handoff),
+            Output::Idle(idle) => self.scheduler_idle(scheduler, idle),
             Output::Failed(error) => {
                 let reason = format!("scheduler {scheduler} failed: {error}");
                 self.fail(
@@ -2191,6 +2673,29 @@ impl MainProcess {
                 );
             }
         }
+    }
+
+    /// Scheduler `scheduler` holds no request (`idle`) or holds one again: the shadow sandbox's
+    /// baseline is granted the GPUs while every scheduler of the engine is idle, and held at its
+    /// next probe step otherwise (`shadow::ShadowSandbox::serving_idle`).
+    fn scheduler_idle(&mut self, scheduler: usize, idle: bool) {
+        if let Some(thread) = self
+            .engine
+            .as_mut()
+            .and_then(|engine| engine.schedulers.get_mut(scheduler))
+        {
+            thread.idle = idle;
+        }
+        if let Some(sandbox) = &self.shadow {
+            sandbox.serving_idle(self.serving_idle());
+        }
+    }
+
+    /// Whether every scheduler of the engine holds no request: none waits or runs.
+    fn serving_idle(&self) -> bool {
+        self.engine
+            .as_ref()
+            .is_some_and(|engine| engine.schedulers.iter().all(|scheduler| scheduler.idle))
     }
 
     /// Each scheduler's channel out, in the order of the session's schedulers; none while
@@ -2299,8 +2804,13 @@ impl MainProcess {
     /// its orderly close after a failure, handing the engine to the caller as it is, since a
     /// device or a collective may hold every rank ([`Failed`]).
     fn end(mut self, ending: Result<()>) -> std::result::Result<(), Failed> {
-        // The shadow sandbox ends with the engine, whatever way it ends.
-        drop(self.shadow.take());
+        // The shadow sandbox ends with the engine, whatever way it ends, and before the engine
+        // reports `Stopped`, after which its daemon ends the engine's session by signal: closed
+        // explicitly, as a starting sandbox's thread still holds the handle, the sandbox is
+        // reaped and its NCCL files removed here, starting or serving.
+        if let Some(sandbox) = self.shadow.take() {
+            sandbox.close();
+        }
         if let Err(error) = ending {
             return Err(Failed {
                 error,
@@ -2370,6 +2880,7 @@ impl MainProcess {
             proto::request::MigrationCause::Loss,
             &inboxes,
             Some(Instant::now()),
+            false,
             false,
         ) {
             // A scheduler that stopped replies to nothing: its requests ended with it.
@@ -2485,7 +2996,9 @@ impl MainProcess {
         self.grow_kept();
 
         // The resident shadow sandbox starts once the engine serves, beside it: every later
-        // generation update is verified there before it reaches the engine (`shadow`).
+        // generation update is verified there before it reaches the engine (`shadow`). Its
+        // setup runs at once; its baseline suite waits until no request runs or waits, or until
+        // an update needs it.
         if self.shadow.is_none()
             && self
                 .engine
@@ -2498,6 +3011,7 @@ impl MainProcess {
                 self.launch.clone(),
                 storage,
                 self.options.clone(),
+                self.serving_idle(),
             ));
         }
     }
@@ -2643,7 +3157,11 @@ impl MainProcess {
         let sandbox = self.shadow.clone();
         // The scheduler node waits, before it states the generation prepared, until every rank
         // installed the buckets the switch moves first; a peer's ranks are waited for through it.
-        let route = engine.upstream.is_none().then(|| engine.groups.clone()).flatten();
+        let route = engine
+            .upstream
+            .is_none()
+            .then(|| engine.groups.clone())
+            .flatten();
         let binding = Arc::clone(&engine.binding);
         let peer_modules = engine.peer_modules.clone();
         let control = self.completed.0.clone();
@@ -2709,7 +3227,7 @@ impl MainProcess {
             let (schedulers, head, binding) =
                 (schedulers.clone(), Arc::clone(head), Arc::clone(binding));
             let job = Box::new(move || {
-                operations::make_room(&schedulers, &head, &binding, 0, &lacking, true)
+                operations::make_room(&schedulers, &head, &binding, (0, &lacking), true, bound)
             });
             let (reply, replied) = crossbeam_channel::bounded(1);
             room_control
@@ -2729,24 +3247,26 @@ impl MainProcess {
             // so building wasm modules never stalls HTTP intake or `/v1/models`.
             let next_probes = crate::probes::device(&builtins, package.as_ref());
             if let Some(markers) = crate::profiling::markers::Markers::installed() {
-                markers.place(generation, next_probes.clone());
+                markers.place(generation, Arc::clone(&next_probes));
             }
-            if let Some(options) = options.as_mut() {
-                let serving_probes = crate::probes::device(
-                    &serving_options.builtins,
-                    serving_options.package.as_ref(),
-                );
-                options.recapture = next_probes != serving_probes;
-            }
-            // The generation is verified in the shadow sandbox before anything of it reaches the
-            // engine.
-            let resolved: Result<Vec<String>> = verify(
-                sandbox.as_ref(),
-                (generation, options.as_ref()),
-                bound,
-                (&serving_options, &engine_config),
-            );
-            let uncompared = match resolved {
+            let mut resolve = || -> Result<Vec<String>> {
+                if let Some(options) = options.as_mut() {
+                    let serving_probes = crate::probes::device(
+                        &serving_options.builtins,
+                        serving_options.package.as_ref(),
+                    );
+                    options.recapture = next_probes != serving_probes;
+                }
+                // The generation is verified in the shadow sandbox before anything of it
+                // reaches the engine.
+                verify(
+                    sandbox.as_ref(),
+                    (generation, options.as_ref()),
+                    bound,
+                    (&serving_options, &engine_config),
+                )
+            };
+            let uncompared = match resolve() {
                 Ok(uncompared) => uncompared,
                 Err(error) => {
                     if let Some(peer_modules) = peer_modules.as_ref() {
@@ -3018,7 +3538,11 @@ impl MainProcess {
                     },
                 )))
             })();
-            Completed::Operated { front, id, result }
+            Completed::Operated {
+                front,
+                id,
+                result: Box::new(result),
+            }
         }));
     }
 
@@ -3096,7 +3620,11 @@ impl MainProcess {
                 };
                 Ok(Some(wire::operated::Reports::ControllerDecision(decision)))
             })();
-            Completed::Operated { front, id, result }
+            Completed::Operated {
+                front,
+                id,
+                result: Box::new(result),
+            }
         }));
     }
 
@@ -3295,6 +3823,11 @@ impl MainProcess {
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
+        // The engine serves the generation from here on; the sandbox learns it when the job
+        // below ends (`committed`, `rolled_back`), and verifies nothing before.
+        if let Some(sandbox) = &self.shadow {
+            sandbox.committing(generation);
+        }
         // A peer's ranks commit on the scheduler node's frame, which switched them before the
         // trial began: the regions the generation replaced on its devices are given back.
         let binding = Arc::clone(&engine.binding);
@@ -3381,6 +3914,9 @@ impl MainProcess {
 
     fn committed(&mut self, generation: u64, committed: Result<()>) {
         if let Err(error) = committed {
+            if let Some(sandbox) = &self.shadow {
+                sandbox.settled(generation);
+            }
             let reason = format!("the commit of generation {generation} failed: {error:#}");
             return self.fail(
                 reason.clone(),
@@ -3480,6 +4016,9 @@ impl MainProcess {
     /// A switch back to `kept` ended.
     fn rolled_back(&mut self, kept: u64, update: u64, reason: String, rolled: Result<()>) {
         if let Err(error) = rolled {
+            if let Some(sandbox) = &self.shadow {
+                sandbox.settled(self.generation);
+            }
             let reason = format!("the rollback to generation {kept} failed: {error:#}");
             return self.fail(
                 reason.clone(),
@@ -3542,10 +4081,12 @@ impl MainProcess {
         // A complete drain has no deadline: its requests continue nowhere else.
         let deadline =
             (!drain.complete).then(|| Instant::now() + Duration::from_millis(drain.deadline_ms));
+        // A complete drain lends nothing: its requests continue nowhere else.
+        let lend = drain.lend && !drain.complete;
         let schedulers = engine.inboxes();
         let (epoch, shrink) = (drain.epoch, drain.shrink);
         self.serial(Box::new(move || {
-            let replies = epoch::drain(&schedulers, deadline, shrink);
+            let replies = epoch::drain(&schedulers, deadline, shrink, lend);
             Completed::Draining { epoch, replies }
         }));
     }
@@ -3587,24 +4128,6 @@ impl MainProcess {
     /// A scheduler's region `region` shrank to `units`: the segments it no longer covers are
     /// withdrawn and released on the operations thread on every rank that maps it, the peers'
     /// included, and the daemon is told once per host whose devices gave memory back.
-    /// Scheduler `scheduler`'s request `request` imports a lend: replies immediately with the
-    /// default handoff path without a Storage Server round-trip (push over NIXL when a session
-    /// head is present, or read over NIXL otherwise).
-    fn handoff(&mut self, scheduler: usize, request: RequestId, _handoff: evoserve::kv::Handoff) {
-        let Some(engine) = self.engine.as_ref() else {
-            return;
-        };
-        let Some(inbox) = engine.inboxes().into_iter().nth(scheduler) else {
-            return;
-        };
-        let path = if engine.head.is_some() {
-            evoserve::kv::Path::Push(evoserve::kv::Transport::Nixl)
-        } else {
-            evoserve::kv::Path::Read(evoserve::kv::Transport::Nixl)
-        };
-        let _ = inbox.send(crate::scheduler::Message::Path(request, path));
-    }
-
     fn shrunk(&mut self, region: u8, units: u32) {
         // An engine with no session head of its own holds no segment to release.
         let Some((engine, head)) = self
@@ -3698,6 +4221,12 @@ impl MainProcess {
                 rows_len = response.rows.len(),
                 "an engine command (FetchResponse)"
             ),
+            Kind::MediaFetched(fetched) => tracing::debug!(
+                front,
+                id = fetched.id,
+                correlation_id = fetched.correlation_id,
+                "an engine command (MediaFetched)"
+            ),
             // The daemon calls the controllers every period while the deployment serves.
             Kind::TuneControllers(req) => tracing::debug!(
                 front,
@@ -3770,6 +4299,8 @@ impl MainProcess {
             }
             Kind::ReadSpans(read) => self.read_spans(front, read.id, read.since),
             Kind::FetchResponse(response) => self.fetch_response(front, response),
+            // An answer of media reaches its handler with them (`input`); this one came with none.
+            Kind::MediaFetched(fetched) => self.media_fetched(front, fetched, Vec::new()),
             Kind::HandleBytes(handle) => self.handle_bytes(front, handle),
             Kind::FormatEvents(format) => self.format_events(front, format),
             Kind::Route(route) => self.route(front, route),
@@ -3806,7 +4337,7 @@ impl MainProcess {
                     Completed::Operated {
                         front,
                         id: commit.id,
-                        result: reports,
+                        result: Box::new(reports),
                     }
                 }));
             }
@@ -3861,13 +4392,13 @@ impl MainProcess {
         config.kv_cache.prefix_caching = tuning.prefix_caching;
         config.kv_cache.host_tier = tuning.host_tier;
         config.kv_cache.boundary_interval = tuning.boundary_interval;
-        config.kv_cache.state_interval = tuning.state_interval;
         config.kv_cache.prefetch_timeout_base = tuning.prefetch_timeout_base;
         config.kv_cache.prefetch_timeout_per_ki_token = tuning.prefetch_timeout_per_ki_token;
         config.kv_cache.lease = tuning.lease;
         config.worker.watchdog_timeout = tuning.watchdog_timeout;
         config.worker.report_period = tuning.report_period;
         config.worker.compare_timeout = tuning.compare_timeout;
+        config.worker.shadow = tuning.shadow;
         config.worker.copy_budget = tuning.copy_budget;
         config.profiling.nvtx_ranges = tuning.nvtx_ranges;
         config.kv_events.clone_from(&tuning.kv_events);
@@ -3883,20 +4414,20 @@ impl MainProcess {
 }
 
 /// Verifies generation `generation` of graph options `options` in the engine's shadow
-/// `sandbox` before the engine prepares it: the sandbox runs its probe suite with the
-/// generation within `bound`, and the serving generation's `trial` controller judges the
-/// largest relative difference of its logits from the serving ones (the kept side judges the
-/// candidate), whose `Model::forward` probe compares the tokens each side chose. Nothing to
-/// verify for a generation of the serving options (other probes alone). Returns what of the
-/// generation went unverified, with the reason: the whole generation for an engine that runs no
-/// sandbox (its ranks lie on several hosts, or its weights are no checkpoint's), which the
-/// `Prepared` report states.
+/// `sandbox` before the engine prepares it: the sandbox runs its probe suite with the generation
+/// within `bound` and judges it under `config`'s bounds (`worker_config.shadow`); a generation it
+/// passes is then judged by the controllers of the serving generation's packages, which read the
+/// sandbox's metrics as series (the kept side judges the candidate), and its `Model::forward`
+/// probe compares the tokens each side chose. Nothing to verify for a generation of the serving
+/// options (other probes alone). Returns what of the generation went unverified, with the
+/// reason: the whole generation for an engine that runs no sandbox (its ranks lie on several
+/// hosts, or its weights are no checkpoint's), which the `Prepared` report states.
 ///
 /// # Errors
 ///
-/// A sandbox that does not start, a candidate it refuses, faults on or does not compute within
-/// its bounds, or one a controller answers the kept side's options for, with the operator the
-/// sandbox names as the one that diverged.
+/// A sandbox that does not start, a candidate it refuses (naming the bounds it failed, the step
+/// whose logits differed most and the operator that differed most), faults on or does not
+/// compute within its bounds, or one a controller answers the kept side's options for.
 fn verify(
     sandbox: Option<&Arc<shadow::ShadowSandbox>>,
     (generation, options): (u64, Option<&generation::Options>),
@@ -3914,32 +4445,80 @@ fn verify(
     let outcome = sandbox.verify(
         generation,
         (options.stated.clone(), options.serving.clone()),
-        bound,
+        (config.worker.shadow, bound),
     )?;
+    let metrics = &outcome.metrics;
+    let (worst_step, step_difference) = metrics
+        .worst_step
+        .as_ref()
+        .map_or(("", 0.0), |(_, label, difference)| {
+            (label.as_str(), *difference)
+        });
+    let operator = outcome.operator.as_ref();
     tracing::info!(
         generation,
-        max_relative_diff = outcome.max_relative_diff,
+        verdict = ?outcome.verdict,
+        rechecked = outcome.rechecked,
+        l_inf = metrics.l_inf,
+        js_mean = metrics.js_mean,
+        js_max = metrics.js_max,
+        l1_mean = metrics.l1_mean,
+        top1_dlogp_p50 = metrics.top1_dlogp_p50,
+        top1_dlogp_p95 = metrics.top1_dlogp_p95,
+        top1_dlogp_max = metrics.top1_dlogp_max,
+        near_tie_pass = metrics.near_tie_pass,
+        rows = metrics.rows,
+        flips = metrics.flips,
+        draft_mismatches = metrics.draft_mismatches,
+        worst_step,
+        step_difference,
+        operator_calls = operator.map(|check| check.calls),
+        operator_max_diff = operator.map(|check| check.largest),
+        worst_operator = operator.and_then(|check| check.worst.as_deref()),
+        operator_refused = operator.and_then(|check| check.refused.as_deref()),
         forward_ms = outcome.forward_ms,
         "the shadow sandbox computed the generation's probe steps"
     );
     agreement(&outcome);
 
-    let judged = judge(serving, config, outcome.max_relative_diff);
-    if let Err(error) = judged {
-        let error = match sandbox.diagnose(generation) {
-            Some(diagnosis) => error.context(diagnosis),
-            None => error,
+    if let shadow::Verdict::Refused(reason) = &outcome.verdict {
+        sandbox.discard(generation);
+        let operator = match operator {
+            Some(check) => match (&check.refused, &check.worst) {
+                (Some(refused), _) => format!(
+                    "; the per-operator comparison of {:?} on step {} was refused: {refused}",
+                    check.changed, check.step
+                ),
+                (None, Some(worst)) => format!(
+                    "; operator {worst} differed most on step {}, by {} over {} calls",
+                    check.step, check.largest, check.calls
+                ),
+                (None, None) => String::new(),
+            },
+            None => String::new(),
         };
+        bail!(
+            "the shadow sandbox refused generation {generation}: {reason}; probe step \
+             {worst_step} differed most, by {step_difference} (l_inf={}, js_max={}, l1_mean={}, \
+             top1_dlogp_p95={}, near_tie_pass={}){operator}",
+            metrics.l_inf,
+            metrics.js_max,
+            metrics.l1_mean,
+            metrics.top1_dlogp_p95,
+            metrics.near_tie_pass
+        );
+    }
+    if let Err(error) = judge(serving, config, &outcome) {
         sandbox.discard(generation);
         return Err(error);
     }
     Ok(Vec::new())
 }
 
-/// Judges a generation by `difference`, the largest relative difference of its probe steps'
-/// logits from the serving generation's: every controller the serving generation's packages of
-/// `serving` register is asked, with the series `comparison.max_relative_diff`, as the update
-/// prepares; one that answers the kept side's options abandons the generation.
+/// Judges a generation the shadow sandbox passed by the controllers the serving generation's
+/// packages of `serving` register, asked as the update prepares with the sandbox's metrics of
+/// `outcome` lent as the series `comparison.*` ([`COMPARISON_SERIES`]): one that answers the
+/// kept side's options abandons the generation.
 ///
 /// # Errors
 ///
@@ -3948,7 +4527,7 @@ fn verify(
 fn judge(
     serving: &proto::config::GraphOptions,
     config: &proto::config::EngineConfig,
-    difference: f64,
+    outcome: &shadow::VerifyOutcome,
 ) -> Result<()> {
     let built = crate::package::module(&serving.builtins)
         .map_err(|error| anyhow::anyhow!("building builtins for controller: {error}"))?;
@@ -3964,12 +4543,16 @@ fn judge(
     let mut kept = target.clone();
     kept.extra
         .insert("trial.side".to_owned(), "kept".to_owned());
-    let mut series = BTreeMap::new();
-    series.insert(
-        "comparison.max_relative_diff".to_owned(),
-        controllers::SeriesReadings::from_samples(&[difference]),
-    );
-    // The difference is lent as observed now: the phase the controllers judge begins and is
+    let series: BTreeMap<String, controllers::SeriesReadings> = comparison_series(outcome)
+        .into_iter()
+        .map(|(name, value)| {
+            (
+                name.to_owned(),
+                controllers::SeriesReadings::from_samples(&[value]),
+            )
+        })
+        .collect();
+    // The readings are lent as observed now: the phase the controllers judge begins and is
     // read at this instant of the base's clock.
     let now_ns = registry::clock::now();
     let context = controllers::ControllerContext {
@@ -3986,10 +4569,40 @@ fn judge(
     let tuned = host.tune(&target, context, controllers::Asked::Every);
     if let Some(name) = tuned.keeping(&kept) {
         bail!(
-            "controller `{name}` abandoned preparation: comparison.max_relative_diff={difference}"
+            "controller `{name}` abandoned preparation: comparison.max_relative_diff={}",
+            outcome.metrics.l_inf
         );
     }
     Ok(())
+}
+
+/// The series a preparation's controllers read of the shadow sandbox's outcome, by name.
+const COMPARISON_SERIES: [&str; 8] = [
+    "comparison.max_relative_diff",
+    "comparison.js_mean",
+    "comparison.js_max",
+    "comparison.l1_mean",
+    "comparison.top1_dlogp_p95",
+    "comparison.near_tie_pass",
+    "comparison.max_op_diff",
+    "comparison.draft_mismatches",
+];
+
+/// The readings of [`COMPARISON_SERIES`] in `outcome`, in order; `comparison.max_op_diff` is
+/// zero when no per-operator comparison ran.
+fn comparison_series(outcome: &shadow::VerifyOutcome) -> [(&'static str, f64); 8] {
+    let metrics = &outcome.metrics;
+    let values = [
+        metrics.l_inf,
+        metrics.js_mean,
+        metrics.js_max,
+        metrics.l1_mean,
+        metrics.top1_dlogp_p95,
+        metrics.near_tie_pass,
+        outcome.operator.as_ref().map_or(0.0, |check| check.largest),
+        metrics.draft_mismatches as f64,
+    ];
+    std::array::from_fn(|index| (COMPARISON_SERIES[index], values[index]))
 }
 
 /// Closes a `Model::forward` probe span of each side of a verified generation, when a probe
@@ -4161,7 +4774,7 @@ mod tests {
     /// Whether the instance accepted `bytes` as a complete request to compute: the built-in chat
     /// endpoint does, the deployment's asks for more bytes.
     fn computes(pooled: &mut PooledHandler<'_>, bytes: &[u8]) -> bool {
-        match pooled.get_mut().accept(bytes) {
+        match pooled.get_mut().unwrap().accept(bytes) {
             Ok(handlers::AcceptedFrame::Compute { .. }) => true,
             Ok(handlers::AcceptedFrame::NeedMore) => false,
             other => panic!("a complete chat request is computed or held, not {other:?}"),

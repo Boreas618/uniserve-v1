@@ -75,8 +75,9 @@ pub(crate) enum MainProcessRequest {
         /// The slot under which the request's entries are kept in the group.
         slot: u32,
         /// The request's record (`storage::runtime::Request::encode`), under
-        /// the request's number.
-        request: Vec<u8>,
+        /// the request's number; `None` for a completion that responds to no
+        /// request (`Move`, `Freed`).
+        request: Option<Vec<u8>>,
         /// The completion's record (`storage::runtime::Completion::encode`).
         completion: Vec<u8>,
     },
@@ -138,17 +139,21 @@ impl MainProcessRequest {
         group: GroupId,
         slot: u32,
         id: RequestId,
-        request: &Request,
+        request: Option<&Request>,
         completion: &Completion,
     ) -> Self {
-        let (mut encoded, mut response) = (Vec::new(), Vec::new());
-        request.encode(id, &mut encoded);
+        let request = request.map(|request| {
+            let mut encoded = Vec::new();
+            request.encode(id, &mut encoded);
+            encoded
+        });
+        let mut response = Vec::new();
         completion.encode(id, &mut response);
 
         Self::Map {
             group,
             slot,
-            request: encoded,
+            request,
             completion: response,
         }
     }
@@ -220,6 +225,12 @@ pub enum DataOperation {
     },
     /// Responds to the segment table of device region `region` of every rank of `groups`.
     SegmentTables { groups: Vec<GroupId>, region: u8 },
+    /// Responds to where each rank of `groups` (of every group for `None`) keeps its part of its
+    /// KV arena's units now, with its host's Storage Server endpoint: the runs of the segments
+    /// the arena holds, which the scheduler node states again at its own host
+    /// (`PlaceRemote`) after the ranks released or created segments, so the run index that
+    /// resolves a lend follows them.
+    Places { groups: Option<Vec<GroupId>> },
     /// Responds how many of the segments of device region `region` the ranks of `groups` gave
     /// back every such rank has room for; none when no such rank splits its memory of it.
     FittingSegments { groups: Vec<GroupId>, region: u8 },
@@ -242,6 +253,8 @@ pub enum DataOperation {
     RestoreGraphs,
     /// Reserves what the ranks' processes hold beside their pools in their GPUs' quotas.
     ReserveServing,
+    /// Instantiates every graph of the ranks' warm-up the probe left (`WeightBinding::instantiate_graphs`).
+    InstantiateGraphs,
     /// Puts the redistribution of the routed experts made for `order` in place. Responds to each
     /// rank's report.
     CommitExperts { order: BTreeMap<String, Vec<u32>> },
@@ -380,6 +393,9 @@ pub(crate) enum OperatedReply {
     Devices(Vec<u32>),
     /// Per-rank KV segment tables (`CreateSegments`, `SegmentTables`, `Sleep`).
     Tables(Vec<Option<CacheTable>>),
+    /// Per rank whose units the scheduler node states, its host's Storage Server endpoint and
+    /// where it keeps its part of its arena's units (`Places`).
+    Places(Vec<(String, Place)>),
     /// Segment count bound (`FittingSegments`, `WarmSegments`).
     Count(Option<u32>),
     /// Per-rank GPU UUID, room, and unit bytes (`DeviceRooms`).
@@ -406,6 +422,7 @@ impl OperatedReply {
             Self::Bool(_) => "bool",
             Self::Devices(_) => "devices",
             Self::Tables(_) => "tables",
+            Self::Places(_) => "places",
             Self::Count(_) => "count",
             Self::DeviceRooms(_) => "device_rooms",
             Self::WarmRooms(_) => "warm_rooms",
@@ -805,12 +822,10 @@ mod link_tests {
             regions: vec![(0, 128)],
             segments: vec![vec![(segment, 0, 129)]],
             limits: vec![129],
-            registers: vec![storage::runtime::Registers {
-                completed: vec![0],
-                capacity: vec![(0, 1)],
-            }],
+            registers: vec![storage::runtime::Registers { completed: vec![0] }],
             session: 0,
             version: None,
+            transports: Vec::new(),
         };
         (open, opened)
     }
@@ -842,6 +857,10 @@ mod link_tests {
                 groups: groups.clone(),
                 region: 4,
             },
+            DataOperation::Places {
+                groups: Some(groups.clone()),
+            },
+            DataOperation::Places { groups: None },
             DataOperation::FittingSegments {
                 groups: groups.clone(),
                 region: 5,
@@ -855,6 +874,7 @@ mod link_tests {
             DataOperation::SuspendGraphs,
             DataOperation::RestoreGraphs,
             DataOperation::ReserveServing,
+            DataOperation::InstantiateGraphs,
             DataOperation::CommitExperts { order },
             DataOperation::ServingOrder,
             DataOperation::Rank(RankOperation::LoadAdapter {
@@ -868,16 +888,29 @@ mod link_tests {
     fn request_fixtures() -> Vec<MainProcessRequest> {
         use storage::runtime::{Completion, GroupId, OwnerId, Request};
 
-        let allocate = Request::Allocate {
-            owner: OwnerId(5),
-            class: 1,
-            at: 4,
-            count: 1,
-            units: 0,
+        let grow = Request::Grow {
+            group: GroupId(2),
+            stamp: 7,
+            items: vec![(OwnerId(5), vec![(1, 5)])],
         };
-        let allocated = Completion::Allocated {
-            runs: vec![(0, 70, 1)],
-            evicted: Vec::new(),
+        let page = storage::runtime::Page {
+            arena: 0,
+            offset: 70 << 12,
+            bytes: 4096,
+        };
+        let place = Completion::Place {
+            owner: OwnerId(5),
+            through: 5,
+            blocks: vec![(1, 4, vec![page])],
+        };
+        let moved = Completion::Move {
+            id: 3,
+            page,
+            to: storage::runtime::Location::Page(storage::runtime::Page {
+                offset: 90 << 12,
+                ..page
+            }),
+            after: vec![(GroupId(2), 9)],
         };
         let (open, opened) = session();
         let mut fixtures = vec![
@@ -888,8 +921,15 @@ mod link_tests {
                 GroupId(2),
                 3,
                 storage::runtime::RequestId(30),
-                &allocate,
-                &allocated,
+                Some(&grow),
+                &place,
+            ),
+            MainProcessRequest::map(
+                GroupId(2),
+                u32::MAX,
+                storage::runtime::RequestId(0),
+                None,
+                &moved,
             ),
             MainProcessRequest::stamp(GroupId(2), &stamped()),
             MainProcessRequest::Switch { generation: 2 },

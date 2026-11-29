@@ -15,15 +15,18 @@
 //! their device block, then the area the forward's host-to-device copies write at the offsets the
 //! bucket's capture recorded.
 
-use platform::{CopyBatch, DeviceId, Event, EventFlags, PinnedBuffer, SourceOrder, Stream};
+use std::sync::Arc;
+
+use ops::InputCopy;
+use platform::{CopyBatch, DeviceId, Event, EventFlags, Issued, Lease, PinnedBuffer, Stream};
 
 use crate::error::{Error, Result};
 use ops::allocator::ALIGNMENT;
 
 /// The memory behind one slot.
 enum Memory {
-    /// Page-locked memory of a device's context, which copies on a stream read.
-    Pinned(PinnedBuffer),
+    /// Page-locked memory of a device's context, which copies on a stream read through its lease.
+    Pinned(Arc<PinnedBuffer>),
     /// Ordinary host memory, for graphs that hold no device or capture beside a runner's:
     /// nothing is ever copied from it.
     Host(Vec<u8>),
@@ -97,7 +100,7 @@ impl InputBuffer {
         // At least one alignment unit: an allocation of no byte is refused by the driver.
         let bytes = ((self.columns + self.values) as usize).max(ALIGNMENT as usize);
         let memory = match self.device {
-            Some(device) => Memory::Pinned(PinnedBuffer::new(device, bytes)?),
+            Some(device) => Memory::Pinned(Arc::new(PinnedBuffer::new(device, bytes)?)),
             None => Memory::Host(vec![0; bytes]),
         };
 
@@ -139,31 +142,42 @@ impl InputBuffer {
         &mut self.bytes_mut(slot)[..columns]
     }
 
-    /// The values area of `slot`: its first byte and its length, as a context's input buffer.
-    pub(crate) fn values_ptr(&mut self, slot: usize) -> (*mut u8, u64) {
-        let (columns, values) = (self.columns as usize, self.values);
-        (self.bytes_mut(slot)[columns..].as_mut_ptr(), values)
-    }
-
-    /// Issues the copies of the replay that filled `slot` on `stream` as one batched copy. The
-    /// caller releases the slot behind everything that reads it ([`InputBuffer::release`]).
-    ///
-    /// `inputs` is the device address of the runner's input tensors, which receive the first
-    /// `column_bytes` bytes of the slot's columns area; `copies` are the graph's input copies as
-    /// `(offset in the values area, device address, bytes)`.
+    /// The values area of `slot`, as a context's input buffer: its first byte, its length, and
+    /// its lease for a slot of page-locked memory, which copies read it by.
     ///
     /// # Errors
     ///
-    /// When the slot holds no page-locked memory, a copy lies outside its area, or the driver
-    /// refuses the copy or the event.
+    /// When the area lies outside the slot's lease.
+    pub(crate) fn values_ptr(&mut self, slot: usize) -> Result<(*mut u8, u64, Option<Lease>)> {
+        let (columns, values) = (self.columns as usize, self.values);
+        let lease = match &self.slots[slot].memory {
+            Memory::Pinned(memory) => Some(memory.lease().slice(columns as u64, values)?),
+            Memory::Host(_) => None,
+        };
+        Ok((self.bytes_mut(slot)[columns..].as_mut_ptr(), values, lease))
+    }
+
+    /// Issues the copies of the replay that filled `slot` on `stream` as one batch, and returns
+    /// them, holding the leases of the slot and of every destination until the device passed
+    /// them. The caller releases the slot behind everything that reads it
+    /// ([`InputBuffer::release`]).
+    ///
+    /// `inputs` is the lease of the runner's input tensors, which receive the first
+    /// `column_bytes` bytes of the slot's columns area; `copies` are the graph's input copies,
+    /// each from its offset in the values area to its destination.
+    ///
+    /// # Errors
+    ///
+    /// When the slot holds no page-locked memory, a copy lies outside its area or has no
+    /// destination's lease, or the driver refuses the copies.
     pub(crate) fn issue(
         &mut self,
         slot: usize,
         stream: &Stream,
-        inputs: u64,
+        inputs: Option<&Lease>,
         column_bytes: u64,
-        copies: &[(u64, u64, u64)],
-    ) -> Result<()> {
+        copies: &[InputCopy],
+    ) -> Result<Issued> {
         let Memory::Pinned(memory) = &self.slots[slot].memory else {
             return Err(Error::State(
                 "an input buffer over ordinary host memory issues no copy",
@@ -176,16 +190,24 @@ impl InputBuffer {
             )));
         }
 
-        let base = memory.address();
-        let values = base + self.columns;
+        let slot_lease = memory.lease();
 
         // The destinations are disjoint: the input tensors' block, and one block per input copy
-        // that the capture's allocator gave to no other tensor of the forward.
-        let mut batch = CopyBatch::new(SourceOrder::Stream);
+        // that the capture's allocator gave to no other tensor of the forward. The sources are
+        // this slot's page-locked bytes, which nothing writes until the event the caller records
+        // behind them has completed (`acquire`).
+        let mut batch = CopyBatch::new();
         if column_bytes > 0 {
-            batch.push(inputs, base, column_bytes as usize);
+            let inputs = inputs.ok_or(Error::State(
+                "the graphs hold no input tensors to copy the columns to",
+            ))?;
+            batch.push(
+                inputs.slice(0, column_bytes)?,
+                slot_lease.slice(0, column_bytes)?,
+            )?;
         }
-        for &(offset, address, bytes) in copies {
+        for copy in copies {
+            let (offset, bytes) = (copy.offset(), copy.bytes());
             if offset + bytes > self.values {
                 return Err(Error::Invariant(format!(
                     "an input copy of {bytes} bytes at offset {offset} lies outside the {} bytes \
@@ -193,17 +215,15 @@ impl InputBuffer {
                     self.values
                 )));
             }
-            batch.push(address, values + offset, bytes as usize);
+            let destination = copy.destination().ok_or(Error::State(
+                "an input copy of a meta forward has no destination to copy to",
+            ))?;
+            batch.push(
+                destination.clone(),
+                slot_lease.slice(self.columns + offset, bytes)?,
+            )?;
         }
-
-        if !batch.is_empty() {
-            // SAFETY: the sources are this slot's page-locked bytes, which nothing writes until
-            // the event the caller records behind them has completed (`acquire`); the
-            // destinations are the runner's input tensors and blocks of its region, which its
-            // `Graphs` keeps mapped.
-            unsafe { batch.submit(stream) }?;
-        }
-        Ok(())
+        Ok(batch.submit(stream)?)
     }
 
     /// Records the event of `slot` on `stream`, behind every copy issued so far that reads the
@@ -218,9 +238,12 @@ impl InputBuffer {
 
     fn bytes_mut(&mut self, slot: usize) -> &mut [u8] {
         match &mut self.slots[slot].memory {
-            // SAFETY: the buffer is this pool's own, borrowed mutably with it; a slot is written
-            // only after `acquire` found the copies that read it completed.
-            Memory::Pinned(memory) => unsafe { memory.as_mut_slice() },
+            // SAFETY: the buffer is this pool's own, borrowed mutably with it: the leases copies
+            // hold of it keep it allocated and never write it. A slot is written only after
+            // `acquire` found the copies that read it completed.
+            Memory::Pinned(memory) => unsafe {
+                std::slice::from_raw_parts_mut(memory.as_ptr(), memory.len())
+            },
             Memory::Host(memory) => memory,
         }
     }

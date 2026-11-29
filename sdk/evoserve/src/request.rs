@@ -53,6 +53,8 @@ pub enum Action {
 pub struct Forward {
     function: Cow<'static, str>,
     positions: u32,
+    /// The unit of a media request's work the call computes ([`Forward::with_unit`]).
+    unit: Option<u32>,
 }
 
 impl Forward {
@@ -61,6 +63,7 @@ impl Forward {
         Self {
             function: Cow::Borrowed(function),
             positions,
+            unit: None,
         }
     }
 
@@ -69,7 +72,31 @@ impl Forward {
         Self {
             function: Cow::Owned(function),
             positions,
+            unit: None,
         }
+    }
+
+    /// The same call, stated as a call of `unit`: one of the independent units of a media
+    /// request's work that a block of units computes (`crate::model::Partition::Units`, such as
+    /// a video's temporal units, numbered from its first clip).
+    ///
+    /// A block whose deployment states a distribution deals a request's units over its ranks, and
+    /// a call of a unit runs on the rank its unit is dealt to; a call of the block that states no
+    /// unit (a join of the units, such as a clip's splice onto the timeline) runs on the block's
+    /// first rank. A unit's calls read only the request's contexts and what the unit's own calls
+    /// write, so the base may compute them as early as the first call of the round of units the
+    /// unit is dealt in, beside the other ranks' units of that round; what a join reads of a
+    /// unit reaches the join's rank through the buffer's flow (`crate::model::Workspace::flows`).
+    #[must_use]
+    pub fn with_unit(mut self, unit: u32) -> Self {
+        self.unit = Some(unit);
+        self
+    }
+
+    /// The unit of a media request's work the call computes, `None` for a call of no unit
+    /// ([`Forward::with_unit`]).
+    pub fn unit(&self) -> Option<u32> {
+        self.unit
     }
 
     /// The function the request runs.

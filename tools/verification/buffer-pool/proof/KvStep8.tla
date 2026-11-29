@@ -584,12 +584,12 @@ LEMMA LendDue_Inv ==
     BY <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14, <1>15 DEF IndInv
 
 -----------------------------------------------------------------------------
-(* A unit a handler takes for a new block of owner o, free or evictable:   *)
-(* nothing but the cache holds it, and no batch in flight reads it.        *)
+(* A unit a handler takes for a new block of owner o, a free one: nothing *)
+(* holds it, and no batch in flight reads it.                              *)
 
 LEMMA TakeUnit ==
   ASSUME IndInv, NEW o \in Owners, NEW u \in RegionUnits(o),
-         u \in free \/ EvictableFor(u, OwnerEpoch[o])
+         u \in free
   PROVE  /\ u \in Units /\ u \in member /\ alloc[u] \in {NONE, "shared"} /\ Unheld(u)
          /\ (u \in free => \A k \in Keys : cache[k] # u)
          /\ \A b \in inflight : \A x \in b.reads : x[2] # u
@@ -617,45 +617,8 @@ LEMMA TakeUnit ==
         BY <3>1, TasksHeld DEF Held, HeldIn, Unheld
       <3> QED
         BY <3>1, <3>2, <3>3
-    <2>2. CASE u \notin free
-      <3>0. EvictableFor(u, OwnerEpoch[o])
-        BY <2>2
-      <3>1. PICK k \in Keys : cache[k] = u
-        BY <3>0 DEF EvictableFor
-      <3>2. alloc[u] = "shared" /\ u \in member
-        BY <1>1, <3>1, DeviceCached
-      <3>3. /\ ~\E q \in Owners, p \in Positions : table[q][p] = Shared(u)
-            /\ ~\E d \in deferred : u \in d.units
-            /\ ~\E c \in copies : u = c.read \/ u = c.write
-            /\ ~\E t \in tasks : t.held /\ u \in t.units
-        <4>1. ~PinnedFor(u, OwnerEpoch[o])
-          BY <3>0 DEF EvictableFor, On, AllRules
-        <4>2. ~\E q \in Owners, p \in Positions : table[q][p] = Shared(u)
-          BY <4>1 DEF PinnedFor
-        <4> QED
-          BY <3>0, <4>2 DEF EvictableFor, On, AllRules
-      <3>4. \A q \in Owners, p \in Positions : table[q][p].u # u
-        <4> SUFFICES ASSUME NEW q \in Owners, NEW p \in Positions, table[q][p].u = u
-                     PROVE  FALSE
-          OBVIOUS
-        <4>1. table[q][p] \in {Empty} \cup {Private(v) : v \in Units} \cup {Shared(v) : v \in Units}
-          BY DEF IndInv, TypeInv
-        <4>2. table[q][p].k = "private" => alloc[table[q][p].u] = q
-          BY DEF IndInv, Tables
-        <4>3. CASE table[q][p] = Empty
-          BY <4>3, <1>1 DEF Empty
-        <4>4. CASE \E v \in Units : table[q][p] = Private(v)
-          BY <4>4, <4>2, <3>2 DEF Private
-        <4>5. CASE \E v \in Units : table[q][p] = Shared(v)
-          BY <4>5, <3>3 DEF Shared
-        <4> QED
-          BY <4>1, <4>3, <4>4, <4>5
-      <3>5. \A t \in tasks : u \notin t.units
-        BY <3>3, TasksHeld
-      <3> QED
-        BY <1>2, <2>2, <3>2, <3>3, <3>4, <3>5 DEF Unheld
     <2> QED
-      BY <2>1, <2>2
+      BY <2>1
   <1>4. \A b \in inflight : \A x \in b.reads : x[2] # u
     <2> SUFFICES ASSUME NEW b \in inflight, NEW x \in b.reads, x[2] = u PROVE FALSE
       OBVIOUS
@@ -726,10 +689,8 @@ LEMMA ImportTaskFields ==
 (* How the import takes its units.                                         *)
 Takes(o, ps, w) ==
     /\ \A p, q \in ps : p # q => w[p] # w[q]
-    /\ \/ Taken(ps, w) \subseteq free /\ cache' = cache
-       \/ /\ free \cap RegionUnits(o) \subseteq Taken(ps, w)
-          /\ \A u \in Taken(ps, w) \ free : EvictableFor(u, OwnerEpoch[o])
-          /\ cache' = [k \in Keys |-> IF cache[k] \in Taken(ps, w) THEN NONE ELSE cache[k]]
+    /\ Taken(ps, w) \subseteq free
+    /\ cache' = cache
     /\ free' = free \ Taken(ps, w)
     /\ alloc' = [u \in AllUnits |-> IF u \in Taken(ps, w) THEN o ELSE alloc[u]]
     /\ sharedKey' = [u \in AllUnits |-> IF u \in Taken(ps, w) THEN NONE ELSE sharedKey[u]]
@@ -776,7 +737,7 @@ LEMMA Import_Units ==
                         /\ (u \in free => \A k \in Keys : cache[k] # u)
                         /\ \A b \in inflight : \A x \in b.reads : x[2] # u
       OBVIOUS
-    <2>1. u \in RegionUnits(o) /\ (u \in free \/ EvictableFor(u, OwnerEpoch[o]))
+    <2>1. u \in RegionUnits(o) /\ u \in free
       BY DEF Takes, Taken
     <2> QED
       BY <2>1, TakeUnit
@@ -1306,8 +1267,8 @@ LEMMA Import_Inv ==
       BY CrossingsOkEach DEF IndInv, CrossTaskOk
     <2> SUFFICES ASSUME NEW k \in Keys
                  PROVE  (/\ (cache[k] # NONE /\ vis[k].d # NONE) =>
-                              /\ \A o \in Owners, p \in Positions :
-                                   table[o][p] = Shared(cache[k]) => OwnerEpoch[o] = vis[k].d
+                              /\ \A o0 \in Owners, p \in Positions :
+                                   table[o0][p] = Shared(cache[k]) => OwnerEpoch[o0] = vis[k].d
                               /\ \A c \in copies : c.read = cache[k] => GroupEpoch[c.g] = vis[k].d
                          /\ (hcache[k] # NONE /\ vis[k].h # NONE) =>
                               /\ \A c \in copies : c.read = hcache[k] => GroupEpoch[c.g] = vis[k].h
@@ -1320,8 +1281,8 @@ LEMMA Import_Inv ==
                               (t.kind = "replicate" /\ cache[k] \in t.units) => vis[k].d = MadeBy(OwnerEpoch[t.o]))'
       BY DEF TrialVisibility
     <2>5. /\ (cache[k] # NONE /\ vis[k].d # NONE) =>
-               /\ \A o \in Owners, p \in Positions :
-                    table[o][p] = Shared(cache[k]) => OwnerEpoch[o] = vis[k].d
+               /\ \A o0 \in Owners, p \in Positions :
+                    table[o0][p] = Shared(cache[k]) => OwnerEpoch[o0] = vis[k].d
                /\ \A c \in copies : c.read = cache[k] => GroupEpoch[c.g] = vis[k].d
           /\ (hcache[k] # NONE /\ vis[k].h # NONE) =>
                /\ \A c \in copies : c.read = hcache[k] => GroupEpoch[c.g] = vis[k].h
@@ -2380,7 +2341,7 @@ ImportTable(t) ==
           IF \E x \in t.places : x[1] = p THEN Private(PlaceOf(t, p)[2]) ELSE table[t.o][p]]]
 ImportValid(t) ==
     [u \in DOMAIN valid |-> IF u \in t.writes THEN {Mem(ogroup[t.o])} ELSE valid[u]]
-Entry(t, p) == [g |-> ogroup[t.o], o |-> t.o, p |-> p, u |-> PlaceOf(t, p)[2], w |-> TRUE]
+ImportEntry(t, p) == [g |-> ogroup[t.o], o |-> t.o, p |-> p, u |-> PlaceOf(t, p)[2], w |-> TRUE]
 ImportEntries(t) == {[g |-> ogroup[t.o], o |-> t.o, p |-> x[1], u |-> x[2], w |-> TRUE] : x \in t.places}
 
 LEMMA ImportEnd_Effect ==
@@ -2514,16 +2475,16 @@ LEMMA ImportEnd_Rows ==
          /\ \A g \in Groups, q \in Owners : DOMAIN dbt'[g][q] = Rows
          /\ \A g \in Groups, q \in Owners, r \in Rows :
               dbt'[g][q][r] =
-                IF Eager /\ g = ogroup[t.o] /\ q = t.o /\ r \in Placed(t) /\ Unnamed(Entry(t, r))
+                IF Eager /\ g = ogroup[t.o] /\ q = t.o /\ r \in Placed(t) /\ Unnamed(ImportEntry(t, r))
                 THEN [u |-> PlaceOf(t, r)[2], w |-> TRUE]
                 ELSE dbt[g][q][r]
-         /\ ImportEntries(t) = {Entry(t, p) : p \in Placed(t)}
+         /\ ImportEntries(t) = {ImportEntry(t, p) : p \in Placed(t)}
   <1>1. \A x \in t.places : PlaceOf(t, x[1]) = x
     BY ImportEnd_Facts
-  <1>2. ImportEntries(t) = {Entry(t, p) : p \in Placed(t)}
-    BY <1>1 DEF ImportEntries, Entry, Placed
-  <1>3. \A h \in ImportEntries(t) : h = Entry(t, h.p) /\ h.p \in Placed(t)
-    BY <1>2 DEF Entry
+  <1>2. ImportEntries(t) = {ImportEntry(t, p) : p \in Placed(t)}
+    BY <1>1 DEF ImportEntries, ImportEntry, Placed
+  <1>3. \A h \in ImportEntries(t) : h = ImportEntry(t, h.p) /\ h.p \in Placed(t)
+    BY <1>2 DEF ImportEntry
   <1>4. CASE Eager
     <2>1. dbt' = [g \in Groups |-> [q \in Owners |-> [r \in Rows |->
                    IF \E h \in ImportEntries(t) : /\ h.g = g /\ h.o = q /\ h.p = r
@@ -2536,13 +2497,13 @@ LEMMA ImportEnd_Rows ==
     <2>2. \A g \in Groups, q \in Owners, r \in Rows :
             (\E h \in ImportEntries(t) : h.g = g /\ h.o = q /\ h.p = r)
               <=> (g = ogroup[t.o] /\ q = t.o /\ r \in Placed(t))
-      BY <1>2, <1>3 DEF Entry
+      BY <1>2, <1>3 DEF ImportEntry
     <2>3. \A g \in Groups, q \in Owners, r \in Rows :
             (g = ogroup[t.o] /\ q = t.o /\ r \in Placed(t)) =>
-              (CHOOSE x \in ImportEntries(t) : x.g = g /\ x.o = q /\ x.p = r) = Entry(t, r)
-      BY <1>2, <1>3 DEF Entry
+              (CHOOSE x \in ImportEntries(t) : x.g = g /\ x.o = q /\ x.p = r) = ImportEntry(t, r)
+      BY <1>2, <1>3 DEF ImportEntry
     <2> QED
-      BY <1>2, <1>4, <2>1, <2>2, <2>3 DEF Unnamed, Entry
+      BY <1>2, <1>4, <2>1, <2>2, <2>3 DEF Unnamed, ImportEntry
   <1>5. CASE ~Eager
     <2>1. dbt' = dbt /\ handoff' = handoff \cup ImportEntries(t)
       BY <1>5 DEF GiveAll
@@ -2602,10 +2563,10 @@ LEMMA ImportEnd_Done ==
         /\ \A g \in Groups, q \in Owners : DOMAIN dbt'[g][q] = Rows
         /\ \A g \in Groups, q \in Owners, r \in Rows :
              dbt'[g][q][r] =
-               IF Eager /\ g = ogroup[o] /\ q = o /\ r \in P /\ Unnamed(Entry(t, r))
+               IF Eager /\ g = ogroup[o] /\ q = o /\ r \in P /\ Unnamed(ImportEntry(t, r))
                THEN [u |-> PlaceOf(t, r)[2], w |-> TRUE]
                ELSE dbt[g][q][r]
-        /\ ImportEntries(t) = {Entry(t, p) : p \in P}
+        /\ ImportEntries(t) = {ImportEntry(t, p) : p \in P}
     BY <1>1, <1>2, ImportEnd_Rows DEF Live
   (* The owners' tables after the step: o's placed positions hold the new  *)
   (* blocks, and every other entry is as it was.                           *)
@@ -2740,7 +2701,7 @@ LEMMA ImportEnd_Done ==
     <2>5. RequestTyped'
       <3>1. \A h \in ImportEntries(t) :
               h.g \in Groups /\ h.o \in Owners /\ h.p \in Rows /\ h.u \in AllUnits
-        BY <1>2, <1>3 DEF Entry, Rows, AllUnits
+        BY <1>2, <1>3 DEF ImportEntry, Rows, AllUnits
       <3> QED
         BY <1>0, <1>1, <1>3, <3>1 DEF RequestTyped
     <2> QED
@@ -2951,12 +2912,12 @@ LEMMA ImportEnd_Done ==
       <3>1. Lending(q) /\ q # o
         BY <1>10, <1>2
       <3>2. \A h \in ImportEntries(t) : h.o = o
-        BY <1>3 DEF Entry
+        BY <1>3 DEF ImportEntry
       <3> QED
         BY <1>3, <3>1, <3>2 DEF IndInv, LendingUnmapped
     <2>2. LostOk'
       <3>1. \A h \in ImportEntries(t) : h.g = ogroup[o] /\ GroupEpoch[h.g] \notin lost
-        BY <1>2, <1>3 DEF Entry
+        BY <1>2, <1>3 DEF ImportEntry
       <3>2. \A g \in Groups, q \in Owners, r \in Rows :
               dbt'[g][q][r].u # NONE => dbt[g][q][r].u # NONE \/ g = ogroup[o]
         BY <1>3
@@ -2979,7 +2940,7 @@ LEMMA ImportEnd_Done ==
                                    d.kind \in {"commit", "replicate"} /\ dbt'[g][q][r].u \in d.units
                              /\ ~\E x \in tasks' : x.kind = "replicate" /\ dbt'[g][q][r].u \in x.units
       BY DEF TablesMapped, Live, HoldsAt
-    <2>1. CASE Eager /\ g = ogroup[o] /\ q = o /\ r \in P /\ Unnamed(Entry(t, r))
+    <2>1. CASE Eager /\ g = ogroup[o] /\ q = o /\ r \in P /\ Unnamed(ImportEntry(t, r))
       <3>1. dbt'[g][q][r] = [u |-> PlaceOf(t, r)[2], w |-> TRUE]
         BY <2>1, <1>3
       <3>2. r \in Positions /\ r # SLOT /\ table'[o][r] = Private(PlaceOf(t, r)[2])
@@ -2990,7 +2951,7 @@ LEMMA ImportEnd_Done ==
         BY <1>2, <1>10, <3>2
       <3> QED
         BY <1>1, <1>2, <2>1, <3>1, <3>2, <3>3 DEF Private
-    <2>2. CASE ~(Eager /\ g = ogroup[o] /\ q = o /\ r \in P /\ Unnamed(Entry(t, r)))
+    <2>2. CASE ~(Eager /\ g = ogroup[o] /\ q = o /\ r \in P /\ Unnamed(ImportEntry(t, r)))
       <3>1. dbt'[g][q][r] = dbt[g][q][r]
         BY <2>2, <1>3
       <3>2. /\ Live(q)
@@ -3048,11 +3009,11 @@ LEMMA ImportEnd_Done ==
                                   /\ ~\E x \in tasks' : x.kind = "replicate" /\ y.u \in x.units
       BY <1>1 DEF HandoffOk, Live, Unnamed, HoldsAt
     <2>1. CASE y \in ImportEntries(t)
-      <3>1. PICK p \in P : y = Entry(t, p)
+      <3>1. PICK p \in P : y = ImportEntry(t, p)
         BY <2>1, <1>3
       <3>2. /\ y.o = o /\ y.g = ogroup[o] /\ y.p = p /\ y.u = PlaceOf(t, p)[2] /\ y.w
             /\ p \in Positions /\ p # SLOT
-        BY <3>1, <1>2, SLOT \notin Positions DEF Entry
+        BY <3>1, <1>2, SLOT \notin Positions DEF ImportEntry
       <3>3. /\ table'[o][p] = Private(PlaceOf(t, p)[2]) /\ PlaceOf(t, p)[2] \in W
         BY <1>2, <1>4
       <3>4. /\ ~\E d \in deferred : d.kind \in {"commit", "replicate"} /\ PlaceOf(t, p)[2] \in d.units
@@ -3100,12 +3061,12 @@ LEMMA ImportEnd_Done ==
         OBVIOUS
       <3>1. r.o \in Owners
         BY DEF IndInv, TypeInv
-      <3>2. CASE Eager /\ g = ogroup[o] /\ r.o = o /\ q \in P /\ Unnamed(Entry(t, q))
-        <4>1. Names(r, Entry(t, q))
-          BY <3>2, NamesRow DEF Entry
+      <3>2. CASE Eager /\ g = ogroup[o] /\ r.o = o /\ q \in P /\ Unnamed(ImportEntry(t, q))
+        <4>1. Names(r, ImportEntry(t, q))
+          BY <3>2, NamesRow DEF ImportEntry
         <4> QED
           BY <3>2, <4>1 DEF Unnamed
-      <3>3. CASE ~(Eager /\ g = ogroup[o] /\ r.o = o /\ q \in P /\ Unnamed(Entry(t, q)))
+      <3>3. CASE ~(Eager /\ g = ogroup[o] /\ r.o = o /\ q \in P /\ Unnamed(ImportEntry(t, q)))
         <4>1. dbt'[g][r.o][q] = dbt[g][r.o][q]
           BY <3>1, <3>3, <1>3
         <4> QED

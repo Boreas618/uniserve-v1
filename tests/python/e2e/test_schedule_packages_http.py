@@ -45,8 +45,8 @@ what the HTTP responds and the observation store (``/admin/query``) state:
   holds a request of priority ``-3`` at sixteen generated tokens: the
   scheduler serves a fresh instance of the module, the requests in flight go
   on with their contexts as they were, none is preempted, resumed or
-  computed again, and every response is the greedy response the request
-  gets alone.
+  computed again, and every response agrees with the greedy response the
+  request gets alone by vLLM's near-tie rule.
 - **a refused value.** A deployment served by the built-in schedule is
   updated to a module whose schedule asks one token more than a request has
   pending for the requests of priority ``-2``, a program that converges at
@@ -748,8 +748,9 @@ def test_reclaim_gives_up_cached_blocks_before_requests_lowest_priority_first(
     priorities = [0, 0, 9, 0]
     config = deployment(
         # Room for the cached prompt and the four prompts, not for their
-        # responds, and no host tier to keep the blocks a shortage gives up.
-        kv_cache_config={"max_tokens": 4096, "host_tier": False},
+        # responds, and no host tier to keep the blocks a shortage gives up:
+        # 1 GiB holds 4096 tokens of Qwen3-32B at 256 KiB each.
+        kv_cache_config={"arena_bytes": 1 << 30, "host_tier": False},
     )
     with deployments.serve(
         config, name="reclaim", **crate(repository, "reclaim"), host_gib=None
@@ -1097,6 +1098,11 @@ def test_a_schedule_that_traps_is_served_again_and_its_requests_go_on(
 ) -> None:
     """A schedule whose instance traps while requests run is served again
     in a fresh instance; the requests go on without computing again.
+
+    Each response agrees with the one its prompt gets alone by vLLM's
+    near-tie rule, not token for token: served together, the prompts decode
+    in batches of another size than alone, whose kernels may order a
+    near-tie otherwise, and no engine promises batch invariance.
     """  # noqa: D205
     dependencies = {
         "evoserve": {"path": str(repository / "sdk" / "evoserve")},
@@ -1114,7 +1120,7 @@ def test_a_schedule_that_traps_is_served_again_and_its_requests_go_on(
             name: admin.counter(server, name)
             for name in (PREEMPTED, RESUMED, RECOMPUTED)
         }
-        together: dict[int, str] = {}
+        together: dict[int, list[tuple[str, set[str]]]] = {}
         failures: list[str] = []
 
         def send(index: int) -> None:
@@ -1124,8 +1130,9 @@ def test_a_schedule_that_traps_is_served_again_and_its_requests_go_on(
                     TRAP_PROMPTS[index],
                     TRAP_OUTPUT_TOKENS,
                     priority=-3 if index == 0 else 0,
+                    **RANKED,
                 )
-                together[index] = chat.content(response)
+                together[index] = chat.ranked_tokens(response)
             except httpx.HTTPError as error:
                 failures.append(f"{index}: {error!r}")
 
@@ -1146,7 +1153,9 @@ def test_a_schedule_that_traps_is_served_again_and_its_requests_go_on(
         # The responses each prompt gets alone, marked as none: no step of
         # theirs traps.
         alone = [
-            chat.content(ask(server.base_url, prompt, TRAP_OUTPUT_TOKENS))
+            chat.ranked_tokens(
+                ask(server.base_url, prompt, TRAP_OUTPUT_TOKENS, **RANKED)
+            )
             for prompt in TRAP_PROMPTS
         ]
 
@@ -1165,4 +1174,7 @@ def test_a_schedule_that_traps_is_served_again_and_its_requests_go_on(
         "the schedule faulted"
     )
     assert after == {PREEMPTED: 0, RESUMED: 0, RECOMPUTED: 0}, after
-    assert [together[index] for index in range(len(TRAP_PROMPTS))] == alone
+    for index, expected in enumerate(alone):
+        chat.assert_logprobs_close(
+            expected, together[index], f"prompt {index} beside the trap"
+        )

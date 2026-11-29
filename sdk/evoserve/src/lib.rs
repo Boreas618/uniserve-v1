@@ -32,6 +32,7 @@ pub mod base;
 mod entropy;
 pub mod kernel;
 pub mod mesh;
+pub mod noise;
 pub mod objects;
 pub mod observation;
 pub mod prelude;

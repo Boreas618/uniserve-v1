@@ -41,11 +41,12 @@ undivided deployment's tokens and no import fails.
 
 The hybrid case serves Qwen3.6-35B-A3B, whose gated delta layers keep a
 recurrent state beside the attention layers' pages, in the same two replicas:
-the import brings the state's snapshot at the prompt's last block boundary
-with the pages, so the decode replica computes only the prompt's tokens after
-that boundary, fewer than a block, and never the prompt. Its responses are held
-to an undivided deployment's by vLLM's near-tie rule, since the decode
-replica computes those last tokens in a chunk of its own.
+the import brings the state with the pages, and the request continues from the
+lend's tokens (``docs/configuration.md``, the handoff), so the decode replica
+computes none of the prompt: its batches compute one position for each token
+it decodes and no more. Its responses are held to an undivided deployment's by
+vLLM's near-tie rule, since the prefill replica computes a prompt's tail past
+its last block boundary in a chunk of its own.
 """
 
 from __future__ import annotations
@@ -55,7 +56,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from evoserve_testing import admin, chat, client, updates
+from evoserve_testing import admin, chat, client, handoffs, updates
 from evoserve_testing.assets import CHECKPOINTS
 from evoserve_testing.deployments import Deployments, two_hosts
 from evoserve_testing.packages import merged
@@ -82,57 +83,17 @@ PROMPTS = (
     chat.long_prompt(40),
 )
 
-# Every deployment of the module serves these options: the divided
-# deployments capture the graphs the undivided one does, so that each replica
-# computes its part of a request as the undivided deployment computes it.
+# Every deployment of the module serves these options, the graphs every
+# handoff case captures (`evoserve_testing.handoffs.GRAPHS`) among them.
 OPTIONS: dict[str, Any] = {
     "model": CHECKPOINTS["qwen3"].model,
     "served_model_name": SERVED_MODEL,
-    "cuda_graph_config": {
-        "prefill_token_sizes": [1024],
-        "decode_batch_sizes": [1, 2, 4, 8],
-    },
+    **handoffs.GRAPHS,
 }
-
-# The decode replica's import counters: the imports responded ``Imported`` and
-# those responded ``Failed``.
-IMPORTS = "evoserve_request_imports_total"
-FAILED_IMPORTS = "evoserve_request_import_failures_total"
 
 # Each prompt's greedy tokens, each by its token id with no candidate ranked
 # (`evoserve_testing.chat.ranked_tokens`).
 Decoded = list[list[tuple[str, set[str]]]]
-
-# How long the scheduler's report may take to count the imports of the
-# requests a case responded, in seconds: thirty report periods
-# (``worker_config.report_period``, a second).
-REPORTED_S = 30
-
-
-#: The ``main`` of a deployment whose schedule is ``disaggregation``, and of
-#: one whose schedule is the built-in ``arrival``, which hands nothing off.
-DISAGGREGATED = "fn main() {\n    disaggregation::register();\n}\n"
-UNDIVIDED = "fn main() {\n    arrival::register();\n}\n"
-
-
-def _schedule(repository: Path) -> dict[str, Any]:
-    """The ``dependencies`` and ``main`` of a deployment crate whose
-    schedule is the package ``disaggregation``.
-    """  # noqa: D205
-    return {
-        "dependencies": {
-            "evoserve": {"path": str(repository / "sdk" / "evoserve")},
-            "disaggregation": {
-                "path": str(
-                    repository / "packages" / "schedules" / "disaggregation"
-                )
-            },
-            "arrival": {
-                "path": str(repository / "packages" / "schedules" / "arrival")
-            },
-        },
-        "main": DISAGGREGATED,
-    }
 
 
 def _split(decode_host: str | None) -> dict[str, Any]:
@@ -159,6 +120,81 @@ def _split(decode_host: str | None) -> dict[str, Any]:
     return merged(layout, {"data_parallel_size": 2})
 
 
+def _spanning(peer: str) -> dict[str, Any]:
+    """Two replicas of two tensor-parallel ranks each, each replica's ranks
+    on this host and on `peer`: the prefill replica on each host's first GPU,
+    the decode replica on each host's second. The ranks on `peer` are a peer
+    process's, whose units the scheduler node states at its own host.
+    """  # noqa: D205
+    layout = client.layout(
+        [
+            {
+                "id": f"model-{index}",
+                "ranks": [f"cuda:{index}", f"{peer}/cuda:{index}"],
+                "queue_depth": 2,
+                "blocks": {"model": {"tensor_parallel_size": 2}},
+            }
+            for index in range(2)
+        ],
+    )
+    return merged(layout, {"data_parallel_size": 2})
+
+
+# How long the targets of an epoch change of another layout may take to grow
+# their caches once the serving epoch's storage is released, in seconds.
+GROWN_S = 120
+
+
+def _device_pages(server: Server, after: int | None = None) -> dict[str, float]:
+    """Each replica's device KV pages, as its latest report among those
+    after the moment `after` of the daemon's clock states them.
+    """  # noqa: D205
+    return {
+        replica: max(
+            (
+                sample.value
+                for sample in admin.gauge(
+                    server,
+                    "evoserve_kv_cache_pages",
+                    after=after,
+                    replica=replica,
+                    tier="device",
+                )
+            ),
+            default=0.0,
+        )
+        for replica in ("0", "1")
+    }
+
+
+def _halve_slots(server: Server) -> None:
+    """Changes the deployment's epoch to half its request slots, another
+    layout, whose regions are its own (``EngineConfig::layout``): its target
+    engines open their caches with the room the serving epoch gives them and
+    create the rest of their segments once its storage is released. Returns
+    once each replica's cache grew back to the pages it held before, so that
+    the requests after it find their room, whose units lie in segments
+    created after the target opened.
+    """  # noqa: D205
+    server.wait_until(
+        lambda: all(_device_pages(server).values()),
+        handoffs.REPORTED_S,
+        "the replicas' caches were not reported",
+    )
+    before = _device_pages(server)
+    slots = admin.current(server).config.get("max_running_requests", 128)
+    admin.revision(admin.change(server, {"max_running_requests": slots // 2}))
+    switched = admin.now(server)
+    server.wait_until(
+        lambda: all(
+            _device_pages(server, switched)[replica] >= pages
+            for replica, pages in before.items()
+        ),
+        GROWN_S,
+        f"the target's caches did not grow back to {before} pages",
+    )
+
+
 def _decoded(base_url: str) -> Decoded:
     """The tokens each prompt decodes to greedily, each by its token id."""
     return [
@@ -180,38 +216,6 @@ def _decoded(base_url: str) -> Decoded:
     ]
 
 
-def _failed_imports(server: Server, requests: int) -> float:
-    """The imports the decode replica responded as failed, once a report counts
-    at least `requests` imports, as many as the requests the case responded,
-    and states nothing running or waiting.
-
-    A failed import leaves its request to compute its prompt on the decode
-    replica, so its failure is counted before its response arrives. The
-    scheduler reports its statistics once a report period, and no event
-    announces a report, so the case reads the observation store until one
-    states the imports.
-    """  # noqa: D205
-
-    def reported() -> bool:
-        imported = admin.counter(server, IMPORTS) + admin.counter(
-            server, FAILED_IMPORTS
-        )
-        busy = sum(
-            sample.value
-            for name in (
-                "evoserve_scheduler_running_requests",
-                "evoserve_scheduler_waiting_requests",
-            )
-            for sample in admin.gauge(server, name)
-        )
-        return imported >= requests and busy == 0
-
-    server.wait_until(
-        reported, REPORTED_S, "the requests' imports were not reported"
-    )
-    return admin.counter(server, FAILED_IMPORTS)
-
-
 @pytest.fixture(scope="module")
 def reference(module_deployments: Deployments) -> Decoded:
     """Each prompt's greedy tokens on an undivided deployment of one GPU."""
@@ -227,10 +231,10 @@ def test_a_prefill_replica_hands_requests_off_to_a_decode_replica_on_one_host(
     with deployments.serve(
         merged(OPTIONS, _split(None)),
         calibration=deployments.calibration(),
-        **_schedule(repository),
+        **handoffs.schedule(repository),
     ) as server:
         decoded = _decoded(server.base_url)
-        failed = _failed_imports(server, len(PROMPTS))
+        failed = handoffs.failed_imports(server, len(PROMPTS))
 
     # A failed import leaves its request to compute its prompt on the decode
     # replica, whose tokens then differ: the imports are checked first, so a
@@ -253,7 +257,7 @@ def test_a_prefill_replica_hands_requests_off_to_a_decode_replica_across_hosts(
             merged(OPTIONS, _split(peer_host.name), two_hosts(peer_host)),
             serving=False,
             calibration=calibration,
-            **_schedule(repository),
+            **handoffs.schedule(repository),
         ) as server,
         deployments.follower(
             peer_host,
@@ -263,11 +267,49 @@ def test_a_prefill_replica_hands_requests_off_to_a_decode_replica_across_hosts(
         ),
     ):
         decoded = _decoded(server.base_url)
-        failed = _failed_imports(server, len(PROMPTS))
+        failed = handoffs.failed_imports(server, len(PROMPTS))
 
     # A failed import leaves its request to compute its prompt on the decode
     # replica, whose tokens then differ: the imports are checked first, so a
     # failure names its cause.
+    assert failed == 0, "an import failed"
+    assert decoded == reference
+
+
+def test_replicas_over_two_hosts_import_from_the_segments_their_caches_grew(
+    repository: Path,
+    deployments: Deployments,
+    peer_host: RemoteHost,
+    reference: Decoded,
+):
+    """The epoch change of
+    :func:`test_handoffs_import_from_the_segments_an_epoch_s_cache_grew`, of
+    replicas whose ranks span this host and the second one: the scheduler
+    node of each replica states where its peer's ranks keep their units at
+    its own host's Storage Server, and states it again as their segments
+    change, so every handoff after the change imports its pages from both
+    hosts' ranks: no import fails, and the responses are the undivided
+    deployment's.
+    """  # noqa: D205
+    calibration = deployments.calibration(reads=True)
+    with (
+        deployments.serve(
+            merged(OPTIONS, _spanning(peer_host.name), two_hosts(peer_host)),
+            serving=False,
+            calibration=calibration,
+            **handoffs.schedule(repository),
+        ) as server,
+        deployments.follower(
+            peer_host,
+            server,
+            calibration=calibration,
+            reads=True,
+        ),
+    ):
+        _halve_slots(server)
+        decoded = _decoded(server.base_url)
+        failed = handoffs.failed_imports(server, len(PROMPTS))
+
     assert failed == 0, "an import failed"
     assert decoded == reference
 
@@ -286,12 +328,12 @@ def test_requests_transfer_through_schedule_changes_and_an_epoch_change(
     """  # noqa: D205
     # The epoch change's target engines start beside the serving ones on the
     # same GPUs: a cache of a bounded size leaves them room, and changes no
-    # token.
-    bounded = {"kv_cache_config": {"max_tokens": 32768}}
+    # token. 3 GiB hold 32768 tokens of 96 KiB.
+    bounded = {"kv_cache_config": {"arena_bytes": 3 << 30}}
     with deployments.serve(
         merged(OPTIONS, _split(None), bounded),
         calibration=deployments.calibration(),
-        **_schedule(repository),
+        **handoffs.schedule(repository),
     ) as server:
         responded: list[Decoded] = []
         done = threading.Event()
@@ -305,7 +347,7 @@ def test_requests_transfer_through_schedule_changes_and_an_epoch_change(
         try:
             assert server.package is not None
             main = server.package / "src" / "main.rs"
-            for registered in (UNDIVIDED, DISAGGREGATED):
+            for registered in (handoffs.UNDIVIDED, handoffs.DISAGGREGATED):
                 main.write_text(registered)
                 admin.revision(admin.change(server, {}))
             epoch = updates.epoch_change(1)
@@ -313,7 +355,7 @@ def test_requests_transfer_through_schedule_changes_and_an_epoch_change(
         finally:
             done.set()
             asking.join()
-        failed = admin.counter(server, FAILED_IMPORTS)
+        failed = admin.counter(server, handoffs.FAILED_IMPORTS)
 
     assert responded, "no round of the prompts was responded to"
     assert failed == 0, "an import failed"
@@ -321,45 +363,61 @@ def test_requests_transfer_through_schedule_changes_and_an_epoch_change(
         assert decoded == reference
 
 
-# The hybrid case's model and the prompts its handoffs carry: prompts of
-# several blocks, whose tokens past the last block boundary the decode replica
-# computes.
-HYBRID_MODEL = "qwen3.6-prefill-decode"
-HYBRID_OPTIONS: dict[str, Any] = {
-    **OPTIONS,
-    "model": CHECKPOINTS["qwen3.6"].model,
-    "served_model_name": HYBRID_MODEL,
-}
-HYBRID_PROMPTS = (
-    chat.long_prompt(12),
-    chat.long_prompt(25),
-    chat.long_prompt(40),
-)
+def test_handoffs_import_from_the_segments_an_epoch_s_cache_grew(
+    repository: Path,
+    deployments: Deployments,
+    reference: Decoded,
+):
+    """An epoch change of another layout, half the request slots, opens KV
+    regions of its own (``EngineConfig::layout``): each target engine starts
+    beside a serving one whose cache takes its GPU's quota, opens its cache
+    with the room the serving epoch gives it, and creates the rest of its
+    segments once the serving epoch's storage is released (``docs/admin.md``,
+    the epoch update's room). Each rank states where its units lie at its
+    Storage Server as its segments change, so every handoff after the change,
+    whose pages lie in segments created after the target opened, imports
+    them: no import fails, and the responses are the undivided deployment's.
+    """  # noqa: D205
+    with deployments.serve(
+        merged(OPTIONS, _split(None)),
+        calibration=deployments.calibration(),
+        **handoffs.schedule(repository),
+    ) as server:
+        _halve_slots(server)
+        decoded = _decoded(server.base_url)
+        failed = handoffs.failed_imports(server, len(PROMPTS))
 
-# The tokens of a block of the KV cache and of the recurrent state's
-# snapshots (`kv_cache_config.block_size`).
-BLOCK = 64
+    assert failed == 0, "an import failed"
+    assert decoded == reference
 
 
-def _ranked(base_url: str) -> list[list[tuple[str, set[str]]]]:
-    """Each hybrid prompt's greedy tokens with the tokens ranked beside them."""
-    return [
-        chat.ranked_tokens(
-            chat.complete(
-                base_url,
-                chat.body(
-                    HYBRID_MODEL,
-                    prompt,
-                    MAX_TOKENS,
-                    **chat.GREEDY,
-                    **chat.NO_THINKING,
-                    logprobs=True,
-                    top_logprobs=5,
-                ),
-            )
+def test_requests_right_after_an_epoch_change_of_another_layout_all_finish(
+    repository: Path,
+    deployments: Deployments,
+    reference: Decoded,
+):
+    """The epoch change of
+    :func:`test_handoffs_import_from_the_segments_an_epoch_s_cache_grew`,
+    whose prompts are asked as soon as it converged, while the targets'
+    caches still grow into the memory the serving epoch released: a prompt
+    the cache does not hold yet, which its full capacity holds, waits for the
+    room rather than ending, so every request finishes with the undivided
+    deployment's tokens and no import fails.
+    """  # noqa: D205
+    with deployments.serve(
+        merged(OPTIONS, _split(None)),
+        calibration=deployments.calibration(),
+        **handoffs.schedule(repository),
+    ) as server:
+        slots = admin.current(server).config.get("max_running_requests", 128)
+        admin.revision(
+            admin.change(server, {"max_running_requests": slots // 2})
         )
-        for prompt in HYBRID_PROMPTS
-    ]
+        decoded = _decoded(server.base_url)
+        failed = handoffs.failed_imports(server, len(PROMPTS))
+
+    assert failed == 0, "an import failed"
+    assert decoded == reference
 
 
 @pytest.mark.model("qwen3.6")
@@ -367,32 +425,15 @@ def test_a_hybrid_model_is_transferred_without_computing_its_prompt(
     repository: Path,
     deployments: Deployments,
 ):
-    with deployments.serve(HYBRID_OPTIONS, name="hybrid-undivided") as server:
-        reference = _ranked(server.base_url)
+    with deployments.serve(
+        handoffs.HYBRID_OPTIONS, name="hybrid-undivided"
+    ) as server:
+        reference = handoffs.hybrid_ranked(server.base_url)
 
     with deployments.serve(
-        merged(HYBRID_OPTIONS, _split(None)),
+        merged(handoffs.HYBRID_OPTIONS, _split(None)),
         name="hybrid-split",
         calibration=deployments.calibration(),
-        **_schedule(repository),
+        **handoffs.schedule(repository),
     ) as server:
-        decoded = _ranked(server.base_url)
-        failed = _failed_imports(server, len(HYBRID_PROMPTS))
-        # The decode replica's admissions: the prompt tokens each queried,
-        # all but its last, and those its import held.
-        queried = admin.counter(
-            server, "evoserve_prefix_cache_queried_tokens_total", replica="1"
-        )
-        held = admin.counter(
-            server, "evoserve_prefix_cache_hit_tokens_total", replica="1"
-        )
-
-    assert failed == 0
-    pairs = zip(reference, decoded, strict=True)
-    for index, (expected, actual) in enumerate(pairs):
-        chat.assert_logprobs_close(expected, actual, f"prompt {index}")
-    # Each request computed on the decode replica only the tokens past its
-    # prompt's last block boundary, fewer than a block, and its first token.
-    computed = queried - held
-    assert held > 0
-    assert computed < BLOCK * len(HYBRID_PROMPTS), (queried, held)
+        handoffs.assert_transferred_without_prompt(server, reference)

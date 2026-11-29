@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use proto::request::wire;
 
-use crate::engine::client::{EngineClient, EngineOp, EngineReply, Room};
+use crate::engine::client::{EngineClient, EngineOp, EngineReply};
 use crate::updates::UpdateError;
 
 /// The order of every named layer's experts, as the request interface states it.
@@ -177,9 +177,7 @@ async fn prepare(
     for allocation in &allocations {
         *devices.entry(allocation.gpu).or_default() += allocation.bytes;
     }
-    client
-        .operate(EngineOp::ReserveStorage(Room::Devices(devices)))
-        .await?;
+    client.operate(EngineOp::ReserveStorage(devices)).await?;
     // The engine responds once every rank's copies completed.
     client.operate(EngineOp::StartExperts).await?;
     Ok(allocations)

@@ -16,11 +16,11 @@
 //! holds a run of placeholders for each, which the vision tower's merged rows replace before the
 //! first layer, its DeepStack features added to the first layers' outputs.
 
-use layers::nn::{Embedding, Linear, Mlp, Partial, RmsNorm, Rotary, RowLinear};
+use layers::nn::{Embedding, Heads, Linear, Mlp, Partial, RmsNorm, Rotary, RowLinear, kv_split};
 use layers::ops::{DenseAttentionVarlen, DenseAttentionVarlenArgs, QkNormRope, QkNormRopeArgs};
 use layers::prelude::*;
 use layers::quantization::Quantization;
-use qwen3_vl::{VisionConfig, VisionTower, rope_index, vision_rows};
+use qwen3_vl::{ImageRules, VisionConfig, VisionTower, rope_index, vision_rows};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -139,25 +139,30 @@ impl TextEncoder {
     /// The encoder at `weights` (the text encoder's directory), as rank `tensor.index` of the
     /// text encoder's tensor split holds it.
     pub(crate) fn new(
-        (config, vision): (TextConfig, VisionConfig),
+        (config, vision, images): (TextConfig, VisionConfig, ImageRules),
         weights: &Weights<'_>,
         tensor: Split,
         quantization: &Quantization,
     ) -> Result<Self> {
         let model = weights.at("model").at("language_model");
         let eps = config.eps;
-        let parts = tensor.parts as usize;
-        if !config.heads.is_multiple_of(parts) || !config.kv_heads.is_multiple_of(parts) {
-            return Err(Error::new(format!(
-                "a tensor split of {parts} does not divide the text encoder's {} query and {} \
-                 key/value heads",
-                config.heads, config.kv_heads
-            )));
-        }
-        let columns = match parts {
-            1 => Parallel::None,
-            _ => Parallel::Column(tensor),
+        // Each rank projects its block of the query heads and the key/value heads they read:
+        // a block of them, or the one head it shares with consecutive ranks when the split
+        // outnumbers them (`kv_split`).
+        let heads = Heads {
+            heads: config.heads,
+            kv_heads: config.kv_heads,
+            head_dim: config.head_dim,
+            max_kv_len: config.max_position_embeddings,
         };
+        let kv = kv_split(tensor, heads.heads, heads.kv_heads)
+            .map_err(|error| Error::new(format!("the text encoder's attention: {error}")))?;
+        let local = heads.split(tensor)?;
+        let column = |split: Split| match split.parts {
+            1 => Parallel::None,
+            _ => Parallel::Column(split),
+        };
+        let columns = column(tensor);
 
         let hidden = config.hidden_size;
         let query_width = config.heads * config.head_dim;
@@ -182,14 +187,14 @@ impl TextEncoder {
                             quantization,
                             hidden,
                             kv_width,
-                            columns,
+                            column(kv),
                         )?,
                         value: Linear::new(
                             attention.at("v_proj"),
                             quantization,
                             hidden,
                             kv_width,
-                            columns,
+                            column(kv),
                         )?,
                         output: RowLinear::new(
                             attention.at("o_proj"),
@@ -222,7 +227,8 @@ impl TextEncoder {
                 vision.clone(),
                 &weights.at("model").at("visual"),
                 &Quantization::DENSE,
-            )?,
+            )?
+            .with_images(Some(images))?,
             vision,
             embed_tokens: Embedding::vocab_parallel(
                 model.at("embed_tokens"),
@@ -232,9 +238,17 @@ impl TextEncoder {
             )?,
             rotary: Rotary::interleaved(config.rope_theta, config.head_dim, &config.mrope_section)?,
             layers,
-            heads: (config.heads / parts, config.kv_heads / parts),
+            heads: (local.heads, local.kv_heads),
             config,
         })
+    }
+
+    /// The patch rows of a condition the prompt presents, of the patch grid `grid`, from its
+    /// `frames` (`[height, width, 3]` U8 on the device): one frame of an image, or the sampled
+    /// frames of a video, resized and normalized by the conditioner's image processor
+    /// ([`VisionTower::patches`]).
+    pub(crate) fn vision_patches(&self, frames: &[Tensor], grid: [usize; 3]) -> Result<Tensor> {
+        self.visual.patches(frames, grid)
     }
 
     /// The causal attention of `layer` over `x`, the prompt's `[tokens, hidden]` rows.
@@ -292,22 +306,49 @@ impl TextEncoder {
             .forward(&attended.reshape(&[tokens, heads * head_dim])?)
     }
 
-    /// Encodes the prompt `ids` (`[tokens]` U32 on the device, one sequence whose rows
-    /// `offsets` states; `prompt` the same ids on the host) into the first rows of `out`,
-    /// `[rows, hidden]`. `images` holds the pixels of the images the prompt presents, their
-    /// `[patches, tubelet]` rows one image after another, each of the patch grid of `grids`.
+    /// Encodes the prompt `ids` (`[tokens]` U32 on the device; `prompt` the same ids on the
+    /// host) into the first rows of `out`, `[capacity, hidden]`, and leaves its other rows as
+    /// they are. `images` holds the pixels of the images the prompt presents, their `[patches,
+    /// tubelet]` rows one image after another, each of the patch grid of `grids`.
+    ///
+    /// The encoder computes at the capacity, every request of a capacity at the same extents (the
+    /// extents the deployment's kernels were prepared at): the prompt is followed by padding ids
+    /// in one causal sequence, so no prompt row reads a padding row, and the padding rows are not
+    /// written.
     pub(crate) fn encode(
         &self,
-        (prompt, ids, offsets): (&[u32], &Tensor, &Tensor),
+        (prompt, ids): (&[u32], &Tensor),
         (grids, images): (&[[usize; 3]], &Tensor),
         out: &mut Tensor,
     ) -> Result<()> {
-        let tokens = ids.len();
+        let (tokens, capacity) = (ids.len(), out.len());
         let width = out.width();
+        if tokens == 0 || tokens > capacity || prompt.len() != tokens {
+            return Err(Error::new(format!(
+                "a prompt of {tokens} ids ({} on the host) encoded into {capacity} rows",
+                prompt.len()
+            )));
+        }
+        let rows = u32::try_from(capacity)
+            .map_err(|_| Error::new(format!("a capacity of {capacity} rows")))?;
 
+        // The padding ids are zeros, one sequence of the capacity's rows.
+        let mut padded = ids.zeros_on(&[capacity], ids.dtype())?;
+        padded.slice_set(ids, 0, 0)?;
+        let offsets = ids.constant(&[0_u32, rows], &[2])?;
+
+        // Each axis of the prompt's coordinates (`[3, tokens]`), then the padding's, continuing
+        // past the furthest coordinate as text does.
         let coordinates = rope_index(prompt, grids, &self.vision)?;
-        let positions = Tensor::host(&coordinates, &[3, tokens])?.to_device(ids)?;
+        let next = coordinates.iter().max().map_or(0, |furthest| furthest + 1);
+        let padding = (capacity - tokens) as i32;
+        let coordinates: Vec<i32> = coordinates
+            .chunks_exact(tokens)
+            .flat_map(|axis| axis.iter().copied().chain(next..next + padding))
+            .collect();
+        let positions = Tensor::host(&coordinates, &[3, capacity])?.to_device(ids)?;
         let (cos, sin) = self.rotary.forward(&positions)?;
+        let (ids, offsets) = (&padded, &offsets);
 
         let mut hidden = self.embed_tokens.forward(ids)?;
 
@@ -373,6 +414,6 @@ impl TextEncoder {
 
         let residual = residual.ok_or_else(|| Error::new("a decoder stack of no layers"))?;
         let encoded = hidden.broadcast_add(&residual)?;
-        out.slice_set(&encoded, 0, 0)
+        out.slice_set(&encoded.narrow(0, 0, tokens)?, 0, 0)
     }
 }

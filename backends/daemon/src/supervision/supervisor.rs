@@ -258,7 +258,7 @@ struct Reservation {
 
 /// The processes of one node.
 pub(crate) struct Supervisor {
-    /// This node's host identity, which every exit names.
+    /// This node's name in the deployment, its entry of `hosts`, which every exit names.
     host: String,
     /// The deployment's claims of the node's GPUs, which every engine's devices are claimed in
     /// before it starts.
@@ -362,6 +362,11 @@ impl Supervisor {
             reservations: HashMap::new(),
             next_reservation: 1,
         })
+    }
+
+    /// This node's name in the deployment, which every exit names.
+    pub(crate) fn host(&self) -> &str {
+        &self.host
     }
 
     /// The launch the engine `spawn` starts reads ([`crate::engine::launch::memfd`]), once the

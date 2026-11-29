@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::batch::{
@@ -15,18 +15,19 @@ use crossbeam_channel::{Receiver, Sender};
 use ops::Generation;
 use proto::request::RequestId;
 use storage::QueuePair;
-use storage::runtime::{self, Completion, GroupId, Medium, OwnerId, Request, Run};
+use storage::runtime::{self, Completion, GroupId, Medium, OwnerId, Page, Request};
 use tensor::{DType, Tensor};
 
 use super::watchdog::Watchdog;
-use super::{Change, Sequences, Worker};
+use super::{Change, Closing, Sequences, Worker};
 use crate::executor::Route;
 use crate::executor::peers::{Liveness, Remote, accept, register};
 use crate::executor::upstream::Upstream;
-use crate::memory::tables::{BlockCopy, BlockTables};
+use crate::memory::tables::{BlockCopy, BlockTables, Run};
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Graphs;
-use crate::runner::{Forward, Runner};
+use crate::runner::step::{PageWork, PageWorkHook};
+use crate::runner::{CopyWait, Forward, Runner};
 use crate::worker::completion::{Status, Submission, Waker};
 use crate::worker::{Error, Result};
 use service::lock;
@@ -49,16 +50,46 @@ const DEVICE: u8 = 0;
 const HOST: u8 = 1;
 const PRODUCTS: [u8; 2] = [2, 3];
 
-/// The bytes of a unit of every region, summed over the ranks, and the copy budget of the tests'
-/// workers: three units.
+/// The bytes of a unit of every region on a rank, and the copy budget of the tests' workers:
+/// three units.
 const UNIT: u64 = 1024;
-const UNIT_BYTES: [(u8, u64); 4] = [
-    (DEVICE, UNIT),
-    (HOST, UNIT),
-    (PRODUCTS[0], UNIT),
-    (PRODUCTS[1], UNIT),
-];
 const BUDGET: u64 = 3 * UNIT;
+
+/// The page of `run`, units of [`UNIT`] bytes each.
+fn page((region, first, count): Run) -> Page {
+    Page {
+        arena: u32::from(region),
+        offset: u64::from(first) * UNIT,
+        bytes: u64::from(count) * UNIT,
+    }
+}
+
+/// The run of units `page` is, as the runners state it.
+fn run_of(page: &Page) -> Run {
+    (
+        page.arena as u8,
+        (page.offset / UNIT) as u32,
+        (page.bytes / UNIT) as u32,
+    )
+}
+
+/// The `Grow` of owner 1 and the `Place` of a block of class 0 at each of `runs`, from `at` on.
+fn placed(at: u32, runs: &[Run]) -> (Request, Completion) {
+    let grow = Request::Grow {
+        group: GROUP,
+        stamp: 1,
+        items: vec![(OwnerId(1), vec![(0, at + runs.len() as u32)])],
+    };
+    let place = Completion::Place {
+        owner: OwnerId(1),
+        through: at + runs.len() as u32,
+        blocks: (at..)
+            .zip(runs)
+            .map(|(position, run)| (0, position, vec![page(*run)]))
+            .collect(),
+    };
+    (grow, place)
+}
 
 /// The function the `index`-th runner of a test worker serves, and one no runner serves.
 const FUNCTIONS: [&str; 2] = ["decode", "prefill"];
@@ -95,13 +126,27 @@ struct LoggingRunner {
     /// For a runner that states the tables' changes it is passed, the writes it still refuses
     /// before it accepts them; `None` for a runner that accepts every write and states none.
     writes: Option<usize>,
+    /// Where the runner's end meets the ends of other workers' runners, as the members of an
+    /// expert union meet as their workers retire; `None` for a runner that ends alone.
+    meets: Option<Arc<Barrier>>,
+    /// The page-work hook over a device arena that a step runner issues its moves through
+    /// (`runner::step::wiring::page_work`), when the test gives the runner one; `None` for a
+    /// runner that maps no arena and refuses every move.
+    page_work: Option<PageWorkHook>,
+}
+
+impl Drop for LoggingRunner {
+    fn drop(&mut self) {
+        if let Some(meets) = &self.meets {
+            meets.wait();
+        }
+    }
 }
 
 impl LoggingRunner {
     fn new(name: &'static str, function: &str, kernels: Arc<Generation>, log: &Log) -> Self {
-        let weight = |address: u64, dims: &[usize]| {
-            ops::retained(address, dims, DType::BF16, &ops::meta()).unwrap()
-        };
+        let weight =
+            |address: u64, dims: &[usize]| ops::meta_at(address, dims, DType::BF16).unwrap();
 
         let runner = Self {
             name,
@@ -121,6 +166,8 @@ impl LoggingRunner {
             in_flight: None,
             launched: Vec::new(),
             writes: None,
+            meets: None,
+            page_work: None,
         };
         // A start profiles every runner of a rank before its worker captures the runner's
         // buckets (`process::ranks`), so the workers here are handed profiled runners too.
@@ -180,6 +227,8 @@ impl Runner for LoggingRunner {
             in_flight: None,
             launched: Vec::new(),
             writes: None,
+            meets: None,
+            page_work: None,
         }))
     }
 
@@ -248,7 +297,10 @@ impl Runner for LoggingRunner {
             .slots
             .iter()
             .map(|&slot| {
-                let entries: Vec<(u32, Run)> = tables.entries(slot as u32, 0).collect();
+                let entries: Vec<(u32, Run)> = tables
+                    .entries(slot as u32, 0)
+                    .map(|(position, pages)| (position, run_of(&pages[0])))
+                    .collect();
                 format!(" reading slot {slot} at {entries:?}")
             })
             .collect();
@@ -280,7 +332,10 @@ impl Runner for LoggingRunner {
         };
         let positions: Vec<(u32, u32, Option<Run>)> = changes
             .iter()
-            .map(|change| (change.slot, change.position, change.run))
+            .map(|change| {
+                let run = change.pages.as_ref().map(|pages| run_of(&pages[0]));
+                (change.slot, change.position, run)
+            })
             .collect();
 
         if *refusing > 0 {
@@ -296,10 +351,31 @@ impl Runner for LoggingRunner {
         self.regions.contains(&region)
     }
 
+    /// Issues the moves through the page-work hook a step runner issues them through, when the
+    /// test gave the runner one; refuses them otherwise, as a runner that maps no arena does.
+    fn move_pages(&mut self, moves: &[(Page, Page)]) -> Result<Option<CopyWait>> {
+        match self.page_work.as_mut() {
+            Some(hook) => {
+                let mut completion = None;
+                hook(PageWork::Moves(moves, &mut completion))?;
+                Ok(completion)
+            }
+            None => Err(Error::Unsupported(
+                "this runner holds no arena to move pages in".into(),
+            )),
+        }
+    }
+
     fn copy(&mut self, copies: &[BlockCopy]) -> Result<()> {
         let copies: Vec<(u64, Vec<(Run, Run)>)> = copies
             .iter()
-            .map(|copy| (copy.request.0, copy.runs.clone()))
+            .map(|copy| {
+                let runs = copy
+                    .pages
+                    .iter()
+                    .map(|(from, to)| (run_of(from), run_of(to)));
+                (copy.request.0, runs.collect())
+            })
             .collect();
         self.state(format!("copy {copies:?}"));
         self.copying = true;
@@ -366,7 +442,8 @@ fn spawn(
     rank: usize,
     regions: &[u8],
 ) -> Worker {
-    let tables = BlockTables::new(sequences.group(), regions, &UNIT_BYTES);
+    let mapped: Vec<(u8, u64)> = regions.iter().map(|&region| (region, UNIT)).collect();
+    let tables = BlockTables::new(sequences.group(), &mapped, &[0; 4]);
     Worker::spawn(
         None,
         runners,
@@ -612,6 +689,59 @@ fn a_step_that_fails_as_it_lands_fails_its_batch_and_the_one_behind_it_ends() {
     land_behind();
     assert_eq!(output_of(&behind).calls[0].tokens, [REFUSED as u32 + 1]);
     assert_eq!(sequences.completed(), 2);
+    worker.close().unwrap();
+}
+
+/// A step whose device work never completes stays in flight once the worker went on from it, to
+/// other jobs or to none: the watchdog reports it with its batch when it reaches the stall bound,
+/// as it reports a job the worker stopped inside.
+#[test]
+fn a_step_whose_completion_never_arrives_is_reported_past_the_stall_bound() {
+    let log = Log::default();
+    let (worker, sequences, launched) = in_flight(&log);
+    assert_eq!(worker.in_flight(), None);
+
+    let stuck = worker.submit(1, batch(7, "decode", 2)).unwrap();
+    let (id, land) = launched.recv_timeout(LONG).unwrap();
+    assert_eq!(id, 7);
+
+    // The worker takes a later job while the step is on the device: the step was taken first, so
+    // it is the job in flight longest.
+    let (release, held) = hold(&worker);
+    let Some((since, batch)) = worker.in_flight() else {
+        panic!("the launched step is in flight");
+    };
+    assert_eq!(batch, Some(BatchId(7)));
+
+    // With the later job ended, the worker performs nothing, and the step is still in flight.
+    drop(release);
+    output_of(&held);
+    assert_eq!(worker.in_flight(), Some((since, Some(BatchId(7)))));
+    let performing = worker.performing().unwrap_or_default();
+    assert!(
+        performing.contains("batch 7") && performing.contains("waiting for the work it started"),
+        "{performing}"
+    );
+    assert!(stuck.status().is_none());
+    assert_eq!(sequences.completed(), 0);
+
+    // The control thread looks when the step reaches the stall bound and reports it then, once.
+    let timeout = Duration::from_secs(30);
+    let mut watchdog = Watchdog::new(timeout).unwrap();
+    let jobs = [worker.in_flight()];
+    assert_eq!(watchdog.deadline(&jobs), Some(since + timeout));
+    assert!(watchdog.stalls(since + timeout / 2, &jobs).is_empty());
+
+    let stalls = watchdog.stalls(since + timeout, &jobs);
+    assert_eq!(stalls.len(), 1);
+    assert_eq!((stalls[0].0, stalls[0].1.batch_id), (0, Some(7)));
+    assert!(watchdog.stalls(since + timeout, &jobs).is_empty());
+
+    // A step that lands ends its batch, and nothing is in flight.
+    land();
+    assert_eq!(output_of(&stuck).calls[0].tokens, [7]);
+    assert_eq!(worker.in_flight(), None);
+    assert_eq!(watchdog.deadline(&[worker.in_flight()]), None);
     worker.close().unwrap();
 }
 
@@ -1163,7 +1293,13 @@ fn mapping(
 fn map(route: &Route, slot: u32, id: u64, request: Request, completion: Completion) {
     returned_by(
         &route
-            .map(GROUP, slot, runtime::RequestId(id), request, completion)
+            .map(
+                GROUP,
+                slot,
+                runtime::RequestId(id),
+                Some(request),
+                completion,
+            )
             .unwrap(),
     );
 }
@@ -1177,18 +1313,8 @@ fn attach_and_allocate(route: &Route) {
     };
     map(route, 2, 1, attach, Completion::Attached { slot: 2 });
 
-    let allocate = Request::Allocate {
-        owner: OwnerId(1),
-        class: 0,
-        at: 0,
-        count: 2,
-        units: 0,
-    };
-    let allocated = Completion::Allocated {
-        runs: vec![(DEVICE, 7, 1), (DEVICE, 9, 1)],
-        evicted: Vec::new(),
-    };
-    map(route, 2, 2, allocate, allocated);
+    let (grow, place) = placed(0, &[(DEVICE, 7, 1), (DEVICE, 9, 1)]);
+    map(route, 2, 2, grow, place);
 }
 
 #[test]
@@ -1210,19 +1336,9 @@ fn a_completion_mapped_before_a_batch_is_seen_by_the_batch_on_every_rank() {
 
     // A pair the tables refuse fails the map, and gives no rank anything: an owner given a
     // block at a position it holds.
-    let again = Request::Allocate {
-        owner: OwnerId(1),
-        class: 0,
-        at: 1,
-        count: 1,
-        units: 0,
-    };
-    let allocated = Completion::Allocated {
-        runs: vec![(DEVICE, 11, 1)],
-        evicted: Vec::new(),
-    };
+    let (again, place) = placed(1, &[(DEVICE, 11, 1)]);
     let refused = route
-        .map(GROUP, 2, runtime::RequestId(3), again, allocated)
+        .map(GROUP, 2, runtime::RequestId(3), Some(again), place)
         .unwrap();
     assert!(failure_of(&refused).contains("holds an entry"));
 
@@ -1239,7 +1355,7 @@ fn a_completion_mapped_before_a_batch_is_seen_by_the_batch_on_every_rank() {
         GroupId(9),
         2,
         runtime::RequestId(4),
-        Request::List,
+        Some(Request::List),
         Completion::Done,
     );
     assert!(stray.unwrap_err().to_string().contains("worker group 9"));
@@ -1383,9 +1499,8 @@ fn a_copy_runs_once_with_the_next_batch_and_its_finish_carries_that_batch_s_stam
     let copy = Completion::Copy {
         group: GROUP,
         keys: vec![storage::Key([4; 32])],
-        from: vec![(DEVICE, 7, 1)],
-        to: vec![(HOST, 3, 1)],
-        evicted: Vec::new(),
+        from: vec![page((DEVICE, 7, 1))],
+        to: vec![page((HOST, 3, 1))],
         encodings: None,
         parts: Vec::new(),
     };
@@ -1433,9 +1548,8 @@ fn a_copy_given_up_before_a_batch_started_it_never_runs_and_returns_no_finish() 
     let copy = Completion::Copy {
         group: GROUP,
         keys: vec![storage::Key([5; 32])],
-        from: vec![(HOST, 0, 1)],
-        to: vec![(DEVICE, 12, 1)],
-        evicted: Vec::new(),
+        from: vec![page((HOST, 0, 1))],
+        to: vec![page((DEVICE, 12, 1))],
         encodings: None,
         parts: Vec::new(),
     };
@@ -1482,9 +1596,8 @@ fn store(route: &Route, id: u64, from: u8, units: u32) {
     let copy = Completion::Copy {
         group: GROUP,
         keys: vec![key],
-        from: vec![(from, first, units)],
-        to: vec![(HOST, first, units)],
-        evicted: Vec::new(),
+        from: vec![page((from, first, units))],
+        to: vec![page((HOST, first, units))],
         encodings: None,
         parts: Vec::new(),
     };
@@ -1679,9 +1792,11 @@ fn a_batch_a_rank_runs_alone_is_passed_by_the_others_and_ends_on_every_rank() {
         rounds: 1,
         unit: 0,
         rank: Some(1),
-        image: None,
         results: Vec::new(),
         reads: 0,
+        record: None,
+        call: 0,
+        calls: 0,
     }];
     let output = output_of(&route.submit(alone.clone()).unwrap());
     assert_eq!(output.calls[0].tokens, [1]);
@@ -1819,14 +1934,17 @@ fn a_group_s_ranks_on_another_host_take_its_jobs_and_state_what_they_ended() {
     let address = listener.endpoint().to_string();
 
     // The peer: an engine process holding the group's one rank, serving the scheduler node's
-    // jobs until the test closes the link.
+    // jobs until the test closes the link. Its rank's kernels are made here, before any bounded
+    // wait: making them builds the tree's built-in packages on a process's first use
+    // (`registry::tree_builtins`), a cargo build that may take longer than a wait's bound when
+    // the build is cold or another process holds the build's lock.
     let (release, released) = crossbeam_channel::bounded::<()>(1);
     let peer = {
-        let log = Arc::clone(&log);
+        let peer_ranks = ranks(1, &log);
 
         std::thread::spawn(move || {
             let channel = register(&address, 0, 7, LONG).unwrap();
-            let (ranks, _, _) = group(ranks(1, &log), Vec::new());
+            let (ranks, _, _) = group(peer_ranks, Vec::new());
             let liveness = Liveness::new(Arc::new(|| {}));
             // This test's scheduler node runs no operation of the data plane.
             let operate: crate::executor::upstream::Operate =
@@ -1932,9 +2050,11 @@ fn passing_rank_waits_for_single_rank_batch_before_collective_but_not_for_anothe
             rounds: 1,
             unit: 0,
             rank: Some(rank),
-            image: None,
             results: Vec::new(),
             reads: 0,
+            record: None,
+            call: 0,
+            calls: 0,
         }];
         b
     };
@@ -1981,4 +2101,269 @@ fn passing_rank_waits_for_single_rank_batch_before_collective_but_not_for_anothe
     let _ = output_of(&sub3);
     let _ = output_of(&sub4);
     assert_eq!(sequences.completed(), 4);
+}
+
+/// The workers a failed start spawned all end, whatever order they are dropped in: dropped
+/// through [`Closing`], every queue closes before any worker is joined, so workers whose ends
+/// meet one another (the members of an expert union, whose transports' releases meet) end
+/// together rather than the first waiting in its join for a member whose queue stays open.
+#[test]
+fn a_failed_starts_workers_end_together() {
+    let log = Log::default();
+    let (mut runners, kernels) = ranks(2, &log);
+    let meeting = Arc::new(Barrier::new(2));
+    for runner in &mut runners {
+        runner.meets = Some(Arc::clone(&meeting));
+    }
+    let (route, workers, _sequences) = group((runners, kernels), Vec::new());
+    let closing = Closing::new(&workers);
+
+    // The start's error path drops what it holds in reverse order of its making.
+    let (ended, ending) = crossbeam_channel::bounded(1);
+    std::thread::spawn(move || {
+        drop(closing);
+        drop(route);
+        drop(workers);
+        let _ = ended.send(());
+    });
+    ending
+        .recv_timeout(LONG)
+        .expect("a worker's end waited for a worker whose queue stayed open");
+}
+
+/// The bytes of a device test's page and the pages a held move copies: the source, which a
+/// block's bytes fill, and its new place.
+const PAGE_BYTES: u64 = 128 << 10;
+const SOURCE: u64 = 1;
+const TARGET: u64 = 5;
+
+/// A rank's arena on GPU 0 whose stream the test holds: a runner over it issues its page work
+/// through the page-work hook every step runner issues it through, on `stream`, which runs
+/// nothing queued after [`HeldArena::hold`] until [`HeldArena::release`].
+struct HeldArena {
+    stream: platform::Stream,
+    /// What the stream waits for: it runs on once the flag holds 1.
+    flag: Arc<platform::DeviceAllocation>,
+    /// The arena's memory, which the hooks it hands out share.
+    cache: Arc<Mutex<crate::memory::pool::KvCacheMemory>>,
+    /// The lease of the arena's view, from its first byte.
+    base: platform::Lease,
+}
+
+impl HeldArena {
+    /// An arena of eight units of the device's allocation granularity on GPU 0, laid out for
+    /// one appended context of one layer, in storage the process allocates for itself.
+    fn open() -> Self {
+        use crate::memory::context::{ContextLayout, StateField};
+        use crate::memory::pool::{CacheLayout, KvCacheConfig, KvCacheMemory};
+
+        let device = platform::DeviceId(0);
+        let stream = platform::Stream::new(device).unwrap();
+        let field = |name: &str| StateField {
+            name: name.to_owned(),
+            dtype: DType::BF16,
+            dims: vec![2, 256],
+        };
+        let keys =
+            ContextLayout::appended_planes("kv", (0, 0), 1, vec![field("keys"), field("values")]);
+        let layout = Arc::new(CacheLayout::new(&[keys], 64, DType::BF16).unwrap());
+        assert_eq!(layout.appended().next().unwrap().1.align, PAGE_BYTES);
+        let granularity = platform::DeviceAllocation::granularity(device).unwrap() as u64;
+        let config = KvCacheConfig {
+            layout,
+            units: 8,
+            unit_bytes: granularity,
+            slots: 2,
+            width: 4,
+            segments: None,
+            workspace_bytes: 1 << 20,
+            step: Default::default(),
+        };
+        let cache = KvCacheMemory::open(
+            config,
+            (device, &[], 1),
+            &crate::memory::exclusive::LocalStorage,
+            &stream,
+        )
+        .unwrap();
+        let arena = cache.view().typed(DType::U8).unwrap();
+        let operand = ops::operand(&arena).unwrap();
+        let base = operand
+            .lease()
+            .unwrap()
+            .narrow(operand.ptr().address(), operand.byte_len().unwrap())
+            .unwrap();
+
+        Self {
+            stream,
+            flag: Arc::new(platform::DeviceAllocation::linear(device, 4).unwrap()),
+            cache: Arc::new(Mutex::new(cache)),
+            base,
+        }
+    }
+
+    /// The page of the arena at page index `index`, as a completion names it.
+    fn page(index: u64) -> Page {
+        Page {
+            arena: u32::from(DEVICE),
+            offset: index * PAGE_BYTES,
+            bytes: PAGE_BYTES,
+        }
+    }
+
+    /// Fills page `index` with `byte` on a stream of its own, and waits for it.
+    fn fill(&self, index: u64, byte: u8) {
+        let side = platform::Stream::new(platform::DeviceId(0)).unwrap();
+        let page = self.base.slice(index * PAGE_BYTES, PAGE_BYTES).unwrap();
+        platform::fill_u8(&page, byte, &side)
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+
+    /// The bytes of page `index`, once the arena's stream has run everything queued on it.
+    fn read(&self, index: u64) -> Vec<u8> {
+        let mut bytes = vec![0_u8; PAGE_BYTES as usize];
+        self.stream.synchronize().unwrap();
+        let page = self.base.slice(index * PAGE_BYTES, PAGE_BYTES).unwrap();
+        platform::copy_to_host(&mut bytes, &page, &self.stream).unwrap();
+        bytes
+    }
+
+    /// Holds the arena's stream: nothing queued on it from now on runs before the release.
+    fn hold(&self) {
+        // The fill ends before the wait is queued.
+        platform::fill_u32(&self.flag.lease(), 0, &self.stream)
+            .unwrap()
+            .wait()
+            .unwrap();
+        let flag = self.flag.lease().ptr();
+        self.stream
+            .wait_value32(flag, 1, platform::WaitValue::Equal)
+            .unwrap();
+    }
+
+    /// Releases the arena's stream from another stream, and waits until it ran what it held.
+    fn release(&self) {
+        let side = platform::Stream::new(platform::DeviceId(0)).unwrap();
+        let flag = self.flag.lease().ptr();
+        side.write_value32(flag, 1).unwrap();
+        side.synchronize().unwrap();
+        self.stream.synchronize().unwrap();
+    }
+}
+
+/// Carries a move of page [`SOURCE`] to page [`TARGET`] with `batch`, the first batch of a
+/// worker on GPU 0 over a held arena, while the device runs nothing of the arena's stream.
+/// Whenever the group's `completed` word reaches the batch before the release, the source is
+/// refilled on a stream of its own, as the buffer pool may then return it and a host tier's load
+/// write it. Returns the batch's submission, which has ended, whether `completed` reached the
+/// batch while its move was held, and the moved page's bytes.
+fn carry_a_held_move(batch: Batch) -> (Submission, bool, Vec<u8>) {
+    let arena = HeldArena::open();
+    arena.fill(SOURCE, 0x11);
+    arena.fill(TARGET, 0);
+
+    let log = Log::default();
+    let kernels = serving();
+    let mut runner = LoggingRunner::new("a", "decode", Arc::clone(&kernels), &log);
+    runner.page_work = Some(crate::runner::step::wiring::page_work(
+        Arc::clone(&arena.cache),
+        Some(arena.stream.clone()),
+    ));
+    let sequences = Sequences::new(GROUP, 1, Vec::new());
+    let tables = BlockTables::new(GROUP, &[(DEVICE, PAGE_BYTES)], &[0; 4]);
+    let worker = Worker::spawn(
+        Some(platform::DeviceId(0)),
+        vec![Box::new(runner)],
+        Arc::clone(&kernels),
+        tables,
+        Arc::clone(&sequences),
+        0,
+    )
+    .unwrap();
+
+    // The buffer pool asks for the move; the batch carries it out on the held stream.
+    let moved = Completion::Move {
+        id: 7,
+        page: HeldArena::page(SOURCE),
+        to: runtime::Location::Page(HeldArena::page(TARGET)),
+        after: Vec::new(),
+    };
+    returned_by(
+        &worker
+            .map(u32::MAX, runtime::RequestId(0), None, moved)
+            .unwrap(),
+    );
+    arena.hold();
+    let submission = worker.submit(1, batch).unwrap();
+
+    // The device runs nothing of the move until the release: `completed` may not reach its batch
+    // meanwhile. Once it does, the source is the buffer pool's to give out again.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut passed = false;
+    while Instant::now() < deadline && !passed {
+        passed = sequences.completed() >= 1;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if passed {
+        arena.fill(SOURCE, 0x22);
+    }
+
+    arena.release();
+    assert!(
+        submission.wait_timeout(LONG).is_some(),
+        "the batch did not end once its move ran"
+    );
+    let bytes = arena.read(TARGET);
+    worker.close().unwrap();
+    (submission, passed, bytes)
+}
+
+/// A batch with no rows that carries a move computes nothing on the device, and its end waits
+/// for the move's copy all the same: its `Moved`, stamped with the batch, and the group's
+/// `completed` word pass the batch only once the device has copied the page, so the moved page
+/// holds the source's bytes whatever is written into the source after that.
+#[test]
+#[ignore = "requires a GPU"]
+fn a_batch_with_no_rows_ends_only_once_the_move_it_carries_was_copied() {
+    let mut empty = batch(1, "decode", 0);
+    empty.requests.clear();
+
+    let (submission, passed, bytes) = carry_a_held_move(empty);
+    assert!(
+        bytes.iter().all(|byte| *byte == 0x11),
+        "the moved page holds bytes written into its source after `completed` passed the \
+         move's batch"
+    );
+    assert!(
+        !passed,
+        "`completed` passed the batch before the device ran its move"
+    );
+
+    let (_, requests) = returned_by(&submission);
+    let moved = Request::Moved {
+        id: 7,
+        ok: true,
+        after: vec![(GROUP, 1)],
+    };
+    assert_eq!(requests, [moved]);
+}
+
+/// A batch that fails after it carried a move reports the move carried out, and its failure ends
+/// the batch, only once the device has copied the page.
+#[test]
+#[ignore = "requires a GPU"]
+fn a_failed_batch_ends_only_once_the_move_it_carries_was_copied() {
+    let (submission, passed, bytes) = carry_a_held_move(batch(REFUSED, "decode", 1));
+    assert!(
+        bytes.iter().all(|byte| *byte == 0x11),
+        "the moved page holds bytes written into its source after `completed` passed the \
+         move's batch"
+    );
+    assert!(
+        !passed,
+        "`completed` passed the batch before the device ran its move"
+    );
+    assert!(failure_of(&submission).contains("refuses"));
 }

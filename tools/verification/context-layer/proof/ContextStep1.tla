@@ -153,19 +153,34 @@ THEOREM StepPlaced ==
       BY <1>8, <1>9, <2>1, RInvIndInvPrime
 
 -----------------------------------------------------------------------------
-(* Admit: the request maps the shared blocks its prefix's keys name and    *)
-(* copies each overwritten context's value from its snapshot.              *)
+(* Admit: the request maps the shared blocks its prefix's keys name,       *)
+(* copies each overwritten context's value from its snapshot, and past the *)
+(* block boundary it starts at clones the deepest tail every context       *)
+(* holds into a private block.                                             *)
 
 AdD(r) == Start(r, grp[r])
+
+AdEnds(r) == TailEnds(r, grp[r], AdD(r))
+
+AdE(r) == IF AdEnds(r) = {} THEN AdD(r) ELSE Max(AdEnds(r))
+
+AdK(r) == AdD(r) \div B + 1
 
 AdMapped(r, c, k) ==
     IF Kind[c] = "append"
     THEN IF k * B <= AdD(r)
-            /\ (Window[c] = 0 \/ k * B > AdD(r) - Window[c])
+            /\ (Window[c] = 0 \/ k * B > AdE(r) - Window[c])
             /\ Found(grp[r], BlockKey(ver, c, Salt[r], rec[r], k))
-         THEN Ref(BlockKey(ver, c, Salt[r], rec[r], k)) ELSE None
+         THEN Ref(BlockKey(ver, c, Salt[r], rec[r], k))
+         ELSE IF AdE(r) > AdD(r) /\ k = AdK(r) THEN Own ELSE None
     ELSE IF AdD(r) > 0 /\ k * B = AdD(r)
          THEN Ref(SnapKey(ver, c, Salt[r], rec[r], AdD(r))) ELSE None
+
+(* The clone: the tail of each context copied into the private block after *)
+(* the boundary.                                                           *)
+AdPval(r) ==
+    [c \in Contexts |-> [k \in Indices |->
+        IF k = AdK(r) THEN ValOf(grp[r], TailKey(ver, c, Salt[r], rec[r], AdE(r))) ELSE pval[r][c][k]]]
 
 AdTab(r) == [c \in Contexts |-> [k \in Indices |-> AdMapped(r, c, k)]]
 
@@ -179,16 +194,17 @@ LEMMA AdmitAction ==
   PROVE  /\ phase[r] = "waiting"
          /\ steps[r] = <<>>
          /\ phase' = [phase EXCEPT ![r] = "running"]
-         /\ n' = [n EXCEPT ![r] = AdD(r)]
+         /\ n' = [n EXCEPT ![r] = AdE(r)]
          /\ tab' = [tab EXCEPT ![r] = AdTab(r)]
+         /\ pval' = IF AdE(r) > AdD(r) THEN [pval EXCEPT ![r] = AdPval(r)] ELSE pval
          /\ live' = [live EXCEPT ![r] = AdLive]
          /\ lval' = [lval EXCEPT ![r] = AdLval(r)]
-         /\ UNCHANGED <<rec, grp, pval, steps, shared, ver, faults, moves, preempts,
+         /\ UNCHANGED <<rec, grp, steps, shared, ver, faults, moves, preempts,
                         forgets, ever, pubs>>
-  <1>1. "MapDeepest" \notin Hazards
+  <1>1. "MapDeepest" \notin Hazards /\ "TailHeld" \notin Hazards
     BY Assumptions DEF Design
   <1> QED
-    BY <1>1 DEF Admit, AdD, AdMapped, AdTab, AdLive, AdLval
+    BY <1>1 DEF Admit, AdD, AdEnds, AdE, AdK, AdMapped, AdTab, AdPval, AdLive, AdLval
 
 (* The depth admission starts from: a block boundary short of the record   *)
 (* that every context reaches.                                             *)
@@ -205,7 +221,9 @@ LEMMA AdmitDepth ==
       BY DEF TypeInv
     <2> QED
       BY <2>1, ReqTypes
-  <1>2. AdD(r) = Max(DS)
+  <1>2. r \notin SkipReading => AdD(r) = Max(DS)
+    BY Assumptions DEF AdD, Start, Design
+  <1>2a. r \in SkipReading => AdD(r) = 0
     BY Assumptions DEF AdD, Start, Design
   <1>3. 0 \in DS
     <2>1. B \in Nat /\ B >= 1 /\ 0 % B = 0 /\ 0 \div B = 0
@@ -233,12 +251,144 @@ LEMMA AdmitDepth ==
   <1>6. Max(DS) \in 0 .. (Len(rec[r]) - 1) /\ Max(DS) % B = 0
         /\ \A c \in Contexts : Reaches(r, grp[r], c, Max(DS))
     BY <1>5 DEF Depths
+  <1>6a. 0 \in 0 .. (Len(rec[r]) - 1) /\ 0 % B = 0
+        /\ \A c \in Contexts : Reaches(r, grp[r], c, 0)
+    BY <1>3 DEF Depths
   <1> HIDE DEF DS
+  \* A request that skips reading the prefix cache starts at 0; any other at
+  \* the deepest depth every context reaches.
   <1>7. /\ AdD(r) \in 0 .. (Len(rec[r]) - 1) /\ AdD(r) % B = 0
         /\ \A c \in Contexts : Reaches(r, grp[r], c, AdD(r))
-    BY <1>2, <1>6
+    <2>1. CASE r \in SkipReading
+      BY <1>2a, <1>6a, <2>1
+    <2>2. CASE r \notin SkipReading
+      BY <1>2, <1>6, <2>2
+    <2> QED
+      BY <2>1, <2>2
   <1> QED
     BY <1>1, <1>7
+
+(* The block after a boundary d: the only block holding a position past d  *)
+(* and short of the next boundary.                                         *)
+LEMMA NextBlock ==
+  ASSUME NEW d \in Nat, d % B = 0, NEW k \in Nat, k >= 1, k * B > d, (k - 1) * B < d + B
+  PROVE  k = d \div B + 1
+  <1>1. B \in Nat /\ B >= 1
+    BY Assumptions DEF Sizes
+  <1> DEFINE q == d \div B
+  <1>2. q \in Nat /\ q * B \in Nat /\ q * B = d
+    BY <1>1, DivModDef
+  <1> HIDE DEF q
+  <1>3. k > q
+    <2> SUFFICES ASSUME k <= q PROVE FALSE
+      BY <1>2
+    <2>1. k * B <= q * B
+      BY <1>1, <1>2, MulLe
+    <2> QED
+      BY <1>2, <2>1
+  <1>4. k - 1 <= q
+    <2> SUFFICES ASSUME k - 1 > q PROVE FALSE
+      BY <1>2
+    <2>1. (k - 1) * B >= q * B + B
+      BY <1>1, <1>2, MulStrictStep
+    <2> QED
+      BY <1>2, <2>1
+  <1>5. k = q + 1
+    <2>1. k \in Nat /\ q \in Nat /\ k > q /\ k - 1 <= q
+      BY <1>2, <1>3, <1>4
+    <2> QED
+      BY ONLY <2>1
+  <1> QED
+    BY <1>5 DEF q
+
+(* Where admission starts: at the boundary d, or past it at the deepest    *)
+(* tail every context holds, inside the block after d and short of the     *)
+(* record's last token. A request starts past d only when every context    *)
+(* takes a tail (no overwritten one), and that block is index AdK(r).      *)
+LEMMA AdmitTail ==
+  ASSUME TypeInv, NEW r \in Requests, phase[r] = "waiting"
+  PROVE  /\ AdE(r) \in Nat
+         /\ AdD(r) <= AdE(r) /\ AdE(r) < Len(rec[r]) /\ AdE(r) <= MaxLen
+         /\ AdK(r) \in Indices /\ (AdK(r) - 1) * B = AdD(r) /\ AdK(r) * B = AdD(r) + B
+         /\ AdE(r) > AdD(r) =>
+               /\ AdE(r) < AdD(r) + B
+               /\ AdE(r) % B = AdE(r) - AdD(r)
+               /\ AdE(r) \div B = AdD(r) \div B
+               /\ AdE(r) % B # 0
+               /\ TailContexts = Contexts
+               /\ Overwritten = {}
+               /\ r \notin SkipReading
+               /\ \A c \in Contexts : Found(grp[r], TailKey(ver, c, Salt[r], rec[r], AdE(r)))
+  <1>1. AdD(r) \in Nat /\ AdD(r) % B = 0 /\ AdD(r) < Len(rec[r]) /\ AdD(r) <= MaxLen
+    BY AdmitDepth
+  <1>2. B \in Nat /\ B >= 1 /\ MaxAhead \in Nat
+    BY Assumptions, MaxAheadProps DEF Sizes
+  <1>3. rec[r] \in Seq(Vocab) /\ Len(rec[r]) \in Nat /\ Len(rec[r]) <= MaxLen
+    BY ReqTypes DEF TypeInv
+  <1>4. AdD(r) \div B \in Nat /\ (AdD(r) \div B) * B = AdD(r)
+    BY <1>1, <1>2, DivModDef
+  <1>5. (AdK(r) - 1) * B = AdD(r) /\ AdK(r) * B = AdD(r) + B /\ AdK(r) \in Nat /\ AdK(r) >= 1
+    BY <1>2, <1>4, MulStep1 DEF AdK
+  <1> DEFINE g == grp[r]
+             d == AdD(r)
+             ES == AdEnds(r)
+  <1>6. ES \subseteq (d + 1) .. Min(d + B - 1, Len(rec[r]) - 1)
+    BY DEF AdEnds, TailEnds, d
+  <1>7. ES \in SUBSET Nat /\ IsFiniteSet(ES)
+    <2>0. d + B - 1 \in Nat /\ Len(rec[r]) - 1 \in Nat /\ d + 1 \in Nat
+      BY <1>1, <1>2, <1>3 DEF d
+    <2>1. IsFiniteSet((d + 1) .. Min(d + B - 1, Len(rec[r]) - 1))
+      BY <2>0, MinProps, FS_Interval
+    <2> QED
+      BY <1>1, <1>6, <2>1, FS_Subset
+  <1>8. ES # {} =>
+          /\ Max(ES) \in (d + 1) .. Min(d + B - 1, Len(rec[r]) - 1)
+          /\ TailContexts = Contexts /\ r \notin SkipReading
+          /\ \A c \in Contexts : Found(g, TailKey(ver, c, Salt[r], rec[r], Max(ES)))
+    <2> SUFFICES ASSUME ES # {}
+                 PROVE  /\ Max(ES) \in (d + 1) .. Min(d + B - 1, Len(rec[r]) - 1)
+                        /\ TailContexts = Contexts /\ r \notin SkipReading
+                        /\ \A c \in Contexts : Found(g, TailKey(ver, c, Salt[r], rec[r], Max(ES)))
+      OBVIOUS
+    <2>1. Max(ES) \in ES
+      BY <1>7, FiniteMaxProp
+    <2>2. TailContexts = Contexts /\ r \notin SkipReading
+      BY DEF AdEnds, TailEnds, d
+    <2> QED
+      BY <1>6, <2>1, <2>2 DEF AdEnds, TailEnds, d, g
+  <1> HIDE DEF g, d, ES
+  <1>9. AdK(r) \in Indices
+    <2>1. AdD(r) + 1 \in Nat /\ AdD(r) + 1 >= 1 /\ AdD(r) + 1 <= MaxLen + MaxAhead
+      BY <1>1, <1>2, <1>3
+    <2>2. BlockOf(AdD(r) + 1) \in Indices /\ (BlockOf(AdD(r) + 1) - 1) * B < AdD(r) + 1
+          /\ AdD(r) + 1 <= BlockOf(AdD(r) + 1) * B /\ BlockOf(AdD(r) + 1) \in Nat
+          /\ BlockOf(AdD(r) + 1) >= 1
+      BY <2>1, BlockSlotProps DEF Indices
+    <2>3. BlockOf(AdD(r) + 1) = AdK(r)
+      BY <1>1, <1>2, <2>2, NextBlock DEF AdK
+    <2> QED
+      BY <2>2, <2>3
+  <1>10. CASE ES = {}
+    BY <1>1, <1>5, <1>9, <1>10 DEF AdE, ES
+  <1>11. CASE ES # {}
+    <2>1. AdE(r) = Max(ES) /\ AdE(r) \in (d + 1) .. Min(d + B - 1, Len(rec[r]) - 1)
+      BY <1>8, <1>11 DEF AdE, ES
+    <2>2. AdE(r) \in Nat /\ d < AdE(r) /\ AdE(r) < d + B /\ AdE(r) < Len(rec[r])
+      BY <1>1, <1>2, <1>3, <2>1, MinProps DEF d
+    <2>3. AdE(r) % B = AdE(r) - d /\ AdE(r) \div B = d \div B
+      <3>1. AdE(r) = (d \div B) * B + (AdE(r) - d) /\ AdE(r) - d \in 0 .. (B - 1)
+        BY <1>4, <2>2 DEF d
+      <3> QED
+        BY <1>2, <1>4, <2>2, <3>1, DivModUnique DEF d
+    <2>4. Overwritten = {}
+      <3>1. TailContexts = Contexts
+        BY <1>8, <1>11
+      <3> QED
+        BY <3>1 DEF TailContexts, Overwritten, Appended
+    <2> QED
+      BY <1>1, <1>3, <1>5, <1>8, <1>9, <1>11, <2>1, <2>2, <2>3, <2>4 DEF d, g, ES
+  <1> QED
+    BY <1>10, <1>11
 
 (* A position through a block boundary d lies in a block that ends by d,   *)
 (* one of the d \div B blocks before it.                                   *)
@@ -286,67 +436,114 @@ THEOREM StepAdmit ==
   <1>1. /\ phase[r] = "waiting"
         /\ steps[r] = <<>>
         /\ phase' = [phase EXCEPT ![r] = "running"]
-        /\ n' = [n EXCEPT ![r] = AdD(r)]
+        /\ n' = [n EXCEPT ![r] = AdE(r)]
         /\ tab' = [tab EXCEPT ![r] = AdTab(r)]
+        /\ pval' = IF AdE(r) > AdD(r) THEN [pval EXCEPT ![r] = AdPval(r)] ELSE pval
         /\ live' = [live EXCEPT ![r] = AdLive]
         /\ lval' = [lval EXCEPT ![r] = AdLval(r)]
-        /\ UNCHANGED <<rec, grp, pval, steps, shared, ver, faults, moves, preempts,
+        /\ UNCHANGED <<rec, grp, steps, shared, ver, faults, moves, preempts,
                        forgets, ever, pubs>>
     BY AdmitAction
   <1> DEFINE d == AdD(r)
+             e == AdE(r)
+             q == AdK(r)
              g == grp[r]
   <1>2. /\ d \in Nat /\ d % B = 0 /\ d < Len(rec[r]) /\ d <= MaxLen
         /\ \A c \in Contexts : Reaches(r, g, c, d)
-    BY <1>0, <1>1, AdmitDepth
+        /\ e \in Nat /\ d <= e /\ e < Len(rec[r]) /\ e <= MaxLen
+        /\ q \in Indices /\ (q - 1) * B = d /\ q * B = d + B
+        /\ e > d =>
+              /\ e < d + B /\ e % B = e - d /\ e \div B = d \div B /\ e % B # 0
+              /\ TailContexts = Contexts /\ Overwritten = {}
+              /\ \A c \in Contexts : Found(g, TailKey(ver, c, Salt[r], rec[r], e))
+    BY <1>0, <1>1, AdmitDepth, AdmitTail
   <1>3. /\ rec[r] \in Seq(Vocab) /\ Len(rec[r]) \in Nat /\ Len(rec[r]) <= MaxLen
         /\ ver \in Nat /\ grp[r] \in Groups
         /\ pval[r] = BlankTab /\ n[r] = 0
+        /\ B \in Nat /\ B >= 1 /\ MaxAhead \in Nat
     <2>1. rec[r] \in Seq(Vocab) /\ Len(rec[r]) \in Nat /\ grp[r] \in Groups
       BY <1>0, ReqTypes
     <2>2. Len(rec[r]) <= MaxLen /\ ver \in Nat
       BY <1>0, <1>1 DEF TypeInv
     <2>3. pval[r] = BlankTab /\ n[r] = 0
       BY <1>0, <1>1 DEF ReqInv
+    <2>4. B \in Nat /\ B >= 1 /\ MaxAhead \in Nat
+      BY Assumptions, MaxAheadProps DEF Sizes
     <2> QED
-      BY <2>1, <2>2, <2>3
-  <1> HIDE DEF d, g
+      BY <2>1, <2>2, <2>3, <2>4
+  <1> HIDE DEF d, e, q, g
+  (* The tail each context clones: its committed positions past d. *)
+  <1>T. e > d =>
+          \A c \in Contexts :
+            /\ c \in Appended /\ ~ByContent[c] /\ After[c] = 0
+            /\ ValOf(g, TailKey(ver, c, Salt[r], rec[r], e))
+                 = [j \in Slots |-> IF j <= e - d THEN PosContent(ver, c, rec[r], d + j) ELSE Nothing]
+    <2> SUFFICES ASSUME e > d, NEW c \in Contexts
+                 PROVE  /\ c \in Appended /\ ~ByContent[c] /\ After[c] = 0
+                        /\ ValOf(g, TailKey(ver, c, Salt[r], rec[r], e))
+                             = [j \in Slots |-> IF j <= e - d THEN PosContent(ver, c, rec[r], d + j) ELSE Nothing]
+      OBVIOUS
+    <2>1. c \in TailContexts
+      BY <1>2
+    <2>2. c \in Appended /\ ~ByContent[c] /\ After[c] = 0
+      BY <2>1 DEF TailContexts
+    <2>3. ValOf(g, TailKey(ver, c, Salt[r], rec[r], e)) = KeyContent(TailKey(ver, c, Salt[r], rec[r], e))
+      BY <1>0, <1>2, ValOfKeyed DEF CatalogInv
+    <2>4. KeyContent(TailKey(ver, c, Salt[r], rec[r], e))
+            = [j \in Slots |-> IF j <= e % B THEN PosContent(ver, c, rec[r], (e \div B) * B + j) ELSE Nothing]
+      BY <1>2, <1>3, <2>2, TailKeyContent
+    <2>5. (e \div B) * B = d /\ e % B = e - d
+      <3>1. (d \div B) * B = d
+        BY <1>2, <1>3, DivModDef
+      <3> QED
+        BY <1>2, <3>1
+    <2> QED
+      BY <2>2, <2>3, <2>4, <2>5
   (* The cells admission maps. *)
   <1>4. \A c \in Contexts, k \in Indices :
           /\ AdTab(r)[c][k] = AdMapped(r, c, k)
           /\ AdMapped(r, c, k) \in Cell
-          /\ AdMapped(r, c, k) # Own
+          /\ AdMapped(r, c, k) = Own => (c \in Appended /\ e > d /\ k = q)
+          /\ (c \in Appended /\ e > d /\ k = q) => AdMapped(r, c, k) = Own
           /\ IsRef(AdMapped(r, c, k)) => Found(g, KeyOf(AdMapped(r, c, k)))
           /\ (c \in Appended /\ IsRef(AdMapped(r, c, k))) =>
                  /\ k * B <= d
                  /\ KeyOf(AdMapped(r, c, k)) = BlockKey(ver, c, Salt[r], rec[r], k)
-                 /\ (Window[c] = 0 \/ k * B > d - Window[c])
+                 /\ (Window[c] = 0 \/ k * B > e - Window[c])
     <2> SUFFICES ASSUME NEW c \in Contexts, NEW k \in Indices
                  PROVE  /\ AdTab(r)[c][k] = AdMapped(r, c, k)
                         /\ AdMapped(r, c, k) \in Cell
-                        /\ AdMapped(r, c, k) # Own
+                        /\ AdMapped(r, c, k) = Own => (c \in Appended /\ e > d /\ k = q)
+                        /\ (c \in Appended /\ e > d /\ k = q) => AdMapped(r, c, k) = Own
                         /\ IsRef(AdMapped(r, c, k)) => Found(g, KeyOf(AdMapped(r, c, k)))
                         /\ (c \in Appended /\ IsRef(AdMapped(r, c, k))) =>
                                /\ k * B <= d
                                /\ KeyOf(AdMapped(r, c, k)) = BlockKey(ver, c, Salt[r], rec[r], k)
-                               /\ (Window[c] = 0 \/ k * B > d - Window[c])
+                               /\ (Window[c] = 0 \/ k * B > e - Window[c])
       OBVIOUS
     <2>0. AdTab(r)[c][k] = AdMapped(r, c, k) /\ k \in Nat
       BY DEF AdTab, Indices
     <2>1. CASE Kind[c] = "append"
-      <3>1. CASE k * B <= d /\ (Window[c] = 0 \/ k * B > d - Window[c])
+      <3>0. c \in Appended
+        BY <2>1 DEF Appended
+      <3>1. CASE k * B <= d /\ (Window[c] = 0 \/ k * B > e - Window[c])
                  /\ Found(g, BlockKey(ver, c, Salt[r], rec[r], k))
         <4>1. AdMapped(r, c, k) = Ref(BlockKey(ver, c, Salt[r], rec[r], k))
-          BY <2>1, <3>1 DEF AdMapped, d, g
+          BY <2>1, <3>1 DEF AdMapped, d, e, g
         <4>2. Ref(BlockKey(ver, c, Salt[r], rec[r], k)) \in Cell
           BY <1>3, <2>0, CellProps
+        <4>3. k # q
+          BY <1>2, <3>1
         <4> QED
-          BY <2>0, <3>1, <4>1, <4>2, CellProps
-      <3>2. CASE ~(k * B <= d /\ (Window[c] = 0 \/ k * B > d - Window[c])
+          BY <2>0, <3>1, <4>1, <4>2, <4>3, CellProps
+      <3>2. CASE ~(k * B <= d /\ (Window[c] = 0 \/ k * B > e - Window[c])
                    /\ Found(g, BlockKey(ver, c, Salt[r], rec[r], k)))
-        <4>1. AdMapped(r, c, k) = None
-          BY <2>1, <3>2 DEF AdMapped, d, g
+        <4>0. k = q => ~(k * B <= d)
+          BY <1>2
+        <4>1. AdMapped(r, c, k) = IF e > d /\ k = q THEN Own ELSE None
+          BY <2>1, <3>2 DEF AdMapped, d, e, q, g
         <4> QED
-          BY <2>0, <4>1, CellProps
+          BY <2>0, <3>0, <4>0, <4>1, CellProps
       <3> QED
         BY <3>1, <3>2
     <2>2. CASE Kind[c] # "append"
@@ -368,7 +565,7 @@ THEOREM StepAdmit ==
         <4>1. AdMapped(r, c, k) = None
           BY <2>2, <3>2 DEF AdMapped, d
         <4> QED
-          BY <2>0, <4>1, CellProps
+          BY <2>0, <3>0, <4>1, CellProps
       <3> QED
         BY <3>1, <3>2
     <2> QED
@@ -391,17 +588,53 @@ THEOREM StepAdmit ==
       BY DEF AdLval, Overwritten, d
     <2> QED
       BY <2>1, <2>3, <2>4, <2>5 DEF AdLive
+  (* The request's private values: the clone in block q, blank elsewhere. *)
+  <1>P. /\ \A c \in Contexts, k \in Indices :
+             pval'[r][c][k] = IF e > d /\ k = q
+                              THEN ValOf(g, TailKey(ver, c, Salt[r], rec[r], e))
+                              ELSE Blank
+        /\ pval'[r] \in [Contexts -> [Indices -> [Slots -> Val]]]
+        /\ \A x \in Requests \ {r} : pval'[x] = pval[x]
+    <2>1. pval \in [Requests -> [Contexts -> [Indices -> [Slots -> Val]]]]
+      BY <1>0 DEF TypeInv
+    <2>2. CASE e > d
+      <3>1. pval' = [pval EXCEPT ![r] = AdPval(r)]
+        BY <1>1, <2>2 DEF d, e
+      <3>2. \A c \in Contexts, k \in Indices :
+              pval'[r][c][k] = IF k = q THEN ValOf(g, TailKey(ver, c, Salt[r], rec[r], e)) ELSE Blank
+        BY <1>3, <2>1, <3>1, EmptyProps DEF AdPval, q, g, e
+      <3>3. \A c \in Contexts : ValOf(g, TailKey(ver, c, Salt[r], rec[r], e)) \in [Slots -> Val]
+        <4> SUFFICES ASSUME NEW c \in Contexts
+                     PROVE  ValOf(g, TailKey(ver, c, Salt[r], rec[r], e)) \in [Slots -> Val]
+          OBVIOUS
+        <4>1. \A j \in Slots : j \in Nat /\ d + j \in Nat
+          BY <1>2 DEF Slots
+        <4>2. \A j \in Slots : PosContent(ver, c, rec[r], d + j) \in Val
+          BY <1>3, <4>1, ValProps
+        <4> QED
+          BY <1>T, <2>2, <4>2, ValProps
+      <3>4. pval'[r] = AdPval(r) /\ AdPval(r) \in [Contexts -> [Indices -> [Slots -> Val]]]
+        BY <1>3, <2>1, <3>1, <3>3, ValProps DEF AdPval, q, g, e
+      <3> QED
+        BY <2>1, <2>2, <3>1, <3>2, <3>4
+    <2>3. CASE ~(e > d)
+      <3>1. pval' = pval
+        BY <1>1, <2>3 DEF d, e
+      <3> QED
+        BY <1>3, <2>1, <2>3, <3>1, EmptyProps, ValProps
+    <2> QED
+      BY <2>2, <2>3
   (* The request's new variables. *)
-  <1>6. /\ phase'[r] = "running" /\ n'[r] = d /\ tab'[r] = AdTab(r) /\ live'[r] = AdLive
-        /\ lval'[r] = AdLval(r) /\ pval'[r] = BlankTab /\ steps'[r] = <<>>
+  <1>6. /\ phase'[r] = "running" /\ n'[r] = e /\ tab'[r] = AdTab(r) /\ live'[r] = AdLive
+        /\ lval'[r] = AdLval(r) /\ steps'[r] = <<>>
         /\ rec'[r] = rec[r] /\ grp'[r] = grp[r]
-    BY <1>0, <1>1, <1>3 DEF TypeInv, d
-  <1>7. /\ Upper(r)' = d
-        /\ \A c \in Contexts : UpperC(r, c)' = d
-        /\ DevN(r)' = d /\ DevRec(r)' = rec[r]
+    BY <1>0, <1>1, <1>3 DEF TypeInv, e
+  <1>7. /\ Upper(r)' = e
+        /\ \A c \in Contexts : UpperC(r, c)' = e
+        /\ DevN(r)' = e /\ DevRec(r)' = rec[r]
     <2>1. SumBounds(steps'[r]) = 0
       BY <1>6, SumBoundsEmpty
-    <2>2. Upper(r)' = d
+    <2>2. Upper(r)' = e
       BY <1>2, <1>6, <2>1 DEF Upper
     <2>3. Ran(r)' = {} /\ LastRan(r)' = 0
       BY <1>6, EmptySeq DEF Ran, LastRan
@@ -411,15 +644,30 @@ THEOREM StepAdmit ==
     <2>1. phase' \in [Requests -> {"waiting", "running", "done", "free"}]
       BY <1>0, <1>1 DEF TypeInv
     <2>2. n' \in [Requests -> 0 .. MaxLen]
-      BY <1>0, <1>1, <1>2 DEF TypeInv, d
+      BY <1>0, <1>1, <1>2 DEF TypeInv, e
     <2>3. tab' \in [Requests -> [Contexts -> [Indices -> Cell]]]
       BY <1>0, <1>1, <1>5 DEF TypeInv
     <2>4. live' \in [Requests -> [Contexts -> BOOLEAN]] /\ lval' \in [Requests -> [Contexts -> Val]]
       BY <1>0, <1>1, <1>5 DEF TypeInv
     <2>5. \A x \in Requests : phase'[x] \in {"waiting", "running"} => Len(rec'[x]) <= MaxLen
       BY <1>0, <1>1, <1>3 DEF TypeInv
+    <2>6. pval' \in [Requests -> [Contexts -> [Indices -> [Slots -> Val]]]]
+      <3>1. pval \in [Requests -> [Contexts -> [Indices -> [Slots -> Val]]]]
+        BY <1>0 DEF TypeInv
+      <3>2. pval' \in [Requests -> [Contexts -> [Indices -> [Slots -> Val]]]]
+        <4>1. CASE e > d
+          <5>1. pval' = [pval EXCEPT ![r] = AdPval(r)]
+            BY <1>1, <4>1 DEF d, e
+          <5> QED
+            BY <1>P, <3>1, <5>1
+        <4>2. CASE ~(e > d)
+          BY <1>1, <3>1, <4>2 DEF d, e
+        <4> QED
+          BY <4>1, <4>2
+      <3> QED
+        BY <3>2
     <2> QED
-      BY <1>0, <1>1, <2>1, <2>2, <2>3, <2>4, <2>5 DEF TypeInv
+      BY <1>0, <1>1, <2>1, <2>2, <2>3, <2>4, <2>5, <2>6 DEF TypeInv
   <1>9. CatalogInv'
     BY <1>0, <1>1 DEF CatalogInv, Keyed, Published
   <1>10. RInv(r)'
@@ -431,12 +679,23 @@ THEOREM StepAdmit ==
       <3>3. \A c \in Appended : lval'[r][c] = Nothing
         BY <1>5, <1>6
       <3>4. \A c \in Overwritten, k \in Indices : tab'[r][c][k] # Own
-        BY <1>4, <1>6 DEF Overwritten
+        BY <1>4, <1>6 DEF Overwritten, Appended
       <3> QED
         BY <1>6, <3>1, <3>2, <3>3, <3>4 DEF ReqI
     <2>2. IsoI(r)'
       <3>1. \A c \in Contexts, k \in Indices : tab'[r][c][k] # Own => pval'[r][c][k] = Blank
-        BY <1>6, EmptyProps
+        <4> SUFFICES ASSUME NEW c \in Contexts, NEW k \in Indices, tab'[r][c][k] # Own
+                     PROVE  pval'[r][c][k] = Blank
+          OBVIOUS
+        <4>1. ~(e > d /\ k = q)
+          <5> SUFFICES ASSUME e > d, k = q PROVE FALSE
+            OBVIOUS
+          <5>1. c \in Appended
+            BY <1>2 DEF TailContexts
+          <5> QED
+            BY <1>4, <1>6, <5>1
+        <4> QED
+          BY <1>P, <4>1
       <3>2. \A c \in Contexts, k \in Indices :
               IsRef(tab'[r][c][k]) => Known(shared', grp'[r], KeyOf(tab'[r][c][k]))
         BY <1>1, <1>4, <1>6 DEF Found, Lookup, Known, g
@@ -454,62 +713,149 @@ THEOREM StepAdmit ==
     <2>3. StepI(r)'
       BY <1>6, EmptySeq DEF StepI
     <2>4. ResI(r)'
-      <3>1. StepIndices(d, d) = {}
-        BY <1>2, StepIndicesBoundary
+      <3> SUFFICES ASSUME NEW c \in Appended, NEW k \in StepIndices(e, e)
+                   PROVE  tab'[r][c][k] = Own
+        BY <1>6, <1>7 DEF ResI, Appended
+      <3>1. k \in Indices /\ (k - 1) * B < e /\ k * B > e
+        BY DEF StepIndices
+      <3>2. e > d
+        <4> SUFFICES ASSUME e <= d PROVE FALSE
+          BY <1>2
+        <4>1. e = d
+          BY <1>2
+        <4>2. StepIndices(d, d) = {}
+          BY <1>2, StepIndicesBoundary
+        <4> QED
+          BY <4>1, <4>2
+      <3>3. k = q
+        <4>1. k \in Nat /\ k >= 1
+          BY <3>1 DEF Indices
+        <4>2. k * B > d /\ (k - 1) * B < d + B
+          BY <1>2, <1>3, <3>1, <3>2, <4>1
+        <4> QED
+          BY <1>2, <4>1, <4>2, NextBlock DEF q, AdK, d
       <3> QED
-        BY <1>6, <1>7, <3>1 DEF ResI, Appended
+        BY <1>4, <1>6, <3>1, <3>2, <3>3 DEF Appended
     <2>5. OwnBI(r)' /\ OwnI(r)'
       <3>1. OwnBI(r)'
-        BY <1>4, <1>6 DEF OwnBI, Appended
-      <3>2. \A i \in 1 .. d : BlockOf(i) \in Indices
-        BY <1>2, BoundaryIndex
-      <3>3. OwnI(r)'
-        BY <1>4, <1>6, <1>7, <3>2 DEF OwnI, Appended
+        <4> SUFFICES ASSUME NEW c \in Appended, NEW k \in Indices, tab'[r][c][k] = Own
+                     PROVE  (k - 1) * B < UpperC(r, c)'
+          BY DEF OwnBI
+        <4>1. e > d /\ k = q
+          BY <1>4, <1>6 DEF Appended
+        <4> QED
+          BY <1>2, <1>7, <4>1 DEF Appended
+      <3>2. OwnI(r)'
+        <4> SUFFICES ASSUME NEW c \in Appended, NEW i \in 1 .. DevN(r)',
+                            tab'[r][c][BlockOf(i)] = Own
+                     PROVE  pval'[r][c][BlockOf(i)][SlotOf(i)] = PosContent(ver, c, DevRec(r)', i)
+          BY <1>1 DEF OwnI
+        <4>1. i \in 1 .. e /\ i <= MaxLen + MaxAhead /\ i \in Nat /\ i >= 1
+          BY <1>2, <1>3, <1>7
+        <4>2. BlockOf(i) \in Indices /\ SlotOf(i) \in Slots /\ (BlockOf(i) - 1) * B + SlotOf(i) = i
+          BY <4>1, BlockSlotProps
+        <4>3. e > d /\ BlockOf(i) = q
+          BY <1>4, <1>6, <4>2 DEF Appended
+        <4>4. SlotOf(i) = i - d /\ SlotOf(i) <= e - d /\ d + SlotOf(i) = i
+          BY <1>2, <4>1, <4>2, <4>3 DEF Slots
+        <4>5. c \in Contexts
+          BY DEF Appended
+        <4>6. pval'[r][c][BlockOf(i)] = ValOf(g, TailKey(ver, c, Salt[r], rec[r], e))
+          BY <1>P, <4>2, <4>3, <4>5
+        <4> QED
+          BY <1>7, <1>T, <4>2, <4>3, <4>4, <4>5, <4>6
       <3> QED
-        BY <3>1, <3>3
+        BY <3>1, <3>2
     <2>6. RefI(r)'
-      BY <1>1, <1>4, <1>6 DEF RefI, Appended
+      <3> SUFFICES ASSUME NEW c \in Appended, NEW k \in Indices, IsRef(tab'[r][c][k])
+                   PROVE  /\ k * B <= n'[r]
+                          /\ KeyOf(tab'[r][c][k]) = BlockKey(ver, c, Salt[r], rec'[r], k)
+        BY <1>1 DEF RefI
+      <3>0. c \in Contexts /\ tab'[r][c][k] = AdMapped(r, c, k)
+        BY <1>4, <1>6 DEF Appended
+      <3>1. k * B <= d /\ KeyOf(AdMapped(r, c, k)) = BlockKey(ver, c, Salt[r], rec[r], k)
+        BY <1>4, <3>0 DEF Appended
+      <3>2. k \in Nat /\ k * B \in Nat
+        BY <1>3 DEF Indices
+      <3> QED
+        BY <1>1, <1>2, <1>6, <3>0, <3>1, <3>2
     <2>7. LiveI(r)'
-      BY <1>1, <1>5, <1>6, <1>7 DEF LiveI
+      <3> SUFFICES ASSUME NEW c \in Overwritten
+                   PROVE  lval'[r][c] = StateAt(ver, c, DevRec(r)', DevN(r)')
+        BY <1>1 DEF LiveI
+      <3>1. e = d
+        BY <1>2
+      <3> QED
+        BY <1>5, <1>6, <1>7, <3>1
     <2>8. RetI(r)'
       <3> SUFFICES ASSUME NEW c \in Appended, NEW i \in 1 .. n'[r], Reads(r, c, i)'
                    PROVE  tab'[r][c][BlockOf(i)] # None
         BY DEF RetI
-      <3> DEFINE k == BlockOf(i)
-      <3>1. i \in 1 .. d
-        BY <1>6
-      <3>2. k \in Indices /\ k \in 1 .. (d \div B) /\ k * B <= d /\ i <= k * B
-        BY <1>2, <3>1, BoundaryIndex
-      <3>3. Window[c] = 0 \/ i > d - Window[c]
-        BY <1>6 DEF Reads
-      <3>4. Window[c] \in Nat /\ B \in Nat /\ k \in Nat /\ i \in Nat /\ d \in Nat
-        BY <1>2, <3>2 DEF Appended, Indices
-      <3>5. Window[c] = 0 \/ k * B > d - Window[c]
-        BY <3>2, <3>3, <3>4
-      <3>6. Kind[c] = "append" /\ c \in Contexts
+      <3>0. i \in 1 .. e /\ i \in Nat /\ i >= 1 /\ i <= MaxLen + MaxAhead
+        BY <1>2, <1>3, <1>6
+      <3>1. Kind[c] = "append" /\ c \in Contexts /\ Window[c] \in Nat
         BY DEF Appended
-      <3>7. Found(g, BlockKey(ver, c, Salt[r], rec[r], k))
-        <4>1. Reaches(r, g, c, d)
-          BY <1>2, <3>6
+      <3>2. Window[c] = 0 \/ i > e - Window[c]
+        BY <1>6 DEF Reads
+      <3>3. CASE i <= d
+        <4> DEFINE k == BlockOf(i)
+        <4>1. k \in Indices /\ k \in 1 .. (d \div B) /\ k * B <= d /\ i <= k * B
+          BY <1>2, <3>3, <3>0, BoundaryIndex
+        <4>2. k \in Nat /\ k * B \in Nat
+          BY <1>3, <4>1 DEF Indices
+        <4>3. Window[c] = 0 \/ k * B > e - Window[c]
+          BY <3>2, <4>1, <4>2, <3>1, <1>2, <3>0
+        <4>4. Window[c] = 0 \/ k * B > d - Window[c]
+          BY <4>3, <4>2, <3>1, <1>2
+        <4>5. Found(g, BlockKey(ver, c, Salt[r], rec[r], k))
+          <5>1. Reaches(r, g, c, d)
+            BY <1>2, <3>1
+          <5> QED
+            BY <4>1, <4>4, <3>1, <5>1 DEF Reaches
+        <4>6. AdMapped(r, c, k) = Ref(BlockKey(ver, c, Salt[r], rec[r], k))
+          BY <4>1, <4>3, <3>1, <4>5 DEF AdMapped, d, e, g
         <4> QED
-          BY <3>2, <3>5, <3>6, <4>1 DEF Reaches
-      <3>8. AdMapped(r, c, k) = Ref(BlockKey(ver, c, Salt[r], rec[r], k))
-        BY <3>2, <3>5, <3>6, <3>7 DEF AdMapped, d, g
+          BY <1>4, <1>6, <4>1, <3>1, <4>6, CellProps
+      <3>4. CASE i > d
+        <4>1. BlockOf(i) \in Indices /\ (BlockOf(i) - 1) * B < i /\ i <= BlockOf(i) * B
+          BY <3>0, BlockSlotProps
+        <4>2. e > d /\ i < d + B
+          BY <1>2, <3>0, <3>4
+        <4>3. BlockOf(i) \in Nat /\ BlockOf(i) >= 1
+          BY <4>1 DEF Indices
+        <4>4. BlockOf(i) = q
+          BY <1>2, <4>1, <4>2, <4>3, <3>4, NextBlock DEF q, AdK, d
+        <4> QED
+          BY <1>4, <1>6, <4>1, <4>2, <4>4, <3>1, CellProps DEF Appended
       <3> QED
-        BY <1>4, <1>6, <3>2, <3>6, <3>8, CellProps
-    (* Admission maps no private block, and only blocks the window reads. *)
+        BY <1>2, <3>0, <3>3, <3>4
+    (* Admission maps one private block, the clone's, past the positions    *)
+    (* it starts at; and only blocks the window reads.                     *)
     <2>9. FillI(r)'
-      BY <1>4, <1>6 DEF FillI, Appended
+      <3> SUFFICES ASSUME NEW c \in Appended, NEW k \in Indices, tab'[r][c][k] = Own
+                   PROVE  k * B > n'[r]
+        BY DEF FillI
+      <3>1. e > d /\ k = q
+        BY <1>4, <1>6 DEF Appended
+      <3> QED
+        BY <1>2, <1>6, <3>1
     <2>10. WinI(r)'
       <3> SUFFICES ASSUME NEW c \in Appended, NEW k \in Indices, tab'[r][c][k] # None
-                   PROVE  Window[c] = 0 \/ k * B > d - Window[c]
-        BY <1>6 DEF WinI
-      <3>1. c \in Contexts
+                   PROVE  Window[c] = 0 \/ k * B > n'[r] - Window[c]
+        BY DEF WinI
+      <3>1. c \in Contexts /\ Window[c] \in Nat
         BY DEF Appended
-      <3>2. IsRef(AdMapped(r, c, k))
-        BY <1>4, <1>6, <3>1, CellProps
+      <3>2. CASE IsRef(AdMapped(r, c, k))
+        BY <1>4, <1>6, <3>1, <3>2
+      <3>3. CASE ~IsRef(AdMapped(r, c, k))
+        <4>1. AdMapped(r, c, k) = Own
+          BY <1>4, <1>6, <3>1, <3>3, CellProps
+        <4>2. e > d /\ k = q
+          BY <1>4, <3>1, <4>1
+        <4> QED
+          BY <1>2, <1>6, <3>1, <4>2
       <3> QED
-        BY <1>4, <3>1, <3>2
+        BY <3>2, <3>3
     <2> QED
       BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8, <2>9, <2>10 DEF RInv, RunI
   <1>11. \A x \in Requests \ {r} : RInv(x)'
@@ -517,7 +863,7 @@ THEOREM StepAdmit ==
             /\ phase'[x] = phase[x] /\ rec'[x] = rec[x] /\ n'[x] = n[x] /\ grp'[x] = grp[x]
             /\ tab'[x] = tab[x] /\ live'[x] = live[x] /\ pval'[x] = pval[x]
             /\ lval'[x] = lval[x] /\ steps'[x] = steps[x]
-      BY <1>0, <1>1 DEF TypeInv
+      BY <1>0, <1>1, <1>P DEF TypeInv
     <2> QED
       BY <1>1, <2>1, OthersFrame
   <1> QED
@@ -536,6 +882,14 @@ PkTab(r, k) ==
            /\ tab[r][c][i] = None
         THEN Own ELSE tab[r][c][i]]]
 
+\* The step the reservation of bound k queues: each context's reach before it
+\* as its watermark, and the blocks it makes private as what it grew.
+PkStep(r, k) ==
+    Picked(k,
+           [c \in Contexts |-> UpperC(r, c)],
+           [c \in Contexts |-> {i \in Indices :
+               c \in Appended /\ i \in StepIndices(Upper(r), Upper(r) + k + Ahead[c]) /\ tab[r][c][i] = None}])
+
 LEMMA PickAction ==
   ASSUME NEW r \in Requests, Pick(r)
   PROVE  /\ phase[r] = "running"
@@ -543,13 +897,13 @@ LEMMA PickAction ==
          /\ \E k \in 1 .. MaxBound :
                /\ Upper(r) + k <= MaxLen
                /\ tab' = [tab EXCEPT ![r] = PkTab(r, k)]
-               /\ steps' = [steps EXCEPT ![r] = Append(steps[r], Picked(k))]
+               /\ steps' = [steps EXCEPT ![r] = Append(steps[r], PkStep(r, k))]
          /\ UNCHANGED <<phase, rec, n, grp, live, pval, lval, shared, ver, faults, moves,
                         preempts, forgets, ever, pubs>>
   <1>1. "ReserveLanded" \notin Hazards /\ "AheadUnreserved" \notin Hazards
     BY Assumptions DEF Design
   <1> QED
-    BY <1>1 DEF Pick, Reserve, PkTab
+    BY <1>1 DEF Pick, Reserve, PkTab, PkStep
 
 (* Import: the reservation of a step of bound d - n[r] for a running       *)
 (* request with no step in flight, whose bound reaches into its record.     *)
@@ -562,13 +916,13 @@ LEMMA ImportAction ==
          /\ d <= Len(rec[r])
          /\ Upper(r) + (d - n[r]) <= MaxLen
          /\ tab' = [tab EXCEPT ![r] = PkTab(r, d - n[r])]
-         /\ steps' = [steps EXCEPT ![r] = Append(steps[r], Picked(d - n[r]))]
+         /\ steps' = [steps EXCEPT ![r] = Append(steps[r], PkStep(r, d - n[r]))]
          /\ UNCHANGED <<phase, rec, n, grp, live, pval, lval, shared, ver, faults, moves,
                         preempts, forgets, ever, pubs>>
   <1>1. "ReserveLanded" \notin Hazards /\ "AheadUnreserved" \notin Hazards
     BY Assumptions DEF Design
   <1> QED
-    BY <1>1 DEF Import, Reserve, PkTab
+    BY <1>1 DEF Import, Reserve, PkTab, PkStep
 
 (* The reservation of a step of any bound k that fits the request's length *)
 (* keeps IndInv: Pick's, of at most MaxBound positions, and Import's.      *)
@@ -578,7 +932,7 @@ LEMMA StepReserve ==
          Len(steps[r]) < MaxInFlight,
          Upper(r) + k <= MaxLen,
          tab' = [tab EXCEPT ![r] = PkTab(r, k)],
-         steps' = [steps EXCEPT ![r] = Append(steps[r], Picked(k))],
+         steps' = [steps EXCEPT ![r] = Append(steps[r], PkStep(r, k))],
          UNCHANGED <<phase, rec, n, grp, live, pval, lval, shared, ver, faults, moves,
                      preempts, forgets, ever, pubs>>
   PROVE  IndInv'
@@ -595,10 +949,10 @@ LEMMA StepReserve ==
     OBVIOUS
   <1>2. /\ Upper(r) + k <= MaxLen
         /\ tab' = [tab EXCEPT ![r] = PkTab(r, k)]
-        /\ steps' = [steps EXCEPT ![r] = Append(steps[r], Picked(k))]
+        /\ steps' = [steps EXCEPT ![r] = Append(steps[r], PkStep(r, k))]
     OBVIOUS
   <1> DEFINE top == Upper(r) + k
-             e == Picked(k)
+             e == PkStep(r, k)
   <1>3. /\ r \in Running
         /\ steps[r] \in Seq(StepRec) /\ Len(steps[r]) \in Nat
         /\ n[r] \in Nat /\ rec[r] \in Seq(Vocab)
@@ -620,8 +974,10 @@ LEMMA StepReserve ==
         BY EmptySeq
       <3>2. k \in 1 .. MaxLen
         BY <1>2, <2>3
+      <3>3. [c \in Contexts |-> UpperC(r, c)] \in [Contexts -> Nat]
+        BY <2>3, Assumptions DEF Sizes, UpperC
       <3> QED
-        BY <3>1, <3>2 DEF Picked, StepRec
+        BY <3>1, <3>2, <3>3 DEF PkStep, Picked, StepRec
     <2>5. DevN(r) <= Upper(r) /\ DevN(r) \in 0 .. MaxLen
       BY <1>0, <2>1, RanStepBounds
     <2> QED
@@ -860,7 +1216,21 @@ LEMMA StepReserve ==
         <4> QED
           BY <1>RR, <3>1, <4>1 DEF RunI, ResI
       <3>4. CASE ~((kk - 1) * B < UpperC(r, c))
-        BY <1>3, <1>8, <2>1, <3>4
+        \* Past every position the steps reserve, kk's block starts past the device's
+        \* progress, which i does not pass: no position i lies in it.
+        <4> DEFINE first == (kk - 1) * B
+        <4>1. first \in Nat /\ UpperC(r, c) \in Nat /\ Upper(r) \in Nat
+              /\ Upper(r) <= UpperC(r, c)
+          BY <1>3, <1>8, <2>1
+        <4>2. i \in Nat /\ i <= DevN(r) /\ DevN(r) \in Nat /\ DevN(r) <= Upper(r)
+          BY <1>3
+        <4>3. first < i
+          BY <2>1
+        <4>4. UpperC(r, c) <= first
+          BY <3>4, <4>1
+        <4> HIDE DEF first
+        <4> QED
+          BY ONLY <4>1, <4>2, <4>3, <4>4
       <3> QED
         BY <3>3, <3>4
     <2> QED
@@ -895,8 +1265,10 @@ LEMMA StepReserve ==
     <2> QED
       BY <1>3, <2>1, <2>2
   <1>18b. FillI(r)'
-    <2> SUFFICES ASSUME NEW c \in Appended, NEW i \in Indices, tab'[r][c][i] = Own
-                 PROVE  i * B > n[r]
+    <2> SUFFICES ASSUME r \notin NoWrite,
+                        NEW c \in Appended, NEW i \in Indices, tab'[r][c][i] = Own
+                 PROVE  \/ i * B > n[r]
+                        \/ BlockKey(ver, c, Salt[r], rec[r], i) \in pubs
       BY <1>1 DEF FillI
     <2>1. CASE tab'[r][c][i] = tab[r][c][i]
       BY <1>RR, <2>1 DEF RunI, FillI
@@ -940,7 +1312,7 @@ THEOREM StepPick ==
   <1>1. PICK k \in 1 .. MaxBound :
           /\ Upper(r) + k <= MaxLen
           /\ tab' = [tab EXCEPT ![r] = PkTab(r, k)]
-          /\ steps' = [steps EXCEPT ![r] = Append(steps[r], Picked(k))]
+          /\ steps' = [steps EXCEPT ![r] = Append(steps[r], PkStep(r, k))]
     BY PickAction
   <1>2. k \in Nat /\ k >= 1
     BY Assumptions DEF Sizes

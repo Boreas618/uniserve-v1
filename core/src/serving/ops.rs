@@ -20,24 +20,24 @@ use super::frames::*;
 #[cfg(verus_keep_ghost)]
 use super::links::*;
 use super::*;
-use crate::decision::{Candidates, Pick};
-use crate::scheduler::Work;
+use crate::contexts::Request as CtxRequest;
 #[cfg(verus_keep_ghost)]
 use crate::contexts::{
-    spec_add_request, spec_admit, spec_commit, spec_discard, spec_discard_enabled, spec_forget,
-    spec_forget_enabled, spec_forward, spec_learned, spec_pick, spec_pick_enabled, spec_placed,
-    spec_reclaim, spec_short, spec_stutter, spec_upper, spec_withdraw, spec_withdraw_enabled,
-    spec_preempt, spec_move, spec_replace, spec_replace_enabled, decls_view, spec_fault,
-    spec_fault_enabled, spec_same_record, spec_store, spec_load, spec_demote,
-    spec_reserve, spec_import, spec_import_enabled,
-    spec_dev_n, spec_dev_rec, spec_ran_count, spec_placed_count, spec_trim, commit_rest,
+    commit_rest, decls_view, spec_add_request, spec_admit, spec_commit, spec_demote, spec_dev_n,
+    spec_dev_rec, spec_discard, spec_discard_enabled, spec_fault, spec_fault_enabled, spec_forget,
+    spec_forget_enabled, spec_forward, spec_import, spec_import_enabled, spec_keep_tail,
+    spec_learned, spec_load, spec_move, spec_pick, spec_pick_enabled, spec_placed,
+    spec_placed_count, spec_preempt, spec_ran_count, spec_reclaim, spec_replace,
+    spec_replace_enabled, spec_reserve, spec_same_record, spec_short, spec_store, spec_stutter,
+    spec_tier_learned, spec_trim, spec_upper, spec_withdraw, spec_withdraw_enabled,
 };
+use crate::decision::{Candidates, Pick};
+use crate::requests::RequestRecord;
 #[cfg(verus_keep_ghost)]
 use crate::requests::{
-    spec_take, spec_in_flight_sum, ActiveStep, other_records_unchanged, rec_tla_eq,
+    ActiveStep, other_records_unchanged, rec_tla_eq, spec_in_flight_sum, spec_take,
 };
-use crate::contexts::Request as CtxRequest;
-use crate::requests::RequestRecord;
+use crate::scheduler::Work;
 
 verus! {
 
@@ -47,6 +47,9 @@ pub(crate) struct Drained {
     pub(crate) picked: Vec<(usize, usize, Vec<(usize, usize)>)>,
     /// Whether a shared block was reclaimed or demoted.
     pub(crate) reclaimed: bool,
+    /// The cells a `Withdrawn` left unreleased (`dropped`): only a reservation the pool had not
+    /// placed reserved them.
+    pub(crate) dropped: Vec<(usize, usize)>,
 }
 
 /// `post` agrees with `pre` on everything the agreements read.
@@ -84,7 +87,13 @@ proof fn lemma_same_links(pre: Serving, post: Serving, l: Set<int>)
         pre.spec_linked(l),
     ensures
         post.spec_linked(l),
+        // The reservations agreement carries when the rows waiting to launch are unchanged.
+        (post.pending == pre.pending && post.aside@ == pre.aside@ && spec_answered(pre, Seq::empty()))
+            ==> spec_answered(post, Seq::empty()),
 {
+    if post.pending == pre.pending && post.aside@ == pre.aside@ && spec_answered(pre, Seq::empty()) {
+        lemma_same_answers(pre, post, Seq::empty());
+    }
     assert forall|s: int| 0 <= s < post.entries@.len() implies #[trigger] post.spec_link(s, spec_lag(l, s)) by {
         assert(pre.spec_link(s, spec_lag(l, s)));
         match pre.entries@[s] {
@@ -108,7 +117,11 @@ proof fn lemma_same_marks(pre: Serving, post: Serving, l: Set<int>)
         pre.spec_linked(l),
     ensures
         post.spec_linked(l),
+        (spec_same_answers(pre, post) && spec_answered(pre, Seq::empty())) ==> spec_answered(post, Seq::empty()),
 {
+    if spec_same_answers(pre, post) && spec_answered(pre, Seq::empty()) {
+        lemma_same_answers(pre, post, Seq::empty());
+    }
     assert forall|s: int| 0 <= s < post.entries@.len() implies #[trigger] post.spec_link(s, spec_lag(l, s)) by {
         assert(pre.spec_link(s, spec_lag(l, s)));
         assert(post.entries@[s].is_some() == pre.entries@[s].is_some());
@@ -162,6 +175,7 @@ impl Serving {
             final(self).contexts == old(self).contexts,
             final(self).scheduler == old(self).scheduler,
             final(self).pending == old(self).pending,
+            final(self).aside@ == old(self).aside@,
             final(self).ids == old(self).ids,
             final(self).requests.max_in_flight_spec() == old(self).requests.max_in_flight_spec(),
     {
@@ -174,6 +188,7 @@ impl Serving {
                 self.contexts == old(self).contexts,
                 self.scheduler == old(self).scheduler,
                 self.pending == old(self).pending,
+                self.aside@ == old(self).aside@,
                 self.ids == old(self).ids,
                 self.requests.max_in_flight_spec() == old(self).requests.max_in_flight_spec(),
             decreases n - i,
@@ -206,6 +221,7 @@ impl Serving {
             final(self).contexts == old(self).contexts,
             final(self).requests == old(self).requests,
             final(self).pending == old(self).pending,
+            final(self).aside@ == old(self).aside@,
             final(self).ids == old(self).ids,
             final(self).scheduler.spec_question() == old(self).scheduler.spec_question(),
             Scheduler::spec_same_groups(old(self).scheduler, final(self).scheduler),
@@ -220,6 +236,7 @@ impl Serving {
                 self.contexts == old(self).contexts,
                 self.requests == old(self).requests,
                 self.pending == old(self).pending,
+                self.aside@ == old(self).aside@,
                 self.ids == old(self).ids,
                 self.scheduler.spec_question() == old(self).scheduler.spec_question(),
                 Scheduler::spec_same_groups(old(self).scheduler, self.scheduler),
@@ -261,9 +278,10 @@ impl Serving {
             final(self).requests == old(self).requests,
             final(self).scheduler == old(self).scheduler,
             final(self).pending == old(self).pending,
+            final(self).aside@ == old(self).aside@,
             final(self).ids == old(self).ids,
     {
-        let mut drained = Drained { picked: Vec::new(), reclaimed: false };
+        let mut drained = Drained { picked: Vec::new(), reclaimed: false, dropped: Vec::new() };
         let n = self.contexts.outputs.len();
         let mut i: usize = 0;
         while i < n
@@ -279,43 +297,40 @@ impl Serving {
                 self.requests == old(self).requests,
                 self.scheduler == old(self).scheduler,
                 self.pending == old(self).pending,
+                self.aside@ == old(self).aside@,
                 self.ids == old(self).ids,
             decreases n - i,
         {
             match self.contexts.take_output() {
-                Some(CtxOutput::Admitted { prefix, mapped, live, .. }) => {
-                    self.emit(Output::Map(Map { request: id, slot, group, prefix, blocks: mapped, live }));
+                Some(CtxOutput::Admitted { prefix, mapped, live, cloned, .. }) => {
+                    self.emit(Output::Map(Map { request: id, slot, group, prefix, blocks: mapped, live, cloned }));
                 },
                 Some(CtxOutput::Picked { base, top, reserve, .. }) => {
                     drained.picked.push((base, top, reserve));
                 },
-                Some(CtxOutput::Committed { committed_pos, published, mapped, released, .. }) => {
+                Some(CtxOutput::Committed { published, released, .. }) => {
+                    // Every block and snapshot the commit took goes to the pool's commit under
+                    // its key, duplicates of blocks the group holds included: the pool keeps
+                    // whichever copy it still holds, and a duplicate block stays the request's
+                    // own. A commit maps nothing, so it never gives up pages the request reads
+                    // for a block the pool may no longer hold.
                     if published.len() > 0 {
-                        self.emit(Output::Publish(Publish { request: id, slot, group, blocks: published }));
-                    }
-                    if mapped.len() > 0 {
-                        self.emit(
-                            Output::Map(
-                                Map {
-                                    request: id,
-                                    slot,
-                                    group,
-                                    prefix: committed_pos,
-                                    blocks: mapped,
-                                    live: Vec::new(),
-                                },
-                            ),
-                        );
+                        self.emit(Output::Publish(Publish { request: id, slot, group, blocks: published, tokens: None }));
                     }
                     if released.len() > 0 {
                         self.emit(Output::Release(Release { request: id, slot, group, cells: released }));
                     }
                 },
-                Some(CtxOutput::Withdrawn { released, .. }) => {
+                Some(CtxOutput::Withdrawn { released, dropped, .. }) => {
                     // A withdrawn step never launched: nothing on the device writes its cells.
+                    // Only the cells whose pages the pool holds whatever it answers are released.
+                    // The cells an unplaced reservation alone reserved (`dropped`) the pool gave
+                    // up if it answered short, so a release of them would name positions its
+                    // table does not hold; the caller keeps them until the pool's answer.
                     if released.len() > 0 {
                         self.emit(Output::Release(Release { request: id, slot, group, cells: released }));
                     }
+                    drained.dropped = dropped;
                 },
                 Some(CtxOutput::Discarded { released, .. }) => {
                     if rows > 0 {
@@ -328,6 +343,11 @@ impl Serving {
                         }
                     } else if released.len() > 0 {
                         self.emit(Output::Release(Release { request: id, slot, group, cells: released }));
+                    }
+                },
+                Some(CtxOutput::TailKept { tokens, published, .. }) => {
+                    if published.len() > 0 {
+                        self.emit(Output::Publish(Publish { request: id, slot, group, blocks: published, tokens: Some(tokens) }));
                     }
                 },
                 Some(CtxOutput::Preempted { released, .. }) => {
@@ -369,6 +389,7 @@ impl Serving {
             final(self).wf(),
             Self::spec_same_machines(*old(self), *final(self)),
             spec_same_marks(*old(self), *final(self)),
+            spec_same_answers(*old(self), *final(self)),
     {
         match self.take_entry(slot) {
             Some(mut e) => {
@@ -389,6 +410,7 @@ impl Serving {
             final(self).wf(),
             Self::spec_same_machines(*old(self), *final(self)),
             spec_same_marks(*old(self), *final(self)),
+            spec_same_answers(*old(self), *final(self)),
     {
         match self.take_entry(slot) {
             Some(mut e) => {
@@ -471,6 +493,61 @@ impl Serving {
             None => {},
         }
     }
+
+    /// Sets the withdrawn reservation of the request in `slot` whose `Grow` the pool has not
+    /// answered.
+    fn set_unanswered(&mut self, slot: usize, unanswered: Option<Unanswered>)
+        requires
+            old(self).wf(),
+            slot < old(self).entries@.len(),
+        ensures
+            final(self).wf(),
+            Self::spec_same_machines(*old(self), *final(self)),
+            spec_same_marks(*old(self), *final(self)),
+            final(self).entries@.len() == old(self).entries@.len(),
+            forall|s: int| 0 <= s < old(self).entries@.len() && s != slot ==>
+                #[trigger] final(self).entries@[s] == old(self).entries@[s],
+    {
+        match self.take_entry(slot) {
+            Some(mut e) => {
+                e.unanswered = unanswered;
+                self.put_entry(slot, Some(e));
+            },
+            None => {},
+        }
+    }
+
+    /// Sets whether a lending drain holds the request in `slot` for its lend.
+    fn set_lend_due(&mut self, slot: usize, due: bool)
+        requires
+            old(self).wf(),
+            slot < old(self).entries@.len(),
+        ensures
+            final(self).wf(),
+            Self::spec_same_machines(*old(self), *final(self)),
+            spec_same_marks(*old(self), *final(self)),
+            final(self).entries@.len() == old(self).entries@.len(),
+            forall|s: int| 0 <= s < old(self).entries@.len() && s != slot ==>
+                #[trigger] final(self).entries@[s] == old(self).entries@[s],
+            old(self).entries@[slot as int] is Some ==> {
+                let a = old(self).entries@[slot as int].unwrap();
+                let b = final(self).entries@[slot as int].unwrap();
+                &&& final(self).entries@[slot as int] is Some
+                &&& b.id == a.id
+                &&& b.ended == a.ended
+                &&& b.reserved == a.reserved
+                &&& b.rows == a.rows
+                &&& b.handoff == a.handoff
+            },
+    {
+        match self.take_entry(slot) {
+            Some(mut e) => {
+                e.lend_due = due;
+                self.put_entry(slot, Some(e));
+            },
+            None => {},
+        }
+    }
 }
 
 impl Serving {
@@ -479,8 +556,8 @@ impl Serving {
     // -----------------------------------------------------------------------
 
     /// Asks the model what the request in `slot` computes next, when it runs, has no question
-    /// open and no reservation waiting, and its positions computed or in flight changed since it
-    /// was last asked.
+    /// open, no reservation waiting, no copy between hosts and no lend a drain holds it for, and
+    /// its positions computed or in flight changed since it was last asked.
     fn ask_next(&mut self, slot: usize)
         requires
             old(self).wf(),
@@ -488,9 +565,9 @@ impl Serving {
             final(self).wf(),
             Self::spec_same_machines(*old(self), *final(self)),
             spec_same_marks(*old(self), *final(self)),
+            spec_same_answers(*old(self), *final(self)),
             forall|l: Set<int>| old(self).spec_linked(l) ==> #[trigger] final(self).spec_linked(l),
     {
-        let ghost pre = *self;
         if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
             return;
         }
@@ -498,7 +575,12 @@ impl Serving {
             Some(e) => {
                 let open = e.question.is_some();
                 let ended = e.ended.is_some();
-                (e.id, e.prompt, !ended && !e.reserved && !open && e.handoff.is_none(), e.asked_at)
+                // A request whose withdrawn reservation the pool has not answered takes no step
+                // until it does: its next reservation would name the same positions. A request a
+                // lending drain holds is asked nothing more ([`Serving::hold`]).
+                let free = e.handoff.is_none() && e.unanswered.is_none() && !e.lend_due;
+                let eligible = !ended && !e.reserved && !open && free;
+                (e.id, e.prompt, eligible, e.asked_at)
             },
             None => return,
         };
@@ -515,6 +597,27 @@ impl Serving {
         if asked_at.0 == computed && asked_at.1 == in_flight {
             return;
         }
+        self.ask(slot, id, prompt);
+    }
+
+    /// Asks the model what request `id`, which holds `slot` and stages `prompt` positions,
+    /// computes next over its facts now, opening the slot's question.
+    fn ask(&mut self, slot: usize, id: RequestId, prompt: usize)
+        requires
+            old(self).wf(),
+            slot < old(self).entries@.len(),
+            slot < old(self).contexts.reqs@.len(),
+        ensures
+            final(self).wf(),
+            Self::spec_same_machines(*old(self), *final(self)),
+            spec_same_marks(*old(self), *final(self)),
+            spec_same_answers(*old(self), *final(self)),
+            forall|l: Set<int>| old(self).spec_linked(l) ==> #[trigger] final(self).spec_linked(l),
+    {
+        let ghost pre = *self;
+        let computed = self.contexts.reqs[slot].n;
+        let upper = self.contexts.upper_of(slot);
+        let in_flight = if upper >= computed { upper - computed } else { 0 };
         let generated = match self.requests.get(id) {
             Some(record) => record.generated.len(),
             None => 0,
@@ -561,16 +664,16 @@ impl Serving {
             RequestState::Running => true,
             _ => false,
         };
-        let (answers, ended, asked_at) = match &self.entries[slot] {
+        let (answers, ended, asked_at, awaits, due) = match &self.entries[slot] {
             Some(e) => {
                 let answers = match e.question {
                     Some(q) => q == asked,
                     None => false,
                 };
                 let ended = e.ended.is_some();
-                (answers && e.id == request, ended, e.asked_at)
+                (answers && e.id == request, ended, e.asked_at, e.unanswered.is_some(), e.lend_due)
             },
-            None => (false, true, (0, 0)),
+            None => (false, true, (0, 0), false, false),
         };
         if !answers || (!ended && !runs) {
             self.refuse();
@@ -583,7 +686,9 @@ impl Serving {
         proof {
             lemma_same_marks(pre, *self, Set::empty());
         }
-        if ended {
+        // A request whose withdrawn reservation the pool has not answered states no positions:
+        // it is asked again once the answer arrives, over the functions served then.
+        if ended || awaits {
             return;
         }
         proof {
@@ -623,7 +728,39 @@ impl Serving {
                 bound as u32
             },
         };
+        // A request a lending drain holds computes nothing more here: an answer asked before the
+        // drain's deadline states no positions.
+        let pending: u32 = if due { 0 } else { pending };
 
+        self.demand(request, pending);
+    }
+
+    /// States `pending` positions for the next step of the running request `request` to the
+    /// scheduler (its `Demand`), replacing what it held: a request of no pending position is not
+    /// a candidate of the step's decision. Changes nothing for any other request.
+    fn demand(&mut self, request: RequestId, pending: u32)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+            final(self).entries@ == old(self).entries@,
+            final(self).contexts == old(self).contexts,
+    {
+        let slot = match self.slot_of(request) {
+            Some(slot) => slot,
+            None => return,
+        };
+        let live = match &self.entries[slot] {
+            Some(e) => e.id == request && e.ended.is_none(),
+            None => false,
+        };
+        let runs = match self.contexts.reqs[slot].state {
+            RequestState::Running => true,
+            _ => false,
+        };
+        if !live || !runs {
+            return;
+        }
         let ghost before = *self;
         self.scheduler.take(SchedInput::Demand { request, pending });
         let ghost taken = self.scheduler;
@@ -838,6 +975,63 @@ impl Serving {
             Some(request) => self.admit_waiting(request),
             None => {},
         }
+    }
+
+    /// The pool listed the shared blocks it holds in a group for a continuation waiting for
+    /// them ([`List`]): `Contexts` learns each block its catalogue does not know, under the
+    /// stated digest, context and form of the declaration version in effect (`Learned`; a block
+    /// it knows, or an identity it knows, changes nothing), then each block the pool's host tier
+    /// holds that its tier does not (`TierLearned`, under the same version; one it holds changes
+    /// nothing), and the request is admitted then (or waits for the host tier's blocks that
+    /// would let it start deeper, [`Load`]).
+    fn listed(&mut self, listed: Listed)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let Listed { request, group, blocks, tiered } = listed;
+        let mut blocks = blocks;
+        while blocks.len() > 0
+            invariant
+                self.spec_inv(),
+            decreases blocks@.len(),
+        {
+            let (block, digest, ctx, form) = match blocks.pop() {
+                Some(b) => b,
+                None => break,
+            };
+            let key = BlockKey::stated(self.contexts.ver, ctx, form, digest);
+            let ghost before = *self;
+            self.contexts.take(CtxInput::Learned { group: group as usize, block, key });
+            let mut none: Vec<(usize, usize)> = Vec::new();
+            let _ = self.drain_contexts(0, 0, group, 0, &mut none);
+            proof {
+                reveal(spec_learned);
+                lemma_same_links(before, *self, Set::empty());
+            }
+        }
+        let mut tiered = tiered;
+        while tiered.len() > 0
+            invariant
+                self.spec_inv(),
+            decreases tiered@.len(),
+        {
+            let (digest, ctx, form) = match tiered.pop() {
+                Some(t) => t,
+                None => break,
+            };
+            let key = BlockKey::stated(self.contexts.ver, ctx, form, digest);
+            let ghost before = *self;
+            self.contexts.take(CtxInput::TierLearned { key });
+            let mut none: Vec<(usize, usize)> = Vec::new();
+            let _ = self.drain_contexts(0, 0, group, 0, &mut none);
+            proof {
+                reveal(spec_tier_learned);
+                lemma_same_links(before, *self, Set::empty());
+            }
+        }
+        self.resume(request);
     }
 
     fn reclaim(&mut self, block: usize)
@@ -1063,21 +1257,42 @@ impl Serving {
         }
     }
 
-    /// The pending answer forgets the reservation of `request`.
-    fn drop_planned(&mut self, request: RequestId)
+    /// The pending answer and the rows set aside forget the reservation of `request`. Returns
+    /// the positions the model stated for the request's next step when its row was set aside,
+    /// which the scheduler no longer holds.
+    fn drop_planned(&mut self, request: RequestId) -> (stated: Option<u32>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
             spec_same_links(*old(self), *final(self)),
     {
+        let _ = self.take_planned(request);
+        self.drop_aside(request)
+    }
+
+    /// Takes the row of `request` out of the pending answer: its work leaves its batch (a batch
+    /// left with no work leaves the answer), and its row leaves the answer's rows; an answer left
+    /// with no row is no longer open. Returns the work and the row taken, if the answer held them.
+    fn take_planned(&mut self, request: RequestId) -> (res: Option<(Work, Planned)>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_same_links(*old(self), *final(self)),
+            final(self).aside@ == old(self).aside@,
+            res matches Some((w, p)) ==> w.request == request && p.row.request == request,
+    {
         let (batches, planned) = match self.pending.take() {
             Some(p) => p,
-            None => return,
+            None => return None,
         };
+        let mut taken_work: Option<Work> = None;
         let mut kept_batches: Vec<Batch> = Vec::new();
         let mut batches = reversed(batches);
         while batches.len() > 0
+            invariant
+                taken_work matches Some(w) ==> w.request == request,
             decreases batches@.len(),
         {
             let batch = match batches.pop() {
@@ -1088,12 +1303,16 @@ impl Serving {
             let mut rest = reversed(batch.work);
             let mut work: Vec<Work> = Vec::new();
             while rest.len() > 0
+                invariant
+                    taken_work matches Some(w) ==> w.request == request,
                 decreases rest@.len(),
             {
                 match rest.pop() {
                     Some(w) => {
                         if w.request != request {
                             work.push(w);
+                        } else if taken_work.is_none() {
+                            taken_work = Some(w);
                         }
                     },
                     None => {},
@@ -1103,15 +1322,20 @@ impl Serving {
                 kept_batches.push(Batch { group, work });
             }
         }
+        let mut taken_row: Option<Planned> = None;
         let mut kept: Vec<Planned> = Vec::new();
         let mut planned = reversed(planned);
         while planned.len() > 0
+            invariant
+                taken_row matches Some(p) ==> p.row.request == request,
             decreases planned@.len(),
         {
             match planned.pop() {
                 Some(p) => {
                     if p.row.request != request {
                         kept.push(p);
+                    } else if taken_row.is_none() {
+                        taken_row = Some(p);
                     }
                 },
                 None => {},
@@ -1120,6 +1344,43 @@ impl Serving {
         if kept.len() > 0 {
             self.pending = Some((kept_batches, kept));
         }
+        match (taken_work, taken_row) {
+            (Some(w), Some(p)) => Some((w, p)),
+            _ => None,
+        }
+    }
+
+    /// The rows set aside forget the row of `request`, if they hold it; returns the positions
+    /// the model stated for the request's next step when it was set aside.
+    fn drop_aside(&mut self, request: RequestId) -> (stated: Option<u32>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_same_links(*old(self), *final(self)),
+            final(self).pending == old(self).pending,
+    {
+        let mut stated: Option<u32> = None;
+        let mut kept: Vec<(Work, Planned, u32)> = Vec::new();
+        let mut held: Vec<(Work, Planned, u32)> = Vec::new();
+        core::mem::swap(&mut held, &mut self.aside);
+        let mut aside = reversed(held);
+        while aside.len() > 0
+            decreases aside@.len(),
+        {
+            match aside.pop() {
+                Some(row) => {
+                    if row.1.row.request != request {
+                        kept.push(row);
+                    } else {
+                        stated = Some(row.2);
+                    }
+                },
+                None => {},
+            }
+        }
+        self.aside = kept;
+        stated
     }
 
     fn cancelled(&mut self, request: RequestId)
@@ -1168,7 +1429,8 @@ impl Serving {
     /// and no row on the device, lends its committed positions to the host that continues it
     /// ([`Lend`]). It leaves the scheduler and an open question about it is answered by nothing;
     /// no step of it runs and none of its cells is released until the copy ends
-    /// ([`Input::Lent`]). Any other request is refused.
+    /// ([`Input::Lent`]). Any other request is refused. A request a lending drain holds lends
+    /// for the drain ([`Lend::drains`]).
     fn lend(&mut self, request: RequestId)
         requires
             old(self).spec_inv(),
@@ -1187,7 +1449,8 @@ impl Serving {
             },
         };
         let idle = match &self.entries[slot] {
-            Some(e) => e.id == request && !e.reserved && e.rows == 0 && e.ended.is_none() && e.handoff.is_none(),
+            Some(e) => e.id == request && !e.reserved && e.rows == 0 && e.ended.is_none() && e.handoff.is_none()
+                && e.unanswered.is_none(),
             None => false,
         };
         let runs = match self.contexts.reqs[slot].state {
@@ -1230,6 +1493,7 @@ impl Serving {
 
         let group = e.group;
         let through = self.contexts.reqs[slot].n;
+        let drain = e.lend_due;
         e.question = None;
         e.asked_at = (usize::MAX, usize::MAX);
         e.handoff = Some(Handoff::Lend);
@@ -1246,15 +1510,17 @@ impl Serving {
             lemma_conclude(pre, *self, slot as int, request, Set::empty());
         }
         let ghost lent = *self;
-        self.emit(Output::Lend(Lend { request, slot, group, through }));
+        self.emit(Output::Lend(Lend { request, slot, group, through, drain }));
         proof {
             lemma_same_links(lent, *self, Set::empty());
         }
     }
 
     /// The end of a [`Lend`]: the cells it read may be released. When the other host took its
-    /// copy the request ends here ([`End::Handed`]); when it took none the request runs on here.
-    /// A request that ended while its positions were copied is forgotten now.
+    /// copy the request ends here ([`End::Handed`]); when it took none the request runs on here,
+    /// unless a drain lent it: it leaves then as the drain evicts ([`End::Evicted`]), with no
+    /// tail, and is computed again where it continues. A request that ended while its positions
+    /// were copied is forgotten now.
     fn lent(&mut self, lent: Lent)
         requires
             old(self).spec_inv(),
@@ -1270,9 +1536,9 @@ impl Serving {
             }
             return;
         }
-        let (ours, ended) = match &self.entries[slot] {
-            Some(e) => (e.id == request && matches!(e.handoff, Some(Handoff::Lend)), e.ended.is_some()),
-            None => (false, false),
+        let (ours, ended, due) = match &self.entries[slot] {
+            Some(e) => (e.id == request && matches!(e.handoff, Some(Handoff::Lend)), e.ended.is_some(), e.lend_due),
+            None => (false, false, false),
         };
         if !ours {
             self.refuse();
@@ -1289,13 +1555,14 @@ impl Serving {
             self.forget(slot, Ghost(Set::empty()));
             return;
         }
-        if taken {
+        if taken || due {
             proof {
                 assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
                 lemma_except(*self, Set::empty(), slot as int);
                 assert(Set::<int>::empty().remove(slot as int) =~= Set::<int>::empty());
             }
-            self.end(slot, End::Handed, Ghost(Set::empty()));
+            let cause = if taken { End::Handed } else { End::Evicted };
+            self.end(slot, cause, Ghost(Set::empty()));
         } else {
             self.ask_next(slot);
         }
@@ -1317,7 +1584,7 @@ impl Serving {
             return;
         }
         let (request, group, rows, free) = match &self.entries[slot] {
-            Some(e) => (e.id, e.group, e.rows, !e.reserved && e.ended.is_none() && e.handoff.is_none()),
+            Some(e) => (e.id, e.group, e.rows, !e.reserved && e.ended.is_none() && e.handoff.is_none() && e.unanswered.is_none()),
             None => return,
         };
         let runs = match self.contexts.reqs[slot].state {
@@ -1386,7 +1653,8 @@ impl Serving {
     /// commits it, publishing the blocks and snapshots it filled under the layer's own keys
     /// ([`Publish`]); `Requests` takes the same step, commits its positions and records the
     /// tokens, which reach the client ([`Emit`]). When the copy failed, the reservation is
-    /// dropped ([`Release`]) and the request computes those positions here. A request that ended
+    /// dropped and the request computes those positions here; the pool entered none of the
+    /// import's blocks in the owner's table, so nothing of the reservation is released. A request that ended
     /// while its positions were copied is forgotten now.
     fn imported(&mut self, imported: Imported)
         requires
@@ -1790,18 +2058,27 @@ impl Serving {
                 return;
             },
         };
-        let (live, group) = match &self.entries[slot] {
-            Some(e) => (e.id == request && e.ended.is_none(), e.group),
-            None => (false, 0),
+        let (live, group, awaits) = match &self.entries[slot] {
+            Some(e) => (e.id == request && e.ended.is_none(), e.group, e.unanswered.is_some()),
+            None => (false, 0, false),
         };
+        // A withdrawn reservation whose `Grow` the pool has not answered may still change what
+        // the pool holds at the positions an admission maps: it resumes once the answer arrived.
+        if awaits {
+            self.refuse();
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+            return;
+        }
         let waits = match self.contexts.reqs[slot].state {
             RequestState::Waiting => true,
             _ => false,
         };
         if live && waits {
-            let digests = self.contexts.tier_hits(slot);
-            if digests.len() > 0 {
-                self.emit(Output::Load(Load { request, slot, group, digests }));
+            let hits = self.contexts.tier_hits(slot);
+            if hits.len() > 0 {
+                self.emit(Output::Load(Load::new(request, slot, group, hits)));
                 proof {
                     lemma_same_links(pre, *self, Set::empty());
                 }
@@ -2140,8 +2417,9 @@ impl Serving {
     // -----------------------------------------------------------------------
 
     /// The scheduler admits nothing from now on; every preempted request leaves at once, and
-    /// every request, once `deadline` passed.
-    fn drain(&mut self, deadline: Option<u64>)
+    /// every request, once `deadline` passed; with `lend`, a request still running then leaves
+    /// through a lend of its positions ([`Serving::lend_due`]).
+    fn drain(&mut self, deadline: Option<u64>, lend: bool)
         requires
             old(self).spec_inv(),
         ensures
@@ -2150,6 +2428,7 @@ impl Serving {
         let ghost pre = *self;
         self.cordoned = true;
         self.deadline = deadline;
+        self.lend = lend;
         proof {
             lemma_same_links(pre, *self, Set::empty());
         }
@@ -2157,7 +2436,8 @@ impl Serving {
         self.evict_due();
     }
 
-    /// The scheduler admits requests again; a drain's deadline no longer applies.
+    /// The scheduler admits requests again; a drain's deadline no longer applies, and a request
+    /// the drain held for its lend that has not lent yet is asked for its next step again.
     fn uncordon(&mut self)
         requires
             old(self).spec_inv(),
@@ -2167,24 +2447,181 @@ impl Serving {
         let ghost pre = *self;
         self.cordoned = false;
         self.deadline = None;
+        self.lend = false;
         proof {
             lemma_same_links(pre, *self, Set::empty());
         }
+        let n = self.entries.len();
+        let mut slot: usize = 0;
+        while slot < n
+            invariant
+                self.spec_inv(),
+                self.entries@.len() == n,
+            decreases n - slot,
+        {
+            let due = match &self.entries[slot] {
+                Some(e) => e.lend_due,
+                None => false,
+            };
+            if due {
+                let ghost before = *self;
+                self.set_lend_due(slot, false);
+                proof {
+                    lemma_same_marks(before, *self, Set::empty());
+                }
+                self.ask_next(slot);
+            }
+            slot += 1;
+        }
     }
 
-    /// Evicts every request a draining scheduler still holds once its deadline passed.
+    /// Whether a draining scheduler's deadline passed.
+    fn deadline_passed(&self) -> bool {
+        self.cordoned && match self.deadline {
+            Some(deadline) => self.now >= deadline,
+            None => false,
+        }
+    }
+
+    /// Evicts every request a draining scheduler still holds once its deadline passed; a drain
+    /// that lends evicts only the preempted ones, the running ones leaving through their lends
+    /// ([`Serving::lend_due`]).
     fn evict_due(&mut self)
         requires
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
     {
-        let due = self.cordoned && match self.deadline {
-            Some(deadline) => self.now >= deadline,
+        if self.deadline_passed() {
+            self.evict_all(self.lend);
+        }
+    }
+
+    /// Once a lending drain's deadline passed, holds every running request for its lend and
+    /// lends each one that is idle: no step in flight, no reservation, no row on the device and
+    /// no withdrawn reservation the pool has not answered (the preconditions of
+    /// [`Serving::lend`]). It runs after every input, so a request lends with the input that
+    /// made it idle (the landing of its last step, the pool's refusal of its reservation, its
+    /// answer to a withdrawn one, the end of its import), never a tick later; it never keeps a
+    /// tail ([`Serving::evict`] does not reach it).
+    fn lend_due(&mut self)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        if !self.lend || !self.deadline_passed() {
+            return;
+        }
+        let n = self.entries.len();
+        let mut slot: usize = 0;
+        while slot < n
+            invariant
+                self.spec_inv(),
+            decreases n - slot,
+        {
+            self.lend_slot(slot);
+            slot += 1;
+        }
+    }
+
+    /// The request in `slot`, if it runs, has not ended and takes part in no copy between
+    /// hosts, is held for its lend ([`Serving::hold`]) and lends once it is idle.
+    fn lend_slot(&mut self, slot: usize)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
+            return;
+        }
+        let (id, live, marked, idle) = match &self.entries[slot] {
+            // A withdrawn reservation the pool has not answered keeps the request from a copy
+            // between hosts until the answer ([`Serving::lend`]): it lends with that answer.
+            Some(e) => (
+                e.id,
+                e.ended.is_none() && e.handoff.is_none(),
+                e.lend_due,
+                !e.reserved && e.rows == 0 && e.unanswered.is_none(),
+            ),
+            None => return,
+        };
+        let runs = match self.contexts.reqs[slot].state {
+            RequestState::Running => true,
+            _ => false,
+        };
+        let held = match self.slot_of(id) {
+            Some(s) => s == slot,
             None => false,
         };
-        if due {
-            self.evict_all(false);
+        if !live || !runs || !held {
+            return;
+        }
+        // Holding it changes none of what makes it idle.
+        let quiet = idle && self.contexts.reqs[slot].steps.len() == 0;
+        if !marked {
+            self.hold(slot, id);
+        }
+        if quiet {
+            self.lend(id);
+        }
+    }
+
+    /// Holds the running request `request` in `slot` for a drain's lend: the model is asked
+    /// nothing more about it ([`Serving::ask_next`]), and the scheduler holds no positions for
+    /// its next step, so no decision picks it again; its steps in flight and a reservation the
+    /// pending answer holds for it run to their ends.
+    fn hold(&mut self, slot: usize, request: RequestId)
+        requires
+            old(self).spec_inv(),
+            slot < old(self).entries@.len(),
+            slot < old(self).contexts.reqs@.len(),
+            old(self).entries@[slot as int] is Some,
+            old(self).entries@[slot as int].unwrap().id == request,
+            old(self).entries@[slot as int].unwrap().ended is None,
+            old(self).contexts.reqs@[slot as int].state == RequestState::Running,
+            old(self).ids.map_view().dom().contains(request),
+            old(self).ids.map_view()[request] == slot,
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        self.set_lend_due(slot, true);
+        proof {
+            lemma_same_marks(pre, *self, Set::empty());
+        }
+        let stated = match self.scheduler.pending(request) {
+            Some(pending) => pending > 0,
+            None => false,
+        };
+        if !stated {
+            return;
+        }
+
+        let ghost before = *self;
+        self.scheduler.take(SchedInput::Demand { request, pending: 0 });
+        let ghost taken = self.scheduler;
+        let _ = self.drain_scheduler();
+        proof {
+            crate::scheduler::lemma_sched_step(before.scheduler, taken, SchedInput::Demand { request, pending: 0 });
+            assert forall|x: RequestId| x != request implies #[trigger] self.spec_scheduled(x) == before.spec_scheduled(x) by {};
+            lemma_sched_frame(before, *self, slot as int, request);
+            lemma_except(before, Set::empty(), slot as int);
+            assert(before.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+            let e = self.entries@[slot as int].unwrap();
+            let r = self.requests.records_spec()[request];
+            let c = self.contexts.reqs@[slot as int];
+            assert(c.state == RequestState::Running);
+            assert(spec_live(r, c, e, before.spec_scheduled(request), 0));
+            assert(spec_runs(r, c, e, before.spec_scheduled(request), 0));
+            assert(self.spec_scheduled(request) is Some);
+            // `Demand` keeps the steps the scheduler counts in flight.
+            assert(spec_count(self.spec_scheduled(request)) == spec_count(before.spec_scheduled(request)));
+            lemma_runs_recounted(r, c, e, before.spec_scheduled(request), 0, self.spec_scheduled(request), 0);
+            assert(spec_runs(r, c, e, self.spec_scheduled(request), 0));
+            assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+            lemma_conclude(before, *self, slot as int, request, Set::empty());
         }
     }
 
@@ -2208,15 +2645,36 @@ impl Serving {
         }
     }
 
+    /// The running request in `slot` keeps the partial last block of each context as a tail
+    /// ([`CtxInput::KeepTail`]) before it leaves: the request that continues it on the engine that
+    /// serves next clones the tail instead of computing those positions again. Its cells, record
+    /// and steps are unchanged; the tails leave as a [`Publish`] with their token count.
+    fn keep_tail(&mut self, slot: usize, id: RequestId, group: GroupId)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+            spec_same_links(*old(self), *final(self)),
+    {
+        let ghost before = *self;
+        self.contexts.take(CtxInput::KeepTail { request: slot });
+        let mut none: Vec<(usize, usize)> = Vec::new();
+        let _ = self.drain_contexts(id, slot, group, 0, &mut none);
+        proof {
+            reveal(spec_keep_tail);
+            lemma_same_links(before, *self, Set::empty());
+        }
+    }
+
     /// Ends the request in `slot` as evicted when its record has not ended (with `waiting`,
-    /// only when it is preempted).
+    /// only when it is preempted). A running request keeps its partial last blocks as tails
+    /// first.
     fn evict(&mut self, slot: usize, waiting: bool)
         requires
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
     {
-        let ghost pre = *self;
         if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
             return;
         }
@@ -2242,6 +2700,14 @@ impl Serving {
             },
             None => return,
         }
+        if !preempted {
+            let group = match &self.entries[slot] {
+                Some(e) => e.group,
+                None => return,
+            };
+            self.keep_tail(slot, id, group);
+        }
+        let ghost pre = *self;
         proof {
             assert(pre.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
             lemma_except(pre, Set::empty(), slot as int);
@@ -2280,7 +2746,11 @@ impl Serving {
             },
         };
         let (idle, from) = match &self.entries[slot] {
-            Some(e) => (e.id == request && !e.reserved && e.rows == 0 && e.ended.is_none() && e.handoff.is_none(), e.group),
+            Some(e) => (
+                e.id == request && !e.reserved && e.rows == 0 && e.ended.is_none() && e.handoff.is_none()
+                    && e.unanswered.is_none(),
+                e.group,
+            ),
             None => (false, 0),
         };
         let held = match self.contexts.reqs[slot].state {
@@ -2681,6 +3151,8 @@ impl Serving {
     }
 
     /// Withdraws the reservation the request of `p` holds in the pending answer, if it holds one.
+    /// A reservation the pool has not placed leaves the cells only it reserved unreleased, kept
+    /// with the request until the pool answers its `Grow` ([`Unanswered`]).
     #[verifier::spinoff_prover]
     fn withdraw_planned(&mut self, p: &Planned)
         requires
@@ -2705,9 +3177,18 @@ impl Serving {
             assert(pre.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
             lemma_except(pre, Set::empty(), slot as int);
         }
+        // The reservation is the request's newest step; the pool has answered its `Grow` only
+        // if the step is placed.
+        let count = self.contexts.reqs[slot].steps.len();
+        let (unplaced, through) = if count > 0 {
+            let newest = &self.contexts.reqs[slot].steps[count - 1];
+            (!newest.placed, newest.asked)
+        } else {
+            (false, 0)
+        };
         self.contexts.withdraw(slot);
         let mut none: Vec<(usize, usize)> = Vec::new();
-        let _ = self.drain_contexts(request, slot, group, rows, &mut none);
+        let drained = self.drain_contexts(request, slot, group, rows, &mut none);
         let ghost withdrawn = *self;
         self.set_marks(slot, false, rows);
         proof {
@@ -2731,6 +3212,16 @@ impl Serving {
             };
             assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
             lemma_conclude(pre, *self, slot as int, request, Set::empty());
+        }
+        if unplaced {
+            // The request is no candidate of a decision until the pool answers: the scheduler
+            // holds no positions for it, and it is asked again with the answer.
+            let ghost before = *self;
+            self.set_unanswered(slot, Some(Unanswered { through, cells: drained.dropped }));
+            proof {
+                lemma_same_marks(before, *self, Set::empty());
+            }
+            self.demand(request, 0);
         }
         let ghost before = *self;
         self.drop_planned(request);
@@ -3009,7 +3500,7 @@ impl Serving {
                 };
                 let (function, prompt, rows, free) = match &self.entries[slot] {
                     Some(e) => (e.function, e.prompt, e.rows, e.id == request && !e.reserved && e.group == group
-                        && e.ended.is_none() && e.handoff.is_none()),
+                        && e.ended.is_none() && e.handoff.is_none() && e.unanswered.is_none()),
                     None => (0, 0, 0, false),
                 };
                 let runs = match self.contexts.reqs[slot].state {
@@ -3134,10 +3625,23 @@ impl Serving {
             }
             return;
         }
-        let (reserved, group, rows) = match &self.entries[slot] {
-            Some(e) => (e.id == request && e.reserved && e.ended.is_none(), e.group, e.rows),
-            None => (false, 0, 0),
+        let (reserved, group, rows, awaited) = match &self.entries[slot] {
+            Some(e) => (
+                e.id == request && e.reserved && e.ended.is_none(),
+                e.group,
+                e.rows,
+                e.id == request && match &e.unanswered {
+                    Some(u) => u.through == through,
+                    None => false,
+                },
+            ),
+            None => (false, 0, 0, false),
         };
+        // The answer to a reservation withdrawn before it arrived.
+        if awaited {
+            self.answered(request, slot, group, placed);
+            return;
+        }
         if !reserved {
             self.refuse();
             proof {
@@ -3245,9 +3749,14 @@ impl Serving {
             }
             if shorted {
                 let ghost before = *self;
-                self.drop_planned(request);
+                let stated = self.drop_planned(request);
                 proof {
                     lemma_same_links(before, *self, Set::empty());
+                }
+                // A row set aside left the scheduler without the request's stated positions:
+                // it holds them again, so the request stays ready, as any short row's does.
+                if let Some(stated) = stated {
+                    self.restate(slot, request, stated);
                 }
             } else {
                 let ghost before = *self;
@@ -3257,7 +3766,373 @@ impl Serving {
                 }
             }
         }
+    }
+
+    /// The pool's answer to the `Grow` of a reservation of the request in `slot` withdrawn before
+    /// it arrived ([`Unanswered`]). Placed, the pool holds the blocks of the cells only that
+    /// reservation reserved, which are released; short, it gave them up, and they are
+    /// forgotten. Either way the request may take its next step, and the model is asked it again
+    /// ([`Serving::ask_again`]): whatever it stated before may name functions the groups no longer
+    /// serve ([`Input::Invalidate`] while the answer was awaited).
+    fn answered(&mut self, request: RequestId, slot: usize, group: GroupId, placed: bool)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        if slot >= self.entries.len() {
+            return;
+        }
+        let unanswered = match self.take_entry(slot) {
+            Some(mut e) => {
+                let u = e.unanswered.take();
+                self.put_entry(slot, Some(e));
+                u
+            },
+            None => None,
+        };
+        let ghost taken = *self;
+        proof {
+            lemma_same_marks(pre, taken, Set::empty());
+        }
+        if let Some(u) = unanswered {
+            if placed && u.cells.len() > 0 {
+                self.emit(Output::Release(Release { request, slot, group, cells: u.cells }));
+                proof {
+                    lemma_same_links(taken, *self, Set::empty());
+                }
+            }
+            self.ask_again(slot);
+        }
+    }
+
+    /// `Input::Withdraw`: the open answer leaves whole, each of its reservations withdrawn,
+    /// placed or not, and each of its requests asked again; nothing of it launches. The rows set
+    /// aside from an answer leave the same way.
+    fn withdraw(&mut self)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        let planned = match self.pending.take() {
+            Some((_, planned)) => planned,
+            None => Vec::new(),
+        };
+        let mut aside: Vec<(Work, Planned, u32)> = Vec::new();
+        core::mem::swap(&mut aside, &mut self.aside);
+        proof {
+            lemma_same_links(pre, *self, Set::empty());
+        }
+        if planned.len() == 0 && aside.len() == 0 {
+            let ghost taken = *self;
+            self.refuse();
+            proof {
+                lemma_same_links(taken, *self, Set::empty());
+            }
+            return;
+        }
+        let mut k: usize = 0;
+        while k < planned.len()
+            invariant
+                self.spec_inv(),
+            decreases planned@.len() - k,
+        {
+            self.withdraw_planned(&planned[k]);
+            self.ask_next(planned[k].row.slot);
+            proof {
+                assert(self.spec_linked(Set::empty()));
+            }
+            k += 1;
+        }
+        let mut k: usize = 0;
+        while k < aside.len()
+            invariant
+                self.spec_inv(),
+            decreases aside@.len() - k,
+        {
+            self.withdraw_planned(&aside[k].1);
+            self.ask_next(aside[k].1.row.slot);
+            proof {
+                assert(self.spec_linked(Set::empty()));
+            }
+            k += 1;
+        }
+    }
+
+    /// `Input::Defer`: the row of `request` leaves the open answer, its reservation kept and its
+    /// `Grow` outstanding, and is set aside until the pool answers it ([`Serving::rejoin`]); the
+    /// rest of the answer launches without it once the pool placed the rest. Refused unless the
+    /// answer holds a reservation of `request` the pool has not placed and at least one other row.
+    fn defer(&mut self, request: RequestId)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        let rows = match &self.pending {
+            Some((_, planned)) => planned.len(),
+            None => 0,
+        };
+        let unplaced = match self.slot_of(request) {
+            Some(slot) => {
+                let ours = match &self.entries[slot] {
+                    Some(e) => e.id == request && e.reserved && e.ended.is_none(),
+                    None => false,
+                };
+                let steps = &self.contexts.reqs[slot].steps;
+                ours && steps.len() > 0 && !steps[steps.len() - 1].placed
+            },
+            None => false,
+        };
+        if rows < 2 || !unplaced {
+            self.refuse();
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+            return;
+        }
+        let stated = match self.scheduler.pending(request) {
+            Some(stated) => stated,
+            None => 0,
+        };
+        match self.take_planned(request) {
+            Some((work, row)) => {
+                let slot = row.row.slot;
+                self.aside.push((work, row, stated));
+                proof {
+                    lemma_same_links(pre, *self, Set::empty());
+                }
+                // While aside the scheduler holds no positions of the request: no decision
+                // picks it, as none picks a request whose row waits in the open answer.
+                self.restate(slot, request, 0);
+            },
+            None => {
+                self.refuse();
+                proof {
+                    lemma_same_links(pre, *self, Set::empty());
+                }
+            },
+        }
+    }
+
+    /// The scheduler holds `pending` positions as those the model stated for the next step of
+    /// `request`, the request in `slot` (`Demand`), which keeps the steps it counts in flight.
+    fn restate(&mut self, slot: usize, request: RequestId, pending: u32)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
+            return;
+        }
+        let ours = match &self.entries[slot] {
+            Some(e) => e.id == request && e.ended.is_none(),
+            None => false,
+        };
+        let runs = match self.contexts.reqs[slot].state {
+            RequestState::Running => true,
+            _ => false,
+        };
+        let held = match self.slot_of(request) {
+            Some(s) => s == slot,
+            None => false,
+        };
+        if !ours || !runs || !held || self.scheduler.pending(request).is_none() {
+            return;
+        }
+        let ghost before = *self;
+        self.scheduler.take(SchedInput::Demand { request, pending });
+        let ghost taken = self.scheduler;
+        let _ = self.drain_scheduler();
+        proof {
+            crate::scheduler::lemma_sched_step(before.scheduler, taken, SchedInput::Demand { request, pending });
+            assert forall|x: RequestId| x != request implies #[trigger] self.spec_scheduled(x) == before.spec_scheduled(x) by {};
+            lemma_sched_frame(before, *self, slot as int, request);
+            lemma_except(before, Set::empty(), slot as int);
+            assert(before.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+            let e = self.entries@[slot as int].unwrap();
+            let r = self.requests.records_spec()[request];
+            let c = self.contexts.reqs@[slot as int];
+            assert(spec_live(r, c, e, before.spec_scheduled(request), 0));
+            assert(spec_runs(r, c, e, before.spec_scheduled(request), 0));
+            assert(self.spec_scheduled(request) is Some);
+            assert(spec_count(self.spec_scheduled(request)) == spec_count(before.spec_scheduled(request)));
+            lemma_runs_recounted(r, c, e, before.spec_scheduled(request), 0, self.spec_scheduled(request), 0);
+            assert(spec_runs(r, c, e, self.spec_scheduled(request), 0));
+            assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+            lemma_conclude(before, *self, slot as int, request, Set::empty());
+        }
+    }
+
+    /// The rows set aside that the pool placed form the open answer, when none is open: their
+    /// works in batches by group, in the order they were set aside. The scheduler judges them as
+    /// they launch ([`Serving::try_launch`]). Rows the pool has not answered stay aside, and so
+    /// do placed rows whose batches the scheduler has no room for.
+    pub fn rejoin(&mut self)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        if self.pending.is_some() || self.aside.len() == 0 {
+            return;
+        }
+        let mut held: Vec<(Work, Planned, u32)> = Vec::new();
+        core::mem::swap(&mut held, &mut self.aside);
+        let mut rest = reversed(held);
+        let mut joined: Vec<(Work, Planned, u32)> = Vec::new();
+        let mut waiting: Vec<(Work, Planned, u32)> = Vec::new();
+        let mut batches: Vec<Batch> = Vec::new();
+        let mut planned: Vec<Planned> = Vec::new();
+        while rest.len() > 0
+            invariant
+                self.wf(),
+            decreases rest@.len(),
+        {
+            let (work, row, stated) = match rest.pop() {
+                Some(r) => r,
+                None => break,
+            };
+            let slot = row.row.slot;
+            let placed = slot < self.contexts.reqs.len() && self.contexts.reqs[slot].steps.len() > 0
+                && self.contexts.reqs[slot].steps[self.contexts.reqs[slot].steps.len() - 1].placed;
+            if placed {
+                // The row's work joins its group's batch, or opens one.
+                let mut at: Option<usize> = None;
+                let mut bi: usize = 0;
+                while bi < batches.len()
+                    invariant
+                        bi <= batches@.len(),
+                        at matches Some(i) ==> i < batches@.len(),
+                    decreases batches@.len() - bi,
+                {
+                    if at.is_none() && batches[bi].group == row.group {
+                        at = Some(bi);
+                    }
+                    bi += 1;
+                }
+                if let Some(i) = at {
+                    let mut batch = batches.remove(i);
+                    batch.work.push(work.clone());
+                    batches.insert(i, batch);
+                } else {
+                    let mut work_of: Vec<Work> = Vec::new();
+                    work_of.push(work.clone());
+                    batches.push(Batch { group: row.group, work: work_of });
+                }
+                planned.push(row.clone());
+                joined.push((work, row, stated));
+            } else {
+                waiting.push((work, row, stated));
+            }
+        }
+        if planned.len() > 0 && self.scheduler.formed(&batches) {
+            self.aside = waiting;
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+            // The scheduler holds each joined request's stated positions again, from which the
+            // launch takes the row's.
+            let mut k: usize = 0;
+            while k < joined.len()
+                invariant
+                    self.spec_inv(),
+                decreases joined@.len() - k,
+            {
+                self.restate(joined[k].1.row.slot, joined[k].1.row.request, joined[k].2);
+                k += 1;
+            }
+            let ghost restated = *self;
+            self.pending = Some((batches, planned));
+            proof {
+                lemma_same_links(restated, *self, Set::empty());
+            }
+        } else {
+            // No room for the placed rows' batches yet: every row stays aside, in its order.
+            let mut back = reversed(joined);
+            while back.len() > 0
+                decreases back@.len(),
+            {
+                match back.pop() {
+                    Some(r) => waiting.push(r),
+                    None => {},
+                }
+            }
+            self.aside = waiting;
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+        }
         self.try_launch();
+    }
+
+    /// `Input::Invalidate`: no answer the model gave before stands. The open answer leaves whole
+    /// ([`Serving::withdraw`]), and each slot's request is asked again ([`Serving::ask_again`]).
+    fn invalidate(&mut self)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        if self.pending.is_some() || self.aside.len() > 0 {
+            self.withdraw();
+        }
+        let count = self.entries.len();
+        let mut slot: usize = 0;
+        while slot < count
+            invariant
+                self.spec_inv(),
+            decreases count - slot,
+        {
+            self.ask_again(slot);
+            slot += 1;
+        }
+    }
+
+    /// Asks the model again what the request in `slot` computes next, when it runs, has no
+    /// question open, no reservation, no copy between hosts, no withdrawn reservation awaiting
+    /// the pool's answer and no lending drain holds it: the positions the model stated for its
+    /// next step before are cleared (`Demand` of none), so no decision picks it until the new
+    /// answer, and the question is asked whatever was asked before. A request whose question is
+    /// open is left to that question's answer; one awaiting the pool's answer is asked again
+    /// with it.
+    fn ask_again(&mut self, slot: usize)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
+            return;
+        }
+        let (request, prompt, eligible) = match &self.entries[slot] {
+            Some(e) => (
+                e.id,
+                e.prompt,
+                // A request a lending drain holds is asked nothing more ([`Serving::hold`]).
+                e.ended.is_none() && !e.reserved && e.question.is_none() && e.handoff.is_none()
+                    && e.unanswered.is_none() && !e.lend_due,
+            ),
+            None => return,
+        };
+        let runs = match self.contexts.reqs[slot].state {
+            RequestState::Running => true,
+            _ => false,
+        };
+        if !runs || !eligible {
+            return;
+        }
+
+        // The scheduler holds no positions for the request until the model answers again.
+        self.demand(request, 0);
+        self.ask(slot, request, prompt);
     }
 
     /// Launches the pending answer once the pool placed every reservation it holds: `Requests`
@@ -4362,7 +5237,8 @@ impl Serving {
         let m = self.contexts.reqs[slot].steps[0].committed_pos;
         let bound = self.contexts.reqs[slot].steps[0].bound;
         let held = self.contexts.reqs[slot].steps.len();
-        let snapshots = copy_indices(&self.snapshots);
+        // A request that writes nothing takes no snapshot.
+        let snapshots = if self.contexts.reqs[slot].no_write { Vec::new() } else { copy_indices(&self.snapshots) };
         let ghost snapped = snapshots@;
         self.contexts.take(CtxInput::Commit { request: slot, snapshots });
         let ghost landed_c = self.contexts;
@@ -5361,9 +6237,11 @@ proof fn lemma_added(
     prompt: Seq<Token>,
     inputs: Seq<Placeholder>,
     salt: Seq<u8>,
+    skip: bool,
+    no_write: bool,
 )
     requires
-        spec_add_request(pre, post, home, prompt, inputs, salt),
+        spec_add_request(pre, post, home, prompt, inputs, salt, skip, no_write),
         0 <= crate::contexts::spec_first_free(pre.reqs@, 0) <= pre.reqs@.len(),
     ensures
         ({
@@ -5556,7 +6434,20 @@ impl Serving {
             final(self).spec_inv(),
     {
         let ghost pre = *self;
-        let Arrival { request, prompt, seed, stop, home, params, inputs, salt, import } = arrival;
+        let Arrival {
+            request,
+            prompt,
+            seed,
+            stop,
+            home,
+            params,
+            inputs,
+            salt,
+            skip_reading_prefix_cache,
+            no_write,
+            continues,
+            import,
+        } = arrival;
         // An import names positions of the prompt.
         let imports_within = match import {
             Some(through) => through <= prompt.len(),
@@ -5578,7 +6469,14 @@ impl Serving {
         let registered = copy_tokens(&prompt);
         let ghost rows = inputs@;
         let ghost key = salt@;
-        self.contexts.take(CtxInput::AddRequest { home: home as usize, prompt: registered, inputs, salt });
+        self.contexts.take(CtxInput::AddRequest {
+            home: home as usize,
+            prompt: registered,
+            inputs,
+            salt,
+            skip_reading_prefix_cache,
+            no_write,
+        });
         let ghost added = self.contexts;
         let _ = self.drain_contexts(request, slot, home, 0, &mut none);
         let waits = slot < self.contexts.reqs.len() && match self.contexts.reqs[slot].state {
@@ -5588,7 +6486,7 @@ impl Serving {
         if !waits {
             proof {
                 if !spec_stutter(pre.contexts, added) {
-                    lemma_added(pre.contexts, added, home as usize, prompt@, rows, key);
+                    lemma_added(pre.contexts, added, home as usize, prompt@, rows, key, skip_reading_prefix_cache, no_write);
                 }
             }
             self.refuse();
@@ -5600,16 +6498,25 @@ impl Serving {
         }
         proof {
             assert(!spec_stutter(pre.contexts, added));
-            lemma_added(pre.contexts, added, home as usize, prompt@, rows, key);
+            lemma_added(pre.contexts, added, home as usize, prompt@, rows, key, skip_reading_prefix_cache, no_write);
         }
         let ghost waiting = self.contexts;
 
         // Blocks of the host tier would let it start deeper: it waits, holding no position,
         // until the pool loaded them ([`Load`]). A request that imports its prompt's positions
         // takes them from the host that computed them instead.
-        let digests = self.contexts.tier_hits(slot);
-        if digests.len() > 0 && import.is_none() {
-            self.arrive_loading(request, slot, home, prompt, seed, stop, params, digests, Ghost(pre));
+        // A continuation of a record another engine computed waits, holding no position, for
+        // the blocks the pool holds in its group: that engine published them through its own
+        // catalogue, which this one never learned.
+        if continues && !skip_reading_prefix_cache && import.is_none() {
+            let list = Output::List(List { request, slot, group: home });
+            self.arrive_waiting(request, slot, home, prompt, seed, stop, params, list, Ghost(pre));
+            return;
+        }
+        let hits = self.contexts.tier_hits(slot);
+        if hits.len() > 0 && import.is_none() {
+            let load = Output::Load(Load::new(request, slot, home, hits));
+            self.arrive_waiting(request, slot, home, prompt, seed, stop, params, load, Ghost(pre));
             return;
         }
 
@@ -5725,6 +6632,8 @@ impl Serving {
             function: 0,
             deferred: Vec::new(),
             handoff: None,
+            unanswered: None,
+            lend_due: false,
         }));
         let _ = self.ids.insert(request, slot);
         self.emit(Output::Admit(Admit { request, params }));
@@ -5749,7 +6658,7 @@ impl Serving {
     /// admits its record, which is not mounted and reaches no position, the backend's execution
     /// cache takes its parameters ([`Admit`]), and the pool is asked to load the blocks
     /// ([`Load`]). It is admitted in `Contexts` once they are loaded ([`Load::loaded`]).
-    fn arrive_loading(
+    fn arrive_waiting(
         &mut self,
         request: RequestId,
         slot: usize,
@@ -5758,7 +6667,7 @@ impl Serving {
         seed: u64,
         stop: Stop,
         params: Vec<u8>,
-        digests: Vec<Key>,
+        asked: Output,
         Ghost(pre): Ghost<Serving>,
     )
         requires
@@ -5820,10 +6729,12 @@ impl Serving {
             function: 0,
             deferred: Vec::new(),
             handoff: None,
+            unanswered: None,
+            lend_due: false,
         }));
         let _ = self.ids.insert(request, slot);
         self.emit(Output::Admit(Admit { request, params }));
-        self.emit(Output::Load(Load { request, slot, group: home, digests }));
+        self.emit(asked);
         proof {
             let r = self.requests.records_spec()[request];
             let c = self.contexts.reqs@[slot as int];
@@ -5856,6 +6767,7 @@ impl Machine for Serving {
     fn take(&mut self, input: Input) {
         match input {
             Input::Arrived(arrival) => self.arrive(arrival),
+            Input::Listed(listed) => self.listed(listed),
             Input::Lend { request } => self.lend(request),
             Input::Lent(lent) => self.lent(lent),
             Input::Imported(imported) => self.imported(imported),
@@ -5864,8 +6776,11 @@ impl Machine for Serving {
             Input::Resume { request } => self.resume(request),
             Input::Replace { decls, snapshots } => self.replace(decls, snapshots),
             Input::MoveGroup { request, group } => self.move_group(request, group),
-            Input::Drain { deadline } => self.drain(deadline),
+            Input::Drain { deadline, lend } => self.drain(deadline, lend),
             Input::Uncordon => self.uncordon(),
+            Input::Withdraw => self.withdraw(),
+            Input::Invalidate => self.invalidate(),
+            Input::Defer { request } => self.defer(request),
             Input::Migrated(migrated) => self.migrated(migrated),
             Input::Tick { now } => self.tick(now),
             Input::Reclaim { block } => self.reclaim(block),
@@ -5880,6 +6795,13 @@ impl Machine for Serving {
             Input::Prefetch { group, digests } => self.prefetch(group, digests),
             Input::Loaded(loaded) => self.loaded(loaded),
         }
+        // The pending answer launches once every reservation it keeps is placed, whichever
+        // input made it so: the pool's placement of its last one, or the end of a request whose
+        // reservation the answer then forgets (a cancellation, an eviction, a request that met
+        // its stop while a later step of it was reserved), which leaves the rest placed.
+        self.try_launch();
+        // Past a lending drain's deadline, a request lends with the input that made it idle.
+        self.lend_due();
     }
 
     fn next(&mut self) -> Option<Output> {
@@ -5894,7 +6816,6 @@ impl Machine for Serving {
 
 } // verus!
 
-
 /// An answer of the step's decision: each batch's group, and the requests it computes with their
 /// tokens, every one a pick of the decision.
 pub type Answer<'s> = Vec<(Pick<'s, GroupId>, Vec<(Pick<'s, RequestId>, NonZeroU32)>)>;
@@ -5906,11 +6827,16 @@ impl Serving {
     /// ([`Scheduler::candidates`]). An answer the scheduler refuses leaves as its fault and
     /// changes nothing; an accepted one reserves its positions and asks the pool to place them,
     /// and its batches launch once every reservation is placed. While an answer waits for its
-    /// placements no other decision is lent.
+    /// placements no other decision is lent. The rows set aside from an earlier answer
+    /// ([`Input::Defer`]) that the pool placed since form the open answer first, before the
+    /// schedule is asked ([`Serving::rejoin`]).
     pub fn decide<F>(&mut self, decide: F)
     where
         F: for<'s> FnOnce(Candidates<'s, RequestId>, Candidates<'s, GroupId>) -> Answer<'s>,
     {
+        // The rows set aside that the pool placed since form the open answer first, so the
+        // schedule is asked only once no answer of an earlier decision waits.
+        self.rejoin();
         if self.pending.is_some() {
             return;
         }
@@ -5921,6 +6847,31 @@ impl Serving {
     /// Whether an accepted answer waits for the pool to place its reservations.
     pub fn deciding(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// The rows of the open answer, each request with whether the pool placed its reservation;
+    /// empty while no answer is open.
+    pub fn open_rows(&self) -> Vec<(RequestId, bool)> {
+        let Some((_, planned)) = &self.pending else {
+            return Vec::new();
+        };
+        planned
+            .iter()
+            .map(|p| {
+                let placed = self
+                    .contexts
+                    .reqs
+                    .get(p.row.slot)
+                    .and_then(|c| c.steps.last())
+                    .is_some_and(|step| step.placed);
+                (p.row.request, placed)
+            })
+            .collect()
+    }
+
+    /// The requests of the rows set aside from an answer ([`Input::Defer`]), in their order.
+    pub fn aside(&self) -> Vec<RequestId> {
+        self.aside.iter().map(|(_, p, _)| p.row.request).collect()
     }
 
     /// The candidates of the next step's decision: the ready requests and the groups with room.
@@ -5996,6 +6947,16 @@ impl Serving {
     /// Whether the scheduler drains ([`Input::Drain`]) and holds no request any more.
     pub fn drained(&self) -> bool {
         self.cordoned && self.entries.iter().all(Option::is_none)
+    }
+
+    /// Whether a reservation of `request` was withdrawn before the pool answered its [`Grow`],
+    /// whose answer has not arrived yet: until it does, the request takes no step and is not
+    /// resumed ([`Input::Resume`] is refused).
+    pub fn unanswered(&self, request: RequestId) -> bool {
+        let Some(&slot) = self.ids.get(&request) else {
+            return false;
+        };
+        matches!(self.entries.get(slot), Some(Some(e)) if e.unanswered.is_some())
     }
 
     /// The preempted requests, waiting to be resumed ([`Input::Resume`]).
@@ -6157,6 +7118,45 @@ impl Serving {
         }
         if self.ids.len() != held {
             return Err(format!("{} ids for {held} held requests", self.ids.len()));
+        }
+        self.check_answered()
+    }
+
+    /// The reservations agreement: a request holds a reservation of a step of its own exactly
+    /// when the open answer or the rows set aside hold its row, never both and never twice, and
+    /// every row there names a request `Serving` holds. An importing request's reservation is
+    /// the step another host computed ([`Handoff::Import`]), which no answer holds.
+    fn check_answered(&self) -> Result<(), String> {
+        let planned: &[Planned] = match &self.pending {
+            Some((_, planned)) => planned,
+            None => &[],
+        };
+        let rows = planned.iter().chain(self.aside.iter().map(|(_, row, _)| row));
+        let mut seen: Vec<RequestId> = Vec::new();
+        for row in rows {
+            let request = row.row.request;
+            if seen.contains(&request) {
+                return Err(format!("request {request} has two rows waiting to launch"));
+            }
+            seen.push(request);
+            let reserved = self
+                .ids
+                .get(&request)
+                .and_then(|&slot| self.entries.get(slot)?.as_ref())
+                .is_some_and(|e| e.reserved && e.handoff != Some(Handoff::Import));
+            if !reserved {
+                return Err(format!(
+                    "request {request} has a row waiting to launch and no reservation"
+                ));
+            }
+        }
+        for e in self.entries.iter().flatten() {
+            if e.reserved && e.handoff != Some(Handoff::Import) && !seen.contains(&e.id) {
+                return Err(format!(
+                    "request {} holds a reservation no row waits to launch",
+                    e.id
+                ));
+            }
         }
         Ok(())
     }

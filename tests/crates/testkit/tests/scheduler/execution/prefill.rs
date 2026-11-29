@@ -1,15 +1,15 @@
 //! Prefill (SD §8.1): how a prompt is computed and what its calls sample (SD §3.3, §3.4, §7.1
 //! "A prefill chunk", §7.2). A long prompt is computed in chunks of at most the policy's chunk,
 //! between the decodes of the requests that run beside it; only the chunk that ends the prompt
-//! samples, and none when the context ends with an image block; prompt scores reach the requests
-//! that ask for them at every position but the first; `min_tokens` holds the end of a request
-//! back; and a banned word bans its last token wherever the history ends with its prefix.
+//! samples; prompt scores reach the requests that ask for them at every position but the first;
+//! `min_tokens` holds the end of a request back; and a banned word bans its last token wherever
+//! the history ends with its prefix.
 
 use engine::batch::{Batch, StepMode};
 use proto::request::{Event, FinishReason, RequestId};
 
 use crate::harness::{
-    Deployment, EOS, Harness, chat_image, prompt, row_positions, row_span, token,
+    BLOCK, BOS, Deployment, EOS, Harness, chat_image, prompt, row_positions, row_span, token,
 };
 
 /// Tokens a case scripts: below the fake's sampled window, above every prompt's ids.
@@ -17,9 +17,6 @@ const FIRST: u32 = 950;
 const SECOND: u32 = 951;
 const THIRD: u32 = 952;
 const BANNED: u32 = 960;
-
-/// The beginning-of-sequence token every deployment of the harness states.
-const BOS: i32 = 1;
 
 /// The logits row request `id`'s row in `batch` names: `-1` when it samples nothing.
 fn logits_row(batch: &Batch, id: RequestId) -> i32 {
@@ -151,45 +148,74 @@ fn only_the_chunk_that_ends_the_prompt_samples() {
     assert_eq!(harness.batches_of_function(id, "decode").len(), 2);
 }
 
-/// A context that ends with an image block samples nothing from its prompt: its prefill names no
-/// logits row, and its first decode reads the beginning-of-sequence token after the block, where
-/// its output starts (SD §7.2 "Only the chunk that ends the prompt samples": "not when the context
-/// ends with an image block, where decoding starts from BOS").
+/// A prompt chunk that samples nothing states the position its request's contexts reached
+/// (`Event::Commit`), which the daemon keeps in the request's record so that a continuation
+/// states how far its previous life computed; the chunk that ends the prompt states its position
+/// by its token instead. The positions are stated in order, before the first token.
 #[test]
-fn a_context_that_ends_with_an_image_samples_nothing_and_decodes_from_the_first_token() {
-    let mut harness = Deployment::tokens().images().build();
-    let mut request = chat_image(1, 6, 4, 3);
-    request.multimodal_inputs.images[0].position = 6;
-    let id = harness.submit(request);
+fn a_chunk_that_samples_nothing_states_the_position_it_committed() {
+    let mut harness = Deployment::tokens().chunk(8).build();
+    let id = harness.submit(token(1, 20, 2));
     harness.settle(100);
 
-    let prefills = harness.batches_of_function(id, "prefill");
-    assert_eq!(prefills.len(), 1);
-    assert_eq!(
-        row_positions(&prefills[0], id),
-        (0..10).collect::<Vec<i32>>()
+    let events = harness.events(id);
+    let commits: Vec<(usize, u32)> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(at, event)| match event {
+            Event::Commit {
+                num_computed_tokens,
+            } => Some((at, *num_computed_tokens)),
+            _ => None,
+        })
+        .collect();
+    let positions: Vec<u32> = commits.iter().map(|(_, position)| *position).collect();
+    assert_eq!(positions, [8, 16], "{events:?}");
+    let first_token = events
+        .iter()
+        .position(|event| matches!(event, Event::TextToken { .. }))
+        .unwrap();
+    assert!(
+        commits.iter().all(|(at, _)| *at < first_token),
+        "{events:?}"
     );
-    assert_eq!(logits_row(&prefills[0], id), -1);
+    assert_eq!(harness.tokens(id).len(), 2);
+}
 
-    // Every token is a decode's; the first decode reads BOS after the block, at the rotary
-    // position after the image's.
-    let decodes = harness.batches_of_function(id, "decode");
-    assert_eq!(decodes.len(), 3);
-    let first = &decodes[0];
-    let at = row_span(first, id).unwrap().start;
-    assert_eq!(first.columns.input_ids[at], BOS);
-    assert_eq!(first.columns.rows.cache_positions[at], 10);
-    assert_eq!(first.columns.rows.positions[at], 10);
-    assert_eq!(harness.tokens(id).len(), 3);
-    let Some(Event::Finished {
-        reason,
-        completion_tokens,
-        ..
-    }) = harness.terminal(id)
-    else {
-        panic!("{:?}", harness.events(id));
-    };
-    assert_eq!((reason, completion_tokens), (FinishReason::MaxTokens, 3));
+/// A request that asks for prompt scores reads no cached prefix: though its prompt's blocks are
+/// cached, it computes the prompt from position 0 and is sent the scores of every position but
+/// the first (vLLM skips reading the prefix cache for a request with `prompt_logprobs`).
+#[test]
+fn a_request_that_scores_a_cached_prompt_computes_it_from_the_start() {
+    let mut harness = Deployment::tokens().build();
+    harness.submit(token(1, 13, 1));
+    harness.settle(100);
+
+    let mut scoring = token(2, 13, 2);
+    scoring.prompt_token_ids = prompt(1, 13);
+    scoring.sampling.n_prompt_logprobs = 1;
+    let skip = harness.batches().len();
+    let scoring = harness.submit(scoring);
+    harness.settle(100);
+
+    let batches = harness.batches().into_iter().skip(skip);
+    let mut prefills =
+        batches.filter(|batch| batch.function == "prefill" && batch.requests.contains(&scoring));
+    let first = prefills.next().expect("a prefill of the scoring request");
+    assert_eq!(row_positions(&first, scoring)[0], 0);
+
+    let scored: Vec<u32> = harness
+        .events(scoring)
+        .iter()
+        .filter_map(|event| match event {
+            Event::PromptLogprobs { positions } => Some(positions),
+            _ => None,
+        })
+        .flatten()
+        .map(|position| position.entries[0].token_id)
+        .collect();
+    assert_eq!(scored, prompt(1, 13)[1..]);
+    assert!(harness.finished_with(scoring, FinishReason::MaxTokens));
 }
 
 /// A request that asks for prompt scores has every prompt position but its first scored, each
@@ -260,15 +286,15 @@ fn prompt_scores_cover_every_position_but_the_first_and_only_reach_the_requests_
 
 /// Under `min_tokens`, the rows that sample a request's first `min_tokens` tokens ban its
 /// end-of-sequence tokens, and an end-of-sequence token sampled under the floor is a token like
-/// any other; the first above it ends the request and is not sent (SD §7.2 "Tokens banned per
-/// step", "Stop conditions": `generated <= min_tokens` is under the floor).
+/// any other; the first one past the floor ends the request and is not sent (SD §7.2 "Tokens
+/// banned per step", "Stop conditions"; vLLM's `min_tokens`).
 #[test]
 fn min_tokens_bans_the_end_of_sequence_until_the_floor_and_an_end_under_it_continues() {
     let mut harness = Deployment::tokens().build();
     let mut request = token(1, 6, 10);
     request.sampling.min_tokens = 3;
     let id = harness.submit(request);
-    harness.sample(id, &[EOS, FIRST, EOS, EOS]);
+    harness.sample(id, &[EOS, FIRST, SECOND, EOS]);
     harness.settle(100);
 
     let bans: Vec<bool> = banned(&harness, id)
@@ -276,16 +302,32 @@ fn min_tokens_bans_the_end_of_sequence_until_the_floor_and_an_end_under_it_conti
         .map(|tokens| tokens.contains(&EOS))
         .collect();
     assert_eq!(bans, [true, true, true, false]);
-    assert_eq!(harness.tokens(id), [EOS, FIRST, EOS]);
-    let Some(Event::Finished {
-        reason,
-        completion_tokens,
-        ..
-    }) = harness.terminal(id)
-    else {
-        panic!("{:?}", harness.events(id));
-    };
-    assert_eq!((reason, completion_tokens), (FinishReason::Eos, 4));
+    assert_eq!(harness.tokens(id), [EOS, FIRST, SECOND]);
+    assert!(harness.finished_with(id, FinishReason::Eos));
+}
+
+/// The `min_tokens` floor counts the tokens of the request's calls in flight: a decode formed
+/// while the one before it is still on the device bans the end-of-sequence tokens only while the
+/// tokens generated and in flight before it stay under the floor, so the pipelined rows ban them
+/// for exactly the first `min_tokens` tokens (SD §7.2 "Tokens banned per step", "Pipelined
+/// decodes").
+#[test]
+fn min_tokens_counts_the_tokens_in_flight_before_a_pipelined_decode() {
+    let mut harness = Deployment::tokens().build();
+    harness.fake.hold();
+    let mut request = token(1, 6, 8);
+    request.sampling.min_tokens = 3;
+    let id = harness.submit(request);
+    let steps = slowly(&mut harness, &[id], 300);
+    harness.settle(100);
+
+    assert!(pipelined(&steps, id), "its decodes were pipelined");
+    assert_eq!(harness.tokens(id).len(), 8);
+    let bans: Vec<bool> = banned(&harness, id)
+        .iter()
+        .map(|tokens| tokens.contains(&EOS))
+        .collect();
+    assert_eq!(bans, [true, true, true, false, false, false, false, false]);
 }
 
 /// A banned word bans its last token at every row whose history, the request's generated
@@ -332,4 +374,69 @@ fn a_request_banning_a_word_of_several_tokens_has_one_call_in_flight() {
     assert!(!pipelined(&steps, banning));
     assert_eq!(harness.tokens(banning).len(), 12);
     assert_eq!(harness.tokens(plain).len(), 12);
+}
+
+/// A context that ends with an image block samples nothing from its prompt: its prefill names no
+/// logits row, and its first decode reads the beginning-of-sequence token after the block, where
+/// its output starts, at the rotary position after the image's.
+#[test]
+fn a_context_that_ends_with_an_image_samples_nothing_and_decodes_from_the_first_token() {
+    let mut harness = Deployment::tokens().images().build();
+    let mut request = chat_image(1, 6, 4, 3);
+    request.multimodal_inputs.images[0].position = 6;
+    let id = harness.submit(request);
+    harness.settle(100);
+
+    let prefills = harness.batches_of_function(id, "prefill");
+    assert_eq!(prefills.len(), 1);
+    assert_eq!(
+        row_positions(&prefills[0], id),
+        (0..10).collect::<Vec<i32>>()
+    );
+    assert_eq!(logits_row(&prefills[0], id), -1);
+
+    // Every token is a decode's; the first decode reads BOS after the block.
+    let decodes = harness.batches_of_function(id, "decode");
+    assert_eq!(decodes.len(), 3);
+    let first = &decodes[0];
+    let at = row_span(first, id).unwrap().start;
+    assert_eq!(first.columns.input_ids[at], BOS as i32);
+    assert_eq!(first.columns.rows.cache_positions[at], 10);
+    assert_eq!(first.columns.rows.positions[at], 10);
+    assert_eq!(harness.tokens(id).len(), 3);
+    let Some(Event::Finished {
+        reason,
+        completion_tokens,
+        ..
+    }) = harness.terminal(id)
+    else {
+        panic!("{:?}", harness.events(id));
+    };
+    assert_eq!((reason, completion_tokens), (FinishReason::MaxTokens, 3));
+}
+
+/// A prompt chunk's end commits every block the chunk filled, each stamped by the workers before
+/// it reaches the buffer pool, and the owner's next `Grow` waits behind those stamps. A stamp is a
+/// round trip through the group's workers, so a chunk's commits take one together: the stamps a
+/// long prompt asks for grow with its batches, not with its blocks (a 125k-token prompt's chunk of
+/// 8,192 tokens fills 256 blocks of each appended context).
+#[test]
+fn a_long_prompt_s_chunk_commits_its_blocks_in_one_stamp() {
+    let mut harness = Deployment::tokens().chunk(16 * BLOCK).build();
+    let long = harness.submit(token(1, 64 * BLOCK, 2));
+    harness.settle(400);
+    assert!(
+        harness.finished_with(long, FinishReason::MaxTokens),
+        "{:?}",
+        harness.events(long)
+    );
+    let batches = harness.batches_of(long).len();
+    assert_eq!(harness.batches_of_function(long, "prefill").len(), 4);
+
+    // One stamp at each batch's end, and one as the request ends.
+    let calls = harness.fake.stamp_calls();
+    assert!(
+        calls <= batches + 1,
+        "{calls} stamps for {batches} batches of a prompt of 64 blocks"
+    );
 }

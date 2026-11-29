@@ -1,0 +1,258 @@
+//! Bounds (`Message::Bound`): a region's quota lowered below pages it still holds, as the engine
+//! does when it gives back the tail of its KV cache to make room (`process::operations`).
+//!
+//! The buffer pool takes a lower quota of an arena only once no page it holds reaches past it
+//! (`Request::Resize`). A bound therefore waits for the region to get there, and keeps the bound
+//! as the region's quota meanwhile: the allocator is stated the bound as the arena's bytes and
+//! places no new page past it, and the scheduler admits requests within it
+//! ([`super::allocator::Allocator::bound`]). The pages past the bound leave as the requests that
+//! hold them end; a `Resize` to the bound is asked of the pool once the places the allocator host
+//! knows end within it, again after each `Freed` the pool sends while it refuses, and never while
+//! another resize of the arena is unanswered. The cached blocks no request holds are evicted
+//! (`Flush`) as the bound begins: they may fill the room within the bound that the requests
+//! holding pages past it need to run to their ends. They are evicted again each time the last
+//! running request that held a page past the bound left, since the blocks it cached there
+//! otherwise stay.
+//!
+//! A cached block past the bound that a running request maps is no page of that request's: the
+//! block's pages are its publisher's, long ended, and no flush evicts it while a request holds it.
+//! A block every request maps (a prompt prefix all requests share) is held as long as requests
+//! keep arriving. So while a bound is outstanding, a request its group admits reads no cached
+//! block (`Arrival::skip_reading_prefix_cache`) and computes its prompt within the bound; the
+//! requests that held a place when the bound began are the only ones that may map such a block,
+//! and once the last of them ended the cached blocks are evicted again.
+//!
+//! The bound lowers what the region places pages within, and what an admission finds free there,
+//! not what a request is judged by: no request is refused for size or ended at capacity for a
+//! bound, and a request short of pages while one is outstanding is relieved within it, or waits
+//! for it to end.
+//!
+//! The reply ([`Bounded`]) comes at the `Resized` that states the region holds no more than the
+//! bound; at the deadline the caller states, with the region left at the quota it holds and the
+//! pages past the bound counted; or when a drain or a later `Resize` or `Bound` of the region ends
+//! the bound first. Moving the pages past the bound below it (compaction) would reach the bound
+//! without waiting for their requests; the bound waits for them instead.
+
+use std::collections::{BTreeSet, HashMap};
+use std::time::Instant;
+
+use crossbeam_channel::Sender;
+use proto::request::RequestId;
+use storage::runtime::{self, OwnerId};
+
+use super::types::Bounded;
+use super::{Owed, Scheduler};
+
+/// A bound the scheduler waits for its region to reach.
+pub(super) struct Bound {
+    /// The region's arena, by the pool's number.
+    arena: u32,
+    /// The bound in bytes: units of the arena's part bytes.
+    bytes: u64,
+    /// When the bound is answered as held, if the region has not reached it by then.
+    deadline: Instant,
+    reply: Sender<Bounded>,
+    /// Whether places may have been freed since the last `Resize` to the bound: the pool
+    /// refuses a shrink while a place it holds reaches past it, so a refused resize is asked
+    /// again only after a `Freed`.
+    freed: bool,
+    /// Whether the cached blocks were evicted since a running request last held a page past the
+    /// bound (at the bound's beginning, or once the last such request left).
+    evicted: bool,
+    /// The requests that held a place when the bound began and still run: they may map cached
+    /// blocks past the bound, which no request admitted since maps. Once the last left, the
+    /// cached blocks are evicted again.
+    mapping: BTreeSet<RequestId>,
+}
+
+impl Scheduler {
+    /// `Message::Bound`: bounds region `region` (by number) to `units` from now on and answers
+    /// `reply` once it holds no more than them, or at `deadline` ([`Bounded`]). An earlier
+    /// bound of the region ends; a region that already holds no more than `units` is answered at
+    /// once, and grows to nothing.
+    pub(super) fn bound(
+        &mut self,
+        region: u8,
+        units: u32,
+        deadline: Instant,
+        reply: Sender<Bounded>,
+    ) {
+        let arena = u32::from(region);
+        self.end_bounds(Some(arena));
+        let part = self.part_bytes.get(&arena).copied().unwrap_or(0);
+        let bytes = u64::from(units).saturating_mul(part);
+        let (_, holds) = self.allocator.usage(arena);
+        if holds <= bytes {
+            let _ = reply.send(Bounded::Reached(self.units_of(arena, holds)));
+            return;
+        }
+
+        // The arena's ledger is leased to one queue pair at a time, as for a `Resize`: the
+        // engine that bounds the region places its pages.
+        if self.context_arenas().contains(&arena) {
+            self.pair.submit(runtime::Request::Lease { arena });
+        }
+        self.allocator.bound(arena, Some(bytes));
+
+        // The cached blocks no request holds are evicted at once, wherever they lie: within the
+        // bound they may hold the only room the requests past it can grow into, and a request
+        // that cannot grow never lets its pages past the bound go.
+        self.flush();
+        let mapping = self.running_owners().into_values().collect();
+        self.bounds.push(Bound {
+            arena,
+            bytes,
+            deadline,
+            reply,
+            freed: true,
+            evicted: true,
+            mapping,
+        });
+        self.approach_bounds(false);
+    }
+
+    /// Moves every bound toward its region: a `Resize` to the bound once no place the host knows
+    /// reaches past it (after a `Freed` since the last one, `freed`, and with no resize of the
+    /// arena unanswered), and the cached blocks evicted again once the last running request that
+    /// held a place past it left, or the last request that held a place as the bound began (the
+    /// only ones that may map a cached block past it). Called as a bound begins, as the pool
+    /// frees places and as it answers a resize short of a bound.
+    pub(super) fn approach_bounds(&mut self, freed: bool) {
+        if self.bounds.is_empty() {
+            return;
+        }
+        let running = self.running_owners();
+        let requests: BTreeSet<RequestId> = running.values().copied().collect();
+        let mut evict = false;
+        for index in 0..self.bounds.len() {
+            let (arena, bytes) = (self.bounds[index].arena, self.bounds[index].bytes);
+            self.bounds[index].freed |= freed;
+            let (past, owners) = self.allocator.past(arena, bytes);
+            // The requests that may still map a cached block past the bound: once none runs,
+            // every such block is unheld and a flush evicts it.
+            let mapping = &mut self.bounds[index].mapping;
+            let mapped = !mapping.is_empty();
+            mapping.retain(|request| requests.contains(request));
+            if mapped && mapping.is_empty() && past > 0 {
+                evict = true;
+            }
+            if past == 0 {
+                if self.bounds[index].freed && !self.resizing(arena) {
+                    self.bounds[index].freed = false;
+                    self.submit_resize(arena, bytes, Owed::Bound);
+                }
+                continue;
+            }
+            if owners.iter().any(|owner| running.contains_key(owner)) {
+                self.bounds[index].evicted = false;
+            } else if !self.bounds[index].evicted {
+                self.bounds[index].evicted = true;
+                evict = true;
+            }
+        }
+        if evict {
+            self.flush();
+        }
+    }
+
+    /// A `Resized` stated that arena `arena` takes `bytes`: its bound, when they are within it,
+    /// is reached and answered; otherwise the bound waits for the next freed places.
+    pub(super) fn bound_resized(&mut self, arena: u32, bytes: u64) {
+        let Some(position) = self.bounds.iter().position(|bound| bound.arena == arena) else {
+            return;
+        };
+        if bytes > self.bounds[position].bytes {
+            self.approach_bounds(false);
+            return;
+        }
+        let bound = self.bounds.remove(position);
+        self.allocator.bound(arena, None);
+        let _ = bound
+            .reply
+            .send(Bounded::Reached(self.units_of(arena, bytes)));
+    }
+
+    /// Answers every bound whose deadline passed as held: its region keeps the quota it holds,
+    /// and the reply counts the units its pages reach and the running requests that hold pages
+    /// past the bound.
+    pub(super) fn expire_bounds(&mut self) {
+        let now = Instant::now();
+        if self.bounds.iter().all(|bound| bound.deadline > now) {
+            return;
+        }
+        let running = self.running_owners();
+        let (expired, kept): (Vec<Bound>, Vec<Bound>) = std::mem::take(&mut self.bounds)
+            .into_iter()
+            .partition(|bound| bound.deadline <= now);
+        self.bounds = kept;
+        for bound in expired {
+            self.allocator.bound(bound.arena, None);
+            let (_, holds) = self.allocator.usage(bound.arena);
+            let (reach, _) = self.allocator.reach(bound.arena);
+            let (_, owners) = self.allocator.past(bound.arena, bound.bytes);
+            let requests: BTreeSet<RequestId> = owners
+                .iter()
+                .filter_map(|owner| running.get(owner).copied())
+                .collect();
+            let held = Bounded::Held {
+                units: self.units_of(bound.arena, holds),
+                reach: u32::try_from(reach.div_ceil(self.part(bound.arena))).unwrap_or(u32::MAX),
+                requests: requests.len(),
+            };
+            let _ = bound.reply.send(held);
+        }
+    }
+
+    /// Ends the bound of `arena`, or every bound (`None`), answering each with the units its
+    /// region holds: a drain, or a new quota of the region, ended it.
+    pub(super) fn end_bounds(&mut self, arena: Option<u32>) {
+        let (ended, kept): (Vec<Bound>, Vec<Bound>) = std::mem::take(&mut self.bounds)
+            .into_iter()
+            .partition(|bound| arena.is_none_or(|arena| bound.arena == arena));
+        self.bounds = kept;
+        for bound in ended {
+            self.allocator.bound(bound.arena, None);
+            let (_, holds) = self.allocator.usage(bound.arena);
+            let _ = bound
+                .reply
+                .send(Bounded::Ended(self.units_of(bound.arena, holds)));
+        }
+    }
+
+    /// Whether an arena group `index` takes context pages from has a bound outstanding.
+    pub(super) fn bounded(&self, index: usize) -> bool {
+        let Some(group) = self.groups.get(index) else {
+            return false;
+        };
+        self.contexts.iter().any(|&class| {
+            group.regions(class).iter().any(|&region| {
+                let arena = self.arena(region);
+                self.bounds.iter().any(|bound| bound.arena == arena)
+            })
+        })
+    }
+
+    /// The earliest deadline of a bound still owed.
+    pub(super) fn bounds_due(&self) -> Option<Instant> {
+        self.bounds.iter().map(|bound| bound.deadline).min()
+    }
+
+    /// The owner of every running request the scheduler holds, with its request.
+    fn running_owners(&self) -> HashMap<OwnerId, RequestId> {
+        self.cache
+            .iter()
+            .filter(|(_, entry)| !entry.ended)
+            .filter_map(|(id, entry)| entry.owner.map(|(owner, _)| (owner, *id)))
+            .collect()
+    }
+
+    /// The part bytes of arena `arena`: what its units are stated in (at least one).
+    fn part(&self, arena: u32) -> u64 {
+        self.part_bytes.get(&arena).copied().unwrap_or(0).max(1)
+    }
+
+    /// The units `bytes` of arena `arena` hold.
+    fn units_of(&self, arena: u32, bytes: u64) -> u32 {
+        u32::try_from(bytes / self.part(arena)).unwrap_or(u32::MAX)
+    }
+}

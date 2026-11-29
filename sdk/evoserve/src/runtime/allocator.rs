@@ -26,8 +26,25 @@
 //!
 //! An allocator learns an arena from the base the first time it names it: its bytes
 //! ([`arenas`]) and the pages the base already holds there ([`held`]), which an instance that
-//! takes over from another (a deployment's after an update, the built-in one after a fault) has
-//! never placed itself.
+//! takes over from another (a deployment's after an update or a promotion, the built-in one after
+//! a fault) has never placed itself. An arena two epochs share may be full of the other epoch's
+//! pages when an instance first names it, so the base delivers them a batch at a time
+//! ([`FETCH_MAX_PAGES`]), and each batch the call reads re-arms its budget: the budget bounds what
+//! an allocator does per batch of pages it learns, not per arena, and the call that learns an
+//! arena of any size runs within it as long as its work per page stays within the batch's share.
+//!
+//! An allocator indexes an arena's bytes as well as its pages: the call that first names an
+//! arena, or first names it after its bytes changed (a target's arena grows as its device's quota
+//! gives it room, and shrinks to make room), may build or rebuild an index over the whole arena,
+//! and a migration may rank every place of every arena. The base gives such a call fuel for that
+//! work as it does for the items it names: an arena counts one item for every [`GRANULARITY`]
+//! bytes of it, in a call that names it for the first time at its bytes (counted at the larger of
+//! its bytes before and after a change), and in every `migrate`. A call names an arena by a
+//! demand or a page there, and the base gives fuel for an arena's index once, to the first call
+//! that names it at its bytes: an allocator brings its index of every arena a call names up to
+//! the arena's bytes within that call, even when it then places nothing there, for no later call
+//! is given that fuel again. A `migrate`'s count of the arenas it does not name is fuel for its
+//! ranking alone, which leaves each to be counted in the next call that names it.
 
 use serde::{Deserialize, Serialize};
 
@@ -50,7 +67,9 @@ pub struct Arena {
     /// The arena's number, which a [`Page`] and a [`Demand`] name it by.
     pub index: u32,
     pub medium: Medium,
-    /// The arena's bytes.
+    /// The arena's bytes: no page is placed past them. Pages the base holds may lie past them
+    /// while it waits for those pages to leave before it takes a lower quota (a bound); the
+    /// allocator places no new page there, nor in a vacant slot of its own past them.
     pub bytes: u64,
 }
 
@@ -171,12 +190,55 @@ pub fn arenas() -> Vec<Arena> {
     base::allocator_arenas()
 }
 
-/// The pages the base holds in arena `arena`: every page placed there and not yet given to
-/// [`Allocator::deallocate`], whichever allocator instance placed it, both places of a move in
-/// flight included. An instance reads it the first time it names an arena, so that it places
-/// nothing over pages an instance before it placed; the base answers it during any call.
-pub fn held(arena: u32) -> Vec<Page> {
-    base::allocator_held(arena)
+// NAME-PENDING: `FETCH_MAX_PAGES`; `FETCH FORWARD n` (SQL cursors), the fetch size of a JDBC
+// `Statement` (`proto::FETCH_MAX_ROWS`).
+/// The pages one batch of [`held`] delivers at most. The calling instance's budget is re-armed as
+/// each batch arrives, so a batch bounds the work per page an allocator may do as it learns an
+/// arena: at the 10,000,000 instructions of a schedule's call (`scheduler_config.schedule_fuel`),
+/// a batch of this many pages leaves each about 9,700, seven times what the built-in `slab` takes
+/// to receive and record one (about 1,400: 33,772,179 for the 24,576 pages of a full 3 GiB arena
+/// of 128 KiB pages, measured through the built-in packages' module).
+pub const FETCH_MAX_PAGES: usize = 1024;
+
+// NAME-PENDING: `GRANULARITY`; CUDA's allocation granularity (`cuMemGetAllocationGranularity`).
+/// The driver's allocation granularity on Hopper and Blackwell: the quantum an arena's bytes
+/// change by when its device's quota changes, and the measure of the arena an allocator's call is
+/// given fuel to index. A call that names an arena its instance has not named at its current
+/// bytes, and every `migrate`, counts one item of work for every this many bytes of the arena
+/// beside the demands or pages it names, so an allocator whose index costs a bounded number of
+/// instructions per granule (re)builds it within its call's fuel at any arena size, as long as it
+/// does so in the call that names the arena.
+pub const GRANULARITY: u64 = 2 << 20;
+
+/// The pages the base holds in arena `arena`, by offset: every page placed there and not yet
+/// given to [`Allocator::deallocate`], whichever allocator instance placed it, both places of a
+/// move in flight included. An instance reads them the first time it names an arena, so that it
+/// places nothing over pages an instance before it placed; the base answers during any call.
+///
+/// The pages are fetched from the base a batch of [`FETCH_MAX_PAGES`] at a time as the iterator
+/// is advanced, and each batch re-arms the call's budget the first time the call reads it: an
+/// allocator that records each page as it comes learns an arena of any size within its budget,
+/// while one that collects them all before its work does that work under one budget.
+pub fn held(arena: u32) -> impl Iterator<Item = Page> {
+    // The cursor: the byte the next batch starts at, and the batch being read; a batch of none
+    // ends the pages. Pages of one arena never overlap, so the byte after a batch's last page's
+    // first byte starts the next one.
+    let mut from = Some(0u64);
+    let mut batch = Vec::new().into_iter();
+
+    std::iter::from_fn(move || {
+        loop {
+            if let Some(page) = batch.next() {
+                return Some(page);
+            }
+            let start = from?;
+            let fetched = base::allocator_held(arena, start);
+            from = fetched
+                .last()
+                .and_then(|last| last.offset.max(start).checked_add(1));
+            batch = fetched.into_iter();
+        }
+    })
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

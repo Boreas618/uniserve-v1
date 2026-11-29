@@ -43,6 +43,13 @@ def compile(request):
         "gdn_conv_recurrent_norm_cluster_kernel",
     )
     fused_norm = fused_conv or kernel_name == "gdn_recurrent_norm_kernel"
+    # A fused convolution's cluster holds every CTA of one key head: its
+    # value heads, each split over `cluster_v` CTAs in the cluster kernel.
+    cluster = 1
+    if kernel_name == "gdn_conv_recurrent_norm_kernel":
+        cluster = value_heads // key_heads
+    elif kernel_name == "gdn_conv_recurrent_norm_cluster_kernel":
+        cluster = cluster_v * (value_heads // key_heads)
 
     unit = cuda.Unit(
         source=request.package / "gdn_cuda.cu",
@@ -60,6 +67,10 @@ def compile(request):
         },
     )
     if fused_conv:
+        # The fused convolution reads and writes two fields of the overwritten
+        # context, each through its own view of the device arena: `MATRICES`
+        # (`state_ptr`, the state's element type) and `WINDOW`
+        # (`conv_state_ptr`, the activations' element type).
         signature = {
             "qkv_ptr": ptr_ty,
             "conv_weight_ptr": ptr_ty,
@@ -70,20 +81,18 @@ def compile(request):
             "offsets_ptr": "*i32",
             "queries_ptr": "*i32",
             "seq_lens_ptr": "*i32",
-            "blocks_ptr": "*i32",
+            "pages_ptr": "*i64",
             "checkpoints_ptr": "*i32",
-            "checkpoint_blocks_ptr": "*i32",
-            "token_blocks_ptr": "*i32",
+            "checkpoint_pages_ptr": "*i64",
+            "token_pages_ptr": "*i64",
             "state_ptr": state_ptr_ty,
-            "conv_blocks_ptr": "*i32",
-            "conv_checkpoint_blocks_ptr": "*i32",
-            "conv_token_blocks_ptr": "*i32",
+            "conv_pages_ptr": "*i64",
+            "conv_checkpoint_pages_ptr": "*i64",
+            "conv_token_pages_ptr": "*i64",
             "conv_state_ptr": ptr_ty,
             "out_ptr": ptr_ty,
             "qkv_stride": "i32",
             "gate_stride": "i32",
-            "block_stride": "i64",
-            "conv_block_stride": "i64",
             "scale": "fp32",
             "per_token": "i32",
             "conv_per_token": "i32",
@@ -107,15 +116,14 @@ def compile(request):
             "offsets_ptr": "*i32",
             "queries_ptr": "*i32",
             "seq_lens_ptr": "*i32",
-            "blocks_ptr": "*i32",
+            "pages_ptr": "*i64",
             "checkpoints_ptr": "*i32",
-            "checkpoint_blocks_ptr": "*i32",
-            "token_blocks_ptr": "*i32",
+            "checkpoint_pages_ptr": "*i64",
+            "token_pages_ptr": "*i64",
             "state_ptr": state_ptr_ty,
             "out_ptr": ptr_ty,
             "row_stride": "i32",
             "gate_stride": "i32",
-            "block_stride": "i64",
             "scale": "fp32",
             "per_token": "i32",
             "recurrent_tokens": "i32",
@@ -131,6 +139,14 @@ def compile(request):
                     "sigmoid_gate": "i32",
                 }
             )
+    # The model parameters the kernel reads, which no kernel of a step writes:
+    # the decay's logarithm and the time step's bias, and the fused kernels'
+    # RMSNorm gain and convolution weight.
+    constant = ["a_log_ptr", "dt_bias_ptr"]
+    if fused_norm:
+        constant.append("norm_weight_ptr")
+    if fused_conv:
+        constant.append("conv_weight_ptr")
     cuda.cubin(
         request,
         unit,
@@ -140,6 +156,7 @@ def compile(request):
             signature=signature,
             shared=0,
             pdl=True,
-            num_ctas=cluster_v,
+            constant=constant,
+            num_ctas=cluster,
         ),
     )

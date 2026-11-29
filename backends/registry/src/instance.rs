@@ -18,6 +18,7 @@ use wasmtime::{
 
 use crate::mount_table::MountTable;
 use crate::objects::Objects;
+use crate::registry::KERNEL;
 use crate::{EPOCH_TICK_MS, Error, Result};
 
 /// The name of the base's function a rewritten function calls at its entry and exit.
@@ -231,7 +232,10 @@ impl Module {
                         walk(root, &path, files)?;
                     }
                 } else if let Ok(relative) = path.strip_prefix(root) {
-                    files.push((relative.to_string_lossy().into_owned(), std::fs::read(&path)?));
+                    files.push((
+                        relative.to_string_lossy().into_owned(),
+                        std::fs::read(&path)?,
+                    ));
                 }
             }
             Ok(())
@@ -244,7 +248,11 @@ impl Module {
                 Error::Load(format!("reading {}: {error}", directory.display()))
             })?;
             files.sort();
-            read.extend(files.into_iter().map(|(file, bytes)| (package.clone(), file, bytes)));
+            read.extend(
+                files
+                    .into_iter()
+                    .map(|(file, bytes)| (package.clone(), file, bytes)),
+            );
         }
         Ok(read)
     }
@@ -727,7 +735,8 @@ impl Instance {
     pub fn new(module: &Module, objects: Objects, budget: Budget) -> Result<Self> {
         let linker = shared_linker()?;
         let mut store = new_store(objects, budget)?;
-        let exports = instantiate_and_run_main(&mut store, linker, module, Origin::Deployment, budget)?;
+        let exports =
+            instantiate_and_run_main(&mut store, linker, module, Origin::Deployment, budget)?;
         store.data_mut().table.seal();
 
         Ok(Self {
@@ -870,16 +879,19 @@ pub(crate) fn exchange(
     };
 
     let packed = if let Some(invoke_fast) = &exports.invoke_fast {
-        let packed =
-            invoke_fast.call(&mut ctx, (entry.dispatch, entry.entry, method, pointer, len))?;
+        let packed = invoke_fast.call(
+            &mut ctx,
+            (entry.dispatch, entry.entry, method, pointer, len),
+        )?;
         if packed == 0 {
             return Ok(vec![0]);
         }
         packed
     } else {
-        exports
-            .invoke
-            .call(&mut ctx, (entry.dispatch, entry.entry, method, pointer, len))?
+        exports.invoke.call(
+            &mut ctx,
+            (entry.dispatch, entry.entry, method, pointer, len),
+        )?
     };
 
     let (reply_ptr, reply_len) = abi::unpack(packed);
@@ -915,16 +927,19 @@ fn exchange_respond(
     };
 
     let packed = if let Some(invoke_fast) = &exports.invoke_fast {
-        let packed =
-            invoke_fast.call(&mut ctx, (entry.dispatch, entry.entry, method, pointer, len))?;
+        let packed = invoke_fast.call(
+            &mut ctx,
+            (entry.dispatch, entry.entry, method, pointer, len),
+        )?;
         if packed == 0 {
             return Ok(Ok(Vec::new()));
         }
         packed
     } else {
-        exports
-            .invoke
-            .call(&mut ctx, (entry.dispatch, entry.entry, method, pointer, len))?
+        exports.invoke.call(
+            &mut ctx,
+            (entry.dispatch, entry.entry, method, pointer, len),
+        )?
     };
 
     let (reply_ptr, reply_len) = abi::unpack(packed);
@@ -1157,7 +1172,7 @@ fn check_raw_operator_arguments(
 
         let borrow = match ArgKind::of(kind) {
             Some(ArgKind::Read) => (value as u32, Access::Read),
-            Some(ArgKind::Write) => (value as u32, Access::Write),
+            Some(ArgKind::Write | ArgKind::Clobber) => (value as u32, Access::Write),
             Some(ArgKind::Borrow) => {
                 let handle = value as u32;
                 let checked = handles
@@ -1214,6 +1229,7 @@ fn decode_arguments(
         arguments.push(match ArgKind::of(kind) {
             Some(ArgKind::Read) => Argument::Read(value as u32),
             Some(ArgKind::Write) => Argument::Write(value as u32),
+            Some(ArgKind::Clobber) => Argument::Clobber(value as u32),
             Some(ArgKind::Borrow) => Argument::Borrow(value as u32),
             Some(ArgKind::Float) => Argument::Float(f64::from_bits(value as u64)),
             Some(ArgKind::Integer) => Argument::Integer(value as i128),
@@ -1262,7 +1278,9 @@ fn launch_same_instance(
                 .map_err(|error| wasmtime::Error::msg(error.to_string()))?;
             let len = input.len() as u32;
             let pointer = exports.alloc.call(&mut *caller, len)?;
-            exports.memory.write(&mut *caller, pointer as usize, input)?;
+            exports
+                .memory
+                .write(&mut *caller, pointer as usize, input)?;
             exports
                 .invoke
                 .call(&mut *caller, (entry.dispatch, entry.entry, 0, pointer, len))?
@@ -1322,7 +1340,7 @@ fn launch_cross_instance(
     for argument in arguments {
         let (handle, access) = match argument {
             Argument::Read(handle) | Argument::Borrow(handle) => (*handle, Access::Read),
-            Argument::Write(handle) => (*handle, Access::Write),
+            Argument::Write(handle) | Argument::Clobber(handle) => (*handle, Access::Write),
             other => {
                 listed.push(other.clone());
                 continue;
@@ -1356,6 +1374,7 @@ fn launch_cross_instance(
         listed.push(match argument {
             Argument::Read(_) => Argument::Read(callee_handle),
             Argument::Write(_) => Argument::Write(callee_handle),
+            Argument::Clobber(_) => Argument::Clobber(callee_handle),
             _ => Argument::Borrow(callee_handle),
         });
     }
@@ -1459,10 +1478,19 @@ fn compared_module(
             "the call at `{key}` makes tensors, which a comparison of its two sides cannot lend"
         )));
     }
+    // Every tensor the call may write is lent as a shadow to the candidate and restored after
+    // it; the clobbered ones are scratch, no part of the call's result, so they are not compared.
     let written: Vec<u32> = arguments
         .iter()
         .filter_map(|arg| match arg {
-            Argument::Write(handle) => Some(*handle),
+            Argument::Write(handle) | Argument::Clobber(handle) => Some(*handle),
+            _ => None,
+        })
+        .collect();
+    let clobbered: Vec<u32> = arguments
+        .iter()
+        .filter_map(|arg| match arg {
+            Argument::Clobber(handle) => Some(*handle),
             _ => None,
         })
         .collect();
@@ -1470,7 +1498,7 @@ fn compared_module(
     let lent = {
         let (handles, operators) = caller.data_mut().objects.handles_and_operators();
         match operators {
-            Some(operators) => operators.lend(handles, &written),
+            Some(operators) => operators.lend(handles, (&written, &clobbered)),
             None => return Ok(Err("this host does not compare updates".to_owned())),
         }
     };
@@ -1584,7 +1612,10 @@ fn register(
             entry,
             dispatch,
         };
-        let fault = state.table.register(interface, key, registered).err();
+        let fault = match reservation(state, interface, key) {
+            Some(fault) => Some(fault),
+            None => state.table.register(interface, key, registered).err(),
+        };
         if fault.is_none() {
             state
                 .registered
@@ -1596,6 +1627,39 @@ fn register(
         return Err(fault_trap(&mut caller, fault));
     }
     Ok(abi::OK)
+}
+
+/// The refusal of a registration of the kernel at `key` that would compute one of the base's own
+/// accounts ([`evoserve::kernel::RESERVED`]), or `None` for a registration the table takes.
+///
+/// The base lends those kernels every request slot's progress and the whole arena writable and
+/// checks nothing they compute, so their code is the base's own: the module at the bottom of the
+/// table (the built-in packages', whose kernel library registers first in its `main`) registers
+/// each once, and nothing registers at or below that path after it. A deployment's kernel there,
+/// over the built-in module, or a second package's in the same module, would cover the base's
+/// and decide every request's length and every token's cache slot. A module instantiated alone
+/// (`Instance`, which reads a module's registrations) is the bottom of its own table.
+fn reservation(state: &StoreState, interface: &str, key: &str) -> Option<Fault> {
+    if interface != KERNEL {
+        return None;
+    }
+    let operator = evoserve::kernel::reserved(key)?;
+    let refusal = |by: &str| {
+        Fault::Trapped(format!(
+            "{by} registers a kernel at `{key}`, a path of `{operator}`, whose kernel computes \
+             the base's own accounts and is the built-in packages' alone"
+        ))
+    };
+    let over_builtins =
+        state.active_origin == Origin::Deployment && state.builtins_exports.is_some();
+    let again = state.registered.iter().any(|(held, path, _)| {
+        held == KERNEL && evoserve::kernel::reserved(path) == Some(operator)
+    });
+    match (over_builtins, again) {
+        (true, _) => Some(refusal("the deployment's module")),
+        (false, true) => Some(refusal("a second package of the module")),
+        (false, false) => None,
+    }
 }
 
 /// `object`: calls `method` of the object behind `handle` (an `interface` the instance holds)

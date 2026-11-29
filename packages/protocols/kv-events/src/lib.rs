@@ -64,21 +64,6 @@ impl Chain {
         Self { digest }
     }
 
-    /// Chains every full page of `block` tokens in `tokens`.
-    pub fn of(tokens: &[u32], block: usize) -> Vec<Self> {
-        if block == 0 {
-            return Vec::new();
-        }
-        let mut out = Vec::with_capacity(tokens.len() / block);
-        let mut prev: Option<Self> = None;
-        for chunk in tokens.chunks_exact(block) {
-            let next = Self::next(prev.as_ref(), chunk);
-            out.push(next);
-            prev = Some(next);
-        }
-        out
-    }
-
     /// Truncated signed 64-bit block hash.
     pub fn hash(&self) -> i64 {
         let mut bytes = [0u8; 8];
@@ -261,36 +246,36 @@ impl KvEventsProbe {
         self.endpoint = endpoint;
     }
 
-    /// Offers a newly committed page with its tokens and optional predecessor key.
+    /// Offers a newly committed page: its own `tokens`, its block `position` in its request's
+    /// record and the key of the page before it (`previous`). The page's hash chains from the
+    /// page before it, which was offered first; a page whose predecessor this probe was never
+    /// offered (one committed before the probe started) cannot be hashed as SGLang hashes it and
+    /// is left out, so it and the pages after it state no event, which costs a router a reuse
+    /// and never names a wrong page.
     pub fn offer(
         &mut self,
         key: [u8; 32],
         previous: Option<&[u8; 32]>,
         position: usize,
-        block: usize,
         tokens: &[u32],
         isolation: Option<u64>,
     ) {
-        if self.pages.contains_key(&key) {
+        if tokens.is_empty() || self.pages.contains_key(&key) {
             return;
         }
-        let start = position * block;
-        let Some(own) = tokens.get(start..start + block) else {
-            return;
-        };
         let before = match previous.and_then(|k| self.pages.get(k)) {
             Some(page) => Some(page.chain),
             None if position == 0 => None,
-            None => Chain::of(&tokens[..start], block).last().copied(),
+            None => return,
         };
-        let chain = Chain::next(before.as_ref(), own);
+        let chain = Chain::next(before.as_ref(), tokens);
         self.pages.insert(
             key,
             Page {
                 chain,
                 hash: Chain::namespaced(chain.hash(), isolation),
                 parent: before.map(|b| Chain::namespaced(b.hash(), isolation)),
-                tokens: own.into(),
+                tokens: tokens.into(),
                 tiers: 0,
             },
         );
@@ -413,7 +398,6 @@ enum SpanEvent {
         key: [u8; 32],
         previous: Option<[u8; 32]>,
         position: usize,
-        block: usize,
         tokens: Vec<u32>,
         isolation: Option<u64>,
     },
@@ -442,10 +426,9 @@ impl Probe for KvEventsProbe {
                     key,
                     previous,
                     position,
-                    block,
                     tokens,
                     isolation,
-                } => self.offer(key, previous.as_ref(), position, block, &tokens, isolation),
+                } => self.offer(key, previous.as_ref(), position, &tokens, isolation),
                 SpanEvent::Changed { key, tiers } => self.changed(&key, tiers),
                 SpanEvent::Settled { key } => self.settled(&key),
                 SpanEvent::Flush => {
@@ -472,8 +455,8 @@ mod tests {
         let tokens = [10u32, 20, 30, 40];
         let k1 = [1u8; 32];
         let k2 = [2u8; 32];
-        probe.offer(k1, None, 0, 4, &tokens, None);
-        probe.offer(k2, None, 0, 4, &tokens, None);
+        probe.offer(k1, None, 0, &tokens, None);
+        probe.offer(k2, None, 0, &tokens, None);
 
         // First seed enters GPU -> emits BlockStored.
         probe.changed(&k1, DEVICE);
@@ -501,5 +484,110 @@ mod tests {
         let replayed = probe.replay_from(0);
         assert_eq!(replayed.len(), 3);
         assert_eq!(replayed[2][1], END.to_be_bytes().to_vec());
+    }
+
+    /// The `(block_hashes, parent_block_hash)` of each `BlockStored` of a published batch's
+    /// payload (SGLang's MessagePack `[timestamp, events, dp_rank]`).
+    fn stored(payload: &[u8]) -> Vec<(Vec<i64>, Option<i64>)> {
+        use rmp::decode::{
+            read_array_len, read_f64, read_int, read_map_len, read_marker, read_str_len,
+        };
+        let mut bytes = payload;
+        let text = |bytes: &mut &[u8]| {
+            let len = read_str_len(bytes).unwrap() as usize;
+            let (head, rest) = bytes.split_at(len);
+            *bytes = rest;
+            String::from_utf8(head.to_vec()).unwrap()
+        };
+        assert_eq!(read_array_len(&mut bytes).unwrap(), 3);
+        read_f64(&mut bytes).unwrap();
+        let mut out = Vec::new();
+        for _ in 0..read_array_len(&mut bytes).unwrap() {
+            let mut kind = String::new();
+            let mut hashes = Vec::new();
+            let mut parent = None;
+            for _ in 0..read_map_len(&mut bytes).unwrap() {
+                match text(&mut bytes).as_str() {
+                    "type" | "medium" => {
+                        let value = text(&mut bytes);
+                        if kind.is_empty() {
+                            kind = value;
+                        }
+                    }
+                    "block_hashes" => {
+                        for _ in 0..read_array_len(&mut bytes).unwrap() {
+                            hashes.push(read_int(&mut bytes).unwrap());
+                        }
+                    }
+                    "parent_block_hash" => {
+                        if bytes.first() == Some(&0xc0) {
+                            read_marker(&mut bytes).unwrap();
+                        } else {
+                            parent = Some(read_int(&mut bytes).unwrap());
+                        }
+                    }
+                    "token_ids" => {
+                        for _ in 0..read_array_len(&mut bytes).unwrap() {
+                            read_int::<u64, _>(&mut bytes).unwrap();
+                        }
+                    }
+                    _ => {
+                        read_int::<u64, _>(&mut bytes).unwrap();
+                    }
+                }
+            }
+            if kind == "BlockStored" {
+                out.push((hashes, parent));
+            }
+        }
+        out
+    }
+
+    /// The hash of each page of a prefix chained from its first page ([`Chain::next`] over the
+    /// whole prefix, page by page): what the pages' events must state.
+    fn prefix_hashes(pages: &[&[u32]]) -> Vec<i64> {
+        let mut chain: Option<Chain> = None;
+        let mut out = Vec::new();
+        for page in pages {
+            let next = Chain::next(chain.as_ref(), page);
+            out.push(next.hash());
+            chain = Some(next);
+        }
+        out
+    }
+
+    /// Pages offered with their own tokens alone are hashed as the prefix they end, each
+    /// chained from the page before it, and stored with that page's hash as their
+    /// parent; a page whose predecessor the probe was never offered states no event, nor do
+    /// the pages after it.
+    #[test]
+    fn pages_offered_with_their_own_tokens_chain_from_the_page_before_them() {
+        let pages: [&[u32]; 3] = [&[1, 2, 3, 4], &[5, 6, 7, 8], &[9, 10, 11, 12]];
+        let keys = [[1u8; 32], [2u8; 32], [3u8; 32]];
+        let mut probe = KvEventsProbe::new(0, "kv-events", 8);
+        for (position, page) in pages.iter().enumerate() {
+            let previous = position.checked_sub(1).map(|before| &keys[before]);
+            probe.offer(keys[position], previous, position, page, None);
+            probe.changed(&keys[position], DEVICE);
+        }
+        let wire = probe.flush(1.0).unwrap();
+        let frames = zmtp::decode_multipart(&wire).unwrap();
+        let expected = prefix_hashes(&pages);
+        assert_eq!(
+            stored(&frames[2]),
+            vec![
+                (vec![expected[0]], None),
+                (vec![expected[1]], Some(expected[0])),
+                (vec![expected[2]], Some(expected[1])),
+            ]
+        );
+
+        // A page after one the probe was never offered, and the page after it.
+        let mut late = KvEventsProbe::new(0, "kv-events", 8);
+        late.offer(keys[1], Some(&keys[0]), 1, pages[1], None);
+        late.offer(keys[2], Some(&keys[1]), 2, pages[2], None);
+        late.changed(&keys[1], DEVICE);
+        late.changed(&keys[2], DEVICE);
+        assert!(late.flush(2.0).is_none());
     }
 }

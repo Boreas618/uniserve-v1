@@ -37,7 +37,7 @@ fn graph_buckets(config: &EngineConfig, decode: &[u32], prefill: &[u32]) -> Grap
 }
 
 /// The bounds of `config`'s engine as it starts, its one group stating its buckets' shapes and
-/// an image encoding beside them.
+/// a host call beside them.
 fn serving(config: &EngineConfig) -> Bounds {
     let options = runner_options(config, &config.graph_options()).unwrap();
     let mut capacity = crate::scheduler::tests::capacity();
@@ -45,7 +45,7 @@ fn serving(config: &EngineConfig) -> Bounds {
         .buckets
         .iter()
         .map(|bucket| bucket.shape())
-        .chain([Shape::encode_image(1, 64)])
+        .chain([Shape::host("mux", 1, false)])
         .collect();
     capacity.functions = options
         .buckets
@@ -102,7 +102,7 @@ fn a_generation_s_buckets_bound_the_groups_steps_and_requests() {
     );
     assert!(shapes.iter().all(|(_, tokens)| *tokens <= 64), "{shapes:?}");
     assert!(
-        capacity.buckets.contains(&Shape::encode_image(1, 64)),
+        capacity.buckets.contains(&Shape::host("mux", 1, false)),
         "a group's other shapes are its own"
     );
     assert_eq!(under.ceilings.tokens, 64);

@@ -35,6 +35,7 @@ import signal
 import socket
 import struct
 import subprocess
+import threading
 import time
 import tomllib
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -161,10 +162,15 @@ def run(
     *,
     timeout_s: float | None = None,
     interrupt_after_s: float | None = None,
+    interrupt: threading.Event | None = None,
 ) -> Result:
     """Run ``evoserve serve`` again on `server`'s package directory, as the
     operator updates the deployment: once it ends, or once `interrupt_after_s`
-    passed, when it is interrupted (``SIGINT``), which rolls the change back.
+    passed or `interrupt` is set, when it is interrupted (``SIGINT``), which
+    rolls the change back.
+
+    `timeout_s` bounds the wait for the command's end after any interrupt;
+    the command still running then raises :class:`subprocess.TimeoutExpired`.
     """  # noqa: D205
     assert server.package is not None and server.executable is not None
     process = subprocess.Popen(
@@ -175,13 +181,27 @@ def run(
         stderr=subprocess.STDOUT,
         text=True,
     )
-    try:
-        output, _ = process.communicate(timeout=interrupt_after_s or timeout_s)
-    except subprocess.TimeoutExpired:
-        if interrupt_after_s is None:
-            raise
-        process.send_signal(signal.SIGINT)
-        output, _ = process.communicate(timeout=timeout_s)
+    started = time.monotonic()
+    interrupted_at: float | None = None
+    while True:
+        # The command's output is read as it comes (a retried `communicate`
+        # loses none of it), waking every poll to see whether it is due to be
+        # interrupted.
+        try:
+            output, _ = process.communicate(timeout=POLL_S)
+            break
+        except subprocess.TimeoutExpired:
+            now = time.monotonic()
+            due = (interrupt is not None and interrupt.is_set()) or (
+                interrupt_after_s is not None
+                and now - started >= interrupt_after_s
+            )
+            if interrupted_at is None and due:
+                process.send_signal(signal.SIGINT)
+                interrupted_at = now
+            since = started if interrupted_at is None else interrupted_at
+            if timeout_s is not None and now - since >= timeout_s:
+                raise
     refused = None
     record: dict[str, Any] | None = None
     for line in output.splitlines():
@@ -200,15 +220,17 @@ def apply(
     config: Config,
     *,
     interrupt_after_s: float | None = None,
+    interrupt: threading.Event | None = None,
 ) -> Result:
     """Write the package of `config` into `server`'s package directory and
     run the command again: the deployment's next package, which replaces
     its options whole (what it does not state takes its default). With
-    `interrupt_after_s` the command is interrupted then.
+    `interrupt_after_s` or `interrupt` the command is interrupted then
+    (:func:`run`).
     """  # noqa: D205
     assert server.package is not None
     packages.write(server.package, config)
-    return run(server, interrupt_after_s=interrupt_after_s)
+    return run(server, interrupt_after_s=interrupt_after_s, interrupt=interrupt)
 
 
 def change(
@@ -217,6 +239,7 @@ def change(
     *,
     removed: Iterable[str] = (),
     interrupt_after_s: float | None = None,
+    interrupt: threading.Event | None = None,
 ) -> Result:
     """Apply `changes` over the deployment's current options: the options
     :func:`current` reads less the options `removed` names (dotted paths,
@@ -228,6 +251,7 @@ def change(
         server,
         merged(without(current(server).config, *removed), changes),
         interrupt_after_s=interrupt_after_s,
+        interrupt=interrupt,
     )
 
 
@@ -239,16 +263,27 @@ def changing(
     future of its end, which arrives once the change converged or ended,
     so the case acts on the deployment while it changes (a stream across a
     switch, a fault during a trial). The block's end waits for it.
+
+    A block that raises interrupts the change, which rolls it back
+    (:func:`run`): the case's failure is reported once the deployment is
+    back, not after the rest of a trial the case no longer judges.
     """  # noqa: D205
+    failed = threading.Event()
     with ThreadPoolExecutor(max_workers=1) as pool:
         applied = pool.submit(
-            change, server, changes, interrupt_after_s=interrupt_after_s
+            change,
+            server,
+            changes,
+            interrupt_after_s=interrupt_after_s,
+            interrupt=failed,
         )
         try:
             yield applied
+        except BaseException:
+            failed.set()
+            raise
         finally:
-            # A failed block still waits for the change, whose end bounds
-            # the thread's life.
+            # The change's end bounds the thread's life.
             applied.exception()
 
 

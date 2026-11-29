@@ -67,6 +67,9 @@ pub enum Mark {
 pub enum Process {
     /// A node's daemon: the leader's request input and output.
     Daemon,
+    /// A main process's request handling: its protocol handlers and processors, which parse a
+    /// request, render and tokenize its prompts and format its response.
+    Handler,
     /// A main process's scheduler, and its control thread's hand-over of a request to it.
     Scheduler,
     /// A main process's worker of one device.
@@ -80,6 +83,7 @@ impl Process {
     pub fn name(self) -> &'static str {
         match self {
             Self::Daemon => "daemon",
+            Self::Handler => "handler",
             Self::Scheduler => "scheduler",
             Self::Worker => "worker",
             Self::Storage => "storage",
@@ -94,6 +98,12 @@ pub enum Owner {
     Request,
     /// A batch, by its id.
     Batch,
+    /// A buffer pool's question to a scheduler's allocator, by the pool's number of it on the
+    /// scheduler's queue pair ([`pool_id`] on the Storage Server's side).
+    Question,
+    /// A request a scheduler submitted to the buffer pool, by its number on the scheduler's queue
+    /// pair ([`pool_id`]).
+    Submission,
 }
 
 /// Declares the stages: each with its point, its name, its process and what its id names.
@@ -143,27 +153,29 @@ macro_rules! stages {
 }
 
 stages! {
-    /// The daemon read the request's head and body.
+    /// The daemon received the request: from the handler call of the bytes that complete it
+    /// until its handler answered what to do with it.
     Receive = 1, "receive", Daemon, Request;
-    /// The daemon parsed and validated the request's body.
-    Parse = 2, "parse", Daemon, Request;
-    /// The daemon rendered the chat template.
-    Template = 3, "template", Daemon, Request;
-    /// The daemon tokenized the prompt.
-    Tokenize = 4, "tokenize", Daemon, Request;
-    /// The daemon downloaded and decoded the request's media.
-    Fetch = 5, "fetch", Daemon, Request;
-    /// The daemon preprocessed the request's media for the model's encoders.
-    Preprocess = 6, "preprocess", Daemon, Request;
+    /// The handler framed, parsed and validated the request.
+    Parse = 2, "parse", Handler, Request;
+    /// The processor rendered the chat template.
+    Template = 3, "template", Handler, Request;
+    /// The handler tokenized one piece of the prompt.
+    Tokenize = 4, "tokenize", Handler, Request;
+    /// The processor read one of the request's media from its bytes: probed it for its format
+    /// and size, or decoded it.
+    Fetch = 5, "fetch", Handler, Request;
+    /// The handler placed the request's media for the model's encoders.
+    Preprocess = 6, "preprocess", Handler, Request;
     /// The daemon chose the replica and scheduler of the request.
     Route = 7, "route", Daemon, Request;
     /// The daemon passed the request to its engine, until the engine accepted it.
     Submit = 8, "submit", Daemon, Request;
-    /// The daemon detokenized one event's tokens.
-    Detokenize = 9, "detokenize", Daemon, Request;
-    /// The daemon assembled one piece of the response: a streamed chunk or the document.
-    Assemble = 10, "assemble", Daemon, Request;
-    /// The daemon sent one streamed chunk, or the response document, to the client.
+    /// The handler decoded and parsed one run of a choice's engine events into its outputs.
+    Detokenize = 9, "detokenize", Handler, Request;
+    /// The handler assembled one piece of the response: a streamed chunk or the document.
+    Assemble = 10, "assemble", Handler, Request;
+    /// The daemon wrote one formatted piece of the response to the client's connection.
     Send = 11, "send", Daemon, Request;
     /// The main process received the request, until its scheduler took it.
     Enqueue = 32, "enqueue", Scheduler, Request;
@@ -173,6 +185,36 @@ stages! {
     Schedule = 34, "schedule", Scheduler, Batch;
     /// The scheduler formed the batch; each member's [`Mark::Member`] record joins it.
     Batch = 35, "batch", Scheduler, Batch;
+    /// The step's placement, before its formation: from the step's decision asking the buffer
+    /// pool for the pages its rows write until the pool placed every one and the step launched.
+    Place = 36, "place", Scheduler, Batch;
+    /// One request's growth for a step: from its reservation's `Grow` until the pool's placement
+    /// or shortage of it was read.
+    Grow = 37, "grow", Scheduler, Request;
+    /// The scheduler's answer to one of the buffer pool's questions to its allocator: from reading
+    /// the question until the answer was submitted, with the bytes of the pages it asks for. The
+    /// schedule is served before the allocator is called, within it.
+    Answer = 38, "answer", Scheduler, Question;
+    /// The scheduler's application of a batch's outputs: the rows' tokens, commits and events,
+    /// and the requests they submit. The loop reads no completion of the buffer pool meanwhile.
+    Output = 39, "output", Scheduler, Batch;
+    /// The scheduler's read of one completion of the buffer pool: the record taken from the
+    /// completion queue and decoded, the request it answers found, and what it maps passed to
+    /// the executor; by the request's number on the queue pair.
+    Read = 40, "read", Scheduler, Submission;
+    /// The scheduler's application of one completion it read: the machine's input and every
+    /// output it performs, and the requests those submit; by the request's number.
+    Respond = 41, "respond", Scheduler, Submission;
+    /// A batch in its group's queue: from its formation until the scheduler submitted it to the
+    /// executor, once fewer of the group's batches than its queue depth were in flight and no
+    /// row of it waited for a pin's or a clone's answer.
+    Queued = 42, "queued", Scheduler, Batch;
+    /// The serving machine's taking of a launched step's end: its rows' outcomes, as the
+    /// application of the last of its batches' outputs gives them.
+    Finish = 43, "finish", Scheduler, Batch;
+    /// The performing of every output the machine gave for that step's end: its commits,
+    /// publishes, releases, events and the requests they submit.
+    Perform = 44, "perform", Scheduler, Batch;
     /// The worker copied the batch's inputs from the host to the device.
     CopyIn = 64, "copy_in", Worker, Batch;
     /// The worker launched the batch's graph or its eager forward.
@@ -183,9 +225,28 @@ stages! {
     Postprocess = 67, "postprocess", Worker, Batch;
     /// The batch's step on the device, between its step markers.
     Step = 68, "step", Worker, Batch;
+    /// The batch in its worker's queue: from its submission until the worker took it, behind
+    /// the jobs submitted before it.
+    Wait = 69, "wait", Worker, Batch;
+    /// The worker's work on the batch ahead of its launch: the moves it carries out, the table
+    /// changes it writes and the copies it starts with the batch.
+    Prepare = 70, "prepare", Worker, Batch;
+    /// Within `prepare`, the table changes written to every runner of the rank: the per-page
+    /// state of the pages placed since reset and the changed table rows written.
+    Tables = 71, "tables", Worker, Batch;
     /// A prefill-to-decode handoff: the buffer pool copied the request's blocks into its decode
     /// group's memory, with the bytes it copied.
     Handoff = 96, "handoff", Storage, Request;
+    /// One of the buffer pool's questions to a scheduler's allocator: from the pool stating it on
+    /// the scheduler's queue pair until it took the reply, with the bytes of the pages it asks
+    /// for. A queue pair has one question open at a time, so the questions of a step's placement
+    /// follow one another.
+    Question = 97, "question", Storage, Question;
+    /// A request in the buffer pool: from the pool taking it from its submission queue until the
+    /// pool wrote its completion, held meanwhile behind its owner's earlier requests, behind the
+    /// pool's questions, or (a stamped request) until its group's `completed` word reaches its
+    /// stamp. A request the pool completes with no completion makes no span.
+    Held = 98, "held", Storage, Submission;
 }
 
 impl Stage {
@@ -459,6 +520,14 @@ pub fn interval(stage: Stage, id: u64, start: u64, end: u64) {
     }
 }
 
+/// The id of a question or request `number` of the queue pair of session `session` on the Storage
+/// Server's side: the session's number in bits 32 to 47 and the low 32 bits of `number`, so that
+/// the spans of sessions a pool thread serves at once never pair with each other. A scheduler
+/// records its own questions' answers under the plain number: its spans carry its label.
+pub fn pool_id(session: u32, number: u64) -> u64 {
+    (u64::from(session) & 0xffff) << 32 | (number & 0xffff_ffff)
+}
+
 /// The request of trace id `request` is a member of batch `batch`: written by the scheduler as
 /// it forms the batch, between the batch's [`Stage::Batch`] begin and end.
 pub fn member(request: u64, batch: u64) {
@@ -485,6 +554,37 @@ pub fn label(label: Label) {
     let _ = CLAIM.try_with(|claim| claim.ring().label(label));
 }
 
+thread_local! {
+    /// The trace id of the request the thread works for ([`attach`]), 0 for none.
+    static CURRENT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The request of trace id `trace` is the calling thread's until the returned guard is dropped:
+/// a stage recorded by code that is lent no request, such as a service a package calls while it
+/// handles one, names it through [`current`]. The guard restores the request attached before.
+pub fn attach(trace: u64) -> Attached {
+    Attached {
+        previous: CURRENT.with(|current| current.replace(trace)),
+    }
+}
+
+/// The trace id of the request attached to the calling thread ([`attach`]), 0 for none.
+pub fn current() -> u64 {
+    CURRENT.with(std::cell::Cell::get)
+}
+
+/// A request attached to its thread until the guard is dropped ([`attach`]).
+#[must_use = "the request is detached when the guard is dropped"]
+pub struct Attached {
+    previous: u64,
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        CURRENT.with(|current| current.set(self.previous));
+    }
+}
+
 /// A stage that ends when it is dropped.
 #[must_use = "the stage ends when the guard is dropped"]
 pub struct Guard {
@@ -496,6 +596,12 @@ pub struct Guard {
 pub fn enter(stage: Stage, id: u64) -> Guard {
     begin(stage, id);
     Guard { stage, id }
+}
+
+/// `stage` of the request of trace id `trace` begins now and ends when the guard is dropped;
+/// nothing is recorded of a request nothing traces (trace id 0).
+pub fn request(stage: Stage, trace: u64) -> Option<Guard> {
+    (trace != 0).then(|| enter(stage, trace))
 }
 
 impl Drop for Guard {
@@ -534,7 +640,14 @@ pub struct Span {
     pub request: Option<u64>,
     /// The batch id, for a stage of a batch and a membership record.
     pub batch: Option<u64>,
-    /// The bytes the stage moved, when it states them.
+    /// The question's number, for a stage of a buffer pool's question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<u64>,
+    /// The submitted request's number, for a stage of a request in the buffer pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission: Option<u64>,
+    /// The bytes the stage moved, or the bytes of the pages a buffer pool's question asks for,
+    /// when it states them.
     pub bytes: Option<u64>,
 }
 
@@ -624,6 +737,8 @@ pub fn spans(records: &[(Label, Vec<Record>)]) -> Vec<Span> {
             name,
             request: (owner == Owner::Request).then_some(edge.id),
             batch: (owner == Owner::Batch).then_some(edge.id),
+            question: (owner == Owner::Question).then_some(edge.id),
+            submission: (owner == Owner::Submission).then_some(edge.id),
             bytes: edge.bytes,
         });
     }
@@ -644,6 +759,8 @@ pub fn spans(records: &[(Label, Vec<Record>)]) -> Vec<Span> {
                 name: Name::Stage(Stage::Batch.name().to_owned()),
                 request: Some(request),
                 batch: Some(batch % IDS),
+                question: None,
+                submission: None,
                 bytes: None,
             });
         }
@@ -943,6 +1060,8 @@ mod tests {
                 name: stage("receive"),
                 request: Some(at),
                 batch: None,
+                question: None,
+                submission: None,
                 bytes: None,
             })
             .collect();
@@ -985,6 +1104,8 @@ mod tests {
             name: stage("receive"),
             request: Some(request),
             batch: None,
+            question: None,
+            submission: None,
             bytes: None,
         };
         let spans = vec![span(1, 10), span(2, 10), span(3, 10), span(4, 20)];

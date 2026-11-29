@@ -47,7 +47,7 @@ LEMMA StepRevision ==
   ASSUME NEW x, NEW inp, inp.k \in RevisionInputs
   PROVE  Step(x, inp) = RevisionStep(x, inp)
   <1>1. inp.k \notin {"adopt", "apply", "advance", "commit", "rollback", "threshold", "begin_trial",
-                       "done", "promote", "stop_engine", "retain"}
+                       "done", "promote", "retain"}
     BY DEF RevisionInputs
   <1> QED
     BY <1>1 DEF Step, Act, RevisionInputs

@@ -27,10 +27,9 @@ use crate::key::Key;
 #[cfg(verus_keep_ghost)]
 use crate::storage::GroupId;
 
+use super::BufferPool;
 #[cfg(verus_keep_ghost)]
-use super::region::{
-    Region, Run, lemma_runs_sum_bounds, runs_contains_unit, runs_sum, runs_wf,
-};
+use super::region::{Region, Run, lemma_runs_sum_bounds, runs_contains_unit, runs_sum, runs_wf};
 #[cfg(verus_keep_ghost)]
 use super::spec::{
     self, SpecCopy, SpecDeferred, SpecGroup, SpecOwner, SpecOwnerState, SpecPoolState, SpecRole,
@@ -38,7 +37,6 @@ use super::spec::{
 };
 #[cfg(verus_keep_ghost)]
 use super::{Block, ClientId};
-use super::BufferPool;
 
 verus! {
 
@@ -635,14 +633,10 @@ impl BufferPool {
                 reg_dom,
                 |r: u8| self.regions@[r as int].free_units_spec() as nat,
             ),
-            cap_evictable: Map::new(
-                reg_dom,
-                |r: u8| self.regions@[r as int].evictable as nat,
-            ),
-            cap_retiring: Map::new(
-                reg_dom,
-                |r: u8| self.regions@[r as int].retiring as nat,
-            ),
+            // A region keeps no words of evictable or retired units: eviction is the schedule's
+            // `Evict`, and retired bytes are the arena ledgers'.
+            cap_evictable: Map::new(reg_dom, |r: u8| 0nat),
+            cap_retiring: Map::new(reg_dom, |r: u8| 0nat),
             now: self.now,
         }
     }

@@ -4,16 +4,25 @@
 //! becomes the record the step left, its committed positions become the step's, and every cell
 //! the landing can change is walked once, from the committed positions less the window (below
 //! them every cell is shared or empty: `req_inv`, Filled and Windowed) to the end of the old
-//! reservation. A private block the kept positions fill is published under its key (or maps
-//! the shared block of the group under that key), a block the window passed is dropped, a
-//! private block past what the steps still in flight reserve is released, and each listed
-//! overwritten context takes a snapshot at the block boundary the step crossed.
+//! reservation. A private block the kept positions newly fill is published under its key; one
+//! whose key the group's catalogue holds already (a duplicate) is handed the pool under that key
+//! all the same and stays the request's own. A block the window passed is dropped, a private
+//! block past what the steps still in flight reserve is released, and each listed overwritten
+//! context takes a snapshot at the block boundary the step crossed, releasing the snapshot it
+//! held before: a request holds at most one snapshot of each overwritten context.
+//!
+//! A duplicate costs pages: from the commit until the request ends or its window passes it, the
+//! request's own copy is held beside the group's block of the same key (at most the request's
+//! own filled blocks). The commit does not swap the request onto the group's block (release its
+//! own pages, then pin the group's): under a pool that several sessions share, the group's block
+//! can be gone by the time the pin reaches the pool, and the request would have given up its own
+//! copy of positions it still reads.
 
 #[cfg(verus_keep_ghost)]
 use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
 
-use crate::collections::DenseMap;
+use crate::collections::{DenseMap, TableKey};
 use crate::key::Key;
 
 use super::keys;
@@ -95,6 +104,63 @@ pub open(crate) spec fn commit_map_at(
             && x.0@ == commit_snap_bytes(pre, p, c2) && commit_snap_entry(pre, p, c2, map[x])))
 }
 
+/// The keys a commit inserted into the catalogue `map` of group `g` so far, `inserted`: the
+/// catalogue is the group's before the commit and those keys, none of which it held. A filled
+/// block whose key `map` holds is a duplicate exactly when its key is not one of them (the
+/// group held it before the commit); one this commit inserted for an earlier block of the same
+/// key is published with it. Opaque, so that the walk carries it without unfolding its
+/// quantifiers over the catalogue beside `commit_map_at`'s.
+#[verifier::opaque]
+pub open(crate) spec fn commit_inserted(pre: Contexts, g: int, map: Map<Key, Shared>, inserted: Seq<Key>) -> bool {
+    &&& forall|x: Key| #[trigger] map.contains_key(x) <==> (pre.has(g, x) || inserted.contains(x))
+    &&& forall|x: Key| #[trigger] inserted.contains(x) ==> !pre.has(g, x)
+}
+
+/// Inserting a key the group did not hold, and recording it as inserted, keeps
+/// `commit_inserted`.
+proof fn lemma_inserted_push(pre: Contexts, g: int, m0: Map<Key, Shared>, ins0: Seq<Key>, d: Key, e: Shared)
+    requires
+        commit_inserted(pre, g, m0, ins0),
+        !m0.contains_key(d),
+    ensures
+        commit_inserted(pre, g, m0.insert(d, e), ins0.push(d)),
+{
+    reveal(commit_inserted);
+    let ins1 = ins0.push(d);
+    assert(ins1[ins0.len() as int] == d);
+    assert forall|x: Key| ins0.contains(x) implies #[trigger] ins1.contains(x) by {
+        let j = choose|j: int| 0 <= j < ins0.len() && ins0[j] == x;
+        assert(ins1[j] == x);
+    };
+    assert forall|x: Key| #[trigger] ins1.contains(x) && x != d implies ins0.contains(x) by {
+        let j = choose|j: int| 0 <= j < ins1.len() && ins1[j] == x;
+        assert(j < ins0.len());
+        assert(ins0[j] == x);
+    };
+}
+
+/// Whether `keys` holds `d`.
+fn holds_key(keys: &Vec<Key>, d: &Key) -> (res: bool)
+    ensures
+        res <==> keys@.contains(*d),
+{
+    let n = keys.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            i <= n,
+            n == keys@.len(),
+            forall|j: int| 0 <= j < i ==> keys@[j] != *d,
+        decreases n - i,
+    {
+        if keys[i].key_eq(d) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
 /// The private values of the landed request whose cells are `tab`: an `Own` block keeps what
 /// it held but the positions `commit_clear` drops; every other block holds nothing.
 pub open(crate) spec fn commit_pval(
@@ -133,9 +199,11 @@ pub open(crate) spec fn commit_landed(pre: Contexts, post: Contexts, r: int, sna
     &&& spec_shared_same_except(pre, post, p.group as int)
     &&& commit_map_at(pre, p, snaps, post.shared@[p.group as int].map_view(), nc, 0)
     &&& post.ever@ == add_prefixes(pre.ever@, r2, (m + 1) as nat)
+    &&& post.pubs@ == commit_pubs(pre, p, snaps)
     &&& q.rec@ == r2
     &&& q.inputs@ == p.inputs@
     &&& q.salt@ == p.salt@
+    &&& q.no_write == p.no_write
     &&& q.group == p.group
     &&& spec_chain_ok(q, b)
     &&& spec_req_shape(q, nc, ni, b)
@@ -371,8 +439,10 @@ pub(crate) proof fn lemma_block_digest_prefix(
     }
 }
 
-/// A cell of appended context `c` outside `commit_lo .. commit_hi` is no private block, and the
-/// commit leaves it as it is.
+/// A cell of appended context `c` outside `commit_lo .. commit_hi` is no block the kept
+/// positions newly fill, and the commit leaves it as it is: a private block there lies within
+/// the committed positions (a duplicate an earlier commit kept, or a block a request that writes
+/// nothing filled), which no window passes there.
 pub(crate) proof fn lemma_commit_outside(pre: Contexts, r: int, snaps: Seq<usize>, c: int, k: int)
     requires
         pre.state_wf(),
@@ -382,7 +452,7 @@ pub(crate) proof fn lemma_commit_outside(pre: Contexts, r: int, snaps: Seq<usize
         0 <= k < pre.num_indices as int,
         k < commit_lo(pre, pre.reqs@[r], c) || k >= commit_hi(pre, pre.reqs@[r], c),
     ensures
-        pre.reqs@[r].tab@[c]@[k] != Cell::Own,
+        !commit_full(pre, pre.reqs@[r], c, k),
         commit_cell(pre, pre.reqs@[r], snaps, c, k, pre.reqs@[r].tab@[c]@[k]),
 {
     let p = pre.reqs@[r];
@@ -414,7 +484,18 @@ pub(crate) proof fn lemma_commit_outside(pre: Contexts, r: int, snaps: Seq<usize
     match cell {
         Cell::Empty => {},
         Cell::Own => {
-            assert(k * b < u && (k + 1) * b > n);
+            assert(k * b < u && spec_filled_cell(pre, p, c, k));
+            // Past the reservation no block is private, so the block lies below `lo`: within
+            // the committed positions (a duplicate, or a block of a request that writes
+            // nothing), which no window reads past. It stays, neither dropped nor handed the
+            // pool again.
+            assert(k < lo);
+            assert((k + 1) * b <= n);
+            assert(w == 0);
+            assert(!commit_passed(pre, p, c, k));
+            assert(n <= commit_reserved(pre, p, c));
+            assert(!commit_dropped(pre, p, c, k));
+            assert(!commit_full(pre, p, c, k));
         },
         Cell::Shared(d) => {
             assert((k + 1) * b <= n);
@@ -831,9 +912,11 @@ proof fn lemma_map_at_snapshot(
 impl Contexts {
     /// `Input::Commit`: lands the oldest step of running `request` (`Contexts.tla` `Commit`),
     /// taking a snapshot of each overwritten context `snapshots` lists at the block boundary the
-    /// step crossed, and emits `Output::Committed`. Emits `Output::Rejected` and changes nothing
-    /// else when the request is not running, its oldest step has not run, or `snapshots` lists
-    /// a context that is not overwritten or any while the step crossed no boundary.
+    /// step crossed, and emits `Output::Committed`. A step whose kept positions cross no block
+    /// boundary (a short step, or one whose drafts past the boundary were rejected) takes no
+    /// snapshot, whatever `snapshots` lists. Emits `Output::Rejected` and changes nothing else
+    /// when the request is not running, its oldest step has not run, or `snapshots` lists a
+    /// context that is not overwritten, or any for a request that writes nothing.
     pub(crate) fn commit(&mut self, request: usize, snapshots: Vec<usize>)
         requires
             old(self).wf(),
@@ -866,11 +949,17 @@ impl Contexts {
         let crossed = (kept / b) * b;
         let boundary = if crossed > base { crossed } else { 0 };
 
+        // A request that writes nothing takes no snapshot.
+        if self.reqs[request].no_write && snapshots.len() > 0 {
+            self.emit(Output::Rejected { reason: "commit: a request that writes nothing takes no snapshot" });
+            return;
+        }
+
         let mask = match self.snapshot_mask(boundary, &snapshots) {
             Some(mask) => mask,
             None => {
                 self.emit(Output::Rejected {
-                    reason: "commit: a listed snapshot is of no overwritten context at a crossed boundary",
+                    reason: "commit: a listed snapshot is of no overwritten context",
                 });
                 return;
             },
@@ -878,10 +967,11 @@ impl Contexts {
         self.land(request, boundary, &mask, Ghost(snapshots@));
     }
 
-    /// The overwritten contexts that take a snapshot at `boundary`, one flag per context: `None`
-    /// when `snapshots` lists a context that is not overwritten, or lists any while the step
-    /// crossed no boundary (`Contexts.tla`: `boundary > 0 \/ snaps = {}`, `snaps \subseteq
-    /// Overwritten`).
+    /// The overwritten contexts that take a snapshot at `boundary`, one flag per context: those
+    /// `snapshots` lists when the step crossed a boundary, none when it crossed none
+    /// (`boundary == 0`); `None` when `snapshots` lists a context that is not overwritten. The
+    /// flags are `Contexts.tla`'s `snaps`, which `boundary > 0 \/ snaps = {}` and `snaps
+    /// \subseteq Overwritten` constrain.
     fn snapshot_mask(&self, boundary: usize, snapshots: &Vec<usize>) -> (res: Option<Vec<bool>>)
         ensures
             match res {
@@ -893,10 +983,6 @@ impl Contexts {
                 None => true,
             },
     {
-        if snapshots.len() > 0 && boundary == 0 {
-            return None;
-        }
-
         let nc = self.decls.len();
         let mut mask: Vec<bool> = Vec::new();
         let mut c: usize = 0;
@@ -912,7 +998,8 @@ impl Contexts {
             c = c + 1;
         }
 
-        // Each listed context is overwritten; the flags are the contexts listed so far.
+        // Each listed context is overwritten; the flags are the contexts listed so far, when the
+        // step crossed a boundary.
         let len = snapshots.len();
         let mut i: usize = 0;
         while i < len
@@ -921,26 +1008,25 @@ impl Contexts {
                 len == snapshots@.len(),
                 nc == self.decls@.len(),
                 mask@.len() == nc as int,
-                len > 0 ==> boundary > 0,
                 forall|j: int| 0 <= j < i as int ==> {
                     &&& (#[trigger] snapshots@[j] as int) < nc as int
                     &&& self.decls@[snapshots@[j] as int].kind == Kind::Overwrite
                 },
                 forall|cc: int| 0 <= cc < nc as int ==>
-                    (#[trigger] mask@[cc] <==> snapshots@.subrange(0, i as int).contains(cc as usize)),
+                    (#[trigger] mask@[cc] <==> (snapshots@.subrange(0, i as int).contains(cc as usize) && boundary > 0)),
             decreases len - i,
         {
             let ctx = snapshots[i];
             if ctx >= nc || !matches!(self.decls[ctx].kind, Kind::Overwrite) {
                 return None;
             }
-            mask.set(ctx, true);
+            mask.set(ctx, boundary > 0);
             proof {
                 let before = snapshots@.subrange(0, i as int);
                 let after = snapshots@.subrange(0, i as int + 1);
                 assert(after =~= before.push(ctx));
                 assert forall|cc: int| 0 <= cc < nc as int implies
-                    (#[trigger] mask@[cc] <==> after.contains(cc as usize))
+                    (#[trigger] mask@[cc] <==> (after.contains(cc as usize) && boundary > 0))
                 by {
                     if after.contains(cc as usize) && cc as usize != ctx {
                         let j = choose|j: int| 0 <= j < after.len() && after[j] == cc as usize;
@@ -980,6 +1066,7 @@ impl Contexts {
         requires
             old(self).wf(),
             commit_landing(*old(self), r as int),
+            old(self).reqs@[r as int].no_write ==> snaps@.len() == 0,
             boundary as int == commit_boundary(*old(self), old(self).reqs@[r as int]),
             mask@.len() == old(self).decls@.len(),
             forall|c: int| 0 <= c < mask@.len() ==>
@@ -1004,6 +1091,8 @@ impl Contexts {
             rec: Vec::new(),
             inputs: Vec::new(),
             salt: Ghost(Seq::empty()),
+            skip_reading_prefix_cache: false,
+            no_write: false,
             n: 0,
             group: 0,
             chain: Vec::new(),
@@ -1023,6 +1112,7 @@ impl Contexts {
         let ghost r2 = landed.record@;
         let kept = landed.committed_pos;
         let n = req.n;
+        let no_write = req.no_write;
         req.rec.append(&mut landed.out);
         proof {
             assert(p.steps@.remove(0) =~= commit_rest(p));
@@ -1058,8 +1148,13 @@ impl Contexts {
         }
 
         let mut published: Vec<(usize, usize, BlockKey)> = Vec::new();
-        let mut mapped: Vec<(usize, usize, Key)> = Vec::new();
         let mut released: Vec<(usize, usize)> = Vec::new();
+        let mut inserted: Vec<Key> = Vec::new();
+        proof {
+            reveal(commit_inserted);
+            assert(map.map_view() == pre.shared@[g as int].map_view());
+            assert(commit_inserted(pre, g as int, map.map_view(), inserted@));
+        }
         let ghost mid = *self;
         let mut c: usize = 0;
         while c < nc
@@ -1076,6 +1171,7 @@ impl Contexts {
                 ver == pre.ver,
                 kept == p.steps@[0].committed_pos,
                 n == p.n,
+                no_write == p.no_write,
                 upper as int == spec_upper(p),
                 rest_bound as int == spec_sum_bounds(commit_rest(p)),
                 rest_len as int == commit_rest(p).len(),
@@ -1095,6 +1191,7 @@ impl Contexts {
                 forall|cc: int| c <= cc < nc ==> (#[trigger] req.tab@[cc])@ == p.tab@[cc]@,
                 req.state == p.state,
                 req.n == p.n,
+                req.no_write == p.no_write,
                 req.group == p.group,
                 req.steps@ == commit_rest(p),
                 req.live@ == p.live@,
@@ -1103,6 +1200,7 @@ impl Contexts {
                 g == p.group,
                 map.wf(),
                 commit_map_at(pre, p, snaps@, map.map_view(), c as int, 0),
+                commit_inserted(pre, g as int, map.map_view(), inserted@),
             decreases nc - c,
         {
             let decl = &self.decls[c];
@@ -1122,11 +1220,12 @@ impl Contexts {
                     n,
                     upper,
                     kept,
+                    no_write,
                     rest_bound,
                     rest_len,
                     &mut published,
-                    &mut mapped,
                     &mut released,
+                    &mut inserted,
                     Ghost(pre),
                     Ghost(r as int),
                     snaps,
@@ -1146,7 +1245,8 @@ impl Contexts {
                     b,
                     boundary,
                     &mut published,
-                    &mut mapped,
+                    &mut released,
+                    &mut inserted,
                     Ghost(pre),
                     Ghost(r as int),
                     snaps,
@@ -1185,14 +1285,15 @@ impl Contexts {
 
         // The record holds the token after the positions that stood.
         self.ever = Ghost(add_prefixes(pre.ever@, r2, (kept + 1) as nat));
-        // The pool carries the output in its order: it publishes `published`, maps `mapped`
-        // (releasing the request's own pages there), then releases `released`.
+        // Every block and snapshot the commit took goes to the pool under its key.
+        self.pubs = Ghost(commit_pubs(pre, p, snaps@));
+        // The pool carries the output in its order: it commits `published`, then releases
+        // `released`.
         self.outputs.push_back(Output::Committed {
             request: r,
             committed_pos: kept,
             done,
             published,
-            mapped,
             released,
         });
 
@@ -1268,11 +1369,12 @@ impl Contexts {
         n: usize,
         upper: usize,
         kept: usize,
+        no_write: bool,
         rest_bound: usize,
         rest_len: usize,
         published: &mut Vec<(usize, usize, BlockKey)>,
-        mapped: &mut Vec<(usize, usize, Key)>,
         released: &mut Vec<(usize, usize)>,
+        inserted: &mut Vec<Key>,
         Ghost(pre): Ghost<Contexts>,
         Ghost(r): Ghost<int>,
         Ghost(snaps): Ghost<Seq<usize>>,
@@ -1288,6 +1390,7 @@ impl Contexts {
             n == pre.reqs@[r].n,
             upper as int == spec_upper(pre.reqs@[r]),
             kept == pre.reqs@[r].steps@[0].committed_pos,
+            no_write == pre.reqs@[r].no_write,
             rest_bound as int == spec_sum_bounds(commit_rest(pre.reqs@[r])),
             rest_len as int == commit_rest(pre.reqs@[r]).len(),
             old(row)@ == pre.reqs@[r].tab@[c as int]@,
@@ -1297,9 +1400,11 @@ impl Contexts {
             forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(pre.reqs@[r].salt@, rec@, inputs@, j as nat, b as nat),
             old(map).wf(),
             commit_map_at(pre, pre.reqs@[r], snaps, old(map).map_view(), c as int, 0),
+            commit_inserted(pre, pre.reqs@[r].group as int, old(map).map_view(), old(inserted)@),
         ensures
             final(map).wf(),
             commit_map_at(pre, pre.reqs@[r], snaps, final(map).map_view(), c as int + 1, 0),
+            commit_inserted(pre, pre.reqs@[r].group as int, final(map).map_view(), final(inserted)@),
             final(row)@.len() == pre.num_indices,
             forall|k: int| 0 <= k < pre.num_indices as int ==>
                 commit_cell(pre, pre.reqs@[r], snaps, c as int, k, #[trigger] final(row)@[k]),
@@ -1359,6 +1464,8 @@ impl Contexts {
                 bi == b as int,
                 ni == pre.num_indices as int,
                 kept == p.steps@[0].committed_pos,
+                n == p.n,
+                no_write == p.no_write,
                 (kept as int) < rec@.len(),
                 reserved as int == commit_reserved(pre, p, c as int),
                 kept <= reserved,
@@ -1382,6 +1489,7 @@ impl Contexts {
                 },
                 map.wf(),
                 commit_map_at(pre, p, snaps, map.map_view(), c as int, k as int),
+                commit_inserted(pre, p.group as int, map.map_view(), inserted@),
             decreases hi - k,
         {
             proof {
@@ -1406,55 +1514,24 @@ impl Contexts {
                             assert(!commit_full(pre, p, c as int, k as int));
                             lemma_map_at_advance(pre, p, snaps, m0, c as int, k as int, c as int, k as int + 1);
                         }
-                    } else if (k + 1) * b <= kept {
-                        // Filled by the kept positions: published under its key over `r2`, or
-                        // mapped to the group's shared block of that key.
+                    } else if !no_write && (k + 1) * b > n && (k + 1) * b <= kept {
+                        // Newly filled by the kept positions: handed the pool under its key over
+                        // `r2` (`land_filled`). A block an earlier commit filled is a duplicate it
+                        // handed the pool already, and a request that writes nothing keeps its
+                        // filled blocks as its own.
                         proof {
                             assert(commit_full(pre, p, c as int, k as int));
                             assert((k + 1) * b + decl.after <= rec@.len());
                         }
-                        let d = keys::block_digest(ver, c, decl.by_content, decl.after, Ghost(p.salt@), rec.as_slice(), inputs.as_slice(), chain, k, b);
-                        if map.contains_key(&d) {
-                            mapped.push((c, k, d));
-                            proof {
-                                assert(m0.contains_key(d));
-                                lemma_map_at_advance(pre, p, snaps, m0, c as int, k as int, c as int, k as int + 1);
-                            }
-                        } else {
-                            let ghost key = block_key_spec(
-                                pre.ver as nat,
-                                c as nat,
-                                decl.by_content,
-                                decl.after as nat,
-                                rec@,
-                                k as int,
-                                b as int,
-                            );
-                            let form = if decl.by_content { KeyForm::Content } else { KeyForm::Prefix };
-                            let entry = Shared {
-                                ver,
-                                ctx: c,
-                                form,
-                                id: None,
-                                tokens: Ghost(key.tokens),
-                                val: Ghost(p.pval@[c as int][k as int]),
-                            };
-                            proof {
-                                lemma_map_at_absent(pre, p, snaps, m0, c as int, k as int, d);
-                                assert(commit_fresh(pre, p, c as int, k as int));
-                                assert(commit_fresh_entry(pre, p, c as int, k as int, entry));
-                                lemma_map_at_publish(pre, p, snaps, m0, c as int, k as int, d, entry);
-                            }
-                            let _ = map.insert(d, entry);
-                            let block_key = BlockKey { ver, ctx: c, form, digest: d, tokens: Ghost(key.tokens) };
-                            published.push((c, k, block_key));
-                        }
-                        row.set(k, Cell::Shared(d));
-                        proof {
-                            assert(commit_cell(pre, p, snaps, c as int, k as int, Cell::Shared(d)));
-                        }
+                        let filled = Self::land_filled(
+                            decl, c, k, map, rec, inputs, chain, ver, b, published, inserted,
+                            Ghost(pre), Ghost(r), Ghost(snaps),
+                        );
+                        row.set(k, filled);
                     } else {
-                        // Still reserved and not filled: it stays private.
+                        // Still reserved and not filled, filled by an earlier commit (a
+                        // duplicate), or filled by a request that writes nothing: it stays
+                        // private.
                         proof {
                             assert(!commit_full(pre, p, c as int, k as int));
                             lemma_map_at_advance(pre, p, snaps, m0, c as int, k as int, c as int, k as int + 1);
@@ -1507,8 +1584,133 @@ impl Contexts {
         }
     }
 
+    /// Block `k` of appended context `c`, which the kept positions newly fill (`commit_full`),
+    /// goes to the pool under its key over `r2` (`published`). When the group's catalogue lacks
+    /// the key, the block is published: the catalogue gains it and the cell becomes the shared
+    /// block. When the group held the key before the commit, the block is a duplicate: it stays
+    /// the request's own (`Own`). When an earlier block of this commit was published under the
+    /// same key, this one is published with it. Returns the cell's new value.
+    #[verifier::spinoff_prover]
+    fn land_filled(
+        decl: &ContextDecl,
+        c: usize,
+        k: usize,
+        map: &mut DenseMap<Key, Shared>,
+        rec: &Vec<Token>,
+        inputs: &Vec<Placeholder>,
+        chain: &Vec<Key>,
+        ver: usize,
+        b: usize,
+        published: &mut Vec<(usize, usize, BlockKey)>,
+        inserted: &mut Vec<Key>,
+        Ghost(pre): Ghost<Contexts>,
+        Ghost(r): Ghost<int>,
+        Ghost(snaps): Ghost<Seq<usize>>,
+    ) -> (cell: Cell)
+        requires
+            pre.state_wf(),
+            commit_landing(pre, r),
+            0 <= c < pre.decls@.len(),
+            0 <= k < pre.num_indices,
+            *decl == pre.decls@[c as int],
+            decl.kind == Kind::Append,
+            commit_full(pre, pre.reqs@[r], c as int, k as int),
+            ver == pre.ver,
+            b == pre.block_size,
+            (k + 1) * b + decl.after <= rec@.len(),
+            rec@ == pre.reqs@[r].steps@[0].record@,
+            inputs@ == pre.reqs@[r].inputs@,
+            chain@.len() == (rec@.len() as int) / (b as int) + 1,
+            forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(pre.reqs@[r].salt@, rec@, inputs@, j as nat, b as nat),
+            old(map).wf(),
+            commit_map_at(pre, pre.reqs@[r], snaps, old(map).map_view(), c as int, k as int),
+            commit_inserted(pre, pre.reqs@[r].group as int, old(map).map_view(), old(inserted)@),
+        ensures
+            final(map).wf(),
+            commit_map_at(pre, pre.reqs@[r], snaps, final(map).map_view(), c as int, k as int + 1),
+            commit_inserted(pre, pre.reqs@[r].group as int, final(map).map_view(), final(inserted)@),
+            commit_cell(pre, pre.reqs@[r], snaps, c as int, k as int, cell),
+    {
+        // The invariant's request and catalogue clauses are carried to the lemmas, not read here.
+        hide(Contexts::req_inv);
+        hide(Contexts::shared_inv);
+        let ghost p = pre.reqs@[r];
+        proof {
+            reveal(commit_inserted);
+            reveal(commit_kept_dup);
+            lemma_landing(pre, r);
+            let bi = b as int;
+            assert(pre.decl_ok(pre.decls@[c as int]));
+            assert(!commit_snap(pre, p, snaps, c as int));
+            assert((k as int) * bi < (k as int + 1) * bi) by (nonlinear_arith)
+                requires bi >= 1;
+            assert(commit_kept(p) <= commit_reserved(pre, p, c as int));
+            assert(!commit_dropped(pre, p, c as int, k as int));
+            assert(!commit_unheld(pre, p, c as int, k as int));
+        }
+        let ghost m0 = map.map_view();
+        let d = keys::block_digest(ver, c, decl.by_content, decl.after, Ghost(p.salt@), rec.as_slice(), inputs.as_slice(), chain, k, b);
+        let ghost key = block_key_spec(pre.ver as nat, c as nat, decl.by_content, decl.after as nat, rec@, k as int, b as int);
+        let form = if decl.by_content { KeyForm::Content } else { KeyForm::Prefix };
+        let block_key = BlockKey { ver, ctx: c, form, digest: d, tokens: Ghost(key.tokens) };
+        let known = map.contains_key(&d);
+        if known && !holds_key(inserted, &d) {
+            // A duplicate: the group held the key before the commit.
+            published.push((c, k, block_key));
+            proof {
+                assert(m0.contains_key(d));
+                assert(pre.has(p.group as int, d));
+                assert(commit_dup(pre, p, c as int, k as int));
+                lemma_map_at_advance(pre, p, snaps, m0, c as int, k as int, c as int, k as int + 1);
+            }
+            Cell::Own
+        } else if known {
+            // An earlier block of this commit was published under the same key: this one is
+            // published with it.
+            published.push((c, k, block_key));
+            proof {
+                assert(m0.contains_key(d));
+                assert(!pre.has(p.group as int, d));
+                assert forall|y: Key| y.0@ == d.0@ implies !#[trigger] pre.has(p.group as int, y) by {
+                    lemma_key_ext(y, d);
+                };
+                assert(commit_fresh(pre, p, c as int, k as int));
+                lemma_map_at_advance(pre, p, snaps, m0, c as int, k as int, c as int, k as int + 1);
+            }
+            Cell::Shared(d)
+        } else {
+            let entry = Shared {
+                ver,
+                ctx: c,
+                form,
+                id: None,
+                tokens: Ghost(key.tokens),
+                val: Ghost(p.pval@[c as int][k as int]),
+            };
+            proof {
+                lemma_map_at_absent(pre, p, snaps, m0, c as int, k as int, d);
+                assert(commit_fresh(pre, p, c as int, k as int));
+                assert(commit_fresh_entry(pre, p, c as int, k as int, entry));
+                lemma_map_at_publish(pre, p, snaps, m0, c as int, k as int, d, entry);
+            }
+            let ghost ins0 = inserted@;
+            let _ = map.insert(d, entry);
+            inserted.push(d);
+            proof {
+                lemma_inserted_push(pre, p.group as int, m0, ins0, d, entry);
+            }
+            published.push((c, k, block_key));
+            Cell::Shared(d)
+        }
+    }
+
     /// Overwritten context `c` takes its snapshot at `boundary`: the cell of the block ending
-    /// there maps the shared block of the snapshot's key, published when the group lacks it.
+    /// there maps the shared block of the snapshot's key, published when the group lacks it, and
+    /// every other cell of the context is released (`commit_cell`). The request never reads a
+    /// snapshot it holds: a forward continues from its live value, and an admission's restore
+    /// copied the mapped snapshot into it before the step that lands ran. Releasing the older
+    /// snapshots keeps what a request holds of the context to its live value and one snapshot,
+    /// whatever the length of its record, while the snapshots stay in the group's catalogue.
     #[verifier::spinoff_prover]
     fn land_snapshot(
         c: usize,
@@ -1521,7 +1723,8 @@ impl Contexts {
         b: usize,
         boundary: usize,
         published: &mut Vec<(usize, usize, BlockKey)>,
-        mapped: &mut Vec<(usize, usize, Key)>,
+        released: &mut Vec<(usize, usize)>,
+        inserted: &mut Vec<Key>,
         Ghost(pre): Ghost<Contexts>,
         Ghost(r): Ghost<int>,
         Ghost(snaps): Ghost<Seq<usize>>,
@@ -1541,9 +1744,11 @@ impl Contexts {
             forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(pre.reqs@[r].salt@, rec@, inputs@, j as nat, b as nat),
             old(map).wf(),
             commit_map_at(pre, pre.reqs@[r], snaps, old(map).map_view(), c as int, 0),
+            commit_inserted(pre, pre.reqs@[r].group as int, old(map).map_view(), old(inserted)@),
         ensures
             final(map).wf(),
             commit_map_at(pre, pre.reqs@[r], snaps, final(map).map_view(), c as int + 1, 0),
+            commit_inserted(pre, pre.reqs@[r].group as int, final(map).map_view(), final(inserted)@),
             final(row)@.len() == pre.num_indices,
             forall|k: int| 0 <= k < pre.num_indices as int ==>
                 commit_cell(pre, pre.reqs@[r], snaps, c as int, k, #[trigger] final(row)@[k]),
@@ -1575,14 +1780,18 @@ impl Contexts {
 
         let d = keys::snap_digest(ver, c, Ghost(pre.reqs@[r].salt@), rec.as_slice(), inputs.as_slice(), chain, boundary, b);
         let ghost m0 = map.map_view();
+        let ghost tokens = rec@.subrange(0, boundary as int);
         if map.contains_key(&d) {
-            mapped.push((c, idx, d));
+            // The group holds the snapshot's key: the cell names the group's block, and the
+            // request's own checkpoint there goes to the pool under the key all the same, which
+            // keeps whichever copy it still holds.
+            let snap_key = BlockKey { ver, ctx: c, form: KeyForm::Snapshot, digest: d, tokens: Ghost(tokens) };
+            published.push((c, idx, snap_key));
             proof {
                 assert(m0.contains_key(d));
                 lemma_map_at_advance(pre, p, snaps, m0, c as int, 0, c as int + 1, 0);
             }
         } else {
-            let ghost tokens = rec@.subrange(0, boundary as int);
             let entry = Shared {
                 ver,
                 ctx: c,
@@ -1597,14 +1806,41 @@ impl Contexts {
                 assert(commit_snap_entry(pre, p, c as int, entry));
                 lemma_map_at_snapshot(pre, p, snaps, m0, c as int, d, entry);
             }
+            let ghost ins0 = inserted@;
             let _ = map.insert(d, entry);
+            inserted.push(d);
+            proof {
+                lemma_inserted_push(pre, p.group as int, m0, ins0, d, entry);
+            }
             let snap_key = BlockKey { ver, ctx: c, form: KeyForm::Snapshot, digest: d, tokens: Ghost(tokens) };
             published.push((c, idx, snap_key));
         }
 
-        // The cell held there before is not reported released: an overwritten context's cells
-        // are set at the depth the request started from or at a boundary it committed, both
-        // at or below its committed positions, while this boundary lies past them.
+        // Every other snapshot the request holds of the context is released: the pool carries
+        // the output's releases after its commits, so the release of the cell at `idx`, which
+        // the new snapshot takes, is never reported. An overwritten context's cells are set at
+        // the depth the request started from or at a boundary it committed, both at or below its
+        // committed positions, while this boundary lies past them.
+        let len = row.len();
+        let ghost old_row = row@;
+        let mut k: usize = 0;
+        while k < len
+            invariant
+                0 <= k <= len,
+                len as int == ni,
+                old_row.len() == ni,
+                row@.len() == ni,
+                (idx as int) < ni,
+                forall|k2: int| 0 <= k2 < k as int && k2 != idx as int ==> #[trigger] row@[k2] == Cell::Empty,
+                forall|k2: int| k as int <= k2 < ni || k2 == idx as int ==> #[trigger] row@[k2] == old_row[k2],
+            decreases len - k,
+        {
+            if k != idx && !matches!(row[k], Cell::Empty) {
+                row.set(k, Cell::Empty);
+                released.push((c, k));
+            }
+            k = k + 1;
+        }
         row.set(idx, Cell::Shared(d));
         proof {
             assert forall|k: int| 0 <= k < ni implies commit_cell(pre, p, snaps, c as int, k, #[trigger] row@[k]) by {
@@ -1614,6 +1850,7 @@ impl Contexts {
                     // Only the block ending at the boundary takes the snapshot.
                     assert((k + 1) * bi != boundary as int) by (nonlinear_arith)
                         requires k != idx as int, ((idx + 1) as int) * bi == boundary as int, bi >= 1;
+                    assert(row@[k] == Cell::Empty);
                 }
             };
         }
@@ -1632,6 +1869,7 @@ pub(crate) proof fn lemma_commit_refines(pre: Contexts, post: Contexts, r: int, 
         0 <= r <= usize::MAX,
         commit_landing(pre, r),
         commit_landed(pre, post, r, snaps),
+        pre.reqs@[r].no_write ==> snaps.len() == 0,
     ensures
         spec_commit(pre, post, r as usize, snaps),
 {
@@ -1642,6 +1880,36 @@ pub(crate) proof fn lemma_commit_refines(pre: Contexts, post: Contexts, r: int, 
     lemma_landing(pre, r);
     assert(post.shared@[g].map_view() == post.shared@[g].map_view());
     assert forall|x: Key| #[trigger] post.has(g, x) == post.shared@[g].map_view().contains_key(x) by {};
+}
+
+/// C17 WriteAround: a commit of a request that writes nothing publishes nothing. No block it
+/// fills is published (`commit_full` excludes it) and it lists no snapshot, so every group's
+/// catalogue is the one before the commit.
+pub(crate) proof fn lemma_commit_writes_around(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
+    requires
+        pre.state_wf(),
+        0 <= r <= usize::MAX,
+        spec_commit(pre, post, r as usize, snaps),
+        pre.reqs@[r].no_write,
+    ensures
+        forall|g: int, x: Key| #[trigger] post.has(g, x) <==> pre.has(g, x),
+{
+    reveal(spec_commit);
+    let p = pre.reqs@[r];
+    let g0 = p.group as int;
+    lemma_landing(pre, r);
+    assert(snaps.len() == 0);
+    assert forall|g: int, x: Key| #[trigger] post.has(g, x) <==> pre.has(g, x) by {
+        if 0 <= g < pre.shared@.len() && g != g0 {
+            assert(spec_group_same(pre, post, g));
+        }
+        if g == g0 {
+            assert forall|c: int, k: int| !#[trigger] commit_fresh(pre, p, c, k) by {};
+            assert forall|c: int| !#[trigger] commit_new_snap(pre, p, snaps, c) by {
+                assert(!snaps.contains(c as usize));
+            };
+        }
+    };
 }
 
 /// The commit of `r` keeps the invariant, and grows the request's record by appending (C11);
@@ -1759,6 +2027,9 @@ proof fn lemma_commit_snap_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq
                 let cell = q.tab@[c]@[k];
                 assert(commit_cell(pre, p, snaps, c, k, cell));
                 if commit_snap(pre, p, snaps, c) && (k + 1) * b == bd {
+                } else if commit_snap(pre, p, snaps, c) {
+                    // A snapshot held before is released.
+                    assert(cell == Cell::Empty);
                 } else {
                     assert(cell == p.tab@[c]@[k]);
                     match p.tab@[c]@[k] {
@@ -1930,7 +2201,7 @@ proof fn lemma_commit_shared_inv(pre: Contexts, post: Contexts, r: int, snaps: S
         let e = post.entry(gg, x);
         &&& e.val@.len() == post.block_size as int
         &&& e.val@ =~= key_content(e.spec_key(), post.block_size as nat)
-        &&& (e.form == KeyForm::Prefix || e.form == KeyForm::Snapshot) ==> post.ever@.contains(e.tokens@)
+        &&& e.form != KeyForm::Content ==> post.ever@.contains(e.tokens@)
     } by {
         if gg == g && !pre.has(g, x) {
             let e = post.entry(g, x);
@@ -1960,8 +2231,7 @@ proof fn lemma_commit_shared_inv(pre: Contexts, post: Contexts, r: int, snaps: S
             }
         } else {
             assert(pre.has(gg, x));
-            assert(post.ever@.contains(pre.entry(gg, x).tokens@) || !(pre.entry(gg, x).form == KeyForm::Prefix
-                || pre.entry(gg, x).form == KeyForm::Snapshot));
+            assert(post.ever@.contains(pre.entry(gg, x).tokens@) || pre.entry(gg, x).form == KeyForm::Content);
         }
     };
 
@@ -1999,7 +2269,8 @@ proof fn lemma_commit_cell(pre: Contexts, post: Contexts, r: int, snaps: Seq<usi
                 &&& cell == Cell::Own ==> {
                     &&& old_cell == Cell::Own
                     &&& k * b < commit_reserved(pre, p, c)
-                    &&& (k + 1) * b > m
+                    &&& !commit_passed(pre, p, c, k)
+                    &&& ((k + 1) * b > m || p.no_write || (k + 1) * b <= p.n as int || commit_dup(pre, p, c, k))
                 }
                 &&& (old_cell == Cell::Own && k * b < commit_reserved(pre, p, c) && (k + 1) * b > m) ==> cell == Cell::Own
                 &&& cell is Shared ==> {
@@ -2019,6 +2290,7 @@ proof fn lemma_commit_cell(pre: Contexts, post: Contexts, r: int, snaps: Seq<usi
         }),
 {
     reveal(spec_commit);
+    reveal(commit_kept_dup);
     let p = pre.reqs@[r];
     let q = post.reqs@[r];
     assert(pre.reqs@[r] == p);
@@ -2052,6 +2324,60 @@ proof fn lemma_commit_cell(pre: Contexts, post: Contexts, r: int, snaps: Seq<usi
     }
 }
 
+/// C13 Filled and C14 Windowed of a private block the commit leaves the request it keeps
+/// running: a block within the committed positions is a duplicate, one this commit handed the
+/// pool or one an earlier commit did, whose key over the record is published and stays so as
+/// the record grows; or a block of a request that writes nothing.
+proof fn lemma_commit_filled(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>, c: int, k: int)
+    requires
+        pre.state_wf(),
+        0 <= r <= usize::MAX,
+        spec_commit(pre, post, r as usize, snaps),
+        pre.reqs@[r].steps@[0].record@.len() < pre.max_len as int,
+        0 <= c < pre.decls@.len(),
+        pre.decls@[c].kind == Kind::Append,
+        0 <= k < pre.num_indices as int,
+        post.reqs@[r].tab@[c]@[k] == Cell::Own,
+    ensures
+        spec_filled_cell(post, post.reqs@[r], c, k),
+{
+    reveal(spec_commit);
+    let p = pre.reqs@[r];
+    let q = post.reqs@[r];
+    assert(pre.reqs@[r] == p);
+    lemma_landing(pre, r);
+    lemma_commit_cell(pre, post, r, snaps, c, k);
+    lemma_commit_pubs(pre, p, snaps);
+    let b = pre.block_size as int;
+    let m = p.steps@[0].committed_pos as int;
+    let w = pre.decls@[c].window as int;
+    let decl = pre.decls@[c];
+    let r2 = p.steps@[0].record@;
+    assert(q.n as int == m);
+    assert(q.rec@ == r2);
+    // The window still reads the block.
+    assert(w == 0 || (k + 1) * b + w > m);
+    if (k + 1) * b > m || p.no_write {
+    } else if (k + 1) * b <= p.n as int {
+        // A duplicate an earlier commit kept: its key over the record then is published, and
+        // the step's record extends that record.
+        assert(p.tab@[c]@[k] == Cell::Own);
+        assert(spec_filled_cell(pre, p, c, k));
+        assert(pre.decl_ok(decl));
+        assert((k + 1) * b + decl.after as int <= p.rec@.len());
+        assert(r2.subrange(0, p.rec@.len() as int) =~= p.rec@);
+        lemma_block_digest_prefix(pre.ver as nat, c as nat, decl.by_content, decl.after as nat, p.salt@, p.rec@, r2, p.inputs@, k, b as nat);
+        assert(spec_own_digest(pre, p, c, k) == spec_own_digest(post, q, c, k));
+        assert(pre.pubs@.contains(spec_own_digest(pre, p, c, k)));
+        assert(post.pubs@.contains(spec_own_digest(post, q, c, k)));
+    } else {
+        // A duplicate this commit handed the pool under its key.
+        assert(commit_dup(pre, p, c, k));
+        assert(commit_pub_bytes(pre, p, c, k) == spec_own_digest(post, q, c, k));
+        assert(post.pubs@.contains(commit_pub_bytes(pre, p, c, k)));
+    }
+}
+
 /// The commit keeps `req_inv`, Filled and Windowed included.
 #[verifier::spinoff_prover]
 proof fn lemma_commit_req_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
@@ -2066,6 +2392,7 @@ proof fn lemma_commit_req_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq<
     let p = pre.reqs@[r];
     let g = p.group as int;
     lemma_landing(pre, r);
+    lemma_commit_pubs(pre, p, snaps);
     assert(pre.reqs@[r] == p);
 
     // The group's catalogue only grows.
@@ -2100,7 +2427,7 @@ proof fn lemma_commit_req_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq<
                     Cell::Empty => true,
                     Cell::Own => post.decls@[c].kind == Kind::Append
                         && k * b < spec_upper_c(req, post.decls@[c].ahead as nat)
-                        && (k + 1) * b > req.n as int,
+                        && spec_filled_cell(post, req, c, k),
                     Cell::Shared(d) => post.has(req.group as int, d)
                         && (post.decls@[c].kind == Kind::Append ==> {
                             &&& (k + 1) * b <= req.n as int
@@ -2121,7 +2448,7 @@ proof fn lemma_commit_req_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq<
                         Cell::Empty => true,
                         Cell::Own => post.decls@[c].kind == Kind::Append
                             && k * (post.block_size as int) < spec_upper_c(req, post.decls@[c].ahead as nat)
-                            && (k + 1) * (post.block_size as int) > req.n as int,
+                            && spec_filled_cell(post, req, c, k),
                         Cell::Shared(d) => post.has(req.group as int, d)
                             && (post.decls@[c].kind == Kind::Append ==> {
                                 &&& (k + 1) * (post.block_size as int) <= req.n as int
@@ -2132,6 +2459,13 @@ proof fn lemma_commit_req_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq<
                 by {
                     if let Cell::Shared(d) = req.tab@[c]@[k] {
                         assert(pre.has(req.group as int, d));
+                    }
+                    if req.tab@[c]@[k] == Cell::Own {
+                        // The published keys only grow.
+                        assert(spec_filled_cell(pre, req, c, k));
+                        assert(spec_own_digest(pre, req, c, k) == spec_own_digest(post, req, c, k));
+                        assert(pre.pubs@.contains(spec_own_digest(pre, req, c, k))
+                            ==> post.pubs@.contains(spec_own_digest(post, req, c, k)));
                     }
                 };
             }
@@ -2145,7 +2479,7 @@ proof fn lemma_commit_req_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq<
                     Cell::Empty => true,
                     Cell::Own => post.decls@[c].kind == Kind::Append
                         && k * (post.block_size as int) < spec_upper_c(q, post.decls@[c].ahead as nat)
-                        && (k + 1) * (post.block_size as int) > q.n as int,
+                        && spec_filled_cell(post, q, c, k),
                     Cell::Shared(d) => post.has(q.group as int, d)
                         && (post.decls@[c].kind == Kind::Append ==> {
                             &&& (k + 1) * (post.block_size as int) <= q.n as int
@@ -2156,6 +2490,9 @@ proof fn lemma_commit_req_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq<
             by {
                 lemma_commit_cell(pre, post, r, snaps, c, k);
                 assert(spec_upper_c(q, pre.decls@[c].ahead as nat) == commit_reserved(pre, p, c));
+                if q.tab@[c]@[k] == Cell::Own && pre.decls@[c].kind == Kind::Append {
+                    lemma_commit_filled(pre, post, r, snaps, c, k);
+                }
             };
             assert forall|c: int, k: int| 0 <= c < post.decls@.len() && 0 <= k < post.num_indices as int
                 && #[trigger] q.tab@[c]@[k] != Cell::Own implies q.pval@[c][k] =~= blank_val(post.block_size as nat) by {};
@@ -2195,6 +2532,7 @@ proof fn lemma_commit_step_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq
             let s = #[trigger] req.steps@[j];
             let prev_rec = spec_prev_record(req, j);
             &&& 1 <= s.bound <= post.max_len
+            &&& !s.placed ==> s.bound <= s.asked && s.asked <= post.max_len
             &&& s.forwarded ==> s.placed
             &&& !s.forwarded ==> s.out@.len() == 0
             &&& s.forwarded ==> {
@@ -2229,6 +2567,7 @@ proof fn lemma_commit_step_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq
                 let s = #[trigger] q.steps@[j];
                 let prev_rec = spec_prev_record(q, j);
                 &&& 1 <= s.bound <= post.max_len
+                &&& !s.placed ==> s.bound <= s.asked && s.asked <= post.max_len
                 &&& s.forwarded ==> s.placed
                 &&& !s.forwarded ==> s.out@.len() == 0
                 &&& s.forwarded ==> {
