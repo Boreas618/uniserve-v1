@@ -10,6 +10,50 @@ use crate::driver::{driver, in_context, reserve_addresses};
 use crate::sys::cuda as sys;
 use crate::{DeviceGuard, DeviceId, Error, PrimaryContext, Result, lock, reclaim};
 
+/// One owned reference to a CUDA VMM physical allocation (`CUmemGenericAllocationHandle`).
+///
+/// Dropping it without transferring ownership via [`Self::into_raw`] releases the handle via
+/// `cuMemRelease` (which requires no current context), preventing physical memory leaks on early
+/// error returns or unwinds.
+pub(crate) struct OwnedAllocationHandle(u64);
+
+impl OwnedAllocationHandle {
+    /// Takes ownership of a newly created or imported `CUmemGenericAllocationHandle`.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a valid handle reference owned exclusively by this wrapper.
+    pub(crate) const unsafe fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub(crate) const fn raw(&self) -> u64 {
+        self.0
+    }
+
+    /// Transfers ownership out as a raw handle without running `cuMemRelease`.
+    pub(crate) fn into_raw(mut self) -> u64 {
+        let raw = self.0;
+        self.0 = 0;
+        raw
+    }
+}
+
+impl Drop for OwnedAllocationHandle {
+    fn drop(&mut self) {
+        if self.0 == 0 || reclaim::discarding() {
+            return;
+        }
+        let raw = self.0;
+        self.0 = 0;
+        if let Ok(driver) = driver() {
+            // SAFETY: this wrapper owns one `cuMemRelease` reference exclusively, and
+            // `cuMemRelease` requires no current context.
+            let _ = unsafe { (driver.mem_release)(raw) };
+        }
+    }
+}
+
 /// How a physical allocation is shared with other processes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HandleType {
@@ -123,8 +167,13 @@ fn fabric_usable(device: DeviceId) -> Result<bool> {
         }
         driver.check(status, "cuMemCreate")?;
     }
-    // SAFETY: releases the probe allocation created above; it was never mapped.
-    driver.check(unsafe { (driver.mem_release)(handle) }, "cuMemRelease")?;
+    // SAFETY: `cuMemCreate` created a fresh unmapped probe allocation owned solely here.
+    let owned = unsafe { OwnedAllocationHandle::from_raw(handle) };
+    driver.check(
+        // SAFETY: transfers ownership of the unmapped probe allocation to `cuMemRelease`.
+        unsafe { (driver.mem_release)(owned.into_raw()) },
+        "cuMemRelease",
+    )?;
     Ok(true)
 }
 
@@ -205,7 +254,7 @@ impl ShareableHandle {
     }
 
     /// Imports a new reference to the exported physical allocation.
-    pub(super) fn import(&self) -> Result<u64> {
+    pub(super) fn import(&self) -> Result<OwnedAllocationHandle> {
         match self {
             Self::Fabric(bytes) => {
                 let driver = driver()?;
@@ -222,7 +271,8 @@ impl ShareableHandle {
                     },
                     "cuMemImportFromShareableHandle",
                 )?;
-                Ok(handle)
+                // SAFETY: `cuMemImportFromShareableHandle` returned a fresh owned reference.
+                Ok(unsafe { OwnedAllocationHandle::from_raw(handle) })
             }
             Self::Descriptor(fd) => import_descriptor(fd.as_fd()),
         }
@@ -232,7 +282,7 @@ impl ShareableHandle {
 /// Imports a new reference to the physical allocation `descriptor` exports, a POSIX descriptor
 /// the caller keeps: the driver reads the descriptor during the call and keeps nothing of it, so
 /// a descriptor a Storage Server lent is imported as it is, without a duplicate.
-fn import_descriptor(descriptor: BorrowedFd<'_>) -> Result<u64> {
+pub(super) fn import_descriptor(descriptor: BorrowedFd<'_>) -> Result<OwnedAllocationHandle> {
     let driver = driver()?;
     let mut handle = 0;
     driver.check(
@@ -247,7 +297,8 @@ fn import_descriptor(descriptor: BorrowedFd<'_>) -> Result<u64> {
         },
         "cuMemImportFromShareableHandle",
     )?;
-    Ok(handle)
+    // SAFETY: `cuMemImportFromShareableHandle` returned a fresh owned reference.
+    Ok(unsafe { OwnedAllocationHandle::from_raw(handle) })
 }
 
 /// A reserved virtual address range, the segments mapped into it and the
@@ -306,6 +357,14 @@ impl VirtualRange {
     /// Takes ownership of one reference to a physical allocation.
     pub(crate) fn adopt(&mut self, handle: u64) {
         self.handles.push(handle);
+    }
+
+    /// Takes ownership of an [`OwnedAllocationHandle`] and returns its raw handle value for
+    /// mapping within this range.
+    pub(crate) fn adopt_owned(&mut self, handle: OwnedAllocationHandle) -> u64 {
+        let raw = handle.into_raw();
+        self.handles.push(raw);
+        raw
     }
 
     /// Transfers responsibility for decrementing `bytes` from [`CREATED`] when
@@ -501,7 +560,7 @@ pub struct SegmentedMapping {
     /// multiple segments map sub-ranges of one exported allocation), and the protection it is
     /// mapped with. A mapped segment's length is the bytes mapped at its offset, which a segment
     /// created within its reserved length ([`Self::create_within`]) holds fewer of.
-    segments: Vec<(usize, usize, Option<Arc<u64>>, Protection)>,
+    segments: Vec<(usize, usize, Option<Arc<OwnedAllocationHandle>>, Protection)>,
     /// Each segment's reserved length: what an unmapped segment's length returns to.
     reserved: Vec<usize>,
     /// Each segment's creating handle while this mapping created it and
@@ -909,8 +968,10 @@ impl SegmentedMapping {
         let protection = self.protection;
 
         // Import shareable descriptors in parallel when mapping large segmented pools so driver
-        // handle import scales across host CPUs before mapping into the reserved VA range.
-        let imported: Vec<Result<u64>> = if placed.len() >= 128 {
+        // handle import scales across host CPUs before mapping into the reserved VA range. Each
+        // imported handle is owned by `OwnedAllocationHandle`, so any unconsumed handle releases
+        // itself on drop if an earlier segment fails or a worker panics.
+        let imported: Vec<Result<OwnedAllocationHandle>> = if placed.len() >= 128 {
             let workers = placed.len().min(4);
             let chunk = placed.len().div_ceil(workers);
             let device = self.device;
@@ -918,7 +979,7 @@ impl SegmentedMapping {
                 let handles: Vec<_> = placed
                     .chunks(chunk)
                     .map(|slice| {
-                        scope.spawn(move || -> Vec<Result<u64>> {
+                        scope.spawn(move || -> Vec<Result<OwnedAllocationHandle>> {
                             let ctx = match PrimaryContext::retain(device) {
                                 Ok(ctx) => ctx,
                                 Err(err) => {
@@ -962,10 +1023,9 @@ impl SegmentedMapping {
 
         let mut mapped: Vec<(usize, usize)> = Vec::with_capacity(placed.len());
         let mut result = Ok(());
-        let mut iter = placed.iter().zip(imported);
-        for (&(index, offset, bytes, _), handle) in iter.by_ref() {
+        for (&(index, offset, bytes, _), handle) in placed.iter().zip(imported) {
             let handle = match handle {
-                Ok(raw) => raw,
+                Ok(owned) => owned,
                 Err(error) => {
                     result = Err(error);
                     break;
@@ -975,12 +1035,11 @@ impl SegmentedMapping {
             let map = driver.check(
                 // SAFETY: the target lies inside the reserved range, unmapped; CUDA requires
                 // `offset == 0` in `cuMemMap`.
-                unsafe { (driver.mem_map)(address, bytes, 0, handle, 0) },
+                unsafe { (driver.mem_map)(address, bytes, 0, handle.raw(), 0) },
                 "cuMemMap",
             );
             if let Err(error) = map {
-                // SAFETY: this handle was just imported and never stored in any segment.
-                unsafe { (driver.mem_release)(handle) };
+                // `handle` drops here and releases the imported allocation handle automatically.
                 result = Err(error);
                 break;
             }
@@ -988,13 +1047,6 @@ impl SegmentedMapping {
             self.segments[index].3 = protection;
             crate::trace::map(crate::trace::Range::Address(address));
             mapped.push((offset, bytes));
-        }
-        // Release any handles that were already imported in parallel past a failing segment.
-        for (_, leftover) in iter {
-            if let Ok(raw) = leftover {
-                // SAFETY: this handle was imported above and never stored in any segment.
-                unsafe { (driver.mem_release)(raw) };
-            }
         }
 
         // One grant per run of mapped segments that lie back to back.
@@ -1105,11 +1157,25 @@ impl SegmentedMapping {
     ///
     /// Fails if any index is out of range or the driver refuses.
     pub fn release_many(&mut self, indices: &[usize]) -> Result<()> {
+        let mut has_mapped = false;
         for &index in indices {
-            if index >= self.segments.len() {
+            let Some((_, _, handle, _)) = self.segments.get(index) else {
                 return Err(Error::invalid(format!("segment {index} does not exist")));
+            };
+            if handle.is_some() {
+                has_mapped = true;
             }
         }
+        if !has_mapped {
+            return Ok(());
+        }
+
+        // Retain and enter the context BEFORE mutating `self.segments` so a context or driver
+        // failure leaves every segment intact instead of dropping handles while VAs stay mapped.
+        let context = PrimaryContext::retain(self.device)?;
+        let _guard = context.enter()?;
+        let driver = driver()?;
+
         let mut to_release = Vec::with_capacity(indices.len());
         for &index in indices {
             let (offset, bytes, handle, _) = &mut self.segments[index];
@@ -1123,47 +1189,44 @@ impl SegmentedMapping {
             let created = self.created[index].take();
             to_release.push((address, mapped, handle, created));
         }
-        if to_release.is_empty() {
-            return Ok(());
-        }
-        let context = PrimaryContext::retain(self.device)?;
-        in_context(context.raw(), |driver| {
-            let mut result = Ok(());
-            for (address, bytes, handle, created) in to_release {
-                // SAFETY: the segment was mapped by this mapping.
-                let unmapped =
-                    driver.check(unsafe { (driver.mem_unmap)(address, bytes) }, "cuMemUnmap");
-                if unmapped.is_ok() {
-                    crate::trace::release(crate::trace::Range::Address(address));
-                    crate::trace::unmap(crate::trace::Range::Address(address));
-                }
-                result = result.and(unmapped);
-                if let Some(raw) = Arc::into_inner(handle) {
-                    // SAFETY: this was the last segment referencing the imported handle.
-                    let released =
-                        driver.check(unsafe { (driver.mem_release)(raw) }, "cuMemRelease");
-                    result = result.and(released);
-                }
-                if let Some(created) = created {
-                    // Release the creating handle synchronously when this mapping is its
-                    // last owner, avoiding a flood of per-segment reclaimer closures.
-                    if let Some(mut unique) = Arc::into_inner(created) {
-                        let (creating, created_bytes) = unique.take_created();
-                        if let Some(creating) = creating {
-                            // SAFETY: `unique` was the sole owner of the creating handle.
-                            let creating_released = driver
-                                .check(unsafe { (driver.mem_release)(creating) }, "cuMemRelease");
-                            if creating_released.is_ok() && created_bytes > 0 {
-                                count_created(self.device, created_bytes, false);
-                            }
-                            result = result.and(creating_released);
+
+        let mut result = Ok(());
+        for (address, bytes, handle, created) in to_release {
+            // SAFETY: the segment was mapped by this mapping.
+            let unmapped =
+                driver.check(unsafe { (driver.mem_unmap)(address, bytes) }, "cuMemUnmap");
+            if unmapped.is_ok() {
+                crate::trace::release(crate::trace::Range::Address(address));
+                crate::trace::unmap(crate::trace::Range::Address(address));
+            }
+            result = result.and(unmapped);
+            if let Some(owned) = Arc::into_inner(handle) {
+                // SAFETY: this was the last segment referencing the imported handle.
+                let released = driver.check(
+                    unsafe { (driver.mem_release)(owned.into_raw()) },
+                    "cuMemRelease",
+                );
+                result = result.and(released);
+            }
+            if let Some(created) = created {
+                // Release the creating handle synchronously when this mapping is its
+                // last owner, avoiding a flood of per-segment reclaimer closures.
+                if let Some(mut unique) = Arc::into_inner(created) {
+                    let (creating, created_bytes) = unique.take_created();
+                    if let Some(creating) = creating {
+                        // SAFETY: `unique` was the sole owner of the creating handle.
+                        let creating_released = driver
+                            .check(unsafe { (driver.mem_release)(creating) }, "cuMemRelease");
+                        if creating_released.is_ok() && created_bytes > 0 {
+                            count_created(self.device, created_bytes, false);
                         }
-                        drop(unique);
+                        result = result.and(creating_released);
                     }
+                    drop(unique);
                 }
             }
-            result
-        })
+        }
+        result
     }
 
     /// Changes every mapped segment's access in place, at unchanged
@@ -1221,23 +1284,31 @@ impl SegmentedMapping {
     }
 
     /// Maps `handle` at segment `index` and grants its access. Runs with the
-    /// mapping's context current.
-    fn map(&mut self, index: usize, offset: usize, bytes: usize, handle: u64) -> Result<()> {
+    /// mapping's context current. On any failure nothing remains mapped and
+    /// `handle` is released automatically via `OwnedAllocationHandle::drop`.
+    fn map(
+        &mut self,
+        index: usize,
+        offset: usize,
+        bytes: usize,
+        handle: OwnedAllocationHandle,
+    ) -> Result<()> {
         let driver = driver()?;
         let address = self.address + offset as u64;
-        let mapped = driver.check(
+        driver.check(
             // SAFETY: the target lies inside the reserved range, unmapped.
-            unsafe { (driver.mem_map)(address, bytes, 0, handle, 0) },
+            unsafe { (driver.mem_map)(address, bytes, 0, handle.raw(), 0) },
             "cuMemMap",
-        );
-        if let Err(error) = mapped {
-            // SAFETY: the handle is this mapping's own reference.
-            unsafe { (driver.mem_release)(handle) };
+        )?;
+        if let Err(error) = self.grant(offset, bytes, self.segments[index].3) {
+            // Unwind the mapping before `handle` drops so no VA range stays mapped without access.
+            // SAFETY: `address` was mapped for `bytes` immediately above and not yet exposed.
+            let _ = unsafe { (driver.mem_unmap)(address, bytes) };
             return Err(error);
         }
         self.segments[index].2 = Some(Arc::new(handle));
         crate::trace::map(crate::trace::Range::Address(address));
-        self.grant(offset, bytes, self.segments[index].3)
+        Ok(())
     }
 
     /// Grants `protection` over one mapped segment to every device of
@@ -1282,9 +1353,12 @@ impl Drop for SegmentedMapping {
                 crate::trace::release(segment);
                 crate::trace::unmap_dropped(segment);
                 match Arc::into_inner(handle) {
-                    Some(raw) => {
-                        self.range
-                            .defer_segment(self.address + *offset as u64, *bytes, raw);
+                    Some(owned) => {
+                        self.range.defer_segment(
+                            self.address + *offset as u64,
+                            *bytes,
+                            owned.into_raw(),
+                        );
                     }
                     None => {
                         self.range
@@ -1311,6 +1385,20 @@ impl Drop for SegmentedMapping {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_allocation_handle_transfers_and_disarms_drop() {
+        // SAFETY: zero is never passed to `cuMemRelease` on drop, and non-zero is disarmed via
+        // `into_raw` before drop so no CUDA driver call occurs on a CPU-only test host.
+        let empty = unsafe { OwnedAllocationHandle::from_raw(0) };
+        assert_eq!(empty.raw(), 0);
+        drop(empty);
+
+        // SAFETY: synthetic sentinel disarmed via `into_raw` before drop.
+        let owned = unsafe { OwnedAllocationHandle::from_raw(0xDEAD_BEEF) };
+        assert_eq!(owned.raw(), 0xDEAD_BEEF);
+        assert_eq!(owned.into_raw(), 0xDEAD_BEEF);
+    }
 
     #[test]
     fn fabric_probe_distinguishes_permanent_unsupport_from_transient_oom() {

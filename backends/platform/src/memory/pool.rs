@@ -30,7 +30,7 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::vmm::{HandleType, Protection, ShareableHandle};
+use super::vmm::{HandleType, OwnedAllocationHandle, Protection, ShareableHandle};
 use crate::driver::{in_context, reserve_addresses};
 use crate::sys::cuda as sys;
 use crate::{DeviceId, Error, PinnedBuffer, PrimaryContext, Result, Stream, reclaim};
@@ -401,7 +401,7 @@ impl VirtualPool {
             )));
         }
         let offset = self.used as u64;
-        let handle = self.map_handle(offset, bytes)?;
+        let handle = self.map_chunk(offset, bytes)?.commit();
         self.used += bytes;
         let block = Arc::new(Block::new(
             handle,
@@ -474,7 +474,8 @@ impl VirtualPool {
         let mut given = Vec::with_capacity(parts);
         for _ in 0..parts {
             let offset = self.used as u64;
-            let handle = match self.map_handle(offset, bytes) {
+            let mapped = self.map_chunk(offset, bytes).map(MappedChunk::commit);
+            let handle = match mapped {
                 Ok(handle) => handle,
                 Err(error) => {
                     for (address, _) in given {
@@ -593,35 +594,46 @@ impl VirtualPool {
     }
 
     /// Creates `bytes` of physical storage and maps it at `offset`, readable
-    /// and writable by the pool's device and its peers, reservation it against the
-    /// pool's budget first when the pool has one. Returns the block.
-    fn map_handle(&self, offset: u64, bytes: usize) -> Result<u64> {
+    /// and writable by the pool's device and its peers, reserving it against the
+    /// pool's budget first when the pool has one.
+    ///
+    /// Returns a [`MappedChunk`] guard that automatically unmaps the virtual range,
+    /// releases the physical handle, and restores the quota reservation if dropped
+    /// before [`MappedChunk::commit`].
+    fn map_chunk(&self, offset: u64, bytes: usize) -> Result<MappedChunk<'_>> {
         if let Some(quota) = &self.quota {
             let total = self.mapped_bytes() as u64 + bytes as u64;
             // The reservation comes first: a refusal must leave nothing mapped.
             quota.budget.reserve(self.device, quota.kind, total)?;
         }
+        let mut chunk = MappedChunk {
+            pool: self,
+            offset,
+            bytes,
+            handle: None,
+            mapped: false,
+            quota_reserved: self.quota.is_some(),
+        };
         let ordinal = self.device.handle()?;
         let address = self.address + offset;
-        let mapped = in_context(self.context.raw(), |driver| {
+        in_context(self.context.raw(), |driver| {
             let properties = sys::CUmemAllocationProp::device(ordinal, self.handle_type.raw());
-            let mut handle = 0;
+            let mut raw = 0;
             driver.check(
-                // SAFETY: the driver reads the local properties and writes one
-                // handle.
-                unsafe { (driver.mem_create)(&mut handle, bytes, &properties, 0) },
+                // SAFETY: the driver reads the local properties and writes one handle.
+                unsafe { (driver.mem_create)(&mut raw, bytes, &properties, 0) },
                 "cuMemCreate",
             )?;
-            // SAFETY: the target lies inside the reservation and is unmapped.
-            let mapped = driver.check(
-                unsafe { (driver.mem_map)(address, bytes, 0, handle, 0) },
+            // SAFETY: `cuMemCreate` returned a fresh handle owned exclusively by `chunk`.
+            chunk.handle = Some(unsafe { OwnedAllocationHandle::from_raw(raw) });
+
+            driver.check(
+                // SAFETY: the target lies inside the reservation and is unmapped.
+                unsafe { (driver.mem_map)(address, bytes, 0, raw, 0) },
                 "cuMemMap",
-            );
-            if let Err(error) = mapped {
-                // SAFETY: the handle created above, never mapped.
-                let _ = unsafe { (driver.mem_release)(handle) };
-                return Err(error);
-            }
+            )?;
+            chunk.mapped = true;
+
             let access: Vec<sys::CUmemAccessDesc> = self
                 .access
                 .iter()
@@ -630,34 +642,12 @@ impl VirtualPool {
                 })
                 .collect();
             // SAFETY: the range was mapped above; the descriptors are live.
-            let granted = driver.check(
+            driver.check(
                 unsafe { (driver.mem_set_access)(address, bytes, access.as_ptr(), access.len()) },
                 "cuMemSetAccess",
-            );
-            if let Err(error) = granted {
-                // SAFETY: unmaps what was mapped above.
-                let _ = unsafe { (driver.mem_unmap)(address, bytes) };
-                // SAFETY: releases the handle created above, now unmapped.
-                let _ = unsafe { (driver.mem_release)(handle) };
-                return Err(error);
-            }
-            Ok(handle)
-        });
-
-        match mapped {
-            Ok(handle) => Ok(handle),
-            Err(error) => {
-                // Nothing stayed mapped, so the pool's total is what it was
-                // before the reservation; restoring it must not mask the failure.
-                if let Some(quota) = &self.quota {
-                    let _ =
-                        quota
-                            .budget
-                            .reserve(self.device, quota.kind, self.mapped_bytes() as u64);
-                }
-                Err(error)
-            }
-        }
+            )
+        })?;
+        Ok(chunk)
     }
 
     /// Copies every chunk's contents to page-locked host storage and releases
@@ -685,6 +675,9 @@ impl VirtualPool {
             let Some(block) = self.chunks[index].block.clone() else {
                 continue;
             };
+            if !block.is_mapped() {
+                continue;
+            }
             let bytes = self.chunks[index].bytes;
             let address = self.address + self.chunks[index].offset;
             let saved = PinnedBuffer::new(self.device, bytes)?;
@@ -699,26 +692,15 @@ impl VirtualPool {
                 )
             })?;
             stream.synchronize()?;
-            in_context(self.context.raw(), |driver| {
-                driver.check(
-                    // SAFETY: the chunk was mapped by this pool and nothing
-                    // addresses it while the pool is suspended.
-                    unsafe { (driver.mem_unmap)(address, bytes) },
-                    "cuMemUnmap",
-                )?;
-                // SAFETY: the handle is this pool's reference.
-                driver.check(unsafe { (driver.mem_release)(block.raw()) }, "cuMemRelease")
-            })?;
-            // The block stays with the chunk: a buffer given out before the
-            // suspension still holds it, and its address and contents are what
-            // the restore brings back. Only its handle goes.
-            if let Some(block) = &self.chunks[index].block {
-                block.unmap();
+            // The block stays with the chunk: a buffer given out before the suspension still
+            // holds it, and its address and contents are what the restore brings back. Only its
+            // handle goes. Retain `saved` whenever unmapping succeeded so a subsequent restore
+            // can still recover the contents even if `cuMemRelease` reported an error.
+            let released = self.release_chunk(index);
+            if !block.is_mapped() {
+                self.chunks[index].saved = Some(saved);
             }
-            self.chunks[index].saved = Some(saved);
-            // The device maps this storage no longer, so its budget must stop
-            // counting it: an over-count would refuse an allocation that fits.
-            self.reserve_total();
+            released?;
         }
         self.suspended = true;
         Ok(())
@@ -750,24 +732,28 @@ impl VirtualPool {
                 continue;
             }
             let (offset, bytes) = (self.chunks[index].offset, self.chunks[index].bytes);
-            let handle = match self.map_handle(offset, bytes) {
-                Ok(handle) => handle,
+            let existing = self.chunks[index].block.clone();
+            let mapped_chunk = match self.map_chunk(offset, bytes) {
+                Ok(chunk) => chunk,
                 Err(error) => {
                     failure = Some(error);
                     break;
                 }
             };
-            // The chunk keeps the block it had, so every buffer given out
-            // before the suspension names the storage this restore created.
-            self.chunks[index].protection = Protection::ReadWrite;
-            match self.chunks[index].block.clone() {
+            // The chunk keeps the block it had, so every buffer given out before the suspension
+            // names the storage this restore created. If `block.remap` fails, `mapped_chunk`
+            // drops immediately and unmaps/releases the storage and restores quota automatically.
+            match existing {
                 Some(block) => {
-                    if let Err(error) = block.remap(handle) {
+                    if let Err(error) = block.remap(mapped_chunk.raw()) {
                         failure = Some(error);
                         break;
                     }
+                    let _ = mapped_chunk.commit();
+                    self.chunks[index].protection = Protection::ReadWrite;
                 }
                 None => {
+                    let handle = mapped_chunk.commit();
                     self.chunks[index].block = Some(Arc::new(Block::new(
                         handle,
                         bytes,
@@ -819,8 +805,6 @@ impl VirtualPool {
         }
     }
 
-    /// Releases the chunk `index` this pool mapped, keeping its saved contents
-    /// and the reserved total true to what the pool maps.
     /// Releases the storage of the chunk at `index` and keeps the block: a
     /// buffer given out before may still hold it, and a pool that was rolled
     /// back out of a restore may be restored again into the same block.
@@ -833,22 +817,76 @@ impl VirtualPool {
         }
         let address = self.address + self.chunks[index].offset;
         let bytes = self.chunks[index].bytes;
-        in_context(self.context.raw(), |driver| {
-            driver.check(
+        let raw = block.raw();
+        let (unmapped, released) = in_context(self.context.raw(), |driver| {
+            let unmapped = driver.check(
                 // SAFETY: the chunk was mapped by this pool and nothing
                 // addresses it while the pool is suspended.
                 unsafe { (driver.mem_unmap)(address, bytes) },
                 "cuMemUnmap",
-            )?;
-            driver.check(
+            );
+            if unmapped.is_err() {
+                return Ok((unmapped, Ok(())));
+            }
+            let released = driver.check(
                 // SAFETY: the handle is this pool's reference.
-                unsafe { (driver.mem_release)(block.raw()) },
+                unsafe { (driver.mem_release)(raw) },
                 "cuMemRelease",
-            )
+            );
+            Ok((Ok(()), released))
         })?;
+        unmapped?;
+        // Always clear the block's mapped state and update the budget once `cuMemUnmap`
+        // succeeded, even if `cuMemRelease` failed, so `Drop` never double-unmaps it.
         block.unmap();
         self.reserve_total();
-        Ok(())
+        released
+    }
+}
+
+/// Uncommitted mapped chunk of a [`VirtualPool`].
+///
+/// Dropping it before [`Self::commit`] unmaps the virtual range (if mapped), releases its
+/// [`OwnedAllocationHandle`], and restores the pool's budget reservation so partial failures
+/// leak neither physical storage nor quota.
+struct MappedChunk<'a> {
+    pool: &'a VirtualPool,
+    offset: u64,
+    bytes: usize,
+    handle: Option<OwnedAllocationHandle>,
+    mapped: bool,
+    quota_reserved: bool,
+}
+
+impl MappedChunk<'_> {
+    fn raw(&self) -> u64 {
+        self.handle.as_ref().map_or(0, OwnedAllocationHandle::raw)
+    }
+
+    fn commit(mut self) -> u64 {
+        self.mapped = false;
+        self.quota_reserved = false;
+        self.handle
+            .take()
+            .map_or(0, OwnedAllocationHandle::into_raw)
+    }
+}
+
+impl Drop for MappedChunk<'_> {
+    fn drop(&mut self) {
+        if self.mapped {
+            let address = self.pool.address + self.offset;
+            let bytes = self.bytes;
+            let _ = in_context(self.pool.context.raw(), |driver| {
+                // SAFETY: `address` was mapped by this guard for `bytes` and never exposed.
+                let _ = unsafe { (driver.mem_unmap)(address, bytes) };
+                Ok(())
+            });
+        }
+        drop(self.handle.take());
+        if self.quota_reserved {
+            self.pool.reserve_total();
+        }
     }
 }
 
