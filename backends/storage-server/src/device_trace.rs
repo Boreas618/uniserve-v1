@@ -186,6 +186,9 @@ struct Names {
     entries: HashMap<(String, String), usize>,
     /// Per entry index, its owning stream index.
     entry_streams: Vec<usize>,
+    /// Last line in the trace that references each traced point id (`record`/`wait`/`observe`),
+    /// so `Replay` can forget points from `DeviceModel` as soon as no later record names them.
+    last_point_line: HashMap<u64, usize>,
 }
 
 impl Names {
@@ -201,6 +204,11 @@ impl Names {
             {
                 let next = names.ranks.len();
                 names.ranks.entry(rank.to_owned()).or_insert(next);
+            }
+            if matches!(record.kind.as_str(), "record" | "wait" | "observe")
+                && let Ok(p) = record.number("p")
+            {
+                names.last_point_line.insert(p, record.line);
             }
             if record.kind == "entry" {
                 let stream_name = record.field("s")?;
@@ -282,18 +290,34 @@ impl Replay<'_> {
             if passed {
                 return Ok(true);
             }
-            if self.model.is_lost(stream) {
+            if !self.pass_one(stream)? {
                 return Ok(false);
             }
-            if let Some(Item::Wait(waited)) = self.model.next_item(stream)
-                && !self.pass_to(waited)?
-            {
+        }
+    }
+
+    /// Passes one item on `stream`, recursively advancing any stream its head `Wait` is blocked
+    /// on (reading `(stream, pos)` directly from the queued `Wait`, so waited points may already
+    /// have been forgotten).
+    fn pass_one(&mut self, stream: usize) -> Result<bool, String> {
+        if self.model.is_lost(stream) {
+            return Ok(false);
+        }
+        while let Some(blocker) = self.model.next_wait_blocker(stream) {
+            if !self.pass_one(blocker)? {
                 return Ok(false);
             }
-            self.checked.passes += 1;
-            if self.take(DeviceInput::Pass { stream })?.is_some() {
-                return Ok(false);
-            }
+        }
+        self.checked.passes += 1;
+        Ok(self.take(DeviceInput::Pass { stream })?.is_none())
+    }
+
+    /// Drops `traced` from live point state when `line` was the last trace line referencing it.
+    fn maybe_forget_point(&mut self, traced: u64, line: usize) {
+        if self.names.last_point_line.get(&traced) == Some(&line)
+            && let Some(point) = self.points.remove(&traced)
+        {
+            self.model.forget_point(point);
         }
     }
 
@@ -348,6 +372,7 @@ impl Replay<'_> {
         self.take(DeviceInput::Record { stream })?;
         self.pass_to(point)?;
         self.take(DeviceInput::Observe { point })?;
+        self.model.forget_point(point);
         Ok(())
     }
 
@@ -355,6 +380,9 @@ impl Replay<'_> {
     /// `unit`, before a `Grow` of `unit` (`Grow` requires neither `tbl` nor `dtbl` to name it).
     /// Never passes uses, records, or waits.
     fn pass_cleared_tables(&mut self, unit: usize) -> Result<(), String> {
+        if self.model.unit_dtbl_refs(unit) == 0 {
+            return Ok(());
+        }
         for entry in 0..self.model.entries_len() {
             if self.model.dtbl_unit(entry) == Some(unit) && self.model.tbl_unit(entry) != Some(unit)
             {
@@ -369,6 +397,9 @@ impl Replay<'_> {
                     if self.model.dtbl_unit(entry) != Some(unit) {
                         break;
                     }
+                }
+                if self.model.unit_dtbl_refs(unit) == 0 {
+                    break;
                 }
             }
         }
@@ -447,32 +478,45 @@ impl Replay<'_> {
                 }
             }
             "record" => {
+                let traced = record.number("p")?;
                 let point = self.model.counts().1;
-                self.points.insert(record.number("p")?, point);
-                DeviceInput::Record {
-                    stream: self.stream(record)?,
+                if let Some(previous) = self.points.insert(traced, point) {
+                    self.model.forget_point(previous);
                 }
+                let input = DeviceInput::Record {
+                    stream: self.stream(record)?,
+                };
+                self.apply(record, input)?;
+                self.maybe_forget_point(traced, record.line);
+                return Ok(());
             }
             "wait" => {
                 let stream = self.stream(record)?;
-                let Some(&point) = self.points.get(&record.number("p")?) else {
+                let traced = record.number("p")?;
+                let Some(&point) = self.points.get(&traced) else {
                     self.checked.unknown_points += 1;
                     return Ok(());
                 };
                 if self.model.point(point).map(|(on, _)| on) == Some(stream) {
                     self.checked.own_waits += 1;
+                    self.maybe_forget_point(traced, record.line);
                     return Ok(());
                 }
-                DeviceInput::Wait { stream, point }
+                self.apply(record, DeviceInput::Wait { stream, point })?;
+                self.maybe_forget_point(traced, record.line);
+                return Ok(());
             }
             "observe" => {
-                let Some(&point) = self.points.get(&record.number("p")?) else {
+                let traced = record.number("p")?;
+                let Some(&point) = self.points.get(&traced) else {
                     self.checked.unknown_points += 1;
                     return Ok(());
                 };
                 self.checked.observations += 1;
                 self.pass_to(point)?;
-                DeviceInput::Observe { point }
+                self.apply(record, DeviceInput::Observe { point })?;
+                self.maybe_forget_point(traced, record.line);
+                return Ok(());
             }
             "report" => {
                 let name = record.field("rank")?;
@@ -501,9 +545,16 @@ impl Replay<'_> {
             }
             "return" => {
                 let traced = record.number("l")?;
-                DeviceInput::Return {
-                    lease: self.leases.get(&traced).copied().unwrap_or(usize::MAX),
+                let lease = self.leases.get(&traced).copied().unwrap_or(usize::MAX);
+                if let Some(rule) = self.take(DeviceInput::Return { lease })? {
+                    self.checked.refusals.push(Refusal {
+                        record: record.clone(),
+                        rule,
+                    });
+                } else {
+                    self.leases.remove(&traced);
                 }
+                return Ok(());
             }
             "map" => {
                 let name = record.field("range")?;
@@ -535,10 +586,13 @@ impl Replay<'_> {
                     // A unit unmapped because its owner dropped took the tables that named it
                     // along: clear any entry naming it (stamping all steps issued so far) before
                     // checking the give-back.
-                    if record.field("drop") == Ok("1") {
+                    if record.field("drop") == Ok("1") && self.model.unit_tbl_refs(unit) != 0 {
                         for entry in 0..self.model.entries_len() {
                             if self.model.tbl_unit(entry) == Some(unit) {
                                 self.take(DeviceInput::SetEntry { entry, unit: None })?;
+                                if self.model.unit_tbl_refs(unit) == 0 {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -947,5 +1001,142 @@ return t=8 l=5
         assert_eq!(joined.words, 4);
         assert_eq!(joined.unmatched, 1);
         assert_eq!(joined.ahead, vec![(3, 3, 25)]);
+    }
+
+    /// A cross-stream wait whose waited point is never directly observed (so `Replay` forgets it
+    /// right after `wait`) still passes cleanly when the waiting stream's later point is observed.
+    #[test]
+    fn cross_stream_wait_passes_after_waited_point_is_forgotten() {
+        let text = "\
+map t=1 range=addr:0x1000
+grant t=2 l=1 range=addr:0x1000
+issue t=3 s=0x10 rank=- batch=0 range=addr:0x1000 w=1 fill=1 move=0 lease=1
+record t=4 s=0x10 p=10
+wait t=5 s=0x20 p=10
+issue t=6 s=0x20 rank=- batch=0 range=addr:0x1000 w=0 fill=0 move=0 lease=1
+record t=7 s=0x20 p=20
+observe t=8 p=20
+return t=9 l=1
+release t=10 range=addr:0x1000
+unmap t=11 range=addr:0x1000
+";
+        let checked = check(&records(text), None).unwrap();
+        assert!(checked.refusals.is_empty(), "{}", describe(&checked, 3));
+    }
+
+    /// Compaction bounds live executable state across long runs while keeping every refusal rule
+    /// identical to full history (`Rule::Unknown`, `Rule::Table`, `Rule::Stamp`, `Rule::Leased`).
+    #[test]
+    fn compaction_bounds_live_state_across_long_runs_and_preserves_refusals() {
+        let mut model = DeviceModel::new(2, 1, &vec![true], 1, &vec![0]);
+        let step = |model: &mut DeviceModel, input: DeviceInput| -> Option<Rule> {
+            model.take(input);
+            let mut refused = None;
+            while let Some(DeviceOutput::Refused { rule }) = model.next() {
+                refused = Some(rule);
+            }
+            refused
+        };
+
+        assert_eq!(step(&mut model, DeviceInput::Map { range: 0 }), None);
+
+        for round in 1..=10_000u64 {
+            let lease = model.counts().3;
+            assert_eq!(step(&mut model, DeviceInput::Grant { range: 0 }), None);
+            assert_eq!(
+                step(
+                    &mut model,
+                    DeviceInput::SetEntry {
+                        entry: 0,
+                        unit: Some(0),
+                    },
+                ),
+                None
+            );
+            assert_eq!(
+                step(
+                    &mut model,
+                    DeviceInput::Issue {
+                        stream: 0,
+                        rank: Some(0),
+                        batch: round,
+                        range: 0,
+                        write: true,
+                        fill: true,
+                        moved: false,
+                        lease: Some(lease),
+                        tables: true,
+                    },
+                ),
+                None
+            );
+            let p0 = model.counts().1;
+            assert_eq!(step(&mut model, DeviceInput::Record { stream: 0 }), None);
+            assert_eq!(
+                step(
+                    &mut model,
+                    DeviceInput::Wait {
+                        stream: 1,
+                        point: p0,
+                    },
+                ),
+                None
+            );
+            // Forget `p0` immediately: `Pass(1)` still sees `(stream=0, pos)` inline on the wait.
+            model.forget_point(p0);
+            assert_eq!(
+                step(&mut model, DeviceInput::Observe { point: p0 }),
+                Some(Rule::Unknown)
+            );
+
+            assert_eq!(
+                step(
+                    &mut model,
+                    DeviceInput::SetEntry {
+                        entry: 0,
+                        unit: None,
+                    },
+                ),
+                None
+            );
+            // Step on stream 0 has not ended yet: GiveBack must refuse with `Rule::Stamp`.
+            if round == 10_000 {
+                assert_eq!(
+                    step(&mut model, DeviceInput::GiveBack { unit: 0 }),
+                    Some(Rule::Stamp)
+                );
+            }
+
+            let p1 = model.counts().1;
+            assert_eq!(step(&mut model, DeviceInput::Record { stream: 1 }), None);
+            // Pass stream 0 through SetEntry(Some), Issue, Record(p0), SetEntry(None).
+            for _ in 0..4 {
+                assert_eq!(step(&mut model, DeviceInput::Pass { stream: 0 }), None);
+            }
+            // Pass stream 1 through Wait(p0), Record(p1).
+            for _ in 0..2 {
+                assert_eq!(step(&mut model, DeviceInput::Pass { stream: 1 }), None);
+            }
+            assert_eq!(step(&mut model, DeviceInput::Observe { point: p1 }), None);
+            model.forget_point(p1);
+            assert_eq!(
+                step(
+                    &mut model,
+                    DeviceInput::Report {
+                        rank: 0,
+                        batch: round,
+                    },
+                ),
+                None
+            );
+            assert_eq!(step(&mut model, DeviceInput::Return { lease }), None);
+            assert_eq!(step(&mut model, DeviceInput::GiveBack { unit: 0 }), None);
+            assert_eq!(step(&mut model, DeviceInput::Grow { unit: 0 }), None);
+        }
+
+        // All live containers stay empty after draining, while total historical counts advanced.
+        assert_eq!(model.live_counts(), (0, 0, 0, 0));
+        assert_eq!(model.counts(), (2, 20_000, 10_000, 10_000));
+        assert!(!model.faulted());
     }
 }
