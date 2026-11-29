@@ -51,6 +51,8 @@ FIELDS = [
     ("index_query", "*u8"),
     ("key", "*u8"),
     ("value", "*u8"),
+    ("key_written", "*u8"),
+    ("value_written", "*u8"),
     ("index_keys", "*u8"),
     ("index_stride", "i64"),
     ("groups_per_block", "i64"),

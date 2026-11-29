@@ -156,6 +156,8 @@ enum Field {
     IndexQuery,
     Key,
     Value,
+    KeyWritten,
+    ValueWritten,
     IndexKeys,
     IndexStride,
     GroupsPerBlock,
@@ -559,8 +561,8 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
         let module = compute::module(SOURCE, &[])?;
 
         // The contexts: the cache's keys, values and index keys, and the ring's two fields.
-        let keys = context::pages(a.kv_present, a.layer, KEYS)?;
-        let values = context::pages(a.kv_present, a.layer, VALUES)?;
+        let mut keys = context::pages(a.kv_present, a.layer, KEYS)?;
+        let mut values = context::pages(a.kv_present, a.layer, VALUES)?;
         let mut index = context::pages(a.kv_present, a.layer, INDEX_KEYS)?;
         let mut ring_keys = context::field(a.ring, a.layer, RING_KEYS)?;
         let mut ring_positions = context::field(a.ring, a.layer, RING_POSITIONS)?;
@@ -630,6 +632,11 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
             )));
         }
         let columns = index_width * groups_per_block;
+        // The cache's element type as the module reads it (`EVOSERVE_DTYPE_*`).
+        let kv_code = match encoded {
+            true => 6,
+            false => 4,
+        };
 
         // The attention block's hyper-connection.
         let hidden = padded(a.hidden, rows)?;
@@ -705,17 +712,27 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
             .integer(Field::Capacity, a.capacity)
             .integer(Field::Lanes, lanes)
             .integer(Field::Axes, a.axes)
+            // A BF16 cache takes the step's rows from this stage, at the lent slots; an E4M3
+            // cache from the runtime's write below, which keeps its block scales.
+            .integer(Field::KvDtype, kv_code)
+            .write(Field::KvKeys, &mut keys.blocks)
+            .write(Field::KvValues, &mut values.blocks)
+            .integer(Field::KvStride, kv_stride)
+            .integer(Field::Page, page)
+            .bound_mut(Field::KeyWritten, &mut keys.written)
+            .bound_mut(Field::ValueWritten, &mut values.written)
             .run(&module)?;
         drop((keys, values));
 
-        // The cache write: the runtime's, which keeps the cache's element type and block scales.
-        call::<KvWrite>(KvWriteArgs {
-            key: &key.narrow(0, 0, tokens)?,
-            value: &value.narrow(0, 0, tokens)?,
-            past: a.kv_past,
-            present: a.kv_present,
-            layer: a.layer,
-        })?;
+        if encoded {
+            call::<KvWrite>(KvWriteArgs {
+                key: &key.narrow(0, 0, tokens)?,
+                value: &value.narrow(0, 0, tokens)?,
+                past: a.kv_past,
+                present: a.kv_present,
+                layer: a.layer,
+            })?;
+        }
         drop((key, value));
 
         // The index scores, the selection, the attention and its gate.
@@ -750,10 +767,6 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
         let mut partial = Tensor::temporary(&[rows, HEADS, splits, HEAD], DType::F32);
         let mut lse = Tensor::temporary(&[rows, HEADS, splits], DType::F32);
         let mut attended = Tensor::temporary(&[rows, HEADS * HEAD], DType::Bf16);
-        let kv_code = match encoded {
-            true => 6,
-            false => 4,
-        };
         Launch::new(Stage::Attend)
             .step(rows, tokens, at.multiprocessors)
             .read(Field::Projected, &projected)
