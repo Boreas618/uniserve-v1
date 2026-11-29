@@ -381,7 +381,7 @@ pub(crate) fn control_label(configuration: Option<&str>) -> String {
 /// A metric's total over its series in one reading of a store's totals
 /// ([`crate::telemetry::totals`]), 0 when it has none; `None` when the
 /// reading is unavailable.
-pub(crate) fn metric_total(totals: &Value, name: &str) -> Option<f64> {
+fn metric_total(totals: &Value, name: &str) -> Option<f64> {
     Some(
         totals
             .as_object()?
@@ -394,28 +394,35 @@ pub(crate) fn metric_total(totals: &Value, name: &str) -> Option<f64> {
 
 /// Item 5: the check-failure total 0 in every server's store after the window
 /// (one at least must have been read), and the replay's `pass`.
-fn invariants(run: &Path, check_metric: &str, replay: &Path) -> Result<Map<String, Value>> {
-    let metrics: Value = serde_json::from_slice(&std::fs::read(run.join("server_metrics.json"))?)?;
+pub(crate) fn invariants(
+    run: &Path,
+    check_metric: &str,
+    replay: Option<&Path>,
+) -> Result<Map<String, Value>> {
+    let metrics_path = run.join("server_metrics.json");
+    let metrics: Value = serde_json::from_slice(
+        &std::fs::read(&metrics_path)
+            .with_context(|| format!("reading {}", metrics_path.display()))?,
+    )?;
     let failures: Map<String, Value> = metrics["after"]
         .as_object()
         .into_iter()
         .flatten()
         .map(|(origin, totals)| (origin.clone(), metric_total(totals, check_metric).into()))
         .collect();
-    let verdict: Value = serde_json::from_slice(
-        &std::fs::read(replay).with_context(|| format!("reading {}", replay.display()))?,
-    )?;
-    let verdict = verdict.get("verdict").cloned().unwrap_or(Value::Null);
+    let mut pass =
+        !failures.is_empty() && failures.values().all(|count| count.as_f64() == Some(0.0));
     let mut item = Map::new();
-    item.insert(
-        "pass".into(),
-        (!failures.is_empty()
-            && failures.values().all(|count| count.as_f64() == Some(0.0))
-            && verdict == "pass")
-            .into(),
-    );
+    if let Some(replay) = replay {
+        let verdict: Value = serde_json::from_slice(
+            &std::fs::read(replay).with_context(|| format!("reading {}", replay.display()))?,
+        )?;
+        let verdict = verdict.get("verdict").cloned().unwrap_or(Value::Null);
+        pass &= verdict == "pass";
+        item.insert("replay".into(), verdict);
+    }
+    item.insert("pass".into(), pass.into());
     item.insert("check_failures".into(), Value::Object(failures));
-    item.insert("replay".into(), verdict);
     Ok(item)
 }
 
@@ -633,7 +640,7 @@ pub fn change_report(
     items.insert("admitted_throughout".into(), Value::Object(admitted));
     items.insert(
         "invariants_hold".into(),
-        Value::Object(invariants(run, check_metric, replay)?),
+        Value::Object(invariants(run, check_metric, Some(replay))?),
     );
     if let Some((name, block_size)) = switch {
         items.insert(
@@ -703,7 +710,7 @@ pub fn fault_report(
     );
     items.insert(
         "invariants_hold".into(),
-        Value::Object(invariants(run, check_metric, replay)?),
+        Value::Object(invariants(run, check_metric, Some(replay))?),
     );
     let pass = items
         .values()
