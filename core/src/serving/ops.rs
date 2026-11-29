@@ -830,7 +830,7 @@ impl Serving {
             final(self).spec_inv(),
     {
         let ghost pre = *self;
-        let (g, idx) = match self.contexts.find_block(block) {
+        let (g, digest) = match self.contexts.find_block(block) {
             Some(found) => found,
             None => {
                 if demote {
@@ -844,7 +844,6 @@ impl Serving {
                 return;
             },
         };
-        let digest = *self.contexts.shared[g].key_at(idx);
         if self.contexts.tier_holds(&digest) {
             if demote {
                 self.stored(Stored { block, demote: true });
@@ -3610,6 +3609,7 @@ impl Serving {
     }
 
     /// The pool's answer to a reservation.
+    #[verifier::spinoff_prover]
     fn grown(&mut self, grown: Grown)
         requires
             old(self).spec_inv(),

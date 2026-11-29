@@ -11,7 +11,9 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use super::keys::*;
 #[cfg(verus_keep_ghost)]
-use super::safety::{lemma_snap_frame, spec_snaps_kept};
+use super::safety::{
+    lemma_held_inv_frame, lemma_id_index_frame, lemma_snap_frame, spec_snaps_kept,
+};
 #[cfg(verus_keep_ghost)]
 use super::spec::*;
 use super::types::*;
@@ -1073,6 +1075,33 @@ impl Contexts {
                 by {};
             };
             lemma_forward_preserves(pre, *self, request, delta);
+            lemma_id_index_frame(pre, *self);
+            assert forall|rr: int, c: int, k: int|
+                0 <= rr < self.reqs@.len()
+                && self.reqs@[rr].state == RequestState::Running
+                && 0 <= c < self.decls@.len()
+                && 0 <= k < self.num_indices as int implies
+                match #[trigger] self.reqs@[rr].tab@[c]@[k] {
+                    Cell::Shared(d) => pre.cell_holds_shared(self.reqs@[rr].group as int, d, rr, c, k),
+                    _ => true,
+                }
+            by {
+                if rr != request as int {
+                    assert(self.reqs@[rr] == pre.reqs@[rr]);
+                } else {
+                    assert(self.reqs@[rr].tab@ == pre.reqs@[rr].tab@);
+                }
+            };
+            assert forall|g: int, d: crate::key::Key, rr: int, c: int, k: int|
+                #[trigger] pre.cell_holds_shared(g, d, rr, c, k) implies self.cell_holds_shared(g, d, rr, c, k)
+            by {
+                if rr != request as int {
+                    assert(self.reqs@[rr] == pre.reqs@[rr]);
+                } else {
+                    assert(self.reqs@[rr].tab@ == pre.reqs@[rr].tab@);
+                }
+            };
+            lemma_held_inv_frame(pre, *self);
         }
         let ghost mid = *self;
         self.emit(Output::Forwarded { request });

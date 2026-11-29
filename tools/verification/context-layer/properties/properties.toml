@@ -74,7 +74,7 @@ states = "A request that changes groups keeps every position it holds"
 status = "proved"
 proof = "proof/ContextStep.tla"
 theorem = "HandoffSafe"
-verus = "core/src/contexts/ops_fault_move.rs::lemma_move_preserves"
+verus = "core/src/contexts/ops_move.rs::lemma_move_preserves"
 
 [[property]]
 id = "C8"
@@ -85,7 +85,7 @@ states = "A lost step costs a request only its own positions unless it overwrote
 status = "proved"
 proof = "proof/ContextStep.tla"
 theorem = "FaultSafe"
-verus = "core/src/contexts/ops_fault_move.rs::lemma_fault_preserves"
+verus = "core/src/contexts/ops_fault.rs::lemma_fault_preserves"
 
 [[property]]
 id = "C9"

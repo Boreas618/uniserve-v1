@@ -158,8 +158,8 @@ HAZARDS: tuple[Hazard, ...] = (
         mutations=(
             Mutation(
                 rel_path=f"{CONTEXTS}/ops_commit.rs",
-                old="            if k != idx && !matches!(row[k], Cell::Empty) {",
-                new="            if false && k != idx && !matches!(row[k], Cell::Empty) {",
+                old="            if k != idx {\n                let cell = row[k];\n                if !matches!(cell, Cell::Empty) {",
+                new="            if false && k != idx {\n                let cell = row[k];\n                if !matches!(cell, Cell::Empty) {",
             ),
         ),
         workload="snapshots",
@@ -170,9 +170,15 @@ HAZARDS: tuple[Hazard, ...] = (
         # Only a block no request of its group holds is reclaimed.
         mutations=(
             Mutation(
-                rel_path=f"{CONTEXTS}/ops_basic.rs",
-                old="        if self.group_holds(g, &digest) {",
-                new="        if false && self.group_holds(g, &digest) {",
+                rel_path=f"{CONTEXTS}/ops_tier.rs",
+                old=(
+                    '        if self.group_holds(g, &digest) {\n'
+                    '            self.emit(Output::Rejected { reason: "reclaim: block held" });'
+                ),
+                new=(
+                    '        if false && self.group_holds(g, &digest) {\n'
+                    '            self.emit(Output::Rejected { reason: "reclaim: block held" });'
+                ),
             ),
         ),
         workload="reclaim",
@@ -211,12 +217,12 @@ HAZARDS: tuple[Hazard, ...] = (
         # request starts again.
         mutations=(
             Mutation(
-                rel_path=f"{CONTEXTS}/ops_fault_move.rs",
+                rel_path=f"{CONTEXTS}/ops_fault.rs",
                 old="                if overwritten && self.reqs[r].steps[0].forwarded {",
                 new="                if false && overwritten && self.reqs[r].steps[0].forwarded {",
             ),
         ),
-        verus=("contexts::ops_fault_move", "*Contexts::fault"),
+        verus=("contexts::ops_fault", "*Contexts::fault"),
     ),
     Hazard(
         name="Versionless",
@@ -252,7 +258,7 @@ HAZARDS: tuple[Hazard, ...] = (
         # overwritten context starts again.
         mutations=(
             Mutation(
-                rel_path=f"{CONTEXTS}/ops_fault_move.rs",
+                rel_path=f"{CONTEXTS}/ops_move.rs",
                 old="""        if running {
             self.move_copy_held(request, group, &mut copied, Ghost(pre));
         } else {""",
@@ -273,7 +279,7 @@ HAZARDS: tuple[Hazard, ...] = (
         # A lost step releases only what it invalidated.
         mutations=(
             Mutation(
-                rel_path=f"{CONTEXTS}/ops_fault_move.rs",
+                rel_path=f"{CONTEXTS}/ops_fault.rs",
                 old="                if overwritten && self.reqs[r].steps[0].forwarded {",
                 new="                if true || (overwritten && self.reqs[r].steps[0].forwarded) {",
             ),
@@ -302,9 +308,11 @@ HAZARDS: tuple[Hazard, ...] = (
             Mutation(
                 rel_path=f"{CONTEXTS}/ops_basic.rs",
                 old="""        let released = self.release_cells(request);
+        let ghost after_release = *self;
 
         // The request ends; none of its steps commits.""",
                 new="""        let released: Vec<(usize, usize)> = Vec::new();
+        let ghost after_release = *self;
 
         // The request ends; none of its steps commits.""",
             ),
