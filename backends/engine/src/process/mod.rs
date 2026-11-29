@@ -161,6 +161,7 @@ enum Completed {
     Attached {
         address: String,
         result: Result<(Connection, NonZeroU32)>,
+        process: Option<Result<Connection>>,
     },
     Operated {
         front: usize,
@@ -466,9 +467,9 @@ pub(crate) enum Input {
     Frame(usize, Box<wire::ToEngine>, Vec<Arc<proto::MappedMedia>>),
     /// Front `.0` closed.
     FrontClosed(usize),
-    /// A command of the process interface, boxed as the largest message of the channel;
-    /// `None` once the daemon closed it.
-    Command(Option<Box<proto::process::Command>>),
+    /// A command of process link `.0`, boxed as the largest message of the channel;
+    /// `None` once the daemon closed that link.
+    Command(u64, Option<Box<proto::process::Command>>),
     /// A peer link of the epoch closed: it was lost, or the scheduler node closed this peer's
     /// link in order, which ends the epoch.
     LinkClosed(String),
@@ -1096,6 +1097,11 @@ pub(crate) struct MainProcess {
     /// The write half of the process interface, shared with the packages' outbound connection
     /// asks ([`egress::Relay`]); `None` once the daemon closed it.
     process: egress::ProcessLink,
+    /// Generation id of the active process interface reader, incremented when a leader handover
+    /// attaches a new process link so closing the superseded link does not clear `process`.
+    process_link: u64,
+    /// Outbound egress relay shared with every process-link command reader.
+    egress_relay: Arc<egress::Relay>,
     launch: EngineArgs,
     lifecycle: Lifecycle,
     update: Update,
@@ -1247,7 +1253,7 @@ impl MainProcess {
         let relay = Arc::new(egress::Relay::new(Arc::clone(&writer), agreed));
         egress::install(Arc::clone(&relay));
         daemon::read_requests(0, requests, inbox.0.clone())?;
-        daemon::read_commands(process, inbox.0.clone(), relay)?;
+        daemon::read_commands(0, process, inbox.0.clone(), Arc::clone(&relay))?;
 
         let (operations, jobs) = crossbeam_channel::unbounded::<Job>();
         let done = completed.0.clone();
@@ -1318,6 +1324,8 @@ impl MainProcess {
             windows: vec![window],
             agreed,
             process: writer,
+            process_link: 0,
+            egress_relay: relay,
             watchdog: Watchdog::new(launch.engine_config.worker.watchdog_timeout)?,
             launch,
             lifecycle: Lifecycle::Starting,
@@ -2529,7 +2537,11 @@ impl MainProcess {
                     );
                 }
             },
-            Completed::Attached { address, result } => self.attached(&address, result),
+            Completed::Attached {
+                address,
+                result,
+                process,
+            } => self.attached(&address, result, process),
             Completed::Operated { front, id, result } => self.operated(front, id, *result),
             Completed::FractionsLowered {
                 front,
@@ -2604,11 +2616,23 @@ impl MainProcess {
                 service::lock(&self.fetches).retain(|_, (from, _)| *from != front);
                 self.end_when_unserved();
             }
-            Input::Command(Some(command)) => self.command(*command),
-            Input::Command(None) => {
-                tracing::warn!("the daemon closed this engine's process interface");
-                *lock(&self.process) = None;
-                self.end_when_unserved();
+            Input::Command(link, Some(command)) => {
+                if link == self.process_link {
+                    self.command(*command);
+                }
+            }
+            Input::Command(link, None) => {
+                if link == self.process_link {
+                    tracing::warn!("the daemon closed this engine's process interface");
+                    *lock(&self.process) = None;
+                    self.end_when_unserved();
+                } else {
+                    tracing::info!(
+                        link,
+                        active = self.process_link,
+                        "a superseded daemon process interface closed"
+                    );
+                }
             }
             Input::Faulted(rank) => self.faulted(rank),
             Input::RoomWanted(devices, response) => self.want_room(devices, response),
@@ -4250,18 +4274,29 @@ impl MainProcess {
             Kind::Attach(attach) => {
                 // The attach waits on another daemon, which welcomes this engine or closes the
                 // connection; it waits on a thread of its own, so that no operation waits behind
-                // it.
+                // it. When a cross-host leader handover names a new process socket, connect it
+                // before the request socket so the process link is registered before `State` arrives.
                 let engine = self.launch.engine;
+                let deployment = self.launch.deployment.clone();
                 let agreed = self.agreed;
                 let inbox = self.completed.0.clone();
                 let attaching =
                     std::thread::Builder::new()
                         .name("attach".to_owned())
                         .spawn(move || {
-                            let attached = daemon::attach(&attach.requests, engine, agreed);
+                            let process = (!attach.process.is_empty()).then(|| {
+                                daemon::attach_process(&attach.process, &deployment, engine, agreed)
+                            });
+                            let attached = match &process {
+                                Some(Err(error)) => Err(anyhow::anyhow!(
+                                    "process socket attach failed before request attach: {error:#}"
+                                )),
+                                _ => daemon::attach(&attach.requests, engine, agreed),
+                            };
                             let _ = inbox.send(Completed::Attached {
                                 address: attach.requests,
                                 result: attached,
+                                process,
                             });
                         });
                 if let Err(error) = attaching {

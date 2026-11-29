@@ -185,6 +185,12 @@ impl ProcessSocket {
 pub struct EngineControl {
     /// The request socket engine processes connect back to.
     requests: Listener,
+    /// The request socket the previous image passed on, when this control serves another one: the
+    /// engines the previous image told to dial again dial it, and every later engine dials
+    /// `requests`. A leader that began to lead several nodes in this image keeps its Unix socket
+    /// here for its adopted engines, and their next dial, across the next exec, reaches
+    /// `requests` ([`EngineControl::resume`]).
+    attaching: Option<Listener>,
     request_address: String,
     /// The daemon's process socket, as the deployment's head reaches it.
     processes: ProcessSocket,
@@ -258,17 +264,22 @@ impl EngineControl {
         };
         let requests = Listener::bind(&endpoint)
             .with_context(|| format!("binding the request socket {endpoint}"))?;
-        Self::on(requests, processes, host, deployment)
+        Self::on(requests, None, processes, host, deployment)
     }
 
     /// Goes on with the request socket the process's previous image passed on, its listening
     /// `descriptor` at `address`, for engines as [`EngineControl::new`] states them: the engines
     /// the previous image told to dial again find it listening.
     ///
+    /// A request socket is reached as the process socket is ([`EngineControl::new`]). A Unix
+    /// socket passed on beside a TCP process socket is a leader's that began to lead several
+    /// nodes in this image: the engines it adopts dial the passed socket, and the engines it
+    /// starts, on any node, dial a request socket bound on the process socket's interface.
+    ///
     /// # Errors
     ///
-    /// Fails when the address or the process socket does not read, or the socket cannot be
-    /// taken.
+    /// Fails when the address or the process socket does not read, or a socket cannot be
+    /// taken or bound.
     pub fn resume(
         descriptor: std::os::fd::OwnedFd,
         address: &str,
@@ -277,9 +288,26 @@ impl EngineControl {
         deployment: String,
     ) -> anyhow::Result<Self> {
         let endpoint: service::Endpoint = address.parse()?;
-        let requests = Listener::resume(descriptor, &endpoint)
+        let passed = Listener::resume(descriptor, &endpoint)
             .with_context(|| format!("going on with the request socket {endpoint}"))?;
-        Self::on(requests, processes.parse()?, host, deployment)
+        let processes: service::Endpoint = processes.parse()?;
+        match (&endpoint, &processes) {
+            (
+                service::Endpoint::Unix(_),
+                service::Endpoint::Tcp {
+                    host: interface, ..
+                },
+            ) => {
+                let endpoint = service::Endpoint::Tcp {
+                    host: interface.clone(),
+                    port: 0,
+                };
+                let requests = Listener::bind(&endpoint)
+                    .with_context(|| format!("binding the request socket {endpoint}"))?;
+                Self::on(requests, Some(passed), processes, host, deployment)
+            }
+            _ => Self::on(passed, None, processes, host, deployment),
+        }
     }
 
     /// A duplicate of the request socket's listening descriptor, which an exec keeps for the
@@ -292,9 +320,11 @@ impl EngineControl {
         self.requests.duplicate()
     }
 
-    /// The control over the request socket `requests`.
+    /// The control over the request socket `requests`, and `attaching`, the one the previous
+    /// image's engines dial when it is another.
     fn on(
         requests: Listener,
+        attaching: Option<Listener>,
         processes: service::Endpoint,
         host: String,
         deployment: String,
@@ -303,6 +333,7 @@ impl EngineControl {
         let (closing, closed) = Cancel::new().context("creating the request socket's close")?;
         Ok(Self {
             requests,
+            attaching,
             request_address,
             processes: ProcessSocket::new(processes, deployment),
             host,
@@ -693,6 +724,45 @@ impl EngineControl {
         }
     }
 
+    /// Adopts an already-running engine world across a daemon exec or planned leader handover:
+    /// accepts the scheduler engine (`processes[0]`, optionally passing its handed-over `control`
+    /// connection) and every peer engine (`processes[1..]`), tagging each with its recorded host
+    /// identity.
+    pub fn adopt_world(
+        &self,
+        processes: &[(String, u64)],
+        next_engine: u64,
+        epoch: u64,
+        control: Option<Connection>,
+        stats: StatsSink,
+        abandoned: Option<&Cancellation>,
+    ) -> anyhow::Result<EngineClient> {
+        let ((head_host, head_engine), rest) = processes
+            .split_first()
+            .context("an adopted engine world names no process")?;
+        let scheduler = self
+            .adopt(*head_engine, next_engine, epoch, control, stats, abandoned)?
+            .on_host(head_host);
+        if rest.is_empty() {
+            return Ok(scheduler);
+        }
+        let mut peers = Vec::with_capacity(rest.len());
+        for (peer_host, peer_engine) in rest {
+            let peer = self
+                .adopt(
+                    *peer_engine,
+                    next_engine,
+                    epoch,
+                    None,
+                    Box::new(|_| {}),
+                    abandoned,
+                )?
+                .on_host(peer_host);
+            peers.push(peer);
+        }
+        Ok(scheduler.with_peers(peers))
+    }
+
     /// Executes a cluster-wide node control operation over the daemon's process socket.
     ///
     /// # Errors
@@ -724,6 +794,24 @@ impl EngineControl {
             }
             NodeOp::NodeSpans { since } => self.node_spans(since).map(NodeReply::NodeSpans),
         }
+    }
+
+    /// The Storage Server TCP endpoints (`host:port`) the leader knows for the deployment's nodes,
+    /// keyed by host identity: empty entries (nodes not serving peers or not yet claimed) are
+    /// omitted.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the leader's process socket cannot be reached.
+    pub(crate) fn storage_endpoints(
+        &self,
+    ) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+        let (_, nodes) = self.processes.connect()?;
+        Ok(nodes
+            .into_iter()
+            .filter(|node| !node.storage_tcp.is_empty())
+            .map(|node| (node.host, node.storage_tcp))
+            .collect())
     }
 
     /// The quotas every node's Storage Server keeps for the deployment, one report per node.
@@ -1008,11 +1096,9 @@ impl EngineControl {
     fn spawn(&self, launch: &EngineArgs, inherit: Vec<u64>) -> anyhow::Result<Connection> {
         let engine = launch.engine;
         let host = launch.host.as_str();
-        let (mut control, nodes) = self.processes.connect()?;
-        anyhow::ensure!(
-            nodes.iter().any(|node| node.host == host),
-            "engine host {host} has not joined the deployment"
-        );
+        // A host of the deployment that has not joined yet is waited for by the leader's service,
+        // which holds the copy and the spawn below until it joins or refuses them naming it.
+        let (mut control, _) = self.processes.connect()?;
         anyhow::ensure!(
             host == self.host || matches!(self.processes.endpoint, service::Endpoint::Tcp { .. }),
             "a remote engine needs the deployment's network control address"
@@ -1149,6 +1235,11 @@ impl EngineControl {
                 woken.poll_fd(),
                 self.closed.poll_fd(),
             ];
+            descriptors.extend(
+                self.attaching
+                    .as_ref()
+                    .map(|attaching| readable(attaching.as_raw_fd())),
+            );
             descriptors.extend(abandoned.map(Cancellation::poll_fd));
             if let Exits::Owned(control) | Exits::Passed(control) = &exits {
                 descriptors.extend(control.poll_fds());
@@ -1171,11 +1262,20 @@ impl EngineControl {
             return Ok(Some(link));
         }
         loop {
-            let Some(mut reader) = self
-                .requests
-                .try_accept()
-                .context("accepting the engine's connection")?
-            else {
+            // The previous image's engines dial the socket it passed on, every other engine
+            // the one this control bound.
+            let attached = match &self.attaching {
+                Some(attaching) => attaching.try_accept(),
+                None => Ok(None),
+            };
+            let accepted = match attached.context("accepting the engine's connection")? {
+                Some(accepted) => Some(accepted),
+                None => self
+                    .requests
+                    .try_accept()
+                    .context("accepting the engine's connection")?,
+            };
+            let Some(mut reader) = accepted else {
                 return Ok(None);
             };
             let writer = reader.writer()?;
@@ -1559,24 +1659,39 @@ pub(crate) fn host_scopes(
     config: &proto::config::EngineConfig,
     host: &str,
 ) -> Vec<proto::process::Scope> {
+    host_ranks(config, host)
+        .into_iter()
+        .map(|(scope, _)| scope)
+        .collect()
+}
+
+/// The ranks of `config` on `host`, in the order of their numbers: each rank's
+/// Storage Server scope ([`host_scopes`]) with the CUDA ordinal of the device the
+/// rank runs on (`None` for a device of another kind), which the rank's
+/// storage lies on.
+pub(crate) fn host_ranks(
+    config: &proto::config::EngineConfig,
+    host: &str,
+) -> Vec<(proto::process::Scope, Option<u32>)> {
     let groups = &config.parallel.worker_groups;
     let firsts = proto::config::WorkerGroupConfig::first_ranks(groups);
-    let mut scopes = Vec::new();
+    let mut ranks = Vec::new();
     for (first, group) in firsts.into_iter().zip(groups) {
         for (position, rank) in group.ranks.iter().enumerate() {
             if rank.host != host {
                 continue;
             }
             if let Ok(number) = u32::try_from(first + position) {
-                scopes.push(proto::process::Scope {
+                let scope = proto::process::Scope {
                     group: group.id.0.clone(),
                     rank: number,
-                });
+                };
+                ranks.push((scope, rank.device.cuda_ordinal()));
             }
         }
     }
-    scopes.sort_unstable_by_key(|scope| scope.rank);
-    scopes
+    ranks.sort_unstable_by_key(|(scope, _)| scope.rank);
+    ranks
 }
 
 /// The hosts of the deployment's worker groups, in the order of the first rank each holds, each
@@ -1877,6 +1992,50 @@ mod tests {
                 ("host-1".to_owned(), 2, vec![0, 1], 4, false, 1),
             ]
         );
+    }
+
+    /// A leader that began to lead several nodes in this image, its process socket now on its
+    /// network address, serves its request socket there for the engines it starts on any node,
+    /// and still takes the dial of each engine the previous image told to dial the Unix request
+    /// socket it passed on.
+    #[test]
+    fn a_control_resumed_beside_a_network_process_socket_takes_dials_at_both_request_sockets() {
+        let directory = tempfile::tempdir().unwrap();
+        let passed = service::Endpoint::unix(directory.path().join("requests.sock"));
+        let (descriptor, _) = Listener::bind(&passed).unwrap().hand_over();
+        let control = EngineControl::resume(
+            descriptor,
+            &passed.to_string(),
+            "127.0.0.1:9".to_owned(),
+            "leader".to_owned(),
+            "model".to_owned(),
+        )
+        .unwrap();
+        let started: service::Endpoint = control.request_address().parse().unwrap();
+        assert!(
+            matches!(&started, service::Endpoint::Tcp { host, .. } if host == "127.0.0.1"),
+            "the engines this control starts dial {started}"
+        );
+
+        let dial = |endpoint: &service::Endpoint, engine: u64| {
+            let mut connection = Connection::connect(endpoint).unwrap();
+            connection
+                .deliver(&wire::Hello {
+                    oldest: proto::ENGINE_INTERFACE.oldest(),
+                    newest: proto::ENGINE_INTERFACE.newest(),
+                    build: String::new(),
+                    engine,
+                    interface: proto::process::Interface::Requests as i32,
+                })
+                .unwrap();
+            connection
+        };
+        let _adopted = dial(&passed, 5);
+        let _new = dial(&started, 6);
+        for engine in [6, 5] {
+            let (_, _, hello) = control.accept(engine, Exits::Unreported, None).unwrap();
+            assert_eq!(hello.engine, engine);
+        }
     }
 
     /// An epoch update's target starts from a launch that states its own launch generation, the

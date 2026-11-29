@@ -118,6 +118,7 @@ mod tests {
             world: None,
             standby_storage: crate::config::StandbyStorage::Resident,
             world_size: 1,
+            weight_peers: Vec::new(),
         }
     }
 
@@ -157,6 +158,7 @@ mod tests {
             "world",
             "standby_storage",
             "world_size",
+            "weight_peers",
         ]
         .into_iter()
         .map(str::to_owned)

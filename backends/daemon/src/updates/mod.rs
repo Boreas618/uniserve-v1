@@ -1013,6 +1013,40 @@ impl Updater {
         *self.phase.borrow()
     }
 
+    /// Whether the updater satisfies `Handover.tla::Quiescent`: no update is active, no effect
+    /// reply is awaited, no closed-epoch weight retention is running, and no continuation awaits
+    /// synchronous RPCs.
+    pub(crate) fn is_quiescent(&self) -> bool {
+        let state = self.lock();
+        state.core.in_flight().is_none()
+            && state.core.asked().is_empty()
+            && state.core.retention_model().is_none()
+            && state.core.continuation_model().is_none()
+            && state.awaiting.is_empty()
+    }
+
+    /// Waits until any committed update finishes its post-commit effects and [`Self::is_quiescent`]
+    /// holds, up to `timeout`.
+    pub(crate) async fn wait_quiescent(&self, timeout: Duration) -> anyhow::Result<()> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        self.committed_ended()
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        loop {
+            if self.is_quiescent() {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                anyhow::bail!(
+                    "the updater did not become quiescent within {:?}: an update effect or \
+                     retention is still in flight",
+                    timeout
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// Resolves once no committed update is in flight: a committed update awaits the ends of the
     /// effects that release what it kept (the previous epoch's stops, its storage's claims), each
     /// bounded by its own deadline, and a change waits for it to end before it begins (`Updater.tla`

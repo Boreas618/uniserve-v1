@@ -41,6 +41,8 @@ message Hello {
     Join join = 4;
     // An engine process asking the leader to supervise its processes.
     Engine engine = 5;
+    // A handing node that restarted asking its target whether a handover revision was taken.
+    HandoverQuery handover_query = 8;
   }
 }
 
@@ -54,6 +56,18 @@ message Join {
   // the address of the member's end of its connection to the leader, which the member's kernel
   // routes towards the leader. The leader states it as this node's in every `Node`.
   string address = 3;
+  // The revision of the last leader handover this node answered, if any (0 for none).
+  uint64 handover_revision = 4;
+  // Whether that handover revision was taken (`false` if refused or none).
+  bool handover_taken = 5;
+  // Why that handover revision was refused, if it was refused.
+  string handover_refused = 6;
+}
+
+// A query from a handing node asking whether the target took `revision`.
+message HandoverQuery {
+  string deployment = 1;
+  uint64 revision = 2;
 }
 
 // An engine process of a deployment.
@@ -105,6 +119,16 @@ message Welcome {
   // every tenth of it, and once a third of it passed since it sent its last renewed heartbeat it
   // ends every process it runs and serves no more. Zero to any other peer.
   uint64 lease_ms = 8;
+  // Answer to a `HandoverQuery` hello.
+  HandoverStatus handover_status = 9;
+}
+
+// Whether a queried node took a handed-over revision.
+message HandoverStatus {
+  uint64 revision = 1;
+  bool known = 2;
+  bool taken = 3;
+  string refused = 4;
 }
 
 // Why the daemon refuses a peer's hello.
@@ -140,6 +164,9 @@ message Node {
   // port); empty for a deployment of one node, whose processes reach each
   // other over loopback.
   string address = 3;
+  // The TCP endpoint (`host:port`) other hosts reach this node's Storage Server
+  // at, once claimed and serving peers; empty otherwise.
+  string storage_tcp = 4;
 }
 
 // A request to a daemon. The leader forwards a request for another node to
@@ -1033,7 +1060,24 @@ message ToMember {
     Released released = 2;
     // The leader's renewal of the member's lease for the heartbeat it names (`Heartbeat`).
     Renewal renewal = 3;
+    // One part of a planned leader handover state payload for this member to take over.
+    HandoverPart handover_part = 4;
+    // Redirects a non-target member to join the new leader without ending its processes.
+    Redirect redirect = 5;
   }
+}
+
+// One bounded part of a planned leader handover payload (`total` bytes assembled in order).
+message HandoverPart {
+  uint64 revision = 1;
+  uint64 total = 2;
+  bytes data = 3;
+}
+
+// Directs a remaining member to reconnect to the new leader's join endpoint.
+message Redirect {
+  string join = 1;
+  uint32 node_rank = 2;
 }
 
 // The leader renews a member's lease (`Welcome::lease_ms`) on each of its heartbeats: the member's
@@ -1081,7 +1125,27 @@ message FromMember {
     Exited exited = 2;
     // The member is alive and asks for its lease to be renewed (`Renewal`).
     Heartbeat heartbeat = 3;
+    // The target member's decisive answer to a planned leader handover.
+    HandoverReply handover_reply = 4;
+    // Sent by the new leader once it has adopted the running engines so the old leader may exit.
+    HandoverDone handover_done = 5;
   }
+}
+
+// The target member's answer to a planned leader handover.
+message HandoverReply {
+  uint64 revision = 1;
+  bool taken = 2;
+  string error = 3;
+  // When taken: the new leader's request, process, and optional join endpoints.
+  string requests = 4;
+  string process = 5;
+  string join = 6;
+}
+
+// Confirmation that the new leader finished adopting engines from the old leader.
+message HandoverDone {
+  uint64 revision = 1;
 }
 
 // A member's heartbeat, sent every tenth of its lease (`Welcome::lease_ms`). The leader takes the
