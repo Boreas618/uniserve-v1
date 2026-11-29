@@ -45,7 +45,7 @@ const SPAN: usize = 4;
 /// Bytes of one layer's packed weights (`weights.cuh`'s `kW.total`) and of one call's scratch
 /// (`common.cuh`'s `kL.total`); the modules refuse any other.
 const WEIGHT_BYTES: usize = 454_136_064;
-const SCRATCH_BYTES: usize = 45_928_448;
+const SCRATCH_BYTES: usize = 72_667_136;
 
 /// The layer's symmetric buffer: the chain's two all-reduces, each `[4 ranks][256 tokens][2560]`
 /// BF16, and one MiB, every 16-bit word armed with `-0.0`.

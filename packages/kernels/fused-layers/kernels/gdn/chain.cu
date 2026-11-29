@@ -142,13 +142,15 @@ __global__ void __launch_bounds__(COMBINE_THREADS, 1) k_combine(const __grid_con
 // =============================================================================================
 // Split-K GEMM into token-major fp32 accumulators.
 //   D[rows, tokens] = W[rows, K] x X[tokens, K]^T, W in 128-row tiles (the tensor cores' A operand),
-//   X in the operand layout (B operand). A unit is (tile group, token window, K range); a cell's K
-//   range is split evenly over its CTAs and the partial sums are added with atomics.
+//   X in the operand layout (B operand). A unit is (tile group, token window, K range); when a
+//   cell splits K across multiple CTAs, each CTA writes its partial slice into `part_buf` and
+//   `k_gemm_reduce` sums the slices in fixed part order for bit-exact determinism.
 // =============================================================================================
 struct GemmP {
   const uint8_t* A;        // [group][KS][a_step]: per K-step the group's tiles, each [2 columns][row groups][8 rows][8]
   const uint8_t* B;        // [window][kb_total][NW][16 B]
   float* acc;              // acc[token * acc_stride + row]
+  float* part_buf;         // split-K partials: [cta][tok][TG * 128]
   uint32_t a_step;         // bytes per K-step of a full group
   uint32_t a_step_last;    // of the last group
   const float* tokscale;   // optional: the sums of token t are multiplied by tokscale[t]
@@ -298,6 +300,8 @@ __global__ void __launch_bounds__(G_THREADS, 1) k_gemm(const __grid_constant__ G
   const int r = q * 32 + lane;
   const int tok0 = w * p.NW, ntok = min(p.NW, p.T - tok0);
   const int ngrp = (ntok + 7) / 8;
+  const int row_stride = p.TG * 128;
+  const size_t cta_stride = (size_t)p.NW * row_stride;
   for (int it = half; it < tgc * ngrp; it += 2) {
     const int ti = it / ngrp, c = (it - ti * ngrp) * 8;
     const int tile = tile0 + ti;
@@ -308,18 +312,161 @@ __global__ void __launch_bounds__(G_THREADS, 1) k_gemm(const __grid_constant__ G
     float f[8];
 #pragma unroll
     for (int j = 0; j < 8; j++) f[j] = __uint_as_float(u[j]);
-    float* dst = p.acc + (size_t)(tok0 + c) * p.acc_stride + tile * 128 + r;
     const int nv = min(8, ntok - c);
-    if (p.tokscale) {   // the eight tokens' scales in two loads, before their uses (a load per use would wait eight times)
-      const float4 s0 = *reinterpret_cast<const float4*>(p.tokscale + tok0 + c), s1 = *reinterpret_cast<const float4*>(p.tokscale + tok0 + c + 4);
-      f[0] *= s0.x; f[1] *= s0.y; f[2] *= s0.z; f[3] *= s0.w; f[4] *= s1.x; f[5] *= s1.y; f[6] *= s1.z; f[7] *= s1.w;
+    if (parts == 1) {
+      float* dst = p.acc + (size_t)(tok0 + c) * p.acc_stride + tile * 128 + r;
+      if (p.tokscale) {
+        const float4 s0 = *reinterpret_cast<const float4*>(p.tokscale + tok0 + c), s1 = *reinterpret_cast<const float4*>(p.tokscale + tok0 + c + 4);
+        f[0] *= s0.x; f[1] *= s0.y; f[2] *= s0.z; f[3] *= s0.w; f[4] *= s1.x; f[5] *= s1.y; f[6] *= s1.z; f[7] *= s1.w;
+      }
+      if (rowok) {
+        for (int j = 0; j < nv; j++) dst[(size_t)j * p.acc_stride] = f[j];
+      }
+    } else {
+      float* pb = p.part_buf + (size_t)blockIdx.x * cta_stride + (size_t)c * row_stride + ti * 128 + r;
+      for (int j = 0; j < nv; j++) pb[(size_t)j * row_stride] = rowok ? f[j] : 0.f;
     }
-    for (int j = 0; j < nv; j++) red_f32_if(dst + (size_t)j * p.acc_stride, f[j], rowok);
   }
   probe(p.tr, 6);
   stage_done(p.sy);
   if (warp == 0) tmem_dealloc(tm, p.tmem_cols);
   probe(p.tr, 7);
+  trace_end(p.tr);
+#endif
+}
+
+// Deterministic split-K reduction for `k_gemm` when `grid > ncell`.
+// Two specializations keep occupancy high and latency hidden across all batch sizes:
+// - `Coop=false` (0 SMEM, multi-CTA/SM): 1 thread per aligned `float4` output, 4-way unrolled loads
+//   combined in fixed tree order; consecutive lanes load consecutive `float4`s (100% coalesced).
+// - `Coop=true` (small `T` with large `parts`): whole CTA (32 sub-warps of 8 lanes) cooperates on
+//   each 32-float (128-byte cache-line) chunk, reducing 32 parts in parallel with 0 bank conflicts.
+struct GemmRedP {
+  const float* part_buf;   // [nsm_gemm][NW][TG * 128]
+  float* acc;              // [T][acc_stride]
+  const float* tokscale;   // optional [T]
+  int acc_stride;
+  int T, NW, nwin;
+  int ngroup, TG, rows, nsm_gemm;
+  Sync sy;
+  Trace tr;
+};
+constexpr int GR_THREADS = 256;
+
+__global__ void __launch_bounds__(GR_THREADS, 4) k_gemm_reduce_v4(const __grid_constant__ GemmRedP p) {
+#if GDN_TARGET
+  trace_start(p.tr);
+  pdl_launch(p.sy);
+  pdl_wait(p.sy);
+  trace_wait(p.tr);
+
+  const int ncell = p.ngroup * p.nwin;
+  const int base = p.nsm_gemm / ncell, extra = p.nsm_gemm % ncell;
+  const int row_stride = p.TG * 128;
+  const size_t cta_stride = (size_t)p.NW * row_stride;
+  const int nv4 = (p.rows + 3) / 4;
+  const int total_v4 = p.T * nv4;
+  const int tid_global = (int)blockIdx.x * GR_THREADS + threadIdx.x;
+  const int stride_global = (int)gridDim.x * GR_THREADS;
+
+  for (int idx = tid_global; idx < total_v4; idx += stride_global) {
+    const int t = idx / nv4, r4 = idx - t * nv4;
+    const int w = t / p.NW, tok = t - w * p.NW;
+    const int r0 = r4 * 4;
+    const int g = r0 / row_stride, rr_in_g = r0 - g * row_stride;
+    const int cell = g * p.nwin + w;
+    const int parts = cell < extra ? (base + 1) : base;
+    const int cta0 = cell < extra ? cell * (base + 1) : extra * (base + 1) + (cell - extra) * base;
+    const float* pb = p.part_buf + (size_t)cta0 * cta_stride + (size_t)tok * row_stride + rr_in_g;
+
+    float4 s0 = make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 s1 = make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 s2 = make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 s3 = make_float4(0.f, 0.f, 0.f, 0.f);
+    int k = 0;
+    for (; k + 3 < parts; k += 4) {
+      const float4 v0 = *reinterpret_cast<const float4*>(pb + (size_t)(k + 0) * cta_stride);
+      const float4 v1 = *reinterpret_cast<const float4*>(pb + (size_t)(k + 1) * cta_stride);
+      const float4 v2 = *reinterpret_cast<const float4*>(pb + (size_t)(k + 2) * cta_stride);
+      const float4 v3 = *reinterpret_cast<const float4*>(pb + (size_t)(k + 3) * cta_stride);
+      s0.x += v0.x; s0.y += v0.y; s0.z += v0.z; s0.w += v0.w;
+      s1.x += v1.x; s1.y += v1.y; s1.z += v1.z; s1.w += v1.w;
+      s2.x += v2.x; s2.y += v2.y; s2.z += v2.z; s2.w += v2.w;
+      s3.x += v3.x; s3.y += v3.y; s3.z += v3.z; s3.w += v3.w;
+    }
+    if (k < parts) { const float4 v = *reinterpret_cast<const float4*>(pb + (size_t)k * cta_stride); s0.x += v.x; s0.y += v.y; s0.z += v.z; s0.w += v.w; k++; }
+    if (k < parts) { const float4 v = *reinterpret_cast<const float4*>(pb + (size_t)k * cta_stride); s1.x += v.x; s1.y += v.y; s1.z += v.z; s1.w += v.w; k++; }
+    if (k < parts) { const float4 v = *reinterpret_cast<const float4*>(pb + (size_t)k * cta_stride); s2.x += v.x; s2.y += v.y; s2.z += v.z; s2.w += v.w; }
+
+    float4 s;
+    s.x = (s0.x + s1.x) + (s2.x + s3.x);
+    s.y = (s0.y + s1.y) + (s2.y + s3.y);
+    s.z = (s0.z + s1.z) + (s2.z + s3.z);
+    s.w = (s0.w + s1.w) + (s2.w + s3.w);
+    if (p.tokscale) {
+      const float ts = p.tokscale[t];
+      s.x *= ts; s.y *= ts; s.z *= ts; s.w *= ts;
+    }
+    float* dst = p.acc + (size_t)t * p.acc_stride + r0;
+    if (r0 + 4 <= p.rows) {
+      *reinterpret_cast<float4*>(dst) = s;
+    } else {
+      dst[0] = s.x;
+      if (r0 + 1 < p.rows) dst[1] = s.y;
+      if (r0 + 2 < p.rows) dst[2] = s.z;
+    }
+  }
+  stage_done(p.sy);
+  trace_end(p.tr);
+#endif
+}
+
+__global__ void __launch_bounds__(GR_THREADS, 2) k_gemm_reduce_coop(const __grid_constant__ GemmRedP p) {
+#if GDN_TARGET
+  __shared__ float red_sm[32][33];   // padded stride 33: 0-way bank conflict on write and warp-0 read
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  trace_start(p.tr);
+  pdl_launch(p.sy);
+  pdl_wait(p.sy);
+  trace_wait(p.tr);
+
+  const int ncell = p.ngroup * p.nwin;
+  const int base = p.nsm_gemm / ncell, extra = p.nsm_gemm % ncell;
+  const int row_stride = p.TG * 128;
+  const size_t cta_stride = (size_t)p.NW * row_stride;
+  const int nv32 = (p.rows + 31) / 32;
+  const int total_chunks = p.T * nv32;
+
+  const int sw = tid >> 3, l8 = tid & 7;
+  for (int cid = blockIdx.x; cid < total_chunks; cid += gridDim.x) {
+    const int t = cid / nv32, r32 = cid - t * nv32;
+    const int w = t / p.NW, tok = t - w * p.NW;
+    const int row_base = r32 * 32;
+    const int g = row_base / row_stride, rr_in_g = row_base - g * row_stride;
+    const int cell = g * p.nwin + w;
+    const int parts = cell < extra ? (base + 1) : base;
+    const int cta0 = cell < extra ? cell * (base + 1) : extra * (base + 1) + (cell - extra) * base;
+    const size_t off = (size_t)tok * row_stride + rr_in_g + l8 * 4;
+    float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int k = sw; k < parts; k += 32) {
+      const float4 v = *reinterpret_cast<const float4*>(p.part_buf + (size_t)(cta0 + k) * cta_stride + off);
+      s.x += v.x; s.y += v.y; s.z += v.z; s.w += v.w;
+    }
+    red_sm[sw][l8 * 4 + 0] = s.x;
+    red_sm[sw][l8 * 4 + 1] = s.y;
+    red_sm[sw][l8 * 4 + 2] = s.z;
+    red_sm[sw][l8 * 4 + 3] = s.w;
+    __syncthreads();
+    if (warp == 0) {
+      const int nsw = min(32, parts);
+      float sum = 0.f;
+      for (int k = 0; k < nsw; k++) sum += red_sm[k][lane];
+      if (p.tokscale) sum *= p.tokscale[t];
+      if (row_base + lane < p.rows) p.acc[(size_t)t * p.acc_stride + row_base + lane] = sum;
+    }
+    __syncthreads();
+  }
+  stage_done(p.sy);
   trace_end(p.tr);
 #endif
 }
@@ -1114,7 +1261,10 @@ __global__ void __launch_bounds__(SNAP_MAXW * 32, 1) k_snap(const __grid_constan
 // An item is (token, 8 consecutive elements); a thread sends and receives the same items.
 // =============================================================================================
 struct ArP {
-  const float* acc;        // acc[token * acc_stride + d]
+  const float* acc;        // acc[token * acc_stride + d] (attention output if !split_nsm, or shared expert output)
+  const float* routed;     // routed_k > 0: [T][routed_k][HIDDEN]; split_nsm > 0: outproj split-K partials
+  int routed_k;            // 0 for attention; 30 (split parts) or 10 (whole experts) for MoE
+  int split_nsm, split_nw, split_nwin;   // > 0: reduce outproj split-K partials directly in k_allreduce(0)
   uint8_t* mc;             // multicast base of this all-reduce's area: [4 ranks][T_MAX][2560] bf16
   uint8_t* uc;             // this rank's copy of the area
   uint16_t* out;           // [T][2560] bf16
@@ -1153,13 +1303,71 @@ __global__ void __launch_bounds__(AR_THREADS, 1) k_allreduce(const __grid_consta
   pdl_wait(p.sy);
   trace_wait(p.tr);
   const int nitem = p.T * (HIDDEN / 8);
-  const int per = ((nitem + gridDim.x - 1) / gridDim.x + 31) / 32 * 32;
-  const int i0 = min(nitem, (int)blockIdx.x * per), i1 = min(nitem, i0 + per);
+  const int i0 = (int)((long long)blockIdx.x * nitem / gridDim.x);
+  const int i1 = (int)((long long)(blockIdx.x + 1) * nitem / gridDim.x);
   const uint4 arm = make_uint4(0x80008000u, 0x80008000u, 0x80008000u, 0x80008000u);
   for (int i = i0 + threadIdx.x; i < i1; i += blockDim.x) {
     const int t = i / (HIDDEN / 8), v = i - t * (HIDDEN / 8);
-    const float* src = p.acc + (size_t)t * p.acc_stride + v * 8;
-    const float4 a = *reinterpret_cast<const float4*>(src), b = *reinterpret_cast<const float4*>(src + 4);
+    float4 a, b;
+    if (p.split_nsm > 0) {
+      const int ncell = (HIDDEN / 128) * p.split_nwin;
+      const int base = p.split_nsm / ncell, extra = p.split_nsm % ncell;
+      const int g = v >> 4, rr = (v & 15) * 8;
+      const int w = t / p.split_nw, tok = t - w * p.split_nw;
+      const int cell = g * p.split_nwin + w;
+      const int parts = cell < extra ? (base + 1) : base;
+      const int cta0 = cell < extra ? cell * (base + 1) : extra * (base + 1) + (cell - extra) * base;
+      const size_t cta_stride = (size_t)p.split_nw * 128;
+      const float* pb = p.routed + (size_t)cta0 * cta_stride + (size_t)tok * 128 + rr;
+      float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f), a1 = make_float4(0.f, 0.f, 0.f, 0.f);
+      float4 b0 = make_float4(0.f, 0.f, 0.f, 0.f), b1 = make_float4(0.f, 0.f, 0.f, 0.f);
+      int k = 0;
+      for (; k + 1 < parts; k += 2) {
+        const float4 r0 = *reinterpret_cast<const float4*>(pb + (size_t)k * cta_stride);
+        const float4 r1 = *reinterpret_cast<const float4*>(pb + (size_t)k * cta_stride + 4);
+        const float4 r2 = *reinterpret_cast<const float4*>(pb + (size_t)(k + 1) * cta_stride);
+        const float4 r3 = *reinterpret_cast<const float4*>(pb + (size_t)(k + 1) * cta_stride + 4);
+        a0.x += r0.x; a0.y += r0.y; a0.z += r0.z; a0.w += r0.w;
+        b0.x += r1.x; b0.y += r1.y; b0.z += r1.z; b0.w += r1.w;
+        a1.x += r2.x; a1.y += r2.y; a1.z += r2.z; a1.w += r2.w;
+        b1.x += r3.x; b1.y += r3.y; b1.z += r3.z; b1.w += r3.w;
+      }
+      if (k < parts) {
+        const float4 r0 = *reinterpret_cast<const float4*>(pb + (size_t)k * cta_stride);
+        const float4 r1 = *reinterpret_cast<const float4*>(pb + (size_t)k * cta_stride + 4);
+        a0.x += r0.x; a0.y += r0.y; a0.z += r0.z; a0.w += r0.w;
+        b0.x += r1.x; b0.y += r1.y; b0.z += r1.z; b0.w += r1.w;
+      }
+      a.x = a0.x + a1.x; a.y = a0.y + a1.y; a.z = a0.z + a1.z; a.w = a0.w + a1.w;
+      b.x = b0.x + b1.x; b.y = b0.y + b1.y; b.z = b0.z + b1.z; b.w = b0.w + b1.w;
+    } else {
+      const float* src = p.acc + (size_t)t * p.acc_stride + v * 8;
+      a = *reinterpret_cast<const float4*>(src); b = *reinterpret_cast<const float4*>(src + 4);
+    }
+    if (p.routed_k > 0) {
+      const float* rb = p.routed + (size_t)t * p.routed_k * HIDDEN + v * 8;
+      float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f), a1 = make_float4(0.f, 0.f, 0.f, 0.f);
+      float4 b0 = make_float4(0.f, 0.f, 0.f, 0.f), b1 = make_float4(0.f, 0.f, 0.f, 0.f);
+      int k = 0;
+      for (; k + 1 < p.routed_k; k += 2) {
+        const float4 r0 = *reinterpret_cast<const float4*>(rb + (size_t)k * HIDDEN);
+        const float4 r1 = *reinterpret_cast<const float4*>(rb + (size_t)k * HIDDEN + 4);
+        const float4 r2 = *reinterpret_cast<const float4*>(rb + (size_t)(k + 1) * HIDDEN);
+        const float4 r3 = *reinterpret_cast<const float4*>(rb + (size_t)(k + 1) * HIDDEN + 4);
+        a0.x += r0.x; a0.y += r0.y; a0.z += r0.z; a0.w += r0.w;
+        b0.x += r1.x; b0.y += r1.y; b0.z += r1.z; b0.w += r1.w;
+        a1.x += r2.x; a1.y += r2.y; a1.z += r2.z; a1.w += r2.w;
+        b1.x += r3.x; b1.y += r3.y; b1.z += r3.z; b1.w += r3.w;
+      }
+      if (k < p.routed_k) {
+        const float4 r0 = *reinterpret_cast<const float4*>(rb + (size_t)k * HIDDEN);
+        const float4 r1 = *reinterpret_cast<const float4*>(rb + (size_t)k * HIDDEN + 4);
+        a0.x += r0.x; a0.y += r0.y; a0.z += r0.z; a0.w += r0.w;
+        b0.x += r1.x; b0.y += r1.y; b0.z += r1.z; b0.w += r1.w;
+      }
+      a.x += (a0.x + a1.x); a.y += (a0.y + a1.y); a.z += (a0.z + a1.z); a.w += (a0.w + a1.w);
+      b.x += (b0.x + b1.x); b.y += (b0.y + b1.y); b.z += (b0.z + b1.z); b.w += (b0.w + b1.w);
+    }
     uint4 mine = make_uint4(canon_bf16x2(pack_bf2(a.x, a.y)), canon_bf16x2(pack_bf2(a.z, a.w)), canon_bf16x2(pack_bf2(b.x, b.y)), canon_bf16x2(pack_bf2(b.z, b.w)));
     uint4 res = mine;
     if (p.live) {
@@ -1199,6 +1407,7 @@ struct RouteP {
   uint32_t* cnt;             // [512] tokens per expert, zero at entry
   int32_t* list_tok;         // [512][T_MAX]
   float* list_w;             // [512][T_MAX]
+  int32_t* list_slot;        // [512][T_MAX] deterministic (token * TOPK + slot) index
   int32_t* sel;              // out: [T][10] the token's experts
   float* selw;               // out: [T][10] their routing weights times the experts' output scales
   float2* sela;              // out: [T][10] the experts' GEMM1 output scales of their gate and up rows
@@ -1260,7 +1469,7 @@ __global__ void __launch_bounds__(R_THREADS, 1) k_route(const __grid_constant__ 
 #pragma unroll
         for (int j = 0; j < 8; j++) sacc += h[j] * wf[j];
         sacc = warp_sum(sacc);
-        if (lane == 0 && r + i < sr1) red_f32(p.accx + (size_t)tt * p.acc_stride + r + i, sacc * gs);
+        if (lane == 0 && r + i < sr1) p.accx[(size_t)tt * p.acc_stride + r + i] = sacc * gs;
       }
     }
   }
@@ -1326,6 +1535,7 @@ __global__ void __launch_bounds__(R_THREADS, 1) k_route(const __grid_constant__ 
         const uint32_t pos = atomicAdd(p.cnt + e, 1u);
         p.list_tok[(size_t)e * T_MAX + pos] = t;
         p.list_w[(size_t)e * T_MAX + pos] = w / sum;
+        p.list_slot[(size_t)e * T_MAX + pos] = t * TOPK + lane;
         p.sel[t * TOPK + lane] = e;
         p.selw[t * TOPK + lane] = w / sum * a2;
         p.sela[t * TOPK + lane] = a1;
@@ -1389,14 +1599,16 @@ struct ExpertP {
   const uint32_t* cnt;
   const int32_t* list_tok;
   const float* list_w;
+  const int32_t* list_slot;
   const int32_t* sel;        // [T][10] the experts of each token
   const float* selw;         // [T][10] their routing weights times the experts' output scales
   const float2* sela;        // [T][10] the experts' GEMM1 output scales
   const uint8_t* xq;         // [T][XQ_ROW]
-  float* acc;                // acc[token * acc_stride + row]
-  int acc_stride, T;
-  int pairs;                 // a group per (token, choice) pair instead of per expert chunk
-  int fixed;                 // CTAs own fixed runs of (expert, part) instead of an even share of the routed ones
+  float* routed;             // out: deterministic routed slots [T * (split_parts ? 30 : 10)][HIDDEN]
+  int T;
+  int pairs;                 // a group per (token, choice, part) triple (T <= 16) instead of per expert chunk
+  int split_parts;           // 1: each (expert, chunk) splits into 3 parts (T <= 64 -> 30 slots/tok); 0: whole experts (10 slots/tok)
+  int fixed;                 // CTAs own fixed runs of whole experts instead of an even share of the routed ones
   int touch;                 // fixed: bytes of its first expert a CTA brings into L2 before the wait
   const float* scales;       // the experts' activation scales: [1] their intermediate's
   Sync sy;
@@ -1408,7 +1620,7 @@ constexpr int X_OPC = 40 * 512, X_OPS = 40 * 256 + 256;        // a group's toke
 constexpr int X_STG = EXP_N * XQ_ROW;                            // the group's tokens' quantized rows as copied
 constexpr int X_B2 = 1024;                                       // a part's GEMM2 operand: [2 K columns][16 tokens][16 B], then [16 tokens][16 B] scales
 constexpr int X_DYN = X_NS * X_SLOT + X_OPC + X_OPS + X_STG + 3 * X_B2 + 2048;
-struct XGroup { int e, c, n, pa, pb; float2 alpha1; int tok[EXP_N]; float sc[EXP_N]; };
+struct XGroup { int e, c, n, pa, pb; float2 alpha1; int tok[EXP_N]; int slot[EXP_N]; float sc[EXP_N]; };
 struct XSmem {
   uint64_t full[X_NS], empty[X_NS], d1bar[3], b2bar[3], d2bar, d2free, opbar, stgbar, jobs;
   uint32_t tmem; int ngroup;
@@ -1443,17 +1655,15 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
   if (warp == 8) tmem_alloc_keep(&sm.tmem, 512);
   for (int i = tid; i < 2048 / 4; i += X_THREADS) reinterpret_cast<uint32_t*>(zero)[i] = 0;
   fence_proxy_async_smem();
-  // Fixed runs: with 128 tokens or more nearly every expert is routed to, so a CTA takes the same (expert, part)
-  // run whatever the routing. It then knows its first expert before the routing is done and brings the weights it
-  // will stream first into L2 while it waits: one load per line, the order the producer reads them in.
-  const int fa = (int)((long long)blockIdx.x * (3 * NE) / gridDim.x), fb = (int)((long long)(blockIdx.x + 1) * (3 * NE) / gridDim.x);
-  const int fe0 = fa / 3, fe1 = (fb - 1) / 3;
-  if (p.fixed && p.touch && tid < X_COMPUTE) {
-    const int pa0 = fa - 3 * fe0, pb0 = fe1 == fe0 ? fb - 1 - 3 * fe0 : 2;
-    const uint8_t* r0 = p.w13 + (size_t)fe0 * W13_E + W13_OFF(pa0);
-    const uint8_t* r1 = p.w2 + (size_t)fe0 * W2_E + W2_OFF(pa0);
-    const uint32_t n0 = min((uint32_t)p.touch, (uint32_t)((pb0 == 2 ? W13_E : W13_OFF(pb0 + 1)) - W13_OFF(pa0)));
-    const uint32_t n1 = min((uint32_t)p.touch - n0, (uint32_t)((pb0 == 2 ? W2_E : W2_OFF(pb0 + 1)) - W2_OFF(pa0)));
+  // Fixed runs: with 128 tokens or more nearly every expert is routed to, so a CTA takes the same run of whole
+  // experts whatever the routing.
+  const int fe0 = (int)((long long)blockIdx.x * NE / gridDim.x);
+  const int fe1 = (int)((long long)(blockIdx.x + 1) * NE / gridDim.x) - 1;
+  if (p.fixed && p.touch && fe0 <= fe1 && tid < X_COMPUTE) {
+    const uint8_t* r0 = p.w13 + (size_t)fe0 * W13_E;
+    const uint8_t* r1 = p.w2 + (size_t)fe0 * W2_E;
+    const uint32_t n0 = min((uint32_t)p.touch, (uint32_t)W13_E);
+    const uint32_t n1 = min((uint32_t)p.touch - n0, (uint32_t)W2_E);
     uint32_t sink = 0;
     for (uint32_t o = tid * 128; o < n0; o += X_COMPUTE * 128) sink += *reinterpret_cast<const volatile uint32_t*>(r0 + o);
     for (uint32_t o = tid * 128; o < n1; o += X_COMPUTE * 128) sink += *reinterpret_cast<const volatile uint32_t*>(r1 + o);
@@ -1474,30 +1684,29 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
   if (tid < X_COMPUTE) {
     if (p.pairs) {
       if (tid == 0) {
-        const int c = blockIdx.x;
         int ng = 0;
-        if (c < 3 * p.T * TOPK) {
+        const int total_pairs = 3 * p.T * TOPK;
+        for (int c = blockIdx.x; c < total_pairs && ng < X_GMAX; c += gridDim.x) {
           const int pair = c / 3, j = c - 3 * pair;
           const int e = p.sel[pair];
           const float2 a1 = p.sela[pair];
           const float sc = p.selw[pair];   // three loads issued together
-          XGroup& g = sm.grp[0];
+          XGroup& g = sm.grp[ng++];
           g.e = e; g.c = 0; g.n = 1; g.pa = j; g.pb = j; g.alpha1 = a1;
-          g.tok[0] = pair / TOPK; g.sc[0] = sc;
-          ng = 1;
+          g.tok[0] = pair / TOPK; g.slot[0] = c; g.sc[0] = sc;
         }
         sm.ngroup = ng;
       }
     } else {
       bool fixed = false;
       if (p.fixed) {
-        // the run's experts, chunk by chunk; an expert routed to by more than 32 tokens (never, with random routing)
+        // the run's whole experts, chunk by chunk; an expert routed to by more than 32 tokens (never, with random routing)
         // sends every CTA to the even split below, which bounds a CTA's groups whatever the routing
         uint32_t m = max(p.cnt[tid], p.cnt[tid + 256]);
 #pragma unroll
         for (int o = 16; o; o >>= 1) m = max(m, __shfl_xor_sync(0xffffffffu, m, o));
         if (lane == 0) sm.gsum[warp] = (int)m;
-        if (tid <= fe1 - fe0) sm.nch[tid] = (int)p.cnt[fe0 + tid];
+        if (fe0 <= fe1 && tid <= fe1 - fe0) sm.nch[tid] = (int)p.cnt[fe0 + tid];
         compute_sync();
         int mx = 0;
 #pragma unroll
@@ -1507,8 +1716,8 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
           if (tid < X_GMAX) {
             int tot = 0, ge = -1, gc = 0, gcnt = 0;
 #pragma unroll
-            for (int k = 0; k < 5; k++) {
-              const int cn = k <= fe1 - fe0 ? sm.nch[k] : 0;
+            for (int k = 0; k < 6; k++) {
+              const int cn = (fe0 <= fe1 && k <= fe1 - fe0) ? sm.nch[k] : 0;
               const int nc = (cn + EXP_N - 1) / EXP_N;
               if (ge < 0 && tid < tot + nc) { ge = fe0 + k; gc = tid - tot; gcnt = cn; }
               tot += nc;
@@ -1517,7 +1726,7 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
               XGroup& g = sm.grp[tid];
               g.e = ge; g.c = gc;
               g.n = min(EXP_N, gcnt - EXP_N * gc);
-              g.pa = max(0, fa - 3 * ge); g.pb = min(2, fb - 1 - 3 * ge);
+              g.pa = 0; g.pb = 2;
               g.alpha1 = p.alpha1[ge];
             }
             if (tid == 0) sm.ngroup = tot;
@@ -1526,7 +1735,8 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
         }
       }
       if (!fixed) {
-      // chunk prefix sums over the experts, then (expert, chunk, parts) of every group
+      // chunk prefix sums over the experts; when split_parts=1 (T <= 64), split each (expert, chunk) into 3 parts
+      // for load balance across SMs (writing 30 slots/token); when split_parts=0 (T > 64), keep whole experts (10 slots/token)
       int ex[2];
 #pragma unroll
       for (int g = 0; g < 2; g++) {
@@ -1540,9 +1750,9 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
         if (lane == 31) sm.gsum[warp + 8 * g] = x;
       }
       compute_sync();
-      int total = 0;
+      int total_ch = 0;
 #pragma unroll
-      for (int g = 0; g < 16; g++) total += sm.gsum[g];
+      for (int g = 0; g < 16; g++) total_ch += sm.gsum[g];
 #pragma unroll
       for (int g = 0; g < 2; g++) {
         int base = 0;
@@ -1551,17 +1761,20 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
         sm.pre[tid + 256 * g] = base + ex[g];
       }
       compute_sync();
-      const int P = 3 * total;
-      const int a = (int)((long long)blockIdx.x * P / gridDim.x), b = (int)((long long)(blockIdx.x + 1) * P / gridDim.x);
-      const int m0 = a / 3, ng = b > a ? min(X_GMAX, (b - 1) / 3 - m0 + 1) : 0;
+      const int total = p.split_parts ? (3 * total_ch) : total_ch;
+      const int m0 = (int)((long long)blockIdx.x * total / gridDim.x);
+      const int m1 = (int)((long long)(blockIdx.x + 1) * total / gridDim.x);
+      const int ng = min(X_GMAX, m1 - m0);
       if (tid < ng) {
         const int m = m0 + tid;
-        int lo = 0, hi = NE - 1;   // smallest e with pre[e] + nch[e] > m
-        while (lo < hi) { const int mid = (lo + hi) >> 1; if (sm.pre[mid] + sm.nch[mid] > m) hi = mid; else lo = mid + 1; }
+        const int ch_id = p.split_parts ? (m / 3) : m;
+        const int part_j = p.split_parts ? (m - 3 * ch_id) : 0;
+        int lo = 0, hi = NE - 1;   // smallest e with pre[e] + nch[e] > ch_id
+        while (lo < hi) { const int mid = (lo + hi) >> 1; if (sm.pre[mid] + sm.nch[mid] > ch_id) hi = mid; else lo = mid + 1; }
         XGroup& g = sm.grp[tid];
-        g.e = lo; g.c = m - sm.pre[lo];
+        g.e = lo; g.c = ch_id - sm.pre[lo];
         g.n = min(EXP_N, (int)p.cnt[lo] - EXP_N * g.c);
-        g.pa = max(0, a - 3 * m); g.pb = min(2, b - 1 - 3 * m);
+        g.pa = part_j; g.pb = p.split_parts ? part_j : 2;
         g.alpha1 = p.alpha1[lo];
       }
       if (tid == 0) sm.ngroup = ng;
@@ -1574,6 +1787,7 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
           const bool v = sl < g.n;
           const size_t at = (size_t)g.e * T_MAX + g.c * EXP_N + sl;
           g.tok[sl] = v ? p.list_tok[at] : 0;
+          g.slot[sl] = v ? (p.split_parts ? (p.list_slot[at] * 3 + g.pa) : p.list_slot[at]) : 0;
           g.sc[sl] = v ? p.list_w[at] * p.alpha2[g.e] : 0.f;
         }
       }
@@ -1770,7 +1984,7 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
           tmem_wait_ld();
           const int rowi = tile * 128 + q * 32 + lane;
           for (int i = 0; i < nv; i++)
-            red_f32(p.acc + (size_t)gr.tok[r0 + i] * p.acc_stride + rowi, __uint_as_float(u[i]) * gr.sc[r0 + i]);
+            p.routed[(size_t)gr.slot[r0 + i] * HIDDEN + rowi] = __uint_as_float(u[i]) * gr.sc[r0 + i];
         }
       }
       if (gi < 4) probe(p.tr, 5 + 2 * gi);
@@ -1831,9 +2045,10 @@ cudaError_t launch(void (*kernel)(P), const P& p, int grid, int threads, int sme
 // on that rank's thread (as the first use of a kernel does, which loads it under a lock of the whole process). So the
 // first call of a process sets them, before any of its kernels is launched, and every later call only reads them.
 cudaError_t set_attributes() {
-  const std::pair<const void*, int> kernels[] = {{(const void*)k_combine, 0}, {(const void*)k_gemm, CHAIN_SMEM_MAX}, {(const void*)k_lowop, 0},
-                                                 {(const void*)k_up, UP_SMEM_MAX}, {(const void*)k_gdn, GD_SMEM}, {(const void*)k_snap, 0},
-                                                 {(const void*)k_allreduce, 0}, {(const void*)k_route, 0}, {(const void*)k_expert, X_DYN}};
+  const std::pair<const void*, int> kernels[] = {{(const void*)k_combine, 0}, {(const void*)k_gemm, CHAIN_SMEM_MAX},
+                                                 {(const void*)k_gemm_reduce_v4, 0}, {(const void*)k_gemm_reduce_coop, 0},
+                                                 {(const void*)k_lowop, 0}, {(const void*)k_up, UP_SMEM_MAX}, {(const void*)k_gdn, GD_SMEM},
+                                                 {(const void*)k_snap, 0}, {(const void*)k_allreduce, 0}, {(const void*)k_route, 0}, {(const void*)k_expert, X_DYN}};
   for (const auto& [kernel, bytes] : kernels) {
     cudaFuncAttributes now{};
     if (cudaError_t e = cudaFuncGetAttributes(&now, kernel)) return e;
@@ -1873,26 +2088,28 @@ struct Runner {
     return 0;
   }
   int fail(const char* message) { failed = message; return 1; }
-  // The accumulator slice of a stage, rows rounded up to whole 128-byte lines (the slices are laid out that way):
-  // a line cleared in full needs no read from DRAM, and the additions that follow find it in L2.
-  Zero zslice(int acc_off, int rows) { return Zero{acc(acc_off), (rows + 31) / 32 * 32, ACC_STRIDE, T}; }
-  int gemm(const uint8_t* A, const uint8_t* Bop, int acc_off, int rows, int TG, int KS, int NW, int nwin, int id, const float* tokscale = nullptr, int smem_cap = 0) {
+  int gemm(const uint8_t* A, const uint8_t* Bop, int acc_off, int rows, int TG, int KS, int NW, int nwin, int id, const float* tokscale = nullptr, int smem_cap = 0, bool split_k = true, bool run_reduce = true) {
     GemmP p{};
     p.tokscale = tokscale;
     if (id == S_ROUTER) { p.zero = scr + kL.cnt; p.zero_bytes = NE * 4; }   // routing counts into these
     const int ntile = (rows + 127) / 128;
     p.A = A; p.B = Bop;
     p.acc = acc(acc_off);
+    p.part_buf = reinterpret_cast<float*>(scr + kL.part);
     p.acc_stride = ACC_STRIDE;
     p.T = T; p.NW = NW; p.nwin = nwin;
     p.ngroup = (ntile + TG - 1) / TG; p.TG = TG; p.KS = KS; p.rows = rows; p.kb_total = KS * 2;
+    const int ncell = p.ngroup * nwin;
+    const int grid = split_k ? nsm : min(nsm, ncell);
+    if (grid > ncell && (uint64_t)grid * TG * 128 * NW * 4 > PART_BYTES)
+      return fail("a GEMM stage exceeds the split-K partial buffer");
     p.a_step = TG * 4096;
     uint32_t last = 0;
     for (int t = (p.ngroup - 1) * TG; t < ntile; t++) last += ((min(128, rows - 128 * t) + 7) / 8) * 256;
     p.a_step_last = last;
     const uint32_t step = max(p.a_step, p.a_step_last) + NW * 32;
     const int cap = smem_cap ? smem_cap : CHAIN_SMEM_MAX;
-    const int nk_max = (KS + nsm / (p.ngroup * nwin) - 1) / max(1, nsm / (p.ngroup * nwin));   // K-steps of the largest unit
+    const int nk_max = (KS + grid / ncell - 1) / max(1, grid / ncell);   // K-steps of the largest unit
     // the whole unit in one chunk if it fits (a chunk's setup is scalar code on one thread), else a ring of three
     const bool whole = 128 + nk_max * (int)step + G_PAD <= cap;
     p.sps = whole ? nk_max : max(1, min((int)(((cap - 128) / G_NSLOT - G_PAD) / step), nk_max));
@@ -1900,8 +2117,29 @@ struct Runner {
     p.touch = 1;
     p.tr = Trace{nullptr, id};
     const int smem = 128 + (whole ? 1 : G_NSLOT) * (p.sps * step + G_PAD);
-    if (smem > CHAIN_SMEM_MAX || p.ngroup * nwin > nsm) return fail("a GEMM stage of the layer does not fit the device's multiprocessors");
-    return go(k_gemm, p, nsm, G_THREADS, smem, s);
+    if (smem > CHAIN_SMEM_MAX || ncell > grid) return fail("a GEMM stage of the layer does not fit the device's multiprocessors");
+    if (go(k_gemm, p, grid, G_THREADS, smem, s)) return 1;
+    if (grid > ncell && run_reduce) {
+      GemmRedP rp{};
+      rp.part_buf = p.part_buf;
+      rp.acc = p.acc;
+      rp.tokscale = tokscale;
+      rp.acc_stride = ACC_STRIDE;
+      rp.T = T; rp.NW = NW; rp.nwin = nwin;
+      rp.ngroup = p.ngroup; rp.TG = TG; rp.rows = rows; rp.nsm_gemm = grid;
+      const int total_v4 = T * ((rows + 3) / 4);
+      const int total_chunks = T * ((rows + 31) / 32);
+      const bool use_coop = (total_v4 < nsm * GR_THREADS) && (grid / ncell >= 8);
+      rp.tr = Trace{nullptr, id};
+      if (use_coop) {
+        const int rgrid = max(1, min(nsm * 2, total_chunks));
+        if (go(k_gemm_reduce_coop, rp, rgrid, GR_THREADS, 0, s)) return 1;
+      } else {
+        const int rgrid = max(1, min(nsm * 4, (total_v4 + GR_THREADS - 1) / GR_THREADS));
+        if (go(k_gemm_reduce_v4, rp, rgrid, GR_THREADS, 0, s)) return 1;
+      }
+    }
+    return 0;
   }
   int combine(int which) {
     CombineP p{};
@@ -1912,9 +2150,6 @@ struct Runner {
     p.normw = w<float>(kW.norm[which]);
     p.hout = reinterpret_cast<uint16_t*>(which ? call->streams_out : scr + kL.h1);
     p.xop = scr + (which ? kL.x2op : kL.x1op);
-    // the down projection that follows adds into its slice
-    p.z[0] = zslice(which ? A_DOWN2 : A_DOWN1, DOWN_ROWS);
-    if (which && fuse_sh) p.z[1] = zslice(A_EXP, HIDDEN);   // the routing kernel and the experts add into it
     p.T = T; p.NW = NWd;
     // The layer's inputs, loaded before the wait only by the call's first kernel: `go` launches it without
     // programmatic dependence, so they are complete when it starts.
@@ -1923,11 +2158,10 @@ struct Runner {
     return go(k_combine, p, nsm, COMBINE_THREADS, 0, s);
   }
   int down(int which) {
-    // Every CTA adds its partial sums for all the rows and tokens it holds, so at large batches a CTA holds one
-    // 128-row tile (a third of the atomics); at small ones all 324 rows (the weights are read once).
+    // At T >= 64 use 128-row tiles (TG=1) so the split-K partial buffer stays bounded by PART_BYTES.
     const uint8_t* xop = scr + (which ? kL.x2op : kL.x1op);
     const int id = which ? S_DOWN2 : S_DOWN1, a = which ? A_DOWN2 : A_DOWN1;
-    if (T >= 128) return gemm(w<uint8_t>(kW.down_t[which]), xop, a, DOWN_ROWS, 1, HC * HIDDEN / 16, NWd, N / NWd, id);
+    if (T >= 64) return gemm(w<uint8_t>(kW.down_t[which]), xop, a, DOWN_ROWS, 1, HC * HIDDEN / 16, NWd, N / NWd, id);
     return gemm(w<uint8_t>(kW.down_k[which]), xop, a, DOWN_ROWS, 3, HC * HIDDEN / 16, NWd, N / NWd, id);
   }
   int lowop(int which) {
@@ -1938,7 +2172,6 @@ struct Runner {
     p.inj = reinterpret_cast<uint16_t*>(which ? static_cast<uint8_t*>(call->logits_out) : scr + kL.inj1);
     p.inj_stride = 4;
     p.T = T; p.M = Mu;
-    p.z = which ? zslice(A_ROUTER, ROUTER_ROWS) : zslice(A_INPROJ, INPROJ_ROWS);   // of the GEMM after the up projection
     p.tr = Trace{nullptr, which ? S_LOW2 : S_LOW1};
     return go(k_lowop, p, nsm, LOW_THREADS, 0, s);
   }
@@ -1954,7 +2187,7 @@ struct Runner {
     p.xop = scr + (which ? kL.x2op : kL.x1op);
     p.binop = scr + (which ? kL.bin2op : kL.bin1op);
     p.T = T; p.N = N; p.M = Mu; p.NWx = NWd;
-    p.NWb = which ? NW2 : N;
+    p.NWb = NW2;
     p.tr = Trace{nullptr, which ? S_UP2 : S_UP1};
     const int xbytes = 4 * p.nkb * min(Mu, NWd) * 16, step = p.nkb * 1024 + Mu * 32;
     // as many K-steps per slot as fit, the whole tile in one slot if possible
@@ -1974,12 +2207,11 @@ struct Runner {
       p.acc_stride = ACC_STRIDE;
       p.inj = reinterpret_cast<uint16_t*>(which ? static_cast<uint8_t*>(call->logits_out) : scr + kL.inj1);
       p.inj_stride = 4;
-      p.z = which ? zslice(A_ROUTER, ROUTER_ROWS) : zslice(A_INPROJ, INPROJ_ROWS);   // of the GEMM after this one
     }
     const int smem = 128 + nslot * sps * step + xbytes;
     return go(k_up, p, nsm, UP_THREADS, smem, s);
   }
-  int inproj() { return gemm(w<uint8_t>(kW.inproj), scr + kL.bin1op, A_INPROJ, INPROJ_ROWS, 1, HIDDEN / 16, N, 1, S_INPROJ); }
+  int inproj() { return gemm(w<uint8_t>(kW.inproj), scr + kL.bin1op, A_INPROJ, INPROJ_ROWS, 1, HIDDEN / 16, NW2, N / NW2, S_INPROJ); }
   // conv + delta rule + gated norm, a unit per CTA pass
   int gdn() {
     GdnP p{};
@@ -1998,7 +2230,6 @@ struct Runner {
     p.NWo = NW2;
     p.B = B; p.span = span;
     p.write_matrices = span == 1;
-    p.z = zslice(A_OUT, HIDDEN);   // of the out projection, next
     p.tr = Trace{nullptr, S_DELTA};
     return go(k_gdn, p, nsm, GD_THREADS, GD_SMEM, s);
   }
@@ -2024,7 +2255,10 @@ struct Runner {
     const bool alone = call->part == 0;
     return go(k_snap, q, nsm, 32 * (alone ? SNAP_MAXW : 2), 0, s, alone);
   }
-  int outproj() { return gemm(w<uint8_t>(kW.outproj), scr + kL.oop, A_OUT, HIDDEN, 1, Z_DIM / 16, NW2, N / NW2, S_OUTPROJ); }
+  int outproj() {
+    // k_allreduce(0) reduces outproj's split-K partials directly (run_reduce=false) when nsm > ncell.
+    return gemm(w<uint8_t>(kW.outproj), scr + kL.oop, A_OUT, HIDDEN, 1, Z_DIM / 16, NW2, N / NW2, S_OUTPROJ, nullptr, 0, true, false);
+  }
   int router() { return gemm(w<uint8_t>(kW.router), scr + kL.bin2op, A_ROUTER, ROUTER_ROWS, 1, HIDDEN / 16, NW2, N / NW2, S_ROUTER); }
   int route() {
     RouteP p{};
@@ -2035,6 +2269,7 @@ struct Runner {
     p.cnt = reinterpret_cast<uint32_t*>(scr + kL.cnt);
     p.list_tok = reinterpret_cast<int32_t*>(scr + kL.list_tok);
     p.list_w = reinterpret_cast<float*>(scr + kL.list_w);
+    p.list_slot = reinterpret_cast<int32_t*>(scr + kL.list_slot);
     p.sel = reinterpret_cast<int32_t*>(scr + kL.sel);
     p.selw = reinterpret_cast<float*>(scr + kL.selw);
     p.sela = reinterpret_cast<float2*>(scr + kL.sela);
@@ -2044,9 +2279,7 @@ struct Runner {
     p.shop = scr + kL.shop;
     p.gsh = reinterpret_cast<float*>(scr + kL.gsh);
     p.T = T; p.N = N; p.NWs = NWs;
-    p.z = zslice(A_EXP, HIDDEN);   // of the experts, next
-    if (fuse_sh) {   // this kernel adds to that slice itself: an earlier kernel clears it
-      p.z = Zero{};
+    if (fuse_sh) {
       p.fsh = 1;
       p.shrows = w<uint16_t>(kW.shrows);
       p.accx = acc(A_EXP);
@@ -2054,10 +2287,13 @@ struct Runner {
     p.tr = Trace{nullptr, S_ROUTE};
     return go(k_route, p, nsm, R_THREADS, 0, s);
   }
+  bool use_pairs() const { return T <= 16 && (3 * T * TOPK + nsm - 1) / nsm <= X_GMAX; }
+  bool use_split_parts() const { return use_pairs(); }
   int shared() {
-    // small shared-memory footprint: the expert kernel runs beside it
+    // K = 160 (10 K-steps): launch 1 CTA per cell (split_k=false) so shared() writes A_EXP directly
+    // without touching kL.part and can run directly after expert() as before.
     return gemm(w<uint8_t>(kW.shdown), scr + kL.shop, A_EXP, HIDDEN, 1, ED / 16, NWs, N / NWs, S_SHARED,
-                reinterpret_cast<const float*>(scr + kL.gsh), 40 * 1024);
+                reinterpret_cast<const float*>(scr + kL.gsh), 40 * 1024, false);
   }
   int expert() {
     ExpertP p{};
@@ -2069,23 +2305,23 @@ struct Runner {
     p.cnt = reinterpret_cast<const uint32_t*>(scr + kL.cnt);
     p.list_tok = reinterpret_cast<const int32_t*>(scr + kL.list_tok);
     p.list_w = reinterpret_cast<const float*>(scr + kL.list_w);
+    p.list_slot = reinterpret_cast<const int32_t*>(scr + kL.list_slot);
     p.sel = reinterpret_cast<const int32_t*>(scr + kL.sel);
     p.selw = reinterpret_cast<const float*>(scr + kL.selw);
     p.sela = reinterpret_cast<const float2*>(scr + kL.sela);
-    p.pairs = 3 * T * TOPK <= nsm;
-    // fixed runs when nearly every expert is routed to; a run then spans at most 5 experts (12 parts)
-    p.fixed = T >= 128 && (3 * NE + nsm - 1) / nsm <= 12;
-    // The touch is off: it runs while the routing kernel works on the same SMs, whose memory port serves requests in
-    // order, so the routing is held up for as long as the touch takes (measured: what the experts gain, it loses).
+    p.pairs = use_pairs();
+    p.split_parts = use_split_parts();
+    // fixed runs when nearly every expert is routed to; a run then spans at most 6 experts (<= 12 chunks)
+    p.fixed = !p.split_parts && T >= 128 && (NE + nsm - 1) / nsm <= 6;
     p.touch = 0;
     {
-      // the most groups a CTA can hold: every expert once plus a chunk per 16 further picks, three parts each
-      const int chunks = min(NE, T * TOPK) + T * TOPK / EXP_N, parts = (3 * chunks + nsm - 1) / nsm;
-      if (!p.pairs && (parts + 2) / 3 + 1 > X_GMAX) return fail("too few multiprocessors for the expert stage");
+      // whole-expert chunks: every expert once plus a chunk per 16 further picks
+      const int chunks = min(NE, T * TOPK) + T * TOPK / EXP_N;
+      if (!p.pairs && ((p.split_parts ? 3 * chunks : chunks) + nsm - 1) / nsm > X_GMAX)
+        return fail("too few multiprocessors for the expert stage");
     }
     p.xq = scr + kL.xq;
-    p.acc = acc(A_EXP);
-    p.acc_stride = ACC_STRIDE;
+    p.routed = reinterpret_cast<float*>(scr + kL.part);
     p.T = T;
     p.tr = Trace{nullptr, S_EXPERT};
     return go(k_expert, p, nsm, X_THREADS, X_DYN, s);
@@ -2093,6 +2329,12 @@ struct Runner {
   int allreduce(int which) {
     ArP p{};
     p.acc = acc(which ? A_EXP : A_OUT);
+    const bool out_split = !which && nsm > (HIDDEN / 128) * (N / NW2);
+    p.routed = (which || out_split) ? reinterpret_cast<const float*>(scr + kL.part) : nullptr;
+    p.routed_k = which ? (use_split_parts() ? 3 * TOPK : TOPK) : 0;
+    p.split_nsm = out_split ? nsm : 0;
+    p.split_nw = NW2;
+    p.split_nwin = N / NW2;
     p.acc_stride = ACC_STRIDE;
     p.mc = static_cast<uint8_t*>(call->multicast) + (size_t)which * 4 * AR_SLOT;
     p.uc = static_cast<uint8_t*>(call->unicast) + (size_t)which * 4 * AR_SLOT;

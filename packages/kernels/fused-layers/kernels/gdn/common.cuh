@@ -21,12 +21,20 @@ constexpr int A_DOWN1 = 0, A_INPROJ = 352, A_OUT = 4480, A_DOWN2 = 7040, A_ROUTE
 constexpr int EXP_N = 16;              // tokens per expert job
 constexpr int XQ_ROW = HIDDEN / 2 + HIDDEN / 16;
 
+// Shared partial-reduction / routed-expert buffer: never live for both at once.
+// - k_gemm split-K partials: <= NSM_MAX (256) * TG * 128 * NW * 4 B (max 24 MiB for down at T<64,
+//   16 MiB for all other GEMMs with NW <= 128).
+// - k_expert deterministic routed outputs: T <= 64 -> <= 64 * 30 * 2560 * 4 B (18.75 MiB);
+//   T > 64 -> <= 256 * 10 * 2560 * 4 B (25.0 MiB).
+constexpr uint64_t PART_BYTES = (uint64_t)T_MAX * TOPK * HIDDEN * 4;
+
 // The scratch of one call: what one stage leaves for a later one, laid out for the most tokens a step
 // holds. A delta-rule unit is one (request, value head); a step of T tokens in spans of `span` holds
 // T / span requests, at most T_MAX (spans of one position).
 struct Layout {
-  uint64_t h1, x1op, x2op, inj1, lowop, bin1op, bin2op, oop, attn, shop, gsh, list_tok, list_w, sel, selw, sela, xq;
-  uint64_t dscal, ddl, snk, cnt, flags, acc, total;
+  uint64_t h1, x1op, x2op, inj1, lowop, bin1op, bin2op, oop, attn, shop, gsh;
+  uint64_t list_tok, list_w, list_slot, sel, selw, sela, xq;
+  uint64_t dscal, ddl, snk, cnt, flags, acc, part, total;
 };
 constexpr Layout make_layout() {
   Layout L{};
@@ -46,6 +54,7 @@ constexpr Layout make_layout() {
   L.gsh = take(T * 4);                             // shared expert's gate per token
   L.list_tok = take((uint64_t)NE * T * 4);         // per expert: its tokens
   L.list_w = take((uint64_t)NE * T * 4);           // and their routing weights
+  L.list_slot = take((uint64_t)NE * T * 4);        // and each pick's deterministic (token * TOPK + slot) index
   L.sel = take(T * TOPK * 4);                      // per token: its experts
   L.selw = take(T * TOPK * 4);                     // their routing weights times the experts' output scales
   L.sela = take(T * TOPK * 8);                     // the experts' GEMM1 output scales (gate, up)
@@ -56,6 +65,7 @@ constexpr Layout make_layout() {
   L.cnt = take(NE * 4);                            // tokens per expert; cleared with what follows it
   L.flags = take(64);                              // [2]: the snapshot kernel's claim counter
   L.acc = take(T * ACC_STRIDE * 4);
+  L.part = take(PART_BYTES);                       // deterministic split-K partials / routed-expert outputs
   L.total = at;
   return L;
 }
@@ -133,13 +143,6 @@ __device__ __forceinline__ float sigmoid_fast(float x) {
   return fmaf(0.5f, t, 0.5f);
 }
 __device__ __forceinline__ float siluf_(float x) { return x * sigmoidf_(x); }
-
-__device__ __forceinline__ void red_f32(float* p, float a) {
-  asm volatile("red.global.add.f32 [%0], %1;" :: "l"(p), "f"(a) : "memory");
-}
-__device__ __forceinline__ void red_f32_if(float* p, float a, bool c) {
-  asm volatile("{\n .reg .pred q;\n setp.ne.b32 q, %2, 0;\n @q red.global.add.f32 [%0], %1;\n}" :: "l"(p), "f"(a), "r"((int)c) : "memory");
-}
 
 __device__ __forceinline__ void fence_proxy_async_smem() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
 __device__ __forceinline__ float rcp_approx(float x) { float r; asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x)); return r; }
