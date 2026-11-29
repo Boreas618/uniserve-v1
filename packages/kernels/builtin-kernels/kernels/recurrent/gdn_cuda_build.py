@@ -40,13 +40,17 @@ def compile(request):
     kernel_name = str(request.fields.get("KERNEL", "gdn_recurrent_kernel"))
     fused_conv = kernel_name in (
         "gdn_conv_recurrent_norm_kernel",
+        "gdn_conv_recurrent_norm_smem_kernel",
         "gdn_conv_recurrent_norm_cluster_kernel",
     )
     fused_norm = fused_conv or kernel_name == "gdn_recurrent_norm_kernel"
     # A fused convolution's cluster holds every CTA of one key head: its
     # value heads, each split over `cluster_v` CTAs in the cluster kernel.
     cluster = 1
-    if kernel_name == "gdn_conv_recurrent_norm_kernel":
+    if kernel_name in (
+        "gdn_conv_recurrent_norm_kernel",
+        "gdn_conv_recurrent_norm_smem_kernel",
+    ):
         cluster = value_heads // key_heads
     elif kernel_name == "gdn_conv_recurrent_norm_cluster_kernel":
         cluster = cluster_v * (value_heads // key_heads)

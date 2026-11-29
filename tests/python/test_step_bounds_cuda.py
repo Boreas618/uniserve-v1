@@ -18,9 +18,13 @@ never touches an address the arena does not map.
 
 from __future__ import annotations
 
+import ctypes
 import importlib.util
+import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 
@@ -69,18 +73,46 @@ def _load(name: str, path: Path) -> ModuleType:
 
 
 @pytest.fixture(scope="module")
-def kernels() -> dict[str, ModuleType]:
+def kernels(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[dict[str, Any]]:
     """The step's kernels, loaded from their files."""
-    return {
-        "prepare": _load(
-            "prepare_inputs",
-            KERNELS / "sequence" / "progress" / "prepare_inputs.py",
-        ),
-        "write": _load("kv_write", KERNELS / "attention" / "kv_write.py"),
-        "copy": _load(
-            "copy_pages", KERNELS / "sequence" / "rows" / "copy_pages.py"
-        ),
-    }
+    from cuda.bindings import driver
+    from torch.utils.cpp_extension import CUDA_HOME
+
+    assert CUDA_HOME is not None, (
+        "CUDA toolkit is required to compile copy_pages.cu"
+    )
+    major, minor = torch.cuda.get_device_capability()
+    arch = f"sm_{major}{minor}a" if major >= 9 else f"sm_{major}{minor}"
+    cubin = tmp_path_factory.mktemp("copy_pages") / "copy_pages.cubin"
+    subprocess.run(
+        [
+            str(Path(CUDA_HOME) / "bin" / "nvcc"),
+            "-cubin",
+            f"-arch={arch}",
+            "-O3",
+            "-std=c++20",
+            str(KERNELS / "sequence" / "rows" / "copy_pages.cu"),
+            "-o",
+            str(cubin),
+        ],
+        check=True,
+    )
+    torch.zeros(1, device="cuda")
+    module = _checked(driver.cuModuleLoadData(cubin.read_bytes()))
+    copy_fn = _checked(driver.cuModuleGetFunction(module, b"copy_pages"))
+    try:
+        yield {
+            "prepare": _load(
+                "prepare_inputs",
+                KERNELS / "sequence" / "progress" / "prepare_inputs.py",
+            ),
+            "write": _load("kv_write", KERNELS / "attention" / "kv_write.py"),
+            "copy": copy_fn,
+        }
+    finally:
+        _checked(driver.cuModuleUnload(module))
 
 
 def _checked(result: tuple) -> object:
@@ -293,22 +325,31 @@ def write_keys(write: ModuleType, arena: Arena, slots: torch.Tensor) -> None:
 
 
 def copy_state(
-    copy: ModuleType, arena: Arena, live: torch.Tensor, steps: torch.Tensor
+    copy: Any, arena: Arena, live: torch.Tensor, steps: torch.Tensor
 ) -> None:
     """``copy_pages`` of the state after the row's token 1 from its step page
     into its live page, as the commit of a verification copies it.
     """  # noqa: D205
-    copy.copy_pages[(1, 1, 1)](
-        Pointer(arena.base, torch.uint8),
-        live,
-        steps,
-        torch.tensor([1], dtype=torch.int32).cuda(),
-        i64([STATE_PAGE]),
-        1,
-        steps.shape[1],
-        CHUNK=64,
-        TILE=16,
-    )
+    from cuda.bindings import driver
+
+    pick = torch.tensor([1], dtype=torch.int32).cuda()
+    sizes = i64([STATE_PAGE])
+    arguments = [
+        (arena.base, ctypes.c_void_p),
+        (live.data_ptr(), ctypes.c_void_p),
+        (steps.data_ptr(), ctypes.c_void_p),
+        (pick.data_ptr(), ctypes.c_void_p),
+        (sizes.data_ptr(), ctypes.c_void_p),
+        (1, ctypes.c_int64),
+        (steps.shape[1], ctypes.c_int64),
+    ]
+    values, types = zip(*arguments, strict=True)
+    config = driver.CUlaunchConfig()
+    config.gridDimX, config.gridDimY, config.gridDimZ = 1, 1, 1
+    config.blockDimX, config.blockDimY, config.blockDimZ = 256, 1, 1
+    config.sharedMemBytes = 0
+    config.hStream = torch.cuda.current_stream().cuda_stream
+    _checked(driver.cuLaunchKernelEx(config, copy, (values, types), 0))
 
 
 def test_a_kv_entry_of_a_given_back_unit_writes_nothing_and_refuses_its_row(

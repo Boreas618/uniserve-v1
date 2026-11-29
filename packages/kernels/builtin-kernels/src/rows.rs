@@ -1,8 +1,8 @@
 //! The copies of an overwritten context's pages inside the device arena
-//! (`evoserve::context::CopyPages`): one Triton launch copies the pages of every layer field, each
-//! program one row's page of one field, or a chunk of it, in 32-bit words.
+//! (`evoserve::context::CopyPages`): one native CUDA launch copies the pages of every layer field
+//! in vectorized 256-bit (sm_100+) or 128-bit streaming transfers.
 
-use evoserve::compute::{self, Arg, Grid, Source, Value};
+use evoserve::compute::{self, Arg, Grid, Source};
 use evoserve::context::{CopyPages, CopyPagesArgs};
 use evoserve::kernel::Kernel;
 use evoserve::tensor::DType;
@@ -10,40 +10,30 @@ use evoserve::{Error, Result, kernel_file, register};
 
 use crate::triton::contiguous_strides;
 
-const COPY_PAGES: Source = Source::Triton {
-    files: &[kernel_file!("copy_pages.py", "sequence/rows/copy_pages.py")],
-    module: "copy_pages",
-    kernel: "copy_pages",
+const COPY_PAGES: Source = Source::Cuda {
+    files: &[
+        kernel_file!("build.py", "sequence/rows/copy_pages_build.py"),
+        kernel_file!("copy_pages.cu", "sequence/rows/copy_pages.cu"),
+    ],
+    module: "build",
 };
 
-/// The words one program copies: 64 KiB, so a 2 MiB state spreads over 32 programs.
-const CHUNK: usize = 16 * 1024;
+/// Target active CTAs across the GPU when `rows * fields` alone is too small to saturate all SMs
+/// (e.g. single-request decode where `rows * fields == 60`).
+const TARGET_CTAS: usize = 608;
 
-/// The words one pass of a program copies.
-const TILE: usize = 1024;
+/// Upper bound on slice lanes per `(row, field)` page so small grids spread across SMs without
+/// spawning excessive empty CTAs on short fields (e.g. 12 KiB convolution windows).
+const MAX_LANES: usize = 32;
 
 fn refused(reason: String) -> Error {
     Error::new(format!("copy_pages: {reason}"))
 }
 
-/// A pointer of the launch to elements of `name`, which the program reads unaligned.
-fn pointer(name: &'static str) -> Value {
-    Value::Type {
-        name,
-        aligned: false,
-    }
-}
+/// `copy_pages` on its vectorized native CUDA kernel.
+struct CopyPagesCuda;
 
-/// The launch type of a 64-bit integer argument.
-const INTEGER: Value = Value::Type {
-    name: "i64",
-    aligned: false,
-};
-
-/// `copy_pages` on its Triton program.
-struct CopyPagesTriton;
-
-impl Kernel<CopyPages> for CopyPagesTriton {
+impl Kernel<CopyPages> for CopyPagesCuda {
     fn launch(&self, args: CopyPagesArgs<'_>) -> Result<()> {
         let [fields, rows] = args.into.shape()[..] else {
             return Err(refused(format!(
@@ -88,26 +78,16 @@ impl Kernel<CopyPages> for CopyPagesTriton {
             return Ok(());
         }
 
-        // The page sizes are on the device: each (row, field) takes `LANES` programs, which
-        // stride over the page's chunks whatever its size.
-        let module = compute::module(
-            COPY_PAGES,
-            &[
-                ("arena", pointer("*u8")),
-                ("into", pointer("*i64")),
-                ("source", pointer("*i64")),
-                ("pick", pointer("*i32")),
-                ("sizes", pointer("*i64")),
-                ("rows", INTEGER),
-                ("sources", INTEGER),
-                ("CHUNK", Value::from(CHUNK)),
-                ("TILE", Value::from(TILE)),
-                ("num_warps", Value::Integer(4)),
-            ],
-        )?;
+        // Size `lanes` to saturate all SMs on small batches (`rows * fields < TARGET_CTAS`) while
+        // launching 1 CTA per `(row, field)` once `rows * fields` already fills the GPU, avoiding
+        // tens of thousands of empty CTAs on small fields.
+        let pairs = rows.saturating_mul(fields);
+        let lanes = TARGET_CTAS.div_ceil(pairs).clamp(1, MAX_LANES);
+
+        let module = compute::module(COPY_PAGES, &[])?;
         compute::launch(
             &module,
-            Grid::new([rows, fields, LANES]),
+            Grid::new([rows, fields, lanes]),
             &mut [
                 Arg::Write(args.arena),
                 Arg::Read(args.into),
@@ -121,10 +101,7 @@ impl Kernel<CopyPages> for CopyPagesTriton {
     }
 }
 
-/// The programs one row's page of one field spreads over: a 2 MiB page is one chunk each.
-const LANES: usize = 32;
-
 /// Registers the copies of a context's pages.
 pub(crate) fn register() {
-    register::kernel::<CopyPages>("", CopyPagesTriton);
+    register::kernel::<CopyPages>("", CopyPagesCuda);
 }
