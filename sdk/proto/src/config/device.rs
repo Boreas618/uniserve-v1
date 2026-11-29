@@ -360,7 +360,7 @@ pub struct GraphOptions {
     pub rejection_sample_method: RejectionSampleMethod,
     /// How the drafter chooses its drafts (`speculative_config.draft_sample_method`), which the
     /// model reads when it opens.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "DraftSampleMethod::is_default")]
     pub draft_sample_method: DraftSampleMethod,
     /// The mean tokens a verification commits under the synthetic method
     /// (`speculative_config.synthetic_acceptance_length`), read with the method.
@@ -371,7 +371,7 @@ pub struct GraphOptions {
     /// `speculative_config.model` to: [`crate::config::SpeculativeConfig::drafter_source`]);
     /// `None` for a model that drafts with the drafter its own checkpoint carries. The options
     /// a leader sends its engines name a directory.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drafter: Option<String>,
     /// The deployment's root package the model computes with ([`EngineConfig::package`]):
     /// another source builds another module, which computes another forward and whose probes
