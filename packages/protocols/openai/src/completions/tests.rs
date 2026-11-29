@@ -371,7 +371,11 @@ fn failure_responds_with_error_document() {
     assert_eq!(document["error"]["type"], "invalid_request_error");
 
     let streamed = accept(&json!({"model": MODEL, "prompt": "hi", "stream": true}));
-    let stream = events(&Completions.respond(&streamed, &[Output::Failed(failed)]).bytes);
+    let stream = events(
+        &Completions
+            .respond(&streamed, &[Output::Failed(failed)])
+            .bytes,
+    );
     assert_eq!(stream.len(), 2, "{stream:?}");
     assert!(stream[0].contains("\"error\""), "{stream:?}");
     assert_eq!(stream[1], "[DONE]");
@@ -560,6 +564,7 @@ fn stop_strings_across_steps_end_each_choice_before_them() {
         assert_eq!(choice["finish_reason"], "stop");
         assert_eq!(choice["stop_reason"], "END");
     }
+    assert_eq!(document["usage"]["completion_tokens"], 6);
 }
 
 /// A request that leaves `max_tokens` out completes at most 16 tokens, OpenAI's default for the
