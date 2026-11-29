@@ -29,9 +29,16 @@ inline int32_t fail(char* error, size_t bytes, const char* message) {
 /// The device the calling thread's stream launches on.
 inline bool device_of(int* device) { return cudaGetDevice(device) == cudaSuccess; }
 
-/// Programmatic dependent launch: a successor kernel may start while this one drains. Only a
-/// kernel that resolves the dependency itself (``griddepcontrol.wait`` before it reads its
-/// predecessor's output) may be launched this way.
+/// Programmatic dependent launch: the kernel may start while its predecessor and earlier kernels
+/// of the step still run. Before ``griddepcontrol.wait`` it reads only weights and constants and
+/// writes nothing another kernel of the step reads or writes; every buffer the step writes
+/// (activations, indices, routing, positions, slots, workspaces, flags) is touched only after the
+/// wait. Every grid executes the wait before it completes, so its completion implies that of all
+/// earlier kernels of the step. An address-only ``prefetch.global.L2`` returns no data and only
+/// warms the coherent L2, so it may name a step-written buffer before the wait. After the wait,
+/// step-written data is read with ordinary coherent loads, never ``__ldg`` or ``ld.global.nc``: a
+/// read-only load may be served from an L1 line fetched before the predecessor's writes, and
+/// ``ptxas`` may hoist it above the wait. Weights and constants may use the read-only path.
 template <typename... Args>
 cudaError_t launch_pdl(void (*kernel)(Args...), dim3 grid, int threads, size_t smem,
                        cudaStream_t stream, Args... args) {

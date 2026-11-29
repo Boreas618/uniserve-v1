@@ -69,8 +69,18 @@ static_assert(sizeof(evoserve_hc_spread_overlap_call) == 616,
 
 namespace {
 
-// Blackwell programmatic dependent launch: the kernels resolve their stream dependency
-// explicitly and release their successor after their last global store.
+// Programmatic dependent launch. A grid may start as soon as its predecessor releases it, while
+// that predecessor and earlier kernels of the step still run; only the wait guarantees that every
+// earlier kernel of the step has completed and its writes are visible. Before the wait a kernel
+// reads only weights and constants; every buffer a kernel of the step writes (activations,
+// indices, routing, positions, slots, workspaces, flags) is read or written only after it. Every
+// grid executes the wait before it completes, so its completion implies that of all earlier
+// kernels of the step. An address-only `prefetch.global.L2` returns no data and only warms the
+// coherent L2, so it may name a step-written buffer before the wait. After the wait, step-written
+// data is read with ordinary coherent loads, never `__ldg` or `ld.global.nc`: a read-only load may
+// be served from an L1 line fetched before the predecessor's writes, and `ptxas` may hoist it above
+// the wait. Weights and constants may use the read-only path.
+// The kernels release their successor after their last global store.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 #define DSV41_PDL_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
 #define DSV41_PDL_RELEASE() asm volatile("griddepcontrol.launch_dependents;" ::: "memory")
@@ -190,7 +200,7 @@ __device__ __forceinline__ void hc_mix_body(
     }
   }
 
-  // `x` is the upstream kernel's output; everything above only reads launch arguments and weights.
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
 
   int buf = 0;
@@ -409,7 +419,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_mix_weights_sm100(
     b = (lane < 24) ? __ldg(base_ptr + lane) : 0.0f;
   }
 
-  // `partial` is `hc_mix`'s output, so the reduction starts only after it is released.
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
 
   float acc = 0.0f;
@@ -457,6 +467,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_mix_weights_warp_sm100(
   const float s2 = __ldg(scale_ptr + 2);
   const float b = (lane < 24) ? __ldg(base_ptr + lane) : 0.0f;
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
 
   if (tok < tokens) {

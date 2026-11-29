@@ -61,6 +61,13 @@ def compile(request):
         request,
         unit,
         cuda.Kernel(
-            name=name, warps=warps, signature=signature, shared=shared, pdl=True
+            name=name,
+            warps=warps,
+            signature=signature,
+            shared=shared,
+            pdl=True,
+            # The shared expert's down weight, a model parameter no kernel of
+            # a step writes.
+            constant=("weight",),
         ),
     )

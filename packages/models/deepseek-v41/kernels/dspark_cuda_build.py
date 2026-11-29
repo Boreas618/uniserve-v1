@@ -2,6 +2,19 @@
 
 from evoserve_compile import cuda
 
+#: The pointer parameters holding model parameters, which no kernel of a step
+#: writes, of the kernels that read them: the context KV's RMSNorm gains and
+#: the RoPE inverse frequencies.
+CONSTANT = {
+    "dsv41_dspark_write_context_sm100": ("kv_norm_ptr", "freq_ptr"),
+    "dsv41_dspark_write_context_all_sm100": (
+        "kv_norm0_ptr",
+        "kv_norm1_ptr",
+        "kv_norm2_ptr",
+        "freq_ptr",
+    ),
+}
+
 KERNELS = {
     "dsv41_local_argmax_f32": (
         8,
@@ -195,6 +208,11 @@ def compile(request):
         request,
         unit,
         cuda.Kernel(
-            name=name, warps=warps, signature=signature, shared=0, pdl=True
+            name=name,
+            warps=warps,
+            signature=signature,
+            shared=0,
+            pdl=True,
+            constant=CONSTANT.get(name, ()),
         ),
     )

@@ -99,7 +99,7 @@ pub(crate) fn claim(
     process.deliver(&proto::process::Hello {
         oldest: offer.oldest(),
         newest: offer.newest(),
-        build: proto::ENGINE_BUILD.to_owned(),
+        build: compile::sysroot::engine_build(),
         peer: Some(proto::process::hello::Peer::Engine(
             proto::process::Engine {
                 deployment: launch.deployment.clone(),
@@ -232,7 +232,7 @@ fn hello(
     connection.deliver(&wire::Hello {
         oldest: offer.oldest(),
         newest: offer.newest(),
-        build: proto::ENGINE_BUILD.to_owned(),
+        build: compile::sysroot::engine_build(),
         engine,
         // The request link: the process link states `PROCESS` on its own socket, and both name
         // the same engine number.

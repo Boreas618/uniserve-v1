@@ -150,6 +150,14 @@ pub(super) enum Owner {
     Pool { number: u64 },
 }
 
+/// A buffer pool transfer held while the Transfer Server starts up after server launch or exec.
+pub(super) struct PendingPoolTransfer {
+    pub(super) session: (String, u64),
+    pub(super) number: u64,
+    pub(super) local: Vec<Span>,
+    pub(super) remote: super::sessions::RemoteTransfers,
+}
+
 /// The Transfer Server process, its connection and its tasks.
 pub(super) struct Transfers {
     pub(super) process: Process,
@@ -165,6 +173,11 @@ pub(super) struct Transfers {
     /// links from other hosts it timed since.
     links: Vec<LinkBandwidth>,
     contexts: Vec<ContextBytes>,
+    /// Whether the connected Transfer Server has reported its initial [`Request::Measured`].
+    measured: bool,
+    /// Buffer pool transfers that arrived while the Transfer Server was still starting up after
+    /// server launch or exec, dispatched once it connects or fails to start.
+    pub(super) pending_pool_transfers: Vec<PendingPoolTransfer>,
     /// Peers' exposures waiting for the Transfer Server's registrations, by
     /// the number of their [`Event::Register`].
     exposures: BTreeMap<u64, Exposure>,
@@ -267,6 +280,8 @@ impl Transfers {
             given: BTreeSet::new(),
             links: Vec::new(),
             contexts: Vec::new(),
+            measured: false,
+            pending_pool_transfers: Vec::new(),
             exposures: BTreeMap::new(),
             next_registration: 1,
             live: BTreeMap::new(),
@@ -281,6 +296,19 @@ impl Transfers {
             unreleased: Vec::new(),
             totals: BTreeMap::new(),
         }
+    }
+
+    /// Whether a Transfer Server is configured and still in its initial startup after launch or
+    /// exec: client requests that need it wait instead of failing with `Unavailable`.
+    pub(super) fn starting(&self) -> bool {
+        self.client.is_none() && self.process.starting()
+    }
+
+    /// Whether the Transfer Server is starting or has connected but not yet reported its initial
+    /// measured contexts (which `OpenSession` validates GPUs against).
+    pub(super) fn awaiting_measurement(&self) -> bool {
+        self.starting()
+            || (self.client.is_some() && !self.measured && self.process.child().is_some())
     }
 
     /// What `deployment`'s tasks copied, by priority, highest first; the
@@ -468,11 +496,17 @@ impl Server {
                 priority,
                 update,
             } => {
+                if self.transfers.starting() {
+                    return Ok(Handling::Wait);
+                }
                 let owner = Owner::Client(id);
                 let task = self.submit_for(owner, &deployment, spans, *priority, Some(*update))?;
                 Ok(Handling::Response(Response::Submitted { task }, Vec::new()))
             }
             Request::OpenSession { gpus } => {
+                if self.transfers.awaiting_measurement() {
+                    return Ok(Handling::Wait);
+                }
                 let transfer = self.transfers.client.ok_or_else(unavailable)?;
                 if gpus.iter().any(|gpu| {
                     !self
@@ -522,6 +556,9 @@ impl Server {
                 if !matches!(role, Role::Head { .. }) {
                     return Err(invalid("a head throttles links"));
                 }
+                if self.transfers.starting() {
+                    return Ok(Handling::Wait);
+                }
                 self.throttle(&deployment, links, *throttle)?;
                 Ok(Handling::Response(Response::Throttled, Vec::new()))
             }
@@ -538,6 +575,7 @@ impl Server {
 
         match request {
             Request::Measured { links, contexts } => {
+                self.transfers.measured = true;
                 // A later report adds links from other hosts as copies
                 // timed them; the latest measurement of a link stands.
                 let known = &mut self.transfers.links;
@@ -606,6 +644,9 @@ impl Server {
         write: bool,
     ) -> Result<Handling, (ErrorKind, String)> {
         let Some(transfer_server) = self.transfers.client else {
+            if self.transfers.starting() {
+                return Ok(Handling::Wait);
+            }
             return Err(unavailable());
         };
         if ranges.is_empty() {
@@ -1663,6 +1704,7 @@ impl Server {
         self.transfers.releasing.clear();
         self.transfers.links.clear();
         self.transfers.contexts.clear();
+        self.transfers.measured = false;
         self.transfers.sessions.clear();
         // The process may still copy until it has exited: it is ended, and its tasks end
         // once it has, so no submitter reads a destination or reuses a source a copy of

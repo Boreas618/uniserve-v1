@@ -37,6 +37,10 @@ ROPE_KV_SIGNATURE = {
     "eps": "fp32",
 }
 
+#: The rope/KV stage's RMSNorm gains, model parameters no kernel of a step
+#: writes, which the stage reads before its dependency wait.
+ROPE_KV_CONSTANT = ("q_weight", "k_weight")
+
 GATED_SCATTER_SIGNATURE = {
     "attended": "*bf16",
     "gate": "*bf16",
@@ -47,18 +51,23 @@ GATED_SCATTER_SIGNATURE = {
     "span": "i32",
 }
 
+#: Each kernel's warps, signature and constant pointer parameters.
 KERNELS = {
-    "evoserve_rope_kv_stage_bf16": (1, ROPE_KV_SIGNATURE),
-    "evoserve_rope_kv_stage_256_bf16": (1, ROPE_KV_SIGNATURE),
-    "evoserve_rope_kv_stage_256_w4_bf16": (4, ROPE_KV_SIGNATURE),
-    "evoserve_gated_scatter_bf16": (1, GATED_SCATTER_SIGNATURE),
-    "evoserve_gated_scatter_w4_bf16": (4, GATED_SCATTER_SIGNATURE),
+    "evoserve_rope_kv_stage_bf16": (1, ROPE_KV_SIGNATURE, ROPE_KV_CONSTANT),
+    "evoserve_rope_kv_stage_256_bf16": (1, ROPE_KV_SIGNATURE, ROPE_KV_CONSTANT),
+    "evoserve_rope_kv_stage_256_w4_bf16": (
+        4,
+        ROPE_KV_SIGNATURE,
+        ROPE_KV_CONSTANT,
+    ),
+    "evoserve_gated_scatter_bf16": (1, GATED_SCATTER_SIGNATURE, ()),
+    "evoserve_gated_scatter_w4_bf16": (4, GATED_SCATTER_SIGNATURE, ()),
 }
 
 
 def compile(request):
     name = str(request.field("KERNEL"))
-    warps, signature = KERNELS[name]
+    warps, signature, constant = KERNELS[name]
     unit = cuda.Unit(
         source=request.package / "fused_attention.cu",
         standard="c++20",
@@ -66,5 +75,11 @@ def compile(request):
     cuda.cubin(
         request,
         unit,
-        cuda.Kernel(name=name, warps=warps, signature=signature, pdl=True),
+        cuda.Kernel(
+            name=name,
+            warps=warps,
+            signature=signature,
+            pdl=True,
+            constant=constant,
+        ),
     )

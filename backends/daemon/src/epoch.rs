@@ -348,18 +348,28 @@ mod tests {
         );
     }
 
-    /// The engines of a deployment run the build of the daemon image that started them: once the
-    /// daemon runs an image of another build, its next update of the same configuration is an
-    /// epoch, which starts engines of its own image beside the serving ones.
+    /// The engines of a deployment run the build of the daemon image that started them, with its
+    /// sysroot: once the daemon runs an image of another build, or serves with another sysroot,
+    /// its next update of the same configuration is an epoch, which starts engines of its own
+    /// image beside the serving ones.
     #[test]
     fn engines_of_another_build_than_the_daemons_are_an_epoch_change() {
         let next = Epoch::of(Config::default()).expect("the configuration resolves");
-        assert_eq!(next.engine.executable, proto::ENGINE_BUILD);
+        let sysroot = compile::sysroot::locate().expect("a development build locates its sysroot");
+        assert_eq!(
+            next.engine.executable,
+            format!("{} {}", proto::ENGINE_BUILD, sysroot.path().display())
+        );
         assert_eq!(change(&next, &next), Change::None);
 
         let mut serving = next.clone();
         serving.engine.executable = "1.0.0+0123456789abcdef".to_owned();
         assert_eq!(change(&serving, &next), Change::Epoch);
+
+        // The same executable serving with another sysroot.
+        let mut elsewhere = next.clone();
+        elsewhere.engine.executable = format!("{} /srv/another-sysroot", proto::ENGINE_BUILD);
+        assert_eq!(change(&elsewhere, &next), Change::Epoch);
     }
 
     /// The records report the node's process table as the daemon's supervision keeps it: every

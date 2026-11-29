@@ -17,7 +17,9 @@ The routines are this module's stable interface:
 - :func:`native`: compile units into objects and link them into the module's
   ``module.so``, a native library launched through its C entries;
 - :func:`cubin`: compile one unit into ``module.cubin`` and write its launch
-  metadata from a :class:`Kernel`;
+  metadata from a :class:`Kernel`, refusing a kernel launched with
+  programmatic dependent launch that breaks its dependency-wait contract
+  (:mod:`evoserve_compile.pdl`);
 - :func:`objects` and :func:`link`: the two steps of :func:`native`, for a
   build that links objects it made otherwise (a CuTe DSL export) or links
   several modules;
@@ -44,8 +46,9 @@ import pathlib
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 
+from evoserve_compile import pdl
 from evoserve_compile.request import Request
 
 #: The optimization level of every unit.
@@ -56,6 +59,10 @@ OPTIMIZATION = "-O3"
 MODULE_SO = "module.so"
 MODULE_CUBIN = "module.cubin"
 METADATA = "metadata.json"
+
+#: The nvcc option making each form of a unit's output: an object, a cubin,
+#: or the PTX the cubin is assembled from.
+FORMS = {"object": "-c", "cubin": "-cubin", "ptx": "-ptx"}
 
 #: The value of a definition: an integer, a boolean (defined as 1 or 0), the
 #: text of a token sequence such as an enumerator's name, or ``None`` for a
@@ -107,6 +114,14 @@ class Kernel:
     parameter order, to its type as a module's signature spells one (``*bf16``,
     ``i32``); ``shared`` is a block's dynamic shared memory in bytes;
     ``num_ctas`` is the 1-D thread-block cluster size (1 when unclustered).
+
+    ``pdl`` launches the kernel with programmatic dependent launch on a target
+    that has it. ``constant`` names the pointer parameters such a kernel may
+    read before its ``griddepcontrol.wait``: those holding model parameters or
+    constant tables, which no kernel of a step writes. Every other pointer
+    parameter holds data the step produces, which the kernel reads only after
+    the wait (:mod:`evoserve_compile.pdl`). It is the compile driver's
+    knowledge alone; the launch metadata does not record it.
     """
 
     name: str
@@ -115,6 +130,24 @@ class Kernel:
     shared: int = 0
     pdl: bool = False
     num_ctas: int = 1
+    constant: Collection[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        # A build module states the declaration as any collection of names;
+        # one naming no pointer parameter (a misspelling, a scalar) refuses
+        # the build rather than silently declaring nothing.
+        constant = frozenset(self.constant)
+        named = sorted(
+            parameter
+            for parameter in constant
+            if not self.signature.get(parameter, "").startswith("*")
+        )
+        if named:
+            raise SystemExit(
+                f"{self.name}: a constant parameter is a pointer parameter of "
+                f"its signature, which {', '.join(named)} is not"
+            )
+        object.__setattr__(self, "constant", constant)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -187,14 +220,18 @@ def definition(name: str, value: Definition) -> str:
 
 
 def compile_command(
-    request: Request, unit: Unit, output: pathlib.Path, *, cubin: bool = False
+    request: Request,
+    unit: Unit,
+    output: pathlib.Path,
+    *,
+    form: str = "object",
 ) -> list[str]:
-    """The nvcc command compiling ``unit`` into ``output``: an object, or a
-    cubin when ``cubin`` is set.
+    """The nvcc command compiling ``unit`` into ``output`` in ``form``
+    (:data:`FORMS`): an object, a cubin, or PTX.
     """  # noqa: D205
     command = [
         request.toolchain.require_cuda().nvcc,
-        "-cubin" if cubin else "-c",
+        FORMS[form],
         OPTIMIZATION,
         f"-std={unit.standard}",
         f"-arch={request.target}",
@@ -211,7 +248,7 @@ def compile_command(
     if unit.suppressed:
         numbers = ",".join(str(number) for number in unit.suppressed)
         command.append(f"--diag-suppress={numbers}")
-    if not cubin:
+    if form == "object":
         # Disable STB_GNU_UNIQUE so static locals in header-only C++ templates
         # stay isolated per dlopen'd module across live-update generations and
         # do not pin unloaded libraries with implicit NODELETE.
@@ -375,25 +412,49 @@ def cubin(request: Request, unit: Unit, kernel: Kernel) -> None:
     cluster, its dynamic shared memory, an ordinary launch without global or
     profile scratch, and its signature in parameter order; it also records the
     definitions the unit was compiled with, the module's compile constants.
+
+    A kernel launched with programmatic dependent launch is also compiled to
+    PTX, with the same options, and refused when its entry breaks the
+    dependency-wait contract (:func:`evoserve_compile.pdl.check`), naming
+    each offending instruction, its line in that PTX and the parameter it
+    reaches.
     """
     output = request.output
-    run(
-        request,
-        [
+    dependent = bool(kernel.pdl and request.target.dependent_launch)
+    with scratch(request) as directory:
+        ptx = directory / f"{kernel.name}.ptx"
+        steps = [
             (
                 compile_command(
-                    request, unit, output / MODULE_CUBIN, cubin=True
+                    request, unit, output / MODULE_CUBIN, form="cubin"
                 ),
                 f"compiling {unit.source}",
             )
-        ],
-    )
+        ]
+        if dependent:
+            steps.append(
+                (
+                    compile_command(request, unit, ptx, form="ptx"),
+                    f"compiling {unit.source} to PTX",
+                )
+            )
+        run(request, steps)
+        if dependent:
+            violations = pdl.check(
+                ptx.read_text(), kernel.name, kernel.signature, kernel.constant
+            )
+            if violations:
+                raise SystemExit(
+                    f"{kernel.name} breaks the dependency-wait contract of "
+                    f"programmatic dependent launch in {unit.source}:\n"
+                    + "\n".join(f"  {violation}" for violation in violations)
+                )
     metadata = {
         "name": kernel.name,
         "num_warps": kernel.warps,
         "num_ctas": kernel.num_ctas,
         "shared": kernel.shared,
-        "launch_pdl": bool(kernel.pdl and request.target.dependent_launch),
+        "launch_pdl": dependent,
         "launch_cooperative_grid": False,
         "global_scratch_size": 0,
         "global_scratch_align": 1,

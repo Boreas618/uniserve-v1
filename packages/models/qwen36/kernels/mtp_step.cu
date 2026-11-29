@@ -12,6 +12,11 @@
 //   row's last standing position, which the drafter's context declares ahead of the commit.
 // - `evoserve_mtp_pack_proposal`: packs up to 4 draft token vectors (`[rows] u32`) into
 //   `Proposal { tokens: [rows, drafts] u32, parents: [rows, drafts] i32 }` in one launch.
+//
+// Every input is produced within the step and read only after `griddepcontrol.wait`, with ordinary
+// coherent loads, so no input is `__restrict__`: the compiler would otherwise turn their reads into
+// read-only-path (`ld.global.nc`) loads, which may be served from a non-coherent line fetched
+// before the predecessor's writes and which `ptxas` may move above the wait.
 
 #include <cuda_runtime.h>
 
@@ -38,8 +43,8 @@ __device__ __forceinline__ int32_t warp_max_i32(int32_t v) {
 // writable bit is clear (`writable`, the base's bits of the same row: a shared block, or one
 // committed or replicated) write nothing, so a draft never writes a block the step may only read.
 __device__ __forceinline__ uint32_t resolve_slot(
-    const uint32_t* __restrict__ table,
-    const uint32_t* __restrict__ writable,
+    const uint32_t* table,
+    const uint32_t* writable,
     int32_t kv_pos,
     int32_t page,
     int32_t max_pages,
@@ -67,7 +72,7 @@ __device__ __forceinline__ uint32_t resolve_slot(
 // then the shape's padding rows, which repeat an index no greater than the last real one (0 by
 // default): the real rows are the longest strictly increasing prefix, found by bisection.
 __device__ __forceinline__ int32_t logits_row(
-    const uint32_t* __restrict__ logits,
+    const uint32_t* logits,
     int32_t count,
     uint32_t token) {
   int32_t real = (count > 0) ? 1 : 0;
@@ -105,16 +110,16 @@ __device__ __forceinline__ int32_t logits_row(
 // queries (`queries[row]`, the tokens it writes) are padding of a strided layout: they write no
 // entry and never stand.
 extern "C" __global__ void __launch_bounds__(128) evoserve_mtp_prepare(
-    const int32_t* __restrict__ positions,
-    const uint32_t* __restrict__ offsets,
-    const uint32_t* __restrict__ lengths,
-    const uint32_t* __restrict__ queries,
-    const uint32_t* __restrict__ tables,
-    const uint32_t* __restrict__ writable,
-    const uint32_t* __restrict__ chosen,
-    const uint32_t* __restrict__ logits,
-    const uint32_t* __restrict__ commit,
-    const uint32_t* __restrict__ following,
+    const int32_t* positions,
+    const uint32_t* offsets,
+    const uint32_t* lengths,
+    const uint32_t* queries,
+    const uint32_t* tables,
+    const uint32_t* writable,
+    const uint32_t* chosen,
+    const uint32_t* logits,
+    const uint32_t* commit,
+    const uint32_t* following,
     uint32_t* __restrict__ next_ids,
     uint32_t* __restrict__ entry_slots,
     uint32_t* __restrict__ last_idx,
@@ -141,17 +146,20 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_mtp_prepare(
   const int32_t warp = tid >> 5;
   const int32_t lane = tid & 31;
 
-  // Initialize `chain_offsets` before waiting on upstream `Accept` / `all_reduce_argmax`.
+  // Before `griddepcontrol.wait` this grid reads and writes nothing: every input is produced
+  // within the step, and every output may be a step temporary a predecessor still reads or writes
+  // until the wait returns.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
+
+  // The chained steps carry one query per row, so their offsets are the identity prefix sum.
   if (tid == 0) {
     chain_offsets[row] = static_cast<uint32_t>(row);
     if (row == rows - 1) {
       chain_offsets[rows] = static_cast<uint32_t>(rows);
     }
   }
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.wait;\n" ::: "memory");
-#endif
 
   const int32_t start = static_cast<int32_t>(offsets[row]);
   const int32_t end = static_cast<int32_t>(offsets[row + 1]);
@@ -260,11 +268,11 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_mtp_prepare(
 // Packs `batch_count` (1..4) draft columns starting at `step_base` into `tokens_out` and
 // `parents_out` (`[rows, drafts]`).
 extern "C" __global__ void __launch_bounds__(64) evoserve_mtp_pack_proposal(
-    const uint32_t* __restrict__ d0,
-    const uint32_t* __restrict__ d1,
-    const uint32_t* __restrict__ d2,
-    const uint32_t* __restrict__ d3,
-    const uint32_t* __restrict__ chain_queries,
+    const uint32_t* d0,
+    const uint32_t* d1,
+    const uint32_t* d2,
+    const uint32_t* d3,
+    const uint32_t* chain_queries,
     uint32_t* __restrict__ tokens_out,
     int32_t* __restrict__ parents_out,
     int32_t rows,
@@ -278,6 +286,9 @@ extern "C" __global__ void __launch_bounds__(64) evoserve_mtp_pack_proposal(
     return;
   }
 
+  // Before `griddepcontrol.wait` this grid reads and writes nothing: the draft columns and
+  // `chain_queries` are produced within the step and the proposal may still be in use by a
+  // predecessor until the wait returns.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
 #endif

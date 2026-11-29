@@ -943,4 +943,111 @@ mod tests {
             .expect("the relaunched engine's allocator answers");
         assert!(offsets(answers).iter().all(Option::is_some));
     }
+
+    /// The pages of one request's recurrent state of Qwen3.8 Flash-Next on one rank of its
+    /// tensor split of 4, as demands of `owner`: 36 gated delta layers' convolution windows (the
+    /// last 3 inputs of 2,560 channels, BF16) and state matrices (12 value heads of 128 × 128
+    /// F32), the PLE layer's window (9 inputs of 10,240, BF16), and the 12 attention layers'
+    /// rings (4 index keys of 128, BF16; their 4 × 4 I32 coordinates, 256 bytes); and of
+    /// `blocks` blocks of 64 positions of its 12 attention layers' pages, each a page of one key
+    /// head and one value head of 256 in E4M3 and 16 index keys of 128 in BF16 (36,864 bytes).
+    /// Each page is read at the largest power of two dividing its bytes, at most 2 MiB.
+    fn flash_next_request(owner: u64, states: u64, blocks: u64) -> Vec<runtime::Demand> {
+        let page = |bytes: u64| runtime::Demand {
+            owner: OwnerId(owner),
+            context: 0,
+            position: 64,
+            arena: 0,
+            bytes,
+            align: bytes.isolate_lowest_one().min(2 * MIB),
+            optional: false,
+            copy_of: None,
+        };
+        let state = (0..36)
+            .flat_map(|_| [page(FLASH_NEXT_WINDOW), page(FLASH_NEXT_MATRIX)])
+            .chain([page(FLASH_NEXT_PLE)])
+            .chain((0..12).flat_map(|_| [page(4 * 128 * 2), page(256)]));
+        let state: Vec<runtime::Demand> = state.collect();
+
+        (0..states)
+            .flat_map(|_| state.clone())
+            .chain((0..blocks * 12).map(|_| page(FLASH_NEXT_KV)))
+            .collect()
+    }
+
+    const FLASH_NEXT_WINDOW: u64 = 3 * 2_560 * 2;
+    const FLASH_NEXT_MATRIX: u64 = 12 * 128 * 128 * 4;
+    const FLASH_NEXT_PLE: u64 = 9 * 10_240 * 2;
+    const FLASH_NEXT_KV: u64 = 64 * 256 + 64 * 256 + 16 * 128 * 2;
+
+    /// One GPU's 78.7 GB arena (37,520 slabs) of Qwen3.8 Flash-Next at TP4 with an E4M3 cache,
+    /// held but for 26 slabs that lie apart, as a full arena is while the cache gives single
+    /// slabs back between runs: no window of three free slabs, the span of a run of state
+    /// matrices (768 KiB, 8 to three slabs) and of PLE windows. A step then asks for 20
+    /// recurrent states (1,940 demands), and one for 45 states and 7 blocks of attention pages
+    /// (4,449 demands), counts within what a step of 64 running requests names (each request up
+    /// to 4 states of 97 pages and 12 pages a block). Every page of a three-slab size finds no
+    /// room, which the built-in allocator learns by one walk of its free slabs for the call, not
+    /// one for each such page, so both calls are answered within the fuel their demands are
+    /// given: the pages of one-slab sizes in the free slabs, the others unplaced for the pool to
+    /// make room for.
+    #[test]
+    fn pages_of_a_size_that_finds_no_room_in_a_full_arena_are_answered_within_their_fuel() {
+        const SLABS: u64 = 37_520;
+        const SLAB: u64 = 2 * MIB;
+        const FREE: u64 = 26;
+
+        // Runs of eight state matrices over three slabs, with one free slab after every
+        // 481st run, and the last slab of the arena.
+        let mut held = Vec::new();
+        let (mut slab, mut runs, mut free) = (0, 0, 0);
+        while slab + 3 <= SLABS {
+            if free < FREE && runs > 0 && runs % 481 == 0 {
+                slab += 1;
+                free += 1;
+            }
+            held.extend(
+                (0..8).map(|k| page(slab * SLAB + k * FLASH_NEXT_MATRIX, FLASH_NEXT_MATRIX)),
+            );
+            slab += 3;
+            runs += 1;
+        }
+        assert_eq!(
+            (free, SLABS - slab),
+            (FREE - 1, 1),
+            "26 slabs lie apart, the last at the end"
+        );
+
+        // The first question states the pages held and places a block of attention pages,
+        // which indexes the arena: the later calls are given fuel for their demands alone.
+        let mut allocator = built_in(SLABS * SLAB);
+        let answers = allocator
+            .answer((1, false), &flash_next_request(1, 0, 1), Some(held), |_| {
+                None
+            })
+            .expect("the built-in allocator answers");
+        assert!(offsets(answers).iter().all(Option::is_some));
+
+        for (question, demands) in [
+            (2, flash_next_request(2, 20, 0)),
+            (3, flash_next_request(3, 45, 7)),
+        ] {
+            let answers = allocator
+                .answer((question, false), &demands, None, |_| None)
+                .expect("the built-in allocator answers");
+
+            let offsets = offsets(answers);
+            assert_eq!(offsets.len(), demands.len(), "{} demands", demands.len());
+            for (demand, offset) in demands.iter().zip(&offsets) {
+                let three_slabs =
+                    demand.bytes == FLASH_NEXT_MATRIX || demand.bytes == FLASH_NEXT_PLE;
+                assert!(
+                    offset.is_none() == three_slabs,
+                    "a page of {} bytes is placed exactly when its run fits a free slab: {offset:?}",
+                    demand.bytes
+                );
+            }
+        }
+        assert!(!allocator.fell_back);
+    }
 }

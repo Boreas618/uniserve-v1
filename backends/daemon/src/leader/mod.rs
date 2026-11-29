@@ -13,6 +13,25 @@ pub(crate) mod prepare;
 pub(crate) mod replica;
 pub(crate) mod series;
 pub mod standby;
+/// Makes `served` name `name`, logging the name it replaces.
+fn rename(served: &std::sync::Mutex<Arc<str>>, name: Arc<str>) {
+    let former = std::mem::replace(&mut *service::lock(served), Arc::clone(&name));
+    info!(%former, name = %name, "the deployment serves under its new name");
+}
+
+/// Waits for update `number` of `updates` to commit, roll back or be abandoned, and makes
+/// `served` name `name` when it committed: the served name of a change that an update carries.
+pub(crate) async fn rename_at_commit(
+    updates: &Updater,
+    number: u64,
+    served: &std::sync::Mutex<Arc<str>>,
+    name: Arc<str>,
+) {
+    if updates.ended(number).await == Some(proto::admin::Phase::Committed) {
+        rename(served, name);
+    }
+}
+
 #[cfg(test)]
 mod tests;
 pub(crate) mod updates;
@@ -52,7 +71,9 @@ pub enum Task {
 
 /// One deployment served over its engine processes.
 pub struct Leader {
-    served_model_name: std::sync::Mutex<Arc<str>>,
+    /// The name the API serves, which a change renames from the next request on: in place, or
+    /// at the commit of the update that carries it ([`rename_at_commit`]).
+    served_model_name: Arc<std::sync::Mutex<Arc<str>>>,
     model_kind: ModelKind,
     replicas: Arc<Replicas>,
     updates: Arc<Updater>,
@@ -544,7 +565,7 @@ impl Leader {
             Arc::clone(&epochs),
         );
         Ok(Self {
-            served_model_name: std::sync::Mutex::new(Arc::from(served_model_name)),
+            served_model_name: Arc::new(std::sync::Mutex::new(Arc::from(served_model_name))),
             model_kind,
             replicas,
             updates,
@@ -595,8 +616,19 @@ impl Leader {
 
     /// Serves under `name` from the next request on.
     pub(crate) fn rename(&self, name: &str) {
-        let former = std::mem::replace(&mut *service::lock(&self.served_model_name), name.into());
-        info!(%former, name, "the deployment serves under its new name");
+        rename(&self.served_model_name, name.into());
+    }
+
+    /// Serves under `name` from the commit of update `number` on, which runs in the background:
+    /// the change that started the update renames the deployment once its target serves for
+    /// good, and an update that rolls back or is abandoned leaves the name as it was.
+    pub(crate) fn rename_after(&self, number: u64, name: &str) {
+        let (updates, served) = (
+            Arc::clone(&self.updates),
+            Arc::clone(&self.served_model_name),
+        );
+        let name: Arc<str> = name.into();
+        tokio::spawn(async move { rename_at_commit(&updates, number, &served, name).await });
     }
 
     /// The tasks this deployment serves.

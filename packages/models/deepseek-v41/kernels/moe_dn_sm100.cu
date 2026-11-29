@@ -698,6 +698,7 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_dn_accum_s3c3_kernel(
     }
     asm volatile("fence.mbarrier_init.release.cluster;");
   }
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   if (warp == 0) {
     uint32_t addr_smem = smem_u32(s_tmem_addr);
@@ -1284,6 +1285,7 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_dn_accum_s3c3_nb2_kernel
     }
     asm volatile("fence.mbarrier_init.release.cluster;");
   }
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   if (warp == 0) {
     uint32_t addr_smem = smem_u32(s_tmem_addr);
@@ -1988,8 +1990,9 @@ __global__ void __launch_bounds__(224, 1) __cluster_dims__(2, 1, 1)
     asm volatile("fence.mbarrier_init.release.cluster;");
   }
 
-  // Resolve upstream PDL dependency and align the 2SM cluster pair before collective TMEM
-  // allocation (also publishes all initialized cluster mbarriers across both CTAs).
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
+  // The cluster barrier below it aligns the 2SM pair before collective TMEM allocation and
+  // publishes all initialized cluster mbarriers across both CTAs.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   cluster_barrier_relaxed();
   if (warp == 0) {
@@ -2675,6 +2678,7 @@ __global__ void __launch_bounds__(256) cast_f32_to_bf16_kernel(
   int64_t i8 = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
   const int64_t total8 = n_elems >> 3;
   const int64_t stride = static_cast<int64_t>(gridDim.x) * 256;
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   uint4* __restrict__ d4 = reinterpret_cast<uint4*>(dst_ptr);
   for (; i8 < total8; i8 += stride) {

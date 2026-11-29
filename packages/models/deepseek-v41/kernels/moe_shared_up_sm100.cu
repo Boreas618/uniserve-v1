@@ -493,6 +493,7 @@ __device__ __forceinline__ void shared_up_impl(
     mbar_init(smem_u32(&s_mbars[2 * STAGES + 1]), 4);
     asm volatile("fence.mbarrier_init.release.cluster;");
   }
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   if (warp == 0) {
     uint32_t a = smem_u32(s_tmem_ptr);
@@ -1037,6 +1038,7 @@ __global__ void __cluster_dims__(1, 1, 2) __launch_bounds__(224, 1)
     asm volatile("fence.mbarrier_init.release.cluster;" : : : "memory");
   }
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   if (warp == 0) {
     uint32_t a = smem_u32(s_tmem_ptr);
@@ -1322,7 +1324,7 @@ __global__ void __launch_bounds__(576, 2) shared_swiglu_quant_reduce_kernel(
     int64_t inter,
     float limit,
     int64_t splits) {
-  // Wait for `shared_up_*_kernel` to finish writing `part_ptr`.
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   const int row = static_cast<int>(blockIdx.x);
   if (row >= rows) {

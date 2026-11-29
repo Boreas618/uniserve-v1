@@ -39,6 +39,7 @@ pub fn package() -> proto::config::Package {
                 digest,
                 files,
                 kernels,
+                ..
             } = compile::package::source(&directory, std::path::Path::new(proto::WORKSPACE))
                 .expect("the MiniMax-H3 deployment reads");
             if !compile::package::copy::held(&digest, &directory).expect("the source copy reads") {
