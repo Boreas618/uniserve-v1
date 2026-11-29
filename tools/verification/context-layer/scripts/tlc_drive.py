@@ -39,7 +39,6 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import importlib.util
 import json
 import os
 import re
@@ -58,26 +57,18 @@ CONFIGS_DIR = MODEL_ROOT / "configs"
 PROPERTIES_DIR = MODEL_ROOT / "properties"
 PROOF_DIR = MODEL_ROOT / "proof"
 
-
-def _load_module(name: str, path: Path) -> Any:
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
 # The shared helpers import `tool_paths` by name from their own directory.
-sys.path.insert(0, str(VERIF_ROOT))
-tool_paths = _load_module("_ctx_tool_paths", VERIF_ROOT / "tool_paths.py")
-shared_hazards = _load_module(
+if str(VERIF_ROOT) not in sys.path:
+    sys.path.insert(0, str(VERIF_ROOT))
+import tool_paths  # noqa: E402
+
+shared_hazards = tool_paths.load_module(
     "_ctx_shared_rust_hazards", VERIF_ROOT / "rust_hazards.py"
 )
-shared_drive = _load_module(
+shared_drive = tool_paths.load_module(
     "_ctx_shared_tlc_drive", VERIF_ROOT / "tlc_drive.py"
 )
-tlc_sim = _load_module("_ctx_shared_tlc_sim", VERIF_ROOT / "tlc_sim.py")
+tlc_sim = tool_paths.load_module("_ctx_shared_tlc_sim", VERIF_ROOT / "tlc_sim.py")
 
 ALL_CONFIGS: tuple[str, ...] = (
     "MC_Text",
@@ -1569,75 +1560,23 @@ fn main() {
 )
 
 
-def rustc_lib(
-    src: Path, out: Path, deps_tuple: tuple[Path, Path, Path, Path]
-) -> list[str]:
-    """The `rustc` command compiling the isolated `evoserve_core` crate."""
-    deps, vstd_rlib, builtin_rlib, macros_so = deps_tuple
-    return [
-        tool_paths.find_rustc(),
-        "--edition=2024",
-        "-C",
-        "panic=abort",
-        "--crate-type=rlib",
-        "--crate-name=evoserve_core",
-        "-Awarnings",
-        "-L",
-        f"dependency={deps}",
-        "--extern",
-        f"vstd={vstd_rlib}",
-        "--extern",
-        f"verus_builtin={builtin_rlib}",
-        "--extern",
-        f"verus_builtin_macros={macros_so}",
-        str(src),
-        "-o",
-        str(out),
-    ]
-
-
 def compile_driver(
     tmp_path: Path, deps_tuple: tuple[Path, Path, Path, Path]
 ) -> Path:
     """Compiles the isolated `evoserve_core` crate and the replay driver."""
-    deps = deps_tuple[0]
     src_dir = tmp_path / "src"
     shared_hazards.copy_core_subset(("contexts",), src_dir)
 
     core_rlib = tmp_path / "libevoserve_core.rlib"
-    res = subprocess.run(
-        rustc_lib(src_dir / "lib.rs", core_rlib, deps_tuple),
-        capture_output=True,
-        text=True,
-    )
+    res = shared_hazards.compile_core_rlib(src_dir, core_rlib, deps_tuple)
     if res.returncode != 0:
         raise RuntimeError(f"compiling evoserve_core failed:\n{res.stderr}")
 
     drv_src = tmp_path / "driver.rs"
     drv_src.write_text(CONTEXTS_DRIVER_RS)
     drv_bin = tmp_path / "driver"
-    res = subprocess.run(
-        [
-            tool_paths.find_rustc(),
-            "--edition=2024",
-            "-C",
-            "panic=abort",
-            "-C",
-            "opt-level=1",
-            "--crate-type=bin",
-            "-Awarnings",
-            "-L",
-            f"dependency={deps}",
-            "-L",
-            f"dependency={tmp_path}",
-            "--extern",
-            f"evoserve_core={core_rlib}",
-            str(drv_src),
-            "-o",
-            str(drv_bin),
-        ],
-        capture_output=True,
-        text=True,
+    res = shared_hazards.compile_core_bin(
+        drv_src, drv_bin, core_rlib, deps_tuple, opt_level="1"
     )
     if res.returncode != 0:
         raise RuntimeError(f"compiling the replay driver failed:\n{res.stderr}")

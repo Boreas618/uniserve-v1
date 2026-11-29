@@ -377,6 +377,18 @@ impl RetainedWeights for Reload<'_> {
 
         Ok(ops::meta_at(META_BASE, shape.clone(), key.dtype)?)
     }
+
+    fn derive(
+        &self,
+        outputs: &[(&WeightKey, &Shape)],
+        write: &mut dyn FnMut(&[Tensor]) -> nn::Result<()>,
+    ) -> nn::Result<Vec<Tensor>> {
+        let start = self.store.reached();
+        let replaced: Vec<Option<&WeightKey>> = (0..outputs.len())
+            .map(|offset| self.serving.get(start + offset).map(|(key, _)| key))
+            .collect();
+        self.store.derive_replacing(outputs, &replaced, write)
+    }
 }
 
 #[cfg(test)]
@@ -408,7 +420,8 @@ mod tests {
         (key, false)
     }
 
-    const UP_GATE_LAYOUT: Layout = Layout::new(nn::Rows::Shuffled { gated: true }, nn::Tiles::BlockMajorK);
+    const UP_GATE_LAYOUT: Layout =
+        Layout::new(nn::Rows::Shuffled { gated: true }, nn::Tiles::BlockMajorK);
 
     #[test]
     fn another_expert_order_pairs_every_changed_weight_by_its_position() {

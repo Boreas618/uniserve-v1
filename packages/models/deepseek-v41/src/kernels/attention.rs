@@ -142,6 +142,9 @@ impl Kernel<Attend> for AttendKernel {
             let width = a.win_plane.width();
             let page_size = a.win_plane.shape()[1];
             let pitch = a.place.tables.width();
+            // The token bounds below (grouped kernel from 256 tokens; 10/5/4/2 parts up to 4, 32,
+            // 64 and 128 tokens) are fitted on the 128K Pareto points (1, 8, 16, 32 and 64
+            // requests of 4 tokens); no general rule is derived.
             let use_g4 = heads == 16 && (topk == 0 || topk == 512) && tokens >= 256;
             let use_h32 = !use_g4 && heads == 32 && tokens >= 9;
             let parts = if topk == 0 {
@@ -641,18 +644,28 @@ fn launch_attend_inv_quant(
         let width = a.win_plane.width();
         let page_size = a.win_plane.shape()[1];
         let pitch = a.place.tables.width();
-        // Dispatch 4-token request-grouped `attend_g4_k64_cuda` at `tokens >= 256` (BS>=64 verify
-        // & prefill) for both sparse (`topk == 512`) and window-only (`topk == 0`) layers, keeping
-        // `h16_8w` (2 CTAs/SM, 256 CTAs at BS=32) for BS=1..32 (`tokens <= 128`) where 32 CTAs of
-        // `g4_k64` under-fills 148 SMs. When `num_groups * 2 <= sms` (e.g. BS=64: 64 groups ->
-        // 128 CTAs = 86.5% SM util), cluster-fused `parts=2` halves per-CTA KV/epilogue work
-        // (including splitting the 3 window blocks 2+1 for `topk == 0`), while large prefill
-        // (`num_groups * 2 > sms`) stays `parts=1`.
-        let use_g4 = heads == 16 && (topk == 0 || topk == 512) && tokens >= 256;
+        // Dispatch 4-token same-request grouped `attend_g4_k64_cuda` with `PARTS in {2, 4}`
+        // cluster DSMEM reduction on sparse layers (`topk == 512`, `tokens >= 128`: BS=32
+        // `32x4=128`, BS=64 `64x2=128` CTAs -> 84% SM util & ~4x lower sparse KV HBM traffic
+        // with overlapped Block-0 / Q-staging and normalized FP16 TMA DSMEM at `PARTS=4`) and on
+        // window-only layers (`topk == 0`) at `tokens >= 256`, keeping `h16_8w` for `tokens <= 64`.
+        // The grouped kernel's token bounds (128 sparse, 256 window-only) and the per-token-count
+        // parts of the other kernels below are fitted on the 128K Pareto points (1, 8, 16, 32 and
+        // 64 requests of 4 tokens); no general rule is derived. The grouped kernel's parts follow
+        // one: the most cluster CTAs per group (4, then 2) whose grid still fits one wave of SMs.
+        let use_g4 =
+            heads == 16 && ((topk == 512 && tokens >= 128) || (topk == 0 && tokens >= 256));
         let prededup = if use_g4 && topk == 512 { dedup } else { None };
         let use_h32 = !rope_q && !use_g4 && heads == 32 && tokens >= 9;
         let parts = if use_g4 {
-            if tokens.div_ceil(4) * 2 <= sms { 2 } else { 1 }
+            let ng = tokens.div_ceil(4);
+            if topk == 512 && ng * 4 <= sms {
+                4
+            } else if ng * 2 <= sms {
+                2
+            } else {
+                1
+            }
         } else if topk == 0 {
             1
         } else if use_h32 {
@@ -683,13 +696,18 @@ fn launch_attend_inv_quant(
             "attend_h16_8w_cuda"
         };
         // Fuse split-K reduction + inverse RoPE + MXFP8 quantization directly in Blackwell
-        // thread-block cluster DSMEM (`num_ctas = parts`) for `heads == 16` when `parts` is 2
-        // (`g4_k64` at BS=64, `h16_8w` at BS=32) or 4 (`h16_8w` at BS=16), eliminating both the
-        // `[tokens, 16, parts, 516]` FP32 partial HBM round-trip and the second reducer launch.
+        // thread-block cluster DSMEM (`num_ctas = parts`) for `heads == 16` when `parts` is
+        // `2/4/8` (`g4_k64` at BS=16/32/64) or `2/4` (`h16_8w`), eliminating both the FP32
+        // partial HBM round-trip and the second reducer launch.
         let cluster_reduce = heads == 16
-            && ((use_g4 && parts == 2) || (!use_g4 && !use_h32 && (parts == 2 || parts == 4)));
+            && ((use_g4 && matches!(parts, 2 | 4 | 8))
+                || (!use_g4 && !use_h32 && (parts == 2 || parts == 4)));
         let grid_blocks = if use_g4 {
-            let cap = if cluster_reduce { sms & !1 } else { sms };
+            let cap = if cluster_reduce {
+                (sms / parts) * parts
+            } else {
+                sms
+            };
             [(tokens.div_ceil(4) * parts).min(cap), 1, 1]
         } else if use_h32 {
             [(tokens * parts).min(2 * sms), 1, 1]

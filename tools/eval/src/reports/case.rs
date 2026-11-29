@@ -44,7 +44,7 @@ use serde_json::{Map, Value, json};
 
 use super::check::{
     Request, bundle, change_list, changes_of, control_label, display, ended_on, first_outputs,
-    item, metric_total, moves, near_tie_mismatch, number,
+    invariants, item, moves, near_tie_mismatch, number,
 };
 use crate::metrics::percentile;
 use crate::record::CANCELLED;
@@ -402,7 +402,7 @@ pub fn case_report(run: &Path, options: &Options) -> Result<Value> {
     if let Some(metric) = &options.check_metric {
         items.insert(
             "invariants_hold".into(),
-            Value::Object(invariants(run, metric)?),
+            Value::Object(invariants(run, metric, None)?),
         );
     }
 
@@ -487,28 +487,6 @@ fn bundle_records(path: &Path) -> Result<Vec<Request>> {
         Ok((records, _)) => Ok(records),
         Err(_) => super::check::records(path, 0.0),
     }
-}
-
-/// Item 5: the check-failure total 0 in every server's store after the run,
-/// one store at least read.
-fn invariants(run: &Path, metric: &str) -> Result<Map<String, Value>> {
-    let metrics: Value = serde_json::from_slice(
-        &std::fs::read(run.join("server_metrics.json"))
-            .with_context(|| format!("reading {}/server_metrics.json", run.display()))?,
-    )?;
-    let failures: Map<String, Value> = metrics["after"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .map(|(origin, totals)| (origin.clone(), metric_total(totals, metric).into()))
-        .collect();
-    let mut item = Map::new();
-    item.insert(
-        "pass".into(),
-        (!failures.is_empty() && failures.values().all(|count| count.as_f64() == Some(0.0))).into(),
-    );
-    item.insert("check_failures".into(), Value::Object(failures));
-    Ok(item)
 }
 
 fn milliseconds(value: &Value) -> String {

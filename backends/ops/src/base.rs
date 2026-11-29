@@ -749,7 +749,7 @@ impl Allocator {
         let freed = parts
             .free
             .into_iter()
-            .flat_map(|list| list.by_offset.into_iter())
+            .flat_map(FreeList::into_blocks)
             .chain(parts.held);
         for (offset, size) in freed {
             blocks.give_back(offset, size);
@@ -845,6 +845,11 @@ impl FreeList {
     fn give(&mut self, offset: u64, size: u64) {
         let (offset, size) = self.merged(offset, size);
         self.insert(offset, size);
+    }
+
+    /// Consumes the free list, yielding each `(offset, bytes)` block it holds.
+    fn into_blocks(self) -> impl Iterator<Item = (u64, u64)> {
+        self.by_offset.into_iter()
     }
 }
 

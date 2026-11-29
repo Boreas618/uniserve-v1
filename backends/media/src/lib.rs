@@ -62,7 +62,10 @@ pub mod probe;
 pub mod read;
 pub mod resample;
 pub mod runner;
+#[cfg(feature = "ffmpeg")]
+pub mod service;
 pub mod subprocess;
+mod types;
 
 pub use codec::{
     AUDIO_ENCODER, AUDIO_FRAME_SAMPLES, Encoder, Rgb24Frames, VIDEO_ENCODER, audio_samples,

@@ -265,14 +265,83 @@ def apply_mutations(root: Path, mutations: tuple[Mutation, ...]) -> None:
         target.write_text(cur.replace(mut.old, mut.new, mut.count))
 
 
+def compile_core_rlib(
+    src_dir: Path,
+    core_rlib: Path,
+    deps_tuple: tuple[Path, Path, Path, Path],
+    *,
+    verification: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Compile an isolated `evoserve_core` rlib from `src_dir/lib.rs` against Verus deps."""
+    deps, vstd_rlib, builtin_rlib, macros_so = deps_tuple
+    cmd = [
+        _tool_paths.find_rustc(),
+        "--edition=2024",
+        "-C",
+        "panic=abort",
+        "--crate-type=rlib",
+        "--crate-name=evoserve_core",
+    ]
+    if verification:
+        # The verification build: a trace states responses the machine did not hand out.
+        cmd += ["--cfg", 'feature="verification"']
+    cmd += [
+        "-Awarnings",
+        "-L",
+        f"dependency={deps}",
+        "--extern",
+        f"vstd={vstd_rlib}",
+        "--extern",
+        f"verus_builtin={builtin_rlib}",
+        "--extern",
+        f"verus_builtin_macros={macros_so}",
+        str(src_dir / "lib.rs"),
+        "-o",
+        str(core_rlib),
+    ]
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def compile_core_bin(
+    bin_src: Path,
+    bin_out: Path,
+    core_rlib: Path,
+    deps_tuple: tuple[Path, Path, Path, Path],
+    *,
+    opt_level: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Compile a standalone harness or TLC replay driver binary against `core_rlib`."""
+    deps = deps_tuple[0]
+    cmd = [
+        _tool_paths.find_rustc(),
+        "--edition=2024",
+        "-C",
+        "panic=abort",
+    ]
+    if opt_level is not None:
+        cmd += ["-C", f"opt-level={opt_level}"]
+    cmd += [
+        "--crate-type=bin",
+        "-Awarnings",
+        "-L",
+        f"dependency={deps}",
+        "-L",
+        f"dependency={core_rlib.parent}",
+        "--extern",
+        f"evoserve_core={core_rlib}",
+        str(bin_src),
+        "-o",
+        str(bin_out),
+    ]
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
 def build_and_run_case(
     model: ModelSpec,
     hazard: HazardSpec | None,
     deps_tuple: tuple[Path, Path, Path, Path],
 ) -> tuple[bool, str]:
     """Compile and execute the harness on either baseline (`hazard=None`) or mutated copy."""
-    deps, vstd_rlib, builtin_rlib, macros_so = deps_tuple
-    rustc = _tool_paths.find_rustc()
     label = "baseline" if hazard is None else f"{model.name} {hazard.name}"
     with tempfile.TemporaryDirectory(prefix=f"rust-haz-{model.name}-") as tmp:
         tmp_path = Path(tmp)
@@ -285,33 +354,7 @@ def build_and_run_case(
                 return False, f"FAIL  rust-hazard {label}: mutation setup error: {exc}"
 
         core_rlib = tmp_path / "libevoserve_core.rlib"
-        res_lib = subprocess.run(
-            [
-                rustc,
-                "--edition=2024",
-                "-C",
-                "panic=abort",
-                "--crate-type=rlib",
-                "--crate-name=evoserve_core",
-                # The verification build: a trace states responses the machine did not hand out.
-                "--cfg",
-                'feature="verification"',
-                "-Awarnings",
-                "-L",
-                f"dependency={deps}",
-                "--extern",
-                f"vstd={vstd_rlib}",
-                "--extern",
-                f"verus_builtin={builtin_rlib}",
-                "--extern",
-                f"verus_builtin_macros={macros_so}",
-                str(src_dir / "lib.rs"),
-                "-o",
-                str(core_rlib),
-            ],
-            capture_output=True,
-            text=True,
-        )
+        res_lib = compile_core_rlib(src_dir, core_rlib, deps_tuple, verification=True)
         if res_lib.returncode != 0:
             return (
                 False,
@@ -321,27 +364,7 @@ def build_and_run_case(
         harness_src = tmp_path / "harness.rs"
         harness_src.write_text(model.harness_rs)
         harness_bin = tmp_path / "harness"
-        res_bin = subprocess.run(
-            [
-                rustc,
-                "--edition=2024",
-                "-C",
-                "panic=abort",
-                "--crate-type=bin",
-                "-Awarnings",
-                "-L",
-                f"dependency={deps}",
-                "-L",
-                f"dependency={tmp_path}",
-                "--extern",
-                f"evoserve_core={core_rlib}",
-                str(harness_src),
-                "-o",
-                str(harness_bin),
-            ],
-            capture_output=True,
-            text=True,
-        )
+        res_bin = compile_core_bin(harness_src, harness_bin, core_rlib, deps_tuple)
         if res_bin.returncode != 0:
             return (
                 False,

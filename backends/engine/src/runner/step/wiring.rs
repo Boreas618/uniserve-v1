@@ -19,7 +19,7 @@ use platform::Stream;
 use storage::runtime::Page;
 use tensor::{DType, Tensor};
 
-use super::{PageWork, PageWorkHook, State, StepConfig, StepRunner};
+use super::{ALIAS_LAST_TOKEN_PAGES_PTX, PageWork, PageWorkHook, State, StepConfig, StepRunner};
 use crate::batch::Batch;
 use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
@@ -233,6 +233,14 @@ fn state(
 
     let bytes = next()?;
     let tokens = tokens.map(|_| next()).transpose()?;
+    let alias_last = match (stream, tokens.as_ref()) {
+        (Some(stream), Some(_)) => {
+            let device = platform::Device::new(stream.device())?;
+            let library = platform::Library::load(&device, ALIAS_LAST_TOKEN_PAGES_PTX)?;
+            Some(library.kernel("alias_last_token_pages")?)
+        }
+        _ => None,
+    };
     Ok(Some(State {
         arena: pages
             .as_ref()
@@ -244,6 +252,7 @@ fn state(
         steps,
         constants: storage,
         pages,
+        alias_last,
     }))
 }
 

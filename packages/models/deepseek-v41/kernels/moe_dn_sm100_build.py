@@ -1,4 +1,8 @@
-"""Build module for Blackwell `sm_100a` zero-VRAM 1D-TMA ExpertDownAccum.
+"""Build module for Blackwell `sm_100a` 1D-TMA ExpertDownAccum and its combine.
+
+One native module serves both operations, selected by the call's `mode`: the
+routed down projection into per-route FP32 rows (`mode = 0`) and the
+route-order combine of those rows with the shared expert's output (`mode = 1`).
 
 Kept in its own source unit separate from `moe_sm100.cu` so updates to high-BS
 `ExpertDownAccum` never invalidate `moe_sm100.cu`'s `expert_up_native` module
@@ -37,6 +41,7 @@ def compile(request):
             "ws_raw_ptr": "*u8",
             "accum_ptr": "*fp32",
             "out_ptr": "*bf16",
+            "partials_ptr": "*fp32",
             "width": "i64",
             "depth": "i64",
             "held": "i64",

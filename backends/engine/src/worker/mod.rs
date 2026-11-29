@@ -780,10 +780,11 @@ impl Worker {
             ops::Group::reserve_side_streams(device, STREAMS_RESERVED * groups.len()).map_err(
                 |error| Error::transport_source("reserving the update's streams", error),
             )?;
-            ops::Context::reserve_branch_streams(device, STREAMS_RESERVED * runners.len())
-                .map_err(|error| {
-                    Error::transport_source("reserving the update's streams", error)
-                })?;
+            ops::Context::reserve_branch_streams(
+                device,
+                STREAMS_RESERVED * runners.len() * ops::context::BRANCH_STREAMS,
+            )
+            .map_err(|error| Error::transport_source("reserving the update's streams", error))?;
         }
 
         let readiness = Arc::new(Readiness::default());

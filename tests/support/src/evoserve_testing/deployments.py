@@ -388,9 +388,9 @@ class Deployments:
                 self.directory / f"{log or name}.log",
                 {**self.environment(runtime), **(variables or {})},
                 scale=self.settings.time_scale,
+                package=package,
+                runtime=runtime,
             )
-            server.package = package
-            server.runtime = runtime
             owned.callback(server.stop)
             if serving:
                 server.wait("serving", timeout_s)
@@ -494,10 +494,7 @@ class Deployments:
             # The second host serves a copy of the leader's package, a crate
             # its daemon reads its own options from.
             package = f"{runtime}/{leader.package.name}"
-            for path in sorted(leader.package.rglob("*")):
-                relative = path.relative_to(leader.package)
-                if not path.is_file() or "target" in relative.parts:
-                    continue
+            for relative, path in leader.package_files():
                 host.run("mkdir", "-p", f"{package}/{relative.parent}")
                 host.write(f"{package}/{relative}", path.read_text())
             declared = {

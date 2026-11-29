@@ -30,6 +30,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use evoserve_core::Machine as _;
+use evoserve_core::connections::{
+    Call, ConnId, ConnectionFault, Connections, Delivered, EngineGen, Grant, HandoffSnapshot,
+    Handover, Input, ListenerId, Output, Write,
+};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpStream, UnixStream};
@@ -38,11 +43,6 @@ use tokio::task::JoinHandle;
 use tokio_util::either::Either;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
-use evoserve_core::Machine as _;
-use evoserve_core::connections::{
-    Call, ConnId, ConnectionFault, Connections, Delivered, EngineGen, Grant, HandoffSnapshot,
-    Handover, Input, ListenerId, Output, Write,
-};
 
 use self::listener::Listener;
 
@@ -590,9 +590,7 @@ impl ConnectionManager {
             if let Some(fault) = refusal(&finished) {
                 anyhow::bail!("the restored connections refused their adoption: {fault}");
             }
-            manager
-                .intake
-                .send_replace(intake_of(&state.machine));
+            manager.intake.send_replace(intake_of(&state.machine));
         }
         Ok(manager)
     }
@@ -773,8 +771,7 @@ impl ConnectionManager {
         let id: ConnId = state.next_id;
         state.next_id = state.next_id.saturating_add(1);
         let outputs = state.step(grant.accepted(id));
-        self.intake
-            .send_replace(intake_of(&state.machine));
+        self.intake.send_replace(intake_of(&state.machine));
         let accepted = outputs.iter().any(
             |output| matches!(output, Output::Accepted(accepted) if accepted.connection() == id),
         );
@@ -787,7 +784,16 @@ impl ConnectionManager {
                 "the connections machine refused connection {id}: {fault}"
             )));
         }
-        self.attach(&mut state, id, listener_id, None, unix, fd, stream, shutdown);
+        self.attach(
+            &mut state,
+            id,
+            listener_id,
+            None,
+            unix,
+            fd,
+            stream,
+            shutdown,
+        );
         Ok(id)
     }
 
@@ -1117,7 +1123,10 @@ impl ConnectionManager {
     pub(crate) fn drive_if_pending(self: &Arc<Self>, id: ConnId) {
         let has_unread = {
             let state = service::lock(&self.state);
-            state.live.get(&id).is_some_and(|conn| conn.dialed.is_none())
+            state
+                .live
+                .get(&id)
+                .is_some_and(|conn| conn.dialed.is_none())
                 && !state.machine.unread(id).is_empty()
         };
         if has_unread {
@@ -1381,7 +1390,10 @@ impl ConnectionManager {
                 // machine, bounded as a request is, and a peer that sends more than a package
                 // reads loses the connection rather than the daemon its memory.
                 let input = if max_buf > 0 && buffered.saturating_add(bytes.len()) > max_buf {
-                    warn!(conn = id, "a dialed connection's unread bytes exceed the buffer; it closes");
+                    warn!(
+                        conn = id,
+                        "a dialed connection's unread bytes exceed the buffer; it closes"
+                    );
                     Input::Close { connection: id }
                 } else {
                     Input::Read {
@@ -1434,7 +1446,10 @@ impl ConnectionManager {
                 let mut state = service::lock(&self.state);
                 // A dialed connection's bytes are the package's to read, never a handler's.
                 if !state.accept_open
-                    || !state.live.get(&id).is_some_and(|conn| conn.dialed.is_none())
+                    || !state
+                        .live
+                        .get(&id)
+                        .is_some_and(|conn| conn.dialed.is_none())
                 {
                     return;
                 }
@@ -1671,750 +1686,4 @@ fn stream_from_fd(fd: OwnedFd, unix: bool) -> io::Result<Either<TcpStream, UnixS
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::atomic::AtomicUsize;
-
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-    use super::*;
-    use crate::config::AdminConfig;
-
-    /// A consumer that answers every complete request (`\r\n\r\n`) with `body` and closes.
-    fn answering(body: &'static str) -> ByteConsumer {
-        Arc::new(move |_id, _generation, bytes| {
-            let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
-                return ByteDecision::NeedMore;
-            };
-            ByteDecision::Commit {
-                consumed: end + 4,
-                response: format!(
-                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .into_bytes(),
-                close_after: true,
-            }
-        })
-    }
-
-    /// Hands `manager`'s connections over as an exec does: the intake stopped, the handler calls
-    /// settled, every reader and writer stopped.
-    async fn hand_over(
-        manager: &Arc<ConnectionManager>,
-    ) -> (
-        ConnectionsHandoff,
-        HandoffFds,
-        Held,
-        AcceptDriveStop,
-        AcceptStop,
-    ) {
-        let accepting = manager.stop_accepting().await;
-        let driving = manager.stop_driving_accepts().await;
-        let (handoff, fds, held) = manager.hand_over().await.unwrap();
-        (handoff, fds, held, driving, accepting)
-    }
-
-    /// The previous image as `fexecve` leaves it: replaced without running a destructor, so the
-    /// held connections are never given back to it.
-    fn replaced(held: Held, driving: AcceptDriveStop, accepting: AcceptStop) {
-        let _replaced = std::mem::ManuallyDrop::new((held, driving, accepting));
-    }
-
-    /// A socket pair whose kernel buffers hold far less than a large response, so its writer
-    /// waits for the client part way through.
-    fn narrow_pair() -> (UnixStream, UnixStream) {
-        let (server, client) = UnixStream::pair().unwrap();
-        rustix::net::sockopt::set_socket_send_buffer_size(&server, 16 * 1024).unwrap();
-        rustix::net::sockopt::set_socket_recv_buffer_size(&client, 16 * 1024).unwrap();
-        (server, client)
-    }
-
-    async fn read_all(client: &mut UnixStream) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut bytes))
-            .await
-            .expect("the response ends")
-            .unwrap();
-        bytes
-    }
-
-    /// Loopback end-to-end test: raw HTTP/1.1 bytes arrive on a real TCP socket, cross the
-    /// daemon's `ConnectionManager` and the `evoserve_core::Connections` machine, and receive a
-    /// byte-stream response without Axum or in-daemon HTTP parsing.
-    #[tokio::test]
-    async fn tcp_loopback_roundtrips_through_the_connections_machine() {
-        let listener = Listener::bind(&AdminConfig {
-            host: "127.0.0.1".to_owned(),
-            port: 0,
-            ..AdminConfig::default()
-        })
-        .await
-        .unwrap();
-        let addr = listener.endpoint().unwrap().to_string();
-
-        let manager = ConnectionManager::new(64 * 1024);
-        manager.set_consumer(Consumer::Sync(answering("ok")));
-
-        let shutdown = CancellationToken::new();
-        let server = tokio::spawn(Arc::clone(&manager).serve(listener, shutdown.clone()));
-
-        let mut client = TcpStream::connect(&addr).await.unwrap();
-        // Send fragmented request across two writes to exercise `NeedMore` -> `Commit`.
-        client.write_all(b"GET /health HTTP/1.1\r\n").await.unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        client.write_all(b"host: localhost\r\n\r\n").await.unwrap();
-
-        let mut resp = Vec::new();
-        client.read_to_end(&mut resp).await.unwrap();
-        assert_eq!(
-            String::from_utf8(resp).unwrap(),
-            "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
-        );
-
-        shutdown.cancel();
-        server.await.unwrap().unwrap();
-    }
-
-    /// Bytes a client sends while an exec's handover holds its connection (the old image's
-    /// reader stopped, the next image not yet reading) reach the next image's handler exactly
-    /// once, after the bytes received before the handover, which travel in the handover.
-    #[tokio::test]
-    async fn bytes_arriving_during_a_handover_are_delivered_once_after_resume() {
-        let (server_sock, mut client) = UnixStream::pair().unwrap();
-        let shutdown = CancellationToken::new();
-        let manager = ConnectionManager::new(64 * 1024);
-        // The first image's handler always needs more: the request is not complete before the
-        // handover.
-        manager.set_consumer(Consumer::Sync(Arc::new(|_id, _generation, _bytes| {
-            ByteDecision::NeedMore
-        })));
-        manager
-            .accept_stream(Either::Right(server_sock), shutdown.clone())
-            .unwrap();
-        client
-            .write_all(b"POST /v1/chat HTTP/1.1\r\n")
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(40)).await;
-
-        let (handoff, fds, held, driving, accepting) = hand_over(&manager).await;
-        // The handover holds the connection: these bytes wait in the socket.
-        client.write_all(b"host: x\r\n\r\n").await.unwrap();
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        shutdown.cancel();
-        replaced(held, driving, accepting);
-
-        let committed = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&committed);
-        let next = CancellationToken::new();
-        let resumed = ConnectionManager::resume(handoff, fds, next.clone()).unwrap();
-        resumed.set_consumer(Consumer::Sync(Arc::new(move |_id, _generation, bytes| {
-            let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
-                return ByteDecision::NeedMore;
-            };
-            service::lock(&seen).push(bytes[..end + 4].to_vec());
-            ByteDecision::Commit {
-                consumed: end + 4,
-                response: b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n".to_vec(),
-                close_after: true,
-            }
-        })));
-
-        let response = read_all(&mut client).await;
-        assert!(response.starts_with(b"HTTP/1.1 204"));
-        assert_eq!(
-            *service::lock(&committed),
-            vec![b"POST /v1/chat HTTP/1.1\r\nhost: x\r\n\r\n".to_vec()]
-        );
-        next.cancel();
-    }
-
-    /// A response larger than the socket's buffer, to a client that reads only after the exec,
-    /// reaches it exactly once: the old image's writer stopped between two writes having
-    /// reported what it wrote, and the next image writes the rest from there.
-    #[tokio::test]
-    async fn a_response_written_across_a_handover_reaches_the_client_once() {
-        let body: Vec<u8> = (0..(1 << 20)).map(|i| (i % 251) as u8).collect();
-        let (server_sock, mut client) = narrow_pair();
-        let shutdown = CancellationToken::new();
-        let manager = ConnectionManager::new(64 * 1024);
-        let response = body.clone();
-        manager.set_consumer(Consumer::Sync(Arc::new(move |_id, _generation, bytes| {
-            let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
-                return ByteDecision::NeedMore;
-            };
-            ByteDecision::Commit {
-                consumed: end + 4,
-                response: response.clone(),
-                close_after: false,
-            }
-        })));
-        manager
-            .accept_stream(Either::Right(server_sock), shutdown.clone())
-            .unwrap();
-        client
-            .write_all(b"GET /large HTTP/1.1\r\n\r\n")
-            .await
-            .unwrap();
-        // The writer fills the socket's buffer and waits for the client, which does not read.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        let (handoff, fds, held, driving, accepting) = hand_over(&manager).await;
-        let carried = handoff.connections[0].tx_write_pos;
-        assert!(
-            carried > 0 && carried < body.len(),
-            "carried {carried} bytes"
-        );
-        shutdown.cancel();
-        replaced(held, driving, accepting);
-
-        let next = CancellationToken::new();
-        let resumed = ConnectionManager::resume(handoff, fds, next.clone()).unwrap();
-        let mut received = vec![0_u8; body.len()];
-        tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut received))
-            .await
-            .expect("the response ends")
-            .unwrap();
-        assert!(received == body, "the response arrived altered");
-        resumed.close_connection(1);
-        let mut rest = Vec::new();
-        client.read_to_end(&mut rest).await.unwrap();
-        assert!(rest.is_empty(), "{} bytes arrived twice", rest.len());
-        next.cancel();
-    }
-
-    /// An exec that fails after the handover gives the connections back to this image: the bytes
-    /// that waited in the socket meanwhile are read and answered, a response written in part
-    /// before the handover is finished from where it stopped, and the listeners accept again.
-    #[tokio::test]
-    async fn a_failed_handover_resumes_serving() {
-        let dir = tempfile::tempdir().unwrap();
-        let sock_path = dir.path().join("client.sock");
-        let listener = Listener::bind_over(&sock_path, 0o600).unwrap();
-        let manager = ConnectionManager::new(64 * 1024);
-        manager.set_consumer(Consumer::Sync(answering("served")));
-        let shutdown = CancellationToken::new();
-        let server = tokio::spawn(Arc::clone(&manager).serve(listener, shutdown.clone()));
-
-        let mut client = UnixStream::connect(&sock_path).await.unwrap();
-        client.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
-        tokio::time::sleep(Duration::from_millis(40)).await;
-
-        let (_handoff, _fds, held, driving, accepting) = hand_over(&manager).await;
-        client.write_all(b"\r\n").await.unwrap();
-        // The exec did not happen: what it held is given back, in the order it was taken.
-        drop(held);
-        drop(driving);
-        drop(accepting);
-
-        let response = read_all(&mut client).await;
-        assert!(
-            String::from_utf8_lossy(&response).ends_with("served"),
-            "unexpected response: {}",
-            String::from_utf8_lossy(&response)
-        );
-
-        let mut later = UnixStream::connect(&sock_path).await.unwrap();
-        later.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
-        let response = read_all(&mut later).await;
-        assert!(String::from_utf8_lossy(&response).ends_with("served"));
-        shutdown.cancel();
-        server.await.unwrap().unwrap();
-    }
-
-    /// A response the writer had written in part when a failed exec's handover stopped it is
-    /// finished from where it stopped, once.
-    #[tokio::test]
-    async fn a_failed_handover_finishes_a_response_from_where_it_stopped() {
-        let body: Vec<u8> = (0..(1 << 20)).map(|i| (i % 241) as u8).collect();
-        let (server_sock, mut client) = narrow_pair();
-        let shutdown = CancellationToken::new();
-        let manager = ConnectionManager::new(64 * 1024);
-        let response = body.clone();
-        manager.set_consumer(Consumer::Sync(Arc::new(move |_id, _generation, bytes| {
-            let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
-                return ByteDecision::NeedMore;
-            };
-            ByteDecision::Commit {
-                consumed: end + 4,
-                response: response.clone(),
-                close_after: true,
-            }
-        })));
-        manager
-            .accept_stream(Either::Right(server_sock), shutdown.clone())
-            .unwrap();
-        client
-            .write_all(b"GET /large HTTP/1.1\r\n\r\n")
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        let (_handoff, _fds, held, driving, accepting) = hand_over(&manager).await;
-        drop(held);
-        drop(driving);
-        drop(accepting);
-
-        let received = read_all(&mut client).await;
-        assert_eq!(received.len(), body.len());
-        assert!(received == body, "the response arrived altered");
-        shutdown.cancel();
-    }
-
-    /// A client that connects while an exec's handover holds the accept loops waits in the
-    /// listener's backlog, neither refused nor reset, and is served once the listener accepts
-    /// again (here this image's, as when an exec does not happen; across an exec the next
-    /// image's, which inherits the listener).
-    #[tokio::test]
-    async fn a_client_connecting_while_accepting_is_stopped_waits_and_is_served() {
-        let dir = tempfile::tempdir().unwrap();
-        let sock_path = dir.path().join("client.sock");
-        let listener = Listener::bind_over(&sock_path, 0o600).unwrap();
-
-        let manager = ConnectionManager::new(64 * 1024);
-        manager.set_consumer(Consumer::Sync(answering("served")));
-        let shutdown = CancellationToken::new();
-        let server = tokio::spawn(Arc::clone(&manager).serve(listener, shutdown.clone()));
-
-        let stopped = manager.stop_accepting().await;
-        let mut client = UnixStream::connect(&sock_path).await.unwrap();
-        client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
-        let mut first = [0_u8; 1];
-        let early = tokio::time::timeout(Duration::from_millis(200), client.read(&mut first));
-        assert!(
-            early.await.is_err(),
-            "a client was answered while accepting was stopped"
-        );
-
-        drop(stopped);
-        let response = read_all(&mut client).await;
-        assert!(
-            String::from_utf8_lossy(&response).ends_with("served"),
-            "unexpected response: {}",
-            String::from_utf8_lossy(&response)
-        );
-        shutdown.cancel();
-        server.await.unwrap().unwrap();
-    }
-
-    /// A streamed response starts only once the machine committed its request bytes, after its
-    /// head: its chunks follow the head.
-    #[tokio::test]
-    async fn admin_listener_and_streaming_response_deliver_chunks_in_order() {
-        let dir = tempfile::tempdir().unwrap();
-        let sock_path = dir.path().join("admin.sock");
-        let admin_listener = Listener::bind_over(&sock_path, 0o600).unwrap();
-
-        let manager = ConnectionManager::new(64 * 1024);
-        let mgr_weak = Arc::downgrade(&manager);
-        manager.set_consumer(Consumer::Sync(Arc::new(move |id, generation, bytes| {
-            let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
-                return ByteDecision::NeedMore;
-            };
-            let Some(mgr) = mgr_weak.upgrade() else {
-                return ByteDecision::NeedMore;
-            };
-            assert_eq!(mgr.listener_of(id), Some(ADMIN_LISTENER));
-            ByteDecision::Stream {
-                consumed: end + 4,
-                initial: b"HTTP/1.1 200 OK\r\n\r\nhead\n".to_vec(),
-                start: Box::new(move |delivered| {
-                    assert_eq!(delivered.connection(), id);
-                    tokio::spawn(async move {
-                        mgr.respond(id, generation, b"chunk-1\n".to_vec()).unwrap();
-                        mgr.respond(id, generation, b"chunk-2\n".to_vec()).unwrap();
-                        mgr.close_connection(id);
-                    });
-                }),
-            }
-        })));
-
-        let shutdown = CancellationToken::new();
-        let server = tokio::spawn(Arc::clone(&manager).serve_on(
-            ADMIN_LISTENER,
-            admin_listener,
-            shutdown.clone(),
-        ));
-
-        let mut client = UnixStream::connect(&sock_path).await.unwrap();
-        client
-            .write_all(b"POST /admin/query HTTP/1.1\r\nhost: admin\r\n\r\n")
-            .await
-            .unwrap();
-        let resp = read_all(&mut client).await;
-        assert_eq!(
-            String::from_utf8(resp).unwrap(),
-            "HTTP/1.1 200 OK\r\n\r\nhead\nchunk-1\nchunk-2\n"
-        );
-
-        shutdown.cancel();
-        server.await.unwrap().unwrap();
-    }
-
-    /// A commit the machine refuses (the engine generation changed while the handler ran) has no
-    /// effect: the stream it decided does not start, its head is not written, and the request
-    /// bytes stay unread for the call under the new generation, which streams the response once.
-    #[tokio::test]
-    async fn a_refused_commit_starts_no_stream() {
-        let (server_sock, mut client) = UnixStream::pair().unwrap();
-        let shutdown = CancellationToken::new();
-        let manager = ConnectionManager::new(64 * 1024);
-        let calls = Arc::new(AtomicUsize::new(0));
-        let started = Arc::new(AtomicUsize::new(0));
-        let mgr_weak = Arc::downgrade(&manager);
-        let (counted, starts) = (Arc::clone(&calls), Arc::clone(&started));
-        manager.set_consumer(Consumer::Sync(Arc::new(move |id, generation, bytes| {
-            let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
-                return ByteDecision::NeedMore;
-            };
-            let Some(mgr) = mgr_weak.upgrade() else {
-                return ByteDecision::NeedMore;
-            };
-            if counted.fetch_add(1, Ordering::SeqCst) == 0 {
-                // The engine that ran this call is replaced before it answers.
-                mgr.restart_engine();
-            }
-            let starts = Arc::clone(&starts);
-            ByteDecision::Stream {
-                consumed: end + 4,
-                initial: format!("HTTP/1.1 200 OK\r\n\r\ngeneration {generation}\n").into_bytes(),
-                start: Box::new(move |_delivered| {
-                    starts.fetch_add(1, Ordering::SeqCst);
-                    mgr.close_connection(id);
-                }),
-            }
-        })));
-        manager
-            .accept_stream(Either::Right(server_sock), shutdown.clone())
-            .unwrap();
-        client
-            .write_all(b"POST /v1/chat/completions HTTP/1.1\r\n\r\n")
-            .await
-            .unwrap();
-
-        // The response is the call's under the generation that replaced the first call's.
-        let resp = read_all(&mut client).await;
-        assert_eq!(
-            String::from_utf8(resp).unwrap(),
-            format!(
-                "HTTP/1.1 200 OK\r\n\r\ngeneration {}\n",
-                manager.engine_generation()
-            )
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert_eq!(started.load(Ordering::SeqCst), 1);
-        shutdown.cancel();
-    }
-
-    #[tokio::test]
-    async fn oversized_inbound_payload_receives_413_and_closes_connection() {
-        let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
-        let shutdown = CancellationToken::new();
-        let manager = ConnectionManager::new(128);
-        manager.set_consumer(Consumer::Sync(Arc::new(|_id, _gen, _bytes| {
-            ByteDecision::NeedMore
-        })));
-        manager
-            .accept_stream(Either::Right(server_sock), shutdown.clone())
-            .unwrap();
-
-        let body = "x".repeat(256);
-        let req = format!(
-            "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        client_sock.write_all(req.as_bytes()).await.unwrap();
-
-        let text = String::from_utf8(read_all(&mut client_sock).await).unwrap();
-        assert!(
-            text.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
-            "expected 413 response, got:\n{text}"
-        );
-        assert!(text.contains("connection: close"), "{text}");
-        assert!(text.contains("payload_too_large"), "{text}");
-        assert_eq!(manager.open_count(), 0);
-        shutdown.cancel();
-    }
-
-    /// A body that arrives in many reads is handed to the consumer once it is whole: a call that
-    /// states the bytes its frame awaits (`NeedBytes`, as the engine's HTTP framing states a
-    /// declared body's end) is not followed by another until they are buffered, so the bytes
-    /// the consumer is handed stay linear in the request's size, not quadratic.
-    #[tokio::test]
-    async fn a_fragmented_body_is_handed_over_once_it_is_whole() {
-        let body = "x".repeat(64 * 1024);
-        let request = format!(
-            "POST /v1/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        let whole = request.len();
-        let handed = Arc::new(AtomicUsize::new(0));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let (counted, called) = (Arc::clone(&handed), Arc::clone(&calls));
-        let shutdown = CancellationToken::new();
-        let manager = ConnectionManager::new(1 << 20);
-        manager.set_consumer(Consumer::Sync(Arc::new(move |_id, _generation, bytes| {
-            counted.fetch_add(bytes.len(), Ordering::SeqCst);
-            called.fetch_add(1, Ordering::SeqCst);
-            let Some(head) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
-                return ByteDecision::NeedMore;
-            };
-            if bytes.len() < whole {
-                return ByteDecision::NeedBytes { total: whole };
-            }
-            assert!(head < whole);
-            ByteDecision::Commit {
-                consumed: whole,
-                response: b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
-                    .to_vec(),
-                close_after: true,
-            }
-        })));
-        let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
-        manager
-            .accept_stream(Either::Right(server_sock), shutdown.clone())
-            .unwrap();
-
-        // The head first, then the body a kibibyte at a time, each written before the next.
-        let (head, rest) = request.split_at(whole - body.len());
-        client_sock.write_all(head.as_bytes()).await.unwrap();
-        for piece in rest.as_bytes().chunks(1024) {
-            client_sock.write_all(piece).await.unwrap();
-            client_sock.flush().await.unwrap();
-            tokio::task::yield_now().await;
-        }
-        let text = String::from_utf8(read_all(&mut client_sock).await).unwrap();
-        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
-
-        // The head's call, at most one more for a read that split the head, and the whole
-        // request's: never one a read.
-        let calls = calls.load(Ordering::SeqCst);
-        assert!(calls <= 3, "{calls} calls");
-        let handed = handed.load(Ordering::SeqCst);
-        assert!(
-            handed <= 2 * whole,
-            "{handed} bytes handed for a request of {whole}"
-        );
-        shutdown.cancel();
-    }
-
-    /// A request whose bytes arrive one a read, as a chunked body of tiny chunks does, reaches
-    /// its consumer as the connection's unread bytes on every call although the machine hands
-    /// each call only the segment its handler has not peeked, and no call is made without a
-    /// byte the consumer was not handed before.
-    #[tokio::test]
-    async fn a_request_read_a_byte_at_a_time_is_handed_whole_on_every_call() {
-        let request = b"POST /v1/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n";
-        let frames = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
-        let seen = Arc::clone(&frames);
-        let shutdown = CancellationToken::new();
-        let manager = ConnectionManager::new(1 << 20);
-        manager.set_consumer(Consumer::Sync(Arc::new(move |_id, _generation, bytes| {
-            service::lock(&seen).push(bytes.to_vec());
-            if !bytes.ends_with(b"0\r\n\r\n") {
-                return ByteDecision::NeedMore;
-            }
-            ByteDecision::Commit {
-                consumed: bytes.len(),
-                response: b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
-                    .to_vec(),
-                close_after: true,
-            }
-        })));
-        let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
-        manager
-            .accept_stream(Either::Right(server_sock), shutdown.clone())
-            .unwrap();
-
-        for byte in request {
-            client_sock.write_all(&[*byte]).await.unwrap();
-            client_sock.flush().await.unwrap();
-            tokio::task::yield_now().await;
-        }
-        let text = String::from_utf8(read_all(&mut client_sock).await).unwrap();
-        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
-
-        // Every frame is the request's prefix of its length, each longer than the one before.
-        let frames = service::lock(&frames).clone();
-        assert_eq!(frames.last().map(Vec::as_slice), Some(&request[..]));
-        let mut handed = 0;
-        for frame in &frames {
-            assert_eq!(frame.as_slice(), &request[..frame.len()]);
-            assert!(frame.len() > handed, "a call handed no new byte");
-            handed = frame.len();
-        }
-        shutdown.cancel();
-    }
-
-    /// The unread buffer, sized by the route policy (`proto::config::request_buffer_bytes`),
-    /// holds a video submission's body past `max_request_body` for its handler, which reads it
-    /// whole; a request past the largest route's limit is refused with 413 before any handler.
-    #[tokio::test]
-    async fn the_buffer_holds_the_video_routes_media_allowance() {
-        let server = proto::config::ServerConfig {
-            max_request_head: 64,
-            max_request_body: 128,
-            ..proto::config::ServerConfig::default()
-        };
-        let media = proto::config::MediaConfig {
-            max_request_bytes: Some(300),
-            ..proto::config::MediaConfig::default()
-        };
-        let ceiling = proto::config::request_buffer_bytes(&server, &media);
-        let body = "x".repeat(500);
-        let request = format!(
-            "POST /v1/videos/sync HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        assert!(request.len() > server.max_request_body + server.max_request_head);
-        assert!(request.len() < ceiling);
-
-        // The consumer answers once the whole declared body is unread, as the engine's framing
-        // does; until then it needs more.
-        let whole = request.len();
-        let seen = Arc::new(AtomicUsize::new(0));
-        let observed = Arc::clone(&seen);
-        let shutdown = CancellationToken::new();
-        let manager = ConnectionManager::new(ceiling);
-        manager.set_consumer(Consumer::Sync(Arc::new(move |_id, _generation, bytes| {
-            observed.fetch_max(bytes.len(), Ordering::SeqCst);
-            if bytes.len() < whole {
-                return ByteDecision::NeedMore;
-            }
-            ByteDecision::Commit {
-                consumed: whole,
-                response: b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
-                    .to_vec(),
-                close_after: true,
-            }
-        })));
-        let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
-        manager
-            .accept_stream(Either::Right(server_sock), shutdown.clone())
-            .unwrap();
-        // The body arrives in fragments, so the buffer grows past the general limit first.
-        for piece in request.as_bytes().chunks(100) {
-            client_sock.write_all(piece).await.unwrap();
-            client_sock.flush().await.unwrap();
-        }
-        let text = String::from_utf8(read_all(&mut client_sock).await).unwrap();
-        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
-        assert_eq!(seen.load(Ordering::SeqCst), whole);
-
-        // Past the ceiling, the daemon refuses before a handler decides.
-        let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
-        manager
-            .accept_stream(Either::Right(server_sock), shutdown.clone())
-            .unwrap();
-        let past = "x".repeat(ceiling);
-        client_sock
-            .write_all(format!("POST /v1/videos/sync HTTP/1.1\r\n\r\n{past}").as_bytes())
-            .await
-            .unwrap();
-        let text = String::from_utf8(read_all(&mut client_sock).await).unwrap();
-        assert!(
-            text.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
-            "{text}"
-        );
-        shutdown.cancel();
-    }
-
-    #[tokio::test]
-    async fn exec_handoff_with_only_closed_connections_does_not_reuse_closed_conn_ids() {
-        let shutdown = CancellationToken::new();
-        let manager = ConnectionManager::new(64 * 1024);
-        manager.set_consumer(Consumer::Sync(answering("ok")));
-
-        // Open and close a connection before `exec`, leaving zero live connections at handoff.
-        {
-            let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
-            manager
-                .accept_stream_on(ADMIN_LISTENER, Either::Right(server_sock), shutdown.clone())
-                .unwrap();
-            client_sock
-                .write_all(b"POST /admin/query HTTP/1.1\r\nhost: admin\r\n\r\n")
-                .await
-                .unwrap();
-            let resp = read_all(&mut client_sock).await;
-            assert!(String::from_utf8_lossy(&resp).ends_with("ok"));
-        }
-        assert_eq!(manager.open_count(), 0);
-
-        let (handoff, fds, held, driving, accepting) = hand_over(&manager).await;
-        shutdown.cancel();
-        replaced(held, driving, accepting);
-        assert!(handoff.connections.is_empty());
-        assert!(handoff.next_id > 1);
-
-        let next_shutdown = CancellationToken::new();
-        let resumed = ConnectionManager::resume(handoff, fds, next_shutdown.clone()).unwrap();
-        resumed.set_consumer(Consumer::Sync(answering("ok")));
-        let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
-        resumed
-            .accept_stream_on(
-                ADMIN_LISTENER,
-                Either::Right(server_sock),
-                next_shutdown.clone(),
-            )
-            .unwrap();
-        client_sock
-            .write_all(b"POST /admin/query HTTP/1.1\r\nhost: admin\r\n\r\n")
-            .await
-            .unwrap();
-        let resp = read_all(&mut client_sock).await;
-        assert!(String::from_utf8_lossy(&resp).ends_with("ok"));
-        next_shutdown.cancel();
-    }
-
-    #[tokio::test]
-    async fn handoff_omits_duplicate_rx_tx_bytes() {
-        let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
-        let shutdown = CancellationToken::new();
-        // No consumer is set, so the request stays unread until the next image's.
-        let manager = ConnectionManager::new(64 * 1024);
-        let conn_id = manager
-            .accept_stream(Either::Right(server_sock), shutdown.clone())
-            .unwrap();
-        let payload = b"GET /health HTTP/1.1\r\nhost: local\r\n\r\n";
-        client_sock.write_all(payload).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(40)).await;
-
-        let (handoff, fds, held, driving, accepting) = hand_over(&manager).await;
-        shutdown.cancel();
-        replaced(held, driving, accepting);
-        let rec = handoff.machine.connections.get(&conn_id).unwrap();
-        assert!(
-            rec.rx_buf.is_empty(),
-            "handoff snapshot must not duplicate rx_memfd bytes"
-        );
-        assert!(
-            rec.tx_buf.is_empty(),
-            "handoff snapshot must not duplicate tx_memfd bytes"
-        );
-        assert_eq!(handoff.connections[0].rx_write_pos, payload.len());
-
-        // Resume with an async consumer and verify buffered rx bytes are rehydrated from memfd.
-        let next_shutdown = CancellationToken::new();
-        let resumed = ConnectionManager::resume(handoff, fds, next_shutdown.clone()).unwrap();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let seen_clone = Arc::clone(&seen);
-        resumed.set_consumer(Consumer::Async(Arc::new(move |_id, _gen, bytes| {
-            let seen_clone = Arc::clone(&seen_clone);
-            Box::pin(async move {
-                *service::lock(&seen_clone) = bytes.clone();
-                ByteDecision::Commit {
-                    consumed: bytes.len(),
-                    response:
-                        b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nasync"
-                            .to_vec(),
-                    close_after: true,
-                }
-            })
-        })));
-
-        let resp = read_all(&mut client_sock).await;
-        assert_eq!(*service::lock(&seen), payload);
-        assert!(String::from_utf8_lossy(&resp).ends_with("async"));
-        next_shutdown.cancel();
-    }
-}
+mod tests;

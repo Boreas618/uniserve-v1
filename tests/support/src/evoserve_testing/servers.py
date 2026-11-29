@@ -93,6 +93,10 @@ class Server:
         *,
         scale: float = 1.0,
         address: str | None = None,
+        executable: Path | None = None,
+        environment: Mapping[str, str] | None = None,
+        package: Path | None = None,
+        runtime: Path | None = None,
     ) -> None:
         """A server run as `process`, its records arriving on the descriptor
         `records`, its log at `log_path`. `address` replaces an unspecified
@@ -107,19 +111,23 @@ class Server:
         #: runs again to update a daemon's deployment.
         args = process.args
         self.executable: Path | None = (
-            Path(args[0]) if isinstance(args, list) else None
+            executable
+            if executable is not None
+            else (Path(args[0]) if isinstance(args, list) else None)
         )
         #: The environment the server runs with, which a run of its command
         #: again shares (its runtime and state directories).
-        self.environment: dict[str, str] = {}
+        self.environment: dict[str, str] = (
+            dict(environment) if environment is not None else {}
+        )
         #: The package a daemon serves, its directory, as its starter
         #: wrote it (:meth:`evoserve_testing.deployments.Deployments.serve`);
         #: ``None`` for another server.
-        self.package: Path | None = None
+        self.package: Path | None = package
         #: The runtime directory a daemon runs under (``XDG_RUNTIME_DIR``),
         #: where it starts its deployment's servers; ``None`` for another
         #: server.
-        self.runtime: Path | None = None
+        self.runtime: Path | None = runtime
         self._records = records
         self._pending = b""
         self._address = address
@@ -237,6 +245,27 @@ class Server:
         """The server's process, as its record states it."""
         return int(self.record["pid"])
 
+    @property
+    def state_directory(self) -> Path:
+        """The persistent state directory of this server's deployment
+        (``XDG_STATE_HOME/evoserve/deployments/<name>``).
+        """  # noqa: D205
+        assert self.package is not None, "the server serves no package"
+        state = Path(self.environment["XDG_STATE_HOME"])
+        return state / "evoserve" / "deployments" / self.package.name
+
+    def package_files(self) -> list[tuple[Path, Path]]:
+        """The non-target files of this server's deployment package as
+        ``(relative, absolute)`` pairs, sorted by path.
+        """  # noqa: D205
+        assert self.package is not None, "the server serves no package"
+        files: list[tuple[Path, Path]] = []
+        for path in sorted(self.package.rglob("*")):
+            relative = path.relative_to(self.package)
+            if path.is_file() and "target" not in relative.parts:
+                files.append((relative, path))
+        return files
+
     def stop(self) -> None:
         """Stop the server's process group and close the record descriptor
         (:func:`stop_process`).
@@ -272,6 +301,8 @@ def launch(
     env: Mapping[str, str],
     *,
     scale: float = 1.0,
+    package: Path | None = None,
+    runtime: Path | None = None,
 ) -> Server:
     """Start the server `argv` in a session of its own, with the environment
     `env` (:func:`environment`), its output to `log_path`.
@@ -296,6 +327,12 @@ def launch(
         # The child holds the write end now: the read end sees the end of
         # file once the child closed it or ended.
         os.close(ready)
-    server = Server(process, records, log_path, scale=scale)
-    server.environment = dict(env)
-    return server
+    return Server(
+        process,
+        records,
+        log_path,
+        scale=scale,
+        environment=env,
+        package=package,
+        runtime=runtime,
+    )

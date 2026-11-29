@@ -537,6 +537,75 @@ impl Comparison {
         }
         Ok(())
     }
+
+    /// Marks the active compared call ended without queuing pending differences.
+    fn exit_call(&mut self) {
+        self.tally.exit_call();
+    }
+
+    /// Records the end of a measured call: either a deferred refusal when launching its
+    /// difference kernels failed, or its pending differences to read at the forward's end.
+    fn finish_call(
+        &mut self,
+        key: &str,
+        reference: &str,
+        measured: &Measured,
+        launched: Result<()>,
+    ) {
+        let elements = measured
+            .pairs
+            .iter()
+            .map(|(real, _)| real.numel())
+            .sum::<u64>();
+        self.tally.exit_call();
+        if let Err(error) = launched {
+            tracing::warn!(
+                function = key,
+                %error,
+                "a paired call could not be compared; deferring refusal"
+            );
+            self.tally.record_refusal(error);
+            return;
+        }
+
+        // The call's differences are read with every other pending call's at the forward's end.
+        let count = measured.pairs.len() as u64;
+        self.pending.push(Pending {
+            key: key.to_owned(),
+            reference: reference.to_owned(),
+            elements,
+            first: measured.first,
+            empty: measured
+                .pairs
+                .iter()
+                .map(|(real, _)| real.numel() == 0)
+                .collect(),
+        });
+        self.pending_pairs = measured.first + count;
+    }
+
+    /// Swaps `kernels` to the kept generation (`kept == true`), stashing the paired generation
+    /// until restored (`kept == false`).
+    fn switch_generation(
+        &mut self,
+        kernels: &mut Option<Arc<crate::Generation>>,
+        kept: bool,
+    ) -> Result<()> {
+        match kept {
+            true => {
+                let generation = self.kept.clone().ok_or(Error::NoContext {
+                    operation: "a reference of a diagnostic forward with no kept generation",
+                })?;
+                self.paired = kernels.replace(generation);
+            }
+            false => {
+                if let Some(paired) = self.paired.take() {
+                    *kernels = Some(paired);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A compared call whose differences are written to the region's differences area and not read
@@ -600,7 +669,7 @@ pub fn compare(
     // compared.
     let measured = lock(comparison).measured(key, written, stream);
     let ended = |error| {
-        lock(comparison).tally.exit_call();
+        lock(comparison).exit_call();
         Err(error)
     };
     let measured = match measured {
@@ -635,33 +704,7 @@ pub fn compare(
         launched
     };
 
-    let mut comparison = lock(comparison);
-    let elements = measured
-        .pairs
-        .iter()
-        .map(|(real, _)| real.numel())
-        .sum::<u64>();
-    comparison.tally.exit_call();
-    if let Err(error) = launched {
-        tracing::warn!(function = key, %error, "a paired call could not be compared; deferring refusal");
-        comparison.tally.record_refusal(error);
-        return Ok(());
-    }
-
-    // The call's differences are read with every other pending call's at the forward's end.
-    let count = measured.pairs.len() as u64;
-    comparison.pending.push(Pending {
-        key: key.to_owned(),
-        reference: reference.to_owned(),
-        elements,
-        first: measured.first,
-        empty: measured
-            .pairs
-            .iter()
-            .map(|(real, _)| real.numel() == 0)
-            .collect(),
-    });
-    comparison.pending_pairs = measured.first + count;
+    lock(comparison).finish_call(key, reference, &measured, launched);
     Ok(())
 }
 
@@ -828,21 +871,8 @@ pub fn keep(kept: bool) -> Result<()> {
             operation: "a reference outside a diagnostic forward",
         })?;
     let mut comparison = lock(&comparison);
-    match kept {
-        true => {
-            let generation = comparison.kept.clone().ok_or(Error::NoContext {
-                operation: "a reference of a diagnostic forward with no kept generation",
-            })?;
-            let paired = context.state().kernels.replace(generation);
-            comparison.paired = paired;
-        }
-        false => {
-            if let Some(paired) = comparison.paired.take() {
-                context.state().kernels = Some(paired);
-            }
-        }
-    }
-    Ok(())
+    let mut state = context.state();
+    comparison.switch_generation(&mut state.kernels, kept)
 }
 
 /// The comparison `comparison` held, whatever a panic elsewhere left it as: its state is

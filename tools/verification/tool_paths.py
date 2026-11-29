@@ -8,12 +8,15 @@ resolves them for the shell scripts.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import platform
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
+from typing import Any
 
 VERIF_DIR = Path(__file__).resolve().parent
 REPO = VERIF_DIR.parents[1]
@@ -127,3 +130,19 @@ def find_java(repo: Path = REPO) -> str:
     if java_home and (Path(java_home) / "bin" / "java").is_file():
         return str(Path(java_home) / "bin" / "java")
     return shutil.which("java") or "java"
+
+
+def load_module(name: str, path: Path) -> Any:
+    """Load a verification script at `path` under a distinct module `name`.
+
+    Model scripts share filenames such as `rust_hazards.py` and `tlc_drive.py`
+    with the top-level helpers in `tools/verification/`, so loading by path
+    avoids shadowing regardless of `sys.path` order.
+    """
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load module {name!r} from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod

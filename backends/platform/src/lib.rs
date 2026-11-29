@@ -60,6 +60,7 @@ mod error;
 mod graph;
 pub mod host;
 mod kernel;
+pub mod ledger;
 mod memory;
 pub mod nccl;
 mod nvml;
@@ -92,7 +93,7 @@ pub use memory::pool::{Budget, PoolKind, VirtualPool};
 pub use memory::vmm::{
     HandleType, PhysicalAllocation, Protection, SegmentedMapping, ShareableHandle, created_bytes,
 };
-pub use nccl::{Communicator, DataType, MulticastWindow, UniqueId};
+pub use nccl::{Communicator, DataType, SymmetricHeap, SymmetricWindow, UniqueId};
 pub use nvml::{Nvml, NvmlMemory};
 pub use stream::{
     CaptureStatus, Device, Event, EventFlags, Observed, Point, Stream, WaitValue, Watch,

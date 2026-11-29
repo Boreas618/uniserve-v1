@@ -1,0 +1,731 @@
+//! Device memory tensor views ([`Operand`]), operator traits, and package dispatch scope.
+
+use std::sync::Arc;
+
+use platform::{DevicePtr, Lease};
+
+use crate::abi;
+use crate::{Error, Result};
+
+use std::fmt;
+
+use tensor::{DType, Layout, Shape};
+
+/// A view of device memory: an address, an element type, extents and element strides, and the
+/// lease of the memory it views.
+///
+/// The address is the first element; a kernel indexes from it with the strides, so a view of a
+/// larger tensor needs no copy to be passed to an operator. A view of device memory carries the
+/// lease of the range it lies in (`platform::Lease`), which a capture keeps for the graph it makes
+/// (`crate::context::hold_operand`): every view made from a tensor ([`crate::operand`]) or from a
+/// lease ([`Operand::leased`]) has one, and a view derived from another ([`Operand::narrow`],
+/// [`Operand::reshape`]) keeps it. A view of no lease ([`Operand::meta`]) states an address and
+/// backs nothing: a meta forward's, an argument a kernel never dereferences, a test's; a capture
+/// refuses to launch over one at any address but zero.
+///
+/// A view's address is its own: it cannot be moved to memory its lease does not lend.
+///
+/// ```compile_fail
+/// fn moved(view: &mut ops::Operand) {
+///     view.ptr = platform::DevicePtr::from_address(0x1000);
+/// }
+/// ```
+#[derive(Clone)]
+pub struct Operand {
+    /// The address of the first element.
+    ptr: DevicePtr,
+    pub dtype: DType,
+    /// The extents and element strides, starting at `ptr`: the start offset is always zero.
+    layout: Layout,
+    /// The lease of the memory the view lies in; `None` for a view of no memory.
+    lease: Option<Lease>,
+}
+
+impl Operand {
+    /// The row-major view of `dims` elements of `dtype` at the start of `lease`'s range.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Shape`] when the elements do not lie inside the range.
+    pub fn leased(lease: &Lease, dtype: DType, dims: &[u64]) -> Result<Self> {
+        Self::leased_layout(lease, dtype, &Layout::contiguous(words(dims)))
+    }
+
+    /// The view of `dims` elements of `dtype` at the start of `lease`'s range, `strides` elements
+    /// apart along each axis.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Shape`] when `strides` has another number of axes than `dims`, or the last
+    /// element does not lie inside the range.
+    pub fn leased_strided(
+        lease: &Lease,
+        dtype: DType,
+        dims: &[u64],
+        strides: &[u64],
+    ) -> Result<Self> {
+        if dims.len() != strides.len() {
+            return Err(Error::Shape(format!(
+                "a view of {dims:?} elements at strides {strides:?}"
+            )));
+        }
+        Self::leased_layout(
+            lease,
+            dtype,
+            &Layout::new(Shape::from(words(dims)), words(strides), 0),
+        )
+    }
+
+    /// The view `layout` states of the elements at the start of `lease`'s range.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Shape`] when an element the layout reaches does not lie inside the range.
+    pub fn leased_layout(lease: &Lease, dtype: DType, layout: &Layout) -> Result<Self> {
+        let view = Self::with_layout(Some(lease.clone()), lease.ptr(), dtype, layout);
+        let span = view.span_bytes();
+        if !lease.covers(lease.address(), span) {
+            return Err(Error::Shape(format!(
+                "a view of {:?} {} elements spans {span} bytes, past the {} its lease lends",
+                view.dims(),
+                abi::name(dtype),
+                lease.bytes()
+            )));
+        }
+        Ok(view)
+    }
+
+    /// The row-major view of `dims` elements of `dtype` at `ptr`, which backs no memory: a meta
+    /// forward's, or an argument no kernel dereferences.
+    pub fn meta(ptr: DevicePtr, dtype: DType, dims: &[u64]) -> Self {
+        Self::with_layout(None, ptr, dtype, &Layout::contiguous(words(dims)))
+    }
+
+    /// As [`Operand::meta`], `strides` elements apart along each axis.
+    ///
+    /// # Panics
+    ///
+    /// When `strides` has another number of axes than `dims`.
+    #[track_caller]
+    pub fn meta_strided(ptr: DevicePtr, dtype: DType, dims: &[u64], strides: &[u64]) -> Self {
+        assert_eq!(dims.len(), strides.len(), "one stride per axis");
+        Self::with_layout(
+            None,
+            ptr,
+            dtype,
+            &Layout::new(Shape::from(words(dims)), words(strides), 0),
+        )
+    }
+
+    /// The view `layout` states of the elements at `ptr`, of the memory `lease` lends: `ptr` is
+    /// the address of the element at the layout's start, and the view keeps the layout's extents
+    /// and strides. The caller checked that the view lies inside the lease.
+    pub(crate) fn with_layout(
+        lease: Option<Lease>,
+        ptr: DevicePtr,
+        dtype: DType,
+        layout: &Layout,
+    ) -> Self {
+        Self {
+            ptr,
+            dtype,
+            layout: Layout::new(layout.shape().clone(), layout.stride().to_vec(), 0),
+            lease,
+        }
+    }
+
+    /// The argument of an operand a call does not read: no elements of `U8` at address zero.
+    ///
+    /// An operator whose mode leaves an operand unused (the combine of an expert exchange reads
+    /// no routes) still takes one; a kernel never dereferences it.
+    pub fn unread() -> Self {
+        Self::meta(DevicePtr::from_address(0), DType::U8, &[0])
+    }
+
+    /// The address of the first element.
+    pub fn ptr(&self) -> DevicePtr {
+        self.ptr
+    }
+
+    /// The lease of the memory the view lies in; `None` for a view of no memory.
+    pub fn lease(&self) -> Option<&Lease> {
+        self.lease.as_ref()
+    }
+
+    /// The bytes from the first element to the end of the last the view reaches: zero for a view
+    /// of no element, and the packed bytes of an element type narrower than a byte.
+    fn span_bytes(&self) -> u64 {
+        if self.numel() == 0 {
+            return 0;
+        }
+        let last: u64 = self
+            .dims()
+            .iter()
+            .zip(self.strides())
+            .map(|(&extent, &stride)| (extent as u64 - 1) * stride as u64)
+            .sum();
+        match abi::bytes(self.dtype) {
+            Some(bytes) => (last + 1) * bytes,
+            None => (last + 1).div_ceil(2),
+        }
+    }
+
+    /// The extents and strides, starting at the view's address.
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    /// The extents.
+    pub fn shape(&self) -> &Shape {
+        self.layout.shape()
+    }
+
+    /// The extents, in order.
+    pub fn dims(&self) -> &[usize] {
+        self.layout.dims()
+    }
+
+    /// The element strides, in order.
+    pub fn strides(&self) -> &[usize] {
+        self.layout.stride()
+    }
+
+    /// The number of axes.
+    pub fn rank(&self) -> usize {
+        self.dims().len()
+    }
+
+    /// The extent of `axis`; zero past the last axis.
+    ///
+    /// An operator's check reads the axes it expects before it compares the view's shape with
+    /// them, so a view of fewer axes reads zero there and is refused by the comparison rather
+    /// than ending the process.
+    pub fn dim(&self, axis: usize) -> u64 {
+        self.dims().get(axis).map_or(0, |&dim| dim as u64)
+    }
+
+    /// The element stride of `axis`; zero past the last axis, as [`Operand::dim`].
+    pub fn stride(&self, axis: usize) -> u64 {
+        self.strides().get(axis).map_or(0, |&stride| stride as u64)
+    }
+
+    /// The extent of the last axis; zero for a view of no axis.
+    pub fn last(&self) -> u64 {
+        self.dims().last().map_or(0, |&dim| dim as u64)
+    }
+
+    /// The stride of the last axis; zero for a view of no axis.
+    pub fn last_stride(&self) -> u64 {
+        self.strides().last().map_or(0, |&stride| stride as u64)
+    }
+
+    /// The number of elements the view names, the product of the extents; one for a view of no
+    /// axis.
+    pub fn numel(&self) -> u64 {
+        self.dims().iter().map(|&dim| dim as u64).product()
+    }
+
+    /// The number of rows the view names, the product of every extent but the last.
+    pub fn rows(&self) -> u64 {
+        self.dims().split_last().map_or(1, |(_, leading)| {
+            leading.iter().map(|&dim| dim as u64).product()
+        })
+    }
+
+    /// The same view at the start of `lease`'s range, e.g. its shadow buffer.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Shape`] when the view's elements do not lie inside the range.
+    pub fn at(&self, lease: &Lease) -> Result<Self> {
+        Self::leased_layout(lease, self.dtype, &self.layout)
+    }
+
+    /// The same elements under the extents `dims`, with the same element type and address.
+    ///
+    /// A view whose axes are row-major packed reshapes into the row-major packed view of the new
+    /// extents: `[tokens, heads * head_dim]` refined to `[tokens, heads, head_dim]` strides
+    /// `(heads * head_dim, head_dim, 1)`. A view that is not row-major cannot be reshaped without
+    /// moving bytes, so its strides are kept and only the extents change - correct when the new
+    /// extents refine or merge the last axis, which is the only reshape a strided view can
+    /// express.
+    pub fn reshape(&self, dims: &[u64]) -> Self {
+        let layout = if self.is_row_major() {
+            Layout::contiguous(words(dims))
+        } else {
+            Layout::new(Shape::from(words(dims)), self.strides().to_vec(), 0)
+        };
+        Self {
+            layout,
+            ..self.clone()
+        }
+    }
+
+    /// Whether the axes are packed row-major: the last axis's stride is one and every axis's
+    /// stride is the extent of the axis after it times that axis's stride.
+    pub fn is_row_major(&self) -> bool {
+        let mut expected = 1;
+        for (&dim, &stride) in self.dims().iter().zip(self.strides()).rev() {
+            if stride != expected {
+                return false;
+            }
+            expected *= dim;
+        }
+        true
+    }
+
+    /// The bytes the view's elements occupy, when the element type has a whole-byte size.
+    pub fn byte_len(&self) -> Result<u64> {
+        let bytes = abi::bytes(self.dtype).ok_or_else(|| {
+            Error::Shape(format!(
+                "{} elements have no whole-byte size; its storage layout names its bytes",
+                abi::name(self.dtype)
+            ))
+        })?;
+        Ok(self.numel() * bytes)
+    }
+
+    /// The address of the element at `index`.
+    pub fn element(&self, index: &[u64]) -> DevicePtr {
+        let element = index
+            .iter()
+            .zip(self.strides())
+            .map(|(value, &stride)| value * stride as u64)
+            .sum::<u64>();
+        self.offset_elements(element)
+    }
+
+    /// The `length` entries of `axis` starting at `start`, at the view's own strides: torch's
+    /// `narrow`. Only that axis's extent and the address change, so the result names a subset of
+    /// the same elements.
+    ///
+    /// # Errors
+    ///
+    /// An axis past the view's rank, or entries past the axis's extent.
+    pub fn narrow(&self, axis: usize, start: u64, length: u64) -> Result<Self> {
+        if axis >= self.rank() || start + length > self.dim(axis) {
+            return Err(Error::Shape(format!(
+                "entries {start}..{} of axis {axis} lie outside the view {:?}",
+                start + length,
+                self.dims()
+            )));
+        }
+        let mut dims = self.dims().to_vec();
+        dims[axis] = length as usize;
+
+        Ok(Self {
+            ptr: self.offset_elements(start * self.stride(axis)),
+            dtype: self.dtype,
+            layout: Layout::new(Shape::from(dims), self.strides().to_vec(), 0),
+            lease: self.lease.clone(),
+        })
+    }
+
+    /// The address `elements` elements further, when the element type has a whole-byte size.
+    pub fn offset_elements(&self, elements: u64) -> DevicePtr {
+        match abi::bytes(self.dtype) {
+            Some(bytes) => DevicePtr::from_address(self.ptr.address() + elements * bytes),
+            None => self.ptr,
+        }
+    }
+
+    /// Check that this view is `dtype` with `last` elements on its last axis and a unit last
+    /// stride, as every row-wise operator here reads it.
+    ///
+    /// A refusal names the view it refused: the operator alone does not say *which* of its operands
+    /// disagrees with the call's key, and an operator with several same-typed operands (a residual, an
+    /// activation's two halves, a projection's input and output) leaves the reader to guess.
+    pub fn require_row(&self, operator: &'static str, dtype: DType, last: u64) -> Result<()> {
+        if self.dtype != dtype {
+            return Err(Error::argument(
+                operator,
+                format!(
+                    "expected {} elements, found {} in the view {:?}",
+                    abi::name(dtype),
+                    abi::name(self.dtype),
+                    self.dims()
+                ),
+            ));
+        }
+        if self.last() != last {
+            return Err(Error::argument(
+                operator,
+                format!(
+                    "expected {last} elements on the last axis, found {} in the view {:?}",
+                    self.last(),
+                    self.dims()
+                ),
+            ));
+        }
+        if self.last_stride() != 1 {
+            return Err(Error::argument(
+                operator,
+                format!(
+                    "expected a unit stride on the last axis, found {} in the view {:?}",
+                    self.last_stride(),
+                    self.dims()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check that this view has the extents `dims`.
+    pub fn require_shape(&self, operator: &'static str, dims: &[u64]) -> Result<()> {
+        if !self.has_dims(dims) {
+            return Err(Error::argument(
+                operator,
+                format!("expected shape {dims:?}, found {:?}", self.dims()),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether this view has the extents `dims`.
+    pub fn has_dims(&self, dims: &[u64]) -> bool {
+        self.rank() == dims.len()
+            && self
+                .dims()
+                .iter()
+                .zip(dims)
+                .all(|(&ours, &theirs)| ours as u64 == theirs)
+    }
+
+    /// Check that this view has `rank` axes.
+    pub fn require_rank(&self, operator: &'static str, rank: usize) -> Result<()> {
+        if self.rank() != rank {
+            return Err(Error::argument(
+                operator,
+                format!("expected {rank} axes, found {}", self.rank()),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for Operand {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Operand")
+            .field("ptr", &format_args!("{:#x}", self.ptr.address()))
+            .field("dtype", &self.dtype)
+            .field("shape", &self.dims())
+            .field("strides", &self.strides())
+            .finish()
+    }
+}
+
+/// The extents or strides `values` as the tensor library's words.
+fn words(values: &[u64]) -> Vec<usize> {
+    values.iter().map(|&value| value as usize).collect()
+}
+
+#[cfg(test)]
+mod operand_tests {
+    use super::*;
+
+    fn view(shape: &[u64], strides: &[u64]) -> Operand {
+        Operand::meta_strided(DevicePtr::from_address(0x1000), DType::BF16, shape, strides)
+    }
+
+    #[test]
+    fn a_reshape_of_a_packed_view_is_packed_at_its_new_extents() {
+        // `[tokens, heads * head_dim]` refined to `[tokens, heads, head_dim]`: the elements do not
+        // move, so the refined axes are row-major at the new extents. Carrying the packed pair over
+        // left the head axis at stride one, which read a token's four heads as one element.
+        let packed = view(&[15, 512], &[512, 1]);
+        let refined = packed.reshape(&[15, 4, 128]);
+        assert_eq!(refined.stride(0), 512);
+        assert_eq!(refined.stride(1), 128);
+        assert_eq!(refined.last_stride(), 1);
+    }
+
+    #[test]
+    fn a_narrowed_view_moves_its_address_and_keeps_its_strides() {
+        // Frames 1..3 of a `[3, 4, 8, 16]` raster: one frame is 128 BF16 elements, 256 bytes.
+        let raster = view(&[3, 4, 8, 16], &[512, 128, 16, 1]);
+        let frames = raster.narrow(1, 1, 2).unwrap();
+        assert_eq!(frames.dims(), &[3, 2, 8, 16]);
+        assert_eq!(frames.strides(), raster.strides());
+        assert_eq!(frames.ptr().address(), 0x1000 + 256);
+        // Rows of a matrix are the leading axis.
+        let rows = view(&[6, 4], &[4, 1]).narrow(0, 5, 1).unwrap();
+        assert_eq!(rows.ptr().address(), 0x1000 + 40);
+        assert!(raster.narrow(1, 3, 2).is_err());
+        assert!(raster.narrow(4, 0, 1).is_err());
+    }
+
+    #[test]
+    fn a_reshape_of_a_strided_view_keeps_the_layout_it_cannot_move() {
+        // A last axis that is not unit-strided cannot be repacked without a copy, so the strides are
+        // the caller's and only the extents change.
+        let strided = view(&[8, 16], &[512, 8]);
+        let reshaped = strided.reshape(&[8, 2, 8]);
+        assert_eq!(reshaped.stride(0), 512);
+        assert_eq!(reshaped.stride(1), 8);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operator registry
+// ---------------------------------------------------------------------------
+
+/// The identity a launch table names a kernel of the deployment's module by
+/// ([`end_call`]): the module's instance resolved the call, so the registry of a generation holds
+/// no entry for it.
+pub const PACKAGE: &str = "package";
+
+/// An operator: its name and the arguments of one call.
+pub trait Op: 'static {
+    /// The operator's name, the first segment of its kernels' keys.
+    const NAME: &'static str;
+
+    /// The tensors and values of one call. A call's arguments are cloned when two kernels compute
+    /// the same call, as an update's comparison does, and the tensors it writes are marked
+    /// (`#[derive(ops::Args)]`, `#[written]`) so the comparison lends the second kernel others.
+    type Args<'a>: Args;
+
+    /// The path under [`Self::NAME`] one call resolves its kernel at: what the operator's kernels
+    /// specialize on, such as the phase of an attention or the element type of a weight. `NAME`
+    /// and this path, joined by `/`, are the call's whole key; an operator that does not
+    /// specialize returns nothing and its key is its name.
+    fn key(_arguments: &Self::Args<'_>) -> String {
+        String::new()
+    }
+}
+
+/// The arguments of an operator's call: the tensors it writes.
+///
+/// Derived (`#[derive(ops::Args)]`) with every output, and every operand the call updates in
+/// place, marked `#[written]`: a kernel's launch writes exactly those, so two kernels compute one
+/// call on the same inputs when the second is lent other tensors in their place.
+pub trait Args: Clone {
+    /// Every tensor the call writes, in field order.
+    fn written(&mut self) -> Vec<&mut crate::Operand>;
+
+    /// The call's arguments as a package's kernel takes them ([`Packages::launch`]), in field
+    /// order; `None` for an operator only a kernel of the process's base computes.
+    ///
+    /// Derived for the arguments of an operator marked `#[listed]`.
+    fn list(&self) -> Option<Vec<Argument<'_>>> {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The packages a call resolves in
+// ---------------------------------------------------------------------------
+
+/// One argument of a call as a package's kernel takes it: a tensor by its view, or a value.
+///
+/// A call's arguments are listed in the order its operator's arguments declare them
+/// ([`Args::list`]), the order the package's declaration of the operator reads them in
+/// (`evoserve::kernel::Op::from_arguments`).
+#[derive(Clone, Debug)]
+pub enum Argument<'a> {
+    /// A tensor the call reads.
+    Read(&'a crate::Operand),
+    /// A tensor the call writes in place: an output the caller allocated, or an operand it
+    /// updates.
+    Write(&'a crate::Operand),
+    /// An integer: a count, an extent, a flag, an enumerator's number, an element type's ABI
+    /// number, or an element's bit pattern; wide enough for any `u64` and any `i64`.
+    Integer(i128),
+    /// A floating value, which the kernel converts to the type it computes in.
+    Float(f64),
+    /// A text, as a package names a block or states extents.
+    Text(String),
+}
+
+/// A field of an operator's arguments as the package's kernel takes it ([`Argument`]).
+pub trait Listed {
+    /// Appends the field's arguments to `into`: a tensor the call writes when `written`
+    /// (`#[written]`).
+    fn list<'a>(&'a self, written: bool, into: &mut Vec<Argument<'a>>);
+}
+
+impl Listed for crate::Operand {
+    fn list<'a>(&'a self, written: bool, into: &mut Vec<Argument<'a>>) {
+        into.push(match written {
+            true => Argument::Write(self),
+            false => Argument::Read(self),
+        });
+    }
+}
+
+impl Listed for Vec<crate::Operand> {
+    fn list<'a>(&'a self, written: bool, into: &mut Vec<Argument<'a>>) {
+        self.as_slice().list(written, into);
+    }
+}
+
+impl<const N: usize> Listed for [crate::Operand; N] {
+    fn list<'a>(&'a self, written: bool, into: &mut Vec<Argument<'a>>) {
+        self.as_slice().list(written, into);
+    }
+}
+
+/// An optional tensor crosses as a list of none or one ([`Listed for [Operand]`](Listed)).
+impl Listed for Option<crate::Operand> {
+    fn list<'a>(&'a self, written: bool, into: &mut Vec<Argument<'a>>) {
+        self.as_slice().list(written, into);
+    }
+}
+
+/// A list of tensors crosses as its length and then each tensor, so the kernel takes as many as
+/// the call passes.
+impl Listed for [crate::Operand] {
+    fn list<'a>(&'a self, written: bool, into: &mut Vec<Argument<'a>>) {
+        into.push(Argument::Integer(self.len() as i128));
+        for operand in self {
+            operand.list(written, into);
+        }
+    }
+}
+
+/// An integer crosses as its value.
+macro_rules! listed_integers {
+    ($($integer:ty),*) => {
+        $(impl Listed for $integer {
+            fn list<'a>(&'a self, _: bool, into: &mut Vec<Argument<'a>>) {
+                into.push(Argument::Integer(*self as i128));
+            }
+        })*
+    };
+}
+
+listed_integers!(u8, u16, u32, u64, usize, i32, i64);
+
+impl Listed for bool {
+    fn list<'a>(&'a self, _: bool, into: &mut Vec<Argument<'a>>) {
+        into.push(Argument::Integer(i128::from(*self)));
+    }
+}
+
+impl Listed for f32 {
+    fn list<'a>(&'a self, _: bool, into: &mut Vec<Argument<'a>>) {
+        into.push(Argument::Float(f64::from(*self)));
+    }
+}
+
+impl Listed for f64 {
+    fn list<'a>(&'a self, _: bool, into: &mut Vec<Argument<'a>>) {
+        into.push(Argument::Float(*self));
+    }
+}
+
+/// A fixed number of values crosses as each value.
+macro_rules! listed_arrays {
+    ($($value:ty),*) => {
+        $(impl<const N: usize> Listed for [$value; N] {
+            fn list<'a>(&'a self, written: bool, into: &mut Vec<Argument<'a>>) {
+                for value in self {
+                    value.list(written, into);
+                }
+            }
+        })*
+    };
+}
+
+listed_arrays!(u32, u64, f32, f64);
+
+/// A set of axes crosses as one word, bit `k` set for axis `k` (`evoserve::primitives`).
+impl Listed for &[usize] {
+    fn list<'a>(&'a self, _: bool, into: &mut Vec<Argument<'a>>) {
+        let word = self
+            .iter()
+            .filter(|&&axis| axis < u64::BITS as usize)
+            .fold(0_u64, |word, &axis| word | (1 << axis));
+        into.push(Argument::Integer(i128::from(word)));
+    }
+}
+
+/// An element type crosses as its ABI number ([`crate::abi::ElementType`]).
+impl Listed for tensor::DType {
+    fn list<'a>(&'a self, _: bool, into: &mut Vec<Argument<'a>>) {
+        // An element type the ABI numbers none of crosses as a number no element type has, which
+        // the kernel refuses.
+        let number = crate::abi::ElementType::try_from(*self).map_or(-1, |element| element as i128);
+        into.push(Argument::Integer(number));
+    }
+}
+
+/// Implements [`Listed`] for fieldless enumerations: an enumerator crosses as its number, its
+/// position in the enumeration's declaration, which the package's declaration of the operator
+/// numbers alike.
+#[macro_export]
+macro_rules! listed_enumerations {
+    ($($enumeration:ty),* $(,)?) => {
+        $(impl $crate::Listed for $enumeration {
+            fn list<'a>(&'a self, _: bool, into: &mut Vec<$crate::Argument<'a>>) {
+                into.push($crate::Argument::Integer(*self as i128));
+            }
+        })*
+    };
+}
+
+/// The kernels of the packages a computation in progress computes with, in which a call of the
+/// base resolves its kernel ([`crate::call`]): the module registry of a generation's deployment
+/// module over its built-in packages' module, the registry the computation's model resolves its
+/// own calls in.
+///
+/// The base computes every operator through it, so a kernel is a package's and an edit of it is a
+/// change of module, whichever side of the module boundary calls it.
+pub trait Packages: Send + Sync {
+    /// Launches the kernel registered at the most specific path that covers `key` over
+    /// `arguments`, the tensors lent to the kernel for the call alone, and returns the path the
+    /// kernel is registered at.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] when no kernel covers `key`, or the kernel's refusal.
+    fn launch(&self, key: &str, arguments: &[Argument<'_>]) -> Result<String>;
+}
+
+thread_local! {
+    /// The packages the computation in progress on this thread computes with, innermost last.
+    static PACKAGES: std::cell::RefCell<Vec<Arc<dyn Packages>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Keeps the packages [`enter`] entered current on this thread; dropping it returns the ones
+/// current before.
+#[must_use = "the packages are current only until the guard drops"]
+pub struct Entered {
+    /// The guard stays on the thread whose stack it pops (a raw pointer is neither `Send` nor
+    /// `Sync`).
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        PACKAGES.with(|entered| {
+            entered.borrow_mut().pop();
+        });
+    }
+}
+
+/// Makes `packages` the packages the calls on this thread resolve in until the guard drops: what a
+/// computation (a model's forward, its loading) enters for the calls it and the base make on its
+/// behalf. Guards nest as scopes do, so a computation inside another (the reference side of a
+/// compared call) resolves in its own packages and returns the outer one's.
+pub fn enter(packages: Arc<dyn Packages>) -> Entered {
+    PACKAGES.with(|entered| entered.borrow_mut().push(packages));
+    Entered {
+        _thread: std::marker::PhantomData,
+    }
+}
+
+/// The packages calls on this thread resolve in, innermost first entered last ([`enter`]).
+pub(crate) fn current_packages() -> Option<Arc<dyn Packages>> {
+    PACKAGES.with(|entered| entered.borrow().last().cloned())
+}
+
+/// `name` and `path` joined by `/`, or `name` alone for an empty path.
+pub(crate) fn join(name: &str, path: &str) -> String {
+    if path.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name}/{path}")
+    }
+}

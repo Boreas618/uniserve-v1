@@ -60,7 +60,6 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import dataclasses
-import importlib.util
 import os
 import re
 import subprocess
@@ -74,19 +73,11 @@ MODEL_DIR = HERE.parent
 VERIF_DIR = MODEL_DIR.parent
 REPO = VERIF_DIR.parents[1]
 
+if str(VERIF_DIR) not in sys.path:
+    sys.path.insert(0, str(VERIF_DIR))
+import tool_paths  # noqa: E402
 
-def _load_module(name: str, path: Path) -> Any:
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-sys.path.insert(0, str(VERIF_DIR))
-shared_hazards = _load_module("_ds_haz_shared", VERIF_DIR / "rust_hazards.py")
-tool_paths = _load_module("_ds_haz_tool_paths", VERIF_DIR / "tool_paths.py")
+shared_hazards = tool_paths.load_module("_ds_haz_shared", VERIF_DIR / "rust_hazards.py")
 
 # The machine the hazards change; its crate is built with what the harness and Verus need.
 CORE_ROOTS = ("device_storage",)
@@ -892,52 +883,14 @@ def compile_harness(
     src_dir: Path, tmp_path: Path, deps_tuple: tuple[Path, Path, Path, Path]
 ) -> tuple[Path | None, str]:
     """Compile the machine in `src_dir` and the harness against it."""
-    deps, vstd_rlib, builtin_rlib, macros_so = deps_tuple
-    rustc = tool_paths.find_rustc()
-    common = [rustc, "--edition=2024", "-C", "panic=abort", "-Awarnings"]
     core_rlib = tmp_path / "libevoserve_core.rlib"
-    res = subprocess.run(
-        [
-            *common,
-            "--crate-type=rlib",
-            "--crate-name=evoserve_core",
-            "-L",
-            f"dependency={deps}",
-            "--extern",
-            f"vstd={vstd_rlib}",
-            "--extern",
-            f"verus_builtin={builtin_rlib}",
-            "--extern",
-            f"verus_builtin_macros={macros_so}",
-            str(src_dir / "lib.rs"),
-            "-o",
-            str(core_rlib),
-        ],
-        capture_output=True,
-        text=True,
-    )
+    res = shared_hazards.compile_core_rlib(src_dir, core_rlib, deps_tuple)
     if res.returncode != 0:
         return None, f"core compile failed:\n{res.stderr[-1500:]}"
     harness_rs = tmp_path / "harness.rs"
     harness_rs.write_text(HARNESS_RS)
     harness = tmp_path / "harness"
-    res = subprocess.run(
-        [
-            *common,
-            "--crate-type=bin",
-            "-L",
-            f"dependency={deps}",
-            "-L",
-            f"dependency={tmp_path}",
-            "--extern",
-            f"evoserve_core={core_rlib}",
-            str(harness_rs),
-            "-o",
-            str(harness),
-        ],
-        capture_output=True,
-        text=True,
-    )
+    res = shared_hazards.compile_core_bin(harness_rs, harness, core_rlib, deps_tuple)
     if res.returncode != 0:
         return None, f"harness compile failed:\n{res.stderr[-1500:]}"
     return harness, ""

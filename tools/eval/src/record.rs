@@ -92,7 +92,7 @@ pub fn rows_identity(rows: &[Example]) -> Value {
 }
 
 /// A value with every object's keys in order, as canonical JSON writes them.
-fn sorted(value: &Value) -> Value {
+pub fn sorted(value: &Value) -> Value {
     match value {
         Value::Object(entries) => {
             let ordered: BTreeMap<&String, Value> = entries

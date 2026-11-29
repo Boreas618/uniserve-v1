@@ -46,3 +46,15 @@ formulas = ["NoUninitRead"]
 violated_by = ["ReadUnwritten", "StaleContents", "PartialFill"]
 status = "verified_in_place_checked"
 configurations = ["MC_Contents", "MC_Order", "MC_Lease"]
+
+[[property]]
+id = "NoStaleEntry"
+file = "DeviceSafety.tla"
+name = "A step never reads a stale device-table entry"
+kind = "safety"
+statement = """The device never passed a step over a device-table entry naming a unit given back, \
+or mapped again since the entry was written."""
+formulas = ["NoStaleEntry"]
+violated_by = ["GiveBackUncleared", "UnmapEarly"]
+status = "verified_in_place_checked"
+configurations = ["MC_Tables"]

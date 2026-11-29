@@ -16,19 +16,25 @@
 // single-packet GPU-aggregated NVSwitch barrier, and reduces across all ranks via hardware
 // `multimem.ld_reduce.relaxed.sys.global.max.u64`.
 //
+// The module's own symmetric buffer (`builtin-kernels/all_reduce_argmax`, which `core.rs`
+// reserves zero-filled with `kMinRegionBytes` of every rank's memory and `kMinLocalBytes` of the
+// rank's own), laid out as:
+//   region  [0, 512 KiB)          ping-pong slot 0 (65,536 u64 keys)
+//           [512 KiB, 1 MiB)      ping-pong slot 1 (65,536 u64 keys)
+//           [1 MiB, 2.5 MiB)      3-ring zero-barrier Lamport slots (3 x 512 KiB, fixed per-rank lanes)
+//           [2.5 MiB, +128)       barrier flag
+//           [2.5 MiB + 128, +256) one-time Lamport initialization barrier flag
+//   local   [0, 256)              state ([0] seq, [8] gpu_done, [16] arrivals)
+//           [256, 512)            Lamport state ([0] init, [8] seq, [16] arrivals, [24..32] init
+//                                 barrier, [40..56] slot_n_keys[3])
+//
+// The Lamport slots start zeroed; the first Lamport launch fills them with the not-ready key
+// (`kNotReady`) on every rank behind the one-time barrier (`init`).
+//
 // The logits are read only after `griddepcontrol.wait`, with ordinary coherent loads, so they are
 // not `__restrict__`: a read-only-path (`__ldg` / `ld.global.nc`) load, which the compiler would
 // otherwise emit for them, may be served from a non-coherent line fetched before the predecessor's
 // writes, and `ptxas` may move it above the wait.
-//
-// Shared lent multicast window layout (32 MiB total; disjoint from norm and all_reduce):
-//   region  [0, 30 MiB)        `all_reduce_add_rms_norm` & `all_reduce` data windows
-//           [30 MiB + 0, 512)  norm (+0/+128) and `all_reduce` (+256/+384) barrier flags
-//           [30 MiB + 512, +640) `all_reduce_argmax` barrier flag
-//           [31 MiB, 31.5 MiB) `all_reduce_argmax` ping-pong slot 0 (65,536 u64 keys)
-//           [31.5 MiB, 32 MiB) `all_reduce_argmax` ping-pong slot 1 (65,536 u64 keys)
-//   local   [0, 1024)          norm & `all_reduce` local state counters
-//           [1024, 1280)       `all_reduce_argmax` state ([0] seq, [8] gpu_done, [16] arrivals)
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -48,25 +54,20 @@ constexpr int kThreads = kWarps * 32;  // 256
 constexpr int kMaxSplits = 32;
 constexpr int32_t kArrivalStride = 256;
 
-constexpr size_t kFlagOffset = 30u * 1024u * 1024u + 512u;
-constexpr size_t kLamportInitFlagOffset = 30u * 1024u * 1024u + 768u;
-constexpr size_t kSlot0Offset = 31u * 1024u * 1024u;
+constexpr size_t kSlot0Offset = 0u;
 constexpr size_t kSlotBytes = 512u * 1024u;
 constexpr size_t kSlot1Offset = kSlot0Offset + kSlotBytes;
 constexpr int64_t kMaxSlotKeys = static_cast<int64_t>(kSlotBytes / sizeof(uint64_t));  // 65,536
-constexpr size_t kLocalStateOffset = 1024u;
-constexpr size_t kMinRegionBytes = 32u * 1024u * 1024u;
-constexpr size_t kMinLocalBytes = 1280u;
-
-// Disjoint 3-ring zero-barrier Multimem Lamport window inside the 58 MiB lent multicast region:
-//   region  [56 MiB, 57.5 MiB)  3 x 512 KiB rings, fixed per-rank lanes
-//           [30 MiB + 768, +896) one-time Lamport initialization barrier flag
-//   local   [1536, 1792)        [0] init, [8] seq, [16] arrivals, [24..32] init barrier, [40..56] slot_n_keys[3]
-constexpr size_t kLamportOffset = 56u * 1024u * 1024u;
+constexpr size_t kLamportOffset = kSlot1Offset + kSlotBytes;
 constexpr size_t kLamportSlotBytes = 512u * 1024u;
-constexpr size_t kLamportEnd = kLamportOffset + 3u * kLamportSlotBytes;
-constexpr size_t kLamportLocalOffset = 1536u;
-constexpr size_t kLamportLocalEnd = kLamportLocalOffset + 256u;
+constexpr size_t kFlagOffset = kLamportOffset + 3u * kLamportSlotBytes;
+constexpr size_t kLamportInitFlagOffset = kFlagOffset + 128u;
+// The bytes of every rank's memory and of the rank's own the layout takes
+// (`ALL_REDUCE_ARGMAX_BUFFER` in `core.rs`).
+constexpr size_t kMinRegionBytes = kFlagOffset + 256u;
+constexpr size_t kLocalStateOffset = 0u;
+constexpr size_t kLamportLocalOffset = 256u;
+constexpr size_t kMinLocalBytes = kLamportLocalOffset + 256u;
 // Sentinel impossible for `pack_argmax_key`: max non-NaN ordered float is `+inf` (`0xFF800000`),
 // so the high 32 bits of any valid or empty key are strictly `< 0xFFFFFFFFu`.
 constexpr uint64_t kNotReady = 0xFFFFFFFFFFFFFFFFULL;
@@ -736,9 +737,7 @@ cudaError_t launch_typed(
 
   const int64_t n_keys = (splits > 1) ? (call->rows * static_cast<int64_t>(splits)) : call->rows;
   const int64_t slot_keys = static_cast<int64_t>(kLamportSlotBytes / sizeof(uint64_t));
-  if (static_cast<size_t>(call->region_bytes) >= kLamportEnd &&
-      static_cast<size_t>(call->local_bytes) >= kLamportLocalEnd &&
-      (call->ranks == 2 || call->ranks == 4 || call->ranks == 8) &&
+  if ((call->ranks == 2 || call->ranks == 4 || call->ranks == 8) &&
       n_keys * call->ranks <= slot_keys) {
     auto* uc_lamport = reinterpret_cast<uint64_t*>(uc_bytes + kLamportOffset);
     auto* mc_lamport = reinterpret_cast<uint64_t*>(mc_bytes + kLamportOffset);
@@ -808,7 +807,7 @@ int launch_impl(evoserve_all_reduce_argmax_call* call, void* stream) {
   }
   if (static_cast<size_t>(call->region_bytes) < kMinRegionBytes ||
       static_cast<size_t>(call->local_bytes) < kMinLocalBytes) {
-    return refuse(call, "all_reduce_argmax multicast window is smaller than 32 MiB / 1280 B");
+    return refuse(call, "all_reduce_argmax lays out 2.5 MiB + 256 bytes of its symmetric buffer and 512 bytes of the rank's own");
   }
   if (call->rows > kMaxSlotKeys) {
     return refuse(call, "all_reduce_argmax rows exceed 65536 multicast slot capacity");

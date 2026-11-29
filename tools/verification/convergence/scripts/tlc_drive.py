@@ -24,7 +24,6 @@ transition differs.
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import subprocess
 import sys
@@ -37,23 +36,16 @@ MODEL_DIR = HERE.parent
 VERIF_DIR = MODEL_DIR.parent
 REPO = VERIF_DIR.parents[1]
 
+if str(VERIF_DIR) not in sys.path:
+    sys.path.insert(0, str(VERIF_DIR))
+import tool_paths  # noqa: E402
 
-def _load_module(name: str, path: Path) -> Any:
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-sys.path.insert(0, str(VERIF_DIR))
-shared_hazards = _load_module(
+shared_hazards = tool_paths.load_module(
     "_shared_rust_hazards", VERIF_DIR / "rust_hazards.py"
 )
-shared_drive = _load_module("_shared_tlc_drive", VERIF_DIR / "tlc_drive.py")
-tlc_sim = _load_module("_shared_tlc_sim", VERIF_DIR / "tlc_sim.py")
-convergence_steps = _load_module("_convergence_steps", HERE / "steps.py")
+shared_drive = tool_paths.load_module("_shared_tlc_drive", VERIF_DIR / "tlc_drive.py")
+tlc_sim = tool_paths.load_module("_shared_tlc_sim", VERIF_DIR / "tlc_sim.py")
+convergence_steps = tool_paths.load_module("_convergence_steps", HERE / "steps.py")
 
 # The configurations of the updater: (configuration, behaviours, steps of each).
 CONFIGS: tuple[tuple[str, int, int], ...] = (

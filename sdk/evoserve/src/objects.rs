@@ -125,11 +125,21 @@ pub trait DeviceObject: Send {
     /// The `[experts]` I64 counters of routed block `block`'s expert load the step lends,
     /// writable; handle 0 where the step counts none.
     fn expert_load(&mut self, block: &str) -> Result<u32>;
-    /// The multicast memory of the ranks of axis `axis`: its unicast and multicast views, every
-    /// rank's unicast memory rank by rank, and the rank's own zeroed memory, lent writable, with
-    /// this rank's place `(rank, ranks)`;
-    /// `None` when the axis's communicator has none.
-    fn multicast(&mut self, axis: u32) -> Result<Option<(Vec<u32>, u64, u64)>>;
+    /// The symmetric buffer `name` of the ranks of axis `axis` (`collective::symmetric`),
+    /// reserved with `bytes` of every rank's memory filled as the fill of code `(width, bits)`
+    /// (`collective::Fill::code`) states and `local_bytes` of the rank's own memory, zeroed: its
+    /// unicast and multicast views, every rank's unicast memory rank by rank, and the rank's own
+    /// memory, lent writable, with this rank's place `(rank, ranks)`; `None` when the axis's
+    /// communicator has no symmetric buffers.
+    fn symmetric(
+        &mut self,
+        axis: u32,
+        name: &str,
+        bytes: u64,
+        local_bytes: u64,
+        width: u32,
+        bits: u32,
+    ) -> Result<Option<(Vec<u32>, u64, u64)>>;
     /// The step's sampling record (`sampling::Sampling`), each tensor lent for the step, in the
     /// record's field order, handle 0 for a field the step lends none of; `None` where the step
     /// lends no record.

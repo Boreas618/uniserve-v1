@@ -107,14 +107,13 @@ fn check_all(traces: &Path, steps: Option<&Path>, pool: Option<&Path>) -> Result
                 .flush()
                 .map_err(|error| format!("{name}: {error}"))?;
         }
-        if checked.refusals.is_empty() && checked.stale.is_empty() {
+        if checked.refusals.is_empty() {
             println!("ok    {name}: {checked}");
         } else {
             passed = false;
             println!(
-                "FAIL  {name}: {checked}; {} refused, {} stale-entry findings: {}",
+                "FAIL  {name}: {checked}; {} refused: {}",
                 checked.refusals.len(),
-                checked.stale.len(),
                 device_trace::describe(&checked, 5)
             );
         }

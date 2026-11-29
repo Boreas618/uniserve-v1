@@ -55,7 +55,7 @@ static_assert(offsetof(evoserve_shared_up_call, error) == 128,
 namespace {
 
 static constexpr int kMaxDevices = 16;
-static constexpr int kNumKernelSlots = 14;
+static constexpr int kNumKernelSlots = 18;
 
 struct DeviceState {
   std::mutex init_mu;
@@ -123,6 +123,31 @@ cudaError_t launch_pdl_cluster_z2(
   attrs[1].val.clusterDim.x = 1u;
   attrs[1].val.clusterDim.y = 1u;
   attrs[1].val.clusterDim.z = 2u;
+  config.attrs = attrs;
+  config.numAttrs = 2;
+  return cudaLaunchKernelEx(&config, kernel, args...);
+}
+
+template <typename... Args>
+cudaError_t launch_pdl_cluster_z4(
+    void (*kernel)(Args...),
+    dim3 grid,
+    int threads,
+    size_t smem,
+    cudaStream_t stream,
+    Args... args) {
+  cudaLaunchConfig_t config = {};
+  config.gridDim = grid;
+  config.blockDim = dim3(static_cast<unsigned>(threads), 1, 1);
+  config.dynamicSmemBytes = smem;
+  config.stream = stream;
+  cudaLaunchAttribute attrs[2] = {};
+  attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attrs[0].val.programmaticStreamSerializationAllowed = 1;
+  attrs[1].id = cudaLaunchAttributeClusterDimension;
+  attrs[1].val.clusterDim.x = 1u;
+  attrs[1].val.clusterDim.y = 1u;
+  attrs[1].val.clusterDim.z = 4u;
   config.attrs = attrs;
   config.numAttrs = 2;
   return cudaLaunchKernelEx(&config, kernel, args...);
@@ -295,6 +320,13 @@ __device__ __forceinline__ void mbar_arrive(uint32_t addr) {
 __device__ __forceinline__ void mbar_expect_tx(uint32_t addr, uint32_t tx_bytes) {
   asm volatile(
       "mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+      :
+      : "r"(addr), "r"(tx_bytes));
+}
+
+__device__ __forceinline__ void mbar_expect_tx_only(uint32_t addr, uint32_t tx_bytes) {
+  asm volatile(
+      "mbarrier.expect_tx.shared::cta.b64 [%0], %1;"
       :
       : "r"(addr), "r"(tx_bytes));
 }
@@ -1315,6 +1347,397 @@ __global__ void __cluster_dims__(1, 1, 2) __launch_bounds__(224, 1)
 #endif
 }
 
+// Single-kernel 4-CTA `cluster=(1,1,4)` DSMEM split-K=4 fused `SharedUpSwigluQuant` (`BM in
+// {32, 64}`):
+// - Launches `n_tiles * tiles_m * 4` CTAs (`144` CTAs at BS=64 / `108` at DSpark BS=64 / `72` at
+//   BS=32 / `72` at BS=16 `BM=32`), filling up to 95% of 152 SMs in 1 wave while keeping the
+//   default `156 KiB` L1D carveout (`64.6 KiB` / `76.9 KiB` dynamic SMEM, `0 B` static SMEM).
+// - Pre-`griddepcontrol.wait` prologue initializes uniform 33-arrival `mb_full` barriers,
+//   TMA-streams static weight slabs `0..pre_w-1` into `s_w`, and preloads the first 4096-K block
+//   of `w_sc` (all 10 slabs for `K=5120`).
+// - Post-mainloop dead `s_w/s_a` (`60–72 KiB`) hosts `12–24 KiB` `s_dsmem_f4` + `2–4 KiB`
+//   `s_up`/`s_gate` (`+0 B` extra SMEM, `0 B` HBM partials, `0` reduce launches). Each rank owns
+//   `CHUNK = BM / 4` rows (`8` @ BM=32, `16` @ BM=64), scatters 3 peer slices via full-duplex
+//   `STAS.128`, reduces in-register into BF16 SMEM, and runs 4-warp parallel SwiGLU + MXFP8 quant.
+template <int BM, bool SWIZZLE>
+__global__ void __cluster_dims__(1, 1, 4) __launch_bounds__(224, 1)
+    shared_up_c4_dsmem_kernel(
+        const __grid_constant__ CUtensorMap w_tmap,
+        const __grid_constant__ CUtensorMap a_tmap,
+        const uint8_t* __restrict__ a_sc_ptr,
+        const uint8_t* __restrict__ w_sc_ptr,
+        uint8_t* __restrict__ h_codes_ptr,
+        uint8_t* __restrict__ h_scales_ptr,
+        int64_t rows,
+        int64_t inter,
+        int64_t depth,
+        float limit) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  static_assert(BM == 32 || BM == 64, "shared_up_c4_dsmem_kernel supports BM in {32, 64}");
+  static constexpr int STAGES = 3;
+  static constexpr int ACC_COLS = BM;
+  static constexpr int TMEM_COLS = 128;
+  static constexpr uint32_t N_BITS = static_cast<uint32_t>(BM / 8) << 17;
+  static constexpr uint32_t IDESC[4] = {
+      0x08800000u | N_BITS | 0x00u,
+      0x28800000u | N_BITS | 0x10u,
+      0x48800000u | N_BITS | 0x20u,
+      0x68800000u | N_BITS | 0x30u,
+  };
+  static constexpr int W_BYTES = 16384;
+  static constexpr int A_BYTES = BM * 128;
+  static constexpr int CHUNK = BM / 4;  // 8 @ BM=32, 16 @ BM=64
+  static constexpr int NG = CHUNK / 4;  // 2 @ BM=32,  4 @ BM=64
+  static constexpr uint32_t DSMEM_TX_BYTES = 3u * 128u * static_cast<uint32_t>(CHUNK) * 4u;
+
+  extern __shared__ __align__(1024) uint8_t smem_raw[];
+  uint8_t (*s_w)[W_BYTES] = reinterpret_cast<uint8_t (*)[W_BYTES]>(smem_raw);
+  uint8_t (*s_a)[A_BYTES] = reinterpret_cast<uint8_t (*)[A_BYTES]>(smem_raw + STAGES * W_BYTES);
+  uint8_t (*s_sfa)[512] =
+      reinterpret_cast<uint8_t (*)[512]>(smem_raw + STAGES * (W_BYTES + A_BYTES));
+  uint8_t (*s_sfb)[512] = reinterpret_cast<uint8_t (*)[512]>(s_sfa + STAGES);
+  uint64_t* s_mbars = reinterpret_cast<uint64_t*>(s_sfb + STAGES);
+  uint32_t* s_tmem_ptr = reinterpret_cast<uint32_t*>(s_mbars + 2 * STAGES + 2);
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int nt = static_cast<int>(blockIdx.x);
+  const int mt = static_cast<int>(blockIdx.y);
+  const uint32_t rank = shared_cluster_ctarank();
+  const int k_quarter = static_cast<int>(depth >> 2);
+  const int k_start = static_cast<int>(rank) * k_quarter;
+  const int k_end = k_start + k_quarter;
+  const int n_slabs = k_quarter >> 7;
+  const int gate_r0 = nt * 64;
+  const int up_r0 = static_cast<int>(inter) + gate_r0;
+  const int m0 = mt * BM;
+  const int ks_w = static_cast<int>(depth >> 5);
+  const int k_end_s = k_end >> 5;
+  const int inter_s = static_cast<int>(inter >> 5);
+
+  const uint32_t mb_full = smem_u32(&s_mbars[0]);
+  const uint32_t mb_emp = smem_u32(&s_mbars[STAGES]);
+  const uint32_t acc_full = smem_u32(&s_mbars[2 * STAGES]);
+  const uint32_t mb_dsmem = smem_u32(&s_mbars[2 * STAGES + 1]);
+
+  // Pre-wait prologue: initialize uniform 33-arrival `mb_full` barriers, TMA-stream initial
+  // static weight slabs `0..pre_w-1` into `s_w`, and preload the first 4096-K block of `w_sc`.
+  const int pre_w = min(STAGES, n_slabs);
+  uint32_t wg0_pre = 0u;
+  uint32_t wg1_pre = 0u;
+  uint32_t wu0_pre = 0u;
+  uint32_t wu1_pre = 0u;
+  if (warp == 4) {
+    if (elect_one()) {
+#pragma unroll
+      for (int s = 0; s < STAGES; ++s) {
+        mbar_init(mb_full + static_cast<uint32_t>(s) * 8u, 33);
+        mbar_init(mb_emp + static_cast<uint32_t>(s) * 8u, 1);
+      }
+      mbar_init(acc_full, 1);
+      mbar_init(mb_dsmem, 1);
+      asm volatile("fence.mbarrier_init.release.cluster;" : : : "memory");
+      for (int s = 0; s < pre_w; ++s) {
+        const uint32_t fb = mb_full + static_cast<uint32_t>(s) * 8u;
+        const int ks_slab = k_start + s * 128;
+        mbar_expect_tx_only(fb, static_cast<uint32_t>(W_BYTES));
+        tma_load_2d_hint(smem_u32(s_w[s]) + 0, &w_tmap, ks_slab, gate_r0, fb, L2_EVICT_LAST);
+        tma_load_2d_hint(smem_u32(s_w[s]) + 8192, &w_tmap, ks_slab, up_r0, fb, L2_EVICT_LAST);
+      }
+    }
+  } else if (warp == 6) {
+    const uint8_t* w_scg = w_sc_ptr + static_cast<int64_t>(nt * 2) * ks_w;
+    const uint8_t* w_scu = w_sc_ptr + static_cast<int64_t>(inter_s + nt * 2) * ks_w;
+    const int ks_l = (k_start >> 5) + lane * 4;
+    if (ks_l < k_end_s) {
+      wg0_pre = __ldg(reinterpret_cast<const uint32_t*>(w_scg + 0 * ks_w + ks_l));
+      wg1_pre = __ldg(reinterpret_cast<const uint32_t*>(w_scg + 1 * ks_w + ks_l));
+      wu0_pre = __ldg(reinterpret_cast<const uint32_t*>(w_scu + 0 * ks_w + ks_l));
+      wu1_pre = __ldg(reinterpret_cast<const uint32_t*>(w_scu + 1 * ks_w + ks_l));
+    }
+  }
+
+  asm volatile("griddepcontrol.wait;" : : : "memory");
+  if (warp == 0) {
+    const uint32_t a = smem_u32(s_tmem_ptr);
+    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;"
+                 :
+                 : "r"(a), "n"(TMEM_COLS));
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+  }
+  __syncthreads();
+
+  const uint32_t tmem = s_tmem_ptr[0];
+
+  if (warp == 4) {
+    if (elect_one()) {
+      int stage = 0;
+      uint32_t empty_ph = 1u;
+      int slab_total = 0;
+      for (int k = k_start; k < k_end; k += 128) {
+        if (slab_total >= STAGES) {
+          mbar_wait(mb_emp + static_cast<uint32_t>(stage) * 8u, empty_ph);
+        }
+        const uint32_t fb = mb_full + static_cast<uint32_t>(stage) * 8u;
+        if (slab_total < pre_w) {
+          mbar_expect_tx(fb, static_cast<uint32_t>(A_BYTES));
+          tma_load_2d_hint(smem_u32(s_a[stage]), &a_tmap, k, m0, fb, L2_EVICT_LAST);
+        } else {
+          mbar_expect_tx(fb, static_cast<uint32_t>(W_BYTES + A_BYTES));
+          tma_load_2d_hint(smem_u32(s_w[stage]) + 0, &w_tmap, k, gate_r0, fb, L2_EVICT_LAST);
+          tma_load_2d_hint(smem_u32(s_w[stage]) + 8192, &w_tmap, k, up_r0, fb, L2_EVICT_LAST);
+          tma_load_2d_hint(smem_u32(s_a[stage]), &a_tmap, k, m0, fb, L2_EVICT_LAST);
+        }
+        if (++stage == STAGES) {
+          stage = 0;
+          empty_ph ^= 1u;
+        }
+        ++slab_total;
+      }
+    }
+  } else if (warp == 6) {
+    int stage = 0;
+    uint32_t empty_ph = 1u;
+    int slab_total = 0;
+    const uint8_t* w_scg = w_sc_ptr + static_cast<int64_t>(nt * 2) * ks_w;
+    const uint8_t* w_scu = w_sc_ptr + static_cast<int64_t>(inter_s + nt * 2) * ks_w;
+
+    for (int k_blk = k_start; k_blk < k_end; k_blk += 4096) {
+      const int blk_end = min(k_blk + 4096, k_end);
+      uint32_t wg0 = wg0_pre;
+      uint32_t wg1 = wg1_pre;
+      uint32_t wu0 = wu0_pre;
+      uint32_t wu1 = wu1_pre;
+      if (k_blk > k_start) {
+        const int ks_l = (k_blk >> 5) + lane * 4;
+        wg0 = 0u;
+        wg1 = 0u;
+        wu0 = 0u;
+        wu1 = 0u;
+        if (ks_l < k_end_s) {
+          wg0 = __ldg(reinterpret_cast<const uint32_t*>(w_scg + 0 * ks_w + ks_l));
+          wg1 = __ldg(reinterpret_cast<const uint32_t*>(w_scg + 1 * ks_w + ks_l));
+          wu0 = __ldg(reinterpret_cast<const uint32_t*>(w_scu + 0 * ks_w + ks_l));
+          wu1 = __ldg(reinterpret_cast<const uint32_t*>(w_scu + 1 * ks_w + ks_l));
+        }
+      }
+
+      int slab_in_blk = 0;
+      for (int k = k_blk; k < blk_end; k += 128, ++slab_in_blk) {
+        if (slab_total >= STAGES) {
+          mbar_wait(mb_emp + static_cast<uint32_t>(stage) * 8u, empty_ph);
+        }
+        reinterpret_cast<uint4*>(s_sfa[stage])[lane] = make_uint4(
+            __shfl_sync(0xFFFFFFFFu, wg0, slab_in_blk),
+            __shfl_sync(0xFFFFFFFFu, wg1, slab_in_blk),
+            __shfl_sync(0xFFFFFFFFu, wu0, slab_in_blk),
+            __shfl_sync(0xFFFFFFFFu, wu1, slab_in_blk));
+        const int ks = k >> 5;
+        const uint32_t as0 =
+            (m0 + lane < rows)
+                ? ld_global_u32(a_sc_ptr + static_cast<int64_t>(m0 + lane) * ks_w + ks)
+                : 0x7F7F7F7Fu;
+        const uint32_t as1 =
+            (BM >= 64 && m0 + 32 + lane < rows)
+                ? ld_global_u32(a_sc_ptr + static_cast<int64_t>(m0 + 32 + lane) * ks_w + ks)
+                : 0x7F7F7F7Fu;
+        reinterpret_cast<uint4*>(s_sfb[stage])[lane] =
+            make_uint4(as0, as1, 0x7F7F7F7Fu, 0x7F7F7F7Fu);
+        asm volatile("fence.proxy.async.shared::cta;" : : : "memory");
+        mbar_arrive(mb_full + static_cast<uint32_t>(stage) * 8u);
+        if (++stage == STAGES) {
+          stage = 0;
+          empty_ph ^= 1u;
+        }
+        ++slab_total;
+      }
+    }
+  } else if (warp == 5) {
+    if (elect_one()) {
+      asm volatile("tcgen05.fence::after_thread_sync;" : : : "memory");
+      int stage = 0;
+      uint32_t full_ph = 0u;
+      for (int si = 0; si < n_slabs; ++si) {
+        mbar_wait(mb_full + static_cast<uint32_t>(stage) * 8u, full_ph);
+        asm volatile("tcgen05.fence::after_thread_sync;" : : : "memory");
+        const uint32_t t_sfa = tmem + ACC_COLS + static_cast<uint32_t>(stage * 8);
+        const uint32_t t_sfb = t_sfa + 4u;
+        tcgen05_cp_sf(t_sfa, make_sf_smem_desc(smem_u32(s_sfa[stage])));
+        tcgen05_cp_sf(t_sfb, make_sf_smem_desc(smem_u32(s_sfb[stage])));
+        const uint64_t da = make_smem_desc_sw128(smem_u32(s_w[stage]));
+        const uint64_t db = make_smem_desc_sw128(smem_u32(s_a[stage]));
+        const int acc = (si > 0) ? 1 : 0;
+        tcgen05_mma_mxf4_f8(tmem, da + 0, db + 0, IDESC[0], t_sfa, t_sfb, acc);
+        tcgen05_mma_mxf4_f8(tmem, da + 2, db + 2, IDESC[1], t_sfa, t_sfb, 1);
+        tcgen05_mma_mxf4_f8(tmem, da + 4, db + 4, IDESC[2], t_sfa, t_sfb, 1);
+        tcgen05_mma_mxf4_f8(tmem, da + 6, db + 6, IDESC[3], t_sfa, t_sfb, 1);
+        tcgen05_commit(mb_emp + static_cast<uint32_t>(stage) * 8u);
+        if (++stage == STAGES) {
+          stage = 0;
+          full_ph ^= 1u;
+        }
+      }
+      tcgen05_commit(acc_full);
+    }
+  } else {
+    mbar_wait(acc_full, 0u);
+    asm volatile("tcgen05.fence::after_thread_sync;" : : : "memory");
+  }
+
+  if (tid == 0) {
+    mbar_expect_tx(mb_dsmem, DSMEM_TX_BYTES);
+  }
+  __syncthreads();
+  shared_cluster_sync_relaxed();
+
+  if (warp < 4) {
+    const uint32_t td = tmem + (static_cast<uint32_t>(warp) << 21);
+    const uint32_t own_mc = rank * static_cast<uint32_t>(CHUNK);
+    float4* const s_dsmem_f4 = reinterpret_cast<float4*>(smem_raw);
+    __nv_bfloat16* const s_up = reinterpret_cast<__nv_bfloat16*>(smem_raw + DSMEM_TX_BYTES);
+    __nv_bfloat16* const s_gate =
+        reinterpret_cast<__nv_bfloat16*>(smem_raw + DSMEM_TX_BYTES + static_cast<uint32_t>(CHUNK) * 128u);
+
+    // Phase 1: Full-duplex 4-way `STAS.128` scatter of each peer's owned `CHUNK`-row slice.
+#pragma unroll
+    for (int step = 1; step < 4; ++step) {
+      const uint32_t peer = (rank + static_cast<uint32_t>(step)) & 3u;
+      const uint32_t peer_mc = peer * static_cast<uint32_t>(CHUNK);
+      const uint32_t slot = static_cast<uint32_t>(3 - step);
+      float sv[CHUNK];
+      if constexpr (CHUNK == 8) {
+        asm volatile(
+            "tcgen05.ld.sync.aligned.32x32b.x8.b32 "
+            "{%0,%1,%2,%3,%4,%5,%6,%7}, [%8];\n"
+            "tcgen05.wait::ld.sync.aligned;\n"
+            : "=f"(sv[0]), "=f"(sv[1]), "=f"(sv[2]), "=f"(sv[3]), "=f"(sv[4]), "=f"(sv[5]),
+              "=f"(sv[6]), "=f"(sv[7])
+            : "r"(td + peer_mc));
+      } else {
+        asm volatile(
+            "tcgen05.ld.sync.aligned.32x32b.x16.b32 "
+            "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, [%16];\n"
+            "tcgen05.wait::ld.sync.aligned;\n"
+            : "=f"(sv[0]), "=f"(sv[1]), "=f"(sv[2]), "=f"(sv[3]), "=f"(sv[4]), "=f"(sv[5]),
+              "=f"(sv[6]), "=f"(sv[7]), "=f"(sv[8]), "=f"(sv[9]), "=f"(sv[10]), "=f"(sv[11]),
+              "=f"(sv[12]), "=f"(sv[13]), "=f"(sv[14]), "=f"(sv[15])
+            : "r"(td + peer_mc));
+      }
+#pragma unroll
+      for (int g = 0; g < NG; ++g) {
+        shared_stas_cluster_f4(
+            &s_dsmem_f4[(slot * static_cast<uint32_t>(NG) + static_cast<uint32_t>(g)) * 128u + tid],
+            mb_dsmem,
+            peer,
+            make_float4(sv[g * 4 + 0], sv[g * 4 + 1], sv[g * 4 + 2], sv[g * 4 + 3]));
+      }
+    }
+
+    // Phase 2: Load own `CHUNK` TMEM rows overlapped with peer `STAS.128`, wait `mb_dsmem`, and
+    // reduce all 4 K-quarters into `s_gate[CHUNK][64]` / `s_up[CHUNK][64]`.
+    const int row_base = m0 + static_cast<int>(own_mc);
+    const int own_lim = max(0, min(CHUNK, static_cast<int>(rows) - row_base));
+    const int c64 = (warp & 1) * 32 + lane;
+    __nv_bfloat16* const dst_bf16 = (warp < 2) ? s_gate : s_up;
+
+    float ov[CHUNK];
+    if constexpr (CHUNK == 8) {
+      asm volatile(
+          "tcgen05.ld.sync.aligned.32x32b.x8.b32 "
+          "{%0,%1,%2,%3,%4,%5,%6,%7}, [%8];\n"
+          "tcgen05.wait::ld.sync.aligned;\n"
+          : "=f"(ov[0]), "=f"(ov[1]), "=f"(ov[2]), "=f"(ov[3]), "=f"(ov[4]), "=f"(ov[5]),
+            "=f"(ov[6]), "=f"(ov[7])
+          : "r"(td + own_mc));
+    } else {
+      asm volatile(
+          "tcgen05.ld.sync.aligned.32x32b.x16.b32 "
+          "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, [%16];\n"
+          "tcgen05.wait::ld.sync.aligned;\n"
+          : "=f"(ov[0]), "=f"(ov[1]), "=f"(ov[2]), "=f"(ov[3]), "=f"(ov[4]), "=f"(ov[5]),
+            "=f"(ov[6]), "=f"(ov[7]), "=f"(ov[8]), "=f"(ov[9]), "=f"(ov[10]), "=f"(ov[11]),
+            "=f"(ov[12]), "=f"(ov[13]), "=f"(ov[14]), "=f"(ov[15])
+          : "r"(td + own_mc));
+    }
+
+    mbar_wait(mb_dsmem, 0u);
+
+#pragma unroll
+    for (int g = 0; g < NG; ++g) {
+      const float4 p0 = s_dsmem_f4[(0u * static_cast<uint32_t>(NG) + static_cast<uint32_t>(g)) * 128u + tid];
+      const float4 p1 = s_dsmem_f4[(1u * static_cast<uint32_t>(NG) + static_cast<uint32_t>(g)) * 128u + tid];
+      const float4 p2 = s_dsmem_f4[(2u * static_cast<uint32_t>(NG) + static_cast<uint32_t>(g)) * 128u + tid];
+      dst_bf16[(g * 4 + 0) * 64 + c64] = __float2bfloat16(((ov[g * 4 + 0] + p0.x) + p1.x) + p2.x);
+      dst_bf16[(g * 4 + 1) * 64 + c64] = __float2bfloat16(((ov[g * 4 + 1] + p0.y) + p1.y) + p2.y);
+      dst_bf16[(g * 4 + 2) * 64 + c64] = __float2bfloat16(((ov[g * 4 + 2] + p0.z) + p1.z) + p2.z);
+      dst_bf16[(g * 4 + 3) * 64 + c64] = __float2bfloat16(((ov[g * 4 + 3] + p0.w) + p1.w) + p2.w);
+    }
+
+    asm volatile("tcgen05.fence::before_thread_sync;" : : : "memory");
+    asm volatile("bar.sync 1, 128;");
+
+    // Phase 3: All 4 epilogue warps (`128` threads) run SwiGLU + MXFP8 quantize in parallel.
+    const int col_g = nt * 64 + c64;
+    const int sc_col = nt * 2 + (warp & 1);
+    const int m_start = warp >> 1;
+#pragma unroll 4
+    for (int m = m_start; m < own_lim; m += 2) {
+      const int r_idx = row_base + m;
+      const float gm = fminf(__bfloat162float(s_gate[m * 64 + c64]), limit);
+      const float um = fmaxf(fminf(__bfloat162float(s_up[m * 64 + c64]), limit), -limit);
+      const float hv = __bfloat162float(__float2bfloat16(silu_fast(gm) * um));
+      float am = fabsf(hv);
+#pragma unroll
+      for (int d = 16; d > 0; d >>= 1) {
+        am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, d));
+      }
+      am = fmaxf(am, 1e-4f);
+      const uint8_t eb = pow2_ceil_exp(am * (1.0f / 448.0f));
+      const float inv = __uint_as_float(static_cast<uint32_t>(254u - eb) << 23);
+      const __nv_fp8_e4m3 f8(fmaxf(fminf(hv * inv, 448.0f), -448.0f));
+      const uint32_t b0 = static_cast<uint32_t>(*reinterpret_cast<const uint8_t*>(&f8));
+      const uint32_t b1 = __shfl_xor_sync(0xFFFFFFFFu, b0, 1);
+      const uint32_t b2 = __shfl_xor_sync(0xFFFFFFFFu, b0, 2);
+      const uint32_t b3 = __shfl_xor_sync(0xFFFFFFFFu, b0, 3);
+      if ((lane & 3) == 0) {
+        *reinterpret_cast<uint32_t*>(h_codes_ptr + static_cast<int64_t>(r_idx) * inter + col_g) =
+            b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+      }
+      if (lane == 0) {
+        if constexpr (SWIZZLE) {
+          dsv41_store_sf_swizzled(
+              h_scales_ptr, r_idx, sc_col, static_cast<int>(rows), inter_s, eb);
+        } else {
+          h_scales_ptr[static_cast<int64_t>(r_idx) * inter_s + sc_col] = eb;
+        }
+      }
+    }
+  }
+
+  __syncthreads();
+  shared_cluster_sync_relaxed();
+  if (warp == 0) {
+    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;"
+                 :
+                 : "r"(tmem), "n"(TMEM_COLS));
+    asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
+  }
+#else
+  (void)w_tmap;
+  (void)a_tmap;
+  (void)a_sc_ptr;
+  (void)w_sc_ptr;
+  (void)h_codes_ptr;
+  (void)h_scales_ptr;
+  (void)rows;
+  (void)inter;
+  (void)depth;
+  (void)limit;
+  __trap();
+#endif
+}
+
 template <bool SWIZZLE>
 __global__ void __launch_bounds__(576, 2) shared_swiglu_quant_reduce_kernel(
     const float* __restrict__ part_ptr,
@@ -1411,6 +1834,55 @@ constexpr size_t shared_up_c2_dsmem_smem_bytes() {
 static_assert(
     shared_up_c2_dsmem_smem_bytes() <= 101376u,
     "shared_up_bm64_c2_dsmem_kernel dynamic SMEM must stay <= 101,376 B (default 100 KiB SMEM / 156 KiB L1D carveout)");
+
+template <int BM>
+constexpr size_t shared_up_c4_dsmem_smem_bytes() {
+  constexpr int STAGES = 3;
+  const size_t raw = static_cast<size_t>(STAGES) *
+                         (16384u + static_cast<size_t>(BM) * 128u + 1024u) +
+                     static_cast<size_t>(2 * STAGES + 2) * 8u + 16u;
+  return (raw + 127u) & ~static_cast<size_t>(127u);
+}
+
+static_assert(
+    shared_up_c4_dsmem_smem_bytes<32>() <= 101376u &&
+        shared_up_c4_dsmem_smem_bytes<64>() <= 101376u,
+    "shared_up_c4_dsmem_kernel dynamic SMEM must stay <= 101,376 B (default 100 KiB SMEM / 156 KiB L1D carveout)");
+
+template <int BM, bool SWIZZLE>
+cudaError_t launch_shared_up_c4_dsmem(
+    DeviceState& state,
+    int kid,
+    const evoserve_shared_up_call* call,
+    const CUtensorMap& w_tmap,
+    const CUtensorMap& a_tmap,
+    unsigned n_tiles,
+    unsigned tiles_m,
+    float limit,
+    cudaStream_t stream) {
+  constexpr size_t kSmem = shared_up_c4_dsmem_smem_bytes<BM>();
+  auto kernel = shared_up_c4_dsmem_kernel<BM, SWIZZLE>;
+  const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
+  if (attr_err != cudaSuccess) {
+    return attr_err;
+  }
+  return launch_pdl_cluster_z4(
+      kernel,
+      dim3(n_tiles, tiles_m, 4u),
+      224,
+      kSmem,
+      stream,
+      w_tmap,
+      a_tmap,
+      static_cast<const uint8_t*>(call->a_sc_ptr),
+      static_cast<const uint8_t*>(call->w_sc_ptr),
+      static_cast<uint8_t*>(call->h_codes_ptr),
+      static_cast<uint8_t*>(call->h_scales_ptr),
+      call->rows,
+      call->inter,
+      call->depth,
+      limit);
+}
 
 template <bool SWIZZLE>
 cudaError_t launch_shared_up_c2_dsmem(
@@ -1609,13 +2081,69 @@ extern "C" int32_t evoserve_launch(evoserve_shared_up_call* call, void* raw_stre
   const bool is_split = call->splits > 1;
   const bool swizzle = call->swizzle_scales != 0;
   const int64_t n_tiles = call->inter >> 6;
-  const int64_t tiles_m = (call->rows + 63) >> 6;
-  const bool use_c2_dsmem = is_split && (call->bm == 64) && (call->rows >= 129) &&
+  const int64_t tiles_m = (call->rows + call->bm - 1) / call->bm;
+  // Cap cluster=(1,1,4) count at <= 28 clusters (112 CTAs across 8 GPCs on GB200) so 1-CTA/SM
+  // clusters never spill into a 2nd GPC wave or contend with concurrent `router_aux` (`rows=256`
+  // uses 36 clusters -> keep on `c2_dsmem` 72 CTAs, while `rows<=192` uses <=27 clusters in 1 wave).
+  const bool use_c4_dsmem = is_split && (call->bm == 32 || call->bm == 64) && (call->rows >= 17) &&
+                            (call->rows <= 256) && (call->depth >= 512) &&
+                            ((call->depth & 511) == 0) && (n_tiles > 0) && (tiles_m > 0) &&
+                            (n_tiles * tiles_m <= 28);
+  const bool use_c2_dsmem = !use_c4_dsmem && is_split && (call->bm == 64) && (call->rows >= 129) &&
                             (call->rows <= 256) && (call->depth >= 256) &&
                             ((call->depth & 255) == 0) && (n_tiles > 0) && (tiles_m > 0) &&
                             (n_tiles * tiles_m <= 74);
 
   cudaError_t err = cudaSuccess;
+  if (use_c4_dsmem) {
+    if (call->bm == 32) {
+      err = swizzle ? launch_shared_up_c4_dsmem<32, true>(
+                          state,
+                          15,
+                          call,
+                          w_tmap,
+                          *a_tmap_ptr,
+                          static_cast<unsigned>(n_tiles),
+                          static_cast<unsigned>(tiles_m),
+                          limit,
+                          stream)
+                    : launch_shared_up_c4_dsmem<32, false>(
+                          state,
+                          14,
+                          call,
+                          w_tmap,
+                          *a_tmap_ptr,
+                          static_cast<unsigned>(n_tiles),
+                          static_cast<unsigned>(tiles_m),
+                          limit,
+                          stream);
+    } else {
+      err = swizzle ? launch_shared_up_c4_dsmem<64, true>(
+                          state,
+                          17,
+                          call,
+                          w_tmap,
+                          *a_tmap_ptr,
+                          static_cast<unsigned>(n_tiles),
+                          static_cast<unsigned>(tiles_m),
+                          limit,
+                          stream)
+                    : launch_shared_up_c4_dsmem<64, false>(
+                          state,
+                          16,
+                          call,
+                          w_tmap,
+                          *a_tmap_ptr,
+                          static_cast<unsigned>(n_tiles),
+                          static_cast<unsigned>(tiles_m),
+                          limit,
+                          stream);
+    }
+    if (err != cudaSuccess) {
+      return fail_sh_up(call, cudaGetErrorString(err));
+    }
+    return 0;
+  }
   if (use_c2_dsmem) {
     err = swizzle ? launch_shared_up_c2_dsmem<true>(
                         state,

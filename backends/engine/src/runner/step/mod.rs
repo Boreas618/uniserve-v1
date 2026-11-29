@@ -286,7 +286,86 @@ pub(crate) struct State {
     /// arena's (`KvCacheMemory::shape_pages`); `None` for the arena's. Every clone holds them,
     /// so they are freed once no forward of the shape is left.
     pub(crate) pages: Option<crate::memory::pool::ShapePages>,
+    /// Loaded device kernel aliasing each strided verify row's final token page to its live state
+    /// page so recurrent kernels skip the duplicate final-token write and `copy_pages` skips
+    /// rows whose draft tokens are all accepted; `None` when no device or no strided bucket exists.
+    pub(crate) alias_last: Option<platform::Function>,
 }
+
+/// PTX kernel producing `[fields, rows * stride]` I64 step token pages from the static scratch
+/// `base_tokens` (`[fields, base_cols]`) while replacing each row's last live token (`s + 1 ==
+/// queries[r]`, when `live[f, r] >= 0`) with its live state page `live[f, r]`.
+pub(super) const ALIAS_LAST_TOKEN_PAGES_PTX: &[u8] = br#"
+.version 7.0
+.target sm_80
+.address_size 64
+
+.visible .entry alias_last_token_pages(
+    .param .u64 param_out,
+    .param .u64 param_base,
+    .param .u64 param_live,
+    .param .u64 param_queries,
+    .param .u32 param_rows,
+    .param .u32 param_stride,
+    .param .u32 param_base_cols
+)
+{
+    .reg .pred %p<4>;
+    .reg .b32  %r<12>;
+    .reg .b64  %rd<14>;
+
+    mov.u32        %r0, %ctaid.x;
+    mov.u32        %r1, %ntid.x;
+    mov.u32        %r2, %tid.x;
+    mad.lo.u32     %r3, %r0, %r1, %r2;
+    ld.param.u32   %r4, [param_rows];
+    ld.param.u32   %r5, [param_stride];
+    mul.lo.u32     %r6, %r4, %r5;
+    setp.ge.u32    %p0, %r3, %r6;
+    @%p0 bra       DONE;
+
+    mov.u32        %r7, %ctaid.y;
+    div.u32        %r8, %r3, %r5;
+    rem.u32        %r9, %r3, %r5;
+
+    ld.param.u64   %rd0, [param_out];
+    ld.param.u64   %rd1, [param_base];
+    ld.param.u64   %rd2, [param_live];
+    ld.param.u64   %rd3, [param_queries];
+    ld.param.u32   %r10, [param_base_cols];
+
+    mul.wide.u32   %rd4, %r8, 4;
+    add.u64        %rd5, %rd3, %rd4;
+    ld.global.u32  %r11, [%rd5];
+
+    add.u32        %r9, %r9, 1;
+    setp.eq.u32    %p1, %r9, %r11;
+
+    mad.lo.u32     %r0, %r7, %r10, %r3;
+    mul.wide.u32   %rd6, %r0, 8;
+    add.u64        %rd7, %rd1, %rd6;
+    ld.global.s64  %rd8, [%rd7];
+
+    @!%p1 bra      STORE;
+
+    mad.lo.u32     %r1, %r7, %r4, %r8;
+    mul.wide.u32   %rd9, %r1, 8;
+    add.u64        %rd10, %rd2, %rd9;
+    ld.global.s64  %rd11, [%rd10];
+
+    setp.ge.s64    %p2, %rd11, 0;
+    selp.b64       %rd8, %rd11, %rd8, %p2;
+
+STORE:
+    mad.lo.u32     %r2, %r7, %r6, %r3;
+    mul.wide.u32   %rd12, %r2, 8;
+    add.u64        %rd13, %rd0, %rd12;
+    st.global.s64  [%rd13], %rd8;
+
+DONE:
+    ret;
+}
+"#;
 
 /// The runner of a causal language model (module documentation).
 pub struct StepRunner {
@@ -1620,7 +1699,9 @@ impl StepRunner {
 
     /// The state a step's overwritten contexts read and write (module documentation): the rows'
     /// live pages `live` and the checkpoints `prepare_inputs` stated, and at a stride above one
-    /// the token pages it checked (`step_pages`).
+    /// the checked token pages (`step_pages`) with each live row's final token (`queries[r] - 1`)
+    /// aliased to its live page so recurrent kernels write the final state once and `copy_pages`
+    /// skips rows whose drafts all stand.
     ///
     /// # Errors
     ///
@@ -1628,19 +1709,68 @@ impl StepRunner {
     pub(super) fn state_columns(
         &self,
         state: &State,
-        (live, checkpoints, checkpoint_pages): (&Tensor, &Tensor, &Tensor),
-        (step_pages, stride): (Option<&Tensor>, usize),
+        (live, checkpoints, checkpoint_pages, queries): (&Tensor, &Tensor, &Tensor, &Tensor),
+        (step_pages, rows, tokens, stride): (Option<&Tensor>, usize, usize, usize),
     ) -> Result<LentState> {
         let tokens = match stride > 1 {
-            true => Some(
-                step_pages
-                    .ok_or_else(|| {
-                        Error::Invariant(format!(
-                            "a step of stride {stride} whose token pages were not checked"
-                        ))
-                    })?
-                    .clone(),
-            ),
+            true => {
+                let base = step_pages.ok_or_else(|| {
+                    Error::Invariant(format!(
+                        "a step of stride {stride} whose token pages were not checked"
+                    ))
+                })?;
+                let fields = base.dim(0)?;
+                let base_cols = base.dim(1)?;
+                if (state.alias_last.is_some() || ops::context::current_stream().is_none())
+                    && fields > 0
+                    && rows > 0
+                    && tokens == rows * stride
+                {
+                    let out = ops::empty((fields, tokens), DType::I64)?;
+                    if let (Some(alias_last), Some(stream)) =
+                        (state.alias_last.as_ref(), ops::context::current_stream())
+                    {
+                        let mut out_ptr = ops::operand(&out)?.ptr().address();
+                        let mut base_ptr = ops::operand(base)?.ptr().address();
+                        let mut live_ptr = ops::operand(live)?.ptr().address();
+                        let mut queries_ptr = ops::operand(queries)?.ptr().address();
+                        let mut rows_u32 = u32::try_from(rows)
+                            .map_err(|_| Error::Invalid("strided row count exceeds u32".into()))?;
+                        let mut stride_u32 = u32::try_from(stride)
+                            .map_err(|_| Error::Invalid("stride exceeds u32".into()))?;
+                        let mut base_cols_u32 = u32::try_from(base_cols)
+                            .map_err(|_| Error::Invalid("token-page columns exceed u32".into()))?;
+                        let fields_u32 = u32::try_from(fields)
+                            .map_err(|_| Error::Invalid("state field count exceeds u32".into()))?;
+                        let tokens_u32 = u32::try_from(tokens).map_err(|_| {
+                            Error::Invalid("strided token count exceeds u32".into())
+                        })?;
+                        let threads = 256_u32;
+                        let config = platform::LaunchConfig::new(
+                            [tokens_u32.div_ceil(threads), fields_u32, 1],
+                            [threads, 1, 1],
+                        );
+                        let mut params: [*mut std::ffi::c_void; 7] = [
+                            std::ptr::from_mut(&mut out_ptr).cast(),
+                            std::ptr::from_mut(&mut base_ptr).cast(),
+                            std::ptr::from_mut(&mut live_ptr).cast(),
+                            std::ptr::from_mut(&mut queries_ptr).cast(),
+                            std::ptr::from_mut(&mut rows_u32).cast(),
+                            std::ptr::from_mut(&mut stride_u32).cast(),
+                            std::ptr::from_mut(&mut base_cols_u32).cast(),
+                        ];
+                        // SAFETY: `params` matches `alias_last_token_pages`; every operand is a
+                        // live contiguous device tensor of the declared shape (`out` `[fields,
+                        // tokens]` I64, `base` `[fields, base_cols]` I64, `live` `[fields, rows]`
+                        // I64, `queries` `[rows]` U32), and `stream` orders the launch behind
+                        // `prepare_inputs` and ahead of the forward and `copy_pages`.
+                        unsafe { alias_last.launch_ex(&stream, &config, &mut params) }?;
+                    }
+                    Some(out)
+                } else {
+                    Some(base.clone())
+                }
+            }
             false => None,
         };
         Ok(LentState {
@@ -1752,5 +1882,107 @@ impl StepRunner {
             drawn,
         };
         Ok((prepared, slots))
+    }
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use std::sync::Arc;
+
+    use super::ALIAS_LAST_TOKEN_PAGES_PTX;
+    use platform::{Device, DeviceAllocation, DeviceId, LaunchConfig, Library, Stream};
+
+    /// Verifies that `alias_last_token_pages` replaces only the final live token (`s + 1 ==
+    /// queries[r]`, when `live >= 0`) of each row across every field while leaving earlier
+    /// scratch tokens, padding rows (`queries == 0`), and missing live pages (`live < 0`) equal
+    /// to `base_tokens` (including when `base_cols > tokens`).
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn alias_last_token_pages_replaces_only_each_live_rows_final_token() {
+        let device = DeviceId(0);
+        let stream = Stream::new(device).unwrap();
+        let handle = Device::new(device).unwrap();
+        let func = Library::load(&handle, ALIAS_LAST_TOKEN_PAGES_PTX)
+            .unwrap()
+            .kernel("alias_last_token_pages")
+            .unwrap();
+
+        let (fields, rows, stride, base_cols) = (2_usize, 4_usize, 4_usize, 24_usize);
+        let tokens = rows * stride;
+        let base: Vec<i64> = (0..fields)
+            .flat_map(|f| (0..base_cols).map(move |c| (f as i64) * 1000 + c as i64))
+            .collect();
+        // Row 0: 4 queries (normal verify), live >= 0
+        // Row 1: 1 query (post-prefill no drafts), live >= 0
+        // Row 2: 0 queries (padding), live = -1
+        // Row 3: 4 queries, live = -1 (no live page -> keep base)
+        let live: Vec<i64> = vec![
+            10_000, 10_100, -1, -1, // field 0
+            20_000, 20_100, -1, -1, // field 1
+        ];
+        let queries: Vec<u32> = vec![4, 1, 0, 4];
+
+        let d_out = Arc::new(DeviceAllocation::linear(device, fields * tokens * 8).unwrap());
+        let d_base = Arc::new(DeviceAllocation::linear(device, base.len() * 8).unwrap());
+        let d_live = Arc::new(DeviceAllocation::linear(device, live.len() * 8).unwrap());
+        let d_queries = Arc::new(DeviceAllocation::linear(device, queries.len() * 4).unwrap());
+
+        platform::copy_from_host(&d_base.lease(), bytemuck::cast_slice(&base), &stream)
+            .unwrap()
+            .wait()
+            .unwrap();
+        platform::copy_from_host(&d_live.lease(), bytemuck::cast_slice(&live), &stream)
+            .unwrap()
+            .wait()
+            .unwrap();
+        platform::copy_from_host(&d_queries.lease(), bytemuck::cast_slice(&queries), &stream)
+            .unwrap()
+            .wait()
+            .unwrap();
+
+        let mut out_ptr = d_out.address();
+        let mut base_ptr = d_base.address();
+        let mut live_ptr = d_live.address();
+        let mut queries_ptr = d_queries.address();
+        let mut rows_u32 = rows as u32;
+        let mut stride_u32 = stride as u32;
+        let mut base_cols_u32 = base_cols as u32;
+        let mut params: [*mut std::ffi::c_void; 7] = [
+            std::ptr::from_mut(&mut out_ptr).cast(),
+            std::ptr::from_mut(&mut base_ptr).cast(),
+            std::ptr::from_mut(&mut live_ptr).cast(),
+            std::ptr::from_mut(&mut queries_ptr).cast(),
+            std::ptr::from_mut(&mut rows_u32).cast(),
+            std::ptr::from_mut(&mut stride_u32).cast(),
+            std::ptr::from_mut(&mut base_cols_u32).cast(),
+        ];
+        let config = LaunchConfig::new(
+            [(tokens as u32).div_ceil(256), fields as u32, 1],
+            [256, 1, 1],
+        );
+        // SAFETY: parameters match `alias_last_token_pages` and all buffers stay live through sync.
+        unsafe { func.launch_ex(&stream, &config, &mut params) }.unwrap();
+
+        let mut host_out = vec![0_i64; fields * tokens];
+        platform::copy_to_host(
+            bytemuck::cast_slice_mut(&mut host_out),
+            &d_out.lease(),
+            &stream,
+        )
+        .unwrap();
+
+        for f in 0..fields {
+            for r in 0..rows {
+                for s in 0..stride {
+                    let t = r * stride + s;
+                    let expected = if (s + 1) as u32 == queries[r] && live[f * rows + r] >= 0 {
+                        live[f * rows + r]
+                    } else {
+                        base[f * base_cols + t]
+                    };
+                    assert_eq!(host_out[f * tokens + t], expected, "f={f} r={r} s={s}");
+                }
+            }
+        }
     }
 }

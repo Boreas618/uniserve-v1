@@ -1,6 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Standalone Blackwell `sm_100a` zero-VRAM 1D-TMA `ExpertDownAccum`:
+// Standalone Blackwell `sm_100a` 1D-TMA `ExpertDownAccum` and its route-order combine. The call's
+// `mode` selects the operation:
+// - `mode = 0`: the routed down projection. Each route's FP32 row (`rt = token * top + k`) is
+//   stored once into `partials` `[tokens * top, width]`; nothing is accumulated, so the bits do
+//   not depend on which CTA finishes first. A consumer adds the rows to the shared expert's
+//   output in route order: `combine_routes_kernel` (`mode = 1`) or the fused HC all-reduce's
+//   FP32 input load (`hc_allreduce_lamport_sm100.cu`), which give the same bits.
+// - `mode = 1`: the combine,
+//   `out[t] = bf16(accum[t] + partials[t * top + 0] + ... + partials[t * top + top - 1])`.
+//
+// The down projection's kernels:
 // - `tokens <= 64` (BS=1..16): 1SM 3-CTA/SM `S3C3` (`nb = 1`, `74,112 B` dynamic SMEM, `128` TMEM
 //   cols, `444` CTAs on GB200).
 // - `tokens > 64 && width >= 512 && width % 256 == 0 && sms >= 2` (BS=32/64 Target `128/256` &
@@ -10,11 +20,11 @@
 //   * 4-slot `s_sfa_tile[0..3]` (`10 KiB`) + 4-slot `tmem_sfa[0..3]` (`248 <= 256` TMEM cols)
 //     unlocking full 9-stage (`73.7 KiB/SM`) continuous cross-strip weight TMA + 2-ahead `ws_raw`;
 //   * Register-first epilogue loading all `nb` (`1..4`) TMEM blocks into registers and releasing
-//     `mb_demp` BEFORE any `bar.sync` / `REDG.E.ADD.F32x4` (zero `nb >= 2` MMA/TMA backpressure);
+//     `mb_demp` BEFORE any `bar.sync` / row store (zero `nb >= 2` MMA/TMA backpressure);
 //   * 4-bucket LPT descending super-tile sort (`nb = 4, 3, 2, 1`) in persistent `s_sup_lpt` +
 //     deterministic 2-way snake stride over `5`-N-tile strips (`148` persistent CTAs -> zero
 //     surplus CLC teardown overhead on downstream `AllReduce`, `210,304 B` dynamic SMEM + `1,024 B`
-//     reserved = `211,328 <= 233,472 B`, `0 B` static SMEM, `0 B` extra VRAM, zero `Effect::Epoch`).
+//     reserved = `211,328 <= 233,472 B`, `0 B` static SMEM, zero `Effect::Epoch`).
 // - Fallback (`tokens > 128 && routes > held` when `width < 512 || width % 256 != 0`): 1SM `S3C3`
 //   `nb in {1, 2}`.
 
@@ -33,8 +43,13 @@ typedef struct evoserve_expert_dn_accum_call {
   const void* aligned_ptr;
   const void* w_ptr;
   const void* ws_raw_ptr;
+  // `mode = 1`: `[tokens, width]` FP32 shared-expert output the routed rows are added to, and
+  // the `[tokens, width]` BF16 sum. Unused (null) by `mode = 0`.
   void* accum_ptr;
   void* out_ptr;
+  // `[tokens * top, width]` FP32: each route's down-projected row, written once by `mode = 0`'s
+  // plain stores and read by `mode = 1`.
+  void* partials_ptr;
   int64_t width;
   int64_t depth;
   int64_t held;
@@ -44,13 +59,13 @@ typedef struct evoserve_expert_dn_accum_call {
   int64_t grid_blocks;
   int64_t top;
   int64_t tokens;
-  int64_t mode;
+  int64_t mode;  // 0: down projection into `partials`; 1: combine into `out`
   char error[512];
 } evoserve_expert_dn_accum_call;
 
-static_assert(sizeof(evoserve_expert_dn_accum_call) == 648,
+static_assert(sizeof(evoserve_expert_dn_accum_call) == 656,
               "evoserve_expert_dn_accum_call size must match moe_dn_sm100_build.py");
-static_assert(offsetof(evoserve_expert_dn_accum_call, error) == 136,
+static_assert(offsetof(evoserve_expert_dn_accum_call, error) == 144,
               "evoserve_expert_dn_accum_call::error offset must match metadata.json");
 
 namespace {
@@ -229,14 +244,8 @@ bool encode_tmap_u4_2d(
              CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 
-// Coherent non-`.nc` global loads for upstream-produced buffers (`aligned_ptr`, `h_scales_ptr`,
-// `accum_ptr`) so `ptxas` never emits `LDG.E.CONSTANT` or hoists reads above `griddepcontrol.wait`.
-__device__ __forceinline__ float ld_global_f32(const void* ptr) {
-  float v;
-  asm volatile("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(ptr) : "memory");
-  return v;
-}
-
+// Coherent non-`.nc` global loads for upstream-produced buffers (`accum_ptr`, `partials_ptr`) so
+// `ptxas` never emits `LDG.E.CONSTANT` or hoists reads above `griddepcontrol.wait`.
 __device__ __forceinline__ float4 ld_global_f32x4(const void* ptr) {
   float4 v;
   asm volatile("ld.global.v4.f32 {%0, %1, %2, %3}, [%4];"
@@ -472,10 +481,22 @@ __device__ __forceinline__ void tcgen05_ld_x16(float (&d)[16], uint32_t tmem_add
       : "r"(tmem_addr));
 }
 
-__device__ __forceinline__ void red_global_add_v4_f32(float* dst, float4 v) {
-  asm volatile("red.relaxed.gpu.global.add.v4.f32 [%0], {%1, %2, %3, %4};"
+// The epilogues store each route's row (`rt = token * top + k`) into `partials` once; a consumer
+// sums them in route order, so the result does not depend on which CTA finishes first.
+// `L1::no_allocate` (`STG.E.NA.{128,256}`) bypasses L1 write-allocate (preventing thrashing of
+// L1 `h_scales`/`aligned` loads) while retaining `partials` in L2 for the fused HC all-reduce.
+__device__ __forceinline__ void st_global_na_v4_f32(float* dst, float4 v) {
+  asm volatile("st.global.L1::no_allocate.v4.f32 [%0], {%1, %2, %3, %4};"
                :
                : "l"(dst), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w)
+               : "memory");
+}
+
+__device__ __forceinline__ void st_global_na_v4_u64(
+    float* dst, uint64_t u0, uint64_t u1, uint64_t u2, uint64_t u3) {
+  asm volatile("st.global.L1::no_allocate.v4.u64 [%0], {%1, %2, %3, %4};"
+               :
+               : "l"(dst), "l"(u0), "l"(u1), "l"(u2), "l"(u3)
                : "memory");
 }
 
@@ -614,7 +635,7 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_dn_accum_s3c3_kernel(
     const int32_t* __restrict__ aligned_ptr,
     const uint8_t* __restrict__ w_ptr,
     const uint8_t* __restrict__ ws_raw_ptr,
-    float* __restrict__ accum_f32_ptr,
+    float* __restrict__ rows_ptr,
     int64_t width,
     int64_t held,
     int64_t capacity,
@@ -637,7 +658,10 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_dn_accum_s3c3_kernel(
   static constexpr int SFB_ALL_BYTES = K_SLABS * 512;          //  2,560 B
   static constexpr int WS_RAW_TILE_BYTES = 128 * 18;           //  2,304 B (multiple of 256 B)
   static constexpr int WS_BUF_BYTES = TMA_WS ? (2 * WS_RAW_TILE_BYTES) : 0;
-  static constexpr int EPI_F_FLOATS = 4 * 132;                 //  2,112 B
+  static constexpr int EPI_F_STRIDE = 132;
+  // Double-buffered 4-row staging (`2 * 4 * 132 * 4 = 4,224 B`): eliminates the trailing
+  // `bar.sync 1, 128` per 4-row sub-block while staying `<= 76,800 B` (exact `3 CTAs/SM`).
+  static constexpr int EPI_F_FLOATS = 2 * 4 * EPI_F_STRIDE;    //  4,224 B
   static constexpr uint32_t W_TX_BYTES = 8192u;
   static constexpr uint32_t A_TX_BYTES = static_cast<uint32_t>(A_ALL_BYTES);
   // Mbarriers: wfull[S], wemp[S], afull, aemp, sfbfull, sfbemp, dfull[2], demp[2], last,
@@ -1113,6 +1137,7 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_dn_accum_s3c3_kernel(
   } else {
     int acc_buf = 0;
     uint32_t dfull_ph = 0u;
+    int epi_buf = 0;
     const uint32_t my_row_tmem = static_cast<uint32_t>(warp) << 21;
 
     for (int t = t_begin; t < t_end;) {
@@ -1125,7 +1150,7 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_dn_accum_s3c3_kernel(
       int tok_lane = -1;
       if (lane < BLOCK_M) {
         int rt = ld_global_i32(order_ptr + slot_base + lane);
-        tok_lane = (rt >= 0) ? (rt / TOP) : -1;
+        tok_lane = (rt >= 0) ? rt : -1;
       }
       uint32_t valid_mask = __ballot_sync(0xFFFFFFFFu, tok_lane >= 0);
 
@@ -1156,18 +1181,19 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_dn_accum_s3c3_kernel(
           if (((valid_mask >> (sub * 4)) & 0xFu) == 0u) {
             continue;
           }
+          float* epi_slot = s_epi_f + epi_buf * (4 * EPI_F_STRIDE);
 #pragma unroll
           for (int m = 0; m < 4; ++m) {
-            s_epi_f[m * 132 + tid] = d[sub * 4 + m];
+            epi_slot[m * EPI_F_STRIDE + tid] = d[sub * 4 + m];
           }
           asm volatile("bar.sync 1, 128;");
           int tok = __shfl_sync(0xFFFFFFFFu, tok_lane, sub * 4 + warp);
           if (tok >= 0) {
-            float4 v4 = *reinterpret_cast<const float4*>(&s_epi_f[warp * 132 + lane * 4]);
-            red_global_add_v4_f32(
-                accum_f32_ptr + static_cast<int64_t>(tok) * width + col_base + lane * 4, v4);
+            float4 v4 = *reinterpret_cast<const float4*>(&epi_slot[warp * EPI_F_STRIDE + lane * 4]);
+            st_global_na_v4_f32(
+                rows_ptr + static_cast<int64_t>(tok) * width + col_base + lane * 4, v4);
           }
-          asm volatile("bar.sync 1, 128;");
+          epi_buf ^= 1;
         }
         if (++acc_buf == 2) {
           acc_buf = 0;
@@ -1178,7 +1204,7 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_dn_accum_s3c3_kernel(
     }
   }
   __syncthreads();
-  // Deallocate TMEM strictly before releasing dependent `cast_f32_to_bf16` / `Lamport` via PDL.
+  // Deallocate TMEM strictly before releasing the dependent consumer of the rows via PDL.
   if (warp == 0) {
     asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;"
                  :
@@ -1210,7 +1236,7 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_dn_accum_s3c3_nb2_kernel
     const int32_t* __restrict__ aligned_ptr,
     const uint8_t* __restrict__ w_ptr,
     const uint8_t* __restrict__ ws_raw_ptr,
-    float* __restrict__ accum_f32_ptr,
+    float* __restrict__ rows_ptr,
     int64_t width,
     int64_t held,
     int64_t capacity,
@@ -1784,7 +1810,7 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_dn_accum_s3c3_nb2_kernel
       int tok_lane = -1;
       if (lane < n_slots) {
         int rt = ld_global_i32(order_ptr + slot_base + lane);
-        tok_lane = (rt >= 0) ? (rt / TOP) : -1;
+        tok_lane = (rt >= 0) ? rt : -1;
       }
       const uint32_t valid_mask = __ballot_sync(0xFFFFFFFFu, tok_lane >= 0);
 
@@ -1832,8 +1858,8 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_dn_accum_s3c3_nb2_kernel
               int tok = __shfl_sync(0xFFFFFFFFu, tok_lane, lane_off + sub * 2 + warp);
               if (tok >= 0) {
                 float4 v4 = *reinterpret_cast<const float4*>(&s_epi_f[warp * 128 + lane * 4]);
-                red_global_add_v4_f32(
-                    accum_f32_ptr + static_cast<int64_t>(tok) * width + col_base + lane * 4, v4);
+                st_global_na_v4_f32(
+                    rows_ptr + static_cast<int64_t>(tok) * width + col_base + lane * 4, v4);
               }
             }
             asm volatile("bar.sync 1, 128;");
@@ -1848,7 +1874,7 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_dn_accum_s3c3_nb2_kernel
     }
   }
   __syncthreads();
-  // Deallocate TMEM strictly before releasing dependent `cast_f32_to_bf16` / `Lamport` via PDL.
+  // Deallocate TMEM strictly before releasing the dependent consumer of the rows via PDL.
   if (warp == 0) {
     asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;"
                  :
@@ -1870,7 +1896,7 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_dn_accum_s3c3_nb2_kernel
 //      cross-strip 1D-TMA `ws_raw` prefetch, unthrottling all `STAGES = 9` weight TMA slabs
 //      (`73.7 KiB/SM`).
 //   2. Register-first 4-warp epilogue draining all `nb in {1..4}` TMEM blocks (`d0..d3`) and
-//      releasing `mb_demp` BEFORE the first `bar.sync` / `REDG.E.ADD.F32x4`.
+//      releasing `mb_demp` BEFORE the first `bar.sync` / row store.
 //   3. Warp-1 4-bucket LPT descending sort (`nb = 4, 3, 2, 1`) into persistent `s_sup_lpt`
 //      overlapped with Warp-0 `tcgen05.alloc` + deterministic 2-way snake stride (`lpt_snake_wid`)
 //      over `5`-N-tile strips (`width = 5120`).
@@ -1886,7 +1912,7 @@ __global__ void __launch_bounds__(224, 1) __cluster_dims__(2, 1, 1)
         const int32_t* __restrict__ aligned_ptr,
         const uint8_t* __restrict__ w_ptr,
         const uint8_t* __restrict__ ws_raw_ptr,
-        float* __restrict__ accum_f32_ptr,
+        float* __restrict__ rows_ptr,
         int64_t width,
         int64_t held,
         int64_t capacity,
@@ -1904,7 +1930,10 @@ __global__ void __launch_bounds__(224, 1) __cluster_dims__(2, 1, 1)
   static constexpr int SFA_TILE_BYTES = K_SLABS * 512;    //  2,560 B (4x = 10,240 B)
   static constexpr int SFB_BUF_BYTES = K_SLABS * 512;     //  2,560 B (2x =  5,120 B)
   static constexpr int WS_RAW_TILE_BYTES = 128 * 18;      //  2,304 B (in-place inside s_sfa_tile)
-  static constexpr int EPI_F_FLOATS = 4 * 128;            //  2,048 B (all 4 warps active)
+  static constexpr int EPI_F_STRIDE = 132;
+  // Double-buffered 16-row staging (`2 * 16 * 132 * 4 = 16,896 B`): 1 `bar.sync 1, 128` per
+  // 16-row block (8x fewer barriers) + 8 half-warps issuing 256-bit L2-direct `STG.E.CG.256`.
+  static constexpr int EPI_F_FLOATS = 2 * 16 * EPI_F_STRIDE;  // 16,896 B
   static constexpr uint32_t W_TX_BYTES = 8192u;
   // Mbarriers: wfull[S], wemp[S], afull[2], aemp[2], sfbfull[2], dfull[2], demp[2], last[1],
   // sfafull[4], sfaemp[4] (+ wsfull[4] when TMA_WS).
@@ -2526,32 +2555,58 @@ __global__ void __launch_bounds__(224, 1) __cluster_dims__(2, 1, 1)
   } else {
     int acc_buf = 0;
     uint32_t dfull_ph = 0u;
+    int epi_buf = 0;
     const uint32_t my_row_tmem = static_cast<uint32_t>(warp) << 21;
     const int cta_col_off = static_cast<int>(pair_id) * 128;
+    const int hw = tid >> 4;  // 0..7 half-warp index across the 4 epilogue warps
+    const int hl = tid & 15;  // 0..15 lane inside half-warp (each writes 8 f32 = 32 B)
+    const bool align32 = ((reinterpret_cast<uintptr_t>(rows_ptr) & 31u) == 0u);
 
     auto flush_block = [&](const float (&d)[16],
                            uint32_t b_valid,
                            int tok_src,
                            int lane_off,
                            int col_base) {
+      float* epi_slot = s_epi_f + epi_buf * (16 * EPI_F_STRIDE);
+      const bool has_hi = ((b_valid >> 8) & 0xFFu) != 0u;
 #pragma unroll
-      for (int sub = 0; sub < 4; ++sub) {
-        if (((b_valid >> (sub * 4)) & 0xFu) == 0u) {
-          continue;
-        }
-#pragma unroll
-        for (int m = 0; m < 4; ++m) {
-          s_epi_f[m * 128 + tid] = d[sub * 4 + m];
-        }
-        asm volatile("bar.sync 1, 128;");
-        const int tok = __shfl_sync(0xFFFFFFFFu, tok_src, lane_off + sub * 4 + warp);
-        if (tok >= 0) {
-          const float4 v4 = *reinterpret_cast<const float4*>(&s_epi_f[warp * 128 + lane * 4]);
-          red_global_add_v4_f32(
-              accum_f32_ptr + static_cast<int64_t>(tok) * width + col_base + lane * 4, v4);
-        }
-        asm volatile("bar.sync 1, 128;");
+      for (int m = 0; m < 8; ++m) {
+        epi_slot[m * EPI_F_STRIDE + tid] = d[m];
       }
+      if (has_hi) {
+#pragma unroll
+        for (int m = 8; m < 16; ++m) {
+          epi_slot[m * EPI_F_STRIDE + tid] = d[m];
+        }
+      }
+      asm volatile("bar.sync 1, 128;");
+      const int tok0 = __shfl_sync(0xFFFFFFFFu, tok_src, lane_off + hw);
+      const int tok1 = has_hi ? __shfl_sync(0xFFFFFFFFu, tok_src, lane_off + 8 + hw) : -1;
+      if (tok0 >= 0) {
+        const float* sp0 = &epi_slot[hw * EPI_F_STRIDE + hl * 8];
+        float* dst0 = rows_ptr + static_cast<int64_t>(tok0) * width + col_base + hl * 8;
+        if (align32) {
+          const ulonglong2 a = *reinterpret_cast<const ulonglong2*>(sp0);
+          const ulonglong2 b = *reinterpret_cast<const ulonglong2*>(sp0 + 4);
+          st_global_na_v4_u64(dst0, a.x, a.y, b.x, b.y);
+        } else {
+          st_global_na_v4_f32(dst0, *reinterpret_cast<const float4*>(sp0));
+          st_global_na_v4_f32(dst0 + 4, *reinterpret_cast<const float4*>(sp0 + 4));
+        }
+      }
+      if (tok1 >= 0) {
+        const float* sp1 = &epi_slot[(hw + 8) * EPI_F_STRIDE + hl * 8];
+        float* dst1 = rows_ptr + static_cast<int64_t>(tok1) * width + col_base + hl * 8;
+        if (align32) {
+          const ulonglong2 a = *reinterpret_cast<const ulonglong2*>(sp1);
+          const ulonglong2 b = *reinterpret_cast<const ulonglong2*>(sp1 + 4);
+          st_global_na_v4_u64(dst1, a.x, a.y, b.x, b.y);
+        } else {
+          st_global_na_v4_f32(dst1, *reinterpret_cast<const float4*>(sp1));
+          st_global_na_v4_f32(dst1 + 4, *reinterpret_cast<const float4*>(sp1 + 4));
+        }
+      }
+      epi_buf ^= 1;
     };
 
     for (int step = 0;; ++step) {
@@ -2571,7 +2626,7 @@ __global__ void __launch_bounds__(224, 1) __cluster_dims__(2, 1, 1)
       int tok_lo = -1;
       if (lane < n_slots) {
         const int rt = ld_global_i32(order_ptr + slot_base + lane);
-        tok_lo = (rt >= 0) ? (rt / TOP) : -1;
+        tok_lo = (rt >= 0) ? rt : -1;
       }
       const uint32_t valid_lo = __ballot_sync(0xFFFFFFFFu, tok_lo >= 0);
 
@@ -2580,7 +2635,7 @@ __global__ void __launch_bounds__(224, 1) __cluster_dims__(2, 1, 1)
       if (nb > 2) {
         if (32 + lane < n_slots) {
           const int rt = ld_global_i32(order_ptr + slot_base + 32 + lane);
-          tok_hi = (rt >= 0) ? (rt / TOP) : -1;
+          tok_hi = (rt >= 0) ? rt : -1;
         }
         valid_hi = __ballot_sync(0xFFFFFFFFu, tok_hi >= 0);
       }
@@ -2598,8 +2653,8 @@ __global__ void __launch_bounds__(224, 1) __cluster_dims__(2, 1, 1)
         const int col_base = pid_n2 * 256 + cta_col_off;
 
         // Register-first TMEM drain: load all active `nb in {1..4}` blocks into `d0..d3` with a
-        // single `tcgen05.wait::ld` and release `mb_demp` BEFORE any `bar.sync` / `REDG` so
-        // `Warp 5` immediately reuses `acc_buf` without waiting on epilogue global reductions.
+        // single `tcgen05.wait::ld` and release `mb_demp` BEFORE any `bar.sync` / row store so
+        // `Warp 5` immediately reuses `acc_buf` without waiting on epilogue global stores.
         float d0[16], d1[16], d2[16], d3[16];
         if (v0 != 0u) {
           tcgen05_ld_x16(d0, td_base + 0u);
@@ -2662,7 +2717,7 @@ __global__ void __launch_bounds__(224, 1) __cluster_dims__(2, 1, 1)
   (void)aligned_ptr;
   (void)w_ptr;
   (void)ws_raw_ptr;
-  (void)accum_f32_ptr;
+  (void)rows_ptr;
   (void)width;
   (void)held;
   (void)capacity;
@@ -2671,32 +2726,39 @@ __global__ void __launch_bounds__(224, 1) __cluster_dims__(2, 1, 1)
 #endif
 }
 
-__global__ void __launch_bounds__(256) cast_f32_to_bf16_kernel(
-    const float* __restrict__ src_ptr,
-    __nv_bfloat16* __restrict__ dst_ptr,
-    int64_t n_elems) {
-  int64_t i8 = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
-  const int64_t total8 = n_elems >> 3;
-  const int64_t stride = static_cast<int64_t>(gridDim.x) * 256;
+// out[t, c] = bf16(accum[t, c] + partials[t * top + 0, c] + ... + partials[t * top + top - 1, c]):
+// FP32 adds rounded to nearest in exactly this order (the shared expert's output, then the routes
+// k = 0..top-1), then a single RN rounding to BF16. The fused HC all-reduce's FP32 input load
+// (`ld_f32x8_as_bf16_u4` in `hc_allreduce_lamport_sm100.cu`) computes the same bits; keep the two
+// in step. One thread per 4 columns.
+__global__ void __launch_bounds__(256) combine_routes_kernel(
+    const float* accum_ptr,
+    const float* partials_ptr,
+    __nv_bfloat16* __restrict__ out_ptr,
+    int64_t tokens,
+    int64_t top,
+    int64_t width) {
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
-  uint4* __restrict__ d4 = reinterpret_cast<uint4*>(dst_ptr);
-  for (; i8 < total8; i8 += stride) {
-    const float* sp = src_ptr + (i8 << 3);
-    float4 a = ld_global_f32x4(sp + 0);
-    float4 b = ld_global_f32x4(sp + 4);
-    __nv_bfloat162 h[4] = {
-        __floats2bfloat162_rn(a.x, a.y),
-        __floats2bfloat162_rn(a.z, a.w),
-        __floats2bfloat162_rn(b.x, b.y),
-        __floats2bfloat162_rn(b.z, b.w),
+  const int64_t quads = width >> 2;
+  const int64_t total = tokens * quads;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * 256;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x; i < total; i += stride) {
+    const int64_t t = i / quads;
+    const int64_t c = (i - t * quads) << 2;
+    float4 acc = ld_global_f32x4(accum_ptr + t * width + c);
+    for (int64_t k = 0; k < top; ++k) {
+      const float4 p = ld_global_f32x4(partials_ptr + (t * top + k) * width + c);
+      acc.x += p.x;
+      acc.y += p.y;
+      acc.z += p.z;
+      acc.w += p.w;
+    }
+    __nv_bfloat162 h[2] = {
+        __floats2bfloat162_rn(acc.x, acc.y),
+        __floats2bfloat162_rn(acc.z, acc.w),
     };
-    d4[i8] = *reinterpret_cast<const uint4*>(h);
-  }
-  const int64_t tail_base = total8 << 3;
-  const int64_t t = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
-  if (tail_base + t < n_elems) {
-    dst_ptr[tail_base + t] = __float2bfloat16(ld_global_f32(src_ptr + tail_base + t));
+    *reinterpret_cast<uint2*>(out_ptr + t * width + c) = *reinterpret_cast<const uint2*>(h);
   }
   __syncthreads();
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
@@ -2712,9 +2774,13 @@ constexpr size_t dn_accum_s3c3_smem_bytes() {
   const size_t ws_bytes = TMA_WS ? (2u * 128u * 18u) : 0u;
   const size_t mbar_bytes = static_cast<size_t>(2 * STAGES + (TMA_WS ? 17 : 13)) * 8u;
   const size_t raw = static_cast<size_t>(STAGES) * 16384u + 5u * 16u * 128u + 2u * 5u * 512u +
-                     5u * 512u + ws_bytes + 4u * 132u * 4u + mbar_bytes + 16u;
+                     5u * 512u + ws_bytes + 2u * 4u * 132u * 4u + mbar_bytes + 16u;
   return (raw + 127u) & ~static_cast<size_t>(127u);
 }
+
+static_assert(
+    dn_accum_s3c3_smem_bytes<3, true>() <= 76800u,
+    "expert_dn_accum_s3c3_kernel dynamic SMEM must stay <= 76,800 B (3 CTAs/SM with 1 KiB/CTA reserved SMEM on sm_100a)");
 
 template <int STAGES, bool TMA_WS>
 constexpr size_t dn_accum_s3c3_nb2_smem_bytes() {
@@ -2733,11 +2799,11 @@ static_assert(
 template <int STAGES, bool TMA_WS>
 constexpr size_t dn_accum_2sm_lpt_smem_bytes() {
   const size_t mbar_bytes = static_cast<size_t>(2 * STAGES + (TMA_WS ? 23 : 19)) * 8u;
-  // `9*16384 + 2*20480 + 4*2560 + 2*2560 + 2048 + 4096 + 328 + 16 = 210,264 ->
-  // 210,304 B` (`205.375 KiB`; `+ 1,024 B` reserved = `211,328 <= 233,472 B` under `MaxShared`).
+  // `9*16384 + 2*20480 + 4*2560 + 2*2560 + 16896 + 4096 + 328 + 16 = 225,112 ->
+  // 225,152 B` (`219.875 KiB`; `+ 1,024 B` reserved = `226,176 <= 233,472 B` under `MaxShared`).
   const size_t raw = static_cast<size_t>(STAGES) * 16384u + 2u * 5u * 32u * 128u +
-                     4u * 5u * 512u + 2u * 5u * 512u + 4u * 128u * 4u + 2048u * 2u + mbar_bytes +
-                     16u;
+                     4u * 5u * 512u + 2u * 5u * 512u + 2u * 16u * 132u * 4u + 2048u * 2u +
+                     mbar_bytes + 16u;
   return (raw + 127u) & ~static_cast<size_t>(127u);
 }
 
@@ -2745,31 +2811,30 @@ static_assert(
     dn_accum_2sm_lpt_smem_bytes<9, true>() <= 232448u,
     "expert_dn_accum_2sm_lpt_kernel dynamic SMEM must stay <= 232,448 B (1 KiB reserved headroom on sm_100a)");
 
-cudaError_t launch_dn_cast_if_needed(
+cudaError_t launch_dn_combine(
     int device, const evoserve_expert_dn_accum_call* call, cudaStream_t stream) {
-  if (call->mode == 2) {
-    return cudaSuccess;
-  }
-  const int64_t n_elems = call->tokens * call->width;
-  const int64_t vec_blocks = ((n_elems + 7) / 8 + 255) / 256;
-  const int64_t max_cast = static_cast<int64_t>(8 * dn_device_sms(device));
-  const int64_t cast_blocks =
-      (vec_blocks < 1) ? 1 : ((vec_blocks > max_cast) ? max_cast : vec_blocks);
+  const int64_t quads = call->tokens * (call->width >> 2);
+  const int64_t vec_blocks = (quads + 255) / 256;
+  const int64_t max_blocks = static_cast<int64_t>(8 * dn_device_sms(device));
+  const int64_t blocks =
+      (vec_blocks < 1) ? 1 : ((vec_blocks > max_blocks) ? max_blocks : vec_blocks);
   return launch_pdl(
-      cast_f32_to_bf16_kernel,
-      dim3(static_cast<unsigned>(cast_blocks), 1, 1),
+      combine_routes_kernel,
+      dim3(static_cast<unsigned>(blocks), 1, 1),
       256,
       0,
       stream,
       static_cast<const float*>(call->accum_ptr),
+      static_cast<const float*>(call->partials_ptr),
       static_cast<__nv_bfloat16*>(call->out_ptr),
-      n_elems);
+      call->tokens,
+      call->top,
+      call->width);
 }
 
 template <int TOP, bool TMA_WS>
 cudaError_t launch_dn_accum_s3c3(
     DeviceState& state,
-    int device,
     int kid,
     const evoserve_expert_dn_accum_call* call,
     const CUtensorMap& w_tmap,
@@ -2778,11 +2843,11 @@ cudaError_t launch_dn_accum_s3c3(
     cudaStream_t stream) {
   constexpr size_t kSmem = dn_accum_s3c3_smem_bytes<3, TMA_WS>();
   auto kernel = expert_dn_accum_s3c3_kernel<TOP, 3, 3, TMA_WS>;
-  const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
+  const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem, /*max_shared=*/true);
   if (attr_err != cudaSuccess) {
     return attr_err;
   }
-  const cudaError_t err = launch_pdl(
+  return launch_pdl(
       kernel,
       dim3(static_cast<unsigned>(call->grid_blocks), 1, 1),
       224,
@@ -2795,21 +2860,16 @@ cudaError_t launch_dn_accum_s3c3(
       static_cast<const int32_t*>(call->aligned_ptr),
       static_cast<const uint8_t*>(call->w_ptr),
       static_cast<const uint8_t*>(call->ws_raw_ptr),
-      static_cast<float*>(call->accum_ptr),
+      static_cast<float*>(call->partials_ptr),
       call->width,
       call->held,
       call->capacity,
       call->num_tiles);
-  if (err != cudaSuccess) {
-    return err;
-  }
-  return launch_dn_cast_if_needed(device, call, stream);
 }
 
 template <int TOP, bool TMA_WS>
 cudaError_t launch_dn_accum_s3c3_nb2(
     DeviceState& state,
-    int device,
     int kid,
     const evoserve_expert_dn_accum_call* call,
     const CUtensorMap& w_tmap,
@@ -2818,11 +2878,11 @@ cudaError_t launch_dn_accum_s3c3_nb2(
     cudaStream_t stream) {
   constexpr size_t kSmem = dn_accum_s3c3_nb2_smem_bytes<3, TMA_WS>();
   auto kernel = expert_dn_accum_s3c3_nb2_kernel<TOP, 3, 3, TMA_WS>;
-  const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
+  const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem, /*max_shared=*/true);
   if (attr_err != cudaSuccess) {
     return attr_err;
   }
-  const cudaError_t err = launch_pdl(
+  return launch_pdl(
       kernel,
       dim3(static_cast<unsigned>(call->grid_blocks), 1, 1),
       224,
@@ -2835,21 +2895,16 @@ cudaError_t launch_dn_accum_s3c3_nb2(
       static_cast<const int32_t*>(call->aligned_ptr),
       static_cast<const uint8_t*>(call->w_ptr),
       static_cast<const uint8_t*>(call->ws_raw_ptr),
-      static_cast<float*>(call->accum_ptr),
+      static_cast<float*>(call->partials_ptr),
       call->width,
       call->held,
       call->capacity,
       call->num_tiles);
-  if (err != cudaSuccess) {
-    return err;
-  }
-  return launch_dn_cast_if_needed(device, call, stream);
 }
 
 template <int TOP, bool TMA_WS>
 cudaError_t launch_dn_accum_2sm_lpt(
     DeviceState& state,
-    int device,
     int kid,
     const evoserve_expert_dn_accum_call* call,
     const CUtensorMap& w_tmap,
@@ -2863,7 +2918,7 @@ cudaError_t launch_dn_accum_2sm_lpt(
   if (attr_err != cudaSuccess) {
     return attr_err;
   }
-  const cudaError_t err = launch_pdl_cluster_2sm(
+  return launch_pdl_cluster_2sm(
       kernel,
       dim3(grid_2sm, 1, 1),
       224,
@@ -2876,15 +2931,11 @@ cudaError_t launch_dn_accum_2sm_lpt(
       static_cast<const int32_t*>(call->aligned_ptr),
       static_cast<const uint8_t*>(call->w_ptr),
       static_cast<const uint8_t*>(call->ws_raw_ptr),
-      static_cast<float*>(call->accum_ptr),
+      static_cast<float*>(call->partials_ptr),
       call->width,
       call->held,
       call->capacity,
       call->num_tiles);
-  if (err != cudaSuccess) {
-    return err;
-  }
-  return launch_dn_cast_if_needed(device, call, stream);
 }
 
 }  // namespace
@@ -2894,31 +2945,55 @@ extern "C" int32_t evoserve_launch(evoserve_expert_dn_accum_call* call, void* ra
     return 1;
   }
   call->error[0] = '\0';
-  if (call->num_tiles <= 0 || call->capacity <= 0) {
-    return 0;
+  if (call->mode != 0 && call->mode != 1) {
+    return fail_dn_accum(
+        call, "expert_dn_accum_native: mode must be 0 (down projection) or 1 (combine)");
   }
   const cudaStream_t stream = static_cast<cudaStream_t>(raw_stream);
   int device = 0;
   if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) {
     return fail_dn_accum(call, "expert_dn_accum_native: invalid CUDA device");
   }
+
+  if (call->mode == 1) {
+    if (call->tokens <= 0) {
+      return 0;
+    }
+    if (call->accum_ptr == nullptr || call->partials_ptr == nullptr || call->out_ptr == nullptr) {
+      return fail_dn_accum(call, "expert_dn_accum_native: combine null operand pointer");
+    }
+    if (((reinterpret_cast<uintptr_t>(call->accum_ptr) |
+          reinterpret_cast<uintptr_t>(call->partials_ptr) |
+          reinterpret_cast<uintptr_t>(call->out_ptr)) &
+         15u) != 0u) {
+      return fail_dn_accum(call, "expert_dn_accum_native: combine operand alignment violation");
+    }
+    if (call->width <= 0 || (call->width & 3) != 0 || call->top < 1) {
+      return fail_dn_accum(call, "expert_dn_accum_native: combine requires width%4==0, top>=1");
+    }
+    const cudaError_t err = launch_dn_combine(device, call, stream);
+    if (err != cudaSuccess) {
+      return fail_dn_accum(call, cudaGetErrorString(err));
+    }
+    return 0;
+  }
+
+  if (call->num_tiles <= 0 || call->capacity <= 0) {
+    return 0;
+  }
   DeviceState& state = device_state(device);
 
   if (call->h_codes_ptr == nullptr || call->h_scales_ptr == nullptr ||
       call->aligned_ptr == nullptr || call->w_ptr == nullptr || call->ws_raw_ptr == nullptr ||
-      call->accum_ptr == nullptr || (call->mode == 1 && call->out_ptr == nullptr)) {
+      call->partials_ptr == nullptr) {
     return fail_dn_accum(call, "expert_dn_accum_native: null operand pointer");
-  }
-  if (call->mode != 1 && call->mode != 2) {
-    return fail_dn_accum(call, "expert_dn_accum_native: mode must be 1 or 2");
   }
   if ((reinterpret_cast<uintptr_t>(call->w_ptr) & 31u) != 0u ||
       (reinterpret_cast<uintptr_t>(call->h_codes_ptr) & 15u) != 0u ||
       ((reinterpret_cast<uintptr_t>(call->ws_raw_ptr) |
         reinterpret_cast<uintptr_t>(call->h_scales_ptr)) &
        3u) != 0u ||
-      (reinterpret_cast<uintptr_t>(call->accum_ptr) & 15u) != 0u ||
-      (call->mode == 1 && (reinterpret_cast<uintptr_t>(call->out_ptr) & 15u) != 0u)) {
+      (reinterpret_cast<uintptr_t>(call->partials_ptr) & 15u) != 0u) {
     return fail_dn_accum(call, "expert_dn_accum_native: operand pointer alignment violation");
   }
   if (call->held <= 0 || call->block_m != 16 || call->depth != 576 || call->width < 128 ||
@@ -2944,10 +3019,12 @@ extern "C" int32_t evoserve_launch(evoserve_expert_dn_accum_call* call, void* ra
   }
   const bool use_tma_ws = ((reinterpret_cast<uintptr_t>(call->ws_raw_ptr) & 15u) == 0u);
   const int sms = dn_device_sms(device);
-  // Route BS=32/64 and prefill (`tokens > 64`, `width >= 512`, `width % 256 == 0`, `sms >= 2`) to
-  // 2SM `tcgen05.cta_group::2` persistent 74-cluster LPT Snake (`nb in {1..4}`, `STAGES = 9`,
-  // `4`-slot `s_sfa_tile`, `5`-N-tile strips); keep BS=1..16 (`tokens <= 64`) 100% untouched on
-  // 1SM `S3C3` `nb = 1`.
+  // Route BS=32/64 and prefill (`tokens > 64`, `width >= 512`, `width % 256 == 0`, `sms >= 2`)
+  // to 2SM `tcgen05.cta_group::2` persistent 76-cluster LPT Snake (`nb in {1..4}`, `STAGES = 9`,
+  // `4`-slot `s_sfa_tile`, `5`-N-tile strips); keep BS=1..16 (`tokens <= 64`) on 1SM `S3C3`
+  // `nb = 1`, which measured faster at 16 requests (64 tokens) than the 2SM path. The bound is
+  // fitted on the 128K Pareto points (two fresh-server samples at 16 requests); no general rule
+  // is derived.
   const bool use_2sm =
       (call->tokens > 64) && (call->width >= 512) && ((call->width & 255) == 0) && (sms >= 2);
   const bool use_super =
@@ -2981,42 +3058,42 @@ extern "C" int32_t evoserve_launch(evoserve_expert_dn_accum_call* call, void* ra
     if (call->top == 6) {
       err = use_tma_ws
                 ? launch_dn_accum_2sm_lpt<6, true>(
-                      state, device, 8, call, w_tmap, w_tail_tmap, a_tmap, grid_2sm, stream)
+                      state, 8, call, w_tmap, w_tail_tmap, a_tmap, grid_2sm, stream)
                 : launch_dn_accum_2sm_lpt<6, false>(
-                      state, device, 9, call, w_tmap, w_tail_tmap, a_tmap, grid_2sm, stream);
+                      state, 9, call, w_tmap, w_tail_tmap, a_tmap, grid_2sm, stream);
     } else {
       err = use_tma_ws
                 ? launch_dn_accum_2sm_lpt<3, true>(
-                      state, device, 10, call, w_tmap, w_tail_tmap, a_tmap, grid_2sm, stream)
+                      state, 10, call, w_tmap, w_tail_tmap, a_tmap, grid_2sm, stream)
                 : launch_dn_accum_2sm_lpt<3, false>(
-                      state, device, 11, call, w_tmap, w_tail_tmap, a_tmap, grid_2sm, stream);
+                      state, 11, call, w_tmap, w_tail_tmap, a_tmap, grid_2sm, stream);
     }
   } else if (use_super) {
     if (call->top == 6) {
       err = use_tma_ws
                 ? launch_dn_accum_s3c3_nb2<6, true>(
-                      state, device, 4, call, w_tmap, w_tail_tmap, a_tmap, stream)
+                      state, 4, call, w_tmap, w_tail_tmap, a_tmap, stream)
                 : launch_dn_accum_s3c3_nb2<6, false>(
-                      state, device, 5, call, w_tmap, w_tail_tmap, a_tmap, stream);
+                      state, 5, call, w_tmap, w_tail_tmap, a_tmap, stream);
     } else {
       err = use_tma_ws
                 ? launch_dn_accum_s3c3_nb2<3, true>(
-                      state, device, 6, call, w_tmap, w_tail_tmap, a_tmap, stream)
+                      state, 6, call, w_tmap, w_tail_tmap, a_tmap, stream)
                 : launch_dn_accum_s3c3_nb2<3, false>(
-                      state, device, 7, call, w_tmap, w_tail_tmap, a_tmap, stream);
+                      state, 7, call, w_tmap, w_tail_tmap, a_tmap, stream);
     }
   } else if (call->top == 6) {
     err = use_tma_ws
               ? launch_dn_accum_s3c3<6, true>(
-                    state, device, 0, call, w_tmap, w_tail_tmap, a_tmap, stream)
+                    state, 0, call, w_tmap, w_tail_tmap, a_tmap, stream)
               : launch_dn_accum_s3c3<6, false>(
-                    state, device, 1, call, w_tmap, w_tail_tmap, a_tmap, stream);
+                    state, 1, call, w_tmap, w_tail_tmap, a_tmap, stream);
   } else {
     err = use_tma_ws
               ? launch_dn_accum_s3c3<3, true>(
-                    state, device, 2, call, w_tmap, w_tail_tmap, a_tmap, stream)
+                    state, 2, call, w_tmap, w_tail_tmap, a_tmap, stream)
               : launch_dn_accum_s3c3<3, false>(
-                    state, device, 3, call, w_tmap, w_tail_tmap, a_tmap, stream);
+                    state, 3, call, w_tmap, w_tail_tmap, a_tmap, stream);
   }
   if (err != cudaSuccess) {
     return fail_dn_accum(call, cudaGetErrorString(err));

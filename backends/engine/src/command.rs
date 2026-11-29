@@ -74,7 +74,7 @@ pub fn run(args: &Args, levels: &logging::Levels) -> Result<()> {
 /// The process from its arguments on: it reads its launch, follows its lifeline and serves the
 /// epoch until its daemon commands it down.
 fn serve(args: &Args, levels: &logging::Levels) -> Result<()> {
-    let lifeline = args.lifeline.map(take_lifeline);
+    let lifeline = args.lifeline.map(take_lifeline).transpose()?;
     let descriptor = args
         .launch
         .context("an engine is started with the descriptor of its launch (--launch)")?;
@@ -99,7 +99,7 @@ fn serve(args: &Args, levels: &logging::Levels) -> Result<()> {
 ///
 /// When the specification cannot be read or the sandbox cannot start.
 fn shadow(spec: i32, ipc: i32, lifeline: Option<i32>, levels: &logging::Levels) -> Result<()> {
-    let lifeline = lifeline.map(take_lifeline);
+    let lifeline = lifeline.map(take_lifeline).transpose()?;
     follow_lifeline(lifeline);
     service::raise_descriptor_limit().context("raising the descriptor limit")?;
     logging::init("Shadow", levels, logging::Output::Stderr);
@@ -115,11 +115,10 @@ fn shadow(spec: i32, ipc: i32, lifeline: Option<i32>, levels: &logging::Levels) 
 /// When the descriptor cannot be read or holds no launch.
 fn read_launch(descriptor: i32) -> Result<proto::config::EngineArgs> {
     use std::io::Read as _;
-    use std::os::fd::FromRawFd as _;
 
-    // SAFETY: the daemon passed this descriptor for the launch, and nothing else in this process
-    // owns it; the file takes it over and closes it.
-    let mut file = std::fs::File::from(unsafe { std::os::fd::OwnedFd::from_raw_fd(descriptor) });
+    let fd = service::take_inherited_fd(descriptor)
+        .with_context(|| format!("taking the launch descriptor {descriptor}"))?;
+    let mut file = std::fs::File::from(fd);
     let mut text = Vec::new();
     file.read_to_end(&mut text)
         .with_context(|| format!("reading the launch at descriptor {descriptor}"))?;
@@ -130,39 +129,19 @@ fn read_launch(descriptor: i32) -> Result<proto::config::EngineArgs> {
 /// Takes the lifeline at `descriptor`, which this process inherited from the daemon that
 /// supervises it (`--lifeline`): the descriptor turns close-on-exec, so no process this one starts
 /// takes it for its own.
-fn take_lifeline(descriptor: i32) -> i32 {
-    // SAFETY: fcntl takes integers only; the descriptor is this process's.
-    unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) };
-    descriptor
+fn take_lifeline(descriptor: i32) -> Result<std::os::fd::OwnedFd> {
+    service::take_inherited_fd(descriptor)
+        .with_context(|| format!("taking the lifeline descriptor {descriptor}"))
 }
 
 /// Ends this process once its supervisor is gone: the end of the lifeline's pipe
 /// arrives once the daemon, and every successor a hot restart passed its processes to, ended,
 /// however they ended; for a shadow sandbox, once its engine ended.
-fn follow_lifeline(lifeline: Option<i32>) {
-    let Some(descriptor) = lifeline else {
+fn follow_lifeline(lifeline: Option<std::os::fd::OwnedFd>) {
+    let Some(lifeline) = lifeline else {
         return;
     };
-    let watching = std::thread::Builder::new()
-        .name("lifeline".to_owned())
-        .spawn(move || {
-            let mut byte = [0_u8; 1];
-            loop {
-                // SAFETY: reads into a local byte from this process's descriptor.
-                let read = unsafe { libc::read(descriptor, byte.as_mut_ptr().cast(), 1) };
-                if read == 0 {
-                    eprintln!("the process that supervised this process is gone; exiting");
-                    // SAFETY: ends the process at once, as a signal would.
-                    unsafe { libc::_exit(1) };
-                }
-                if read < 0
-                    && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-                {
-                    return;
-                }
-            }
-        });
-    if let Err(error) = watching {
+    if let Err(error) = service::follow_lifeline(lifeline) {
         eprintln!("the lifeline's watch did not start: {error}");
     }
 }

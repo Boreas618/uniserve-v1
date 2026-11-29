@@ -36,7 +36,6 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import dataclasses
-import importlib.util
 import os
 import re
 import subprocess
@@ -50,21 +49,13 @@ MODEL_DIR = HERE.parent
 VERIF_DIR = MODEL_DIR.parent
 REPO = VERIF_DIR.parents[1]
 
-
-def _load_module(name: str, path: Path) -> Any:
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
 # The shared helpers import `tool_paths` by name from their own directory.
-sys.path.insert(0, str(VERIF_DIR))
-tool_paths = _load_module("_ctx_haz_tool_paths", VERIF_DIR / "tool_paths.py")
-shared_hazards = _load_module("_ctx_haz_shared", VERIF_DIR / "rust_hazards.py")
-tlc_drive = _load_module("_ctx_haz_tlc_drive", HERE / "tlc_drive.py")
+if str(VERIF_DIR) not in sys.path:
+    sys.path.insert(0, str(VERIF_DIR))
+import tool_paths  # noqa: E402
+
+shared_hazards = tool_paths.load_module("_ctx_haz_shared", VERIF_DIR / "rust_hazards.py")
+tlc_drive = tool_paths.load_module("_ctx_haz_tlc_drive", HERE / "tlc_drive.py")
 
 Mutation = shared_hazards.Mutation
 CONTEXTS = "core/src/contexts"
@@ -1312,12 +1303,6 @@ def suite_hazards() -> list[tuple[str, str]]:
     return pairs
 
 
-def rustc(args: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [tool_paths.find_rustc(), *args], capture_output=True, text=True
-    )
-
-
 def build(
     tmp: Path,
     mutations: tuple[Any, ...],
@@ -1334,35 +1319,15 @@ def build(
     shared_hazards.apply_mutations(src, mutations)
 
     lib = tmp / "libevoserve_core.rlib"
-    res = subprocess.run(
-        tlc_drive.rustc_lib(src / "lib.rs", lib, deps_tuple),
-        capture_output=True,
-        text=True,
-    )
+    res = shared_hazards.compile_core_rlib(src, lib, deps_tuple)
     if res.returncode != 0:
         return src / "lib.rs", f"crate compile failed:\n{res.stderr[-1500:]}"
     if not harness:
         return src / "lib.rs", None
 
-    (tmp / "harness.rs").write_text(HARNESS_RS)
-    res = rustc(
-        [
-            "--edition=2024",
-            "-C",
-            "panic=abort",
-            "--crate-type=bin",
-            "-Awarnings",
-            "-L",
-            f"dependency={deps_tuple[0]}",
-            "-L",
-            f"dependency={tmp}",
-            "--extern",
-            f"evoserve_core={lib}",
-            str(tmp / "harness.rs"),
-            "-o",
-            str(tmp / "harness"),
-        ]
-    )
+    harness_rs = tmp / "harness.rs"
+    harness_rs.write_text(HARNESS_RS)
+    res = shared_hazards.compile_core_bin(harness_rs, tmp / "harness", lib, deps_tuple)
     if res.returncode != 0:
         return src / "lib.rs", f"harness compile failed:\n{res.stderr[-1500:]}"
     return src / "lib.rs", None

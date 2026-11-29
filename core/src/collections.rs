@@ -105,6 +105,21 @@ impl<T> FifoQueue<T> {
         }
     }
 
+    /// Returns a reference to the oldest element at the front of the queue in O(1), if any.
+    pub fn peek_front(&self) -> (res: Option<&T>)
+        requires
+            self.wf(),
+        ensures
+            self.view().len() == 0 ==> res.is_none(),
+            self.view().len() > 0 ==> res == Some(&self.view()[0]),
+    {
+        if self.head == self.slots.len() {
+            None
+        } else {
+            self.slots[self.head].as_ref()
+        }
+    }
+
     /// Pops the oldest element from the front of the queue in amortized O(1).
     pub fn pop_front(&mut self) -> (res: Option<T>)
         requires
@@ -354,6 +369,20 @@ impl TableKey for u64 {
 
     fn key_hash(&self) -> (res: u64) {
         mix64(*self)
+    }
+
+    fn key_eq(&self, other: &Self) -> (res: bool) {
+        *self == *other
+    }
+}
+
+impl TableKey for usize {
+    open spec fn spec_hash(self) -> u64 {
+        spec_mix64(self as u64)
+    }
+
+    fn key_hash(&self) -> (res: u64) {
+        mix64(*self as u64)
     }
 
     fn key_eq(&self, other: &Self) -> (res: bool) {

@@ -9,20 +9,23 @@
 //   residual = bf16_rn(c)
 //   out      = bf16_rn(c · rsqrt(mean(c²) + eps) · (centred ? 1 + weight : weight))
 //
-// The base lends the multicast memory (`collective::multicast`: one region every rank of the
-// axis binds its memory to, and memory of the rank alone, zeroed when the communicator was
-// created) and launches the module as a collective of the axis (`collective::launch`); this
-// module owns how it divides the memory and the protocol of its barriers:
+// The module meets the other ranks through a symmetric buffer of its own
+// (`builtin-kernels/all_reduce_add_rms_norm`, which `core.rs` reserves through
+// `collective::symmetric`, zero-filled, with `kRegionBytes` of every rank's memory and
+// `kLocalBytes` of the rank's own) and is launched as a collective of the axis
+// (`collective::launch`); it owns the buffer's layout and the protocol of its barriers:
 //
 //   region  [0, 2 MiB)        one-shot slot 0       ping-pong by the call's sequence number
 //           [2 MiB, 4 MiB)    one-shot slot 1
-//           [4 MiB, 6 MiB)    `all_reduce` one-shot ping-pong slots (disjoint)
-//           [6 MiB, 30 MiB)   two-shot window       whole rows of a chunk (shared, exit-barrier synced)
-//           [30 MiB, 32 MiB)  flags (+0/+128 norm, +256/+384 ar, +512 argmax, +640 Lamport init)
-//           [32 MiB, 56 MiB)  3-ring zero-barrier Lamport one-shot slots (3 x 8 MiB, fixed rank lanes)
+//           [4 MiB, 28 MiB)   two-shot window       whole rows of a chunk (exit-barrier synced)
+//           [28 MiB, 52 MiB)  3-ring zero-barrier Lamport one-shot slots (3 x 8 MiB, fixed rank lanes)
+//           [52 MiB, +384)    flags (+0 one-shot, +128 two-shot, +256 Lamport init)
 //   local   [0, 256)          one-shot state        [0] seq, [8] gpu_done, [16] CTA arrivals
 //           [256, 512)        two-shot state        [0] seq, [8] gpu_done, [16] CTA arrivals
-//           [1280, 1536)      Lamport state         [0] init, [8] seq, [16] arrivals, [24..32] init barrier, [40..56] slot_n_u4[3]
+//           [512, 768)        Lamport state         [0] init, [8] seq, [16] arrivals, [24..32] init barrier, [40..56] slot_n_u4[3]
+//
+// The Lamport slots start zeroed; the first Lamport launch fills them with BF16 `-0.0` on every
+// rank behind a one-time barrier (`init`), the empty value of the protocol.
 //
 // Barriers are single-packet and GPU-aggregated: every CTA of a launch arrives on the rank's
 // local counter, the last one adds one to the flag through the multicast address, and every
@@ -1758,19 +1761,19 @@ namespace {
 
 constexpr int64_t kMiB = 1024 * 1024;
 constexpr int64_t kSlotBytes = 2 * kMiB;
-constexpr int64_t kTwoShotOffset = 6 * kMiB;
+constexpr int64_t kTwoShotOffset = 2 * kSlotBytes;
 constexpr int64_t kTwoShotBytes = 24 * kMiB;
-constexpr int64_t kFlagOffset = 30 * kMiB;
-constexpr int64_t kRegionBytes = 32 * kMiB;
-constexpr int64_t kTwoShotFlagOffset = 128;
-constexpr int64_t kLamportInitFlagOffset = 640;
-constexpr int64_t kLamportOffset = 32 * kMiB;
+constexpr int64_t kLamportOffset = kTwoShotOffset + kTwoShotBytes;
 constexpr int64_t kLamportSlotBytes = 8 * kMiB;
-constexpr int64_t kLamportEnd = kLamportOffset + 3 * kLamportSlotBytes;
+constexpr int64_t kFlagOffset = kLamportOffset + 3 * kLamportSlotBytes;
+constexpr int64_t kTwoShotFlagOffset = 128;
+constexpr int64_t kLamportInitFlagOffset = 256;
+// The bytes of every rank's memory the layout takes (`ALL_REDUCE_ADD_RMS_NORM_BUFFER` in
+// `core.rs`).
+constexpr int64_t kRegionBytes = kFlagOffset + 384;
 constexpr int64_t kStateBytes = 256;
-constexpr int64_t kLocalBytes = 2 * kStateBytes;
-constexpr int64_t kLamportLocalOffset = 1280;
-constexpr int64_t kLamportLocalEnd = kLamportLocalOffset + kStateBytes;
+constexpr int64_t kLamportLocalOffset = 2 * kStateBytes;
+constexpr int64_t kLocalBytes = kLamportLocalOffset + kStateBytes;
 constexpr unsigned kThreads = 256;
 // The widest hidden width a CTA's 256 threads hold whole: 4 vectors of 8 BF16 elements each.
 constexpr int64_t kMaxHidden = 8192;
@@ -1830,7 +1833,7 @@ int32_t launch(evoserve_all_reduce_add_rms_norm_call* call, cudaStream_t stream)
     return refuse(call, "all_reduce_add_rms_norm reduces rows of a multiple of 8 BF16 features, up to 8192");
   }
   if (call->region_bytes < kRegionBytes || call->local_bytes < kLocalBytes) {
-    return refuse(call, "all_reduce_add_rms_norm divides 32 MiB of multicast memory and 512 bytes of the rank's own");
+    return refuse(call, "all_reduce_add_rms_norm lays out 52 MiB + 384 bytes of its symmetric buffer and 768 bytes of the rank's own");
   }
   if (call->ranks < 2 || call->rank < 0 || call->rank >= call->ranks) {
     return refuse(call, "all_reduce_add_rms_norm meets two or more ranks");
@@ -1861,8 +1864,7 @@ int32_t launch(evoserve_all_reduce_add_rms_norm_call* call, cudaStream_t stream)
   // - `rows <= grid`: single-row `lamport_narrow_bf16` (BS=1..32)
   // - `grid < rows <= 2 * grid`: register-resident 2-row `lamport_multirow2_bf16` (BS=64)
   // - `rows > 2 * grid`: 2-row-pipelined `lamport_multirow_pipe2_bf16` (BS=128)
-  if (call->region_bytes >= kLamportEnd && call->local_bytes >= kLamportLocalEnd &&
-      call->hidden <= kNarrowHidden &&
+  if (call->hidden <= kNarrowHidden &&
       (call->ranks == 2 || call->ranks == 4 || call->ranks == 8) &&
       bytes * call->ranks <= kLamportSlotBytes) {
     const bool multirow = call->rows > grid;
