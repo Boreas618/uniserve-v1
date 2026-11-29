@@ -31,7 +31,6 @@ use evoserve::kv::Transport;
 use storage::protocol::{ArenaClass, AxisRange, PagePart, Region, Span};
 
 use super::handoff::{self, Rank, RunIndex};
-use super::imports::{byte_at, sole_field};
 use crate::buffer_pool::NamedPage;
 
 /// One block a handoff copies: its class, the lender's pages of it and the importer's, each in
@@ -62,7 +61,7 @@ impl<'a> Holder<'a> {
         Ok(Self {
             part,
             rank,
-            field: sole_field(rank)?,
+            field: rank.sole_field()?,
             runs: RunIndex::new(&rank.runs),
         })
     }
@@ -349,9 +348,10 @@ fn place(
 
     let mut row = 0;
     while row < rows {
-        let (read, read_left) = byte_at(&from.runs, from.field, source + row * source_pitch)?;
-        let (write, write_left) =
-            byte_at(&to.runs, to.field, destination + row * destination_pitch)?;
+        let (read, read_left) = from.runs.byte_at(from.field, source + row * source_pitch)?;
+        let (write, write_left) = to
+            .runs
+            .byte_at(to.field, destination + row * destination_pitch)?;
         let whole = (rows - row)
             .min(fitting(read_left, source_pitch))
             .min(fitting(write_left, destination_pitch));
@@ -363,13 +363,12 @@ fn place(
 
         let mut done = 0;
         while done < bytes {
-            let (read, read_left) =
-                byte_at(&from.runs, from.field, source + row * source_pitch + done)?;
-            let (write, write_left) = byte_at(
-                &to.runs,
-                to.field,
-                destination + row * destination_pitch + done,
-            )?;
+            let (read, read_left) = from
+                .runs
+                .byte_at(from.field, source + row * source_pitch + done)?;
+            let (write, write_left) = to
+                .runs
+                .byte_at(to.field, destination + row * destination_pitch + done)?;
             let stretch = (bytes - done).min(read_left).min(write_left);
             push(read, write, stretch, 1);
             done += stretch;
