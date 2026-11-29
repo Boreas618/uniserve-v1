@@ -674,7 +674,10 @@ impl Slots {
             0,
             &device.stream,
         )?);
-        Ok(())
+        if let Some((future, _)) = &device.future {
+            drop(platform::fill_u8(&future.lease(), 0, &device.stream)?);
+        }
+        self.unproposed()
     }
 
     /// The count table, `[slots, vocabulary]` I32.
