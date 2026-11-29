@@ -2811,21 +2811,46 @@ impl Node {
                 "the submitted image refused the deployment: {reason}"
             )),
             None => {
-                // The standby the handed-over epoch keeps starts as the change begins, as after
-                // the exec of a change this image's predecessor began.
-                if let Some(live) = self.live() {
-                    live.leader.replicas()[0].start_standby();
+                // An older daemon image that predates sysroot forwarding hands off a new binary
+                // under its own `EVOSERVE_SYSROOT`. If the waiting CLI still declares another
+                // sysroot on its command socket, re-exec once into that sysroot before reading
+                // the package or built-ins.
+                let sysroot_redirect =
+                    match chained_connection.as_ref().and_then(command::peer_sysroot) {
+                        Some(sysroot) => match other_sysroot(&sysroot) {
+                            Ok(true) => Some(Ok(sysroot)),
+                            Ok(false) => None,
+                            Err(reason) => Some(Err(reason)),
+                        },
+                        None => None,
+                    };
+                match sysroot_redirect {
+                    Some(Ok(sysroot)) => match std::env::current_exe() {
+                        Ok(image) => Err(self
+                            .hand_submission(submitted.address, image, sysroot, chained_connection)
+                            .await),
+                        Err(error) => Err(format!("reading this daemon's executable: {error:#}")),
+                    },
+                    Some(Err(reason)) => Err(reason),
+                    None => {
+                        // The standby the handed-over epoch keeps starts as the change begins, as
+                        // after the exec of a change this image's predecessor began.
+                        if let Some(live) = self.live() {
+                            live.leader.replicas()[0].start_standby();
+                        }
+                        let held = command
+                            .as_ref()
+                            .map_or_else(CancellationToken::new, command::Connection::held);
+                        let submission = Submission {
+                            held,
+                            connection: chained_connection,
+                            executed: true,
+                        };
+                        let applied =
+                            self.apply_address(submitted.address, submitted.force, &submission);
+                        Box::pin(applied).await
+                    }
                 }
-                let held = command
-                    .as_ref()
-                    .map_or_else(CancellationToken::new, command::Connection::held);
-                let submission = Submission {
-                    held,
-                    connection: chained_connection,
-                    executed: true,
-                };
-                let applied = self.apply_address(submitted.address, submitted.force, &submission);
-                Box::pin(applied).await
             }
         };
         match &ended {
