@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
@@ -279,17 +280,42 @@ extern "C" int32_t evoserve_launch(const evoserve_paged_attention_call* call, vo
   params.ptrAttentionSinks = nullptr;
 
   if (decode) {
-    // Use FlashInfer's stock 1-wave KV-split policy (`mMultiCtasKvScratchBytes = 0`):
-    // small batches still split KV across SMs within one wave (`CgaSmemReduction` / 1-wave
-    // `GmemReduction`), while large batches walk long contexts in lockstep without multi-wave
-    // GMEM partial reduction overhead.
+    // Enable FlashInfer's multi-wave KV split so long-context decode batches that under-fill
+    // a single SM wave (e.g. 128/148 = 86.5% at BS=64 with 2 splits, or BS=32 with 4 splits)
+    // expand to 2 or 4 waves of up to 16 splits while staying inside `CgaSmemReduction`
+    // (cluster-SMEM reduction with zero GMEM partial-reduction overhead, lifting SM utilization
+    // to 97.3%).
+    static const bool multi_wave_env = []() {
+      ::setenv("FLASHINFER_TRTLLM_GEN_MULTI_WAVE_KV_SPLIT", "1", 0);
+      return true;
+    }();
+    (void)multi_wave_env;
+
+    int32_t effective_sms = sm_count;
+    const int64_t base_ctas = call->batch * call->kv_heads;
+    if (base_ctas > 0 && call->head_dim < 512) {
+      const int64_t one_wave_splits = static_cast<int64_t>(sm_count) / base_ctas;
+      const int64_t two_wave_splits = (2 * static_cast<int64_t>(sm_count)) / base_ctas;
+      // FlashInfer's multi-wave rule triggers when `oneWaveSplits <= 2` and scales by 4 waves.
+      // When 1 wave yields 3-4 splits covering < 90% of SMs (e.g. 32 x 4 = 128 / 148 SMs),
+      // halving the reported SM count triggers a 2-wave split (`4 * (sm/2) / base_ctas`, e.g.
+      // 32 x 9 = 288 CTAs = 97.3% SM util) that still fits inside the 16-CTA CGA cluster limit.
+      if (one_wave_splits >= 3 && one_wave_splits <= 4 &&
+          base_ctas * one_wave_splits * 10 < static_cast<int64_t>(sm_count) * 9 &&
+          two_wave_splits > one_wave_splits && two_wave_splits <= 16 &&
+          call->max_kv_len >= two_wave_splits * 256) {
+        effective_sms = sm_count / 2;
+      }
+    }
+
+    params.mMultiProcessorCount = effective_sms;
     params.mMaskType = TrtllmGenAttentionMaskType::Causal;
     params.mKernelType = FmhaKernelType::Generation;
     params.mTileScheduler = TileScheduler::Static;
     params.mMultiCtasKvMode = true;
     params.multiCtasKvCounterPtr = reinterpret_cast<int32_t*>(arena);
     params.multiCtasKvScratchPtr = arena + counter;
-    params.mMultiCtasKvScratchBytes = 0;
+    params.mMultiCtasKvScratchBytes = static_cast<uint64_t>(call->workspace_bytes - counter);
     params.cumSeqLensQPtr = nullptr;
     params.cumSeqLensKvPtr = nullptr;
   } else {
