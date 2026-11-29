@@ -441,18 +441,17 @@ fn convert(
     }
     store.client().record_retained([staging]);
 
-    let converted = store.with_record(staging, |source, bytes| {
-        if bytes < weight.staging {
+    let converted = store.with_record(staging, |source| {
+        if source.bytes() < weight.staging {
             return Err(Error::Interface(format!(
-                "a staging of {bytes} bytes holds less than the {} its conversion reads",
+                "a staging of {} bytes holds less than the {} its conversion reads",
+                source.bytes(),
                 weight.staging
             )));
         }
         store.publish_device(key, length, |target, stream| {
             let runs = converter.upload(&weight.runs, stream)?;
-            // SAFETY: the staging stays mapped until this call returns and the weight's
-            // allocation until its put, both past the observation below; they do not overlap.
-            unsafe { converter.convert(&runs, (source, target), 1, stream)? };
+            converter.convert(&runs, (source, target), 1, stream)?;
             // The gather's completion point, observed before the put and the staging's release.
             let done = Event::new(EventFlags::default());
             done.record(stream)?;

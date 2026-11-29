@@ -493,11 +493,11 @@ impl WeightStore {
         Ok(derived)
     }
 
-    /// Runs `read` over the device address and length of the record `key` the Storage Server
-    /// retains on the store's GPU, mapped read-only for the call alone, then ends this rank's
-    /// retention of it; `None`, running nothing, when the server retains no such record. The
-    /// caller has observed the completion of every device read `read` issued before it returns,
-    /// since the mapping ends with the call.
+    /// Runs `read` over the lease of the record `key` the Storage Server retains on the store's
+    /// GPU, mapped read-only for the call alone, then ends this rank's retention of it; `None`,
+    /// running nothing, when the server retains no such record. The caller has observed the
+    /// completion of every device read `read` issued before it returns, since the mapping ends
+    /// with the call.
     ///
     /// # Errors
     ///
@@ -505,12 +505,14 @@ impl WeightStore {
     pub(crate) fn with_record<T>(
         &self,
         key: Key,
-        read: impl FnOnce(u64, u64) -> Result<T>,
+        read: impl FnOnce(&platform::Lease) -> Result<T>,
     ) -> Result<Option<T>> {
         let Some(mapping) = self.fetch(key)? else {
             return Ok(None);
         };
-        let read = read(mapping.address(), mapping.length);
+        let lease = mapping.lease()?;
+        let read = read(&lease);
+        drop(lease);
         drop(mapping);
         self.client
             .end_retention(&BTreeSet::from([key]), "releasing a record read once")?;
@@ -518,10 +520,10 @@ impl WeightStore {
     }
 
     /// Publishes the weight `key` of `length` bytes in an allocation of its own, its bytes
-    /// written on the device by `write` (the allocation's writable address and the store's
-    /// stream), read-only and retained by this rank's epoch, without mapping it: the load maps
-    /// it as any weight its GPU retains. `write` observes the completion of what it issued before
-    /// it returns ([`Self::publish_own`] synchronizes the stream again before the put).
+    /// written on the device by `write` (the allocation's writable lease and the store's stream),
+    /// read-only and retained by this rank's epoch, without mapping it: the load maps it as any
+    /// weight its GPU retains. `write` observes the completion of what it issued before it returns
+    /// ([`Self::publish_own`] synchronizes the stream again before the put).
     ///
     /// # Errors
     ///
@@ -530,7 +532,7 @@ impl WeightStore {
         &self,
         key: &WeightKey,
         length: u64,
-        write: impl FnOnce(u64, &Stream) -> Result<()>,
+        write: impl FnOnce(&platform::Lease, &Stream) -> Result<()>,
     ) -> Result<()> {
         let record = self.key(key);
         if lock(&self.state).mapped.contains_key(&record) {

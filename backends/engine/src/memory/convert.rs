@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use ops::{Arguments, Image, LaunchGrid, Operand};
-use platform::{DeviceAllocation, DeviceId, DevicePtr, DeviceRange, Lender, Stream};
+use platform::{DeviceAllocation, DeviceId, Lease, Stream};
 use tensor::DType;
 
 use crate::error::{Error, Result};
@@ -92,11 +92,10 @@ impl Converter {
             .iter()
             .flat_map(|index| index.to_le_bytes())
             .collect();
-        let index = DeviceAllocation::linear(self.device, bytes.len().max(4))?;
-        // SAFETY: the allocation holds `bytes.len()` bytes, and the host bytes are read before
-        // the call returns (a pageable source makes the copy synchronous with the host).
-        unsafe {
-            platform::memcpy_async(index.address(), bytes.as_ptr() as u64, bytes.len(), stream)?;
+        let index = Arc::new(DeviceAllocation::linear(self.device, bytes.len().max(4))?);
+        if !bytes.is_empty() {
+            let to = index.lease().slice(0, bytes.len() as u64)?;
+            platform::copy_from_host(&to, &bytes, stream)?.wait()?;
         }
         Ok(DeviceRuns {
             runs: runs.index.len() as u64,
@@ -110,19 +109,16 @@ impl Converter {
     /// Converts `matrices` matrices of `runs` from `source` into `target` on `stream`: matrix `m`
     /// of the input at `source + m * input`, of the output at `target + m * output`.
     ///
-    /// # Safety
-    ///
-    /// `source` holds `matrices` input matrices and `target` as many output matrices on this
-    /// converter's device, the two do not overlap, and both and `runs` stay valid until the
-    /// stream passes the launch.
+    /// The caller ensures `source` and `target` do not overlap and stay valid until `stream`
+    /// passes the launch.
     ///
     /// # Errors
     ///
-    /// When the launch fails.
-    pub(crate) unsafe fn convert(
+    /// When either lease is shorter than the matrices converted or the launch fails.
+    pub(crate) fn convert(
         &self,
         runs: &DeviceRuns,
-        (source, target): (u64, u64),
+        (source, target): (&Lease, &Lease),
         matrices: u64,
         stream: &Stream,
     ) -> Result<()> {
@@ -132,9 +128,15 @@ impl Converter {
             .iter()
             .enumerate()
             .find(|(_, (unit, _))| {
-                [runs.run, runs.input, runs.output, source, target]
-                    .iter()
-                    .all(|bytes| bytes % *unit as u64 == 0)
+                [
+                    runs.run,
+                    runs.input,
+                    runs.output,
+                    source.address(),
+                    target.address(),
+                ]
+                .iter()
+                .all(|bytes| bytes % *unit as u64 == 0)
             })
             .ok_or_else(|| Error::Invariant("every run is whole bytes".into()))?;
         let units = matrices * runs.runs * (runs.run / *unit as u64);
@@ -142,19 +144,15 @@ impl Converter {
             return Ok(());
         }
 
-        // The launch's operands, each leased for the launch from a lender of this call: the
-        // caller keeps the three ranges mapped until the stream passes the launch, and no capture
-        // is in progress, so no recording holds a lease past it.
-        let lender = Lender::new();
-        let operand = |address: u64, bytes: u64| -> Result<Operand> {
-            let range = DeviceRange::new(DevicePtr::from_address(address), bytes as usize);
-            // SAFETY: as above; the leases drop with this call.
-            let lease = unsafe { lender.lease(range) };
-            Ok(Operand::leased(&lease, DType::U8, &[bytes])?)
-        };
-        let index = operand(runs.index.address(), runs.runs * 4)?;
-        let source = operand(source, runs.input * matrices)?;
-        let target = operand(target, runs.output * matrices)?;
+        let index = Operand::leased(
+            &runs.index.lease().slice(0, runs.runs * 4)?,
+            DType::U8,
+            &[runs.runs * 4],
+        )?;
+        let source_bytes = runs.input * matrices;
+        let target_bytes = runs.output * matrices;
+        let source = Operand::leased(&source.slice(0, source_bytes)?, DType::U8, &[source_bytes])?;
+        let target = Operand::leased(&target.slice(0, target_bytes)?, DType::U8, &[target_bytes])?;
         let mut arguments = Arguments::new("gather_runs");
         arguments
             .pointer("index", &index)
@@ -184,7 +182,7 @@ pub(crate) struct DeviceRuns {
     input: u64,
     output: u64,
     /// Each output run's input run, `u32` each, [`nn::Runs::ZERO`] for zeros.
-    index: DeviceAllocation,
+    index: Arc<DeviceAllocation>,
 }
 
 #[cfg(test)]
@@ -269,24 +267,29 @@ mod tests {
         let device = DeviceId(0);
         let output = runs.output() * matrices;
         let runs = converter.upload(runs, stream).unwrap();
-        let source = DeviceAllocation::linear(device, input.len()).unwrap();
-        let target = DeviceAllocation::linear(device, output).unwrap();
+        let source = Arc::new(DeviceAllocation::linear(device, input.len().max(4)).unwrap());
+        let target = Arc::new(DeviceAllocation::linear(device, output.max(4)).unwrap());
         let mut read = vec![0xAA_u8; output];
-        // SAFETY: each copy and the launch stay within the allocations, which outlive the
-        // stream's synchronization below.
-        unsafe {
-            platform::memcpy_async(source.address(), input.as_ptr() as u64, input.len(), stream)
+        if !input.is_empty() {
+            let to = source.lease().slice(0, input.len() as u64).unwrap();
+            platform::copy_from_host(&to, input, stream)
+                .unwrap()
+                .wait()
                 .unwrap();
-            converter
-                .convert(
-                    &runs,
-                    (source.address(), target.address()),
-                    matrices as u64,
-                    stream,
-                )
-                .unwrap();
-            platform::memcpy_async(read.as_mut_ptr() as u64, target.address(), output, stream)
-                .unwrap();
+        }
+        let source_lease = source.lease();
+        let target_lease = target.lease();
+        converter
+            .convert(
+                &runs,
+                (&source_lease, &target_lease),
+                matrices as u64,
+                stream,
+            )
+            .unwrap();
+        if output > 0 {
+            let from = target.lease().slice(0, output as u64).unwrap();
+            platform::copy_to_host(&mut read, &from, stream).unwrap();
         }
         stream.synchronize().unwrap();
         read
