@@ -11,7 +11,10 @@ Protocol (aligned with deepinfer/examples/sweep/run_sweep.sh decode ce-128k 1310
          steady-state decode plateau where `running_requests == BS` on the server.
       3. Sample server `/metrics` at 10 Hz throughout the wave and measure the strict interior
          of the `running_requests == BS` plateau (trimming first & last sample so zero prefill
-         or drain leaks in):
+         or drain leaks in), intersected with the client's all-streaming
+         window [max(first token), min(last token)] on the same clock, so a
+         running gauge refreshed less often than every step cannot stretch
+         the plateau past the requests:
            - total_tok_s    = d(generation_tokens_total) / dt
            - per_gpu_tok_s  = total_tok_s / num_gpus
            - per_user_tok_s = total_tok_s / BS
@@ -461,10 +464,16 @@ def analyze_metrics_plateau(
         else:
             cur_run = []
 
-    # Also compute client-side overlap [max(first_ev), min(last_ev)] for cross-check!
+    # Client-side all-streaming window [max(first_ev), min(last_ev)]: every
+    # request has streamed its first token and none has finished. Its times
+    # and the samples' are both time.perf_counter() in this process.
     first_evs = [r["first_ev"] for r in ok_reqs if r["first_ev"] is not None]
     last_evs = [r["last_ev"] for r in ok_reqs if r["last_ev"] is not None]
     client_overlap_s = max(0.0, (min(last_evs) - max(first_evs))) if (first_evs and last_evs) else 0.0
+    if first_evs and last_evs:
+        client_lo, client_hi = max(first_evs), min(last_evs)
+    else:
+        client_lo, client_hi = float("-inf"), float("inf")
     ttfts = sorted(r["ttft_ms"] for r in ok_reqs if r["ttft_ms"] is not None)
     ttft_p50_ms = statistics.median(ttfts) if ttfts else 0.0
     ttft_spread_ms = (max(ttfts) - min(ttfts)) if ttfts else 0.0
@@ -473,9 +482,14 @@ def analyze_metrics_plateau(
     # For engines whose `/metrics` counters flush periodically (e.g. UniServe `report_period`),
     # measuring strictly between counter-jump ticks `[active_run[1], active_run[-1]]` eliminates
     # both startup/prefill contamination (skipped via active_run[0]) and flush-period aliasing.
+    # The plateau is the server's `running == bs` run intersected with the
+    # client's all-streaming window: a server gauge refreshed only every few
+    # steps (SGLang's, every decode log interval) may still read bs after the
+    # first request has finished.
     active_run = [
         idx for idx in best_run
         if idx > 0 and (samples[idx]["gen_toks"] > samples[idx - 1]["gen_toks"])
+        and client_lo <= samples[idx]["t"] <= client_hi
     ]
     if len(active_run) >= 6:
         # High-frequency counter updates (e.g. vLLM per-step or 250ms flushes): trim leading & trailing.
