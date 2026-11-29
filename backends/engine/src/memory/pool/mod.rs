@@ -60,7 +60,7 @@ pub mod segments;
 pub(crate) mod step;
 mod tables;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use platform::{Behind, CopyBatch, DeviceId, DevicePtr, DeviceRange, Issued, Lease, Stream};
@@ -254,6 +254,11 @@ pub struct KvCacheMemory {
     /// Newly attached pages per `(slot, class)` not yet read by a forward, populated only while
     /// memory tracing or the live device ledger is active (`platform::trace::wants("issue")`).
     pending_reads: HashMap<(u32, u8), Vec<Page>>,
+    /// Currently writable blocks per `(slot, class)`, maintained only while memory tracing or the
+    /// live device ledger is active (`platform::trace::wants("issue")`) so progress/decode steps
+    /// with device-computed cache positions inspect only the active tail blocks rather than
+    /// scanning every committed block of a long context.
+    writable_blocks: HashMap<(u32, u8), BTreeMap<u32, Vec<Page>>>,
 }
 
 impl KvCacheMemory {
@@ -303,6 +308,7 @@ impl KvCacheMemory {
             placement: None,
             host: None,
             pending_reads: HashMap::new(),
+            writable_blocks: HashMap::new(),
         })
     }
 
@@ -361,6 +367,7 @@ impl KvCacheMemory {
             placement: None,
             host: None,
             pending_reads: HashMap::new(),
+            writable_blocks: HashMap::new(),
         })
     }
 
@@ -837,9 +844,26 @@ impl KvCacheMemory {
                             .entry(key)
                             .or_default()
                             .extend(pages.iter().copied());
+                        if change.writable {
+                            self.writable_blocks
+                                .entry(key)
+                                .or_default()
+                                .insert(change.position, pages.clone());
+                        } else if let Some(blocks) = self.writable_blocks.get_mut(&key) {
+                            blocks.remove(&change.position);
+                            if blocks.is_empty() {
+                                self.writable_blocks.remove(&key);
+                            }
+                        }
                     }
                     None => {
                         self.pending_reads.remove(&key);
+                        if let Some(blocks) = self.writable_blocks.get_mut(&key) {
+                            blocks.remove(&change.position);
+                            if blocks.is_empty() {
+                                self.writable_blocks.remove(&key);
+                            }
+                        }
                     }
                 }
             }
@@ -1323,6 +1347,9 @@ impl KvCacheMemory {
         }
         let classes = self.config.layout.classes.len();
         let rows = &batch.columns.rows;
+        if rows.calls.is_empty() {
+            return Ok(());
+        }
         let tokens = rows.tokens();
         let mut seen_blocks: HashSet<(u32, u8, u32)> = HashSet::new();
         let mut seen_pages: HashSet<u64> = HashSet::new();
@@ -1373,16 +1400,15 @@ impl KvCacheMemory {
             }
 
             // Progress/decode steps compute cache positions on device (`cache_positions` may be
-            // `-1`): cover the slot's writable tail block(s) so partial writes and reads of freshly
-            // placed decode pages are checked too.
-            if !touched_any {
-                for (block, pages) in tables.entries(call.slot, class) {
-                    if !tables.writable(call.slot, class, block)
-                        || !seen_blocks.insert((call.slot, class, block))
-                    {
+            // `-1`): cover only the slot's currently writable tail blocks in O(1) per request so
+            // partial writes and reads of freshly placed decode pages are checked without scanning
+            // every committed block of a long context.
+            if !touched_any && let Some(blocks) = self.writable_blocks.get(&(call.slot, class)) {
+                for (&block, pages) in blocks {
+                    if !seen_blocks.insert((call.slot, class, block)) {
                         continue;
                     }
-                    for page in &pages {
+                    for page in pages {
                         let range = self.traced_arena(page);
                         seen_pages.insert(page.offset);
                         platform::trace::try_issue(stream.raw(), range, (true, false), false, 0)?;
