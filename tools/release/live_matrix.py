@@ -1809,9 +1809,9 @@ def run(arguments: argparse.Namespace) -> int:
             [str(evoserve), "serve", str(package)],
             out / "leader.log",
             run_environment(settings, runtime, visible),
+            package=package,
+            runtime=runtime,
         )
-        server.package = package
-        server.runtime = runtime
         owned.callback(server.stop)
         if hosts.peer is not None:
             server.wait("listening")
