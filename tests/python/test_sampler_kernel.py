@@ -14,12 +14,12 @@ history to the extra tokens a chain's rows count.
 from __future__ import annotations
 
 import ctypes
-import importlib.util
 import subprocess
 from pathlib import Path
 from types import ModuleType
 
 import pytest
+from evoserve_testing.packages import load_module
 
 torch = pytest.importorskip("torch")
 
@@ -62,11 +62,7 @@ PARENTS = [[-1, 0, 1, 2], [-1, 0, -1, 1]]
 def shape() -> ModuleType:
     """The ``logits_shape`` program's module."""
     path = SAMPLER / "logits_shape.py"
-    spec = importlib.util.spec_from_file_location("logits_shape", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_module("logits_shape", path)
 
 
 def history(ids: list[list[int]], parents: list[list[int]]) -> list[list[int]]:

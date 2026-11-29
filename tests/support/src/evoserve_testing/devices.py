@@ -28,7 +28,7 @@ import time
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
 
 import pynvml
 
@@ -44,6 +44,25 @@ def host_devices() -> tuple[int, ...]:
         return tuple(range(pynvml.nvmlDeviceGetCount()))
     finally:
         pynvml.nvmlShutdown()
+
+
+def check_cuda(result: Any) -> Any:
+    """Assert that a ``cuda.bindings.driver`` call succeeded and unwrap its
+    return values (``None`` for status-only calls, the single value for
+    one-output calls, or a tuple for multi-output calls).
+    """  # noqa: D205
+    from cuda.bindings import driver
+
+    if not isinstance(result, tuple):
+        assert result == driver.CUresult.CUDA_SUCCESS, (
+            f"CUDA driver error {result}"
+        )
+        return None
+    error, *values = result
+    assert error == driver.CUresult.CUDA_SUCCESS, f"CUDA driver error {error}"
+    if not values:
+        return None
+    return values[0] if len(values) == 1 else tuple(values)
 
 
 @dataclasses.dataclass(frozen=True)

@@ -13,6 +13,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from evoserve_testing.devices import check_cuda as _checked
 
 torch = pytest.importorskip("torch")
 
@@ -38,18 +39,6 @@ SOURCE = (
 
 #: A page column's value that names no page, as an int64.
 NO_PAGE = -1
-
-
-def _checked(result):
-    from cuda.bindings import driver
-
-    err = result[0] if isinstance(result, tuple) else result
-    assert err == driver.CUresult.CUDA_SUCCESS, f"CUDA driver error {err}"
-    return (
-        result[1]
-        if isinstance(result, tuple) and len(result) == 2
-        else result[1:]
-    )
 
 
 @pytest.fixture(scope="module")
