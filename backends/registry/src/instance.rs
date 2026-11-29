@@ -248,6 +248,14 @@ impl Module {
         self.bytes == other.bytes
     }
 
+    /// How many handles hold this compiled module: every clone of it, its copies with a device
+    /// slice ([`Module::with_slice`]) included, counts once. A cache of modules that holds the
+    /// only handle left knows nothing else uses the module, whose compiled code and registration
+    /// instance it may then release.
+    pub fn holders(&self) -> usize {
+        Arc::strong_count(&self.registrations)
+    }
+
     /// A module of `bytes` compiled as this one is: through its package cache's compiled code
     /// when it has one ([`Module::cached`]), in memory otherwise.
     pub(crate) fn alike(&self, bytes: &[u8]) -> Result<Self> {

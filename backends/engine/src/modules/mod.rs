@@ -284,7 +284,27 @@ fn prune_staging(stage_root: &Path, stage_pkg: &Path, staged: &Staged) -> io::Re
 /// the digest of its source ([`proto::config::Package::module`]). The kernel sources a package
 /// records are no part of its module, which never reads them, so packages of one module and other
 /// kernel sources share one module.
+///
+/// A module stays here while anything else holds it (a generation's schedulers, handlers and
+/// runtimes, a preparation, a comparison), so every holder of one source shares one compiled
+/// module; once nothing else does, [`release_unused_modules`] drops it at the next generation
+/// boundary, and a later request reads it again from the host's sealed module cache. Without
+/// that release the process would keep the compiled code and the registration instance of every
+/// module any generation ever served.
 static MODULES: OnceLock<Mutex<HashMap<(String, String), Module>>> = OnceLock::new();
+
+/// Drops every module of [`MODULES`] that nothing beside the map holds any more
+/// (`registry::Module::holders`), and returns how many it dropped: called at a generation
+/// boundary (a commit, a rollback, a discarded preparation, the shadow sandbox's release of a
+/// candidate), once the superseded generation released its handles.
+pub(crate) fn release_unused_modules() -> usize {
+    let mut modules = lock(MODULES.get_or_init(Mutex::default));
+    let before = modules.len();
+
+    // The map's own handle is the one left when no generation holds the module.
+    modules.retain(|_, module| module.holders() > 1);
+    before - modules.len()
+}
 
 /// The key `package`'s module is kept under in [`MODULES`].
 fn kept(package: &proto::config::Package) -> (String, String) {
@@ -809,6 +829,74 @@ pub(crate) fn computes_alike(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The process keeps a module only while something holds it: at a generation boundary a
+    /// module a generation still holds stays this process's (handed over by its digest alone, it
+    /// is that module), and one no generation holds any more is released, so that a node whose
+    /// module cache no longer has it holds it nowhere.
+    #[test]
+    fn a_module_no_generation_holds_is_released_at_a_boundary() {
+        use sha2::Digest as _;
+
+        // A digest no other package of the user's cache is of.
+        let digest: String = sha2::Sha256::digest(format!(
+            "released-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+        ))
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+        let package = proto::config::Package {
+            directory: "/nonexistent/deployment".to_owned(),
+            digest,
+            kernels: proto::config::Kernels::new(),
+        };
+        let bytes = wat::parse_str(format!(
+            r#"(module (@custom "{}" "{}") (func (export "served")))"#,
+            evoserve::abi::IDENTITY_SECTION,
+            evoserve::abi::IDENTITY
+        ))
+        .unwrap();
+
+        // A generation installs the module, and the host's module cache loses its sealed copy:
+        // what the process keeps is all that holds it.
+        let generation = installed(
+            &package,
+            Some(&Built {
+                wasm: bytes,
+                slice: None,
+            }),
+        )
+        .unwrap();
+        let named = cached_wasm_path(
+            &service::cache_directory().unwrap().join("packages"),
+            &package.digest,
+        )
+        .unwrap();
+        for path in [named.clone(), slice_path(&named)] {
+            let _ = fs::remove_file(&path);
+            let mut record = path.into_os_string();
+            record.push(".seal");
+            let _ = fs::remove_file(record);
+        }
+        let by_digest = Built {
+            wasm: Vec::new(),
+            slice: None,
+        };
+
+        // Held by the generation, the module outlives a boundary.
+        release_unused_modules();
+        let handed = installed(&package, Some(&by_digest)).expect("the generation holds it");
+        assert!(handed.same_bytes(&generation));
+
+        // Once the generation released it, the next boundary releases it too: a module handed
+        // over by its digest is then refused, the node holding neither it nor its source.
+        drop((generation, handed));
+        release_unused_modules();
+        let refused = installed(&package, Some(&by_digest)).expect_err("nothing holds it");
+        assert!(refused.to_string().contains("holds neither"), "{refused}");
+    }
 
     /// The module of a package is the bytes a base process built from its source and sealed
     /// under its digest: bytes and a slice another writer placed under that name are no module of

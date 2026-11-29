@@ -2798,15 +2798,18 @@ impl Session {
     }
 
     /// Unloads every module no generation the sandbox holds references any more (a dropped
-    /// candidate's, or the generation a commit replaced), and waits for the release of what the
-    /// dropped generations held: the sandbox keeps only what its next verification needs.
+    /// candidate's, or the generation a commit replaced), its GPU module images and its package
+    /// modules alike, and waits for the release of what the dropped generations held: the
+    /// sandbox keeps only what its next verification needs.
     fn release_unused(&self) {
         let unloaded = self.compiler.release_unused_images();
+        let released_modules = crate::modules::release_unused_modules();
         if let Err(error) = platform::reclaim::flush() {
             tracing::warn!(%error, "the shadow sandbox's released modules were not reclaimed");
         }
         tracing::info!(
             unloaded,
+            released_modules,
             "the shadow sandbox released the modules it no longer uses"
         );
     }
