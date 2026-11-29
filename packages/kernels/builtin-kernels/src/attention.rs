@@ -1975,19 +1975,20 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
                 values.blocks.strides()
             )));
         }
-        // An E4M3 cache's block scales; a dense cache reads none, and its launch states a
-        // placeholder for them.
+        // An E4M3 cache's block scales; a dense cache reads none, and its launch states null
+        // pointers for them, which its program never reads.
         let scaled = scale_of(NAME, "keys", &keys)?.is_some();
         if scale_of(NAME, "values", &values)?.is_some() != scaled {
             return Err(Error::new(format!(
                 "{NAME}: keys and values of one cache, scaled alike"
             )));
         }
-        let placeholder = Tensor::temporary(&[1], DType::F32);
-        let (key_scales, value_scales) = match scaled {
-            true => (&keys.scales, &values.scales),
-            false => (&placeholder, &placeholder),
-        };
+        fn scale_pointer(scales: &Tensor, scaled: bool) -> Arg<'_> {
+            match scaled {
+                true => Arg::Read(scales),
+                false => Arg::from(0),
+            }
+        }
         let max_pages = indexed_table(NAME, &keys, a.entry, tokens)?;
         let [selected, columns] = a.selection.shape()[..] else {
             return Err(Error::new(format!(
@@ -2039,8 +2040,8 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
                 Arg::Read(a.query),
                 Arg::Read(&keys.blocks),
                 Arg::Read(&values.blocks),
-                Arg::Read(key_scales),
-                Arg::Read(value_scales),
+                scale_pointer(&keys.scales, scaled),
+                scale_pointer(&values.scales, scaled),
                 Arg::Read(&keys.tables),
                 Arg::Read(a.entry),
                 Arg::Read(a.selection),
