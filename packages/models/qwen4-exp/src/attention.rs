@@ -316,7 +316,7 @@ impl Attention {
         placement: Placement<'_>,
     ) -> Result<Tensor> {
         use evoserve::primitives::Binary::{
-            Add, Div, Eq, Ge, Lt, Maximum, Minimum, Mul, Remainder, Sub,
+            Add, Div, Eq, Ge, Gt, Lt, Maximum, Minimum, Mul, Remainder, Sub,
         };
 
         let tokens = hidden.len();
@@ -365,14 +365,26 @@ impl Attention {
             // request, or a token past the last request). `named` is the U8 mask of the tokens
             // whose page is named: both comparisons are U8 masks, so their product is their
             // conjunction, and a U8 mask is what `where_cond` selects by.
-            let page = match chained {
-                true => field.token_pages.take(placement.ring, 0)?,
-                false => field.pages.take(&columns.state_entry, 0)?,
+            // A chained pass's row of no query is padding, whose stated token is some other
+            // row's: it reads and keeps no ring.
+            let (page, live) = match chained {
+                true => (
+                    field.token_pages.take(placement.ring, 0)?,
+                    placement
+                        .queries
+                        .take(&columns.state_entry, 0)?
+                        .scalar(Gt, 0.0)?
+                        .binary(&columns.live, Mul)?,
+                ),
+                false => (
+                    field.pages.take(&columns.state_entry, 0)?,
+                    columns.live.reshape(&[tokens])?,
+                ),
             };
             let first = page
                 .binary(&int(row_bytes as i64, &page)?, Div)?
                 .to_dtype(DType::I32)?;
-            let named = page.scalar(Ge, 0.0)?.binary(&columns.live, Mul)?;
+            let named = page.scalar(Ge, 0.0)?.binary(&live, Mul)?;
             let none = int(-1, &first)?.broadcast_as(&[tokens])?;
             let view = field
                 .arena
