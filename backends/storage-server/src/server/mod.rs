@@ -40,7 +40,6 @@ use crate::{child, directory, memory};
 pub use exec::Handoff;
 use kv_storage::{KvStorage, Task};
 use ledger::{Answer, Backing, DeviceStorage, GPUS, Input, Names, PARTS, refused};
-pub(crate) use peers::Secrets;
 pub use serve::{Rendering, Storage, list};
 use shoot::ShootDowns;
 
@@ -1992,7 +1991,11 @@ impl Server {
             return;
         }
         match self.sessions.holdings() {
-            Ok(holdings) => self.directory.report(holdings, &self.sessions.secrets()),
+            Ok(holdings) => {
+                let secrets = self.sessions.secrets();
+                self.directory
+                    .report(holdings, |deployment| secrets.get(deployment));
+            }
             Err(error) => tracing::warn!(%error, "the buffer pools' holdings are not read"),
         }
     }
