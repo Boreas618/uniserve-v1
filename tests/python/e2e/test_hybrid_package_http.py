@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from evoserve_testing import admin, chat, client, packages
+from evoserve_testing import admin, chat, client, handoffs, packages
 from evoserve_testing.assets import CHECKPOINTS
 from evoserve_testing.deployments import Deployments
 from evoserve_testing.packages import merged
@@ -99,23 +99,11 @@ SPECULATIVE = {"speculative_config": {"num_draft_tokens": 3}}
 VERIFICATIONS = "evoserve_spec_verify_rows_total"
 ACCEPTED = "evoserve_spec_verify_accepted_tokens_total"
 
-# The tokens the decode replica's batches computed, a counter of each
-# replica's scheduler reports.
-BATCH_TOKENS = "evoserve_batch_tokens_total"
-
 # The lines the engine writes when a rank serves the deployment's model
 # package, and when the package trapped and was loaded again
 # (`backends/engine/src/package/mod.rs`).
 SERVED = "the deployment's model package serves the checkpoint's architecture"
 RELOADED = "the model package trapped and was loaded again"
-
-# The decode replica's import counters.
-IMPORTS = "evoserve_request_imports_total"
-FAILED_IMPORTS = "evoserve_request_import_failures_total"
-
-# How long the scheduler's report may take to count the imports of the
-# requests a case responded, in seconds: thirty report periods.
-REPORTED_S = 30
 
 Ranked = list[list[tuple[str, set[str]]]]
 
@@ -236,7 +224,7 @@ def _accepted(server: Server) -> float:
     """  # noqa: D205
     server.wait_until(
         lambda: admin.counter(server, VERIFICATIONS) > 0,
-        REPORTED_S,
+        handoffs.REPORTED_S,
         "no verification that carried drafts was reported",
     )
     return admin.settled(
@@ -397,50 +385,6 @@ def _split() -> dict[str, Any]:
     return merged(layout, {"data_parallel_size": 2})
 
 
-def _failed_imports(server: Server, requests: int) -> float:
-    """The imports the decode replica responded as failed, once a report counts
-    at least `requests` imports and states nothing running or waiting.
-    """  # noqa: D205
-
-    def reported() -> bool:
-        imported = admin.counter(server, IMPORTS) + admin.counter(
-            server, FAILED_IMPORTS
-        )
-        busy = sum(
-            sample.value
-            for name in (
-                "evoserve_scheduler_running_requests",
-                "evoserve_scheduler_waiting_requests",
-            )
-            for sample in admin.gauge(server, name)
-        )
-        return imported >= requests and busy == 0
-
-    server.wait_until(
-        reported, REPORTED_S, "the requests' imports were not reported"
-    )
-    return admin.counter(server, FAILED_IMPORTS)
-
-
-@pytest.mark.gpus(2)
-def _warmed_up(server: Server, replica: str) -> bool:
-    """Whether `replica`'s reports admitted a request (the engine's warm-up
-    is the first) and state none running or waiting since.
-    """  # noqa: D205
-    admitted = admin.counter(
-        server, "evoserve_scheduler_admitted_requests_total", replica=replica
-    )
-    busy = sum(
-        sample.value
-        for name in (
-            "evoserve_scheduler_running_requests",
-            "evoserve_scheduler_waiting_requests",
-        )
-        for sample in admin.gauge(server, name, replica=replica)
-    )
-    return admitted >= 1 and busy == 0
-
-
 @pytest.mark.gpus(2)
 def test_a_hybrid_package_is_transferred_without_computing_its_prompt(
     deployments: Deployments, repository: Path
@@ -459,28 +403,25 @@ def test_a_hybrid_package_is_transferred_without_computing_its_prompt(
         merged(OPTIONS, _split()),
         name="package-split",
         calibration=deployments.calibration(),
-        dependencies={
-            **dependencies,
-            "disaggregation": {
-                "path": str(
-                    repository / "packages" / "schedules" / "disaggregation"
-                )
-            },
-        },
+        dependencies=packages.path_dependencies(
+            repository, "qwen36", "disaggregation"
+        ),
         main=SPLIT_MAIN,
     ) as server:
         # The decode replica's warm-up request, which the engine serves and
         # counts as any request (its prompt is computed there), has ended in
         # a report before the case reads the replica's batch tokens.
         server.wait_until(
-            lambda: _warmed_up(server, replica="1"),
-            REPORTED_S,
+            lambda: handoffs.warmed_up(server, replica="1"),
+            handoffs.REPORTED_S,
             "the decode replica's warm-up was not reported",
         )
-        before = admin.counter(server, BATCH_TOKENS, replica="1")
+        before = admin.counter(server, handoffs.BATCH_TOKENS, replica="1")
         responses = _completions(server.base_url, prompts)
-        failed = _failed_imports(server, len(prompts))
-        computed = admin.counter(server, BATCH_TOKENS, replica="1") - before
+        failed = handoffs.failed_imports(server, len(prompts))
+        computed = (
+            admin.counter(server, handoffs.BATCH_TOKENS, replica="1") - before
+        )
 
     decoded = [chat.ranked_tokens(response) for response in responses]
     # The decode replica computed none of the prompts: at most one position
