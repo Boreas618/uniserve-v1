@@ -24,7 +24,7 @@ use ::storage::protocol::{
     Allocation, ErrorKind, Event, FabricHandle, Location, Priority, Region, Response,
     STAGING_BYTES, Span, StorageRecord, TaskStatus, TensorRecord,
 };
-use evoserve_core::device_storage::{Derive, Done, TensorId};
+use evoserve_core::device_storage::{Derive, Done, Refusal, TensorId};
 
 use super::ledger::{Answer, Backing, Input, Meta, refused};
 use super::{Handling, Server, invalid};
@@ -96,6 +96,9 @@ impl Server {
             )));
         }
         if self.transfers.client.is_none() {
+            if self.transfers.starting() {
+                return Ok(Handling::Wait);
+            }
             return Err(super::transfers::unavailable());
         }
         let target = Region::Tensor {
@@ -140,13 +143,24 @@ impl Server {
         };
         let derive = match self.take(input) {
             Answer::Derive(derive) => derive,
+            Answer::Refused(Refusal::QuotaExceeded) => {
+                let deployment = self.deployment_of_proc(id);
+                return Err(self.quota_refusal(&deployment, location_id, &what));
+            }
             Answer::Refused(reason) => return Err(refused(reason, &what)),
             _ => return Err(invalid(&format!("{what}: the ledger answered nothing"))),
         };
         let Some(transfer_server) = self.transfers.client else {
             self.report(derive.failed());
+            if self.transfers.starting() {
+                return Ok(Handling::Wait);
+            }
             return Err(super::transfers::unavailable());
         };
+        if let Err(refusal) = self.check_transfer_context_quota(id, gpu, location_id) {
+            self.report(derive.failed());
+            return Err(refusal);
+        }
         self.derives.active.insert(
             tag,
             Deriving {
