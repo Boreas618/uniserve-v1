@@ -3905,13 +3905,16 @@ fn changed_paths(serving: &Keys, candidate: &Keys) -> Vec<String> {
         .collect()
 }
 
-/// Whether `stated` opens the same model target options as `serving` (draft count and
-/// acceptance rule, which `Model::open` reads alongside the modules). A change in any of
-/// these must remodel the sandbox rather than take the kernel-source-only path.
+/// Whether `stated` opens the same model target options as `serving` (draft count, acceptance
+/// rule, draft sample method, and external drafter checkpoint, which `Model::open` reads
+/// alongside the modules). A change in any of these must remodel the sandbox rather than take
+/// the kernel-source-only path.
 fn same_model_options(stated: &GraphOptions, serving: &GraphOptions) -> bool {
     stated.num_draft_tokens == serving.num_draft_tokens
         && stated.rejection_sample_method == serving.rejection_sample_method
+        && stated.draft_sample_method == serving.draft_sample_method
         && stated.synthetic_acceptance_length == serving.synthetic_acceptance_length
+        && stated.drafter == serving.drafter
 }
 
 /// What a rank of `model_runner` loads for a candidate of graph options `options`.
@@ -4733,6 +4736,14 @@ mod tests {
         let mut other_tau = synthetic.clone();
         other_tau.synthetic_acceptance_length = Some(3.0);
         assert!(!same_model_options(&other_tau, &synthetic));
+
+        let mut probabilistic = with_drafts.clone();
+        probabilistic.draft_sample_method = proto::config::DraftSampleMethod::Probabilistic;
+        assert!(!same_model_options(&probabilistic, &with_drafts));
+
+        let mut external_drafter = with_drafts.clone();
+        external_drafter.drafter = Some("/tmp/drafter".to_owned());
+        assert!(!same_model_options(&external_drafter, &with_drafts));
     }
 
     /// An engine's sandbox handle in `slot`, whose sandboxes run `program` and state their NCCL
