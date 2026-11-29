@@ -139,10 +139,6 @@ pub struct Checked {
     pub unwritten: usize,
     /// Every refusal, in the order of the records.
     pub refusals: Vec<Refusal>,
-    /// Device-table findings, in the order of the records: a unit given back while an entry
-    /// names it or before the steps issued while one did ended, or mapped again while an entry
-    /// names it (`NoStaleEntry` of `Device.tla`; checked here, not yet by `DeviceModel`).
-    pub stale: Vec<(Record, &'static str)>,
     /// Entries written and table-reading steps issued.
     pub entries: usize,
     pub readers: usize,
@@ -185,7 +181,11 @@ struct Names {
     ranges: HashMap<String, usize>,
     direct: Vec<bool>,
     /// The arena units the device tables name, by their first address.
-    units: HashSet<String>,
+    units: HashMap<String, usize>,
+    /// The device-table entries written, by `(stream, arena/entry)`.
+    entries: HashMap<(String, String), usize>,
+    /// Per entry index, its owning stream index.
+    entry_streams: Vec<usize>,
 }
 
 impl Names {
@@ -202,11 +202,24 @@ impl Names {
                 let next = names.ranks.len();
                 names.ranks.entry(rank.to_owned()).or_insert(next);
             }
-            if record.kind == "entry"
-                && let Ok(unit) = record.field("unit")
-                && unit != "-"
-            {
-                names.units.insert(unit.to_owned());
+            if record.kind == "entry" {
+                let stream_name = record.field("s")?;
+                let stream = names.streams[stream_name];
+                let arena = record.field("arena").unwrap_or("-");
+                let key = (
+                    stream_name.to_owned(),
+                    format!("{arena}/{}", record.field("e")?),
+                );
+                if !names.entries.contains_key(&key) {
+                    names.entries.insert(key, names.entry_streams.len());
+                    names.entry_streams.push(stream);
+                }
+                if let Ok(unit) = record.field("unit")
+                    && unit != "-"
+                {
+                    let next = names.units.len();
+                    names.units.entry(unit.to_owned()).or_insert(next);
+                }
             }
             if let Ok(range) = record.field("range")
                 && !names.ranges.contains_key(range)
@@ -234,13 +247,9 @@ struct Replay<'a> {
     followed: HashSet<usize>,
     /// The ranges whose contents the trace follows: it placed, mapped or wrote them.
     written: HashSet<usize>,
-    /// Each device-table entry the host wrote, by its stream and its arena and name: the unit
-    /// it names.
-    tbl: HashMap<(String, String), String>,
-    /// Each unit's stamp: the number of uses issued when an entry last stopped naming it.
-    stamp: HashMap<String, usize>,
-    /// The machine's numbers of the steps that read the device tables, in order.
-    readers: Vec<usize>,
+    /// Arena units already mapped, named by an entry, or given back: the initial startup `map` of
+    /// an untouched held unit needs no `Grow` because `DeviceModel::new` starts every unit held.
+    units_seen: HashSet<usize>,
     checked: Checked,
     /// Where each input goes, for the model check (`tools/verification/device/scripts/trace.py`).
     steps: Option<&'a mut dyn Write>,
@@ -333,6 +342,7 @@ impl Replay<'_> {
             fill: true,
             moved: false,
             lease,
+            tables: false,
         })?;
         let point = self.model.counts().1;
         self.take(DeviceInput::Record { stream })?;
@@ -341,38 +351,43 @@ impl Replay<'_> {
         Ok(())
     }
 
-    /// Checks a give-back (`unmap`) or a grow (`map`) of `unit` against the device tables
-    /// (`GiveBack` and `Grow` of `Device.tla`).
-    fn unit(&mut self, record: &Record, unit: &str, grow: bool) {
-        // A unit unmapped because its owner dropped took the tables that named it along.
-        let dropped = record.field("drop") == Ok("1");
-        if !dropped && self.tbl.values().any(|named| named == unit) {
-            let finding = match grow {
-                true => "a unit mapped again while an entry names it",
-                false => "a unit given back while an entry names it",
-            };
-            self.checked.stale.push((record.clone(), finding));
-            return;
+    /// Passes table writes sitting at the head of streams whose host entries already cleared
+    /// `unit`, before a `Grow` of `unit` (`Grow` requires neither `tbl` nor `dtbl` to name it).
+    /// Never passes uses, records, or waits.
+    fn pass_cleared_tables(&mut self, unit: usize) -> Result<(), String> {
+        for entry in 0..self.model.entries_len() {
+            if self.model.dtbl_unit(entry) == Some(unit) && self.model.tbl_unit(entry) != Some(unit)
+            {
+                let stream = self.names.entry_streams[entry];
+                while !self.model.is_lost(stream)
+                    && matches!(self.model.next_item(stream), Some(Item::Table(_)))
+                {
+                    self.checked.passes += 1;
+                    if self.take(DeviceInput::Pass { stream })?.is_some() {
+                        break;
+                    }
+                    if self.model.dtbl_unit(entry) != Some(unit) {
+                        break;
+                    }
+                }
+            }
         }
-        if grow {
-            return;
-        }
-        let stamp = self.stamp.get(unit).copied().unwrap_or(0);
-        if self
-            .readers
-            .iter()
-            .take_while(|reader| **reader < stamp)
-            .any(|reader| !self.model.ended(*reader))
-        {
-            self.checked.stale.push((
-                record.clone(),
-                "a unit given back before a step issued while an entry named it ended",
-            ));
-        }
+        Ok(())
     }
 
-    /// Replays one record; the rule its input broke when it was refused.
-    fn replay(&mut self, record: &Record) -> Result<Option<Rule>, String> {
+    /// Gives `input` to the machine and records any refusal against `record`.
+    fn apply(&mut self, record: &Record, input: DeviceInput) -> Result<(), String> {
+        if let Some(rule) = self.take(input)? {
+            self.checked.refusals.push(Refusal {
+                record: record.clone(),
+                rule,
+            });
+        }
+        Ok(())
+    }
+
+    /// Replays one record, appending any refusals to `self.checked.refusals`.
+    fn replay(&mut self, record: &Record) -> Result<(), String> {
         if record.kind == "entry" {
             // An entry is one of an arena's tables, written and read on one stream.
             let arena = record.field("arena").unwrap_or("-");
@@ -380,29 +395,17 @@ impl Replay<'_> {
                 record.field("s")?.to_owned(),
                 format!("{arena}/{}", record.field("e")?),
             );
-            let unit = record.field("unit")?;
-            let previous = match unit {
-                "-" => self.tbl.remove(&key),
-                unit => self.tbl.insert(key, unit.to_owned()),
+            let entry = self.names.entries[&key];
+            let unit = match record.field("unit")? {
+                "-" => None,
+                name => {
+                    let id = self.names.units[name];
+                    self.units_seen.insert(id);
+                    Some(id)
+                }
             };
-            if let Some(previous) = previous
-                && previous != unit
-            {
-                self.stamp.insert(previous, self.model.counts().2);
-            }
             self.checked.entries += 1;
-            return Ok(None);
-        }
-        if (record.kind == "unmap" || record.kind == "map")
-            && let Ok(range) = record.field("range")
-            && self.names.units.contains(range)
-        {
-            let unit = range.to_owned();
-            self.unit(record, &unit, record.kind == "map");
-        }
-        if record.kind == "issue" && record.field("tables") == Ok("1") {
-            self.readers.push(self.model.counts().2);
-            self.checked.readers += 1;
+            return self.apply(record, DeviceInput::SetEntry { entry, unit });
         }
         let input = match record.kind.as_str() {
             "issue" => {
@@ -422,6 +425,7 @@ impl Replay<'_> {
                 let write = record.field("w")? == "1";
                 // A trace written before `fill` was stated took every write for a fill.
                 let fill = record.field("fill").map_or(write, |fill| fill == "1");
+                let tables = record.field("tables") == Ok("1");
                 if fill {
                     self.written.insert(range);
                 } else if !write {
@@ -429,6 +433,7 @@ impl Replay<'_> {
                 }
                 self.checked.uses += 1;
                 self.checked.moves += usize::from(moved);
+                self.checked.readers += usize::from(tables);
                 DeviceInput::Issue {
                     stream: self.stream(record)?,
                     rank,
@@ -438,6 +443,7 @@ impl Replay<'_> {
                     fill,
                     moved,
                     lease,
+                    tables,
                 }
             }
             "record" => {
@@ -451,18 +457,18 @@ impl Replay<'_> {
                 let stream = self.stream(record)?;
                 let Some(&point) = self.points.get(&record.number("p")?) else {
                     self.checked.unknown_points += 1;
-                    return Ok(None);
+                    return Ok(());
                 };
                 if self.model.point(point).map(|(on, _)| on) == Some(stream) {
                     self.checked.own_waits += 1;
-                    return Ok(None);
+                    return Ok(());
                 }
                 DeviceInput::Wait { stream, point }
             }
             "observe" => {
                 let Some(&point) = self.points.get(&record.number("p")?) else {
                     self.checked.unknown_points += 1;
-                    return Ok(None);
+                    return Ok(());
                 };
                 self.checked.observations += 1;
                 self.pass_to(point)?;
@@ -500,6 +506,13 @@ impl Replay<'_> {
                 }
             }
             "map" => {
+                let name = record.field("range")?;
+                if let Some(&unit) = self.names.units.get(name)
+                    && !(self.units_seen.insert(unit) && self.model.unit_held(unit))
+                {
+                    self.pass_cleared_tables(unit)?;
+                    self.apply(record, DeviceInput::Grow { unit })?;
+                }
                 let range = self.range(record)?;
                 self.followed.insert(range);
                 self.written.insert(range);
@@ -516,6 +529,21 @@ impl Replay<'_> {
                 DeviceInput::Release { range }
             }
             "unmap" => {
+                let name = record.field("range")?;
+                if let Some(&unit) = self.names.units.get(name) {
+                    self.units_seen.insert(unit);
+                    // A unit unmapped because its owner dropped took the tables that named it
+                    // along: clear any entry naming it (stamping all steps issued so far) before
+                    // checking the give-back.
+                    if record.field("drop") == Ok("1") {
+                        for entry in 0..self.model.entries_len() {
+                            if self.model.tbl_unit(entry) == Some(unit) {
+                                self.take(DeviceInput::SetEntry { entry, unit: None })?;
+                            }
+                        }
+                    }
+                    self.apply(record, DeviceInput::GiveBack { unit })?;
+                }
                 let range = self.range(record)?;
                 self.follow(range)?;
                 self.checked.unmaps += 1;
@@ -523,10 +551,10 @@ impl Replay<'_> {
             }
             // What spare segments and captured graphs' views are, for reading beside the device's
             // faults; the machine's ranges and leases state what it checks of them.
-            "arena" | "spare" | "capture" | "captured" | "view" => return Ok(None),
+            "arena" | "spare" | "capture" | "captured" | "view" => return Ok(()),
             other => return Err(format!("line {}: no record kind {other}", record.line)),
         };
-        self.take(input)
+        self.apply(record, input)
     }
 }
 
@@ -538,22 +566,37 @@ impl Replay<'_> {
 pub fn check(records: &[Record], steps: Option<&mut dyn Write>) -> Result<Checked, String> {
     let names = Names::of(records)?;
     let mut replay = Replay {
-        model: DeviceModel::new(names.streams.len(), names.ranks.len(), &names.direct),
+        model: DeviceModel::new(
+            names.streams.len(),
+            names.ranks.len(),
+            &names.direct,
+            names.units.len(),
+            &names.entry_streams,
+        ),
         names,
         points: HashMap::new(),
         leases: HashMap::new(),
         followed: HashSet::new(),
         written: HashSet::new(),
-        tbl: HashMap::new(),
-        stamp: HashMap::new(),
-        readers: Vec::new(),
+        units_seen: HashSet::new(),
         checked: Checked::default(),
         steps,
     };
     if let Some(steps) = replay.steps.as_mut() {
+        let entries = if replay.names.entry_streams.is_empty() {
+            "-".to_owned()
+        } else {
+            replay
+                .names
+                .entry_streams
+                .iter()
+                .map(|stream| stream.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
         writeln!(
             steps,
-            "streams={} ranks={} direct={}",
+            "streams={} ranks={} direct={} units={} entries={entries}",
             replay.names.streams.len(),
             replay.names.ranks.len(),
             replay
@@ -561,18 +604,14 @@ pub fn check(records: &[Record], steps: Option<&mut dyn Write>) -> Result<Checke
                 .direct
                 .iter()
                 .map(|direct| if *direct { '1' } else { '0' })
-                .collect::<String>()
+                .collect::<String>(),
+            replay.names.units.len(),
         )
         .map_err(|error| error.to_string())?;
     }
     for record in records {
         replay.checked.records += 1;
-        if let Some(rule) = replay.replay(record)? {
-            replay.checked.refusals.push(Refusal {
-                record: record.clone(),
-                rule,
-            });
-        }
+        replay.replay(record)?;
     }
     Ok(replay.checked)
 }
@@ -590,13 +629,15 @@ fn step(input: &DeviceInput) -> String {
             fill,
             moved,
             lease,
+            tables,
         } => format!(
-            "issue {stream} {} {batch} {range} {} {} {} {}",
+            "issue {stream} {} {batch} {range} {} {} {} {} {}",
             optional(rank),
             u8::from(write),
             u8::from(fill),
             u8::from(moved),
-            optional(lease)
+            optional(lease),
+            u8::from(tables)
         ),
         DeviceInput::Record { stream } => format!("record {stream}"),
         DeviceInput::Wait { stream, point } => format!("wait {stream} {point}"),
@@ -610,6 +651,9 @@ fn step(input: &DeviceInput) -> String {
         DeviceInput::Release { range } => format!("release {range}"),
         DeviceInput::Unmap { range } => format!("unmap {range}"),
         DeviceInput::Place { range } => format!("place {range}"),
+        DeviceInput::SetEntry { entry, unit } => format!("entry {entry} {}", optional(unit)),
+        DeviceInput::GiveBack { unit } => format!("giveback {unit}"),
+        DeviceInput::Grow { unit } => format!("grow {unit}"),
     }
 }
 
@@ -671,9 +715,6 @@ pub fn describe(checked: &Checked, first: usize) -> String {
         *by_rule.entry(format!("{:?}", refusal.rule)).or_default() += 1;
     }
     let mut text = String::new();
-    for (record, finding) in checked.stale.iter().take(first) {
-        let _ = write!(text, "line {} `{record}`: {finding}; ", record.line);
-    }
     for (rule, count) in &by_rule {
         let _ = write!(text, "{rule} {count}; ");
     }
@@ -787,8 +828,9 @@ release t=6 range=addr:0x8000
 unmap t=7 range=addr:0x8000
 ";
         let checked = check(&records(text), None).unwrap();
-        assert_eq!(checked.stale.len(), 1, "{}", describe(&checked, 3));
-        assert_eq!(checked.stale[0].0.line, 7);
+        assert_eq!(checked.refusals.len(), 1, "{}", describe(&checked, 3));
+        assert_eq!(checked.refusals[0].rule, Rule::Stamp);
+        assert_eq!(checked.refusals[0].record.line, 7);
 
         // Once the step's point was observed, the give-back is in order.
         let observed = text.replace(
@@ -796,7 +838,86 @@ unmap t=7 range=addr:0x8000
             "record t=5 s=0x10 p=9\nobserve t=5 p=9\nrelease t=6",
         );
         let checked = check(&records(&observed), None).unwrap();
-        assert!(checked.stale.is_empty(), "{}", describe(&checked, 3));
+        assert!(checked.refusals.is_empty(), "{}", describe(&checked, 3));
+    }
+
+    #[test]
+    fn a_unit_given_back_while_an_entry_names_it_is_refused() {
+        let text = "\
+map t=1 range=addr:0x8000
+entry t=2 s=0x10 arena=addr:0x5000 e=0.1.0 unit=addr:0x8000
+release t=3 range=addr:0x8000
+unmap t=4 range=addr:0x8000
+";
+        let checked = check(&records(text), None).unwrap();
+        assert_eq!(checked.refusals.len(), 1, "{}", describe(&checked, 3));
+        assert_eq!(checked.refusals[0].rule, Rule::Table);
+        assert_eq!(checked.refusals[0].record.line, 4);
+    }
+
+    /// A teardown unmap (`drop=1`) clears entries that still name the unit, so a clean teardown
+    /// is taken, while an in-flight step that read the entry is still refused (`Rule::Stamp`).
+    #[test]
+    fn a_teardown_unmap_still_refuses_an_in_flight_table_reading_step() {
+        let base = "\
+map t=1 range=addr:0x1000
+grant t=2 l=3 range=addr:0x1000
+map t=3 range=addr:0x8000
+entry t=4 s=0x10 arena=addr:0x5000 e=0.1.0 unit=addr:0x8000
+issue t=5 s=0x10 rank=- batch=0 range=addr:0x1000 w=1 fill=0 move=0 tables=1 lease=3
+release t=6 range=addr:0x8000
+unmap t=7 range=addr:0x8000 drop=1
+";
+        let checked = check(&records(base), None).unwrap();
+        assert_eq!(checked.refusals.len(), 1, "{}", describe(&checked, 3));
+        assert_eq!(checked.refusals[0].rule, Rule::Stamp);
+        assert_eq!(checked.refusals[0].record.line, 7);
+
+        let observed = base.replace(
+            "release t=6",
+            "record t=5 s=0x10 p=9\nobserve t=5 p=9\nrelease t=6",
+        );
+        let checked = check(&records(&observed), None).unwrap();
+        assert!(checked.refusals.is_empty(), "{}", describe(&checked, 3));
+    }
+
+    /// Two ranks (two streams) owning distinct entries naming the same arena unit: giving the unit
+    /// back and regrowing it succeeds once both entries are cleared and steps ended, and fails if
+    /// either stream's entry still names the unit.
+    #[test]
+    fn multi_stream_table_entries_give_back_and_grow_round_trip() {
+        let text = "\
+map t=1 range=addr:0x1000
+grant t=2 l=1 range=addr:0x1000
+map t=3 range=addr:0x2000
+grant t=4 l=2 range=addr:0x2000
+map t=5 range=addr:0x8000
+entry t=6 s=0x10 arena=addr:0x5000 e=0.0.0 unit=addr:0x8000
+entry t=7 s=0x20 arena=addr:0x6000 e=0.0.0 unit=addr:0x8000
+issue t=8 s=0x10 rank=- batch=0 range=addr:0x1000 w=1 fill=0 move=0 tables=1 lease=1
+issue t=9 s=0x20 rank=- batch=0 range=addr:0x2000 w=1 fill=0 move=0 tables=1 lease=2
+record t=10 s=0x10 p=1
+record t=11 s=0x20 p=2
+observe t=12 p=1
+observe t=13 p=2
+entry t=14 s=0x10 arena=addr:0x5000 e=0.0.0 unit=-
+entry t=15 s=0x20 arena=addr:0x6000 e=0.0.0 unit=-
+release t=16 range=addr:0x8000
+unmap t=17 range=addr:0x8000
+map t=18 range=addr:0x8000
+entry t=19 s=0x20 arena=addr:0x6000 e=0.0.0 unit=addr:0x8000
+issue t=20 s=0x20 rank=- batch=0 range=addr:0x2000 w=1 fill=0 move=0 tables=1 lease=2
+record t=21 s=0x20 p=3
+observe t=22 p=3
+";
+        let mut steps = Vec::new();
+        let checked = check(&records(text), Some(&mut steps)).unwrap();
+        assert!(checked.refusals.is_empty(), "{}", describe(&checked, 3));
+        let steps_text = String::from_utf8(steps).unwrap();
+        assert!(steps_text.contains("giveback 0"));
+        assert!(steps_text.contains("grow 0"));
+        assert!(steps_text.contains("entry 0 0"));
+        assert!(steps_text.contains("entry 1 0"));
     }
 
     #[test]
