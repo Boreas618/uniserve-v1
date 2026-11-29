@@ -106,6 +106,20 @@ fn expect(
     Ok(())
 }
 
+/// Refuses an output `tensor` unless it is `shape` of BF16. An output is a step temporary whose
+/// storage this launch makes (`Tensor::temporary`, contiguous by construction): before the launch
+/// it has no storage, so its extents and type are what can be checked, not its strides.
+fn expect_made(operator: &str, name: &str, tensor: &Tensor, shape: &[usize]) -> Result<()> {
+    if tensor.shape() != shape || tensor.dtype() != DType::Bf16 {
+        return Err(Error::new(format!(
+            "{operator}: {name} is {:?} {:?}, {shape:?} BF16 expected",
+            tensor.shape(),
+            tensor.dtype()
+        )));
+    }
+    Ok(())
+}
+
 /// The requests of a lent field and its step's span, refusing a step the chain does not serve.
 fn step(operator: &str, field: &Field, tokens: usize) -> Result<(usize, usize)> {
     let requests = field.lengths.len();
@@ -170,27 +184,9 @@ impl Kernel<GatedDeltaMoe> for ChainLayer {
         expect(NAME, "output", a.output, &[tokens, HIDDEN], DType::Bf16)?;
         expect(NAME, "logits", a.logits, &[tokens, STREAMS], DType::Bf16)?;
         expect(NAME, "weights", a.weights, &[WEIGHT_BYTES], DType::U8)?;
-        expect(
-            NAME,
-            "streams_out",
-            a.streams_out,
-            &[tokens, width],
-            DType::Bf16,
-        )?;
-        expect(
-            NAME,
-            "output_out",
-            a.output_out,
-            &[tokens, HIDDEN],
-            DType::Bf16,
-        )?;
-        expect(
-            NAME,
-            "logits_out",
-            a.logits_out,
-            &[tokens, STREAMS],
-            DType::Bf16,
-        )?;
+        expect_made(NAME, "streams_out", a.streams_out, &[tokens, width])?;
+        expect_made(NAME, "output_out", a.output_out, &[tokens, HIDDEN])?;
+        expect_made(NAME, "logits_out", a.logits_out, &[tokens, STREAMS])?;
         let properties = compute::properties()?;
         if properties.capability != (10, 0) {
             return Err(Error::new(format!(
