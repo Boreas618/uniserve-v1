@@ -143,11 +143,7 @@ fn sysroot() -> Option<&'static Path> {
 /// What a module of a process that holds no device is keyed for: its keys only name the modules a
 /// profile run reaches, and no module of it is compiled or loaded.
 fn meta_build() -> Arc<Build> {
-    Arc::new(Build {
-        toolchain: "meta".to_owned(),
-        target: "meta".to_owned(),
-        device: "meta".to_owned(),
-    })
+    Arc::new(Build::new("meta", "meta", "meta"))
 }
 
 /// Makes the built-in kernels the process's base with modules keyed for no device, unless the

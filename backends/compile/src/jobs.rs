@@ -409,8 +409,8 @@ impl Jobs {
             }),
         };
 
-        let toolchain = match (&environment, cache.toolchain()) {
-            (Ok((_, toolchain)), _) => toolchain.identity().to_owned(),
+        let toolchains = match (&environment, cache.toolchain()) {
+            (Ok((_, toolchain)), _) => toolchain.identities().clone(),
             (Err(_), Some(recorded)) => recorded,
             (Err(error), None) => {
                 return Err(Error::Toolchain {
@@ -423,14 +423,10 @@ impl Jobs {
             }
         };
         if let Ok((_, described)) = &environment {
-            cache.record_toolchain(described.identity())?;
+            cache.record_toolchain(described.identities())?;
         }
 
-        let build = Build {
-            toolchain,
-            target: target.as_str().to_owned(),
-            device,
-        };
+        let build = Build::from_toolchains(toolchains, target.as_str(), device);
         std::fs::create_dir_all(&slots).map_err(|error| Error::io(&slots, error))?;
         Ok(Self {
             cache,
@@ -586,7 +582,7 @@ impl Jobs {
             constants: constants(&request.constants),
             target: self.build.target.clone(),
             device: self.build.device.clone(),
-            toolchain: self.build.toolchain.clone(),
+            toolchain: self.build.toolchain_for(request.source.kind()).to_owned(),
         };
         let published = self.cache.publish(&request.key, &staged, &record);
         if published.is_err() {

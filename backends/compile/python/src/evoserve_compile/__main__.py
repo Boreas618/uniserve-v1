@@ -31,18 +31,32 @@ import pathlib
 import sys
 from collections.abc import Callable
 
-from evoserve_compile import cute_dsl, fetch, toolchain, triton
 from evoserve_compile.request import Request
 
-#: How each source kind is compiled.
+
+def _compile_triton(request: Request) -> None:
+    from evoserve_compile import triton
+
+    triton.build(request)
+
+
+def _compile_cute_dsl(request: Request) -> None:
+    from evoserve_compile import cute_dsl
+
+    cute_dsl.build(request, importlib.import_module(request.module).spec)
+
+
+def _compile_cuda(request: Request) -> None:
+    importlib.import_module(request.module).compile(request)
+
+
+#: How each source kind is compiled, importing each heavy compiler stack lazily
+#: so ``toolchain --json``, ``provision``, and unrelated compile kinds never pay
+#: for unused Triton or CuTe DSL imports.
 DRIVERS: dict[str, Callable[[Request], None]] = {
-    "triton": triton.build,
-    "cute_dsl": lambda request: cute_dsl.build(
-        request, importlib.import_module(request.module).spec
-    ),
-    "cuda": lambda request: importlib.import_module(request.module).compile(
-        request
-    ),
+    "triton": _compile_triton,
+    "cute_dsl": _compile_cute_dsl,
+    "cuda": _compile_cuda,
 }
 
 
@@ -57,11 +71,15 @@ def compile_request(request: Request) -> None:
     request.output.mkdir(parents=True, exist_ok=True)
     # The job runs the package's code, and the cache of pins is every job's:
     # the job only reads it, and what it misses the compile cache provisions.
+    from evoserve_compile import fetch
+
     fetch.read_only(request.misses)
     driver(request)
 
 
 def describe_toolchain(as_json: bool) -> None:
+    from evoserve_compile import toolchain
+
     described = toolchain.describe()
     if as_json:
         print(described.to_json())
@@ -82,6 +100,8 @@ def describe_toolchain(as_json: bool) -> None:
 
 
 def provision(options: argparse.Namespace) -> int:
+    from evoserve_compile import fetch
+
     source = fetch.pin(options.pin)
     try:
         files = fetch.manifest(source, options.cache, options.offline)
@@ -95,6 +115,8 @@ def provision(options: argparse.Namespace) -> int:
 
 
 def arguments(argv: list[str] | None) -> argparse.Namespace:
+    from evoserve_compile import fetch
+
     parser = argparse.ArgumentParser(
         prog="evoserve-compile",
         description="the compile cache's toolchain environment",
