@@ -55,7 +55,10 @@ struct Prepare {
     const int* trailing;
     int tokens;
     // Outputs of every token row.
-    bf16* query;
+    // The queries: BF16 for a BF16 cache, E4M3 (rounded from BF16) for an E4M3 cache, whose
+    // attention multiplies E4M3 operands.
+    void* query;
+    bool query_fp8;
     bf16* index_query;
     bf16* key;
     bf16* value;
@@ -240,7 +243,10 @@ __global__ __launch_bounds__(352) void prepare_kernel(const Prepare p, int rows)
     if (!live) {
         // A row of no request: zeros, so nothing downstream reads unwritten memory.
         if (warp < 6)
-            for (int d = lane; d < HD; d += 32) p.query[(row * 6 + warp) * HD + d] = __float2bfloat16_rn(0.f);
+            for (int d = lane; d < HD; d += 32) {
+                if (p.query_fp8) reinterpret_cast<fp8*>(p.query)[(row * 6 + warp) * HD + d] = fp8(0.f);
+                else reinterpret_cast<bf16*>(p.query)[(row * 6 + warp) * HD + d] = __float2bfloat16_rn(0.f);
+            }
         else if (warp == 6 && !p.cache_keys)
             for (int d = lane; d < HD; d += 32) {
                 p.key[row * HD + d] = __float2bfloat16_rn(0.f);
@@ -281,9 +287,15 @@ __global__ __launch_bounds__(352) void prepare_kernel(const Prepare p, int rows)
     for (int j = 0; j < 8; ++j) v[j] = float(raw[lane + 32 * j]);
     norm_rotate<8>(v, gain, co, si);
     if (warp < 6) {
-        bf16* destination = p.query + (row * 6 + warp) * HD;
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) destination[lane + 32 * j] = __float2bfloat16_rn(v[j]);
+        if (p.query_fp8) {
+            fp8* destination = reinterpret_cast<fp8*>(p.query) + (row * 6 + warp) * HD;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) destination[lane + 32 * j] = fp8(float(__float2bfloat16_rn(v[j])));
+        } else {
+            bf16* destination = reinterpret_cast<bf16*>(p.query) + (row * 6 + warp) * HD;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) destination[lane + 32 * j] = __float2bfloat16_rn(v[j]);
+        }
     } else {
         const bf16* value = p.projected + row * QKV + VALUE_COLUMN;
         uint32_t slot = p.slots[row];

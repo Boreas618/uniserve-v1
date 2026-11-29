@@ -665,23 +665,68 @@ def write_rows(planes, scales, slots, rows):
     if scales is None:
         planes[block, offset] = bf16(rows)
         return
-    for b in block.unique().tolist():
-        mine = block == b
-        proposed = rows[mine].float().abs().amax() / E4M3_MAX
-        old = scales[b].clone()
-        new = torch.maximum(old, proposed)
-        if new > old:
-            planes[b] = (
-                (planes[b].float() * old / new)
-                .clamp(-E4M3_MAX, E4M3_MAX)
-                .to(torch.float8_e4m3fn)
-            )
-        scales[b] = new
-        planes[b, offset[mine]] = (
-            (rows[mine].float() / new)
-            .clamp(-E4M3_MAX, E4M3_MAX)
-            .to(torch.float8_e4m3fn)
-        )
+    # Without host synchronization, so a step's graph can hold it: every
+    # touched block's new scale, then its rows re-encoded by old / new (a
+    # ratio of one leaves an E4M3 row as it is), then the step's rows.
+    proposed = torch.zeros_like(scales).scatter_reduce(
+        0, block, rows.float().abs().amax(-1) / E4M3_MAX, "amax"
+    )
+    new = torch.maximum(scales, proposed)
+    ratio = (scales / new)[block]
+    planes[block] = (
+        (planes[block].float() * ratio[:, None, None])
+        .clamp(-E4M3_MAX, E4M3_MAX)
+        .to(torch.float8_e4m3fn)
+    )
+    scales.copy_(new)
+    planes[block, offset] = (
+        (rows.float() / new[block][:, None])
+        .clamp(-E4M3_MAX, E4M3_MAX)
+        .to(torch.float8_e4m3fn)
+    )
+
+
+@functools.cache
+def scaled_write():
+    """The runtime's quantizing cache write, the built-in package's program."""
+    path = (
+        ROOT
+        / "packages"
+        / "kernels"
+        / "builtin-kernels"
+        / "kernels"
+        / "attention"
+        / "kv_write_scaled.py"
+    )
+    spec = importlib.util.spec_from_file_location("kv_write_scaled", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def runtime_write(plane, scales, written, slots, rows):
+    """An E4M3 plane's write as the runtime's `kv_write` launches it.
+
+    One program a token; each block's scale grows by the rows it receives.
+    """
+    tokens = rows.shape[0]
+    scaled_write()._kv_write_scaled_kernel[(tokens, 1, 1)](
+        rows.contiguous(),
+        slots,
+        scales,
+        plane,
+        written,
+        tokens,
+        HEAD,
+        PAGE,
+        plane.shape[0],
+        plane.stride(0),
+        1,
+        HEAD,
+        BLOCK=128,
+        PDL=False,
+        SCAN=1024,
+    )
 
 
 def slots_of(step: Step) -> torch.Tensor:
@@ -1091,6 +1136,7 @@ def bind(step: Step, rank: int) -> Bound:
         "trailing": (span - 1 - token % span).to(torch.int32),
         "slots": slots_of(step).to(device=device, dtype=torch.int32),
     }
+    written = torch.zeros(blocks, dtype=torch.uint8, device=device)
     return Bound(
         arena=arena,
         keys=keys,
@@ -1098,9 +1144,12 @@ def bind(step: Step, rank: int) -> Bound:
         index_keys=index_keys,
         key_scales=key_scales,
         value_scales=value_scales,
-        written=torch.zeros(blocks, dtype=torch.uint8, device=device),
-        key_written=torch.zeros(blocks, dtype=torch.uint8, device=device),
-        value_written=torch.zeros(blocks, dtype=torch.uint8, device=device),
+        written=written,
+        # An E4M3 block's flag tells the write its scale holds rows (every
+        # block of the step's cache does); a BF16 cache's flags start down,
+        # for the check that the stage raises them.
+        key_written=torch.full_like(written, int(step.kv != "bf16")),
+        value_written=torch.full_like(written, int(step.kv != "bf16")),
         tables=step.tables.to(device),
         ring=ring,
         ring_key_pages=key_pages,
@@ -1122,8 +1171,10 @@ def gemm_f32(x, weight):
     return torch.mm(x, weight.t(), out_dtype=torch.float32)
 
 
-def splits_of(rows: int) -> int:
-    return 33 if rows <= 4 else (8 if rows <= 64 else 4)
+def splits_of(rows: int, encoded: bool) -> int:
+    if rows <= 4:
+        return 33
+    return 8 if encoded or rows <= 64 else 4
 
 
 def run(
@@ -1297,9 +1348,15 @@ def run(
         # An E4M3 cache takes the rows from the runtime's write, on the rank's
         # stream after the prepare stage; a BF16 cache from the stage itself.
         if step.kv != "bf16":
-            write_rows(b.keys, b.key_scales, c["slots"].long(), key[:tokens])
-            write_rows(
-                b.values, b.value_scales, c["slots"].long(), value[:tokens]
+            runtime_write(
+                b.keys, b.key_scales, b.key_written, c["slots"], key[:tokens]
+            )
+            runtime_write(
+                b.values,
+                b.value_scales,
+                b.value_written,
+                c["slots"],
+                value[:tokens],
             )
         columns = b.tables.shape[1] * PAGE // COMPRESS
         scores = torch.empty(rows, columns, dtype=torch.float32, device=dev)
@@ -1317,7 +1374,7 @@ def run(
             rows * 16 * (4096 + 2) + ties, dtype=torch.int32, device=dev
         )
         chosen = torch.empty(rows, SELECTION, dtype=torch.int32, device=dev)
-        splits = splits_of(rows)
+        splits = splits_of(rows, step.kv != "bf16")
         partial = torch.empty(
             rows, HEADS, splits, HEAD, dtype=torch.float32, device=dev
         )

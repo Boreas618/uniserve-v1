@@ -109,9 +109,12 @@ template<typename T> T* as(void* pointer) { return static_cast<T*>(pointer); }
 uint64_t lamport_stride(const Call* call) { return uint64_t(call->region_bytes) / 3 / 16 * 16; }
 
 /// The splits of a token's selection the attention runs in parallel: 33 for a step of four rows,
-/// where the device would otherwise idle, 8 up to 64 rows, 4 beyond (the package's partial
+/// where the device would otherwise idle; beyond, 8 for an E4M3 cache (whose kernel holds five
+/// tiles' addresses a split) and for a BF16 cache up to 64 rows, 4 beyond (the package's partial
 /// outputs are sized by the same rule).
-int attention_splits(int64_t rows) { return rows <= 4 ? 33 : (rows <= 64 ? 8 : 4); }
+int attention_splits(int64_t rows, bool encoded) {
+    return rows <= 4 ? 33 : (encoded || rows <= 64 ? 8 : 4);
+}
 
 int pack(Call* call, cudaStream_t stream) {
     switch (call->stage) {
@@ -216,7 +219,8 @@ Prepare prepare_of(const Call* call) {
     p.leading = as<int>(call->leading);
     p.trailing = as<int>(call->trailing);
     p.tokens = int(call->tokens);
-    p.query = as<bf16>(call->query);
+    p.query = call->query;
+    p.query_fp8 = call->kv_dtype == EVOSERVE_DTYPE_F8E4M3;
     p.index_query = as<bf16>(call->index_query);
     p.key = as<bf16>(call->key);
     p.value = as<bf16>(call->value);
@@ -326,13 +330,18 @@ int attend(Call* call, cudaStream_t stream) {
     a.chosen = chosen;
     a.partial = as<float>(call->partial);
     a.lse = as<float>(call->lse);
-    a.splits = attention_splits(rows);
     bool encoded = call->kv_dtype == EVOSERVE_DTYPE_F8E4M3;
-    auto kernel = encoded ? sparse_attention_kernel<true> : sparse_attention_kernel<false>;
-    constexpr int shared = sizeof(AttentionShared);
-    // The attribute is the kernel's, set on every launch: the module remembers nothing.
-    CHECKED(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
-    CHECKED(launch(kernel, dim3(rows, a.splits), dim3(128), shared, stream, false, true, a));
+    a.splits = attention_splits(rows, encoded);
+    if (encoded) {
+        auto kernel = rows <= 4 ? sparse_attention_fp8_kernel<4, 1> : sparse_attention_fp8_kernel<5, 5>;
+        CHECKED(launch(kernel, dim3(rows, a.splits), dim3(128), 0, stream, false, true, a));
+    } else {
+        auto kernel = sparse_attention_kernel;
+        constexpr int shared = sizeof(AttentionShared);
+        // The attribute is the kernel's, set on every launch: the module remembers nothing.
+        CHECKED(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
+        CHECKED(launch(kernel, dim3(rows, a.splits), dim3(128), shared, stream, false, true, a));
+    }
     const bf16* projected = as<bf16>(call->projected);
     bf16* attended = as<bf16>(call->attended);
     if (a.splits == 33)

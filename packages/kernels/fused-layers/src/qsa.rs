@@ -445,11 +445,13 @@ fn rows_of(tokens: usize) -> usize {
 }
 
 /// The splits of a token's selection the attention runs in parallel (the module's rule,
-/// `attention_splits` in `sparse_layer.cu`).
-fn splits_of(rows: usize) -> usize {
+/// `attention_splits` in `sparse_layer.cu`): 33 for four rows; beyond, 8 for an E4M3 cache and for
+/// a BF16 cache up to 64 rows, 4 beyond.
+fn splits_of(rows: usize, encoded: bool) -> usize {
     match rows {
         0..=4 => 33,
         5..=64 => 8,
+        _ if encoded => 8,
         _ => 4,
     }
 }
@@ -763,7 +765,7 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
             false => Tensor::unbound(),
         };
         let mut chosen = Tensor::temporary(&[rows, SELECTION], DType::I32);
-        let splits = splits_of(rows);
+        let splits = splits_of(rows, encoded);
         let mut partial = Tensor::temporary(&[rows, HEADS, splits, HEAD], DType::F32);
         let mut lse = Tensor::temporary(&[rows, HEADS, splits], DType::F32);
         let mut attended = Tensor::temporary(&[rows, HEADS * HEAD], DType::Bf16);
