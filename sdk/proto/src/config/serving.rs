@@ -445,7 +445,9 @@ pub struct SpeculativeConfig {
     pub rejection_sample_method: RejectionSampleMethod,
     /// How the drafter chooses each draft (vLLM's `draft_sample_method`): its argmax, or a draw
     /// from its own distribution, which the verification then reads. The model reads it when it
-    /// opens, as the rule: a change is a kernel generation.
+    /// opens, as the rule: a change is a kernel generation. Omitted when greedy (the default) so
+    /// handoffs and launches that do not use sampled drafts remain readable by earlier builds.
+    #[serde(skip_serializing_if = "DraftSampleMethod::is_default")]
     #[reload(generation)]
     pub draft_sample_method: DraftSampleMethod,
     /// The mean tokens a verification commits under synthetic rejection
@@ -514,6 +516,14 @@ pub enum DraftSampleMethod {
     /// sampling, `min(1, p(x) / q(x))`, and the token after the drafts that stand is drawn from
     /// `max(p - q, 0)` normalized.
     Probabilistic,
+}
+
+impl DraftSampleMethod {
+    /// Whether this is the default (`Greedy`), omitted during serialization for wire compatibility
+    /// with earlier daemons whose `SpeculativeConfig` rejects unknown fields.
+    pub fn is_default(&self) -> bool {
+        *self == Self::Greedy
+    }
 }
 
 impl SpeculativeConfig {
@@ -1023,5 +1033,26 @@ mod tests {
             Some(Path::new("/cache/snapshots/dd6ea892"))
         );
         assert_eq!(resolved.check(), Ok(()));
+    }
+
+    /// Default speculative options omit newly added wire fields so an older daemon with
+    /// `deny_unknown_fields` can decode a handoff rollback or engine launch that never uses them.
+    #[test]
+    fn default_speculative_config_omits_optional_wire_fields() {
+        let json = serde_json::to_value(SpeculativeConfig::default()).unwrap();
+        let object = json.as_object().unwrap();
+        assert!(!object.contains_key("draft_sample_method"), "{json}");
+        assert!(!object.contains_key("model"), "{json}");
+        assert!(!object.contains_key("model_dir"), "{json}");
+
+        let probabilistic = SpeculativeConfig {
+            num_draft_tokens: 8,
+            draft_sample_method: DraftSampleMethod::Probabilistic,
+            ..SpeculativeConfig::default()
+        };
+        let encoded = serde_json::to_string(&probabilistic).unwrap();
+        assert!(encoded.contains("\"draft_sample_method\":\"probabilistic\""));
+        let decoded: SpeculativeConfig = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, probabilistic);
     }
 }
