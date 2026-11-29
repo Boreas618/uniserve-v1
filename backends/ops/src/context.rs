@@ -864,83 +864,122 @@ impl Group {
 // Started launches
 // ---------------------------------------------------------------------------
 
-/// The priority of a context's branch stream: the forward's own, so a started launch shares the
+/// The priority of a context's branch streams: the forward's own, so a started launch shares the
 /// device with the forward's kernels as any of them does.
 const BRANCH_PRIORITY: i32 = 0;
 
-/// The stream a launching context's started launches run on beside its own
-/// ([`crate::compute::start`]), with the events that order it.
+/// How many streams a branch spreads its started launches over: as many as a forward has
+/// outstanding at once (a layer's hyper-connection spread beside its router or its attention's
+/// projections, a shared expert beside the routing), so started launches that are outstanding
+/// together never queue behind one another.
+pub const BRANCH_STREAMS: usize = 4;
+
+/// The streams a launching context's started launches run on beside its own
+/// ([`crate::compute::start`]), with the events that order them.
 ///
-/// A started launch is issued on the branch after everything the context's stream issued so far
-/// (`fork`), and the stream waits for its end (one of `ends`) when the launch is finished
-/// ([`crate::compute::finish`]). Under a capture the two events make the launch a branch of the
-/// captured graph that joins it again where it is finished; outside one they order the two
-/// streams on the device. The branch is the context's alone: a context beside it or a rehearsal
-/// of it makes its own, so two forwards computing at once never share one.
+/// A started launch is issued on one of the branch's streams after everything the context's
+/// stream issued so far (`fork`), and the stream waits for its end when the launch is finished
+/// ([`crate::compute::finish`]). A launch reads only what the context's stream issued before it
+/// started, never what another started launch writes before that one is finished, so launches
+/// that are outstanding together are independent: each goes to the stream with the fewest
+/// outstanding launches, and they run at once beside the forward rather than one after another.
+/// Under a capture the events make each launch a branch of the captured graph that joins it again
+/// where it is finished; outside one they order the streams on the device. The branch is the
+/// context's alone: a context beside it or a rehearsal of it makes its own, so two forwards
+/// computing at once never share one.
 pub(crate) struct Branch {
-    side: Stream,
+    sides: Vec<Stream>,
     fork: Event,
     ends: Vec<Event>,
-    next: AtomicUsize,
-    /// The started launches not yet finished: a graph break refuses to end a captured segment
-    /// that has one, whose branch would not be joined.
-    outstanding: AtomicUsize,
+    /// Which end events are taken and by which side, and each side's outstanding launches.
+    held: Mutex<Held>,
+}
+
+/// The started launches a branch has not finished yet.
+struct Held {
+    /// For each end event, the side of the outstanding launch that took it.
+    ends: Vec<Option<usize>>,
+    /// For each side, its outstanding launches.
+    sides: Vec<usize>,
 }
 
 impl Branch {
-    /// A branch on a stream of `device`, taken from the idle streams the worker reserved
-    /// ([`Context::reserve_branch_streams`]) when one is left.
+    /// A branch of [`BRANCH_STREAMS`] streams on `device`, taken from the idle streams the worker
+    /// reserved ([`Context::reserve_branch_streams`]) while any are left.
     fn new(device: platform::DeviceId) -> Result<Self> {
         Ok(Self {
-            side: Stream::with_priority(device, BRANCH_PRIORITY)?,
+            sides: (0..BRANCH_STREAMS)
+                .map(|_| Stream::with_priority(device, BRANCH_PRIORITY))
+                .collect::<std::result::Result<_, _>>()?,
             fork: Event::new(EventFlags::default()),
             ends: (0..ENDS)
                 .map(|_| Event::new(EventFlags::default()))
                 .collect(),
-            next: AtomicUsize::new(0),
-            outstanding: AtomicUsize::new(0),
+            held: Mutex::new(Held {
+                ends: vec![None; ENDS],
+                sides: vec![0; BRANCH_STREAMS],
+            }),
         })
     }
 
-    /// Runs `issue` on the branch, ordered after everything `stream` issued so far, and returns
-    /// the index of the event that marks its end. The ends are taken in turn as a group's are
-    /// ([`ENDS`]): finishing a launch whose event a later one took waits for that later one,
-    /// which is later on the same branch, so the order still holds.
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `issue` on the side with the fewest outstanding launches, ordered after everything
+    /// `stream` issued so far, and returns the index of the event that marks its end.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] when [`ENDS`] launches are outstanding already; the driver's
+    /// failure to order or issue.
     pub(crate) fn start(
         &self,
         stream: &Stream,
         issue: impl FnOnce(&Stream) -> Result<()>,
     ) -> Result<usize> {
+        let mut held = self.held();
+        let end = held
+            .ends
+            .iter()
+            .position(Option::is_none)
+            .ok_or_else(|| Error::Unsupported {
+                operation: "starting a launch",
+                reason: format!("{ENDS} started launches are outstanding"),
+            })?;
+        let side = (0..BRANCH_STREAMS)
+            .min_by_key(|&side| held.sides[side])
+            .unwrap_or_default();
+
         self.fork.record(stream)?;
-        self.side.wait_event(&self.fork)?;
+        self.sides[side].wait_event(&self.fork)?;
+        issue(&self.sides[side])?;
+        self.ends[end].record(&self.sides[side])?;
 
-        issue(&self.side)?;
-
-        let end = self.next.fetch_add(1, Ordering::Relaxed) % ENDS;
-        self.ends[end].record(&self.side)?;
-        self.outstanding.fetch_add(1, Ordering::AcqRel);
+        held.ends[end] = Some(side);
+        held.sides[side] += 1;
         Ok(end)
     }
 
     /// Orders `stream` after the started launch whose end is `started`.
     pub(crate) fn finish(&self, stream: &Stream, started: usize) -> Result<()> {
-        let end = self.ends.get(started).ok_or_else(|| Error::Unsupported {
+        let unstarted = || Error::Unsupported {
             operation: "finishing a started launch",
             reason: format!("{started} names no started launch"),
-        })?;
-        stream.wait_event(end)?;
-        // A launch finished twice leaves the count at zero rather than below it.
-        let _ = self
-            .outstanding
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
-                held.checked_sub(1)
-            });
-        Ok(())
+        };
+        let event = self.ends.get(started).ok_or_else(unstarted)?;
+        let mut held = self.held();
+        // A launch finished twice was ordered already the first time.
+        let Some(side) = held.ends.get_mut(started).and_then(Option::take) else {
+            return Ok(());
+        };
+        held.sides[side] -= 1;
+        Ok(stream.wait_event(event)?)
     }
 
     /// Whether a started launch is not finished yet.
     pub(crate) fn outstanding(&self) -> bool {
-        self.outstanding.load(Ordering::Acquire) > 0
+        self.held().ends.iter().any(Option::is_some)
     }
 }
 
