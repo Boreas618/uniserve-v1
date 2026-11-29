@@ -1,9 +1,12 @@
 //! The model: open, declare, next, forward.
 
+use evoserve::context;
 use layers::nn::{
-    Embedding, GatedDeltaNet, Head, Linear, Mlp, Moe, Rotary, Routing, SparseMoe, kv_split, sample,
-    token_history,
+    Embedding, ExpertShape, FUSED_SPAN, FUSED_STEP_TOKENS, GatedDeltaMoeLayer, GatedDeltaNet, Head,
+    IndexedMoeLayer, IndexedShape, Linear, Mlp, Moe, Rotary, Routing, SparseMoe, StreamShape,
+    kv_split, sample, token_history,
 };
+use layers::ops::MATRICES;
 use layers::prelude::*;
 use layers::quantization::Quantization;
 
@@ -37,14 +40,25 @@ enum Mixer {
     Linear(Box<GatedDeltaNet>),
 }
 
+/// A decoder layer's token mixer, routed block and both hyper-connection reads as one fused
+/// operator, where the device, the rank's place and the layer's shapes serve it
+/// ([`GatedDeltaMoeLayer::serves`], [`IndexedMoeLayer::serves`]). A step of one stride (a decode,
+/// a verification) takes it; every other step, a prompt among them, takes the layer's modules.
+enum Fused {
+    GatedDelta(Box<GatedDeltaMoeLayer>),
+    Indexed(Box<IndexedMoeLayer>),
+}
+
 /// One decoder layer over hyper-connected streams: its PLE layer when it holds one, a token
-/// mixer and the routed feed-forward block, each read through its own hyper-connection.
+/// mixer and the routed feed-forward block, each read through its own hyper-connection, and the
+/// same computation as one fused operator where it is served.
 pub struct DecoderLayer {
     ple: Option<(PleLayer, usize)>,
     attn_hyper_connection: HyperConnection,
     mixer: Mixer,
     mlp_hyper_connection: HyperConnection,
     mlp: SparseMoe,
+    fused: Option<Fused>,
     /// The layer's place among the layers of its mixer: its layer of the contexts it reads.
     ordinal: usize,
     /// The residual streams.
@@ -82,6 +96,7 @@ impl DecoderLayer {
                 mesh,
             )?)),
         };
+        let fused = fused(config, weights.clone(), kind, mesh)?;
         let ple = match ple {
             Some(id) => Some((
                 PleLayer::new(&config.ple_config(), weights.at("ple"), mesh.tensor)?,
@@ -108,6 +123,7 @@ impl DecoderLayer {
                 true,
             )?,
             mlp: sparse_moe(config, weights.at("mlp"), quantization, mesh, block)?,
+            fused,
             ordinal,
             streams: config.hc_count,
         })
@@ -118,6 +134,11 @@ impl DecoderLayer {
         self.ple.is_some()
     }
 
+    /// Whether the layer holds its fused operator.
+    pub fn is_fused(&self) -> bool {
+        self.fused.is_some()
+    }
+
     /// The layer over `streams`, `[tokens, C · H]`, the streams the block before read, with
     /// that block's output and combine logits `pending` on them (`None` for a stack's first
     /// layer): `(streams, output, logits)`, the streams its feed-forward block read, the block's
@@ -125,7 +146,8 @@ impl DecoderLayer {
     ///
     /// `rope` is the step's `(cos, sin)` factors of `coordinates` under `rotary`, `columns` its
     /// per-token columns and `context` each token's n-gram context, which a layer with a PLE
-    /// layer reads.
+    /// layer reads. `fused` states that the step is one the fused operator serves, which a layer
+    /// that holds it then computes with.
     #[expect(
         clippy::too_many_arguments,
         reason = "the tensors a decoder layer reads and the contexts it writes"
@@ -140,6 +162,7 @@ impl DecoderLayer {
         columns: &Columns,
         context: Option<&Tensor>,
         state: &mut Qwen4ExpState,
+        fused: bool,
     ) -> Result<(Tensor, Tensor, Tensor)> {
         // A PLE layer reads the streams themselves, so what is pending on them is folded first.
         let (streams, pending) = match &self.ple {
@@ -162,6 +185,25 @@ impl DecoderLayer {
                 (sum, None)
             }
         };
+
+        match (&self.fused, fused) {
+            (Some(Fused::GatedDelta(layer)), true) => {
+                return layer.forward(&streams, pending, &mut state.gdn, self.ordinal);
+            }
+            (Some(Fused::Indexed(layer)), true) => {
+                let axes = coordinates.shape()[0];
+                return layer.forward(
+                    &streams,
+                    pending,
+                    columns,
+                    (rotary.inv_freq(), axes),
+                    &mut state.kv,
+                    &mut state.ring,
+                    self.ordinal,
+                );
+            }
+            _ => {}
+        }
 
         let (streams, input, logits) = self.attn_hyper_connection.forward(streams, pending)?;
         let logits = logits.ok_or_else(|| Error::new("a block's read states combine logits"))?;
@@ -191,6 +233,57 @@ impl DecoderLayer {
         let output = self.mlp.forward(&input)?.reduce()?;
         Ok((streams, output, logits))
     }
+}
+
+/// The fused operator of the layer at `weights` mixing with `kind`, where its kernels serve the
+/// layer on this device and rank; `None` otherwise.
+fn fused(
+    config: &TextConfig,
+    weights: Weights<'_>,
+    kind: LayerType,
+    mesh: &DeviceMesh,
+) -> Result<Option<Fused>> {
+    let streams = StreamShape {
+        streams: config.hc_count,
+        hidden: config.hidden_size,
+        rank: config.hc_lowrank,
+    };
+    let experts = ExpertShape {
+        experts: config.num_experts,
+        top: config.num_experts_per_tok,
+        width: config.moe_intermediate_size,
+        shared: config.shared_expert_intermediate_size,
+    };
+    Ok(match kind {
+        LayerType::LinearAttention => {
+            let delta = config.gated_delta(weights.dtype());
+            match GatedDeltaMoeLayer::serves(&delta, streams, experts, mesh)? {
+                true => Some(Fused::GatedDelta(Box::new(GatedDeltaMoeLayer::new(
+                    weights, &delta, streams, experts, mesh,
+                )?))),
+                false => None,
+            }
+        }
+        LayerType::FullAttention => {
+            let attention = IndexedShape {
+                heads: config.num_attention_heads,
+                kv_heads: config.num_key_value_heads,
+                head_dim: config.head_dim,
+                index_heads: config.indexer_n_heads,
+                index_dim: config.indexer_head_dim,
+                ratio: config.indexer_compress_ratio,
+                budget: config.indexer_budget,
+                capacity: config.ring_capacity(),
+            };
+            let eps = config.rms_norm_eps;
+            match IndexedMoeLayer::serves(streams, attention, experts, eps, mesh)? {
+                true => Some(Fused::Indexed(Box::new(IndexedMoeLayer::new(
+                    weights, streams, attention, experts, mesh,
+                )?))),
+                false => None,
+            }
+        }
+    })
 }
 
 /// A layer's routed experts and its shared expert at `weights` (`<layer>.mlp`), at the rank
@@ -321,6 +414,22 @@ impl Qwen4Exp {
         &self.rotary
     }
 
+    /// Whether the step of `tokens` tokens is one the layers' fused operators serve: a stride of
+    /// at most [`FUSED_SPAN`] tokens a request (a decode, a verification), at most
+    /// [`FUSED_STEP_TOKENS`] tokens, read from the span the base lends the gated delta state's
+    /// field. A packed step (a prompt, chunked or not) has no span and takes the modules.
+    fn fused_step(&self, state: &mut Qwen4ExpState, tokens: usize) -> Result<bool> {
+        if !self.layers.iter().any(DecoderLayer::is_fused)
+            || self.config.layers_of(LayerType::LinearAttention) == 0
+            || tokens > FUSED_STEP_TOKENS
+        {
+            return Ok(false);
+        }
+        let (_, present) = state.gdn.split();
+        let span = context::field(present, 0, MATRICES)?.span;
+        Ok((1..=FUSED_SPAN).contains(&span))
+    }
+
     /// The decoder stack over the step's embeddings `hidden`, `[tokens, H]`, which every stream
     /// opens as: the streams after the last layer's output is folded in, `[tokens, C · H]`.
     pub fn decode(
@@ -345,6 +454,8 @@ impl Qwen4Exp {
             false => None,
         };
 
+        let fused = self.fused_step(state, tokens)?;
+
         let mut residual =
             HyperStreams::new(streams, self.config.hidden_size).expand_flat(&hidden)?;
         drop(hidden);
@@ -359,6 +470,7 @@ impl Qwen4Exp {
                 &columns,
                 context.as_ref(),
                 state,
+                fused,
             )?;
             (residual, pending) = (folded, Some((output, logits)));
         }
