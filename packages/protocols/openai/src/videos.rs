@@ -7,26 +7,18 @@
 //! The base parses a video request (JSON, or a form of text parts), computes it, keeps the jobs
 //! and writes a video's bytes; these handlers name the operations and write OpenAI's documents.
 
-use serde_json::{Map, Value, json};
 use evoserve::handler::{Handler, Job, Output, capabilities, http, models};
 use evoserve::request::{Action, Request};
+use serde_json::{Map, Value, json};
 
-use crate::error::{failure, refusal};
+use crate::error::{failure, method_not_allowed, refusal};
+use crate::response::{accept_http_bytes, accept_reply_bytes, immediate_reply, reply_only};
 
 /// The video generation and job endpoints, at `/v1/videos` and every path below it.
 pub struct Videos;
 
 /// `GET /v1/capabilities`.
 pub struct Capabilities;
-
-/// The refusal of a method `http`'s path does not serve.
-fn not_allowed(http: &http::Request) -> http::Response {
-    failure(&refusal(
-        405,
-        "method_not_allowed",
-        format!("{} {} is not served", http.method(), http.path()),
-    ))
-}
 
 /// A JSON document of status 200.
 fn document(value: &Value) -> http::Response {
@@ -74,7 +66,7 @@ impl Videos {
             ("POST", "/v1/videos") => Ok(Request::video(content_type, body()).background()),
             ("GET", "/v1/videos") => Ok(Request::list()),
             ("POST", "/v1/videos/sync") => Ok(Request::video(content_type, body())),
-            (_, "/v1/videos" | "/v1/videos/sync") => Err(not_allowed(http)),
+            (_, "/v1/videos" | "/v1/videos/sync") => Err(method_not_allowed(http)),
             (method, path) => {
                 let below = path.strip_prefix("/v1/videos/").unwrap_or_default();
                 if below.is_empty() {
@@ -86,9 +78,9 @@ impl Videos {
                 }
                 match (method, below.split_once('/')) {
                     ("GET", Some((id, "content"))) if !id.is_empty() => Ok(Request::content(id)),
-                    (_, Some((id, "content"))) if !id.is_empty() => Err(not_allowed(http)),
+                    (_, Some((id, "content"))) if !id.is_empty() => Err(method_not_allowed(http)),
                     ("POST", Some((id, "cancel"))) if !id.is_empty() => Ok(Request::cancel(id)),
-                    (_, Some((id, "cancel"))) if !id.is_empty() => Err(not_allowed(http)),
+                    (_, Some((id, "cancel"))) if !id.is_empty() => Err(method_not_allowed(http)),
                     (_, Some(_)) => Err(failure(&refusal(
                         404,
                         "route_not_found",
@@ -96,7 +88,7 @@ impl Videos {
                     ))),
                     ("GET", None) => Ok(Request::retrieve(below)),
                     ("DELETE", None) => Ok(Request::cancel(below)),
-                    (_, None) => Err(not_allowed(http)),
+                    (_, None) => Err(method_not_allowed(http)),
                 }
             }
         }
@@ -170,19 +162,12 @@ impl Videos {
 
 impl Handler for Videos {
     fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
-        let Some((consumed, http)) = http::parse_request(bytes)? else {
-            return Ok(None);
-        };
-        let request = match self.accept_http(&http) {
-            Ok(request) => request,
-            Err(response) => Request::reply(response.to_http1_bytes()),
-        };
-        Ok(Some((consumed, request)))
+        accept_http_bytes(bytes, |http| self.accept_http(http))
     }
 
     fn respond(&self, request: &Request, outputs: &[Output]) -> evoserve::handler::Response {
-        if let Some(Action::Reply(bytes)) = request.action() {
-            return evoserve::handler::Response::finished(bytes.clone());
+        if let Some(reply) = immediate_reply(request) {
+            return reply;
         }
         evoserve::handler::Response::finished(self.respond_http(request, outputs).to_http1_bytes())
     }
@@ -192,7 +177,7 @@ impl Capabilities {
     /// Builds the HTTP response for `GET /v1/capabilities`.
     pub fn accept_http(&self, http: &http::Request) -> http::Response {
         if http.method() != "GET" {
-            return not_allowed(http);
+            return method_not_allowed(http);
         }
         let served: Value = match serde_json::from_slice(&capabilities()) {
             Ok(Value::Object(served)) => Value::Object(served),
@@ -216,20 +201,11 @@ impl Capabilities {
 
 impl Handler for Capabilities {
     fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
-        let Some((consumed, http)) = http::parse_request(bytes)? else {
-            return Ok(None);
-        };
-        Ok(Some((
-            consumed,
-            Request::reply(self.accept_http(&http).to_http1_bytes()),
-        )))
+        accept_reply_bytes(bytes, |http| self.accept_http(http))
     }
 
     fn respond(&self, request: &Request, _outputs: &[Output]) -> evoserve::handler::Response {
-        match request.action() {
-            Some(Action::Reply(bytes)) => evoserve::handler::Response::finished(bytes.clone()),
-            _ => evoserve::handler::Response::finished(Vec::new()),
-        }
+        reply_only(request)
     }
 }
 

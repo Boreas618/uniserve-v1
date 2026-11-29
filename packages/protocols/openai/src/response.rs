@@ -6,13 +6,13 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use evoserve::handler::{Failure, Output, Stop, Usage, http};
-use evoserve::request::Request;
+use evoserve::request::{Action, Generate, Request};
 use evoserve::time::Instant;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::error::{document, failure, refusal};
+use crate::error::{document, failure, method_not_allowed, refusal};
 
 /// Monotonic per-instance sequence mixed with the wall-clock timestamp so generated response IDs
 /// stay unique even when multiple requests arrive within the same nanosecond.
@@ -29,11 +29,7 @@ pub(crate) fn parse_post_json(
     served_models: &[String],
 ) -> Result<Value, http::Response> {
     if http.method() != "POST" {
-        return Err(failure(&refusal(
-            405,
-            "method_not_allowed",
-            format!("{} {} is not served", http.method(), http.path()),
-        )));
+        return Err(method_not_allowed(http));
     }
 
     let body: Value = serde_json::from_slice(http.body()).map_err(|error| {
@@ -57,6 +53,68 @@ pub(crate) fn parse_post_json(
     }
 
     Ok(body)
+}
+
+/// Parses one HTTP/1 request from `bytes`, turning an HTTP refusal into an immediate
+/// [`Request::reply`].
+pub(crate) fn accept_http_bytes(
+    bytes: &[u8],
+    accept: impl FnOnce(&http::Request) -> Result<Request, http::Response>,
+) -> evoserve::Result<Option<(usize, Request)>> {
+    let Some((consumed, http)) = http::parse_request(bytes)? else {
+        return Ok(None);
+    };
+    let request = match accept(&http) {
+        Ok(request) => request,
+        Err(response) => Request::reply(response.to_http1_bytes()),
+    };
+    Ok(Some((consumed, request)))
+}
+
+/// Parses one HTTP/1 request from `bytes` for a stateless endpoint that always answers
+/// immediately with a [`Request::reply`].
+pub(crate) fn accept_reply_bytes(
+    bytes: &[u8],
+    reply: impl FnOnce(&http::Request) -> http::Response,
+) -> evoserve::Result<Option<(usize, Request)>> {
+    let Some((consumed, http)) = http::parse_request(bytes)? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        consumed,
+        Request::reply(reply(&http).to_http1_bytes()),
+    )))
+}
+
+/// Returns the finished wire response if `request` already carries an immediate [`Action::Reply`].
+pub(crate) fn immediate_reply(request: &Request) -> Option<evoserve::handler::Response> {
+    match request.action() {
+        Some(Action::Reply(bytes)) => Some(evoserve::handler::Response::finished(bytes.clone())),
+        _ => None,
+    }
+}
+
+/// Finishes a stateless [`Request::reply`] request, returning an empty finished response if no
+/// reply payload was stored.
+pub(crate) fn reply_only(request: &Request) -> evoserve::handler::Response {
+    immediate_reply(request).unwrap_or_else(|| evoserve::handler::Response::finished(Vec::new()))
+}
+
+/// Wraps `generate` with its serialized response `fields`, marking the request streamed whenever
+/// `incremental` delivery (client SSE or protocol-side stop filtering) is required.
+pub(crate) fn build_generate_request<T: Serialize>(
+    generate: Generate,
+    extra: &str,
+    fields: &T,
+    incremental: bool,
+) -> Result<Request, http::Response> {
+    let request =
+        Request::generate(generate).with_extra(extra, stored(fields).map_err(|r| failure(&r))?);
+    Ok(if incremental {
+        request.streamed()
+    } else {
+        request
+    })
 }
 
 /// The base's clock now: nanoseconds since the UNIX epoch.
