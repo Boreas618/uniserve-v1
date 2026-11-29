@@ -89,6 +89,15 @@ impl HostTier {
         &self.stream
     }
 
+    /// The base host address of the part backing `page`'s region (0 if unmapped), used to qualify
+    /// host-tier pages in traces so ranks do not collide on region numbers.
+    pub(crate) fn base(&self, page: &Page) -> u64 {
+        self.numbers
+            .get(&page.arena)
+            .and_then(|name| self.parts.get(name))
+            .map_or(0, |part| part.base())
+    }
+
     /// The lease of `page`, a page of a region whose part the tier maps: page-locked host
     /// memory.
     ///

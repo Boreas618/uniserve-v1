@@ -60,6 +60,7 @@ pub mod segments;
 pub(crate) mod step;
 mod tables;
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use platform::{Behind, CopyBatch, DeviceId, DevicePtr, DeviceRange, Issued, Lease, Stream};
@@ -76,12 +77,13 @@ pub(crate) use self::segments::PlaneSegment;
 pub use self::step::StepCounts;
 use self::step::StepPages;
 use self::tables::PageTables;
+use crate::batch::Batch;
 use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::client::StorageClient;
 use crate::memory::exclusive::{CachePlaneRun, ExclusiveStorage};
 use crate::memory::host_pages::HostParts;
-use crate::memory::tables::Change;
+use crate::memory::tables::{BlockTables, Change};
 
 /// The bytes the trtllm-gen paged-attention kernel takes as its workspace: what
 /// [`KvCacheConfig::workspace_bytes`] is for a model that attends through it.
@@ -249,6 +251,9 @@ pub struct KvCacheMemory {
     /// Where the rank's part of the arena's units is stated at a Storage Server, once its open
     /// stated it ([`Self::set_placement`]).
     placement: Option<Placement>,
+    /// Newly attached pages per `(slot, class)` not yet read by a forward, populated only while
+    /// memory tracing or the live device ledger is active (`platform::trace::wants("issue")`).
+    pending_reads: HashMap<(u32, u8), Vec<Page>>,
 }
 
 impl KvCacheMemory {
@@ -297,6 +302,7 @@ impl KvCacheMemory {
             regions: None,
             placement: None,
             host: None,
+            pending_reads: HashMap::new(),
         })
     }
 
@@ -354,6 +360,7 @@ impl KvCacheMemory {
             regions: None,
             placement: None,
             host: None,
+            pending_reads: HashMap::new(),
         })
     }
 
@@ -747,7 +754,10 @@ impl KvCacheMemory {
         // its place there.
         let mut resets = Vec::new();
         let mut cleared: Vec<(u64, u64)> = Vec::new();
+        let mut cleared_pages: Vec<Page> = Vec::new();
         let clears = self.config.layout.clears_placed_pages();
+        let trace_issues = platform::trace::wants("issue");
+        let trace_places = platform::trace::wants("place");
         for change in held.iter().filter(|change| change.reset) {
             let Ok(per_page) = self.per_page(change.class) else {
                 continue;
@@ -761,17 +771,40 @@ impl KvCacheMemory {
                 // The whole block is cleared: every page of it lies inside it.
                 if clears {
                     cleared.push((page.offset, page.offset + page.bytes));
+                    if trace_places || trace_issues {
+                        cleared_pages.push(*page);
+                    }
                 }
             }
         }
 
         if let Some(stream) = stream {
+            // State placements before their clearing fills so `DeviceModel` (`NoUninitRead`)
+            // enforces that placed pages in mixed/hybrid arenas are cleared before any forward
+            // reads them.
+            if trace_places {
+                for page in &cleared_pages {
+                    platform::trace::try_place(self.traced_arena(page))?;
+                }
+            }
+
             let mut filled = Issued::new(stream);
 
             // One fill per range of side-by-side placed blocks, as for the flags below.
             for (start, end) in byte_runs(cleared) {
                 let range = self.arena.range(start, end - start)?;
                 filled.join(platform::fill_u8(&range, 0, stream)?)?;
+            }
+            if trace_issues {
+                for page in &cleared_pages {
+                    platform::trace::try_issue(
+                        stream.raw(),
+                        self.traced_arena(page),
+                        (true, true),
+                        false,
+                        0,
+                    )?;
+                }
             }
 
             // One fill per run of consecutive page indices of a class: a block's pages lie side by
@@ -792,6 +825,25 @@ impl KvCacheMemory {
                 }
             }
         }
+        if trace_issues {
+            for change in &held {
+                if self.per_page(change.class).is_err() {
+                    continue;
+                }
+                let key = (change.slot, change.class);
+                match &change.pages {
+                    Some(pages) => {
+                        self.pending_reads
+                            .entry(key)
+                            .or_default()
+                            .extend(pages.iter().copied());
+                    }
+                    None => {
+                        self.pending_reads.remove(&key);
+                    }
+                }
+            }
+        }
         // The memory trace states each entry written, naming the unit its block's pages lie in.
         if let Some(stream) = stream
             && platform::trace::wants("entry")
@@ -803,12 +855,12 @@ impl KvCacheMemory {
                     .as_ref()
                     .and_then(|pages| pages.first())
                     .map(|page| self.arena.address((page.offset / unit_bytes) * unit_bytes));
-                platform::trace::entry(
+                platform::trace::try_entry(
                     stream.raw(),
                     self.arena.address(0),
                     (change.class, change.slot, change.position),
                     unit,
-                );
+                )?;
             }
         }
         self.tables.apply(&held, stream)
@@ -881,8 +933,14 @@ impl KvCacheMemory {
         // The memory trace states each move as a read of its source and a write of its target
         // on the batch's stream.
         for (from, to) in moves {
-            platform::trace::issue(stream.raw(), traced(from), (false, false), true, 0);
-            platform::trace::issue(stream.raw(), traced(to), (true, true), true, 0);
+            platform::trace::try_issue(
+                stream.raw(),
+                self.traced_arena(from),
+                (false, false),
+                true,
+                0,
+            )?;
+            platform::trace::try_issue(stream.raw(), self.traced_arena(to), (true, true), true, 0)?;
         }
         let mut batch = CopyBatch::new();
         for (from, to) in moves {
@@ -971,8 +1029,20 @@ impl KvCacheMemory {
         };
 
         for (source, target) in &pairs {
-            platform::trace::issue(stream.raw(), traced(source), (false, false), false, 0);
-            platform::trace::issue(stream.raw(), traced(target), (true, true), false, 0);
+            platform::trace::try_issue(
+                stream.raw(),
+                self.traced_arena(source),
+                (false, false),
+                false,
+                0,
+            )?;
+            platform::trace::try_issue(
+                stream.raw(),
+                self.traced_arena(target),
+                (true, true),
+                false,
+                0,
+            )?;
         }
         let mut batch = CopyBatch::new();
         for (source, target) in pairs {
@@ -1103,8 +1173,20 @@ impl KvCacheMemory {
             }
             for (from, to) in copies {
                 if (from.arena == arena && to.arena == arena) == inside {
-                    platform::trace::issue(on.raw(), traced(from), (false, false), false, 0);
-                    platform::trace::issue(on.raw(), traced(to), (true, true), false, 0);
+                    platform::trace::try_issue(
+                        on.raw(),
+                        self.traced_page(from),
+                        (false, false),
+                        false,
+                        0,
+                    )?;
+                    platform::trace::try_issue(
+                        on.raw(),
+                        self.traced_page(to),
+                        (true, true),
+                        false,
+                        0,
+                    )?;
                 }
             }
             let result = (|| -> Result<Behind> {
@@ -1189,6 +1271,141 @@ impl KvCacheMemory {
     /// ([`CacheLayout::identities`]).
     pub(crate) fn page_identities(&self, fingerprint: &str) -> Vec<storage::Key> {
         self.config.layout.identities(fingerprint)
+    }
+
+    /// Qualifies an arena page by this arena's base address so distinct TP ranks in one process do
+    /// not collide on region number 0.
+    fn traced_arena(&self, page: &Page) -> platform::trace::Range {
+        platform::trace::Range::Page {
+            base: self.arena.address(0),
+            arena: page.arena,
+            offset: page.offset,
+        }
+    }
+
+    /// Qualifies an arena or host-tier page by its owning mapping's base address.
+    fn traced_page(&self, page: &Page) -> platform::trace::Range {
+        let is_arena = self
+            .regions
+            .as_ref()
+            .is_none_or(|regions| u32::from(regions.arena) == page.arena);
+        let base = if is_arena {
+            self.arena.address(0)
+        } else {
+            self.host.as_ref().map_or(0, |host| host.base(page))
+        };
+        platform::trace::Range::Page {
+            base,
+            arena: page.arena,
+            offset: page.offset,
+        }
+    }
+
+    /// States a forward's partial writes and attention reads of active and newly attached cache
+    /// pages on `stream`, binding `NoUninitRead` and cross-stream `Order` for table-indexed pages.
+    ///
+    /// No-op when neither memory tracing nor the live device ledger wants `issue` records.
+    pub(crate) fn trace_forward_pages(
+        &mut self,
+        batch: &Batch,
+        tables: &BlockTables,
+        stream: Option<&Stream>,
+    ) -> Result<()> {
+        let Some(stream) = stream else {
+            return Ok(());
+        };
+        if !platform::trace::wants("issue") {
+            return Ok(());
+        }
+        let page_size = batch.columns.page_size;
+        if page_size == 0 {
+            return Ok(());
+        }
+        let classes = self.config.layout.classes.len();
+        let rows = &batch.columns.rows;
+        let tokens = rows.tokens();
+        let mut seen_blocks: HashSet<(u32, u8, u32)> = HashSet::new();
+        let mut seen_pages: HashSet<u64> = HashSet::new();
+
+        for call in &rows.calls {
+            let Ok(class) = u8::try_from(call.cache_group) else {
+                continue;
+            };
+            if usize::from(class) >= classes || self.per_page(class).is_err() {
+                continue;
+            }
+            let first = rows
+                .query_offsets
+                .get(call.rows.start as usize)
+                .and_then(|o| usize::try_from(*o).ok())
+                .filter(|&o| o <= tokens)
+                .unwrap_or(0);
+            let last = rows
+                .query_offsets
+                .get(call.rows.end as usize)
+                .and_then(|o| usize::try_from(*o).ok())
+                .filter(|&o| o <= tokens)
+                .unwrap_or(first);
+
+            let mut touched_any = false;
+            for token in first..last {
+                let Some(pos) = rows
+                    .cache_positions
+                    .get(token)
+                    .and_then(|&p| u32::try_from(p).ok())
+                else {
+                    continue;
+                };
+                let block = pos / page_size;
+                touched_any = true;
+                if !seen_blocks.insert((call.slot, class, block)) {
+                    continue;
+                }
+                let writable = tables.writable(call.slot, class, block);
+                for page in tables.pages(call.slot, class, block) {
+                    let range = self.traced_arena(page);
+                    seen_pages.insert(page.offset);
+                    if writable {
+                        platform::trace::try_issue(stream.raw(), range, (true, false), false, 0)?;
+                    }
+                    platform::trace::try_issue(stream.raw(), range, (false, false), false, 0)?;
+                }
+            }
+
+            // Progress/decode steps compute cache positions on device (`cache_positions` may be
+            // `-1`): cover the slot's writable tail block(s) so partial writes and reads of freshly
+            // placed decode pages are checked too.
+            if !touched_any {
+                for (block, pages) in tables.entries(call.slot, class) {
+                    if !tables.writable(call.slot, class, block)
+                        || !seen_blocks.insert((call.slot, class, block))
+                    {
+                        continue;
+                    }
+                    for page in &pages {
+                        let range = self.traced_arena(page);
+                        seen_pages.insert(page.offset);
+                        platform::trace::try_issue(stream.raw(), range, (true, false), false, 0)?;
+                        platform::trace::try_issue(stream.raw(), range, (false, false), false, 0)?;
+                    }
+                }
+            }
+
+            if let Some(pending) = self.pending_reads.remove(&(call.slot, class)) {
+                for page in pending {
+                    if seen_pages.insert(page.offset) {
+                        platform::trace::try_issue(
+                            stream.raw(),
+                            self.traced_arena(&page),
+                            (false, false),
+                            false,
+                            0,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1302,14 +1519,6 @@ fn per_page(
             })
         })
         .collect()
-}
-
-/// The memory trace's name of `page`: its memory and its first byte.
-fn traced(page: &Page) -> platform::trace::Range {
-    platform::trace::Range::Page {
-        arena: page.arena,
-        offset: page.offset,
-    }
 }
 
 #[cfg(test)]
