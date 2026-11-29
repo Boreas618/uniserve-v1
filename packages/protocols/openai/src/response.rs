@@ -5,18 +5,59 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::Serialize;
-use serde::de::DeserializeOwned;
-use serde_json::Value;
 use evoserve::handler::{Failure, Output, Stop, Usage, http};
 use evoserve::request::Request;
 use evoserve::time::Instant;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 use crate::error::{document, failure, refusal};
 
 /// Monotonic per-instance sequence mixed with the wall-clock timestamp so generated response IDs
 /// stay unique even when multiple requests arrive within the same nanosecond.
 static RESPONSE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Parses a `POST` JSON request body and validates that any named `model` is served.
+///
+/// # Errors
+///
+/// Returns an HTTP `405` for non-POST methods, `400` for invalid JSON, or `404` when `model` is
+/// absent from `served_models`.
+pub(crate) fn parse_post_json(
+    http: &http::Request,
+    served_models: &[String],
+) -> Result<Value, http::Response> {
+    if http.method() != "POST" {
+        return Err(failure(&refusal(
+            405,
+            "method_not_allowed",
+            format!("{} {} is not served", http.method(), http.path()),
+        )));
+    }
+
+    let body: Value = serde_json::from_slice(http.body()).map_err(|error| {
+        failure(&refusal(
+            400,
+            "json_parse_error",
+            format!("Failed to parse the request body as JSON: {error}"),
+        ))
+    })?;
+
+    // A request names the served model or a LoRA adapter the workers hold.
+    if let Some(model) = body.get("model").and_then(Value::as_str)
+        && !served_models.iter().any(|name| name == model)
+    {
+        return Err(failure(&Failure {
+            status: 404,
+            code: "model_not_found".to_owned(),
+            message: format!("The model `{model}` does not exist."),
+            param: Some("model".to_owned()),
+        }));
+    }
+
+    Ok(body)
+}
 
 /// The base's clock now: nanoseconds since the UNIX epoch.
 pub(crate) fn now_nanos() -> u64 {
