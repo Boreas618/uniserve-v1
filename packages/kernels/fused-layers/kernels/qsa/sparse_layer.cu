@@ -109,11 +109,26 @@ template<typename T> T* as(void* pointer) { return static_cast<T*>(pointer); }
 uint64_t lamport_stride(const Call* call) { return uint64_t(call->region_bytes) / 3 / 16 * 16; }
 
 /// The splits of a token's selection the attention runs in parallel: 33 for a step of four rows,
-/// where the device would otherwise idle; beyond, 8 for an E4M3 cache (whose kernel holds five
-/// tiles' addresses a split) and for a BF16 cache up to 64 rows, 4 beyond (the package's partial
+/// where the device would otherwise idle; beyond, for an E4M3 cache 4 at 256 rows (the
+/// tensor-memory kernel's tiles of 128 positions) and 8 below (the warp kernel holds five tiles'
+/// addresses a split), for a BF16 cache 8 up to 64 rows and 4 beyond (the package's partial
 /// outputs are sized by the same rule).
 int attention_splits(int64_t rows, bool encoded) {
-    return rows <= 4 ? 33 : (encoded || rows <= 64 ? 8 : 4);
+    if (rows <= 4) return 33;
+    if (encoded) return rows == tcgen05::ROWS ? tcgen05::SPLITS : 8;
+    return rows <= 64 ? 8 : 4;
+}
+
+/// A 2D map of one E4M3 field of the cache as `rows` rows of 256 bytes (consecutive rows 256
+/// bytes apart), read in boxes of one row's 128-byte half under the 128-byte swizzle: the layout
+/// the tensor-memory attention's four-row gathers and its operands take.
+CUresult encode_rows(CUtensorMap* map, const void* field, int64_t rows) {
+    uint64_t dimensions[2] = {uint64_t(HD), uint64_t(rows)};
+    uint64_t strides[1] = {uint64_t(HD)};
+    uint32_t box[2] = {128, 1}, steps[2] = {1, 1};
+    return cuTensorMapEncodeTiled(map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(field),
+        dimensions, strides, box, steps, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+        CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
 }
 
 int pack(Call* call, cudaStream_t stream) {
@@ -332,7 +347,30 @@ int attend(Call* call, cudaStream_t stream) {
     a.lse = as<float>(call->lse);
     bool encoded = call->kv_dtype == EVOSERVE_DTYPE_F8E4M3;
     a.splits = attention_splits(rows, encoded);
-    if (encoded) {
+    if (encoded && rows == tcgen05::ROWS) {
+        // The fields as maps of 256-byte rows: block `b`'s row `r` is row `b · stride / 256 + r`,
+        // so a block's stride (bytes) must be whole rows; the maps span every block's page.
+        if (call->kv_stride % HD != 0 || call->kv_blocks <= 0)
+            return refuse(call, "sparse_layer: an E4M3 cache of %lld blocks %lld bytes apart: "
+                "blocks of whole 256-byte rows expected", (long long)call->kv_blocks,
+                (long long)call->kv_stride);
+        int64_t cache_rows = (call->kv_blocks - 1) * (call->kv_stride / HD) + call->page;
+        if (cache_rows >= (int64_t(1) << 31))
+            return refuse(call, "sparse_layer: an E4M3 cache of %lld rows: at most 2^31 - 1 "
+                "addressable", (long long)cache_rows);
+        a.cache_rows = int(cache_rows);
+        CUtensorMap key_map{}, value_map{};
+        CUresult keys = encode_rows(&key_map, a.keys, cache_rows);
+        CUresult values = encode_rows(&value_map, a.values, cache_rows);
+        if (keys != CUDA_SUCCESS || values != CUDA_SUCCESS)
+            return refuse(call, "sparse_layer: the E4M3 cache's tensor maps: %d, %d", int(keys),
+                int(values));
+        auto kernel = sparse_attention_tcgen05_kernel;
+        constexpr int shared = sizeof(tcgen05::Shared);
+        CHECKED(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
+        CHECKED(launch(kernel, dim3(rows, a.splits), dim3(128), shared, stream, false, true, a,
+            key_map, value_map));
+    } else if (encoded) {
         auto kernel = rows <= 4 ? sparse_attention_fp8_kernel<4, 1> : sparse_attention_fp8_kernel<5, 5>;
         CHECKED(launch(kernel, dim3(rows, a.splits), dim3(128), 0, stream, false, true, a));
     } else {

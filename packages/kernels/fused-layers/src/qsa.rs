@@ -190,6 +190,7 @@ enum Field {
     KvTables,
     KvWidth,
     KvDtype,
+    KvBlocks,
     Partial,
     Lse,
     Attended,
@@ -445,13 +446,14 @@ fn rows_of(tokens: usize) -> usize {
 }
 
 /// The splits of a token's selection the attention runs in parallel (the module's rule,
-/// `attention_splits` in `sparse_layer.cu`): 33 for four rows; beyond, 8 for an E4M3 cache and for
-/// a BF16 cache up to 64 rows, 4 beyond.
+/// `attention_splits` in `sparse_layer.cu`): 33 for four rows; beyond, for an E4M3 cache 4 at 256
+/// rows (its tensor-memory kernel) and 8 below, for a BF16 cache 8 up to 64 rows and 4 beyond.
 fn splits_of(rows: usize, encoded: bool) -> usize {
     match rows {
         0..=4 => 33,
-        5..=64 => 8,
+        256 if encoded => 4,
         _ if encoded => 8,
+        5..=64 => 8,
         _ => 4,
     }
 }
@@ -800,6 +802,7 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
             .read(Field::KvTables, &keys.tables)
             .integer(Field::KvWidth, kv_width)
             .integer(Field::KvDtype, kv_code)
+            .integer(Field::KvBlocks, keys.blocks.shape()[0])
             .write(Field::Partial, &mut partial)
             .write(Field::Lse, &mut lse)
             .write(Field::Attended, &mut attended)

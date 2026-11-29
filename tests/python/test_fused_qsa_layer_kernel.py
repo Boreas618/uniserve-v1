@@ -122,8 +122,8 @@ def _cutlass() -> Path:
     return found[0]
 
 
-def _recorded_build() -> tuple[list, dict]:
-    """The units and metadata the build module states, its calls recorded."""
+def _recorded_build() -> tuple[list, list, dict]:
+    """The build module's units, libraries and metadata, its calls recorded."""
     recorded: dict = {}
 
     @dataclass
@@ -136,6 +136,7 @@ def _recorded_build() -> tuple[list, dict]:
 
     def native(request, units, libraries=()):
         recorded["units"] = units
+        recorded["libraries"] = list(libraries)
 
     cuda = types.SimpleNamespace(Unit=Unit, native=native)
     fetch = types.SimpleNamespace(
@@ -165,7 +166,7 @@ def _recorded_build() -> tuple[list, dict]:
     import json
 
     metadata = json.loads((output / "metadata.json").read_text())
-    return recorded["units"], metadata
+    return recorded["units"], recorded["libraries"], metadata
 
 
 class Module:
@@ -174,7 +175,7 @@ class Module:
     def __init__(self, directory: Path):
         from torch.utils.cpp_extension import CUDA_HOME
 
-        units, metadata = _recorded_build()
+        units, libraries, metadata = _recorded_build()
         self.fields = list(metadata["signature"])
         digest = hashlib.sha256()
         for path in sorted(KERNELS.rglob("*")):
@@ -230,6 +231,7 @@ class Module:
                     f"--version-script={exports}",
                     *map(str, objects),
                     "-lcudart",
+                    *[f"-l{name}" for name in libraries],
                     "-o",
                     str(library),
                 ],
@@ -1174,7 +1176,9 @@ def gemm_f32(x, weight):
 def splits_of(rows: int, encoded: bool) -> int:
     if rows <= 4:
         return 33
-    return 8 if encoded or rows <= 64 else 4
+    if encoded:
+        return 4 if rows == 256 else 8
+    return 8 if rows <= 64 else 4
 
 
 def run(
@@ -1415,6 +1419,7 @@ def run(
             kv_tables=b.tables,
             kv_width=b.tables.shape[1],
             kv_dtype=4 if step.kv == "bf16" else 6,
+            kv_blocks=b.keys.shape[0],
             partial=partial,
             lse=lse,
             attended=attended,
