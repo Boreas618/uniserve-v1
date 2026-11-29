@@ -393,7 +393,7 @@ impl Model for Qwen36 {
             },
             gdn: {
                 let ((config, layers, tensor), dtype) = self.gated_delta;
-                config.context(layers, tensor, dtype)
+                config.context(layers, tensor, dtype, dtype)
             },
             image: Context::append(
                 1,

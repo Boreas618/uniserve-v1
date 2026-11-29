@@ -1536,6 +1536,7 @@ dependencies = [
  "builtin-kernels",
  "dynamo",
  "evoserve",
+ "fused-layers",
  "graph-runner",
  "host-tier",
  "http-api",

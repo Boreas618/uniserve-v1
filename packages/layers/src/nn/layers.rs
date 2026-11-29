@@ -639,6 +639,14 @@ impl Rotary {
         })
     }
 
+    /// The inverse frequencies the factors are computed from, F32: for a table of one axis
+    /// ([`Self::new`], [`Self::interleaved`]) `[pairs]`, pair `i` of a token at position `p`
+    /// turned by `p · inv_freq[i]` (on every axis, for a text token of a sectioned table). A
+    /// kernel that turns its own channels reads them here rather than recomputing them.
+    pub fn inv_freq(&self) -> &Tensor {
+        &self.inv_freq
+    }
+
     pub fn forward(&self, positions: &Tensor) -> Result<(Tensor, Tensor)> {
         if !self.sections.is_empty() {
             let sections = self
