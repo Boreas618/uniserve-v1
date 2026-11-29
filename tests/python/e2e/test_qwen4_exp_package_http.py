@@ -36,6 +36,18 @@ of every expert's 640 columns, which the NVFP4 routed products' layouts pad
 with zeros to 192; each split's responses are held to the unsplit one's and
 the two-rank split's by the near-tie rule (``tensor-<ranks>`` in the case's
 ``responses.json``).
+
+With the drafter (``speculative_config.num_draft_tokens``, three drafts a
+step, accepted where the model's own greedy choice equals them), a request
+with no prompt left verifies its token and the drafts in one step of four
+positions a row: the gated delta layers, the PLE window and every indexer's
+ring keep their state after each position on that position's page, and the
+commit makes the last standing one's live. Speculation must not change what
+the model computes: on one GPU, whose layers are the generic modules, the
+package's greedy responses and prompt scores with the drafter are held to its
+own without by the near-tie rule, and the verifications accept drafts
+(``drafts`` in the case's ``responses.json`` with the verifications and the
+drafts they accepted).
 """
 
 from __future__ import annotations
@@ -45,9 +57,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from evoserve_testing import chat
+from evoserve_testing import admin, chat
 from evoserve_testing.assets import CHECKPOINTS
 from evoserve_testing.deployments import Deployments
+from evoserve_testing.servers import Server
 
 pytestmark = [pytest.mark.e2e, pytest.mark.gpu, pytest.mark.model("qwen4_exp")]
 
@@ -291,3 +304,89 @@ def test_the_qwen4_exp_tensor_split_of_four_responds_as_fewer_ranks(
             chat.ranked_tokens(four_scored),
             f"{context}, the scored response",
         )
+
+
+#: The drafts a verification carries: the drafter's chain of the deployment
+#: compared against vLLM (three drafts a step, as vLLM's MTP recipe states).
+DRAFTS = 3
+
+#: The verifications that carried drafts, and the drafts they accepted.
+VERIFICATIONS = "evoserve_spec_verify_rows_total"
+ACCEPTED = "evoserve_spec_verify_accepted_tokens_total"
+
+#: Seconds to wait for the first report that counts a verification.
+REPORTED_S = 120.0
+
+
+def _accepted(server: Server) -> dict[str, float]:
+    """The verifications that carried drafts and the drafts they accepted,
+    once the reports of every step of the responses arrived.
+    """  # noqa: D205
+    server.wait_until(
+        lambda: admin.counter(server, VERIFICATIONS) > 0,
+        REPORTED_S,
+        "no verification that carried drafts was reported",
+    )
+    return admin.settled(
+        server,
+        lambda: {
+            "verifications": admin.counter(server, VERIFICATIONS),
+            "accepted": admin.counter(server, ACCEPTED),
+        },
+        "the verifications and their accepted drafts",
+    )
+
+
+def test_the_qwen4_exp_drafter_leaves_the_greedy_responses_unchanged(
+    deployments: Deployments, repository: Path
+):
+    served = {}
+    drafted = {**options(), "speculative_config": {"num_draft_tokens": DRAFTS}}
+    for name, config in (("plain", options()), ("drafts", drafted)):
+        with deployments.serve(
+            config,
+            name=name,
+            dependencies=_dependencies(repository),
+            main=MAIN,
+        ) as server:
+            served[name] = responses(server.base_url)
+            if name == "drafts":
+                accepted = _accepted(server)
+
+    (deployments.directory / "responses.json").write_text(
+        json.dumps(
+            {
+                **{
+                    name: {"responses": ranked, "scored": scored}
+                    for name, (ranked, scored) in served.items()
+                },
+                "drafts": accepted,
+            },
+            default=sorted,
+            indent=1,
+        )
+    )
+    (plain, plain_scored), (drafts, drafts_scored) = (
+        served["plain"],
+        served["drafts"],
+    )
+    assert "Mercury" in _text(drafts[0]), _text(drafts[0])
+    assert "scatter" in _text(drafts[1]).lower(), _text(drafts[1])
+
+    for index, (expected, actual) in enumerate(zip(plain, drafts, strict=True)):
+        chat.assert_logprobs_close(expected, actual, f"drafts, prompt {index}")
+    chat.assert_logprobs_close(
+        _prompt_ranked(plain_scored),
+        _prompt_ranked(drafts_scored),
+        "drafts, the prompt",
+    )
+    chat.assert_logprobs_close(
+        chat.ranked_tokens(plain_scored),
+        chat.ranked_tokens(drafts_scored),
+        "drafts, the scored response",
+    )
+
+    # The drafter proposes what the model then chooses often enough that the
+    # verifications accept drafts.
+    assert accepted["verifications"] > 0, accepted
+    assert accepted["accepted"] > 0, accepted
