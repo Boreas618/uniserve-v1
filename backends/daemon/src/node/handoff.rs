@@ -1469,12 +1469,14 @@ async fn restore(
 
     let mut replicas = resume_controls(replicas, &mut taken)?;
     let leader_host = crate::config::leader_host(&config);
-    if network.is_some() {
-        // When a single-node deployment grows to several nodes, the resumed leader adopts its
-        // `hosts[0]` entry as its host identity. Update the adopted single-node launches so
-        // `serving_nodes_of` and GPU-claim reconstruction match the resumed host name.
+    if network.is_some() || !config.hosts.is_empty() {
+        // When a single-node deployment grows to several nodes (or retries after an earlier
+        // grow's rollback), the resumed leader adopts `hosts[0]` as its host identity. Rewrite
+        // adopted single-node launches whose recorded host is not in `config.hosts` so
+        // `serving_nodes_of` and GPU-claim reconstruction match the resumed host name without
+        // touching replicas already placed on a member host.
         for (replica, _) in &mut replicas {
-            rename_single_node_launch(&mut replica.served, &leader_host);
+            rename_single_node_launch(&mut replica.served, &config.hosts, &leader_host);
         }
     }
     let service_fds = service_descriptors
@@ -1647,11 +1649,26 @@ fn resume_controls(
 
 /// Rewrites a single-node launch's recorded host identity (`host`, `engine_host`, and matching
 /// worker-group rank hosts) to `leader_host` when a deployment grows from one node to several.
-fn rename_single_node_launch(served: &mut proto::config::EngineArgs, leader_host: &str) {
-    if served.world.is_some() || served.host.is_empty() || served.host == leader_host {
+/// Leaves multi-node worlds and launches already placed on a member of `hosts` untouched.
+fn rename_single_node_launch(
+    served: &mut proto::config::EngineArgs,
+    hosts: &[String],
+    leader_host: &str,
+) {
+    if served.world.is_some() {
         return;
     }
-    let old_host = std::mem::replace(&mut served.host, leader_host.to_owned());
+    let old_host = if !served.host.is_empty() {
+        served.host.clone()
+    } else {
+        served.engine_config.parallel.engine_host.clone()
+    };
+    if old_host.is_empty() || old_host == leader_host || hosts.iter().any(|h| h == &old_host) {
+        return;
+    }
+    if served.host == old_host {
+        served.host = leader_host.to_owned();
+    }
     if served.engine_config.parallel.engine_host == old_host {
         served.engine_config.parallel.engine_host = leader_host.to_owned();
     }
@@ -2095,14 +2112,39 @@ mod tests {
             ..Config::default()
         };
         let engine_config = crate::config::engine_config(&config).unwrap();
-        let mut served = proto::config::EngineArgs::new(engine_config);
+        let mut served = proto::config::EngineArgs::new(engine_config.clone());
         served.host = "rank-0".to_owned();
 
-        rename_single_node_launch(&mut served, "10.0.0.1");
+        let hosts = vec!["10.0.0.1".to_owned(), "10.0.0.2".to_owned()];
+
+        rename_single_node_launch(&mut served, &hosts, "10.0.0.1");
         assert_eq!(served.host, "10.0.0.1");
         assert_eq!(served.engine_config.parallel.engine_host, "10.0.0.1");
-        let hosts = crate::engine::control::world_hosts(&served.engine_config).unwrap();
-        assert_eq!(hosts.len(), 1);
-        assert_eq!(hosts[0].host, "10.0.0.1");
+        let placed = crate::engine::control::world_hosts(&served.engine_config).unwrap();
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].host, "10.0.0.1");
+
+        // `epoch_launches` stores `EngineArgs::new(...)` with `host == ""`; only `engine_host`
+        // and the worker-group ranks carry the old local hostname.
+        let mut unplaced = proto::config::EngineArgs::new(engine_config);
+        assert!(unplaced.host.is_empty());
+        rename_single_node_launch(&mut unplaced, &hosts, "10.0.0.1");
+        assert_eq!(unplaced.engine_config.parallel.engine_host, "10.0.0.1");
+        let placed = crate::engine::control::world_hosts(&unplaced.engine_config).unwrap();
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].host, "10.0.0.1");
+
+        // A launch already placed on a joined member host must not be rewritten to the leader.
+        let member_cfg = Config {
+            engine_host: Some("10.0.0.2".to_owned()),
+            ..Config::default()
+        };
+        let mut on_member =
+            proto::config::EngineArgs::new(crate::config::engine_config(&member_cfg).unwrap());
+        rename_single_node_launch(&mut on_member, &hosts, "10.0.0.1");
+        assert_eq!(on_member.engine_config.parallel.engine_host, "10.0.0.2");
+        let placed = crate::engine::control::world_hosts(&on_member.engine_config).unwrap();
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].host, "10.0.0.2");
     }
 }
