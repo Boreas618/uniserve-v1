@@ -173,14 +173,16 @@ impl<T> IdlePool<T> {
 /// The process's idle streams by device and asked priority ([`Idle`]). A stream kept here may
 /// still have work queued from its last owner: the next owner's work follows it, as work on one
 /// stream does.
-static IDLE: std::sync::LazyLock<Mutex<IdlePool<Idle>>> =
-    std::sync::LazyLock::new(Mutex::default);
+static IDLE: std::sync::LazyLock<Mutex<IdlePool<Idle>>> = std::sync::LazyLock::new(|| {
+    crate::context::on_reset(clear_idle);
+    Mutex::default()
+});
 
 /// Removes every idle stream cached in [`IDLE`], releasing their retained
 /// primary contexts. When called outside process teardown (when
 /// [`crate::reclaim::discarding`] is `false`), each removed stream is also
 /// destroyed through the driver while its context retention is still alive.
-pub(crate) fn clear_idle() {
+fn clear_idle() {
     let drained = lock(&IDLE).drain_all();
     if crate::reclaim::discarding() {
         return;
