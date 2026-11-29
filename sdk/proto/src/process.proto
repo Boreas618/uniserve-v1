@@ -62,6 +62,8 @@ message Join {
   bool handover_taken = 5;
   // Why that handover revision was refused, if it was refused.
   string handover_refused = 6;
+  // True when this member daemon handles `ToMember.member_exec` in-place upgrades and rollbacks.
+  bool supports_exec = 7;
 }
 
 // A query from a handing node asking whether the target took `revision`.
@@ -1064,7 +1066,40 @@ message ToMember {
     HandoverPart handover_part = 4;
     // Redirects a non-target member to join the new leader without ending its processes.
     Redirect redirect = 5;
+    // Requests the member daemon to exec in place into `image` with `sysroot`, keeping its
+    // Storage Server, GPU claims, supervised engines, and leader connection alive.
+    MemberExec member_exec = 6;
+    // Drops the member daemon's held previous image once an upgrade committed.
+    MemberExecCommit member_exec_commit = 7;
+    // Requests the member daemon to exec back to its held previous image and sysroot.
+    MemberExecRollback member_exec_rollback = 8;
   }
+}
+
+// Leader request for a member daemon to replace its own image in place across `fexecve`.
+message MemberExec {
+  // Monotonic request identifier echoed in `MemberExecReply`.
+  uint64 id = 1;
+  // Path to the executable image the member should `fexecve` into.
+  string image = 2;
+  // Expected SHA-256 hex digest of `image` (empty skips digest verification).
+  string digest = 3;
+  // When true, sets `EVOSERVE_SYSROOT` to `sysroot` (or unsets it when `sysroot` is empty);
+  // when false, preserves the member's current environment.
+  bool has_sysroot = 4;
+  string sysroot = 5;
+}
+
+// Leader notice that the update requiring `member_exec` committed; the member releases its
+// held previous-image descriptor and widens its interface window.
+message MemberExecCommit {
+  uint64 id = 1;
+}
+
+// Leader request for a member daemon to exec back to the previous image and sysroot it kept
+// before its last `MemberExec`.
+message MemberExecRollback {
+  uint64 id = 1;
 }
 
 // One bounded part of a planned leader handover payload (`total` bytes assembled in order).
@@ -1129,7 +1164,16 @@ message FromMember {
     HandoverReply handover_reply = 4;
     // Sent by the new leader once it has adopted the running engines so the old leader may exit.
     HandoverDone handover_done = 5;
+    // The member daemon's reply after executing (or refusing) `MemberExec` or `MemberExecRollback`.
+    MemberExecReply member_exec_reply = 6;
   }
+}
+
+// A member daemon's reply to `MemberExec` or `MemberExecRollback`.
+message MemberExecReply {
+  uint64 id = 1;
+  bool ok = 2;
+  string error = 3;
 }
 
 // The target member's answer to a planned leader handover.

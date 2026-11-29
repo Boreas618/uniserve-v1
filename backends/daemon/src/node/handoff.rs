@@ -34,6 +34,11 @@ pub(crate) const FORMATS: service::Versions = service::Versions::one(2);
 /// The option of `evoserve serve` that names the handoff's descriptor in the next image.
 pub const OPTION: &str = "exec";
 
+/// Magic prefix distinguishing a member-daemon handoff payload from a leader msgpack `Handoff`.
+/// Msgpack structs always begin with a map/array tag (`0x80..`), never ASCII `'E'` (`0x45`), so
+/// leader handoffs remain byte-for-byte compatible with earlier daemon images.
+const MEMBER_HANDOFF_MAGIC: &[u8; 8] = b"EVOMHND1";
+
 /// The change an exec serves, which the next image converges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Change {
@@ -144,6 +149,34 @@ pub(crate) struct Resumed {
     pub(crate) previous: Option<Previous>,
 }
 
+/// Everything the next image restored from a member handoff file, ready to continue serving.
+pub(crate) struct ResumedMember {
+    pub(crate) config: Config,
+    pub(crate) deployment: String,
+    pub(crate) identity: crate::config::Identity,
+    pub(crate) instance: service::Instance,
+    pub(crate) ready: Ready,
+    pub(crate) command: crate::connections::command::Listener,
+    pub(crate) daemon: Daemon,
+    pub(crate) previous: Option<Previous>,
+}
+
+/// Which node role an in-place exec handoff restored.
+pub(crate) enum ResumedNode {
+    Leader(Box<Resumed>),
+    Member(Box<ResumedMember>),
+}
+
+/// Plain snapshot of live member state passed into [`exec_member`].
+pub(crate) struct MemberExecContext {
+    pub(crate) config: Config,
+    pub(crate) deployment: String,
+    pub(crate) identity: crate::config::Identity,
+    pub(crate) instance: PathBuf,
+    pub(crate) command: crate::connections::command::Listener,
+    pub(crate) state: supervision::MemberState,
+}
+
 /// The image that executed this one for a change, which this daemon executes again with every
 /// connection should the change not converge. While it is held the daemon greets every
 /// connection within the versions that image speaks too ([`supervision::Within`]), so the image
@@ -166,11 +199,43 @@ impl Previous {
         }
     }
 
+    /// Clones the held previous executable descriptor and sysroot so a chained daemon exec can
+    /// preserve the original rollback target.
+    pub(crate) fn clone_backup(&self) -> std::io::Result<(OwnedFd, Option<Named>)> {
+        Ok((self.image.try_clone()?, self.sysroot.clone()))
+    }
+
     /// The image's descriptor, the sysroot it is executed with again, and the narrowed window,
     /// which the caller keeps until the exec of the image either replaced this process or failed.
     pub(crate) fn into_parts(self) -> (OwnedFd, Option<Named>, supervision::Within) {
         (self.image, self.sysroot, self.within)
     }
+}
+
+/// What a member daemon's in-place exec hands the next image.
+#[derive(Debug, Serialize, Deserialize)]
+struct MemberHandoff {
+    format: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused: Option<String>,
+    deployment: String,
+    config: String,
+    host: String,
+    rank: u32,
+    nodes: u32,
+    join: Option<String>,
+    address: Option<std::net::IpAddr>,
+    instance: PathBuf,
+    versions: service::Versions,
+    storage: Option<u32>,
+    service: ServiceHandoff,
+    service_descriptors: Vec<usize>,
+    command: Indexed<(ListenerHandoff, usize)>,
+    exec_id: u64,
+    previous: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sysroot: Option<Named>,
+    descriptors: Vec<RawFd>,
 }
 
 /// What an exec hands the next image: the daemon's state, beside the descriptors it names by
@@ -795,7 +860,7 @@ pub(crate) async fn exec(
     next: Next,
     image: OwnedFd,
     sysroot: Option<Named>,
-    previous: Option<OwnedFd>,
+    previous: Option<(OwnedFd, Option<Named>)>,
     commanded: Option<OwnedFd>,
 ) -> anyhow::Result<std::convert::Infallible> {
     let (then, submitted) = match next {
@@ -926,7 +991,10 @@ pub(crate) async fn exec(
         value: control.request_address().to_owned(),
         at: descriptors.push(requests_descriptor),
     };
-    let previous = previous.map(|previous| descriptors.push(previous));
+    let (previous, previous_sysroot) = match previous {
+        Some((fd, prev_sysroot)) => (Some(descriptors.push(fd)), prev_sysroot),
+        None => (None, None),
+    };
     let mut handoff = Handoff {
         format: FORMATS.newest(),
         refused: None,
@@ -958,7 +1026,7 @@ pub(crate) async fn exec(
         submitted,
         admissions_paused: leader.paused(),
         previous,
-        sysroot: Some(own_sysroot),
+        sysroot: Some(previous_sysroot.unwrap_or(own_sysroot)),
         descriptors: Vec::new(),
     };
     // The engines dial the request socket again once the next image runs; the dial waits in its
@@ -1128,6 +1196,166 @@ fn execute(
     }
 }
 
+/// Returned when [`exec_member`] does not replace the running process image.
+pub(crate) struct MemberExecFailure {
+    pub(crate) state: Option<supervision::MemberState>,
+    pub(crate) command: crate::connections::command::Listener,
+    pub(crate) error: anyhow::Error,
+}
+
+/// Executes `image` for a member daemon in place, preserving its Storage Server, GPU claims,
+/// supervised engines, leader connection, and command listener. On a pre-handoff failure returns
+/// `state: Some(...)` so the member can reply and keep serving untouched.
+pub(crate) fn exec_member(
+    ctx: MemberExecContext,
+    exec_id: u64,
+    image: OwnedFd,
+    sysroot: Option<Named>,
+    previous: Option<OwnedFd>,
+) -> Result<std::convert::Infallible, Box<MemberExecFailure>> {
+    let MemberExecContext {
+        config,
+        deployment,
+        identity,
+        instance,
+        mut command,
+        state,
+    } = ctx;
+    let own_sysroot = match Named::of_process() {
+        Ok(sysroot) => sysroot,
+        Err(error) => {
+            return Err(Box::new(MemberExecFailure {
+                state: Some(state),
+                command,
+                error,
+            }));
+        }
+    };
+    let config_printed = match crate::config::printed(&config) {
+        Ok(printed) => printed,
+        Err(error) => {
+            return Err(Box::new(MemberExecFailure {
+                state: Some(state),
+                command,
+                error,
+            }));
+        }
+    };
+    let (cmd_handoff, cmd_fds) = match command.hand_over() {
+        Ok(handed) => handed,
+        Err(error) => {
+            return Err(Box::new(MemberExecFailure {
+                state: Some(state),
+                command,
+                error: anyhow::Error::new(error)
+                    .context("handing over the member command listener"),
+            }));
+        }
+    };
+    let storage = state.storage_version();
+    let (service, service_fds) = match state.hand_over() {
+        Ok(handed) => handed,
+        Err(failure) => {
+            return Err(Box::new(MemberExecFailure {
+                state: failure.state.map(|s| *s),
+                command,
+                error: failure.error,
+            }));
+        }
+    };
+    let mut descriptors = Descriptors::default();
+    let service_descriptors = descriptors.extend(service_fds);
+    let command_at = Indexed {
+        value: (cmd_handoff, cmd_fds.len()),
+        at: descriptors.0.len(),
+    };
+    descriptors.extend(cmd_fds);
+    let previous = previous.map(|fd| descriptors.push(fd));
+    let mut handoff = MemberHandoff {
+        format: FORMATS.newest(),
+        refused: None,
+        deployment,
+        config: config_printed,
+        host: identity.host.clone(),
+        rank: identity.rank,
+        nodes: identity.nodes,
+        join: identity.join.as_ref().map(ToString::to_string),
+        address: identity.address,
+        instance,
+        versions: proto::ENGINE_INTERFACE,
+        storage,
+        service,
+        service_descriptors,
+        command: command_at,
+        exec_id,
+        previous,
+        sysroot: Some(own_sysroot),
+        descriptors: Vec::new(),
+    };
+    let error = execute_member(&mut handoff, &descriptors, &image, sysroot.as_ref());
+    // Both target exec and self-fallback failed: restore the member service in-process if possible.
+    let service_fds: Option<Vec<OwnedFd>> = handoff
+        .service_descriptors
+        .iter()
+        .map(|&at| descriptors.take(at))
+        .collect();
+    let restored = service_fds
+        .context("the member service handoff lacks its descriptors")
+        .and_then(|fds| supervision::MemberState::adopt(identity.host, handoff.service, fds));
+    match restored {
+        Ok(state) => Err(Box::new(MemberExecFailure {
+            state: Some(state),
+            command,
+            error,
+        })),
+        Err(restore_err) => Err(Box::new(MemberExecFailure {
+            state: None,
+            command,
+            error: restore_err.context(format!("member exec failed ({error:#})")),
+        })),
+    }
+}
+
+fn execute_member(
+    handoff: &mut MemberHandoff,
+    descriptors: &Descriptors,
+    image: &OwnedFd,
+    sysroot: Option<&Named>,
+) -> anyhow::Error {
+    handoff.descriptors = descriptors
+        .0
+        .iter()
+        .map(|descriptor| descriptor.as_ref().map_or(-1, AsRawFd::as_raw_fd))
+        .collect();
+    let error = match exec_member_with(handoff, descriptors, image, sysroot) {
+        Ok(never) => match never {},
+        Err(error) => error,
+    };
+    warn!("executing the member's next image failed: {error:#}");
+    handoff.refused = Some(format!("{error:#}"));
+    let own = match std::fs::File::open("/proc/self/exe") {
+        Ok(own) => OwnedFd::from(own),
+        Err(own) => return anyhow::Error::new(own).context(error),
+    };
+    match exec_member_with(handoff, descriptors, &own, None) {
+        Ok(never) => match never {},
+        Err(again) => again.context(error),
+    }
+}
+
+fn exec_member_with(
+    handoff: &MemberHandoff,
+    descriptors: &Descriptors,
+    image: &OwnedFd,
+    sysroot: Option<&Named>,
+) -> anyhow::Result<std::convert::Infallible> {
+    let payload = service::msgpack::encode(handoff).context("encoding the member handoff")?;
+    let mut encoded = Vec::with_capacity(MEMBER_HANDOFF_MAGIC.len() + payload.len());
+    encoded.extend_from_slice(MEMBER_HANDOFF_MAGIC);
+    encoded.extend_from_slice(&payload);
+    exec_bytes(&encoded, descriptors, image, sysroot)
+}
+
 fn exec_with(
     handoff: &Handoff,
     descriptors: &Descriptors,
@@ -1135,9 +1363,18 @@ fn exec_with(
     sysroot: Option<&Named>,
 ) -> anyhow::Result<std::convert::Infallible> {
     let encoded = service::msgpack::encode(handoff).context("encoding the handoff")?;
+    exec_bytes(&encoded, descriptors, image, sysroot)
+}
+
+fn exec_bytes(
+    encoded: &[u8],
+    descriptors: &Descriptors,
+    image: &OwnedFd,
+    sysroot: Option<&Named>,
+) -> anyhow::Result<std::convert::Infallible> {
     let mut file =
         proto::shared_memory::anonymous(encoded.len()).context("creating the handoff's file")?;
-    file.write_all(&encoded).context("writing the handoff")?;
+    file.write_all(encoded).context("writing the handoff")?;
     file.rewind().context("writing the handoff")?;
     let file = OwnedFd::from(file);
     for descriptor in descriptors.iter().chain(std::iter::once(&file)) {
@@ -1231,7 +1468,7 @@ fn c_strings<'a>(
 pub(crate) async fn resume_handoff(
     descriptor: RawFd,
     shutdown: &CancellationToken,
-) -> anyhow::Result<Resumed> {
+) -> anyhow::Result<ResumedNode> {
     // The resumption's phases are logged with the time since this image began reading.
     let began = std::time::Instant::now();
     let exec_to_resume_ms = std::env::var(EXEC_MONO_NS_ENV)
@@ -1249,6 +1486,10 @@ pub(crate) async fn resume_handoff(
     file.read_to_end(&mut encoded)
         .context("reading the handoff")?;
     drop(file);
+    if let Some(member_payload) = encoded.strip_prefix(MEMBER_HANDOFF_MAGIC) {
+        return resume_member_handoff(member_payload, began)
+            .map(|resumed| ResumedNode::Member(Box::new(resumed)));
+    }
     let handoff: Handoff = service::msgpack::decode(&encoded).context("decoding the handoff")?;
     let taken: Vec<Option<OwnedFd>> = handoff
         .descriptors
@@ -1263,7 +1504,9 @@ pub(crate) async fn resume_handoff(
         .collect();
     if let Some(reason) = handoff.refused.clone() {
         warn!(%reason, "the next image refused the handoff; this image goes on as it was");
-        return Box::pin(restore(handoff, taken, shutdown, Some(reason), began, None)).await;
+        return Box::pin(restore(handoff, taken, shutdown, Some(reason), began, None))
+            .await
+            .map(|resumed| ResumedNode::Leader(Box::new(resumed)));
     }
     let reason = match accepts(&handoff).and_then(|()| bind_network(&handoff)) {
         Ok(network) => {
@@ -1271,7 +1514,9 @@ pub(crate) async fn resume_handoff(
                 elapsed_ms = began.elapsed().as_millis() as u64,
                 "this image accepts the handoff"
             );
-            return Box::pin(restore(handoff, taken, shutdown, None, began, network)).await;
+            return Box::pin(restore(handoff, taken, shutdown, None, began, network))
+                .await
+                .map(|resumed| ResumedNode::Leader(Box::new(resumed)));
         }
         Err(reason) => reason,
     };
@@ -1296,6 +1541,159 @@ pub(crate) async fn resume_handoff(
         &previous,
         sysroot.as_ref(),
     ))
+}
+
+fn accepts_member(handoff: &MemberHandoff) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        FORMATS.speaks(handoff.format),
+        "the member handoff is of format {}; this image reads formats {FORMATS}",
+        handoff.format
+    );
+    proto::ENGINE_INTERFACE
+        .agree(handoff.versions)
+        .with_context(|| {
+            format!(
+                "the previous member image speaks versions {} of the engine interface and this \
+                 one {}, which share none",
+                handoff.versions,
+                proto::ENGINE_INTERFACE
+            )
+        })?;
+    if let Some(claim) = handoff.storage
+        && !storage::protocol::VERSIONS.speaks(claim)
+    {
+        anyhow::bail!(
+            "the claim speaks version {claim} of the storage protocol, which this image \
+             (versions {}) does not speak",
+            storage::protocol::VERSIONS
+        );
+    }
+    if let Some(state) = handoff.service.storage_state() {
+        storage_server::Handoff::speaks(state).map_err(anyhow::Error::msg)?;
+    }
+    Ok(())
+}
+
+fn resume_member_handoff(
+    encoded: &[u8],
+    began: std::time::Instant,
+) -> anyhow::Result<ResumedMember> {
+    let handoff: MemberHandoff =
+        service::msgpack::decode(encoded).context("decoding the member handoff")?;
+    let mut taken: Vec<Option<OwnedFd>> = handoff
+        .descriptors
+        .iter()
+        .map(|&number| {
+            // SAFETY: the previous image kept these descriptors open across the exec exclusively.
+            let descriptor = unsafe { OwnedFd::from_raw_fd(number) };
+            // SAFETY: an `fcntl` on a descriptor this process owns.
+            unsafe { libc::fcntl(number, libc::F_SETFD, libc::FD_CLOEXEC) };
+            Some(descriptor)
+        })
+        .collect();
+    if handoff.refused.is_none()
+        && let Err(reason) = accepts_member(&handoff)
+    {
+        warn!("this image refuses the member handoff: {reason:#}");
+        let previous = handoff
+            .previous
+            .and_then(|at| taken.get(at).and_then(Option::as_ref))
+            .map(OwnedFd::try_clone)
+            .transpose()
+            .context("duplicating the previous member image's descriptor")?;
+        let Some(previous) = previous else {
+            return Err(reason.context("the member handoff names no image to go back to"));
+        };
+        let mut handoff = handoff;
+        handoff.refused = Some(format!("{reason:#}"));
+        handoff.previous = None;
+        let descriptors = Descriptors(taken);
+        let sysroot = handoff.sysroot.clone();
+        return Err(execute_member(
+            &mut handoff,
+            &descriptors,
+            &previous,
+            sysroot.as_ref(),
+        ));
+    }
+    let MemberHandoff {
+        refused,
+        deployment,
+        config,
+        host,
+        rank,
+        nodes,
+        join,
+        address,
+        instance,
+        versions,
+        service,
+        service_descriptors,
+        command,
+        exec_id,
+        previous,
+        sysroot,
+        ..
+    } = handoff;
+    let config = read_config(&config)?;
+    let join = join
+        .map(|endpoint| {
+            endpoint
+                .parse::<service::Endpoint>()
+                .with_context(|| format!("parsing member join endpoint `{endpoint}`"))
+        })
+        .transpose()?;
+    let identity = crate::config::Identity {
+        host: host.clone(),
+        rank,
+        nodes,
+        join,
+        address,
+    };
+    let previous = match previous {
+        Some(at) if refused.is_none() => {
+            let image = take(&mut taken, at)?;
+            Some(Previous::new(image, sysroot, versions))
+        }
+        _ => None,
+    };
+    let command = crate::connections::command::Listener::resume(
+        resume_listener(command, &mut taken).context("resuming the member command socket")?,
+        &deployment,
+    )?;
+    let service_fds: Vec<OwnedFd> = service_descriptors
+        .into_iter()
+        .map(|at| take(&mut taken, at))
+        .collect::<anyhow::Result<_>>()?;
+    let mut state = supervision::MemberState::adopt(host.clone(), service, service_fds)?;
+    let (ok, error) = match refused {
+        Some(reason) => (false, reason),
+        None => (true, String::new()),
+    };
+    if let Err(reply_err) = state.reply_member_exec(exec_id, ok, error) {
+        warn!(exec_id, host = %host, "sending member exec reply after resume failed: {reply_err:#}");
+    }
+    let daemon = Daemon::resume_member_state(state)?;
+    let instance = service::Instance::resume(instance);
+    let mut ready = Ready::new(None, instance.path());
+    ready.report(service::State::Serving);
+    info!(
+        host = %host,
+        exec_id,
+        ok,
+        elapsed_ms = began.elapsed().as_millis() as u64,
+        "member daemon resumed across in-place exec"
+    );
+    Ok(ResumedMember {
+        config,
+        deployment,
+        identity,
+        instance,
+        ready,
+        command,
+        daemon,
+        previous,
+    })
 }
 
 /// The sockets the other nodes reach this node at, bound when the configuration this image serves
