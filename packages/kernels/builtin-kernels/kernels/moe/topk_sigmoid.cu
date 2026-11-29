@@ -70,85 +70,88 @@ extern "C" __global__ void evoserve_topk_sigmoid(const void* scores, int score_k
 
   const int row = blockIdx.x * kWarpsPerBlock + threadIdx.x / kWarp;
   const int lane = threadIdx.x % kWarp;
-  if (row >= rows) return;  // uniform per warp
 
+  // Dependency wait: every grid waits unconditionally before touching step-written buffers or
+  // returning, so its completion implies all earlier kernels of the step have completed.
 #if __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
 
-  // Each lane's probabilities and biased selection keys. Experts past the count never win.
-  float probability[kIterations];
-  float key[kIterations];
-  const int64_t offset = static_cast<int64_t>(row) * row_stride;
-#pragma unroll
-  for (int it = 0; it < kIterations; ++it) {
-    const int expert = lane + it * kWarp;
-    if (expert < experts) {
-      const float score = load_value(scores, score_kind, offset + expert);
-      probability[it] = 1.0f / (1.0f + expf(-score));
-      key[it] = probability[it] + bias[expert];
-    } else {
-      probability[it] = 0.f;
-      key[it] = -INFINITY;
-    }
-  }
-
-  // Top-k by repeated warp arg-max over the keys; lane j keeps pick j's expert and probability.
-  unsigned taken = 0u;
-  float my_probability = 0.f;
-  int my_expert = 0;
-  float sum = 0.f;
-  for (int j = 0; j < top; ++j) {
-    float best = -INFINITY;
-    float best_probability = 0.f;
-    int best_expert = INT_MAX;
+  if (row < rows) {
+    // Each lane's probabilities and biased selection keys. Experts past the count never win.
+    float probability[kIterations];
+    float key[kIterations];
+    const int64_t offset = static_cast<int64_t>(row) * row_stride;
 #pragma unroll
     for (int it = 0; it < kIterations; ++it) {
       const int expert = lane + it * kWarp;
-      if (expert < experts && !(taken >> it & 1u) &&
-          (key[it] > best || best_expert == INT_MAX)) {
-        best = key[it];
-        best_probability = probability[it];
-        best_expert = expert;
+      if (expert < experts) {
+        const float score = load_value(scores, score_kind, offset + expert);
+        probability[it] = 1.0f / (1.0f + expf(-score));
+        key[it] = probability[it] + bias[expert];
+      } else {
+        probability[it] = 0.f;
+        key[it] = -INFINITY;
       }
     }
-#pragma unroll
-    for (int step = kWarp / 2; step > 0; step /= 2) {
-      const float other = __shfl_xor_sync(0xffffffffu, best, step);
-      const float other_probability = __shfl_xor_sync(0xffffffffu, best_probability, step);
-      const int other_expert = __shfl_xor_sync(0xffffffffu, best_expert, step);
-      if (other > best || (other == best && other_expert < best_expert)) {
-        best = other;
-        best_probability = other_probability;
-        best_expert = other_expert;
-      }
-    }
-    if (best_expert % kWarp == lane && best_expert != INT_MAX) {
-      taken |= 1u << (best_expert / kWarp);
-    }
-    sum += best_probability;
-    if (lane == j) {
-      my_probability = best_probability;
-      my_expert = best_expert;
-    }
-  }
 
-  if (lane < top) {
-    float weight = my_probability;
-    if (renormalize) {
-      weight = weight / (sum + 1e-20f);
+    // Top-k by repeated warp arg-max over the keys; lane j keeps pick j's expert and probability.
+    unsigned taken = 0u;
+    float my_probability = 0.f;
+    int my_expert = 0;
+    float sum = 0.f;
+    for (int j = 0; j < top; ++j) {
+      float best = -INFINITY;
+      float best_probability = 0.f;
+      int best_expert = INT_MAX;
+#pragma unroll
+      for (int it = 0; it < kIterations; ++it) {
+        const int expert = lane + it * kWarp;
+        if (expert < experts && !(taken >> it & 1u) &&
+            (key[it] > best || best_expert == INT_MAX)) {
+          best = key[it];
+          best_probability = probability[it];
+          best_expert = expert;
+        }
+      }
+#pragma unroll
+      for (int step = kWarp / 2; step > 0; step /= 2) {
+        const float other = __shfl_xor_sync(0xffffffffu, best, step);
+        const float other_probability = __shfl_xor_sync(0xffffffffu, best_probability, step);
+        const int other_expert = __shfl_xor_sync(0xffffffffu, best_expert, step);
+        if (other > best || (other == best && other_expert < best_expert)) {
+          best = other;
+          best_probability = other_probability;
+          best_expert = other_expert;
+        }
+      }
+      if (best_expert % kWarp == lane && best_expert != INT_MAX) {
+        taken |= 1u << (best_expert / kWarp);
+      }
+      sum += best_probability;
+      if (lane == j) {
+        my_probability = best_probability;
+        my_expert = best_expert;
+      }
     }
-    weight = weight * scale;
-    if (rounded) {
-      weight = __bfloat162float(__float2bfloat16(weight));
-    }
-    // A padding row of a captured bucket may name no expert; the map is read for real ids alone.
-    const bool named = my_expert >= 0 && my_expert < experts;
-    const bool mapped = map != nullptr && named;
-    ids[static_cast<int64_t>(row) * top + lane] = mapped ? map[my_expert] : my_expert;
-    weights[static_cast<int64_t>(row) * top + lane] = weight;
-    if (load != nullptr && named && (live == nullptr || row < live[0])) {
-      atomicAdd(load + my_expert, 1ull);
+
+    if (lane < top) {
+      float weight = my_probability;
+      if (renormalize) {
+        weight = weight / (sum + 1e-20f);
+      }
+      weight = weight * scale;
+      if (rounded) {
+        weight = __bfloat162float(__float2bfloat16(weight));
+      }
+      // A padding row of a captured bucket may name no expert; the map is read for real ids alone.
+      const bool named = my_expert >= 0 && my_expert < experts;
+      const bool mapped = map != nullptr && named;
+      ids[static_cast<int64_t>(row) * top + lane] = mapped ? map[my_expert] : my_expert;
+      weights[static_cast<int64_t>(row) * top + lane] = weight;
+      if (load != nullptr && named && (live == nullptr || row < live[0])) {
+        atomicAdd(load + my_expert, 1ull);
+      }
     }
   }
 #if __CUDA_ARCH__ >= 900
