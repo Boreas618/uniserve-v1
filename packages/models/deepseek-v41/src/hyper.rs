@@ -318,8 +318,8 @@ impl Streams {
 
     /// Fused `AllReduce + hc_post + hc_reduce + rms_norm + quantize` over a rank-local sublayer
     /// output `f` `[tokens, hidden]` BF16 or FP32:
-    /// - When `reduces` is true and the batch fits the NVSwitch Multimem fused HC window
-    ///   (`hc == 4`, `hidden == 5120`, BF16 multicast payload `<= 24 MiB`), launches
+    /// - When `reduces` is true, the tensor axis has the Lamport module's symmetric buffer and the
+    ///   batch fits it (`hc == 4`, `hidden == 5120`, BF16 multicast payload `<= 24 MiB`), launches
     ///   [`AllReduceHcPostReduceNormQuant`] (0-barrier 3-ring Lamport for small payloads,
     ///   single-launch fused 2-shot for large batches and prefill).
     /// - Otherwise reduces `f` in place via `layers::ops::AllReduce` and runs
@@ -509,7 +509,8 @@ impl Streams {
 }
 
 /// In-place BF16 tensor-parallel all-reduce through the zero-barrier 3-ring NVSwitch Multimem
-/// Lamport data ring when the multicast window fits, falling back to `layers::ops::AllReduce`.
+/// Lamport data ring when the tensor axis has the Lamport module's symmetric buffer and the
+/// tensor fits a ring slot, falling back to `layers::ops::AllReduce`.
 pub fn lamport_all_reduce(x: &mut Tensor) -> Result<()> {
     call::<LamportAllReduce>(LamportAllReduceArgs {
         axis: Axis::Tensor.code() as usize,
@@ -519,7 +520,8 @@ pub fn lamport_all_reduce(x: &mut Tensor) -> Result<()> {
 
 /// Zero-barrier 3-ring NVSwitch Multimem Lamport tensor-parallel all-gather for `I32` index
 /// tensors (valid indices `>= -1` never collide with data-ring sentinel `0x80008000`), falling
-/// back to `collective::all_gather` when the multicast window does not fit.
+/// back to `collective::all_gather` when the tensor axis has no Lamport symmetric buffer or the
+/// shards do not fit a ring slot.
 pub fn lamport_all_gather_i32(local: &Tensor, out: &mut Tensor) -> Result<()> {
     call::<LamportAllGatherI32>(LamportAllGatherI32Args {
         axis: Axis::Tensor.code() as usize,
@@ -530,7 +532,8 @@ pub fn lamport_all_gather_i32(local: &Tensor, out: &mut Tensor) -> Result<()> {
 
 /// Distributed greedy argmax reduction over rank-local `[rows, 2]` I32 `(f32_bits, global_idx)`
 /// pairs through the dedicated zero-barrier 3-ring NVSwitch Multimem Lamport argmax ring when
-/// `ranks > 1` and the multicast window fits, falling back to `all_gather` + `DsparkReduceArgmax`.
+/// `ranks > 1` and the tensor axis has the Lamport module's symmetric buffer and the rows fit a
+/// ring slot, falling back to `all_gather` + `DsparkReduceArgmax`.
 pub fn lamport_reduce_argmax(local_best: &Tensor, ranks: usize, vocab: usize) -> Result<Tensor> {
     let rows = local_best.len();
     let mut out_tok = Tensor::temporary(&[rows], DType::U32);

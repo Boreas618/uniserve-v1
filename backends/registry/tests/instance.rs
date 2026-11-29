@@ -525,7 +525,7 @@ impl InterfaceBackend for TestDevice {
             }),
             // live_rows / expert_load / token_history
             7 | 8 | 11 => ok_reply(&0u32),
-            // multicast
+            // symmetric
             9 => ok_reply(&Option::<(Vec<u32>, u64, u64)>::None),
             // sampling
             10 => ok_reply(&Option::<Vec<u32>>::None),

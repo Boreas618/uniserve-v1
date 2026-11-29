@@ -1,7 +1,7 @@
-// The kernels of the multicast window's peer tests, compiled with NVRTC for the
-// device they run on. They address a rank's memory only through the window a
-// communicator lends: `peers` holds every rank's memory side by side, rank `r`'s
-// at `peers + r * bytes`, and `multicast` is this rank's mapping of the
+// The kernels of the symmetric buffer tests, compiled with NVRTC for the device
+// they run on. They address a rank's memory only through a symmetric buffer of
+// the communicator's heap: `peers` holds every rank's memory side by side, rank
+// `r`'s at `peers + r * bytes`, and `multicast` is this rank's mapping of the
 // multicast object those memories are bound to.
 
 // Each thread `p` of one block stores `marker` at byte `offset + rank * 8` of
@@ -18,7 +18,20 @@ extern "C" __global__ void store_to_peers(
     }
 }
 
-// An empty element: memory the communicator zeroed, and what a slot is cleared
+// Thread 0 stores `marker` at byte `offset + rank * 8` of every rank's memory at
+// once, through the multicast mapping: after every rank ran it, every rank holds
+// every rank's marker, in rank order, at `offset`.
+extern "C" __global__ void store_through_multicast(
+    char *multicast, unsigned long long offset, unsigned int rank,
+    unsigned long long marker) {
+    if (threadIdx.x == 0) {
+        char *slot = multicast + offset + rank * 8ull;
+        asm volatile("multimem.st.relaxed.sys.global.u64 [%0], %1;" ::"l"(slot), "l"(marker)
+                     : "memory");
+    }
+}
+
+// An empty element: memory the buffer's fill zeroed, and what a slot is cleared
 // to. A value whose bits are all zero (+0.0) is sent as -0.0 instead, which sums
 // the same.
 __device__ __forceinline__ unsigned int lamport(float value) {

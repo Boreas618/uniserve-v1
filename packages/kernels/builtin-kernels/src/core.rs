@@ -27,6 +27,56 @@ fn multicast_capable() -> Result<bool> {
     Ok(compute::properties()?.capability >= (9, 0))
 }
 
+/// A symmetric buffer one of this package's collective modules lays out: its name, the bytes of
+/// every rank's memory and of the rank's own its layout takes (the module's `kRegionBytes` and
+/// `kLocalBytes`), zero-filled. Each module reserves a buffer of its own, so no two modules share
+/// memory or barrier counters.
+struct Buffer {
+    name: &'static str,
+    bytes: usize,
+    local_bytes: usize,
+}
+
+impl Buffer {
+    /// The buffer on `axis` (`collective::symmetric`), `None` where the axis has no symmetric
+    /// buffers.
+    fn reserve(&self, axis: Axis) -> Result<Option<collective::Symmetric>> {
+        collective::symmetric(
+            axis,
+            self.name,
+            self.bytes,
+            self.local_bytes,
+            collective::Fill::Zero,
+        )
+    }
+}
+
+const MIB: usize = 1024 * 1024;
+
+/// `collective/all_reduce.cu`'s buffer: two 1 MiB one-shot slots, the 24 MiB two-shot window and
+/// the barrier flags; one-shot and two-shot sequence state.
+const ALL_REDUCE_BUFFER: Buffer = Buffer {
+    name: "builtin-kernels/all_reduce",
+    bytes: 26 * MIB + 256,
+    local_bytes: 512,
+};
+
+/// `norm/all_reduce_add_rms_norm.cu`'s buffer: two 2 MiB one-shot slots, the 24 MiB two-shot
+/// window, three 8 MiB Lamport slots and the barrier flags; one-shot, two-shot and Lamport state.
+const ALL_REDUCE_ADD_RMS_NORM_BUFFER: Buffer = Buffer {
+    name: "builtin-kernels/all_reduce_add_rms_norm",
+    bytes: 52 * MIB + 384,
+    local_bytes: 768,
+};
+
+/// `collective/all_reduce_argmax.cu`'s buffer: two 512 KiB key slots, three 512 KiB Lamport
+/// slots and the barrier flags; barrier and Lamport state.
+const ALL_REDUCE_ARGMAX_BUFFER: Buffer = Buffer {
+    name: "builtin-kernels/all_reduce_argmax",
+    bytes: 5 * MIB / 2 + 256,
+    local_bytes: 512,
+};
+
 const EMBEDDING_SOURCE: Source = Source::Triton {
     files: &[evoserve::kernel_file!(
         "embedding.py",
@@ -725,9 +775,11 @@ impl Kernel<AddRmsNorm> for BuiltinAddRmsNorm {
     }
 }
 
-/// `all_reduce` (`collective/all_reduce.cu`): in-place sum over an axis's ranks through the axis's
-/// lent NVSwitch multicast window when supported (SM90+, aligned BF16 or FP32 buffers), falling
-/// back to `collective::all_reduce` (`ncclAllReduce`) otherwise.
+/// `all_reduce` (`collective/all_reduce.cu`): in-place sum over an axis's ranks through the
+/// module's symmetric buffer when the axis has symmetric buffers and the device and buffer suit
+/// the kernel (SM90+, aligned BF16 or FP32 buffers), falling back to `collective::all_reduce`
+/// (`ncclAllReduce`) otherwise. The buffer is reserved whenever the device could launch the
+/// kernel, whatever the call's operand, so every forward of the model reserves alike.
 struct BuiltinAllReduce;
 impl Kernel<AllReduce> for BuiltinAllReduce {
     fn launch(&self, a: AllReduceArgs<'_>) -> Result<()> {
@@ -747,24 +799,28 @@ impl Kernel<AllReduce> for BuiltinAllReduce {
             }
             _ => None,
         };
-        let sm_ok = multicast_capable()?;
-        match collective::multicast(axis)?.filter(|_| sm_ok && dtype_code.is_some()) {
-            Some(mut window) => {
+        let buffer = if multicast_capable()? {
+            ALL_REDUCE_BUFFER.reserve(axis)?
+        } else {
+            None
+        };
+        match buffer.filter(|_| dtype_code.is_some()) {
+            Some(mut buffer) => {
                 let program = compute::module(ALL_REDUCE_SOURCE, &[])?;
-                let (region, local) = (window.unicast.len(), window.local.len());
+                let (region, local) = (buffer.unicast.len(), buffer.local.len());
                 collective::launch(
                     axis,
                     &program,
                     Grid::linear(1),
                     &mut [
                         Arg::Write(a.x),
-                        Arg::Write(&mut window.unicast),
-                        Arg::Write(&mut window.multicast),
-                        Arg::Write(&mut window.local),
+                        Arg::Write(&mut buffer.unicast),
+                        Arg::Write(&mut buffer.multicast),
+                        Arg::Write(&mut buffer.local),
                         Arg::from(region),
                         Arg::from(local),
-                        Arg::from(window.rank),
-                        Arg::from(window.ranks),
+                        Arg::from(buffer.rank),
+                        Arg::from(buffer.ranks),
                         Arg::from(count),
                         Arg::from(dtype_code.unwrap_or(0)),
                     ],
@@ -776,11 +832,12 @@ impl Kernel<AllReduce> for BuiltinAllReduce {
 }
 
 /// `all_reduce_add_rms_norm` (`norm/all_reduce_add_rms_norm.cu`): the sum over the axis's ranks
-/// reduced inside the residual add and the norm, through the axis's multicast memory, when the
-/// axis has one and the operands are the kernel's (BF16 rows of a multiple of 8 features, at most
-/// 8192); otherwise the axis's all-reduce, then `add_rms_norm`. The choice reads the axis's
-/// capability, which the communicator fixed when it was created, and the operands' extents and
-/// types, so a profile and a launch of the same step choose alike.
+/// reduced inside the residual add and the norm, through the module's symmetric buffer, when the
+/// axis has symmetric buffers and the operands are the kernel's (BF16 rows of a multiple of 8
+/// features, at most 8192); otherwise the axis's all-reduce, then `add_rms_norm`. The choice
+/// reads the axis's capability, which the communicator fixed when it was created, and the
+/// operands' extents and types, so a profile and a launch of the same step choose alike; the
+/// buffer is reserved on every call, whatever its operands.
 struct BuiltinAllReduceAddRmsNorm;
 impl Kernel<AllReduceAddRmsNorm> for BuiltinAllReduceAddRmsNorm {
     fn launch(&self, a: AllReduceAddRmsNormArgs<'_>) -> Result<()> {
@@ -801,10 +858,13 @@ impl Kernel<AllReduceAddRmsNorm> for BuiltinAllReduceAddRmsNorm {
         .all(|dtype| *dtype == DType::Bf16);
         let fits = bf16 && hidden > 0 && hidden <= MAX_HIDDEN && hidden.is_multiple_of(8);
 
-        match collective::multicast(axis)?.filter(|_| fits) {
-            Some(mut window) => {
+        match ALL_REDUCE_ADD_RMS_NORM_BUFFER
+            .reserve(axis)?
+            .filter(|_| fits)
+        {
+            Some(mut buffer) => {
                 let program = compute::module(ALL_REDUCE_ADD_RMS_NORM_SOURCE, &[])?;
-                let (region, local) = (window.unicast.len(), window.local.len());
+                let (region, local) = (buffer.unicast.len(), buffer.local.len());
                 collective::launch(
                     axis,
                     &program,
@@ -814,13 +874,13 @@ impl Kernel<AllReduceAddRmsNorm> for BuiltinAllReduceAddRmsNorm {
                         Arg::Write(a.residual),
                         Arg::Read(a.weight),
                         Arg::Write(a.out),
-                        Arg::Write(&mut window.unicast),
-                        Arg::Write(&mut window.multicast),
-                        Arg::Write(&mut window.local),
+                        Arg::Write(&mut buffer.unicast),
+                        Arg::Write(&mut buffer.multicast),
+                        Arg::Write(&mut buffer.local),
                         Arg::from(region),
                         Arg::from(local),
-                        Arg::from(window.rank),
-                        Arg::from(window.ranks),
+                        Arg::from(buffer.rank),
+                        Arg::from(buffer.ranks),
                         Arg::from(rows),
                         Arg::from(hidden),
                         Arg::from(a.eps),
@@ -1193,12 +1253,18 @@ impl Kernel<AllReduceArgmax> for BuiltinAllReduceArgmax {
             }
             _ => None,
         };
-        let sm_ok = multicast_capable()?;
-        let fits = sm_ok && dtype_code.is_some() && rows <= MAX_MULTICAST_ROWS;
+        // The buffer is reserved whenever the device could launch the kernel, whatever the
+        // call's rows and logits, so every forward of the model reserves alike.
+        let buffer = if multicast_capable()? {
+            ALL_REDUCE_ARGMAX_BUFFER.reserve(axis)?
+        } else {
+            None
+        };
+        let fits = dtype_code.is_some() && rows <= MAX_MULTICAST_ROWS;
 
-        if let Some(mut window) = collective::multicast(axis)?.filter(|_| fits) {
+        if let Some(mut buffer) = buffer.filter(|_| fits) {
             let program = compute::module(ALL_REDUCE_ARGMAX_SOURCE, &[])?;
-            let (region, local) = (window.unicast.len(), window.local.len());
+            let (region, local) = (buffer.unicast.len(), buffer.local.len());
             let shard_stride = a.local_logits.width();
             return collective::launch(
                 axis,
@@ -1207,13 +1273,13 @@ impl Kernel<AllReduceArgmax> for BuiltinAllReduceArgmax {
                 &mut [
                     Arg::Read(a.local_logits),
                     Arg::Write(a.out_tok),
-                    Arg::Write(&mut window.unicast),
-                    Arg::Write(&mut window.multicast),
-                    Arg::Write(&mut window.local),
+                    Arg::Write(&mut buffer.unicast),
+                    Arg::Write(&mut buffer.multicast),
+                    Arg::Write(&mut buffer.local),
                     Arg::from(region),
                     Arg::from(local),
-                    Arg::from(window.rank),
-                    Arg::from(window.ranks),
+                    Arg::from(buffer.rank),
+                    Arg::from(buffer.ranks),
                     Arg::from(rows),
                     Arg::from(shard_stride),
                     Arg::from(a.valid_cols),

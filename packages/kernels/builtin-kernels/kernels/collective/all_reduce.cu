@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // NVSwitch `multimem` All-Reduce module (`all_reduce`): in-place BF16 and FP32 sum reduction
-// across an axis's ranks through the axis's lent multicast memory (`collective::multicast`),
-// with single-packet GPU-aggregated NVSwitch barriers and Programmatic Dependent Launch (PDL).
+// across an axis's ranks through a symmetric buffer of the axis (`collective::symmetric`), with
+// single-packet GPU-aggregated NVSwitch barriers and Programmatic Dependent Launch (PDL).
 //
-// Shared lent multicast window layout (32 MiB total):
-//   region  [0, 4 MiB)        `all_reduce_add_rms_norm` one-shot ping-pong slots (2 x 2 MiB)
-//           [4 MiB, 5 MiB)    `all_reduce` one-shot slot 0 (<= 1 MiB)
-//           [5 MiB, 6 MiB)    `all_reduce` one-shot slot 1 (<= 1 MiB)
-//           [6 MiB, 30 MiB)   shared two-shot window (24 MiB, exit-barrier synchronized)
-//           [30 MiB, 32 MiB)  barrier flags (+0/+128 norm, +256 one-shot ar, +384 two-shot ar)
-//   local   [0, 512)          `all_reduce_add_rms_norm` local state counters
-//           [512, 768)        `all_reduce` one-shot state ([0] seq, [16] CTA arrivals)
-//           [768, 1024)       `all_reduce` two-shot state
+// The module's own symmetric buffer (`builtin-kernels/all_reduce`, which `core.rs` reserves
+// zero-filled with `kRegionBytes` of every rank's memory and `kLocalBytes` of the rank's own),
+// laid out as:
+//   region  [0, 1 MiB)        one-shot slot 0 (<= 1 MiB)
+//           [1 MiB, 2 MiB)    one-shot slot 1 (<= 1 MiB)
+//           [2 MiB, 26 MiB)   two-shot window (24 MiB, exit-barrier synchronized)
+//           [26 MiB, +256)    barrier flags (+0 one-shot, +128 two-shot)
+//   local   [0, 256)          one-shot state ([0] seq, [16] CTA arrivals)
+//           [256, 512)        two-shot state
 //
 // `src` is written within the step and read after `griddepcontrol.wait` with ordinary coherent
 // loads, so it is not `__restrict__`: the compiler would otherwise turn its reads into
@@ -433,18 +433,19 @@ __global__ void __launch_bounds__(512) evoserve_ar_twoshot_bf16(
 namespace {
 
 constexpr int64_t kMiB = 1024 * 1024;
-constexpr int64_t kOneShotOffset0 = 4 * kMiB;
-constexpr int64_t kOneShotOffset1 = 5 * kMiB;
+constexpr int64_t kOneShotOffset0 = 0;
+constexpr int64_t kOneShotOffset1 = 1 * kMiB;
 constexpr int64_t kOneShotMaxBytes = 1 * kMiB;
-constexpr int64_t kTwoShotOffset = 6 * kMiB;
+constexpr int64_t kTwoShotOffset = 2 * kMiB;
 constexpr int64_t kTwoShotBytes = 24 * kMiB;
-constexpr int64_t kFlagBaseOffset = 30 * kMiB;
-constexpr int64_t kOneShotFlagOffset = 256;
-constexpr int64_t kTwoShotFlagOffset = 384;
-constexpr int64_t kRegionBytes = 32 * kMiB;
-constexpr int64_t kLocalOneShotOffset = 512;
-constexpr int64_t kLocalTwoShotOffset = 768;
-constexpr int64_t kLocalBytes = 1024;
+constexpr int64_t kFlagBaseOffset = kTwoShotOffset + kTwoShotBytes;
+constexpr int64_t kOneShotFlagOffset = 0;
+constexpr int64_t kTwoShotFlagOffset = 128;
+// The bytes of every rank's memory the layout takes (`ALL_REDUCE_BUFFER` in `core.rs`).
+constexpr int64_t kRegionBytes = kFlagBaseOffset + 256;
+constexpr int64_t kLocalOneShotOffset = 0;
+constexpr int64_t kLocalTwoShotOffset = 256;
+constexpr int64_t kLocalBytes = 512;
 constexpr unsigned kThreads = 512;
 constexpr int kMaxCtas = 128;
 
@@ -494,7 +495,7 @@ int32_t launch(evoserve_all_reduce_call* call, cudaStream_t stream) {
     return 0;
   }
   if (call->region_bytes < kRegionBytes || call->local_bytes < kLocalBytes) {
-    return refuse(call, "all_reduce divides 32 MiB of multicast memory and 1024 bytes of local state");
+    return refuse(call, "all_reduce lays out 26 MiB + 256 bytes of its symmetric buffer and 512 bytes of local state");
   }
   if (call->ranks < 2 || call->rank < 0 || call->rank >= call->ranks) {
     return refuse(call, "all_reduce meets two or more ranks");

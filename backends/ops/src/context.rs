@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use compile::{Build, Key};
-use platform::nccl::{Communicator, MulticastWindow};
+use platform::nccl::{Communicator, SymmetricHeap};
 use platform::{
     Capture, CaptureMode, CaptureStatus, DeviceRange, Event, EventFlags, Function, Graph,
     GraphExec, GraphNodeKind, Issued, Keeper, Lease, Point, Retarget, Stream,
@@ -1000,8 +1000,8 @@ pub(crate) struct State {
     /// This rank's index in that group and the group's member count, when the forward is
     /// partitioned along it.
     pub(crate) split: Option<(u64, u64)>,
-    /// The multicast memory the current axis's communicator lends ([`Member::multicast`]).
-    pub(crate) multicast: Option<MulticastWindow>,
+    /// The heap of symmetric buffers of the current axis's communicator ([`Member::symmetric`]).
+    pub(crate) symmetric: Option<SymmetricHeap>,
     /// Every axis of a forward partitioned along several ([`Context::set_axes`]), in the order
     /// the forward addresses them by.
     pub(crate) axes: Vec<Axis>,
@@ -1074,34 +1074,36 @@ pub(crate) type Site = (Arc<dyn Profiler>, platform::Stream, u32);
 pub(crate) type Axis = (
     Option<Arc<Group>>,
     Option<(u64, u64)>,
-    Option<MulticastWindow>,
+    Option<SymmetricHeap>,
 );
 
 /// This rank's place on one axis of a forward's partition, as [`Context::set_axes`] takes it:
 /// the group the axis's collectives go through (none under a context that issues none), the
-/// rank's index and the axis's ranks, and the multicast memory the group's communicator lends
-/// the kernels that meet the ranks through it ([`crate::collective::multicast`]). The memory is
-/// the communicator's capability, decided when it was created: a meta context and a rehearsal
-/// keep it beside the rank's place, so every context of a forward answers alike.
+/// rank's index and the axis's ranks, and the heap of symmetric buffers the group's communicator
+/// has, which the kernels that meet the ranks through memory reserve their buffers in
+/// ([`crate::collective::symmetric`]). The heap is the communicator's capability, decided when it
+/// was created: a meta context and a rehearsal keep it beside the rank's place, so every context
+/// of a forward answers alike.
 #[derive(Clone)]
 pub struct Member {
     pub group: Option<Arc<Group>>,
     pub rank: u64,
     pub ranks: u64,
-    pub multicast: Option<MulticastWindow>,
+    pub symmetric: Option<SymmetricHeap>,
 }
 
 impl Member {
-    /// Member `rank` of `ranks` of `group`, with the multicast memory its communicator lends.
+    /// Member `rank` of `ranks` of `group`, with the heap of symmetric buffers its communicator
+    /// has.
     pub fn new(group: Option<Arc<Group>>, rank: u64, ranks: u64) -> Self {
-        let multicast = group
+        let symmetric = group
             .as_ref()
-            .and_then(|group| group.communicator().multicast());
+            .and_then(|group| group.communicator().symmetric());
         Self {
             group,
             rank,
             ranks,
-            multicast,
+            symmetric,
         }
     }
 
@@ -1173,16 +1175,16 @@ impl Context {
             let held = self.state();
             let mut state = State::new(held.kernels.clone());
             let mut beside = Vec::with_capacity(held.axes.len());
-            for (group, split, multicast) in &held.axes {
+            for (group, split, symmetric) in &held.axes {
                 let group = match group {
                     Some(group) => Some(Arc::new(group.beside()?)),
                     None => None,
                 };
-                beside.push((group, *split, multicast.clone()));
+                beside.push((group, *split, symmetric.clone()));
             }
 
             // The first axis is the one a forward's collectives go along outside any other.
-            (state.group, state.split, state.multicast) =
+            (state.group, state.split, state.symmetric) =
                 beside.first().cloned().unwrap_or((None, None, None));
             state.axes = beside;
             state.exchange = held.exchange;
@@ -1230,7 +1232,7 @@ impl Context {
             let mut state = State::new(held.kernels.clone());
             state.group = held.group.clone();
             state.split = held.split;
-            state.multicast = held.multicast.clone();
+            state.symmetric = held.symmetric.clone();
             state.axes = held.axes.clone();
             state.exchange = held.exchange;
             state.meet = held.meet.clone();
@@ -1275,13 +1277,13 @@ impl Context {
             state.axes = held
                 .axes
                 .iter()
-                .map(|(_, split, multicast)| (None, *split, multicast.clone()))
+                .map(|(_, split, symmetric)| (None, *split, symmetric.clone()))
                 .collect();
             state.split = state.axes.first().and_then(|(_, split, _)| *split);
-            state.multicast = state
+            state.symmetric = state
                 .axes
                 .first()
-                .and_then(|(_, _, multicast)| multicast.clone());
+                .and_then(|(_, _, symmetric)| symmetric.clone());
             state
         };
 
@@ -1518,10 +1520,10 @@ impl Context {
         }
 
         let mut state = self.state();
-        let (group, split, multicast) = checked.first().cloned().unwrap_or((None, None, None));
+        let (group, split, symmetric) = checked.first().cloned().unwrap_or((None, None, None));
         state.group = group;
         state.split = split;
-        state.multicast = multicast;
+        state.symmetric = symmetric;
         state.axes = checked;
         Ok(())
     }
@@ -1533,7 +1535,7 @@ impl Context {
             group,
             rank,
             ranks,
-            multicast,
+            symmetric,
         }: Member,
     ) -> Result<Axis> {
         let refused = |problem: String| Error::Collective {
@@ -1574,7 +1576,7 @@ impl Context {
             }
             None => {}
         }
-        Ok((group, Some((rank, ranks)), multicast))
+        Ok((group, Some((rank, ranks)), symmetric))
     }
 
     /// This rank's place on each axis of the forward's partition ([`Context::set_axes`]), in
@@ -1595,13 +1597,13 @@ impl Context {
         self.state()
             .axes
             .iter()
-            .map(|(_, split, multicast)| {
+            .map(|(_, split, symmetric)| {
                 let (rank, ranks) = split.unwrap_or((0, 0));
                 Member {
                     group: None,
                     rank,
                     ranks,
-                    multicast: multicast.clone(),
+                    symmetric: symmetric.clone(),
                 }
             })
             .collect()
@@ -1756,7 +1758,7 @@ impl State {
             uncompared: 0,
             group: None,
             split: None,
-            multicast: None,
+            symmetric: None,
             axes: Vec::new(),
             exchange: None,
             meet: None,

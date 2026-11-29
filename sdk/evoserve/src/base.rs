@@ -540,10 +540,29 @@ pub fn expert_load(block: &str) -> Result<u32> {
     Proxy::<dyn DeviceObject>::startup()?.expert_load(block)
 }
 
-/// The handles of `axis`'s multicast memory (unicast, multicast, peers, local) and this rank's place,
-/// `None` when the axis has none.
-pub fn multicast(axis: Axis) -> Result<Option<(Vec<u32>, u64, u64)>> {
-    Proxy::<dyn DeviceObject>::startup()?.multicast(axis.code())
+/// The handles of `axis`'s symmetric buffer `name` (unicast, multicast, peers, local), reserved
+/// as `bytes`, `local_bytes` and `fill` state, and this rank's place; `None` when the axis has no
+/// symmetric buffers.
+pub fn symmetric(
+    axis: Axis,
+    name: &str,
+    bytes: usize,
+    local_bytes: usize,
+    fill: crate::runtime::collective::Fill,
+) -> Result<Option<(Vec<u32>, u64, u64)>> {
+    let count = |value: usize| {
+        u64::try_from(value)
+            .map_err(|_| Error::new(format!("symmetric buffer `{name}`: {value} bytes overflow")))
+    };
+    let (width, bits) = fill.code();
+    Proxy::<dyn DeviceObject>::startup()?.symmetric(
+        axis.code(),
+        name,
+        count(bytes)?,
+        count(local_bytes)?,
+        width,
+        bits,
+    )
 }
 
 /// The handles of the step's sampling record, in its field order, `None` where the step lends

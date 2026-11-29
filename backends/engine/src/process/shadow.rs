@@ -4,8 +4,8 @@
 //! An engine whose ranks all lie on its host starts the sandbox once it serves
 //! ([`ShadowSandbox::spawn`]): the same executable, as `evoserve engine --shadow-worker`, which
 //! loads every rank of the engine through the engine's own start ([`super::ranks::load_ranks`]
-//! onto `Backing::Shadow`, then [`super::ranks::open_shadow_ranks`]), so its communicators, its
-//! multicast memory, its expert union and its content context are the engine's, whatever the
+//! onto `Backing::Shadow`, then [`super::ranks::open_shadow_ranks`]), so its communicators, their
+//! symmetric buffers, its expert union and its content context are the engine's, whatever the
 //! deployment's parallel shape. What it holds of its own is small: the serving epoch's weights
 //! mapped read-only from the Storage Server, an arena in its own memory that holds the blocks of
 //! its probe slots, which it places itself as the buffer pool would ([`probe_placement`]), one

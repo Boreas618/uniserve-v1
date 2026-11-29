@@ -15,21 +15,38 @@ use super::{
 };
 
 const LAMPORT_TWOSHOT_BYTES: usize = 24 * 1024 * 1024;
-const LAMPORT_TWOSHOT_MIN_LOCAL_BYTES: usize = 2816;
-
 const LAMPORT_DATA_SLOT_BYTES: usize = 8 * 1024 * 1024;
-const LAMPORT_DATA_MIN_REGION_BYTES: usize = 56 * 1024 * 1024;
-const LAMPORT_DATA_MIN_LOCAL_BYTES: usize = 2304;
-
 const LAMPORT_ARGMAX_SLOT_BYTES: usize = 128 * 1024;
-const LAMPORT_ARGMAX_MIN_REGION_BYTES: usize =
-    57 * 1024 * 1024 + 512 * 1024 + 3 * LAMPORT_ARGMAX_SLOT_BYTES;
-const LAMPORT_ARGMAX_MIN_LOCAL_BYTES: usize = 2560;
+
+/// `hc_allreduce_lamport_sm100.cu`'s symmetric buffer: the 24 MiB two-shot window, three 8 MiB
+/// Lamport data rings, three 128 KiB argmax rings and the barrier flags (`kRegionBytes`), and the
+/// local state of the module's four protocols (`kLocalBytes`), zero-filled.
+const LAMPORT_BUFFER: &str = "deepseek-v41/hc_allreduce_lamport";
+const LAMPORT_BUFFER_BYTES: usize = 2 * LAMPORT_TWOSHOT_BYTES + 3 * LAMPORT_ARGMAX_SLOT_BYTES + 512;
+const LAMPORT_BUFFER_LOCAL_BYTES: usize = 1024;
 
 // Upper-bit op flags packed into `evoserve_dsv41_lamport_call::op` (matching
 // `hc_allreduce_lamport_sm100.cu`).
 const LAMPORT_FLAG_SWIZZLE_SCALES: usize = 1 << 8;
 const LAMPORT_FLAG_INPUT_F32: usize = 1 << 9;
+
+/// The Lamport module's symmetric buffer on `axis` ([`LAMPORT_BUFFER`]), `None` unless the device
+/// is Blackwell (`sm_100`) and the axis has symmetric buffers over 2, 4 or 8 ranks, the ranks the
+/// module's kernels are instantiated for. Each call that could take the module reserves it,
+/// whatever its operands, so every forward of the model reserves alike.
+fn lamport_buffer(axis: Axis) -> Result<Option<collective::Symmetric>> {
+    if !is_sm100()? {
+        return Ok(None);
+    }
+    let buffer = collective::symmetric(
+        axis,
+        LAMPORT_BUFFER,
+        LAMPORT_BUFFER_BYTES,
+        LAMPORT_BUFFER_LOCAL_BYTES,
+        collective::Fill::Zero,
+    )?;
+    Ok(buffer.filter(|buffer| matches!(buffer.ranks, 2 | 4 | 8)))
+}
 
 operator! {
     /// Fused hyper-connection mix and Sinkhorn weights: computes `mixes = (x · weightᵀ) ·
@@ -672,15 +689,10 @@ impl Kernel<AllReduceHcPostReduceNormQuant> for AllReduceHcPostReduceNormQuantKe
             && a.codes.dtype() == DType::Fp8
             && a.scales.dtype() == DType::U8;
 
-        if shape_ok
-            && let Some(mut window) = collective::multicast(axis)?.filter(|w| {
-                matches!(w.ranks, 2 | 4 | 8)
-                    && w.unicast.len() >= LAMPORT_DATA_MIN_REGION_BYTES
-                    && w.local.len() >= LAMPORT_TWOSHOT_MIN_LOCAL_BYTES
-            })
-        {
+        let buffer = lamport_buffer(axis)?;
+        if shape_ok && let Some(mut buffer) = buffer {
             let module = compute::module(HC_ALLREDUCE_LAMPORT_SM100, &[])?;
-            let (region, local) = (window.unicast.len(), window.local.len());
+            let (region, local) = (buffer.unicast.len(), buffer.local.len());
             let mut op_word = 0usize;
             if swizzle_scales {
                 op_word |= LAMPORT_FLAG_SWIZZLE_SCALES;
@@ -706,13 +718,13 @@ impl Kernel<AllReduceHcPostReduceNormQuant> for AllReduceHcPostReduceNormQuantKe
                     x_out_arg,
                     Arg::Write(a.codes),
                     Arg::Write(a.scales),
-                    Arg::Write(&mut window.unicast),
-                    Arg::Write(&mut window.multicast),
-                    Arg::Write(&mut window.local),
+                    Arg::Write(&mut buffer.unicast),
+                    Arg::Write(&mut buffer.multicast),
+                    Arg::Write(&mut buffer.local),
                     Arg::from(region),
                     Arg::from(local),
-                    Arg::from(window.rank),
-                    Arg::from(window.ranks),
+                    Arg::from(buffer.rank),
+                    Arg::from(buffer.ranks),
                     Arg::from(tokens),
                     Arg::from(0usize),
                     Arg::from(a.eps),
@@ -784,15 +796,10 @@ impl Kernel<AllReduceHcPostReduceNorm> for AllReduceHcPostReduceNormKernel {
             && a.gamma.dtype() == DType::Bf16
             && a.x_out.dtype() == DType::Bf16;
 
-        if shape_ok
-            && let Some(mut window) = collective::multicast(axis)?.filter(|w| {
-                matches!(w.ranks, 2 | 4 | 8)
-                    && w.unicast.len() >= LAMPORT_DATA_MIN_REGION_BYTES
-                    && w.local.len() >= LAMPORT_TWOSHOT_MIN_LOCAL_BYTES
-            })
-        {
+        let buffer = lamport_buffer(axis)?;
+        if shape_ok && let Some(mut buffer) = buffer {
             let module = compute::module(HC_ALLREDUCE_LAMPORT_SM100, &[])?;
-            let (region, local) = (window.unicast.len(), window.local.len());
+            let (region, local) = (buffer.unicast.len(), buffer.local.len());
             let op_word = 3usize | if f_is_f32 { LAMPORT_FLAG_INPUT_F32 } else { 0 };
             return collective::launch(
                 axis,
@@ -807,13 +814,13 @@ impl Kernel<AllReduceHcPostReduceNorm> for AllReduceHcPostReduceNormKernel {
                     Arg::Write(a.x_out),
                     Arg::from(0usize),
                     Arg::from(0usize),
-                    Arg::Write(&mut window.unicast),
-                    Arg::Write(&mut window.multicast),
-                    Arg::Write(&mut window.local),
+                    Arg::Write(&mut buffer.unicast),
+                    Arg::Write(&mut buffer.multicast),
+                    Arg::Write(&mut buffer.local),
                     Arg::from(region),
                     Arg::from(local),
-                    Arg::from(window.rank),
-                    Arg::from(window.ranks),
+                    Arg::from(buffer.rank),
+                    Arg::from(buffer.ranks),
                     Arg::from(tokens),
                     Arg::from(0usize),
                     Arg::from(a.eps),
@@ -888,15 +895,10 @@ impl Kernel<AllReduceHcPost> for AllReduceHcPostKernel {
             && a.weights.dtype() == DType::F32
             && a.h_out.dtype() == DType::Bf16;
 
-        if shape_ok
-            && let Some(mut window) = collective::multicast(axis)?.filter(|w| {
-                matches!(w.ranks, 2 | 4 | 8)
-                    && w.unicast.len() >= LAMPORT_DATA_MIN_REGION_BYTES
-                    && w.local.len() >= LAMPORT_TWOSHOT_MIN_LOCAL_BYTES
-            })
-        {
+        let buffer = lamport_buffer(axis)?;
+        if shape_ok && let Some(mut buffer) = buffer {
             let module = compute::module(HC_ALLREDUCE_LAMPORT_SM100, &[])?;
-            let (region, local) = (window.unicast.len(), window.local.len());
+            let (region, local) = (buffer.unicast.len(), buffer.local.len());
             let op_word = 4usize | if f_is_f32 { LAMPORT_FLAG_INPUT_F32 } else { 0 };
             return collective::launch(
                 axis,
@@ -911,13 +913,13 @@ impl Kernel<AllReduceHcPost> for AllReduceHcPostKernel {
                     Arg::from(0usize),
                     Arg::from(0usize),
                     Arg::from(0usize),
-                    Arg::Write(&mut window.unicast),
-                    Arg::Write(&mut window.multicast),
-                    Arg::Write(&mut window.local),
+                    Arg::Write(&mut buffer.unicast),
+                    Arg::Write(&mut buffer.multicast),
+                    Arg::Write(&mut buffer.local),
                     Arg::from(region),
                     Arg::from(local),
-                    Arg::from(window.rank),
-                    Arg::from(window.ranks),
+                    Arg::from(buffer.rank),
+                    Arg::from(buffer.ranks),
                     Arg::from(tokens),
                     Arg::from(0usize),
                     Arg::from(0.0f32),
@@ -966,16 +968,13 @@ impl Kernel<LamportAllReduce> for LamportAllReduceKernel {
         let bytes = count.saturating_mul(2);
         let shape_ok = is_sm100()? && a.x.dtype() == DType::Bf16 && count.is_multiple_of(8);
 
+        let buffer = lamport_buffer(axis)?;
         if shape_ok
-            && let Some(mut window) = collective::multicast(axis)?.filter(|w| {
-                matches!(w.ranks, 2 | 4 | 8)
-                    && w.unicast.len() >= LAMPORT_DATA_MIN_REGION_BYTES
-                    && w.local.len() >= LAMPORT_DATA_MIN_LOCAL_BYTES
-                    && bytes.saturating_mul(w.ranks) <= LAMPORT_DATA_SLOT_BYTES
-            })
+            && let Some(mut buffer) =
+                buffer.filter(|w| bytes.saturating_mul(w.ranks as usize) <= LAMPORT_DATA_SLOT_BYTES)
         {
             let module = compute::module(HC_ALLREDUCE_LAMPORT_SM100, &[])?;
-            let (region, local) = (window.unicast.len(), window.local.len());
+            let (region, local) = (buffer.unicast.len(), buffer.local.len());
             return collective::launch(
                 axis,
                 &module,
@@ -989,13 +988,13 @@ impl Kernel<LamportAllReduce> for LamportAllReduceKernel {
                     Arg::from(0usize),
                     Arg::from(0usize),
                     Arg::from(0usize),
-                    Arg::Write(&mut window.unicast),
-                    Arg::Write(&mut window.multicast),
-                    Arg::Write(&mut window.local),
+                    Arg::Write(&mut buffer.unicast),
+                    Arg::Write(&mut buffer.multicast),
+                    Arg::Write(&mut buffer.local),
                     Arg::from(region),
                     Arg::from(local),
-                    Arg::from(window.rank),
-                    Arg::from(window.ranks),
+                    Arg::from(buffer.rank),
+                    Arg::from(buffer.ranks),
                     Arg::from(count),
                     Arg::from(0usize),
                     Arg::from(0.0f32),
@@ -1037,16 +1036,15 @@ impl Kernel<LamportReduceArgmax> for LamportReduceArgmaxKernel {
         let shape_ok =
             is_sm100()? && a.local_best.dtype() == DType::I32 && a.out_tok.dtype() == DType::U32;
 
+        let buffer = lamport_buffer(axis)?;
         if shape_ok
-            && let Some(mut window) = collective::multicast(axis)?.filter(|w| {
-                matches!(w.ranks, 2 | 4 | 8)
-                    && w.unicast.len() >= LAMPORT_ARGMAX_MIN_REGION_BYTES
-                    && w.local.len() >= LAMPORT_ARGMAX_MIN_LOCAL_BYTES
-                    && rows.saturating_mul(16).saturating_mul(w.ranks) <= LAMPORT_ARGMAX_SLOT_BYTES
+            && let Some(mut buffer) = buffer.filter(|w| {
+                rows.saturating_mul(16).saturating_mul(w.ranks as usize)
+                    <= LAMPORT_ARGMAX_SLOT_BYTES
             })
         {
             let module = compute::module(HC_ALLREDUCE_LAMPORT_SM100, &[])?;
-            let (region, local) = (window.unicast.len(), window.local.len());
+            let (region, local) = (buffer.unicast.len(), buffer.local.len());
             return collective::launch(
                 axis,
                 &module,
@@ -1060,13 +1058,13 @@ impl Kernel<LamportReduceArgmax> for LamportReduceArgmaxKernel {
                     Arg::from(0usize),
                     Arg::from(0usize),
                     Arg::from(0usize),
-                    Arg::Write(&mut window.unicast),
-                    Arg::Write(&mut window.multicast),
-                    Arg::Write(&mut window.local),
+                    Arg::Write(&mut buffer.unicast),
+                    Arg::Write(&mut buffer.multicast),
+                    Arg::Write(&mut buffer.local),
                     Arg::from(region),
                     Arg::from(local),
-                    Arg::from(window.rank),
-                    Arg::from(window.ranks),
+                    Arg::from(buffer.rank),
+                    Arg::from(buffer.ranks),
                     Arg::from(rows),
                     Arg::from(a.vocab),
                     Arg::from(0.0f32),
@@ -1123,17 +1121,15 @@ impl Kernel<LamportAllGatherI32> for LamportAllGatherI32Kernel {
             && a.out.dtype() == DType::I32
             && local_elems.is_multiple_of(4);
 
+        let buffer = lamport_buffer(axis)?;
         if shape_ok
-            && let Some(mut window) = collective::multicast(axis)?.filter(|w| {
-                matches!(w.ranks, 2 | 4 | 8)
-                    && out_elems == local_elems.saturating_mul(w.ranks)
-                    && w.unicast.len() >= LAMPORT_DATA_MIN_REGION_BYTES
-                    && w.local.len() >= LAMPORT_DATA_MIN_LOCAL_BYTES
-                    && shard_bytes.saturating_mul(w.ranks) <= LAMPORT_DATA_SLOT_BYTES
+            && let Some(mut buffer) = buffer.filter(|w| {
+                out_elems == local_elems.saturating_mul(w.ranks as usize)
+                    && shard_bytes.saturating_mul(w.ranks as usize) <= LAMPORT_DATA_SLOT_BYTES
             })
         {
             let module = compute::module(HC_ALLREDUCE_LAMPORT_SM100, &[])?;
-            let (region, local) = (window.unicast.len(), window.local.len());
+            let (region, local) = (buffer.unicast.len(), buffer.local.len());
             return collective::launch(
                 axis,
                 &module,
@@ -1147,13 +1143,13 @@ impl Kernel<LamportAllGatherI32> for LamportAllGatherI32Kernel {
                     Arg::from(0usize),
                     Arg::from(0usize),
                     Arg::from(0usize),
-                    Arg::Write(&mut window.unicast),
-                    Arg::Write(&mut window.multicast),
-                    Arg::Write(&mut window.local),
+                    Arg::Write(&mut buffer.unicast),
+                    Arg::Write(&mut buffer.multicast),
+                    Arg::Write(&mut buffer.local),
                     Arg::from(region),
                     Arg::from(local),
-                    Arg::from(window.rank),
-                    Arg::from(window.ranks),
+                    Arg::from(buffer.rank),
+                    Arg::from(buffer.ranks),
                     Arg::from(local_elems),
                     Arg::from(0usize),
                     Arg::from(0.0f32),
@@ -1174,11 +1170,7 @@ pub(crate) fn lamport_hc_fits(axis: Axis, tokens: usize, width: usize) -> Result
     if tokens == 0 || width != 5120 || bytes > LAMPORT_TWOSHOT_BYTES || !is_sm100()? {
         return Ok(false);
     }
-    Ok(collective::multicast(axis)?.is_some_and(|w| {
-        matches!(w.ranks, 2 | 4 | 8)
-            && w.unicast.len() >= LAMPORT_DATA_MIN_REGION_BYTES
-            && w.local.len() >= LAMPORT_TWOSHOT_MIN_LOCAL_BYTES
-    }))
+    Ok(lamport_buffer(axis)?.is_some())
 }
 
 pub(super) fn register() {
