@@ -19,7 +19,7 @@
 //! carries it between nodes, and every engine of a node builds from it.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, ensure};
 use compile::package::copy::{held, read, write};
@@ -27,24 +27,22 @@ use sha2::Digest as _;
 
 use super::Package;
 
-/// Keeps the leader's copy of the source `package`'s module is built from, using `files` already
-/// collected by [`super::Package::read_and_keep`] so the package tree and `cargo metadata` are
-/// never resolved twice for one submission.
+/// Keeps the leader's copy of the source a module with `digest` in `directory` is built from,
+/// using `files` already collected so the package tree and `cargo metadata` are never resolved
+/// twice for one submission.
 ///
 /// # Errors
 ///
 /// Fails when the copy cannot be written.
 pub(super) fn keep_source(
-    package: &Package,
+    digest: &str,
+    directory: &Path,
     files: BTreeMap<PathBuf, compile::package::Content>,
 ) -> anyhow::Result<()> {
-    let Some(module) = &package.config.package else {
-        return Ok(());
-    };
-    if held(&module.digest, &package.source.directory)? {
+    if held(digest, directory)? {
         return Ok(());
     }
-    compile::package::copy::keep(&module.digest, files)
+    compile::package::copy::keep(digest, files)
 }
 
 /// Keeps the leader's copy of the source `package`'s module is built from, when the package
@@ -78,7 +76,7 @@ pub fn keep(package: &Package) -> anyhow::Result<()> {
         package.source.directory.display(),
         module.digest
     );
-    keep_source(package, files)
+    keep_source(&module.digest, &package.source.directory, files)
 }
 
 /// The request that has node `host` hold the copy of the source `package`'s module is built
