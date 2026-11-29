@@ -915,7 +915,7 @@ pub struct EngineArgs {
     /// retain weights this engine may derive from (at a host move, the serving epoch's hosts):
     /// each rank reads their retained weights and manifests through its own Storage Server
     /// (`Request::PeerWeights`) and copies from them over the NVLink fabric or NIXL.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub weight_peers: Vec<String>,
 }
 
@@ -1360,5 +1360,34 @@ mod tests {
         serving.take_generation(&target);
 
         assert_eq!(serving.graph_options(), target.graph_options());
+    }
+
+    #[test]
+    fn default_engine_args_omit_optional_wire_fields_for_rollback() {
+        let args = EngineArgs::new(sample_engine());
+        let json = serde_json::to_value(&args).unwrap();
+        let object = json.as_object().unwrap();
+        assert!(!object.contains_key("weight_peers"), "{json}");
+
+        let speculative = json["engine_config"]["speculative"].as_object().unwrap();
+        assert!(!speculative.contains_key("draft_sample_method"), "{json}");
+        assert!(!speculative.contains_key("model"), "{json}");
+        assert!(!speculative.contains_key("model_dir"), "{json}");
+
+        let kv_cache = json["engine_config"]["kv_cache"].as_object().unwrap();
+        assert!(!kv_cache.contains_key("dtypes"), "{json}");
+
+        let decoded: EngineArgs = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded, args);
+
+        let mut with_peers = args;
+        with_peers.weight_peers = vec!["10.0.0.1:9000".to_owned()];
+        let peers_json = serde_json::to_value(&with_peers).unwrap();
+        assert_eq!(
+            peers_json["weight_peers"],
+            serde_json::json!(["10.0.0.1:9000"])
+        );
+        let decoded_peers: EngineArgs = serde_json::from_value(peers_json).unwrap();
+        assert_eq!(decoded_peers, with_peers);
     }
 }
