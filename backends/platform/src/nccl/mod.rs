@@ -92,6 +92,10 @@ impl PendingCommunicator {
         Self { api, raw }
     }
 
+    fn is_null(&self) -> bool {
+        self.raw.is_null()
+    }
+
     fn into_raw(mut self) -> Handle {
         let raw = self.raw;
         self.raw = std::ptr::null_mut();
@@ -546,7 +550,7 @@ impl Communicator {
             unsafe { (api.comm_split)(self.raw, color, key, &mut raw, std::ptr::null_mut()) };
         let pending = PendingCommunicator::new(api, raw);
         api.check_comm(status, "ncclCommSplit", self.raw)?;
-        if pending.raw.is_null() {
+        if pending.is_null() {
             return Ok(None);
         }
         let rank = position.ok_or_else(|| {
