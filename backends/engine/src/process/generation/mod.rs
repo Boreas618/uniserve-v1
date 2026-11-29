@@ -803,25 +803,47 @@ fn stage_modules(
         _ => workers.iter().map(|_| Recaptured::Every).collect(),
     };
 
-    // Compile and read every missing module on the host before pausing any scheduler.
+    // Compile and read every missing module on the host before pausing any scheduler,
+    // staging devices concurrently so single-flight coalescing shares host work across ranks.
     let compiler = crate::modules::kernels::compiler();
-    let mut prepared = Vec::with_capacity(workers.len());
-    for (worker, kernels) in workers.iter().zip(held) {
-        let lacking: BTreeSet<compile::Key> = wanted
+    let prepared = std::thread::scope(|scope| {
+        let handles: Vec<_> = workers
             .iter()
-            .filter(|key| kernels.module(key).is_none())
-            .cloned()
+            .zip(held)
+            .map(|(worker, kernels)| {
+                let wanted = &wanted;
+                scope.spawn(move || {
+                    let lacking: BTreeSet<compile::Key> = wanted
+                        .iter()
+                        .filter(|key| kernels.module(key).is_none())
+                        .cloned()
+                        .collect();
+                    match (worker.device(), compiler) {
+                        (Some(device), Some(compiler)) if !lacking.is_empty() => {
+                            let staged =
+                                compiler.prepare_load(device, &lacking).with_context(|| {
+                                    format!(
+                                        "staging the generation's modules for device {}",
+                                        device.0
+                                    )
+                                })?;
+                            Ok(Some((device, staged)))
+                        }
+                        _ => Ok(None),
+                    }
+                })
+            })
             .collect();
-        prepared.push(match (worker.device(), compiler) {
-            (Some(device), Some(compiler)) if !lacking.is_empty() => {
-                let staged = compiler.prepare_load(device, &lacking).with_context(|| {
-                    format!("staging the generation's modules for device {}", device.0)
-                })?;
-                Some((device, staged))
-            }
-            _ => None,
-        });
-    }
+        handles
+            .into_iter()
+            .enumerate()
+            .map(|(rank, handle)| {
+                handle
+                    .join()
+                    .map_err(|_| anyhow!("staging modules for worker {rank} panicked"))?
+            })
+            .collect::<Result<Vec<_>>>()
+    })?;
     Ok(Some((recaptured, prepared)))
 }
 
@@ -868,24 +890,48 @@ pub(crate) fn profile(
 /// One device's loaded module images, keyed by compile key.
 type DeviceModules = Vec<(compile::Key, Arc<ops::Image>)>;
 
-/// Finishes CUDA loading for every device's [`PreparedModules`] (no-op for entries whose modules
-/// were already in the process cache).
+/// Finishes CUDA loading for every device's [`PreparedModules`] in parallel across devices
+/// (no-op for entries whose modules were already in the process cache).
 fn finish_prepared(
     compiler: Option<&'static crate::modules::kernels::Compiler>,
     prepared: Vec<Option<(platform::DeviceId, crate::modules::kernels::PreparedModules)>>,
 ) -> Result<Vec<DeviceModules>> {
-    let mut installed = Vec::with_capacity(prepared.len());
-    for entry in prepared {
-        installed.push(match (entry, compiler) {
-            (Some((device, staged)), Some(compiler)) => {
-                compiler.finish_load(staged).with_context(|| {
+    let Some(compiler) = compiler else {
+        return Ok(vec![Vec::new(); prepared.len()]);
+    };
+    if prepared.len() <= 1 {
+        return prepared
+            .into_iter()
+            .map(|entry| match entry {
+                Some((device, staged)) => compiler.finish_load(staged).with_context(|| {
                     format!("loading the generation's modules on device {}", device.0)
-                })?
-            }
-            _ => Vec::new(),
-        });
+                }),
+                None => Ok(Vec::new()),
+            })
+            .collect();
     }
-    Ok(installed)
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = prepared
+            .into_iter()
+            .map(|entry| {
+                scope.spawn(move || match entry {
+                    Some((device, staged)) => compiler.finish_load(staged).with_context(|| {
+                        format!("loading the generation's modules on device {}", device.0)
+                    }),
+                    None => Ok(Vec::new()),
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .enumerate()
+            .map(|(rank, handle)| {
+                handle
+                    .join()
+                    .map_err(|_| anyhow!("loading modules for worker {rank} panicked"))?
+            })
+            .collect()
+    })
 }
 
 /// Every worker's runners' shapes under `options`, in the workers' order ([`Worker::measure`]),
