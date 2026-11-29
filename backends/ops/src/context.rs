@@ -1849,6 +1849,12 @@ pub(crate) fn installed() -> Option<Arc<Context>> {
     INSTALLED.with(|slot| slot.borrow().clone())
 }
 
+/// The active CUDA stream of the context installed on the calling thread, or `None` outside a
+/// CUDA context (such as a meta profile run or CPU test).
+pub fn current_stream() -> Option<Stream> {
+    installed().and_then(|context| context.stream().cloned())
+}
+
 /// What a call folds into its fingerprint ([`fold_installed`]).
 pub(crate) struct Folder<'a> {
     state: &'a mut State,
