@@ -1358,7 +1358,13 @@ impl Kernel<KvWrite> for BuiltinKvWrite {
 
         let mut keys = context::pages(a.present, a.layer, KEYS)?;
         let mut values = context::pages(a.present, a.layer, VALUES)?;
-        let slots = keys.slots.narrow(0, 0, keys.slots.len())?;
+        let tokens = a.key.shape().first().copied().unwrap_or(0);
+        let placed = (
+            stated(a.lengths, &values.lengths),
+            stated(a.offsets, &values.offsets),
+            stated(a.queries, &values.queries),
+        );
+        let slots = owned(NAME, a.slots, &keys, placed, tokens)?;
         write(NAME, (a.key, a.value), &mut keys, &mut values, &slots)
     }
 }
