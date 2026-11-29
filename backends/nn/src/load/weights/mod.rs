@@ -3,9 +3,12 @@
 mod loader;
 mod store;
 
-pub use loader::{VarBuilder, WeightLoader, arrange, check_arrange, convert};
+pub use loader::{
+    Runs, VarBuilder, WeightLoader, arrange, arrange_runs, canonical, canonical_runs,
+    check_arrange, convert,
+};
 pub(crate) use store::Span;
 pub use store::{
-    Layout, MetaWeights, Padding, PartBlock, Provenance, RetainedWeights, Rows, Tiles, WeightKey,
-    WeightSource,
+    Layout, MetaWeights, Padding, PartBlock, Provenance, Region, RetainedWeights, Rows, Tiles,
+    WeightKey, WeightSource,
 };

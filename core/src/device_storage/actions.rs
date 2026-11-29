@@ -51,6 +51,13 @@ pub(crate) open spec fn created_for(pre: DeviceStorageSpec, post: DeviceStorageS
     }
 }
 
+/// Whether storage `s` is created in the step for a derivation.
+pub(crate) open spec fn created_deriving(pre: DeviceStorageSpec, post: DeviceStorageSpec, s: StorageId) -> bool {
+    &&& !pre.storages.contains_key(s)
+    &&& post.storages.contains_key(s)
+    &&& spec_deriving(post.storages[s].state)
+}
+
 /// Every effect the outputs `out` of the step from `pre` to `post` name is a change of that step,
 /// and every fence, allocation, copy and release the step makes has its output, once.
 pub(crate) open spec fn spec_effects(pre: DeviceStorageSpec, post: DeviceStorageSpec, out: Seq<Output>) -> bool {
@@ -103,6 +110,19 @@ pub(crate) open spec fn spec_effects(pre: DeviceStorageSpec, post: DeviceStorage
     }
     &&& forall|s: StorageId| created_for(pre, post, s, true) ==> exists|i: int| 0 <= i < out.len() && match #[trigger] out[i] {
         Output::Move(m) => m.target == s,
+        _ => false,
+    }
+    // Derivations: one per storage the step creates for a derivation.
+    &&& forall|i: int| 0 <= i < out.len() ==> match #[trigger] out[i] {
+        Output::Derive(dv) => {
+            &&& created_deriving(pre, post, dv.storage)
+            &&& post.storages[dv.storage].location == dv.location
+            &&& post.storages[dv.storage].size == dv.bytes as nat
+        }
+        _ => true,
+    }
+    &&& forall|s: StorageId| created_deriving(pre, post, s) ==> exists|i: int| 0 <= i < out.len() && match #[trigger] out[i] {
+        Output::Derive(dv) => dv.storage == s,
         _ => false,
     }
     // A granted allocation is one the step completed; a mapping names tensors and storages the
@@ -191,6 +211,7 @@ pub(crate) proof fn lemma_effects_frame(pre1: DeviceStorageSpec, pre: DeviceStor
     assert forall|p: ProcId| newly_killing(pre, post, p) <==> newly_killing(pre1, post, p) by {};
     assert forall|s: StorageId| freed(pre, post, s) <==> freed(pre1, post, s) by {};
     assert forall|s: StorageId, m: bool| created_for(pre, post, s, m) <==> created_for(pre1, post, s, m) by {};
+    assert forall|s: StorageId| created_deriving(pre, post, s) <==> created_deriving(pre1, post, s) by {};
 }
 
 /// A step that frees the storages `rel`, creates none and starts no fence, answered by a
@@ -420,6 +441,12 @@ pub(crate) open spec fn spec_take(pre: DeviceStorageSpec, post: DeviceStorageSpe
             Some(b) => spec_relocate(pre, post, m.source, m.target, b as nat) || spec_unallocate(pre, post, m.target),
             None => spec_unallocate(pre, post, m.target),
         },
+        Input::Derive { proc_id, key, location, bytes, sources, .. } =>
+            exists|s: StorageId| spec_derive(pre, post, proc_id, s, key, location, bytes as nat, sources@.to_set()),
+        Input::Derived(dv) => spec_derived(pre, post, dv.storage, match dv.bytes {
+            Some(b) => Some(b as nat),
+            None => None,
+        }),
         Input::OpenSession { head, epoch, generation, .. } =>
             exists|c: nat| spec_open_session(pre, post, head, epoch, generation, c),
         Input::CloseSession { head, epoch, generation } =>
@@ -634,6 +661,9 @@ impl Machine for DeviceStorage {
             Input::Offload { head, epoch, host, tag } => self.do_move(head, epoch, Some(host), tag),
             Input::Restore { head, epoch, tag } => self.do_move(head, epoch, None, tag),
             Input::Moved(m) => self.do_moved(m),
+            Input::Derive { proc_id, key, location, bytes, sources, meta, tag } =>
+                self.do_derive(proc_id, key, location, bytes, sources, meta, tag),
+            Input::Derived(dv) => self.do_derived(dv),
             Input::OpenSession { head, epoch, generation, token } =>
                 self.do_open_session(head, epoch, generation, token),
             Input::CloseSession { head, epoch, generation } => self.do_close_session(head, epoch, generation),

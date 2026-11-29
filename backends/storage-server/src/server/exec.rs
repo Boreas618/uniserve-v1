@@ -253,7 +253,8 @@ impl Server {
     }
 
     /// Whether nothing is in flight: no request waits or is held, the ledger has no output out
-    /// (no fence, no follow of a session's engine, no allocation and no move runs), neither the
+    /// (no fence, no follow of a session's engine, no allocation, no move and no derivation
+    /// runs), neither the
     /// connector nor the Transfer Server runs a task (nor a lost connector may still run one),
     /// the buffer pools have no task outstanding, and every reply was written. The ledger's
     /// image crosses the exec, and an output it gave cannot: the image is taken once every
@@ -266,6 +267,8 @@ impl Server {
         Ok(self.shootdowns.is_empty()
             && self.allocating.is_empty()
             && self.moves.is_empty()
+            && self.derives.is_empty()
+            && self.peer_weights == 0
             && self.kv_storage.is_quiescent()
             && self.transfers.tasks.is_empty()
             && self.transfers.pending_pool_transfers.is_empty()
@@ -536,6 +539,8 @@ impl Server {
             },
             program,
             moves: Moves::default(),
+            derives: super::derives::Derives::default(),
+            peer_weights: 0,
             events: Vec::new(),
             exec: None,
             trace: Trace::default(),

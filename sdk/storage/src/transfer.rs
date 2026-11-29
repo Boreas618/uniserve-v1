@@ -702,3 +702,26 @@ pub struct DeploymentListing {
     pub deployment: String,
     pub head_connected: bool,
 }
+
+/// One weights manifest a host retains, read from its host storage
+/// (`crate::manifest::weights::NAME`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeightsManifest {
+    pub key: Key,
+    pub text: String,
+}
+
+/// The shared tensors and weights manifests one host retains for a deployment, as
+/// [`Request::PeerWeights`] and [`Request::Weights`] return them.
+///
+/// [`Request::PeerWeights`]: crate::protocol::Request::PeerWeights
+/// [`Request::Weights`]: crate::protocol::Request::Weights
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetainedWeights {
+    /// Every shared tensor of the deployment retained on that host (device weights and host
+    /// weights manifests).
+    pub tensors: Vec<TensorListing>,
+    /// The UTF-8 texts of the deployment's retained weights manifests on that host, each keyed
+    /// by its tensor key.
+    pub manifests: Vec<WeightsManifest>,
+}

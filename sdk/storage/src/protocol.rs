@@ -217,9 +217,13 @@ use crate::runtime::{Open, Opened};
 /// other tensor-parallel layouts. In version 43 the server names the storages one request freed
 /// in one event ([`Event::StoragesReleased`]), the Transfer Server reports the creating handles
 /// it released ([`Request::Released`]), and a request whose handling freed such storage is
-/// responded once they are released, so its storage has left the GPU. No earlier version is
-/// spoken.
-pub const VERSIONS: service::Versions = service::Versions::new(39, 43);
+/// responded once they are released, so its storage has left the GPU. In version 44 a worker
+/// derives a read-only tensor on a GPU from the read-only tensors its epoch retains
+/// ([`Request::Derive`]), which the server publishes only once every copy landed. In version 45 a
+/// worker asks its server for the shared tensors and weights manifests another host's server
+/// retains for its deployment ([`Request::PeerWeights`]), which this server relays as a
+/// [`Role::Peer`] of the deployment ([`Request::Weights`]). No earlier version is spoken.
+pub const VERSIONS: service::Versions = service::Versions::new(39, 45);
 
 /// The bytes of a peer's live exposures on one host beyond which the peer exposes nothing more
 /// until one of them ends, unless it has none live ([`Request::Expose`]): the bound of the
@@ -354,6 +358,28 @@ pub enum Request {
         storages: Vec<u64>,
         tensors: Vec<TensorRecord>,
     },
+    /// Derive the read-only tensor `tensor` (its key, name, dtype, shape and strides and its
+    /// length, [`TensorRecord::bytes`]; its `storage` and `offset` are unused) at the GPU
+    /// `location` from read-only tensors of this host that the caller's scope and epoch retains
+    /// (a [`Request::Get`] before), or of another host: the server creates device storage of at least the tensor's
+    /// length there, which its deployment's quota counts from the request on, and has its
+    /// Transfer Server copy `spans` into it at [`Priority::Background`]. Each span's source is a
+    /// [`Region::Tensor`] of such a tensor at its location, or a [`Region::Remote`] naming a
+    /// read-only tensor of another host of the deployment, which that host's server exposes for
+    /// the copy while it holds the tensor (a weight of an epoch on a host the deployment moves
+    /// to, from the serving epoch's copy on the host it moves from); its destination is
+    /// `Region::Tensor { key: tensor.key, at: Some(location) }`, its offsets relative to each.
+    /// The key is put in the storage, read-only, retained by the caller's scope and epoch, only
+    /// once every copy landed, and the request is responded with [`Response::Derived`] then;
+    /// nothing reads the storage before. A derivation whose copy did not complete, whose caller
+    /// left or lost its claim, or a source of which the caller's epoch stopped retaining, frees
+    /// the storage and publishes nothing, and its request gets the error. The key must have no
+    /// copy at the location.
+    Derive {
+        location: Location,
+        tensor: TensorRecord,
+        spans: Vec<Span>,
+    },
     /// Make the caller the writer of exclusive tensors it holds in standby,
     /// once their previous writer is out.
     Promote { keys: Vec<Key> },
@@ -362,6 +388,19 @@ pub enum Request {
     Release { keys: Vec<Key> },
     /// Every tensor, storage and claim the server holds.
     List,
+    /// From a worker on this host (version 45): ask the Storage Server at `endpoint`, as a
+    /// [`Role::Peer`] of the caller's deployment proving its peer secret, for the shared tensors
+    /// and weights manifests that host retains for the deployment ([`Request::Weights`]). Engines
+    /// hold no peer secret; their server relays the read on a helper thread. Responded with
+    /// [`Response::Weights`]. Refused when this server holds no peer secret of the deployment,
+    /// when `endpoint` cannot be reached or refuses the proof, or when the peer speaks a version
+    /// before 45.
+    PeerWeights { endpoint: String },
+    /// From another host's Storage Server ([`Role::Peer`] of `deployment`, version 45): the
+    /// shared tensors `deployment` retains on this host and the UTF-8 texts of its retained
+    /// weights manifests (`crate::manifest::weights::NAME`). Responded with
+    /// [`Response::Weights`]; refused for any deployment other than the peer's own.
+    Weights { deployment: String },
     /// Serve with `settings` from now on, every one of which the running server takes
     /// (`ServerSettings::restarts` holds of none): the host reserve at the next admission, the
     /// deadlines at the next task's start, the Transfer Server's chunk and progress period at its
@@ -864,6 +903,9 @@ pub enum Response {
     Promoted,
     Released,
     Listing(Listing),
+    /// The shared tensors and weights manifests a host retains for a deployment
+    /// ([`Request::PeerWeights`], [`Request::Weights`]).
+    Weights(RetainedWeights),
     /// The server serves with the settings of a [`Request::Configure`].
     Configured,
     /// What a [`Request::Status`] asks.
@@ -890,6 +932,11 @@ pub enum Response {
     /// What an `Offload` or a `Restore` moved: its storages and their bytes.
     Moved {
         storages: u64,
+        bytes: u64,
+    },
+    /// A [`Request::Derive`]'s copies landed and its tensor lies, read-only, in storage the
+    /// server holds, `bytes` long as its creator made it.
+    Derived {
         bytes: u64,
     },
     /// The ranges of a [`Request::Expose`], placed in the peer's staging, which the agent of

@@ -8,7 +8,7 @@ use super::layout::{Encoding, Field, Logical, Piece, Segment};
 use super::region::{Span, atoms, volume};
 use super::{
     Binding, Conversion, Copy, Endpoint, Error, Fill, Gpu, LinkLoad, Manifest, Mapping, Missing,
-    Request, Result, Side, Space, Staging,
+    Reason, Request, Result, Side, Space, Staging,
 };
 use crate::Key;
 use crate::transfer::LinkEnd;
@@ -269,6 +269,14 @@ impl<'r> Context<'r> {
                 field.tensor
             ))),
         }
+    }
+
+    /// The bandwidth of the link `pair` when one is measured: the links a manifest copies over.
+    fn measured(&self, pair: &(LinkEnd, LinkEnd)) -> Option<f64> {
+        self.bandwidth
+            .get(pair)
+            .copied()
+            .filter(|bandwidth| *bandwidth > 0.0)
     }
 
     /// The available route follows the Transfer Server: a remote GPU can
@@ -900,6 +908,7 @@ impl<'c, 'r> Draft<'c, 'r> {
                     storage: at.storage,
                     tensor: field.tensor.clone(),
                     logical: cell,
+                    reason: Reason::Absent,
                 });
             } else {
                 self.cells.push(Cell {
@@ -1001,6 +1010,7 @@ impl<'c, 'r> Draft<'c, 'r> {
                             storage: at.storage,
                             tensor: field.tensor.clone(),
                             logical,
+                            reason: Reason::Absent,
                         });
                     }
                     continue;
@@ -1083,12 +1093,17 @@ impl<'c, 'r> Draft<'c, 'r> {
         for index in order {
             let cell = &self.cells[index];
             let mut best = None;
-            for &(source, form) in &cell.candidates {
+            'candidates: for &(source, form) in &cell.candidates {
                 let traffic = self.traffic(cell, source, form, &gathered)?;
                 let mut finish = 0.0_f64;
                 for (pair, bytes) in &traffic {
+                    // A source over a link no one measured is one the Transfer Server cannot
+                    // copy from: it copies by its calibration alone.
+                    let Some(bandwidth) = context.measured(pair) else {
+                        continue 'candidates;
+                    };
                     let load = loads.get(pair).copied().unwrap_or(0);
-                    finish = finish.max((load + bytes) as f64 / context.bandwidth(pair)?);
+                    finish = finish.max((load + bytes) as f64 / bandwidth);
                 }
                 let score = (busiest.max(finish), finish);
                 if best.as_ref().is_none_or(|(current, _, _)| score < *current) {
@@ -1096,6 +1111,9 @@ impl<'c, 'r> Draft<'c, 'r> {
                 }
             }
             let Some(((latest, _), chosen, traffic)) = best else {
+                // No source the target reaches over a measured link holds the block: the
+                // target loads it.
+                self.unreached(index);
                 continue;
             };
             busiest = latest;
@@ -1120,6 +1138,26 @@ impl<'c, 'r> Draft<'c, 'r> {
                 })
             })
             .collect()
+    }
+
+    /// Report the block of cell `index` as missing, no source being reachable: its logical box,
+    /// or the whole field of an encoded block copied as its bytes.
+    fn unreached(&mut self, index: usize) {
+        let cell = &self.cells[index];
+        let field = self.context.field(Side::Target, cell.target);
+        let boxes = match &cell.what {
+            Block::Region(logical) => vec![logical.clone()],
+            Block::Bytes(_) => product_spans(&field.logical),
+        };
+        for logical in boxes {
+            self.missing.push(Missing {
+                rank: cell.target.rank,
+                storage: cell.target.storage,
+                tensor: field.tensor.clone(),
+                logical,
+                reason: Reason::Unreachable,
+            });
+        }
     }
 
     /// Charge each retained chunk's actual storage link. A logical field

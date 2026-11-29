@@ -27,8 +27,8 @@ use crate::error::{Error, Result};
 use crate::protocol::{
     Claim, Claimant, ClientMessage, Event, Extent, Hello, Item, Key, KvProgram, Lent, Link,
     Listing, Location, Mode, PeerSecret, Priority, ProgramRecord, ProgramStart, Quota, RESPONSE,
-    Refusal, Registration, Request, Response, Role, Scope, Segment, ServerMessage, Span,
-    StorageRecord, TaskStatus, TensorRecord, Tensors, Throttle, UnitLayout, UnitRun, Usage,
+    Refusal, Registration, Request, Response, RetainedWeights, Role, Scope, Segment, ServerMessage,
+    Span, StorageRecord, TaskStatus, TensorRecord, Tensors, Throttle, UnitLayout, UnitRun, Usage,
     VERSIONS, Welcome,
 };
 use crate::queue::QueueDescriptors;
@@ -567,6 +567,25 @@ impl Client {
         }
     }
 
+    /// See [`Request::Derive`]: derive `tensor` at `location` from the tensors `spans` copy.
+    /// Blocks until every copy landed and the tensor is published; returns its storage's size.
+    pub fn derive(
+        &mut self,
+        location: Location,
+        tensor: TensorRecord,
+        spans: Vec<Span>,
+    ) -> Result<u64> {
+        let request = Request::Derive {
+            location,
+            tensor,
+            spans,
+        };
+        match self.request(&request, &[])?.0 {
+            Response::Derived { bytes } => Ok(bytes),
+            other => Err(unexpected("derive", &other)),
+        }
+    }
+
     /// See [`Request::Promote`].
     pub fn promote(&mut self, keys: Vec<Key>) -> Result<()> {
         match self.request(&Request::Promote { keys }, &[])?.0 {
@@ -747,6 +766,38 @@ impl Client {
         match self.request(&Request::List, &[])?.0 {
             Response::Listing(listing) => Ok(listing),
             other => Err(unexpected("list", &other)),
+        }
+    }
+
+    /// See [`Request::PeerWeights`]: read the shared tensors and weights manifests the peer
+    /// Storage Server at `endpoint` retains for this worker's deployment.
+    pub fn peer_weights(&mut self, endpoint: String) -> Result<RetainedWeights> {
+        if self.version < 45 {
+            return Err(Error::Protocol(format!(
+                "the server speaks protocol version {}, which does not serve peer weights \
+                 (45 required)",
+                self.version
+            )));
+        }
+        match self.request(&Request::PeerWeights { endpoint }, &[])?.0 {
+            Response::Weights(weights) => Ok(weights),
+            other => Err(unexpected("peer_weights", &other)),
+        }
+    }
+
+    /// See [`Request::Weights`]: from a [`Role::Peer`] connection, read the shared tensors and
+    /// weights manifests the remote server retains for `deployment`.
+    pub fn weights(&mut self, deployment: String) -> Result<RetainedWeights> {
+        if self.version < 45 {
+            return Err(Error::Protocol(format!(
+                "the peer server speaks protocol version {}, which does not serve retained \
+                 weights (45 required)",
+                self.version
+            )));
+        }
+        match self.request(&Request::Weights { deployment }, &[])?.0 {
+            Response::Weights(weights) => Ok(weights),
+            other => Err(unexpected("weights", &other)),
         }
     }
 

@@ -10,6 +10,9 @@ use proto::process::{Claim, Exit, NodesQuery, Scope, ThrottleTransfers, reply, r
 
 use crate::support::{Engine, launch, model, runtime, sleeper};
 
+/// How long the leader of [`Deployment`] holds a request for a node that has not joined.
+const JOIN_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// A leader on host `leader` and a member on host `member`, each host with its runtime directory.
 struct Deployment {
     // The member is dropped first: dropping the leader first ends the
@@ -45,6 +48,8 @@ impl Deployment {
             dist_init_addr: Some(endpoint.clone()),
             socket: directory.path().join(format!("{host}.sock")),
             join_timeout: daemon::JOIN_TIMEOUT,
+            // A request for a node that never joins is refused after this wait.
+            join_wait: JOIN_WAIT,
             node_lease: lease,
             storage: storage::Settings::default(),
             image: env!("CARGO_BIN_EXE_stand-in-engine").into(),
@@ -107,11 +112,25 @@ fn the_leader_routes_each_node_s_requests_to_its_daemon() {
         "{reserved:?} names the member's address"
     );
 
+    // A spawn on a host no node joined as waits for its join, and is refused once the wait
+    // ended, naming the host.
+    let asked = std::time::Instant::now();
     let refused = engine.request(request::Kind::Spawn(sleeper("elsewhere", "group", 0, 0)));
     assert!(
-        refused.error.contains("elsewhere"),
+        refused.error.contains("node elsewhere did not join"),
         "the refusal names the host no daemon runs on: {refused:?}"
     );
+    assert!(
+        asked.elapsed() >= JOIN_WAIT,
+        "the spawn was refused before its wait ended"
+    );
+    // A query of such a host is answered at once.
+    let throttled = engine.request(request::Kind::ThrottleTransfers(ThrottleTransfers {
+        host: "elsewhere".into(),
+        deployment: "model".into(),
+        halve: true,
+    }));
+    assert!(throttled.error.contains("elsewhere"), "{throttled:?}");
 }
 
 #[test]
@@ -213,6 +232,7 @@ fn a_member_whose_heartbeats_go_unrenewed_ends_its_processes() {
             dist_init_addr: Some(endpoint),
             socket: directory.path().join("member.sock"),
             join_timeout: daemon::JOIN_TIMEOUT,
+            join_wait: daemon::JOIN_WAIT,
             node_lease: daemon::DEFAULT_NODE_LEASE,
             storage: storage::Settings::default(),
             image: env!("CARGO_BIN_EXE_stand-in-engine").into(),
@@ -318,6 +338,7 @@ fn a_node_joins_a_running_deployment_and_the_next_engine_runs_processes_there() 
         dist_init_addr: Some(endpoint.clone()),
         socket: directory.path().join(format!("{host}.sock")),
         join_timeout: daemon::JOIN_TIMEOUT,
+        join_wait: daemon::JOIN_WAIT,
         node_lease: daemon::DEFAULT_NODE_LEASE,
         storage: storage::Settings::default(),
         image: env!("CARGO_BIN_EXE_stand-in-engine").into(),
