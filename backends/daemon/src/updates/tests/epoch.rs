@@ -958,7 +958,10 @@ fn a_trial_publishes_its_readings_from_the_switchs_end_and_the_status_keeps_them
             .window(Duration::from_secs(60))
     };
     let mut deployment = Deployment::new(Refusals::default());
-    assert!(deployment.updater.sample_trial(1, (0, 0)).is_none(), "no update");
+    assert!(
+        deployment.updater.sample_trial(1, (0, 0)).is_none(),
+        "no update"
+    );
 
     observer.record(SERVING, 0, &steps(10_666, 400));
     let update = deployment.epoch(1, PreviousEpoch::Parked, LONG);
@@ -1650,7 +1653,10 @@ fn a_commit_keeps_the_storage_an_unproven_engine_uses_where_no_bystander_runs() 
         .into_iter()
         .filter(|claim| claim.host == HOST && claim.epoch == SERVING)
         .collect();
-    assert!(!kept.is_empty(), "the previous epoch is claimed on its host");
+    assert!(
+        !kept.is_empty(),
+        "the previous epoch is claimed on its host"
+    );
     for claim in kept {
         assert_eq!(claim.scopes, scopes(0..1), "{claim:?}");
         assert!(claim.release.is_empty(), "{claim:?}");
@@ -1725,4 +1731,53 @@ fn a_commit_makes_a_part_share_whole_and_drains_the_previous_epoch_first() {
     assert_eq!(*deployment.epochs.share().borrow(), WHOLE);
     assert_eq!(names(&deployment.engines.received(PREVIOUS)), ["drain"]);
     assert_eq!(deployment.status()["phase"], "committed");
+}
+
+/// [`Updater::wait_quiescent`] waits for an abandoned update's cleanup effects (stopping failed
+/// targets and retiring their claims) rather than failing immediately with an in-progress error,
+/// so rollback image re-exec (`execute_previous`) does not race with `Phase::Abandoned`, while
+/// still rejecting a genuinely active update immediately.
+#[tokio::test]
+async fn wait_quiescent_waits_for_abandoned_update_to_clear() {
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = deployment.epoch(1, PreviousEpoch::Parked, LONG);
+    deployment
+        .updater
+        .apply(update)
+        .expect("no update is in flight");
+    deployment.settle();
+    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Preparing)));
+    // An active (non-terminal) update fails immediately.
+    assert!(
+        deployment
+            .updater
+            .wait_quiescent(Duration::from_secs(5))
+            .await
+            .is_err()
+    );
+
+    // Target exits during prepare -> enters Phase::Abandoned with cleanup effects pending until
+    // `deployment.run()` drives them to completion.
+    deployment.engines.exit(HOST, SPAWNED, "signal: 9");
+    deployment.updater.advance();
+    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Abandoned)));
+    // Waiting on an abandoned update blocks for cleanup instead of failing immediately.
+    let pending = tokio::time::timeout(
+        Duration::from_millis(50),
+        deployment.updater.wait_quiescent(Duration::from_secs(5)),
+    )
+    .await;
+    assert!(
+        pending.is_err(),
+        "wait_quiescent must wait for abandoned cleanup instead of returning {pending:?}"
+    );
+
+    deployment.run();
+    deployment
+        .updater
+        .wait_quiescent(Duration::from_secs(5))
+        .await
+        .expect("wait_quiescent succeeds once abandoned cleanup completes");
+    assert_eq!(deployment.updater.in_flight(), None);
+    assert!(deployment.updater.is_quiescent());
 }

@@ -19,11 +19,11 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use evoserve_core::Machine as _;
+use evoserve_core::updater as core;
 use proto::admin::{Failure, Phase, StepTime, Unavailable, UpdateReport};
 use proto::process::{self, report};
 use serde_json::{Value, json};
-use evoserve_core::Machine as _;
-use evoserve_core::updater as core;
 
 use crate::epoch::{Epoch, Epochs};
 use crate::package::trace;
@@ -329,10 +329,17 @@ impl Updater {
     /// end to the machine in turn. The trace records each input as one transition once its
     /// outputs were carried out: `input` as `record` (with `None`, only when it changed the
     /// updater or gave an output), and each end known at once as the end it is.
-    fn take(&self, state: &mut State, input: core::Input, record: Option<Value>, driven: &mut Driven) {
+    fn take(
+        &self,
+        state: &mut State,
+        input: core::Input,
+        record: Option<Value>,
+        driven: &mut Driven,
+    ) {
         let mut inputs = std::collections::VecDeque::from([(input, record)]);
         while let Some((input, record)) = inputs.pop_front() {
-            let before = (record.is_none() && self.trace.get().is_some()).then(|| self.model(state));
+            let before =
+                (record.is_none() && self.trace.get().is_some()).then(|| self.model(state));
             state.core.take(input);
             while let Some(output) = state.core.next() {
                 if let Some(ended) = self.perform(state, output, driven) {
@@ -1025,13 +1032,41 @@ impl Updater {
             && state.awaiting.is_empty()
     }
 
-    /// Waits until any committed update finishes its post-commit effects and [`Self::is_quiescent`]
-    /// holds, up to `timeout`.
+    /// Waits until any update in a terminal phase (`Committed`, `RolledBack`, or `Abandoned`)
+    /// finishes its post-update cleanup effects and [`Self::is_quiescent`] holds, up to `timeout`.
+    /// Fails immediately when an active (non-terminal) update is in flight.
     pub(crate) async fn wait_quiescent(&self, timeout: Duration) -> anyhow::Result<()> {
         let deadline = tokio::time::Instant::now() + timeout;
-        self.committed_ended()
-            .await
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let mut phase = self.phase.subscribe();
+        loop {
+            match *phase.borrow_and_update() {
+                None => break,
+                Some((_, Phase::Committed | Phase::RolledBack | Phase::Abandoned)) => {}
+                Some((number, active)) => {
+                    anyhow::bail!(
+                        "update {number} is {}: the operation waits until the update ends",
+                        active.name()
+                    );
+                }
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                anyhow::bail!(
+                    "the updater did not settle within {:?}: a terminal update's cleanup is \
+                     still in flight",
+                    timeout
+                );
+            }
+            match tokio::time::timeout(remaining, phase.changed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => break,
+                Err(_) => anyhow::bail!(
+                    "the updater did not settle within {:?}: a terminal update's cleanup is \
+                     still in flight",
+                    timeout
+                ),
+            }
+        }
         loop {
             if self.is_quiescent() {
                 return Ok(());
@@ -1175,7 +1210,11 @@ impl Updater {
             return None;
         }
         let now_ns = self.now_ns();
-        let driven = self.drive(&mut state, core::Input::Commit { now_ns }, json!({"k": "commit"}));
+        let driven = self.drive(
+            &mut state,
+            core::Input::Commit { now_ns },
+            json!({"k": "commit"}),
+        );
         let report = driven.ended.as_ref().map(|(_, r)| r.clone()).or_else(|| {
             state
                 .core
@@ -1279,7 +1318,11 @@ impl Updater {
         {
             return;
         }
-        let driven = self.drive(&mut state, core::Input::Tick { now_ns }, json!({"k": "commit"}));
+        let driven = self.drive(
+            &mut state,
+            core::Input::Tick { now_ns },
+            json!({"k": "commit"}),
+        );
         self.publish(&state, driven, now_ns);
     }
 
@@ -1295,7 +1338,11 @@ impl Updater {
             .checked_add(Duration::from_nanos(switch_ns))
             .unwrap_or(self.origin);
         state.trial = Some(begin(switch));
-        let driven = self.drive(&mut state, core::Input::BeginTrial, json!({"k": "begin_trial"}));
+        let driven = self.drive(
+            &mut state,
+            core::Input::BeginTrial,
+            json!({"k": "begin_trial"}),
+        );
         self.publish(&state, driven, self.now_ns());
         true
     }
@@ -1414,11 +1461,7 @@ impl Updater {
         match state.core.snapshot() {
             Some(snap) => {
                 let now_ns = self.now_ns();
-                Some(state.completed(snapshot_to_report(
-                    &snap,
-                    now_ns,
-                    state.build_fallback(),
-                )))
+                Some(state.completed(snapshot_to_report(&snap, now_ns, state.build_fallback())))
             }
             None => state.last.clone(),
         }
