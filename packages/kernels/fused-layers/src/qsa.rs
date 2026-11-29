@@ -575,7 +575,7 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
         if !matches!(kv_dtype, DType::Bf16 | DType::Fp8)
             || values.blocks.dtype() != kv_dtype
             || keys.blocks.shape().get(1..) != Some(&[page, 1, HEAD][..])
-            || values.blocks.shape() != keys.blocks.shape()
+            || values.blocks.shape().get(1..) != keys.blocks.shape().get(1..)
             || !page.is_multiple_of(COMPRESS)
         {
             return Err(Error::new(format!(
@@ -802,7 +802,12 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
             .read(Field::KvTables, &keys.tables)
             .integer(Field::KvWidth, kv_width)
             .integer(Field::KvDtype, kv_code)
-            .integer(Field::KvBlocks, keys.blocks.shape()[0])
+            // The blocks both tensor maps cover: each field's view runs from its own offset to
+            // the arena's end, so the values' view holds fewer whole blocks than the keys'.
+            .integer(
+                Field::KvBlocks,
+                keys.blocks.shape()[0].min(values.blocks.shape()[0]),
+            )
             .write(Field::Partial, &mut partial)
             .write(Field::Lse, &mut lse)
             .write(Field::Attended, &mut attended)
