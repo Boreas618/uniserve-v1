@@ -716,7 +716,7 @@ fn settle(rank: u32, pending: &Pending, asked: &Asked, FromPeer { id, response }
             // The group's word covers what the peer's ranks ended before anyone reads the job's
             // status.
             if let (Some((sequences, reporting)), Some(ended)) = (reporting, ended) {
-                sequences.ended(reporting, ended);
+                sequences.reported(reporting, ended);
             }
             state.finish(status);
         }

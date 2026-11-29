@@ -96,7 +96,8 @@ pub use memory::vmm::{
 pub use nccl::{Communicator, DataType, SymmetricHeap, SymmetricWindow, UniqueId};
 pub use nvml::{Nvml, NvmlMemory};
 pub use stream::{
-    CaptureStatus, Device, Event, EventFlags, Observed, Point, Stream, WaitValue, Watch,
+    CaptureStatus, Device, Done, Event, EventFlags, Observed, Pending, Point, Stream, WaitValue,
+    Watch,
 };
 
 /// Lock `mutex`.

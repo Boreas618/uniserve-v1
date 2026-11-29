@@ -1515,7 +1515,9 @@ impl MediaRunner {
     fn muxing(&self, decoded: &Decoded) -> Result<Muxing> {
         self.processors
             .mux(&self.modules, decoded)
-            .map_err(|error| Error::Invalid(format!("the model's processor muxes no video: {error}")))
+            .map_err(|error| {
+                Error::Invalid(format!("the model's processor muxes no video: {error}"))
+            })
     }
 
     /// Starts encoding the video frames `row`'s call, computed by the ranks `computing`, finished
@@ -1609,7 +1611,11 @@ impl MediaRunner {
         }
         let frame_bytes = width * height * 3;
         for (first, count) in frames {
-            let pixels = self.read_rows(&rgb, first as usize * frame_bytes, count as usize * frame_bytes)?;
+            let pixels = self.read_rows(
+                &rgb,
+                first as usize * frame_bytes,
+                count as usize * frame_bytes,
+            )?;
             let Some(encoding) = self.encoding.get_mut(&row.slot) else {
                 break;
             };
@@ -1619,7 +1625,8 @@ impl MediaRunner {
                 .name("media-encode".to_owned())
                 .spawn(move || {
                     use evoserve::objects::MediaObject as _;
-                    crate::package::media::HostMedia.encode_video(&pixels, width, height, count, frame_rate)
+                    crate::package::media::HostMedia
+                        .encode_video(&pixels, width, height, count, frame_rate)
                 })
                 .map_err(|error| Error::Invalid(format!("starting a unit's encoding: {error}")))?;
             encoding.units.push((first, count, unit));
@@ -2129,8 +2136,7 @@ impl Runner for MediaRunner {
     fn move_pages(
         &mut self,
         moves: &[(storage::runtime::Page, storage::runtime::Page)],
-    ) -> Result<Option<super::CopyWait>> {
-        let completion = lock(&self.cache).move_pages(moves, self.stream.as_ref())?;
-        Ok(completion.map(super::CopyWait::new))
+    ) -> Result<Option<platform::Pending<()>>> {
+        lock(&self.cache).move_pages(moves, self.stream.as_ref())
     }
 }

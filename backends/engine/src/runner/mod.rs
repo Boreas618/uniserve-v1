@@ -555,9 +555,9 @@ pub trait Runner: Forward {
     /// Copies each page of `moves` to its new place, `(from, to)`, both in memory the runner holds
     /// ([`Runner::maps`]), on the runner's stream: behind every batch launched before and ahead of
     /// the batch the worker runs next, which reads the tables repointed to the new places.
-    /// Returns the wait that ends once the device ran the copies, the moves' completion: the
-    /// worker reports the moves, and lets the group's `completed` pass the batch that carried
-    /// them, only once it ended. `None` when no copy was issued on a device.
+    /// Returns pending work holding the copies' leases and the point recorded behind them, the
+    /// moves' end: the worker reports the moves, and ends the batch that carried them, only once
+    /// it observed that pending work. `None` when no copy was issued on a device.
     ///
     /// # Errors
     ///
@@ -566,7 +566,7 @@ pub trait Runner: Forward {
     fn move_pages(
         &mut self,
         moves: &[(storage::runtime::Page, storage::runtime::Page)],
-    ) -> Result<Option<CopyWait>> {
+    ) -> Result<Option<platform::Pending<()>>> {
         match moves.first() {
             Some(_) => Err(crate::error::Error::Unsupported(
                 "this runner holds no arena to move pages in".into(),
