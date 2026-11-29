@@ -121,6 +121,15 @@ impl Drop for SlotGuard<'_> {
     }
 }
 
+/// The `compile_config.peak_memory` option that bounds a compile job of toolchain `kind`.
+const fn option(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Triton => "triton",
+        Kind::CuteDsl => "cute_dsl",
+        Kind::Nvcc => "cuda",
+    }
+}
+
 /// The reservation of one compile job of toolchain `kind` under `peak_memory`.
 const fn peak(peak_memory: &PeakMemory, kind: Kind) -> u64 {
     match kind {
@@ -681,7 +690,9 @@ impl Jobs {
             ))),
             Outcome::MemoryExceeded { observed, limit } => Err(failed(format!(
                 "compile job exceeded memory limit ({observed} bytes > {limit} bytes) and was \
-                 killed"
+                 killed: a package whose module needs more states it as \
+                 `compile_config.peak_memory.{}`",
+                option(request.source.kind())
             ))),
         }
     }
