@@ -86,7 +86,7 @@ pub enum Error {
     Nccl {
         call: &'static str,
         code: i32,
-        message: &'static str,
+        message: String,
     },
 
     /// An NVML call returned an `nvmlReturn_t` other than `NVML_SUCCESS`.
@@ -141,7 +141,6 @@ pub enum Error {
     /// completing a [`crate::reclaim::flush`].
     #[error("the cuda-reclaim background thread exited unexpectedly")]
     ReclaimThreadExited,
-
 }
 
 /// Driver results after which the process cannot continue using CUDA.
