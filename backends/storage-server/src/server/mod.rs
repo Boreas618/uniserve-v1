@@ -1,6 +1,7 @@
 //! The storage server's single-threaded event loop, request dispatch, child coordination, and
 //! serving lifecycle.
 
+mod derives;
 mod exec;
 mod kv_storage;
 mod ledger;
@@ -192,6 +193,9 @@ pub struct Server {
     transfers: transfers::Transfers,
     /// The epochs' weights moving between GPUs and host storage.
     moves: moves::Moves,
+    derives: derives::Derives,
+    /// Helper threads reading another host's retained weights (`Request::PeerWeights`).
+    peer_weights: usize,
     /// Events to send once the request being handled gets its response.
     events: Vec<(ClientId, Event, Vec<Attachment>)>,
     /// The executable the server runs its children from; `None` for a server that runs
@@ -252,6 +256,8 @@ impl Server {
             transfers: transfers::Transfers::new(transfer),
             program,
             moves: moves::Moves::default(),
+            derives: derives::Derives::default(),
+            peer_weights: 0,
             events: Vec::new(),
             exec: None,
             sessions: sessions::Sessions::new(&settings.server)?,
@@ -949,6 +955,10 @@ impl Server {
                 Response::Listing(self.listing()),
                 Vec::new(),
             )),
+            (Request::Weights { deployment }, role @ Role::Peer { .. }) => {
+                Self::peer_of(&role, deployment)?;
+                self.retained_weights(deployment)
+            }
             (Request::Status, _) => match &self.readiness {
                 Some(readiness) => Ok(Handling::Response(
                     Response::Status(Box::new(readiness.clone())),
@@ -1299,6 +1309,20 @@ impl Server {
                         segment,
                     } => self.allocate((id, request_id), *location, *bytes, *segment),
                     Request::Put { storages, tensors } => self.put(id, storages, tensors),
+                    Request::Derive {
+                        location,
+                        tensor,
+                        spans,
+                    } => self.begin_derive(
+                        (id, request_id),
+                        &scope.deployment,
+                        *location,
+                        tensor,
+                        spans,
+                    ),
+                    Request::PeerWeights { endpoint } => {
+                        self.peer_weights((id, request_id), &scope.deployment, endpoint)
+                    }
                     Request::Promote { keys } => self.promote(id, keys),
                     Request::Release { keys } => self.release(id, keys),
                     Request::Place {
@@ -1472,6 +1496,9 @@ impl Server {
             (transfers::Owner::Move { number, index }, Some(status)) => {
                 self.moved(number, index, &status);
             }
+            (transfers::Owner::Derive { number }, Some(status)) => {
+                self.derived(number, &status);
+            }
             (transfers::Owner::Pool { number }, Some(status)) => {
                 if let TaskStatus::Failed { failure, message } = &status {
                     tracing::warn!(task, ?failure, %message, "a buffer pool's transfer task failed");
@@ -1479,7 +1506,12 @@ impl Server {
                 let pid = self.transfers.process.pid();
                 self.sessions.transfer_ended(number, &status, pid);
             }
-            (transfers::Owner::Move { .. } | transfers::Owner::Pool { .. }, None) => {}
+            (
+                transfers::Owner::Move { .. }
+                | transfers::Owner::Derive { .. }
+                | transfers::Owner::Pool { .. },
+                None,
+            ) => {}
         }
         if finished {
             self.traced(|_| serde_json::json!({ "kind": "task_end", "task": task }));
@@ -1507,6 +1539,7 @@ impl Server {
                 ));
             }
             transfers::Owner::Move { number, index } => self.moved(number, index, &failed),
+            transfers::Owner::Derive { number } => self.derived(number, &failed),
             transfers::Owner::Pool { number } => self.sessions.end_pool_task(number, false),
         }
     }
@@ -1696,6 +1729,11 @@ impl Server {
                     self.cancel_pool_transfer(number);
                 }
                 Some(sessions::Dispatch::Release(parts)) => self.release_host_parts(parts),
+                Some(sessions::Dispatch::PeerWeights {
+                    client,
+                    request,
+                    result,
+                }) => self.finish_peer_weights(client, request, result),
                 Some(sessions::Dispatch::Pages {
                     number,
                     upload,
@@ -1769,6 +1807,7 @@ impl Server {
                     &session.0,
                     &spans,
                     Priority::Request,
+                    None,
                     None,
                 )
                 .map(|_| ())

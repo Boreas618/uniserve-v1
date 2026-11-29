@@ -106,7 +106,7 @@ use crate::memory::weights::WeightStore;
 use crate::worker::completion::Status;
 use nn::WeightKey;
 use platform::{DeviceId, Nvml, Stream};
-use proto::request::wire::{DeviceMemory, PoolMemory};
+use proto::request::wire::{DeviceMemory, PoolMemory, WeightLoad};
 use serde::{Deserialize, Serialize};
 use service::lock;
 use storage::Item;
@@ -495,6 +495,10 @@ struct Gauge {
     /// which only the binding makes ([`WeightBinding::release_segments`],
     /// [`WeightBinding::create_segments`] and a sleep).
     kv: Option<Arc<AtomicU64>>,
+    /// The rank's number and device, and the weights it serves from, whose counters state where
+    /// its loads took their weights from ([`WeightBinding::weights`]).
+    rank: (u32, DeviceId),
+    weights: Arc<WeightStore>,
 }
 
 fn rejected(what: &str, error: impl std::fmt::Display) -> Error {
@@ -749,6 +753,21 @@ fn reload(
     serving: &[(WeightKey, bool)],
     target: &Target,
 ) -> Result<Vec<(WeightKey, bool)>> {
+    // The weights of the target that copies of what the host's GPUs retain give whole (an
+    // expert this rank does not hold, from the peer GPU that does) are derived on this rank's
+    // GPU before the load, which then maps them; the rest it rearranges or reads.
+    let meta = MetaWeights::new();
+    model.load(target, &meta).map_err(Error::Invalid)?;
+    let derived = crate::memory::derive::derive(weights, &meta.into_loads(), &[])?;
+    if derived.derived > 0 {
+        tracing::info!(
+            device = %weights.device(),
+            derived = derived.derived,
+            derived_bytes = derived.bytes,
+            "the reload derived weights from the copies the host's GPUs retain"
+        );
+    }
+
     let load = Reload::new(weights, serving)?;
     let loaded = match model.load(target, &load) {
         Ok(()) => load.finish(),
@@ -778,6 +797,8 @@ impl WeightBinding {
                     .cache
                     .as_ref()
                     .map(|cache| Arc::new(AtomicU64::new(lock(cache).mapped_bytes()))),
+                rank: (rank.rank, rank.device),
+                weights: Arc::clone(&rank.weights),
             })
             .collect();
 
@@ -1321,6 +1342,26 @@ impl WeightBinding {
     /// Every figure is a gauge its owner published at its last change ([`Gauge`]), so the
     /// control thread that takes the sample once a second takes no rank, pool or cache, which
     /// their owners hold across long work, and states every rank.
+    /// Where each rank's loads took its weights from since the rank started, as the process's
+    /// metrics report it: the bytes read from the checkpoint, the bytes the Storage Server
+    /// derived on the rank's GPU from the host's retained copies, and the weights published from
+    /// reads. Each store's counters take its lock only for the read.
+    pub(crate) fn weights(&self) -> Vec<WeightLoad> {
+        self.gauges
+            .iter()
+            .map(|gauge| {
+                let (rank, device) = gauge.rank;
+                WeightLoad {
+                    rank,
+                    device: u32::try_from(device.0).unwrap_or(u32::MAX),
+                    checkpoint_bytes: gauge.weights.checkpoint_bytes(),
+                    derived_bytes: gauge.weights.derived_bytes(),
+                    published: gauge.weights.published() as u64,
+                }
+            })
+            .collect()
+    }
+
     pub(crate) fn memory(&self) -> Vec<DeviceMemory> {
         let mut devices: Vec<DeviceMemory> = Vec::new();
         for gauge in &self.gauges {

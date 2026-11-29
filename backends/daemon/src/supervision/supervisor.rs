@@ -47,7 +47,10 @@
 //! An engine starts from its launch, which the spawn carries (`Spawn::launch`): the daemon of the
 //! node it runs on claims the GPUs it names and passes it as a sealed memfd
 //! (`crate::engine::launch`), so the leader starts an engine on any node of the deployment the
-//! same way.
+//! same way. The supervisor releases a GPU once no process it supervises runs on it and no epoch
+//! of the deployment keeps storage on it (`super::gpus`): it looks again whenever a process was
+//! reaped, a spawn failed, or a claim of the deployment's storage on the node retired epochs or
+//! ended scopes (`Supervisor::storage_claimed`).
 //!
 //! A worker group's first rank serves the group's collective store. The
 //! daemon of that rank's node binds the store's socket when the engine
@@ -67,7 +70,7 @@
 //! through its pidfd (`waitid(P_PIDFD)`) and reads its exit status.
 
 use proto::process::{Exit, Reserve, Reserved, Spawn};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
@@ -261,7 +264,7 @@ pub(crate) struct Supervisor {
     /// This node's name in the deployment, its entry of `hosts`, which every exit names.
     host: String,
     /// The deployment's claims of the node's GPUs, which every engine's devices are claimed in
-    /// before it starts.
+    /// before it starts, and released in once nothing of the deployment uses them.
     gpus: super::gpus::Gpus,
     /// The executable image every engine runs as its `engine` command: the running `evoserve`'s
     /// own ([`super::RUNNING_IMAGE`]) in a daemon, so the engines it starts run the build it runs.
@@ -369,28 +372,190 @@ impl Supervisor {
         &self.host
     }
 
+    /// The process id of a running supervised process by group, rank, and launch generation.
+    pub(crate) fn pid_of(&self, group: &str, rank: u32, generation: u64) -> Option<u32> {
+        self.children
+            .iter()
+            .find(|(key, _)| key.group == group && key.rank == rank && key.generation == generation)
+            .map(|(_, child)| child.pid)
+    }
+
+    /// Rebinds every locally supervised child's asker to [`Asker::Updater`] when this member
+    /// daemon promotes to leader (the old leader's connection ids no longer exist here).
+    pub(crate) fn rebind_to_updater(&mut self) {
+        let children: Vec<(Key, Child)> = self.children.drain().collect();
+        for (mut key, child) in children {
+            key.asker = Asker::Updater;
+            self.children.insert(key, child);
+        }
+        for ending in &mut self.ending {
+            ending.key.asker = Asker::Updater;
+            ending.report = Asker::Updater;
+        }
+    }
+
+    /// Whether any held GPU came from an older daemon image without a retention record.
+    pub(crate) fn has_unaccounted_gpus(&self) -> bool {
+        self.gpus.has_unaccounted()
+    }
+
+    /// Reconstructs per-process GPU sets and epoch retention records from `launches` (the adopted
+    /// replicas' launches) after adopting from an older image that predates per-GPU release,
+    /// cross-checked against `retained_epochs` from the local Storage Server.
+    pub(crate) fn reconstruct_adopted(
+        &mut self,
+        launches: &[proto::config::EngineArgs],
+        retained_epochs: Option<&BTreeSet<u64>>,
+    ) {
+        if !self.gpus.has_unaccounted() {
+            return;
+        }
+        let mut placements = Vec::new();
+        for launch in launches {
+            let local_child = self
+                .children
+                .keys()
+                .any(|key| key.generation == launch.engine)
+                || self
+                    .ending
+                    .iter()
+                    .any(|ending| ending.key.generation == launch.engine);
+            if !local_child && launch.host != self.host {
+                continue;
+            }
+            let Ok(placement) = Placement::of(launch) else {
+                continue;
+            };
+            let gpu_set: BTreeSet<u32> = placement.gpus.iter().copied().collect();
+            for (key, child) in &mut self.children {
+                if key.generation == launch.engine {
+                    child.gpus = gpu_set.clone();
+                }
+            }
+            for ending in &mut self.ending {
+                if ending.key.generation == launch.engine {
+                    ending.child.gpus = gpu_set.clone();
+                }
+            }
+            placements.push((
+                placement.epoch,
+                storage::Claimant::Head,
+                placement.ranks.clone(),
+            ));
+            placements.push((
+                placement.epoch,
+                storage::Claimant::Engine(launch.engine),
+                placement.ranks,
+            ));
+        }
+        self.gpus.reconstruct(placements, retained_epochs);
+        self.release_unused_gpus();
+    }
+
     /// The launch the engine `spawn` starts reads ([`crate::engine::launch::memfd`]), once the
-    /// GPUs it names are claimed for the deployment.
-    fn main_process(&mut self, spawn: &Spawn) -> Result<OwnedFd, String> {
+    /// GPUs it names are claimed for the deployment, and where it places the deployment on the
+    /// node ([`Placement`]).
+    fn main_process(&mut self, spawn: &Spawn) -> Result<(OwnedFd, Placement), String> {
         let launch: proto::config::EngineArgs =
             serde_json::from_slice(&spawn.launch).map_err(|error| {
                 format!("reading the launch of engine {}: {error}", spawn.generation)
             })?;
+        let placement = Placement::of(&launch)
+            .map_err(|error| format!("placing engine {}: {error}", spawn.generation))?;
         // The engine's GPUs are the deployment's before it starts: a GPU of another deployment
         // refuses the spawn, naming that deployment.
-        let gpus = launch
-            .devices
-            .iter()
-            .map(|&ordinal| super::gpus::physical(ordinal))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.gpus.claim(&gpus).map_err(|refusal| {
+        self.gpus.claim(&placement.gpus).map_err(|refusal| {
             format!(
                 "claiming the GPUs of engine {}: {refusal}",
                 spawn.generation
             )
         })?;
-        crate::engine::launch::memfd(&launch)
-            .map_err(|error| format!("writing the launch of engine {}: {error}", spawn.generation))
+        let launch = crate::engine::launch::memfd(&launch).map_err(|error| {
+            format!("writing the launch of engine {}: {error}", spawn.generation)
+        })?;
+        Ok((launch, placement))
+    }
+
+    /// Releases the GPUs the deployment no longer uses on this node
+    /// ([`super::gpus::Gpus::release`]): those no process this daemon supervises runs on, the
+    /// ending ones included, and no epoch keeps storage on. Called whenever either may have
+    /// ended: a process reaped, a claim of the deployment's storage taken, a spawn that failed
+    /// after it claimed.
+    fn release_unused_gpus(&mut self) {
+        let running: BTreeSet<u32> = self
+            .children
+            .values()
+            .chain(self.ending.iter().map(|ending| &ending.child))
+            .flat_map(|child| child.gpus.iter().copied())
+            .collect();
+        self.gpus.release(&running);
+    }
+
+    /// Records a claim of the deployment's storage at this node's Storage Server that the server
+    /// took, made for `claimant`: the GPUs of the epochs and scopes whose storage it ended are
+    /// released once no process of the deployment runs on them either.
+    pub(crate) fn storage_claimed(
+        &mut self,
+        claimant: storage::Claimant,
+        claim: &proto::process::Claim,
+    ) {
+        let scopes: Vec<super::gpus::Scope> = claim.scopes.iter().map(Into::into).collect();
+        let release: Vec<super::gpus::Scope> = claim.release.iter().map(Into::into).collect();
+        self.gpus.claimed(super::gpus::StorageClaim {
+            claimant,
+            epoch: claim.epoch,
+            scopes: &scopes,
+            retire: &claim.retire,
+            release: &release,
+        });
+        self.release_unused_gpus();
+    }
+
+    /// Starts the process of `spawn`, once the GPUs its launch names are claimed, and returns it
+    /// with where its launch places the deployment ([`Supervisor::spawn`]).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the launch cannot be read or placed, a GPU of it is another deployment's, or
+    /// the process cannot be started; the GPUs it claimed stay held until the caller releases
+    /// the unused ones.
+    fn start(&mut self, spawn: &Spawn) -> Result<(Child, Placement), String> {
+        // The process runs as the `engine` command of this daemon's image, with the launch
+        // inherited, at this daemon's log level, and with its lifeline last on its command line.
+        // It inherits an exit reason file and a shared memory file of its own, which this daemon
+        // keeps to read when it reaps the process.
+        let (launch, placement) = self.main_process(spawn)?;
+        let reason = ::service::exit_reason::create()
+            .map_err(|error| format!("creating the process's exit reason file: {error}"))?;
+        let shared = ::service::shared_memory::create()
+            .map_err(|error| format!("creating the process's shared memory file: {error}"))?;
+        let mut command = Command::new(&self.image);
+        command.arg(proto::ENGINE_COMMAND);
+        command.envs(proto::ENGINE_RUNTIME_ENV);
+        crate::engine::launch::inherit(&mut command, launch);
+        ::service::exit_reason::inherit(&mut command, &reason);
+        ::service::shared_memory::inherit(&mut command, &shared);
+        command.args(::service::logging::arguments());
+        inherit_lifeline(&mut command, &self.lifeline.read);
+        // A worker leads a session, and so a process group, of its own, with every process it
+        // starts: the Storage Server shoots down a previous writer by its group, which ends the
+        // children that may have inherited its device descriptors, and never the daemon; and the
+        // daemon ends the worker as its session, and the toolchain children the worker runs end
+        // with it through their reapers' lifelines (`compile::child`).
+        lead_session(&mut command);
+        for reservation in &spawn.inherit {
+            if let Some(held) = self.reservations.remove(reservation) {
+                inherit_listener(&mut command, held.listener);
+            }
+        }
+
+        let records = Records {
+            reason: Some(reason),
+            shared: Some(shared),
+        };
+        let child = Child::spawn(&mut command, records)
+            .map_err(|error| format!("spawning {}: {error}", self.image.display()))?;
+        Ok((child, placement))
     }
 
     /// Starts the process `spawn` describes for `owner`, as `asker` asked, as a child of this
@@ -437,41 +602,17 @@ impl Supervisor {
             });
         }
 
-        // The process runs as the `engine` command of this daemon's image, with the launch
-        // inherited, at this daemon's log level, and with its lifeline last on its command line.
-        // It inherits an exit reason file and a shared memory file of its own, which this daemon
-        // keeps to read when it reaps the process.
-        let launch = self.main_process(spawn)?;
-        let reason = ::service::exit_reason::create()
-            .map_err(|error| format!("creating the process's exit reason file: {error}"))?;
-        let shared = ::service::shared_memory::create()
-            .map_err(|error| format!("creating the process's shared memory file: {error}"))?;
-        let mut command = Command::new(&self.image);
-        command.arg(proto::ENGINE_COMMAND);
-        command.envs(proto::ENGINE_RUNTIME_ENV);
-        crate::engine::launch::inherit(&mut command, launch);
-        ::service::exit_reason::inherit(&mut command, &reason);
-        ::service::shared_memory::inherit(&mut command, &shared);
-        command.args(::service::logging::arguments());
-        inherit_lifeline(&mut command, &self.lifeline.read);
-        // A worker leads a session, and so a process group, of its own, with every process it
-        // starts: the Storage Server shoots down a previous writer by its group, which ends the
-        // children that may have inherited its device descriptors, and never the daemon; and the
-        // daemon ends the worker as its session, and the toolchain children the worker runs end
-        // with it through their reapers' lifelines (`compile::child`).
-        lead_session(&mut command);
-        for reservation in &spawn.inherit {
-            if let Some(held) = self.reservations.remove(reservation) {
-                inherit_listener(&mut command, held.listener);
+        // A spawn that fails once it claimed GPUs leaves them to the next release: no process of
+        // it runs there, and no epoch keeps storage there through it.
+        let (mut child, placement) = match self.start(spawn) {
+            Ok(started) => started,
+            Err(error) => {
+                self.release_unused_gpus();
+                return Err(error);
             }
-        }
-
-        let records = Records {
-            reason: Some(reason),
-            shared: Some(shared),
         };
-        let child = Child::spawn(&mut command, records)
-            .map_err(|error| format!("spawning {}: {error}", self.image.display()))?;
+        child.gpus = placement.gpus.into_iter().collect();
+        self.gpus.place(placement.epoch, placement.ranks);
         let pid = child.id();
         tracing::info!(group = %spawn.group, rank = spawn.rank, generation = spawn.generation, pid, "started a process");
         if let Some(previous) = self.children.insert(key.clone(), child) {
@@ -793,6 +934,11 @@ impl Supervisor {
             reported.push((ending.report, reaped));
         }
         self.settle_stops(now);
+        // A reaped process no longer uses its GPUs: those no other process and no epoch keeps
+        // are the deployment's no more.
+        if !reported.is_empty() {
+            self.release_unused_gpus();
+        }
         reported
     }
 
@@ -904,11 +1050,11 @@ impl Supervisor {
     pub(crate) fn live(&self) -> Vec<ProcessHandoff> {
         self.children
             .iter()
-            .map(|(key, child)| ProcessHandoff::of(key, child.id()))
+            .map(|(key, child)| ProcessHandoff::of(key, child))
             .chain(
                 self.ending
                     .iter()
-                    .map(|ending| ProcessHandoff::of(&ending.key, ending.child.id())),
+                    .map(|ending| ProcessHandoff::of(&ending.key, &ending.child)),
             )
             .collect()
     }
@@ -945,7 +1091,7 @@ impl Supervisor {
         for (key, child, ending) in running.chain(ending) {
             let (pidfd, reason, shared) = child.hand_over_descriptors()?;
             descriptors.push(pidfd);
-            let mut process = ProcessHandoff::of(key, child.id());
+            let mut process = ProcessHandoff::of(key, child);
             process.ending = ending;
             if let Some(reason) = reason {
                 reasons.push(reason);
@@ -1064,7 +1210,10 @@ impl Supervisor {
             } else {
                 None
             };
-            let child = Child::adopt(process.pid, pidfd, Records { reason, shared });
+            let mut child = Child::adopt(process.pid, pidfd, Records { reason, shared });
+            child.gpus = process
+                .gpus
+                .unwrap_or_else(|| supervisor.gpus.held().clone());
             tracing::info!(group = %process.group, rank = process.rank, generation = process.generation, pid = process.pid, ending = process.ending.is_some(), "adopted a process");
             let key = Key {
                 owner: process.owner,
@@ -1164,20 +1313,25 @@ pub(crate) struct ProcessHandoff {
     /// How the daemon was ending it, when it was.
     #[serde(default)]
     pub(crate) ending: Option<EndingHandoff>,
+    /// The GPUs it runs on, by node ordinal: absent from a previous image that predates
+    /// releases, whose processes the next image takes as running on every GPU it holds.
+    #[serde(default)]
+    pub(crate) gpus: Option<BTreeSet<u32>>,
 }
 
 impl ProcessHandoff {
-    fn of(key: &Key, pid: u32) -> Self {
+    fn of(key: &Key, child: &Child) -> Self {
         Self {
             owner: key.owner,
             asker: key.asker,
             group: key.group.clone(),
             rank: key.rank,
             generation: key.generation,
-            pid,
+            pid: child.id(),
             reason: false,
             shared_memory: false,
             ending: None,
+            gpus: Some(child.gpus.clone()),
         }
     }
 }
@@ -1290,6 +1444,52 @@ pub(crate) struct Child {
     reason: Option<OwnedFd>,
     /// The shared memory file the process inherited (`service::shared_memory`).
     shared: Option<OwnedFd>,
+    /// The GPUs the process runs on, by node ordinal: each stays claimed for the deployment
+    /// until the process was reaped ([`Supervisor::release_unused_gpus`]).
+    gpus: BTreeSet<u32>,
+}
+
+/// Where a launch places the deployment on its node: the GPUs its process runs on, and the ranks
+/// of its epoch it holds, each with the GPU it runs on, whose storage the node's Storage Server
+/// retains under the rank's scope.
+struct Placement {
+    epoch: u64,
+    /// By node ordinal, in the launch's order.
+    gpus: Vec<u32>,
+    ranks: Vec<(super::gpus::Scope, u32)>,
+}
+
+impl Placement {
+    /// Where `launch` places the deployment: its devices, and each rank its engine configuration
+    /// places on the launch's host on one of them, by the scope the engine claims it under
+    /// ([`crate::engine::control::host_ranks`]).
+    ///
+    /// # Errors
+    ///
+    /// Fails when a device names no GPU of the node ([`super::gpus::physical`]).
+    fn of(launch: &proto::config::EngineArgs) -> Result<Self, String> {
+        let gpus = launch
+            .devices
+            .iter()
+            .map(|&ordinal| super::gpus::physical(ordinal))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut ranks = Vec::new();
+        for (scope, ordinal) in
+            crate::engine::control::host_ranks(&launch.engine_config, &launch.host)
+        {
+            // A rank on a device the launch does not serve keeps no storage on this node through
+            // this launch.
+            let Some(ordinal) = ordinal.filter(|ordinal| launch.devices.contains(ordinal)) else {
+                continue;
+            };
+            ranks.push(((&scope).into(), super::gpus::physical(ordinal)?));
+        }
+        Ok(Self {
+            epoch: launch.epoch,
+            gpus,
+            ranks,
+        })
+    }
 }
 
 /// The files a supervised process inherits to state things to its daemon, which the daemon reads
@@ -1323,6 +1523,7 @@ impl Child {
             exited: None,
             reason: records.reason,
             shared: records.shared,
+            gpus: BTreeSet::new(),
         })
     }
 
@@ -1370,6 +1571,7 @@ impl Child {
             exited: None,
             reason: records.reason,
             shared: records.shared,
+            gpus: BTreeSet::new(),
         }
     }
 
@@ -1626,6 +1828,85 @@ mod tests {
             assert!(Instant::now() < deadline, "no process id was written");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// The claim of epoch `epoch` that names `scopes` of worker group `engine` and retires
+    /// `retire`, as a node's daemon receives it.
+    fn storage_claim(epoch: u64, scopes: &[u32], retire: &[u64]) -> proto::process::Claim {
+        proto::process::Claim {
+            epoch,
+            scopes: scopes
+                .iter()
+                .map(|&rank| proto::process::Scope {
+                    group: "engine".to_owned(),
+                    rank,
+                })
+                .collect(),
+            retire: retire.to_vec(),
+            ..proto::process::Claim::default()
+        }
+    }
+
+    /// A GPU of the deployment is released once the last process on it was reaped and no epoch
+    /// keeps storage on it, whichever ends last: an epoch retired while its process runs keeps
+    /// the process's GPU until it was reaped, and a process reaped while its epoch's storage is
+    /// retained keeps its GPU until a claim retires the epoch. Another deployment then claims it.
+    #[test]
+    fn a_gpu_is_released_once_its_processes_were_reaped_and_its_epoch_retired() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut supervisor = supervisor(dir.path());
+        let mut other =
+            crate::supervision::gpus::Gpus::open(&dir.path().join("gpus"), "other").unwrap();
+        // Epoch 1's engine runs on GPU 0, epoch 2's on GPU 1, each rank 0 of its epoch.
+        for (epoch, gpu) in [(1, 0), (2, 1)] {
+            supervisor.gpus.claim(&[gpu]).unwrap();
+            let scope = crate::supervision::gpus::Scope {
+                group: "engine".to_owned(),
+                rank: 0,
+            };
+            supervisor.gpus.place(epoch, [(scope, gpu)]);
+            supervisor.storage_claimed(
+                storage::Claimant::Engine(epoch),
+                &storage_claim(epoch, &[0], &[]),
+            );
+            supervise(&mut supervisor, Command::new("sleep").arg("60"), 7, epoch);
+            let key = supervisor
+                .children
+                .keys()
+                .find(|key| key.generation == epoch)
+                .cloned()
+                .unwrap();
+            supervisor.children.get_mut(&key).unwrap().gpus = BTreeSet::from([gpu]);
+        }
+
+        // Epoch 1 is retired while its process runs: its GPU stays the deployment's until the
+        // process was reaped.
+        supervisor.storage_claimed(storage::Claimant::Head, &storage_claim(2, &[0], &[1]));
+        assert!(matches!(
+            other.claim(&[0]),
+            Err(crate::supervision::gpus::Refusal::Held(_))
+        ));
+        supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(1)), 11);
+        assert_eq!(
+            exits_within(&mut supervisor, Duration::from_secs(30)).len(),
+            1
+        );
+        other.claim(&[0]).unwrap();
+
+        // Epoch 2's process ends while its storage is retained: its GPU stays the deployment's
+        // until a claim retires the epoch.
+        supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(2)), 12);
+        assert_eq!(
+            exits_within(&mut supervisor, Duration::from_secs(30)).len(),
+            1
+        );
+        assert!(matches!(
+            other.claim(&[1]),
+            Err(crate::supervision::gpus::Refusal::Held(_))
+        ));
+        supervisor.storage_claimed(storage::Claimant::Head, &storage_claim(3, &[], &[2]));
+        other.claim(&[1]).unwrap();
+        assert!(supervisor.gpus.held().is_empty());
     }
 
     /// A process ended because the connection that asked for its launch closed is reported, to

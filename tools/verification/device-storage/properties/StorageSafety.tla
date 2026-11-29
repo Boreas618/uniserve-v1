@@ -15,6 +15,7 @@ TypeOK ==
     /\ \A p \in Procs : shot[p] \in {"none", "killing", "done", "failed"}
     /\ \A s \in Storages : sto[s].st \in {"none", "allocating", "allocated", "retained"}
     /\ \A t \in Tasks : task[t].st \in {"free", "run", "lost", "done", "orphan"}
+    /\ \A t \in Tasks : task[t].dst \in {"none", "copying", "published", "failed"}
 
 (* S1 Quota: usage never exceeds a quota. A quota counts every storage its  *)
 (* deployment owns on the GPU, a pending allocation at the size its         *)
@@ -113,7 +114,20 @@ StorageHeld ==
         (sto[s].st = "retained" <=> \E id \in Ids : Exists(id) /\ ten[id].sto = s)
 Layout == WithinStorage /\ OwnStorage /\ ExclusiveAlone /\ StorageHeld
 
-(* The invariants; `Scoped`, `SessionScoped`, `Retired`, `PriorityOrder`    *)
-(* and `HandsOver` are stated of steps.                                     *)
-Safety == QuotaBound /\ OneWriter /\ ReservedLive /\ TaskEnd /\ Layout
+(* S9 Derivation: a derived tensor is readable only once every copy of its *)
+(* task landed. While a derivation's task fills its storage no tensor lies *)
+(* there (`DeriveHidden`), and a derivation publishes only from a task that *)
+(* ended with every chunk copied and was not cancelled, while its worker's *)
+(* epoch still retains every source (`DeriveComplete`).                    *)
+DeriveHidden ==
+    \A t \in Tasks, id \in Ids : (task[t].dst = "copying" /\ Exists(id)) => ten[id].sto # task[t].dsto
+DeriveStep ==
+    \A t \in Tasks : (task[t].dst = "copying" /\ task'[t].dst = "published") =>
+        /\ task[t].st = "done" /\ task[t].left = 0 /\ ~task[t].cancel
+        /\ \A src \in task[t].regions : ten[src].on /\ Retainer(task[t].owner) \in ten[src].ret
+DeriveComplete == [][DeriveStep]_vars
+
+(* The invariants; `Scoped`, `SessionScoped`, `Retired`, `PriorityOrder`,   *)
+(* `HandsOver` and `DeriveComplete` are stated of steps.                    *)
+Safety == QuotaBound /\ OneWriter /\ ReservedLive /\ TaskEnd /\ Layout /\ DeriveHidden
 =============================================================================

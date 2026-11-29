@@ -324,8 +324,10 @@ pub struct Request {
     /// Server reports it from its host's calibration (the listing's `transfer.links`): from
     /// its start for the links within its host, from their first use for the links from
     /// another host's device or host storage (over the NVLink fabric, or READ). A copy within
-    /// one GPU takes the link from it to itself, and every link a block may
-    /// take must be measured.
+    /// one GPU takes the link from it to itself. A block copies only over a
+    /// measured link, which the Transfer Server copies by: a block no source
+    /// reaches over one is [`Missing`], and a chunk the target's GPU retains
+    /// already is mapped whatever is measured.
     pub links: Vec<LinkBandwidth>,
 }
 
@@ -434,13 +436,25 @@ pub struct Fill {
     pub pitch: u64,
 }
 
-/// A region of a target field no source holds: the target loads it.
+/// A region of a target field no source gives the target: the target loads it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Missing {
     pub rank: u32,
     pub storage: u32,
     pub tensor: String,
     pub logical: Vec<Span>,
+    pub reason: Reason,
+}
+
+/// Why a region is [`Missing`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    /// No source holds the region in a form the target can take.
+    Absent,
+    /// Sources hold the region, but no link the request states reaches the target from any of
+    /// them: a host whose transfer calibration timed no path between them.
+    Unreachable,
 }
 
 /// The bytes a manifest moves over one link and their estimated time.
