@@ -19,10 +19,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Epoch, Gpu, Rank, Storage};
+use super::{Binding, Epoch, Gpu, Rank, Storage};
 use crate::Key;
 use crate::records::{Location, Sharing};
-use crate::transfer::{LinkBandwidth, Listing, TensorListing};
+use crate::transfer::{Link, LinkBandwidth, LinkEnd, Listing, RetainedWeights, TensorListing};
 
 /// The name a rank's manifest is retained under, by which the manifests an
 /// epoch retains are found.
@@ -31,6 +31,13 @@ pub const NAME: &str = "weights manifest";
 /// The version of the manifest the worker writes and reads; a manifest of
 /// another version names no storage.
 pub const VERSION: u64 = 8;
+
+/// The conservative cross-host GPU-to-GPU bandwidth used by the copy manifest planner when the
+/// local Transfer Server has not yet reported a measured rate for a link from another host's
+/// GPU: 25 GB/s, strictly below same-host peer NVLink (100 GB/s) and within-GPU copies (1 TB/s)
+/// so local copies are always preferred, and below both NVLink fabric (~450 GB/s) and 400G RDMA
+/// (~50 GB/s) so cross-host copies are planned rather than marked unreachable.
+pub const REMOTE_GPU_BYTES_PER_SECOND: u64 = 25_000_000_000;
 
 /// One retained storage of a manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,13 +104,172 @@ pub fn sources<E>(
     deployment: &str,
     epochs: Option<&[u64]>,
     fingerprints: &BTreeMap<String, String>,
-    mut read: impl FnMut(Key) -> Result<Option<String>, E>,
+    read: impl FnMut(Key) -> Result<Option<String>, E>,
 ) -> Result<Option<Sources>, E> {
     let links = listing
         .transfer
         .as_ref()
         .map(|transfer| transfer.links.clone())
         .unwrap_or_default();
+    let ranks = ranks_from_tensors(
+        &listing.tensors,
+        deployment,
+        epochs,
+        fingerprints,
+        read,
+        None,
+    )?;
+    if ranks.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Sources {
+        epoch: Epoch { ranks },
+        links,
+    }))
+}
+
+/// The weights the selected `epochs` of `deployment` retain on the peer host at `endpoint`, as
+/// reported by [`crate::protocol::Request::PeerWeights`], for a model whose tensors have the
+/// digests `fingerprints`.
+///
+/// Each GPU on the peer host becomes one source [`Rank`], and every chunk of its storages is
+/// bound as [`Binding::Remote`] at `endpoint` and that GPU's [`Location::Device`], so
+/// [`super::Manifest::bind`] emits [`crate::protocol::Region::Remote`] READ spans targeting that
+/// peer host. Returns `None` when the peer retains no matching storage.
+pub fn peer_sources(
+    endpoint: &str,
+    weights: &RetainedWeights,
+    deployment: &str,
+    epochs: Option<&[u64]>,
+    fingerprints: &BTreeMap<String, String>,
+) -> Option<Epoch> {
+    let manifests: HashMap<Key, &str> = weights
+        .manifests
+        .iter()
+        .map(|manifest| (manifest.key, manifest.text.as_str()))
+        .collect();
+    let Ok(ranks) = ranks_from_tensors(
+        &weights.tensors,
+        deployment,
+        epochs,
+        fingerprints,
+        |key| {
+            Ok::<Option<String>, std::convert::Infallible>(
+                manifests.get(&key).map(|text| (*text).to_owned()),
+            )
+        },
+        Some(endpoint),
+    );
+    (!ranks.is_empty()).then_some(Epoch { ranks })
+}
+
+/// Adds stated conservative cross-host GPU-to-GPU links ([`REMOTE_GPU_BYTES_PER_SECOND`]) into
+/// `links` for every `(remote_gpu, target_gpu)` pair not already present in `links`.
+///
+/// A host's Transfer Server reports a link from another host's GPU only after its first copy
+/// over that link; stating conservative links for peer source GPUs allows [`super::Manifest::compute`]
+/// to plan cross-host copies instead of marking remote weights unreachable, while preserving any
+/// measured rate already reported.
+pub fn add_remote_links(links: &mut Vec<LinkBandwidth>, remote_gpus: &[Gpu], target_gpus: &[Gpu]) {
+    for &source in remote_gpus {
+        for &destination in target_gpus {
+            if source == destination {
+                continue;
+            }
+            let stated = links.iter().any(|measured| {
+                let matches_source = match &measured.link.source {
+                    LinkEnd::Device { gpu } => *gpu == source,
+                    LinkEnd::Remote { gpu: Some(gpu), .. } => *gpu == source,
+                    _ => false,
+                };
+                matches_source && measured.link.destination == LinkEnd::Device { gpu: destination }
+            });
+            if !stated {
+                links.push(LinkBandwidth {
+                    link: Link {
+                        source: LinkEnd::Device { gpu: source },
+                        destination: LinkEnd::Device { gpu: destination },
+                    },
+                    bytes_per_second: REMOTE_GPU_BYTES_PER_SECOND,
+                });
+            }
+        }
+    }
+}
+
+/// Merges retained weights from each deduplicated peer endpoint in `weight_peers` into a host's
+/// local `sources` and `local_links`, adding conservative cross-host GPU links
+/// ([`add_remote_links`]) from every peer GPU to each of `target_gpus`.
+///
+/// Peer ranks whose GPU UUID already appears in `local` or in `target_gpus` are skipped so a
+/// peer never shadows a local GPU or turns a remote chunk into a local in-place mapping. Returns
+/// `Ok(None)` when neither the local host nor any peer retains matching weights.
+///
+/// # Errors
+///
+/// Propagates the first error returned by `fetch_peer`.
+pub fn merge_peers<E>(
+    (local, local_links): (Option<Sources>, Vec<LinkBandwidth>),
+    target_gpus: &[Gpu],
+    weight_peers: &[String],
+    (deployment, epochs): (&str, Option<&[u64]>),
+    fingerprints: &BTreeMap<String, String>,
+    mut fetch_peer: impl FnMut(&str) -> Result<RetainedWeights, E>,
+) -> Result<Option<Sources>, E> {
+    let mut ranks: Vec<Rank> = Vec::new();
+    let mut links = local_links;
+    // Never shadow a local source GPU or any of this host's target GPUs with a peer rank.
+    let mut seen_gpus: BTreeSet<Gpu> = target_gpus.iter().copied().collect();
+    if let Some(local) = local {
+        for rank in local.epoch.ranks {
+            if let Some(gpu) = rank.gpu {
+                seen_gpus.insert(gpu);
+            }
+            ranks.push(rank);
+        }
+    }
+
+    let mut queried = BTreeSet::new();
+    let mut remote_gpus: Vec<Gpu> = Vec::new();
+    for endpoint in weight_peers {
+        if !queried.insert(endpoint.as_str()) {
+            continue;
+        }
+        let weights = fetch_peer(endpoint)?;
+        if let Some(peer_epoch) = peer_sources(endpoint, &weights, deployment, epochs, fingerprints)
+        {
+            for rank in peer_epoch.ranks {
+                if let Some(gpu) = rank.gpu {
+                    if !seen_gpus.insert(gpu) {
+                        continue;
+                    }
+                    remote_gpus.push(gpu);
+                }
+                ranks.push(rank);
+            }
+        }
+    }
+    if ranks.is_empty() {
+        return Ok(None);
+    }
+    add_remote_links(&mut links, &remote_gpus, target_gpus);
+    Ok(Some(Sources {
+        epoch: Epoch { ranks },
+        links,
+    }))
+}
+
+/// Extracts source ranks per GPU from `tensors` and their manifest texts (`read`). When
+/// `remote_endpoint` is `Some(endpoint)`, every chunk of each storage on GPU `gpu` is bound as
+/// [`Binding::Remote`] at `endpoint` and `Location::Device { gpu }`.
+fn ranks_from_tensors<E>(
+    tensors: &[TensorListing],
+    deployment: &str,
+    epochs: Option<&[u64]>,
+    fingerprints: &BTreeMap<String, String>,
+    mut read: impl FnMut(Key) -> Result<Option<String>, E>,
+    remote_endpoint: Option<&str>,
+) -> Result<Vec<Rank>, E> {
     let retains = |tensor: &TensorListing| {
         tensor.access == Sharing::Shared
             && tensor.retainers.iter().any(|retainer| {
@@ -114,7 +280,7 @@ pub fn sources<E>(
     // The GPUs holding each chunk, and the manifests.
     let mut held: HashMap<Key, BTreeSet<Gpu>> = HashMap::new();
     let mut manifests = BTreeSet::new();
-    for tensor in listing.tensors.iter().filter(|tensor| retains(tensor)) {
+    for tensor in tensors.iter().filter(|tensor| retains(tensor)) {
         match tensor.location {
             Location::Device { gpu } => {
                 held.entry(tensor.key).or_default().insert(gpu);
@@ -172,25 +338,27 @@ pub fn sources<E>(
             )]
             let identity = serde_json::to_vec(&source).expect("storage contains JSON values");
             for gpu in gpus.unwrap_or_default() {
+                let mut bound = source.clone();
+                if let Some(endpoint) = remote_endpoint {
+                    for chunk in &mut bound.chunks {
+                        chunk.binding = Binding::Remote {
+                            endpoint: endpoint.to_owned(),
+                            at: Location::Device { gpu },
+                        };
+                    }
+                }
                 by_gpu
                     .entry(gpu)
                     .or_default()
-                    .insert(identity.clone(), source.clone());
+                    .insert(identity.clone(), bound);
             }
         }
     }
-    let ranks: Vec<Rank> = by_gpu
+    Ok(by_gpu
         .into_iter()
         .map(|(gpu, storages)| Rank {
             gpu: Some(gpu),
             storages: storages.into_values().collect(),
         })
-        .collect();
-    if ranks.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(Sources {
-        epoch: Epoch { ranks },
-        links,
-    }))
+        .collect())
 }

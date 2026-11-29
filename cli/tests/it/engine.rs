@@ -1652,6 +1652,42 @@ fn released_on_gpus(directory: &Path, epoch: u64, devices: &[u32]) -> EngineArgs
     launch
 }
 
+/// Waits until the engine on `requests` reports `EngineState::Serving`.
+fn wait_serving(requests: &mut Connection) {
+    until(requests, DEVICE_BOUND, |kind| match kind {
+        from_engine::Kind::State(state) if state.state == wire::EngineState::Serving as i32 => {
+            Some(())
+        }
+        _ => None,
+    });
+}
+
+/// Asserts that `ranks` ranks of the engine on `requests` report zero checkpoint bytes read, zero
+/// publications from reads, and nonzero derived bytes.
+fn assert_zero_checkpoint_derivation(requests: &mut Connection, ranks: usize) {
+    let loads = until(requests, LONG, |kind| match kind {
+        from_engine::Kind::Metrics(metrics) if metrics.weights.len() == ranks => {
+            Some(metrics.weights)
+        }
+        _ => None,
+    });
+    for load in &loads {
+        assert_eq!(
+            (load.checkpoint_bytes, load.published),
+            (0, 0),
+            "rank {} on GPU {} read from the checkpoint",
+            load.rank,
+            load.device
+        );
+        assert!(
+            load.derived_bytes > 0,
+            "rank {} on GPU {} derived nothing",
+            load.rank,
+            load.device
+        );
+    }
+}
+
 /// An engine of a later epoch at another tensor degree takes every weight from the copies the
 /// serving epoch retains on the host's GPUs: epoch 1 serves the released Qwen3-30B-A3B at tensor
 /// degree 1 on GPU 0 and is committed; epoch 2 starts beside it at tensor degree 2 on GPUs 1 and
@@ -1673,14 +1709,6 @@ fn an_epoch_of_another_tensor_degree_reads_no_weight_from_the_checkpoint() {
         .unwrap();
     assert!(measured.success(), "the calibration ended with {measured}");
     let storage = StorageServer::with_calibrated_transfer_server(transfer_program(), &calibration);
-    let serving = |requests: &mut Connection| {
-        until(requests, DEVICE_BOUND, |kind| match kind {
-            from_engine::Kind::State(state) if state.state == wire::EngineState::Serving as i32 => {
-                Some(())
-            }
-            _ => None,
-        });
-    };
 
     let first_directory = tempfile::tempdir().unwrap();
     let first_launch = released_on_gpus(first_directory.path(), 1, &[0]);
@@ -1691,7 +1719,7 @@ fn an_epoch_of_another_tensor_degree_reads_no_weight_from_the_checkpoint() {
         _claim: mut claim_client,
         token: _,
     } = started(first_directory.path(), &first_launch, &storage, &[]);
-    serving(&mut first_requests);
+    wait_serving(&mut first_requests);
     // Committed, its weights are every later epoch's to read, as the daemon publishes the epoch
     // an update commits.
     claim_client.publish(vec![1]).unwrap();
@@ -1711,25 +1739,90 @@ fn an_epoch_of_another_tensor_degree_reads_no_weight_from_the_checkpoint() {
         &[],
         claim_client,
     );
-    serving(&mut second_requests);
+    wait_serving(&mut second_requests);
+    assert_zero_checkpoint_derivation(&mut second_requests, 2);
+}
 
-    let loads = until(&mut second_requests, LONG, |kind| match kind {
-        from_engine::Kind::Metrics(metrics) if metrics.weights.len() == 2 => Some(metrics.weights),
-        _ => None,
-    });
-    for load in &loads {
-        assert_eq!(
-            (load.checkpoint_bytes, load.published),
-            (0, 0),
-            "rank {} on GPU {} read from the checkpoint",
-            load.rank,
-            load.device
-        );
-        assert!(
-            load.derived_bytes > 0,
-            "rank {} on GPU {} derived nothing",
-            load.rank,
-            load.device
-        );
-    }
+/// An engine starting on a host whose own Storage Server holds no weights derives every weight
+/// (including layout-converted expert stacks) from a peer host's Storage Server listed in
+/// `weight_peers`, reading zero checkpoint bytes. Two Storage Servers on one machine stand for
+/// two hosts: epoch 1 serves Qwen3-30B-A3B at TP1 on GPU 0 on the source server, and epoch 2
+/// starts at TP2 on GPUs 1 and 2 on the target server with the source server's TCP endpoint in
+/// `weight_peers`.
+#[test]
+#[ignore = "needs GPUs 0, 1 and 2, fabric/RDMA and the released Qwen3-30B-A3B"]
+fn an_epoch_on_another_host_reads_no_weight_from_the_checkpoint() {
+    let calibrated = tempfile::tempdir().unwrap();
+    let calibration = calibrated.path().join("transfer.json");
+    let measured = Command::new(env!("CARGO_BIN_EXE_evoserve"))
+        .args([
+            "storage-server",
+            "calibrate",
+            "--fabric",
+            "--reads",
+            "--output",
+        ])
+        .arg(&calibration)
+        .status()
+        .unwrap();
+    assert!(measured.success(), "the calibration ended with {measured}");
+
+    let source_storage =
+        StorageServer::with_peer_calibrated_transfer_server(transfer_program(), &calibration);
+    let target_storage =
+        StorageServer::with_peer_calibrated_transfer_server(transfer_program(), &calibration);
+    let source_endpoint = source_storage.peer_endpoint().unwrap().to_owned();
+    let secret = storage::protocol::PeerSecret([0x5a; 32]);
+
+    // Source host: claim, admit peers, start epoch 1 (TP1 on GPU 0), publish.
+    let first_directory = tempfile::tempdir().unwrap();
+    let first_launch = released_on_gpus(first_directory.path(), 1, &[0]);
+    let mut source_claim =
+        storage::ClaimClient::connect(&source_storage.socket, DEPLOYMENT).unwrap();
+    source_claim
+        .claim(storage::Claimant::Head, 0, Vec::new(), Vec::new())
+        .unwrap();
+    source_claim.admit_peers(secret).unwrap();
+    let Daemon {
+        engine: _first,
+        requests: mut first_requests,
+        processes: _first_processes,
+        _claim: mut source_claim,
+        token: _,
+    } = started_under(
+        first_directory.path(),
+        &first_launch,
+        &source_storage,
+        &[],
+        source_claim,
+    );
+    wait_serving(&mut first_requests);
+    source_claim.publish(vec![1]).unwrap();
+
+    // Target host: empty Storage Server, admit the same peer secret, start epoch 2 (TP2 on
+    // GPUs 1 and 2) with `source_endpoint` in `weight_peers`.
+    let second_directory = tempfile::tempdir().unwrap();
+    let mut second_launch = released_on_gpus(second_directory.path(), 2, &[1, 2]);
+    second_launch.weight_peers = vec![source_endpoint];
+    let mut target_claim =
+        storage::ClaimClient::connect(&target_storage.socket, DEPLOYMENT).unwrap();
+    target_claim
+        .claim(storage::Claimant::Head, 0, Vec::new(), Vec::new())
+        .unwrap();
+    target_claim.admit_peers(secret).unwrap();
+    let Daemon {
+        engine: _second,
+        requests: mut second_requests,
+        processes: _second_processes,
+        _claim: _target_claim,
+        token: _,
+    } = started_under(
+        second_directory.path(),
+        &second_launch,
+        &target_storage,
+        &[],
+        target_claim,
+    );
+    wait_serving(&mut second_requests);
+    assert_zero_checkpoint_derivation(&mut second_requests, 2);
 }

@@ -55,8 +55,9 @@ pub(crate) struct Derived {
     pub(crate) loaded: usize,
 }
 
-/// Derives the weights of `loads` (each `(key, writable, length)`, in the load's order) that the
-/// host's other epochs hold on GPUs, on `store`'s GPU, before the load asks for them.
+/// Derives the weights of `loads` (each `(key, writable, length)`, in the load's order) that
+/// other epochs retain on GPUs of this host or of peer hosts (`weight_peers`), on `store`'s GPU,
+/// before the load asks for them.
 ///
 /// A weight the model writes after its load, one of an offloaded layer stack, one whose layout
 /// the copy manifest cannot state, one with a missing region, and every weight of a read-only
@@ -64,10 +65,14 @@ pub(crate) struct Derived {
 ///
 /// # Errors
 ///
-/// When the host's listing, a weights manifest or a source cannot be read, the manifest cannot
-/// be computed, a derivation or a conversion fails, or a weight needs a conversion this process
-/// cannot compile.
-pub(crate) fn derive(store: &WeightStore, loads: &[(WeightKey, bool, u64)]) -> Result<Derived> {
+/// When the host's listing, a peer's retained weights, a weights manifest or a source cannot be
+/// read, the manifest cannot be computed, a derivation or a conversion fails, or a weight needs
+/// a conversion this process cannot compile.
+pub(crate) fn derive(
+    store: &WeightStore,
+    loads: &[(WeightKey, bool, u64)],
+    weight_peers: &[String],
+) -> Result<Derived> {
     let mut outcome = Derived::default();
     if store.is_readonly() {
         return Ok(outcome);
@@ -102,7 +107,7 @@ pub(crate) fn derive(store: &WeightStore, loads: &[(WeightKey, bool, u64)]) -> R
     // Reading a manifest's host bytes retains them for the rank's epoch; that retention ends
     // with the derivation.
     let mut manifests = BTreeSet::new();
-    let sources = storage::manifest::weights::sources(
+    let local = storage::manifest::weights::sources(
         &listing,
         client.deployment(),
         None,
@@ -113,12 +118,31 @@ pub(crate) fn derive(store: &WeightStore, loads: &[(WeightKey, bool, u64)]) -> R
         },
     );
     let ended = client.end_retention(&manifests, "releasing the weights manifests read");
-    let Some(sources) = sources? else {
-        ended?;
+    let local = local?;
+    ended?;
+
+    let local_links = listing
+        .transfer
+        .as_ref()
+        .map(|transfer| transfer.links.clone())
+        .unwrap_or_default();
+    let Some(sources) = storage::manifest::weights::merge_peers(
+        (local, local_links),
+        &[gpu],
+        weight_peers,
+        (client.deployment(), None),
+        &fingerprints,
+        |endpoint| {
+            client.call(
+                &format!("reading retained weights from peer {endpoint}"),
+                |client| client.peer_weights(endpoint.to_owned()),
+            )
+        },
+    )?
+    else {
         outcome.loaded = targets.len();
         return Ok(outcome);
     };
-    ended?;
 
     let request = Request {
         source: sources.epoch,

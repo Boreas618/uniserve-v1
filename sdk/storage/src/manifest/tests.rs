@@ -1628,3 +1628,96 @@ fn a_page_is_keyed_by_what_it_holds_and_where() {
     };
     assert!(Storage::paged(empty, 0, &|_| Some(content)).is_err());
 }
+
+#[test]
+fn peer_weight_manifests_bind_remote_chunks_and_plan_over_stated_cross_host_links() {
+    use crate::transfer::{RetainedWeights, WeightsManifest};
+
+    let held = storage(vec![field("w/data", 0, &[128], vec![whole(128)], vec![1])]);
+    let manifest_key = Key([92; 32]);
+    let text = weight_manifest(&[("w", "digest-w")], &[&held]);
+    let mut tensors = vec![listed(
+        manifest_key,
+        weights::NAME,
+        Location::Host { numa_node: None },
+        1,
+    )];
+    tensors.extend(
+        held.chunks
+            .iter()
+            .map(|chunk| listed(chunk.key, "weights", Location::Device { gpu: gpu(0) }, 1)),
+    );
+    let peer = RetainedWeights {
+        tensors,
+        manifests: vec![WeightsManifest {
+            key: manifest_key,
+            text,
+        }],
+    };
+    let fingerprints = BTreeMap::from([("w".to_owned(), "digest-w".to_owned())]);
+    let endpoint = "10.0.0.1:4100";
+    let source = weights::peer_sources(endpoint, &peer, "model", None, &fingerprints).unwrap();
+    assert_eq!(source.ranks.len(), 1);
+    assert_eq!(source.ranks[0].gpu, Some(gpu(0)));
+    for chunk in &source.ranks[0].storages[0].chunks {
+        assert_eq!(
+            chunk.binding,
+            Binding::Remote {
+                endpoint: endpoint.to_owned(),
+                at: Location::Device { gpu: gpu(0) },
+            }
+        );
+    }
+
+    // Without cross-host links in `links`, adding conservative links lets the planner schedule
+    // cross-host copies whose bound spans target `Region::Remote`.
+    let mut measured = Vec::new();
+    weights::add_remote_links(&mut measured, &[gpu(0)], &[gpu(1)]);
+    assert_eq!(measured.len(), 1);
+    assert_eq!(
+        measured[0].bytes_per_second,
+        weights::REMOTE_GPU_BYTES_PER_SECOND
+    );
+    // Calling `add_remote_links` again does not duplicate or overwrite an already-stated link.
+    measured[0].bytes_per_second = 400_000_000_000;
+    weights::add_remote_links(&mut measured, &[gpu(0)], &[gpu(1)]);
+    assert_eq!(measured.len(), 1);
+    assert_eq!(measured[0].bytes_per_second, 400_000_000_000);
+
+    let request = Request {
+        source,
+        target: epoch(vec![(
+            Some(gpu(1)),
+            vec![storage(vec![field(
+                "w/data",
+                0,
+                &[128],
+                vec![whole(128)],
+                vec![1],
+            )])],
+        )]),
+        gpus: vec![gpu(1)],
+        links: measured,
+    };
+    let manifest = Manifest::compute(&request).unwrap();
+    assert!(manifest.missing.is_empty(), "{:?}", manifest.missing);
+    let spans: Vec<_> = manifest
+        .bind(&request, &request.source)
+        .spans()
+        .collect::<Result<_>>()
+        .unwrap();
+    assert_eq!(spans.len(), held.chunks.len());
+    for (span, chunk) in spans.iter().zip(&held.chunks) {
+        assert_eq!(
+            span.source,
+            Region::Remote {
+                endpoint: endpoint.to_owned(),
+                region: Box::new(Region::Tensor {
+                    key: chunk.key,
+                    at: Some(Location::Device { gpu: gpu(0) }),
+                }),
+                transport: evoserve::kv::Transport::Nixl,
+            }
+        );
+    }
+}
