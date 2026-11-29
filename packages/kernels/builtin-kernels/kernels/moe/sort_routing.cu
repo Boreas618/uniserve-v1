@@ -55,6 +55,11 @@ constexpr int kWarps = kThreads / 32;
 constexpr int64_t kChunk = 4096;
 constexpr unsigned kAll = 0xffffffffu;
 
+/// Waits for the grid this launch depends on. A dependent launch may start while earlier kernels
+/// of the step still run, and the wait makes all their writes visible. Before it a kernel may read
+/// only what no kernel of the step writes, and may write no global memory: every kernel here only
+/// zeroes its own shared memory before the wait, and reads the routes, the live count and the map
+/// after it.
 __device__ __forceinline__ void pdl_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
@@ -353,8 +358,8 @@ __global__ void __launch_bounds__(kThreads) sort_block_kernel(evoserve_moe_sort_
   int32_t* starts = totals + local_experts;
   const int64_t past = call.tokens * call.top;
 
-  // Zero shared histogram while overlapping upstream `topk_softmax` tail via Blackwell PDL, then
-  // wait before reading `call.ids` or `call.live_tokens`.
+  // Zero the shared histogram while the preceding kernel finishes, then wait before reading
+  // `call.ids` or `call.live_tokens`, which the step produces.
   zero_warp_counts(warp_counts, local_experts);
   __syncthreads();
   pdl_wait();

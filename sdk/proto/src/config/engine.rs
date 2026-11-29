@@ -251,7 +251,8 @@ pub struct SchedulerConfig {
     #[reload(step)]
     pub lease: Duration,
     /// The TCP endpoint of the Storage Server of the scheduler's host, which a handoff's lend
-    /// names; `None` for a server that listens on none. Resolved from the engine's launch.
+    /// names and by which an import tells a lend of this host's pool; `None` for a server that
+    /// listens on none. Resolved from the engine's launch.
     #[serde(skip)]
     #[reload(epoch)]
     pub storage: Option<String>,
@@ -412,10 +413,12 @@ pub struct ParallelConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
 #[serde(deny_unknown_fields)]
 pub struct EngineConfig {
-    /// The build the epoch's engines run ([`crate::BUILD`]): the build of the daemon image that
-    /// started them, which every engine reports at its hello. A daemon that moved to an image of
-    /// another build serves the epoch on, and its next update is an epoch, whose engines it starts
-    /// from its own image (`docs/admin.md`, Updates).
+    /// The build the epoch's engines run: the engine build of the daemon image that started them
+    /// ([`crate::ENGINE_BUILD`]) with the sysroot that image serves with
+    /// (`compile::sysroot::engine_build`), which every engine reports at its hello. A daemon that
+    /// moved to an image of another build, or to another sysroot, serves the epoch on, and its
+    /// next update is an epoch, whose engines it starts from its own image (`docs/admin.md`,
+    /// Updates).
     #[reload(epoch)]
     pub executable: String,
     /// The model and its numerical representation.

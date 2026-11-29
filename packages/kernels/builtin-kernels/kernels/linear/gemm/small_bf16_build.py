@@ -42,6 +42,12 @@ def compile(request):
         request,
         unit,
         cuda.Kernel(
-            name=name, warps=4, signature=SIGNATURE, shared=0, pdl=True
+            name=name,
+            warps=4,
+            signature=SIGNATURE,
+            shared=0,
+            pdl=True,
+            # The weight, a model parameter no kernel of a step writes.
+            constant=("weight",),
         ),
     )

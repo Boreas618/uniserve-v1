@@ -2,6 +2,16 @@
 
 from evoserve_compile import cuda
 
+#: The pointer parameters of this source's kernels that hold model parameters,
+#: which the kernels read before their dependency wait: each head's attention
+#: sink and the RoPE inverse frequencies.
+CONSTANT = ("sink_ptr", "freq_ptr")
+
+
+def _constant(signature: dict[str, str]) -> tuple[str, ...]:
+    """The constant pointer parameters ``signature`` takes."""
+    return tuple(name for name in CONSTANT if name in signature)
+
 
 def _attend_signature(
     fuse_quant: bool, rope_q: bool = False, prededup: bool = False
@@ -82,15 +92,17 @@ def compile(request):
             standard="c++20",
             definitions={**base_defs, "EVOSERVE_KERNEL_ATTEND": 1},
         )
+        signature = _attend_signature(fuse_quant, rope_q)
         cuda.cubin(
             request,
             unit,
             cuda.Kernel(
                 "dsv41_attend_cuda",
                 4,
-                _attend_signature(fuse_quant, rope_q),
+                signature,
                 shared=88576,
                 pdl=True,
+                constant=_constant(signature),
             ),
         )
         return
@@ -118,15 +130,17 @@ def compile(request):
                 "EVOSERVE_KERNEL_ATTEND_H16_8W": 1,
             },
         )
+        signature = _attend_signature(fuse_quant, rope_q)
         cuda.cubin(
             request,
             unit,
             cuda.Kernel(
                 "dsv41_attend_h16_8w_cuda",
                 8,
-                _attend_signature(fuse_quant, rope_q),
+                signature,
                 shared=88576,
                 pdl=True,
+                constant=_constant(signature),
                 num_ctas=parts if cluster_reduce else 1,
             ),
         )
@@ -179,15 +193,17 @@ def compile(request):
                 "EVOSERVE_KERNEL_ATTEND_G4_K64": 1,
             },
         )
+        signature = _attend_signature(fuse_quant, rope_q, prededup)
         cuda.cubin(
             request,
             unit,
             cuda.Kernel(
                 "dsv41_attend_g4_k64_cuda",
                 12,
-                _attend_signature(fuse_quant, rope_q, prededup),
+                signature,
                 shared=231936,
                 pdl=True,
+                constant=_constant(signature),
                 num_ctas=parts if cluster_reduce else 1,
             ),
         )
@@ -220,6 +236,7 @@ def compile(request):
                 signature,
                 shared=32768,
                 pdl=True,
+                constant=_constant(signature),
             ),
         )
         return
@@ -244,6 +261,7 @@ def compile(request):
                 signature,
                 shared=0,
                 pdl=True,
+                constant=_constant(signature),
             ),
         )
         return
@@ -289,6 +307,7 @@ def compile(request):
                 signature,
                 shared=0,
                 pdl=True,
+                constant=_constant(signature),
             ),
         )
         return
@@ -339,6 +358,7 @@ def compile(request):
                 signature,
                 shared=88576,
                 pdl=True,
+                constant=_constant(signature),
             ),
         )
         return

@@ -2678,9 +2678,18 @@ impl Scheduler {
                 tables.push((class, at, count));
             }
         }
+        // Every lend names the Storage Server of its lender's host when that server listens at a
+        // TCP endpoint. A lend that names this scheduler's own server lies in the pool this
+        // import is submitted to, which reaches it by its session and owner alone: the import
+        // names no endpoint, as the pool's `Import` states a lend of its own. Naming the endpoint
+        // would have this host's server borrow from itself and its Transfer Server read its own
+        // registrations as another host's.
+        let endpoint = lend
+            .endpoint
+            .filter(|at| Some(at) != self.config.storage.as_ref());
         tracing::info!(
             request = id.0,
-            lender = ?lend.endpoint,
+            lender = ?endpoint,
             session = lend.session,
             owner = lend.owner,
             positions = ?(base, top),
@@ -2691,7 +2700,7 @@ impl Scheduler {
             owner,
             tables,
             lender: runtime::Lender {
-                endpoint: lend.endpoint,
+                endpoint,
                 session: lend.session,
                 owner: OwnerId(lend.owner),
             },

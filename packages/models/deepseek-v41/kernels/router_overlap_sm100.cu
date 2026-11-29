@@ -78,6 +78,17 @@ namespace {
 // Blackwell PDL helpers and the split-K scratch
 // ============================================================================
 
+// Programmatic dependent launch. A grid may start as soon as its predecessor releases it, while
+// that predecessor and earlier kernels of the step still run; only the wait guarantees that every
+// earlier kernel of the step has completed and its writes are visible. Before the wait a kernel
+// reads only weights and constants; every buffer a kernel of the step writes (activations,
+// indices, routing, positions, slots, workspaces, flags) is read or written only after it. Every
+// grid executes the wait before it completes, so its completion implies that of all earlier
+// kernels of the step. An address-only `prefetch.global.L2` returns no data and only warms the
+// coherent L2, so it may name a step-written buffer before the wait. After the wait, step-written
+// data is read with ordinary coherent loads, never `__ldg` or `ld.global.nc`: a read-only load may
+// be served from an L1 line fetched before the predecessor's writes, and `ptxas` may hoist it above
+// the wait. Weights and constants may use the read-only path.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 #define ROUTER_PDL_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
 #define ROUTER_PDL_RELEASE() asm volatile("griddepcontrol.launch_dependents;" ::: "memory")
@@ -375,6 +386,7 @@ __device__ __forceinline__ void router_gate_gemv_impl(
     w_nxt = load_weight_bf16x8(w_row + col1);
   }
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   ROUTER_PDL_WAIT();
 
   float acc[kAccSize];
@@ -579,6 +591,7 @@ __device__ __forceinline__ void router_gate_mma_splitk_impl(
     cp_async_commit();
   }
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   ROUTER_PDL_WAIT();
 
   if (n_iters > 0) {
@@ -763,6 +776,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) router_gate_mma_m32n32_f32(
     cp_async_commit();
   }
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   ROUTER_PDL_WAIT();
 
   if (n_iters > 0) {
@@ -1239,6 +1253,7 @@ __device__ __forceinline__ void router_route_align_impl(
   }
   __syncthreads();
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   ROUTER_PDL_WAIT();
 
   for (int tok = warp; tok < tokens; tok += kNumWarps) {
@@ -1311,6 +1326,7 @@ __device__ __forceinline__ void router_route_align_4warp_impl(
   s_bias[tid] = (tid < experts) ? __ldg(bias_ptr + tid) : 0.0f;
   __syncthreads();
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   ROUTER_PDL_WAIT();
 
   for (int base_t = 0; base_t < tokens; base_t += kGroups) {
@@ -1385,6 +1401,7 @@ __device__ __forceinline__ void router_route_impl(
   }
   __syncthreads();
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   ROUTER_PDL_WAIT();
 
   if (tok < tokens) {
@@ -1426,6 +1443,7 @@ __device__ __forceinline__ void router_route_4warp_impl(
   }
   __syncthreads();
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   ROUTER_PDL_WAIT();
 
   if (tok < tokens) {
@@ -1474,6 +1492,7 @@ __device__ __forceinline__ void router_align_impl(
   }
   __syncthreads();
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   ROUTER_PDL_WAIT();
 
   const int routes = tokens * kTop;
@@ -1787,6 +1806,7 @@ __device__ __forceinline__ void router_gate_route_align_m16n64_impl(
     cp_async_commit();
   }
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   ROUTER_PDL_WAIT();
 
   if (n_slabs > 0) {
@@ -2073,6 +2093,7 @@ __device__ __forceinline__ void router_gate_mma_sk_impl(
     cp_async_commit();
   }
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   ROUTER_PDL_WAIT();
 
   if (n_slabs > 0) {
@@ -2195,6 +2216,7 @@ __device__ __forceinline__ void router_route_align_multi_sk_4w_impl(
   }
   __syncthreads();
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   ROUTER_PDL_WAIT();
 
   if (tok < tokens) {
@@ -2378,6 +2400,7 @@ __device__ __forceinline__ void router_route_align_multi_sk_1w_impl(
   }
   __syncthreads();
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   ROUTER_PDL_WAIT();
 
   if (tok < tokens) {
@@ -2546,6 +2569,7 @@ __device__ __forceinline__ void router_route_align_multi_sk_16w_4w_impl(
   }
   __syncthreads();
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   ROUTER_PDL_WAIT();
 
   if (tok < tokens) {
@@ -2762,6 +2786,7 @@ __device__ __forceinline__ void router_route_align_multi_sk_16w_1w_impl(
   }
   __syncthreads();
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   ROUTER_PDL_WAIT();
 
   if (tok < tokens) {
@@ -3564,7 +3589,8 @@ extern "C" __global__ void __launch_bounds__(192, 2) router_gate_tcgen05_w128x32
     }
   }
 
-  // Acquire upstream PDL dependency strictly BEFORE `tcgen05.alloc` and any dynamic `x_tmap` load.
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
+  // `tcgen05.alloc` and every `x_tmap` load also stay below it.
   ROUTER_PDL_WAIT();
 
   if (n_slabs <= 0) {

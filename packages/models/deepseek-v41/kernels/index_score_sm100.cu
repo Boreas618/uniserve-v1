@@ -562,6 +562,7 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_sm10
         static_cast<uint64_t>(width * 2 * DSV41_RATIO),
         static_cast<uint64_t>(page_stride * 2));
   }
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   if (warp == 0) {
     publish_tensormap(k_tmap_mut, s_tmap_tmp);
@@ -1079,7 +1080,8 @@ extern "C" __global__ void __launch_bounds__(288, 4) dsv41_index_score_cand_sm10
   const int q_cnt_i = static_cast<int>(q_count);
   const int total_work = q_cnt_i * static_cast<int>(splits);
 
-  // PDL: keep `tcgen05.alloc` and all upstream reads strictly below `griddepcontrol.wait`.
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
+  // `tcgen05.alloc` also stays below it.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   if (warp == 0) {
     uint32_t addr_smem = smem_u32(&s_tmem_addr);
@@ -1437,6 +1439,7 @@ extern "C" __global__ void __launch_bounds__(704, 1) dsv41_index_score_cand_g4_s
         static_cast<uint64_t>(width * 2),
         static_cast<uint64_t>(page_stride * 2));
   }
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   if (warp == 0) {
     uint8_t* k_tmap_mut =
@@ -2112,6 +2115,7 @@ dsv41_index_score_full_blkmax_mc_sm100(
         static_cast<uint64_t>(width * 2 * DSV41_RATIO),
         static_cast<uint64_t>(page_stride * 2));
   }
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   if (warp == 0) {
     uint8_t* k_tmap_mut =
@@ -2677,6 +2681,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) dsv41_slice_swizzled_scales
   const int k_sf_tiles = static_cast<int>((k_sf + 3) >> 2);
   const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   if (out_swizzled != 0) {
     const int m_pad = static_cast<int>((shard_len + 127) & ~127);

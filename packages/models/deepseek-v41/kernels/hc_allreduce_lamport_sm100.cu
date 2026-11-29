@@ -903,7 +903,9 @@ __global__ void __launch_bounds__(640, 1) dsv41_ar_hc_lamport(
   const bool swizzle_scales = (flags & static_cast<int32_t>(kFlagSwizzleScales)) != 0;
 
   // Prologue BEFORE griddepcontrol.wait: warm L2 at 1 prefetch per 128B cache line (`(tid & 7) == 0`,
-  // zero LDGs before ACQBULK so dynamic scratch buffers can never observe stale L1/RO lines).
+  // zero LDGs before ACQBULK so dynamic scratch buffers can never observe stale L1/RO lines). The
+  // prefetch returns no data and L2 is the coherence point, so it may name the step-written
+  // residual before the wait.
   __shared__ float s_w[24];
   __shared__ float s_sq[20];
   if ((tid & 7) == 0) {
@@ -918,6 +920,7 @@ __global__ void __launch_bounds__(640, 1) dsv41_ar_hc_lamport(
     }
   }
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" ::: "memory");
 
   const uint64_t arrive_inc =
@@ -1209,6 +1212,7 @@ __global__ void __launch_bounds__(640, 1) dsv41_ar_hc_twoshot(
     }
   }
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" ::: "memory");
 
   uint64_t prev_seq = 0ULL;
@@ -1515,6 +1519,7 @@ __global__ void __launch_bounds__(640, 1) dsv41_ar_hc_twoshot_lamport(
     }
   }
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" ::: "memory");
 
   lamport_cold_init_if_needed<NRanks, kDataSlotBytes>(
@@ -1888,6 +1893,7 @@ __global__ void __launch_bounds__(320, 2) dsv41_ar_hc_twoshot_lamport_2cta(
     }
   }
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" ::: "memory");
 
   lamport_cold_init_if_needed<NRanks, kDataSlotBytes>(
@@ -2166,6 +2172,7 @@ __global__ void __launch_bounds__(256, 4) dsv41_ar_lamport_bf16(
   const int tid = threadIdx.x;
   const int64_t stride = static_cast<int64_t>(gridDim.x) * 256;
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" ::: "memory");
 
   const uint64_t arrive_inc =
@@ -2308,6 +2315,7 @@ __global__ void __launch_bounds__(256, 4) dsv41_lamport_reduce_argmax(
   const int64_t stride = static_cast<int64_t>(gridDim.x) * 256;
   const uint32_t vocab_u32 = static_cast<uint32_t>(vocab);
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" ::: "memory");
 
   const uint64_t arrive_inc =
@@ -2483,6 +2491,7 @@ __global__ void __launch_bounds__(256, 2) dsv41_lamport_allgather_i32(
   const int tid = threadIdx.x;
   const int64_t stride = static_cast<int64_t>(gridDim.x) * 256;
 
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" ::: "memory");
 
   const uint64_t arrive_inc =

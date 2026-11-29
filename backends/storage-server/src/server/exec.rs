@@ -268,6 +268,7 @@ impl Server {
             && self.moves.is_empty()
             && self.kv_storage.is_quiescent()
             && self.transfers.tasks.is_empty()
+            && self.transfers.pending_pool_transfers.is_empty()
             && self.events.is_empty()
             && self.clients.values().all(|client| {
                 !client.held && client.queue.is_empty() && !client.connection.wants_write()

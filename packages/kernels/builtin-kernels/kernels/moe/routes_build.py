@@ -66,6 +66,15 @@ KERNELS = {
 }
 
 
+#: Each kernel's expert weight stacks, model parameters no kernel of a step
+#: writes.
+CONSTANT = {
+    "evoserve_routes_up_gate_bf16": ("up_gate",),
+    "evoserve_routes_down_bf16": ("down",),
+    "evoserve_routes_down_shared_bf16": ("down", "shared_down"),
+}
+
+
 def compile(request):
     name = str(request.field("KERNEL"))
     shared = int(request.field("SHARED"))
@@ -78,6 +87,11 @@ def compile(request):
         request,
         unit,
         cuda.Kernel(
-            name=name, warps=warps, signature=signature, shared=shared, pdl=True
+            name=name,
+            warps=warps,
+            signature=signature,
+            shared=shared,
+            pdl=True,
+            constant=CONSTANT[name],
         ),
     )

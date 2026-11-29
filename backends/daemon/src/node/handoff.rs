@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context as _;
+use compile::sysroot::Named;
 use serde::{Deserialize, Serialize};
 use service::SocketHandoff;
 use tokio_util::sync::CancellationToken;
@@ -150,22 +151,25 @@ pub(crate) struct Resumed {
 #[derive(Debug)]
 pub(crate) struct Previous {
     image: OwnedFd,
+    sysroot: Option<Named>,
     within: supervision::Within,
 }
 
 impl Previous {
-    /// The image `image`, which speaks the engine interface's `versions`.
-    pub(crate) fn new(image: OwnedFd, versions: service::Versions) -> Self {
+    /// The image `image`, which served with the sysroot its environment stated as `sysroot`
+    /// (`None` for an image that handed over none) and speaks the engine interface's `versions`.
+    pub(crate) fn new(image: OwnedFd, sysroot: Option<Named>, versions: service::Versions) -> Self {
         Self {
             image,
+            sysroot,
             within: supervision::Within::window(versions),
         }
     }
 
-    /// The image's descriptor and the narrowed window, which the caller keeps until the exec of
-    /// the image either replaced this process or failed.
-    pub(crate) fn into_parts(self) -> (OwnedFd, supervision::Within) {
-        (self.image, self.within)
+    /// The image's descriptor, the sysroot it is executed with again, and the narrowed window,
+    /// which the caller keeps until the exec of the image either replaced this process or failed.
+    pub(crate) fn into_parts(self) -> (OwnedFd, Option<Named>, supervision::Within) {
+        (self.image, self.sysroot, self.within)
     }
 }
 
@@ -214,6 +218,11 @@ struct Handoff {
     submitted: Option<Submitted>,
     admissions_paused: bool,
     previous: Option<usize>,
+    /// What the environment of the image that wrote the handoff states of the sysroot, which an
+    /// exec of that image again restores; absent from a handoff an image that kept no sysroot
+    /// of its own wrote, whose next images keep the environment as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sysroot: Option<Named>,
     descriptors: Vec<RawFd>,
 }
 
@@ -407,11 +416,16 @@ fn read_config(printed: &str) -> anyhow::Result<Config> {
 /// the paused responses (which go on in this image), accept driving, the listeners' intake, and
 /// the leader's admissions; so a failed exec leaves every engine supervised and every client
 /// served.
+///
+/// `sysroot` states the sysroot the next image serves with, as its environment's
+/// `EVOSERVE_SYSROOT` names it ([`Named`]): the command's for a submission, the image's own for an
+/// exec of an image again; `None` keeps this image's environment.
 pub(crate) async fn exec(
     ctx: ExecContext,
     config: Option<Config>,
     next: Next,
     image: OwnedFd,
+    sysroot: Option<Named>,
     previous: Option<OwnedFd>,
     commanded: Option<OwnedFd>,
 ) -> anyhow::Result<std::convert::Infallible> {
@@ -452,6 +466,7 @@ pub(crate) async fn exec(
     let _jobs_paused = JobsPaused(Arc::clone(&leader));
 
     // What can fail without having handed anything over.
+    let own_sysroot = Named::of_process()?;
     let engines = leader.engine_handoff()?;
     let serving = engines[0].config.clone();
     let options = config.unwrap_or_else(|| serving.clone());
@@ -574,6 +589,7 @@ pub(crate) async fn exec(
         submitted,
         admissions_paused: leader.paused(),
         previous,
+        sysroot: Some(own_sysroot),
         descriptors: Vec::new(),
     };
     // The engines dial the request socket again once the next image runs; the dial waits in its
@@ -583,7 +599,7 @@ pub(crate) async fn exec(
             client.attach(&handoff.requests.value);
         }
     }
-    let error = execute(&mut handoff, &descriptors, &image);
+    let error = execute(&mut handoff, &descriptors, &image, sysroot.as_ref());
 
     // The exec did not replace this image: it goes on with what it handed over.
     take_back(&daemon, &serving, handoff, &mut descriptors, controlled);
@@ -712,15 +728,21 @@ fn give_back_controls(
     }
 }
 
-/// Executes `image` with `handoff`, then this daemon's own image when `image` cannot be
-/// executed, with the refusal stated; returns why neither replaced the process.
-fn execute(handoff: &mut Handoff, descriptors: &Descriptors, image: &OwnedFd) -> anyhow::Error {
+/// Executes `image` with `handoff` in an environment that states `sysroot` ([`environment`]),
+/// then this daemon's own image in its own environment when `image` cannot be executed, with the
+/// refusal stated; returns why neither replaced the process.
+fn execute(
+    handoff: &mut Handoff,
+    descriptors: &Descriptors,
+    image: &OwnedFd,
+    sysroot: Option<&Named>,
+) -> anyhow::Error {
     handoff.descriptors = descriptors
         .0
         .iter()
         .map(|descriptor| descriptor.as_ref().map_or(-1, AsRawFd::as_raw_fd))
         .collect();
-    let error = match exec_with(handoff, descriptors, image) {
+    let error = match exec_with(handoff, descriptors, image, sysroot) {
         Ok(never) => match never {},
         Err(error) => error,
     };
@@ -730,7 +752,7 @@ fn execute(handoff: &mut Handoff, descriptors: &Descriptors, image: &OwnedFd) ->
         Ok(own) => OwnedFd::from(own),
         Err(own) => return anyhow::Error::new(own).context(error),
     };
-    match exec_with(handoff, descriptors, &own) {
+    match exec_with(handoff, descriptors, &own, None) {
         Ok(never) => match never {},
         Err(again) => again.context(error),
     }
@@ -740,6 +762,7 @@ fn exec_with(
     handoff: &Handoff,
     descriptors: &Descriptors,
     image: &OwnedFd,
+    sysroot: Option<&Named>,
 ) -> anyhow::Result<std::convert::Infallible> {
     let encoded = service::msgpack::encode(handoff).context("encoding the handoff")?;
     let mut file =
@@ -765,15 +788,7 @@ fn exec_with(
         .map(Into::into),
     );
     let arguments = c_strings(arguments.iter().map(std::ffi::OsString::as_os_str))?;
-    let mut env_pairs: Vec<std::ffi::OsString> = std::env::vars_os()
-        .filter(|(name, _)| name != EXEC_MONO_NS_ENV)
-        .map(|(name, value)| {
-            let mut pair = name;
-            pair.push("=");
-            pair.push(value);
-            pair
-        })
-        .collect();
+    let mut env_pairs = environment(std::env::vars_os(), sysroot);
     env_pairs.push(format!("{EXEC_MONO_NS_ENV}={}", monotonic_ns()).into());
     let environment = c_strings(env_pairs.iter().map(std::ffi::OsString::as_os_str))?;
     let pointers = |strings: &[std::ffi::CString]| {
@@ -794,6 +809,30 @@ fn exec_with(
     // returns only on failure.
     unsafe { libc::fexecve(image.as_raw_fd(), argv.as_ptr(), envp.as_ptr()) };
     Err(std::io::Error::last_os_error()).context("fexecve")
+}
+
+/// The environment the next image runs in, each variable as `NAME=value`: this image's
+/// `variables` but the exec's own time stamp, with `EVOSERVE_SYSROOT` as `sysroot` states it (set
+/// to its directory, or removed so the image serves its own sysroot); `None` keeps it as it is.
+fn environment(
+    variables: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    sysroot: Option<&Named>,
+) -> Vec<std::ffi::OsString> {
+    let pair = |name: &std::ffi::OsStr, value: &std::ffi::OsStr| {
+        let mut pair = name.to_owned();
+        pair.push("=");
+        pair.push(value);
+        pair
+    };
+    let mut pairs: Vec<std::ffi::OsString> = variables
+        .filter(|(name, _)| name != EXEC_MONO_NS_ENV)
+        .filter(|(name, _)| sysroot.is_none() || name != compile::sysroot::VARIABLE)
+        .map(|(name, value)| pair(&name, &value))
+        .collect();
+    if let Some(Named::Path(path)) = sysroot {
+        pairs.push(pair(compile::sysroot::VARIABLE.as_ref(), path.as_os_str()));
+    }
+    pairs
 }
 
 fn inherit(descriptor: &OwnedFd) -> std::io::Result<()> {
@@ -871,7 +910,13 @@ pub(crate) async fn resume_handoff(
         handoff.refused = Some(format!("{reason:#}"));
         handoff.previous = None;
         let descriptors = Descriptors(taken);
-        return Err(execute(&mut handoff, &descriptors, &previous));
+        let sysroot = handoff.sysroot.clone();
+        return Err(execute(
+            &mut handoff,
+            &descriptors,
+            &previous,
+            sysroot.as_ref(),
+        ));
     }
     info!(
         elapsed_ms = began.elapsed().as_millis() as u64,
@@ -964,6 +1009,7 @@ async fn restore(
         admissions_paused,
         previous,
         versions,
+        sysroot,
         ..
     } = handoff;
     let jobs = taken_jobs(jobs, &mut taken)?;
@@ -980,7 +1026,7 @@ async fn restore(
     let previous = match previous {
         Some(at) if refused.is_none() => {
             let image = take(&mut taken, at)?;
-            (next != Next::Serve).then(|| Previous::new(image, versions))
+            (next != Next::Serve).then(|| Previous::new(image, sysroot, versions))
         }
         _ => None,
     };
@@ -1577,6 +1623,46 @@ mod tests {
         assert_eq!(process.generation, 12);
         assert_eq!(process.pid, Some(4321));
         assert_eq!(process.interface, Some(14));
+    }
+
+    /// The next image runs in this image's environment but for the sysroot the exec states: a
+    /// named directory replaces `EVOSERVE_SYSROOT`, an unset one removes it so the image serves
+    /// its own sysroot, and none keeps it; the exec's time stamp is the exec's own.
+    #[test]
+    fn the_next_image_runs_with_the_sysroot_the_exec_states() {
+        let variables = || {
+            [
+                ("PATH", "/bin"),
+                (compile::sysroot::VARIABLE, "/srv/serving"),
+                (EXEC_MONO_NS_ENV, "1"),
+            ]
+            .into_iter()
+            .map(|(name, value)| (name.into(), value.into()))
+        };
+        let values = |pairs: &[std::ffi::OsString], name: &str| -> Vec<String> {
+            let prefix = format!("{name}=");
+            pairs
+                .iter()
+                .filter_map(|pair| pair.to_str()?.strip_prefix(&prefix).map(str::to_owned))
+                .collect()
+        };
+
+        let moved = environment(
+            variables(),
+            Some(&Named::Path(PathBuf::from("/srv/submitted"))),
+        );
+        assert_eq!(
+            values(&moved, compile::sysroot::VARIABLE),
+            ["/srv/submitted"]
+        );
+        assert_eq!(values(&moved, "PATH"), ["/bin"]);
+        assert!(values(&moved, EXEC_MONO_NS_ENV).is_empty());
+
+        let own = environment(variables(), Some(&Named::Unset));
+        assert!(values(&own, compile::sysroot::VARIABLE).is_empty());
+
+        let kept = environment(variables(), None);
+        assert_eq!(values(&kept, compile::sysroot::VARIABLE), ["/srv/serving"]);
     }
 
     #[test]

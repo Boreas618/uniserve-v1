@@ -1407,11 +1407,47 @@ impl MainProcess {
 
     /// Relays the start's ask for `devices`'s room to the daemon as `RoomWanted`, its response to
     /// go to `response` once the daemon's `Room` names it.
+    ///
+    /// A serving engine that prepares a generation makes the room the generation's load asks for
+    /// (a retained weight of a new layout, say) itself, as it makes its new graphs' room: its own
+    /// KV cache gives back the tail segments each named GPU's quota lacks, under the rules every
+    /// `MakeRoom` follows ([`operations::make_room`]), and grows back into them once the update
+    /// ends ([`Self::grow_after_update`]). The daemon gives a serving engine no room of another
+    /// engine's for its own update.
     fn want_room(
         &mut self,
         devices: Vec<crate::memory::room::DeviceRoom>,
         response: Sender<std::result::Result<(), String>>,
     ) {
+        if let Update::Preparing(generation) = self.update
+            && let Ok((schedulers, head, binding)) = self.segment_parts()
+        {
+            let lacking: BTreeMap<[u8; 16], u64> = devices.into_iter().collect();
+            tracing::info!(
+                generation,
+                ?lacking,
+                "the KV cache gives room to a generation's load"
+            );
+            let bound = self.launch.engine_config.worker.compare_timeout;
+            let job = Box::new(move || {
+                operations::make_room(&schedulers, &head, &binding, (0, &lacking), true, bound)
+            });
+            let (reply, replied) = crossbeam_channel::bounded(1);
+            self.make_room(generation, job, reply);
+            // The load waits on its own thread; the control thread goes on.
+            let forwarded = std::thread::Builder::new()
+                .name("engine-room".to_owned())
+                .spawn(move || {
+                    let made = replied.recv().unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!("the engine ended before making room"))
+                    });
+                    let _ = response.send(made.map_err(|error| format!("{error:#}")));
+                });
+            if let Err(error) = forwarded {
+                tracing::warn!(%error, "the response to a generation's ask for room has no thread");
+            }
+            return;
+        }
         let id = self.next_room;
         self.next_room += 1;
         tracing::info!(id, devices = ?devices, "the start asks the daemon for room in its GPUs' quotas");

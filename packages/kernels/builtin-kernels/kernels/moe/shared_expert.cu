@@ -15,6 +15,13 @@
 //   double-buffered BF16 tensor-core kernel (`mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`).
 // - `evoserve_shared_expert_large_bf16` (`tokens > 512`): 64x64x64 4-warp `cp.async`
 //   double-buffered BF16 tensor-core kernel cutting weight HBM reads 4x vs 32x16.
+//
+// The step-produced operands (`gate`, `up`, `router_gate`, the routed products and their routing)
+// are read only after `griddepcontrol.wait`, with ordinary coherent loads, so they are not
+// `__restrict__`: the compiler would otherwise turn their reads into read-only-path
+// (`ld.global.nc`) loads, which may be served from a non-coherent line fetched before the
+// predecessor's writes and which `ptxas` may move above the wait. `weight` is a model weight and
+// keeps `__ldg`.
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -58,9 +65,9 @@ __device__ __forceinline__ uint4 silu_mul_u4(uint4 gv, uint4 uv) {
 // Grid: `(ceil(n / 8), 1, 1)`, Block: `256` threads (8 warps, 1 warp per output channel).
 // Dynamic shared memory: `tokens * k * 2 + tokens * 4` bytes.
 extern "C" __global__ void __launch_bounds__(256) evoserve_shared_expert_small_bf16(
-    const __nv_bfloat16* __restrict__ gate,
-    const __nv_bfloat16* __restrict__ up,
-    const __nv_bfloat16* __restrict__ router_gate,
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* up,
+    const __nv_bfloat16* router_gate,
     const __nv_bfloat16* __restrict__ weight,
     __nv_bfloat16* __restrict__ target,
     int32_t tokens,
@@ -73,6 +80,26 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_shared_expert_small_b
     extern __shared__ uint8_t smem[];
     __nv_bfloat16* s_h = reinterpret_cast<__nv_bfloat16*>(smem);
     float* s_sig = reinterpret_cast<float*>(s_h + static_cast<int64_t>(tokens) * k);
+
+    const int32_t warp_id = threadIdx.x >> 5;
+    const int32_t lane = threadIdx.x & 31;
+    const int32_t col_n = static_cast<int32_t>(blockIdx.x) * 8 + warp_id;
+
+    // `weight` is loaded with the model, so each warp prefetches its row into L2 (one 128-byte
+    // line, 64 elements, per lane and step) while the preceding kernel finishes.
+    if (col_n < n) {
+        const __nv_bfloat16* w_line = weight + static_cast<int64_t>(col_n) * k;
+        for (int32_t e = lane * 64; e < k; e += 32 * 64) {
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(w_line + e));
+        }
+    }
+
+    // A dependent launch may start while earlier kernels of the step still run; the wait makes all
+    // their writes visible. `gate`, `up`, `router_gate` and `target` are produced in the step, so
+    // every access to them follows it.
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
 
     // Cooperatively compute gated activations `silu(gate) * up` into shared memory.
     const int32_t k_u4 = k >> 3;
@@ -108,9 +135,6 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_shared_expert_small_b
     }
     __syncthreads();
 
-    const int32_t warp_id = threadIdx.x >> 5;
-    const int32_t lane = threadIdx.x & 31;
-    const int32_t col_n = static_cast<int32_t>(blockIdx.x) * 8 + warp_id;
     if (col_n >= n) {
         return;
     }
@@ -148,13 +172,6 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_shared_expert_small_b
             }
         }
     }
-
-    // Only `target` depends on the preceding `fused_moe` kernel; `gate`, `up`, `router_gate`, and
-    // `weight` are ready before `fused_moe` starts, so the entire shared-expert GEMM overlaps
-    // `fused_moe`'s tail via Blackwell PDL before waiting here to accumulate into `target`.
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
 
 #pragma unroll
     for (int t = 0; t < kMaxSmallTokens; ++t) {
@@ -209,9 +226,9 @@ __device__ __forceinline__ void ldmatrix_x2(
 // and zero bank conflicts across all 32 lanes of `mma.sync.aligned.m16n8k16`.
 template <int kBM, int kBN>
 __device__ __forceinline__ void shared_expert_mma_impl(
-    const __nv_bfloat16* __restrict__ gate,
-    const __nv_bfloat16* __restrict__ up,
-    const __nv_bfloat16* __restrict__ router_gate,
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* up,
+    const __nv_bfloat16* router_gate,
     const __nv_bfloat16* __restrict__ weight,
     __nv_bfloat16* __restrict__ target,
     int32_t tokens,
@@ -237,13 +254,6 @@ __device__ __forceinline__ void shared_expert_mma_impl(
     const int32_t tid = threadIdx.x;
     const int32_t m_base = static_cast<int32_t>(blockIdx.y) * kBM;
     const int32_t n_base = static_cast<int32_t>(blockIdx.x) * kBN;
-
-    if (tid < kBM) {
-        const int32_t m = m_base + tid;
-        s_sig[tid] = (m < tokens)
-                         ? sigmoid_f32(__bfloat162float(router_gate[m * router_gate_stride]))
-                         : 0.0f;
-    }
 
     const int32_t warp_id = tid >> 5;            // 0..3
     const int32_t lane = tid & 31;
@@ -272,7 +282,7 @@ __device__ __forceinline__ void shared_expert_mma_impl(
         ((k & 7) == 0) && ((reinterpret_cast<uintptr_t>(weight) & 15) == 0);
     const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
 
-    auto load_stage = [&](int stage, int32_t k0) {
+    auto load_weight = [&](int stage, int32_t k0) {
         // Issue async HBM -> smem copies for `weight` first so they overlap with `silu_mul` + MMA.
 #pragma unroll
         for (int u = 0; u < kVecB; ++u) {
@@ -300,7 +310,9 @@ __device__ __forceinline__ void shared_expert_mma_impl(
         if (aligned_w) {
             cp_async_commit();
         }
+    };
 
+    auto load_activation = [&](int stage, int32_t k0) {
         // Compute `silu(gate) * up` into `s_a[stage]` while `weight` streams via `cp.async`.
 #pragma unroll
         for (int u = 0; u < kVecA; ++u) {
@@ -332,9 +344,30 @@ __device__ __forceinline__ void shared_expert_mma_impl(
         }
     };
 
+    auto load_stage = [&](int stage, int32_t k0) {
+        load_weight(stage, k0);
+        load_activation(stage, k0);
+    };
+
     // Prologue: load tile 0 into stage 0.
     int stage = 0;
-    load_stage(0, 0);
+    load_weight(0, 0);
+
+    // A dependent launch may start while earlier kernels of the step still run; the wait makes all
+    // their writes visible. Before it the kernel may read only what no kernel of the step writes,
+    // so only the weight tile of stage 0 streams in while the preceding kernel finishes. The gated
+    // activations, the router gate and `target` are produced in the step and are accessed after it.
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+    if (tid < kBM) {
+        const int32_t m = m_base + tid;
+        s_sig[tid] = (m < tokens)
+                         ? sigmoid_f32(__bfloat162float(router_gate[m * router_gate_stride]))
+                         : 0.0f;
+    }
+    load_activation(0, 0);
     if (aligned_w) {
         cp_async_wait_all();
     }
@@ -421,10 +454,6 @@ __device__ __forceinline__ void shared_expert_mma_impl(
     }
 
     // Epilogue: `target[m, col_n..+1] += s_sig[m] * acc[m, col_n..+1]`.
-    // Only `target` depends on `fused_moe`; wait here so the MMA mainloop overlaps `fused_moe`.
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
 #pragma unroll
     for (int mi = 0; mi < kMmaM; ++mi) {
         const int32_t row0 = warp_m + mi * 16 + group_id;
@@ -464,9 +493,9 @@ __device__ __forceinline__ void shared_expert_mma_impl(
 // Doubles CTA count vs 32x32 (`128` vs `64` CTAs at `n = 2048, tokens = 32`) to saturate B200 SMs.
 // Grid: `(ceil(n / 16), ceil(tokens / 32), 1)`, Block: `128` threads.
 extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_narrow_bf16(
-    const __nv_bfloat16* __restrict__ gate,
-    const __nv_bfloat16* __restrict__ up,
-    const __nv_bfloat16* __restrict__ router_gate,
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* up,
+    const __nv_bfloat16* router_gate,
     const __nv_bfloat16* __restrict__ weight,
     __nv_bfloat16* __restrict__ target,
     int32_t tokens,
@@ -483,9 +512,9 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_narrow_
 // Medium-batch (`32 < tokens <= 512`) 32x32x64 4-warp BF16 Tensor-Core fused shared expert.
 // Grid: `(ceil(n / 32), ceil(tokens / 32), 1)`, Block: `128` threads.
 extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_med_bf16(
-    const __nv_bfloat16* __restrict__ gate,
-    const __nv_bfloat16* __restrict__ up,
-    const __nv_bfloat16* __restrict__ router_gate,
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* up,
+    const __nv_bfloat16* router_gate,
     const __nv_bfloat16* __restrict__ weight,
     __nv_bfloat16* __restrict__ target,
     int32_t tokens,
@@ -502,9 +531,9 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_med_bf1
 // Large-batch (`tokens > 512`) 64x64x64 4-warp BF16 Tensor-Core fused shared expert.
 // Grid: `(ceil(n / 64), ceil(tokens / 64), 1)`, Block: `128` threads.
 extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_large_bf16(
-    const __nv_bfloat16* __restrict__ gate,
-    const __nv_bfloat16* __restrict__ up,
-    const __nv_bfloat16* __restrict__ router_gate,
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* up,
+    const __nv_bfloat16* router_gate,
     const __nv_bfloat16* __restrict__ weight,
     __nv_bfloat16* __restrict__ target,
     int32_t tokens,
@@ -559,20 +588,20 @@ __device__ __forceinline__ uint4 pack_f32x8_to_bf16(const float (&acc)[8]) {
 //       sum_{r=0..top-1, perm[m, r] >= 0} route_weights[m, r] * products[perm[m, r], n]
 //     + sigmoid(router_gate[m]) * ((silu(gate[m]) * up[m]) · weight[n]))
 //
-// Runs the entire shared-expert `cp.async` + `mma.sync` mainloop and stages the scaled MMA
-// tile, `expanded_to_permuted`, and `route_weights` into shared memory (all reusing the finished
-// `s_a`/`s_b` buffers) BEFORE `griddepcontrol.wait`. Keeping static smem <= 14 KiB lets both
-// narrow (`BS=8`) and medium (`BS=16`) tiles co-reside on the same SMs as `FC2 s6` (215.7 KiB)
-// under Blackwell SM100's 227 KiB dynamic smem limit, unlocking full PDL overlap.
+// Streams the first weight tile before `griddepcontrol.wait`, then runs the shared-expert
+// `cp.async` + `mma.sync` mainloop and stages the scaled MMA tile, `expanded_to_permuted`, and
+// `route_weights` into shared memory (reusing the finished `s_a`/`s_b` buffers). Keeping static
+// smem <= 14 KiB lets both narrow (`BS=8`) and medium (`BS=16`) tiles co-reside on the same SMs as
+// `FC2 s6` (215.7 KiB) under Blackwell SM100's 227 KiB dynamic smem limit.
 template <int kBM, int kBN, int kBK>
 __device__ __forceinline__ void combine_shared_expert_mma_impl(
-    const __nv_bfloat16* __restrict__ gate,
-    const __nv_bfloat16* __restrict__ up,
-    const __nv_bfloat16* __restrict__ router_gate,
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* up,
+    const __nv_bfloat16* router_gate,
     const __nv_bfloat16* __restrict__ weight,
-    const __nv_bfloat16* __restrict__ products,
-    const int32_t* __restrict__ expanded_to_permuted,
-    const float* __restrict__ route_weights,
+    const __nv_bfloat16* products,
+    const int32_t* expanded_to_permuted,
+    const float* route_weights,
     __nv_bfloat16* __restrict__ out,
     int32_t tokens,
     int32_t k,
@@ -618,13 +647,6 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
     const int32_t m_base = static_cast<int32_t>(blockIdx.y) * kBM;
     const int32_t n_base = static_cast<int32_t>(blockIdx.x) * kBN;
 
-    if (tid < kBM) {
-        const int32_t m = m_base + tid;
-        s_sig[tid] = (m < tokens)
-                         ? sigmoid_f32(__bfloat162float(router_gate[m * router_gate_stride]))
-                         : 0.0f;
-    }
-
     const int32_t warp_id = tid >> 5;
     const int32_t lane = tid & 31;
     const int32_t warp_m = (warp_id >> 1) * kWarpM;
@@ -652,7 +674,7 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
         ((k & 7) == 0) && ((reinterpret_cast<uintptr_t>(weight) & 15) == 0);
     const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
 
-    auto load_stage = [&](int stage, int32_t k0) {
+    auto load_weight = [&](int stage, int32_t k0) {
 #pragma unroll
         for (int u = 0; u < kVecB; ++u) {
             const int32_t idx = tid + u * kThreads;
@@ -679,7 +701,9 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
         if (aligned_w) {
             cp_async_commit();
         }
+    };
 
+    auto load_activation = [&](int stage, int32_t k0) {
 #pragma unroll
         for (int u = 0; u < kVecA; ++u) {
             const int32_t idx = tid + u * kThreads;
@@ -710,8 +734,30 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
         }
     };
 
+    auto load_stage = [&](int stage, int32_t k0) {
+        load_weight(stage, k0);
+        load_activation(stage, k0);
+    };
+
     int stage = 0;
-    load_stage(0, 0);
+    load_weight(0, 0);
+
+    // A dependent launch may start while earlier kernels of the step still run; the wait makes all
+    // their writes visible. Before it the kernel may read only what no kernel of the step writes,
+    // so only the weight tile of stage 0 streams in while the preceding kernel finishes. The gated
+    // activations, the router gate, the routing map and weights, and `products` are produced in
+    // the step and are read after it.
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+    if (tid < kBM) {
+        const int32_t m = m_base + tid;
+        s_sig[tid] = (m < tokens)
+                         ? sigmoid_f32(__bfloat162float(router_gate[m * router_gate_stride]))
+                         : 0.0f;
+    }
+    load_activation(0, 0);
     if (aligned_w) {
         cp_async_wait_all();
     }
@@ -797,9 +843,7 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
     }
 
     // Stage the scaled shared-expert MMA tile into shared memory (reusing the finished `smem.mma`
-    // buffers) AND preload `expanded_to_permuted` / `route_weights` BEFORE `griddepcontrol.wait`:
-    // both routing tables are already complete prior to `gate_up` and `down`, so preloading and
-    // synchronizing them here removes them completely from the post-`down` critical path.
+    // buffers) together with each row's `expanded_to_permuted` / `route_weights`.
     __syncthreads();
 #pragma unroll
     for (int mi = 0; mi < kMmaM; ++mi) {
@@ -832,11 +876,6 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
         }
     }
     __syncthreads();
-
-    // Wait on `Gemm2` (`down`) ONLY before reading `products`.
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
 
     const bool aligned_io =
         ((n & 7) == 0) &&
@@ -878,14 +917,14 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
                     const int32_t p5 = s_perm[row][5];
                     const int32_t p6 = s_perm[row][6];
                     const int32_t p7 = s_perm[row][7];
-                    const uint2 v0 = (p0 >= 0) ? __ldg(prod_u2 + static_cast<int64_t>(p0) * n_u2 + col_u2) : zero2;
-                    const uint2 v1 = (p1 >= 0) ? __ldg(prod_u2 + static_cast<int64_t>(p1) * n_u2 + col_u2) : zero2;
-                    const uint2 v2 = (p2 >= 0) ? __ldg(prod_u2 + static_cast<int64_t>(p2) * n_u2 + col_u2) : zero2;
-                    const uint2 v3 = (p3 >= 0) ? __ldg(prod_u2 + static_cast<int64_t>(p3) * n_u2 + col_u2) : zero2;
-                    const uint2 v4 = (p4 >= 0) ? __ldg(prod_u2 + static_cast<int64_t>(p4) * n_u2 + col_u2) : zero2;
-                    const uint2 v5 = (p5 >= 0) ? __ldg(prod_u2 + static_cast<int64_t>(p5) * n_u2 + col_u2) : zero2;
-                    const uint2 v6 = (p6 >= 0) ? __ldg(prod_u2 + static_cast<int64_t>(p6) * n_u2 + col_u2) : zero2;
-                    const uint2 v7 = (p7 >= 0) ? __ldg(prod_u2 + static_cast<int64_t>(p7) * n_u2 + col_u2) : zero2;
+                    const uint2 v0 = (p0 >= 0) ? prod_u2[static_cast<int64_t>(p0) * n_u2 + col_u2] : zero2;
+                    const uint2 v1 = (p1 >= 0) ? prod_u2[static_cast<int64_t>(p1) * n_u2 + col_u2] : zero2;
+                    const uint2 v2 = (p2 >= 0) ? prod_u2[static_cast<int64_t>(p2) * n_u2 + col_u2] : zero2;
+                    const uint2 v3 = (p3 >= 0) ? prod_u2[static_cast<int64_t>(p3) * n_u2 + col_u2] : zero2;
+                    const uint2 v4 = (p4 >= 0) ? prod_u2[static_cast<int64_t>(p4) * n_u2 + col_u2] : zero2;
+                    const uint2 v5 = (p5 >= 0) ? prod_u2[static_cast<int64_t>(p5) * n_u2 + col_u2] : zero2;
+                    const uint2 v6 = (p6 >= 0) ? prod_u2[static_cast<int64_t>(p6) * n_u2 + col_u2] : zero2;
+                    const uint2 v7 = (p7 >= 0) ? prod_u2[static_cast<int64_t>(p7) * n_u2 + col_u2] : zero2;
                     auto acc4 = [&](const uint2& v, float w) {
                         accumulate_routed_pair(v.x, w, a0, a1);
                         accumulate_routed_pair(v.y, w, a2, a3);
@@ -902,7 +941,7 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
                     for (int32_t r = 0; r < top; ++r) {
                         const int32_t p = s_perm[row][r];
                         if (p >= 0) {
-                            const uint2 v = __ldg(prod_u2 + static_cast<int64_t>(p) * n_u2 + col_u2);
+                            const uint2 v = prod_u2[static_cast<int64_t>(p) * n_u2 + col_u2];
                             const float w = s_rw[row][r];
                             accumulate_routed_pair(v.x, w, a0, a1);
                             accumulate_routed_pair(v.y, w, a2, a3);
@@ -956,14 +995,14 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
                 const int32_t p5 = s_perm[row][5];
                 const int32_t p6 = s_perm[row][6];
                 const int32_t p7 = s_perm[row][7];
-                const uint4 v0 = (p0 >= 0) ? __ldg(prod_u4 + static_cast<int64_t>(p0) * n_u4 + col_u4) : zero4;
-                const uint4 v1 = (p1 >= 0) ? __ldg(prod_u4 + static_cast<int64_t>(p1) * n_u4 + col_u4) : zero4;
-                const uint4 v2 = (p2 >= 0) ? __ldg(prod_u4 + static_cast<int64_t>(p2) * n_u4 + col_u4) : zero4;
-                const uint4 v3 = (p3 >= 0) ? __ldg(prod_u4 + static_cast<int64_t>(p3) * n_u4 + col_u4) : zero4;
-                const uint4 v4 = (p4 >= 0) ? __ldg(prod_u4 + static_cast<int64_t>(p4) * n_u4 + col_u4) : zero4;
-                const uint4 v5 = (p5 >= 0) ? __ldg(prod_u4 + static_cast<int64_t>(p5) * n_u4 + col_u4) : zero4;
-                const uint4 v6 = (p6 >= 0) ? __ldg(prod_u4 + static_cast<int64_t>(p6) * n_u4 + col_u4) : zero4;
-                const uint4 v7 = (p7 >= 0) ? __ldg(prod_u4 + static_cast<int64_t>(p7) * n_u4 + col_u4) : zero4;
+                const uint4 v0 = (p0 >= 0) ? prod_u4[static_cast<int64_t>(p0) * n_u4 + col_u4] : zero4;
+                const uint4 v1 = (p1 >= 0) ? prod_u4[static_cast<int64_t>(p1) * n_u4 + col_u4] : zero4;
+                const uint4 v2 = (p2 >= 0) ? prod_u4[static_cast<int64_t>(p2) * n_u4 + col_u4] : zero4;
+                const uint4 v3 = (p3 >= 0) ? prod_u4[static_cast<int64_t>(p3) * n_u4 + col_u4] : zero4;
+                const uint4 v4 = (p4 >= 0) ? prod_u4[static_cast<int64_t>(p4) * n_u4 + col_u4] : zero4;
+                const uint4 v5 = (p5 >= 0) ? prod_u4[static_cast<int64_t>(p5) * n_u4 + col_u4] : zero4;
+                const uint4 v6 = (p6 >= 0) ? prod_u4[static_cast<int64_t>(p6) * n_u4 + col_u4] : zero4;
+                const uint4 v7 = (p7 >= 0) ? prod_u4[static_cast<int64_t>(p7) * n_u4 + col_u4] : zero4;
                 if (p0 >= 0) accumulate_routed_vec8(v0, s_rw[row][0], acc);
                 if (p1 >= 0) accumulate_routed_vec8(v1, s_rw[row][1], acc);
                 if (p2 >= 0) accumulate_routed_vec8(v2, s_rw[row][2], acc);
@@ -976,7 +1015,7 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
                 for (int32_t r = 0; r < top; ++r) {
                     const int32_t p = s_perm[row][r];
                     if (p >= 0) {
-                        const uint4 v = __ldg(prod_u4 + static_cast<int64_t>(p) * n_u4 + col_u4);
+                        const uint4 v = prod_u4[static_cast<int64_t>(p) * n_u4 + col_u4];
                         accumulate_routed_vec8(v, s_rw[row][r], acc);
                     }
                 }
@@ -1005,7 +1044,7 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
             for (int32_t r = 0; r < top; ++r) {
                 const int32_t p = s_perm[row][r];
                 if (p >= 0) {
-                    const uint32_t v = __ldg(prod2 + static_cast<int64_t>(p) * n_u32 + col_u32);
+                    const uint32_t v = prod2[static_cast<int64_t>(p) * n_u32 + col_u32];
                     accumulate_routed_pair(v, s_rw[row][r], rx, ry);
                 }
             }
@@ -1022,13 +1061,13 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
 }  // namespace
 
 extern "C" __global__ void __launch_bounds__(128) evoserve_combine_shared_expert_narrow_bf16(
-    const __nv_bfloat16* __restrict__ gate,
-    const __nv_bfloat16* __restrict__ up,
-    const __nv_bfloat16* __restrict__ router_gate,
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* up,
+    const __nv_bfloat16* router_gate,
     const __nv_bfloat16* __restrict__ weight,
-    const __nv_bfloat16* __restrict__ products,
-    const int32_t* __restrict__ expanded_to_permuted,
-    const float* __restrict__ route_weights,
+    const __nv_bfloat16* products,
+    const int32_t* expanded_to_permuted,
+    const float* route_weights,
     __nv_bfloat16* __restrict__ out,
     int32_t tokens,
     int32_t k,
@@ -1043,13 +1082,13 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_combine_shared_expert
 }
 
 extern "C" __global__ void __launch_bounds__(128) evoserve_combine_shared_expert_med_bf16(
-    const __nv_bfloat16* __restrict__ gate,
-    const __nv_bfloat16* __restrict__ up,
-    const __nv_bfloat16* __restrict__ router_gate,
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* up,
+    const __nv_bfloat16* router_gate,
     const __nv_bfloat16* __restrict__ weight,
-    const __nv_bfloat16* __restrict__ products,
-    const int32_t* __restrict__ expanded_to_permuted,
-    const float* __restrict__ route_weights,
+    const __nv_bfloat16* products,
+    const int32_t* expanded_to_permuted,
+    const float* route_weights,
     __nv_bfloat16* __restrict__ out,
     int32_t tokens,
     int32_t k,
@@ -1064,13 +1103,13 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_combine_shared_expert
 }
 
 extern "C" __global__ void __launch_bounds__(128) evoserve_combine_shared_expert_large_bf16(
-    const __nv_bfloat16* __restrict__ gate,
-    const __nv_bfloat16* __restrict__ up,
-    const __nv_bfloat16* __restrict__ router_gate,
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* up,
+    const __nv_bfloat16* router_gate,
     const __nv_bfloat16* __restrict__ weight,
-    const __nv_bfloat16* __restrict__ products,
-    const int32_t* __restrict__ expanded_to_permuted,
-    const float* __restrict__ route_weights,
+    const __nv_bfloat16* products,
+    const int32_t* expanded_to_permuted,
+    const float* route_weights,
     __nv_bfloat16* __restrict__ out,
     int32_t tokens,
     int32_t k,

@@ -13,6 +13,11 @@
 //   local   [0, 512)          `all_reduce_add_rms_norm` local state counters
 //           [512, 768)        `all_reduce` one-shot state ([0] seq, [16] CTA arrivals)
 //           [768, 1024)       `all_reduce` two-shot state
+//
+// `src` is written within the step and read after `griddepcontrol.wait` with ordinary coherent
+// loads, so it is not `__restrict__`: the compiler would otherwise turn its reads into
+// read-only-path (`ld.global.nc`) loads, which may be served from a non-coherent line fetched
+// before the predecessor's writes and which `ptxas` may move above the wait.
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -64,7 +69,7 @@ __device__ __forceinline__ void gpu_mc_barrier(
 }
 
 __global__ void __launch_bounds__(512) evoserve_ar_oneshot_f32(
-    const void* __restrict__ src_ptr,
+    const void* src_ptr,
     void* __restrict__ dst_ptr,
     void* __restrict__ uc_buf0,
     void* __restrict__ uc_buf1,
@@ -81,6 +86,9 @@ __global__ void __launch_bounds__(512) evoserve_ar_oneshot_f32(
   const int stride = gridDim.x * blockDim.x;
   const int n_u4 = static_cast<int>(n_elems >> 2);
 
+  // Before `griddepcontrol.wait` this grid reads and writes nothing: `src` and the module's
+  // sequence state are written within the step and become visible only after the wait, and the
+  // staging window and `dst` may still be in use by a predecessor until then.
   asm volatile("griddepcontrol.wait;" ::: "memory");
 
   const uint64_t seq = state_ptr[0] + 1ULL;
@@ -139,7 +147,7 @@ __global__ void __launch_bounds__(512) evoserve_ar_oneshot_f32(
 }
 
 __global__ void __launch_bounds__(512) evoserve_ar_oneshot_bf16(
-    const void* __restrict__ src_ptr,
+    const void* src_ptr,
     void* __restrict__ dst_ptr,
     void* __restrict__ uc_buf0,
     void* __restrict__ uc_buf1,
@@ -156,6 +164,9 @@ __global__ void __launch_bounds__(512) evoserve_ar_oneshot_bf16(
   const int stride = gridDim.x * blockDim.x;
   const int n_u4 = static_cast<int>(n_elems >> 3);
 
+  // Before `griddepcontrol.wait` this grid reads and writes nothing: `src` and the module's
+  // sequence state are written within the step and become visible only after the wait, and the
+  // staging window and `dst` may still be in use by a predecessor until then.
   asm volatile("griddepcontrol.wait;" ::: "memory");
 
   const uint64_t seq = state_ptr[0] + 1ULL;
@@ -214,7 +225,7 @@ __global__ void __launch_bounds__(512) evoserve_ar_oneshot_bf16(
 }
 
 __global__ void __launch_bounds__(512) evoserve_ar_twoshot_f32(
-    const void* __restrict__ src_ptr,
+    const void* src_ptr,
     void* __restrict__ dst_ptr,
     void* __restrict__ uc_buf,
     void* __restrict__ mc_buf,
@@ -229,6 +240,9 @@ __global__ void __launch_bounds__(512) evoserve_ar_twoshot_f32(
   const int stride = gridDim.x * blockDim.x;
   const int n_u4 = static_cast<int>(n_elems >> 2);
 
+  // Before `griddepcontrol.wait` this grid reads and writes nothing: `src` and the module's
+  // sequence state are written within the step and become visible only after the wait, and the
+  // staging window and `dst` may still be in use by a predecessor until then.
   asm volatile("griddepcontrol.wait;" ::: "memory");
 
   const uint64_t seq = state_ptr[0] + 1ULL;
@@ -314,7 +328,7 @@ __global__ void __launch_bounds__(512) evoserve_ar_twoshot_f32(
 }
 
 __global__ void __launch_bounds__(512) evoserve_ar_twoshot_bf16(
-    const void* __restrict__ src_ptr,
+    const void* src_ptr,
     void* __restrict__ dst_ptr,
     void* __restrict__ uc_buf,
     void* __restrict__ mc_buf,
@@ -329,6 +343,9 @@ __global__ void __launch_bounds__(512) evoserve_ar_twoshot_bf16(
   const int stride = gridDim.x * blockDim.x;
   const int n_u4 = static_cast<int>(n_elems >> 3);
 
+  // Before `griddepcontrol.wait` this grid reads and writes nothing: `src` and the module's
+  // sequence state are written within the step and become visible only after the wait, and the
+  // staging window and `dst` may still be in use by a predecessor until then.
   asm volatile("griddepcontrol.wait;" ::: "memory");
 
   const uint64_t seq = state_ptr[0] + 1ULL;
