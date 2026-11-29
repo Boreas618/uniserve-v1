@@ -229,7 +229,8 @@ fn source_storages(request: &Request, rank: u32) -> &[ManifestStorage] {
 }
 
 /// The conversion of target storage `storage` (`target`), or `None` when some byte of it no copy,
-/// conversion or padding writes, or its sources are not this host's retained tensors.
+/// conversion or padding writes, or its sources are not retained device tensors of this host or a
+/// peer host.
 fn weight(
     (request, plan): (&Request, &Manifest),
     (sources, targets): (&BTreeMap<u32, Group>, &BTreeMap<u32, Group>),
@@ -285,13 +286,21 @@ fn weight(
         let source_rank = request.source.ranks.get(rank as usize)?;
         let chunk = source_rank.storages.get(read as usize)?.chunks.first()?;
         let source = chunk.binding.region(chunk.key, source_rank.gpu).ok()?;
-        if !matches!(
-            source,
+        let is_device = match &source {
             Region::Tensor {
                 at: Some(Location::Device { .. }),
                 ..
-            }
-        ) {
+            } => true,
+            Region::Remote { region, .. } => matches!(
+                region.as_ref(),
+                Region::Tensor {
+                    at: Some(Location::Device { .. }),
+                    ..
+                }
+            ),
+            _ => false,
+        };
+        if !is_device {
             return None;
         }
         placed.insert((rank, read), (start, staging));
@@ -590,5 +599,84 @@ mod tests {
                 "rows {first}.. of each expert"
             );
         }
+    }
+
+    /// A stack of whole experts retained on another host's GPU stages remote READs into this
+    /// rank's GPU and gathers the exact bytes of each half.
+    #[test]
+    fn a_half_of_an_encoded_stack_on_another_host_stages_remote_reads() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkpoint = checkpoint(directory.path());
+        let whole = stack(&checkpoint, 0, 64);
+        let held = storage::key::device_weight(&storage_key(&whole), &gpu(0));
+        let endpoint = "10.0.0.1:4100";
+        let mut remote = storage(&whole, held).unwrap();
+        for chunk in &mut remote.chunks {
+            chunk.binding = storage::manifest::Binding::Remote {
+                endpoint: endpoint.to_owned(),
+                at: Location::Device { gpu: gpu(0) },
+            };
+        }
+        let source = Epoch {
+            ranks: vec![Rank {
+                gpu: Some(gpu(0)),
+                storages: vec![remote],
+            }],
+        };
+        // Target host's Transfer Server always states its own GPU's within-GPU link, and
+        // `add_remote_links` adds the conservative cross-host link from the peer GPU.
+        let mut links = vec![LinkBandwidth {
+            link: Link {
+                source: LinkEnd::Device { gpu: gpu(1) },
+                destination: LinkEnd::Device { gpu: gpu(1) },
+            },
+            bytes_per_second: 1_000_000_000_000,
+        }];
+        storage::manifest::weights::add_remote_links(&mut links, &[gpu(0)], &[gpu(1)]);
+
+        let half = stack(&checkpoint, 32, 32);
+        let record = storage::key::device_weight(&storage_key(&half), &gpu(1));
+        let request = Request {
+            source,
+            target: Epoch {
+                ranks: vec![Rank {
+                    gpu: Some(gpu(1)),
+                    storages: vec![storage(&half, record).unwrap()],
+                }],
+            },
+            gpus: vec![gpu(1)],
+            links,
+        };
+        let manifest = Manifest::compute(&request).unwrap();
+        assert!(manifest.missing.is_empty(), "{:?}", manifest.missing);
+        assert!(!manifest.decodes.is_empty(), "the half converts");
+
+        let converted = plan(&request, &manifest, &[0]);
+        let [weight] = converted.as_slice() else {
+            panic!("one weight converts, not {}", converted.len());
+        };
+        for read in &weight.reads {
+            assert_eq!(
+                read.source,
+                Region::Remote {
+                    endpoint: endpoint.to_owned(),
+                    region: Box::new(Region::Tensor {
+                        key: held,
+                        at: Some(Location::Device { gpu: gpu(0) }),
+                    }),
+                    transport: evoserve::kv::Transport::Nixl,
+                }
+            );
+        }
+        let image = arranged(&checkpoint, &whole);
+        let mut staging = vec![0xEE_u8; weight.staging as usize];
+        for read in &weight.reads {
+            let (from, at, bytes) = (read.offset as usize, read.at as usize, read.bytes as usize);
+            staging[at..at + bytes].copy_from_slice(&image[from..from + bytes]);
+        }
+        assert_eq!(
+            weight.runs.apply(&staging, 1).unwrap(),
+            arranged(&checkpoint, &half)
+        );
     }
 }

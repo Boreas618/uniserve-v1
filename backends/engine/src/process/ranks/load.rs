@@ -1238,10 +1238,12 @@ fn load_rank(
             "the serving epoch made room for the weights the rank's load adds"
         );
     }
-    // The weights another epoch of the host holds on GPUs are derived on this rank's GPU from
-    // their copies, by the copy manifest, before the load maps them; the rest it reads.
-    let derived = crate::memory::derive::derive(store.as_ref(), &loads)
-        .context("deriving the rank's weights from another epoch's copies")?;
+    // The weights another epoch retains on this host's GPUs or on peer hosts (`weight_peers`)
+    // are derived on this rank's GPU from their copies, by the copy manifest, before the load
+    // maps them; the rest it reads.
+    let derived =
+        crate::memory::derive::derive(store.as_ref(), &loads, &model_runner.launch.weight_peers)
+            .context("deriving the rank's weights from another epoch's copies")?;
     if derived.mapped + derived.derived > 0 {
         tracing::info!(
             rank = model_runner.rank(),

@@ -58,6 +58,8 @@ pub const SLOTS: u32 = 4;
 pub struct StorageServer {
     /// The socket the server serves on.
     pub socket: PathBuf,
+    /// The TCP endpoint other hosts reach the server at, when listening for peers.
+    peer: Option<String>,
     /// What stops the server's loop.
     control: Arc<storage_server::Control>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -76,7 +78,7 @@ impl StorageServer {
     ///
     /// When the directory, the socket, the record or the wake pipe cannot be made.
     pub fn start() -> Self {
-        Self::serve(None)
+        Self::serve(None, settings(), false)
     }
 
     /// Starts a server that runs its Transfer Server from `program` as a daemon's server does
@@ -94,7 +96,7 @@ impl StorageServer {
     /// When the server cannot be started, or no Transfer Server lists a GPU's context within
     /// [`LONG`]: its process failed, or the driver shows the process no GPU.
     pub fn with_transfer_server(program: storage_server::Program) -> Self {
-        Self::with_transfer_settings(program, settings())
+        Self::with_transfer_settings(program, settings(), false)
     }
 
     /// [`StorageServer::with_transfer_server`] whose Transfer Server copies by the host's
@@ -111,7 +113,30 @@ impl StorageServer {
     ) -> Self {
         let mut settings = settings();
         settings.server.transfer_calibration = Some(calibration.to_path_buf());
-        Self::with_transfer_settings(program, settings)
+        Self::with_transfer_settings(program, settings, false)
+    }
+
+    /// [`StorageServer::with_calibrated_transfer_server`] accepting peer connections on a local
+    /// TCP endpoint ([`StorageServer::peer_endpoint`]), for cross-host tests where two Storage
+    /// Servers on one machine stand for two hosts.
+    ///
+    /// # Panics
+    ///
+    /// As [`StorageServer::with_calibrated_transfer_server`], and when the TCP listener fails.
+    pub fn with_peer_calibrated_transfer_server(
+        program: storage_server::Program,
+        calibration: &std::path::Path,
+    ) -> Self {
+        let mut settings = settings();
+        settings.server.transfer_calibration = Some(calibration.to_path_buf());
+        // Reserve staging headroom for one peer host, matching a two-host daemon deployment.
+        settings.server.peer_hosts = 1;
+        Self::with_transfer_settings(program, settings, true)
+    }
+
+    /// The TCP endpoint other hosts reach this server at, if started with peer listening.
+    pub fn peer_endpoint(&self) -> Option<&str> {
+        self.peer.as_deref()
     }
 
     /// Starts a server whose Transfer Server runs from `program` under `settings`, once it
@@ -123,9 +148,10 @@ impl StorageServer {
     fn with_transfer_settings(
         program: storage_server::Program,
         settings: ::storage::Settings,
+        listen_tcp: bool,
     ) -> Self {
         let children = storage_server::Children::of(program, NODE, &settings).unwrap();
-        let server = Self::serve(Some(children));
+        let server = Self::serve(Some(children), settings, listen_tcp);
 
         // The Transfer Server connects once it has measured each GPU's bare context, and states
         // those contexts in its first report, which the listing shows.
@@ -156,34 +182,49 @@ impl StorageServer {
         clippy::unwrap_used,
         reason = "test support fails the test that starts it"
     )]
-    fn serve(children: Option<storage_server::Children>) -> Self {
+    fn serve(
+        children: Option<storage_server::Children>,
+        server_settings: ::storage::Settings,
+        listen_tcp: bool,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("storage.sock");
         let (listener, starting) = service::host::bind::<storage::Settings>(&socket)
             .unwrap()
             .owned(&socket)
             .unwrap();
-        let lock = starting
-            .finish(&service::Readiness::of_process(
+        let tcp = listen_tcp.then(|| {
+            let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = format!("127.0.0.1:{}", tcp.local_addr().unwrap().port());
+            (tcp, address)
+        });
+        let peer = tcp.as_ref().map(|(_, address)| address.clone());
+        let mut server =
+            storage_server::Server::new(listener, NODE.to_owned(), server_settings, children)
+                .unwrap();
+        let readiness = if let Some((tcp, address)) = tcp {
+            server.listen_tcp(tcp).unwrap();
+            server.prepare_readiness(&socket, Some(address.parse().unwrap()))
+        } else {
+            service::Readiness::of_process(
                 service::State::Serving,
                 None,
                 service::Endpoints::default(),
                 storage::Settings::default(),
-            ))
-            .unwrap();
+            )
+        };
+        let lock = starting.finish(&readiness).unwrap();
         let control = Arc::new(storage_server::Control::new().unwrap());
         let serving = Arc::clone(&control);
         let thread = std::thread::spawn(move || {
             // The socket's lock is held for as long as the server serves.
             let _lock = lock;
-            let mut server =
-                storage_server::Server::new(listener, NODE.to_owned(), settings(), children)
-                    .unwrap();
             server.run(&serving).unwrap();
         });
 
         Self {
             socket,
+            peer,
             control,
             thread: Some(thread),
             daemon: std::sync::Mutex::new(None),

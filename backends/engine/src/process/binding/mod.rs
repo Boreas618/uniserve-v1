@@ -758,7 +758,7 @@ fn reload(
     // GPU before the load, which then maps them; the rest it rearranges or reads.
     let meta = MetaWeights::new();
     model.load(target, &meta).map_err(Error::Invalid)?;
-    let derived = crate::memory::derive::derive(weights, &meta.into_loads())?;
+    let derived = crate::memory::derive::derive(weights, &meta.into_loads(), &[])?;
     if derived.derived > 0 {
         tracing::info!(
             device = %weights.device(),
