@@ -34,8 +34,8 @@ use evoserve_core::device_storage::{
 };
 
 use super::Server;
-use crate::ClientId;
 use super::ledger::{item_of, refused};
+use crate::ClientId;
 
 impl Server {
     /// The quotas of `gpus` (every GPU when empty) of `deployment` (every deployment when
@@ -250,6 +250,51 @@ impl Server {
                 })
             })
             .collect()
+    }
+
+    /// Checks that an unheld Transfer Server CUDA context on `gpu` fits within every quota of
+    /// `gpu` after the caller's own allocation was admitted by the ledger. When the Transfer
+    /// Server does not currently hold its context on `gpu` and retaining it would take any quota
+    /// past its limit, returns [`ErrorKind::Quota`] so engine weight loads can ask the serving
+    /// engine to make room from KV cache and retry instead of failing with [`ErrorKind::Resource`].
+    pub(super) fn check_transfer_context_quota(
+        &self,
+        id: ClientId,
+        gpu: [u8; 16],
+        location: LocationId,
+    ) -> Result<(), (ErrorKind, String)> {
+        let context_bytes = self
+            .transfer_contexts()
+            .into_iter()
+            .find(|(of, _)| *of == gpu)
+            .map_or(0, |(_, bytes)| bytes);
+        if context_bytes == 0 {
+            return Ok(());
+        }
+        let quotas = self.quotas_of(&[gpu], None);
+        let held = quotas.iter().any(|quota| {
+            quota
+                .reservations
+                .iter()
+                .any(|reservation| reservation.item == Item::TransferContext)
+        });
+        if held {
+            return Ok(());
+        }
+        let exceeds = quotas.iter().any(|quota| {
+            quota
+                .limit
+                .is_some_and(|limit| quota.usage().saturating_add(context_bytes) > limit)
+        });
+        if exceeds {
+            let deployment = self.deployment_of_proc(id);
+            return Err(self.quota_refusal(
+                &deployment,
+                location,
+                "reserving the Transfer Server's CUDA context",
+            ));
+        }
+        Ok(())
     }
 
     /// The refusal of a request doing `what` that would take the quota of `deployment` on `gpu`
