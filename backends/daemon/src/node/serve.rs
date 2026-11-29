@@ -2887,6 +2887,20 @@ impl Node {
             warn!("the previous image cannot be executed again: the deployment does not serve");
             return;
         };
+        // A rolled-back or abandoned update may still be finishing its target-stop cleanup
+        // effects (`Phase::Abandoned` / `Phase::RolledBack`) when `converge` returns `Err`.
+        // Wait for those terminal effects to settle before capturing the exec handoff.
+        if let Err(error) = live
+            .leader
+            .updater()
+            .wait_quiescent(Duration::from_secs(30))
+            .await
+        {
+            warn!(
+                "waiting for the rolled-back update to settle before executing previous image: \
+                 {error:#}"
+            );
+        }
         info!(
             revision = record.revision,
             "the change rolled back: the daemon executes its previous image again"
