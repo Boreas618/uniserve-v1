@@ -578,15 +578,6 @@ impl ModelRunner {
         )?)
     }
 
-    /// The routed expert layers of this rank's checkpoint, by module path, each with the experts
-    /// its router names; none for a dense model or a checkpoint whose configuration cannot be read.
-    pub(crate) fn expert_layers(&self) -> BTreeMap<String, u32> {
-        // The model over extents states its routed blocks as it routes them.
-        self.load_drafting(&nn::MetaWeights::new(), &ExpertOrder::new(), 0)
-            .map(|model| model.expert_layers())
-            .unwrap_or_default()
-    }
-
     /// The split this rank's causal language model loads at: its splits of the model and
     /// its share of the routed experts, as the deployment places the rank.
     ///

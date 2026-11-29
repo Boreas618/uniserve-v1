@@ -25,11 +25,11 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use anyhow::{Context as _, Result, bail};
 use compile::{Build, Cache, Jobs, Key, Target};
+use evoserve::compute::Properties;
 use ops::Image;
 use ops::compute::StagedModule;
 use platform::DeviceId;
 use proto::config::EngineArgs;
-use evoserve::compute::Properties;
 
 /// The most unreferenced module images a process keeps loaded in [`Compiler::images`] for a
 /// re-attach (a rollback, or a generation that launches a recently replaced module again) while
@@ -107,20 +107,39 @@ enum CacheEntry<V> {
 ///
 /// Deadlock-free across arbitrary overlapping batches: a caller always completes or aborts every
 /// key it claimed before waiting on any key owned by another thread.
-struct StageCache<K, V> {
+pub(crate) struct StageCache<K, V> {
     entries: Mutex<HashMap<K, CacheEntry<V>>>,
 }
 
 impl<K: Eq + Hash + Clone, V> StageCache<K, V> {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
         }
     }
 
+    /// Resolves a single key via [`Self::resolve_batch`], coalescing concurrent callers for the
+    /// same key into one `build` invocation.
+    pub(crate) fn resolve_one(&self, key: K, build: impl FnOnce() -> Result<V>) -> Result<Arc<V>> {
+        let mut batch = self.resolve_batch(&[key], |_| Ok(vec![build()?]))?;
+        Ok(batch.swap_remove(0))
+    }
+
+    /// Number of entries currently stored (both ready and in-flight).
+    pub(crate) fn len(&self) -> usize {
+        service::lock(&self.entries).len()
+    }
+
+    /// Drops all completed (`Ready`) entries to bound cache size without disturbing in-flight
+    /// computations.
+    pub(crate) fn clear_ready(&self) {
+        let mut map = service::lock(&self.entries);
+        map.retain(|_, entry| matches!(entry, CacheEntry::InFlight(_)));
+    }
+
     /// Resolves every key in `keys`, invoking `build` once for the subset neither cached nor
     /// currently in flight, and waiting on any entries already being built by concurrent callers.
-    fn resolve_batch(
+    pub(crate) fn resolve_batch(
         &self,
         keys: &[K],
         build: impl FnOnce(&[K]) -> Result<Vec<V>>,
@@ -240,7 +259,7 @@ impl<K: Eq + Hash + Clone, V> StageCache<K, V> {
 
     /// Removes completed entries for `keys`, keeping host memory bounded when module images are
     /// evicted from every device. Active in-flight slots are left untouched.
-    fn evict(&self, keys: &[K]) {
+    pub(crate) fn evict(&self, keys: &[K]) {
         if keys.is_empty() {
             return;
         }

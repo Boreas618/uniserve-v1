@@ -15,6 +15,7 @@ use evoserve::abi;
 use evoserve_core::Registry as CoreRegistry;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use sha2::Digest as _;
 use wasmtime::{Linker, Store};
 
 pub use self::imports::PROBE;
@@ -38,6 +39,9 @@ pub struct Module {
     module: wasmtime::Module,
     /// The bytes it compiled from, which a probed copy is rewritten from ([`Module::probed`]).
     pub(crate) bytes: Arc<[u8]>,
+    /// The SHA-256 of [`Self::bytes`], computed once when the module is loaded so callers can
+    /// key process-level caches by exact module identity in O(1).
+    bytes_digest: [u8; 32],
     /// The package cache whose compiled code the module's code was read from or written to
     /// ([`Module::cached`]), which a probed copy of it is compiled through too; `None` for a
     /// module compiled in memory alone ([`Module::new`]).
@@ -159,11 +163,17 @@ impl Module {
         Self {
             module,
             bytes: bytes.into(),
+            bytes_digest: sha2::Sha256::digest(bytes).into(),
             compiled,
             registrations: Arc::new(OnceLock::new()),
             kernels: Arc::from(Vec::new()),
             slice: None,
         }
+    }
+
+    /// The SHA-256 digest of this module's WebAssembly bytes.
+    pub fn bytes_digest(&self) -> [u8; 32] {
+        self.bytes_digest
     }
 
     /// The digest of the module's device slice: the module built with only its device-side
