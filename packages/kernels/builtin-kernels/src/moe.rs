@@ -2,13 +2,14 @@
 //! experts' products of a rank's held experts (`fused_moe`), and the gated add that joins a
 //! shared expert to them (`sigmoid_gated_add`).
 //!
-//! `fused_moe` reads a block's BF16 stacks in trtllm-gen's `BlockMajorK` layout
-//! (`layers::ops::FusedMoe::UP_GATE`, `DOWN`) and computes every step with one of two tactics
-//! ([`Tactic`]): the routed products of trtllm-gen's batched-GEMM library over the routes sorted
-//! into tiles of each expert (`moe_sort`, the gated first product, the second product and the
-//! weighted combine, the pipeline FlashInfer's and vLLM's trtllm-gen MoE run), or, for a step
-//! whose routes cannot fill the smallest tile, the per-route products, which read the stacks in
-//! place and need no sort.
+//! `fused_moe` reads a block's BF16 or FP16 stacks in trtllm-gen's `BlockMajorK` layout
+//! (`layers::ops::FusedMoe::UP_GATE`, `DOWN`). Over BF16 stacks it computes every step with one
+//! of two tactics ([`Tactic`]); over FP16 stacks, for which the routed products' library holds
+//! no kernels, with the per-route products alone ([`Experts`]). The tactics are the routed
+//! products of trtllm-gen's batched-GEMM library over the routes sorted into tiles of each expert
+//! (`moe_sort`, the gated first product, the second product and the weighted combine, the
+//! pipeline FlashInfer's and vLLM's trtllm-gen MoE run), or, for a step whose routes cannot fill
+//! the smallest tile, the per-route products, which read the stacks in place and need no sort.
 //!
 //! The routed pipeline's stages that do not depend on the stacks' encoding are shared with the
 //! quantized routed experts (`quantized_moe`): the sort ([`sort`], [`Sorted`]), the choice of
@@ -70,8 +71,7 @@ enum Tactic {
 /// products (`routes.cu`), where their shared memory holds the step's rows.
 fn tactic(tokens: usize, top: usize, held: usize, (width, hidden): (usize, usize)) -> Tactic {
     let routes = tokens * top;
-    let staged = hidden * 2 <= ROUTES_SHARED && routes_down_shared(top, width) <= ROUTES_SHARED;
-    if routes < held && staged && hidden.is_multiple_of(8) && width.is_multiple_of(8) {
+    if routes < held && staged(top, (width, hidden)) {
         return Tactic::Routes;
     }
 
@@ -125,6 +125,16 @@ pub(crate) fn cluster(tile: usize, extents: (usize, usize)) -> (usize, usize) {
         true => (2, 1),
         false => (1, 1),
     }
+}
+
+/// Whether the per-route products serve a block of `width` columns and `hidden` features at
+/// `top` routes a token: a token's row and its routes' gated rows fit the shared memory a block
+/// takes without opting in, and both extents are whole vectors of eight elements.
+fn staged(top: usize, (width, hidden): (usize, usize)) -> bool {
+    hidden * 2 <= ROUTES_SHARED
+        && routes_down_shared(top, width) <= ROUTES_SHARED
+        && hidden.is_multiple_of(8)
+        && width.is_multiple_of(8)
 }
 
 /// The shared memory of the per-route second product: the token's gated rows, its slots and
@@ -366,7 +376,12 @@ impl Kernel<TopkSigmoid> for SigmoidRouter {
     }
 }
 
-/// `fused_moe` over BF16 stacks in the routed products' layout.
+/// `fused_moe` over BF16 or FP16 stacks in the routed products' layout, with activations of the
+/// stacks' type.
+///
+/// BF16 takes the step's [`tactic`]. FP16 takes the per-route products at every step: the pinned
+/// trtllm-gen batched-GEMM library holds no routed product of FP16 operands (its FP16 kernels
+/// write FP16 from FP8 or FP4 operands), so no routed tile serves FP16 stacks.
 struct Experts;
 
 impl Kernel<FusedMoe> for Experts {
@@ -390,14 +405,32 @@ impl Kernel<FusedMoe> for Experts {
         }
         if a.activation != activation::SILU {
             return Err(Error::new(
-                "fused_moe's BF16 products gate with silu (SwiGLU) alone",
+                "fused_moe's 16-bit products gate with silu (SwiGLU) alone",
             ));
+        }
+        let dtype = a.up_gate.dtype();
+        let operands = [a.hidden.dtype(), a.down.dtype(), a.out.dtype()];
+        if !matches!(dtype, DType::Bf16 | DType::F16) || operands.iter().any(|&of| of != dtype) {
+            return Err(Error::new(format!(
+                "fused_moe's stacks are {dtype:?}, its hidden rows, down stack and output \
+                 {operands:?}: BF16 or FP16 throughout expected"
+            )));
         }
         if tokens == 0 || top == 0 {
             return Ok(());
         }
 
-        match tactic(tokens, top, held, (width, hidden)) {
+        let tactic = match dtype {
+            DType::F16 if staged(top, (width, hidden)) => Tactic::Routes,
+            DType::F16 => {
+                return Err(Error::new(format!(
+                    "fused_moe's FP16 products run per route, which stage a token's {hidden} \
+                     features and its {top} routes' {width} columns in {ROUTES_SHARED} bytes"
+                )));
+            }
+            _ => tactic(tokens, top, held, (width, hidden)),
+        };
+        match tactic {
             Tactic::Routes => routes(a, (tokens, top, held), (width, hidden)),
             Tactic::Tiles { tile, cluster } => {
                 tiles(a, (tokens, top, held), (width, hidden), (tile, cluster))
@@ -407,18 +440,23 @@ impl Kernel<FusedMoe> for Experts {
 }
 
 /// The per-route products: every route's gated first product, then each token's weighted sum
-/// of its routes' second products.
+/// of its routes' second products, in the stacks' element type.
 fn routes(
     a: FusedMoeArgs<'_>,
     (tokens, top, held): (usize, usize, usize),
     (width, hidden): (usize, usize),
 ) -> Result<()> {
     let routes = tokens * top;
-    let mut gated = Tensor::temporary(&[routes, width], DType::Bf16);
+    let dtype = a.hidden.dtype();
+    let (up_gate_kernel, down_kernel) = match dtype {
+        DType::F16 => ("evoserve_routes_up_gate_f16", "evoserve_routes_down_f16"),
+        _ => ("evoserve_routes_up_gate_bf16", "evoserve_routes_down_bf16"),
+    };
+    let mut gated = Tensor::temporary(&[routes, width], dtype);
     let up_gate = compute::module(
         ROUTES,
         &[
-            ("KERNEL", Value::Text("evoserve_routes_up_gate_bf16")),
+            ("KERNEL", Value::Text(up_gate_kernel)),
             ("SHARED", Value::from(hidden * 2)),
         ],
     )?;
@@ -442,7 +480,7 @@ fn routes(
     let down = compute::module(
         ROUTES,
         &[
-            ("KERNEL", Value::Text("evoserve_routes_down_bf16")),
+            ("KERNEL", Value::Text(down_kernel)),
             ("SHARED", Value::from(routes_down_shared(top, width))),
         ],
     )?;
@@ -1340,6 +1378,7 @@ pub(crate) fn register() {
     register::kernel::<TopkSoftmax>("", Router);
     register::kernel::<TopkSigmoid>("", SigmoidRouter);
     register::kernel::<FusedMoe>("bf16", Experts);
+    register::kernel::<FusedMoe>("f16", Experts);
     register::kernel::<SparseExperts>("bf16", SparseExpertsKernel);
     register::kernel::<SigmoidGatedAdd>("", GatedAdd);
     register::kernel::<SharedExpertAdd>("", SharedExpert);

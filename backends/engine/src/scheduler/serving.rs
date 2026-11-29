@@ -1646,6 +1646,7 @@ impl Scheduler {
             // order, so the stamp of a `Grow` the step's batches write counts it.
             self.groups[index].submitted += 1;
             self.count_submitted(&batch, now);
+            self.queued_at.insert(batch.id.0, service::span::now());
             self.groups[index].queued.push_back(batch);
             submitted += 1;
         }
@@ -1658,7 +1659,7 @@ impl Scheduler {
             parts: submitted,
         };
         if submitted == 0 {
-            self.finish_launch(launched);
+            self.finish_launch(launched, None);
         } else {
             self.launched.insert(key, launched);
         }
@@ -1705,6 +1706,7 @@ impl Scheduler {
         };
         self.next_batch += 1;
         self.groups[index].submitted += 1;
+        self.queued_at.insert(batch.id.0, service::span::now());
         self.groups[index].queued.push_back(batch);
         self.submit_queued(index);
     }
@@ -1741,6 +1743,9 @@ impl Scheduler {
                 return;
             };
             group.in_flight += 1;
+            if let Some(formed) = self.queued_at.remove(&batch.id.0) {
+                super::spans::submitted(batch.id.0, formed);
+            }
 
             // The releases stated so far reach the workers' tables before the batch, and a row
             // that continues from the device is stated where the machine expects it now: a
@@ -1762,7 +1767,7 @@ impl Scheduler {
     }
 
     /// The end of a launched step: every row's outcome, a row with none failed.
-    fn finish_launch(&mut self, launched: Launched) {
+    fn finish_launch(&mut self, launched: Launched, batch: Option<u64>) {
         let requests: Vec<RequestId> = launched
             .launch
             .rows()
@@ -1788,8 +1793,13 @@ impl Scheduler {
                 _ => None,
             })
             .collect();
+        let taking = service::span::now();
         self.take(launched.launch.finished(outcomes));
+        let performing = service::span::now();
         self.perform();
+        if let Some(batch) = batch {
+            super::spans::finished(batch, taking, performing);
+        }
         // A chunk that samples nothing states the position its request's contexts reached, which
         // the daemon keeps in the request's record (`Event::Commit`); a chunk that samples states
         // its position by its token. Only what the machine committed is stated: a request that
@@ -5391,7 +5401,7 @@ impl Scheduler {
         if launched.parts == 0
             && let Some(launched) = self.launched.remove(&key)
         {
-            self.finish_launch(launched);
+            self.finish_launch(launched, Some(batch.id.0));
         }
     }
 }

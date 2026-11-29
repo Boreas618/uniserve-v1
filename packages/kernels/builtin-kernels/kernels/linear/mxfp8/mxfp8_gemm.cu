@@ -21,6 +21,9 @@
 // handle per device and the matmul plans per `(device, m, n, k, groups, strides, workspace)`,
 // whose first build, outside a capture, times up to 8 cuBLASLt heuristics to pick the fastest
 // Blackwell kernel.
+//
+// A plan is immutable once built and shared by every thread that launches its shape; the
+// operation descriptor, which carries the call's scale pointers, is each call's own (`describe`).
 
 #include <cublasLt.h>
 #include <cuda_runtime.h>
@@ -285,8 +288,56 @@ struct PlanKeyHash {
   }
 };
 
+/// Initializes `operation`, host storage the caller owns, as the matmul operation of one call: an
+/// FP32-accumulated product of the weight (A, transposed) and the activation codes (B), each
+/// scaled by `VEC32_UE8M0` blocks in the 128x4 layout at `weight_scale` and `codes_scale`.
+///
+/// The scale pointers are per-call state, and cuBLASLt takes an operation's attributes when
+/// `cublasLtMatmul` enqueues the product: it writes them into the launch's parameters, which a
+/// captured graph keeps and replays without running host code. One descriptor shared by every
+/// call of a shape would let two threads that enqueue that shape at once (the engine's
+/// concurrent warm-up captures) interleave one call's attribute writes with the other's enqueue,
+/// and one graph would keep the other capture's scales. So no call writes a descriptor another
+/// call can read: each describes its own operation in host storage of its own, which costs a
+/// few host writes and no allocation, needs no lock, and is free when cuBLASLt returns
+/// (`cublasLtMatmulDescInit` leaves nothing to destroy).
+cublasStatus_t describe(cublasLtMatmulDesc_t operation, const void* weight_scale,
+                        const void* codes_scale) {
+  cublasStatus_t status = cublasLtMatmulDescInit(operation, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+  const cublasOperation_t transpose = CUBLAS_OP_T;
+  const cublasOperation_t keep = CUBLAS_OP_N;
+  const cublasLtMatmulMatrixScale_t mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+  if (status == CUBLAS_STATUS_SUCCESS) {
+    status = cublasLtMatmulDescSetAttribute(operation, CUBLASLT_MATMUL_DESC_TRANSA, &transpose,
+                                            sizeof(transpose));
+  }
+  if (status == CUBLAS_STATUS_SUCCESS) {
+    status =
+        cublasLtMatmulDescSetAttribute(operation, CUBLASLT_MATMUL_DESC_TRANSB, &keep, sizeof(keep));
+  }
+  if (status == CUBLAS_STATUS_SUCCESS) {
+    status = cublasLtMatmulDescSetAttribute(operation, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &mode,
+                                            sizeof(mode));
+  }
+  if (status == CUBLAS_STATUS_SUCCESS) {
+    status = cublasLtMatmulDescSetAttribute(operation, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &mode,
+                                            sizeof(mode));
+  }
+  if (status == CUBLAS_STATUS_SUCCESS) {
+    status = cublasLtMatmulDescSetAttribute(operation, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                                            &weight_scale, sizeof(weight_scale));
+  }
+  if (status == CUBLAS_STATUS_SUCCESS) {
+    status = cublasLtMatmulDescSetAttribute(operation, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                                            &codes_scale, sizeof(codes_scale));
+  }
+  return status;
+}
+
+/// One shape's matmul: the operand layouts and the algorithm chosen for them, with the bytes of
+/// workspace it uses. Built once under the cache's lock and read-only afterwards, so concurrent
+/// calls share it without synchronization; the operation is each call's own (`describe`).
 struct Plan {
-  cublasLtMatmulDesc_t desc = nullptr;
   cublasLtMatrixLayout_t la = nullptr;
   cublasLtMatrixLayout_t lb = nullptr;
   cublasLtMatrixLayout_t ld = nullptr;
@@ -295,7 +346,6 @@ struct Plan {
   bool batched = false;
 
   ~Plan() {
-    if (desc != nullptr) cublasLtMatmulDescDestroy(desc);
     if (la != nullptr) cublasLtMatrixLayoutDestroy(la);
     if (lb != nullptr) cublasLtMatrixLayoutDestroy(lb);
     if (ld != nullptr) cublasLtMatrixLayoutDestroy(ld);
@@ -323,22 +373,9 @@ class PlanCache {
     }
 
     auto plan = std::make_unique<Plan>();
-    cublasStatus_t status = cublasLtMatmulDescCreate(&plan->desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-    if (status == CUBLAS_STATUS_SUCCESS) {
-      cublasOperation_t opT = CUBLAS_OP_T;
-      cublasOperation_t opN = CUBLAS_OP_N;
-      status = cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
-      if (status == CUBLAS_STATUS_SUCCESS) {
-        status = cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
-      }
-    }
-    if (status == CUBLAS_STATUS_SUCCESS) {
-      cublasLtMatmulMatrixScale_t mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
-      status = cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &mode, sizeof(mode));
-      if (status == CUBLAS_STATUS_SUCCESS) {
-        status = cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &mode, sizeof(mode));
-      }
-    }
+    // The building call's own operation, over its sample scales, for the heuristic and the timing.
+    cublasLtMatmulDescOpaque_t operation;
+    cublasStatus_t status = describe(&operation, sample_wsf, sample_asf);
     if (status == CUBLAS_STATUS_SUCCESS) {
       status = cublasLtMatrixLayoutCreate(
           &plan->la, CUDA_R_8F_E4M3, static_cast<uint64_t>(key.k), static_cast<uint64_t>(key.n), key.k);
@@ -391,11 +428,6 @@ class PlanCache {
       }
     }
 
-    const void* wsf_p = sample_wsf;
-    const void* asf_p = sample_asf;
-    cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &wsf_p, sizeof(wsf_p));
-    cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &asf_p, sizeof(asf_p));
-
     cublasLtMatmulPreference_t pref = nullptr;
     status = cublasLtMatmulPreferenceCreate(&pref);
     if (status == CUBLAS_STATUS_SUCCESS) {
@@ -407,7 +439,7 @@ class PlanCache {
     int returned = 0;
     if (status == CUBLAS_STATUS_SUCCESS) {
       status = cublasLtMatmulAlgoGetHeuristic(
-          handle, plan->desc, plan->la, plan->lb, plan->ld, plan->ld, pref, kMaxHeur, heur, &returned);
+          handle, &operation, plan->la, plan->lb, plan->ld, plan->ld, pref, kMaxHeur, heur, &returned);
     }
     // If cuBLASLt has no strided-batched algorithm for this shape, fall back cleanly to per-group.
     if (plan->batched && (status != CUBLAS_STATUS_SUCCESS || returned < 1)) {
@@ -422,7 +454,7 @@ class PlanCache {
       cublasLtMatrixLayoutSetAttribute(plan->ld, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &zero, sizeof(zero));
       returned = 0;
       status = cublasLtMatmulAlgoGetHeuristic(
-          handle, plan->desc, plan->la, plan->lb, plan->ld, plan->ld, pref, kMaxHeur, heur, &returned);
+          handle, &operation, plan->la, plan->lb, plan->ld, plan->ld, pref, kMaxHeur, heur, &returned);
     }
     if (pref != nullptr) cublasLtMatmulPreferenceDestroy(pref);
     if (status != CUBLAS_STATUS_SUCCESS || returned < 1) {
@@ -456,7 +488,7 @@ class PlanCache {
             continue;
           }
           cublasStatus_t ws_ok = cublasLtMatmul(
-              handle, plan->desc, &alpha, sample_w, plan->la, sample_a, plan->lb, &beta,
+              handle, &operation, &alpha, sample_w, plan->la, sample_a, plan->lb, &beta,
               sample_out, plan->ld, sample_out, plan->ld, &heur[h].algo, workspace.ptr,
               heur[h].workspaceSize, stream);
           if (ws_ok != CUBLAS_STATUS_SUCCESS) continue;
@@ -464,7 +496,7 @@ class PlanCache {
           cublasStatus_t run_ok = CUBLAS_STATUS_SUCCESS;
           for (int it = 0; it < 3; ++it) {
             run_ok = cublasLtMatmul(
-                handle, plan->desc, &alpha, sample_w, plan->la, sample_a, plan->lb, &beta,
+                handle, &operation, &alpha, sample_w, plan->la, sample_a, plan->lb, &beta,
                 sample_out, plan->ld, sample_out, plan->ld, &heur[h].algo, workspace.ptr,
                 heur[h].workspaceSize, stream);
             if (run_ok != CUBLAS_STATUS_SUCCESS) break;
@@ -645,17 +677,13 @@ extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
 
   const float alpha = 1.0f;
   const float beta = 0.0f;
+  // This call's operation, over its own scales (`describe`).
+  cublasLtMatmulDescOpaque_t operation;
   if (plan->batched) {
-    const void* wsp = call->swizzled_w_scale;
-    const void* asp = a_scale_swz;
-    cublasStatus_t status =
-        cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &wsp, sizeof(wsp));
-    if (status == CUBLAS_STATUS_SUCCESS) {
-      status = cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &asp, sizeof(asp));
-    }
+    cublasStatus_t status = describe(&operation, call->swizzled_w_scale, a_scale_swz);
     if (status == CUBLAS_STATUS_SUCCESS) {
       status = cublasLtMatmul(
-          handle, plan->desc, &alpha, call->weight, plan->la, call->codes, plan->lb, &beta,
+          handle, &operation, &alpha, call->weight, plan->la, call->codes, plan->lb, &beta,
           call->out, plan->ld, call->out, plan->ld, &plan->algo, workspace.ptr,
           plan->workspace_bytes, stream);
     }
@@ -679,14 +707,10 @@ extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
     void* op = reinterpret_cast<uint8_t*>(call->out) +
                static_cast<size_t>(g) * static_cast<size_t>(call->n) * EVOSERVE_OUTPUT_BYTES;
 
-    cublasStatus_t status =
-        cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &wsp, sizeof(wsp));
-    if (status == CUBLAS_STATUS_SUCCESS) {
-      status = cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &asp, sizeof(asp));
-    }
+    cublasStatus_t status = describe(&operation, wsp, asp);
     if (status == CUBLAS_STATUS_SUCCESS) {
       status = cublasLtMatmul(
-          handle, plan->desc, &alpha, wp, plan->la, ap, plan->lb, &beta, op, plan->ld, op, plan->ld,
+          handle, &operation, &alpha, wp, plan->la, ap, plan->lb, &beta, op, plan->ld, op, plan->ld,
           &plan->algo, workspace.ptr, plan->workspace_bytes, stream);
     }
     if (status != CUBLAS_STATUS_SUCCESS) {

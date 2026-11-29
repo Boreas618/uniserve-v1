@@ -169,8 +169,14 @@ Every request has a timeline of its own: the stages it passes through in the dae
 | | `output` | batch | The application of the batch's outputs: its rows' tokens, commits and events, and the requests they submit; the loop reads no completion of the buffer pool meanwhile |
 | | `read` | submission | One completion of the buffer pool read: the record decoded, the request it answers found, and what it maps passed to the executor |
 | | `respond` | submission | One completion applied: the machine's input and every output it performs, and the requests those submit |
+| | `queued` | batch | The batch in its group's queue: from its formation until it was submitted to the executor, once fewer of the group's batches than its queue depth were in flight and no row waited for a pin's or a clone's answer |
+| | `finish` | batch | The serving machine taking a launched step's end, at the application of its last batch's outputs: its rows' outcomes |
+| | `perform` | batch | The performing of every output the machine gave for that step's end: commits, publishes, releases, events and the requests they submit |
 | | `answer` | question | The answer to one of the buffer pool's questions to the scheduler's allocator: from reading the question until the answer was submitted, the schedule served before the allocator's call within it, with the `bytes` of the pages it asks for |
-| worker | `copy_in` | batch | The batch's columns, slots and inputs, up to the replay |
+| worker | `wait` | batch | The batch in its worker's queue: from its submission until the worker took it, behind the jobs submitted before it |
+| | `prepare` | batch | The worker's work ahead of the batch's launch: the moves it carries out, the table changes it writes and the copies it starts with the batch |
+| | `tables` | batch | Within `prepare`, the table changes written to every runner: the per-page state of the pages placed since reset and the changed rows written |
+| | `copy_in` | batch | The batch's columns, slots and inputs, up to the replay |
 | | `launch` | batch | The replay of its graph |
 | | `copy_out` | batch | From the issue of its outputs' copy until the host holds them |
 | | `postprocess` | batch | The calls' outputs assembled on the host: sampled tokens, stop conditions, logprobs |

@@ -1443,6 +1443,7 @@ impl Graphs {
             cuda.launching.sync_step(step_id);
         }
         bracket(&cuda.stream, step, || executable.launch(&*backend))??;
+        cuda.traced_forward();
         cuda.done.record(&cuda.stream)?;
         *launches += executable.kernel_nodes();
         *replays += 1;
@@ -1519,6 +1520,7 @@ impl Graphs {
         let backend = backend(&cuda.stream)?;
         let _guard = cuda.launching.enter();
         bracket(&cuda.stream, step, || executable.launch(&*backend))??;
+        cuda.traced_forward();
         cuda.done.record(&cuda.stream)?;
         *launches += executable.kernel_nodes();
         *replays += 1;
@@ -1561,6 +1563,7 @@ impl Graphs {
 
         // The forward's own copies read the slot, so the slot is free only behind them.
         self.with_buffer(|buffer| buffer.release(slot, &cuda.stream))?;
+        cuda.traced_forward();
         cuda.done.record(&cuda.stream)?;
 
         // A forward that ran launched what the bucket's profile run did.
@@ -1609,6 +1612,8 @@ impl Graphs {
             let _guard = cuda.launching.enter();
             f().map_err(Error::from)
         };
+        // The forward is stated before the synchronize below, which observes it.
+        cuda.traced_forward();
         if pinned.is_some() {
             let synced = cuda.stream.synchronize();
             // SAFETY: null withdraws the staging buffer once all copies completed.
@@ -1647,10 +1652,16 @@ impl Graphs {
 
     /// Constructs the CUDA launching side over `region` with fresh completion and load cells.
     fn build_cuda(launching: Context, stream: Stream, replays_on: Stream, region: Lease) -> Cuda {
+        // The graphs' recordings give back their leases only after their last replay (`ops`),
+        // so the trace's lease of the region returns behind the graphs' stream.
+        let lease =
+            platform::trace::Lease::grant(platform::trace::Range::Address(region.ptr().address()))
+                .behind(stream.clone());
         Cuda {
             launching,
             stream,
             replays_on,
+            lease,
             region,
             done: Event::new(EventFlags::default()),
             rehearsal: RefCell::new(None),
@@ -1964,6 +1975,13 @@ impl Graphs {
         let began = Instant::now();
         let captured = {
             let _guard = cuda.launching.enter();
+            // The memory trace names the arena views this capture takes by the graph.
+            let _traced = platform::trace::capture(
+                cuda.stream.device().0,
+                cuda.region.ptr().address(),
+                bucket,
+                kernels.number(),
+            );
             capture::capture(&*backend, || {
                 // A captured forward carries the range markers of the modules it enters and the
                 // probes of the kernels its generation places, which every replay then runs; the
@@ -2080,6 +2098,7 @@ impl Graphs {
         cuda.launching.set_expert_load(load);
 
         let released = self.with_buffer(|buffer| buffer.release(slot, &cuda.stream));
+        cuda.traced_forward();
         let recorded = cuda.done.record(&cuda.stream);
         let synced = cuda.stream.synchronize();
         let value = result?;
@@ -2141,6 +2160,7 @@ impl Graphs {
         cuda.launching.set_expert_load(load);
 
         let released = self.with_buffer(|buffer| buffer.release(slot, &cuda.stream));
+        cuda.traced_forward();
         let recorded = cuda.done.record(&cuda.stream);
         // The comparison reads every compared call's differences once, behind the forward.
         let compared =

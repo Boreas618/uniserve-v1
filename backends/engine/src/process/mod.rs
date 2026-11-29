@@ -2688,6 +2688,7 @@ impl MainProcess {
             }
             Output::NumericalFault(batch, requests) => self.numerical_fault(batch, requests),
             Output::Shrunk(region, units) => self.shrunk(region, units),
+            Output::Idle(idle) => self.scheduler_idle(scheduler, idle),
             Output::Failed(error) => {
                 let reason = format!("scheduler {scheduler} failed: {error}");
                 self.fail(
@@ -2700,6 +2701,29 @@ impl MainProcess {
                 );
             }
         }
+    }
+
+    /// Scheduler `scheduler` holds no request (`idle`) or holds one again: the shadow sandbox's
+    /// baseline is granted the GPUs while every scheduler of the engine is idle, and held at its
+    /// next probe step otherwise (`shadow::ShadowSandbox::serving_idle`).
+    fn scheduler_idle(&mut self, scheduler: usize, idle: bool) {
+        if let Some(thread) = self
+            .engine
+            .as_mut()
+            .and_then(|engine| engine.schedulers.get_mut(scheduler))
+        {
+            thread.idle = idle;
+        }
+        if let Some(sandbox) = &self.shadow {
+            sandbox.serving_idle(self.serving_idle());
+        }
+    }
+
+    /// Whether every scheduler of the engine holds no request: none waits or runs.
+    fn serving_idle(&self) -> bool {
+        self.engine
+            .as_ref()
+            .is_some_and(|engine| engine.schedulers.iter().all(|scheduler| scheduler.idle))
     }
 
     /// Each scheduler's channel out, in the order of the session's schedulers; none while
@@ -3000,7 +3024,9 @@ impl MainProcess {
         self.grow_kept();
 
         // The resident shadow sandbox starts once the engine serves, beside it: every later
-        // generation update is verified there before it reaches the engine (`shadow`).
+        // generation update is verified there before it reaches the engine (`shadow`). Its
+        // setup runs at once; its baseline suite waits until no request runs or waits, or until
+        // an update needs it.
         if self.shadow.is_none()
             && self
                 .engine
@@ -3013,6 +3039,7 @@ impl MainProcess {
                 self.launch.clone(),
                 storage,
                 self.options.clone(),
+                self.serving_idle(),
             ));
         }
     }

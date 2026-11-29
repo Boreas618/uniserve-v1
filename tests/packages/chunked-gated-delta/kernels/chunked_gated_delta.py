@@ -175,7 +175,7 @@ def _chunked_gated_delta_kernel(
             + within
         )
         if start > 0:
-            state = tl.load(state_ptr + held_at)
+            state = tl.load(state_ptr + held_at).to(tl.float32)
         else:
             state = tl.zeros((KEY_DIM, BLOCK), dtype=tl.float32)
         a_log = tl.load(a_log_ptr + head).to(tl.float32)
@@ -259,8 +259,9 @@ def _chunked_gated_delta_kernel(
             carried = k * tl.exp(last - gamma)[:, None]
             state = state * tl.exp(last) + _product(tl.trans(carried), fresh)
             if checkpoint == tl.minimum(base + CHUNK, end):
-                tl.store(state_ptr + kept_at, state)
+                kept = state.to(state_ptr.dtype.element_ty)
+                tl.store(state_ptr + kept_at, kept)
 
         # Every load of the page's state lands before any store of the new one.
         tl.debug_barrier()
-        tl.store(state_ptr + held_at, state)
+        tl.store(state_ptr + held_at, state.to(state_ptr.dtype.element_ty))

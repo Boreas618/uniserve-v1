@@ -200,6 +200,9 @@ pub struct Scheduler {
     )>,
     /// The home group (its index in `groups`) of each request the machine holds.
     homes: HashMap<RequestId, usize>,
+    /// Whether the scheduler held no request when its last step ended, as it last reported
+    /// ([`Output::Idle`], [`Scheduler::report_idle`]).
+    idle: bool,
     /// The function table: a step's function by the number the machine records it under.
     functions: Vec<String>,
     /// The machine's reservations the pool has not answered, by the owner whose pages they grow.
@@ -213,6 +216,9 @@ pub struct Scheduler {
     /// The same instant in nanoseconds of `service::span::now`: the start of the `place` stage of
     /// each batch the answer launches.
     answer_asked_ns: u64,
+    /// When each batch in a group's queue was formed (nanoseconds of `service::span::now`), until
+    /// it is submitted: its `queued` stage.
+    queued_at: HashMap<u64, u64>,
     /// The time the scheduler's bounds are read on ([`Clock`]).
     clock: Clock,
     /// The `Migratable` terminal of each request that left while commits of its owner were on
@@ -656,11 +662,13 @@ impl Scheduler {
             waiting: VecDeque::new(),
             behind_warm_up: Vec::new(),
             homes: HashMap::new(),
+            idle: true,
             functions: Vec::new(),
             growing: HashMap::new(),
             grow_asked: HashMap::new(),
             answer_asked: None,
             answer_asked_ns: 0,
+            queued_at: HashMap::new(),
             clock: Clock::default(),
             migrations: HashMap::new(),
             deferred_places: Vec::new(),
@@ -1168,8 +1176,25 @@ impl Scheduler {
             return false;
         }
         self.reply_at_boundary();
+        self.report_idle();
         self.publish_stats(Instant::now());
         formed
+    }
+
+    /// Reports [`Output::Idle`] when the step changed whether the scheduler holds any request:
+    /// one that arrived and waits for a slot, one behind a warm-up request, one the machine
+    /// holds, or one whose inputs the execution cache keeps until its `Forget`. The engine gives
+    /// the GPUs to its shadow sandbox's baseline only while every scheduler is idle
+    /// (`process::shadow`).
+    fn report_idle(&mut self) {
+        let idle = self.cache.is_empty()
+            && self.waiting.is_empty()
+            && self.behind_warm_up.is_empty()
+            && self.homes.is_empty();
+        if idle != self.idle {
+            self.idle = idle;
+            self.emit(Output::Idle(idle));
+        }
     }
 
     /// The batches submitted to every group so far.

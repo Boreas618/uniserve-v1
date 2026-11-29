@@ -24,10 +24,12 @@
 //   B = the input buffer:   [k, m] with ld = input_row_stride;
 //   C = D = the out buffer: [n, m] with ld = out_row_stride.
 //
-// Algorithm choice and the matmul descriptor are the module's own: each shape
-// is asked from cuBLASLt's heuristic once, and its matmul is then reused for
-// every launch of that shape. Serving never times anything; a recorded
-// algorithm choice would arrive as another revision of this source.
+// Algorithm choice is the module's own: each shape is asked from cuBLASLt's
+// heuristic once, and its matmul (the layouts and the algorithm) is then
+// reused, read-only, by every launch of that shape. The operation descriptor,
+// which carries a launch's bias and scale pointers, is each launch's own
+// (`describe`). Serving never times anything; a recorded algorithm choice
+// would arrive as another revision of this source.
 //
 // The workspace is the caller's: every call carries device scratch of
 // `workspace_bytes` bytes, which the heuristic may use up to, taken from the
@@ -95,11 +97,81 @@ const char* cublas_status(cublasStatus_t status) {
   }
 }
 
-/// The matmul of one shape: the operation descriptor, the layouts, the
-/// algorithm cuBLASLt chose for it and the bytes of the call's workspace it
-/// uses.
+/// Initializes `operation`, host storage the caller owns, as the operation of
+/// one launch: the weight (A) transposed for an `[n, k]` weight, the bias
+/// epilogue of a biased module, and the launch's `bias`, `weight_scale` and
+/// `input_scale` pointers (null: no bias, or a scale of one).
+///
+/// The pointers are per-launch state, and cuBLASLt takes an operation's
+/// attributes when `cublasLtMatmul` enqueues the product: it writes them into
+/// the launch's parameters, which a captured graph keeps and replays without
+/// running host code. One descriptor shared by every launch of a shape would
+/// let two threads that enqueue that shape at once (the engine's concurrent
+/// warm-up captures) interleave one launch's attribute writes with the other's
+/// enqueue, and one graph would keep the other capture's bias or scales. So no
+/// launch writes a descriptor another launch can read: each describes its own
+/// operation in host storage of its own, which costs a few host writes and no
+/// allocation, needs no lock, and is free when cuBLASLt returns
+/// (`cublasLtMatmulDescInit` leaves nothing to destroy).
+cublasStatus_t describe(cublasLtMatmulDesc_t operation, const void* bias, const void* weight_scale,
+                        const void* input_scale, std::string* error) {
+  cublasStatus_t status = cublasLtMatmulDescInit(operation, EVOSERVE_ACCUMULATE_TYPE, CUDA_R_32F);
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    *error = std::string("creating the matmul description: ") + cublas_status(status);
+    return status;
+  }
+  const cublasOperation_t operation_a = EVOSERVE_KXN ? CUBLAS_OP_N : CUBLAS_OP_T;
+  const cublasOperation_t operation_b = CUBLAS_OP_N;
+  status = cublasLtMatmulDescSetAttribute(operation, CUBLASLT_MATMUL_DESC_TRANSA, &operation_a,
+                                          sizeof(operation_a));
+  if (status == CUBLAS_STATUS_SUCCESS) {
+    status = cublasLtMatmulDescSetAttribute(operation, CUBLASLT_MATMUL_DESC_TRANSB, &operation_b,
+                                            sizeof(operation_b));
+  }
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    *error = std::string("describing the transpose: ") + cublas_status(status);
+    return status;
+  }
+  if (EVOSERVE_BIAS) {
+    const cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
+    const cudaDataType_t bias_type = EVOSERVE_OUTPUT_TYPE;
+    status = cublasLtMatmulDescSetAttribute(operation, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue,
+                                            sizeof(epilogue));
+    if (status == CUBLAS_STATUS_SUCCESS) {
+      status = cublasLtMatmulDescSetAttribute(operation, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
+                                              &bias_type, sizeof(bias_type));
+    }
+    if (status == CUBLAS_STATUS_SUCCESS) {
+      status = cublasLtMatmulDescSetAttribute(operation, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias,
+                                              sizeof(bias));
+    }
+    if (status != CUBLAS_STATUS_SUCCESS) {
+      *error = std::string("describing the bias epilogue: ") + cublas_status(status);
+      return status;
+    }
+  }
+  // cuBLASLt's A is the weight and its B the input. A module's operand types are its constants,
+  // so an FP8 module's launches carry both scales and every other module's carry none.
+  if (weight_scale != nullptr || input_scale != nullptr) {
+    status = cublasLtMatmulDescSetAttribute(operation, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                                            &weight_scale, sizeof(weight_scale));
+    if (status == CUBLAS_STATUS_SUCCESS) {
+      status = cublasLtMatmulDescSetAttribute(operation, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                                              &input_scale, sizeof(input_scale));
+    }
+    if (status != CUBLAS_STATUS_SUCCESS) {
+      *error = std::string("passing the operands' scales to cuBLASLt: ") + cublas_status(status);
+      return status;
+    }
+  }
+  return CUBLAS_STATUS_SUCCESS;
+}
+
+/// The matmul of one shape: the layouts, the algorithm cuBLASLt chose for
+/// them and the bytes of the call's workspace it uses. Built once under the
+/// cache's lock and read-only afterwards, so concurrent launches share it
+/// without synchronization; the operation is each launch's own (`describe`).
 struct Matmul {
-  cublasLtMatmulDesc_t operation = nullptr;
   cublasLtMatrixLayout_t a = nullptr;
   cublasLtMatrixLayout_t b = nullptr;
   cublasLtMatrixLayout_t c = nullptr;
@@ -108,9 +180,6 @@ struct Matmul {
   size_t workspace_bytes = 0;
 
   ~Matmul() {
-    if (operation != nullptr) {
-      cublasLtMatmulDescDestroy(operation);
-    }
     if (a != nullptr) {
       cublasLtMatrixLayoutDestroy(a);
     }
@@ -202,7 +271,7 @@ struct MatmulKeyHash {
 
 /// The matmul cache. A matmul is built once per shape and device and then
 /// reused; the bias and the operands' scales are the parts that change per
-/// launch, so they are set on the operation each call.
+/// launch, so they are in each launch's own operation (`describe`).
 class MatmulCache {
  public:
   /// Whether a matmul for this shape exists, without building one.
@@ -228,8 +297,9 @@ class MatmulCache {
   }
 
  private:
-  /// Builds one matmul: the operation, the four layouts and the heuristic's
-  /// algorithm with the workspace it asks for.
+  /// Builds one matmul: the four layouts and the heuristic's algorithm with
+  /// the workspace it asks for, chosen for an operation without a launch's
+  /// pointers.
   static bool build(const MatmulKey& key, cublasLtHandle_t handle, Matmul* matmul,
                     std::string* error) {
     const bool kxn = EVOSERVE_KXN;
@@ -237,39 +307,11 @@ class MatmulCache {
     // (nxk, transposed by the operation), B is [k, m] and C, D are [n, m].
     const uint64_t a_rows = kxn ? static_cast<uint64_t>(key.n) : static_cast<uint64_t>(key.k);
     const uint64_t a_columns = kxn ? static_cast<uint64_t>(key.k) : static_cast<uint64_t>(key.n);
-    const cublasOperation_t operation_a = kxn ? CUBLAS_OP_N : CUBLAS_OP_T;
 
-    cublasStatus_t status = cublasLtMatmulDescCreate(&matmul->operation, EVOSERVE_ACCUMULATE_TYPE,
-                                                     CUDA_R_32F);
+    cublasLtMatmulDescOpaque_t operation;
+    cublasStatus_t status = describe(&operation, nullptr, nullptr, nullptr, error);
     if (status != CUBLAS_STATUS_SUCCESS) {
-      *error = std::string("creating the matmul description: ") + cublas_status(status);
       return false;
-    }
-    status = cublasLtMatmulDescSetAttribute(matmul->operation, CUBLASLT_MATMUL_DESC_TRANSA,
-                                            &operation_a, sizeof(operation_a));
-    if (status == CUBLAS_STATUS_SUCCESS) {
-      const cublasOperation_t operation_b = CUBLAS_OP_N;
-      status = cublasLtMatmulDescSetAttribute(matmul->operation, CUBLASLT_MATMUL_DESC_TRANSB,
-                                              &operation_b, sizeof(operation_b));
-    }
-    if (status != CUBLAS_STATUS_SUCCESS) {
-      *error = std::string("describing the transpose: ") + cublas_status(status);
-      return false;
-    }
-    if (EVOSERVE_BIAS) {
-      const cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
-      const cudaDataType_t bias_type = EVOSERVE_OUTPUT_TYPE;
-      status = cublasLtMatmulDescSetAttribute(matmul->operation, CUBLASLT_MATMUL_DESC_EPILOGUE,
-                                              &epilogue, sizeof(epilogue));
-      if (status == CUBLAS_STATUS_SUCCESS) {
-        status = cublasLtMatmulDescSetAttribute(matmul->operation,
-                                                CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bias_type,
-                                                sizeof(bias_type));
-      }
-      if (status != CUBLAS_STATUS_SUCCESS) {
-        *error = std::string("describing the bias epilogue: ") + cublas_status(status);
-        return false;
-      }
     }
 
     status = cublasLtMatrixLayoutCreate(&matmul->a, EVOSERVE_WEIGHT_TYPE, a_rows, a_columns,
@@ -310,7 +352,7 @@ class MatmulCache {
     cublasLtMatmulHeuristicResult_t result{};
     int returned = 0;
     if (status == CUBLAS_STATUS_SUCCESS) {
-      status = cublasLtMatmulAlgoGetHeuristic(handle, matmul->operation, matmul->a, matmul->b,
+      status = cublasLtMatmulAlgoGetHeuristic(handle, &operation, matmul->a, matmul->b,
                                               matmul->c, matmul->d, preference, 1, &result,
                                               &returned);
     }
@@ -386,33 +428,17 @@ extern "C" int evoserve_launch(EvoserveGemmCall* call, void* stream) {
   if (matmul == nullptr) {
     return fail(call, "%s", error.c_str());
   }
-  cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
-  if (EVOSERVE_BIAS) {
-    status = cublasLtMatmulDescSetAttribute(matmul->operation, CUBLASLT_MATMUL_DESC_BIAS_POINTER,
-                                            &call->bias, sizeof(call->bias));
-    if (status != CUBLAS_STATUS_SUCCESS) {
-      return fail(call, "passing the bias to cuBLASLt: %s", cublas_status(status));
-    }
-  }
-  // cuBLASLt's A is the weight and its B the input. A module's operand types are its constants,
-  // so an FP8 module's calls carry both scales and every other module's carry none.
-  if (call->weight_scale != nullptr || call->input_scale != nullptr) {
-    status = cublasLtMatmulDescSetAttribute(matmul->operation,
-                                            CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
-                                            &call->weight_scale, sizeof(call->weight_scale));
-    if (status == CUBLAS_STATUS_SUCCESS) {
-      status = cublasLtMatmulDescSetAttribute(matmul->operation,
-                                              CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
-                                              &call->input_scale, sizeof(call->input_scale));
-    }
-    if (status != CUBLAS_STATUS_SUCCESS) {
-      return fail(call, "passing the operands' scales to cuBLASLt: %s", cublas_status(status));
-    }
+  // This launch's own operation, over its bias and scales (`describe`).
+  cublasLtMatmulDescOpaque_t operation;
+  cublasStatus_t status =
+      describe(&operation, call->bias, call->weight_scale, call->input_scale, &error);
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    return fail(call, "%s", error.c_str());
   }
 
   const float beta = 0.0f;
   void* workspace = matmul->workspace_bytes > 0 ? call->workspace : nullptr;
-  status = cublasLtMatmul(handle, matmul->operation, &call->alpha, call->weight, matmul->a,
+  status = cublasLtMatmul(handle, &operation, &call->alpha, call->weight, matmul->a,
                           call->input, matmul->b, &beta, call->out, matmul->c, call->out, matmul->d,
                           &matmul->algorithm, workspace, matmul->workspace_bytes,
                           reinterpret_cast<cudaStream_t>(stream));

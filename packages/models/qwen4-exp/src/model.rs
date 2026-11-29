@@ -75,7 +75,7 @@ impl DecoderLayer {
                 mesh,
             )?)),
             LayerType::LinearAttention => Mixer::Linear(Box::new(GatedDeltaNet::new(
-                config.gated_delta(),
+                config.gated_delta(weights.dtype()),
                 weights.at("linear_attn"),
                 quantization,
                 config.hidden_size,
