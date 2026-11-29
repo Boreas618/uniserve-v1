@@ -2795,6 +2795,12 @@ impl Node {
         commanded: Option<OwnedFd>,
         previous: Option<handoff::Previous>,
     ) {
+        // Keep a duplicated descriptor so if `apply_address` triggers a second exec (for example,
+        // a new binary submission that also changes `hosts` or `storage_config`), the CLI's
+        // command socket crosses that chained exec and still receives the final convergence report.
+        let chained_connection = commanded
+            .as_ref()
+            .and_then(|descriptor| descriptor.try_clone().ok());
         let mut command = commanded.and_then(|descriptor| {
             command::Connection::resume(descriptor, self.phases())
                 .inspect_err(|error| warn!("the command's connection does not go on: {error:#}"))
@@ -2815,7 +2821,7 @@ impl Node {
                     .map_or_else(CancellationToken::new, command::Connection::held);
                 let submission = Submission {
                     held,
-                    connection: None,
+                    connection: chained_connection,
                     executed: true,
                 };
                 let applied = self.apply_address(submitted.address, submitted.force, &submission);
