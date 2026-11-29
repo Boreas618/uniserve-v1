@@ -164,12 +164,17 @@ async fn revised<T: Send + 'static>(
         .map_err(ChangeError::state)
 }
 
+/// Maximum time the leader waits for member daemons to complete an in-place exec or rollback.
+const MEMBER_EXEC_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// A change a command submitted: what interrupts it, the command's connection, which an exec
-/// hands to the next image, and whether this image was executed for it.
+/// hands to the next image, whether this image was executed for it, and any original previous
+/// image + sysroot to keep across a chained daemon exec.
 struct Submission {
     held: CancellationToken,
     connection: Option<OwnedFd>,
     executed: bool,
+    previous: Option<(OwnedFd, Option<compile::sysroot::Named>)>,
 }
 
 /// Whether this daemon's image locates another sysroot in an environment that states `named`
@@ -331,7 +336,7 @@ async fn member(
         &member_command_stop,
     );
     let start = Starting::new(options, None).context("failed to start this node's daemon")?;
-    let Some(mut daemon) = start_daemon(start, &shutdown)
+    let Some(daemon) = start_daemon(start, &shutdown)
         .await
         .context("failed to start this node's daemon")?
     else {
@@ -345,6 +350,75 @@ async fn member(
         host = %identity.host,
         "serving this node's processes for the leader"
     );
+    Box::pin(member_loop(
+        config,
+        deployment,
+        identity,
+        instance,
+        ready,
+        command_task,
+        member_command_stop,
+        daemon,
+        None,
+        shutdown,
+    ))
+    .await
+}
+
+/// Continues serving a member daemon restored across an in-place `fexecve`.
+pub(crate) async fn run_resumed_member(
+    resumed: handoff::ResumedMember,
+    shutdown: CancellationToken,
+) -> Result<()> {
+    let handoff::ResumedMember {
+        config,
+        deployment,
+        identity,
+        instance,
+        ready,
+        command,
+        daemon,
+        previous,
+    } = resumed;
+    let member_command_stop = CancellationToken::new();
+    let command_task = command::serve_member(
+        command,
+        crate::config::leader_host(&config),
+        &member_command_stop,
+    );
+    Box::pin(member_loop(
+        config,
+        deployment,
+        identity,
+        instance,
+        ready,
+        command_task,
+        member_command_stop,
+        daemon,
+        previous,
+        shutdown,
+    ))
+    .await
+}
+
+/// Core supervision loop for a member daemon: handles planned leader handover promotion and
+/// coordinated member-daemon in-place exec, commit, and rollback without restarting engines.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared member loop state handed from both fresh start and exec resume"
+)]
+async fn member_loop(
+    config: Config,
+    deployment: String,
+    identity: crate::config::Identity,
+    instance: service::Instance,
+    mut ready: Ready,
+    mut command_task: tokio::task::JoinHandle<command::Listener>,
+    mut member_command_stop: CancellationToken,
+    mut daemon: Daemon,
+    mut previous: Option<handoff::Previous>,
+    shutdown: CancellationToken,
+) -> Result<()> {
     loop {
         let stopper = daemon.stopper();
         let mut ended = tokio::task::spawn_blocking(move || daemon.wait_member());
@@ -361,6 +435,189 @@ async fn member(
                 let _ = command_task.await;
                 return Ok(());
             }
+            MemberEnded::ExecCommit(state) => {
+                if previous.take().is_some() {
+                    info!(
+                        host = %identity.host,
+                        "leader committed upgrade; released member rollback image"
+                    );
+                }
+                daemon = Daemon::resume_member_state(*state)
+                    .context("resuming member daemon after upgrade commit")?;
+            }
+            MemberEnded::ExecRollback { id, mut state } => {
+                let Some(prev) = previous.take() else {
+                    if let Err(error) = state.reply_member_exec(id, true, String::new()) {
+                        warn!(id, host = %identity.host, "replying to member rollback failed: {error:#}");
+                    }
+                    daemon = Daemon::resume_member_state(*state)
+                        .context("resuming member daemon after no-op rollback")?;
+                    continue;
+                };
+                let (prev_image, prev_sysroot, _within) = prev.into_parts();
+                member_command_stop.cancel();
+                let command = command_task
+                    .await
+                    .context("recovering the command socket for member exec rollback")?;
+                let ctx = handoff::MemberExecContext {
+                    config: config.clone(),
+                    deployment: deployment.clone(),
+                    identity: identity.clone(),
+                    instance: instance.path().to_path_buf(),
+                    command,
+                    state: *state,
+                };
+                info!(
+                    id,
+                    host = %identity.host,
+                    "executing member daemon back to its previous image on leader rollback"
+                );
+                match handoff::exec_member(ctx, id, prev_image, prev_sysroot, None) {
+                    Ok(never) => match never {},
+                    Err(failure) => {
+                        let handoff::MemberExecFailure {
+                            state,
+                            command,
+                            error,
+                        } = *failure;
+                        let Some(mut state) = state else {
+                            return Err(error.context("member rollback exec lost service state"));
+                        };
+                        let reason = format!("member rollback exec failed: {error:#}");
+                        warn!(id, host = %identity.host, "{reason}");
+                        let _ = state.reply_member_exec(id, false, reason);
+                        member_command_stop = CancellationToken::new();
+                        command_task = command::serve_member(
+                            command,
+                            crate::config::leader_host(&config),
+                            &member_command_stop,
+                        );
+                        daemon = Daemon::resume_member_state(state)
+                            .context("resuming member daemon after rollback exec failure")?;
+                    }
+                }
+            }
+            MemberEnded::Exec(incoming) => {
+                let req = incoming.request;
+                let mut state = incoming.state;
+                let target_sysroot = req.has_sysroot.then(|| {
+                    if req.sysroot.is_empty() {
+                        compile::sysroot::Named::Unset
+                    } else {
+                        compile::sysroot::Named::Path(PathBuf::from(&req.sysroot))
+                    }
+                });
+                let same_image =
+                    !req.digest.is_empty() && req.digest == crate::package::own_image();
+                let same_sysroot = match &target_sysroot {
+                    None => true,
+                    Some(named) => matches!(other_sysroot(named), Ok(false)),
+                };
+                if same_image && same_sysroot {
+                    info!(
+                        id = req.id,
+                        host = %identity.host,
+                        "member daemon already runs target image and sysroot"
+                    );
+                    let _ = state.reply_member_exec(req.id, true, String::new());
+                    daemon = Daemon::resume_member_state(state)
+                        .context("resuming member daemon after idempotent exec")?;
+                    continue;
+                }
+                let prepared = (|| -> Result<(OwnedFd, OwnedFd)> {
+                    let image_path = PathBuf::from(&req.image);
+                    let new_image = std::fs::File::open(&image_path).with_context(|| {
+                        format!(
+                            "opening the image {} on host {}",
+                            image_path.display(),
+                            identity.host
+                        )
+                    })?;
+                    if !req.digest.is_empty() {
+                        let actual =
+                            crate::package::image_digest(&image_path).with_context(|| {
+                                format!(
+                                    "hashing the image {} on host {}",
+                                    image_path.display(),
+                                    identity.host
+                                )
+                            })?;
+                        anyhow::ensure!(
+                            actual == req.digest,
+                            "image {} on host {} has digest {actual}, expected {}",
+                            image_path.display(),
+                            identity.host,
+                            req.digest
+                        );
+                    }
+                    if let Some(named @ compile::sysroot::Named::Path(_)) = &target_sysroot {
+                        named.locate().with_context(|| {
+                            format!("locating target sysroot on host {}", identity.host)
+                        })?;
+                    }
+                    let own = std::fs::File::open(crate::supervision::RUNNING_IMAGE)
+                        .context("opening this member daemon's own image")?;
+                    Ok((OwnedFd::from(new_image), OwnedFd::from(own)))
+                })();
+                let (new_image, own_image) = match prepared {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        let reason = format!("{error:#}");
+                        warn!(
+                            id = req.id,
+                            host = %identity.host,
+                            "refusing member daemon exec: {reason}"
+                        );
+                        let _ = state.reply_member_exec(req.id, false, reason);
+                        daemon = Daemon::resume_member_state(state)
+                            .context("resuming member daemon after refused exec")?;
+                        continue;
+                    }
+                };
+                member_command_stop.cancel();
+                let command = command_task
+                    .await
+                    .context("recovering the command socket for member exec")?;
+                let ctx = handoff::MemberExecContext {
+                    config: config.clone(),
+                    deployment: deployment.clone(),
+                    identity: identity.clone(),
+                    instance: instance.path().to_path_buf(),
+                    command,
+                    state,
+                };
+                info!(
+                    id = req.id,
+                    host = %identity.host,
+                    image = %req.image,
+                    "executing member daemon into target image"
+                );
+                match handoff::exec_member(ctx, req.id, new_image, target_sysroot, Some(own_image))
+                {
+                    Ok(never) => match never {},
+                    Err(failure) => {
+                        let handoff::MemberExecFailure {
+                            state,
+                            command,
+                            error,
+                        } = *failure;
+                        let Some(mut state) = state else {
+                            return Err(error.context("member exec lost service state"));
+                        };
+                        let reason = format!("member daemon exec failed: {error:#}");
+                        warn!(id = req.id, host = %identity.host, "{reason}");
+                        let _ = state.reply_member_exec(req.id, false, reason);
+                        member_command_stop = CancellationToken::new();
+                        command_task = command::serve_member(
+                            command,
+                            crate::config::leader_host(&config),
+                            &member_command_stop,
+                        );
+                        daemon = Daemon::resume_member_state(state)
+                            .context("resuming member daemon after failed exec")?;
+                    }
+                }
+            }
             MemberEnded::Handover(mut incoming) => {
                 let revision = incoming.revision;
                 let prepared =
@@ -368,6 +625,7 @@ async fn member(
                         .await;
                 match prepared {
                     Ok(prepared) => {
+                        drop(previous);
                         let promoted = commit_and_promote(
                             &deployment,
                             &identity,
@@ -1151,18 +1409,14 @@ impl Node {
             held,
             connection,
             executed: false,
+            previous: None,
         };
         self.apply_address(address, true, &submission).await
     }
 
     /// Reads the package at `address` with this image's configuration, checks it names this
-    /// daemon's deployment and validates it, and applies it for `submission`.
-    async fn apply_address(
-        &self,
-        address: String,
-        force: bool,
-        submission: &Submission,
-    ) -> Result<Record, String> {
+    /// daemon's deployment, and validates it.
+    async fn read_and_validate_package(&self, address: String) -> Result<Package, String> {
         let package = tokio::task::spawn_blocking(move || {
             service::logging::timed("read", || Package::read_and_keep(&address))
         })
@@ -1177,9 +1431,150 @@ impl Node {
         }
         crate::config::validate(&package.config, &package.stated)
             .map_err(|error| format!("{error:#}"))?;
+        Ok(package)
+    }
+
+    /// Reads the package at `address` with this image's configuration, checks it names this
+    /// daemon's deployment and validates it, and applies it for `submission`.
+    async fn apply_address(
+        &self,
+        address: String,
+        force: bool,
+        submission: &Submission,
+    ) -> Result<Record, String> {
+        let package = self.read_and_validate_package(address).await?;
         Box::pin(self.apply(package, OPERATOR, None, force, Some(submission)))
             .await
             .map_err(|refused| refused.message)
+    }
+
+    /// Coordinates all connected member daemons to `fexecve` in place into this leader's own
+    /// executable and sysroot. If any member fails or refuses, rolls back every member that
+    /// already upgraded before returning the refusal so leader rollback restores a uniform cluster.
+    async fn upgrade_members(&self, live: &LiveDeployment) -> Result<(), String> {
+        let image = std::env::current_exe()
+            .map_err(|error| format!("locating this leader's executable: {error:#}"))?
+            .to_string_lossy()
+            .into_owned();
+        let digest = crate::package::own_image().to_owned();
+        let sysroot = match compile::sysroot::Named::of_process()
+            .map_err(|error| format!("reading this leader's sysroot: {error:#}"))?
+        {
+            compile::sysroot::Named::Unset => Some(None),
+            compile::sysroot::Named::Path(path) => Some(Some(path.to_string_lossy().into_owned())),
+        };
+        let daemon_arc = Arc::clone(&live.daemon);
+        let mut exec_task = tokio::task::spawn_blocking(move || {
+            let daemon = service::lock(&daemon_arc);
+            let Some(daemon) = daemon.as_ref() else {
+                return Ok(crate::supervision::MemberExecOutcome::default());
+            };
+            daemon.member_exec(image, digest, sysroot)
+        });
+        let outcome = tokio::select! {
+            result = &mut exec_task => match result {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(error)) => return Err(format!("upgrading member daemons failed: {error:#}")),
+                Err(error) => return Err(format!("member daemon upgrade task failed: {error}")),
+            },
+            () = tokio::time::sleep(MEMBER_EXEC_TIMEOUT) => {
+                if let Some(daemon) = service::lock(&live.daemon).as_ref() {
+                    daemon.member_exec_cancel();
+                }
+                return Err(format!(
+                    "member daemons did not finish in-place exec within {}s",
+                    MEMBER_EXEC_TIMEOUT.as_secs()
+                ));
+            }
+            () = self.shutdown.cancelled() => {
+                if let Some(daemon) = service::lock(&live.daemon).as_ref() {
+                    daemon.member_exec_cancel();
+                }
+                return Err("the leader stopped while upgrading member daemons".to_owned());
+            }
+        };
+        if outcome.errors.is_empty() {
+            if !outcome.succeeded.is_empty() {
+                info!(
+                    members = ?outcome.succeeded,
+                    "all connected member daemons upgraded in place"
+                );
+            }
+            return Ok(());
+        }
+        if !outcome.succeeded.is_empty() {
+            warn!(
+                succeeded = ?outcome.succeeded,
+                errors = ?outcome.errors,
+                "rolling back already-upgraded member daemons after partial member exec failure"
+            );
+            self.rollback_member_hosts(live, Some(outcome.succeeded))
+                .await;
+        }
+        let summary = outcome
+            .errors
+            .into_iter()
+            .map(|(host, reason)| format!("{host}: {reason}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        Err(format!("upgrading member daemons failed: {summary}"))
+    }
+
+    /// Notifies connected member daemons that the upgrade committed so they drop rollback backups.
+    fn commit_members(&self, live: &LiveDeployment) {
+        if let Some(daemon) = service::lock(&live.daemon).as_ref() {
+            daemon.member_exec_commit();
+        }
+    }
+
+    /// Rolls back upgraded member daemons (all supporting members, or `hosts` when specified)
+    /// to their held previous images before the leader rolls itself back.
+    async fn rollback_member_hosts(&self, live: &LiveDeployment, hosts: Option<Vec<String>>) {
+        let daemon_arc = Arc::clone(&live.daemon);
+        let mut rollback_task = tokio::task::spawn_blocking(move || {
+            let daemon = service::lock(&daemon_arc);
+            let Some(daemon) = daemon.as_ref() else {
+                return Ok(crate::supervision::MemberExecOutcome::default());
+            };
+            daemon.member_exec_rollback(hosts)
+        });
+        let result = tokio::select! {
+            result = &mut rollback_task => result,
+            () = tokio::time::sleep(MEMBER_EXEC_TIMEOUT) => {
+                if let Some(daemon) = service::lock(&live.daemon).as_ref() {
+                    daemon.member_exec_cancel();
+                }
+                warn!(
+                    timeout_s = MEMBER_EXEC_TIMEOUT.as_secs(),
+                    "timed out waiting for member daemons to roll back"
+                );
+                return;
+            }
+            () = self.shutdown.cancelled() => {
+                if let Some(daemon) = service::lock(&live.daemon).as_ref() {
+                    daemon.member_exec_cancel();
+                }
+                return;
+            }
+        };
+        match result {
+            Ok(Ok(outcome)) => {
+                if !outcome.succeeded.is_empty() {
+                    info!(
+                        members = ?outcome.succeeded,
+                        "rolled back member daemons to their previous images"
+                    );
+                }
+                if !outcome.errors.is_empty() {
+                    warn!(
+                        errors = ?outcome.errors,
+                        "some member daemons reported errors during rollback"
+                    );
+                }
+            }
+            Ok(Err(error)) => warn!("rolling back member daemons failed: {error:#}"),
+            Err(error) => warn!("member daemon rollback task failed: {error}"),
+        }
     }
 
     /// Executes `image` with the deployment handed over and the submission of the package at
@@ -1217,7 +1612,7 @@ impl Node {
                     Next::Apply(submitted),
                     image,
                     Some(sysroot),
-                    Some(own),
+                    Some((own, None)),
                     connection,
                 ))
                 .await
@@ -2666,25 +3061,33 @@ impl Node {
             .and_then(|submission| submission.connection.as_ref())
             .map(OwnedFd::try_clone)
             .transpose();
-        let executed = match connection {
-            Ok(connection) => {
+        let prepared_previous = match submission.and_then(|s| s.previous.as_ref()) {
+            Some((prev_fd, prev_sysroot)) => prev_fd
+                .try_clone()
+                .map(|fd| (fd, prev_sysroot.clone()))
+                .map_err(anyhow::Error::from)
+                .context("duplicating the previous image descriptor"),
+            None => std::fs::File::open(crate::supervision::RUNNING_IMAGE)
+                .context("opening this daemon's own image")
+                .map(|own| (OwnedFd::from(own), None)),
+        };
+        let executed = match (connection, prepared_previous) {
+            (Ok(connection), Ok((prev_fd, prev_sysroot))) => {
                 let prepared = std::fs::File::open(&image)
                     .with_context(|| format!("opening the image {}", image.display()))
                     .and_then(|image| {
-                        let own = std::fs::File::open(crate::supervision::RUNNING_IMAGE)
-                            .context("opening this daemon's own image")?;
                         let ctx = self.exec_context(live)?;
-                        Ok((ctx, OwnedFd::from(image), OwnedFd::from(own)))
+                        Ok((ctx, OwnedFd::from(image)))
                     });
                 match prepared {
-                    Ok((ctx, image, own)) => {
+                    Ok((ctx, image)) => {
                         Box::pin(handoff::exec(
                             ctx,
                             Some(config),
                             Next::Converge(change),
                             image,
                             None,
-                            Some(own),
+                            Some((prev_fd, prev_sysroot)),
                             connection,
                         ))
                         .await
@@ -2692,9 +3095,10 @@ impl Node {
                     Err(error) => Err(error),
                 }
             }
-            Err(error) => {
+            (Err(error), _) => {
                 Err(anyhow::Error::new(error).context("duplicating the command's connection"))
             }
+            (_, Err(error)) => Err(error),
         };
         match executed {
             Ok(never) => match never {},
@@ -2771,12 +3175,18 @@ impl Node {
             ),
         }
         let rolled_back = ended.is_err();
+        if !rolled_back && let Some(live) = self.live() {
+            self.commit_members(&live);
+        }
         if let Some(command) = command.take() {
             command
                 .ended(ended.map_err(|refused| refused.message))
                 .await;
         }
         if let (true, Some(previous)) = (rolled_back, previous) {
+            if let Some(live) = self.live() {
+                self.rollback_member_hosts(&live, None).await;
+            }
             self.execute_previous(previous).await;
         }
     }
@@ -2832,24 +3242,49 @@ impl Node {
                         Err(error) => Err(format!("reading this daemon's executable: {error:#}")),
                     },
                     Some(Err(reason)) => Err(reason),
-                    None => {
-                        // The standby the handed-over epoch keeps starts as the change begins, as
-                        // after the exec of a change this image's predecessor began.
-                        if let Some(live) = self.live() {
-                            live.leader.replicas()[0].start_standby();
+                    None => match self.read_and_validate_package(submitted.address).await {
+                        Ok(package) => {
+                            // Upgrade all connected member daemons into this leader's image and
+                            // sysroot before starting standbys or new-epoch workers on them.
+                            let upgraded = match self.live() {
+                                Some(live) => self.upgrade_members(&live).await,
+                                None => Ok(()),
+                            };
+                            match upgraded {
+                                Ok(()) => {
+                                    // The standby the handed-over epoch keeps starts as the change
+                                    // begins, as after the exec of a change this image's
+                                    // predecessor began.
+                                    if let Some(live) = self.live() {
+                                        live.leader.replicas()[0].start_standby();
+                                    }
+                                    let held = command.as_ref().map_or_else(
+                                        CancellationToken::new,
+                                        command::Connection::held,
+                                    );
+                                    let submission = Submission {
+                                        held,
+                                        connection: chained_connection,
+                                        executed: true,
+                                        previous: previous
+                                            .as_ref()
+                                            .and_then(|prev| prev.clone_backup().ok()),
+                                    };
+                                    Box::pin(self.apply(
+                                        package,
+                                        OPERATOR,
+                                        None,
+                                        submitted.force,
+                                        Some(&submission),
+                                    ))
+                                    .await
+                                    .map_err(|refused| refused.message)
+                                }
+                                Err(reason) => Err(reason),
+                            }
                         }
-                        let held = command
-                            .as_ref()
-                            .map_or_else(CancellationToken::new, command::Connection::held);
-                        let submission = Submission {
-                            held,
-                            connection: chained_connection,
-                            executed: true,
-                        };
-                        let applied =
-                            self.apply_address(submitted.address, submitted.force, &submission);
-                        Box::pin(applied).await
-                    }
+                        Err(reason) => Err(reason),
+                    },
                 }
             }
         };
@@ -2864,10 +3299,16 @@ impl Node {
             }
         }
         let rolled_back = ended.is_err();
+        if !rolled_back && let Some(live) = self.live() {
+            self.commit_members(&live);
+        }
         if let Some(command) = command.take() {
             command.ended(ended).await;
         }
         if let (true, Some(previous)) = (rolled_back, previous) {
+            if let Some(live) = self.live() {
+                self.rollback_member_hosts(&live, None).await;
+            }
             self.execute_previous(previous).await;
         }
     }
@@ -2916,7 +3357,7 @@ impl Node {
                     Next::Serve,
                     previous,
                     sysroot,
-                    Some(own),
+                    Some((own, None)),
                     None,
                 ))
                 .await
@@ -2957,6 +3398,7 @@ impl Node {
             held,
             connection: None,
             executed: true,
+            previous: None,
         };
         Box::pin(self.converge(
             &live,

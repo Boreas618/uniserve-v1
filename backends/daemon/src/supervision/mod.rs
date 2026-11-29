@@ -27,14 +27,18 @@ mod supervisor;
 pub use supervisor::Reaped;
 
 pub(crate) use service::{
-    HandoverOutcome, HandoverTarget, IncomingHandover, ServiceHandoff, Spoken,
+    HandoverOutcome, HandoverTarget, IncomingHandover, IncomingMemberExec, MemberExecOutcome,
+    MemberState, ServiceHandoff, Spoken,
 };
 
-/// How a member daemon's service ended: either stopped cleanly, or received a planned leader
-/// handover payload (keeping its supervised processes and Storage Server alive).
+/// How a member daemon's service ended: stopped cleanly, received a planned leader handover,
+/// or received a coordinated member-daemon exec / commit / rollback command.
 pub(crate) enum MemberEnded {
     Stopped,
     Handover(Box<IncomingHandover>),
+    Exec(Box<IncomingMemberExec>),
+    ExecCommit(Box<MemberState>),
+    ExecRollback { id: u64, state: Box<MemberState> },
 }
 
 /// The process link of an engine that greeted the leader: its engine number, the build its hello
@@ -762,7 +766,11 @@ impl Daemon {
                 self.passed = Some((passed.updater, stop));
                 Ok((passed.handoff, passed.descriptors))
             }
-            service::Ended::Stopped | service::Ended::Handover(_) => {
+            service::Ended::Stopped
+            | service::Ended::Handover(_)
+            | service::Ended::MemberExec(_)
+            | service::Ended::MemberExecCommit(_)
+            | service::Ended::MemberExecRollback { .. } => {
                 anyhow::bail!("the daemon's service stopped before it passed on")
             }
             service::Ended::Refused(service::Refused { error, serving }) => {
@@ -952,8 +960,77 @@ impl Daemon {
         }
     }
 
-    /// Waits for a member daemon's service thread, returning either [`MemberEnded::Stopped`] or
-    /// [`MemberEnded::Handover`] when the leader handed leadership to this node.
+    /// Asks every connected member daemon to `fexecve` in place into `image` (verified against
+    /// `digest` when non-empty) with the stated `EVOSERVE_SYSROOT` (`None` keeps the member's
+    /// environment, `Some(None)` unsets it, `Some(Some(path))` sets it), returning once every
+    /// member has replied or disconnected.
+    pub(crate) fn member_exec(
+        &self,
+        image: String,
+        digest: String,
+        sysroot: Option<Option<String>>,
+    ) -> anyhow::Result<MemberExecOutcome> {
+        let handover = self
+            .handover
+            .as_ref()
+            .context("this daemon is not leading a deployment")?;
+        let (has_sysroot, sysroot) = match sysroot {
+            None => (false, String::new()),
+            Some(None) => (true, String::new()),
+            Some(Some(path)) => (true, path),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        handover
+            .send(service::HandoverOp::MemberExec {
+                image,
+                digest,
+                has_sysroot,
+                sysroot,
+                reply: tx,
+            })
+            .map_err(|_| anyhow::anyhow!("the daemon's service stopped"))?;
+        rx.recv().map_err(|_| {
+            anyhow::anyhow!("the daemon's service stopped while awaiting member exec replies")
+        })
+    }
+
+    /// Asks connected member daemons (all supporting members, or only `hosts` when specified)
+    /// to exec back to the previous image and sysroot they kept before their last `member_exec`.
+    pub(crate) fn member_exec_rollback(
+        &self,
+        hosts: Option<Vec<String>>,
+    ) -> anyhow::Result<MemberExecOutcome> {
+        let handover = self
+            .handover
+            .as_ref()
+            .context("this daemon is not leading a deployment")?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        handover
+            .send(service::HandoverOp::MemberExecRollback { hosts, reply: tx })
+            .map_err(|_| anyhow::anyhow!("the daemon's service stopped"))?;
+        rx.recv().map_err(|_| {
+            anyhow::anyhow!(
+                "the daemon's service stopped while awaiting member exec rollback replies"
+            )
+        })
+    }
+
+    /// Notifies connected member daemons that the update committed so they may drop their held
+    /// previous-image rollback descriptors.
+    pub(crate) fn member_exec_commit(&self) {
+        if let Some(handover) = &self.handover {
+            let _ = handover.send(service::HandoverOp::MemberExecCommit);
+        }
+    }
+
+    /// Cancels an active member-exec wait in the leader's service.
+    pub(crate) fn member_exec_cancel(&self) {
+        if let Some(handover) = &self.handover {
+            let _ = handover.send(service::HandoverOp::MemberExecCancel);
+        }
+    }
+
+    /// Waits for a member daemon's service thread, returning why it yielded.
     pub(crate) fn wait_member(mut self) -> anyhow::Result<MemberEnded> {
         let Some(thread) = self.thread.take() else {
             return Ok(MemberEnded::Stopped);
@@ -963,15 +1040,20 @@ impl Daemon {
             .map_err(|_| anyhow::anyhow!("the daemon's service panicked"))?;
         match served? {
             service::Ended::Handover(incoming) => Ok(MemberEnded::Handover(incoming)),
+            service::Ended::MemberExec(incoming) => Ok(MemberEnded::Exec(incoming)),
+            service::Ended::MemberExecCommit(state) => Ok(MemberEnded::ExecCommit(state)),
+            service::Ended::MemberExecRollback { id, state } => {
+                Ok(MemberEnded::ExecRollback { id, state })
+            }
             service::Ended::Stopped | service::Ended::Passed(_) | service::Ended::Refused(_) => {
                 Ok(MemberEnded::Stopped)
             }
         }
     }
 
-    /// Resumes serving as a member after a handover was refused, preserving `incoming`'s live
-    /// supervisor, Storage Server, and leader connection.
-    pub(crate) fn resume_member(incoming: IncomingHandover) -> anyhow::Result<Self> {
+    /// Resumes serving as a member from a live [`MemberState`], preserving its supervised
+    /// processes, Storage Server, and leader connection.
+    pub(crate) fn resume_member_state(state: MemberState) -> anyhow::Result<Self> {
         let waker = Waker::new().context("creating the daemon's waker")?;
         let wake = waker.wake();
         let requested = Arc::new(AtomicBool::new(false));
@@ -985,16 +1067,27 @@ impl Daemon {
             .name("daemon".into())
             .spawn(move || {
                 let served = service::serve_member(
-                    incoming.local,
-                    incoming.leader,
-                    incoming.version,
-                    incoming.lease,
+                    state.local,
+                    state.leader,
+                    state.version,
+                    state.lease,
                     &mut stop,
                 );
                 (served, stop)
             })
             .context("resuming member daemon service")?;
         Ok(Self::running(None, requested, handoff, wake, thread, None))
+    }
+
+    /// Resumes serving as a member after a handover was refused, preserving `incoming`'s live
+    /// supervisor, Storage Server, and leader connection.
+    pub(crate) fn resume_member(incoming: IncomingHandover) -> anyhow::Result<Self> {
+        Self::resume_member_state(MemberState {
+            local: incoming.local,
+            leader: incoming.leader,
+            version: incoming.version,
+            lease: incoming.lease,
+        })
     }
 
     /// Promotes a member daemon's live [`service::Local`] (already supervising this host's engines
@@ -1354,6 +1447,7 @@ pub(super) fn join_endpoint(
             handover_revision,
             handover_taken,
             handover_refused,
+            supports_exec: true,
         })),
     })?;
     // The welcome, or a stop: the wait blocks on the connection and the stop's waker.
@@ -2480,5 +2574,276 @@ mod tests {
         assert!(!pid_alive(spawned.pid));
         third_member.stop().unwrap();
         promoted.stop().unwrap();
+    }
+
+    #[test]
+    fn member_exec_handoff_preserves_running_process_and_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = sleeper_image(dir.path());
+        let (join_listener, join_ep) = Daemon::bind_join(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let mk_opts = |rank: u32, host: &str, ip: [u8; 4]| {
+            let runtime_dir = dir.path().join(host);
+            std::fs::create_dir_all(&runtime_dir).unwrap();
+            DaemonOptions {
+                deployment: "exec-ok".to_owned(),
+                runtime: ::service::RuntimeDirectory::within(&runtime_dir).unwrap(),
+                gpus: dir.path().join(format!("{host}.gpus")),
+                nnodes: 2,
+                node_rank: rank,
+                host: host.to_owned(),
+                address: Some(ip.into()),
+                dist_init_addr: Some(join_ep.clone()),
+                socket: dir.path().join(format!("{host}.sock")),
+                join_timeout: JOIN_TIMEOUT,
+                join_wait: JOIN_WAIT,
+                node_lease: lease::DEFAULT_NODE_LEASE,
+                storage: storage::Settings::default(),
+                image: image.clone(),
+            }
+        };
+        let leader_thread = std::thread::spawn({
+            let opts = mk_opts(0, "leader", [127, 0, 0, 1]);
+            move || Daemon::start(opts, Some(join_listener)).unwrap()
+        });
+        let member = Daemon::start(mk_opts(1, "member", [127, 0, 0, 2]), None).unwrap();
+        let mut leader = leader_thread.join().unwrap();
+
+        let leader_addr = leader.address().unwrap().to_owned();
+        let mut client = connect_client(&leader_addr, "exec-ok");
+        let spawned = ask(
+            &mut client,
+            1,
+            request::Kind::Spawn(proto::process::Spawn {
+                host: "member".to_owned(),
+                group: "engine".to_owned(),
+                rank: 0,
+                generation: 50,
+                launch: cpu_launch("member", 50, 50),
+                ..Default::default()
+            }),
+        );
+        let Some(reply::Kind::Spawned(spawned)) = spawned.kind else {
+            panic!("spawn on member failed: {spawned:?}");
+        };
+        assert!(pid_alive(spawned.pid));
+
+        let member_thread = std::thread::spawn(move || {
+            let MemberEnded::Exec(incoming) = member.wait_member().unwrap() else {
+                panic!("expected MemberEnded::Exec");
+            };
+            assert_eq!(incoming.request.image, "/opt/evoserve/next");
+            assert_eq!(incoming.request.digest, "abc123");
+            assert!(incoming.request.has_sysroot);
+            assert_eq!(incoming.request.sysroot, "/opt/evoserve/sysroot");
+            let id = incoming.request.id;
+            // Exercise the full ServiceHandoff::Member serialize -> adopt round trip.
+            let (handoff, fds) = incoming
+                .state
+                .hand_over()
+                .map_err(|failure| failure.error)
+                .unwrap();
+            let mut adopted = MemberState::adopt("member".to_owned(), handoff, fds).unwrap();
+            adopted.reply_member_exec(id, true, String::new()).unwrap();
+            let member = Daemon::resume_member_state(adopted).unwrap();
+
+            let MemberEnded::ExecCommit(state) = member.wait_member().unwrap() else {
+                panic!("expected MemberEnded::ExecCommit");
+            };
+            Daemon::resume_member_state(*state).unwrap()
+        });
+
+        let outcome = leader
+            .member_exec(
+                "/opt/evoserve/next".to_owned(),
+                "abc123".to_owned(),
+                Some(Some("/opt/evoserve/sysroot".to_owned())),
+            )
+            .unwrap();
+        assert_eq!(outcome.succeeded, vec!["member".to_owned()]);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert!(
+            pid_alive(spawned.pid),
+            "supervised engine on member must survive member exec handoff"
+        );
+
+        leader.member_exec_commit();
+        let mut member = member_thread.join().unwrap();
+
+        let stopped = ask(
+            &mut client,
+            2,
+            request::Kind::Stop(Stop {
+                group: "engine".to_owned(),
+                generation: Some(50),
+            }),
+        );
+        assert!(stopped.error.is_empty(), "{stopped:?}");
+        assert!(!pid_alive(spawned.pid));
+        member.stop().unwrap();
+        leader.stop().unwrap();
+    }
+
+    #[test]
+    fn member_exec_partial_failure_rolls_back_upgraded_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = sleeper_image(dir.path());
+        let (join_listener, join_ep) = Daemon::bind_join(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let mk_opts = |rank: u32, host: &str, ip: [u8; 4]| {
+            let runtime_dir = dir.path().join(host);
+            std::fs::create_dir_all(&runtime_dir).unwrap();
+            DaemonOptions {
+                deployment: "exec-rb".to_owned(),
+                runtime: ::service::RuntimeDirectory::within(&runtime_dir).unwrap(),
+                gpus: dir.path().join(format!("{host}.gpus")),
+                nnodes: 3,
+                node_rank: rank,
+                host: host.to_owned(),
+                address: Some(ip.into()),
+                dist_init_addr: Some(join_ep.clone()),
+                socket: dir.path().join(format!("{host}.sock")),
+                join_timeout: JOIN_TIMEOUT,
+                join_wait: JOIN_WAIT,
+                node_lease: lease::DEFAULT_NODE_LEASE,
+                storage: storage::Settings::default(),
+                image: image.clone(),
+            }
+        };
+        let leader_thread = std::thread::spawn({
+            let opts = mk_opts(0, "leader", [127, 0, 0, 1]);
+            move || Daemon::start(opts, Some(join_listener)).unwrap()
+        });
+        let m1 = Daemon::start(mk_opts(1, "m1", [127, 0, 0, 2]), None).unwrap();
+        let m2 = Daemon::start(mk_opts(2, "m2", [127, 0, 0, 3]), None).unwrap();
+        let mut leader = leader_thread.join().unwrap();
+
+        let leader_addr = leader.address().unwrap().to_owned();
+        let mut client = connect_client(&leader_addr, "exec-rb");
+        let s1 = ask(
+            &mut client,
+            1,
+            request::Kind::Spawn(proto::process::Spawn {
+                host: "m1".to_owned(),
+                group: "engine".to_owned(),
+                rank: 0,
+                generation: 60,
+                launch: cpu_launch("m1", 60, 60),
+                ..Default::default()
+            }),
+        );
+        let Some(reply::Kind::Spawned(s1)) = s1.kind else {
+            panic!("spawn on m1 failed: {s1:?}");
+        };
+
+        let m1_thread = std::thread::spawn(move || {
+            let MemberEnded::Exec(mut incoming) = m1.wait_member().unwrap() else {
+                panic!("m1 expected MemberEnded::Exec");
+            };
+            incoming
+                .state
+                .reply_member_exec(incoming.request.id, true, String::new())
+                .unwrap();
+            let m1 = Daemon::resume_member_state(incoming.state).unwrap();
+
+            let MemberEnded::ExecRollback { id, mut state } = m1.wait_member().unwrap() else {
+                panic!("m1 expected MemberEnded::ExecRollback");
+            };
+            state.reply_member_exec(id, true, String::new()).unwrap();
+            Daemon::resume_member_state(*state).unwrap()
+        });
+        let m2_thread = std::thread::spawn(move || {
+            let MemberEnded::Exec(mut incoming) = m2.wait_member().unwrap() else {
+                panic!("m2 expected MemberEnded::Exec");
+            };
+            incoming
+                .state
+                .reply_member_exec(
+                    incoming.request.id,
+                    false,
+                    "opening /missing/evoserve: ENOENT".to_owned(),
+                )
+                .unwrap();
+            Daemon::resume_member_state(incoming.state).unwrap()
+        });
+
+        let outcome = leader
+            .member_exec("/missing/evoserve".to_owned(), "deadbeef".to_owned(), None)
+            .unwrap();
+        assert_eq!(outcome.succeeded, vec!["m1".to_owned()]);
+        assert_eq!(
+            outcome.errors,
+            vec![(
+                "m2".to_owned(),
+                "opening /missing/evoserve: ENOENT".to_owned()
+            )]
+        );
+
+        let rb = leader
+            .member_exec_rollback(Some(outcome.succeeded))
+            .unwrap();
+        assert_eq!(rb.succeeded, vec!["m1".to_owned()]);
+        assert!(rb.errors.is_empty(), "{:?}", rb.errors);
+
+        let mut m1 = m1_thread.join().unwrap();
+        let mut m2 = m2_thread.join().unwrap();
+        assert!(
+            pid_alive(s1.pid),
+            "m1 supervised process must survive partial failure and rollback"
+        );
+        m1.stop().unwrap();
+        m2.stop().unwrap();
+        leader.stop().unwrap();
+    }
+
+    #[test]
+    fn member_disconnect_during_exec_fails_without_hanging() {
+        let dir = tempfile::tempdir().unwrap();
+        let (join_listener, join_ep) = Daemon::bind_join(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let mk_opts = |rank: u32, host: &str, ip: [u8; 4]| {
+            let runtime_dir = dir.path().join(host);
+            std::fs::create_dir_all(&runtime_dir).unwrap();
+            DaemonOptions {
+                deployment: "exec-lost".to_owned(),
+                runtime: ::service::RuntimeDirectory::within(&runtime_dir).unwrap(),
+                gpus: dir.path().join(format!("{host}.gpus")),
+                nnodes: 2,
+                node_rank: rank,
+                host: host.to_owned(),
+                address: Some(ip.into()),
+                dist_init_addr: Some(join_ep.clone()),
+                socket: dir.path().join(format!("{host}.sock")),
+                join_timeout: JOIN_TIMEOUT,
+                join_wait: JOIN_WAIT,
+                node_lease: lease::DEFAULT_NODE_LEASE,
+                storage: storage::Settings::default(),
+                image: PathBuf::from("/bin/true"),
+            }
+        };
+        let leader_thread = std::thread::spawn({
+            let opts = mk_opts(0, "leader", [127, 0, 0, 1]);
+            move || Daemon::start(opts, Some(join_listener)).unwrap()
+        });
+        let member = Daemon::start(mk_opts(1, "member", [127, 0, 0, 2]), None).unwrap();
+        let mut leader = leader_thread.join().unwrap();
+
+        let member_thread = std::thread::spawn(move || {
+            let MemberEnded::Exec(incoming) = member.wait_member().unwrap() else {
+                panic!("expected MemberEnded::Exec");
+            };
+            drop(incoming);
+        });
+
+        let outcome = leader
+            .member_exec("/bin/true".to_owned(), String::new(), None)
+            .unwrap();
+        member_thread.join().unwrap();
+        assert!(outcome.succeeded.is_empty());
+        assert_eq!(outcome.errors.len(), 1);
+        assert_eq!(outcome.errors[0].0, "member");
+        assert!(
+            outcome.errors[0].1.contains("disconnected"),
+            "{}",
+            outcome.errors[0].1
+        );
+        leader.stop().unwrap();
     }
 }
