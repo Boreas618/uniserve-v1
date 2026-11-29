@@ -403,6 +403,31 @@ impl Pair {
         self.enqueue(request, owner.zip(group));
     }
 
+    /// Submits `keys` for eviction in as few `Request::Evict` batches as the ring allows (each
+    /// response at most a quarter of a ring, matching [`Pair::submit_grows`]). Keeps each chunk
+    /// behind any pending stamps/grows via [`Pair::submit`].
+    pub(super) fn submit_evicts(&mut self, keys: Vec<storage::Key>) {
+        if keys.is_empty() {
+            return;
+        }
+        let bound = self.ring() / 4;
+        // Reserve header + length-word + alignment headroom so both the submission record and
+        // `Completion::Evicted` stay comfortably within `bound`.
+        let max_keys = (bound.saturating_sub(64) / KEY).max(1);
+        if keys.len() <= max_keys {
+            self.submit(runtime::Request::Evict { keys });
+            return;
+        }
+        let mut iter = keys.into_iter();
+        loop {
+            let chunk: Vec<storage::Key> = iter.by_ref().take(max_keys).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            self.submit(runtime::Request::Evict { keys: chunk });
+        }
+    }
+
     /// Takes the `Grow` items of one step on `group`, whose batch `stamp` writes their pages.
     ///
     /// The items of owners that wait for nothing leave together, as few requests as the
