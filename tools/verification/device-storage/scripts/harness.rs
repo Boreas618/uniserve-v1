@@ -1,0 +1,517 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::process::exit;
+
+use evoserve_core::device_storage::{
+    Allocate, Close, DeploymentId, DeviceStorage, EpochId, GetMode, HeadId, Image, Input, Kill,
+    LocationId, Move, Open, Output, ProcId, ProcIdentity, ProcLifecycle, Put, Retainer,
+    SessionId, ShootState, StorageId, StorageState, TensorAccess, TensorRecord,
+};
+use evoserve_core::key::Key;
+use evoserve_core::machine::{Machine, drain};
+
+fn violated(prop: &str, msg: String) -> ! {
+    println!("VIOLATED:{prop}: {msg}");
+    exit(1);
+}
+
+/// A scenario's own premise failed: the run shows nothing about a property.
+fn premise(ok: bool, msg: &str) {
+    if !ok {
+        println!("PREMISE: {msg}");
+        exit(2);
+    }
+}
+
+fn key(i: u8) -> Key {
+    Key([i; 32])
+}
+
+const GPU: LocationId = 1;
+const HOST: LocationId = 2;
+
+/// The machine and the backend around it: the outputs that await an answer, the size the
+/// allocator made each storage, and whether the Transfer Server is connected.
+struct Rig {
+    m: DeviceStorage,
+    kills: BTreeMap<ProcId, Kill>,
+    allocs: BTreeMap<StorageId, Allocate>,
+    moves: BTreeMap<StorageId, Move>,
+    opens: BTreeMap<SessionId, Open>,
+    closes: BTreeMap<SessionId, Close>,
+    made: BTreeMap<StorageId, u64>,
+    ts_conn: bool,
+    tag: u64,
+}
+
+impl Rig {
+    fn new() -> Self {
+        Rig {
+            m: DeviceStorage::new(vec![GPU]),
+            kills: BTreeMap::new(),
+            allocs: BTreeMap::new(),
+            moves: BTreeMap::new(),
+            opens: BTreeMap::new(),
+            closes: BTreeMap::new(),
+            made: BTreeMap::new(),
+            ts_conn: false,
+            tag: 0,
+        }
+    }
+
+    /// Takes `input`, holds the outputs that await an answer, forgets the storages the
+    /// machine releases, checks every property, and returns the other outputs.
+    fn take(&mut self, input: Input) -> Vec<String> {
+        let token = match &input {
+            Input::OpenSession { token, .. } => Some(*token),
+            _ => None,
+        };
+        let before = self.m.image();
+        self.m.take(input);
+        let mut said = Vec::new();
+        for out in drain(&mut self.m) {
+            match out {
+                Output::Kill(k) => {
+                    self.kills.insert(k.proc_id(), k);
+                }
+                Output::Allocate(a) => {
+                    self.allocs.insert(a.storage(), a);
+                }
+                Output::Move(m) => {
+                    self.moves.insert(m.target(), m);
+                }
+                Output::Open(o) => {
+                    self.opens.insert(o.session(), o);
+                }
+                Output::Close(c) => {
+                    self.closes.insert(c.session(), c);
+                }
+                Output::Release(r) => {
+                    for s in r.storages() {
+                        self.made.remove(s);
+                    }
+                    said.push(format!("{r:?}"));
+                }
+                other => said.push(format!("{other:?}")),
+            }
+        }
+        let after = self.m.image();
+        check_step(&before, &after, token);
+        self.check_state(&after);
+        said
+    }
+
+    fn head(&mut self, head: HeadId, deployment: DeploymentId) {
+        self.take(Input::HeadConnect { head, deployment });
+    }
+
+    fn claim(&mut self, head: HeadId, epoch: EpochId, retire: Vec<EpochId>, secret: u128) -> Vec<String> {
+        self.take(Input::Claim { head, claimant: 0, scopes: vec![1], epoch, retire, secret })
+    }
+
+    fn publish(&mut self, head: HeadId, epochs: Vec<EpochId>) {
+        self.take(Input::Publish { head, epochs });
+    }
+
+    /// Process `p` of scope 1 starts with the token `token` and connects.
+    fn launch(&mut self, p: ProcId, deployment: DeploymentId, generation: u64, epoch: EpochId, token: Option<u128>) {
+        let identity = ProcIdentity { deployment, scope: 1, generation };
+        self.take(Input::LaunchProc { proc_id: p, identity, epoch, token });
+        self.take(Input::ConnectProc { proc_id: p });
+    }
+
+    fn reserve(&mut self, p: ProcId, limit: Option<u64>, items: Vec<(u8, u64)>) -> Vec<String> {
+        self.take(Input::Reserve { proc_id: p, gpu: GPU, limit, items })
+    }
+
+    /// `p` asks for `bytes` at `location`: the storage the machine creates for it, if any.
+    fn allocate(&mut self, p: ProcId, location: LocationId, bytes: u64) -> Option<StorageId> {
+        self.tag += 1;
+        let pending: BTreeSet<StorageId> = self.allocs.keys().copied().collect();
+        self.take(Input::Allocate { proc_id: p, location, bytes, tag: self.tag });
+        self.allocs.keys().copied().find(|s| !pending.contains(s))
+    }
+
+    /// The allocator made storage `s`, `observed` bytes long.
+    fn made(&mut self, s: StorageId, observed: u64) -> Vec<String> {
+        let a = self.allocs.remove(&s).expect("an allocation awaits its size");
+        self.made.insert(s, observed);
+        self.take(a.done(observed))
+    }
+
+    /// An allocation of `bytes` made at that size, its storage.
+    fn storage(&mut self, p: ProcId, location: LocationId, bytes: u64) -> StorageId {
+        let s = self.allocate(p, location, bytes);
+        premise(s.is_some(), "the allocation is asked for");
+        let s = s.unwrap();
+        let said = self.made(s, bytes);
+        premise(said.iter().any(|o| o.starts_with("Granting")), "the allocation is granted");
+        s
+    }
+
+    fn put(&mut self, p: ProcId, k: u8, access: TensorAccess, storage: StorageId) -> Vec<String> {
+        let t = Put { key: key(k), access, storage, offset: 0, len: 1, meta: Vec::new() };
+        self.take(Input::Put { proc_id: p, tensors: vec![t] })
+    }
+
+    fn get(&mut self, p: ProcId, k: u8, mode: GetMode) -> Vec<String> {
+        self.take(Input::Get { proc_id: p, keys: vec![key(k)], at: Vec::new(), mode })
+    }
+
+    fn tensor(&self, k: u8, location: LocationId) -> Option<&TensorRecord> {
+        self.m.tensor(key(k), location)
+    }
+
+    /// QuotaBound (S1), every storage at the size its allocator made it; OneWriter (S2);
+    /// ReservedLive (S3); Layout (S8).
+    fn check_state(&self, img: &Image) {
+        let procs: BTreeMap<ProcId, _> = img.procs.iter().map(|(p, st)| (*p, st)).collect();
+        for (d, _) in &img.deployments {
+            for g in &img.gpu_locations {
+                let q = self.m.quota(*d, *g);
+                let Some(limit) = q.limit else { continue };
+                let mut bytes: u64 = 0;
+                for (s, st) in &img.storages {
+                    if st.owner == *d && st.location == *g {
+                        bytes += self.made.get(s).copied().unwrap_or(st.size);
+                    }
+                }
+                let usage = bytes.saturating_add(q.reservations.unwrap_or(u64::MAX)).saturating_add(q.transfer.unwrap_or(u64::MAX));
+                if usage > limit {
+                    violated("QuotaBound", format!("deployment {d} on GPU {g} holds {usage} bytes past its limit {limit}"));
+                }
+            }
+        }
+        for (p, st) in &img.procs {
+            if !st.reservations.is_empty() && st.lifecycle != ProcLifecycle::Connected {
+                violated("ReservedLive", format!("process {p} reserves while {:?}", st.lifecycle));
+            }
+        }
+        if !img.ts_reservations.is_empty() && !self.ts_conn {
+            violated("ReservedLive", format!("the Transfer Server's reservations {:?} outlive its connection", img.ts_reservations));
+        }
+        for ((k, loc), t) in &img.tensors {
+            let live = t.wrote.iter().filter(|q| procs.get(q).is_some_and(|st| st.alive)).count();
+            if live > 1 {
+                violated("OneWriter", format!("{} live writers of {k:?} at {loc}: {:?}", live, t.wrote));
+            }
+            match img.storages.iter().find(|(s, _)| *s == t.storage) {
+                Some((_, s)) => {
+                    if t.offset + t.len > s.size {
+                        violated("WithinStorage", format!("{k:?} at {loc} past the end of storage {}", t.storage));
+                    }
+                    if s.state != StorageState::Retained || s.location != *loc || s.owner != t.publisher.0 {
+                        violated("OwnStorage", format!("{k:?} at {loc} in storage {} {s:?}", t.storage));
+                    }
+                }
+                None => violated("OwnStorage", format!("{k:?} at {loc} in storage {}, which the machine does not hold", t.storage)),
+            }
+            if t.retainers.iter().any(|r| r.0 != t.publisher.0) {
+                violated("OwnStorage", format!("{k:?} at {loc} of deployment {} retained by {:?}", t.publisher.0, t.retainers));
+            }
+            if t.access == TensorAccess::Private
+                && img.tensors.iter().any(|((k2, l2), u)| (k2, l2) != (k, loc) && u.storage == t.storage)
+            {
+                violated("ExclusiveAlone", format!("{k:?} at {loc} shares storage {}", t.storage));
+            }
+        }
+        for (s, st) in &img.storages {
+            let holds = img.tensors.iter().any(|(_, t)| t.storage == *s);
+            if (st.state == StorageState::Retained) != holds {
+                violated("StorageHeld", format!("storage {s} {:?} holding a tensor: {holds}", st.state));
+            }
+        }
+    }
+}
+
+/// `GrantOK(q, t)` of `StorageSafety.tla` in the state `img`.
+fn grant_ok(img: &Image, q: ProcId, t: &TensorRecord) -> bool {
+    let Some((_, st)) = img.procs.iter().find(|(p, _)| *p == q) else { return false };
+    let d = st.identity.deployment;
+    let Some((_, dep)) = img.deployments.iter().find(|(x, _)| *x == d) else { return false };
+    let holds = st.claim > 0 && st.claim == dep.claim && dep.epochs.contains(&st.epoch);
+    let private = |e: EpochId| (dep.epochs.contains(&e) && !dep.published.contains(&e)) || dep.discarded.contains(&e);
+    holds && t.publisher.0 == d && (t.publisher.1 == st.epoch || !private(t.publisher.1))
+}
+
+/// `Scoped` and `SessionScoped` (S2) and `Retired` (S5) of a step from `before` to `after`;
+/// `token` is the token an opening of a session stated.
+fn check_step(before: &Image, after: &Image, token: Option<Option<u128>>) {
+    let retainer = |st: &evoserve_core::device_storage::ProcState| -> Retainer { (st.identity.deployment, st.identity.scope, st.epoch) };
+    let old = |id: &(Key, LocationId)| before.tensors.iter().find(|(x, _)| x == id).map(|(_, t)| t);
+    for (id, t) in &after.tensors {
+        let prev = old(id);
+        for r in &t.retainers {
+            if prev.is_some_and(|p| p.retainers.contains(r)) {
+                continue;
+            }
+            let granted = before.procs.iter().any(|(q, st)| retainer(st) == *r && grant_ok(before, *q, t));
+            // A retainer a relocation carries from a copy of the key it took away.
+            let carried = before.tensors.iter().any(|(from, u)| {
+                from.0 == id.0 && from != id && !after.tensors.iter().any(|(x, _)| x == from) && u.retainers.contains(r)
+            });
+            if !granted && !carried {
+                violated("Scoped", format!("retainer {r:?} of {:?} at {}", id.0, id.1));
+            }
+        }
+        if let Some(w) = t.writer {
+            if prev.map_or(true, |p| p.writer != Some(w)) && !grant_ok(before, w, t) {
+                violated("Scoped", format!("writer {w} of {:?} at {}", id.0, id.1));
+            }
+        }
+        for q in &t.standby {
+            if !prev.is_some_and(|p| p.standby.contains(q)) && !grant_ok(before, *q, t) {
+                violated("Scoped", format!("standby {q} of {:?} at {}", id.0, id.1));
+            }
+        }
+    }
+    for (p, st) in &after.procs {
+        let prev = before.procs.iter().find(|(q, _)| q == p).map(|(_, s)| s);
+        let grew = st.reservations.iter().any(|(slot, b)| {
+            *b > prev.and_then(|s| s.reservations.iter().find(|(x, _)| x == slot)).map_or(0, |(_, v)| *v)
+        });
+        if grew {
+            let dep = before.deployments.iter().find(|(d, _)| *d == st.identity.deployment).map(|(_, d)| d);
+            let current = prev.is_some_and(|s| s.claim > 0 && dep.is_some_and(|d| d.claim == s.claim));
+            if !current {
+                violated("Scoped", format!("process {p} reserves more under a claim not current"));
+            }
+        }
+    }
+    for ((d, e, g), (h, _)) in &after.sessions {
+        if before.sessions.iter().any(|(k, _)| *k == (*d, *e, *g)) {
+            continue;
+        }
+        let dep = before.deployments.iter().find(|(x, _)| x == d).map(|(_, x)| x);
+        let head_ok = before.heads.iter().any(|(x, (hd, c))| x == h && hd == d && *c);
+        let claim_ok = dep.is_some_and(|dep| dep.claim > 0 && token == Some(Some(dep.secret)) && dep.epochs.contains(e));
+        if !head_ok || !claim_ok {
+            violated("SessionScoped", format!("session {:?} opened by head {h} with token {token:?}", (d, e, g)));
+        }
+    }
+    for (d, dep) in &before.deployments {
+        let Some((_, dep1)) = after.deployments.iter().find(|(x, _)| x == d) else { continue };
+        for e in &dep.epochs {
+            let retired = !dep1.epochs.contains(e) && (dep1.claim == dep.claim || !dep.published.contains(e));
+            if retired && after.tensors.iter().any(|(_, t)| t.retainers.iter().any(|r| r.0 == *d && r.2 == *e)) {
+                violated("Retired", format!("retired epoch {e} of deployment {d} still retains a tensor"));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// One scenario per hazard. Each states its premise and then takes the step the hazard's
+// guard refuses in the design; the properties are checked after every step.
+// ---------------------------------------------------------------------------
+
+/// A limit stated below the usage: refused in the design.
+fn shrinking_limit() {
+    let mut r = Rig::new();
+    r.head(1, 1);
+    r.claim(1, 1, vec![], 11);
+    r.launch(1, 1, 1, 1, Some(11));
+    let s = r.storage(1, GPU, 2);
+    r.put(1, 1, TensorAccess::Shared, s);
+    premise(r.m.quota(1, GPU).storages == 2, "the deployment holds two bytes");
+    r.reserve(1, Some(1), vec![]);
+}
+
+/// An allocation past the limit: refused in the design.
+fn no_admission() {
+    let mut r = Rig::new();
+    r.head(1, 1);
+    r.claim(1, 1, vec![], 11);
+    r.launch(1, 1, 1, 1, Some(11));
+    r.reserve(1, Some(2), vec![]);
+    premise(r.m.quota(1, GPU).limit == Some(2), "a limit of two bytes stands");
+    r.allocate(1, GPU, 3);
+}
+
+/// An allocation of one byte the allocator made two beside one of two, over the limit of
+/// three: refused at the size observed in the design.
+fn stated_admission() {
+    let mut r = Rig::new();
+    r.head(1, 1);
+    r.claim(1, 1, vec![], 11);
+    r.launch(1, 1, 1, 1, Some(11));
+    r.reserve(1, Some(3), vec![]);
+    r.storage(1, GPU, 2);
+    let s = r.allocate(1, GPU, 1);
+    premise(s.is_some(), "the allocation of one byte is admitted");
+    r.made(s.unwrap(), 2);
+}
+
+/// A put of epoch 2 in place of epoch 1's copy it does not see, into an allocation whose
+/// allocator has not reported the size it made: the design puts only into an allocation
+/// granted at its observed size, so a put never brings storage the quota counts at the
+/// size asked. The allocator made two bytes of the one asked; the quota then admits a
+/// further allocation past the limit of two.
+fn unadmitted_replace() {
+    let mut r = Rig::new();
+    r.head(1, 1);
+    r.claim(1, 1, vec![], 11);
+    r.claim(1, 2, vec![], 11);
+    r.launch(1, 1, 1, 1, Some(11));
+    r.launch(2, 1, 2, 2, Some(11));
+    r.reserve(1, Some(2), vec![]);
+    let s1 = r.storage(1, GPU, 1);
+    r.put(1, 1, TensorAccess::Shared, s1);
+    let s2 = r.allocate(2, GPU, 1);
+    premise(s2.is_some(), "epoch 2's allocation of one byte is admitted");
+    let s2 = s2.unwrap();
+    r.put(2, 1, TensorAccess::Shared, s2);
+    r.made(s2, 2);
+    r.allocate(1, GPU, 1);
+}
+
+/// A process that stated no token reserves.
+fn stale_access() {
+    let mut r = Rig::new();
+    r.head(1, 1);
+    r.claim(1, 1, vec![], 11);
+    r.launch(1, 1, 1, 1, None);
+    r.reserve(1, None, vec![(1, 10)]);
+}
+
+/// A process of deployment 2 reads deployment 1's published copy.
+fn foreign_read() {
+    let mut r = Rig::new();
+    r.head(1, 1);
+    r.claim(1, 1, vec![], 11);
+    r.publish(1, vec![1]);
+    r.launch(1, 1, 1, 1, Some(11));
+    let s = r.storage(1, GPU, 1);
+    r.put(1, 1, TensorAccess::Shared, s);
+    r.head(2, 2);
+    r.claim(2, 1, vec![], 21);
+    r.launch(2, 2, 1, 1, Some(21));
+    premise(r.tensor(1, GPU).is_some(), "deployment 1 holds the copy");
+    r.get(2, 1, GetMode::Read);
+}
+
+/// A process of the published epoch 1 stands by for an exclusive copy of epoch 2, which is
+/// on trial.
+fn trial_visible() {
+    let mut r = Rig::new();
+    r.head(1, 1);
+    r.claim(1, 1, vec![], 11);
+    r.publish(1, vec![1]);
+    r.claim(1, 2, vec![], 11);
+    r.launch(1, 1, 1, 1, Some(11));
+    r.launch(2, 1, 2, 2, Some(11));
+    let s = r.storage(2, GPU, 1);
+    r.put(2, 1, TensorAccess::Private, s);
+    premise(r.tensor(1, GPU).is_some_and(|t| t.publisher == (1, 2)), "epoch 2 holds the copy");
+    r.get(1, 1, GetMode::Standby);
+}
+
+/// A process of epoch 2, which its deployment does not hold, allocates and puts.
+fn unheld_epoch() {
+    let mut r = Rig::new();
+    r.head(1, 1);
+    r.claim(1, 1, vec![], 11);
+    r.launch(1, 1, 1, 2, Some(11));
+    let Some(s) = r.allocate(1, GPU, 1) else { return };
+    r.made(s, 1);
+    r.put(1, 1, TensorAccess::Private, s);
+}
+
+/// `log.md` entry 3's behaviour: epoch 2's process stands by for epoch 1's exclusive
+/// copy; epoch 1 is retired and claimed again, on trial, so epoch 2 no longer sees the
+/// copy; the standby asks to be promoted.
+fn blind_promote() {
+    let mut r = Rig::new();
+    r.head(1, 1);
+    r.claim(1, 1, vec![], 11);
+    r.publish(1, vec![1]);
+    r.launch(1, 1, 1, 1, Some(11));
+    let s = r.storage(1, GPU, 1);
+    r.put(1, 1, TensorAccess::Private, s);
+    r.claim(1, 2, vec![], 11);
+    r.launch(2, 1, 2, 2, Some(11));
+    r.get(2, 1, GetMode::Standby);
+    r.take(Input::ReleaseWrite { proc_id: 1, keys: vec![key(1)] });
+    r.claim(1, 2, vec![1], 11);
+    r.claim(1, 1, vec![], 11);
+    premise(r.tensor(1, GPU).is_some_and(|t| t.standby.contains(&2) && t.writer.is_none()), "epoch 2's process stands by for the copy");
+    r.take(Input::Promote { proc_id: 2, keys: vec![key(1)] });
+}
+
+/// A later generation of the scope writes the exclusive copy its earlier generation writes.
+fn unfenced_writer() {
+    let mut r = Rig::new();
+    r.head(1, 1);
+    r.claim(1, 1, vec![], 11);
+    r.launch(1, 1, 1, 1, Some(11));
+    let s = r.storage(1, GPU, 1);
+    r.put(1, 1, TensorAccess::Private, s);
+    r.launch(2, 1, 2, 1, Some(11));
+    premise(r.tensor(1, GPU).is_some_and(|t| t.writer == Some(1)), "the first generation writes the copy");
+    r.get(2, 1, GetMode::Write);
+}
+
+/// The Transfer Server reserves, then its connection closes.
+fn kept_child_reservation() {
+    let mut r = Rig::new();
+    r.head(1, 1);
+    r.claim(1, 1, vec![], 11);
+    r.ts_conn = true;
+    r.take(Input::TransferServerReserve { gpu: GPU, items: vec![(1, 50)] });
+    premise(r.m.quota(1, GPU).transfer == Some(50), "the Transfer Server reserves");
+    r.ts_conn = false;
+    r.take(Input::TransferServerReset);
+}
+
+/// Deployment 1 offloads its copy of a key to host storage, where deployment 2's copy of
+/// the key lies.
+fn foreign_merge() {
+    let mut r = Rig::new();
+    r.head(1, 1);
+    r.claim(1, 1, vec![], 11);
+    r.launch(1, 1, 1, 1, Some(11));
+    let s1 = r.storage(1, GPU, 1);
+    r.put(1, 1, TensorAccess::Shared, s1);
+    r.head(2, 2);
+    r.claim(2, 1, vec![], 21);
+    r.launch(2, 2, 1, 1, Some(21));
+    let s2 = r.storage(2, HOST, 1);
+    r.put(2, 1, TensorAccess::Shared, s2);
+    premise(r.tensor(1, HOST).is_some_and(|t| t.publisher.0 == 2), "deployment 2 holds the copy in host storage");
+    r.take(Input::Offload { head: 1, epoch: 1, host: HOST, tag: 7 });
+    premise(r.moves.len() == 1, "the offload copies deployment 1's storage");
+    let (target, mv) = r.moves.pop_first().unwrap();
+    r.made.insert(target, 1);
+    r.take(mv.done(1));
+}
+
+/// A head opens a session of epoch 2, which its deployment does not hold, stating no token.
+fn unclaimed_session() {
+    let mut r = Rig::new();
+    r.head(1, 1);
+    r.claim(1, 1, vec![], 11);
+    r.take(Input::OpenSession { head: 1, epoch: 2, generation: 1, token: None });
+}
+
+fn main() {
+    let scenarios: [(&str, fn()); 13] = [
+        ("ShrinkingLimit", shrinking_limit),
+        ("NoAdmission", no_admission),
+        ("StatedAdmission", stated_admission),
+        ("UnadmittedReplace", unadmitted_replace),
+        ("StaleAccess", stale_access),
+        ("ForeignRead", foreign_read),
+        ("TrialVisible", trial_visible),
+        ("UnheldEpoch", unheld_epoch),
+        ("BlindPromote", blind_promote),
+        ("UnfencedWriter", unfenced_writer),
+        ("KeptChildReservation", kept_child_reservation),
+        ("ForeignMerge", foreign_merge),
+        ("UnclaimedSession", unclaimed_session),
+    ];
+    let only = std::env::args().nth(1);
+    for (name, run) in scenarios {
+        if only.as_deref().map_or(true, |o| o == name) {
+            run();
+        }
+    }
+}
