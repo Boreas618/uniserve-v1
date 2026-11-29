@@ -293,6 +293,45 @@ pub trait RetainedWeights {
     ///
     /// When the store cannot hold the table.
     fn writable(&self, key: &WeightKey, shape: &Shape) -> Result<Tensor>;
+
+    /// Retains a group of weights computed on the device during loading (`outputs`), returning
+    /// their read-only tensors in order.
+    ///
+    /// When the store already retains every weight in `outputs`, `write` is not called and the
+    /// retained tensors are returned directly. Otherwise the store allocates zeroed writable
+    /// storage for each output, invokes `write` to populate them, synchronizes the device work,
+    /// and publishes them read-only so later ranks, sandboxes, and epochs map them without
+    /// recomputing.
+    ///
+    /// # Errors
+    ///
+    /// When the store cannot query, allocate, or publish any output, or `write` fails.
+    fn derive(
+        &self,
+        outputs: &[(&WeightKey, &Shape)],
+        write: &mut dyn FnMut(&[Tensor]) -> Result<()>,
+    ) -> Result<Vec<Tensor>> {
+        let mut retained = Vec::with_capacity(outputs.len());
+        let mut all_hit = true;
+        for (key, shape) in outputs {
+            if let Some(tensor) = self.retained(key, shape)? {
+                retained.push(tensor);
+            } else {
+                all_hit = false;
+                break;
+            }
+        }
+        if all_hit {
+            return Ok(retained);
+        }
+
+        let mut writable = Vec::with_capacity(outputs.len());
+        for (key, shape) in outputs {
+            writable.push(self.writable(key, shape)?);
+        }
+        write(&writable)?;
+        Ok(writable)
+    }
 }
 
 /// Retained storage of a profile run: every weight is a meta tensor, and nothing is read or

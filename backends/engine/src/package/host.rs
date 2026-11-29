@@ -9,6 +9,7 @@
 //!   `evoserve-builtins` wasm kernels directly with zero hardcoded operator switches in
 //!   `backends/`.
 
+mod derived;
 mod files;
 mod launch;
 mod shape;
@@ -73,11 +74,17 @@ pub(super) fn extent(start: usize, dims: &[usize], strides: &[usize], dtype: DTy
 pub(super) fn slot_extent(slot: &Slot) -> Extent {
     match slot {
         Slot::Declared { shape, dtype } => extent(0, shape, &contiguous_strides(shape), *dtype),
-        Slot::Bound(tensor) => extent(
+        Slot::Bound(tensor) | Slot::Opened(tensor, _) => extent(
             tensor.layout().start_offset(),
             tensor.dims(),
             tensor.stride(),
             tensor.dtype(),
+        ),
+        Slot::Pending(pending) => extent(
+            pending.meta.layout().start_offset(),
+            pending.meta.dims(),
+            pending.meta.stride(),
+            pending.meta.dtype(),
         ),
     }
 }
@@ -125,7 +132,11 @@ pub(super) fn derive_slot(
 ) -> Result<Handle, String> {
     let info = handles.info(source).map_err(|fault| fault.to_string())?;
     let shared = match (slot_ref(handles, source), &slot) {
-        (Some(Slot::Bound(of)), Slot::Bound(view)) => of.same_storage(view),
+        (Some(Slot::Pending(of)), Slot::Pending(view)) => of.buffer == view.buffer,
+        (Some(of), view) => match (of.as_bound(), view.as_bound()) {
+            (Some(of), Some(view)) => of.same_storage(view),
+            _ => false,
+        },
         _ => false,
     };
     let extent = slot_extent(&slot);
@@ -320,12 +331,35 @@ impl StoredRead {
     }
 }
 
-/// What a handle of a [`TensorHost`] names: a bound tensor or a declared temporary whose storage
-/// is allocated on first write.
+/// What a handle of a [`TensorHost`] names: a bound tensor, a declared temporary whose storage
+/// is allocated on first write, a bound open-time tensor with cryptographic provenance, or a
+/// pending open-time derived tensor whose storage is finalized when `Model::open` completes.
 #[derive(Clone, Debug)]
 pub(super) enum Slot {
     Declared { shape: Vec<usize>, dtype: DType },
     Bound(Tensor),
+    Opened(Tensor, [u8; 32]),
+    Pending(Box<derived::PendingView>),
+}
+
+impl Slot {
+    /// Borrows the underlying bound `Tensor` when materialized.
+    pub(super) fn as_bound(&self) -> Option<&Tensor> {
+        match self {
+            Self::Bound(tensor) | Self::Opened(tensor, _) => Some(tensor),
+            Self::Pending(pending) => pending.as_bound(),
+            Self::Declared { .. } => None,
+        }
+    }
+
+    /// Consumes this slot into its bound `Tensor` when materialized.
+    pub(super) fn into_bound(self) -> Option<Tensor> {
+        match self {
+            Self::Bound(tensor) | Self::Opened(tensor, _) => Some(tensor),
+            Self::Pending(pending) => pending.as_bound().cloned(),
+            Self::Declared { .. } => None,
+        }
+    }
 }
 
 /// A bridged argument list and its `(caller_handle, callee_handle, written)` lending records.
@@ -521,6 +555,8 @@ pub(crate) struct TensorHost {
     files: Files,
     loader: Option<*const WeightLoader<'static>>,
     opened: HashMap<String, Tensor>,
+    opened_origins: HashMap<String, [u8; 32]>,
+    derived: derived::DerivedGraph,
     drafts: u32,
     /// The conditional acceptance rate of each draft depth under synthetic rejection sampling,
     /// empty under the standard method (`Checkpoint::acceptance`).
@@ -579,6 +615,8 @@ impl TensorHost {
             files,
             loader: None,
             opened: HashMap::new(),
+            opened_origins: HashMap::new(),
+            derived: derived::DerivedGraph::default(),
             drafts: 0,
             acceptance_rates: Vec::new(),
             holds: HashMap::new(),
@@ -686,19 +724,6 @@ impl TensorHost {
             drafts: self.drafts,
             acceptance_rates: self.acceptance_rates.clone(),
         }
-    }
-
-    pub(super) fn opened(
-        &mut self,
-        key: String,
-        read: impl FnOnce(&WeightLoader<'static>) -> Result<Tensor, String>,
-    ) -> Result<Tensor, String> {
-        if let Some(tensor) = self.opened.get(&key) {
-            return Ok(tensor.clone());
-        }
-        let tensor = read(self.loader()?)?;
-        self.opened.insert(key, tensor.clone());
-        Ok(tensor)
     }
 
     /// Runs `collective` along `axis` of the forward in progress.
@@ -813,17 +838,36 @@ impl TensorHost {
         self.overwritten.clear();
     }
 
+    /// Finalizes all live open-time derived weights through the lent [`WeightLoader`],
+    /// retaining them in the Storage Server (or mapping retained entries read-only on a hit).
+    ///
+    /// Must be called after `Model::open` succeeds, while both the loader and the active
+    /// execution context are still installed, and before [`Self::end_lending`].
+    pub(crate) fn finalize_open(&mut self) -> Result<(), String> {
+        if !self.opening {
+            return Ok(());
+        }
+        let Some(loader_ptr) = self.loader else {
+            return Ok(());
+        };
+        // SAFETY: `loader` is lent for the duration of `Model::open` until `end_lending`.
+        let loader = unsafe { &*loader_ptr };
+        self.derived.finalize_all(loader, &mut self.opened)
+    }
+
     /// Ends all lent runtime references and lent handles for the completed call.
     pub(crate) fn end_lending(&mut self, handles: &mut Handles<ObjectEntry>) {
         if self.opening {
             for (handle, key) in std::mem::take(&mut self.open_tensor_handles) {
-                if let Some(Slot::Bound(tensor)) = slot_ref(handles, handle)
+                if let Some(tensor) = slot_ref(handles, handle).and_then(Slot::as_bound)
                     && !is_meta_device(tensor.device())
                 {
                     self.opened.entry(key).or_insert_with(|| tensor.clone());
                 }
             }
         }
+        self.derived = derived::DerivedGraph::default();
+        self.opened_origins.clear();
         self.loader = None;
         self.opening = false;
         self.batch = None;
@@ -1026,10 +1070,9 @@ impl TensorHost {
         handle: u32,
     ) -> Result<&'a Tensor, String> {
         match slot_ref(handles, handle) {
-            Some(Slot::Bound(tensor)) => Ok(tensor),
-            Some(Slot::Declared { .. }) => Err(format!(
-                "tensor {handle} is read before any kernel wrote it"
-            )),
+            Some(slot) => slot
+                .as_bound()
+                .ok_or_else(|| format!("tensor {handle} is read before any kernel wrote it")),
             None => Err(format!("no tensor is named {handle}")),
         }
     }
@@ -1038,34 +1081,47 @@ impl TensorHost {
     /// earlier `open`: read converted to `dtype` when both it and its stored type are floating,
     /// viewed with the extents `shape` when given, and arranged in `layout` (the loader's
     /// arrangement of the bytes it publishes, which every reader of the same read in the same
-    /// layout maps).
+    /// layout maps), along with its cryptographic origin digest when loaded from a checkpoint.
     pub(super) fn load_read(
         &mut self,
         read: &StoredRead,
         (shape, dtype): (Option<&[usize]>, DType),
         layout: evoserve::checkpoint::Layout,
-    ) -> Result<Tensor, String> {
+    ) -> Result<(Tensor, Option<[u8; 32]>), String> {
         let (dims, stored) = self.read_extents(read)?;
         let floating = |dtype: DType| matches!(dtype, DType::BF16 | DType::F16 | DType::F32);
         let pinned = (stored != dtype && floating(stored) && floating(dtype)).then_some(dtype);
         let shape = shape.map_or(dims, <[usize]>::to_vec);
         let held = layout.extents(&shape);
 
-        let tensor = self.opened(read.key(pinned, layout), |loader| match read {
-            StoredRead::Whole(name) => files::read_tensor(loader, name, pinned, layout),
-            StoredRead::Shard(name, axis, split) => {
-                files::read_shard(loader, name, (*axis, *split), pinned, layout)
-            }
-            StoredRead::Select(parts) => {
-                files::read_select(loader, parts, pinned, (&shape, layout))
-            }
-        })?;
+        let cache_key = read.key(pinned, layout);
+        let (tensor, origin) = if let Some(tensor) = self.opened.get(&cache_key) {
+            (tensor.clone(), self.opened_origins.get(&cache_key).copied())
+        } else {
+            let (tensor, weight_key) = {
+                let loader = self.loader()?;
+                match read {
+                    StoredRead::Whole(name) => files::read_tensor(loader, name, pinned, layout)?,
+                    StoredRead::Shard(name, axis, split) => {
+                        files::read_shard(loader, name, (*axis, *split), pinned, layout)?
+                    }
+                    StoredRead::Select(parts) => {
+                        files::read_select(loader, parts, pinned, (&shape, layout))?
+                    }
+                }
+            };
+            let origin = derived::weight_origin(&weight_key);
+            self.opened.insert(cache_key.clone(), tensor.clone());
+            self.opened_origins.insert(cache_key, origin);
+            (tensor, Some(origin))
+        };
         if tensor.dims() != held {
-            return tensor
+            let reshaped = tensor
                 .reshape(Shape::from(held.clone()))
-                .map_err(|error| format!("viewing a read as {held:?}: {error}"));
+                .map_err(|error| format!("viewing a read as {held:?}: {error}"))?;
+            return Ok((reshaped, origin));
         }
-        Ok(tensor)
+        Ok((tensor, origin))
     }
 
     /// The extents and stored element type of what `read` names, as the checkpoint states them:
@@ -1104,12 +1160,38 @@ impl TensorHost {
         Ok(found)
     }
 
-    /// Returns the bound `Tensor` for `handle`.
+    /// Eagerly materializes an unfinalized `Slot::Pending` handle into a writable device table
+    /// when a mid-`open` caller performs an untracked or host-visible operation on it.
+    pub(super) fn materialize_if_pending(
+        &mut self,
+        handles: &Handles<ObjectEntry>,
+        handle: u32,
+    ) -> Result<(), String> {
+        let Some(Slot::Pending(pending)) = slot_ref(handles, handle) else {
+            return Ok(());
+        };
+        if pending.as_bound().is_some() {
+            return Ok(());
+        }
+        let buffer = pending.buffer;
+        let loader_ptr = self
+            .loader
+            .ok_or_else(|| format!("tensor {handle} is pending outside a model open"))?;
+        // SAFETY: `loader` is lent for the duration of `Model::open` until `end_lending`.
+        let loader = unsafe { &*loader_ptr };
+        self.derived
+            .materialize_writable(buffer, loader, &mut self.opened)?;
+        Ok(())
+    }
+
+    /// Returns the bound `Tensor` for `handle`, eagerly materializing an unfinalized pending
+    /// open-time buffer if needed.
     pub(super) fn resolve_tensor(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         handle: u32,
     ) -> Result<Tensor, String> {
+        self.materialize_if_pending(handles, handle)?;
         self.tensor(handles, handle).cloned()
     }
 
@@ -1130,6 +1212,8 @@ impl TensorHost {
                 ops::empty(Shape::from(shape), dtype).map_err(|error| error.to_string())?
             };
             self.bind(handles, handle, made)?;
+        } else {
+            self.materialize_if_pending(handles, handle)?;
         }
         self.tensor(handles, handle).cloned()
     }
@@ -1202,10 +1286,10 @@ impl TensorHost {
         handles: &mut Handles<ObjectEntry>,
         handle: u32,
     ) -> Result<Tensor, String> {
-        match take_slot(handles, handle)? {
-            Slot::Bound(tensor) => Ok(tensor),
-            Slot::Declared { .. } => Err(format!("output {handle} was never written")),
-        }
+        self.materialize_if_pending(handles, handle)?;
+        take_slot(handles, handle)?
+            .into_bound()
+            .ok_or_else(|| format!("output {handle} was never written"))
     }
 
     pub(crate) fn replace(&mut self, serving: Option<&Arc<dyn Replaced>>) {
@@ -1361,12 +1445,13 @@ impl TensorHost {
             // caller's handle keeps naming its own object, whose identity the step's contexts are
             // lent under (a present half, `TensorHost::pages`), so the forward's later calls
             // find their contexts. Only a tensor the reference bound anew is bound back.
-            let rebound = match (&slot, slot_ref(caller, handle)) {
-                (Some(Slot::Bound(returned)), Some(Slot::Bound(held))) => {
-                    !same_view(returned, held)
-                }
+            let rebound = match (
+                slot.as_ref().and_then(Slot::as_bound),
+                slot_ref(caller, handle).and_then(Slot::as_bound),
+            ) {
+                (Some(returned), Some(held)) => !same_view(returned, held),
                 (Some(_), _) => true,
-                (None, _) => false,
+                (None, _) => slot.is_some(),
             };
             if written
                 && rebound
@@ -1906,5 +1991,353 @@ mod tests {
             assert_eq!(written.unwrap_err(), registry::Fault::ReadOnly(control));
         }
         service::lock(&host).end_lending(objects.handles_mut());
+    }
+
+    /// Open-time derived weights computed via `Tensor::new` and kernel launches are retained by
+    /// canonical provenance (input weights, dead intermediate temporaries, and kernel sources):
+    /// a second open (even with a different toolchain string, as across a sysroot move) maps the
+    /// retained tensors with zero recomputation and zero writable tables; changing a packing
+    /// kernel's source invalidates the key and recomputes; and multi-output groups (shared scratch)
+    /// plus narrowed multi-step writes match `MetaWeights` key-for-key.
+    #[test]
+    fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
+        use std::collections::{BTreeMap, HashMap};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use compile::Build;
+        use evoserve::abi::Argument;
+        use nn::{Checkpoint, RetainedWeights, Shape, WeightKey, WeightLoader};
+        use ops::compute::Sources;
+        use safetensors::tensor::{Dtype as SafeDtype, TensorView};
+
+        #[derive(Default)]
+        struct CacheStore {
+            retained: Mutex<HashMap<String, Tensor>>,
+            derived_keys: Mutex<Vec<WeightKey>>,
+            derive_misses: AtomicUsize,
+            writable_calls: AtomicUsize,
+        }
+
+        impl RetainedWeights for CacheStore {
+            fn retained(&self, key: &WeightKey, _shape: &Shape) -> nn::Result<Option<Tensor>> {
+                Ok(self.retained.lock().unwrap().get(&key.to_string()).cloned())
+            }
+
+            fn publish(&self, key: &WeightKey, shape: &Shape, _bytes: &[u8]) -> nn::Result<Tensor> {
+                let tensor = ops::meta_tensor(shape.clone(), key.dtype)?;
+                self.retained
+                    .lock()
+                    .unwrap()
+                    .insert(key.to_string(), tensor.clone());
+                Ok(tensor)
+            }
+
+            fn writable(&self, key: &WeightKey, shape: &Shape) -> nn::Result<Tensor> {
+                self.writable_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(ops::meta_tensor(shape.clone(), key.dtype)?)
+            }
+
+            fn derive(
+                &self,
+                outputs: &[(&WeightKey, &Shape)],
+                write: &mut dyn FnMut(&[Tensor]) -> nn::Result<()>,
+            ) -> nn::Result<Vec<Tensor>> {
+                let cache = self.retained.lock().unwrap();
+                let mut hits = Vec::with_capacity(outputs.len());
+                let mut all_hit = true;
+                for (key, _) in outputs {
+                    if let Some(tensor) = cache.get(&key.to_string()).cloned() {
+                        hits.push(tensor);
+                    } else {
+                        all_hit = false;
+                        break;
+                    }
+                }
+                if all_hit {
+                    return Ok(hits);
+                }
+                drop(cache);
+
+                self.derive_misses.fetch_add(1, Ordering::Relaxed);
+                let mut fresh = Vec::with_capacity(outputs.len());
+                for (key, shape) in outputs {
+                    fresh.push(ops::meta_tensor((*shape).clone(), key.dtype)?);
+                }
+                write(&fresh)?;
+
+                let mut cache = self.retained.lock().unwrap();
+                let mut recorded = self.derived_keys.lock().unwrap();
+                for ((key, _), tensor) in outputs.iter().zip(&fresh) {
+                    cache.insert(key.to_string(), tensor.clone());
+                    recorded.push((*key).clone());
+                }
+                Ok(fresh)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let w_bytes: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let tensors = BTreeMap::from([(
+            "layer.weight".to_owned(),
+            TensorView::new(SafeDtype::F32, vec![2, 2], &w_bytes).unwrap(),
+        )]);
+        safetensors::serialize_to_file(&tensors, None, &dir.path().join("model.safetensors"))
+            .unwrap();
+        let checkpoint = Checkpoint::open(dir.path()).unwrap();
+
+        let run_open = |store: &dyn RetainedWeights, toolchain: &str, pack_src: &str| {
+            let build = Build {
+                toolchain: toolchain.to_owned(),
+                target: "sm_100a".to_owned(),
+                device: "NVIDIA GB200".to_owned(),
+            };
+            let sources = Sources::of([
+                ("test-pkg", "pack.cu", pack_src),
+                ("test-pkg", "tmp.cu", "extern \"C\" void tmp() {}"),
+            ]);
+            let ctx = ops::Context::meta(None);
+            ctx.set_kernels(Arc::new(
+                ops::Generation::new(1)
+                    .with_build(Arc::new(build))
+                    .with_sources(Arc::new(sources)),
+            ));
+            ctx.record_launches();
+            let _guard = ctx.enter();
+
+            let loader = WeightLoader::new(&checkpoint, store, None);
+            let (mut objects, host) =
+                TensorHost::new(Files::at(dir.path().to_path_buf())).into_objects();
+            let instance = objects.instantiate().unwrap();
+            objects.enter(instance);
+            let device = objects.startup("Device").unwrap();
+
+            // SAFETY: `loader` outlives all calls before `end_lending`.
+            unsafe { service::lock(&host).lend_loader(&loader) };
+            let weight = service::lock(&host)
+                .checkpoint_tensor(
+                    objects.handles_mut(),
+                    "layer.weight",
+                    (0, Split::WHOLE),
+                    DType::F32,
+                    ROW_MAJOR,
+                )
+                .unwrap();
+
+            const TMP_FILES: &[evoserve::compute::File] = &[evoserve::compute::File {
+                path: "tmp.cu",
+                package: "test-pkg",
+                file: "tmp.cu",
+            }];
+            const PACK_FILES: &[evoserve::compute::File] = &[evoserve::compute::File {
+                path: "pack.cu",
+                package: "test-pkg",
+                file: "pack.cu",
+            }];
+            let compile_src = |objects: &mut registry::Objects,
+                               files: &'static [evoserve::compute::File]|
+             -> u32 {
+                let payload = evoserve::abi::encode(&(
+                    evoserve::compute::Source::Cuda {
+                        files,
+                        module: "build",
+                    },
+                    Vec::<(&str, evoserve::compute::Value)>::new(),
+                ))
+                .unwrap();
+                call::<u32>(objects, (device, "Device"), 3, &(payload,))
+                    .unwrap()
+                    .unwrap()
+            };
+            ops::begin_call("test_pack").unwrap();
+            let m_tmp = compile_src(&mut objects, TMP_FILES);
+            let m_pack = compile_src(&mut objects, PACK_FILES);
+            let f32_code = code(DType::F32).unwrap();
+
+            // Dead temporary (`DynamicScale` pattern) consumed by `single_out`.
+            let tmp: u32 = call(&mut objects, (device, "Device"), 0, &(vec![1u64], f32_code))
+                .unwrap()
+                .unwrap();
+            let _: () = call(
+                &mut objects,
+                (m_tmp, "Module"),
+                0,
+                &(
+                    [1u64, 1, 1],
+                    vec![Argument::Read(weight), Argument::Write(tmp)],
+                ),
+            )
+            .unwrap()
+            .unwrap();
+            let single_out: u32 =
+                call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
+                    .unwrap()
+                    .unwrap();
+            let _: () = call(
+                &mut objects,
+                (m_pack, "Module"),
+                0,
+                &(
+                    [1u64, 1, 1],
+                    vec![
+                        Argument::Read(weight),
+                        Argument::Read(tmp),
+                        Argument::Write(single_out),
+                    ],
+                ),
+            )
+            .unwrap()
+            .unwrap();
+            // Drop the dead temporary before `Model::open` finishes.
+            let _: () = call(&mut objects, (tmp, TENSOR), 4, &()).unwrap().unwrap();
+
+            // Multi-output group (`PackExperts` pattern: `b` written by both launches).
+            let a: u32 = call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
+                .unwrap()
+                .unwrap();
+            let b: u32 = call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
+                .unwrap()
+                .unwrap();
+            let c: u32 = call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
+                .unwrap()
+                .unwrap();
+            let _: () = call(
+                &mut objects,
+                (m_pack, "Module"),
+                0,
+                &(
+                    [1u64, 1, 1],
+                    vec![
+                        Argument::Read(weight),
+                        Argument::Write(c),
+                        Argument::Write(b),
+                        Argument::Integer(1),
+                    ],
+                ),
+            )
+            .unwrap()
+            .unwrap();
+            let _: () = call(
+                &mut objects,
+                (m_pack, "Module"),
+                0,
+                &(
+                    [1u64, 1, 1],
+                    vec![
+                        Argument::Read(weight),
+                        Argument::Write(a),
+                        Argument::Write(b),
+                        Argument::Integer(2),
+                    ],
+                ),
+            )
+            .unwrap()
+            .unwrap();
+
+            // Narrowed multi-step write (`padded` pattern).
+            let padded: u32 = call(
+                &mut objects,
+                (device, "Device"),
+                1,
+                &(vec![4u64, 2], f32_code),
+            )
+            .unwrap()
+            .unwrap();
+            let _: () = call(
+                &mut objects,
+                (m_pack, "Module"),
+                0,
+                &(
+                    [1u64, 1, 1],
+                    vec![Argument::Write(padded), Argument::Integer(3)],
+                ),
+            )
+            .unwrap()
+            .unwrap();
+            let top: u32 = call(&mut objects, (padded, TENSOR), 3, &(0u32, 0u64, 2u64))
+                .unwrap()
+                .unwrap();
+            let _: () = call(
+                &mut objects,
+                (m_pack, "Module"),
+                0,
+                &(
+                    [1u64, 1, 1],
+                    vec![
+                        Argument::Read(weight),
+                        Argument::Write(top),
+                        Argument::Integer(4),
+                    ],
+                ),
+            )
+            .unwrap()
+            .unwrap();
+            let _: () = call(&mut objects, (top, TENSOR), 4, &()).unwrap().unwrap();
+            ops::end_call("test_pack", ops::PACKAGE).unwrap();
+
+            service::lock(&host).finalize_open().unwrap();
+            let open_launches = ctx.take_launches();
+            service::lock(&host).end_lending(objects.handles_mut());
+
+            let host_guard = service::lock(&host);
+            let out_tensors = [single_out, a, b, c, padded]
+                .map(|h| host_guard.tensor(objects.handles(), h).unwrap().clone());
+            (out_tensors, open_launches)
+        };
+
+        let store = CacheStore::default();
+        // 1. Cold open: 3 derived groups (`single_out`, `{a,b,c}`, `padded`), 0 writable tables.
+        let (first, launches_1) = run_open(&store, "tc-sysroot-1", "void pack_v1() {}");
+        assert_eq!(launches_1.len(), 1, "meta open must record open_keys call");
+        let keys_1: crate::modules::kernels::Keys = launches_1
+            .into_iter()
+            .map(|(op, key, ..)| (op, key))
+            .collect();
+        let modules_1 = crate::modules::kernels::module_keys(&keys_1).unwrap();
+        assert_eq!(
+            modules_1.len(),
+            2,
+            "meta open must record both tmp.cu and pack.cu module keys"
+        );
+        assert_eq!(store.writable_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(store.derive_misses.load(Ordering::Relaxed), 3);
+
+        // 2. Warm open under a different toolchain string (moved sysroot): 100% cache hit.
+        let (second, _) = run_open(&store, "tc-sysroot-2", "void pack_v1() {}");
+        assert_eq!(store.writable_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(store.derive_misses.load(Ordering::Relaxed), 3);
+        for (one, two) in first.iter().zip(&second) {
+            assert!(
+                one.same_storage(two),
+                "warm open must reuse retained storage"
+            );
+        }
+
+        // 3. `MetaWeights` produces identical keys with `writable = false` for every derived output.
+        let meta = crate::memory::reload::MetaWeights::new();
+        let _ = run_open(&meta, "tc-sysroot-2", "void pack_v1() {}");
+        let meta_loads = meta.into_loads();
+        let meta_derived: Vec<WeightKey> = meta_loads
+            .iter()
+            .filter(|(k, writable, _)| {
+                assert!(!writable, "derived outputs must not be marked writable");
+                k.provenance.is_some()
+            })
+            .map(|(k, _, _)| k.clone())
+            .collect();
+        assert_eq!(meta_derived, *store.derived_keys.lock().unwrap());
+
+        // 4. Editing the packing kernel source invalidates all 3 derived groups cleanly.
+        let (third, _) = run_open(&store, "tc-sysroot-2", "void pack_v2() {}");
+        assert_eq!(store.derive_misses.load(Ordering::Relaxed), 6);
+        for (one, three) in first.iter().zip(&third) {
+            assert!(
+                !one.same_storage(three),
+                "changed kernel source must invalidate retained derived weights"
+            );
+        }
     }
 }

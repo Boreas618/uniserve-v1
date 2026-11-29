@@ -62,6 +62,9 @@ registry.workspace = true
 serde = { workspace = true, features = ["rc"] }
 serde_bytes.workspace = true
 serde_json.workspace = true
+# Content-addressed provenance digests for open-time derived weights (`package::host::derived`)
+# and KV-event block hashes in tests.
+sha2.workspace = true
 storage.workspace = true
 # The `storage-server` command the integration tests' helper executable serves
 # (`tests/helper`), which a device test's Storage Server runs its Transfer Server from.
@@ -84,8 +87,6 @@ evoserve-core = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
 evoserve-core = { workspace = true, features = ["serde", "verification"] }
-# SGLang's block hashes, which the KV events' test computes as SGLang does.
-sha2.workspace = true
 # What the unit and integration tests serve from: a Storage Server on a thread of the test's
 # process, the launch of a fixture checkpoint and the bound of a wait (`testkit::serving`), and the
 # released checkpoints an ignored test reads (`testkit::assets`). The unit tests link it beside
