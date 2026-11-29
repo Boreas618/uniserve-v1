@@ -19,6 +19,23 @@ Protocol (aligned with deepinfer/examples/sweep/run_sweep.sh decode ce-128k 1310
            - step_ms        = 1000.0 / decode_avg_sps
            - realized_tau   = d(committed_tokens) / d(verify_rows)
       4. Also record client-side ok/errors, TTFT, and overlap diagnostics in raw/bs<N>.jsonl.
+
+Server metrics read (the method is the same for every system):
+  - vLLM: `vllm:num_requests_running`, `vllm:generation_tokens_total`
+    and the verification counters `vllm:spec_decode_num_drafts_total`
+    and `vllm:spec_decode_num_accepted_tokens_total`.
+  - UniServe and EvoServe: the `uniserve_*` / `evoserve_*` verification
+    counters, with running requests from `*_scheduler_running_requests`
+    or the queue gauge `num_requests_running`; the draft-token counter
+    gives the drafted tokens per verification row over the plateau.
+  - SGLang: running requests from the gauge `sglang:num_running_reqs`
+    (refreshed every decode log interval), generated tokens from the
+    per-step counter `sglang:realtime_tokens_total{mode="decode"}`, and
+    decode steps from the per-step counter `sglang:cuda_graph_passes_total`
+    (modes `decode_cuda_graph` and `decode_none`, TP rank 0): one step
+    verifies one row per running request, so steps play the part of
+    vLLM's verification rows. The gauge `sglang:spec_accept_length` is
+    reported beside it as a cross-check.
 """
 
 from __future__ import annotations
@@ -47,25 +64,102 @@ VOCAB_WORDS = [
     "elm", "fern", "glacier", "heath", "inlet", "juniper", "knoll", "lagoon",
 ]
 
-_METRIC_LINE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+([-+0-9.eE]+)$")
+_METRIC_LINE = re.compile(
+    r'^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{(?:[^}"]|"(?:[^"\\]|\\.)*")*\})?'
+    r"\s+([-+0-9.eE]+)$"
+)
+_LABEL = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\.)*)"')
+
+# Keys under which `parse_prometheus_metrics` keeps the SGLang series the
+# plateau reads, selected by label instead of summed over labels.
+_SGLANG_RUNNING = "sglang:num_running_reqs"
+_SGLANG_DECODE_TOKENS = "sglang:realtime_tokens_total:decode"
+_SGLANG_DECODE_STEPS = "sglang:cuda_graph_passes_total:decode"
+_SGLANG_ACCEPT_LENGTH = "sglang:spec_accept_length"
 
 
 def parse_prometheus_metrics(text: str) -> dict[str, float]:
-    """Sum Prometheus metric values by metric name (ignoring per-position/label breakdowns)."""
+    """Sum Prometheus metric values by metric name.
+
+    Per-position and label breakdowns are summed together, except for the
+    SGLang series the plateau reads, which `_select_sglang` picks by label.
+    """
     sums: dict[str, float] = {}
+    series: list[tuple[str, dict[str, str], float]] = []
     for line in text.splitlines():
         if not line or line.startswith("#"):
             continue
         m = _METRIC_LINE.match(line.strip())
         if not m:
             continue
-        name, val = m.group(1), float(m.group(2))
+        name, val = m.group(1), float(m.group(3))
         sums[name] = sums.get(name, 0.0) + val
+        if name.startswith("sglang:"):
+            series.append((name, dict(_LABEL.findall(m.group(2) or "")), val))
+    if series:
+        sums.update(_select_sglang(series))
     return sums
 
 
+def _select_sglang(
+    series: list[tuple[str, dict[str, str], float]],
+) -> dict[str, float]:
+    """The SGLang values the plateau reads, each from exactly chosen series.
+
+    Only series without a `priority` label count. Gauges (running requests,
+    accept length) must have exactly one such series: more than one raises
+    instead of being summed. The decode token counter takes the series with
+    `mode="decode"` exactly, and decode steps sum the `decode_cuda_graph`
+    and `decode_none` passes of TP rank 0.
+    """
+    out: dict[str, float] = {}
+    plain = [(n, lb, v) for n, lb, v in series if "priority" not in lb]
+
+    for name in (_SGLANG_RUNNING, _SGLANG_ACCEPT_LENGTH):
+        vals = [v for n, _, v in plain if n == name]
+        if len(vals) > 1:
+            raise RuntimeError(f"{name}: {len(vals)} series, expected one")
+        if vals:
+            out[name] = vals[0]
+
+    decode = [
+        v
+        for n, lb, v in plain
+        if n == "sglang:realtime_tokens_total" and lb.get("mode") == "decode"
+    ]
+    if len(decode) > 1:
+        raise RuntimeError(f"decode token counter: {len(decode)} series")
+    if decode:
+        out[_SGLANG_DECODE_TOKENS] = decode[0]
+
+    steps = [
+        v
+        for n, lb, v in plain
+        if n == "sglang:cuda_graph_passes_total"
+        and lb.get("mode") in ("decode_cuda_graph", "decode_none")
+        and lb.get("tp_rank", "0") == "0"
+    ]
+    if steps:
+        out[_SGLANG_DECODE_STEPS] = sum(steps)
+    return out
+
+
 def extract_engine_sample(t: float, m: dict[str, float]) -> dict[str, float]:
-    """Normalize vLLM and UniServe Prometheus metrics into a single common schema."""
+    """Normalize vLLM, SGLang and UniServe/EvoServe metrics to one schema."""
+    if _SGLANG_RUNNING in m:
+        gen_toks = m.get(_SGLANG_DECODE_TOKENS, 0.0)
+        return {
+            "t": t,
+            "engine": 3.0,  # sglang
+            "running": m[_SGLANG_RUNNING],
+            "gen_toks": gen_toks,
+            # Verification rows come from decode steps in the analysis.
+            "verify_rows": 0.0,
+            "accepted": 0.0,
+            "committed": gen_toks,
+            "steps": m.get(_SGLANG_DECODE_STEPS, 0.0),
+            "accept_length": m.get(_SGLANG_ACCEPT_LENGTH, 0.0),
+        }
     if "vllm:generation_tokens_total" in m or "vllm:num_requests_running" in m:
         running = m.get("vllm:num_requests_running", 0.0)
         gen_toks = m.get("vllm:generation_tokens_total", 0.0)
@@ -81,18 +175,46 @@ def extract_engine_sample(t: float, m: dict[str, float]) -> dict[str, float]:
             "accepted": accepted,
             "committed": committed,
         }
-    # UniServe Prometheus metrics: `uniserve_spec_verify_committed_tokens_total` increments
-    # every verification step in real time (whereas `generation_tokens_total` flushes on
-    # request completion), giving exact live step-level token counts inside the running==BS plateau.
+    # UniServe and EvoServe Prometheus metrics (EvoServe names them
+    # `evoserve_*`; running requests may also come from the queue gauge
+    # `num_requests_running`): `*_spec_verify_committed_tokens_total`
+    # increments every verification step in real time (whereas
+    # `generation_tokens_total` flushes on request completion), giving exact
+    # live step-level token counts inside the running==BS plateau.
+    def first(*names: str) -> float | None:
+        for name in names:
+            if name in m:
+                return m[name]
+        return None
+
     running = max(
         m.get("uniserve_scheduler_running_requests", 0.0),
+        m.get("evoserve_scheduler_running_requests", 0.0),
         m.get("num_requests_running", 0.0),
     )
-    verify_rows = m.get("uniserve_spec_verify_rows_total", 0.0)
-    accepted = m.get("uniserve_spec_verify_accepted_tokens_total", 0.0)
-    committed = m.get(
+    verify_rows = (
+        first(
+            "uniserve_spec_verify_rows_total",
+            "evoserve_spec_verify_rows_total",
+        )
+        or 0.0
+    )
+    accepted = (
+        first(
+            "uniserve_spec_verify_accepted_tokens_total",
+            "evoserve_spec_verify_accepted_tokens_total",
+        )
+        or 0.0
+    )
+    committed = first(
         "uniserve_spec_verify_committed_tokens_total",
-        verify_rows + accepted,
+        "evoserve_spec_verify_committed_tokens_total",
+    )
+    if committed is None:
+        committed = verify_rows + accepted
+    draft_tokens = first(
+        "uniserve_spec_verify_draft_tokens_total",
+        "evoserve_spec_verify_draft_tokens_total",
     )
     gen_toks = (
         committed
@@ -107,6 +229,7 @@ def extract_engine_sample(t: float, m: dict[str, float]) -> dict[str, float]:
         "verify_rows": verify_rows,
         "accepted": accepted,
         "committed": committed,
+        **({} if draft_tokens is None else {"draft_tokens": draft_tokens}),
     }
 
 
@@ -297,14 +420,17 @@ async def sample_metrics_loop(
 ) -> None:
     while not stop_evt.is_set():
         t_mid = time.perf_counter()
+        # Only a failed scrape is skipped; a metrics text the parser rejects
+        # (for example a gauge with several series) ends the run loudly.
         try:
             r = await client.get(metrics_url)
-            if r.status_code == 200:
-                t_after = time.perf_counter()
-                parsed = parse_prometheus_metrics(r.text)
-                samples.append(extract_engine_sample(0.5 * (t_mid + t_after), parsed))
-        except Exception:
-            pass
+        except httpx.HTTPError:
+            r = None
+        if r is not None and r.status_code == 200:
+            t_after = time.perf_counter()
+            parsed = parse_prometheus_metrics(r.text)
+            t_sample = 0.5 * (t_mid + t_after)
+            samples.append(extract_engine_sample(t_sample, parsed))
         try:
             await asyncio.wait_for(stop_evt.wait(), timeout=interval_s)
         except asyncio.TimeoutError:
@@ -389,10 +515,16 @@ def analyze_metrics_plateau(
     total_tok_s = d_gen / dt
     per_gpu_tok_s = total_tok_s / num_gpus
     per_user_tok_s = total_tok_s / bs
+    # SGLang: decode steps stand in for verification rows (bs rows a step).
+    d_steps = s1.get("steps", 0.0) - s0.get("steps", 0.0)
     if d_rows > 0:
         realized_tau = d_comm / d_rows
         decode_avg_sps = (d_rows / bs) / dt
         window_steps = d_rows / bs
+    elif d_steps > 0:
+        realized_tau = d_gen / (d_steps * bs)
+        decode_avg_sps = d_steps / dt
+        window_steps = d_steps
     else:
         realized_tau = 1.0
         decode_avg_sps = per_user_tok_s
@@ -413,7 +545,23 @@ def analyze_metrics_plateau(
         else tpot_ms
     )
 
+    # Reported beside the main figures: SGLang's accept-length gauge (mean
+    # over the window, a cross-check of realized_tau) and, for engines with a
+    # draft-token counter, the drafted tokens per verification row.
+    extra: dict[str, float] = {}
+    gauge = [
+        samples[k]["accept_length"]
+        for k in range(i0, i1 + 1)
+        if samples[k].get("accept_length", 0.0) > 0.0
+    ]
+    if gauge:
+        extra["accept_length_gauge_mean"] = round(statistics.fmean(gauge), 3)
+    if d_rows > 0 and "draft_tokens" in s0 and "draft_tokens" in s1:
+        d_draft = s1["draft_tokens"] - s0["draft_tokens"]
+        extra["draft_tokens_per_row"] = round(d_draft / d_rows, 3)
+
     return {
+        **extra,
         "bs": bs,
         "ok": len(ok_reqs),
         "errors": failed,
