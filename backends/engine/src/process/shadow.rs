@@ -3078,6 +3078,10 @@ impl Drop for Scratch {
 /// Runs the probe suite on every rank at once, each on a thread of its own: with the baseline's
 /// generation and runner when `candidates` is `None`, else with each rank's candidate. With
 /// `grant`, the baseline's suite starts and computes each step only as the grant passes it.
+///
+/// A rank whose suite fails reports its error at once, on its own thread: the other ranks may be
+/// waiting inside a collective for it, so the join that returns every rank's result may never
+/// complete, and the engine's timeout would otherwise end the sandbox with no word of the cause.
 fn run_suites(
     ranks: &mut [ShadowRank],
     candidates: Option<&mut [Candidate]>,
@@ -3092,34 +3096,42 @@ fn run_suites(
             Some(candidates) => ranks
                 .iter_mut()
                 .zip(candidates.iter_mut())
-                .map(|(rank, candidate)| {
+                .enumerate()
+                .map(|(index, (rank, candidate))| {
                     let kernels = Arc::clone(&candidate.kernels);
                     scope.spawn(move || {
                         let runner = match candidate.replacement.as_mut() {
                             Some((_, runner, _)) => runner,
                             None => &mut rank.runner,
                         };
-                        run_suite(
-                            runner,
-                            (&rank.cache, &rank.tables, &rank.stream),
-                            kernels,
-                            plan,
-                            (rank.baseline.as_ref(), None),
+                        reported(
+                            index,
+                            run_suite(
+                                runner,
+                                (&rank.cache, &rank.tables, &rank.stream),
+                                kernels,
+                                plan,
+                                (rank.baseline.as_ref(), None),
+                            ),
                         )
                     })
                 })
                 .collect(),
             None => ranks
                 .iter_mut()
-                .map(|rank| {
+                .enumerate()
+                .map(|(index, rank)| {
                     let kernels = Arc::clone(&rank.kernels);
                     scope.spawn(move || {
-                        run_suite(
-                            &mut rank.runner,
-                            (&rank.cache, &rank.tables, &rank.stream),
-                            kernels,
-                            plan,
-                            (None, grant),
+                        reported(
+                            index,
+                            run_suite(
+                                &mut rank.runner,
+                                (&rank.cache, &rank.tables, &rank.stream),
+                                kernels,
+                                plan,
+                                (None, grant),
+                            ),
                         )
                     })
                 })
@@ -3134,6 +3146,14 @@ fn run_suites(
             })
             .collect()
     })
+}
+
+/// `result`, the probe suite of rank `rank`, its error logged as it happens.
+fn reported<T>(rank: usize, result: Result<T>) -> Result<T> {
+    if let Err(error) = &result {
+        tracing::error!(rank, error = %format!("{error:#}"), "a rank's probe suite failed");
+    }
+    result
 }
 
 /// Runs every step of `plan` on one rank under `kernels`, from a reset cache and freshly started
