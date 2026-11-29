@@ -507,11 +507,6 @@ def _change_under_traffic(
     return epoch, streams
 
 
-def _epochs(label: str) -> tuple[int, ...]:
-    """The epochs a reservation's ``epochs`` label names, comma-joined."""
-    return tuple(int(epoch) for epoch in label.split(",") if epoch)
-
-
 def _quotas(server: Server, after: int | None = None) -> list[dict[str, Any]]:
     """Every GPU's quota of the deployment, each of whose reservations' bytes
     sum to no more than its limit, as the leader stated them in a second
@@ -529,13 +524,11 @@ def _quotas(server: Server, after: int | None = None) -> list[dict[str, Any]]:
 
     for sample in admin.gauge(server, "evoserve_gpu_quota_bytes", after=after):
         quota(sample.labels)["limit"] = int(sample.value)
-    for sample in admin.gauge(
-        server, "evoserve_gpu_reserved_bytes", after=after
-    ):
+    for sample in updates.reservations(server, after=after):
         quota(sample.labels)["reservations"].append(
             {
                 "item": sample.labels["item"],
-                "epochs": _epochs(sample.labels["epochs"]),
+                "epochs": updates.epochs_label(sample.labels["epochs"]),
                 "bytes": int(sample.value),
             }
         )
@@ -575,17 +568,6 @@ def _cache_bytes_of(
     )
 
 
-def _running_engines(server: Server) -> set[int]:
-    """The process ids of the deployment's main processes that run, as their
-    latest ``process`` events state them.
-    """  # noqa: D205
-    return {
-        process["pid"]
-        for process in admin.processes(server, group="engine")
-        if process["pid"] is not None and process["state"] not in admin.ENDED
-    }
-
-
 def _released(server: Server, epoch: int, previous: set[int]) -> None:
     """Return once the quotas reserve the committed `epoch` alone and the
     previous epoch's main processes `previous` ended.
@@ -603,7 +585,7 @@ def _released(server: Server, epoch: int, previous: set[int]) -> None:
         "the quotas did not reserve the committed epoch alone",
     )
     server.wait_until(
-        lambda: not previous & _running_engines(server),
+        lambda: not previous & updates.running_engine_pids(server),
         RELEASE_S,
         "an engine of the previous epoch outlived the commit",
     )
@@ -701,7 +683,7 @@ def test_an_epoch_change_continues_a_streaming_request_and_commits(
 ):
     with _serve(deployments, _topology(topology), READ_TRIAL) as server:
         serving = _executing(server)
-        engines_before = _running_engines(server)
+        engines_before = updates.running_engine_pids(server)
         # Every GPU's quota reserves the serving epoch alone, within its
         # limit: its weights, KV cache segments, graph pool and process.
         quotas = _quotas(server)
@@ -726,7 +708,9 @@ def test_an_epoch_change_continues_a_streaming_request_and_commits(
             # quota: the weights and the segments of the regions both name
             # are reserved once, held by both, beside each epoch's graph
             # pool and process.
-            assert engines_before <= _running_engines(server), engines_before
+            assert engines_before <= updates.running_engine_pids(server), (
+                engines_before
+            )
             quotas = _quotas(server, trial.began)
             both = (serving, trial.epoch)
             assert _epochs_of(quotas, "weights") == {both}, quotas
@@ -905,7 +889,7 @@ def test_a_change_of_layout_moves_device_memory_and_reaches_the_host_tier(
     """  # noqa: D205
     with _serve(deployments, READ_TRIAL) as server:
         serving = _executing(server)
-        engines_before = _running_engines(server)
+        engines_before = updates.running_engine_pids(server)
         held = _cache_bytes_of(server, serving)
         response = _chat(server, CACHED_PROMPT)
         _, cached = _found(server, lambda: _chat(server, CACHED_PROMPT))
