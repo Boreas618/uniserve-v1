@@ -191,6 +191,23 @@ impl Stack {
     fn address(&self, layer: usize) -> u64 {
         self.base + layer as u64 * self.extent
     }
+
+    /// The number of layers in this stack.
+    fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// The `(destination, source)` copy pairs for every part of `layer`, mapping each part into
+    /// the layer's address range inside `self.range`.
+    fn layer_copies(&self, layer: usize) -> impl Iterator<Item = Result<(Lease, &Lease)>> {
+        let target = self.address(layer) - self.base;
+        self.layers[layer].iter().map(move |part| {
+            let to = self
+                .range
+                .slice(target + part.offset, part.source.bytes())?;
+            Ok((to, &part.source))
+        })
+    }
 }
 
 /// The stacks installed in this process, which every launching context consults.
@@ -211,7 +228,7 @@ impl std::fmt::Debug for Installed {
         formatter
             .debug_struct("Installed")
             .field("base", &self.stack.base)
-            .field("layers", &self.stack.layers.len())
+            .field("layers", &self.stack.layer_count())
             .finish()
     }
 }
@@ -443,7 +460,7 @@ impl Streaming {
         Ok(Self {
             base: stack.base,
             copy: Stream::new(compute.device())?,
-            ring: Ring::new(stack.layers.len(), SLOTS),
+            ring: Ring::new(stack.layer_count(), SLOTS),
             ready: (0..SLOTS).map(|_| event()).collect(),
             read: (0..SLOTS).map(|_| event()).collect(),
             reads: vec![false; SLOTS],
@@ -478,13 +495,10 @@ impl Streaming {
             // The destination lies inside the layer's address range, which the stack's lease keeps
             // mapped, and no read of the slot is queued behind this copy's wait above; the source
             // is host memory its lease keeps registered.
-            let target = stack.address(copied) - stack.base;
-            for part in &stack.layers[copied] {
-                let to = stack
-                    .range
-                    .slice(target + part.offset, part.source.bytes())?;
+            for pair in stack.layer_copies(copied) {
+                let (to, source) = pair?;
                 if self.claimed {
-                    let issued = platform::copy(&to, &part.source, &self.copy)?;
+                    let issued = platform::copy(&to, source, &self.copy)?;
                     match &mut self.issued {
                         Some(kept) => kept.join(issued)?,
                         None => self.issued = Some(issued),
@@ -492,7 +506,7 @@ impl Streaming {
                 } else {
                     // A capture: its graph copies at each replay, and keeps the leases.
                     let mut keeper = crate::context::Captured::current()?;
-                    platform::Recording::new(&self.copy, &mut keeper)?.copy(&to, &part.source)?;
+                    platform::Recording::new(&self.copy, &mut keeper)?.copy(&to, source)?;
                 }
             }
             self.ready[slot].record(&self.copy)?;
