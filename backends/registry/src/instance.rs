@@ -176,6 +176,20 @@ impl Module {
         self.bytes_digest
     }
 
+    /// The lowercase hexadecimal SHA-256 of every executable WebAssembly section (excluding
+    /// non-executing custom sections such as `name` and `producers`).
+    ///
+    /// Identical Rust sources compiled from different checkout or path-dependency directories
+    /// produce identical executable sections once `--remap-path-prefix` strips host paths, even
+    /// when Cargo's `-C metadata` hash alters mangled symbol names in the custom `name` section.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Load`] if the module's bytes do not parse as WebAssembly.
+    pub fn sections_digest(&self) -> Result<String> {
+        crate::build::sections_digest(&self.bytes)
+    }
+
     /// The digest of the module's device slice: the module built with only its device-side
     /// registrations (every interface but the host-side `Schedule`, `Handler`, `Processor`,
     /// `Controller`, `KvPolicy` and `Probe`), whose code is all the code that can run while a

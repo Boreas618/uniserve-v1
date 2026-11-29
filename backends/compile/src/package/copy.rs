@@ -300,38 +300,46 @@ impl Store {
 /// The files of `tree` that make up its source placed at the root package `directory`.
 ///
 /// A tree holds every placement of its source this host kept ([`Store::put`]): each placement's
-/// root package under its own directory, and the files outside it (path packages, workspace
-/// manifests, toolchain and cargo configuration), which every placement of one digest shares,
-/// since the digest names them by their absolute paths. Another placement's root is a directory
-/// other than `directory` that holds every file the root package at `directory` holds, each of
-/// the same bytes but its manifest (whose options the digest does not cover): its files are left
-/// out, and every other file is the placement's. `None` when `directory` holds no manifest in the
-/// tree, which then holds no placement there.
+/// covered root ([`super::cover_root`], either the root package's workspace root or `directory`
+/// itself) under its own directory, and any external files outside it, which every placement of
+/// one digest shares. Another placement's covered root is a directory non-overlapping with `root`
+/// that holds every relative file `root` holds, each of the same bytes but manifests (whose
+/// options the digest does not cover): its files are left out, and every other file is the
+/// placement's. `None` when `directory` holds no manifest in the tree, which then holds no
+/// placement there.
 fn placement<'tree>(
     tree: &'tree Tree,
     directory: &Path,
 ) -> Option<BTreeMap<&'tree String, &'tree [u8; 32]>> {
-    let own: BTreeMap<&Path, &[u8; 32]> = tree
-        .iter()
-        .filter_map(|(file, object)| Some((Path::new(file).strip_prefix(directory).ok()?, object)))
-        .collect();
-    if !own.contains_key(Path::new(super::MANIFEST)) {
+    let manifest = format!(
+        "{}/{}",
+        directory.to_string_lossy().trim_end_matches('/'),
+        super::MANIFEST
+    );
+    if !tree.contains_key(&manifest) {
         return None;
     }
+    let root = super::cover_root(directory, |path| {
+        tree.contains_key(path.to_string_lossy().as_ref())
+    });
+    let own: BTreeMap<&Path, &[u8; 32]> = tree
+        .iter()
+        .filter_map(|(file, object)| Some((Path::new(file).strip_prefix(root).ok()?, object)))
+        .collect();
 
-    // Each other placement's root package lies in the directory of a manifest of the tree.
+    // Each other placement's covered root lies in the directory of a manifest of the tree.
     let others: Vec<&Path> = tree
         .keys()
         .map(Path::new)
         .filter(|file| file.file_name() == Some(super::MANIFEST.as_ref()))
         .filter_map(Path::parent)
-        .filter(|root| !root.starts_with(directory) && !directory.starts_with(root))
-        .filter(|root| {
+        .filter(|other| !other.starts_with(root) && !root.starts_with(other))
+        .filter(|other| {
             own.iter().all(|(name, object)| {
-                let file = root.join(name);
+                let file = other.join(name);
                 let held = file.to_str().and_then(|file| tree.get(file));
-                let manifest = name.file_name() == Some(super::MANIFEST.as_ref());
-                held.is_some_and(|held| manifest || held == *object)
+                let is_manifest = name.file_name() == Some(super::MANIFEST.as_ref());
+                held.is_some_and(|held| is_manifest || held == *object)
             })
         })
         .collect();
@@ -340,7 +348,7 @@ fn placement<'tree>(
         tree.iter()
             .filter(|(file, _)| {
                 let file = Path::new(file.as_str());
-                file.starts_with(directory) || !others.iter().any(|root| file.starts_with(root))
+                file.starts_with(root) || !others.iter().any(|other| file.starts_with(other))
             })
             .collect(),
     )
@@ -711,5 +719,55 @@ mod tests {
             store.read(&second_digest, Path::new("/repo/d")).unwrap(),
             second
         );
+    }
+
+    /// Identical multi-crate workspaces placed at two different sysroot paths share one digest
+    /// (`cover_root` strips the workspace root), coexist in one sealed tree, and each placement
+    /// reads back only its own files.
+    #[test]
+    fn identical_workspaces_at_different_sysroots_share_one_digest() {
+        let cache = tempfile::tempdir().unwrap();
+        let store = Store {
+            sources: cache.path().join("sources"),
+        };
+        let workspace_files = |root: &str| {
+            BTreeMap::from([
+                (
+                    format!("{root}/Cargo.toml"),
+                    b"[workspace]\nmembers = [\"packages/builtins\", \"packages/dep\"]\n".to_vec(),
+                ),
+                (format!("{root}/Cargo.lock"), b"version = 4\n".to_vec()),
+                (
+                    format!("{root}/packages/builtins/Cargo.toml"),
+                    b"[package]\nname = \"b\"\nversion = \"0.1.0\"\n".to_vec(),
+                ),
+                (
+                    format!("{root}/packages/builtins/src/main.rs"),
+                    b"fn main() {}\n".to_vec(),
+                ),
+                (
+                    format!("{root}/packages/dep/Cargo.toml"),
+                    b"[package]\nname = \"dep\"\nversion = \"0.1.0\"\n".to_vec(),
+                ),
+                (
+                    format!("{root}/packages/dep/src/lib.rs"),
+                    b"pub fn v() -> u32 { 1 }\n".to_vec(),
+                ),
+            ])
+        };
+
+        let files_a = workspace_files("/sysroot-a");
+        let files_b = workspace_files("/sysroot-b/nested/checkout");
+        let dir_a = Path::new("/sysroot-a/packages/builtins");
+        let dir_b = Path::new("/sysroot-b/nested/checkout/packages/builtins");
+
+        let digest_a = digest(dir_a.to_str().unwrap(), &files_a);
+        let digest_b = digest(dir_b.to_str().unwrap(), &files_b);
+        assert_eq!(digest_a, digest_b);
+
+        store.write(&digest_a, dir_a, &files_a).unwrap();
+        store.write(&digest_b, dir_b, &files_b).unwrap();
+        assert_eq!(store.read(&digest_a, dir_a).unwrap(), files_a);
+        assert_eq!(store.read(&digest_b, dir_b).unwrap(), files_b);
     }
 }
