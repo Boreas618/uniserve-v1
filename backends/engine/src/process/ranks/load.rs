@@ -523,17 +523,7 @@ pub(crate) fn load_ranks(
     // own: a capture of it checks against its own profile pass (`Graphs::capture`). A model
     // placed by its blocks profiles the functions of the blocks a rank holds, so ranks that hold
     // other blocks (a text encoder's rank beside a denoiser's) profile their own.
-    let symmetric_tp = count > 1
-        && model_runners.iter().all(|r| {
-            r.union().is_none()
-                && r.placed_blocks().keys().eq(model_runners[0].placed_blocks().keys())
-                && r.pipeline_stages() == 1
-                && !r.sequence_parallel()
-                && r.group() == model_runners[0].group()
-                && r.world_size() == model_runners[0].world_size()
-                && r.slots() == model_runners[0].slots()
-                && r.experts() == model_runners[0].experts()
-        });
+    let symmetric_tp = is_symmetric_tp(model_runners.iter());
     let shared_profile = symmetric_tp.then(|| Arc::new(ProfileShare::new()));
     let room_batcher = match backing {
         Backing::Serving { room, .. } if count > 1 => {
@@ -611,6 +601,37 @@ pub(crate) fn load_ranks(
     Ok(ranks)
 }
 
+/// Whether `runners` are two or more local ranks of one symmetric tensor-parallel group (no
+/// pipeline split, no sequence split, no expert union, identical placed blocks, slots, and expert
+/// order): every rank then runs identical forwards and launches identical kernels, so rank 0 can
+/// profile once and share its result with peer ranks.
+pub(crate) fn is_symmetric_tp<'a>(mut runners: impl Iterator<Item = &'a ModelRunner>) -> bool {
+    let Some(first) = runners.next() else {
+        return false;
+    };
+    let single_symmetric = |r: &ModelRunner| {
+        r.union().is_none()
+            && r.placed_blocks().keys().eq(first.placed_blocks().keys())
+            && r.pipeline_stages() == 1
+            && !r.sequence_parallel()
+            && r.group() == first.group()
+            && r.world_size() == first.world_size()
+            && r.slots() == first.slots()
+            && r.experts() == first.experts()
+    };
+    if !single_symmetric(first) {
+        return false;
+    }
+    let mut others = 0_usize;
+    for r in runners {
+        if !single_symmetric(r) {
+            return false;
+        }
+        others += 1;
+    }
+    others > 0
+}
+
 /// Profile output published by rank 0 of a symmetric local tensor-parallel group and adopted by
 /// its peer ranks to avoid duplicating identical meta-profile work across every GPU.
 #[derive(Clone)]
@@ -626,20 +647,20 @@ struct SharedProfile {
 
 /// Synchronizes a single shared profile pass from rank 0 to peer ranks in a symmetric local TP
 /// group.
-struct ProfileShare {
-    state: Mutex<Option<std::result::Result<SharedProfile, String>>>,
+pub(crate) struct ProfileShare<T> {
+    state: Mutex<Option<std::result::Result<T, String>>>,
     ready: std::sync::Condvar,
 }
 
-impl ProfileShare {
-    fn new() -> Self {
+impl<T: Clone> ProfileShare<T> {
+    pub(crate) fn new() -> Self {
         Self {
             state: Mutex::new(None),
             ready: std::sync::Condvar::new(),
         }
     }
 
-    fn publish(&self, outcome: std::result::Result<SharedProfile, String>) {
+    pub(crate) fn publish(&self, outcome: std::result::Result<T, String>) {
         let mut guard = service::lock(&self.state);
         if guard.is_none() {
             *guard = Some(outcome);
@@ -647,13 +668,11 @@ impl ProfileShare {
         }
     }
 
-    fn wait(&self) -> Result<SharedProfile> {
+    pub(crate) fn wait(&self) -> std::result::Result<T, String> {
         let mut guard = service::lock(&self.state);
         loop {
             if let Some(outcome) = guard.as_ref() {
-                return outcome
-                    .clone()
-                    .map_err(|msg| anyhow::anyhow!("rank 0 profile failed: {msg}"));
+                return outcome.clone();
             }
             guard = self
                 .ready
@@ -664,17 +683,27 @@ impl ProfileShare {
 }
 
 /// Ensures follower ranks are always woken with an error if the lead rank exits early.
-struct LeadGuard(Option<Arc<ProfileShare>>);
+pub(crate) struct LeadGuard<T: Clone>(Option<Arc<ProfileShare<T>>>);
 
-impl LeadGuard {
-    fn complete(mut self, profile: SharedProfile) {
+impl<T: Clone> LeadGuard<T> {
+    pub(crate) fn new(share: Arc<ProfileShare<T>>) -> Self {
+        Self(Some(share))
+    }
+
+    pub(crate) fn complete(mut self, profile: T) {
         if let Some(share) = self.0.take() {
             share.publish(Ok(profile));
         }
     }
+
+    pub(crate) fn fail(mut self, reason: String) {
+        if let Some(share) = self.0.take() {
+            share.publish(Err(reason));
+        }
+    }
 }
 
-impl Drop for LeadGuard {
+impl<T: Clone> Drop for LeadGuard<T> {
     fn drop(&mut self) {
         if let Some(share) = self.0.take() {
             share.publish(Err(
@@ -685,10 +714,10 @@ impl Drop for LeadGuard {
 }
 
 /// Role of a rank in symmetric TP profile sharing.
-enum ProfileRole {
+pub(crate) enum ProfileRole<T: Clone> {
     Solo,
-    Lead(Arc<ProfileShare>),
-    Follower(Arc<ProfileShare>),
+    Lead(Arc<ProfileShare<T>>),
+    Follower(Arc<ProfileShare<T>>),
 }
 
 /// Coalesces per-rank division room requests across all local ranks into one batched
@@ -812,7 +841,7 @@ fn load_rank(
     (backing, profilers, profile_role, mut room_guard): (
         Backing<'_>,
         usize,
-        ProfileRole,
+        ProfileRole<SharedProfile>,
         Option<RoomGuard>,
     ),
 ) -> Result<LoadedRank> {
@@ -954,13 +983,15 @@ fn load_rank(
     // same symmetric buffer capability, adopt its result directly instead of duplicating the pass.
     let adopted = match &profile_role {
         ProfileRole::Follower(share) => {
-            let shared = share.wait()?;
+            let shared = share
+                .wait()
+                .map_err(|msg| anyhow::anyhow!("rank 0 profile failed: {msg}"))?;
             (shared.symmetric == has_symmetric).then_some(shared)
         }
         ProfileRole::Lead(_) | ProfileRole::Solo => None,
     };
     let lead_guard = match profile_role {
-        ProfileRole::Lead(share) => Some(LeadGuard(Some(share))),
+        ProfileRole::Lead(share) => Some(LeadGuard::new(share)),
         ProfileRole::Follower(_) | ProfileRole::Solo => None,
     };
 
