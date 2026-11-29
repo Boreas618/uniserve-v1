@@ -1283,41 +1283,13 @@ pub(crate) fn expect_media(reply: (Response, Vec<OwnedFd>)) -> Result<MappedMedi
 mod tests {
     use super::*;
 
-    /// A stereo 16-bit PCM WAV of `samples` samples at `rate`: the left channel's first sample
-    /// is -16384 and the right's 16384, half of full scale.
-    fn stereo_wav(rate: u32, samples: usize) -> Vec<u8> {
-        // Two channels of two bytes: four bytes per sample.
-        let data_bytes = u32::try_from(samples * 4).unwrap();
-        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
-        wav.extend_from_slice(b"RIFF");
-        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
-        wav.extend_from_slice(b"WAVEfmt ");
-        // The 16-byte PCM format chunk: format 1, channels, rate, byte rate, block alignment
-        // and bits per sample.
-        wav.extend_from_slice(&16u32.to_le_bytes());
-        wav.extend_from_slice(&1u16.to_le_bytes());
-        wav.extend_from_slice(&2u16.to_le_bytes());
-        wav.extend_from_slice(&rate.to_le_bytes());
-        wav.extend_from_slice(&(rate * 4).to_le_bytes());
-        wav.extend_from_slice(&4u16.to_le_bytes());
-        wav.extend_from_slice(&16u16.to_le_bytes());
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&data_bytes.to_le_bytes());
-        for sample in 0..samples {
-            let value = ((sample % 64) as i16 - 32) * 512;
-            wav.extend_from_slice(&value.to_le_bytes());
-            wav.extend_from_slice(&(-value).to_le_bytes());
-        }
-        wav
-    }
-
     #[test]
     fn request_and_response_roundtrip_over_socketpair_with_memfd() {
         let (client_sock, server_sock) = UnixStream::pair().unwrap();
         let mut server_conn = Connection::new(server_sock).unwrap();
         let mut client_conn = Connection::new(client_sock).unwrap();
 
-        let wav = stereo_wav(44_100, 100);
+        let wav = crate::stereo_wav(44_100, 100);
         let input_fd = seal_to_memfd(&wav).unwrap();
         let req = Request::ReadAudio {
             bytes: wav.len() as u64,
