@@ -155,7 +155,6 @@ pub struct HyperConnection {
     /// Stream count and per-stream width, and the rank of the gate.
     streams: HyperStreams,
     rank: usize,
-    eps: f32,
     /// Whether the module states combine logits; a module that only reads the streams out (the
     /// terminal mixers) states none.
     injects: bool,
@@ -198,7 +197,6 @@ impl HyperConnection {
             )?,
             streams: layout,
             rank,
-            eps,
             injects,
         })
     }
@@ -334,53 +332,13 @@ impl HyperConnection {
         streams: Tensor,
         pending: Option<(Tensor, Tensor)>,
     ) -> Result<(Tensor, Tensor, Option<Tensor>)> {
-        let (streams, normalized) = match pending {
+        let streams = match pending {
             Some((output, logits)) => {
-                let (tokens, width) = (streams.len(), streams.width());
-                let (count, hidden) = (self.streams.streams, self.streams.hidden);
-                let dtype = streams.dtype();
-                let kernel = match dtype {
-                    DType::Bf16 => "evoserve_hyper_combine_norm_bf16",
-                    DType::F32 => "evoserve_hyper_combine_norm_f32",
-                    other => {
-                        return Err(Error::new(format!(
-                            "hyper_connection: unsupported stream dtype {other:?}, BF16 or FP32 \
-                             expected"
-                        )));
-                    }
-                };
-                let streams = streams.contiguous()?;
-                let output = output.contiguous()?;
-                let logits = logits.contiguous()?;
-                let mut streams_out = Tensor::temporary(&[tokens, width], dtype);
-                let mut normed_out = Tensor::temporary(&[tokens, width], dtype);
-                if tokens > 0 {
-                    let module = compute::module(HYPER_CUDA, &[("KERNEL", Value::Text(kernel))])?;
-                    compute::launch(
-                        &module,
-                        Grid::linear(tokens * count),
-                        &mut [
-                            Arg::Read(&streams),
-                            Arg::Read(&output),
-                            Arg::Read(&logits),
-                            Arg::Read(self.hc_norm.weight()),
-                            Arg::Write(&mut streams_out),
-                            Arg::Write(&mut normed_out),
-                            Arg::from(tokens),
-                            Arg::from(count),
-                            Arg::from(hidden),
-                            Arg::from(self.eps),
-                        ],
-                    )?;
-                }
-                (streams_out, normed_out)
+                Self::combine(&streams, &output, &logits, self.streams.streams)?
             }
-            None => {
-                let normalized = self.norm(&streams)?;
-                (streams, normalized)
-            }
+            None => streams,
         };
-        let (input, logits) = self.mix(&normalized)?;
+        let (input, logits) = self.mix(&self.norm(&streams)?)?;
 
         Ok((streams, input, logits))
     }

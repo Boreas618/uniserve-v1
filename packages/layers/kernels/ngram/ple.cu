@@ -184,49 +184,53 @@ __device__ __forceinline__ void ple_gate_pre_conv_impl(
     T* g_row = gated_out + static_cast<int64_t>(b) * hidden;
     T* n_row = normed_out + static_cast<int64_t>(b) * hidden;
 
-    const float inv_h = 1.0f / static_cast<float>(hidden);
+    const float hidden_f = static_cast<float>(hidden);
 
-    // 1. Key and query RMS denominators.
+    // 1. Key and query RMS denominators (non-FMA division matches `rms_norm.py`).
     float sum_k2 = 0.0f;
     float sum_q2 = 0.0f;
     for (int32_t d = tid; d < hidden; d += 256) {
       const float k = to_f32(key_row[d]);
       const float q = to_f32(qry_row[d]);
-      sum_k2 = fmaf(k, k, sum_k2);
-      sum_q2 = fmaf(q, q, sum_q2);
+      sum_k2 = __fadd_rn(sum_k2, __fmul_rn(k, k));
+      sum_q2 = __fadd_rn(sum_q2, __fmul_rn(q, q));
     }
-    const float inv_k = rsqrtf(block_sum_256(sum_k2, smem) * inv_h + eps);
-    const float inv_q = rsqrtf(block_sum_256(sum_q2, smem) * inv_h + eps);
+    const float inv_k = rsqrtf(__fadd_rn(__fdiv_rn(block_sum_256(sum_k2, smem), hidden_f), eps));
+    const float inv_q = rsqrtf(__fadd_rn(__fdiv_rn(block_sum_256(sum_q2, smem), hidden_f), eps));
 
     // 2. Normalized key * query agreement, matching per-step `rounded(...)` casts.
     float sum_prod = 0.0f;
     for (int32_t d = tid; d < hidden; d += 256) {
-      const float kn = to_f32(from_f32<T>(to_f32(key_row[d]) * inv_k * (1.0f + to_f32(nk_row[d]))));
-      const float qn = to_f32(from_f32<T>(to_f32(qry_row[d]) * inv_q * (1.0f + to_f32(nq_row[d]))));
-      const float prod = to_f32(from_f32<T>(kn * qn));
-      sum_prod += prod;
+      const float kn = to_f32(from_f32<T>(
+          __fmul_rn(__fmul_rn(to_f32(key_row[d]), inv_k), __fadd_rn(1.0f, to_f32(nk_row[d])))));
+      const float qn = to_f32(from_f32<T>(
+          __fmul_rn(__fmul_rn(to_f32(qry_row[d]), inv_q), __fadd_rn(1.0f, to_f32(nq_row[d])))));
+      const float prod = to_f32(from_f32<T>(__fmul_rn(kn, qn)));
+      sum_prod = __fadd_rn(sum_prod, prod);
     }
     const float total_prod = block_sum_256(sum_prod, smem);
     const float agreement = to_f32(from_f32<T>(total_prod));
-    const float scaled = to_f32(from_f32<T>(agreement / sqrtf(static_cast<float>(hidden))));
+    const float scaled = to_f32(from_f32<T>(__fdiv_rn(agreement, sqrtf(hidden_f))));
     const float mag = to_f32(from_f32<T>(sqrtf(fmaxf(fabsf(scaled), 1.0e-6f))));
     const float sgn = (scaled > 0.0f) ? 1.0f : ((scaled < 0.0f) ? -1.0f : 0.0f);
-    const float gate = to_f32(from_f32<T>(1.0f / (1.0f + expf(-(sgn * mag)))));
+    const float gate = to_f32(
+        from_f32<T>(__fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-__fmul_rn(sgn, mag))))));
 
     // 3. Gated value and its RMS denominator.
     float sum_g2 = 0.0f;
     for (int32_t d = tid; d < hidden; d += 256) {
-      const T gv = from_f32<T>(gate * to_f32(val_row[d]));
+      const T gv = from_f32<T>(__fmul_rn(gate, to_f32(val_row[d])));
       g_row[d] = gv;
       const float gf = to_f32(gv);
-      sum_g2 = fmaf(gf, gf, sum_g2);
+      sum_g2 = __fadd_rn(sum_g2, __fmul_rn(gf, gf));
     }
-    const float inv_g = rsqrtf(block_sum_256(sum_g2, smem) * inv_h + eps);
+    const float inv_g = rsqrtf(__fadd_rn(__fdiv_rn(block_sum_256(sum_g2, smem), hidden_f), eps));
 
     // 4. Pre-convolution zero-centred RMSNorm.
     for (int32_t d = tid; d < hidden; d += 256) {
       const float gf = to_f32(g_row[d]);
-      n_row[d] = from_f32<T>(gf * inv_g * (1.0f + to_f32(nc_row[d])));
+      n_row[d] = from_f32<T>(
+          __fmul_rn(__fmul_rn(gf, inv_g), __fadd_rn(1.0f, to_f32(nc_row[d]))));
     }
   }
 
