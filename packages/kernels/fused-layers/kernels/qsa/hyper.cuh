@@ -11,9 +11,9 @@
 //   gate   = bf16(low · upᵀ)                                           4 × 2560 columns
 //   x      = bf16(mean over streams of sigmoid(gate) · normed)
 //
-// A four-token step runs the products in one cooperative kernel (`hc_down_up_four_kernel`); any
-// other step runs them as products of the runtime's GEMM between `hc_low_kernel` and
-// `hc_mix_vector_kernel`.
+// A four-token step runs both products in one cooperative kernel (`hc_down_up_four_kernel`); any
+// larger step runs the down product through cuBLASLt + `hc_low_kernel`, followed by the fused
+// persistent-weight `hc_up_mix_packed_multi_kernel` (no materialized `gates` buffer).
 
 #pragma once
 
@@ -23,9 +23,19 @@ namespace qsa {
 /// is zeros in both outputs, so the products after it read finite values.
 __global__ void combine_norm_vector_kernel(const bf16* hidden, const bf16* block,
     const bf16* inj, const bf16* weight, bf16* next, bf16* norm, int inj_stride, int tokens) {
-    cudaTriggerProgrammaticLaunchCompletion();
     constexpr int Threads = 128, Tiles = H / (Threads * 4);
     int row = blockIdx.x / HC, part = blockIdx.x % HC;
+    // Preload immutable `weight` (`hc_norm`) while the predecessor finishes on the stream.
+    uint2 w[Tiles];
+    if (row < tokens) {
+        #pragma unroll
+        for (int tile = 0; tile < Tiles; ++tile) {
+            int d = (tile * Threads + threadIdx.x) * 4;
+            w[tile] = *reinterpret_cast<const uint2*>(weight + part * H + d);
+        }
+    }
+    cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
     if (row >= tokens) {
         #pragma unroll
         for (int tile = 0; tile < Tiles; ++tile) {
@@ -37,13 +47,12 @@ __global__ void combine_norm_vector_kernel(const bf16* hidden, const bf16* block
     }
     const bool has_block = (block != nullptr && inj != nullptr);
     float gain = has_block ? 2.f * sigmoid(float(inj[row * inj_stride + part]) * .25f) : 0.f;
-    uint2 h[Tiles], b[Tiles], w[Tiles];
+    uint2 h[Tiles], b[Tiles];
     #pragma unroll
     for (int tile = 0; tile < Tiles; ++tile) {
         int d = (tile * Threads + threadIdx.x) * 4;
         h[tile] = *reinterpret_cast<const uint2*>(hidden + (row * HC + part) * H + d);
         b[tile] = has_block ? *reinterpret_cast<const uint2*>(block + row * H + d) : make_uint2(0, 0);
-        w[tile] = *reinterpret_cast<const uint2*>(weight + part * H + d);
     }
     float values[Tiles][4], sum = 0.f;
     #pragma unroll
@@ -145,31 +154,73 @@ __device__ __forceinline__ void hc_down_four(const bf16* x, const bf16* weight,
     }
 }
 
-/// The stream mixture from the up projection's BF16 gates (`[rows, 4 · 2560]`).
-__global__ void hc_mix_vector_kernel(const bf16* norm, const bf16* gates, bf16* x) {
+/// Multi-token fused up projection and stream mixture (`rows > 4`, any `rows >= 1`).
+///
+/// One 128-thread CTA per 4 output channels (`grid = H / 4 = 640`, fitting in one wave on B200)
+/// preloads its immutable `up_tiles` (`uint4 a[5]`) once before `cudaGridDependencySynchronize()`
+/// and reuses them across all `ceil(rows / 8)` 8-token `mma.m16n8k16` groups without ever
+/// materializing `[rows, 4 * H]` gates in HBM.
+__global__ __launch_bounds__(128, 6) void hc_up_mix_packed_multi_kernel(
+    const bf16* low, const uint4* weight, const bf16* norm, bf16* out, int rows) {
+    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    int m = lane / 4;
+    uint4 a[5];
+    #pragma unroll
+    for (int tile = 0; tile < 5; ++tile) {
+        const uint4* ptr = weight + ((blockIdx.x * 4 + warp) * 5 + tile) * 32 + lane;
+        asm volatile("ld.global.v4.b32 {%0,%1,%2,%3}, [%4];"
+            : "=r"(a[tile].x), "=r"(a[tile].y), "=r"(a[tile].z), "=r"(a[tile].w)
+            : "l"(ptr));
+    }
     cudaGridDependencySynchronize();
     cudaTriggerProgrammaticLaunchCompletion();
-    int row = blockIdx.x, d = (blockIdx.y * 128 + threadIdx.x) * 4;
-    uint2 n[4], g[4];
-    #pragma unroll
-    for (int part = 0; part < 4; ++part) {
-        int at = (row * HC + part) * H + d;
-        n[part] = *reinterpret_cast<const uint2*>(norm + at);
-        g[part] = *reinterpret_cast<const uint2*>(gates + at);
+    __shared__ float partial[4][4][32];
+    const unsigned* low_u32 = reinterpret_cast<const unsigned*>(low);
+    for (int n0 = 0; n0 < rows; n0 += 8) {
+        unsigned b0[5], b1[5];
+        const bool active_row = (n0 + m) < rows;
+        #pragma unroll
+        for (int tile = 0; tile < 5; ++tile) {
+            int k = (warp * 5 + tile) * 8 + lane % 4;
+            const unsigned* inputs = low_u32 + int64_t(n0 + m) * (HR / 2) + k;
+            b0[tile] = active_row ? inputs[0] : 0u;
+            b1[tile] = active_row ? inputs[4] : 0u;
+        }
+        float c[4] = {};
+        #pragma unroll
+        for (int tile = 0; tile < 5; ++tile) {
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                : "r"(a[tile].x), "r"(a[tile].y), "r"(a[tile].z), "r"(a[tile].w),
+                  "r"(b0[tile]), "r"(b1[tile]));
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) partial[warp][j][lane] = c[j];
+        __syncthreads();
+        // All 4 warps reduce the 4 MMA outputs in parallel (`j = warp`).
+        {
+            int j = warp;
+            float sum = (partial[0][j][lane] + partial[1][j][lane])
+                      + (partial[2][j][lane] + partial[3][j][lane]);
+            int token = n0 + (lane % 4) * 2 + (j % 2);
+            int channel = blockIdx.x * 4 + (lane / 16) + (j / 2) * 2;
+            int part = m % 4;
+            float value = 0.f;
+            if (token < rows) {
+                value = sigmoid(float(__float2bfloat16_rn(sum)))
+                    * float(norm[(int64_t(token) * 4 + part) * H + channel]);
+            }
+            float h1 = __shfl_down_sync(0xffffffff, value, 4, 16);
+            float h2 = __shfl_down_sync(0xffffffff, value, 8, 16);
+            float h3 = __shfl_down_sync(0xffffffff, value, 12, 16);
+            if ((lane % 16) < 4 && token < rows) {
+                out[int64_t(token) * H + channel] =
+                    __float2bfloat16_rn((((value + h1) + h2) + h3) * .25f);
+            }
+        }
+        __syncthreads();
     }
-    float sums[4] = {};
-    #pragma unroll
-    for (int part = 0; part < 4; ++part) {
-        float2 n0 = unpack_bf16_pair(n[part].x), n1 = unpack_bf16_pair(n[part].y);
-        float2 g0 = unpack_bf16_pair(g[part].x), g1 = unpack_bf16_pair(g[part].y);
-        sums[0] += n0.x * sigmoid(g0.x);
-        sums[1] += n0.y * sigmoid(g0.y);
-        sums[2] += n1.x * sigmoid(g1.x);
-        sums[3] += n1.y * sigmoid(g1.y);
-    }
-    *reinterpret_cast<uint2*>(x + row * H + d) = make_uint2(
-        pack_bf16_pair(sums[0] * .25f, sums[1] * .25f),
-        pack_bf16_pair(sums[2] * .25f, sums[3] * .25f));
 }
 
 // The four-token up projection. A matrix tile interleaves the four streams' rows for four

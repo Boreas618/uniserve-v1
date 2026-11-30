@@ -32,7 +32,6 @@ FIELDS = [
     ("hc_product", "*u8"),
     ("hc_low", "*u8"),
     ("hc_injection", "*u8"),
-    ("hc_gates", "*u8"),
     ("hc_mixed", "*u8"),
     ("block_input", "*u8"),
     ("projected", "*u8"),

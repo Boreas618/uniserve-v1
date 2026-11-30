@@ -76,7 +76,6 @@ struct evoserve_sparse_layer_call {
     void *hc_product;
     void *hc_low;
     void *hc_injection;
-    void *hc_gates;
     void *hc_mixed;
 
     /// PROJECT, EXPERTS: the block's input `[rows, 2560]`. PROJECT, PREPARE, ATTEND: the
@@ -230,20 +229,20 @@ struct evoserve_sparse_layer_call {
 
 static_assert(offsetof(evoserve_sparse_layer_call, stage) == 0, "the package's packing of evoserve_sparse_layer_call");
 static_assert(offsetof(evoserve_sparse_layer_call, hc_norm) == 64, "the package's packing of evoserve_sparse_layer_call");
-static_assert(offsetof(evoserve_sparse_layer_call, hc_gates) == 128, "the package's packing of evoserve_sparse_layer_call");
-static_assert(offsetof(evoserve_sparse_layer_call, index_k_norm) == 192, "the package's packing of evoserve_sparse_layer_call");
-static_assert(offsetof(evoserve_sparse_layer_call, query) == 256, "the package's packing of evoserve_sparse_layer_call");
-static_assert(offsetof(evoserve_sparse_layer_call, groups_per_block) == 320, "the package's packing of evoserve_sparse_layer_call");
-static_assert(offsetof(evoserve_sparse_layer_call, ring_position_pages) == 384, "the package's packing of evoserve_sparse_layer_call");
-static_assert(offsetof(evoserve_sparse_layer_call, top_scores) == 448, "the package's packing of evoserve_sparse_layer_call");
-static_assert(offsetof(evoserve_sparse_layer_call, value_scales) == 512, "the package's packing of evoserve_sparse_layer_call");
-static_assert(offsetof(evoserve_sparse_layer_call, attended) == 584, "the package's packing of evoserve_sparse_layer_call");
-static_assert(offsetof(evoserve_sparse_layer_call, rank) == 648, "the package's packing of evoserve_sparse_layer_call");
-static_assert(offsetof(evoserve_sparse_layer_call, slot_experts) == 712, "the package's packing of evoserve_sparse_layer_call");
-static_assert(offsetof(evoserve_sparse_layer_call, first_stream) == 776, "the package's packing of evoserve_sparse_layer_call");
-static_assert(offsetof(evoserve_sparse_layer_call, shared_down) == 824, "the package's packing of evoserve_sparse_layer_call");
-static_assert(offsetof(evoserve_sparse_layer_call, pack_stream) == 888, "the package's packing of evoserve_sparse_layer_call");
-static_assert(offsetof(evoserve_sparse_layer_call, pack_columns) == 920, "the package's packing of evoserve_sparse_layer_call");
-static_assert(offsetof(evoserve_sparse_layer_call, ring_override) == 928, "the package's packing of evoserve_sparse_layer_call");
-static_assert(offsetof(evoserve_sparse_layer_call, error) == 936, "the package's packing of evoserve_sparse_layer_call");
-static_assert(sizeof(evoserve_sparse_layer_call) == 1448, "the package's packing of evoserve_sparse_layer_call");
+static_assert(offsetof(evoserve_sparse_layer_call, hc_mixed) == 128, "the package's packing of evoserve_sparse_layer_call");
+static_assert(offsetof(evoserve_sparse_layer_call, index_k_norm) == 184, "the package's packing of evoserve_sparse_layer_call");
+static_assert(offsetof(evoserve_sparse_layer_call, query) == 248, "the package's packing of evoserve_sparse_layer_call");
+static_assert(offsetof(evoserve_sparse_layer_call, groups_per_block) == 312, "the package's packing of evoserve_sparse_layer_call");
+static_assert(offsetof(evoserve_sparse_layer_call, ring_position_pages) == 376, "the package's packing of evoserve_sparse_layer_call");
+static_assert(offsetof(evoserve_sparse_layer_call, top_scores) == 440, "the package's packing of evoserve_sparse_layer_call");
+static_assert(offsetof(evoserve_sparse_layer_call, value_scales) == 504, "the package's packing of evoserve_sparse_layer_call");
+static_assert(offsetof(evoserve_sparse_layer_call, attended) == 576, "the package's packing of evoserve_sparse_layer_call");
+static_assert(offsetof(evoserve_sparse_layer_call, rank) == 640, "the package's packing of evoserve_sparse_layer_call");
+static_assert(offsetof(evoserve_sparse_layer_call, slot_experts) == 704, "the package's packing of evoserve_sparse_layer_call");
+static_assert(offsetof(evoserve_sparse_layer_call, first_stream) == 768, "the package's packing of evoserve_sparse_layer_call");
+static_assert(offsetof(evoserve_sparse_layer_call, shared_down) == 816, "the package's packing of evoserve_sparse_layer_call");
+static_assert(offsetof(evoserve_sparse_layer_call, pack_stream) == 880, "the package's packing of evoserve_sparse_layer_call");
+static_assert(offsetof(evoserve_sparse_layer_call, pack_columns) == 912, "the package's packing of evoserve_sparse_layer_call");
+static_assert(offsetof(evoserve_sparse_layer_call, ring_override) == 920, "the package's packing of evoserve_sparse_layer_call");
+static_assert(offsetof(evoserve_sparse_layer_call, error) == 928, "the package's packing of evoserve_sparse_layer_call");
+static_assert(sizeof(evoserve_sparse_layer_call) == 1440, "the package's packing of evoserve_sparse_layer_call");

@@ -193,11 +193,10 @@ int hyper(Call* call, cudaStream_t stream) {
     int rows = int(call->rows);
     switch (call->stage) {
     case EVOSERVE_SPARSE_HYPER_NORM:
-        combine_norm_vector_kernel<<<rows * HC, 128, 0, stream>>>(as<bf16>(call->hc_hidden),
-            as<bf16>(call->hc_block), as<bf16>(call->hc_logits), as<bf16>(call->hc_norm),
-            as<bf16>(call->hc_next), as<bf16>(call->hc_normed), int(call->hc_logits_stride),
-            int(call->tokens));
-        CHECKED(cudaGetLastError());
+        CHECKED(launch(combine_norm_vector_kernel, dim3(rows * HC), dim3(128), 0, stream, false,
+            true, as<bf16>(call->hc_hidden), as<bf16>(call->hc_block), as<bf16>(call->hc_logits),
+            as<bf16>(call->hc_norm), as<bf16>(call->hc_next), as<bf16>(call->hc_normed),
+            int(call->hc_logits_stride), int(call->tokens)));
         if (rows == 4)
             CHECKED(launch(hc_down_up_four_kernel, dim3(324), dim3(128), 0, stream, true, true,
                 as<bf16>(call->hc_normed), as<bf16>(call->hc_down), as<uint4>(call->hc_up_tiles),
@@ -209,8 +208,9 @@ int hyper(Call* call, cudaStream_t stream) {
             HC_DOWN_ROWS));
         return 0;
     case EVOSERVE_SPARSE_HYPER_MIX:
-        CHECKED(launch(hc_mix_vector_kernel, dim3(rows, 5), dim3(128), 0, stream, false, true,
-            as<bf16>(call->hc_normed), as<bf16>(call->hc_gates), as<bf16>(call->hc_mixed)));
+        CHECKED(launch(hc_up_mix_packed_multi_kernel, dim3(H / 4), dim3(128), 0, stream, false,
+            true, as<bf16>(call->hc_low), as<uint4>(call->hc_up_tiles), as<bf16>(call->hc_normed),
+            as<bf16>(call->hc_mixed), rows));
         return 0;
     default:
         return refuse(call, "no hyper-connection stage %lld", static_cast<long long>(call->stage));
