@@ -9,14 +9,14 @@
 # UnleasedHold).
 # Prints one line per run and exits non-zero when a run differs from what is
 # stated here.
-#   suite.sh [design|hazards|validation|witnesses|finality]...      (all by default)
+#   suite.sh [design|hazards|validation|witnesses|finality|rust-hazards]...  (all by default)
 # The design part runs MC_Switch, by far the largest, after the others, on
 # $SWITCH_WORKERS workers (default 96) and a heap of $SWITCH_HEAP (default 200g).
 set -u
 cd "$(dirname "$0")"
 source ../../scripts/env.sh
 export TLC_LOGS=${TLC_LOGS:-$(cd ../../../.. && pwd)/artifacts/verification/data-plane/suite}
-parts=${*:-design hazards validation witnesses finality}
+parts=${*:-design hazards validation witnesses finality rust-hazards}
 mkdir -p "$TLC_LOGS"
 results="$TLC_LOGS/suite.txt"; : > "$results"
 
@@ -101,6 +101,13 @@ for part in $parts; do
             for hazard in ReserveFirst UnleasedHold; do
                 TLC_WORKERS=4 TLC_HEAP=8g HAZARDS=$hazard tlc_expect "$results" "MC_FinalityRoom $hazard" MC_FinalityRoom Finality &
             done ;;
+        rust-hazards)
+            if python3 ./rust_hazards.py > "$TLC_LOGS/rust_hazards.out" 2>&1; then
+                cat "$TLC_LOGS/rust_hazards.out" >> "$results"
+            else
+                cat "$TLC_LOGS/rust_hazards.out" >> "$results"
+                echo "FAIL  rust-hazards: see $TLC_LOGS/rust_hazards.out" >> "$results"
+            fi ;;
     esac
 done
 wait
