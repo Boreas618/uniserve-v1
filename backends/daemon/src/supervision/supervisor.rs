@@ -77,10 +77,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
 
-/// How long the processes of an ending session have after `SIGTERM` to end in order (an engine
-/// closes its workers and destroys its NCCL communicators, releasing `/dev/shm/nccl-*` segments)
-/// before the session is sent `SIGKILL`.
-pub(crate) const TERMINATE_GRACE: Duration = Duration::from_secs(10);
+pub(crate) use crate::config::TERMINATE_GRACE;
 
 /// How long a stop waits for the processes it ended before it is replied to without them: past
 /// the grace, `SIGKILL` has gone to their sessions, so a process still there is one the kernel

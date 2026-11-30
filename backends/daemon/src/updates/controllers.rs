@@ -28,6 +28,7 @@
 //! lifecycle event), so a node coming down waits until its controllers were lent its `stopping`
 //! event before it stops its engines.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use proto::admin::Phase;
@@ -38,10 +39,20 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::clock;
-use crate::engine::client::{EngineOp, EngineReply};
-use crate::leader::Leader;
+use crate::config::Config;
+use crate::engine::client::{EngineClient, EngineOp, EngineReply};
 use crate::observation::{Event, Kind, Store};
+use crate::updates::Updater;
 use crate::updates::observe::{controller_options, next_record};
+
+/// The serving state the controller loop reads on each tick: the deployment's updater, inference
+/// request counters, a live engine client, and the serving configuration.
+pub(crate) trait Source: Send + Sync {
+    fn updater(&self) -> &Arc<Updater>;
+    fn request_counts(&self) -> (u64, u64);
+    fn any_client(&self) -> Option<Arc<EngineClient>>;
+    fn serving_config(&self) -> Config;
+}
 
 /// How long the loop waits to look again when it cannot call the controllers (no engine serves,
 /// an update is in flight and not on trial, a call failed).
@@ -88,8 +99,8 @@ enum Wake {
 /// `from` is the caller's, read before the deployment serves: the loop starts on a task of its
 /// own, whose first poll may come after the node recorded its `serving` event, and the
 /// controllers are lent that event and every later one whenever the loop starts.
-pub(crate) async fn run(
-    leader: std::sync::Arc<Leader>,
+pub(crate) async fn run<S: Source + 'static>(
+    leader: Arc<S>,
     store: Store,
     from: u64,
     proposals: mpsc::UnboundedSender<Proposal>,
@@ -143,7 +154,7 @@ pub(crate) async fn run(
         let judged = match in_flight {
             None => None,
             Some((number, Phase::Trial)) => {
-                match updater.sample_trial(number, leader.recorder().requests().counts()) {
+                match updater.sample_trial(number, leader.request_counts()) {
                     Some(sample) => Some((number, sample)),
                     // The trial has not begun yet: its follower begins it once it saw the phase.
                     None => {
