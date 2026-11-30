@@ -49,7 +49,7 @@
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -967,13 +967,7 @@ fn c_string(value: OsString) -> io::Result<CString> {
 /// A pipe whose ends are closed on `exec` and numbered above the standard streams, so the
 /// program's `dup2` onto 0, 1 and 2 never overwrites one of them.
 fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0 as RawFd; 2];
-    // SAFETY: `pipe2` writes the two descriptors it opens into `fds`.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: both descriptors were just opened and are owned by nothing else.
-    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    let (read, write) = service::pipe_cloexec()?;
     Ok((above_streams(read)?, above_streams(write)?))
 }
 
@@ -996,11 +990,7 @@ fn above_streams(fd: OwnedFd) -> io::Result<OwnedFd> {
 fn sink(sink: Sink) -> io::Result<(Option<OwnedFd>, OwnedFd)> {
     match sink {
         Sink::Capture => pipe().map(|(read, write)| (Some(read), write)),
-        Sink::File(file) => {
-            // SAFETY: the file's descriptor moves into the returned owner.
-            let fd = unsafe { OwnedFd::from_raw_fd(file.into_raw_fd()) };
-            Ok((None, above_streams(fd)?))
-        }
+        Sink::File(file) => Ok((None, above_streams(OwnedFd::from(file))?)),
         Sink::Null => {
             let null = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
             Ok((None, above_streams(OwnedFd::from(null))?))
