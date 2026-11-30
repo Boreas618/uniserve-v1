@@ -6,6 +6,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::abi::Argument;
+pub use crate::boundary::{Layout, Padding, Rows, Tiles};
 use crate::kernel::{Arg, Kernel, Op, call, entries};
 use crate::mesh::{Parallel, Split};
 use crate::tensor::{DType, Tensor};
@@ -115,151 +116,17 @@ impl Checkpoint {
     }
 }
 
+/// Runs `body` with the checkpoint lent as `handle`, as the base lends one to a package's
+/// `Model::open` or `Processor::open` for the call: its calls reach the test dispatcher in scope
+/// (`base::test_objects::scope`) as interface `Checkpoint` on `handle`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn lend_checkpoint<R>(handle: u32, body: impl FnOnce(&Checkpoint) -> R) -> R {
+    body(&Checkpoint::from_handle(handle))
+}
+
 /// Which entries of a stored tensor a read takes: along each axis it lists, the runs of that
 /// axis in their order, every other axis whole.
 pub type Selection<'a> = &'a [(usize, &'a [Range<usize>])];
-
-/// How the base lays out a weight it reads: the arrangement the kernel that reads the weight is
-/// written for. The base arranges the weight once, at the load boundary, so the weight is a
-/// plain tensor in that arrangement for the whole life of the model, and the arrangement is a
-/// function of the checkpoint's bytes alone: every rank, start and model generation that reads
-/// the same entries in the same layout maps one copy of them.
-///
-/// A layout is three transforms of each matrix of the read (its last two axes, every leading
-/// axis a stack of them, such as experts), applied in order: the order its rows are stored in
-/// ([`Rows`]), the zeros that extend it to whole multiples of its kernel's tiles ([`Padding`]),
-/// then how the elements of the rows are stored ([`Tiles`]). The kernels a layout serves are
-/// trtllm-gen's and CUTLASS's, and each transform is a step of FlashInfer's weight preparation
-/// for them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Layout {
-    pub rows: Rows,
-    pub padding: Padding,
-    pub tiles: Tiles,
-}
-
-/// The order a matrix's rows are stored in.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Rows {
-    /// The checkpoint's own order.
-    #[default]
-    Stored,
-    /// Permuted for trtllm-gen's 128-row epilogue tile (`shuffle_matrix_a`): within each block
-    /// of 32 rows, row `r` moves to `(r mod 4) · 8 + r / 4`. `gated` states a gated activation's
-    /// first product, whose two halves of rows (the up rows, then the gate rows) are first
-    /// interleaved row by row so the epilogue meets each output's pair
-    /// (`reorder_rows_for_gated_act_gemm`): row `i` of the first half at `2i`, of the second at
-    /// `2i + 1`. Rows are a multiple of 32.
-    Shuffled { gated: bool },
-    /// Each stored row stated `block` times in turn, so the read holds `block` times the stored
-    /// rows: the block scales of a weight whose scales cover blocks of `block` weight rows, one
-    /// row per weight row, as a block-scaled tensor-core product reads its weight's scales
-    /// (cuBLASLt's `VEC32_UE8M0` operand, the step `expand_swizzle_w_scale` takes per call).
-    Expanded { block: u32 },
-}
-
-/// How the elements of a matrix's rows are stored, in its row order.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Tiles {
-    /// Row after row.
-    #[default]
-    RowMajor,
-    /// The contraction (the columns) in blocks of 64 elements stored block after block
-    /// (`convert_to_block_layout`, trtllm-gen's `MatrixLayout::BlockMajorK`): `[rows, columns]`
-    /// is held as `[columns / 64, rows, 64]`. Columns, padded ([`Padding`]), are a multiple of
-    /// 64.
-    BlockMajorK,
-    /// The 128x4 scale-factor atom block-scaled tensor cores read a matrix of E4M3 block scales
-    /// in (CUTLASS's and trtllm-gen's `SfLayout::R128c4`, `block_scale_interleave`): rows
-    /// padded to 128 and columns to 4 with zeros, entry `(r, c)` stored at
-    /// `c mod 4 + (c / 4) · 512 + (r mod 32) · 16 + ((r mod 128) / 32) · 4 + (r / 128) · 128 ·
-    /// padded columns`. Its extents are the padded ones ([`Layout::extents`]).
-    Swizzled,
-}
-
-/// The multiples a matrix's rows and columns are extended to with zeros, after its rows are
-/// ordered: rows past the matrix's own after its last one, columns past them at the end of each
-/// row. A kernel that tiles both axes without bounds reads a matrix so, so every tile it reads
-/// lies inside the matrix and a product over the zeros adds nothing: the 128-row weight tiles
-/// and 64-element contraction steps of trtllm-gen's routed products read an expert of any width
-/// a tensor split leaves a rank.
-///
-/// A gated matrix ([`Rows::Shuffled`] with `gated`) extended by `2 · p` rows holds each of its
-/// two halves extended by `p` zero rows, interleaved and shuffled as the rows are: its interleaved
-/// rows fill whole blocks of 32, so the zero rows' interleaving and shuffle keep them past every
-/// row of the matrix (FlashInfer's padding of each half of an expert's gate and up rows).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Padding {
-    pub rows: u32,
-    pub columns: u32,
-}
-
-impl Padding {
-    /// No padding: every extent is a multiple of one.
-    pub const NONE: Self = Self {
-        rows: 1,
-        columns: 1,
-    };
-
-    /// The extents of a matrix of `rows` by `columns` extended to whole multiples of the
-    /// padding's (a multiple of zero pads as one does).
-    pub fn whole(self, (rows, columns): (usize, usize)) -> (usize, usize) {
-        let whole =
-            |extent: usize, multiple: u32| extent.next_multiple_of(multiple.max(1) as usize);
-        (whole(rows, self.rows), whole(columns, self.columns))
-    }
-}
-
-impl Default for Padding {
-    fn default() -> Self {
-        Self::NONE
-    }
-}
-
-impl Layout {
-    /// The checkpoint's own arrangement.
-    pub const ROW_MAJOR: Self = Self {
-        rows: Rows::Stored,
-        padding: Padding::NONE,
-        tiles: Tiles::RowMajor,
-    };
-
-    /// The layout of `tiles` over rows in `rows`, unpadded.
-    pub const fn new(rows: Rows, tiles: Tiles) -> Self {
-        Self {
-            rows,
-            padding: Padding::NONE,
-            tiles,
-        }
-    }
-
-    /// The same layout with each matrix extended with zeros to whole multiples of `rows` rows and
-    /// `columns` columns ([`Padding`]).
-    pub const fn padded(self, rows: u32, columns: u32) -> Self {
-        Self {
-            padding: Padding { rows, columns },
-            ..self
-        }
-    }
-
-    /// The extents a read of logical extents `dims` is held in: expanded rows multiply the rows,
-    /// the last two axes are extended to the padding's multiples, then to the 128x4 scale tiles'
-    /// for [`Tiles::Swizzled`]; every other axis is kept.
-    pub fn extents(self, dims: &[usize]) -> Vec<usize> {
-        let mut held = dims.to_vec();
-        if let [.., rows, columns] = held.as_mut_slice() {
-            if let Rows::Expanded { block } = self.rows {
-                *rows *= block as usize;
-            }
-            (*rows, *columns) = self.padding.whole((*rows, *columns));
-            if self.tiles == Tiles::Swizzled {
-                *rows = rows.div_ceil(128) * 128;
-                *columns = columns.div_ceil(4) * 4;
-            }
-        }
-        held
-    }
-}
 
 impl std::fmt::Display for Layout {
     /// The layout's stable name, which retained storage keeps a weight's bytes under: the

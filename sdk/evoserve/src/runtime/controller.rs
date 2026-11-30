@@ -1,36 +1,12 @@
 //! The controller interface: proposing the deployment's next options and judging updates on trial.
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 
+pub use crate::boundary::{Event, Trial, TrialPhase};
 use crate::base;
 use crate::interface;
 use crate::options::Options;
-use crate::time::{Duration, Instant};
-
-/// Which phase of an active update a controller is judging.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TrialPhase {
-    /// Paired-forward comparison during preparation: returning `Some(trial.kept)` abandons the
-    /// update before it switches.
-    Preparing,
-    /// Serving trial after switch: returning `Some(trial.kept)` rolls back to the kept side
-    /// without starting another update.
-    Trial,
-}
-
-/// The update currently preparing or on trial, as [`trial`] exposes it to controllers.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Trial {
-    /// The kept side's options. Returning `Some(trial.kept)` instructs the base to keep that side
-    /// (abandon during [`TrialPhase::Preparing`], roll back during [`TrialPhase::Trial`]).
-    pub kept: Options,
-    /// Monotonic base instant when this phase began.
-    pub since: Instant,
-    /// Whether the update is preparing or on trial.
-    pub phase: TrialPhase,
-}
+use crate::time::Duration;
 
 /// The inference requests that ended while an update stood on trial: a counter the base adds to
 /// as they end, from the trial's beginning on. Read over the time since [`Trial::since`], it
@@ -67,32 +43,6 @@ pub const TRIAL_KEPT_TOKENS_PER_SECOND: &str = "evoserve_trial_kept_tokens_per_s
 /// Returns the active update being prepared or judged on trial, if any.
 pub fn trial() -> Option<Trial> {
     base::controller_trial()
-}
-
-/// One lifecycle event of the deployment, as Kubernetes' `Event` records one of an object: what
-/// happened, to what, and when.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Event {
-    /// When the base recorded it, on the clock of [`Instant::now`].
-    pub at: Instant,
-    /// What it happened to: `update` (an update entered a phase), `engine` (a replica's engine
-    /// changed its serving state), `node` (the deployment came up or down), `process` (an engine
-    /// process changed its state) or `revision` (a configuration revision ended).
-    pub source: String,
-    /// What happened to it: the phase an update entered (`preparing`, `trial`, `committed`,
-    /// `rolled_back`, ...), the state an engine or a process entered (`serving`, `failed`, ...),
-    /// an update's target process lost (`lost`), or how a revision ended.
-    pub kind: String,
-    /// What names it and what the base states of it, such as `update`, `replica`, `host`,
-    /// `group`, `rank`, `epoch`, `side` (`target` or `kept`) and `reason`.
-    pub labels: BTreeMap<String, String>,
-}
-
-impl Event {
-    /// The value of label `name`, if the event states it.
-    pub fn label(&self, name: &str) -> Option<&str> {
-        self.labels.get(name).map(String::as_str)
-    }
 }
 
 /// The lifecycle events the base recorded since the previous call of [`Controller::tune`] that

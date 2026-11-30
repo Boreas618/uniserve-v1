@@ -1,6 +1,7 @@
 //! Communication between the ranks of a group: each collective runs along one axis of the mesh
 //! ([`crate::mesh::Axis`]), among the ranks that share this rank's place on every other axis.
 
+pub use crate::boundary::Fill;
 use crate::compute::{Arg, Grid, Module};
 use crate::mesh::Axis;
 use crate::tensor::Tensor;
@@ -137,41 +138,6 @@ pub fn start_gather_rows(
 /// pipeline stage hands its rows to the stages after it.
 pub fn broadcast(axis: Axis, tensor: &Tensor, root: usize) -> Result<Tensor> {
     base::broadcast(axis, tensor.id, root).map(Tensor::from_handle)
-}
-
-/// How a symmetric buffer's memory is filled once, when it is reserved: the state the protocol of
-/// the kernel that reserves it starts from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Fill {
-    /// Every byte zero (a barrier's flags, a sequence counter).
-    Zero,
-    /// Every 16-bit word this pattern (`0x8000`: every BF16 element `-0.0`, a Lamport buffer's
-    /// empty slots).
-    Bits16(u16),
-    /// Every 32-bit word this pattern (`0x8000_0000`: every FP32 element `-0.0`).
-    Bits32(u32),
-}
-
-impl Fill {
-    /// The fill's code at the module boundary: the word width in bits (0 for zeros) and the
-    /// pattern.
-    pub const fn code(self) -> (u32, u32) {
-        match self {
-            Self::Zero => (0, 0),
-            Self::Bits16(bits) => (16, bits as u32),
-            Self::Bits32(bits) => (32, bits),
-        }
-    }
-
-    /// The fill of the code `code` ([`Self::code`]), `None` for a code no fill has.
-    pub const fn of((width, bits): (u32, u32)) -> Option<Self> {
-        match width {
-            0 if bits == 0 => Some(Self::Zero),
-            16 if bits <= u16::MAX as u32 => Some(Self::Bits16(bits as u16)),
-            32 => Some(Self::Bits32(bits)),
-            _ => None,
-        }
-    }
 }
 
 /// A symmetric buffer of the ranks of an axis: a buffer of the same bytes on every rank of the

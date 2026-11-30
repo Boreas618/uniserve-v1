@@ -1189,7 +1189,7 @@ mod tests {
 
         let (_, processed) =
             evoserve::base::test_objects::scope(Box::new(Lent(Files { image })), || {
-                evoserve::base::test_objects::lend_checkpoint(7, |checkpoint| {
+                evoserve::checkpoint::lend_checkpoint(7, |checkpoint| {
                     let processor = QwenProcessor::<M>::open(checkpoint)?;
                     Ok(processor.render(messages))
                 })

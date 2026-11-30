@@ -81,9 +81,8 @@
 //! [`Outputs::commit`]: crate::model::Outputs::commit
 //! [`Outputs::propose`]: crate::model::Outputs::propose
 
-use serde::{Deserialize, Serialize};
-
 use crate::Result;
+pub use crate::boundary::{Acceptance, Drafting, Rule};
 use crate::compute::Arg;
 use crate::kernel::{Op, listed};
 use crate::tensor::Tensor;
@@ -213,7 +212,7 @@ pub struct PrepareArgs<'a> {
 }
 
 impl Op for PrepareInputs {
-    const NAME: &'static str = "prepare_inputs";
+    const NAME: &'static str = crate::abi::OP_PREPARE_INPUTS;
     type Args<'a> = PrepareArgs<'a>;
 
     fn arguments<'a>(arguments: &'a mut PrepareArgs<'_>) -> Vec<Arg<'a>> {
@@ -474,7 +473,7 @@ pub struct CommitArgs<'a> {
 }
 
 impl Op for Commit {
-    const NAME: &'static str = "commit";
+    const NAME: &'static str = crate::abi::OP_COMMIT;
     type Args<'a> = CommitArgs<'a>;
 
     /// The tensors read, those written, then the vocabulary. A tensor that may be unbound
@@ -602,7 +601,7 @@ pub struct CompactEntriesArgs<'a> {
 }
 
 impl Op for CompactEntries {
-    const NAME: &'static str = "compact_entries";
+    const NAME: &'static str = crate::abi::OP_COMPACT_ENTRIES;
     type Args<'a> = CompactEntriesArgs<'a>;
 
     /// The base lists a list of tensors as its length and then each tensor: the views, then the
@@ -641,133 +640,6 @@ impl Op for CompactEntries {
             into,
             from,
         })
-    }
-}
-
-/// How a verification decides which of its drafts stand (`speculative_config.rejection_sample_method`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Rule {
-    /// The target's own choice: a draft stands when the token the target samples at its parent
-    /// is the draft itself, which keeps the target's distribution for a drafter that proposes its
-    /// argmax. Given the drafter's distributions ([`AcceptArgs::draft`]), speculative sampling
-    /// (Leviathan et al., 2023): a draft `x` drawn from `q` stands with probability
-    /// `min(1, p(x) / q(x))`, `p` the target's distribution at its parent, and the token after
-    /// the drafts that stand is drawn from `max(p - q, 0)` normalized where a draft was
-    /// rejected.
-    Standard,
-    /// vLLM's synthetic method: the draft at depth `j + 1` stands when its parent's acceptance
-    /// draw is below `rates[j]`, whatever the tokens.
-    Synthetic,
-    /// Block verification (Sun et al., 2024): the chain's drafts are judged together, keeping the
-    /// longest prefix whose joint acceptance a draw admits, and the token after them is drawn
-    /// from the block residual. The committed tokens are distributed as the target's, and the
-    /// drafts kept are at least as many in expectation as speculative sampling's.
-    Block,
-}
-
-impl Rule {
-    /// The rule's number in [`AcceptArgs::rule`]'s launch argument.
-    pub const fn code(self) -> usize {
-        match self {
-            Self::Standard => 0,
-            Self::Synthetic => 1,
-            Self::Block => 2,
-        }
-    }
-
-    /// The rule numbered `code`.
-    ///
-    /// # Errors
-    ///
-    /// A number no rule has.
-    pub fn of(code: usize) -> Result<Self> {
-        match code {
-            0 => Ok(Self::Standard),
-            1 => Ok(Self::Synthetic),
-            2 => Ok(Self::Block),
-            other => Err(crate::Error::new(format!("no acceptance rule is numbered {other}"))),
-        }
-    }
-
-    /// Whether the rule reads the target's distribution at every position
-    /// ([`AcceptArgs::target`]) when the drafter states its own ([`AcceptArgs::draft`]) or, for
-    /// [`Rule::Block`], always.
-    pub const fn reads_distributions(self, drafted: bool) -> bool {
-        match self {
-            Self::Standard => drafted,
-            Self::Synthetic => false,
-            Self::Block => true,
-        }
-    }
-}
-
-/// How a drafter chooses each draft (`speculative_config.draft_sample_method`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Drafting {
-    /// Its most likely token at every depth: a verification judges the drafts by the target's
-    /// choices ([`Rule::Standard`]) or one-hot draft distributions ([`Rule::Block`]).
-    #[default]
-    Argmax,
-    /// A draw from its own distribution at every depth, under the request's sampling
-    /// temperature: the drafter keeps the distribution each draft was drawn from, which the
-    /// verification reads ([`AcceptArgs::draft`]).
-    Sampled,
-}
-
-/// How the deployment's verifications accept drafts, as a model reads it when it opens
-/// (`Checkpoint::acceptance`): the rule, how the drafter drafts, and the synthetic rule's rates.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Acceptance {
-    pub rule: Rule,
-    pub drafting: Drafting,
-    /// The conditional acceptance rate of each draft depth under [`Rule::Synthetic`]; empty
-    /// under every other rule.
-    pub rates: Vec<f32>,
-}
-
-impl Acceptance {
-    /// Whether the deployment's verifications read the distributions the drafts were drawn from
-    /// ([`AcceptArgs::draft`]): the drafter draws its drafts ([`Drafting::Sampled`]) and the
-    /// rule reads distributions ([`Rule::reads_distributions`]). The base then keeps each
-    /// slot's proposed drafts' distributions beside them, from the step that proposes them to the
-    /// one that verifies them ([`Commit`]).
-    pub fn keeps_distributions(&self) -> bool {
-        self.drafting == Drafting::Sampled && self.rule.reads_distributions(true)
-    }
-
-    /// The rule of a model whose drafter proposes its argmax and whose verification reads the
-    /// target's choices alone, no distribution: the standard or the synthetic rule.
-    ///
-    /// # Errors
-    ///
-    /// The deployment drafts by sampling (`draft_sample_method = "probabilistic"`) or verifies
-    /// by block verification (`rejection_sample_method = "block"`), which read the distributions
-    /// such a model does not compute.
-    pub fn by_choices(&self) -> Result<Rule> {
-        if self.drafting == Drafting::Sampled {
-            return Err(crate::Error::new(
-                "this model's drafter proposes its argmax: speculative_config.draft_sample_method \
-                 = \"probabilistic\" is not served",
-            ));
-        }
-        match self.rule {
-            Rule::Block => Err(crate::Error::new(
-                "this model's verification reads the target's choices, not its distribution: \
-                 speculative_config.rejection_sample_method = \"block\" is not served",
-            )),
-            rule => Ok(rule),
-        }
-    }
-}
-
-impl Default for Acceptance {
-    /// The standard rule over argmax drafts.
-    fn default() -> Self {
-        Self {
-            rule: Rule::Standard,
-            drafting: Drafting::Argmax,
-            rates: Vec::new(),
-        }
     }
 }
 
