@@ -459,6 +459,70 @@ impl Op for AllReduceAddRmsNorm {
     }
 }
 
+/// `branch = all_reduce(partial[..rows])` (and `shared = all_reduce(partial[rows..])` when
+/// `shared_weight` is bound) along `axis`, fused with [`GatedResidualNorm`] over `residual` and
+/// `next`. `partial` is `[rows, width]` BF16 without a shared branch or `[2 * rows, width]` BF16
+/// (`[branch; shared]`) with one, and is consumed ([`Arg::Clobber`]).
+pub struct AllReduceGatedResidualNorm;
+
+pub struct AllReduceGatedResidualNormArgs<'a> {
+    pub axis: usize,
+    pub partial: &'a mut Tensor,
+    pub shared_weight: &'a Tensor,
+    pub post_weight: &'a Tensor,
+    pub gate: &'a Tensor,
+    pub residual: &'a mut Tensor,
+    pub next_weight: &'a Tensor,
+    pub eps: f32,
+    pub next: &'a mut Tensor,
+}
+
+impl Op for AllReduceGatedResidualNorm {
+    const NAME: &'static str = "all_reduce_gated_residual_norm";
+    type Args<'a> = AllReduceGatedResidualNormArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut AllReduceGatedResidualNormArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::from(arguments.axis),
+            Arg::Clobber(arguments.partial),
+            Arg::Read(arguments.shared_weight),
+            Arg::Read(arguments.post_weight),
+            Arg::Read(arguments.gate),
+            Arg::Write(arguments.residual),
+            Arg::Read(arguments.next_weight),
+            Arg::from(arguments.eps),
+            Arg::Write(arguments.next),
+        ]
+    }
+
+    fn from_arguments<'a>(
+        arguments: Vec<Arg<'a>>,
+    ) -> evoserve::Result<AllReduceGatedResidualNormArgs<'a>> {
+        let [
+            axis,
+            partial,
+            shared_weight,
+            post_weight,
+            gate,
+            residual,
+            next_weight,
+            eps,
+            next,
+        ] = listed(Self::NAME, arguments)?;
+        Ok(AllReduceGatedResidualNormArgs {
+            axis: axis.integer()?,
+            partial: partial.clobbered()?,
+            shared_weight: shared_weight.read()?,
+            post_weight: post_weight.read()?,
+            gate: gate.read()?,
+            residual: residual.write()?,
+            next_weight: next_weight.read()?,
+            eps: eps.float()?,
+            next: next.write()?,
+        })
+    }
+}
+
 /// `out = rms_norm(x) · weight` (or `· (1 + weight)`).
 pub struct RmsNorm;
 

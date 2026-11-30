@@ -4,10 +4,13 @@ use evoserve::checkpoint::DRAFTER;
 use evoserve::progress::Rule;
 use layers::nn::dspark::{self, Drafter};
 use layers::nn::{
-    Attention, Embedding, Head, Heads, Linear, Moe, Rotary, Rotation, Routing, RowLinear, Scoring,
-    StackedNames, UngatedMlp, attention_context, distribution, sample,
+    Attention, Embedding, Head, Heads, Linear, Moe, Partial, Rotary, Rotation, Routing, RowLinear,
+    Scoring, StackedNames, UngatedMlp, attention_context, distribution, sample,
 };
-use layers::ops::{Accept, AcceptArgs, GatedResidualNorm, GatedResidualNormArgs, activation};
+use layers::ops::{
+    Accept, AcceptArgs, AllReduceGatedResidualNorm, AllReduceGatedResidualNormArgs,
+    GatedResidualNorm, GatedResidualNormArgs, activation,
+};
 use layers::prelude::*;
 use layers::quantization::Quantization;
 
@@ -262,6 +265,51 @@ fn boundary(
     Ok(input)
 }
 
+/// One sublayer boundary consuming a `Partial` `[rows, hidden]` (or `[2 * rows, hidden]`
+/// `[branch; shared]` when `shared_weight` is `Some`), fusing the TP all-reduce into
+/// [`AllReduceGatedResidualNorm`] whenever `partial` spans a distributed axis.
+fn boundary_partial(
+    mut partial: Partial,
+    shared_weight: Option<&Tensor>,
+    weights: &Boundary,
+    residual: &mut Tensor,
+    next: &Tensor,
+    eps: f32,
+) -> Result<Tensor> {
+    let unbound = Tensor::unbound();
+    if let Some(axis) = partial.over() {
+        let mut input = Tensor::temporary(&[residual.len(), residual.width()], DType::Bf16);
+        call::<AllReduceGatedResidualNorm>(AllReduceGatedResidualNormArgs {
+            axis: axis.code() as usize,
+            partial: partial.addend(),
+            shared_weight: shared_weight.unwrap_or(&unbound),
+            post_weight: &weights.post,
+            gate: &weights.gate,
+            residual,
+            next_weight: next,
+            eps,
+            next: &mut input,
+        })?;
+        return Ok(input);
+    }
+    let reduced = partial.reduce()?;
+    match shared_weight {
+        Some(sw) => {
+            let rows = residual.len();
+            let branch = reduced.narrow(0, 0, rows)?;
+            let shared = reduced.narrow(0, rows, rows)?;
+            boundary(
+                (Some(&branch), Some((&shared, sw))),
+                Some(weights),
+                residual,
+                next,
+                eps,
+            )
+        }
+        None => boundary((Some(&reduced), None), Some(weights), residual, next, eps),
+    }
+}
+
 /// The DSpark drafter of a deployment that drafts, and how its verifications judge the drafts.
 struct Speculation {
     drafter: Drafter,
@@ -437,43 +485,51 @@ impl Model for Ergo {
                 false => (None, &mut batch.contexts.global),
             };
 
-            let attended = layer
-                .attention
-                .forward(&input, rope, context, layer.slot)?
-                .reduce()?;
-            input = boundary(
-                (Some(&attended), None),
-                Some(&layer.attended),
+            let attended = layer.attention.forward(&input, rope, context, layer.slot)?;
+            input = boundary_partial(
+                attended,
+                None,
+                &layer.attended,
                 &mut residual,
                 &layer.ffn_norm,
                 self.eps,
             )?;
-            drop(attended);
 
             input = match &layer.feed_forward {
                 FeedForward::Dense(mlp) => {
-                    let fed = mlp.forward(&input)?.reduce()?;
-                    boundary(
-                        (Some(&fed), None),
-                        Some(&layer.fed),
-                        &mut residual,
-                        next_norm,
-                        self.eps,
-                    )?
+                    let fed = mlp.forward(&input)?;
+                    boundary_partial(fed, None, &layer.fed, &mut residual, next_norm, self.eps)?
                 }
                 FeedForward::Routed(routed) => {
                     let shared = routed.shared.forward(&input)?;
                     let scores = routed.router.forward_as(&input, DType::F32)?;
-                    let fed = routed.experts.forward(&input, &scores)?.reduce()?;
+                    let fed = routed.experts.forward(&input, &scores)?;
                     drop(scores);
-                    let shared = shared.reduce()?;
-                    boundary(
-                        (Some(&fed), Some((&shared, &routed.shared_norm))),
-                        Some(&layer.fed),
-                        &mut residual,
-                        next_norm,
-                        self.eps,
-                    )?
+                    match (fed.over(), shared.over()) {
+                        (Some(axis), Some(shared_axis)) if axis == shared_axis => {
+                            let both = concat(&[fed.value(), shared.value()], 0)?;
+                            drop((fed, shared));
+                            boundary_partial(
+                                Partial::new(both, Some(axis)),
+                                Some(&routed.shared_norm),
+                                &layer.fed,
+                                &mut residual,
+                                next_norm,
+                                self.eps,
+                            )?
+                        }
+                        _ => {
+                            let fed = fed.reduce()?;
+                            let shared = shared.reduce()?;
+                            boundary(
+                                (Some(&fed), Some((&shared, &routed.shared_norm))),
+                                Some(&layer.fed),
+                                &mut residual,
+                                next_norm,
+                                self.eps,
+                            )?
+                        }
+                    }
                 }
             };
             if targets.contains(&index) {
