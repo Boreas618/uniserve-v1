@@ -222,12 +222,7 @@ impl DecoderLayer {
                 let (_, windows) = recurrent
                     .as_mut()
                     .ok_or_else(|| Error::new("a PLE layer of a stack that keeps no windows"))?;
-                let added = ple.forward(&folded, context, windows, *id)?;
-
-                let sum = folded
-                    .to_dtype(DType::F32)?
-                    .broadcast_add(&added.to_dtype(DType::F32)?)?
-                    .to_dtype(folded.dtype())?;
+                let sum = ple.forward_add(&folded, context, windows, *id)?;
                 (sum, None)
             }
         };
@@ -526,11 +521,22 @@ impl Qwen4Exp {
         (ids, offsets, positions): (&Tensor, &Tensor, &Tensor),
         state: &mut Qwen4ExpState,
     ) -> Result<Tensor> {
+        let coordinates = self.coordinates(positions)?;
+        let (cos, sin) = self.rotary.forward(&coordinates)?;
+        self.decode_with_rope(hidden, (ids, offsets), &coordinates, (&cos, &sin), state)
+    }
+
+    fn decode_with_rope(
+        &self,
+        hidden: Tensor,
+        (ids, offsets): (&Tensor, &Tensor),
+        coordinates: &Tensor,
+        rope: (&Tensor, &Tensor),
+        state: &mut Qwen4ExpState,
+    ) -> Result<Tensor> {
         let tokens = hidden.len();
         let streams = self.config.hc_count;
 
-        let coordinates = self.coordinates(positions)?;
-        let (cos, sin) = self.rotary.forward(&coordinates)?;
         // An appended context's past half is each entry's length.
         let columns = Columns::new(offsets, state.kv.split().0, tokens)?;
         let context = match self.layers.iter().any(DecoderLayer::has_ple) {
@@ -559,9 +565,9 @@ impl Qwen4Exp {
                 .forward(
                     residual,
                     pending.take(),
-                    (&cos, &sin),
+                    rope,
                     &self.rotary,
-                    &coordinates,
+                    coordinates,
                     &columns,
                     context.as_ref(),
                     contexts,
@@ -719,11 +725,16 @@ impl Model for Qwen4Exp {
 
     fn forward(&self, batch: &mut Batch<Qwen4ExpState>) -> Result<Outputs> {
         let hidden = self.embed_tokens.forward(batch.ids)?;
-        let streams = self.decode(
+        let coordinates = self.coordinates(batch.positions)?;
+        let (cos, sin) = self.rotary.forward(&coordinates)?;
+        let streams = self.decode_with_rope(
             hidden,
-            (batch.ids, batch.offsets, batch.positions),
+            (batch.ids, batch.offsets),
+            &coordinates,
+            (&cos, &sin),
             batch.contexts,
         )?;
+        drop(coordinates);
 
         // The read-out is row-wise, so it runs on the rows whose tokens are chosen.
         let rows = streams.take(batch.logits, 0)?;
@@ -738,7 +749,6 @@ impl Model for Qwen4Exp {
 
         // The drafter reads the streams the stack leaves, at the step's own rotation.
         let verify = batch.function() == "verify";
-        let (cos, sin) = self.rotary.forward(&self.coordinates(batch.positions)?)?;
         let (cache, ring) = batch
             .contexts
             .mtp
