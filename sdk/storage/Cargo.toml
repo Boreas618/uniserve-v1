@@ -14,11 +14,10 @@ bitflags.workspace = true
 # The destructive interference size of the build's target, which separates the queue pair's
 # words written by different sides (`queue::SEPARATION`).
 crossbeam-utils.workspace = true
-libc.workspace = true
 rmp-serde.workspace = true
-# The host's monotonic clock, which every instant of the runtime interface is stated in
-# (`runtime::monotonic_nanos`).
-rustix = { workspace = true, features = ["time"] }
+# Safe Linux syscalls for shared-memory queue pairs, eventfd doorbells, socket keepalive/shutdown,
+# and the monotonic clock (`runtime::monotonic_nanos`).
+rustix = { workspace = true, features = ["event", "fs", "mm", "net", "time"] }
 # The KV policy's handoff, path and log level the protocol carries (`evoserve::kv`, `evoserve::objects`).
 evoserve.workspace = true
 evoserve-core = { workspace = true, features = ["serde"] }
