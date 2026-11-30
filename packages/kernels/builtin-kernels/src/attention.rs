@@ -494,6 +494,7 @@ fn flags(operator: &str, name: &str, pages: &Pages) -> Result<()> {
 /// so the rows a page already holds keep their decoded values.
 fn write(
     operator: &str,
+    tactic: AttentionTactic,
     (key, value): (&Tensor, &Tensor),
     keys: &mut Pages,
     values: &mut Pages,
@@ -532,72 +533,118 @@ fn write(
     let dtype = key.dtype();
     match (keys.blocks.dtype(), values.blocks.dtype()) {
         (DType::Fp8, DType::Fp8) => {
+            let (capability, _) = compute::properties()?.capability;
+            if trtllm_unit_fp8(tactic, capability, dtype, DType::Fp8, head_dim, page) {
+                return write_direct(
+                    operator,
+                    (key, value),
+                    keys,
+                    values,
+                    slots,
+                    (tokens, heads, head_dim, page),
+                    true,
+                );
+            }
             write_scaled(operator, key, keys, slots)?;
             write_scaled(operator, value, values, slots)
         }
-        (cache, other) if cache == other && dense(cache) && dense(dtype) => {
-            let tile = write_tile(head_dim);
-            // The blocks both planes hold, which bound every slot the program writes.
-            let pages = keys.blocks.shape()[0].min(values.blocks.shape()[0]);
-            let stride = block_stride(operator, "keys", &keys.blocks)?;
-            if block_stride(operator, "values", &values.blocks)? != stride {
-                return Err(Error::new(format!(
-                    "{operator}: key planes at strides {:?} and value planes at {:?}: one page \
-                     stride expected",
-                    keys.blocks.strides(),
-                    values.blocks.strides()
-                )));
-            }
-            let module = compute::module(
-                KV_WRITE,
-                &[
-                    ("key_ptr", ptr_unaligned(dtype)),
-                    ("value_ptr", ptr_unaligned(dtype)),
-                    ("key_cache_ptr", ptr_unaligned(cache)),
-                    ("value_cache_ptr", ptr_unaligned(cache)),
-                    ("slots_ptr", I32_PTR_UNALIGNED),
-                    ("key_initialized_ptr", ptr_unaligned(DType::U8)),
-                    ("value_initialized_ptr", ptr_unaligned(DType::U8)),
-                    ("tokens", I64_ARG),
-                    ("key_row_stride", I64_ARG),
-                    ("value_row_stride", I64_ARG),
-                    ("page", I32_ARG),
-                    ("pages", I64_ARG),
-                    ("page_stride", I64_ARG),
-                    ("heads", I32_ARG),
-                    ("head_dim", I32_ARG),
-                    ("TILE", Value::from(tile)),
-                    ("PDL", Value::Bool(true)),
-                    ("num_warps", Value::Integer(4)),
-                ],
-            )?;
-            compute::launch(
-                &module,
-                Grid::new([tokens, (heads * head_dim).div_ceil(tile), 1]),
-                &mut [
-                    Arg::Read(key),
-                    Arg::Read(value),
-                    Arg::Write(&mut keys.blocks),
-                    Arg::Write(&mut values.blocks),
-                    Arg::Read(slots),
-                    Arg::Write(&mut keys.written),
-                    Arg::Write(&mut values.written),
-                    Arg::from(tokens),
-                    Arg::from(key.strides()[0]),
-                    Arg::from(value.strides()[0]),
-                    Arg::from(word(operator, "a page", page)?),
-                    Arg::from(pages),
-                    Arg::from(stride),
-                    Arg::from(word(operator, "a head count", heads)?),
-                    Arg::from(word(operator, "a head", head_dim)?),
-                ],
-            )
-        }
+        (cache, other) if cache == other && dense(cache) && dense(dtype) => write_direct(
+            operator,
+            (key, value),
+            keys,
+            values,
+            slots,
+            (tokens, heads, head_dim, page),
+            false,
+        ),
         (cache, other) => Err(Error::new(format!(
             "{operator}: {cache:?} keys and {other:?} values over {dtype:?} projections: a cache \
              is bf16, f16 or f32 in both planes, or E4M3 in both"
         ))),
     }
+}
+
+/// Scatters `key` and `value` into dense or unit-scale FP8 cache pages in a single PDL launch
+/// (`kernels/attention/kv_write.py`). When `unit_fp8` is true, values are clamped to `[-448, 448]`
+/// before E4M3 rounding and per-page scales are recorded as `1.0` so both trtllm-gen decode and
+/// Triton prefill read identical unit-scale values.
+fn write_direct(
+    operator: &str,
+    (key, value): (&Tensor, &Tensor),
+    keys: &mut Pages,
+    values: &mut Pages,
+    slots: &Tensor,
+    (tokens, heads, head_dim, page): (usize, usize, usize, usize),
+    unit_fp8: bool,
+) -> Result<()> {
+    let dtype = key.dtype();
+    let cache = keys.blocks.dtype();
+    let tile = write_tile(head_dim);
+    // The blocks both planes hold, which bound every slot the program writes.
+    let pages = keys.blocks.shape()[0].min(values.blocks.shape()[0]);
+    let stride = block_stride(operator, "keys", &keys.blocks)?;
+    if block_stride(operator, "values", &values.blocks)? != stride {
+        return Err(Error::new(format!(
+            "{operator}: key planes at strides {:?} and value planes at {:?}: one page stride \
+             expected",
+            keys.blocks.strides(),
+            values.blocks.strides()
+        )));
+    }
+    let module = compute::module(
+        KV_WRITE,
+        &[
+            ("key_ptr", ptr_unaligned(dtype)),
+            ("value_ptr", ptr_unaligned(dtype)),
+            ("key_cache_ptr", ptr_unaligned(cache)),
+            ("value_cache_ptr", ptr_unaligned(cache)),
+            ("slots_ptr", I32_PTR_UNALIGNED),
+            ("key_initialized_ptr", ptr_unaligned(DType::U8)),
+            ("value_initialized_ptr", ptr_unaligned(DType::U8)),
+            ("key_scale_ptr", F32_PTR_UNALIGNED),
+            ("value_scale_ptr", F32_PTR_UNALIGNED),
+            ("tokens", I64_ARG),
+            ("key_row_stride", I64_ARG),
+            ("value_row_stride", I64_ARG),
+            ("page", I32_ARG),
+            ("pages", I64_ARG),
+            ("page_stride", I64_ARG),
+            ("heads", I32_ARG),
+            ("head_dim", I32_ARG),
+            ("TILE", Value::from(tile)),
+            ("PDL", Value::Bool(true)),
+            ("UNIT_FP8", Value::Bool(unit_fp8)),
+            ("num_warps", Value::Integer(4)),
+        ],
+    )?;
+    let (key_scale_arg, value_scale_arg) = if unit_fp8 {
+        (Arg::Write(&mut keys.scales), Arg::Write(&mut values.scales))
+    } else {
+        (Arg::from(0), Arg::from(0))
+    };
+    compute::launch(
+        &module,
+        Grid::new([tokens, (heads * head_dim).div_ceil(tile), 1]),
+        &mut [
+            Arg::Read(key),
+            Arg::Read(value),
+            Arg::Write(&mut keys.blocks),
+            Arg::Write(&mut values.blocks),
+            Arg::Read(slots),
+            Arg::Write(&mut keys.written),
+            Arg::Write(&mut values.written),
+            key_scale_arg,
+            value_scale_arg,
+            Arg::from(tokens),
+            Arg::from(key.strides()[0]),
+            Arg::from(value.strides()[0]),
+            Arg::from(word(operator, "a page", page)?),
+            Arg::from(pages),
+            Arg::from(stride),
+            Arg::from(word(operator, "a head count", heads)?),
+            Arg::from(word(operator, "a head", head_dim)?),
+        ],
+    )
 }
 
 /// The slots a write of the step's tokens takes: the lent ones, `keys.slots`, which the base
@@ -849,20 +896,42 @@ fn extents(
 /// whose tensor memory they compute in.
 const TRTLLM_CAPABILITY: u32 = 10;
 
+/// Whether an FP8 E4M3 cache uses unit scale (1.0) so `kv_write` populates it in a single PDL
+/// pass and trtllm-gen's `(BF16 Q, E4M3 KV, BF16 O)` generation kernels can read it directly.
+fn trtllm_unit_fp8(
+    tactic: AttentionTactic,
+    capability: u32,
+    dtype: DType,
+    cache: DType,
+    head_dim: usize,
+    page: usize,
+) -> bool {
+    tactic == AttentionTactic::Trtllm
+        && capability == TRTLLM_CAPABILITY
+        && dtype == DType::Bf16
+        && cache == DType::Fp8
+        && TRTLLM_HEADS.contains(&head_dim)
+        && TRTLLM_PAGES.contains(&page)
+}
+
 /// Whether trtllm-gen's library holds a kernel for a cache of `cache` read by `query` queries
-/// into an `out` output on a GPU of compute capability major `capability`, at `head_dim` and
-/// `page`: one 16-bit type throughout, at the architecture, widths and pages its kernels are
-/// compiled for.
+/// into an `out` output on a GPU of compute capability major `capability`, at `head_dim`, `page`
+/// and `phase`: matching 16-bit types in either phase, or a unit-scale E4M3 cache with BF16
+/// queries and output on decode (`SeparateKv` generation kernels).
 fn trtllm_matches(
     capability: u32,
     (query, cache, out): (DType, DType, DType),
     head_dim: usize,
     page: usize,
+    phase: Phase,
 ) -> bool {
+    let types_ok = (TRTLLM_TYPES.contains(&query) && cache == query && out == query)
+        || (phase == Phase::Decode
+            && query == DType::Bf16
+            && cache == DType::Fp8
+            && out == DType::Bf16);
     capability == TRTLLM_CAPABILITY
-        && TRTLLM_TYPES.contains(&query)
-        && cache == query
-        && out == query
+        && types_ok
         && TRTLLM_HEADS.contains(&head_dim)
         && TRTLLM_PAGES.contains(&page)
 }
@@ -887,8 +956,12 @@ fn trtllm_serves(
     types: (DType, DType, DType),
     extents: &Extents,
 ) -> bool {
+    let phase = match extents.span {
+        0 => Phase::Prefill,
+        _ => Phase::Decode,
+    };
     tactic == AttentionTactic::Trtllm
-        && trtllm_matches(capability, types, extents.head_dim, extents.page)
+        && trtllm_matches(capability, types, extents.head_dim, extents.page, phase)
 }
 
 /// The paged attention of `query` over the layer's `keys` and `values` into `out`, with the
@@ -1024,11 +1097,13 @@ fn launch_trtllm(
     // read that begins before the window (in a block the context released, whose entry names
     // no page) is masked whole.
     let windowed = coords.window > 0;
+    let cache_dtype = keys.blocks.dtype();
     let module = compute::module(
         TRTLLM,
         &[
             ("phase", Value::Text(phase.name())),
             ("dtype", Value::Text(abi_dtype_name(dtype))),
+            ("kv_dtype", Value::Text(abi_dtype_name(cache_dtype))),
             ("head_dim", Value::from(extents.head_dim)),
             ("page", Value::from(extents.page.min(128))),
             ("causal", Value::Bool(true)),
@@ -1350,7 +1425,9 @@ fn indexed_table(operator: &str, pages: &Pages, entry: &Tensor, tokens: usize) -
 }
 
 /// Writes the step's keys and values into the layer's [`KEYS`] and [`VALUES`] ([`write`]).
-struct BuiltinKvWrite;
+struct BuiltinKvWrite {
+    tactic: AttentionTactic,
+}
 
 impl Kernel<KvWrite> for BuiltinKvWrite {
     fn launch(&self, a: KvWriteArgs<'_>) -> Result<()> {
@@ -1365,7 +1442,14 @@ impl Kernel<KvWrite> for BuiltinKvWrite {
             stated(a.queries, &values.queries),
         );
         let slots = owned(NAME, a.slots, &keys, placed, tokens)?;
-        write(NAME, (a.key, a.value), &mut keys, &mut values, &slots)
+        write(
+            NAME,
+            self.tactic,
+            (a.key, a.value),
+            &mut keys,
+            &mut values,
+            &slots,
+        )
     }
 }
 
@@ -1389,7 +1473,14 @@ impl Kernel<PagedAttention> for BuiltinPagedAttention {
             stated(a.queries, &values.queries),
         );
         let slots = owned(NAME, a.slots, &keys, placed, tokens)?;
-        write(NAME, (a.key, a.value), &mut keys, &mut values, &slots)?;
+        write(
+            NAME,
+            self.tactic,
+            (a.key, a.value),
+            &mut keys,
+            &mut values,
+            &slots,
+        )?;
         let coords = Coords {
             lengths: stated(a.lengths, &values.lengths),
             offsets: stated(a.offsets, &values.offsets),
@@ -1535,6 +1626,7 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
                 (a.query.dtype(), keys.blocks.dtype(), a.query.dtype()),
                 head_dim,
                 page,
+                Phase::Decode,
             ) {
             effective_span
         } else {
@@ -1683,7 +1775,14 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             // `rope_kv_stage` turns split halves, as its fused kernel does.
             interleaved: false,
         })?;
-        write(NAME, (&k_tmp, a.value), &mut keys, &mut values, &slots)?;
+        write(
+            NAME,
+            AttentionTactic::Trtllm,
+            (&k_tmp, a.value),
+            &mut keys,
+            &mut values,
+            &slots,
+        )?;
         if stage_span > 1 {
             let queries_col = if a.queries.is_bound() {
                 a.queries
@@ -1759,6 +1858,7 @@ impl Kernel<GatedScatter> for BuiltinGatedScatter {
                 (a.attended.dtype(), keys.blocks.dtype(), a.attended.dtype()),
                 head_dim,
                 keys.page,
+                Phase::Decode,
             ) {
             effective_span
         } else {
@@ -2064,7 +2164,6 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
 }
 
 pub(crate) fn register() {
-    register::kernel::<KvWrite>("", BuiltinKvWrite);
     register_paged_attention(AttentionTactic::default());
     register::kernel::<StagedAttention>("", BuiltinStagedAttention);
     register::kernel::<RopeKvStage>("", BuiltinRopeKvStage);
@@ -2073,10 +2172,11 @@ pub(crate) fn register() {
     register::kernel::<IndexedAttention>("", BuiltinIndexedAttention);
 }
 
-/// Registers the built-in `paged_attention` computing with the programs `tactic` selects, for
-/// every call of the operator. A deployment's `main` calls it to choose the tactic: its
-/// module's registration covers the built-in one.
+/// Registers the built-in `kv_write` and `paged_attention` computing with the programs `tactic`
+/// selects, for every call of the operators. A deployment's `main` calls it to choose the tactic:
+/// its module's registration covers the built-in one.
 pub fn register_paged_attention(tactic: AttentionTactic) {
+    register::kernel::<KvWrite>("", BuiltinKvWrite { tactic });
     register::kernel::<PagedAttention>("", BuiltinPagedAttention { tactic });
 }
 
@@ -2122,10 +2222,26 @@ mod tests {
             (DType::F16, DType::F16, DType::F16),
             &extents(128, 16)
         ));
+        assert!(trtllm_serves(
+            AttentionTactic::Trtllm,
+            10,
+            (DType::Bf16, DType::Fp8, DType::Bf16),
+            &extents(128, 64)
+        ));
+        // Prefill over an E4M3 cache keeps unquantized BF16 queries in Triton.
         assert!(!trtllm_serves(
             AttentionTactic::Trtllm,
             10,
             (DType::Bf16, DType::Fp8, DType::Bf16),
+            &Extents {
+                span: 0,
+                ..extents(128, 64)
+            }
+        ));
+        assert!(!trtllm_serves(
+            AttentionTactic::Trtllm,
+            10,
+            (DType::F16, DType::Fp8, DType::F16),
             &extents(128, 16)
         ));
         assert!(!trtllm_serves(
