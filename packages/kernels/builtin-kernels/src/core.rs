@@ -1,20 +1,20 @@
 //! Core transformer and causal-LM built-in kernels compiled into `evoserve-builtins`.
 
-use layers::ops::{
-    ActAndMul, ActAndMulArgs, Add, AddArgs, AddRmsNorm, AddRmsNormArgs, AllReduce, AllReduceArgs,
-    AllReduceAddRmsNorm, AllReduceAddRmsNormArgs, AllReduceArgmax, AllReduceArgmaxArgs, Cat,
-    CatArgs, Contiguous, ContiguousArgs, Embedding, EmbeddingArgs, GatedResidualNorm,
-    GatedResidualNormArgs, GatedRmsNorm, GatedRmsNormArgs,
-    Gemm, GemmArgs, IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs, LocalArgmax,
-    LocalArgmaxArgs, Mxfp8Gemm, Mxfp8GemmArgs, QkNormRope, QkNormRopeArgs, ReduceArgmax,
-    ReduceArgmaxArgs, RmsNorm, RmsNormArgs, Rotary, RotaryArgs, SiluAndMul, SiluAndMulArgs,
-    VocabUnpad, VocabUnpadArgs,
-};
 use evoserve::compute::{Arg, Constant, File, Grid, Source, Value, collective};
 use evoserve::kernel::Kernel;
 use evoserve::mesh::Axis;
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, base, compute, register};
+use layers::ops::{
+    ActAndMul, ActAndMulArgs, Add, AddArgs, AddRmsNorm, AddRmsNormArgs, AllReduce,
+    AllReduceAddRmsNorm, AllReduceAddRmsNormArgs, AllReduceArgmax, AllReduceArgmaxArgs,
+    AllReduceArgs, AllReduceGatedResidualNorm, AllReduceGatedResidualNormArgs, Cat, CatArgs,
+    Contiguous, ContiguousArgs, Embedding, EmbeddingArgs, GatedResidualNorm, GatedResidualNormArgs,
+    GatedRmsNorm, GatedRmsNormArgs, Gemm, GemmArgs, IndexSelect, IndexSelectArgs, InvFreq,
+    InvFreqArgs, LocalArgmax, LocalArgmaxArgs, Mxfp8Gemm, Mxfp8GemmArgs, QkNormRope,
+    QkNormRopeArgs, ReduceArgmax, ReduceArgmaxArgs, RmsNorm, RmsNormArgs, Rotary, RotaryArgs,
+    SiluAndMul, SiluAndMulArgs, VocabUnpad, VocabUnpadArgs,
+};
 
 use crate::triton::{
     CUBLAS_WORKSPACE, F32_ARG, I32_ARG, I64_ARG, ROTARY_FACTORS_SOURCE, U32_ARG, U64_ARG,
@@ -67,6 +67,15 @@ const ALL_REDUCE_BUFFER: Buffer = Buffer {
 const ALL_REDUCE_ADD_RMS_NORM_BUFFER: Buffer = Buffer {
     name: "builtin-kernels/all_reduce_add_rms_norm",
     bytes: 52 * MIB + 384,
+    local_bytes: 768,
+};
+
+/// `norm/all_reduce_gated_residual_norm.cu`'s buffer: two 2 MiB one-shot slots, the 24 MiB
+/// two-shot window, three 4 MiB Lamport slots and the barrier flags; one-shot, two-shot and
+/// Lamport state.
+const ALL_REDUCE_GATED_RESIDUAL_NORM_BUFFER: Buffer = Buffer {
+    name: "builtin-kernels/all_reduce_gated_residual_norm",
+    bytes: 40 * MIB + 384,
     local_bytes: 768,
 };
 
@@ -244,6 +253,21 @@ const ALL_REDUCE_ADD_RMS_NORM_SOURCE: Source = Source::Cuda {
         evoserve::kernel_file!(
             "all_reduce_add_rms_norm.h",
             "norm/all_reduce_add_rms_norm.h"
+        ),
+    ],
+    module: "build",
+};
+
+const ALL_REDUCE_GATED_RESIDUAL_NORM_SOURCE: Source = Source::Cuda {
+    files: &[
+        evoserve::kernel_file!("build.py", "norm/all_reduce_gated_residual_norm_build.py"),
+        evoserve::kernel_file!(
+            "all_reduce_gated_residual_norm.cu",
+            "norm/all_reduce_gated_residual_norm.cu"
+        ),
+        evoserve::kernel_file!(
+            "all_reduce_gated_residual_norm.h",
+            "norm/all_reduce_gated_residual_norm.h"
         ),
     ],
     module: "build",
@@ -444,11 +468,7 @@ impl Kernel<Embedding> for BuiltinEmbedding {
         }
         // Small batches launch 1 token per CTA with a 1024-column tile to avoid
         // masked rows and sequential column passes on single-request decode.
-        let (block, tile): (usize, usize) = if tokens <= 16 {
-            (1, 1024)
-        } else {
-            (4, 512)
-        };
+        let (block, tile): (usize, usize) = if tokens <= 16 { (1, 1024) } else { (4, 512) };
         let constants: [Constant; 11] = [
             ("ids_ptr", ptr_unaligned(a.ids.dtype())),
             ("weight_ptr", ptr_unaligned(a.table.dtype())),
@@ -1022,6 +1042,132 @@ impl Kernel<AllReduceAddRmsNorm> for BuiltinAllReduceAddRmsNorm {
     }
 }
 
+/// `all_reduce_gated_residual_norm` (`norm/all_reduce_gated_residual_norm.cu`): reduces the
+/// partial sublayer output (and optional shared-expert partial packed as `[branch; shared]`)
+/// inside the gated FP32 residual update and next-sublayer RMSNorm over NVSwitch multicast when
+/// the axis carries symmetric buffers and operands fit (`BF16` partial/next, `F32` residual and
+/// weights, contiguous rows of a multiple of 8 features up to 8192); otherwise reduces `partial`
+/// once via `collective::all_reduce` and launches `BuiltinGatedResidualNorm`.
+struct BuiltinAllReduceGatedResidualNorm;
+impl Kernel<AllReduceGatedResidualNorm> for BuiltinAllReduceGatedResidualNorm {
+    fn launch(&self, a: AllReduceGatedResidualNormArgs<'_>) -> Result<()> {
+        const MAX_HIDDEN: usize = 8192;
+
+        let axis = Axis::of(a.axis as u32).ok_or_else(|| {
+            Error::new(format!(
+                "all_reduce_gated_residual_norm: unknown axis {}",
+                a.axis
+            ))
+        })?;
+        let rows = a.residual.len();
+        if rows == 0 {
+            return Ok(());
+        }
+        let hidden = a.residual.width();
+        let has_shared = a.shared_weight.is_bound();
+        let expected_partial_rows = if has_shared { 2 * rows } else { rows };
+        if a.partial.len() != expected_partial_rows || a.partial.width() != hidden {
+            return Err(Error::new(format!(
+                "all_reduce_gated_residual_norm: expected partial [{expected_partial_rows}, {hidden}], got {:?}",
+                a.partial.shape()
+            )));
+        }
+        let contig_row = |t: &Tensor, expected_rows: usize| {
+            t.shape() == [expected_rows, hidden] && t.strides() == [hidden, 1]
+        };
+        let fits = hidden > 0
+            && hidden <= MAX_HIDDEN
+            && hidden.is_multiple_of(8)
+            && a.partial.dtype() == DType::Bf16
+            && a.next.dtype() == DType::Bf16
+            && a.residual.dtype() == DType::F32
+            && a.post_weight.dtype() == DType::F32
+            && a.gate.dtype() == DType::F32
+            && a.next_weight.dtype() == DType::F32
+            && (!has_shared || a.shared_weight.dtype() == DType::F32)
+            && contig_row(a.partial, expected_partial_rows)
+            && contig_row(a.residual, rows)
+            && contig_row(a.next, rows)
+            && a.post_weight.strides() == [1]
+            && a.gate.strides() == [1]
+            && a.next_weight.strides() == [1]
+            && (!has_shared || a.shared_weight.strides() == [1]);
+
+        let buffer = if multicast_capable()? {
+            ALL_REDUCE_GATED_RESIDUAL_NORM_BUFFER.reserve(axis)?
+        } else {
+            None
+        };
+        match buffer.filter(|_| fits) {
+            Some(mut buffer) => {
+                let program = compute::module(ALL_REDUCE_GATED_RESIDUAL_NORM_SOURCE, &[])?;
+                let (region, local) = (buffer.unicast.len(), buffer.local.len());
+                let shared_w = if has_shared {
+                    Arg::Read(a.shared_weight)
+                } else {
+                    Arg::from(0)
+                };
+                collective::launch(
+                    axis,
+                    &program,
+                    Grid::linear(1),
+                    &mut [
+                        Arg::Read(a.partial),
+                        shared_w,
+                        Arg::Read(a.post_weight),
+                        Arg::Read(a.gate),
+                        Arg::Write(a.residual),
+                        Arg::Read(a.next_weight),
+                        Arg::Write(a.next),
+                        Arg::Write(&mut buffer.unicast),
+                        Arg::Write(&mut buffer.multicast),
+                        Arg::Write(&mut buffer.local),
+                        Arg::from(region),
+                        Arg::from(local),
+                        Arg::from(buffer.rank),
+                        Arg::from(buffer.ranks),
+                        Arg::from(rows),
+                        Arg::from(hidden),
+                        Arg::from(a.eps),
+                        Arg::from(usize::from(has_shared)),
+                    ],
+                )
+            }
+            None => {
+                collective::all_reduce(axis, a.partial)?;
+                let unbound = Tensor::unbound();
+                if has_shared {
+                    let branch = a.partial.narrow(0, 0, rows)?;
+                    let shared = a.partial.narrow(0, rows, rows)?;
+                    BuiltinGatedResidualNorm.launch(GatedResidualNormArgs {
+                        branch: &branch,
+                        shared: &shared,
+                        shared_weight: a.shared_weight,
+                        post_weight: a.post_weight,
+                        gate: a.gate,
+                        residual: a.residual,
+                        next_weight: a.next_weight,
+                        eps: a.eps,
+                        next: a.next,
+                    })
+                } else {
+                    BuiltinGatedResidualNorm.launch(GatedResidualNormArgs {
+                        branch: a.partial,
+                        shared: &unbound,
+                        shared_weight: &unbound,
+                        post_weight: a.post_weight,
+                        gate: a.gate,
+                        residual: a.residual,
+                        next_weight: a.next_weight,
+                        eps: a.eps,
+                        next: a.next,
+                    })
+                }
+            }
+        }
+    }
+}
+
 struct BuiltinSiluAndMul;
 impl Kernel<SiluAndMul> for BuiltinSiluAndMul {
     fn launch(&self, a: SiluAndMulArgs<'_>) -> Result<()> {
@@ -1492,6 +1638,7 @@ pub(crate) fn register() {
     register::kernel::<GatedResidualNorm>("", BuiltinGatedResidualNorm);
     register::kernel::<AllReduce>("", BuiltinAllReduce);
     register::kernel::<AllReduceAddRmsNorm>("", BuiltinAllReduceAddRmsNorm);
+    register::kernel::<AllReduceGatedResidualNorm>("", BuiltinAllReduceGatedResidualNorm);
     register::kernel::<AllReduceArgmax>("", BuiltinAllReduceArgmax);
     register::kernel::<SiluAndMul>("", BuiltinSiluAndMul);
     register::kernel::<InvFreq>("", BuiltinInvFreq);
