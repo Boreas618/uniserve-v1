@@ -121,6 +121,16 @@ impl SocketLock {
 
     /// The lock's file, for a successor that goes on with the server to hold
     /// ([`SocketLock::resume`]); this process leaves the socket and the record in place.
+    ///
+    /// Consuming `self` prevents the predecessor from publishing or reusing the lock after
+    /// handover:
+    ///
+    /// ```compile_fail,E0382
+    /// fn reuse(lock: service::host::SocketLock, record: &service::Readiness<u32>) {
+    ///     let _fd = lock.hand_over();
+    ///     let _ = lock.publish(record);
+    /// }
+    /// ```
     pub fn hand_over(self) -> OwnedFd {
         let Self { mut cleanup, file } = self;
         cleanup.disarm();
