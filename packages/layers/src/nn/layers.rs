@@ -147,6 +147,13 @@ impl Embedding {
 
     /// The rows of `ids`, `[tokens, width]`, all-reduced when split.
     pub fn forward(&self, ids: &Tensor) -> Result<Tensor> {
+        self.forward_as(ids, self.table.dtype())
+    }
+
+    /// The rows of `ids`, `[tokens, width]` in `dtype`, casting this rank's non-zero vocabulary
+    /// shard before the all-reduce when `dtype` differs from the table's type (bit-exact because
+    /// every non-owning rank contributes exact zeros).
+    pub fn forward_as(&self, ids: &Tensor, dtype: DType) -> Result<Tensor> {
         let mut out = Tensor::temporary(&[ids.len(), self.table.width()], self.table.dtype());
 
         call::<EmbeddingOp>(EmbeddingArgs {
@@ -155,6 +162,10 @@ impl Embedding {
             first: self.first,
             out: &mut out,
         })?;
+
+        if dtype != self.table.dtype() {
+            out = out.to_dtype(dtype)?;
+        }
 
         if self.split {
             call::<AllReduce>(AllReduceArgs {
@@ -356,6 +367,27 @@ impl Linear {
         Self {
             parts: vec![Weight::Dense(weight)],
             bias: None,
+        }
+    }
+
+    /// A linear map over an already-loaded `[in_features, out_features]` transposed (`kxn`) dense
+    /// weight tensor.
+    pub fn from_transposed_weight(weight: Tensor) -> Self {
+        Self {
+            parts: vec![Weight::Transposed(weight)],
+            bias: None,
+        }
+    }
+
+    /// The raw `[in_features, out_features]` weight tensor when this unbiased single-part
+    /// projection is stored transposed (`kxn`).
+    pub fn transposed_weight(&self) -> Option<&Tensor> {
+        if self.bias.is_some() {
+            return None;
+        }
+        match self.parts.as_slice() {
+            [Weight::Transposed(weight)] => Some(weight),
+            _ => None,
         }
     }
 

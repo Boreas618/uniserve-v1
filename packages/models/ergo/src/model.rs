@@ -77,14 +77,17 @@ impl Boundary {
     }
 }
 
-/// A routed layer's feed-forward: the shared expert, its output norm, the router and the
-/// routed experts.
+/// A routed layer's feed-forward: fused `[gate_kernel; shared_up_proj]` projection, the shared
+/// expert's down projection and output norm, and the routed experts.
 struct Routed {
-    shared: UngatedMlp,
+    /// Fused `[hidden, num_experts + local_shared]` transposed (`kxn`) BF16 projection evaluated
+    /// in FP32 so `scores` and `shared_mid` come from a single GEMM launch.
+    router_and_shared_up: Linear,
+    shared_down: RowLinear,
     /// `[hidden]` F32: the shared expert's output norm.
     shared_norm: Tensor,
-    /// The router, `[hidden, experts]` as stored, its scores in FP32.
-    router: Linear,
+    num_experts: usize,
+    shared_local: usize,
     experts: Moe,
 }
 
@@ -204,18 +207,34 @@ impl DecoderLayer {
             )?)),
             true => {
                 let shared = config.shared_intermediate_size;
+                let router = Linear::transposed(
+                    ffn.at("gate_kernel"),
+                    hidden,
+                    config.num_experts,
+                    Parallel::None,
+                )?;
+                let shared_up =
+                    Linear::transposed(ffn.at("shared_up_proj"), hidden, shared, parallel)?;
+                let router_w = router
+                    .transposed_weight()
+                    .ok_or_else(|| Error::new("Ergo gate_kernel must be transposed"))?;
+                let shared_up_w = shared_up
+                    .transposed_weight()
+                    .ok_or_else(|| Error::new("Ergo shared_up_proj must be transposed"))?;
+                let shared_local = shared_up_w.width();
+                let fused = concat(&[router_w, shared_up_w], 1)?;
+                drop((router, shared_up));
                 FeedForward::Routed(Box::new(Routed {
-                    shared: UngatedMlp::new((
-                        Linear::transposed(ffn.at("shared_up_proj"), hidden, shared, parallel)?,
-                        RowLinear::transposed(ffn.at("shared_down_proj"), shared, hidden, tensor)?,
-                    )),
-                    shared_norm: vector(ffn.at("shared_expert_output_norm").at("scale"), hidden)?,
-                    router: Linear::transposed(
-                        ffn.at("gate_kernel"),
+                    router_and_shared_up: Linear::from_transposed_weight(fused),
+                    shared_down: RowLinear::transposed(
+                        ffn.at("shared_down_proj"),
+                        shared,
                         hidden,
-                        config.num_experts,
-                        Parallel::None,
+                        tensor,
                     )?,
+                    shared_norm: vector(ffn.at("shared_expert_output_norm").at("scale"), hidden)?,
+                    num_experts: config.num_experts,
+                    shared_local,
                     experts: experts(config, &ffn, mesh, layer)?,
                 }))
             }
@@ -530,11 +549,15 @@ impl Model for Ergo {
                     boundary_partial(fed, None, &layer.fed, &mut residual, next_norm, self.eps)?
                 }
                 FeedForward::Routed(routed) => {
-                    match (routed.experts.over(), routed.shared.over()) {
+                    let combined = routed.router_and_shared_up.forward_as(&input, DType::F32)?;
+                    let scores = combined.narrow(1, 0, routed.num_experts)?;
+                    let shared_mid =
+                        combined.narrow(1, routed.num_experts, routed.shared_local)?;
+                    match (routed.experts.over(), routed.shared_down.over()) {
                         (Some(axis), Some(shared_axis)) if axis == shared_axis => {
                             // Write the shared and routed partial sums directly into the fused
                             // all-reduce's two-shot unicast window (when `1 MiB < bytes <= 24 MiB`)
-                            // so Step-1 staging copy is eliminated across all routed layers.
+                            // while overlapping `relu2 + shared_down` with `topk + sort_mxfp8`.
                             let tokens = input.len();
                             let hidden = input.width();
                             let both = symmetric_staging_or_temp(
@@ -547,12 +570,17 @@ impl Model for Ergo {
                             {
                                 let mut fed_slot = both.narrow(0, 0, tokens)?;
                                 let mut shared_slot = both.narrow(0, tokens, tokens)?;
-                                routed.shared.forward_into(&input, &mut shared_slot)?;
-                                let scores = routed.router.forward_as(&input, DType::F32)?;
-                                routed
-                                    .experts
-                                    .forward_into(&input, &scores, &mut fed_slot)?;
+                                routed.experts.forward_with_shared_into(
+                                    &input,
+                                    &scores,
+                                    &shared_mid,
+                                    &routed.shared_down,
+                                    activation::RELU2,
+                                    &mut fed_slot,
+                                    &mut shared_slot,
+                                )?;
                             }
+                            drop((scores, shared_mid, combined));
                             boundary_partial(
                                 Partial::new(both, Some(axis)),
                                 Some(&routed.shared_norm),
@@ -563,11 +591,21 @@ impl Model for Ergo {
                             )?
                         }
                         _ => {
-                            let shared = routed.shared.forward(&input)?;
-                            let scores = routed.router.forward_as(&input, DType::F32)?;
-                            let fed = routed.experts.forward(&input, &scores)?.reduce()?;
-                            drop(scores);
-                            let shared = shared.reduce()?;
+                            let mut fed_buf = input.like();
+                            let mut shared_buf = input.like();
+                            let fed_axis = routed.experts.forward_with_shared_into(
+                                &input,
+                                &scores,
+                                &shared_mid,
+                                &routed.shared_down,
+                                activation::RELU2,
+                                &mut fed_buf,
+                                &mut shared_buf,
+                            )?;
+                            drop((scores, shared_mid, combined));
+                            let fed = Partial::new(fed_buf, fed_axis).reduce()?;
+                            let shared =
+                                Partial::new(shared_buf, routed.shared_down.over()).reduce()?;
                             boundary(
                                 (Some(&fed), Some((&shared, &routed.shared_norm))),
                                 Some(&layer.fed),

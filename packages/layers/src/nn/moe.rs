@@ -17,9 +17,10 @@ use evoserve::tensor::{DType, Tensor};
 use super::experts::{Routes, Stacks};
 use super::layers::{Linear, Mlp, Partial, RowLinear};
 use crate::ops::{
-    SharedExpertAdd, SharedExpertAddArgs, SigmoidGatedAdd, SigmoidGatedAddArgs, SiluAndMul,
-    SiluAndMulArgs, SparseExperts, SparseExpertsArgs, TensorExt, TopkSigmoid, TopkSigmoidArgs,
-    TopkSoftmax, TopkSoftmaxArgs, activation,
+    ActLinear, ActLinearArgs, Mxfp4SparseExperts, Mxfp4SparseExpertsArgs, SharedExpertAdd,
+    SharedExpertAddArgs, SigmoidGatedAdd, SigmoidGatedAddArgs, SiluAndMul, SiluAndMulArgs,
+    SparseExperts, SparseExpertsArgs, TensorExt, TopkSigmoid, TopkSigmoidArgs, TopkSoftmax,
+    TopkSoftmaxArgs, activation,
 };
 
 /// How a routed block selects experts.
@@ -263,6 +264,75 @@ impl Moe {
 
         self.products((x, &ids, &weights), &compute::live_rows()?, out)?;
         Ok(self.over)
+    }
+
+    /// Writes both this rank's routed-expert addend into `out` and the ungated shared-expert
+    /// addend (`shared_down(act(shared_mid))`) into `shared_out`, overlapping the shared expert
+    /// with `topk_sigmoid + sort_mxfp8` via [`Mxfp4SparseExperts`] (zero TMEM / 2-CTA cluster
+    /// overlap) when the stacks are MXFP4 with sigmoid routing and transposed `shared_down`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_shared_into(
+        &self,
+        x: &Tensor,
+        scores: &Tensor,
+        shared_mid: &Tensor,
+        shared_down: &RowLinear,
+        shared_activation: usize,
+        out: &mut Tensor,
+        shared_out: &mut Tensor,
+    ) -> Result<Option<Axis>> {
+        if !self.exchanges
+            && let Stacks::Mxfp4 { up, down } = &self.stacks
+            && let Scoring::Sigmoid {
+                bias,
+                scale,
+                rounded,
+            } = &self.scoring
+            && let Some(down_w) = shared_down.transposed_weight()
+        {
+            let live = compute::live_rows()?;
+            call::<Mxfp4SparseExperts>(Mxfp4SparseExpertsArgs {
+                hidden: x,
+                scores,
+                bias,
+                slots: &self.slots,
+                up: &up.values,
+                up_scales: &up.scales,
+                down: &down.values,
+                down_scales: &down.scales,
+                live: &live,
+                norm: &self.norm.0,
+                shared_mid,
+                shared_down: down_w,
+                eps: self.norm.1,
+                scale: *scale,
+                top: self.routing.top,
+                renormalize: self.routing.renormalize,
+                rounded: *rounded,
+                experts: self.routing.experts,
+                first: self.first,
+                activation: self.activation,
+                shared_activation,
+                shared_transposed: true,
+                block: &self.routing.block,
+                out,
+                shared_out,
+            })?;
+            return Ok(self.over);
+        }
+        if let Some(down_w) = shared_down.transposed_weight() {
+            call::<ActLinear>(ActLinearArgs {
+                input: shared_mid,
+                weight: down_w,
+                activation: shared_activation,
+                transposed: true,
+                out: shared_out,
+            })?;
+        } else {
+            let shared_bf16 = shared_mid.to_dtype(x.dtype())?;
+            shared_down.forward_into(&shared_bf16, shared_out)?;
+        }
+        self.forward_into(x, scores, out)
     }
 
     /// The block's output over `x`, `[tokens, hidden]`, from the router's `scores`

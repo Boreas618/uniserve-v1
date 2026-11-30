@@ -760,9 +760,10 @@ impl Drafter {
         // 3. The block through the drafter's layers: causal attention over the draft cache, each
         //    row's block its `width` strided queries past the row's standing positions.
         let tokens = rows * width;
-        let embedded = target.embedding.forward(&ids.reshape(&[tokens])?)?;
-        let mut residual = embedded.to_dtype(DType::Bf16)?;
-        drop((embedded, ids));
+        let mut residual = target
+            .embedding
+            .forward_as(&ids.reshape(&[tokens])?, DType::Bf16)?;
+        drop(ids);
         let block_positions = positions.reshape(&[tokens])?;
         let (cos, sin) = self.rotary.forward(&block_positions)?;
 
