@@ -12,12 +12,13 @@ from the operator's contract.
 from __future__ import annotations
 
 import copy
+import ctypes
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import ModuleType
+from typing import Any
 
 import pytest
-from evoserve_testing.packages import load_module
 
 torch = pytest.importorskip("torch")
 
@@ -44,23 +45,72 @@ NONE = 0xFFFFFFFF
 
 #: The views one `compact_entries` launch binds at most.
 VIEWS = 32
+#: Words per `compact_entries` CTA (`kBlock` in `compact_entries.cu`).
+COMPACT_BLOCK = 256
 
 
-def load(name: str) -> ModuleType:
-    """The kernel module ``name``, loaded from its file."""
-    return load_module(name, KERNELS / f"{name}.py")
+def _checked(result):
+    from cuda.bindings import driver
+
+    err = result[0] if isinstance(result, tuple) else result
+    assert err == driver.CUresult.CUDA_SUCCESS, f"CUDA driver error {err}"
+    return (
+        result[1]
+        if isinstance(result, tuple) and len(result) == 2
+        else result[1:]
+    )
+
+
+def _compile_cubin(tmp_path_factory, source: Path, stem: str):
+    from cuda.bindings import driver
+    from torch.utils.cpp_extension import CUDA_HOME
+
+    assert CUDA_HOME is not None, f"CUDA toolkit required to compile {source}"
+    major, minor = torch.cuda.get_device_capability()
+    arch = f"sm_{major}{minor}a" if major >= 9 else f"sm_{major}{minor}"
+    cubin = tmp_path_factory.mktemp(stem) / f"{stem}.cubin"
+    subprocess.run(
+        [
+            str(Path(CUDA_HOME) / "bin" / "nvcc"),
+            "-cubin",
+            f"-arch={arch}",
+            "-O3",
+            "-std=c++17",
+            "-o",
+            str(cubin),
+            str(source),
+        ],
+        check=True,
+    )
+    torch.empty(1, device="cuda")
+    return _checked(driver.cuModuleLoad(str(cubin).encode()))
 
 
 @pytest.fixture(scope="module")
-def kernel() -> ModuleType:
-    """The ``commit`` kernel's module."""
-    return load("commit")
+def kernel(tmp_path_factory):
+    """The compiled ``commit`` CUDA function on the active GPU."""
+    from cuda.bindings import driver
+
+    mod = _compile_cubin(tmp_path_factory, KERNELS / "commit.cu", "commit")
+    return _checked(driver.cuModuleGetFunction(mod, b"evoserve_commit"))
 
 
 @pytest.fixture(scope="module")
-def compact() -> ModuleType:
-    """The ``compact_entries`` kernel's module."""
-    return load("compact_entries")
+def compact(tmp_path_factory):
+    """The compiled ``compact_entries`` CUDA functions on the active GPU."""
+    from cuda.bindings import driver
+
+    mod = _compile_cubin(
+        tmp_path_factory, KERNELS / "compact_entries.cu", "compact_entries"
+    )
+    return {
+        "u32": _checked(
+            driver.cuModuleGetFunction(mod, b"evoserve_compact_entries_u32")
+        ),
+        "u8": _checked(
+            driver.cuModuleGetFunction(mod, b"evoserve_compact_entries_u8")
+        ),
+    }
 
 
 def u32(values: list[int]) -> torch.Tensor:
@@ -261,7 +311,7 @@ def reference(step: Step, progress: Progress) -> tuple[Progress, dict]:
 
 
 def run(
-    kernel: ModuleType, step: Step, progress: Progress, block: int = 4
+    kernel: Any, step: Step, progress: Progress, block: int = 4
 ) -> tuple[Progress, dict]:
     """The progress and outputs the kernel computes for ``step``."""
     rows = len(step.rows)
@@ -297,40 +347,53 @@ def run(
         else lengths
     )
 
-    kernel.commit[(rows,)](
-        u32(sum(step.rows, [])).reshape(rows, 6),
-        u32(sum(step.sampled, [])).reshape(rows, 3),
-        tokens_u32,
-        commit,
-        proposal,
-        proposal_parents,
-        i32(step.positions),
-        i32(step.drawn),
-        i32(step.parents),
-        u32(step.id_column()),
-        lengths,
-        future,
-        future_parents,
-        logical,
-        sampling,
-        penalties,
-        history if history is not None else tokens_u32,
-        committed,
-        state_from,
-        cache_from,
-        cache_into,
-        len(progress.penalties),
-        tokens,
-        len(step.tokens),
-        step.vocabulary,
-        WIDTH=width,
-        STANDS_ALL=step.commit is None,
-        PROPOSES=step.proposal is not None,
-        BLOCK=block,
-        COLUMNS=max(1, 1 << (width - 2).bit_length()),
-        HISTORY=held,
-        HISTORY_BLOCK=1 << (max(held, 1) - 1).bit_length(),
+    from cuda.bindings import driver
+
+    rows_t = u32(sum(step.rows, [])).reshape(rows, 6)
+    sampled_t = u32(sum(step.sampled, [])).reshape(rows, 3)
+    positions_t = i32(step.positions)
+    drawn_t = i32(step.drawn)
+    parents_t = i32(step.parents)
+    ids_t = u32(step.id_column())
+    history_t = history if history is not None else tokens_u32
+
+    args = [
+        ctypes.c_void_p(rows_t.data_ptr()),
+        ctypes.c_void_p(sampled_t.data_ptr()),
+        ctypes.c_void_p(tokens_u32.data_ptr()),
+        ctypes.c_void_p(commit.data_ptr()),
+        ctypes.c_void_p(proposal.data_ptr()),
+        ctypes.c_void_p(proposal_parents.data_ptr()),
+        ctypes.c_void_p(positions_t.data_ptr()),
+        ctypes.c_void_p(drawn_t.data_ptr()),
+        ctypes.c_void_p(parents_t.data_ptr()),
+        ctypes.c_void_p(ids_t.data_ptr()),
+        ctypes.c_void_p(lengths.data_ptr()),
+        ctypes.c_void_p(future.data_ptr()),
+        ctypes.c_void_p(future_parents.data_ptr()),
+        ctypes.c_void_p(logical.data_ptr()),
+        ctypes.c_void_p(sampling.data_ptr()),
+        ctypes.c_void_p(penalties.data_ptr()),
+        ctypes.c_void_p(history_t.data_ptr()),
+        ctypes.c_void_p(committed.data_ptr()),
+        ctypes.c_void_p(state_from.data_ptr()),
+        ctypes.c_void_p(cache_from.data_ptr()),
+        ctypes.c_void_p(cache_into.data_ptr()),
+        ctypes.c_int64(len(progress.penalties)),
+        ctypes.c_int64(tokens),
+        ctypes.c_int64(len(step.tokens)),
+        ctypes.c_int64(step.vocabulary),
+        ctypes.c_int32(width),
+        ctypes.c_int32(int(step.commit is None)),
+        ctypes.c_int32(int(step.proposal is not None)),
+        ctypes.c_int32(held),
+    ]
+    ptrs = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
+    stream = torch.cuda.current_stream().cuda_stream
+    _checked(
+        driver.cuLaunchKernel(kernel, rows, 1, 1, 32, 1, 1, 0, stream, ptrs, 0)
     )
+    torch.cuda.synchronize()
     after = Progress(
         lengths=ints(lengths),
         future=ints(future),
@@ -396,7 +459,7 @@ def tree_step(
 
 
 def check(
-    kernel: ModuleType, step: Step, slots: int, block: int = 4, history: int = 0
+    kernel: Any, step: Step, slots: int, block: int = 4, history: int = 0
 ) -> dict:
     """Runs ``step`` on fresh progress of ``slots`` slots, with a history of
     ``history`` ids a slot when it is not 0, and holds the kernel's progress
@@ -410,7 +473,7 @@ def check(
     return computed
 
 
-def test_a_chain_commits_its_standing_prefix(kernel: ModuleType) -> None:
+def test_a_chain_commits_its_standing_prefix(kernel: Any) -> None:
     # Slot 0 verifies a chain of three drafts of which two stand; slot 2 one
     # of which none stands, its future token alone.
     first, first_sampled = device_row(0, 0, 4, 0)
@@ -436,7 +499,7 @@ def test_a_chain_commits_its_standing_prefix(kernel: ModuleType) -> None:
     assert outputs["cache_into"] == [-1] * 8
 
 
-def test_a_tree_branch_is_compacted_to_a_prefix(kernel: ModuleType) -> None:
+def test_a_tree_branch_is_compacted_to_a_prefix(kernel: Any) -> None:
     # Tokens 1 and 2 follow the root, 3 follows 2, 4 follows 1; the branch
     # 0, 2, 3 stands. Its tokens move to row indices 0, 1, 2, and the slot
     # continues after token 3, whose state its live pages take.
@@ -450,7 +513,7 @@ def test_a_tree_branch_is_compacted_to_a_prefix(kernel: ModuleType) -> None:
 
 
 def test_a_branch_compacts_across_the_blocks_of_a_row(
-    kernel: ModuleType,
+    kernel: Any,
 ) -> None:
     # A chain of tokens 0..2, then a branch at 3 the path skips: 0, 1, 2, 4,
     # 5, 6, 7 stand, read four tokens at a time.
@@ -478,7 +541,7 @@ def test_a_branch_compacts_across_the_blocks_of_a_row(
     ],
 )
 def test_a_standing_set_that_is_no_path_is_a_row_error(
-    kernel: ModuleType, parents: list[int], commit: list[int]
+    kernel: Any, parents: list[int], commit: list[int]
 ) -> None:
     outputs = check(kernel, tree_step(parents, commit), slots=2)
 
@@ -488,7 +551,7 @@ def test_a_standing_set_that_is_no_path_is_a_row_error(
 
 
 def test_flags_past_a_rows_tokens_commit_none_of_them(
-    kernel: ModuleType,
+    kernel: Any,
 ) -> None:
     # A verification of two tokens laid over four logits rows (a stride
     # wider than its count), whose function states flags that are no 0/1
@@ -517,7 +580,7 @@ def test_flags_past_a_rows_tokens_commit_none_of_them(
 
 
 def test_a_staged_row_commits_its_chunk_and_samples_after_it(
-    kernel: ModuleType,
+    kernel: Any,
 ) -> None:
     # Slot 0 computes a middle chunk of six tokens from cache position 8 and
     # samples nothing; slot 1 its prompt's last chunk of three from 4, whose
@@ -542,7 +605,7 @@ def test_a_staged_row_commits_its_chunk_and_samples_after_it(
 
 
 def test_every_logits_row_stands_without_commit_flags(
-    kernel: ModuleType,
+    kernel: Any,
 ) -> None:
     # Decode rows of one token, no flags and no proposal: each commits its
     # token, and its future holds the token it chose alone.
@@ -563,7 +626,7 @@ def test_every_logits_row_stands_without_commit_flags(
 
 
 def test_a_token_past_the_vocabulary_is_a_row_error(
-    kernel: ModuleType,
+    kernel: Any,
 ) -> None:
     # A verification whose standing token 1 chose a token past the
     # vocabulary, and a prompt chunk that sampled one.
@@ -584,7 +647,7 @@ def test_a_token_past_the_vocabulary_is_a_row_error(
 
 
 def test_penalties_count_only_the_rows_that_count_them(
-    kernel: ModuleType,
+    kernel: Any,
 ) -> None:
     # Two rows commit the same tokens; only the first counts its penalties,
     # and its two standing tokens of one id count twice.
@@ -609,7 +672,7 @@ def test_penalties_count_only_the_rows_that_count_them(
 
 
 def test_a_slots_history_takes_the_ids_of_the_positions_its_row_commits(
-    kernel: ModuleType,
+    kernel: Any,
 ) -> None:
     # Histories of three ids. Slot 0 verifies a chain of three drafts of
     # which two stand, slot 1 one whose drafts all fall; slot 2 computes a
@@ -655,7 +718,7 @@ def test_a_slots_history_takes_the_ids_of_the_positions_its_row_commits(
 
 
 def test_a_slots_history_continues_across_verifications(
-    kernel: ModuleType,
+    kernel: Any,
 ) -> None:
     # Slot 0 verifies a chain of three drafts of which one stands, then a
     # chain of which every draft stands, then one of which none does: each
@@ -688,7 +751,7 @@ def test_a_slots_history_continues_across_verifications(
 
 
 def test_a_compacted_branch_appends_its_path_to_the_history(
-    kernel: ModuleType,
+    kernel: Any,
 ) -> None:
     # The branch 0, 2, 3 of a tree of five tokens stands: the history takes
     # its ids in path order. A path read four tokens at a time across the
@@ -709,7 +772,7 @@ def test_a_compacted_branch_appends_its_path_to_the_history(
 
 
 def test_a_row_that_commits_nothing_leaves_its_history(
-    kernel: ModuleType,
+    kernel: Any,
 ) -> None:
     # A verification whose standing set is no path, and a prompt chunk that
     # sampled a token past the vocabulary: both row errors.
@@ -773,7 +836,7 @@ def apply_moves(
 
 
 def launch_compact(
-    compact: ModuleType,
+    compact: Any,
     cache: torch.Tensor,
     rows: list[list[int]],
     slots: list[list[int]],
@@ -795,26 +858,52 @@ def launch_compact(
     entry = views[0].shape[2]
     bound = views + [views[0]] * (VIEWS - len(views))
     bound_layers = view_layers + [0] * (VIEWS - len(views))
-    compact.compact_entries[(len(rows), len(views), -(-entry // block))](
-        *bound,
-        *bound_layers,
-        u32(sum(rows, [])).reshape(len(rows), 6),
-        u32(sum(slots, [])).reshape(layers, -1),
-        i32(cache_into),
-        i32(cache_from),
-        views[0].stride(0),
-        views[0].stride(1),
-        units,
-        len(cache_into),
-        ENTRY=entry,
-        PAGE=page,
-        BLOCK=block,
-        SCAN=4,
+    from cuda.bindings import driver
+
+    rows_t = u32(sum(rows, [])).reshape(len(rows), 6)
+    slots_t = u32(sum(slots, [])).reshape(layers, -1)
+    into_t = i32(cache_into)
+    from_t = i32(cache_from)
+    fn = compact["u32"] if words == torch.int32 else compact["u8"]
+
+    args = (
+        [ctypes.c_void_p(v.data_ptr()) for v in bound]
+        + [ctypes.c_int64(layer) for layer in bound_layers]
+        + [
+            ctypes.c_void_p(rows_t.data_ptr()),
+            ctypes.c_void_p(slots_t.data_ptr()),
+            ctypes.c_void_p(into_t.data_ptr()),
+            ctypes.c_void_p(from_t.data_ptr()),
+            ctypes.c_int64(views[0].stride(0)),
+            ctypes.c_int64(views[0].stride(1)),
+            ctypes.c_int64(units),
+            ctypes.c_int64(len(cache_into)),
+            ctypes.c_int64(entry),
+            ctypes.c_int64(page),
+        ]
     )
+    ptrs = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
+    stream = torch.cuda.current_stream().cuda_stream
+    _checked(
+        driver.cuLaunchKernel(
+            fn,
+            len(rows),
+            len(views),
+            -(-entry // COMPACT_BLOCK),
+            32,
+            1,
+            1,
+            0,
+            stream,
+            ptrs,
+            0,
+        )
+    )
+    torch.cuda.synchronize()
 
 
 def test_compacted_entries_land_at_consecutive_positions(
-    kernel: ModuleType, compact: ModuleType
+    kernel: Any, compact: Any
 ) -> None:
     # Row 0 on slot 1: the tree branch 0, 2, 3 of five tokens stands, which
     # moves 2 to 1 and then 3 to 2 (the second reads where the first wrote
@@ -869,7 +958,7 @@ def test_compacted_entries_land_at_consecutive_positions(
 
 
 def test_compaction_moves_bytes_of_any_entry_width(
-    compact: ModuleType,
+    compact: Any,
 ) -> None:
     # Entries of six bytes read as bytes: the moves of a path 0, 2, 3, 5 of
     # a row of six tokens on its own pages.
@@ -894,7 +983,7 @@ def test_compaction_moves_bytes_of_any_entry_width(
 
 
 def test_compaction_leaves_rows_without_moves_alone(
-    compact: ModuleType,
+    compact: Any,
 ) -> None:
     # A row on no slot names moves no commit wrote (a padding row's
     # outputs), and a prefix moves nothing.
@@ -912,7 +1001,7 @@ def test_compaction_leaves_rows_without_moves_alone(
 
 
 def test_a_row_outside_the_slots_or_the_step_writes_nothing_past_them(
-    kernel: ModuleType,
+    kernel: Any,
 ) -> None:
     # Row 0 names the slot tables' padding row (slot 2 of 2 slots); row 1
     # claims tokens past the step's; row 2 logits rows past the step's.

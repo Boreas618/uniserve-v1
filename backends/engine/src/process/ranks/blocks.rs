@@ -23,7 +23,6 @@ use proto::config::{
     BlockConfig, BlockWeights, DEFAULT_BLOCK, HeadProjection, SequenceParallel, WorkerGroupConfig,
 };
 
-use super::model::{Collective, ModelRunner};
 use crate::memory::offload::Scope;
 
 /// The axes of a model-parallel block in the order its places run over them, fastest first.
@@ -227,23 +226,14 @@ pub(crate) fn offloaded(
     Ok((!components.is_empty()).then_some(Scope::Components(components)))
 }
 
-impl ModelRunner {
-    /// The checkpoint tensors this rank's blocks keep in host storage ([`offloaded`]); `None` for
-    /// a rank that keeps every weight in device storage.
-    ///
-    /// # Errors
-    ///
-    /// A rank no group places, or a group [`stated`] refuses.
-    pub(crate) fn offloaded(&self) -> Result<Option<Scope>> {
-        let group = self
-            .worker_group()
-            .with_context(|| format!("the deployment states no worker group {}", self.group))?;
-        offloaded(
-            self.declared.as_deref().map(Vec::as_slice),
-            group,
-            &self.member.blocks,
-        )
-    }
+/// The collective groups one kind of a deployment's parallel groups forms over the host group, and
+/// this rank's place among them.
+pub(crate) struct Collective {
+    /// Each group's members, as members of the host group in the group's rank order: a block's
+    /// ranks are any positions of its worker group, in the order the deployment states them.
+    pub(crate) groups: Vec<Vec<usize>>,
+    /// The group this rank is a member of and its rank in it, absent when it is in none.
+    pub(crate) member: Option<(usize, usize)>,
 }
 
 /// One kind of the collective groups a deployment's blocks form: the groups along `axis` of the

@@ -879,10 +879,11 @@ fn the_qwen36_mtp_package_drafts() {
     assert_rank_profiles("Qwen3.6-35B-A3B MTP", &package, &[], None);
 }
 
-/// The checkpoint the deployment `tests/deployments/<root>` serves: the directory its manifest
-/// names (`[package.metadata.evoserve] model_dir`), as a transformers checkpoint, with the
-/// drafter it states as a checkpoint of its own (`speculative_config.model_dir`) composed as its
-/// `drafter` component, as a rank opens them.
+/// The checkpoint the deployment `tests/deployments/<root>` serves: resolved from
+/// `EVOSERVE_<ROOT>_CHECKPOINT` when set, otherwise from the manifest's
+/// `[package.metadata.evoserve] model_dir`, as a transformers checkpoint, with the drafter it
+/// states as a checkpoint of its own (`speculative_config.model_dir`) composed as its `drafter`
+/// component, as a rank opens them.
 fn deployment_checkpoint(root: &str) -> nn::Checkpoint {
     deployment_checkpoint_with(root, None)
 }
@@ -903,17 +904,32 @@ fn deployment_checkpoint_with(root: &str, drafter: Option<&Path>) -> nn::Checkpo
         .get("package")
         .and_then(|package| package.get("metadata"))
         .and_then(|metadata| metadata.get("evoserve"));
-    let directory = options
-        .and_then(|options| options.get("model_dir"))
-        .and_then(toml::Value::as_str)
-        .unwrap_or_else(|| panic!("{} names no model_dir", manifest.display()));
+    let env_key = format!(
+        "EVOSERVE_{}_CHECKPOINT",
+        root.to_ascii_uppercase().replace('-', "_")
+    );
+    let directory = std::env::var(&env_key)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            options
+                .and_then(|options| options.get("model_dir"))
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "{} names no model_dir; set {env_key} to the local checkpoint directory",
+                manifest.display()
+            )
+        });
     let stated = options
         .and_then(|options| options.get("speculative_config"))
         .and_then(|speculative| speculative.get("model_dir"))
         .and_then(toml::Value::as_str)
         .map(Path::new);
 
-    super::open_checkpoint(Path::new(directory), None, drafter.or(stated))
+    super::open_checkpoint(Path::new(&directory), None, drafter.or(stated))
         .unwrap_or_else(|error| panic!("{directory}: {error}"))
 }
 

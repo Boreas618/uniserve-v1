@@ -570,6 +570,74 @@ pub fn try_entry(
     )
 }
 
+/// One device-table entry write in a batched [`try_entry_batch`] call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntryWrite {
+    pub entry: (u8, u32, u32),
+    pub unit: Option<u64>,
+}
+
+/// One non-table use in a batched [`try_issue_batch`] call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IssueOp {
+    pub range: Range,
+    pub write: bool,
+    pub fill: bool,
+    pub moved: bool,
+    pub lease: u64,
+}
+
+/// Fallible batched counterpart to [`try_entry`]: records and checks all `entries` under one
+/// shared lock acquisition and one timestamp read.
+pub fn try_entry_batch(stream: usize, arena: u64, entries: &[EntryWrite]) -> crate::Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let write_file = file_wants("entry");
+    let run_ledger = ledger_enabled();
+    if !write_file && !run_ledger {
+        return Ok(());
+    }
+    let Some(trace) = trace() else {
+        return Ok(());
+    };
+    let mut trace = lock(trace);
+    let trace = &mut *trace;
+    if let Some(ledger) = trace.ledger.as_mut()
+        && let Some(refusal) = ledger.take_pending_refusal()
+    {
+        return Err(crate::Error::Ledger(refusal));
+    }
+    if write_file && let Some(file) = trace.file.as_mut() {
+        let t = now();
+        let mut buf = String::with_capacity(entries.len().saturating_mul(80));
+        for &EntryWrite {
+            entry: (class, slot, position),
+            unit,
+        } in entries
+        {
+            let _ = write!(
+                buf,
+                "entry t={t} s={stream:#x} arena={} e={class}.{slot}.{position} unit=",
+                Range::Address(arena)
+            );
+            match unit {
+                Some(unit) => {
+                    let _ = writeln!(buf, "{}", Range::Address(unit));
+                }
+                None => buf.push_str("-\n"),
+            }
+        }
+        if let Err(error) = file.write_all(buf.as_bytes()) {
+            eprintln!("the memory trace stopped: {error}");
+        }
+    }
+    if let Some(ledger) = trace.ledger.as_mut() {
+        ledger.entry_batch(stream, arena, entries)?;
+    }
+    Ok(())
+}
+
 /// States a step enqueued on `stream` that reads the device tables written on it (a forward of
 /// a runner over its region `range`, holding `lease`), for the thread's batch.
 pub fn step(stream: usize, range: Range, lease: u64) {
@@ -719,6 +787,69 @@ pub fn try_issue(
         },
         |ledger| ledger.issue(stream, batch, range, (write, fill), moved, lease_opt, false),
     )
+}
+
+/// Fallible batched counterpart to [`try_issue`]: records and checks all `ops` on `stream` for the
+/// current thread's batch under one shared lock acquisition and one timestamp read.
+pub fn try_issue_batch(stream: usize, ops: &[IssueOp]) -> crate::Result<()> {
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let write_file = file_wants("issue");
+    let run_ledger = ledger_enabled();
+    if !write_file && !run_ledger {
+        return Ok(());
+    }
+    let Some(trace) = trace() else {
+        return Ok(());
+    };
+    let batch = BATCH.with(Cell::get);
+    let mut trace = lock(trace);
+    let trace = &mut *trace;
+    if let Some(ledger) = trace.ledger.as_mut()
+        && let Some(refusal) = ledger.take_pending_refusal()
+    {
+        return Err(crate::Error::Ledger(refusal));
+    }
+    if write_file && let Some(file) = trace.file.as_mut() {
+        let t = now();
+        let mut buf = String::with_capacity(ops.len().saturating_mul(96));
+        for &IssueOp {
+            range,
+            write,
+            fill,
+            moved,
+            lease,
+        } in ops
+        {
+            let _ = write!(buf, "issue t={t} s={stream:#x}");
+            match batch {
+                Some((rank, number)) => {
+                    let _ = write!(buf, " rank={rank} batch={number}");
+                }
+                None => buf.push_str(" rank=- batch=0"),
+            }
+            let _ = write!(
+                buf,
+                " range={range} w={} fill={} move={}",
+                u8::from(write),
+                u8::from(fill),
+                u8::from(moved)
+            );
+            if lease == 0 {
+                buf.push_str(" lease=-\n");
+            } else {
+                let _ = writeln!(buf, " lease={lease}");
+            }
+        }
+        if let Err(error) = file.write_all(buf.as_bytes()) {
+            eprintln!("the memory trace stopped: {error}");
+        }
+    }
+    if let Some(ledger) = trace.ledger.as_mut() {
+        ledger.issue_batch(stream, batch, ops)?;
+    }
+    Ok(())
 }
 
 /// States a point recorded on `stream`; returns its number (0 when neither trace nor ledger is
@@ -915,6 +1046,43 @@ pub fn try_place(range: Range) -> crate::Result<()> {
         },
         |ledger| ledger.place(range),
     )
+}
+
+/// Fallible batched counterpart to [`try_place`]: records and checks all page placements under one
+/// shared lock acquisition and one timestamp read.
+pub fn try_place_batch(ranges: &[Range]) -> crate::Result<()> {
+    if ranges.is_empty() {
+        return Ok(());
+    }
+    let write_file = file_wants("place");
+    let run_ledger = ledger_enabled();
+    if !write_file && !run_ledger {
+        return Ok(());
+    }
+    let Some(trace) = trace() else {
+        return Ok(());
+    };
+    let mut trace = lock(trace);
+    let trace = &mut *trace;
+    if let Some(ledger) = trace.ledger.as_mut()
+        && let Some(refusal) = ledger.take_pending_refusal()
+    {
+        return Err(crate::Error::Ledger(refusal));
+    }
+    if write_file && let Some(file) = trace.file.as_mut() {
+        let t = now();
+        let mut buf = String::with_capacity(ranges.len().saturating_mul(48));
+        for &range in ranges {
+            let _ = writeln!(buf, "place t={t} range={range}");
+        }
+        if let Err(error) = file.write_all(buf.as_bytes()) {
+            eprintln!("the memory trace stopped: {error}");
+        }
+    }
+    if let Some(ledger) = trace.ledger.as_mut() {
+        ledger.place_batch(ranges)?;
+    }
+    Ok(())
 }
 
 /// States that `range`'s owner gave it up; it stays mapped until [`unmap`]. A range given up

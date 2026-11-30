@@ -361,11 +361,13 @@ impl BufferPool {
             _ => Vec::new(),
         };
         let mut valid = self.block_valid(block_id);
+        let from_mem = self.lies_in(from, own);
         if private
             && contains_u8(written.as_slice(), from)
             && self.spread(written.as_slice(), own).count() > 1
+            && !self.filling(block_id, from_mem)
         {
-            valid = valid.and(self.lies_in(from, own));
+            valid = valid.and(from_mem);
         }
         // R11: the run read lies in a memory that holds the block.
         if !valid.meets(self.lies_in(from, own)) {
@@ -541,10 +543,18 @@ impl BufferPool {
         let mut filled = false;
         let mut ri: usize = 0;
         while ri < reading_list.len()
+            invariant_except_break
+                !filled,
             invariant
                 self.inv(),
                 super::keeps_outputs(*old(self), *self),
+                self.copies == old(self).copies,
                 0 <= ri <= reading_list@.len(),
+                forall|r: int|
+                    0 <= r < ri ==> !super::copies_has_fill(self.copies.map_view(), block_id, #[trigger] reading_list@[r]),
+            ensures
+                !filled ==> forall|r: int|
+                    0 <= r < reading_list@.len() ==> !super::copies_has_fill(self.copies.map_view(), block_id, #[trigger] reading_list@[r]),
             decreases reading_list@.len() - ri,
         {
             if self.filling(block_id, reading_list[ri]) {
@@ -565,6 +575,39 @@ impl BufferPool {
                 to,
                 rest: Vec::new(),
             });
+        }
+        proof {
+            assert(!super::copies_has_fill(self.copies.map_view(), block_id, reading)) by {
+                if super::copies_has_fill(self.copies.map_view(), block_id, reading) {
+                    let k = choose|k: (QueueId, RequestId)|
+                        self.copies.dom_spec().contains(k)
+                            && exists|j: int|
+                                0 <= j < self.copies.map_view()[k]@.len()
+                                    && self.copies.map_view()[k]@[j].fill
+                                    && self.copies.map_view()[k]@[j].write == block_id
+                                    && self.copies.map_view()[k]@[j].memory.meets_spec(reading);
+                    let j = choose|j: int|
+                        0 <= j < self.copies.map_view()[k]@.len()
+                            && self.copies.map_view()[k]@[j].fill
+                            && self.copies.map_view()[k]@[j].write == block_id
+                            && self.copies.map_view()[k]@[j].memory.meets_spec(reading);
+                    let other = self.copies.map_view()[k]@[j];
+                    assert forall|r: int| 0 <= r < reading_list@.len() implies !reading_list@[r].meets_spec(other.memory) by {
+                        if reading_list@[r].meets_spec(other.memory) {
+                            let om0 = other.memory.0;
+                            let rl0 = reading_list@[r].0;
+                            assert((om0 & rl0) == (rl0 & om0)) by (bit_vector);
+                            assert(self.copies.map_view()[k]@[j] == other);
+                            assert(self.copies.map_view()[k]@[j].memory.meets_spec(reading_list@[r]));
+                            assert(super::copies_has_fill(self.copies.map_view(), block_id, reading_list@[r]));
+                        }
+                    };
+                    assert(!reading.meets_spec(other.memory));
+                    let om0 = other.memory.0;
+                    let r0 = reading.0;
+                    assert((om0 & r0) == (r0 & om0)) by (bit_vector);
+                }
+            };
         }
 
         let held = match self.owners_find(client, owner) {
@@ -609,7 +652,16 @@ impl BufferPool {
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 self.groups == old(self).groups,
+                self.copies == old(self).copies,
                 0 <= ti <= target_list@.len(),
+                copies@.len() == ti,
+                forall|c: int|
+                    #![trigger copies@[c]]
+                    0 <= c < copies@.len() ==> {
+                        &&& copies@[c].fill
+                        &&& copies@[c].write == block_id
+                        &&& copies@[c].memory == target_list@[c]
+                    },
             decreases target_list@.len() - ti,
         {
             self.retain_block(block_id);
@@ -625,6 +677,35 @@ impl BufferPool {
                 deadline,
             });
             ti = ti + 1;
+        }
+        proof {
+            assert(super::copy_list_fill_disjoint(copies@)) by {
+                assert forall|i: int, j: int|
+                    #![trigger copies@[i], copies@[j]]
+                    0 <= i < j < copies@.len() implies super::copy_fill_disjoint_pair(copies@[i], copies@[j])
+                by {
+                    assert(!target_list@[i].meets_spec(target_list@[j]));
+                };
+            };
+            assert forall|i: int, k: (QueueId, RequestId), j: int|
+                #![trigger copies@[i], self.copies.map_view()[k]@[j]]
+                0 <= i < copies@.len()
+                    && self.copies.dom_spec().contains(k)
+                    && 0 <= j < self.copies.map_view()[k]@.len()
+                implies super::copy_fill_disjoint_pair(copies@[i], self.copies.map_view()[k]@[j])
+            by {
+                let other = self.copies.map_view()[k]@[j];
+                if other.fill && other.write == block_id && copies@[i].memory.meets_spec(other.memory) {
+                    let cm = copies@[i].memory.0;
+                    let om = other.memory.0;
+                    let t0 = targets.0;
+                    let r0 = reading.0;
+                    assert((om & r0) != 0u64) by (bit_vector)
+                        requires (cm & om) != 0u64, (t0 & cm) == cm, (r0 & t0) == t0;
+                    assert(other.memory.meets_spec(reading));
+                    assert(super::copies_has_fill(self.copies.map_view(), block_id, reading));
+                }
+            };
         }
         self.hold_copies((queue, request), copies);
         // Release the `Deferred::Replicate` holder reference; the task's copies hold it now.
@@ -827,6 +908,7 @@ impl BufferPool {
                 0 <= ci <= n,
                 n <= wanted@.len(),
                 n <= blocks@.len(),
+                forall|c: int| 0 <= c < copies@.len() ==> !(#[trigger] copies@[c]).fill,
             decreases n - ci,
         {
             copies.push(Copy {
@@ -892,7 +974,21 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                self.cache == old(self).cache,
                 0 <= ki <= keys@.len(),
+                forall|c: int| 0 <= c < copies@.len() ==> {
+                    let cp = #[trigger] copies@[c];
+                    &&& !cp.fill
+                    &&& match cp.to {
+                        Target::Entry { key: k, remote: true } =>
+                            self.cache.dom_spec().contains(k)
+                                && match self.cache.map_view()[k].host {
+                                    Some((hid, maker, _)) => hid == cp.write && maker.is_none(),
+                                    None => false,
+                                },
+                        _ => false,
+                    }
+                },
             decreases keys@.len() - ki,
         {
             let key = keys[ki];
@@ -916,6 +1012,7 @@ impl BufferPool {
                 invariant
                     self.inv(),
                     super::keeps_outputs(*old(self), *self),
+                    self.cache == old(self).cache,
                     0 <= ci <= self.copies.keys_spec().len(),
                 decreases self.copies.keys_spec().len() - ci,
             {
@@ -1325,12 +1422,19 @@ impl BufferPool {
         };
         let mut list: Vec<Copy> = Vec::new();
         self.copies.swap_val(cidx, &mut list);
+        let ghost orig_list = list@;
         let list_len = list.len();
         let mut j: usize = 0;
         while j < list_len
             invariant
                 list_len == list@.len(),
+                list_len == orig_list.len(),
                 0 <= j <= list_len,
+                forall|k: int| 0 <= k < list@.len() ==> {
+                    &&& (#[trigger] list@[k]).fill == orig_list[k].fill
+                    &&& list@[k].write == orig_list[k].write
+                    &&& list@[k].memory == orig_list[k].memory
+                },
             decreases list_len - j,
         {
             list[j].deadline = Some(Deadline::Passed);

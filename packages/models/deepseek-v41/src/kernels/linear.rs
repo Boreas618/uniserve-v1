@@ -664,15 +664,19 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
             16usize
         } else if rows <= 32 {
             32usize
-        } else {
+        } else if rows <= 80 {
             64usize
+        } else {
+            128usize
         };
         let base_tiles = a.groups * (columns / 128) * rows.div_ceil(bm);
         // Cap `max_sp` at 8: `splits=8` beats `splits=16` by `-2.02 us` at `rows=64` (`BS=16`) and
-        // halves FP32 partial traffic at `rows <= 64`, while switching to single-pass (`splits=1`)
-        // once `base_tiles >= sms`.
+        // halves FP32 partial traffic at `rows <= 64`. At `bm = 128` (`rows > 80`, BS=32/64 and
+        // prefill), target `1` wave (`sms` CTAs = `128` at BS=32 `splits=8` and BS=64 `splits=4`),
+        // keeping the exact same `splits` (0 ULP) while halving weight TMA and removing Wave 2.
         let max_sp = (depth / 256).clamp(1, 8);
-        let raw_sp = (2 * sms) / base_tiles.max(1);
+        let target_ctas = if bm >= 128 { sms } else { 2 * sms };
+        let raw_sp = target_ctas / base_tiles.max(1);
         let splits_req = if base_tiles >= sms {
             1usize
         } else if raw_sp >= 8 && max_sp >= 8 {
@@ -689,7 +693,14 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
             _ => depth.div_ceil(splits_req).div_ceil(128) * 128,
         };
         let splits = depth.div_ceil(chunk_k);
-        let grid_blocks = (base_tiles * splits).clamp(1, (if bm >= 64 { 2 } else { 3 }) * sms);
+        let max_ctas = if bm >= 128 {
+            sms
+        } else if bm >= 64 {
+            2 * sms
+        } else {
+            3 * sms
+        };
+        let grid_blocks = (base_tiles * splits).clamp(1, max_ctas);
         let count = rows * out_pitch;
         let mut partial = (splits > 1).then(|| Tensor::temporary(&[splits, count], DType::F32));
 
@@ -995,7 +1006,7 @@ impl Kernel<BlockLinearPublish> for BlockLinearPublishKernel {
         }
         let base_tiles = n_tiles * rows.div_ceil(bm);
         let k_slabs = depth / 128;
-        let splits_req = if base_tiles >= 64 || (base_tiles >= 40 && rows >= 48) {
+        let splits_req = if base_tiles >= 64 || (base_tiles >= 40 && rows >= 32) {
             1usize
         } else {
             let max_sp = (sms / base_tiles.max(1)).min(k_slabs / 4).min(10);

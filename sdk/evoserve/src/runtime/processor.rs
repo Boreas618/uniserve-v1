@@ -41,8 +41,7 @@
 //! calls are written in. What the model computes of an input's pixels (resizing, normalizing,
 //! patching) belongs to its `encode` function, on the device.
 
-use std::any::Any;
-use std::marker::PhantomData;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -421,38 +420,38 @@ impl Completion {
 
 /// A processor as the base calls it: its type's functions without its type.
 pub trait Processing {
-    /// Opens the processor over a checkpoint.
-    fn open(&self, checkpoint: &Checkpoint) -> Result<Box<dyn Any>>;
+    /// Opens the processor over a checkpoint and returns its opaque handle.
+    fn open(&mut self, checkpoint: &Checkpoint) -> Result<u64>;
 
     /// `Processor::render` of the opened processor.
     fn render(
         &self,
-        processor: &dyn Any,
+        processor: u64,
         messages: &Messages,
     ) -> Result<std::result::Result<Prompt, Refusal>>;
 
     /// `Processor::parse` of the opened processor.
-    fn parse(&self, processor: &dyn Any, completion: &Completion) -> Result<Vec<u8>>;
+    fn parse(&self, processor: u64, completion: &Completion) -> Result<Vec<u8>>;
 
     /// `Processor::delimiters` of the opened processor.
-    fn delimiters(&self, processor: &dyn Any) -> Result<Vec<String>>;
+    fn delimiters(&self, processor: u64) -> Result<Vec<String>>;
 
     /// `Processor::mux` of the opened processor.
-    fn mux(&self, processor: &dyn Any, decoded: &Decoded) -> Result<Muxing>;
+    fn mux(&self, processor: u64, decoded: &Decoded) -> Result<Muxing>;
 
     /// `Processor::process` of the opened processor.
     fn process(
         &self,
-        processor: &dyn Any,
+        processor: u64,
         video: &Video,
         served: &Served,
     ) -> Result<std::result::Result<Media, Refusal>>;
 
     /// `Processor::capabilities` of the opened processor.
-    fn capabilities(&self, processor: &dyn Any, served: &Served) -> Result<Vec<u8>>;
+    fn capabilities(&self, processor: u64, served: &Served) -> Result<Vec<u8>>;
 
     /// `Processor::dummy_requests` of the opened processor.
-    fn dummy_requests(&self, processor: &dyn Any, served: &Served) -> Result<Vec<Media>>;
+    fn dummy_requests(&self, processor: u64, served: &Served) -> Result<Vec<Media>>;
 }
 
 impl Interface for dyn Processing {
@@ -480,54 +479,54 @@ impl Interface for dyn Processing {
 
     fn dispatch(processing: &mut Self, method: u32, input: &[u8]) -> Result<Vec<u8>> {
         match method {
-            // open(checkpoint) -> the opened processor, which lives as long as the instance.
+            // open(checkpoint) -> the opened processor handle, owned by the implementation.
             0 => {
                 let checkpoint: u32 = abi::decode(input)?;
-                let processor = processing.open(&Checkpoint::from_handle(checkpoint))?;
+                let handle = processing.open(&Checkpoint::from_handle(checkpoint))?;
 
-                output(&(Box::into_raw(Box::new(processor)) as usize as u64))
+                output(&handle)
             }
 
             // render(processor, messages) -> the prompt, or why the conversation is refused.
             1 => {
                 let (processor, messages): (u64, Messages) = abi::decode(input)?;
 
-                output(&processing.render(opened(processor), &messages)?)
+                output(&processing.render(processor, &messages)?)
             }
 
             // parse(processor, completion) -> the message as JSON.
             2 => {
                 let (processor, completion): (u64, Completion) = abi::decode(input)?;
 
-                output(&processing.parse(opened(processor), &completion)?)
+                output(&processing.parse(processor, &completion)?)
             }
 
             // mux(processor, decoded) -> how the base writes the container.
             3 => {
                 let (processor, decoded): (u64, Decoded) = abi::decode(input)?;
 
-                output(&processing.mux(opened(processor), &decoded)?)
+                output(&processing.mux(processor, &decoded)?)
             }
 
             // process(processor, (video, served)) -> the media record, or why it is refused.
             4 => {
                 let (processor, (video, served)): (u64, (Video, Served)) = abi::decode(input)?;
 
-                output(&processing.process(opened(processor), &video, &served)?)
+                output(&processing.process(processor, &video, &served)?)
             }
 
             // capabilities(processor, served) -> what the model generates, as JSON.
             5 => {
                 let (processor, served): (u64, Served) = abi::decode(input)?;
 
-                output(&processing.capabilities(opened(processor), &served)?)
+                output(&processing.capabilities(processor, &served)?)
             }
 
             // dummy_requests(processor, served) -> the records of the largest requests.
             6 => {
                 let (processor, served): (u64, Served) = abi::decode(input)?;
 
-                output(&processing.dummy_requests(opened(processor), &served)?)
+                output(&processing.dummy_requests(processor, &served)?)
             }
 
             // delimiters(processor) -> the delimiter tokens `parse` reads. A module built before
@@ -535,7 +534,7 @@ impl Interface for dyn Processing {
             7 => {
                 let (processor, ()): (u64, ()) = abi::decode(input)?;
 
-                output(&processing.delimiters(opened(processor))?)
+                output(&processing.delimiters(processor)?)
             }
 
             other => Err(unknown(Self::NAME, other)),
@@ -543,73 +542,80 @@ impl Interface for dyn Processing {
     }
 }
 
-/// The processor `open` made, by the handle it returned.
-fn opened(processor: u64) -> &'static dyn Any {
-    // SAFETY: the base passes back a handle `open` returned, a leaked `Box<Box<dyn Any>>` that
-    // lives as long as the instance.
-    unsafe { &**(processor as usize as *const Box<dyn Any>) }
-}
+/// Monotonic guest-local handle counter for opened processors. Handles are non-zero and unique
+/// across every registered [`Processing`] implementation in the instance so a handle opened by one
+/// architecture can never collide with another.
+static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
-/// The [`Processing`] of the processor type `P`.
+/// The [`Processing`] of the processor type `P`, owning its opened processor instances by opaque
+/// handle so handles never expose raw pointers across the guest boundary.
 #[cfg_attr(evoserve_slice = "device", allow(dead_code))]
-pub(crate) struct Typed<P>(PhantomData<P>);
+pub(crate) struct Typed<P> {
+    processors: Vec<(u64, P)>,
+}
 
 #[cfg_attr(evoserve_slice = "device", allow(dead_code))]
 impl<P> Typed<P> {
     pub(crate) const fn new() -> Self {
-        Self(PhantomData)
+        Self {
+            processors: Vec::new(),
+        }
     }
 }
 
 #[cfg_attr(evoserve_slice = "device", allow(dead_code))]
 impl<P: Processor> Typed<P> {
-    fn processor(processor: &dyn Any) -> Result<&P> {
-        processor
-            .downcast_ref::<P>()
+    fn processor(&self, handle: u64) -> Result<&P> {
+        self.processors
+            .iter()
+            .find_map(|(id, processor)| (*id == handle).then_some(processor))
             .ok_or_else(|| Error::new("the processor was opened by another architecture"))
     }
 }
 
 impl<P: Processor> Processing for Typed<P> {
-    fn open(&self, checkpoint: &Checkpoint) -> Result<Box<dyn Any>> {
-        Ok(Box::new(P::open(checkpoint)?))
+    fn open(&mut self, checkpoint: &Checkpoint) -> Result<u64> {
+        let processor = P::open(checkpoint)?;
+        let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+        self.processors.push((handle, processor));
+        Ok(handle)
     }
 
     fn render(
         &self,
-        processor: &dyn Any,
+        processor: u64,
         messages: &Messages,
     ) -> Result<std::result::Result<Prompt, Refusal>> {
-        Ok(Self::processor(processor)?.render(messages))
+        Ok(self.processor(processor)?.render(messages))
     }
 
-    fn parse(&self, processor: &dyn Any, completion: &Completion) -> Result<Vec<u8>> {
-        Self::processor(processor)?.parse(completion)
+    fn parse(&self, processor: u64, completion: &Completion) -> Result<Vec<u8>> {
+        self.processor(processor)?.parse(completion)
     }
 
-    fn delimiters(&self, processor: &dyn Any) -> Result<Vec<String>> {
-        Ok(Self::processor(processor)?.delimiters())
+    fn delimiters(&self, processor: u64) -> Result<Vec<String>> {
+        Ok(self.processor(processor)?.delimiters())
     }
 
-    fn mux(&self, processor: &dyn Any, decoded: &Decoded) -> Result<Muxing> {
-        Self::processor(processor)?.mux(decoded)
+    fn mux(&self, processor: u64, decoded: &Decoded) -> Result<Muxing> {
+        self.processor(processor)?.mux(decoded)
     }
 
     fn process(
         &self,
-        processor: &dyn Any,
+        processor: u64,
         video: &Video,
         served: &Served,
     ) -> Result<std::result::Result<Media, Refusal>> {
-        Ok(Self::processor(processor)?.process(video, served))
+        Ok(self.processor(processor)?.process(video, served))
     }
 
-    fn capabilities(&self, processor: &dyn Any, served: &Served) -> Result<Vec<u8>> {
-        Self::processor(processor)?.capabilities(served)
+    fn capabilities(&self, processor: u64, served: &Served) -> Result<Vec<u8>> {
+        self.processor(processor)?.capabilities(served)
     }
 
-    fn dummy_requests(&self, processor: &dyn Any, served: &Served) -> Result<Vec<Media>> {
-        Self::processor(processor)?.dummy_requests(served)
+    fn dummy_requests(&self, processor: u64, served: &Served) -> Result<Vec<Media>> {
+        self.processor(processor)?.dummy_requests(served)
     }
 }
 
@@ -747,5 +753,47 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(stated, options);
+    }
+
+    /// A handle opened by one processor architecture (or fabricated) is refused cleanly by
+    /// another architecture without dereferencing raw addresses.
+    #[test]
+    fn handle_from_another_architecture_is_refused_safely() {
+        let mut placed = Typed::<Placed>::new();
+        let mut optioned = Typed::<Optioned>::new();
+        let checkpoint = abi::encode(&0_u32).unwrap();
+        let opened =
+            <dyn Processing as Interface>::dispatch(&mut placed as &mut dyn Processing, 0, &checkpoint)
+                .unwrap();
+        let handle = abi::decode::<std::result::Result<u64, String>>(&opened)
+            .unwrap()
+            .unwrap();
+        assert_ne!(handle, 0);
+
+        let wrong_arch = abi::encode(&(handle, Served::default())).unwrap();
+        let err = <dyn Processing as Interface>::dispatch(
+            &mut optioned as &mut dyn Processing,
+            5,
+            &wrong_arch,
+        )
+        .expect_err("another architecture refuses the handle");
+        assert!(
+            err.to_string()
+                .contains("the processor was opened by another architecture"),
+            "unexpected error: {err}"
+        );
+
+        let fabricated = abi::encode(&(u64::MAX, Served::default())).unwrap();
+        let err = <dyn Processing as Interface>::dispatch(
+            &mut optioned as &mut dyn Processing,
+            5,
+            &fabricated,
+        )
+        .expect_err("fabricated handle is refused");
+        assert!(
+            err.to_string()
+                .contains("the processor was opened by another architecture"),
+            "unexpected error: {err}"
+        );
     }
 }

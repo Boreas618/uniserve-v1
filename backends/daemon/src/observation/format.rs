@@ -23,16 +23,35 @@ fn reading(window: &Window) -> Option<String> {
     }
 }
 
-/// One summary line of `names` over the last `span`, joined by ` | `; `None` when empty.
-pub(crate) fn line(stats: &Stats, names: &[String], span: std::time::Duration) -> Option<String> {
+fn format_line(
+    stats: &Stats,
+    names: &[String],
+    read: impl Fn(super::Series) -> Window,
+) -> Option<String> {
     let readings: Vec<String> = names
         .iter()
         .filter_map(|name| {
-            let window = stats.series(name).window(span);
+            let window = read(stats.series(name));
             Some(format!("{name} {}", reading(&window)?))
         })
         .collect();
     (!readings.is_empty()).then(|| readings.join(" | "))
+}
+
+/// One summary line of `names` over the last `span`, joined by ` | `; `None` when empty.
+pub(crate) fn line(stats: &Stats, names: &[String], span: std::time::Duration) -> Option<String> {
+    format_line(stats, names, |series| series.window(span))
+}
+
+/// One summary line of `names` over the last `span` of completed fine buckets, joined by ` | `;
+/// `None` when empty. Used by periodic tickers so tick phase within the second neither drops the
+/// just-finished bucket nor overlaps two consecutive buckets.
+pub(crate) fn completed_line(
+    stats: &Stats,
+    names: &[String],
+    span: std::time::Duration,
+) -> Option<String> {
+    format_line(stats, names, |series| series.completed(span))
 }
 
 /// Before/after comparison lines of `names` around `switched` (UNIX ns) over `span`.

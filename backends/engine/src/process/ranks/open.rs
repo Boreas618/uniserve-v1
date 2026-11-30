@@ -160,7 +160,7 @@ fn open_rank(rank: &mut LoadedRank, region: Option<(u32, &Segments)>) -> Result<
     let config = model_runner.causal_config(rank.model.as_ref())?;
     let step = StepRunner::step_counts(&config, !layout.fields.is_empty());
     // A model of no token step is served by a media runner, which stages no input tensors.
-    let media = !super::media::computes_tokens(rank.model.as_ref());
+    let media = !super::model::computes_tokens(rank.model.as_ref());
     let inputs = match media {
         true => 0,
         false => StepRunner::input_bytes(&config, rank.model.as_ref())?,

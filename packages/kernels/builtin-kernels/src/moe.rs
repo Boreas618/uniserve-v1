@@ -1208,10 +1208,10 @@ fn tiles_combine_shared(
     )?;
     drop(permuted_to_token);
 
-    // The shared expert finished during the sort and `gate_up` (FC1); the forward waits for it
-    // here, before `down` (FC2), so `down` stays the direct PDL predecessor of the combine.
-    started.map(compute::Started::wait).transpose()?;
-
+    // Keep `topk_sort -> gate_up (FC1) -> down (FC2)` as an unbroken Blackwell PDL chain so
+    // `down` (`mGridWaitForPrimaryA = 0, B = 1`) preloads its TMA weight tiles during `gate_up`'s
+    // epilogue; the side-stream shared expert finishes concurrently across all three stages and is
+    // joined right before `combine` reads `shared_out`.
     let mut products = Tensor::temporary(&[rows, hidden], DType::Bf16);
     let down = compute::module(DOWN, &constants(width))?;
     compute::launch(
@@ -1243,6 +1243,8 @@ fn tiles_combine_shared(
     )?;
     drop((gated, workspace, tile_to_expert, tile_to_limit));
     drop((permuted_to_expanded, padded, working));
+
+    started.map(compute::Started::wait).transpose()?;
 
     if let Some(buf) = &shared_out {
         let module = compute::module(

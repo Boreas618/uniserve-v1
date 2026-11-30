@@ -86,7 +86,7 @@ impl Sysroot {
     /// `path` holds no built-in packages (`packages/builtins/Cargo.toml`), the one file every
     /// deployment's preparation reads there.
     pub fn at(path: &Path, origin: Origin) -> anyhow::Result<Self> {
-        let manifest = path.join(BUILTINS).join(crate::package::MANIFEST);
+        let manifest = path.join(BUILTINS).join(crate::MANIFEST);
         ensure!(
             manifest.is_file(),
             "{} (named by {origin}) is no EvoServe sysroot: it holds no {}",

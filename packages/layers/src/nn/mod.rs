@@ -18,7 +18,7 @@ pub mod ulysses;
 
 pub use columns::{Columns, int};
 pub use diffusion::*;
-pub use experts::{Encoded, Routes, StackedNames, Stacks};
+pub use experts::{Encoded, Held, Routes, StackedNames, Stacks, expert_runs};
 pub use gated_delta::*;
 pub use gated_delta_moe::*;
 pub use hyper::*;

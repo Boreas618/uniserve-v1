@@ -72,7 +72,7 @@ async fn start(jobs: &Arc<Jobs>, hold: &Arc<RequestHold>, bounds: VideoJobs) -> 
     assert_eq!(record.status, JobStatus::Queued as i32);
     assert_eq!(record.completed_steps, 0);
 
-    let migrator = Migrator::new(Arc::clone(hold), 0, std::sync::Weak::new());
+    let migrator = Migrator::new(Arc::clone(hold), 0, None);
     let (events, _) = migrator
         .submit(video_jobs::request(), None, None)
         .await

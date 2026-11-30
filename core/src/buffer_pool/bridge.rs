@@ -513,10 +513,359 @@ proof fn lemma_blocks_units_contained_and_disjoint(
     }
 }
 
-/// The design model's capacity conservation of a state: P3's unit disjointness and membership
-/// bounds (free and held units lie in their regions, and none is both), P6's free-word exactness
-/// (`cap_free[r] == |free_in(r)|`), P7's member cardinality (`region_cap[r] == |member_in(r)|`),
-/// and that a region's free and held units fit in it (`|free_in(r)| + |held_in(r)| <= region_cap[r]`).
+/// Spec helper: union of memory-index sets across all classes' host parts of a group.
+pub(crate) open spec fn spec_group_parts_union(parts: Seq<super::Memories>) -> Set<u8>
+    decreases parts.len(),
+{
+    if parts.len() == 0 {
+        Set::empty()
+    } else {
+        spec_group_parts_union(parts.drop_last()).union(parts.last().to_set_spec())
+    }
+}
+
+/// Spec helper: whether `cache[k].device` holds a live unit-run block whose first run lies in `r`.
+pub(crate) open spec fn spec_cache_has_region(
+    blocks: Seq<Option<Block>>,
+    device: Seq<(usize, Option<u64>)>,
+    r: u8,
+) -> bool {
+    exists|d: int|
+        0 <= d < device.len() && ({
+            let bid = (#[trigger] device[d]).0;
+            (bid as int) < blocks.len()
+                && blocks[bid as int].is_some()
+                && blocks[bid as int].unwrap().runs@.len() > 0
+                && blocks[bid as int].unwrap().runs@[0].region == r
+        })
+}
+
+/// Finite set of `(owner, class, pos)` entries in one owner table pointing to live unit-run blocks.
+pub(crate) open spec fn spec_one_table_dom(
+    o: SpecOwner,
+    cls: u8,
+    tbl: Seq<(u32, super::Held)>,
+    blocks: Seq<Option<Block>>,
+) -> Set<(SpecOwner, u8, u32)>
+    decreases tbl.len(),
+{
+    if tbl.len() == 0 {
+        Set::empty()
+    } else {
+        let prev = spec_one_table_dom(o, cls, tbl.drop_last(), blocks);
+        let (pos, held) = tbl.last();
+        let bid = match held {
+            super::Held::Private(b) | super::Held::Shared(b) => b,
+        };
+        if (bid as int) < blocks.len()
+            && blocks[bid as int].is_some()
+            && blocks[bid as int].unwrap().runs@.len() > 0
+        {
+            prev.insert((o, cls, pos))
+        } else {
+            prev
+        }
+    }
+}
+
+/// Finite set of `(owner, class, pos)` entries across all classes of one owner.
+pub(crate) open spec fn spec_owner_tables_dom(
+    o: SpecOwner,
+    tables: Seq<Vec<(u32, super::Held)>>,
+    blocks: Seq<Option<Block>>,
+) -> Set<(SpecOwner, u8, u32)>
+    decreases tables.len(),
+{
+    if tables.len() == 0 {
+        Set::empty()
+    } else {
+        let idx = (tables.len() - 1) as int;
+        let prev = spec_owner_tables_dom(o, tables.drop_last(), blocks);
+        if idx < 256 {
+            prev.union(spec_one_table_dom(o, idx as u8, tables[idx]@, blocks))
+        } else {
+            prev
+        }
+    }
+}
+
+/// Finite set of `(owner, class, pos)` entries across all owners in the pool.
+pub(crate) open spec fn spec_all_tables_dom(
+    keys: Seq<SpecOwner>,
+    vals: Seq<super::Owner>,
+    blocks: Seq<Option<Block>>,
+) -> Set<(SpecOwner, u8, u32)>
+    decreases keys.len(),
+{
+    if keys.len() == 0 || vals.len() != keys.len() {
+        Set::empty()
+    } else {
+        spec_all_tables_dom(keys.drop_last(), vals.drop_last(), blocks).union(
+            spec_owner_tables_dom(keys.last(), vals.last().tables@, blocks),
+        )
+    }
+}
+
+/// Finite set of `(key, region)` pairs for one cache entry's live unit-run device blocks.
+pub(crate) open spec fn spec_entry_device_dom(
+    k: Key,
+    dev: Seq<(usize, Option<u64>)>,
+    blocks: Seq<Option<Block>>,
+) -> Set<(Key, u8)>
+    decreases dev.len(),
+{
+    if dev.len() == 0 {
+        Set::empty()
+    } else {
+        let prev = spec_entry_device_dom(k, dev.drop_last(), blocks);
+        let bid = dev.last().0;
+        if (bid as int) < blocks.len()
+            && blocks[bid as int].is_some()
+            && blocks[bid as int].unwrap().runs@.len() > 0
+        {
+            prev.insert((k, blocks[bid as int].unwrap().runs@[0].region))
+        } else {
+            prev
+        }
+    }
+}
+
+/// Finite set of `(key, region)` pairs across the entire device cache.
+pub(crate) open spec fn spec_all_cache_dom(
+    keys: Seq<Key>,
+    vals: Seq<super::Entry>,
+    blocks: Seq<Option<Block>>,
+) -> Set<(Key, u8)>
+    decreases keys.len(),
+{
+    if keys.len() == 0 || vals.len() != keys.len() {
+        Set::empty()
+    } else {
+        spec_all_cache_dom(keys.drop_last(), vals.drop_last(), blocks).union(
+            spec_entry_device_dom(keys.last(), vals.last().device@, blocks),
+        )
+    }
+}
+
+proof fn lemma_one_table_dom_member(
+    o: SpecOwner,
+    cls: u8,
+    tbl: Seq<(u32, super::Held)>,
+    blocks: Seq<Option<Block>>,
+    ocp: (SpecOwner, u8, u32),
+)
+    requires
+        super::table_sorted(tbl),
+        spec_one_table_dom(o, cls, tbl, blocks).contains(ocp),
+    ensures
+        ocp.0 == o && ocp.1 == cls,
+        match super::table_lookup_spec(tbl, ocp.2) {
+            Some(super::Held::Private(bid)) | Some(super::Held::Shared(bid)) =>
+                (bid as int) < blocks.len()
+                    && blocks[bid as int].is_some()
+                    && blocks[bid as int].unwrap().runs@.len() > 0,
+            None => false,
+        },
+    decreases tbl.len(),
+{
+    let n = tbl.len();
+    let prefix = tbl.drop_last();
+    let (pos, held) = tbl.last();
+    assert(super::table_sorted(prefix)) by {
+        assert forall|i: int, j: int|
+            #![trigger prefix[i], prefix[j]]
+            0 <= i < j < prefix.len() implies prefix[i].0 < prefix[j].0
+        by {
+            assert(prefix[i] == tbl[i] && prefix[j] == tbl[j]);
+        };
+    };
+    if spec_one_table_dom(o, cls, prefix, blocks).contains(ocp) {
+        lemma_one_table_dom_member(o, cls, prefix, blocks, ocp);
+        assert(super::table_has_pos(prefix, ocp.2));
+        let idx = choose|i: int| 0 <= i < prefix.len() && (#[trigger] prefix[i]).0 == ocp.2;
+        assert(tbl[idx] == prefix[idx]);
+        assert(super::table_has_pos(tbl, ocp.2));
+        let chosen = choose|i: int| 0 <= i < tbl.len() && (#[trigger] tbl[i]).0 == ocp.2;
+        assert(chosen == idx) by {
+            if chosen < idx {
+                assert(tbl[chosen].0 < tbl[idx].0);
+            } else if chosen > idx {
+                assert(tbl[idx].0 < tbl[chosen].0);
+            }
+        };
+    } else {
+        assert(ocp == (o, cls, pos));
+        assert(tbl[n - 1].0 == pos);
+        assert(super::table_has_pos(tbl, pos));
+        let chosen = choose|i: int| 0 <= i < tbl.len() && (#[trigger] tbl[i]).0 == pos;
+        assert(chosen == n - 1) by {
+            if chosen < n - 1 {
+                assert(tbl[chosen].0 < tbl[n - 1].0);
+            }
+        };
+    }
+}
+
+proof fn lemma_owner_tables_dom_member(
+    o: SpecOwner,
+    tables: Seq<Vec<(u32, super::Held)>>,
+    blocks: Seq<Option<Block>>,
+    ocp: (SpecOwner, u8, u32),
+)
+    requires
+        forall|c: int| 0 <= c < tables.len() ==> super::table_sorted((#[trigger] tables[c])@),
+        spec_owner_tables_dom(o, tables, blocks).contains(ocp),
+    ensures
+        ocp.0 == o,
+        (ocp.1 as int) < tables.len(),
+        match super::table_lookup_spec(tables[ocp.1 as int]@, ocp.2) {
+            Some(super::Held::Private(bid)) | Some(super::Held::Shared(bid)) =>
+                (bid as int) < blocks.len()
+                    && blocks[bid as int].is_some()
+                    && blocks[bid as int].unwrap().runs@.len() > 0,
+            None => false,
+        },
+    decreases tables.len(),
+{
+    let idx = (tables.len() - 1) as int;
+    let prefix = tables.drop_last();
+    if spec_owner_tables_dom(o, prefix, blocks).contains(ocp) {
+        assert forall|c: int| 0 <= c < prefix.len() implies super::table_sorted((#[trigger] prefix[c])@) by {
+            assert(prefix[c] == tables[c]);
+        };
+        lemma_owner_tables_dom_member(o, prefix, blocks, ocp);
+        assert(tables[ocp.1 as int] == prefix[ocp.1 as int]);
+    } else {
+        assert(idx < 256);
+        lemma_one_table_dom_member(o, idx as u8, tables[idx]@, blocks, ocp);
+    }
+}
+
+proof fn lemma_all_tables_dom_member(
+    owners: &crate::collections::DenseMap<SpecOwner, super::Owner>,
+    n: int,
+    blocks: Seq<Option<Block>>,
+    ocp: (SpecOwner, u8, u32),
+)
+    requires
+        owners.wf(),
+        super::owner_tables_wf(owners.map_view()),
+        0 <= n <= owners.keys_spec().len(),
+        spec_all_tables_dom(
+            owners.keys_spec().subrange(0, n),
+            owners.vals_spec().subrange(0, n),
+            blocks,
+        ).contains(ocp),
+    ensures
+        owners.dom_spec().contains(ocp.0),
+        (ocp.1 as int) < owners.map_view()[ocp.0].tables@.len(),
+        match super::table_lookup_spec(owners.map_view()[ocp.0].tables@[ocp.1 as int]@, ocp.2) {
+            Some(super::Held::Private(bid)) | Some(super::Held::Shared(bid)) =>
+                (bid as int) < blocks.len()
+                    && blocks[bid as int].is_some()
+                    && blocks[bid as int].unwrap().runs@.len() > 0,
+            None => false,
+        },
+    decreases n,
+{
+    owners.lemma_wf_lens();
+    let ks = owners.keys_spec().subrange(0, n);
+    let vs = owners.vals_spec().subrange(0, n);
+    assert(ks.drop_last() =~= owners.keys_spec().subrange(0, n - 1));
+    assert(vs.drop_last() =~= owners.vals_spec().subrange(0, n - 1));
+    if spec_all_tables_dom(ks.drop_last(), vs.drop_last(), blocks).contains(ocp) {
+        lemma_all_tables_dom_member(owners, n - 1, blocks, ocp);
+    } else {
+        owners.lemma_map_view_at(n - 1);
+        let o = ks.last();
+        assert(o == owners.keys_spec()[n - 1]);
+        assert(vs.last() == owners.vals_spec()[n - 1]);
+        assert(owners.map_view()[o] == vs.last());
+        lemma_owner_tables_dom_member(o, vs.last().tables@, blocks, ocp);
+    }
+}
+
+proof fn lemma_entry_device_dom_member(
+    k: Key,
+    dev: Seq<(usize, Option<u64>)>,
+    blocks: Seq<Option<Block>>,
+    kr: (Key, u8),
+)
+    requires
+        spec_entry_device_dom(k, dev, blocks).contains(kr),
+    ensures
+        kr.0 == k,
+        spec_cache_has_region(blocks, dev, kr.1),
+    decreases dev.len(),
+{
+    let n = dev.len();
+    let prefix = dev.drop_last();
+    if spec_entry_device_dom(k, prefix, blocks).contains(kr) {
+        lemma_entry_device_dom_member(k, prefix, blocks, kr);
+        let d = choose|d: int|
+            0 <= d < prefix.len() && ({
+                let bid = (#[trigger] prefix[d]).0;
+                (bid as int) < blocks.len()
+                    && blocks[bid as int].is_some()
+                    && blocks[bid as int].unwrap().runs@.len() > 0
+                    && blocks[bid as int].unwrap().runs@[0].region == kr.1
+            });
+        assert(dev[d] == prefix[d]);
+    } else {
+        let bid = dev.last().0;
+        assert(dev[n - 1] == dev.last());
+        assert(kr == (k, blocks[bid as int].unwrap().runs@[0].region));
+    }
+}
+
+proof fn lemma_all_cache_dom_member(
+    cache: &crate::collections::DenseMap<Key, super::Entry>,
+    n: int,
+    blocks: Seq<Option<Block>>,
+    kr: (Key, u8),
+)
+    requires
+        cache.wf(),
+        0 <= n <= cache.keys_spec().len(),
+        spec_all_cache_dom(
+            cache.keys_spec().subrange(0, n),
+            cache.vals_spec().subrange(0, n),
+            blocks,
+        ).contains(kr),
+    ensures
+        cache.dom_spec().contains(kr.0),
+        spec_cache_has_region(blocks, cache.map_view()[kr.0].device@, kr.1),
+    decreases n,
+{
+    cache.lemma_wf_lens();
+    let ks = cache.keys_spec().subrange(0, n);
+    let vs = cache.vals_spec().subrange(0, n);
+    assert(ks.drop_last() =~= cache.keys_spec().subrange(0, n - 1));
+    assert(vs.drop_last() =~= cache.vals_spec().subrange(0, n - 1));
+    if spec_all_cache_dom(ks.drop_last(), vs.drop_last(), blocks).contains(kr) {
+        lemma_all_cache_dom_member(cache, n - 1, blocks, kr);
+    } else {
+        cache.lemma_map_view_at(n - 1);
+        let k = ks.last();
+        assert(k == cache.keys_spec()[n - 1]);
+        assert(vs.last() == cache.vals_spec()[n - 1]);
+        assert(cache.map_view()[k] == vs.last());
+        lemma_entry_device_dom_member(k, vs.last().device@, blocks, kr);
+    }
+}
+
+/// Spec helper: live block owning unit `u` in `blocks`, if any.
+pub(crate) open spec fn spec_unit_block_exists(blocks: Seq<Option<Block>>, u: SpecUnit) -> bool {
+    exists|bid: int|
+        0 <= bid < blocks.len()
+            && (#[trigger] blocks[bid]).is_some()
+            && spec_runs_units(blocks[bid].unwrap().runs@).contains(u)
+}
+
+/// The design model's capacity conservation and projected structural safety of a state:
+/// P3 unit disjointness and membership bounds, P6 free-word exactness, P7 member cardinality
+/// and capacity bound, P2 device-cache region agreement and validity domain, and P1/P2
+/// liveness of all projected owner-table, slot, and cache units (`⊂ held`, disjoint from `free`).
 pub open spec fn spec_kv_conserved(s: SpecPoolState) -> bool {
     &&& s.free.subset_of(s.member)
     &&& s.held.subset_of(s.member)
@@ -526,6 +875,36 @@ pub open spec fn spec_kv_conserved(s: SpecPoolState) -> bool {
         &&& spec::spec_free_in(s, r).len() == s.cap_free[r]
         &&& spec::spec_free_in(s, r).len() + spec::spec_held_in(s, r).len() <= s.region_cap[r]
     }
+    &&& forall|k: Key, r: u8|
+        #[trigger] s.cache.dom().contains((k, r)) ==> {
+            let u = s.cache[(k, r)];
+            &&& u.0 == r
+            &&& s.held.contains(u)
+            &&& !s.free.contains(u)
+            &&& s.valid.dom().contains(u)
+        }
+    &&& forall|k: Key|
+        #[trigger] s.hcache.dom().contains(k) ==> {
+            let u = s.hcache[k];
+            &&& s.held.contains(u)
+            &&& !s.free.contains(u)
+            &&& s.valid.dom().contains(u)
+        }
+    &&& forall|o: SpecOwner|
+        #[trigger] s.oslot.dom().contains(o) ==> {
+            let u = s.oslot[o];
+            &&& s.held.contains(u)
+            &&& !s.free.contains(u)
+        }
+    &&& forall|o: SpecOwner, cls: u8, pos: u32|
+        #[trigger] s.table.dom().contains((o, cls, pos)) ==> match s.table[(o, cls, pos)] {
+            SpecTableEntry::Empty => true,
+            SpecTableEntry::Private(u) | SpecTableEntry::Shared(u) => {
+                &&& s.held.contains(u)
+                &&& !s.free.contains(u)
+                &&& s.valid.dom().contains(u)
+            }
+        }
 }
 
 impl BufferPool {
@@ -539,6 +918,16 @@ impl BufferPool {
             (self.owners.map_view()[o].slot as int) < self.blocks@.len()
                 && self.blocks@[self.owners.map_view()[o].slot as int].is_some()
                 && self.blocks@[self.owners.map_view()[o].slot as int].unwrap().runs@.len() > 0
+        );
+        let table_dom = spec_all_tables_dom(
+            self.owners.keys_spec(),
+            self.owners.vals_spec(),
+            self.blocks@,
+        );
+        let cache_dom = spec_all_cache_dom(
+            self.cache.keys_spec(),
+            self.cache.vals_spec(),
+            self.blocks@,
         );
         let hcache_dom = self.cache.dom_spec().filter(|k: Key|
             self.cache.map_view()[k].host.is_some()
@@ -581,8 +970,41 @@ impl BufferPool {
                     (r0.region, r0.first)
                 },
             ),
-            table: Map::<(SpecOwner, u8, u32), SpecTableEntry>::empty(),
-            cache: Map::<(Key, u8), SpecUnit>::empty(),
+            table: Map::new(
+                table_dom,
+                |ocp: (SpecOwner, u8, u32)| {
+                    let (o, cls, pos) = ocp;
+                    match super::table_lookup_spec(self.owners.map_view()[o].tables@[cls as int]@, pos) {
+                        Some(super::Held::Private(bid)) => {
+                            let r0 = self.blocks@[bid as int].unwrap().runs@[0];
+                            SpecTableEntry::Private((r0.region, r0.first))
+                        }
+                        Some(super::Held::Shared(bid)) => {
+                            let r0 = self.blocks@[bid as int].unwrap().runs@[0];
+                            SpecTableEntry::Shared((r0.region, r0.first))
+                        }
+                        None => SpecTableEntry::Empty,
+                    }
+                },
+            ),
+            cache: Map::new(
+                cache_dom,
+                |kr: (Key, u8)| {
+                    let (k, r) = kr;
+                    let dev = self.cache.map_view()[k].device@;
+                    let d = choose|d: int|
+                        0 <= d < dev.len() && ({
+                            let bid = (#[trigger] dev[d]).0;
+                            (bid as int) < self.blocks@.len()
+                                && self.blocks@[bid as int].is_some()
+                                && self.blocks@[bid as int].unwrap().runs@.len() > 0
+                                && self.blocks@[bid as int].unwrap().runs@[0].region == r
+                        });
+                    let bid = dev[d].0;
+                    let r0 = self.blocks@[bid as int].unwrap().runs@[0];
+                    (r0.region, r0.first)
+                },
+            ),
             hcache: Map::new(
                 hcache_dom,
                 |k: Key| {
@@ -591,8 +1013,32 @@ impl BufferPool {
                     (r0.region, r0.first)
                 },
             ),
-            valid: Map::<SpecUnit, Set<u8>>::empty(),
-            vis_d: Map::<(Key, u8), Option<u64>>::empty(),
+            valid: Map::new(
+                held,
+                |u: SpecUnit| {
+                    let bid = choose|bid: int|
+                        0 <= bid < self.blocks@.len()
+                            && (#[trigger] self.blocks@[bid]).is_some()
+                            && spec_runs_units(self.blocks@[bid].unwrap().runs@).contains(u);
+                    self.blocks@[bid].unwrap().valid.to_set_spec()
+                },
+            ),
+            vis_d: Map::new(
+                cache_dom,
+                |kr: (Key, u8)| {
+                    let (k, r) = kr;
+                    let dev = self.cache.map_view()[k].device@;
+                    let d = choose|d: int|
+                        0 <= d < dev.len() && ({
+                            let bid = (#[trigger] dev[d]).0;
+                            (bid as int) < self.blocks@.len()
+                                && self.blocks@[bid as int].is_some()
+                                && self.blocks@[bid as int].unwrap().runs@.len() > 0
+                                && self.blocks@[bid as int].unwrap().runs@[0].region == r
+                        });
+                    dev[d].1
+                },
+            ),
             vis_h: Map::new(
                 vis_h_dom,
                 |k: Key| self.cache.map_view()[k].host.unwrap().1,
@@ -620,7 +1066,10 @@ impl BufferPool {
                 self.groups.dom_spec(),
                 |g: SpecGroup| self.groups.map_view()[g].memory,
             ),
-            group_parts: Map::<SpecGroup, Set<u8>>::empty(),
+            group_parts: Map::new(
+                self.groups.dom_spec(),
+                |g: SpecGroup| spec_group_parts_union(self.groups.map_view()[g].parts@),
+            ),
             owner_epoch: Map::new(
                 owner_epoch_dom,
                 |o: SpecOwner| self.sessions.map_view()[o.0],
@@ -669,7 +1118,11 @@ impl BufferPool {
         assert(s.held =~= Set::empty());
         assert(s.ogroup.dom() =~= Set::empty());
         assert(s.oslot.dom() =~= Set::empty());
+        assert(s.table.dom() =~= Set::empty());
+        assert(s.cache.dom() =~= Set::empty());
         assert(s.hcache.dom() =~= Set::empty());
+        assert(s.valid.dom() =~= Set::empty());
+        assert(s.vis_d.dom() =~= Set::empty());
         assert(s.remote =~= Set::empty());
         assert(s.region_cap.dom() =~= Set::empty());
         assert(spec::spec_init(s));
@@ -677,14 +1130,70 @@ impl BufferPool {
         spec::lemma_spec_inv_implies_safety(s);
     }
 
+    /// Helper: any unit in `blocks[bid].unwrap().runs` belongs to `spec_blocks_units(blocks)`.
+    proof fn lemma_blocks_units_contains_block(blocks: Seq<Option<Block>>, bid: int, u: SpecUnit)
+        requires
+            0 <= bid < blocks.len(),
+            blocks[bid].is_some(),
+            spec_runs_units(blocks[bid].unwrap().runs@).contains(u),
+        ensures
+            spec_blocks_units(blocks).contains(u),
+        decreases blocks.len(),
+    {
+        if bid < blocks.len() - 1 {
+            let prefix = blocks.drop_last();
+            assert(prefix[bid] == blocks[bid]);
+            Self::lemma_blocks_units_contains_block(prefix, bid, u);
+        } else {
+            assert(blocks.last() == blocks[bid]);
+        }
+    }
+
+    /// Helper: the first unit `(runs[0].region, runs[0].first)` of any live non-empty-runs block
+    /// is contained in `spec_blocks_units(self.blocks@)`.
+    proof fn lemma_block_first_unit_in_held(&self, bid: usize)
+        requires
+            self.inv(),
+            (bid as int) < self.blocks@.len(),
+            self.blocks@[bid as int].is_some(),
+            self.blocks@[bid as int].unwrap().runs@.len() > 0,
+        ensures
+            ({
+                let r0 = self.blocks@[bid as int].unwrap().runs@[0];
+                spec_blocks_units(self.blocks@).contains((r0.region, r0.first))
+            }),
+    {
+        let b = self.blocks@[bid as int].unwrap();
+        let r0 = b.runs@[0];
+        let u: SpecUnit = (r0.region, r0.first);
+        assert forall|k: int| 0 <= k < b.runs@.len() implies
+            (#[trigger] b.runs@[k]).end_spec() <= u32::MAX as int + 1
+        by {
+            let rk = b.runs@[k];
+            assert(rk.wf(
+                rk.region,
+                self.regions@[rk.region as int].span_spec().0,
+                self.regions@[rk.region as int].span_spec().1,
+            ));
+        };
+        lemma_runs_units_membership(b.runs@);
+        assert(r0.count > 0);
+        assert(r0.first as int <= u.1 as int && (u.1 as int) < r0.end_spec());
+        assert(spec_runs_units(b.runs@).contains(u));
+        Self::lemma_blocks_units_contains_block(self.blocks@, bid as int, u);
+    }
+
     /// Concrete-to-abstract invariant bridge: for every reachable [`BufferPool`] satisfying
-    /// [`BufferPool::inv`], its [`BufferPool::spec_view`] obeys [`spec_kv_conserved`]. Invoked
-    /// by every [`crate::Machine::take`], so every step of the machine states it of its result.
+    /// [`BufferPool::inv`], its [`BufferPool::spec_view`] obeys [`spec_kv_conserved`], plus
+    /// concrete P8 fill-copy disjointness and sorted owner tables. Invoked by every
+    /// [`crate::Machine::take`], so every step of the machine states it of its result.
     pub proof fn lemma_inv_refines_spec_conservation(&self)
         requires
             self.inv(),
         ensures
             spec_kv_conserved(self.spec_view()),
+            self.fill_copies_disjoint_spec(),
+            self.owner_tables_sorted_spec(),
             self.spec_view().now == self.now_spec(),
     {
         let s = self.spec_view();
@@ -709,6 +1218,69 @@ impl BufferPool {
             assert(ff.union(fh).subset_of(fm));
             vstd::set_lib::lemma_set_disjoint_lens(ff, fh);
             vstd::set_lib::lemma_len_subset(ff.union(fh), fm);
+        };
+
+        assert forall|k: Key, r: u8| #[trigger] s.cache.dom().contains((k, r)) implies {
+            let u = s.cache[(k, r)];
+            &&& u.0 == r
+            &&& s.held.contains(u)
+            &&& !s.free.contains(u)
+            &&& s.valid.dom().contains(u)
+        } by {
+            assert(self.cache.keys_spec().subrange(0, self.cache.keys_spec().len() as int) =~= self.cache.keys_spec());
+            assert(self.cache.vals_spec().subrange(0, self.cache.vals_spec().len() as int) =~= self.cache.vals_spec());
+            lemma_all_cache_dom_member(&self.cache, self.cache.keys_spec().len() as int, self.blocks@, (k, r));
+            let dev = self.cache.map_view()[k].device@;
+            let d = choose|d: int|
+                0 <= d < dev.len() && ({
+                    let bid = (#[trigger] dev[d]).0;
+                    (bid as int) < self.blocks@.len()
+                        && self.blocks@[bid as int].is_some()
+                        && self.blocks@[bid as int].unwrap().runs@.len() > 0
+                        && self.blocks@[bid as int].unwrap().runs@[0].region == r
+                });
+            let bid = dev[d].0;
+            self.lemma_block_first_unit_in_held(bid);
+        };
+
+        assert forall|k: Key| #[trigger] s.hcache.dom().contains(k) implies {
+            let u = s.hcache[k];
+            &&& s.held.contains(u)
+            &&& !s.free.contains(u)
+            &&& s.valid.dom().contains(u)
+        } by {
+            let bid = self.cache.map_view()[k].host.unwrap().0;
+            self.lemma_block_first_unit_in_held(bid);
+        };
+
+        assert forall|o: SpecOwner| #[trigger] s.oslot.dom().contains(o) implies {
+            let u = s.oslot[o];
+            &&& s.held.contains(u)
+            &&& !s.free.contains(u)
+        } by {
+            let bid = self.owners.map_view()[o].slot;
+            self.lemma_block_first_unit_in_held(bid);
+        };
+
+        assert forall|o: SpecOwner, cls: u8, pos: u32|
+            #[trigger] s.table.dom().contains((o, cls, pos)) implies match s.table[(o, cls, pos)] {
+                SpecTableEntry::Empty => true,
+                SpecTableEntry::Private(u) | SpecTableEntry::Shared(u) => {
+                    &&& s.held.contains(u)
+                    &&& !s.free.contains(u)
+                    &&& s.valid.dom().contains(u)
+                }
+            }
+        by {
+            assert(self.owners.keys_spec().subrange(0, self.owners.keys_spec().len() as int) =~= self.owners.keys_spec());
+            assert(self.owners.vals_spec().subrange(0, self.owners.vals_spec().len() as int) =~= self.owners.vals_spec());
+            lemma_all_tables_dom_member(&self.owners, self.owners.keys_spec().len() as int, self.blocks@, (o, cls, pos));
+            match super::table_lookup_spec(self.owners.map_view()[o].tables@[cls as int]@, pos) {
+                Some(super::Held::Private(bid)) | Some(super::Held::Shared(bid)) => {
+                    self.lemma_block_first_unit_in_held(bid);
+                }
+                None => {}
+            }
         };
     }
 }

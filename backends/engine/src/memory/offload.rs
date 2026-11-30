@@ -45,7 +45,7 @@ use storage::{Key, Location, Mode, TensorRecord};
 use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::client::{StorageClient, byte_tensor};
-use crate::memory::weights::storage_key;
+use crate::memory::storage_key;
 use service::lock;
 
 /// The alignment of each weight in a layer's range: a device allocation's

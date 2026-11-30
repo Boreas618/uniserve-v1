@@ -236,8 +236,48 @@ const _: () = assert!(size_of::<c_int>() == 4 && align_of::<c_int>() == 4);
 const _: () = assert!(size_of::<usize>() == 8 && align_of::<usize>() == 8);
 const _: () = assert!(size_of::<*mut c_void>() == 8 && align_of::<*mut c_void>() == 8);
 
+/// Process-lifetime cache for a validated dynamic library and its resolved entry points.
+///
+/// The shared library is loaded once through [`open_validated`] and kept pinned for the life of
+/// the process so every resolved symbol remains valid; the first load or resolution failure stands
+/// for the process.
+pub(crate) struct CachedLibrary<T>(OnceLock<Result<(ValidatedLibrary, T), String>>);
+
+impl<T> CachedLibrary<T> {
+    /// An empty cache populated on the first call to [`Self::get_or_init`].
+    pub(crate) const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    /// Returns the cached value, opening and validating `soname` (of `release`, anchored at
+    /// `anchor`) and invoking `resolve` on first call.
+    ///
+    /// # Safety
+    ///
+    /// Opening a shared library runs its ELF constructors; callers must only pass trusted system
+    /// libraries whose constructors have no unsound side effects on this process.
+    pub(crate) unsafe fn get_or_init(
+        &self,
+        soname: &str,
+        release: &str,
+        anchor: &str,
+        resolve: impl FnOnce(&ValidatedLibrary) -> Result<T, String>,
+    ) -> Result<&T, String> {
+        let loaded = self.0.get_or_init(|| {
+            // SAFETY: guaranteed by the caller.
+            let validated = unsafe { open_validated(soname, release, anchor) }?;
+            let value = resolve(&validated)?;
+            Ok((validated, value))
+        });
+        match loaded {
+            Ok((_, value)) => Ok(value),
+            Err(reason) => Err(reason.clone()),
+        }
+    }
+}
+
 /// Process-lifetime handle keeping the validated `libmooncake_store.so` pinned once loaded.
-static MOONCAKE_STORE: OnceLock<Result<ValidatedLibrary, String>> = OnceLock::new();
+static MOONCAKE_STORE: CachedLibrary<()> = CachedLibrary::new();
 
 /// Validates and loads `libmooncake_store.so` once per process through [`open_validated`], checks
 /// that it exports every entry point `mooncake_store`'s bindings call (which resolve their
@@ -245,29 +285,25 @@ static MOONCAKE_STORE: OnceLock<Result<ValidatedLibrary, String>> = OnceLock::ne
 /// exact validated shared object.
 pub(crate) fn load_mooncake_store() -> Result<(), String> {
     let soname = ::storage::connector::LIBRARY;
-    let loaded = MOONCAKE_STORE.get_or_init(|| {
-        // SAFETY: `libmooncake_store.so` is Mooncake's C shared library; its constructors set up
-        // Mooncake's logging and flags and have no unsound side effects.
-        let validated =
-            unsafe { open_validated(soname, MOONCAKE_RELEASE, MOONCAKE_STORE_SYMBOLS[0]) }?;
-        for name in MOONCAKE_STORE_SYMBOLS {
-            entry_point(validated.library(), name)?;
-        }
-        let target: &std::ffi::OsStr = validated
-            .path()
-            .map_or_else(|| soname.as_ref(), Path::as_os_str);
-        mooncake_store::load_library(target).map_err(|error| {
-            format!(
-                "binding Mooncake Store ({soname}, release {MOONCAKE_RELEASE}) failed after \
-                 validation: {error}"
-            )
-        })?;
-        Ok(validated)
-    });
-    match loaded {
-        Ok(_) => Ok(()),
-        Err(reason) => Err(reason.clone()),
+    // SAFETY: `libmooncake_store.so` is Mooncake's C shared library; its constructors set up
+    // Mooncake's logging and flags and have no unsound side effects.
+    unsafe {
+        MOONCAKE_STORE.get_or_init(soname, MOONCAKE_RELEASE, MOONCAKE_STORE_SYMBOLS[0], |validated| {
+            for name in MOONCAKE_STORE_SYMBOLS {
+                entry_point(validated.library(), name)?;
+            }
+            let target: &std::ffi::OsStr = validated
+                .path()
+                .map_or_else(|| soname.as_ref(), Path::as_os_str);
+            mooncake_store::load_library(target).map_err(|error| {
+                format!(
+                    "binding Mooncake Store ({soname}, release {MOONCAKE_RELEASE}) failed after \
+                     validation: {error}"
+                )
+            })
+        })
     }
+    .map(|&()| ())
 }
 
 #[cfg(test)]
@@ -342,5 +378,38 @@ mod tests {
             .err()
             .expect("an anchor the library lacks refuses it");
         assert!(refused.contains("evoserve_missing_anchor"), "{refused}");
+    }
+
+    #[test]
+    fn cached_library_caches_resolved_value_and_first_error() {
+        let ok_cache = CachedLibrary::new();
+        let mut calls = 0usize;
+        for _ in 0..2 {
+            // SAFETY: libc.so.6 is already loaded in every Linux Rust process.
+            let resolved = unsafe {
+                ok_cache.get_or_init("libc.so.6", "glibc", "strlen", |validated| {
+                    calls += 1;
+                    entry_point(validated.library(), "malloc").map(|ptr| !ptr.is_null())
+                })
+            }
+            .expect("libc.so.6 resolves");
+            assert!(*resolved);
+        }
+        assert_eq!(calls, 1, "resolver runs only once per cache");
+
+        let err_cache: CachedLibrary<()> = CachedLibrary::new();
+        let mut err_calls = 0usize;
+        for _ in 0..2 {
+            // SAFETY: as above.
+            let err = unsafe {
+                err_cache.get_or_init("libc.so.6", "glibc", "strlen", |_| {
+                    err_calls += 1;
+                    Err("missing symbol".to_owned())
+                })
+            }
+            .expect_err("cached error propagates");
+            assert_eq!(err, "missing symbol");
+        }
+        assert_eq!(err_calls, 1, "first failure stands for the cache");
     }
 }

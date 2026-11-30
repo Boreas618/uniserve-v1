@@ -154,10 +154,15 @@ __device__ __forceinline__ uint32_t norm_scale_bf16x2(
     return *reinterpret_cast<const uint32_t*>(&packed);
 }
 
+__device__ __forceinline__ uint32_t neg_zero_mask_u32(uint32_t v) {
+    // Bit 15 (resp. 31) is set iff the corresponding 16-bit lane equals 0x8000 (-0.0bf16),
+    // with no cross-lane borrow because bit 15 of (x | 0x80008000u) is always 1.
+    const uint32_t x = v ^ 0x80008000u;
+    return (~((x | 0x80008000u) - 0x00010001u)) & (~x) & 0x80008000u;
+}
+
 __device__ __forceinline__ uint32_t scrub_neg_zero_bf16x2(uint32_t v) {
-    const uint32_t lo = v & 0xffffu;
-    const uint32_t hi = v & 0xffff0000u;
-    return (lo == 0x8000u ? 0u : lo) | (hi == 0x80000000u ? 0u : hi);
+    return v ^ neg_zero_mask_u32(v);
 }
 
 __device__ __forceinline__ uint4 scrub_neg_zero_u4(uint4 v) {
@@ -169,12 +174,72 @@ __device__ __forceinline__ uint4 scrub_neg_zero_u4(uint4 v) {
 }
 
 __device__ __forceinline__ bool has_neg_zero_u32(uint32_t v) {
-    return ((v & 0xffffu) == 0x8000u) || ((v & 0xffff0000u) == 0x80000000u);
+    return neg_zero_mask_u32(v) != 0u;
 }
 
 __device__ __forceinline__ bool has_neg_zero_u4(uint4 v) {
-    return has_neg_zero_u32(v.x) || has_neg_zero_u32(v.y) ||
-           has_neg_zero_u32(v.z) || has_neg_zero_u32(v.w);
+    return (neg_zero_mask_u32(v.x) | neg_zero_mask_u32(v.y) |
+            neg_zero_mask_u32(v.z) | neg_zero_mask_u32(v.w)) != 0u;
+}
+
+// Clear `[0, clear_n_u4)` of each remote peer lane to `-0.0bf16` via GPU-scope stores during
+// NVSwitch flight. Uses 256-bit `v4.u64` stores on sm_100+ when `clear_n_u4` is even (always
+// true for `hidden % 16 == 0`, halving clear store instructions on 3 MiB at BS=64).
+template <int NRanks>
+__device__ __forceinline__ void clear_lamport_peers(
+    uint4* uc_clear,
+    const int (&peer_ranks)[NRanks - 1],
+    int64_t kLaneU4,
+    int64_t clear_n_u4,
+    int bid,
+    int tid,
+    int grid_x) {
+    const int64_t cstride = static_cast<int64_t>(grid_x) * 256;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    const uint64_t nz64 = 0x8000800080008000ULL;
+    const int64_t clear_n_u8 = clear_n_u4 >> 1;
+    for (int64_t v = static_cast<int64_t>(bid) * 256 + tid; v < clear_n_u8; v += cstride) {
+        if constexpr (NRanks <= 4) {
+            #pragma unroll
+            for (int i = 0; i < NRanks - 1; ++i) {
+                uint4* p = uc_clear + static_cast<int64_t>(peer_ranks[i]) * kLaneU4 + (v << 1);
+                asm volatile("st.relaxed.gpu.global.v4.u64 [%0], {%1,%1,%1,%1};"
+                             :: "l"(p), "l"(nz64)
+                             : "memory");
+            }
+        } else {
+            for (int i = 0; i < NRanks - 1; ++i) {
+                uint4* p = uc_clear + static_cast<int64_t>(peer_ranks[i]) * kLaneU4 + (v << 1);
+                asm volatile("st.relaxed.gpu.global.v4.u64 [%0], {%1,%1,%1,%1};"
+                             :: "l"(p), "l"(nz64)
+                             : "memory");
+            }
+        }
+    }
+
+    if ((clear_n_u4 & 1LL) != 0LL && bid == 0 && tid == 0) {
+        const uint32_t nz = 0x80008000u;
+        const int64_t last = clear_n_u4 - 1;
+        #pragma unroll
+        for (int i = 0; i < NRanks - 1; ++i) {
+            uint4* p = uc_clear + static_cast<int64_t>(peer_ranks[i]) * kLaneU4 + last;
+            asm volatile("st.relaxed.gpu.global.v4.b32 [%0], {%1,%1,%1,%1};"
+                         :: "l"(p), "r"(nz)
+                         : "memory");
+        }
+    }
+#else
+    const uint32_t nz = 0x80008000u;
+    for (int64_t v = static_cast<int64_t>(bid) * 256 + tid; v < clear_n_u4; v += cstride) {
+        #pragma unroll
+        for (int i = 0; i < NRanks - 1; ++i) {
+            uint4* p = uc_clear + static_cast<int64_t>(peer_ranks[i]) * kLaneU4 + v;
+            asm volatile("st.relaxed.gpu.global.v4.b32 [%0], {%1,%1,%1,%1};"
+                         :: "l"(p), "r"(nz)
+                         : "memory");
+        }
+    }
+#endif
 }
 
 // Zero-barrier 3-ring Multimem Lamport BF16 All-Reduce + AddRmsNorm (`hidden <= 2048`,
@@ -226,9 +291,6 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_narrow_b
     // be in use by a predecessor until then.
     asm volatile("griddepcontrol.wait;" ::: "memory");
 
-    const uint4 rv =
-        (active && src_ptr != residual_ptr) ? res_u4[idx] : make_uint4(0u, 0u, 0u, 0u);
-
     const uint64_t arrive_inc =
         (bid == 0) ? (static_cast<uint64_t>(arrival_stride - static_cast<int32_t>(gridDim.x)) + 1ULL)
                    : 1ULL;
@@ -238,8 +300,10 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_narrow_b
     // until after `multimem.st` so its dependent load hides behind NVSwitch transit.
     uint4 x_self_raw =
         active ? reinterpret_cast<const uint4*>(src_ptr)[idx] : make_uint4(0u, 0u, 0u, 0u);
-    uint64_t init_done;
-    asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(init_done) : "l"(lstate + 0));
+    uint64_t init_done, seq;
+    asm volatile("ld.relaxed.gpu.global.v2.u64 {%0, %1}, [%2];"
+                 : "=l"(init_done), "=l"(seq)
+                 : "l"(lstate + 0));
     if (init_done == 0ULL) {
         const int64_t total_u4 = (3LL * kSlotBytes) >> 4;
         const int64_t fstride = static_cast<int64_t>(gridDim.x) * 256;
@@ -261,12 +325,11 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_narrow_b
             arrive_inc,
             static_cast<uint64_t>(arrival_stride),
             static_cast<uint64_t>(NRanks));
+        asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(seq) : "l"(lstate + 1));
     }
 
-    uint64_t seq;
-    asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(seq) : "l"(lstate + 1));
     const int slot = static_cast<int>(seq % 3ULL);
-    const int clear_slot = static_cast<int>((seq + 2ULL) % 3ULL);
+    const int clear_slot = (slot == 0) ? 2 : (slot - 1);
 
     uint4* mc_slot = reinterpret_cast<uint4*>(
         static_cast<char*>(mc_lamport_base) + static_cast<int64_t>(slot) * kSlotBytes);
@@ -284,6 +347,8 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_narrow_b
                      :: "l"(dst_mc), "r"(x_self.x), "r"(x_self.y), "r"(x_self.z), "r"(x_self.w)
                      : "memory");
     }
+    const uint4 rv =
+        (active && src_ptr != residual_ptr) ? res_u4[idx] : make_uint4(0u, 0u, 0u, 0u);
 
     // Precompute remote peer lane indices branchlessly (`NRanks` is 2, 4, or 8).
     int peer_ranks[NRanks - 1];
@@ -302,22 +367,8 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_narrow_b
                  : "l"(lstate + 5 + clear_slot));
     const int64_t clear_n_u4 = static_cast<int64_t>(clear_n_u4_raw);
     if (clear_n_u4 > 0) {
-        const uint32_t nz = 0x80008000u;
-        const int64_t cstride = static_cast<int64_t>(gridDim.x) * 256;
-        uint4* clear_base[NRanks - 1];
-        #pragma unroll
-        for (int i = 0; i < NRanks - 1; ++i) {
-            clear_base[i] = uc_clear + static_cast<int64_t>(peer_ranks[i]) * kLaneU4;
-        }
-        for (int64_t v = static_cast<int64_t>(bid) * 256 + tid; v < clear_n_u4; v += cstride) {
-            #pragma unroll
-            for (int i = 0; i < NRanks - 1; ++i) {
-                uint4* p = clear_base[i] + v;
-                asm volatile("st.relaxed.gpu.global.v4.b32 [%0], {%1,%2,%3,%4};"
-                             :: "l"(p), "r"(nz), "r"(nz), "r"(nz), "r"(nz)
-                             : "memory");
-            }
-        }
+        clear_lamport_peers<NRanks>(
+            uc_clear, peer_ranks, kLaneU4, clear_n_u4, bid, tid, static_cast<int>(gridDim.x));
     }
 
     float c[8];
@@ -506,16 +557,16 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_multirow
     asm volatile("griddepcontrol.wait;" ::: "memory");
 
     const bool distinct_res = (src_ptr != residual_ptr);
-    const uint4 rv0 = (active0 && distinct_res) ? res_u4[idx0] : make_uint4(0u, 0u, 0u, 0u);
-    const uint4 rv1 = (active1 && distinct_res) ? res_u4[idx1] : make_uint4(0u, 0u, 0u, 0u);
 
     // Issue both source row loads alongside `lstate[0..1]` right after `griddepcontrol.wait` so
     // `multimem.st` fires at the earliest possible cycle.
     const uint4 x_self0_raw = active0 ? src_u4[idx0] : make_uint4(0u, 0u, 0u, 0u);
     const uint4 x_self1_raw = active1 ? src_u4[idx1] : make_uint4(0u, 0u, 0u, 0u);
 
-    uint64_t init_done;
-    asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(init_done) : "l"(lstate + 0));
+    uint64_t init_done, seq;
+    asm volatile("ld.relaxed.gpu.global.v2.u64 {%0, %1}, [%2];"
+                 : "=l"(init_done), "=l"(seq)
+                 : "l"(lstate + 0));
     if (init_done == 0ULL) {
         const uint64_t arrive_inc =
             (bid == 0) ? (static_cast<uint64_t>(arrival_stride - static_cast<int32_t>(gridDim.x)) + 1ULL)
@@ -540,12 +591,11 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_multirow
             arrive_inc,
             static_cast<uint64_t>(arrival_stride),
             static_cast<uint64_t>(NRanks));
+        asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(seq) : "l"(lstate + 1));
     }
 
-    uint64_t seq;
-    asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(seq) : "l"(lstate + 1));
     const int slot = static_cast<int>(seq % 3ULL);
-    const int clear_slot = static_cast<int>((seq + 2ULL) % 3ULL);
+    const int clear_slot = (slot == 0) ? 2 : (slot - 1);
 
     uint4* mc_slot = reinterpret_cast<uint4*>(
         static_cast<char*>(mc_lamport_base) + static_cast<int64_t>(slot) * kSlotBytes);
@@ -571,6 +621,8 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_multirow
                      :: "l"(dst_mc1), "r"(x_self1.x), "r"(x_self1.y), "r"(x_self1.z), "r"(x_self1.w)
                      : "memory");
     }
+    const uint4 rv0 = (active0 && distinct_res) ? res_u4[idx0] : make_uint4(0u, 0u, 0u, 0u);
+    const uint4 rv1 = (active1 && distinct_res) ? res_u4[idx1] : make_uint4(0u, 0u, 0u, 0u);
 
     int peer_ranks[NRanks - 1];
     #pragma unroll
@@ -586,25 +638,49 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_multirow
                  : "l"(lstate + 5 + clear_slot));
     const int64_t clear_n_u4 = static_cast<int64_t>(clear_n_u4_raw);
     if (clear_n_u4 > 0) {
-        const uint32_t nz = 0x80008000u;
-        const int64_t cstride = static_cast<int64_t>(gridDim.x) * 256;
-        uint4* clear_base[NRanks - 1];
-        #pragma unroll
-        for (int i = 0; i < NRanks - 1; ++i) {
-            clear_base[i] = uc_clear + static_cast<int64_t>(peer_ranks[i]) * kLaneU4;
-        }
-        for (int64_t v = static_cast<int64_t>(bid) * 256 + tid; v < clear_n_u4; v += cstride) {
-            #pragma unroll
-            for (int i = 0; i < NRanks - 1; ++i) {
-                uint4* p = clear_base[i] + v;
-                asm volatile("st.relaxed.gpu.global.v4.b32 [%0], {%1,%2,%3,%4};"
-                             :: "l"(p), "r"(nz), "r"(nz), "r"(nz), "r"(nz)
-                             : "memory");
-            }
-        }
+        clear_lamport_peers<NRanks>(
+            uc_clear, peer_ranks, kLaneU4, clear_n_u4, bid, tid, static_cast<int>(gridDim.x));
     }
 
-    // Phase 3: poll peers in parallel and accumulate both rows into registers before one CTA barrier.
+    // Phase 3: poll peers in parallel across both rows simultaneously (for NRanks <= 4,
+    // issuing all 2 * (NRanks - 1) remote-lane loads back-to-back so row 1's NVSwitch/L2
+    // latency overlaps row 0 instead of serializing behind row 0's FP32 reduction).
+    auto reduce_row = [&](int64_t row_idx, uint4 x_self, uint4 x_self_raw_v, uint4 rv_pre,
+                          const uint4 (&peers)[NRanks - 1], float (&c_out)[8], float& ss_out) {
+        const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&x_self);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 v = __bfloat1622float2(s2[i]);
+            c_out[2 * i + 0] = v.x;
+            c_out[2 * i + 1] = v.y;
+        }
+        #pragma unroll
+        for (int p = 0; p < NRanks - 1; ++p) {
+            const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&peers[p]);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float2 v = __bfloat1622float2(p2[i]);
+                c_out[2 * i + 0] += v.x;
+                c_out[2 * i + 1] += v.y;
+            }
+        }
+
+        const uint4 rv_use = distinct_res ? rv_pre : x_self_raw_v;
+        const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&rv_use);
+        uint4 new_r;
+        __nv_bfloat162* nr2 = reinterpret_cast<__nv_bfloat162*>(&new_r);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 rf = __bfloat1622float2(r2[i]);
+            c_out[2 * i + 0] += rf.x;
+            c_out[2 * i + 1] += rf.y;
+            ss_out = fmaf(c_out[2 * i + 0], c_out[2 * i + 0], ss_out);
+            ss_out = fmaf(c_out[2 * i + 1], c_out[2 * i + 1], ss_out);
+            nr2[i] = __floats2bfloat162_rn(c_out[2 * i + 0], c_out[2 * i + 1]);
+        }
+        res_u4[row_idx] = new_r;
+    };
+
     auto poll_and_reduce_row = [&](int64_t row_idx, uint4 x_self, uint4 x_self_raw_v, uint4 rv_pre,
                                    float (&c_out)[8], float& ss_out) {
         uint4* poll_p[NRanks - 1];
@@ -646,50 +722,96 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_multirow
                 }
             }
         }
-
-        const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&x_self);
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float2 v = __bfloat1622float2(s2[i]);
-            c_out[2 * i + 0] = v.x;
-            c_out[2 * i + 1] = v.y;
-        }
-        #pragma unroll
-        for (int p = 0; p < NRanks - 1; ++p) {
-            const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&peers[p]);
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                float2 v = __bfloat1622float2(p2[i]);
-                c_out[2 * i + 0] += v.x;
-                c_out[2 * i + 1] += v.y;
-            }
-        }
-
-        const uint4 rv_use = distinct_res ? rv_pre : x_self_raw_v;
-        const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&rv_use);
-        uint4 new_r;
-        __nv_bfloat162* nr2 = reinterpret_cast<__nv_bfloat162*>(&new_r);
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float2 rf = __bfloat1622float2(r2[i]);
-            c_out[2 * i + 0] += rf.x;
-            c_out[2 * i + 1] += rf.y;
-            ss_out = fmaf(c_out[2 * i + 0], c_out[2 * i + 0], ss_out);
-            ss_out = fmaf(c_out[2 * i + 1], c_out[2 * i + 1], ss_out);
-            nr2[i] = __floats2bfloat162_rn(c_out[2 * i + 0], c_out[2 * i + 1]);
-        }
-        res_u4[row_idx] = new_r;
+        reduce_row(row_idx, x_self, x_self_raw_v, rv_pre, peers, c_out, ss_out);
     };
 
     float c0[8];
     float c1[8];
     float ss0 = 0.0f;
     float ss1 = 0.0f;
-    if (active0) {
-        poll_and_reduce_row(idx0, x_self0, x_self0_raw, rv0, c0, ss0);
-    }
-    if (active1) {
-        poll_and_reduce_row(idx1, x_self1, x_self1_raw, rv1, c1, ss1);
+    if constexpr (NRanks <= 4) {
+        if (active0 && active1) {
+            uint4* poll_p0[NRanks - 1];
+            uint4* poll_p1[NRanks - 1];
+            #pragma unroll
+            for (int i = 0; i < NRanks - 1; ++i) {
+                uint4* lane_base = uc_slot + static_cast<int64_t>(peer_ranks[i]) * kLaneU4;
+                poll_p0[i] = lane_base + idx0;
+                poll_p1[i] = lane_base + idx1;
+            }
+            uint4 peers0[NRanks - 1];
+            uint4 peers1[NRanks - 1];
+            #pragma unroll
+            for (int i = 0; i < NRanks - 1; ++i) {
+                uint32_t a, b, cc, d;
+                asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(a), "=r"(b), "=r"(cc), "=r"(d)
+                             : "l"(poll_p0[i]));
+                peers0[i] = make_uint4(a, b, cc, d);
+            }
+            #pragma unroll
+            for (int i = 0; i < NRanks - 1; ++i) {
+                uint32_t a, b, cc, d;
+                asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(a), "=r"(b), "=r"(cc), "=r"(d)
+                             : "l"(poll_p1[i]));
+                peers1[i] = make_uint4(a, b, cc, d);
+            }
+            uint32_t pending = 0u;
+            #pragma unroll
+            for (int i = 0; i < NRanks - 1; ++i) {
+                if (has_neg_zero_u4(peers0[i])) {
+                    pending |= (1u << i);
+                }
+                if (has_neg_zero_u4(peers1[i])) {
+                    pending |= (1u << (i + 4));
+                }
+            }
+            while (pending != 0u) {
+                #pragma unroll
+                for (int i = 0; i < NRanks - 1; ++i) {
+                    if (pending & (1u << i)) {
+                        uint32_t a, b, cc, d;
+                        asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
+                                     : "=r"(a), "=r"(b), "=r"(cc), "=r"(d)
+                                     : "l"(poll_p0[i]));
+                        peers0[i] = make_uint4(a, b, cc, d);
+                    }
+                    if (pending & (1u << (i + 4))) {
+                        uint32_t a, b, cc, d;
+                        asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
+                                     : "=r"(a), "=r"(b), "=r"(cc), "=r"(d)
+                                     : "l"(poll_p1[i]));
+                        peers1[i] = make_uint4(a, b, cc, d);
+                    }
+                }
+                #pragma unroll
+                for (int i = 0; i < NRanks - 1; ++i) {
+                    if ((pending & (1u << i)) && !has_neg_zero_u4(peers0[i])) {
+                        pending &= ~(1u << i);
+                    }
+                    if ((pending & (1u << (i + 4))) && !has_neg_zero_u4(peers1[i])) {
+                        pending &= ~(1u << (i + 4));
+                    }
+                }
+            }
+            reduce_row(idx0, x_self0, x_self0_raw, rv0, peers0, c0, ss0);
+            reduce_row(idx1, x_self1, x_self1_raw, rv1, peers1, c1, ss1);
+        } else {
+            if (active0) {
+                poll_and_reduce_row(idx0, x_self0, x_self0_raw, rv0, c0, ss0);
+            }
+            if (active1) {
+                poll_and_reduce_row(idx1, x_self1, x_self1_raw, rv1, c1, ss1);
+            }
+        }
+    } else {
+        if (active0) {
+            poll_and_reduce_row(idx0, x_self0, x_self0_raw, rv0, c0, ss0);
+        }
+        if (active1) {
+            poll_and_reduce_row(idx1, x_self1, x_self1_raw, rv1, c1, ss1);
+        }
     }
 
     __shared__ float smem[2][8];
@@ -814,8 +936,10 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_multirow
             ? res_u4[static_cast<int64_t>(bid + gridDim.x) * row_u4 + tid]
             : make_uint4(0u, 0u, 0u, 0u);
 
-    uint64_t init_done;
-    asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(init_done) : "l"(lstate + 0));
+    uint64_t init_done, seq;
+    asm volatile("ld.relaxed.gpu.global.v2.u64 {%0, %1}, [%2];"
+                 : "=l"(init_done), "=l"(seq)
+                 : "l"(lstate + 0));
     if (init_done == 0ULL) {
         const uint64_t arrive_inc =
             (bid == 0) ? (static_cast<uint64_t>(arrival_stride - static_cast<int32_t>(gridDim.x)) + 1ULL)
@@ -840,12 +964,11 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_multirow
             arrive_inc,
             static_cast<uint64_t>(arrival_stride),
             static_cast<uint64_t>(NRanks));
+        asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(seq) : "l"(lstate + 1));
     }
 
-    uint64_t seq;
-    asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(seq) : "l"(lstate + 1));
     const int slot = static_cast<int>(seq % 3ULL);
-    const int clear_slot = static_cast<int>((seq + 2ULL) % 3ULL);
+    const int clear_slot = (slot == 0) ? 2 : (slot - 1);
 
     uint4* mc_slot = reinterpret_cast<uint4*>(
         static_cast<char*>(mc_lamport_base) + static_cast<int64_t>(slot) * kSlotBytes);
@@ -880,22 +1003,8 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_multirow
                  : "l"(lstate + 5 + clear_slot));
     const int64_t clear_n_u4 = static_cast<int64_t>(clear_n_u4_raw);
     if (clear_n_u4 > 0) {
-        const uint32_t nz = 0x80008000u;
-        const int64_t cstride = static_cast<int64_t>(gridDim.x) * 256;
-        uint4* clear_base[NRanks - 1];
-        #pragma unroll
-        for (int i = 0; i < NRanks - 1; ++i) {
-            clear_base[i] = uc_clear + static_cast<int64_t>(peer_ranks[i]) * kLaneU4;
-        }
-        for (int64_t v = static_cast<int64_t>(bid) * 256 + tid; v < clear_n_u4; v += cstride) {
-            #pragma unroll
-            for (int i = 0; i < NRanks - 1; ++i) {
-                uint4* p = clear_base[i] + v;
-                asm volatile("st.relaxed.gpu.global.v4.b32 [%0], {%1,%2,%3,%4};"
-                             :: "l"(p), "r"(nz), "r"(nz), "r"(nz), "r"(nz)
-                             : "memory");
-            }
-        }
+        clear_lamport_peers<NRanks>(
+            uc_clear, peer_ranks, kLaneU4, clear_n_u4, bid, tid, static_cast<int>(gridDim.x));
     }
 
     auto poll_and_reduce = [&](int64_t row_idx, uint4 rv_use, float (&c_out)[8], float& ss_out) {

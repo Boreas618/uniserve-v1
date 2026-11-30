@@ -195,7 +195,7 @@ fn from_host(storage: &CpuStorage, asked: Option<usize>) -> Result<CudaStorage> 
 
     // The block was just allocated for exactly these bytes; the copy reaches it through the
     // block's lease.
-    context::copy_to_device(&device, bytes)?;
+    context::copy_to_device(device.address(), device.lease(), bytes)?;
     Ok(device)
 }
 

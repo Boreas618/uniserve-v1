@@ -158,19 +158,6 @@ def _dependencies(repository: Path) -> dict[str, Any]:
     }
 
 
-def _prompt_ranked(response: dict[str, Any]) -> list[tuple[str, set[str]]]:
-    """Each scored prompt position's most likely token with the tokens
-    ranked beside it.
-    """  # noqa: D205
-    ranked = []
-    for position in response["prompt_logprobs"]:
-        if not position:
-            continue
-        likeliest = max(position, key=position.__getitem__)
-        ranked.append((likeliest, set(position)))
-    return ranked
-
-
 def _text(ranked: Ranked) -> str:
     """The text of a response's tokens."""
     return "".join(token for token, _ in ranked)
@@ -221,7 +208,9 @@ def _compare(
     ):
         chat.assert_logprobs_close(expected, actual, f"prompt {index}")
     chat.assert_logprobs_close(
-        _prompt_ranked(builtin_scored), _prompt_ranked(scored), "the prompt"
+        chat.ranked_prompt_tokens(builtin_scored),
+        chat.ranked_prompt_tokens(scored),
+        "the prompt",
     )
     chat.assert_logprobs_close(
         chat.ranked_tokens(builtin_scored),
@@ -295,8 +284,8 @@ def test_the_qwen4_exp_tensor_split_of_four_responds_as_fewer_ranks(
                 reference, actual, f"{context}, prompt {index}"
             )
         chat.assert_logprobs_close(
-            _prompt_ranked(expected_scored),
-            _prompt_ranked(four_scored),
+            chat.ranked_prompt_tokens(expected_scored),
+            chat.ranked_prompt_tokens(four_scored),
             f"{context}, the prompt",
         )
         chat.assert_logprobs_close(
@@ -376,8 +365,8 @@ def test_the_qwen4_exp_drafter_leaves_the_greedy_responses_unchanged(
     for index, (expected, actual) in enumerate(zip(plain, drafts, strict=True)):
         chat.assert_logprobs_close(expected, actual, f"drafts, prompt {index}")
     chat.assert_logprobs_close(
-        _prompt_ranked(plain_scored),
-        _prompt_ranked(drafts_scored),
+        chat.ranked_prompt_tokens(plain_scored),
+        chat.ranked_prompt_tokens(drafts_scored),
         "drafts, the prompt",
     )
     chat.assert_logprobs_close(

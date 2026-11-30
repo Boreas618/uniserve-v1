@@ -6,15 +6,13 @@
 //! representation it stores them in ([`Stacks`], `Held::modules`) for the experts
 //! [`Routing::held`] names.
 
-use std::ops::Range;
-
 use evoserve::Result;
 use evoserve::compute::{self, collective};
 use evoserve::kernel::call;
 use evoserve::mesh::{Axis, DeviceMesh};
 use evoserve::tensor::{DType, Tensor};
 
-use super::experts::{Routes, Stacks};
+use super::experts::{Held, Routes, Stacks};
 use super::layers::{Linear, Mlp, Partial, RowLinear};
 use crate::ops::{
     SharedExpertAdd, SharedExpertAddArgs, SigmoidGatedAdd, SigmoidGatedAddArgs, SiluAndMul,
@@ -34,18 +32,6 @@ pub struct Routing {
     /// The block's name among the deployment's routed blocks (`moe_config.expert_order`), empty
     /// for a block outside the decoder stack.
     pub block: String,
-}
-
-/// The experts of a routed block one rank holds.
-#[derive(Clone, Debug)]
-pub struct Held {
-    /// The experts the rank's slots hold, in slot order: what its stacks are loaded from.
-    pub experts: Vec<usize>,
-    /// The first slot the rank holds: its slots are `first .. first + experts.len()`.
-    pub first: usize,
-    /// The slot of every expert of the block, `[experts]`: where the deployment's expert order
-    /// puts it, the expert's own id without one.
-    pub slots: Vec<u32>,
 }
 
 impl Routing {
@@ -505,13 +491,4 @@ fn gated_sum(routed: Partial, update: Partial, gate: &Tensor) -> Result<Partial>
         target: routed.addend(),
     })?;
     Ok(routed)
-}
-
-/// The runs of a checkpoint's expert axis a stack of `held`'s experts reads, in slot order: one
-/// run of one expert per slot, which the deployment's expert order may permute.
-pub fn expert_runs(held: &Held) -> Vec<Range<usize>> {
-    held.experts
-        .iter()
-        .map(|expert| *expert..*expert + 1)
-        .collect()
 }

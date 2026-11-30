@@ -65,6 +65,13 @@ pub(crate) mod room;
 pub mod tables;
 pub mod weights;
 
+/// The key `weight` is filed under at the Storage Server, before the GPU that holds a copy is
+/// named: the digest of its text, which is every file's identity, the element type, the layout
+/// name and the region, and nothing about which kernel reads it.
+pub(crate) fn storage_key(weight: &nn::WeightKey) -> storage::Key {
+    storage::key::weight(&weight.to_string())
+}
+
 /// What the tests of this module's files share.
 #[cfg(test)]
 mod fixtures {

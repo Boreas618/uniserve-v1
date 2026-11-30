@@ -632,14 +632,6 @@ impl RetainedWeights for MetaWeights {
     }
 }
 
-/// One contiguous byte range of a checkpoint tensor that a weight's bytes are gathered from: the
-/// tensor, and the range within the tensor's own bytes.
-///
-/// A load computes its spans from the shard headers alone, so every bound a device load checks
-/// is checked by a meta load too, without a payload byte read; a device load then copies the
-/// spans in order.
-pub(crate) type Span<'c> = (&'c TensorLocation, std::ops::Range<usize>);
-
 /// How many bytes the shard's header states `location` holds.
 ///
 /// `Checkpoint::open` has checked the range against the tensor's extents and element width and
