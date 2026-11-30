@@ -77,6 +77,43 @@ impl HyperStreams {
     pub fn expand_flat(self, x: &Tensor) -> Result<Tensor> {
         concat(&vec![x; self.streams], 1)
     }
+
+    /// Adds `addend` (`[tokens, hidden]`) to every stream of `streams` (`[tokens, C * hidden]`)
+    /// in FP32 and rounds once into `streams`'s element type.
+    pub fn add_broadcast(self, streams: &Tensor, addend: &Tensor) -> Result<Tensor> {
+        let tokens = addend.len();
+        let dtype = streams.dtype();
+        let kernel = match dtype {
+            DType::Bf16 => "evoserve_hyper_add_broadcast_bf16",
+            DType::F32 => "evoserve_hyper_add_broadcast_f32",
+            other => {
+                return Err(Error::new(format!(
+                    "hyper_streams: unsupported stream dtype {other:?}, BF16 or FP32 expected"
+                )));
+            }
+        };
+        let streams = streams.contiguous()?;
+        let addend = addend.contiguous()?;
+        let width = self.width();
+        let mut out = Tensor::temporary(&[tokens, width], dtype);
+        let total = tokens * width;
+        if total > 0 {
+            let module = compute::module(HYPER_CUDA, &[("KERNEL", Value::Text(kernel))])?;
+            compute::launch(
+                &module,
+                Grid::linear(total.div_ceil(256)),
+                &mut [
+                    Arg::Read(&streams),
+                    Arg::Read(&addend),
+                    Arg::Write(&mut out),
+                    Arg::from(tokens),
+                    Arg::from(self.streams),
+                    Arg::from(self.hidden),
+                ],
+            )?;
+        }
+        Ok(out)
+    }
 }
 
 /// Shared parameters of a Sinkhorn-Knopp hyper-connection stack.
@@ -227,7 +264,10 @@ impl HyperConnection {
         let dtype = normalized.dtype();
         let (streams, hidden) = (self.streams.streams, self.streams.hidden);
         let (low_kernel, mix_kernel) = match dtype {
-            DType::Bf16 => ("evoserve_hyper_low_act_bf16", "evoserve_hyper_mix_gate_bf16"),
+            DType::Bf16 => (
+                "evoserve_hyper_low_act_bf16",
+                "evoserve_hyper_mix_gate_bf16",
+            ),
             DType::F32 => ("evoserve_hyper_low_act_f32", "evoserve_hyper_mix_gate_f32"),
             other => {
                 return Err(Error::new(format!(
@@ -237,7 +277,10 @@ impl HyperConnection {
         };
 
         // One product gives the gate's low-rank input and, beside it, the combine logits.
-        let both = self.input_mix_weight_down.forward(normalized)?.contiguous()?;
+        let both = self
+            .input_mix_weight_down
+            .forward(normalized)?
+            .contiguous()?;
         let mut low = Tensor::temporary(&[tokens, self.rank], dtype);
         let mut logits_buf = Tensor::temporary(&[tokens, streams], dtype);
         if tokens > 0 {

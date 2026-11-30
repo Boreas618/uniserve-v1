@@ -31,7 +31,8 @@ use layers::ops::{
     INDEX_KEYS, KEYS, KvWrite, KvWriteArgs, PackDenseTiles, PackDenseTilesArgs, PackExperts,
     PackExpertsArgs, PackStreamGates, PackStreamGatesArgs, RING_KEYS, RING_POSITIONS,
     SPARSE_GATE_RANK, SPARSE_GATE_ROWS, SPARSE_HIDDEN, SPARSE_PROJECTION_ROWS, SPARSE_STREAMS,
-    SparseLayer, SparseLayerArgs, TensorExt, VALUES, concat,
+    SparseLayer, SparseLayerArgs, SparseLayerAttention, SparseLayerAttentionArgs, TensorExt,
+    VALUES, concat,
 };
 
 /// The module: its build module, its translation units and every file they include.
@@ -238,10 +239,11 @@ enum Field {
     PackIntermediateScale,
     PackRows,
     PackColumns,
+    RingOverride,
 }
 
 /// The number of fields.
-const FIELDS: usize = Field::PackColumns as usize + 1;
+const FIELDS: usize = Field::RingOverride as usize + 1;
 
 /// One launch of the module: every field zero until a stage states it.
 struct Launch<'a> {
@@ -380,12 +382,12 @@ impl Hyper {
     }
 }
 
-/// What a hyper-connection reads: the streams, the pending block output and combine logits, and
-/// its weights (norm gains, down projection, up projection and its four-row tiles).
+/// What a hyper-connection reads: the streams, the optional pending block output and combine
+/// logits (`None` when nothing is pending), and its weights (norm gains, down projection, up
+/// projection and its four-row tiles).
 struct HyperInputs<'t> {
     hidden: &'t Tensor,
-    block: &'t Tensor,
-    logits: &'t Tensor,
+    pending: Option<(&'t Tensor, &'t Tensor)>,
     norm: &'t Tensor,
     down: &'t Tensor,
     up: &'t Tensor,
@@ -403,13 +405,9 @@ struct Extents {
 /// A hyper-connection: the combine and norm, then the stream gate's products, in the module's
 /// four-row kernel or through the runtime's GEMM.
 fn hyper(module: &Module, at: Extents, inputs: &HyperInputs<'_>, out: &mut Hyper) -> Result<()> {
-    let stride = inputs.logits.strides()[0];
-    Launch::new(Stage::HyperNorm)
+    let mut launch = Launch::new(Stage::HyperNorm)
         .step(at.rows, at.tokens, at.multiprocessors)
         .read(Field::HcHidden, inputs.hidden)
-        .read(Field::HcBlock, inputs.block)
-        .read(Field::HcLogits, inputs.logits)
-        .integer(Field::HcLogitsStride, stride)
         .read(Field::HcNorm, inputs.norm)
         .read(Field::HcDown, inputs.down)
         .read(Field::HcUpTiles, inputs.up_tiles)
@@ -417,8 +415,14 @@ fn hyper(module: &Module, at: Extents, inputs: &HyperInputs<'_>, out: &mut Hyper
         .write(Field::HcNormed, &mut out.normed)
         .write(Field::HcLow, &mut out.low)
         .write(Field::HcInjection, &mut out.injection)
-        .write(Field::HcMixed, &mut out.mixed)
-        .run(module)?;
+        .write(Field::HcMixed, &mut out.mixed);
+    if let Some((block, logits)) = inputs.pending {
+        launch = launch
+            .read(Field::HcBlock, block)
+            .read(Field::HcLogits, logits)
+            .integer(Field::HcLogitsStride, logits.strides()[0]);
+    }
+    launch.run(module)?;
     if at.rows == FOUR {
         return Ok(());
     }
@@ -468,59 +472,119 @@ fn padded(input: &Tensor, rows: usize) -> Result<Tensor> {
     concat(&[&input.contiguous()?, &zeros], 0)
 }
 
-/// The sparse layer's kernel.
-pub struct NativeSparseLayer;
+/// The shared inputs of the attention and hyper-connection stages of [`SparseLayer`] and
+/// [`SparseAttention`].
+struct AttentionInputs<'a> {
+    operator: &'static str,
+    hidden: &'a Tensor,
+    block_output: &'a Tensor,
+    logits: &'a Tensor,
+    attention_norm: &'a Tensor,
+    attention_down: &'a Tensor,
+    attention_up: &'a Tensor,
+    attention_up_tiles: &'a Tensor,
+    projection: &'a Tensor,
+    projection_tiles: &'a Tensor,
+    q_norm: &'a Tensor,
+    k_norm: &'a Tensor,
+    index_q_norm: &'a Tensor,
+    index_k_norm: &'a Tensor,
+    o_proj: &'a Tensor,
+    o_proj_tiles: &'a Tensor,
+    moe_norm: &'a Tensor,
+    moe_down: &'a Tensor,
+    moe_up: &'a Tensor,
+    moe_up_tiles: &'a Tensor,
+    entry: &'a Tensor,
+    position: &'a Tensor,
+    state_entry: &'a Tensor,
+    live: &'a Tensor,
+    leading: &'a Tensor,
+    trailing: &'a Tensor,
+    lengths: &'a Tensor,
+    offsets: &'a Tensor,
+    queries: &'a Tensor,
+    slots: &'a Tensor,
+    ring_override: &'a Tensor,
+    inv_freq: &'a Tensor,
+    axes: usize,
+    kv_past: &'a Tensor,
+    kv_present: &'a mut Tensor,
+    ring: &'a mut Tensor,
+    capacity: usize,
+    layer: usize,
+    axis: usize,
+}
 
-impl Kernel<SparseLayer> for NativeSparseLayer {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the stages of one step in their order"
-    )]
-    fn launch(&self, a: SparseLayerArgs<'_>) -> Result<()> {
-        const NAME: &str = "sparse_layer";
+/// The state left by the attention and hyper-connection stages, consumed either directly by
+/// [`NativeSparseAttention`] or by [`NativeSparseLayer`]'s routed experts.
+struct AttentionDone {
+    moe: Hyper,
+    at: Extents,
+    axis: Axis,
+    module: Module,
+    buffer: collective::Symmetric,
+}
 
-        let properties = compute::properties()?;
-        if properties.capability.0 != 10 {
-            return Err(Error::new(format!(
-                "{NAME}: the module is compiled for compute capability 10.0 (sm_100a), not {:?}",
-                properties.capability
-            )));
-        }
-        let axis = Axis::of(a.axis as u32)
-            .ok_or_else(|| Error::new(format!("{NAME}: unknown axis {}", a.axis)))?;
-        // Reserved on every call, whatever the step's shape, so the profile run makes it before
-        // any capture.
-        let mut buffer = collective::symmetric(
-            axis,
-            BUFFER,
-            LAMPORT_BYTES,
-            STATE_BYTES,
-            collective::Fill::Bits32(0x8000_0000),
-        )?
-        .ok_or_else(|| {
-            Error::new(format!(
-                "{NAME}: the axis has no symmetric buffers (multicast memory of one host's ranks)"
-            ))
-        })?;
-        if buffer.ranks != RANKS {
-            return Err(Error::new(format!(
-                "{NAME}: the layer's products are split over four ranks, and the axis has {}",
-                buffer.ranks
-            )));
-        }
+/// Runs the attention hyper-connection, indexed sparse attention, output projection + all-reduce,
+/// and MoE hyper-connection shared by [`NativeSparseLayer`] and [`NativeSparseAttention`].
+#[expect(
+    clippy::too_many_lines,
+    reason = "the attention and hyper-connection stages of one step in their order"
+)]
+fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
+    let name = a.operator;
 
-        // The step.
-        let tokens = a.hidden.len();
-        if tokens == 0 || tokens > MAX_ROWS {
-            return Err(Error::new(format!(
-                "{NAME}: a step of {tokens} tokens; 1 to {MAX_ROWS} expected"
-            )));
-        }
-        let rows = rows_of(tokens);
-        let width = SPARSE_STREAMS * SPARSE_HIDDEN;
-        expect(NAME, "streams", a.hidden, &[tokens, width], DType::Bf16)?;
+    let properties = compute::properties()?;
+    if properties.capability.0 != 10 {
+        return Err(Error::new(format!(
+            "{name}: the module is compiled for compute capability 10.0 (sm_100a), not {:?}",
+            properties.capability
+        )));
+    }
+    let axis = Axis::of(a.axis as u32)
+        .ok_or_else(|| Error::new(format!("{name}: unknown axis {}", a.axis)))?;
+    // Reserved on every call, whatever the step's shape, so the profile run makes it before any
+    // capture.
+    let mut buffer = collective::symmetric(
+        axis,
+        BUFFER,
+        LAMPORT_BYTES,
+        STATE_BYTES,
+        collective::Fill::Bits32(0x8000_0000),
+    )?
+    .ok_or_else(|| {
+        Error::new(format!(
+            "{name}: the axis has no symmetric buffers (multicast memory of one host's ranks)"
+        ))
+    })?;
+    if buffer.ranks != RANKS {
+        return Err(Error::new(format!(
+            "{name}: the layer's products are split over four ranks, and the axis has {}",
+            buffer.ranks
+        )));
+    }
+
+    // The step.
+    let tokens = a.hidden.len();
+    if tokens == 0 || tokens > MAX_ROWS {
+        return Err(Error::new(format!(
+            "{name}: a step of {tokens} tokens; 1 to {MAX_ROWS} expected"
+        )));
+    }
+    let rows = rows_of(tokens);
+    let width = SPARSE_STREAMS * SPARSE_HIDDEN;
+    expect(name, "streams", a.hidden, &[tokens, width], DType::Bf16)?;
+    let has_pending = a.block_output.is_bound();
+    if has_pending != a.logits.is_bound() {
+        return Err(Error::new(format!(
+            "{name}: block output bound ({has_pending}) and combine logits bound ({}) must match",
+            a.logits.is_bound()
+        )));
+    }
+    if has_pending {
         expect(
-            NAME,
+            name,
             "block output",
             a.block_output,
             &[tokens, SPARSE_HIDDEN],
@@ -532,319 +596,355 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
             || a.logits.strides().last() != Some(&1)
         {
             return Err(Error::new(format!(
-                "{NAME}: the combine logits are {:?} {:?} at strides {:?}, [{tokens}, ≥ 4] BF16 \
+                "{name}: the combine logits are {:?} {:?} at strides {:?}, [{tokens}, ≥ 4] BF16 \
                  rows expected",
                 a.logits.shape(),
                 a.logits.dtype(),
                 a.logits.strides()
             )));
         }
-        for (name, column, dtype) in [
-            ("entries", a.entry, DType::U32),
-            ("positions", a.position, DType::I32),
-            ("state entries", a.state_entry, DType::U32),
-            ("live tokens", a.live, DType::U8),
-            ("leading tokens", a.leading, DType::I32),
-            ("trailing tokens", a.trailing, DType::I32),
-        ] {
-            expect(NAME, name, column, &[tokens], dtype)?;
-        }
-        expect(NAME, "inverse frequencies", a.inv_freq, &[32], DType::F32)?;
-        let lanes = a.axes.max(1).next_power_of_two();
-        if a.capacity == 0 || a.capacity > 8 || a.capacity * lanes > 32 || a.axes == 0 {
-            return Err(Error::new(format!(
-                "{NAME}: a ring of {} rows of {} coordinate axes",
-                a.capacity, a.axes
-            )));
-        }
-        let at = Extents {
-            rows,
-            tokens,
-            multiprocessors: properties.multiprocessors as usize,
-        };
-        let module = compute::module(SOURCE, &[])?;
-
-        // The contexts: the cache's keys, values and index keys, and the ring's two fields.
-        let mut keys = context::pages(a.kv_present, a.layer, KEYS)?;
-        let mut values = context::pages(a.kv_present, a.layer, VALUES)?;
-        let mut index = context::pages(a.kv_present, a.layer, INDEX_KEYS)?;
-        let mut ring_keys = context::field(a.ring, a.layer, RING_KEYS)?;
-        let mut ring_positions = context::field(a.ring, a.layer, RING_POSITIONS)?;
-        let page = keys.page;
-        let kv_dtype = keys.blocks.dtype();
-        if !matches!(kv_dtype, DType::Bf16 | DType::Fp8)
-            || values.blocks.dtype() != kv_dtype
-            || keys.blocks.shape().get(1..) != Some(&[page, 1, HEAD][..])
-            || values.blocks.shape().get(1..) != keys.blocks.shape().get(1..)
-            || !page.is_multiple_of(COMPRESS)
-        {
-            return Err(Error::new(format!(
-                "{NAME}: keys {:?} {:?} and values {:?} {:?}: one BF16 or E4M3 head of {HEAD} a \
-                 position, in blocks of a multiple of {COMPRESS} positions",
-                keys.blocks.shape(),
-                kv_dtype,
-                values.blocks.shape(),
-                values.blocks.dtype()
-            )));
-        }
-        let kv_stride = block_stride("keys", &keys.blocks, HEAD)?;
-        if block_stride("values", &values.blocks, HEAD)? != kv_stride {
-            return Err(Error::new(format!(
-                "{NAME}: keys and values at block strides {:?} and {:?}",
-                keys.blocks.strides(),
-                values.blocks.strides()
-            )));
-        }
-        let encoded = kv_dtype == DType::Fp8;
-        if encoded != keys.scales.is_bound() || encoded != values.scales.is_bound() {
-            return Err(Error::new(format!(
-                "{NAME}: {kv_dtype:?} keys and values lent scales {} and {}: an E4M3 cache \
-                 reads one scale a block",
-                keys.scales.is_bound(),
-                values.scales.is_bound()
-            )));
-        }
-        let groups_per_block = page / COMPRESS;
-        if index.blocks.dtype() != DType::Bf16
-            || index.blocks.shape().get(1..) != Some(&[groups_per_block, INDEX_HEAD][..])
-        {
-            return Err(Error::new(format!(
-                "{NAME}: index keys {:?} {:?}, BF16 [blocks, {groups_per_block}, {INDEX_HEAD}] \
-                 expected",
-                index.blocks.shape(),
-                index.blocks.dtype()
-            )));
-        }
-        let index_stride = block_stride("index keys", &index.blocks, INDEX_HEAD)?;
-        let [_, index_width] = index.tables.shape()[..] else {
-            return Err(Error::new(format!(
-                "{NAME}: the index key tables are {:?}",
-                index.tables.shape()
-            )));
-        };
-        let [_, kv_width] = keys.tables.shape()[..] else {
-            return Err(Error::new(format!(
-                "{NAME}: the key tables are {:?}",
-                keys.tables.shape()
-            )));
-        };
-        if ring_keys.arena.dtype() != DType::Bf16 || ring_positions.arena.dtype() != DType::I32 {
-            return Err(Error::new(format!(
-                "{NAME}: a ring of {:?} keys and {:?} coordinates, BF16 and I32 expected",
-                ring_keys.arena.dtype(),
-                ring_positions.arena.dtype()
-            )));
-        }
-        let columns = index_width * groups_per_block;
-        // The cache's element type as the module reads it (`EVOSERVE_DTYPE_*`).
-        let kv_code = match encoded {
-            true => 6,
-            false => 4,
-        };
-
-        // The attention block's hyper-connection.
-        let hidden = padded(a.hidden, rows)?;
-        let block_output = padded(a.block_output, rows)?;
-        let logits = padded(a.logits, rows)?;
-        let mut attention = Hyper::new(rows);
-        hyper(
-            &module,
-            at,
-            &HyperInputs {
-                hidden: &hidden,
-                block: &block_output,
-                logits: &logits,
-                norm: a.attention_norm,
-                down: a.attention_down,
-                up: a.attention_up,
-                up_tiles: a.attention_up_tiles,
-            },
-            &mut attention,
+    }
+    for (col_name, column, dtype) in [
+        ("entries", a.entry, DType::U32),
+        ("positions", a.position, DType::I32),
+        ("state entries", a.state_entry, DType::U32),
+        ("live tokens", a.live, DType::U8),
+        ("leading tokens", a.leading, DType::I32),
+        ("trailing tokens", a.trailing, DType::I32),
+    ] {
+        expect(name, col_name, column, &[tokens], dtype)?;
+    }
+    if a.slots.is_bound() {
+        expect(name, "slots", a.slots, &[tokens], DType::U32)?;
+    }
+    if a.ring_override.is_bound() {
+        expect(
+            name,
+            "ring override",
+            a.ring_override,
+            &[tokens],
+            DType::U32,
         )?;
-        drop((hidden, block_output, logits));
+    }
+    expect(name, "inverse frequencies", a.inv_freq, &[32], DType::F32)?;
+    let lanes = a.axes.max(1).next_power_of_two();
+    if a.capacity == 0 || a.capacity > 8 || a.capacity * lanes > 32 || a.axes == 0 {
+        return Err(Error::new(format!(
+            "{name}: a ring of {} rows of {} coordinate axes",
+            a.capacity, a.axes
+        )));
+    }
+    let at = Extents {
+        rows,
+        tokens,
+        multiprocessors: properties.multiprocessors as usize,
+    };
+    let module = compute::module(SOURCE, &[])?;
 
-        // The dense projection, then the queries, the staged keys and values, the index keys and
-        // the ring.
-        let projected = match rows {
-            FOUR => {
-                let mut projected = Tensor::temporary(&[rows, SPARSE_PROJECTION_ROWS], DType::Bf16);
-                Launch::new(Stage::Project)
-                    .step(rows, tokens, at.multiprocessors)
-                    .read(Field::BlockInput, &attention.mixed)
-                    .read(Field::QkvTiles, a.projection_tiles)
-                    .write(Field::Projected, &mut projected)
-                    .run(&module)?;
-                projected
-            }
-            _ => product(&attention.mixed, a.projection, DType::Bf16)?,
-        };
-        let mut query = Tensor::temporary(&[rows, HEADS, HEAD], DType::Bf16);
-        let mut index_query = Tensor::temporary(&[rows, 4, INDEX_HEAD], DType::Bf16);
-        let mut key = Tensor::temporary(&[rows, 1, HEAD], DType::Bf16);
-        let mut value = Tensor::temporary(&[rows, 1, HEAD], DType::Bf16);
-        Launch::new(Stage::Prepare)
-            .step(rows, tokens, at.multiprocessors)
-            .read(Field::Projected, &projected)
-            .read(Field::QNorm, a.q_norm)
-            .read(Field::KNorm, a.k_norm)
-            .read(Field::IndexQNorm, a.index_q_norm)
-            .read(Field::IndexKNorm, a.index_k_norm)
-            .read(Field::InvFreq, a.inv_freq)
-            .read(Field::Position, a.position)
-            .read(Field::Entry, a.entry)
-            .read(Field::StateEntry, a.state_entry)
-            .read(Field::Live, a.live)
-            .read(Field::Leading, a.leading)
-            .read(Field::Trailing, a.trailing)
-            .write(Field::Query, &mut query)
-            .write(Field::IndexQuery, &mut index_query)
-            .write(Field::Key, &mut key)
-            .write(Field::Value, &mut value)
-            .write(Field::IndexKeys, &mut index.blocks)
-            .integer(Field::IndexStride, index_stride)
-            .integer(Field::GroupsPerBlock, groups_per_block)
-            .read(Field::IndexTables, &index.tables)
-            .integer(Field::IndexWidth, index_width)
-            .bound_mut(Field::IndexWritten, &mut index.written)
-            .read(Field::Slots, &keys.slots)
-            .write(Field::RingKeys, &mut ring_keys.arena)
-            .write(Field::RingPositions, &mut ring_positions.arena)
-            .read(Field::RingKeyPages, &ring_keys.pages)
-            .read(Field::RingPositionPages, &ring_positions.pages)
-            .bound(Field::TokenKeyPages, &ring_keys.token_pages)
-            .bound(Field::TokenPositionPages, &ring_positions.token_pages)
-            .integer(Field::Capacity, a.capacity)
-            .integer(Field::Lanes, lanes)
-            .integer(Field::Axes, a.axes)
-            // A BF16 cache takes the step's rows from this stage, at the lent slots; an E4M3
-            // cache from the runtime's write below, which keeps its block scales.
-            .integer(Field::KvDtype, kv_code)
-            .write(Field::KvKeys, &mut keys.blocks)
-            .write(Field::KvValues, &mut values.blocks)
-            .integer(Field::KvStride, kv_stride)
-            .integer(Field::Page, page)
-            .bound_mut(Field::KeyWritten, &mut keys.written)
-            .bound_mut(Field::ValueWritten, &mut values.written)
-            .run(&module)?;
-        drop((keys, values));
+    // The contexts: the cache's keys, values and index keys, and the ring's two fields.
+    let mut keys = context::pages(a.kv_present, a.layer, KEYS)?;
+    let mut values = context::pages(a.kv_present, a.layer, VALUES)?;
+    let mut index = context::pages(a.kv_present, a.layer, INDEX_KEYS)?;
+    let mut ring_keys = context::field(a.ring, a.layer, RING_KEYS)?;
+    let mut ring_positions = context::field(a.ring, a.layer, RING_POSITIONS)?;
+    let page = keys.page;
+    let kv_dtype = keys.blocks.dtype();
+    if !matches!(kv_dtype, DType::Bf16 | DType::Fp8)
+        || values.blocks.dtype() != kv_dtype
+        || keys.blocks.shape().get(1..) != Some(&[page, 1, HEAD][..])
+        || values.blocks.shape().get(1..) != keys.blocks.shape().get(1..)
+        || !page.is_multiple_of(COMPRESS)
+    {
+        return Err(Error::new(format!(
+            "{name}: keys {:?} {:?} and values {:?} {:?}: one BF16 or E4M3 head of {HEAD} a \
+             position, in blocks of a multiple of {COMPRESS} positions",
+            keys.blocks.shape(),
+            kv_dtype,
+            values.blocks.shape(),
+            values.blocks.dtype()
+        )));
+    }
+    let kv_stride = block_stride("keys", &keys.blocks, HEAD)?;
+    if block_stride("values", &values.blocks, HEAD)? != kv_stride {
+        return Err(Error::new(format!(
+            "{name}: keys and values at block strides {:?} and {:?}",
+            keys.blocks.strides(),
+            values.blocks.strides()
+        )));
+    }
+    let encoded = kv_dtype == DType::Fp8;
+    if encoded != keys.scales.is_bound() || encoded != values.scales.is_bound() {
+        return Err(Error::new(format!(
+            "{name}: {kv_dtype:?} keys and values lent scales {} and {}: an E4M3 cache \
+             reads one scale a block",
+            keys.scales.is_bound(),
+            values.scales.is_bound()
+        )));
+    }
+    let groups_per_block = page / COMPRESS;
+    if index.blocks.dtype() != DType::Bf16
+        || index.blocks.shape().get(1..) != Some(&[groups_per_block, INDEX_HEAD][..])
+    {
+        return Err(Error::new(format!(
+            "{name}: index keys {:?} {:?}, BF16 [blocks, {groups_per_block}, {INDEX_HEAD}] \
+             expected",
+            index.blocks.shape(),
+            index.blocks.dtype()
+        )));
+    }
+    let index_stride = block_stride("index keys", &index.blocks, INDEX_HEAD)?;
+    let [_, index_width] = index.tables.shape()[..] else {
+        return Err(Error::new(format!(
+            "{name}: the index key tables are {:?}",
+            index.tables.shape()
+        )));
+    };
+    let [_, kv_width] = keys.tables.shape()[..] else {
+        return Err(Error::new(format!(
+            "{name}: the key tables are {:?}",
+            keys.tables.shape()
+        )));
+    };
+    if ring_keys.arena.dtype() != DType::Bf16 || ring_positions.arena.dtype() != DType::I32 {
+        return Err(Error::new(format!(
+            "{name}: a ring of {:?} keys and {:?} coordinates, BF16 and I32 expected",
+            ring_keys.arena.dtype(),
+            ring_positions.arena.dtype()
+        )));
+    }
+    let columns = index_width * groups_per_block;
+    // The cache's element type as the module reads it (`EVOSERVE_DTYPE_*`).
+    let kv_code = match encoded {
+        true => 6,
+        false => 4,
+    };
 
-        if encoded {
-            // The step's own slots: the base writes each token at its own position.
-            let unbound = Tensor::unbound();
-            call::<KvWrite>(KvWriteArgs {
-                key: &key.narrow(0, 0, tokens)?,
-                value: &value.narrow(0, 0, tokens)?,
-                past: a.kv_past,
-                present: a.kv_present,
-                layer: a.layer,
-                lengths: &unbound,
-                offsets: &unbound,
-                queries: &unbound,
-                slots: &unbound,
-            })?;
-        }
-        drop((key, value));
+    // The attention block's hyper-connection.
+    let hidden = padded(a.hidden, rows)?;
+    let pending_padded = match has_pending {
+        true => Some((padded(a.block_output, rows)?, padded(a.logits, rows)?)),
+        false => None,
+    };
+    let mut attention = Hyper::new(rows);
+    hyper(
+        &module,
+        at,
+        &HyperInputs {
+            hidden: &hidden,
+            pending: pending_padded.as_ref().map(|(b, l)| (b, l)),
+            norm: a.attention_norm,
+            down: a.attention_down,
+            up: a.attention_up,
+            up_tiles: a.attention_up_tiles,
+        },
+        &mut attention,
+    )?;
+    drop((hidden, pending_padded));
 
-        // The index scores, the selection, the attention and its gate.
-        let keys = context::pages(a.kv_present, a.layer, KEYS)?;
-        let values = context::pages(a.kv_present, a.layer, VALUES)?;
-        let mut scores = Tensor::temporary(&[rows, columns], DType::F32);
-        let partition = columns > HISTOGRAM_COLUMNS && (rows > FOUR || columns > RADIX_COLUMNS);
-        let radix = columns > HISTOGRAM_COLUMNS && !partition;
-        let top_width = columns.div_ceil(4096) * 512;
-        let (mut top_scores, mut top_indices) = match partition {
-            true => (
-                Tensor::temporary(&[2, rows, top_width], DType::F32),
-                Tensor::temporary(&[2, rows, top_width], DType::I32),
-            ),
-            false => (Tensor::unbound(), Tensor::unbound()),
-        };
-        // The radix selector's exchange: 16 blocks of a token's row, 4096 bins and two counters
-        // each, and over more than 100 000 groups the tie pass's words: a row's member count,
-        // a word of padding and 2048 members of two words, then an arrival count a row.
-        let mut select_scratch = match radix {
-            true => {
-                let ties = match columns > TIE_COLUMNS {
-                    true => rows * (2 + 2 * 2048 + 1),
-                    false => 0,
-                };
-                Tensor::temporary(&[rows * 16 * (4096 + 2) + ties], DType::U32)
-            }
-            false => Tensor::unbound(),
-        };
-        let mut chosen = Tensor::temporary(&[rows, SELECTION], DType::I32);
-        let splits = splits_of(rows, encoded);
-        let mut partial = Tensor::temporary(&[rows, HEADS, splits, HEAD], DType::F32);
-        let mut lse = Tensor::temporary(&[rows, HEADS, splits], DType::F32);
-        let mut attended = Tensor::temporary(&[rows, HEADS * HEAD], DType::Bf16);
-        Launch::new(Stage::Attend)
-            .step(rows, tokens, at.multiprocessors)
-            .read(Field::Projected, &projected)
-            .read(Field::Position, a.position)
-            .read(Field::Entry, a.entry)
-            .read(Field::Live, a.live)
-            .read(Field::Leading, a.leading)
-            .read(Field::Trailing, a.trailing)
-            .read(Field::IndexQuery, &index_query)
-            .read(Field::IndexKeys, &index.blocks)
-            .integer(Field::IndexStride, index_stride)
-            .integer(Field::GroupsPerBlock, groups_per_block)
-            .read(Field::IndexTables, &index.tables)
-            .integer(Field::IndexWidth, index_width)
-            .read(Field::Query, &query)
-            .write(Field::Scores, &mut scores)
-            .integer(Field::Columns, columns)
-            .bound_mut(Field::TopScores, &mut top_scores)
-            .bound_mut(Field::TopIndices, &mut top_indices)
-            .integer(Field::TopWidth, top_width)
-            .write(Field::Chosen, &mut chosen)
-            .bound_mut(Field::SelectScratch, &mut select_scratch)
-            .read(Field::KvKeys, &keys.blocks)
-            .read(Field::KvValues, &values.blocks)
-            .bound(Field::KeyScales, &keys.scales)
-            .bound(Field::ValueScales, &values.scales)
-            .integer(Field::KvStride, kv_stride)
-            .integer(Field::Page, page)
-            .read(Field::KvTables, &keys.tables)
-            .integer(Field::KvWidth, kv_width)
-            .integer(Field::KvDtype, kv_code)
-            // The blocks both tensor maps cover: each field's view runs from its own offset to
-            // the arena's end, so the values' view holds fewer whole blocks than the keys'.
-            .integer(
-                Field::KvBlocks,
-                keys.blocks.shape()[0].min(values.blocks.shape()[0]),
-            )
-            .write(Field::Partial, &mut partial)
-            .write(Field::Lse, &mut lse)
-            .write(Field::Attended, &mut attended)
-            .run(&module)?;
-        drop((
-            scores,
-            top_scores,
-            top_indices,
-            select_scratch,
-            chosen,
-            partial,
-            lse,
-        ));
-        drop((
-            query,
-            index_query,
-            keys,
-            values,
-            index,
-            ring_keys,
-            ring_positions,
-        ));
-
-        // The output projection, all-reduced.
-        let mut output = Tensor::temporary(&[rows, SPARSE_HIDDEN], DType::Bf16);
-        let region = buffer.unicast.len();
-        match rows {
-            FOUR => Launch::new(Stage::Output)
+    // The dense projection, then the queries, the staged keys and values, the index keys and
+    // the ring.
+    let projected = match rows {
+        FOUR => {
+            let mut projected = Tensor::temporary(&[rows, SPARSE_PROJECTION_ROWS], DType::Bf16);
+            Launch::new(Stage::Project)
                 .step(rows, tokens, at.multiprocessors)
-                .read(Field::Attended, &attended)
-                .read(Field::OTiles, a.o_proj_tiles)
+                .read(Field::BlockInput, &attention.mixed)
+                .read(Field::QkvTiles, a.projection_tiles)
+                .write(Field::Projected, &mut projected)
+                .run(&module)?;
+            projected
+        }
+        _ => product(&attention.mixed, a.projection, DType::Bf16)?,
+    };
+    let mut query = Tensor::temporary(&[rows, HEADS, HEAD], DType::Bf16);
+    let mut index_query = Tensor::temporary(&[rows, 4, INDEX_HEAD], DType::Bf16);
+    let mut key = Tensor::temporary(&[rows, 1, HEAD], DType::Bf16);
+    let mut value = Tensor::temporary(&[rows, 1, HEAD], DType::Bf16);
+    // In a verification's chained drafter pass (`token_pages` bound and `ring_override` stated),
+    // each row reads and advances the snapshot page named by `ring_override[t]` in place. Outside
+    // verification (`token_pages` unbound), chained passes update the request's live ring page.
+    let chained_ring = ring_keys.token_pages.is_bound() && a.ring_override.is_bound();
+    let slots = match a.slots.is_bound() {
+        true => a.slots,
+        false => &keys.slots,
+    };
+    let mut prepare = Launch::new(Stage::Prepare)
+        .step(rows, tokens, at.multiprocessors)
+        .read(Field::Projected, &projected)
+        .read(Field::QNorm, a.q_norm)
+        .read(Field::KNorm, a.k_norm)
+        .read(Field::IndexQNorm, a.index_q_norm)
+        .read(Field::IndexKNorm, a.index_k_norm)
+        .read(Field::InvFreq, a.inv_freq)
+        .read(Field::Position, a.position)
+        .read(Field::Entry, a.entry)
+        .read(Field::StateEntry, a.state_entry)
+        .read(Field::Live, a.live)
+        .read(Field::Leading, a.leading)
+        .read(Field::Trailing, a.trailing)
+        .write(Field::Query, &mut query)
+        .write(Field::IndexQuery, &mut index_query)
+        .write(Field::Key, &mut key)
+        .write(Field::Value, &mut value)
+        .write(Field::IndexKeys, &mut index.blocks)
+        .integer(Field::IndexStride, index_stride)
+        .integer(Field::GroupsPerBlock, groups_per_block)
+        .read(Field::IndexTables, &index.tables)
+        .integer(Field::IndexWidth, index_width)
+        .bound_mut(Field::IndexWritten, &mut index.written)
+        .read(Field::Slots, slots)
+        .write(Field::RingKeys, &mut ring_keys.arena)
+        .write(Field::RingPositions, &mut ring_positions.arena)
+        .read(Field::RingKeyPages, &ring_keys.pages)
+        .read(Field::RingPositionPages, &ring_positions.pages)
+        .bound(Field::TokenKeyPages, &ring_keys.token_pages)
+        .bound(Field::TokenPositionPages, &ring_positions.token_pages)
+        .integer(Field::Capacity, a.capacity)
+        .integer(Field::Lanes, lanes)
+        .integer(Field::Axes, a.axes)
+        // A BF16 cache takes the step's rows from this stage, at the lent slots; an E4M3 cache
+        // from the runtime's write below, which keeps its block scales.
+        .integer(Field::KvDtype, kv_code)
+        .write(Field::KvKeys, &mut keys.blocks)
+        .write(Field::KvValues, &mut values.blocks)
+        .integer(Field::KvStride, kv_stride)
+        .integer(Field::Page, page)
+        .bound_mut(Field::KeyWritten, &mut keys.written)
+        .bound_mut(Field::ValueWritten, &mut values.written);
+    if chained_ring {
+        prepare = prepare.read(Field::RingOverride, a.ring_override);
+    }
+    prepare.run(&module)?;
+    drop((keys, values));
+
+    if encoded {
+        call::<KvWrite>(KvWriteArgs {
+            key: &key.narrow(0, 0, tokens)?,
+            value: &value.narrow(0, 0, tokens)?,
+            past: a.kv_past,
+            present: a.kv_present,
+            layer: a.layer,
+            lengths: a.lengths,
+            offsets: a.offsets,
+            queries: a.queries,
+            slots: a.slots,
+        })?;
+    }
+    drop((key, value));
+
+    // The index scores, the selection, the attention and its gate.
+    let keys = context::pages(a.kv_present, a.layer, KEYS)?;
+    let values = context::pages(a.kv_present, a.layer, VALUES)?;
+    let mut scores = Tensor::temporary(&[rows, columns], DType::F32);
+    let partition = columns > HISTOGRAM_COLUMNS && (rows > FOUR || columns > RADIX_COLUMNS);
+    let radix = columns > HISTOGRAM_COLUMNS && !partition;
+    let top_width = columns.div_ceil(4096) * 512;
+    let (mut top_scores, mut top_indices) = match partition {
+        true => (
+            Tensor::temporary(&[2, rows, top_width], DType::F32),
+            Tensor::temporary(&[2, rows, top_width], DType::I32),
+        ),
+        false => (Tensor::unbound(), Tensor::unbound()),
+    };
+    // The radix selector's exchange: 16 blocks of a token's row, 4096 bins and two counters each,
+    // and over more than 100 000 groups the tie pass's words: a row's member count, a word of
+    // padding and 2048 members of two words, then an arrival count a row.
+    let mut select_scratch = match radix {
+        true => {
+            let ties = match columns > TIE_COLUMNS {
+                true => rows * (2 + 2 * 2048 + 1),
+                false => 0,
+            };
+            Tensor::temporary(&[rows * 16 * (4096 + 2) + ties], DType::U32)
+        }
+        false => Tensor::unbound(),
+    };
+    let mut chosen = Tensor::temporary(&[rows, SELECTION], DType::I32);
+    let splits = splits_of(rows, encoded);
+    let mut partial = Tensor::temporary(&[rows, HEADS, splits, HEAD], DType::F32);
+    let mut lse = Tensor::temporary(&[rows, HEADS, splits], DType::F32);
+    let mut attended = Tensor::temporary(&[rows, HEADS * HEAD], DType::Bf16);
+    Launch::new(Stage::Attend)
+        .step(rows, tokens, at.multiprocessors)
+        .read(Field::Projected, &projected)
+        .read(Field::Position, a.position)
+        .read(Field::Entry, a.entry)
+        .read(Field::Live, a.live)
+        .read(Field::Leading, a.leading)
+        .read(Field::Trailing, a.trailing)
+        .read(Field::IndexQuery, &index_query)
+        .read(Field::IndexKeys, &index.blocks)
+        .integer(Field::IndexStride, index_stride)
+        .integer(Field::GroupsPerBlock, groups_per_block)
+        .read(Field::IndexTables, &index.tables)
+        .integer(Field::IndexWidth, index_width)
+        .read(Field::Query, &query)
+        .write(Field::Scores, &mut scores)
+        .integer(Field::Columns, columns)
+        .bound_mut(Field::TopScores, &mut top_scores)
+        .bound_mut(Field::TopIndices, &mut top_indices)
+        .integer(Field::TopWidth, top_width)
+        .write(Field::Chosen, &mut chosen)
+        .bound_mut(Field::SelectScratch, &mut select_scratch)
+        .read(Field::KvKeys, &keys.blocks)
+        .read(Field::KvValues, &values.blocks)
+        .bound(Field::KeyScales, &keys.scales)
+        .bound(Field::ValueScales, &values.scales)
+        .integer(Field::KvStride, kv_stride)
+        .integer(Field::Page, page)
+        .read(Field::KvTables, &keys.tables)
+        .integer(Field::KvWidth, kv_width)
+        .integer(Field::KvDtype, kv_code)
+        // The blocks both tensor maps cover: each field's view runs from its own offset to the
+        // arena's end, so the values' view holds fewer whole blocks than the keys'.
+        .integer(
+            Field::KvBlocks,
+            keys.blocks.shape()[0].min(values.blocks.shape()[0]),
+        )
+        .write(Field::Partial, &mut partial)
+        .write(Field::Lse, &mut lse)
+        .write(Field::Attended, &mut attended)
+        .run(&module)?;
+    drop((
+        scores,
+        top_scores,
+        top_indices,
+        select_scratch,
+        chosen,
+        partial,
+        lse,
+    ));
+    drop((
+        query,
+        index_query,
+        keys,
+        values,
+        index,
+        ring_keys,
+        ring_positions,
+    ));
+
+    // The output projection, all-reduced.
+    let mut output = Tensor::temporary(&[rows, SPARSE_HIDDEN], DType::Bf16);
+    let region = buffer.unicast.len();
+    match rows {
+        FOUR => Launch::new(Stage::Output)
+            .step(rows, tokens, at.multiprocessors)
+            .read(Field::Attended, &attended)
+            .read(Field::OTiles, a.o_proj_tiles)
+            .write(Field::ReduceOutput, &mut output)
+            .write(Field::Unicast, &mut buffer.unicast)
+            .write(Field::Multicast, &mut buffer.multicast)
+            .write(Field::Local, &mut buffer.local)
+            .integer(Field::RegionBytes, region)
+            .integer(Field::Rank, buffer.rank as usize)
+            .integer(Field::Ranks, buffer.ranks as usize)
+            .run_along(axis, &module)?,
+        _ => {
+            let projected_out = product(&attended, a.o_proj, DType::Bf16)?;
+            Launch::new(Stage::Reduce)
+                .step(rows, tokens, at.multiprocessors)
+                .read(Field::ReduceInput, &projected_out)
                 .write(Field::ReduceOutput, &mut output)
                 .write(Field::Unicast, &mut buffer.unicast)
                 .write(Field::Multicast, &mut buffer.multicast)
@@ -852,41 +952,96 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
                 .integer(Field::RegionBytes, region)
                 .integer(Field::Rank, buffer.rank as usize)
                 .integer(Field::Ranks, buffer.ranks as usize)
-                .run_along(axis, &module)?,
-            _ => {
-                let projected_out = product(&attended, a.o_proj, DType::Bf16)?;
-                Launch::new(Stage::Reduce)
-                    .step(rows, tokens, at.multiprocessors)
-                    .read(Field::ReduceInput, &projected_out)
-                    .write(Field::ReduceOutput, &mut output)
-                    .write(Field::Unicast, &mut buffer.unicast)
-                    .write(Field::Multicast, &mut buffer.multicast)
-                    .write(Field::Local, &mut buffer.local)
-                    .integer(Field::RegionBytes, region)
-                    .integer(Field::Rank, buffer.rank as usize)
-                    .integer(Field::Ranks, buffer.ranks as usize)
-                    .run_along(axis, &module)?;
-            }
+                .run_along(axis, &module)?;
         }
-        drop((attended, projected));
+    }
+    drop((attended, projected));
 
-        // The MoE block's hyper-connection.
-        let mut moe = Hyper::new(rows);
-        hyper(
-            &module,
+    // The MoE block's hyper-connection.
+    let mut moe = Hyper::new(rows);
+    hyper(
+        &module,
+        at,
+        &HyperInputs {
+            hidden: &attention.next,
+            pending: Some((&output, &attention.injection)),
+            norm: a.moe_norm,
+            down: a.moe_down,
+            up: a.moe_up,
+            up_tiles: a.moe_up_tiles,
+        },
+        &mut moe,
+    )?;
+    drop((attention, output));
+
+    Ok(AttentionDone {
+        moe,
+        at,
+        axis,
+        module,
+        buffer,
+    })
+}
+
+/// The sparse layer's kernel.
+pub struct NativeSparseLayer;
+
+impl Kernel<SparseLayer> for NativeSparseLayer {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the stages of one step in their order"
+    )]
+    fn launch(&self, a: SparseLayerArgs<'_>) -> Result<()> {
+        let unbound = Tensor::unbound();
+        let AttentionDone {
+            moe,
             at,
-            &HyperInputs {
-                hidden: &attention.next,
-                block: &output,
-                logits: &attention.injection,
-                norm: a.moe_norm,
-                down: a.moe_down,
-                up: a.moe_up,
-                up_tiles: a.moe_up_tiles,
-            },
-            &mut moe,
-        )?;
-        drop((attention, output));
+            axis,
+            module,
+            mut buffer,
+        } = run_attention(AttentionInputs {
+            operator: "sparse_layer",
+            hidden: a.hidden,
+            block_output: a.block_output,
+            logits: a.logits,
+            attention_norm: a.attention_norm,
+            attention_down: a.attention_down,
+            attention_up: a.attention_up,
+            attention_up_tiles: a.attention_up_tiles,
+            projection: a.projection,
+            projection_tiles: a.projection_tiles,
+            q_norm: a.q_norm,
+            k_norm: a.k_norm,
+            index_q_norm: a.index_q_norm,
+            index_k_norm: a.index_k_norm,
+            o_proj: a.o_proj,
+            o_proj_tiles: a.o_proj_tiles,
+            moe_norm: a.moe_norm,
+            moe_down: a.moe_down,
+            moe_up: a.moe_up,
+            moe_up_tiles: a.moe_up_tiles,
+            entry: a.entry,
+            position: a.position,
+            state_entry: a.state_entry,
+            live: a.live,
+            leading: a.leading,
+            trailing: a.trailing,
+            lengths: &unbound,
+            offsets: &unbound,
+            queries: &unbound,
+            slots: &unbound,
+            ring_override: &unbound,
+            inv_freq: a.inv_freq,
+            axes: a.axes,
+            kv_past: a.kv_past,
+            kv_present: a.kv_present,
+            ring: a.ring,
+            capacity: a.capacity,
+            layer: a.layer,
+            axis: a.axis,
+        })?;
+        let (rows, tokens) = (at.rows, at.tokens);
+        let region = buffer.unicast.len();
 
         // Routing, the routed experts and the combine with the shared expert, all-reduced.
         let routes = rows * TOP;
@@ -981,6 +1136,59 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
         *a.hidden_out = moe.next.narrow(0, 0, tokens)?;
         *a.block_out = combined.narrow(0, 0, tokens)?;
         *a.logits_out = moe.injection.narrow(0, 0, tokens)?;
+        Ok(())
+    }
+}
+
+/// The attention and hyper-connection stages of [`SparseLayer`] without its NVFP4 routed experts.
+pub struct NativeSparseLayerAttention;
+
+impl Kernel<SparseLayerAttention> for NativeSparseLayerAttention {
+    fn launch(&self, a: SparseLayerAttentionArgs<'_>) -> Result<()> {
+        let AttentionDone { moe, at, .. } = run_attention(AttentionInputs {
+            operator: "sparse_layer_attention",
+            hidden: a.hidden,
+            block_output: a.block_output,
+            logits: a.logits,
+            attention_norm: a.attention_norm,
+            attention_down: a.attention_down,
+            attention_up: a.attention_up,
+            attention_up_tiles: a.attention_up_tiles,
+            projection: a.projection,
+            projection_tiles: a.projection_tiles,
+            q_norm: a.q_norm,
+            k_norm: a.k_norm,
+            index_q_norm: a.index_q_norm,
+            index_k_norm: a.index_k_norm,
+            o_proj: a.o_proj,
+            o_proj_tiles: a.o_proj_tiles,
+            moe_norm: a.moe_norm,
+            moe_down: a.moe_down,
+            moe_up: a.moe_up,
+            moe_up_tiles: a.moe_up_tiles,
+            entry: a.entry,
+            position: a.position,
+            state_entry: a.state_entry,
+            live: a.live,
+            leading: a.leading,
+            trailing: a.trailing,
+            lengths: a.lengths,
+            offsets: a.offsets,
+            queries: a.queries,
+            slots: a.slots,
+            ring_override: a.ring_override,
+            inv_freq: a.inv_freq,
+            axes: a.axes,
+            kv_past: a.kv_past,
+            kv_present: a.kv_present,
+            ring: a.ring,
+            capacity: a.capacity,
+            layer: a.layer,
+            axis: a.axis,
+        })?;
+        *a.hidden_out = moe.next.narrow(0, 0, at.tokens)?;
+        *a.moe_input = moe.mixed.narrow(0, 0, at.tokens)?;
+        *a.logits_out = moe.injection.narrow(0, 0, at.tokens)?;
         Ok(())
     }
 }
@@ -1143,6 +1351,7 @@ impl Kernel<PackExperts> for NativePackExperts {
 
 pub(crate) fn register() {
     register::kernel::<SparseLayer>("", NativeSparseLayer);
+    register::kernel::<SparseLayerAttention>("", NativeSparseLayerAttention);
     register::kernel::<PackDenseTiles>("", NativePackDenseTiles);
     register::kernel::<PackStreamGates>("", NativePackStreamGates);
     register::kernel::<PackExperts>("", NativePackExperts);

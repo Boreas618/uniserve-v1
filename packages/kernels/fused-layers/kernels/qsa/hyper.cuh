@@ -35,22 +35,26 @@ __global__ void combine_norm_vector_kernel(const bf16* hidden, const bf16* block
         }
         return;
     }
-    float gain = 2.f * sigmoid(float(inj[row * inj_stride + part]) * .25f);
+    const bool has_block = (block != nullptr && inj != nullptr);
+    float gain = has_block ? 2.f * sigmoid(float(inj[row * inj_stride + part]) * .25f) : 0.f;
     uint2 h[Tiles], b[Tiles], w[Tiles];
     #pragma unroll
     for (int tile = 0; tile < Tiles; ++tile) {
         int d = (tile * Threads + threadIdx.x) * 4;
         h[tile] = *reinterpret_cast<const uint2*>(hidden + (row * HC + part) * H + d);
-        b[tile] = *reinterpret_cast<const uint2*>(block + row * H + d);
+        b[tile] = has_block ? *reinterpret_cast<const uint2*>(block + row * H + d) : make_uint2(0, 0);
         w[tile] = *reinterpret_cast<const uint2*>(weight + part * H + d);
     }
     float values[Tiles][4], sum = 0.f;
     #pragma unroll
     for (int tile = 0; tile < Tiles; ++tile) {
-        float2 h0 = unpack_bf16_pair(h[tile].x), h1 = unpack_bf16_pair(h[tile].y);
-        float2 b0 = unpack_bf16_pair(b[tile].x), b1 = unpack_bf16_pair(b[tile].y);
-        uint2 rounded = make_uint2(pack_bf16_pair(h0.x + b0.x * gain, h0.y + b0.y * gain),
-                                   pack_bf16_pair(h1.x + b1.x * gain, h1.y + b1.y * gain));
+        uint2 rounded = h[tile];
+        if (has_block) {
+            float2 h0 = unpack_bf16_pair(h[tile].x), h1 = unpack_bf16_pair(h[tile].y);
+            float2 b0 = unpack_bf16_pair(b[tile].x), b1 = unpack_bf16_pair(b[tile].y);
+            rounded = make_uint2(pack_bf16_pair(h0.x + b0.x * gain, h0.y + b0.y * gain),
+                                 pack_bf16_pair(h1.x + b1.x * gain, h1.y + b1.y * gain));
+        }
         float2 v0 = unpack_bf16_pair(rounded.x), v1 = unpack_bf16_pair(rounded.y);
         values[tile][0] = v0.x; values[tile][1] = v0.y;
         values[tile][2] = v1.x; values[tile][3] = v1.y;

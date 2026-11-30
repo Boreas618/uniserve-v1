@@ -175,6 +175,11 @@ impl DecoderLayer {
         self.fused.is_some()
     }
 
+    /// The layer's routed experts block.
+    pub(crate) fn mlp(&self) -> &SparseMoe {
+        &self.mlp
+    }
+
     /// The layer over `streams`, `[tokens, C · H]`, the streams the block before read, with
     /// that block's output and combine logits `pending` on them (`None` for a stack's first
     /// layer): `(streams, output, logits)`, the streams its feed-forward block read, the block's
@@ -523,7 +528,9 @@ impl Qwen4Exp {
     ) -> Result<Tensor> {
         let coordinates = self.coordinates(positions)?;
         let (cos, sin) = self.rotary.forward(&coordinates)?;
-        self.decode_with_rope(hidden, (ids, offsets), &coordinates, (&cos, &sin), state)
+        let (streams, _) =
+            self.decode_with_rope(hidden, (ids, offsets), &coordinates, (&cos, &sin), state)?;
+        Ok(streams)
     }
 
     fn decode_with_rope(
@@ -533,7 +540,7 @@ impl Qwen4Exp {
         coordinates: &Tensor,
         rope: (&Tensor, &Tensor),
         state: &mut Qwen4ExpState,
-    ) -> Result<Tensor> {
+    ) -> Result<(Tensor, bool)> {
         let tokens = hidden.len();
         let streams = self.config.hc_count;
 
@@ -582,12 +589,13 @@ impl Qwen4Exp {
         }
 
         // The last layer's output is folded in by the read-out.
-        match pending {
+        let out = match pending {
             Some((output, logits)) => {
-                HyperConnection::combine(&residual, &output, &logits, streams)
+                HyperConnection::combine(&residual, &output, &logits, streams)?
             }
-            None => Ok(residual),
-        }
+            None => residual,
+        };
+        Ok((out, fused))
     }
 }
 
@@ -727,7 +735,7 @@ impl Model for Qwen4Exp {
         let hidden = self.embed_tokens.forward(batch.ids)?;
         let coordinates = self.coordinates(batch.positions)?;
         let (cos, sin) = self.rotary.forward(&coordinates)?;
-        let streams = self.decode_with_rope(
+        let (streams, entry_fused) = self.decode_with_rope(
             hidden,
             (batch.ids, batch.offsets),
             &coordinates,
@@ -749,13 +757,19 @@ impl Model for Qwen4Exp {
 
         // The drafter reads the streams the stack leaves, at the step's own rotation.
         let verify = batch.function() == "verify";
+        let symmetric_four = entry_fused || collective::symmetric_ranks(Axis::Tensor)? == Some(4);
         let (cache, ring) = batch
             .contexts
             .mtp
             .as_mut()
             .ok_or_else(|| Error::new("a drafter whose draft cache the step lends none of"))?;
         let mut contexts = DraftContexts { cache, ring };
-        let drafter = Drafting { mtp, target: self };
+        let drafter = Drafting {
+            mtp,
+            target: self,
+            entry_fused,
+            symmetric_four,
+        };
         let (tokens, commit) = match verify {
             true => {
                 let (commit, committed) = mtp.chain().accept(

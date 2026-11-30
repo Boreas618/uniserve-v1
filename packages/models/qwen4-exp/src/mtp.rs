@@ -14,7 +14,10 @@
 //! model's embedding and head (the checkpoints carry no drafter copy of either).
 
 use evoserve::context;
-use layers::nn::{Columns, Linear, MtpChain, MtpStep, Pass, RmsNorm};
+use layers::nn::{
+    Columns, FUSED_STEP_TOKENS, HyperStreams, IndexedAttentionBlock, IndexedShape, Linear,
+    MtpChain, MtpStep, Pass, RmsNorm, StreamShape,
+};
 use layers::ops::KEYS;
 use layers::prelude::*;
 use layers::quantization::Quantization;
@@ -45,6 +48,9 @@ pub struct Mtp {
     fc_embedding: Linear,
     fc_hidden: Linear,
     layer: DecoderLayer,
+    /// Fused SM100a attention and hyper-connection stages for the drafter's layer, used on
+    /// decode, verification, and chained passes up to [`FUSED_STEP_TOKENS`] tokens.
+    fused_attention: Option<Box<IndexedAttentionBlock>>,
     /// The read-out of the drafter's streams: its norm and mix, without combine logits.
     hyper_connection_mixer: HyperConnection,
     streams: usize,
@@ -93,6 +99,33 @@ impl Mtp {
             pre_fc_norm_embedding.weight(),
         )?;
 
+        let layer_weights = mtp.at("layers").at(0);
+        let stream_shape = StreamShape {
+            streams,
+            hidden,
+            rank: text.hc_lowrank,
+        };
+        let attention_shape = IndexedShape {
+            heads: text.num_attention_heads,
+            kv_heads: text.num_key_value_heads,
+            head_dim: text.head_dim,
+            index_heads: text.indexer_n_heads,
+            index_dim: text.indexer_head_dim,
+            ratio: text.indexer_compress_ratio,
+            budget: text.indexer_budget,
+            capacity: RING_CAPACITY,
+        };
+        let fused_attention =
+            match IndexedAttentionBlock::serves(stream_shape, attention_shape, eps, mesh)? {
+                true => Some(Box::new(IndexedAttentionBlock::new(
+                    layer_weights.clone(),
+                    stream_shape,
+                    attention_shape,
+                    mesh,
+                )?)),
+                false => None,
+            };
+
         Ok(Self {
             pre_fc_norm_hidden: RmsNorm::centred(
                 mtp.at("pre_fc_norm_hidden"),
@@ -118,12 +151,13 @@ impl Mtp {
             // a PLE layer, outside the stack's routed blocks.
             layer: DecoderLayer::new(
                 text,
-                mtp.at("layers").at(0),
+                layer_weights,
                 quantization,
                 mesh,
                 (LayerType::FullAttention, 0, None),
                 (String::new(), RING_CAPACITY),
             )?,
+            fused_attention,
             hyper_connection_mixer: HyperConnection::new(
                 mtp.at("hyper_connection_mixer"),
                 quantization,
@@ -160,16 +194,8 @@ impl Mtp {
             .forward(&normalized.reshape(&[tokens * count, hidden])?)?;
         drop(normalized);
 
-        projected
-            .reshape(&[tokens, count, hidden])?
-            .to_dtype(DType::F32)?
-            .broadcast_add(
-                &embedded
-                    .to_dtype(DType::F32)?
-                    .reshape(&[tokens, 1, hidden])?,
-            )?
-            .to_dtype(embedded.dtype())?
-            .reshape(&[tokens, count * hidden])
+        HyperStreams::new(count, hidden)
+            .add_broadcast(&projected.reshape(&[tokens, count * hidden])?, &embedded)
     }
 }
 
@@ -178,6 +204,12 @@ impl Mtp {
 pub struct Drafting<'a> {
     pub mtp: &'a Mtp,
     pub target: &'a Qwen4Exp,
+    /// Whether the target's entry step meets the fused operators' bounds (at most four tokens per
+    /// request and at most [`FUSED_STEP_TOKENS`] tokens on a four-rank symmetric tensor axis).
+    pub entry_fused: bool,
+    /// Whether the tensor axis has four symmetric ranks (so chained passes, which always carry
+    /// one token per row, may use the fused attention block whenever `tokens <= FUSED_STEP_TOKENS`).
+    pub symmetric_four: bool,
 }
 
 impl<'c> MtpStep<DraftContexts<'c>> for Drafting<'_> {
@@ -197,15 +229,43 @@ impl<'c> MtpStep<DraftContexts<'c>> for Drafting<'_> {
         let streams = mtp.fuse(self.target, ids, hidden)?;
 
         // The pass's columns: the step's own in the entry pass (its rows' offsets and the
-        // positions they have seen), one token a row at the chain's positions in a chained pass.
+        // positions they have seen), one token a row at the chain's positions in a chained pass,
+        // masking `live` off for padding rows (`queries[e] == 0`).
         let columns = match pass.is_entry() {
             true => {
                 let (past, present) = contexts.cache.split();
                 let offsets = context::pages(present, 0, KEYS)?.offsets;
                 Columns::new(&offsets, past, tokens)?
             }
-            false => Columns::new(pass.offsets, pass.lengths, tokens)?,
+            false => Columns::with_queries(pass.offsets, pass.lengths, pass.queries, tokens)?,
         };
+
+        let can_fuse = match pass.is_entry() {
+            true => self.entry_fused,
+            false => self.symmetric_four && tokens <= FUSED_STEP_TOKENS,
+        };
+        if can_fuse && let Some(attn) = &mtp.fused_attention {
+            let axes = self.target.config().mrope_axes();
+            let (streams, moe_input, logits) = attn.forward(
+                &streams,
+                None,
+                &columns,
+                (self.target.rotary().inv_freq(), axes),
+                contexts.cache,
+                contexts.ring,
+                0,
+                (
+                    pass.lengths,
+                    pass.offsets,
+                    pass.queries,
+                    pass.slots,
+                    pass.last,
+                ),
+            )?;
+            let output = mtp.layer.mlp().forward(&moe_input)?.reduce()?;
+            return HyperConnection::combine(&streams, &output, &logits, mtp.streams);
+        }
+
         let coordinates = self.target.coordinates(pass.positions)?;
         let placement = Placement {
             lengths: pass.lengths,

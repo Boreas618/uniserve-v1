@@ -127,6 +127,58 @@ operator! {
 }
 
 operator! {
+    /// The attention and hyper-connection stages of [`SparseLayer`] without its routed experts:
+    /// runs the attention hyper-connection, indexed sparse attention (with optional per-pass
+    /// placement overrides `lengths`, `offsets`, `queries`, `slots`, `ring_override`), output
+    /// projection + all-reduce, and the MoE hyper-connection, returning `(hidden_out, moe_input,
+    /// logits_out)` so callers with non-NVFP4 routed experts (such as a BF16 MTP drafter) share
+    /// the fused SM100a attention and hyper-connection kernels.
+    SparseLayerAttention, SparseLayerAttentionArgs = "sparse_layer_attention" {
+        hidden: read,
+        block_output: read,
+        logits: read,
+        attention_norm: read,
+        attention_down: read,
+        attention_up: read,
+        attention_up_tiles: read,
+        projection: read,
+        projection_tiles: read,
+        q_norm: read,
+        k_norm: read,
+        index_q_norm: read,
+        index_k_norm: read,
+        o_proj: read,
+        o_proj_tiles: read,
+        moe_norm: read,
+        moe_down: read,
+        moe_up: read,
+        moe_up_tiles: read,
+        entry: read,
+        position: read,
+        state_entry: read,
+        live: read,
+        leading: read,
+        trailing: read,
+        lengths: read,
+        offsets: read,
+        queries: read,
+        slots: read,
+        ring_override: read,
+        inv_freq: read,
+        axes: integer,
+        kv_past: read,
+        kv_present: write,
+        ring: write,
+        capacity: integer,
+        layer: integer,
+        axis: integer,
+        hidden_out: output,
+        moe_input: output,
+        logits_out: output,
+    }
+}
+
+operator! {
     /// A dense BF16 weight `[columns, inner]` packed into the tiles of the layer's four-row
     /// products, `out` U8 (its own layout, `ceil(columns / 16) · 8 · ceil(inner / 128) · 512`
     /// bytes), at the model's open.

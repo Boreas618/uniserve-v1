@@ -52,6 +52,26 @@ impl Columns {
     /// whose entries have seen `lengths` tokens each (`[entries]`, the appended context's past
     /// half).
     pub fn new(offsets: &Tensor, lengths: &Tensor, tokens: usize) -> Result<Self> {
+        Self::build(offsets, lengths, None, tokens)
+    }
+
+    /// Like [`Self::new`], masking `live` to zero for any entry whose `queries[e] == 0`
+    /// (chained drafter passes where padding rows carry unit spans in `offsets`).
+    pub fn with_queries(
+        offsets: &Tensor,
+        lengths: &Tensor,
+        queries: &Tensor,
+        tokens: usize,
+    ) -> Result<Self> {
+        Self::build(offsets, lengths, Some(queries), tokens)
+    }
+
+    fn build(
+        offsets: &Tensor,
+        lengths: &Tensor,
+        queries: Option<&Tensor>,
+        tokens: usize,
+    ) -> Result<Self> {
         let entries = offsets
             .len()
             .checked_sub(1)
@@ -64,6 +84,11 @@ impl Columns {
             })?;
         let offsets = offsets.contiguous()?;
         let lengths = lengths.contiguous()?;
+        let has_queries = usize::from(queries.is_some());
+        let queries_buf = match queries {
+            Some(q) => q.contiguous()?,
+            None => lengths.narrow(0, 0, lengths.len())?,
+        };
 
         let mut entry = Tensor::temporary(&[tokens], DType::U32);
         let mut position = Tensor::temporary(&[tokens], DType::I32);
@@ -79,6 +104,7 @@ impl Columns {
                 &mut [
                     Arg::Read(&offsets),
                     Arg::Read(&lengths),
+                    Arg::Read(&queries_buf),
                     Arg::Write(&mut entry),
                     Arg::Write(&mut position),
                     Arg::Write(&mut live),
@@ -86,6 +112,7 @@ impl Columns {
                     Arg::Write(&mut trailing),
                     Arg::from(tokens),
                     Arg::from(entries),
+                    Arg::from(has_queries),
                 ],
             )?;
         }

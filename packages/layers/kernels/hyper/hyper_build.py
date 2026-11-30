@@ -64,6 +64,18 @@ def compile(request):
             "count": "i32",
             "hidden": "i32",
         }
+    elif kernel_name in (
+        "evoserve_hyper_add_broadcast_bf16",
+        "evoserve_hyper_add_broadcast_f32",
+    ):
+        signature = {
+            "streams": ptr,
+            "addend": ptr,
+            "out": ptr,
+            "tokens": "i32",
+            "count": "i32",
+            "hidden": "i32",
+        }
     else:
         raise SystemExit(f"unsupported hyper kernel {kernel_name!r}")
 
