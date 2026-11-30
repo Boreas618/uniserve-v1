@@ -27,7 +27,7 @@ use sha2::Digest as _;
 use crate::key::hex;
 
 /// The package's manifest.
-pub const MANIFEST: &str = "Cargo.toml";
+pub use crate::MANIFEST;
 
 /// The lockfile beside the manifest, or at the root of the workspace the package belongs to.
 pub const LOCKFILE: &str = "Cargo.lock";
