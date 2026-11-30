@@ -34,12 +34,12 @@
 //   peer polling.
 // - Path 2 (One-shot, `total_bytes <= 1 MiB`): 1024 threads/CTA (0 dynamic SMEM), 256-bit
 //   staging, single NVSwitch barrier, fused `multimem.ld_reduce` + GatedResidualNorm.
-// - Path 3a (`rows <= sms`, e.g. BS=8/16): 1024 threads/CTA (0 dynamic SMEM -> full PDL
-//   co-residency, 0 spills), register-precomputed gate before `wait`, 256-bit staging, and
-//   all-SM coalesced Step-2 `multimem.ld_reduce + multimem.st`.
-// - Path 3b (`rows > sms`, e.g. BS=32/64/prefill): 512 threads/CTA × 2 CTAs/SM = 296 concurrent
-//   CTAs, 64 KiB dynamic SMEM gate precomputed before `wait`, 0 spills, 256-bit staging, all-SM
-//   coalesced Step 2, and `row_v[2]` register-cached `sh`/`br`.
+// - Path 3a (`rows <= sms`, e.g. BS=8/16): 1024 threads/CTA across all `sms` SMs (0 dynamic SMEM
+//   -> full PDL co-residency, 0 spills), register-precomputed gate before `wait`, 256-bit staging,
+//   and all-SM coalesced Step-2 `multimem.ld_reduce + multimem.st`.
+// - Path 3b (`rows > sms`, e.g. BS=32/64/prefill): 1024 threads/CTA × 1 CTA/SM (`sms` CTAs),
+//   64 KiB dynamic SMEM/SM gate precomputed before `wait`, register-resident `res[8]` (zero
+//   re-read of `residual_ptr`), 0 spills, 256-bit staging, and all-SM coalesced Step 2.
 //
 // PDL safety: every step-produced and collective buffer pointer omits `__restrict__` so `ptxas`
 // never emits read-only-cache (`ld.global.nc`) loads or hoists step reads above
@@ -74,8 +74,6 @@ constexpr int64_t kLocalBytes = kLamportLocalOffset + kStateBytes;
 
 constexpr int kWideThreads = 1024;
 constexpr int kWideWarps = kWideThreads / 32;  // 32 warps (1 CTA/SM = 1024 threads/SM)
-constexpr int kDualThreads = 512;
-constexpr int kDualWarps = kDualThreads / 32;  // 16 warps (2 CTAs/SM = 1024 threads/SM)
 constexpr int64_t kMaxHidden = 8192;
 constexpr int kMaxSms = 256;
 
@@ -1040,10 +1038,14 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_twoshot_w32_b
 }
 
 // Path 3b: Two-shot NVSwitch scatter-reduce + all-gather + GatedResidualNorm for `rows > sms`
-// (BS=32, BS=64, prefill). 512 threads/CTA × 2 CTAs/SM = 296 concurrent CTAs on 148-SM GB200,
-// 64 KiB SMEM/CTA (128 KiB/SM -> 100 KiB/SM free for PDL), <= 64 regs, 0 spills.
+// (BS=32, BS=64, prefill). 1024 threads/CTA × 1 CTA/SM = 148 CTAs on GB200:
+// - 64 KiB dynamic SMEM/SM (vs 128 KiB/SM for 2 CTAs/SM), leaving 164 KiB/SM free for PDL
+//   co-residency with upstream `mxfp4_fused_moe` and downstream `qkv_proj`/`router`.
+// - Register-resident `float res[8]` eliminates the second 18.87 MB read of `residual_ptr`
+//   across all 128 layers (`2.4 GB/step` saved at BS=64) with 0 spills and <= 64 regs/thread.
+// - Half as many pre-wait `expf`/`sqrtf` calls and half as many CTA barrier arrivals (148 vs 296).
 template <bool kShared>
-__global__ void __launch_bounds__(kDualThreads, 2) evoserve_ar_grn_twoshot_w16c2_bf16(
+__global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_twoshot_w32_smem_bf16(
     const void* branch_ptr,
     const void* shared_ptr,
     const float* __restrict__ shared_weight,
@@ -1074,20 +1076,17 @@ __global__ void __launch_bounds__(kDualThreads, 2) evoserve_ar_grn_twoshot_w16c2
   const int32_t row_u4 = static_cast<int32_t>(hidden >> 3);
   const int64_t branch_u4 = rows * static_cast<int64_t>(row_u4);
   const int64_t total_u4 = kShared ? (2LL * branch_u4) : branch_u4;
+  const bool valid_col = tid < row_u4;
+  const int32_t col = tid << 3;
 
-  // Precompute all `s_pw_ci` and `s_ki` into SMEM BEFORE `griddepcontrol.wait`:
-  // completely removes 96 `expf` + 64 `sqrtf` + 32 `fdiv` per thread from BS=64's critical path!
-#pragma unroll
-  for (int c = 0; c < 2; ++c) {
-    const int32_t col_u4 = tid + c * kDualThreads;
-    if (col_u4 < row_u4) {
-      const int32_t col = col_u4 << 3;
-      precompute_gate_smem_8(post_weight, gate, s_pw_ci, s_ki, col);
-      if ((tid & 3) == 0) {
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(next_weight + col));
-        if constexpr (kShared) {
-          asm volatile("prefetch.global.L2 [%0];" ::"l"(shared_weight + col));
-        }
+  // Precompute `s_pw_ci` and `s_ki` into 64 KiB SMEM BEFORE `griddepcontrol.wait`:
+  // 1 `uint4`/thread (8 elements) -> zero live gate registers across collectives & 0 spills.
+  if (valid_col) {
+    precompute_gate_smem_8(post_weight, gate, s_pw_ci, s_ki, col);
+    if ((tid & 3) == 0) {
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(next_weight + col));
+      if constexpr (kShared) {
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(shared_weight + col));
       }
     }
   }
@@ -1105,9 +1104,9 @@ __global__ void __launch_bounds__(kDualThreads, 2) evoserve_ar_grn_twoshot_w16c2
   const uint4* br_src = reinterpret_cast<const uint4*>(branch_ptr);
   const uint4* sh_src = reinterpret_cast<const uint4*>(shared_ptr);
   uint4* u4 = reinterpret_cast<uint4*>(uc_buf_ptr);
-  stage_copy_u4<kDualThreads>(u4, br_src, branch_u4, bid, tid, static_cast<int32_t>(gridDim.x));
+  stage_copy_u4<kWideThreads>(u4, br_src, branch_u4, bid, tid, static_cast<int32_t>(gridDim.x));
   if constexpr (kShared) {
-    stage_copy_u4<kDualThreads>(
+    stage_copy_u4<kWideThreads>(
         u4 + branch_u4, sh_src, branch_u4, bid, tid, static_cast<int32_t>(gridDim.x));
   }
 
@@ -1125,7 +1124,7 @@ __global__ void __launch_bounds__(kDualThreads, 2) evoserve_ar_grn_twoshot_w16c2
   // Step 2: All-SM coalesced NVSwitch scatter-reduce + broadcast of this rank's `1 / nranks` shard.
   const int64_t r_base = (rank * total_u4) / nranks;
   const int64_t r_end = ((rank + 1) * total_u4) / nranks;
-  twoshot_reduce_broadcast<kDualThreads>(
+  twoshot_reduce_broadcast<kWideThreads>(
       reinterpret_cast<uint32_t*>(mc_buf_ptr), r_base, r_end, bid, tid,
       static_cast<int32_t>(gridDim.x));
 
@@ -1140,123 +1139,84 @@ __global__ void __launch_bounds__(kDualThreads, 2) evoserve_ar_grn_twoshot_w16c2
       (seq * 2ULL) * static_cast<uint64_t>(arrival_stride),
       (seq * 2ULL) * static_cast<uint64_t>(nranks));
 
-  // Step 3: Zero-spill gated residual norm reading precomputed `s_pw_ci`/`s_ki` from SMEM and
-  // caching `sh`/`br` in `uint4 row_v[2]` (8 regs) to eliminate duplicate `uc_buf` reads and `s_br`.
-  __shared__ float s_warp[3][kDualWarps];
+  // Step 3: Zero-reread, zero-spill gated residual norm.
+  // Each thread owns 8 elements (`1 uint4`), keeping `res[8]` in registers between the residual
+  // update and final RMSNorm output write (no second read of `residual_ptr`).
+  __shared__ float s_warp[3][kWideWarps];
   const float inv_hidden = 1.0f / static_cast<float>(hidden);
   for (int64_t r = bid; r < rows; r += gridDim.x) {
-    const int64_t br_base = r * row_u4;
-    const int64_t sh_base = branch_u4 + br_base;
-    const int64_t row_off = r * hidden;
+    const int64_t br_idx = r * row_u4 + tid;
+    const int64_t row_off = r * hidden + col;
 
-    uint4 row_v[2];
+    float br[8];
     float br_ss = 0.0f;
     if constexpr (kShared) {
+      float sh[8];
       float sh_ss = 0.0f;
+      if (valid_col) {
+        unpack_bf16x8(u4[branch_u4 + br_idx], sh);
 #pragma unroll
-      for (int c = 0; c < 2; ++c) {
-        const int32_t col_u4 = tid + c * kDualThreads;
-        if (col_u4 < row_u4) {
-          row_v[c] = u4[sh_base + col_u4];
-          float sh[8];
-          unpack_bf16x8(row_v[c], sh);
-#pragma unroll
-          for (int i = 0; i < 8; ++i) {
-            sh_ss = fmaf(sh[i], sh[i], sh_ss);
-          }
+        for (int i = 0; i < 8; ++i) {
+          sh_ss = fmaf(sh[i], sh[i], sh_ss);
         }
       }
       const float sh_inv =
-          rsqrtf(block_reduce_sum<kDualWarps>(sh_ss, s_warp[0], warp, lane) * inv_hidden + eps);
+          rsqrtf(block_reduce_sum<kWideWarps>(sh_ss, s_warp[0], warp, lane) * inv_hidden + eps);
+      if (valid_col) {
+        float sw[8];
+        unpack_bf16x8(u4[br_idx], br);
+        ldg_f32x8(shared_weight + col, sw);
 #pragma unroll
-      for (int c = 0; c < 2; ++c) {
-        const int32_t col_u4 = tid + c * kDualThreads;
-        if (col_u4 < row_u4) {
-          const int32_t col = col_u4 << 3;
-          float sh[8];
-          float br[8];
-          unpack_bf16x8(row_v[c], sh);
-          unpack_bf16x8(u4[br_base + col_u4], br);
-          const float4 sw0 = __ldg(reinterpret_cast<const float4*>(shared_weight + col));
-          const float4 sw1 = __ldg(reinterpret_cast<const float4*>(shared_weight + col + 4));
-          const float sw[8] = {sw0.x, sw0.y, sw0.z, sw0.w, sw1.x, sw1.y, sw1.z, sw1.w};
-#pragma unroll
-          for (int i = 0; i < 8; ++i) {
-            const float sh_norm =
-                __bfloat162float(__float2bfloat16_rn((sh[i] * sh_inv) * sw[i]));
-            br[i] = __bfloat162float(__float2bfloat16_rn(br[i] + sh_norm));
-            br_ss = fmaf(br[i], br[i], br_ss);
-          }
-          row_v[c] = pack_bf16x8(br);
+        for (int i = 0; i < 8; ++i) {
+          const float sh_norm =
+              __bfloat162float(__float2bfloat16_rn((sh[i] * sh_inv) * sw[i]));
+          br[i] = __bfloat162float(__float2bfloat16_rn(br[i] + sh_norm));
+          br_ss = fmaf(br[i], br[i], br_ss);
         }
       }
     } else {
+      if (valid_col) {
+        unpack_bf16x8(u4[br_idx], br);
 #pragma unroll
-      for (int c = 0; c < 2; ++c) {
-        const int32_t col_u4 = tid + c * kDualThreads;
-        if (col_u4 < row_u4) {
-          row_v[c] = u4[br_base + col_u4];
-          float br[8];
-          unpack_bf16x8(row_v[c], br);
-#pragma unroll
-          for (int i = 0; i < 8; ++i) {
-            br_ss = fmaf(br[i], br[i], br_ss);
-          }
+        for (int i = 0; i < 8; ++i) {
+          br_ss = fmaf(br[i], br[i], br_ss);
         }
       }
     }
 
     const float br_inv =
-        rsqrtf(block_reduce_sum<kDualWarps>(br_ss, s_warp[1], warp, lane) * inv_hidden + eps);
+        rsqrtf(block_reduce_sum<kWideWarps>(br_ss, s_warp[1], warp, lane) * inv_hidden + eps);
 
+    float res[8];
     float res_ss = 0.0f;
+    if (valid_col) {
+      const float4 pwc0 = *reinterpret_cast<const float4*>(s_pw_ci + col);
+      const float4 pwc1 = *reinterpret_cast<const float4*>(s_pw_ci + col + 4);
+      const float4 ki0 = *reinterpret_cast<const float4*>(s_ki + col);
+      const float4 ki1 = *reinterpret_cast<const float4*>(s_ki + col + 4);
+      const float pwc[8] = {pwc0.x, pwc0.y, pwc0.z, pwc0.w, pwc1.x, pwc1.y, pwc1.z, pwc1.w};
+      const float ki[8] = {ki0.x, ki0.y, ki0.z, ki0.w, ki1.x, ki1.y, ki1.z, ki1.w};
+      load_f32x8(residual_ptr + row_off, res);
 #pragma unroll
-    for (int c = 0; c < 2; ++c) {
-      const int32_t col_u4 = tid + c * kDualThreads;
-      if (col_u4 < row_u4) {
-        const int32_t col = col_u4 << 3;
-        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&row_v[c]);
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          const int32_t hc = col + h * 4;
-          const float2 bf0 = __bfloat1622float2(b2[h * 2 + 0]);
-          const float2 bf1 = __bfloat1622float2(b2[h * 2 + 1]);
-          const float4 pwc4 = *reinterpret_cast<const float4*>(s_pw_ci + hc);
-          const float4 ki4 = *reinterpret_cast<const float4*>(s_ki + hc);
-          const float4 r4 = *reinterpret_cast<const float4*>(residual_ptr + row_off + hc);
-          const float rv0 = fmaf(bf0.x * br_inv, pwc4.x, ki4.x * r4.x);
-          const float rv1 = fmaf(bf0.y * br_inv, pwc4.y, ki4.y * r4.y);
-          const float rv2 = fmaf(bf1.x * br_inv, pwc4.z, ki4.z * r4.z);
-          const float rv3 = fmaf(bf1.y * br_inv, pwc4.w, ki4.w * r4.w);
-          res_ss = fmaf(rv0, rv0, res_ss);
-          res_ss = fmaf(rv1, rv1, res_ss);
-          res_ss = fmaf(rv2, rv2, res_ss);
-          res_ss = fmaf(rv3, rv3, res_ss);
-          *reinterpret_cast<float4*>(residual_ptr + row_off + hc) =
-              make_float4(rv0, rv1, rv2, rv3);
-        }
+      for (int i = 0; i < 8; ++i) {
+        res[i] = fmaf(br[i] * br_inv, pwc[i], ki[i] * res[i]);
+        res_ss = fmaf(res[i], res[i], res_ss);
       }
+      store_f32x8(residual_ptr + row_off, res);
     }
 
     const float res_inv =
-        rsqrtf(block_reduce_sum<kDualWarps>(res_ss, s_warp[2], warp, lane) * inv_hidden + eps);
+        rsqrtf(block_reduce_sum<kWideWarps>(res_ss, s_warp[2], warp, lane) * inv_hidden + eps);
 
+    if (valid_col) {
+      float nw[8];
+      float out_f[8];
+      ldg_f32x8(next_weight + col, nw);
 #pragma unroll
-    for (int c = 0; c < 2; ++c) {
-      const int32_t col_u4 = tid + c * kDualThreads;
-      if (col_u4 < row_u4) {
-        const int32_t col = col_u4 << 3;
-        float r_val[8];
-        float nw[8];
-        float out_f[8];
-        load_f32x8(residual_ptr + row_off + col, r_val);
-        ldg_f32x8(next_weight + col, nw);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          out_f[i] = r_val[i] * res_inv * nw[i];
-        }
-        *reinterpret_cast<uint4*>(next_ptr + row_off + col) = pack_bf16x8(out_f);
+      for (int i = 0; i < 8; ++i) {
+        out_f[i] = res[i] * res_inv * nw[i];
       }
+      *reinterpret_cast<uint4*>(next_ptr + row_off) = pack_bf16x8(out_f);
     }
     if (r + gridDim.x < rows) {
       __syncthreads();
@@ -1309,8 +1269,8 @@ cudaError_t ensure_all_dynamic_smem() {
     return cudaSuccess;
   }
   const void* kernels[] = {
-      reinterpret_cast<const void*>(evoserve_ar_grn_twoshot_w16c2_bf16<false>),
-      reinterpret_cast<const void*>(evoserve_ar_grn_twoshot_w16c2_bf16<true>),
+      reinterpret_cast<const void*>(evoserve_ar_grn_twoshot_w32_smem_bf16<false>),
+      reinterpret_cast<const void*>(evoserve_ar_grn_twoshot_w32_smem_bf16<true>),
   };
   for (const void* fn : kernels) {
     cudaError_t err =
@@ -1464,7 +1424,10 @@ int32_t launch(evoserve_all_reduce_gated_residual_norm_call* call, cudaStream_t 
         reinterpret_cast<char*>(next_bf16) + first * row_bytes_bf16);
     cudaError_t status;
     if (rows <= sms) {
-      const int w32_grid = static_cast<int>(rows);
+      // Launch across all `sms` SMs so Step 1 staging and Step 2 NVSwitch reduce-broadcast run at
+      // full bandwidth even when `rows < sms` (e.g. BS=8 `rows=72`), while CTAs >= rows exit right
+      // after barrier 2, releasing half the GPU early for downstream PDL kernels.
+      const int w32_grid = sms;
       auto kernel = has_shared ? evoserve_ar_grn_twoshot_w32_bf16<true>
                                : evoserve_ar_grn_twoshot_w32_bf16<false>;
       status = launch_pdl(
@@ -1473,11 +1436,10 @@ int32_t launch(evoserve_all_reduce_gated_residual_norm_call* call, cudaStream_t 
           static_cast<void*>(mc + kTwoShotOffset), mc_flag2, uc_flag2, state2, call->rank,
           call->ranks, rows, call->hidden, call->eps, static_cast<int32_t>(max_two_ctas));
     } else {
-      const int two_grid = rows < max_two_ctas ? static_cast<int>(rows) : max_two_ctas;
-      auto kernel = has_shared ? evoserve_ar_grn_twoshot_w16c2_bf16<true>
-                               : evoserve_ar_grn_twoshot_w16c2_bf16<false>;
+      auto kernel = has_shared ? evoserve_ar_grn_twoshot_w32_smem_bf16<true>
+                               : evoserve_ar_grn_twoshot_w32_smem_bf16<false>;
       status = launch_pdl(
-          kernel, two_grid, kDualThreads, gate_smem_bytes, stream, b_ptr, s_ptr, shared_w, post_w,
+          kernel, sms, kWideThreads, gate_smem_bytes, stream, b_ptr, s_ptr, shared_w, post_w,
           gate_w, r_ptr, next_w, n_ptr, static_cast<void*>(uc + kTwoShotOffset),
           static_cast<void*>(mc + kTwoShotOffset), mc_flag2, uc_flag2, state2, call->rank,
           call->ranks, rows, call->hidden, call->eps, static_cast<int32_t>(max_two_ctas));
