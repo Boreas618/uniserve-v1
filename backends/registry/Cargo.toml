@@ -36,8 +36,8 @@ wasmtime.workspace = true
 tracing.workspace = true
 # The pool of the lowest CPU priority that compiles modules (`compiling`): wasmtime compiles a
 # module's functions in parallel on the rayon pool it is run in.
-libc.workspace = true
 rayon.workspace = true
+rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
 # The standalone probe packages, whose probes the tests close through the base's side
