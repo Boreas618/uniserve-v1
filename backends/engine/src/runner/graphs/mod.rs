@@ -97,16 +97,14 @@ mod update;
 pub(crate) use self::barrier::LaunchBarrier;
 pub(crate) use self::update::input_bound;
 use self::update::{
-    Cuda, Prepared, State, backend, begin_preparing, bracket, check_prepared_copies,
-    check_steady_for_next, first_uses, needs_generation_capture, same_launches, shadowed,
-    split_region,
+    Cuda, Prepared, State, backend, bracket, check_prepared_copies, first_uses,
+    needs_generation_capture, same_launches, shadowed, split_region,
 };
 pub use self::update::{Graph, Launches, Probed};
 pub(crate) use self::update::{RetargetPlan, Retargeted};
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -115,7 +113,6 @@ use ops::allocator::ALIGNMENT;
 use ops::breaks::BREAK;
 use ops::{Context, ContextGuard};
 use platform::{DeviceRange, Event, EventFlags, Issued, Lease, Stream};
-use proto::report::KernelLaunch;
 use tensor::{DType, Device, Shape, Tensor};
 
 use self::capture::{Executable, kernels_of};
@@ -940,356 +937,6 @@ impl Graphs {
         }
     }
 
-    /// The launches of every captured bucket's graph the serving generation serves from
-    /// ([`Graphs::served_launches`]), with the replays of the bucket since the graphs were made:
-    /// what a generation's forward of each bucket is compared with before it is captured again.
-    pub(crate) fn held(&self) -> Vec<(Bucket, Launches, u64)> {
-        let buckets: BTreeSet<Bucket> = self
-            .state
-            .borrow()
-            .graphs
-            .keys()
-            .map(|(bucket, _)| bucket.clone())
-            .collect();
-
-        buckets
-            .into_iter()
-            .filter_map(|bucket| {
-                let launches = self.served_launches(&bucket)?;
-                let uses = self.state.borrow().uses.get(&bucket).copied().unwrap_or(0);
-                Some((bucket, launches, uses))
-            })
-            .collect()
-    }
-
-    /// The serving generation's resident set: every bucket whose serving graph is instantiated,
-    /// each with the device bytes its instantiation took ([`Costs::bytes`]), which a graph
-    /// captured again for it states in its place. Every graph is instantiated by the end of the
-    /// warm-up ([`Graphs::instantiate`]), and a generation's graphs of these buckets are
-    /// instantiated beside serving, so the set is every bucket the runner serves a graph of.
-    pub(crate) fn resident(&self) -> Vec<(Bucket, u64)> {
-        let state = self.state.borrow();
-        let mut buckets: Vec<(Bucket, u64)> = state
-            .graphs
-            .keys()
-            .filter_map(|(bucket, _)| {
-                let (_, graph) = state.served(bucket)?;
-                Some((bucket.clone(), graph.costs.bytes?))
-            })
-            .collect();
-        buckets.sort_by(|a, b| a.0.cmp(&b.0));
-        buckets.dedup_by(|a, b| a.0 == b.0);
-        buckets
-    }
-
-    /// Instantiates graphs not yet instantiated, spread evenly over their sizes ([`spread`]),
-    /// both executables of each (the graph's own and the copy [`Graphs::instantiate`] makes for
-    /// the standing update room), until the device's free memory fell by at least
-    /// [`PROBE_BYTES`] or none is left, and
-    /// keeps what that took with the kernel nodes it covered ([`Probed`]): the measured cost of
-    /// a kernel node's instantiation on this device, for this model and these kernels, from which
-    /// the warm-up projects what the rest of its instantiation takes
-    /// ([`Graphs::instantiation_ahead`]) before the start makes room for it. A second probe
-    /// returns the first's figure. `None` for graphs that hold no device.
-    ///
-    /// # Errors
-    ///
-    /// When the driver refuses an instantiation or the device's memory cannot be read.
-    pub fn probe(&self) -> Result<Option<Probed>> {
-        let Some(cuda) = &self.device else {
-            return Ok(None);
-        };
-        let device = cuda.stream.device();
-
-        let mut state = self.state.borrow_mut();
-        if let Some(probed) = state.probed {
-            return Ok(Some(probed));
-        }
-        let mut pending: Vec<&mut Graph> = state
-            .graphs
-            .values_mut()
-            .filter(|graph| !graph.at_first_replay)
-            .filter(|graph| {
-                graph
-                    .executable
-                    .as_ref()
-                    .is_some_and(|executable| executable.renewed().is_none())
-            })
-            .collect();
-        // A cross-section of the graphs, spread evenly over their sizes: what a graph's
-        // instantiation takes a kernel node differs between graphs of different sizes, and the
-        // probe stands for all of them.
-        pending.sort_by_key(|graph| {
-            graph
-                .executable
-                .as_ref()
-                .map_or(0, Executable::kernel_nodes)
-        });
-        let order = spread(pending.len());
-        let mut pending: Vec<Option<&mut Graph>> = pending.into_iter().map(Some).collect();
-
-        let began = device.memory_info()?.free;
-        let mut nodes = 0_u64;
-        // The copies are held until the figure is read, as `instantiate` holds its own; the
-        // driver keeps their memory once they are destroyed, for the instantiations after them.
-        let mut copies = Vec::new();
-        for index in order {
-            let Some(graph) = pending[index].take() else {
-                continue;
-            };
-            let Some(executable) = graph.executable.as_mut() else {
-                continue;
-            };
-            Self::refresh_executable(device, executable, &mut graph.costs)?;
-            let mut copy = executable.clone_templates()?;
-            copy.instantiate()?;
-            copies.push(copy);
-            nodes = nodes.saturating_add(executable.kernel_nodes());
-            if began.saturating_sub(device.memory_info()?.free) >= PROBE_BYTES {
-                break;
-            }
-        }
-        let bytes = began.saturating_sub(device.memory_info()?.free);
-        drop(copies);
-
-        let probed = Probed { bytes, nodes };
-        state.probed = Some(probed);
-        Ok(Some(probed))
-    }
-
-    /// The device bytes the instantiation of every graph not yet instantiated takes, both
-    /// executables of each, at the cost per kernel node the probe measured
-    /// ([`Graphs::probe`]): what the rest of the warm-up's instantiation adds to the process.
-    /// Zero before a probe, once every graph is instantiated, and for graphs that hold no device.
-    pub fn instantiation_ahead(&self) -> u64 {
-        let state = self.state.borrow();
-        let Some(probed) = state.probed else {
-            return 0;
-        };
-        let nodes = state
-            .graphs
-            .values()
-            .filter(|graph| !graph.at_first_replay)
-            .filter_map(|graph| graph.executable.as_ref())
-            .filter(|executable| executable.renewed().is_none())
-            .map(Executable::kernel_nodes)
-            .sum();
-        probed.projected(nodes)
-    }
-
-    /// The graphs the warm-up has yet to instantiate, and the kernel nodes they launch: what a
-    /// start that cannot make room for them names.
-    pub fn instantiation_left(&self) -> (usize, u64) {
-        let state = self.state.borrow();
-        state
-            .graphs
-            .values()
-            .filter(|graph| !graph.at_first_replay)
-            .filter_map(|graph| graph.executable.as_ref())
-            .filter(|executable| executable.renewed().is_none())
-            .fold((0, 0), |(graphs, nodes), executable| {
-                (graphs + 1, nodes + executable.kernel_nodes())
-            })
-    }
-
-    /// What the probe of these graphs' instantiation measured ([`Graphs::probe`]); `None` before
-    /// it, and for graphs that hold no device.
-    pub fn probed(&self) -> Option<Probed> {
-        self.state.borrow().probed
-    }
-
-    /// Instantiates every graph these graphs hold that is not instantiated, each measuring the
-    /// device bytes its instantiation takes ([`Costs::bytes`]): what a worker does at the end of
-    /// its warm-up, before it serves (`Worker::instantiate`). No replay then instantiates a
-    /// graph on the serving thread, and the bytes of every serving graph are known when the rank
-    /// reserves its standing update room. A graph's executable costs about three times its
-    /// template's host memory (6.2 against 1.9 KiB a kernel node on GB200), for every bucket
-    /// whether a workload replays it or not. Graphs that hold no device instantiate nothing.
-    ///
-    /// # Errors
-    ///
-    /// When the driver refuses an instantiation or the device's memory cannot be read.
-    pub fn instantiate(&self) -> Result<()> {
-        let Some(cuda) = &self.device else {
-            return Ok(());
-        };
-        let device = cuda.stream.device();
-
-        let mut state = self.state.borrow_mut();
-        // A graph installed to be instantiated at its first replay is left to it.
-        for graph in state
-            .graphs
-            .values_mut()
-            .filter(|graph| !graph.at_first_replay)
-        {
-            if let Some(executable) = graph.executable.as_mut() {
-                Self::refresh_executable(device, executable, &mut graph.costs)?;
-            }
-        }
-
-        // A second executable of every graph, held together and then destroyed: the driver
-        // keeps the memory of a destroyed executable for its next instantiations, so the
-        // graphs a generation instantiates beside serving take memory the driver holds already
-        // rather than allocating it while the serving thread issues, which held the serving
-        // thread's driver calls for 75 to 1,160 ms in a process's first preparation. The memory
-        // is the standing update room's graphs part, which the measurement of the process then
-        // counts (`process::binding::Rank::update_reserve`).
-        let copies = state
-            .graphs
-            .values()
-            .filter(|graph| !graph.at_first_replay)
-            .filter_map(|graph| graph.executable.as_ref())
-            .map(|executable| {
-                let mut copy = executable.clone_templates()?;
-                copy.instantiate()?;
-                Ok(copy)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        drop(copies);
-        Ok(())
-    }
-
-    /// The launches of the graph the serving generation serves `bucket` from ([`Launches`]):
-    /// its launch table, each entry's fingerprint and its input copies; `None` for a bucket with
-    /// no graph.
-    pub fn served_launches(&self, bucket: &Bucket) -> Option<Launches> {
-        let state = self.state.borrow();
-        let (_, graph) = state.served(bucket)?;
-        Some(Launches {
-            table: graph.table.clone(),
-            prints: graph.prints.clone(),
-            copies: graph.copies.clone(),
-        })
-    }
-
-    /// The bytes of host values one slot of the runner's input buffer holds: what a forward of
-    /// another generation's model may copy per replay before the runner reshapes. Zero for
-    /// graphs that hold no page-locked buffer.
-    pub(crate) fn values_bytes(&self) -> u64 {
-        self.state
-            .borrow()
-            .buffer
-            .as_ref()
-            .map_or(0, InputBuffer::values_bytes)
-    }
-
-    /// The generation the next step of `bucket` computes at, under the stamp of the batch being
-    /// prepared ([`Graphs::stamp`]): the generation whose model writes its host values before
-    /// its replay (`update::State::computes_at`).
-    pub(crate) fn computes_at(&self, bucket: &Bucket) -> u64 {
-        let state = self.state.borrow();
-        state.computes_at(bucket, state.stamp)
-    }
-
-    /// The kernels the profiled buckets launch, as `(operator, key)`: what the engine resolves
-    /// for a generation these graphs serve.
-    pub fn keys(&self) -> BTreeSet<(Cow<'static, str>, String)> {
-        let state = self.state.borrow();
-
-        state
-            .profiles
-            .values()
-            .flatten()
-            .filter(|(operator, _, _)| operator.as_ref() != BREAK)
-            .map(|(operator, key, _)| (operator.clone(), key.clone()))
-            .collect()
-    }
-
-    /// Distinct `(dtype, merged_rank)` layouts written during the profile runs of these graphs.
-    pub fn written_layouts(&self) -> std::collections::HashSet<(DType, usize)> {
-        self.state.borrow().written_layouts.clone()
-    }
-
-    /// The bytes of device memory a runner of the profiled buckets needs for its region: its
-    /// input tensors, and the furthest byte any profiled forward allocated.
-    pub fn peak(&self) -> u64 {
-        let (adopted, _) = self.state.borrow().adopted;
-
-        // One alignment unit covers a region whose first address is not aligned.
-        ALIGNMENT + self.inputs.next_multiple_of(ALIGNMENT) + self.profile.peak().max(adopted)
-    }
-
-    /// The bytes of the shadow region a per-operator comparison of the profiled buckets needs
-    /// ([`Graphs::run_shadow_diagnostic`]): the most one launch of any profiled forward carves
-    /// from it, its outputs and the operands it writes in place (`ops::call`). The comparison
-    /// compares each call as soon as both kernels ran it, so the region holds one call's shadow
-    /// outputs at a time.
-    pub fn shadow_peak(&self) -> u64 {
-        self.state
-            .borrow()
-            .shadows
-            .values()
-            .copied()
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// The bytes of the values area of one slot of the input buffer: what the host values of
-    /// any profiled forward take there, each copy at the most its alignment adds to it
-    /// ([`input_bound`]). A forward of no more copies and no more bytes than a profiled one
-    /// fits whatever its sizes, which is what bounds an eager forward over shapes no profile
-    /// ran: its runner profiles a forward that dominates it in both.
-    pub fn input_peak(&self) -> u64 {
-        let state = self.state.borrow();
-        let bound = state.inputs.values().copied().max().unwrap_or(0);
-        let held = state.buffer.as_ref().map_or(0, InputBuffer::values_bytes);
-        let (_, adopted) = state.adopted;
-
-        bound.max(held).max(self.profile.input_peak()).max(adopted)
-    }
-
-    /// The launch table of `bucket`: its serving graph's when it is captured, otherwise its
-    /// profile run's; `None` for a bucket neither captured nor profiled.
-    pub fn launch_table(
-        &self,
-        bucket: &Bucket,
-    ) -> Option<Vec<(Cow<'static, str>, String, String)>> {
-        let state = self.state.borrow();
-
-        match state.served(bucket) {
-            Some((_, graph)) => Some(graph.table.clone()),
-            None => state.profiles.get(bucket).cloned(),
-        }
-    }
-
-    /// The input copies of `bucket`'s serving graph, as
-    /// `(offset in the slot's values, device address, bytes)`; `None` for an uncaptured bucket.
-    pub fn input_copies(&self, bucket: &Bucket) -> Option<Copies> {
-        let state = self.state.borrow();
-        state.served(bucket).map(|(_, graph)| graph.copies.clone())
-    }
-
-    // ---- Replay ----
-
-    /// The smallest captured bucket the serving generation serves from that `holds` a batch.
-    ///
-    /// `None` is the caller's error once warm-up has captured the runner's buckets: a batch no
-    /// bucket holds is not served from another graph.
-    pub fn select(&self, holds: impl Fn(&Bucket) -> bool) -> Option<Bucket> {
-        let state = self.state.borrow();
-        let serving = state.serving.number();
-
-        state
-            .graphs
-            .keys()
-            .filter(|(bucket, generation)| *generation <= serving && holds(bucket))
-            .map(|(bucket, _)| bucket.clone())
-            .min()
-    }
-
-    /// The captured buckets the serving generation serves from, in ascending order.
-    pub(crate) fn buckets(&self) -> Vec<Bucket> {
-        let state = self.state.borrow();
-        let serving = state.serving.number();
-
-        let buckets: BTreeSet<Bucket> = state
-            .graphs
-            .keys()
-            .filter(|(_, generation)| *generation <= serving)
-            .map(|(bucket, _)| bucket.clone())
-            .collect();
-        buckets.into_iter().collect()
-    }
 
     /// Prepares the inputs of one step of `bucket`: takes the next slot of the input buffer,
     /// lets `fill` write the bytes of the runner's input tensors into it, and, when the graph
@@ -1402,93 +1049,6 @@ impl Graphs {
         Ok(true)
     }
 
-    /// Issues the step [`Graphs::prepare_inputs`] prepared for `bucket`: the batched copy of
-    /// the slot's bytes to the input tensors and to the destinations of the graph's input
-    /// copies, then the graph's launch. Returns the graph's output tensors, which hold the
-    /// step's results once the stream has passed the launch ([`Graphs::wait`]) and until the
-    /// next forward on these graphs.
-    ///
-    /// # Errors
-    ///
-    /// When no inputs are prepared for `bucket`, the bucket has no graph, these graphs hold no
-    /// device, or the driver refuses the copies or the launch.
-    pub fn replay(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
-        let cuda = self.cuda()?;
-        let (slot, generation, copy_bytes) = self.take_prepared(bucket)?;
-        let generation = generation.ok_or_else(|| {
-            Error::Invariant(format!("bucket {bucket} has no captured graph to replay"))
-        })?;
-
-        let mut state = self.state.borrow_mut();
-        let State {
-            graphs,
-            buffer,
-            step,
-            align_step,
-            launches,
-            replays,
-            uses,
-            pending,
-            ..
-        } = &mut *state;
-        let graph = graphs
-            .get_mut(&(bucket.clone(), generation))
-            .ok_or_else(|| {
-                Error::Invariant(format!(
-                    "bucket {bucket} has no graph of generation {generation} to replay"
-                ))
-            })?;
-        let (Some(executable), Some(buffer)) = (graph.executable.as_mut(), buffer.as_mut()) else {
-            return Err(Error::State("the graph holds no executable to replay"));
-        };
-        // A graph is instantiated at its first replay, and an executable the process declared
-        // stale since its instantiation (a remapping of the storage it addresses, a change of
-        // how CUPTI traces graphs) again before this launch, and no other bucket's with it. The
-        // first instantiation states the costs: its host time, and the device memory a graph
-        // takes beside its region, what two generations' graphs of a bucket hold together until
-        // the commit.
-        Self::refresh_executable(cuda.stream.device(), executable, &mut graph.costs)?;
-
-        // The copies and the launch return their leases behind one point, after the launch.
-        let mut held = self.launch_leases(cuda);
-        held.join(buffer.issue(
-            slot,
-            &cuda.stream,
-            self.inputs_at().as_ref(),
-            copy_bytes,
-            &graph.copies,
-        )?)?;
-        buffer.release(slot, &cuda.stream)?;
-
-        // Align all local ranks of a TP group right before `cuGraphLaunch` so Layer-0
-        // collectives never absorb host scheduling or input-copy stagger.
-        if let Some(align) = align_step.take()
-            && let Some(barrier) = self.launch_barrier.borrow().as_ref()
-        {
-            barrier.wait(align);
-        }
-
-        // The backend launches the recording on the stream of the context installed here.
-        let step = step.take();
-        let backend = backend(&cuda.stream)?;
-        let _guard = cuda.launching.enter();
-        if let Some(step_id) = step {
-            cuda.launching.sync_step(step_id);
-        }
-        let launched = bracket(&cuda.stream, step, || executable.launch(&*backend));
-        drop(held);
-        launched??;
-        cuda.traced_forward()?;
-        cuda.done.record(&cuda.stream)?;
-        *launches += executable.kernel_nodes();
-        *replays += 1;
-        *uses.entry(bucket.clone()).or_default() += 1;
-        *pending
-            .entry((bucket.clone(), Some(generation)))
-            .or_default() += 1;
-
-        Ok(graph.outputs.clone())
-    }
 
     /// Runs the step [`Graphs::prepare_inputs`] prepared for `bucket` eagerly, for a forward
     /// the runner captures no graph of: the copy of the slot's bytes to the input tensors, then
@@ -1604,31 +1164,6 @@ impl Graphs {
         out
     }
 
-    /// The kernels the serving forwards of these graphs launched since they were made: every
-    /// kernel node of each replayed graph and every launch of each eager forward. Rehearsals and
-    /// captures are not serving forwards; graphs that hold no device launch none.
-    pub(crate) fn launches(&self) -> u64 {
-        self.state.borrow().launches
-    }
-
-    /// The operator launches of the serving forwards since the last take, by operator and
-    /// descriptor key: each entry of a replayed graph's launch table, and of the profile run's
-    /// table of a forward run eagerly.
-    pub fn take_kernels(&self) -> BTreeMap<KernelLaunch, u64> {
-        let mut state = self.state.borrow_mut();
-        state.settle();
-        std::mem::take(&mut state.kernels)
-    }
-
-    /// The serving forwards of these graphs since they were made, by how they ran: the graphs
-    /// [`Graphs::replay`] launched, then the forwards [`Graphs::eager`] ran to the end.
-    /// Rehearsals and captures are not serving forwards; graphs that hold no device run none.
-    pub(crate) fn forwards(&self) -> (u64, u64) {
-        let state = self.state.borrow();
-        (state.replays, state.eager)
-    }
-
-    // ---- Capture: the capture thread's graphs ----
 
     /// Constructs the CUDA launching side over `region` with fresh completion and load cells.
     fn build_cuda(launching: Context, stream: Stream, replays_on: Stream, region: Lease) -> Cuda {
@@ -1671,20 +1206,7 @@ impl Graphs {
         executable: &mut Executable,
         costs: &mut Costs,
     ) -> Result<()> {
-        let first = executable.renewed().is_none();
-        let measured = first && costs.bytes.is_none();
-        let free = match measured {
-            true => device.memory_info()?.free,
-            false => 0,
-        };
-        let began = Instant::now();
-        if executable.refresh()? && first {
-            costs.instantiate = began.elapsed();
-            if measured {
-                costs.bytes = Some(free.saturating_sub(device.memory_info()?.free));
-            }
-        }
-        Ok(())
+        executable.refresh_costs(device, costs)
     }
 
     /// Counts an eager forward's non-break profiled launches into `state`.
@@ -2010,32 +1532,6 @@ impl Graphs {
         })
     }
 
-    /// Begins preparing `next` beside the serving generation over `buckets`, the buckets it
-    /// examines, and returns them in the order the capture thread takes them: those the serving
-    /// generation serves no graph of first (a bucket another runner policy captures, which no
-    /// kept graph serves until it switches), then the most replayed, and otherwise in the order
-    /// given. The capture thread examines and, where it needs, captures each, and the worker
-    /// installs the results ([`Graphs::install`]); every other bucket keeps its graph, as one a
-    /// generation examined and found unchanged does. Beginning runs no forward.
-    ///
-    /// # Errors
-    ///
-    /// When an update is already in flight, or `next` is the serving generation's number.
-    pub fn prepare(&self, buckets: Vec<Bucket>, next: Arc<Generation>) -> Result<Vec<Bucket>> {
-        let mut state = self.state.borrow_mut();
-        check_steady_for_next(&state, &next)?;
-
-        let mut order = buckets;
-        // A stable sort keeps the given order among buckets of as many replays.
-        order.sort_by_key(|bucket| {
-            let served = state.served(bucket).is_some();
-            let uses = state.uses.get(bucket).copied().unwrap_or(0);
-            (served, std::cmp::Reverse(uses))
-        });
-
-        begin_preparing(&mut state, next, &order);
-        Ok(order)
-    }
 
     /// Runs `bucket` eagerly once under `kernels`, over the inputs `fill` writes, in the
     /// resident shadow sandbox (`process::shadow`): `run` issues the step's forward under the
