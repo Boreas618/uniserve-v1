@@ -2164,51 +2164,54 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_add_rms_norm_twos
 
     const uint64_t seq = state_ptr[0] + 1ULL;
 
-    // Step 1: 256-bit vectorized staging of `src_ptr` into `uc_buf`.
+    // Step 1: 256-bit vectorized staging of `src_ptr` into `uc_buf` (skipped zero-copy when the
+    // caller wrote its partial directly into `uc_buf`).
     const uint4* s4 = reinterpret_cast<const uint4*>(src_ptr);
     uint4* u4 = reinterpret_cast<uint4*>(uc_buf);
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * kWideThreads;
+    if (s4 != u4) {
+        const int64_t stride = static_cast<int64_t>(gridDim.x) * kWideThreads;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    if ((((reinterpret_cast<uintptr_t>(s4) | reinterpret_cast<uintptr_t>(u4)) & 31u) == 0u) &&
-        ((n_u4 & 1LL) == 0LL)) {
-        const int64_t n_u8 = n_u4 >> 1;
-        int64_t v = static_cast<int64_t>(bid) * kWideThreads + tid;
-        for (; v + stride < n_u8; v += 2 * stride) {
-            uint64_t a0, b0, c0, d0, a1, b1, c1, d1;
-            asm volatile("ld.global.v4.u64 {%0,%1,%2,%3}, [%4];"
-                         : "=l"(a0), "=l"(b0), "=l"(c0), "=l"(d0)
-                         : "l"(s4 + (v << 1)));
-            asm volatile("ld.global.v4.u64 {%0,%1,%2,%3}, [%4];"
-                         : "=l"(a1), "=l"(b1), "=l"(c1), "=l"(d1)
-                         : "l"(s4 + ((v + stride) << 1)));
-            asm volatile("st.global.v4.u64 [%0], {%1,%2,%3,%4};"
-                         :: "l"(u4 + (v << 1)), "l"(a0), "l"(b0), "l"(c0), "l"(d0)
-                         : "memory");
-            asm volatile("st.global.v4.u64 [%0], {%1,%2,%3,%4};"
-                         :: "l"(u4 + ((v + stride) << 1)), "l"(a1), "l"(b1), "l"(c1), "l"(d1)
-                         : "memory");
-        }
-        for (; v < n_u8; v += stride) {
-            uint64_t a0, b0, c0, d0;
-            asm volatile("ld.global.v4.u64 {%0,%1,%2,%3}, [%4];"
-                         : "=l"(a0), "=l"(b0), "=l"(c0), "=l"(d0)
-                         : "l"(s4 + (v << 1)));
-            asm volatile("st.global.v4.u64 [%0], {%1,%2,%3,%4};"
-                         :: "l"(u4 + (v << 1)), "l"(a0), "l"(b0), "l"(c0), "l"(d0)
-                         : "memory");
-        }
-    } else
+        if ((((reinterpret_cast<uintptr_t>(s4) | reinterpret_cast<uintptr_t>(u4)) & 31u) == 0u) &&
+            ((n_u4 & 1LL) == 0LL)) {
+            const int64_t n_u8 = n_u4 >> 1;
+            int64_t v = static_cast<int64_t>(bid) * kWideThreads + tid;
+            for (; v + stride < n_u8; v += 2 * stride) {
+                uint64_t a0, b0, c0, d0, a1, b1, c1, d1;
+                asm volatile("ld.global.v4.u64 {%0,%1,%2,%3}, [%4];"
+                             : "=l"(a0), "=l"(b0), "=l"(c0), "=l"(d0)
+                             : "l"(s4 + (v << 1)));
+                asm volatile("ld.global.v4.u64 {%0,%1,%2,%3}, [%4];"
+                             : "=l"(a1), "=l"(b1), "=l"(c1), "=l"(d1)
+                             : "l"(s4 + ((v + stride) << 1)));
+                asm volatile("st.global.v4.u64 [%0], {%1,%2,%3,%4};"
+                             :: "l"(u4 + (v << 1)), "l"(a0), "l"(b0), "l"(c0), "l"(d0)
+                             : "memory");
+                asm volatile("st.global.v4.u64 [%0], {%1,%2,%3,%4};"
+                             :: "l"(u4 + ((v + stride) << 1)), "l"(a1), "l"(b1), "l"(c1), "l"(d1)
+                             : "memory");
+            }
+            for (; v < n_u8; v += stride) {
+                uint64_t a0, b0, c0, d0;
+                asm volatile("ld.global.v4.u64 {%0,%1,%2,%3}, [%4];"
+                             : "=l"(a0), "=l"(b0), "=l"(c0), "=l"(d0)
+                             : "l"(s4 + (v << 1)));
+                asm volatile("st.global.v4.u64 [%0], {%1,%2,%3,%4};"
+                             :: "l"(u4 + (v << 1)), "l"(a0), "l"(b0), "l"(c0), "l"(d0)
+                             : "memory");
+            }
+        } else
 #endif
-    {
-        int64_t v = static_cast<int64_t>(bid) * kWideThreads + tid;
-        for (; v + stride < n_u4; v += 2 * stride) {
-            uint4 x0 = s4[v];
-            uint4 x1 = s4[v + stride];
-            u4[v] = x0;
-            u4[v + stride] = x1;
-        }
-        for (; v < n_u4; v += stride) {
-            u4[v] = s4[v];
+        {
+            int64_t v = static_cast<int64_t>(bid) * kWideThreads + tid;
+            for (; v + stride < n_u4; v += 2 * stride) {
+                uint4 x0 = s4[v];
+                uint4 x1 = s4[v + stride];
+                u4[v] = x0;
+                u4[v + stride] = x1;
+            }
+            for (; v < n_u4; v += stride) {
+                u4[v] = s4[v];
+            }
         }
     }
 
