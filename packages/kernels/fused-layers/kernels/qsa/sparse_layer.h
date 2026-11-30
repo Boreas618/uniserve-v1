@@ -197,8 +197,6 @@ struct evoserve_sparse_layer_call {
     void *first_scales;
     void *second_scales;
     void *expert_partials;
-    void *activation;
-    void *activation_scales;
     void *routed;
 
     /// COMBINE: the shared expert's down projection `[2560, 160]`, its product `[rows, 2560]` F32
@@ -243,9 +241,9 @@ static_assert(offsetof(evoserve_sparse_layer_call, attended) == 584, "the packag
 static_assert(offsetof(evoserve_sparse_layer_call, rank) == 648, "the package's packing of evoserve_sparse_layer_call");
 static_assert(offsetof(evoserve_sparse_layer_call, slot_experts) == 712, "the package's packing of evoserve_sparse_layer_call");
 static_assert(offsetof(evoserve_sparse_layer_call, first_stream) == 776, "the package's packing of evoserve_sparse_layer_call");
-static_assert(offsetof(evoserve_sparse_layer_call, shared_down) == 840, "the package's packing of evoserve_sparse_layer_call");
-static_assert(offsetof(evoserve_sparse_layer_call, pack_stream) == 904, "the package's packing of evoserve_sparse_layer_call");
-static_assert(offsetof(evoserve_sparse_layer_call, pack_columns) == 936, "the package's packing of evoserve_sparse_layer_call");
-static_assert(offsetof(evoserve_sparse_layer_call, ring_override) == 944, "the package's packing of evoserve_sparse_layer_call");
-static_assert(offsetof(evoserve_sparse_layer_call, error) == 952, "the package's packing of evoserve_sparse_layer_call");
-static_assert(sizeof(evoserve_sparse_layer_call) == 1464, "the package's packing of evoserve_sparse_layer_call");
+static_assert(offsetof(evoserve_sparse_layer_call, shared_down) == 824, "the package's packing of evoserve_sparse_layer_call");
+static_assert(offsetof(evoserve_sparse_layer_call, pack_stream) == 888, "the package's packing of evoserve_sparse_layer_call");
+static_assert(offsetof(evoserve_sparse_layer_call, pack_columns) == 920, "the package's packing of evoserve_sparse_layer_call");
+static_assert(offsetof(evoserve_sparse_layer_call, ring_override) == 928, "the package's packing of evoserve_sparse_layer_call");
+static_assert(offsetof(evoserve_sparse_layer_call, error) == 936, "the package's packing of evoserve_sparse_layer_call");
+static_assert(sizeof(evoserve_sparse_layer_call) == 1448, "the package's packing of evoserve_sparse_layer_call");
