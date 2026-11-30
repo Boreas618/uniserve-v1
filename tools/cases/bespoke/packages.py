@@ -16,6 +16,7 @@ Run from anywhere: `python3 packages.py`.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import sys
@@ -124,24 +125,41 @@ def cargo_toml(name: str, c: dict, packages: list[str] | None = None) -> str:
     return "\n".join(lines)
 
 
-def with_trace_storage(options: str) -> str:
-    """Adds `buffer_pool_trace` to `storage_config` in copied metadata."""
+def with_dsv41_env(options: str) -> str:
+    """Injects env-resolved `model_dir`, calibration, and trace storage."""
+    model_dir = os.environ.get(
+        "EVOSERVE_DEEPSEEK_V41_CHECKPOINT",
+        str(MODELS_DIR / "DeepSeek-V4.1-Flash-1017"),
+    )
+    if "model_dir" not in options:
+        options = options.replace(
+            "[package.metadata.evoserve]\n",
+            f'[package.metadata.evoserve]\nmodel_dir = "{model_dir}"\n',
+            1,
+        )
+    calibration = (
+        f'transfer_calibration = "{env.cases_state()}/bespoke/'
+        'transfer-calibration.json"'
+    )
     trace = f'buffer_pool_trace = "{env.cases_state()}/bespoke/trace"'
-    if "buffer_pool_trace" in options:
-        return options
     m = re.search(r"storage_config\s*=\s*\{([^}]*)\}", options)
     if m:
-        inner = m.group(1).strip()
-        replacement = f"storage_config = {{ {inner}, {trace} }}"
+        parts = [m.group(1).strip()] if m.group(1).strip() else []
+        if "transfer_calibration" not in m.group(1):
+            parts.append(calibration)
+        if "buffer_pool_trace" not in m.group(1):
+            parts.append(trace)
+        replacement = f"storage_config = {{ {', '.join(parts)} }}"
         return options[: m.start()] + replacement + options[m.end() :]
-    return options.rstrip() + f"\nstorage_config = {{ {trace} }}\n"
+    storage = f"storage_config = {{ {calibration}, {trace} }}"
+    return f"{options.rstrip()}\n{storage}\n"
 
 
 def dsv41() -> None:
     """Writes Engine (c)'s deployments (`dsv41-tp4` and `dsv41-probes`)."""
     source = HERE.parents[2] / "tests" / "deployments" / "deepseek-v41"
     toml = (source / "Cargo.toml").read_text()
-    options = with_trace_storage(
+    options = with_dsv41_env(
         toml[toml.index("[package.metadata.evoserve]") :]
     )
     src_main = (source / "src" / "main.rs").read_text()
