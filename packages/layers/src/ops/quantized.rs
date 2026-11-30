@@ -499,3 +499,140 @@ impl Mxfp4FusedMoe {
     /// The arrangement of the `down` stack's block scales.
     pub const DOWN_SCALES: Layout = Layout::new(Rows::Shuffled { gated: false }, Tiles::Swizzled);
 }
+
+/// Fused MXFP4 routed experts (`Mxfp4FusedMoe`) paired with a sigmoid router (`TopkSigmoid`) and
+/// an ungated shared expert (`ActLinear`) whose activation and down-projection overlap the
+/// non-tensor-core routing and sort stages on the forward's branch stream:
+///
+/// ```text
+/// shared_out[t] = act_shared(shared_mid[t]) · shared_down      (branch stream beside topk + sort)
+/// ids, weights  = topk_sigmoid(scores, bias, top, renormalize, scale, rounded, slots)
+/// out[t]        = mxfp4_fused_moe(hidden, up, down, ids, weights, norm, eps)
+/// ```
+///
+/// The branch stream joins strictly before the routed MXFP4 GEMMs so the 2-CTA `tcgen05` cluster
+/// GEMMs run exclusively with zero concurrent TMEM allocation and an unbroken trailing PDL chain.
+/// `scores` (`[tokens, experts]`) and `shared_mid` (`[tokens, shared_k]`) may be strided column
+/// slices of a single fused `[router; shared_up]` projection.
+pub struct Mxfp4SparseExperts;
+
+/// Arguments of [`Mxfp4SparseExperts`].
+pub struct Mxfp4SparseExpertsArgs<'a> {
+    pub hidden: &'a Tensor,
+    pub scores: &'a Tensor,
+    pub bias: &'a Tensor,
+    pub slots: &'a Tensor,
+    pub up: &'a Tensor,
+    pub up_scales: &'a Tensor,
+    pub down: &'a Tensor,
+    pub down_scales: &'a Tensor,
+    pub live: &'a Tensor,
+    pub norm: &'a Tensor,
+    pub shared_mid: &'a Tensor,
+    pub shared_down: &'a Tensor,
+    pub eps: f32,
+    pub scale: f32,
+    pub top: usize,
+    pub renormalize: bool,
+    pub rounded: bool,
+    pub experts: usize,
+    pub first: usize,
+    pub activation: usize,
+    pub shared_activation: usize,
+    pub shared_transposed: bool,
+    pub block: &'a str,
+    pub out: &'a mut Tensor,
+    pub shared_out: &'a mut Tensor,
+}
+
+impl Op for Mxfp4SparseExperts {
+    const NAME: &'static str = "mxfp4_sparse_experts";
+    type Args<'a> = Mxfp4SparseExpertsArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut Mxfp4SparseExpertsArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.hidden),
+            Arg::Read(arguments.scores),
+            Arg::Read(arguments.bias),
+            Arg::Read(arguments.slots),
+            Arg::Read(arguments.up),
+            Arg::Read(arguments.up_scales),
+            Arg::Read(arguments.down),
+            Arg::Read(arguments.down_scales),
+            Arg::read_bound(arguments.live),
+            Arg::read_bound(arguments.norm),
+            Arg::Read(arguments.shared_mid),
+            Arg::Read(arguments.shared_down),
+            Arg::from(arguments.eps),
+            Arg::from(arguments.scale),
+            Arg::from(arguments.top),
+            Arg::from(usize::from(arguments.renormalize)),
+            Arg::from(usize::from(arguments.rounded)),
+            Arg::from(arguments.experts),
+            Arg::from(arguments.first),
+            Arg::from(arguments.activation),
+            Arg::from(arguments.shared_activation),
+            Arg::from(usize::from(arguments.shared_transposed)),
+            Arg::Text(arguments.block),
+            Arg::Write(arguments.out),
+            Arg::Write(arguments.shared_out),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<Mxfp4SparseExpertsArgs<'a>> {
+        let [
+            hidden,
+            scores,
+            bias,
+            slots,
+            up,
+            up_scales,
+            down,
+            down_scales,
+            live,
+            norm,
+            shared_mid,
+            shared_down,
+            eps,
+            scale,
+            top,
+            renormalize,
+            rounded,
+            experts,
+            first,
+            activation,
+            shared_activation,
+            shared_transposed,
+            block,
+            out,
+            shared_out,
+        ] = listed(Self::NAME, arguments)?;
+        Ok(Mxfp4SparseExpertsArgs {
+            hidden: hidden.read()?,
+            scores: scores.read()?,
+            bias: bias.read()?,
+            slots: slots.read()?,
+            up: up.read()?,
+            up_scales: up_scales.read()?,
+            down: down.read()?,
+            down_scales: down_scales.read()?,
+            live: live.bound()?,
+            norm: norm.bound()?,
+            shared_mid: shared_mid.read()?,
+            shared_down: shared_down.read()?,
+            eps: eps.float()?,
+            scale: scale.float()?,
+            top: top.integer()?,
+            renormalize: renormalize.integer::<u64>()? != 0,
+            rounded: rounded.integer::<u64>()? != 0,
+            experts: experts.integer()?,
+            first: first.integer()?,
+            activation: activation.integer()?,
+            shared_activation: shared_activation.integer()?,
+            shared_transposed: shared_transposed.integer::<u64>()? != 0,
+            block: block.text()?,
+            out: out.write()?,
+            shared_out: shared_out.write()?,
+        })
+    }
+}

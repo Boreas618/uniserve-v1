@@ -316,7 +316,7 @@ impl Kernel<TopkSoftmax> for Router {
 
 /// `topk_sigmoid` (`moe/topk_sigmoid.cu`): one warp a token, as `topk_softmax`; the step's live
 /// rows bound the expert load it adds.
-struct SigmoidRouter;
+pub(crate) struct SigmoidRouter;
 
 impl Kernel<TopkSigmoid> for SigmoidRouter {
     fn launch(&self, a: TopkSigmoidArgs<'_>) -> Result<()> {
