@@ -137,7 +137,6 @@ enum Field {
     HcProduct,
     HcLow,
     HcInjection,
-    HcGates,
     HcMixed,
     BlockInput,
     Projected,
@@ -388,7 +387,6 @@ struct HyperInputs<'t> {
     pending: Option<(&'t Tensor, &'t Tensor)>,
     norm: &'t Tensor,
     down: &'t Tensor,
-    up: &'t Tensor,
     up_tiles: &'t Tensor,
 }
 
@@ -433,11 +431,11 @@ fn hyper(module: &Module, at: Extents, inputs: &HyperInputs<'_>, out: &mut Hyper
         .write(Field::HcInjection, &mut out.injection)
         .run(module)?;
     drop(down);
-    let gates = product(&out.low, inputs.up, DType::Bf16)?;
     Launch::new(Stage::HyperMix)
         .step(at.rows, at.tokens, at.multiprocessors)
+        .read(Field::HcLow, &out.low)
+        .read(Field::HcUpTiles, inputs.up_tiles)
         .read(Field::HcNormed, &out.normed)
-        .read(Field::HcGates, &gates)
         .write(Field::HcMixed, &mut out.mixed)
         .run(module)
 }
@@ -476,7 +474,6 @@ struct AttentionInputs<'a> {
     logits: &'a Tensor,
     attention_norm: &'a Tensor,
     attention_down: &'a Tensor,
-    attention_up: &'a Tensor,
     attention_up_tiles: &'a Tensor,
     projection: &'a Tensor,
     projection_tiles: &'a Tensor,
@@ -488,7 +485,6 @@ struct AttentionInputs<'a> {
     o_proj_tiles: &'a Tensor,
     moe_norm: &'a Tensor,
     moe_down: &'a Tensor,
-    moe_up: &'a Tensor,
     moe_up_tiles: &'a Tensor,
     entry: &'a Tensor,
     position: &'a Tensor,
@@ -729,7 +725,6 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
             pending: pending_padded.as_ref().map(|(b, l)| (b, l)),
             norm: a.attention_norm,
             down: a.attention_down,
-            up: a.attention_up,
             up_tiles: a.attention_up_tiles,
         },
         &mut attention,
@@ -963,7 +958,6 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
             pending: Some((&output, &attention.injection)),
             norm: a.moe_norm,
             down: a.moe_down,
-            up: a.moe_up,
             up_tiles: a.moe_up_tiles,
         },
         &mut moe,
@@ -1002,7 +996,6 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
             logits: a.logits,
             attention_norm: a.attention_norm,
             attention_down: a.attention_down,
-            attention_up: a.attention_up,
             attention_up_tiles: a.attention_up_tiles,
             projection: a.projection,
             projection_tiles: a.projection_tiles,
@@ -1014,7 +1007,6 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
             o_proj_tiles: a.o_proj_tiles,
             moe_norm: a.moe_norm,
             moe_down: a.moe_down,
-            moe_up: a.moe_up,
             moe_up_tiles: a.moe_up_tiles,
             entry: a.entry,
             position: a.position,
@@ -1133,7 +1125,6 @@ impl Kernel<SparseLayerAttention> for NativeSparseLayerAttention {
             logits: a.logits,
             attention_norm: a.attention_norm,
             attention_down: a.attention_down,
-            attention_up: a.attention_up,
             attention_up_tiles: a.attention_up_tiles,
             projection: a.projection,
             projection_tiles: a.projection_tiles,
@@ -1145,7 +1136,6 @@ impl Kernel<SparseLayerAttention> for NativeSparseLayerAttention {
             o_proj_tiles: a.o_proj_tiles,
             moe_norm: a.moe_norm,
             moe_down: a.moe_down,
-            moe_up: a.moe_up,
             moe_up_tiles: a.moe_up_tiles,
             entry: a.entry,
             position: a.position,
