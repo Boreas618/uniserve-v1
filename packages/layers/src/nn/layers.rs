@@ -1563,9 +1563,14 @@ impl Head {
     }
 
     /// Pure-greedy distributed argmax over every row of `hidden` without a preceding row gather.
+    /// Respects [`Head::fp32`] so models that keep logits in FP32 run the local argmax over the
+    /// same FP32 product without rounding through the activations' type.
     pub fn greedy_argmax_rows(&self, hidden: &Tensor) -> Result<Tensor> {
         let count = hidden.len();
-        let local_logits = self.projection.forward(hidden)?;
+        let local_logits = match self.product {
+            Some(dtype) => self.projection.forward_as(hidden, dtype)?,
+            None => self.projection.forward(hidden)?,
+        };
 
         let shard_step = self.vocabulary.div_ceil(self.ranks);
         let rank_base = self.rank * shard_step;
