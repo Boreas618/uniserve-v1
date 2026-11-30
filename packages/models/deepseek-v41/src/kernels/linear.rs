@@ -995,7 +995,7 @@ impl Kernel<BlockLinearPublish> for BlockLinearPublishKernel {
         }
         let base_tiles = n_tiles * rows.div_ceil(bm);
         let k_slabs = depth / 128;
-        let splits_req = if base_tiles >= 64 || (base_tiles >= 40 && rows >= 48) {
+        let splits_req = if base_tiles >= 64 || (base_tiles >= 40 && rows >= 32) {
             1usize
         } else {
             let max_sp = (sms / base_tiles.max(1)).min(k_slabs / 4).min(10);
