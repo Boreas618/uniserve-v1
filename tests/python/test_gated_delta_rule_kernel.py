@@ -736,7 +736,13 @@ def fusion(tmp_path_factory):
 
 
 def _launch(
-    module, name: str, grid: tuple, threads: int, arguments: list, cluster=1
+    module,
+    name: str,
+    grid: tuple,
+    threads: int,
+    arguments: list,
+    cluster=1,
+    shared: int = 0,
 ) -> None:
     """Launches ``name`` of ``module`` over ``grid`` in clusters of
     ``cluster`` CTAs along x, and waits for it.
@@ -744,6 +750,14 @@ def _launch(
     from cuda.bindings import driver
 
     function = _checked(driver.cuModuleGetFunction(module, name.encode()))
+    if shared > 48 * 1024:
+        _checked(
+            driver.cuFuncSetAttribute(
+                function,
+                driver.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                shared,
+            )
+        )
     values = tuple(
         value.data_ptr() if isinstance(value, torch.Tensor) else value
         for value, _ in arguments
@@ -752,7 +766,7 @@ def _launch(
     config = driver.CUlaunchConfig()
     config.gridDimX, config.gridDimY, config.gridDimZ = grid
     config.blockDimX, config.blockDimY, config.blockDimZ = threads, 1, 1
-    config.sharedMemBytes = 0
+    config.sharedMemBytes = shared
     config.hStream = torch.cuda.current_stream().cuda_stream
     if cluster > 1:
         attribute = driver.CUlaunchAttribute()
@@ -924,9 +938,13 @@ def _fusion_step(
         *norm,
     ]
     name = kernel_name or "gdn_conv_recurrent_norm_kernel"
-    if kernel_name is None and cluster_v > 1:
-        name = "gdn_conv_recurrent_norm_cluster_kernel"
     cluster = cluster_v * GROUP
+    shared = (
+        KEY_DIM * VALUE_DIM * 4
+        if name == "gdn_conv_recurrent_norm_smem_kernel"
+        and dtype == torch.float32
+        else 0
+    )
     _launch(
         fusion("gdn", cluster_v, dtype),
         name,
@@ -934,6 +952,7 @@ def _fusion_step(
         256,
         fused,
         cluster,
+        shared=shared,
     )
     return out, states, windows
 
@@ -946,7 +965,9 @@ def _fusion_step(
     [([DECODE, FRESH, PADDING], 1), ([VERIFY, PADDING], 3)],
     ids=["decode", "verification"],
 )
-@pytest.mark.parametrize("cluster_v", [1, 4], ids=["one-cta", "four-ctas"])
+@pytest.mark.parametrize(
+    "cluster_v", [1, 2, 4], ids=["one-cta", "two-ctas", "four-ctas"]
+)
 def test_the_fused_convolution_computes_what_its_two_programs_do(
     fusion, inputs, rows, span, dtype, cluster_v
 ):
@@ -1285,6 +1306,9 @@ def test_an_fp32_state_tracks_the_float64_rule_where_a_bf16_one_drifts(
 
 
 @pytest.mark.parametrize(
+    "dtype", [torch.bfloat16, torch.float32], ids=["bf16", "f32"]
+)
+@pytest.mark.parametrize(
     "kernel_name",
     ["gdn_conv_recurrent_norm_kernel", "gdn_conv_recurrent_norm_smem_kernel"],
     ids=["reg", "smem-tma"],
@@ -1299,13 +1323,13 @@ def test_an_fp32_state_tracks_the_float64_rule_where_a_bf16_one_drifts(
     ids=["decode", "verify4", "multichunk5"],
 )
 def test_fused_smem_and_multichunk_match_two_programs(
-    fusion, inputs, kernel_name, rows, span
+    fusion, inputs, dtype, kernel_name, rows, span
 ):
     """Register and TMA-SMEM fused kernels match the reference bit for bit.
 
     Covers single-token decode, 4-token speculative verification, and
     multi-chunk (`count > 4`) spans with fresh rows, padding rows, checkpoints,
-    and per-token page writebacks.
+    and per-token page writebacks for both BF16 and FP32 recurrent state.
     """
     inputs = dict(inputs)
     generator = torch.Generator(device="cuda").manual_seed(19)
@@ -1313,11 +1337,9 @@ def test_fused_smem_and_multichunk_match_two_programs(
         torch.randn(CHANNELS, 4, device="cuda", generator=generator) * 0.5
     ).to(torch.bfloat16)
 
-    out, states, windows = _fusion_step(
-        fusion, inputs, rows, span, torch.bfloat16, None
-    )
+    out, states, windows = _fusion_step(fusion, inputs, rows, span, dtype, None)
     f_out, f_states, f_windows = _fusion_step(
-        fusion, inputs, rows, span, torch.bfloat16, 1, kernel_name=kernel_name
+        fusion, inputs, rows, span, dtype, 1, kernel_name=kernel_name
     )
 
     assert torch.equal(f_windows, windows)
@@ -1325,11 +1347,15 @@ def test_fused_smem_and_multichunk_match_two_programs(
     assert torch.equal(f_states, states)
 
 
-def test_fused_qwen36_tp4_bs64_smem_matches_reg(tmp_path):
+@pytest.mark.parametrize(
+    "state_dtype", [torch.bfloat16, torch.float32], ids=["bf16", "f32"]
+)
+def test_fused_qwen36_tp4_bs64_smem_matches_reg(tmp_path, state_dtype):
     """TMA-SMEM fused GDN matches register GDN at Qwen3.6 TP4 BS=64 shape.
 
-    Exercises all 512 CTAs (KH=4, VH=8, BS=64, span=4) in a single wave of
-    4 blk/SM and checks outputs, recurrent states, and conv windows bit for bit.
+    Exercises all 512 CTAs (KH=4, VH=8, BS=64, span=4) for both BF16 (32 KiB
+    static SMEM, 4 blk/SM) and FP32 (64 KiB dynamic SMEM, 3 blk/SM) state and
+    checks outputs, recurrent states, and conv windows bit for bit.
     """
     from cuda.bindings import driver
 
@@ -1338,13 +1364,14 @@ def test_fused_qwen36_tp4_bs64_smem_matches_reg(tmp_path):
     group = vh // kh
     bs, span = 64, 4
     tokens = bs * span
-    cubin = tmp_path / "gdn_qwen36_tp4.cubin"
+    state_code = CUDA_TYPES[state_dtype]
+    cubin = tmp_path / f"gdn_qwen36_tp4_{state_code}.cubin"
     _nvcc(
         CUDA_SOURCE,
         cubin,
         {
             "EVOSERVE_DTYPE": 1,
-            "EVOSERVE_STATE_DTYPE": 1,
+            "EVOSERVE_STATE_DTYPE": state_code,
             "EVOSERVE_KEY_HEADS": kh,
             "EVOSERVE_VALUE_HEADS": vh,
             "EVOSERVE_KEY_DIM": kd,
@@ -1392,12 +1419,13 @@ def test_fused_qwen36_tp4_bs64_smem_matches_reg(tmp_path):
         )
         nw = torch.randn(vd, dtype=torch.bfloat16, device="cuda", generator=gen)
 
-        state_bytes = vh * kd * vd * 2
+        state_elem = state_dtype.itemsize
+        state_bytes = vh * kd * vd * state_elem
         win_bytes = 3 * channels * 2
         st_init = (
             torch.randn(
-                (bs + tokens) * (state_bytes // 2),
-                dtype=torch.bfloat16,
+                (bs + tokens) * (state_bytes // state_elem),
+                dtype=state_dtype,
                 device="cuda",
                 generator=gen,
             )
@@ -1472,7 +1500,15 @@ def test_fused_qwen36_tp4_bs64_smem_matches_reg(tmp_path):
                 (1e-6, f32),
                 (0, i32),
             ]
-            _launch(module, name, (group, kh, bs), 256, args, group)
+            shared = (
+                kd * vd * 4
+                if name == "gdn_conv_recurrent_norm_smem_kernel"
+                and state_dtype == torch.float32
+                else 0
+            )
+            _launch(
+                module, name, (group, kh, bs), 256, args, group, shared=shared
+            )
             results[name] = (out, st, wn)
 
         o_r, s_r, w_r = results["gdn_conv_recurrent_norm_kernel"]
@@ -1480,5 +1516,6 @@ def test_fused_qwen36_tp4_bs64_smem_matches_reg(tmp_path):
         assert torch.equal(o_r, o_s)
         assert torch.equal(s_r, s_s)
         assert torch.equal(w_r, w_s)
+
     finally:
         _checked(driver.cuModuleUnload(module))

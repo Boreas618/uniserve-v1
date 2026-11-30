@@ -1010,20 +1010,26 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
                     let (conv_pages, conv_per_token) =
                         token_pages(NAME, (&window.token_pages, &window.pages), tokens)?;
                     // Choose the fused conv1d + GDN + Gated RMSNorm kernel by wave occupancy:
-                    // - `gdn_conv_recurrent_norm_smem_kernel` (64 regs, TMA SMEM BF16 state,
-                    //   4 blk/SM = 608 CTAs/wave on GB200) runs BS=48..64 in a single wave
-                    //   whenever `pairs > 2 * sms` and both activations and state are BF16.
-                    // - `gdn_conv_recurrent_norm_kernel` (128 regs, register-resident state,
-                    //   2 blk/SM = 304 CTAs/wave) handles BS=1..32 bit-exact with hoisted
-                    //   4-token conv1d and batched 8-warp Gated RMSNorm, matching or beating
-                    //   `cluster_v = 4` even at BS=1..2 without FP32 reassociation drift.
+                    // - For BF16 state (`32 KiB`, `4 blk/SM = 592 CTAs/wave`), TMA SMEM
+                    //   (`gdn_conv_recurrent_norm_smem_kernel`) fits all large batches in one
+                    //   wave when `pairs > 2 * sms`.
+                    // - For register-resident `gdn_conv_recurrent_norm_kernel`, split `V = 128`
+                    //   across `cluster_v = 4` when `pairs * 4 <= sms` (e.g. BS=1..4) so
+                    //   severely under-filled waves occupy idle SMs without cluster-duplicating
+                    //   Q/K/Conv1D work once batches already fill the GPU (`pairs * 4 > sms`).
                     let sms = usize::try_from(compute::properties()?.multiprocessors)
                         .unwrap_or(1)
                         .max(1);
                     let pairs = rows * value_heads;
                     let use_smem =
                         dtype == DType::Bf16 && state_dtype == DType::Bf16 && pairs > 2 * sms;
-                    let cluster_v = 1usize;
+                    let cluster_v = if use_smem {
+                        1usize
+                    } else if pairs * 4 <= sms && 4 * group <= MAX_CLUSTER {
+                        4usize
+                    } else {
+                        1usize
+                    };
                     let kernel_name = if use_smem {
                         "gdn_conv_recurrent_norm_smem_kernel"
                     } else {
