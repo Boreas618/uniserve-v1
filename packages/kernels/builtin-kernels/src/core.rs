@@ -1681,11 +1681,12 @@ impl Kernel<AllReduceArgmax> for BuiltinAllReduceArgmax {
         let axis = Axis::of(a.axis as u32)
             .ok_or_else(|| Error::new(format!("all_reduce_argmax: unknown axis {}", a.axis)))?;
         let dtype_code = match a.local_logits.dtype() {
-            dtype @ (DType::Bf16 | DType::F16 | DType::F32) => {
+            dtype @ (DType::Bf16 | DType::F16 | DType::F32 | DType::I32) => {
                 Some(crate::triton::native_dtype_code(dtype))
             }
             _ => None,
         };
+        let pairs_input = a.local_logits.dtype() == DType::I32;
         // The buffer is reserved whenever the device could launch the kernel, whatever the
         // call's rows and logits, so every forward of the model reserves alike.
         let buffer = if multicast_capable()? {
@@ -1693,7 +1694,9 @@ impl Kernel<AllReduceArgmax> for BuiltinAllReduceArgmax {
         } else {
             None
         };
-        let fits = dtype_code.is_some() && rows <= MAX_MULTICAST_ROWS;
+        let fits = dtype_code.is_some()
+            && rows <= MAX_MULTICAST_ROWS
+            && (!pairs_input || a.local_logits.width() == 2);
 
         if let Some(mut buffer) = buffer.filter(|_| fits) {
             let program = compute::module(ALL_REDUCE_ARGMAX_SOURCE, &[])?;
@@ -1724,6 +1727,25 @@ impl Kernel<AllReduceArgmax> for BuiltinAllReduceArgmax {
         }
 
         let ranks = a.ranks;
+        if pairs_input {
+            if ranks <= 1 {
+                return BuiltinReduceArgmax.launch(ReduceArgmaxArgs {
+                    all_best: a.local_logits,
+                    out_tok: a.out_tok,
+                    ranks: 1,
+                    vocab: a.vocab,
+                });
+            }
+            let mut all_best = Tensor::temporary(&[rows, 2 * ranks], DType::I32);
+            collective::all_gather(axis, a.local_logits, &mut all_best)?;
+            return BuiltinReduceArgmax.launch(ReduceArgmaxArgs {
+                all_best: &all_best,
+                out_tok: a.out_tok,
+                ranks,
+                vocab: a.vocab,
+            });
+        }
+
         let mut local_best = Tensor::temporary(&[rows, 2], DType::I32);
         BuiltinLocalArgmax.launch(LocalArgmaxArgs {
             local_logits: a.local_logits,
