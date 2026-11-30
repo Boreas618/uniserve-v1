@@ -72,8 +72,7 @@
 use proto::process::{Exit, Reserve, Reserved, Spawn};
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::process::CommandExt;
+use std::os::fd::{AsFd as _, AsRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
@@ -520,10 +519,10 @@ impl Supervisor {
         // children that may have inherited its device descriptors, and never the daemon; and the
         // daemon ends the worker as its session, and the toolchain children the worker runs end
         // with it through their reapers' lifelines (`compile::child`).
-        lead_session(&mut command);
+        ::service::lead_session(&mut command);
         for reservation in &spawn.inherit {
             if let Some(held) = self.reservations.remove(reservation) {
-                inherit_listener(&mut command, held.listener);
+                ::service::inherit_owned(&mut command, held.listener);
             }
         }
 
@@ -1339,20 +1338,6 @@ pub(crate) struct ReservationHandoff {
     pub(crate) group: String,
 }
 
-/// Makes the process `command` starts lead a session, and so a process group, of its own.
-fn lead_session(command: &mut Command) {
-    // SAFETY: the closure runs in the forked child between fork and exec and only calls
-    // `setsid`, which is async-signal-safe.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-}
-
 /// Makes the process `command` starts inherit the lifeline's read end at its
 /// descriptor number, which the option appended to its command line names
 /// (`proto::LIFELINE_OPTION`).
@@ -1361,42 +1346,7 @@ fn inherit_lifeline(command: &mut Command, read: &OwnedFd) {
     command
         .arg(proto::LIFELINE_OPTION)
         .arg(descriptor.to_string());
-    // SAFETY: the closure runs in the forked child between fork and exec and
-    // only calls `fcntl`, which is async-signal-safe; the daemon holds the
-    // descriptor open for as long as it supervises.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::fcntl(descriptor, libc::F_SETFD, 0) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-}
-
-/// Makes the process `command` starts inherit `listener` at its descriptor
-/// number.
-///
-/// The command owns `listener` from here on and closes it when the command is
-/// dropped, so the socket stays open until the spawn has duplicated it and the
-/// daemon holds no listening copy afterwards. Close-on-exec is cleared only
-/// in the forked child: the descriptor keeps the flag in the daemon, so no
-/// other process it starts meanwhile inherits the socket. A failure to clear
-/// the flag fails the spawn.
-fn inherit_listener(command: &mut Command, listener: TcpListener) {
-    // SAFETY: the closure runs in the forked child between fork and exec, and
-    // only calls `fcntl`, which is async-signal-safe. `listener` is moved into
-    // the closure, so the descriptor is open in the parent at fork time.
-    unsafe {
-        command.pre_exec(move || {
-            // FD_CLOEXEC is the only descriptor flag, so clearing every flag
-            // leaves the socket open across exec at the same number.
-            if libc::fcntl(listener.as_raw_fd(), libc::F_SETFD, 0) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    ::service::inherit(command, [read.as_fd()]);
 }
 
 /// A process this daemon supervises, a child of this process: one this image spawned, or one an
@@ -1720,7 +1670,7 @@ mod tests {
         connection: u64,
         generation: u64,
     ) -> u32 {
-        lead_session(command);
+        ::service::lead_session(command);
         let shared = ::service::shared_memory::create().unwrap();
         ::service::shared_memory::inherit(command, &shared);
         let records = Records {

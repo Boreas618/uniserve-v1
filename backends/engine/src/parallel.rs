@@ -39,13 +39,13 @@
 //! never wait on one another, whatever the size of the values.
 
 use std::net::TcpListener;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use service::{Connection, Endpoint, Listener, lock};
+use service::{Connection, Endpoint, Listener, lock, poll_fd, readable_fd, wait_until};
 
 use crate::error::{Error, Result};
 
@@ -386,10 +386,11 @@ impl HostGroup {
                     if connection.wants_write() {
                         events |= libc::POLLOUT;
                     }
-                    (events != 0).then(|| pollfd(connection.as_raw_fd(), events))
+                    (events != 0).then(|| poll_fd(connection.as_raw_fd(), events))
                 })
                 .collect();
-            wait(&mut descriptors, None)?;
+            wait_until(&mut descriptors, None)
+                .map_err(|error| Error::transport_source("waiting on a host group", error))?;
         }
     }
 }
@@ -733,9 +734,10 @@ fn gather(
         }
         let mut descriptors: Vec<libc::pollfd> = std::iter::once(listener.as_raw_fd())
             .chain(pending.iter().map(AsRawFd::as_raw_fd))
-            .map(|fd| pollfd(fd, libc::POLLIN))
+            .map(readable_fd)
             .collect();
-        wait(&mut descriptors, Some(deadline))?;
+        wait_until(&mut descriptors, Some(deadline))
+            .map_err(|error| Error::transport_source("waiting on a host group", error))?;
     }
 }
 
@@ -775,44 +777,6 @@ fn decode_integers(bytes: &[u8]) -> Result<Vec<i64>> {
         .iter()
         .map(|word| i64::from_le_bytes(*word))
         .collect())
-}
-
-/// A `pollfd` of `fd` for `events`.
-fn pollfd(fd: RawFd, events: libc::c_short) -> libc::pollfd {
-    libc::pollfd {
-        fd,
-        events,
-        revents: 0,
-    }
-}
-
-/// Blocks until one of `descriptors` is ready or `deadline` passes (never for `None`), keeping the
-/// deadline across signals.
-fn wait(descriptors: &mut [libc::pollfd], deadline: Option<Instant>) -> Result<()> {
-    loop {
-        // Rounded up to whole milliseconds, so the poll does not return before the deadline.
-        let milliseconds = deadline.map_or(-1, |deadline| {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let rounded =
-                left.as_millis() + u128::from(!left.subsec_nanos().is_multiple_of(1_000_000));
-            libc::c_int::try_from(rounded).unwrap_or(libc::c_int::MAX)
-        });
-        // SAFETY: poll borrows this live array only for the call.
-        let result = unsafe {
-            libc::poll(
-                descriptors.as_mut_ptr(),
-                descriptors.len() as libc::nfds_t,
-                milliseconds,
-            )
-        };
-        if result >= 0 {
-            return Ok(());
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::Interrupted {
-            return Err(Error::transport_source("waiting on a host group", error));
-        }
-    }
 }
 
 #[cfg(test)]
