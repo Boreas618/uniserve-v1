@@ -18,13 +18,13 @@ const COPY_PAGES: Source = Source::Cuda {
     module: "build",
 };
 
-/// Target active CTAs across the GPU when `rows * fields` alone is too small to saturate all SMs
-/// (e.g. single-request decode where `rows * fields == 60`).
-const TARGET_CTAS: usize = 608;
+/// Target active CTAs across the GPU so large recurrent-state pages spread across multiple SMs
+/// (hiding load-balance tails against shorter convolution-window fields).
+const TARGET_CTAS: usize = 4096;
 
-/// Upper bound on slice lanes per `(row, field)` page so small grids spread across SMs without
-/// spawning excessive empty CTAs on short fields (e.g. 12 KiB convolution windows).
-const MAX_LANES: usize = 32;
+/// Upper bound on slice lanes per `(row, field)` page so single-request decode does not spawn
+/// excessive empty CTAs on short fields (e.g. 12 KiB convolution windows).
+const MAX_LANES: usize = 12;
 
 fn refused(reason: String) -> Error {
     Error::new(format!("copy_pages: {reason}"))
