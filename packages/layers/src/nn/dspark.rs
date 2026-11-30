@@ -47,10 +47,10 @@ use super::layers::{
     attention_context,
 };
 use crate::ops::{
-    BlockSlots, BlockSlotsArgs, DraftBlock, DraftBlockArgs, KEYS, LocalArgmax, LocalArgmaxArgs,
-    MarkovArgmax, MarkovArgmaxArgs, MarkovCorrect, MarkovCorrectArgs, MarkovSample,
-    MarkovSampleArgs, MarkovShardDraw, MarkovShardDrawArgs, ReduceArgmax, ReduceArgmaxArgs,
-    TensorExt, VocabUnpad, VocabUnpadArgs, concat,
+    AllReduceArgmax, AllReduceArgmaxArgs, BlockSlots, BlockSlotsArgs, DraftBlock, DraftBlockArgs,
+    KEYS, LocalArgmax, LocalArgmaxArgs, MarkovArgmax, MarkovArgmaxArgs, MarkovCorrect,
+    MarkovCorrectArgs, MarkovSample, MarkovSampleArgs, MarkovShardDraw, MarkovShardDrawArgs,
+    ReduceArgmax, ReduceArgmaxArgs, TensorExt, VocabUnpad, VocabUnpadArgs, concat,
 };
 use crate::prelude::*;
 use crate::quantization::Quantization;
@@ -353,23 +353,25 @@ impl Markov {
 /// Any failure of the gather or the reduction.
 pub fn reduce_best(best: &Tensor, ranks: usize, vocabulary: usize) -> Result<Tensor> {
     let rows = best.len();
-    let gathered;
-    let all = match ranks {
-        0 | 1 => best,
-        _ => {
-            let mut all = Tensor::temporary(&[rows, 2 * ranks], DType::I32);
-            collective::all_gather(Axis::Tensor, best, &mut all)?;
-            gathered = all;
-            &gathered
-        }
-    };
     let mut tokens = Tensor::temporary(&[rows], DType::U32);
-    call::<ReduceArgmax>(ReduceArgmaxArgs {
-        all_best: all,
-        out_tok: &mut tokens,
-        ranks: ranks.max(1),
-        vocab: vocabulary,
-    })?;
+    if ranks <= 1 {
+        call::<ReduceArgmax>(ReduceArgmaxArgs {
+            all_best: best,
+            out_tok: &mut tokens,
+            ranks: 1,
+            vocab: vocabulary,
+        })?;
+    } else {
+        call::<AllReduceArgmax>(AllReduceArgmaxArgs {
+            axis: Axis::Tensor.code() as usize,
+            local_logits: best,
+            out_tok: &mut tokens,
+            valid_cols: 2,
+            rank_base: 0,
+            vocab: vocabulary,
+            ranks,
+        })?;
+    }
     Ok(tokens)
 }
 
