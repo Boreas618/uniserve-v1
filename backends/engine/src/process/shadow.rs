@@ -2999,6 +2999,7 @@ fn compare_rank(
     let comparison = Arc::new(Mutex::new(ops::Comparison::new(region)));
 
     service::lock(&rank.cache).reset_arena(&rank.stream)?;
+    reset_region(&rank.region, &rank.stream)?;
     rank.runner
         .start_probe_slots(&plan.steps[0].columns, slots)?;
     for earlier in &plan.steps[..step] {
@@ -3019,7 +3020,10 @@ fn compare_rank(
     // A candidate of another model computes the step with its own runner, over the slot state
     // and cache the serving runner's steps left.
     let runner = match candidate.replacement.as_mut() {
-        Some((model, runner, _)) => {
+        Some((model, runner, region)) => {
+            if let Some((region, _)) = region {
+                reset_region(region, &rank.stream)?;
+            }
             model.replaces(&rank.model);
             runner
         }
@@ -3086,15 +3090,18 @@ fn run_suites(
                 .map(|(index, (rank, candidate))| {
                     let kernels = Arc::clone(&candidate.kernels);
                     scope.spawn(move || {
-                        let runner = match candidate.replacement.as_mut() {
-                            Some((_, runner, _)) => runner,
-                            None => &mut rank.runner,
+                        let (runner, region) = match candidate.replacement.as_mut() {
+                            Some((_, runner, region)) => (
+                                runner,
+                                region.as_ref().map_or(&rank.region, |(region, _)| region),
+                            ),
+                            None => (&mut rank.runner, &rank.region),
                         };
                         reported(
                             index,
                             run_suite(
                                 runner,
-                                (&rank.cache, &rank.tables, &rank.stream),
+                                (&rank.cache, region, &rank.tables, &rank.stream),
                                 kernels,
                                 plan,
                                 (rank.baseline.as_ref(), None),
@@ -3113,7 +3120,7 @@ fn run_suites(
                             index,
                             run_suite(
                                 &mut rank.runner,
-                                (&rank.cache, &rank.tables, &rank.stream),
+                                (&rank.cache, &rank.region, &rank.tables, &rank.stream),
                                 kernels,
                                 plan,
                                 (None, grant),
@@ -3142,13 +3149,26 @@ fn reported<T>(rank: usize, result: Result<T>) -> Result<T> {
     result
 }
 
-/// Runs every step of `plan` on one rank under `kernels`, from a reset cache and freshly started
-/// slots, and reads each step's chosen tokens and logits; `None` for a rank that computes no
-/// logits ([`run_steps`]). With `grant`, the rank starts and computes each step only as the grant
-/// passes it ([`Granted`]).
+/// Zeroes the activation region `region` on `stream` so each probe suite and operator diagnostic
+/// starts from identical activation memory, matching [`KvCacheMemory::reset_arena`] and
+/// [`StepRunner::start_probe_slots`]. Without this, a prior verification's suite or diagnostic
+/// leaves bytes in the reused region that an out-of-bounds or uninitialized-read defect reads
+/// differently on a repeated attempt.
+fn reset_region(region: &Arc<Storage>, stream: &Stream) -> Result<()> {
+    platform::fill_u8(&region.lease(), 0, stream)
+        .context("clearing the shadow rank's activation region")?
+        .wait()
+        .context("waiting for the shadow rank's activation region clear")?;
+    Ok(())
+}
+
+/// Runs every step of `plan` on one rank under `kernels`, from a reset cache, activation region
+/// and freshly started slots, and reads each step's chosen tokens and logits; `None` for a rank
+/// that computes no logits ([`run_steps`]). With `grant`, the rank starts and computes each step
+/// only as the grant passes it ([`Granted`]).
 fn run_suite(
     runner: &mut StepRunner,
-    (cache, tables, stream): (&Mutex<KvCacheMemory>, &BlockTables, &Stream),
+    (cache, region, tables, stream): (&Mutex<KvCacheMemory>, &Arc<Storage>, &BlockTables, &Stream),
     kernels: Arc<ops::Generation>,
     plan: &ProbePlan,
     (baseline, grant): (Option<&SuiteOutputs>, Option<&Grant>),
@@ -3156,6 +3176,7 @@ fn run_suite(
     let mut side = RankSide {
         runner,
         cache,
+        region,
         tables,
         stream,
         kernels,
@@ -3184,6 +3205,7 @@ trait ProbeSide {
 struct RankSide<'a> {
     runner: &'a mut StepRunner,
     cache: &'a Mutex<KvCacheMemory>,
+    region: &'a Arc<Storage>,
     tables: &'a BlockTables,
     stream: &'a Stream,
     kernels: Arc<ops::Generation>,
@@ -3192,6 +3214,7 @@ struct RankSide<'a> {
 impl ProbeSide for RankSide<'_> {
     fn start(&mut self, plan: &ProbePlan) -> Result<()> {
         service::lock(self.cache).reset_arena(self.stream)?;
+        reset_region(self.region, self.stream)?;
         let slots: Vec<u32> = (1..=plan.slots).collect();
         self.runner
             .start_probe_slots(&plan.steps[0].columns, &slots)?;
