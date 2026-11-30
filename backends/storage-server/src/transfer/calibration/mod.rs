@@ -88,20 +88,7 @@ pub struct LinkCost {
     pub cost: Cost,
 }
 
-/// How a copy from another host's storage reaches this host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RemotePath {
-    /// Another host's device storage of the NVLink fabric, imported by its fabric handle and
-    /// copied by the copy engines of the destination's GPU.
-    Fabric,
-    /// A NIXL READ this host's agent posts through the host's RDMA ports (and a NIXL WRITE the
-    /// other way, at the same rate).
-    Read,
-    /// A READ the Transfer Engine of this host posts through the host's RDMA ports (and a WRITE
-    /// the other way, at the same rate).
-    Mooncake,
-}
+pub use super::transport::RemotePath;
 
 /// The cost of copies from another host into `destination`, this host's storage or one of its
 /// GPUs, along `path`.
