@@ -41,19 +41,15 @@ def compile(request):
     fused_conv = kernel_name in (
         "gdn_conv_recurrent_norm_kernel",
         "gdn_conv_recurrent_norm_smem_kernel",
-        "gdn_conv_recurrent_norm_cluster_kernel",
     )
     fused_norm = fused_conv or kernel_name == "gdn_recurrent_norm_kernel"
     # A fused convolution's cluster holds every CTA of one key head: its
-    # value heads, each split over `cluster_v` CTAs in the cluster kernel.
+    # value heads, each split over `cluster_v` CTAs.
     cluster = 1
-    if kernel_name in (
-        "gdn_conv_recurrent_norm_kernel",
-        "gdn_conv_recurrent_norm_smem_kernel",
-    ):
-        cluster = value_heads // key_heads
-    elif kernel_name == "gdn_conv_recurrent_norm_cluster_kernel":
+    if kernel_name == "gdn_conv_recurrent_norm_kernel":
         cluster = cluster_v * (value_heads // key_heads)
+    elif kernel_name == "gdn_conv_recurrent_norm_smem_kernel":
+        cluster = value_heads // key_heads
 
     unit = cuda.Unit(
         source=request.package / "gdn_cuda.cu",
@@ -151,6 +147,15 @@ def compile(request):
         constant.append("norm_weight_ptr")
     if fused_conv:
         constant.append("conv_weight_ptr")
+    # FP32 `gdn_conv_recurrent_norm_smem_kernel` places its 64 KiB state matrix
+    # in dynamic shared memory (`shared = key_dim * value_dim * 4`) so the
+    # launcher raises `MaxDynamicSharedMemory` once at cubin load.
+    shared = (
+        key_dim * value_dim * 4
+        if kernel_name == "gdn_conv_recurrent_norm_smem_kernel"
+        and state_dtype_name == "fp32"
+        else 0
+    )
     cuda.cubin(
         request,
         unit,
@@ -158,7 +163,7 @@ def compile(request):
             name=kernel_name,
             warps=8 if fused_norm else 4,
             signature=signature,
-            shared=0,
+            shared=shared,
             pdl=True,
             constant=constant,
             num_ctas=cluster,
