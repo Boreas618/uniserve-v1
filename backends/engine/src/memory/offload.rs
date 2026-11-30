@@ -694,9 +694,11 @@ mod tests {
             dtype: DType::BF16,
             layout: nn::Layout::default(),
             tensors: vec![tensor.to_owned()],
-            start: 0,
             shape: Shape::from(dims.to_vec()),
-            stride: None,
+            regions: vec![nn::Region::whole(
+                tensor,
+                &dims.iter().map(|extent| *extent as u64).collect::<Vec<_>>(),
+            )],
             provenance: None,
         };
         let length = 2 * dims.iter().product::<usize>() as u64;

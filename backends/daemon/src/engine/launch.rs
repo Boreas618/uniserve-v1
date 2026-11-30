@@ -118,6 +118,7 @@ mod tests {
             world: None,
             standby_storage: crate::config::StandbyStorage::Resident,
             world_size: 1,
+            weight_peers: Vec::new(),
         }
     }
 
@@ -175,9 +176,23 @@ mod tests {
         );
         assert!(value["engine_config"].is_object());
 
-        // The engine reads back what the writer wrote.
+        // The engine reads back what the writer wrote, empty `weight_peers` is omitted on the
+        // wire (for Stage 1 rollback compatibility), and non-empty `weight_peers` round-trips.
         let read: EngineArgs = serde_json::from_str(&text).expect("the launch reads back");
         assert_eq!(read, launch());
+        let mut with_peers = launch();
+        with_peers.weight_peers = vec!["10.0.0.1:9000".to_owned()];
+        let mut peers_file = std::fs::File::from(memfd(&with_peers).expect("launch with peers"));
+        let mut peers_text = String::new();
+        peers_file
+            .read_to_string(&mut peers_text)
+            .expect("the launch with peers reads");
+        let peers_value: serde_json::Value =
+            serde_json::from_str(&peers_text).expect("the launch with peers is JSON");
+        assert_eq!(peers_value["weight_peers"], json!(["10.0.0.1:9000"]));
+        let decoded_peers: EngineArgs =
+            serde_json::from_str(&peers_text).expect("the launch with peers reads back");
+        assert_eq!(decoded_peers, with_peers);
 
         // A key this build does not know is refused.
         let mut extra = value;

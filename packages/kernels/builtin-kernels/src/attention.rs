@@ -305,6 +305,9 @@ struct Coords<'a> {
     span: usize,
     /// The bound of every row's key length in `lengths`, in positions.
     max_kv_len: usize,
+    /// The keys each query sees, its own included (`[p − window + 1, p]` for a query at `p`);
+    /// zero for every key up to its own.
+    window: usize,
 }
 
 /// The rows of a lent field and the width of their block tables, its columns checked against
@@ -810,6 +813,8 @@ fn extents(
             "{operator}: a {max_kv_len}-key bound is shorter than a {page}-position block"
         )));
     }
+    // The programs read the window as an `i32` word, and trtllm-gen as its `int` reach.
+    word(operator, "a window", coords.window)?;
     for (name, tensor) in [
         ("queries", query),
         ("output", out),
@@ -1011,6 +1016,14 @@ fn launch_trtllm(
     // token per row sees the same keys under either. Power-of-two pages >= 128 share the
     // dynamic-page cubins keyed by `mNumTokensPerPage = 128` while passing the actual `extents.page`
     // at runtime.
+    //
+    // A window selects the library's sliding-window kernels (`SlidingOrChunkedCausal`), a
+    // module of its own, and reaches them at run time as their left reach, the keys before a
+    // query's own it sees (`window - 1`; -1 for none). Those kernels skip every key tile wholly
+    // before a query tile's earliest window, so the window bounds what they read; a tile they
+    // read that begins before the window (in a block the context released, whose entry names
+    // no page) is masked whole.
+    let windowed = coords.window > 0;
     let module = compute::module(
         TRTLLM,
         &[
@@ -1019,8 +1032,14 @@ fn launch_trtllm(
             ("head_dim", Value::from(extents.head_dim)),
             ("page", Value::from(extents.page.min(128))),
             ("causal", Value::Bool(true)),
+            ("windowed", Value::Bool(windowed)),
         ],
     )?;
+    let window_left = if windowed {
+        coords.window as i64 - 1
+    } else {
+        -1
+    };
 
     // A decode's rows hold `span` queries each at one stride and pass no offsets; a prefill's
     // longest row is known only from its offsets on the device, which the packed token count
@@ -1066,6 +1085,7 @@ fn launch_trtllm(
             Arg::from(out_strides[0]),
             Arg::from(out_strides[1]),
             Arg::from(scale),
+            Arg::from(window_left),
             Arg::from(1),
             Arg::from(workspace),
             Arg::from(codes[0]),
@@ -1199,6 +1219,9 @@ fn launch_triton<'p>(
         ("GROUP", Value::from(group)),
         ("QUANTIZED", Value::Bool(quantized)),
         ("OUT_BF16", Value::Bool(out_bf16)),
+        // A compile-time window: each window a module of its own, and the unbounded one (zero)
+        // free of the window's bounds and masks.
+        ("WINDOW", Value::from(coords.window)),
     ]);
 
     let grid = if decode {
@@ -1335,7 +1358,13 @@ impl Kernel<KvWrite> for BuiltinKvWrite {
 
         let mut keys = context::pages(a.present, a.layer, KEYS)?;
         let mut values = context::pages(a.present, a.layer, VALUES)?;
-        let slots = keys.slots.narrow(0, 0, keys.slots.len())?;
+        let tokens = a.key.shape().first().copied().unwrap_or(0);
+        let placed = (
+            stated(a.lengths, &values.lengths),
+            stated(a.offsets, &values.offsets),
+            stated(a.queries, &values.queries),
+        );
+        let slots = owned(NAME, a.slots, &keys, placed, tokens)?;
         write(NAME, (a.key, a.value), &mut keys, &mut values, &slots)
     }
 }
@@ -1372,6 +1401,7 @@ impl Kernel<PagedAttention> for BuiltinPagedAttention {
                 a.span
             },
             max_kv_len: a.max_kv_len,
+            window: a.window,
         };
         attend(
             NAME,
@@ -1422,6 +1452,8 @@ impl Kernel<StagedAttention> for BuiltinStagedAttention {
                 a.span
             },
             max_kv_len: a.max_kv_len,
+            // `staged_attention` states no window: every key up to a query's own.
+            window: 0,
         };
         // The caller staged the queries for trtllm-gen's kernels, so the selection is the
         // default's whatever tactic paged attention takes.
@@ -1648,6 +1680,8 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             sin: a.sin,
             eps: a.eps,
             centred: a.centred,
+            // `rope_kv_stage` turns split halves, as its fused kernel does.
+            interleaved: false,
         })?;
         write(NAME, (&k_tmp, a.value), &mut keys, &mut values, &slots)?;
         if stage_span > 1 {
@@ -1905,7 +1939,9 @@ impl Kernel<IndexScores> for BuiltinIndexScores {
 /// Position `n` of a token's request is row `n mod page` of block `tables[entry[t], n / page]`;
 /// a negative entry of the selection names none, and a token that names none receives zeros.
 /// The scores (times `scale`), the softmax and the sum are FP32; each probability is rounded
-/// into the cache's element type before it multiplies its value, and the output rounds once.
+/// into the cache's element type before it multiplies its value, and the output rounds once. An
+/// E4M3 cache reads each row as its codes times its block's scale (the lent `scales`, as the
+/// write keeps them), its probabilities FP32.
 struct BuiltinIndexedAttention;
 
 impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
@@ -1927,11 +1963,11 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
             || values.blocks.dtype() != cache
             || key_dim != head_dim
             || !heads.is_multiple_of(kv_heads)
-            || !matches!(cache, DType::Bf16 | DType::F16 | DType::F32)
+            || !matches!(cache, DType::Bf16 | DType::F16 | DType::F32 | DType::Fp8)
         {
             return Err(Error::new(format!(
                 "{NAME}: {heads} query heads of {head_dim} over {cache:?} keys of {:?} and \
-                 {:?} values of {:?}: a BF16, F16 or F32 cache the query heads group",
+                 {:?} values of {:?}: a BF16, F16, F32 or E4M3 cache the query heads group",
                 keys.blocks.shape(),
                 values.blocks.dtype(),
                 values.blocks.shape()
@@ -1944,6 +1980,20 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
                 keys.blocks.strides(),
                 values.blocks.strides()
             )));
+        }
+        // An E4M3 cache's block scales; a dense cache reads none, and its launch states null
+        // pointers for them, which its program never reads.
+        let scaled = scale_of(NAME, "keys", &keys)?.is_some();
+        if scale_of(NAME, "values", &values)?.is_some() != scaled {
+            return Err(Error::new(format!(
+                "{NAME}: keys and values of one cache, scaled alike"
+            )));
+        }
+        fn scale_pointer(scales: &Tensor, scaled: bool) -> Arg<'_> {
+            match scaled {
+                true => Arg::Read(scales),
+                false => Arg::from(0),
+            }
         }
         let max_pages = indexed_table(NAME, &keys, a.entry, tokens)?;
         let [selected, columns] = a.selection.shape()[..] else {
@@ -1969,6 +2019,8 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
                 ("query", ptr_unaligned(dtype)),
                 ("key", ptr_unaligned(cache)),
                 ("value", ptr_unaligned(cache)),
+                ("key_scales", F32_PTR_UNALIGNED),
+                ("value_scales", F32_PTR_UNALIGNED),
                 ("page_table", I32_PTR_UNALIGNED),
                 ("rows", I32_PTR_UNALIGNED),
                 ("selection", I32_PTR_UNALIGNED),
@@ -1983,6 +2035,7 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
                 ("DIM_PAD", Value::from(dim_pad)),
                 ("PAGE", Value::from(page)),
                 ("BLOCK_N", Value::from(indexed_rows(dim_pad, 64))),
+                ("SCALED", Value::Bool(scaled)),
                 ("num_warps", Value::Integer(INDEXED_WARPS)),
             ],
         )?;
@@ -1993,6 +2046,8 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
                 Arg::Read(a.query),
                 Arg::Read(&keys.blocks),
                 Arg::Read(&values.blocks),
+                scale_pointer(&keys.scales, scaled),
+                scale_pointer(&values.scales, scaled),
                 Arg::Read(&keys.tables),
                 Arg::Read(a.entry),
                 Arg::Read(a.selection),

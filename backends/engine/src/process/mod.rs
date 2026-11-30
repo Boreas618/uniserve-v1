@@ -161,6 +161,7 @@ enum Completed {
     Attached {
         address: String,
         result: Result<(Connection, NonZeroU32)>,
+        process: Option<Result<Connection>>,
     },
     Operated {
         front: usize,
@@ -466,9 +467,9 @@ pub(crate) enum Input {
     Frame(usize, Box<wire::ToEngine>, Vec<Arc<proto::MappedMedia>>),
     /// Front `.0` closed.
     FrontClosed(usize),
-    /// A command of the process interface, boxed as the largest message of the channel;
-    /// `None` once the daemon closed it.
-    Command(Option<Box<proto::process::Command>>),
+    /// A command of process link `.0`, boxed as the largest message of the channel;
+    /// `None` once the daemon closed that link.
+    Command(u64, Option<Box<proto::process::Command>>),
     /// A peer link of the epoch closed: it was lost, or the scheduler node closed this peer's
     /// link in order, which ends the epoch.
     LinkClosed(String),
@@ -504,6 +505,34 @@ struct Prepared {
     sources: Option<Arc<ops::compute::Sources>>,
     /// What the generation's kernels compute with ([`crate::modules::numerics`]).
     numerics: Numerics,
+}
+
+/// Has `shaped`, a generation's graph options and bounds, name the checkpoint its schedulers ask
+/// what each request computes next ([`crate::scheduler::GraphLimits::model`]) when its options
+/// state another drafter than `serving`'s: the checkpoint of a deployment of `config` with the
+/// generation's drafter composed, the one its ranks' model reads. A generation of the serving
+/// drafter keeps the serving checkpoint, and an engine whose schedulers ask no model asks none.
+///
+/// # Errors
+///
+/// The generation's checkpoint does not open or its drafter does not compose.
+fn asked_model(
+    shaped: &mut Shaped,
+    serving: &proto::config::GraphOptions,
+    config: &proto::config::EngineConfig,
+) -> Result<()> {
+    if shaped.options.drafter == serving.drafter || shaped.bounds.scheduling.model.is_none() {
+        return Ok(());
+    }
+
+    let mut drafting = config.clone();
+    drafting.speculative.model_dir = shaped.options.drafter.as_ref().map(PathBuf::from);
+    let checkpoint = ranks::read_checkpoint(&drafting)
+        .context("opening the checkpoint the generation's schedulers ask")?;
+    let mut limits = (*shaped.bounds.scheduling).clone();
+    limits.model = Some(crate::scheduler::ModelCheckpoint(Arc::new(checkpoint)));
+    shaped.bounds.scheduling = Arc::new(limits);
+    Ok(())
 }
 
 /// The engine's controller runtime in `slot`, opened over `builtins` and the deployment's
@@ -1096,6 +1125,11 @@ pub(crate) struct MainProcess {
     /// The write half of the process interface, shared with the packages' outbound connection
     /// asks ([`egress::Relay`]); `None` once the daemon closed it.
     process: egress::ProcessLink,
+    /// Generation id of the active process interface reader, incremented when a leader handover
+    /// attaches a new process link so closing the superseded link does not clear `process`.
+    process_link: u64,
+    /// Outbound egress relay shared with every process-link command reader.
+    egress_relay: Arc<egress::Relay>,
     launch: EngineArgs,
     lifecycle: Lifecycle,
     update: Update,
@@ -1247,7 +1281,7 @@ impl MainProcess {
         let relay = Arc::new(egress::Relay::new(Arc::clone(&writer), agreed));
         egress::install(Arc::clone(&relay));
         daemon::read_requests(0, requests, inbox.0.clone())?;
-        daemon::read_commands(process, inbox.0.clone(), relay)?;
+        daemon::read_commands(0, process, inbox.0.clone(), Arc::clone(&relay))?;
 
         let (operations, jobs) = crossbeam_channel::unbounded::<Job>();
         let done = completed.0.clone();
@@ -1318,6 +1352,8 @@ impl MainProcess {
             windows: vec![window],
             agreed,
             process: writer,
+            process_link: 0,
+            egress_relay: relay,
             watchdog: Watchdog::new(launch.engine_config.worker.watchdog_timeout)?,
             launch,
             lifecycle: Lifecycle::Starting,
@@ -2529,7 +2565,11 @@ impl MainProcess {
                     );
                 }
             },
-            Completed::Attached { address, result } => self.attached(&address, result),
+            Completed::Attached {
+                address,
+                result,
+                process,
+            } => self.attached(&address, result, process),
             Completed::Operated { front, id, result } => self.operated(front, id, *result),
             Completed::FractionsLowered {
                 front,
@@ -2604,11 +2644,23 @@ impl MainProcess {
                 service::lock(&self.fetches).retain(|_, (from, _)| *from != front);
                 self.end_when_unserved();
             }
-            Input::Command(Some(command)) => self.command(*command),
-            Input::Command(None) => {
-                tracing::warn!("the daemon closed this engine's process interface");
-                *lock(&self.process) = None;
-                self.end_when_unserved();
+            Input::Command(link, Some(command)) => {
+                if link == self.process_link {
+                    self.command(*command);
+                }
+            }
+            Input::Command(link, None) => {
+                if link == self.process_link {
+                    tracing::warn!("the daemon closed this engine's process interface");
+                    *lock(&self.process) = None;
+                    self.end_when_unserved();
+                } else {
+                    tracing::info!(
+                        link,
+                        active = self.process_link,
+                        "a superseded daemon process interface closed"
+                    );
+                }
             }
             Input::Faulted(rank) => self.faulted(rank),
             Input::RoomWanted(devices, response) => self.want_room(devices, response),
@@ -3241,7 +3293,7 @@ impl MainProcess {
                 .recv()
                 .map_err(|_| anyhow::anyhow!("the engine ended before making room"))?
         };
-        let shaped = shaped.map(|(_, shaped)| shaped);
+        let mut shaped = shaped.map(|(_, shaped)| shaped);
         self.work(Box::new(move || {
             // Resolve package probes on the preparation worker thread rather than the control loop
             // so building wasm modules never stalls HTTP intake or `/v1/models`.
@@ -3289,6 +3341,12 @@ impl MainProcess {
                 &room,
             )
             .and_then(|sources| {
+                // A generation that composes another drafter has the schedulers ask the model of
+                // its checkpoint, as its ranks' model reads it; opened here, beside serving, so
+                // its switch reads no file.
+                if let Some(shaped) = shaped.as_mut() {
+                    asked_model(shaped, &serving_options, &engine_config)?;
+                }
                 let schedule = generation::schedule(&builtins, package.as_ref())?;
                 let slices = crate::modules::slices(&builtins, package.as_ref())
                     .context("building the generation's device slices")?;
@@ -4250,18 +4308,29 @@ impl MainProcess {
             Kind::Attach(attach) => {
                 // The attach waits on another daemon, which welcomes this engine or closes the
                 // connection; it waits on a thread of its own, so that no operation waits behind
-                // it.
+                // it. When a cross-host leader handover names a new process socket, connect it
+                // before the request socket so the process link is registered before `State` arrives.
                 let engine = self.launch.engine;
+                let deployment = self.launch.deployment.clone();
                 let agreed = self.agreed;
                 let inbox = self.completed.0.clone();
                 let attaching =
                     std::thread::Builder::new()
                         .name("attach".to_owned())
                         .spawn(move || {
-                            let attached = daemon::attach(&attach.requests, engine, agreed);
+                            let process = (!attach.process.is_empty()).then(|| {
+                                daemon::attach_process(&attach.process, &deployment, engine, agreed)
+                            });
+                            let attached = match &process {
+                                Some(Err(error)) => Err(anyhow::anyhow!(
+                                    "process socket attach failed before request attach: {error:#}"
+                                )),
+                                _ => daemon::attach(&attach.requests, engine, agreed),
+                            };
                             let _ = inbox.send(Completed::Attached {
                                 address: attach.requests,
                                 result: attached,
+                                process,
                             });
                         });
                 if let Err(error) = attaching {

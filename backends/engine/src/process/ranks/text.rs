@@ -71,6 +71,17 @@ impl ModelRunner {
         union_member: Option<Member>,
         kernels: &Generation,
     ) -> Result<StepRunner> {
+        // A serving runner counts the tokens each routed layer's experts take. The ranks of a
+        // tensor group route the same tokens, so its first rank counts them for the group;
+        // pipeline stages and sequence members route tokens or layers of their own and each
+        // counts its own. Read routed layers directly from the already-opened `model` rather than
+        // reopening the checkpoint and instantiating a throwaway meta model.
+        let expert_layers = if stream.is_some() && self.text_split()?.tensor.rank() == 0 {
+            model.expert_layers()
+        } else {
+            BTreeMap::new()
+        };
+
         let mut runner = StepRunner::over_cache(model, config, graphs, stream.clone(), cache)
             .context("building the rank's causal runner")?;
 
@@ -80,17 +91,10 @@ impl ModelRunner {
         let (rank, ranks) = member(self.member.position as usize, self.world_size);
         crate::runner::Forward::graphs(&runner).set_group(group, rank, ranks)?;
 
-        // A serving runner counts the tokens each routed layer's experts take. The ranks of a
-        // tensor group route the same tokens, so its first rank counts them for the group;
-        // pipeline stages and sequence members route tokens or layers of their own and each
-        // counts its own.
-        if stream.is_some() && self.text_split()?.tensor.rank() == 0 {
-            let layers = self.expert_layers();
-            if !layers.is_empty() {
-                crate::runner::Forward::graphs(&runner)
-                    .set_expert_load(&layers)
-                    .context("allocating the rank's expert load")?;
-            }
+        if !expert_layers.is_empty() {
+            crate::runner::Forward::graphs(&runner)
+                .set_expert_load(&expert_layers)
+                .context("allocating the rank's expert load")?;
         }
 
         if let Some(mut union_member) = union_member {

@@ -103,14 +103,14 @@ impl Interface for dyn Architecture {
             }
 
             // forward(model, function, batch, [ids, parents, positions, offsets, logits, draws,
-            // sampling, following], contexts, requests, workspace) -> the outputs, whose tensors
-            // the base holds from here on.
+            // sampling, following, draft, draft_rows], contexts, requests, workspace) -> the
+            // outputs, whose tensors the base holds from here on.
             3 => {
                 type Lent = (
                     u64,
                     String,
                     u32,
-                    [u32; 8],
+                    crate::model::BatchHandles,
                     Vec<(String, u32, u32)>,
                     Vec<Request>,
                     Vec<(String, u32)>,
@@ -130,6 +130,8 @@ impl Interface for dyn Architecture {
                     draws,
                     sampling,
                     following,
+                    draft,
+                    draft_rows,
                 ] = inputs.map(Tensor::from_handle);
                 let contexts = contexts
                     .into_iter()
@@ -153,6 +155,8 @@ impl Interface for dyn Architecture {
                         draws: &draws,
                         sampling: &sampling,
                         following: &following,
+                        draft: &draft,
+                        draft_rows: &draft_rows,
                         requests: &requests,
                         contexts: &mut (),
                         workspace: &workspace,
@@ -287,6 +291,8 @@ impl<M: Model> Architecture for Typed<M> {
             draws: batch.draws,
             sampling: batch.sampling,
             following: batch.following,
+            draft: batch.draft,
+            draft_rows: batch.draft_rows,
             requests: batch.requests,
             contexts: &mut declared,
             workspace: batch.workspace,
@@ -452,13 +458,13 @@ mod tests {
             <dyn Architecture as Interface>::dispatch(&mut arch, 0, &open_input).unwrap();
         let model: u64 = abi::decode(&open_reply[1..]).unwrap();
 
-        // Dispatch `forward` with `[0u32; 8]` (as `encode` and non-token stages pass) with no
-        // test object dispatcher installed: any call to handle 0 would fail immediately.
+        // Dispatch `forward` with `BatchHandles::default()` (as `encode` and non-token stages pass)
+        // with no test object dispatcher installed: any call to handle 0 would fail immediately.
         let forward_input = abi::encode(&(
             model,
             "encode".to_owned(),
             0u32,
-            [0u32; 8],
+            crate::model::BatchHandles::default(),
             Vec::<(String, u32, u32)>::new(),
             Vec::<Request>::new(),
             Vec::<(String, u32)>::new(),

@@ -76,16 +76,17 @@ pub(super) struct Cuda {
 }
 
 impl Cuda {
-    /// States, in the memory trace, a forward these graphs issued on their stream over their
-    /// region, holding their lease: called before the point recorded behind it.
-    pub(super) fn traced_forward(&self) {
+    /// States, in the memory trace and live ledger, a forward these graphs issued on their stream
+    /// over their region, holding their lease: called before the point recorded behind it.
+    pub(super) fn traced_forward(&self) -> Result<()> {
         // A forward writes some of its region's bytes, which fills it for no reader, and reads
         // the device tables written on its stream.
-        platform::trace::step(
+        platform::trace::try_step(
             self.stream.raw(),
             platform::trace::Range::Address(self.region.ptr().address()),
             self.lease.id(),
-        );
+        )?;
+        Ok(())
     }
 }
 

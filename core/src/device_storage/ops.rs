@@ -966,6 +966,14 @@ impl TensorRecord {
     }
 }
 
+/// A derivation as the spec states it: the key derived and the tensors its copies read.
+pub open spec fn derivation_view(d: Option<Derivation>) -> Option<(TensorKey, Set<TensorId>)> {
+    match d {
+        Some(d) => Some((d.key, d.sources@.to_set())),
+        None => None,
+    }
+}
+
 impl StorageRecord {
     pub(crate) open spec fn spec_view(&self) -> SpecStorage {
         SpecStorage {
@@ -974,6 +982,7 @@ impl StorageRecord {
             owner: self.owner,
             state: self.state,
             origin: self.origin,
+            derive: derivation_view(self.derivation),
         }
     }
 }

@@ -13,6 +13,9 @@ pub const FAST_H3_4_STEP: Release =
 /// The FastH3 export of eight denoising steps.
 pub const FAST_H3_8_STEP: Release = Release::new("FastVideo/FastVideo-FastH3-8-Step-V2");
 
+/// Amazon Ergo, a mixture-of-experts text model whose chat turns are framed by control pieces.
+pub const ERGO: Release = Release::new("Amazon-FMR/Ergo");
+
 /// The base MiniMax-H3 release, whose dense denoiser any Ulysses degree splits.
 pub const MINIMAX_H3: Release = Release::new("MiniMaxAI/MiniMax-H3");
 

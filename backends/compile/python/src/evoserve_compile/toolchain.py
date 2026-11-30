@@ -40,6 +40,7 @@ Triton packages, and only a build that needs the missing toolchain fails.
 
 from __future__ import annotations
 
+import csv
 import dataclasses
 import hashlib
 import importlib.metadata
@@ -51,6 +52,7 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import urllib.parse
 from importlib.resources.abc import Traversable
 from typing import Any
 
@@ -78,6 +80,36 @@ KERNELS = "evoserve_kernels"
 
 #: The directory of that library which holds its C ABI headers.
 INCLUDE = "include"
+
+#: The self-digested editable packages whose full source trees are already
+#: hashed directly by ``driver``/``drivers`` and ``kernels``.
+_SELF_DIGESTED_PACKAGES = ("evoserve_compile", KERNELS)
+
+#: Per-compiler-kind driver file classifications inside ``evoserve_compile``.
+#: Any file not listed here (and not under ``pins/``) is included in every kind
+#: so newly added shared helpers fail closed rather than escaping cache keys.
+_COMMON_DRIVER_FILES = frozenset(
+    {"__init__.py", "__main__.py", "request.py", "targets.toml"}
+)
+_TRITON_DRIVER_FILES = frozenset({"triton.py"})
+_CUDA_SHARED_DRIVER_FILES = frozenset({"cuda.py", "pdl.py", "fetch.py"})
+_CUTE_DSL_DRIVER_FILES = frozenset({"cute_dsl.py"})
+_NVCC_DRIVER_FILES = frozenset({"trtllm.py"})
+_METADATA_ONLY_DRIVER_FILES = frozenset({"toolchain.py"})
+_KNOWN_DRIVER_FILES = (
+    _COMMON_DRIVER_FILES
+    | _TRITON_DRIVER_FILES
+    | _CUDA_SHARED_DRIVER_FILES
+    | _CUTE_DSL_DRIVER_FILES
+    | _NVCC_DRIVER_FILES
+    | _METADATA_ONLY_DRIVER_FILES
+)
+
+#: Pattern matching a uv/pip long-path POSIX ``/bin/sh`` exec wrapper whose
+#: second line names the virtual environment's interpreter.
+_SH_EXEC_RE = re.compile(
+    rb"^'''exec' ['\"]([^'\"]+)['\"] \"\$0\" \"\$@\"\r?\n' '''(?:\r?\n|$)"
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -121,13 +153,16 @@ class Kernels:
     ``include`` is absolute: the directory of the C ABI headers generated from
     the operator crate's call structures (``evoserve_<operator>.h`` and the
     ``evoserve_abi.h`` they share), which a native compilation passes as an
-    include directory. The digest covers those headers with the rest of the
-    library's files.
+    include directory. ``digest`` covers those headers with the rest of the
+    library's files; ``python_digest`` covers only the Python modules imported
+    by Triton kernels, excluding C ABI headers.
     """
 
-    #: The SHA-256 of the library's files, in hex.
+    #: The SHA-256 of every file in the library, in hex.
     digest: str
     include: str
+    #: The SHA-256 of the library's non-header Python files, in hex.
+    python_digest: str = ""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -156,6 +191,9 @@ class Toolchain:
     #: The SHA-256 of what this environment installs beside the compilers
     #: (:func:`installed`), in hex.
     installed: str = ""
+    #: Per-compiler-kind digests of the compile driver's relevant files, keyed
+    #: by source kind name (``triton``, ``cute_dsl``, ``cuda``).
+    drivers: dict[str, str] = dataclasses.field(default_factory=dict)
 
     def to_json(self) -> str:
         """The description as the compile cache reads it."""
@@ -212,6 +250,248 @@ def distributions() -> dict[str, str]:
     }
 
 
+def _editable_source_roots() -> dict[str, tuple[pathlib.Path, pathlib.Path]]:
+    """Map self-digested editable packages to ``(src_dir, project_dir)``.
+
+    Both ``evoserve_compile`` and ``evoserve_kernels`` are hashed by their full
+    source contents in ``driver``/``drivers`` and ``kernels``, so their
+    absolute checkout paths in editable ``.pth`` and ``direct_url.json`` files
+    must not change the cache identity when a sysroot moves directories.
+    """
+    roots: dict[str, tuple[pathlib.Path, pathlib.Path]] = {}
+    for pkg in _SELF_DIGESTED_PACKAGES:
+        try:
+            raw_dir = importlib.resources.files(pkg)
+            pkg_dir = pathlib.Path(str(raw_dir)).resolve()
+        except (ModuleNotFoundError, TypeError, OSError):
+            continue
+        src_dir = pkg_dir.parent
+        roots[pkg] = (src_dir, src_dir.parent)
+    return roots
+
+
+def _normalize_pth(
+    path: pathlib.Path,
+    editable_roots: dict[str, tuple[pathlib.Path, pathlib.Path]],
+) -> bytes:
+    """Return canonical bytes for a ``.pth`` file.
+
+    A ``.pth`` file belonging to one of the self-digested editable packages
+    that contains only the single resolved ``src`` path (no ``import`` hook and
+    no extra lines) normalizes to ``editable:<pkg>``; every other ``.pth`` file
+    is hashed verbatim so executable hooks always alter the environment digest.
+    """
+    raw = path.read_bytes()
+    expected = editable_roots.get(path.stem)
+    if expected is None:
+        return raw
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
+    line = text.rstrip("\r\n")
+    if "\n" in line or "\r" in line or not line:
+        return raw
+    if line.startswith(("import ", "import\t")):
+        return raw
+    try:
+        if pathlib.Path(line).resolve() == expected[0]:
+            return f"editable:{path.stem}\n".encode()
+    except OSError:
+        return raw
+    return raw
+
+
+def _in_venv(candidate: pathlib.Path, venv_prefix: pathlib.Path) -> bool:
+    """Whether ``candidate`` lives inside ``venv_prefix``.
+
+    Resolves only the parent directory so a symlinked venv interpreter such as
+    ``<venv>/bin/python -> /usr/bin/python3`` is still recognized as belonging
+    to this virtual environment.
+    """
+    try:
+        return candidate.parent.resolve().is_relative_to(venv_prefix)
+    except OSError:
+        return False
+
+
+def _normalize_script(
+    path: pathlib.Path, venv_prefix: pathlib.Path
+) -> bytes | None:
+    """Normalize the environment-local shebang of a console script, or ``None``.
+
+    Console scripts installed into ``<venv>/bin`` embed the absolute path to
+    ``<venv>/bin/python`` (either directly in ``#!...`` or via a POSIX
+    ``#!/bin/sh`` ``'''exec' ...`` wrapper when the path exceeds the kernel
+    shebang limit). Replacing only that venv interpreter header keeps the hash
+    invariant to where the venv lives while remaining sensitive to every byte
+    of the script body.
+    """
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if not data.startswith(b"#!"):
+        return None
+    first, sep, rest = data.partition(b"\n")
+    if not sep:
+        return None
+    first_stripped = first[2:].strip()
+    if first_stripped == b"/bin/sh":
+        match = _SH_EXEC_RE.match(rest)
+        if match is None:
+            return None
+        try:
+            interp = pathlib.Path(match.group(1).decode("utf-8"))
+        except UnicodeDecodeError:
+            return None
+        if not _in_venv(interp, venv_prefix):
+            return None
+        return b"#!<venv>/python\n" + rest[match.end() :]
+
+    tokens = first_stripped.split(None, 1)
+    if not tokens:
+        return None
+    try:
+        interp = pathlib.Path(tokens[0].decode("utf-8"))
+    except UnicodeDecodeError:
+        return None
+    if not _in_venv(interp, venv_prefix):
+        return None
+    return b"#!<venv>/python\n" + rest
+
+
+def _canonical_entry(rel_path: str, data: bytes) -> str:
+    return f"{rel_path},sha256={hashlib.sha256(data).hexdigest()},{len(data)}"
+
+
+def _normalize_record(
+    dist: importlib.metadata.Distribution,
+    dist_name: str,
+    editable_roots: dict[str, tuple[pathlib.Path, pathlib.Path]],
+    scripts_dir: pathlib.Path,
+    venv_prefix: pathlib.Path,
+) -> str:
+    """Return a path- and timestamp-independent canonical form of ``RECORD``."""
+    raw = dist.read_text("RECORD") or ""
+    if not raw:
+        return ""
+    pkg_key = dist_name.replace("-", "_")
+    expected_editable = editable_roots.get(pkg_key)
+    try:
+        base_dir = pathlib.Path(str(dist.locate_file(""))).resolve()
+    except (OSError, TypeError):
+        return raw
+    scripts_inside_base = scripts_dir.is_relative_to(base_dir)
+    out: list[str] = []
+    for line in raw.splitlines():
+        if not line:
+            continue
+        # Fast path: only inspect the filesystem for editable metadata entries
+        # of self-digested packages or paths that can land in `scripts_dir`.
+        rel_path = (
+            next(csv.reader([line]))[0]
+            if line.startswith('"')
+            else line.partition(",")[0]
+        )
+        is_editable_entry = expected_editable is not None and (
+            rel_path.endswith(".pth")
+            or rel_path.endswith(".dist-info/direct_url.json")
+            or rel_path.endswith(".dist-info/uv_cache.json")
+        )
+        maybe_script = (
+            scripts_inside_base or ".." in rel_path or rel_path.startswith("/")
+        )
+        if not is_editable_entry and not maybe_script:
+            out.append(line)
+            continue
+
+        try:
+            located_raw = pathlib.Path(str(dist.locate_file(rel_path)))
+            located = located_raw.parent.resolve() / located_raw.name
+        except (OSError, TypeError):
+            out.append(line)
+            continue
+
+        # Normalize editable `.pth` files for self-digested sysroot packages.
+        if (
+            is_editable_entry
+            and rel_path.endswith(".pth")
+            and located.is_file()
+        ):
+            normalized_pth = _normalize_pth(located, editable_roots)
+            if normalized_pth != located.read_bytes():
+                out.append(_canonical_entry(rel_path, normalized_pth))
+                continue
+
+        # Normalize editable `direct_url.json` pointing to this sysroot.
+        if (
+            is_editable_entry
+            and rel_path.endswith(".dist-info/direct_url.json")
+            and located.is_file()
+        ):
+            try:
+                meta = json.loads(located.read_text("utf-8"))
+                url = meta.get("url", "")
+                if (
+                    isinstance(meta, dict)
+                    and meta.get("dir_info") == {"editable": True}
+                    and isinstance(url, str)
+                    and url.startswith("file://")
+                    and pathlib.Path(
+                        urllib.parse.unquote(url.removeprefix("file://"))
+                    ).resolve()
+                    == expected_editable[1]
+                ):
+                    out.append(
+                        _canonical_entry(
+                            rel_path,
+                            f"editable-direct-url:{pkg_key}\n".encode(),
+                        )
+                    )
+                    continue
+            except (OSError, ValueError):
+                pass
+
+        # Normalize uv's editable `uv_cache.json`, stripping wall-clock mtimes
+        # while retaining any build-affecting `env` entries.
+        if (
+            is_editable_entry
+            and rel_path.endswith(".dist-info/uv_cache.json")
+            and located.is_file()
+        ):
+            try:
+                meta = json.loads(located.read_text("utf-8"))
+                if isinstance(meta, dict) and set(meta) <= {
+                    "timestamp",
+                    "commit",
+                    "tags",
+                    "env",
+                    "directories",
+                }:
+                    canonical = json.dumps(
+                        {"env": meta.get("env", {})}, sort_keys=True
+                    ).encode()
+                    out.append(_canonical_entry(rel_path, canonical))
+                    continue
+            except (OSError, ValueError):
+                pass
+
+        # Normalize console-script shebangs under the environment's bin dir.
+        if (
+            maybe_script
+            and located.is_relative_to(scripts_dir)
+            and located.is_file()
+        ):
+            normalized_script = _normalize_script(located, venv_prefix)
+            if normalized_script is not None:
+                out.append(_canonical_entry(rel_path, normalized_script))
+                continue
+
+        out.append(line)
+    return "\n".join(out)
+
+
 def installed() -> str:
     """The SHA-256 of what this environment installs.
 
@@ -220,10 +500,12 @@ def installed() -> str:
     each ``.pth`` file of the environment's site directories, which the
     interpreter executes when it starts.
 
-    A distribution reinstalled from another build of one version, or a file a
-    distribution never installed that every interpreter of the environment
-    runs, is another environment, so modules compiled with it are of another
-    key.
+    Paths that vary solely with where the environment or sysroot lives
+    (console-script venv shebangs and editable pointers/timestamps for the
+    already-digested ``evoserve_compile`` and ``evoserve_kernels`` packages)
+    are canonicalized so identical environments at different sysroot paths
+    produce identical cache keys. Any wheel rebuild, script-body edit, build
+    env change, or ``.pth`` hook still alters the digest.
     """
     digest = hashlib.sha256()
 
@@ -231,24 +513,29 @@ def installed() -> str:
         digest.update(len(data).to_bytes(8, "little"))
         digest.update(data)
 
+    editable_roots = _editable_source_roots()
+    sys_paths = sysconfig.get_paths()
+    scripts_dir = pathlib.Path(sys_paths["scripts"]).resolve()
+    venv_prefix = pathlib.Path(sys.prefix).resolve()
+
     records = sorted(
         (
-            normalized(one.metadata["Name"]),
+            dist_name := normalized(one.metadata["Name"]),
             one.version,
-            one.read_text("RECORD") or "",
+            _normalize_record(
+                one, dist_name, editable_roots, scripts_dir, venv_prefix
+            ),
         )
         for one in importlib.metadata.distributions()
     )
     for name, version, record in records:
         for part in (name, version, record):
             framed(part.encode())
-    sites = sorted(
-        {sysconfig.get_paths()["purelib"], sysconfig.get_paths()["platlib"]}
-    )
+    sites = sorted({sys_paths["purelib"], sys_paths["platlib"]})
     for site in sites:
         for path in sorted(pathlib.Path(site).glob("*.pth")):
             framed(path.name.encode())
-            framed(path.read_bytes())
+            framed(_normalize_pth(path, editable_roots))
     return digest.hexdigest()
 
 
@@ -271,18 +558,62 @@ def _files(
     return found
 
 
+def _update_framed(hasher: Any, name: str, data: bytes) -> None:
+    hasher.update(name.encode())
+    hasher.update(b"\0")
+    hasher.update(len(data).to_bytes(8, "little"))
+    hasher.update(data)
+
+
 def digest(package: str) -> str:
     """The SHA-256 of an installed package's files, framed by names and
     lengths.
     """  # noqa: D205
-    digest = hashlib.sha256()
+    hasher = hashlib.sha256()
     for name, entry in _files(importlib.resources.files(package)):
+        _update_framed(hasher, name, entry.read_bytes())
+    return hasher.hexdigest()
+
+
+def driver_digests() -> tuple[str, dict[str, str]]:
+    """Compute the full driver digest and per-kind scoped driver digests.
+
+    Reads every file of ``evoserve_compile`` once and hashes each file into the
+    overall ``driver`` digest plus every compiler kind that can execute it.
+    Unclassified files fail closed and are included in all kinds.
+    """
+    overall = hashlib.sha256()
+    scoped = {
+        "triton": hashlib.sha256(),
+        "cute_dsl": hashlib.sha256(),
+        "cuda": hashlib.sha256(),
+    }
+    for name, entry in _files(importlib.resources.files(__package__)):
         data = entry.read_bytes()
-        digest.update(name.encode())
-        digest.update(b"\0")
-        digest.update(len(data).to_bytes(8, "little"))
-        digest.update(data)
-    return digest.hexdigest()
+        _update_framed(overall, name, data)
+        is_pin = name.startswith("pins/")
+        unknown = not is_pin and name not in _KNOWN_DRIVER_FILES
+        if unknown or name in _COMMON_DRIVER_FILES | _TRITON_DRIVER_FILES:
+            _update_framed(scoped["triton"], name, data)
+        if (
+            unknown
+            or is_pin
+            or name
+            in _COMMON_DRIVER_FILES
+            | _CUDA_SHARED_DRIVER_FILES
+            | _CUTE_DSL_DRIVER_FILES
+        ):
+            _update_framed(scoped["cute_dsl"], name, data)
+        if (
+            unknown
+            or is_pin
+            or name
+            in _COMMON_DRIVER_FILES
+            | _CUDA_SHARED_DRIVER_FILES
+            | _NVCC_DRIVER_FILES
+        ):
+            _update_framed(scoped["cuda"], name, data)
+    return overall.hexdigest(), {k: h.hexdigest() for k, h in scoped.items()}
 
 
 def _version(distribution: str) -> dict[str, Any]:
@@ -445,12 +776,25 @@ def cudnn(compiler: dict[str, Any]) -> dict[str, Any]:
 
 
 def kernels() -> dict[str, Any]:
-    """The kernel library: its digest and its C ABI headers' directory."""
+    """The kernel library: its full/Python digests and C ABI headers dir."""
     try:
-        include = importlib.resources.files(KERNELS) / INCLUDE
+        root = importlib.resources.files(KERNELS)
+        include = root / INCLUDE
+        overall = hashlib.sha256()
+        python_only = hashlib.sha256()
+        header_prefix = f"{INCLUDE}/"
+        for name, entry in _files(root):
+            data = entry.read_bytes()
+            _update_framed(overall, name, data)
+            if not name.startswith(header_prefix):
+                _update_framed(python_only, name, data)
         return available(
             dataclasses.asdict(
-                Kernels(digest=digest(KERNELS), include=str(include))
+                Kernels(
+                    digest=overall.hexdigest(),
+                    include=str(include),
+                    python_digest=python_only.hexdigest(),
+                )
             )
         )
     except ModuleNotFoundError:
@@ -471,9 +815,11 @@ def host_compiler() -> dict[str, Any]:
 def describe() -> Toolchain:
     """This environment's toolchains."""
     compiler = host_compiler()
+    overall_driver, scoped_drivers = driver_digests()
     return Toolchain(
         interpreter=sys.executable,
-        driver=digest(__package__),
+        driver=overall_driver,
+        drivers=scoped_drivers,
         kernels=kernels(),
         distributions=distributions(),
         triton=_version(TRITON),

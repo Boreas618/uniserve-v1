@@ -1215,11 +1215,7 @@ pub(crate) mod dispatch_tests {
 
     #[test]
     fn forget_requests_reclaims_evicted_compile_keys() {
-        let build = compile::Build {
-            toolchain: "tc".to_owned(),
-            target: "sm_100a".to_owned(),
-            device: "NVIDIA GB200".to_owned(),
-        };
+        let build = compile::Build::new("tc", "sm_100a", "NVIDIA GB200");
         let context = Context::meta(None);
         context.set_kernels(Arc::new(Generation::new(1).with_build(Arc::new(build))));
         let _guard = context.enter();
@@ -1532,11 +1528,7 @@ mod started_tests {
             module: "fill",
             kernel: "fill",
         };
-        let build = Build {
-            toolchain: "t".to_owned(),
-            target: "sm_100a".to_owned(),
-            device: "NVIDIA GB200".to_owned(),
-        };
+        let build = Build::new("t", "sm_100a", "NVIDIA GB200");
         Module {
             key: Key::new(&source, &[], &build).unwrap(),
             image: None,

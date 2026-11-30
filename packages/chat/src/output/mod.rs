@@ -214,6 +214,12 @@ pub const THINK: ReasoningFormat = ReasoningFormat {
     close: "</think>",
 };
 
+/// Reasoning between the control pieces `<ctrl1>` and `<ctrl2>`, as Amazon's Ergo writes it.
+pub const CONTROL: ReasoningFormat = ReasoningFormat {
+    open: "<ctrl1>",
+    close: "<ctrl2>",
+};
+
 /// A tool-call output format, named for what the model writes and not for a model: several
 /// models may write one format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,6 +246,13 @@ pub enum ToolCallFormat {
     /// </tool_call>
     /// ```
     Xml,
+    /// One JSON object per call, as [`ToolCallFormat::Json`]'s, between the control pieces
+    /// `<ctrl3>` and `<ctrl4>` with nothing around the object:
+    ///
+    /// ```text
+    /// <ctrl3>{"name":NAME,"arguments":{ARG:VALUE}}<ctrl4>
+    /// ```
+    ControlJson,
 }
 
 impl ToolCallFormat {
@@ -248,6 +261,7 @@ impl ToolCallFormat {
         match self {
             Self::Json => "json",
             Self::Xml => "xml",
+            Self::ControlJson => "control_json",
         }
     }
 
@@ -261,6 +275,7 @@ impl ToolCallFormat {
         match self {
             Self::Json => ("<tool_call>\n", "\n</tool_call>"),
             Self::Xml => ("<tool_call>", "</tool_call>"),
+            Self::ControlJson => ("<ctrl3>", "<ctrl4>"),
         }
     }
 }

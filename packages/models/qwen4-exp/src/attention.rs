@@ -31,7 +31,7 @@
 //! ranks share (`layers::nn::kv_split`). The indexer is replicated: every rank selects the same
 //! tokens.
 
-use evoserve::context;
+use evoserve::context::{self, CopyPages, CopyPagesArgs};
 use layers::nn::{Linear, Partial, Rotary, RowLinear, centred_rms_norm as norm, kv_split};
 use layers::ops::{
     ActAndMul, ActAndMulArgs, ApplyRotaryEmb, ApplyRotaryEmbArgs, INDEX_KEYS, IndexPut,
@@ -43,6 +43,40 @@ use layers::quantization::Quantization;
 
 use crate::config::TextConfig;
 use crate::step::{Columns, int};
+
+/// Where an attention pass writes and reads beside the step's own columns. The decoder stack's
+/// layers take the step's ([`Placement::step`]); a drafter's chained pass, one token a row past
+/// what the step commits, states its own (`layers::nn::Pass`).
+#[derive(Clone, Copy)]
+pub struct Placement<'a> {
+    /// `[rows]` U32: the positions each row holds once its tokens are written, or unbound.
+    pub lengths: &'a Tensor,
+    /// `[rows + 1]` U32: where each row's tokens begin, or unbound.
+    pub offsets: &'a Tensor,
+    /// `[rows]` U32: the tokens each row writes, or unbound.
+    pub queries: &'a Tensor,
+    /// `[tokens]` U32: the cache slot each token writes, `u32::MAX` for none, or unbound.
+    pub slots: &'a Tensor,
+    /// `[tokens]` U32, or unbound: in a step that keeps a state after each token (a
+    /// verification), the step's token whose ring page each token reads and advances in place
+    /// (the page after it, which the commit makes the request's live page). Unbound, a token reads
+    /// its request's live ring (the state before the step) and the step keeps the ring after each
+    /// of its tokens on that token's page.
+    pub ring: &'a Tensor,
+}
+
+impl<'a> Placement<'a> {
+    /// The step's own columns, every override `unbound`.
+    pub fn step(unbound: &'a Tensor) -> Self {
+        Self {
+            lengths: unbound,
+            offsets: unbound,
+            queries: unbound,
+            slots: unbound,
+            ring: unbound,
+        }
+    }
+}
 
 /// An attention layer with its indexer, its modules named as the checkpoint names them.
 pub struct Attention {
@@ -77,7 +111,8 @@ pub struct Attention {
 }
 
 impl Attention {
-    /// The attention at `weights` (`<layer>.self_attn`), at the rank `mesh` places.
+    /// The attention at `weights` (`<layer>.self_attn`), at the rank `mesh` places, its ring of
+    /// `capacity` rows.
     ///
     /// # Errors
     ///
@@ -88,6 +123,7 @@ impl Attention {
         weights: Weights<'_>,
         quantization: &Quantization,
         mesh: &DeviceMesh,
+        capacity: usize,
     ) -> Result<Self> {
         let index = weights.at("indexer");
         let gain = |weights: Weights<'_>, width: usize| {
@@ -156,7 +192,7 @@ impl Attention {
             ratio: config.indexer_compress_ratio,
             block_topk: config.block_topk(),
             selection: config.selection(),
-            capacity: config.ring_capacity(),
+            capacity,
             eps: config.rms_norm_eps,
             scale: (config.head_dim as f32).powf(-0.5),
         })
@@ -168,7 +204,7 @@ impl Attention {
     /// `rope` is the step's `(cos, sin)` factors of `coordinates`, `[axes, tokens]`, under
     /// `rotary`, which also turns a group's first token. The layer writes its keys, values and
     /// index keys into layer `layer` of `kv` and reads and advances its ring, layer `layer` of
-    /// `ring`, in place.
+    /// `ring`, in place, at the step's columns or those `placement` states.
     #[expect(
         clippy::too_many_arguments,
         reason = "the tensors an attention layer reads and the contexts it writes"
@@ -183,6 +219,7 @@ impl Attention {
         kv: &mut Context,
         ring: &mut Context,
         layer: usize,
+        placement: Placement<'_>,
     ) -> Result<Partial> {
         let tokens = hidden.len();
         let (heads, kv_heads, head_dim) = (self.heads, self.kv_heads, self.head_dim);
@@ -214,6 +251,7 @@ impl Attention {
             sin: rope.1,
             eps: self.eps,
             centred: true,
+            interleaved: false,
         })?;
         let (past, present) = kv.split();
         call::<KvWrite>(KvWriteArgs {
@@ -222,11 +260,21 @@ impl Attention {
             past,
             present,
             layer,
+            lengths: placement.lengths,
+            offsets: placement.offsets,
+            queries: placement.queries,
+            slots: placement.slots,
         })?;
         drop((key, value));
 
         // 3. The tokens each token attends, and the attention over them.
-        let selection = self.select(hidden, rope, rotary, coordinates, columns, kv, ring, layer)?;
+        let selection = self.select(
+            hidden,
+            (rope, rotary, coordinates),
+            columns,
+            (kv, ring, layer),
+            placement,
+        )?;
         let (past, present) = kv.split();
         let mut attended = Tensor::unbound();
         call::<IndexedAttention>(IndexedAttentionArgs {
@@ -259,23 +307,16 @@ impl Attention {
     /// The indexer: stores the compressed key of every group this step's tokens complete,
     /// advances the ring, and selects the positions each token attends: `[tokens, budget +
     /// ratio − 1]` I32, `−1` where a token names none.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the tensors the indexer reads and the contexts it writes"
-    )]
     fn select(
         &self,
         hidden: &Tensor,
-        rope: (&Tensor, &Tensor),
-        rotary: &Rotary,
-        coordinates: &Tensor,
+        (rope, rotary, coordinates): ((&Tensor, &Tensor), &Rotary, &Tensor),
         columns: &Columns,
-        kv: &mut Context,
-        ring: &mut Context,
-        layer: usize,
+        (kv, ring, layer): (&mut Context, &mut Context, usize),
+        placement: Placement<'_>,
     ) -> Result<Tensor> {
         use evoserve::primitives::Binary::{
-            Add, Div, Eq, Ge, Lt, Maximum, Minimum, Mul, Remainder, Sub,
+            Add, Div, Eq, Ge, Gt, Lt, Maximum, Minimum, Mul, Remainder, Sub,
         };
 
         let tokens = hidden.len();
@@ -298,28 +339,52 @@ impl Attention {
         // axes padded to the lanes the base keeps, and a request's ring is the `capacity` rows
         // from row `pages[r] / (element_size · row)`. Every page is `PAGE_ALIGN`-byte aligned, so
         // a page starts on a row when a row's bytes divide that alignment.
+        //
+        // A token reads the ring of its request's live page (the state before the step), or, in a
+        // verification's pass that states it (`placement.ring`), the page after the step's token
+        // it names, which it advances in place. A verification's own tokens keep the ring after
+        // each token on that token's page (`Field::token_pages`), which the commit makes the live
+        // page of the last one that stands.
         let (_, present) = ring.split();
-        let ring_of = |name: &str, row: usize| -> Result<(Tensor, Tensor)> {
-            let field = context::field(present, layer, name)?;
+        let key_field = context::field(present, layer, RING_KEYS)?;
+        let coordinate_field = context::field(present, layer, RING_POSITIONS)?;
+        let per_token = key_field.token_pages.is_bound();
+        let chained = per_token && placement.ring.is_bound();
+        let ring_of = |field: &context::Field, row: usize| -> Result<(Tensor, Tensor)> {
             let row_bytes = row * field.arena.dtype().size();
             let rows = field.arena.len() / row;
             if !context::PAGE_ALIGN.is_multiple_of(row_bytes) || rows > i32::MAX as usize {
                 return Err(Error::new(format!(
-                    "the ring `{name}` of {row_bytes}-byte rows over an arena of {rows} rows: a \
-                     row's bytes divide {} and 32-bit indices address every row",
+                    "a ring of {row_bytes}-byte rows over an arena of {rows} rows: a row's bytes \
+                     divide {} and 32-bit indices address every row",
                     context::PAGE_ALIGN
                 )));
             }
 
-            // The first ring row of each token's request, I32, −1 for a token of no page (a
-            // padding request, or a token past the last request). `named` is the U8 mask of the
-            // tokens whose request names a page: both comparisons are U8 masks, so their product
-            // is their conjunction, and a U8 mask is what `where_cond` selects by.
-            let page = field.pages.take(&columns.state_entry, 0)?;
+            // The first ring row each token reads, I32, −1 for a token of no page (a padding
+            // request, or a token past the last request). `named` is the U8 mask of the tokens
+            // whose page is named: both comparisons are U8 masks, so their product is their
+            // conjunction, and a U8 mask is what `where_cond` selects by.
+            // A chained pass's row of no query is padding, whose stated token is some other
+            // row's: it reads and keeps no ring.
+            let (page, live) = match chained {
+                true => (
+                    field.token_pages.take(placement.ring, 0)?,
+                    placement
+                        .queries
+                        .take(&columns.state_entry, 0)?
+                        .scalar(Gt, 0.0)?
+                        .binary(&columns.live, Mul)?,
+                ),
+                false => (
+                    field.pages.take(&columns.state_entry, 0)?,
+                    columns.live.reshape(&[tokens])?,
+                ),
+            };
             let first = page
                 .binary(&int(row_bytes as i64, &page)?, Div)?
                 .to_dtype(DType::I32)?;
-            let named = page.scalar(Ge, 0.0)?.binary(&columns.live, Mul)?;
+            let named = page.scalar(Ge, 0.0)?.binary(&live, Mul)?;
             let none = int(-1, &first)?.broadcast_as(&[tokens])?;
             let view = field
                 .arena
@@ -328,8 +393,8 @@ impl Attention {
             Ok((view, named.where_cond(&first, &none)?))
         };
         let lanes = axes.max(1).next_power_of_two();
-        let (mut ring_keys, key_first) = ring_of(RING_KEYS, width)?;
-        let (mut ring_positions, coordinate_first) = ring_of(RING_POSITIONS, lanes)?;
+        let (mut ring_keys, key_first) = ring_of(&key_field, width)?;
+        let (mut ring_positions, coordinate_first) = ring_of(&coordinate_field, lanes)?;
         let capacity = self.capacity;
 
         // Integer columns of the step, I32: the token's index in the batch and its position, and
@@ -446,6 +511,10 @@ impl Attention {
         let stored_at = page
             .binary(&groups_i, Mul)?
             .binary(&group.binary(&groups_i, Remainder)?, Add)?;
+        let slots = match placement.slots.is_bound() {
+            true => placement.slots,
+            false => &slots,
+        };
         let written = slots.view_as(DType::I32)?.scalar(Ge, 0.0)?;
         let none = int(-1, position)?.broadcast_as(&[tokens])?;
         let stored_at = partial
@@ -460,28 +529,38 @@ impl Attention {
         drop((stored_at, page, entry, compressed));
 
         // The ring takes the request's last `capacity` tokens of this step, after the
-        // compression has read it.
+        // compression has read it: on the page each token read, or, for a verification's own
+        // tokens, the ring after each token on that token's page.
         // A token of no page keeps nothing.
         let ring_slot = position.binary(&ring_capacity, Remainder)?;
-        let last = columns.trailing.binary(&ring_capacity, Lt)?;
-        let kept_row = |first: &Tensor, start: &Tensor| -> Result<Tensor> {
-            first
-                .scalar(Ge, 0.0)?
-                .binary(&last, Mul)?
-                .where_cond(&start.binary(&ring_slot, Add)?, &none)
-        };
-        let ring_row = kept_row(&key_first, &key_start)?;
-        let coordinate_row = kept_row(&coordinate_first, &coordinate_start)?;
-        call::<IndexPut>(IndexPutArgs {
-            into: &mut ring_keys,
-            at: &ring_row,
-            source: &raw_key,
-        })?;
-        call::<IndexPut>(IndexPutArgs {
-            into: &mut ring_positions,
-            at: &coordinate_row,
-            source: &own,
-        })?;
+        if per_token && !chained {
+            self.keep_after_tokens(
+                (&key_field, &coordinate_field),
+                (&mut ring_keys, &mut ring_positions),
+                (&raw_key, &own),
+                columns,
+            )?;
+        } else {
+            let last = columns.trailing.binary(&ring_capacity, Lt)?;
+            let kept_row = |first: &Tensor, start: &Tensor| -> Result<Tensor> {
+                first
+                    .scalar(Ge, 0.0)?
+                    .binary(&last, Mul)?
+                    .where_cond(&start.binary(&ring_slot, Add)?, &none)
+            };
+            let ring_row = kept_row(&key_first, &key_start)?;
+            let coordinate_row = kept_row(&coordinate_first, &coordinate_start)?;
+            call::<IndexPut>(IndexPutArgs {
+                into: &mut ring_keys,
+                at: &ring_row,
+                source: &raw_key,
+            })?;
+            call::<IndexPut>(IndexPutArgs {
+                into: &mut ring_positions,
+                at: &coordinate_row,
+                source: &own,
+            })?;
+        }
 
         // The scores of the groups complete before each token, and the best of them.
         let visible_groups = visible.to_dtype(DType::U32)?;
@@ -564,6 +643,115 @@ impl Attention {
         concat(&parts, 1)?
             .contiguous()?
             .reshape(&[tokens, self.selection])
+    }
+}
+
+impl Attention {
+    /// Keeps the ring after each token of a verification on that token's page
+    /// (`Field::token_pages` of both ring fields, `fields`): the request's live ring (the state
+    /// before the step) copied onto the page, then the raw keys `raw`, `[tokens, width]`, and
+    /// rotary coordinates of the token and of the request's tokens of the step before it, each at
+    /// its row `position mod capacity` of the page's `rings`. A token whose page is none keeps
+    /// nothing.
+    fn keep_after_tokens(
+        &self,
+        (keys, coordinates): (&context::Field, &context::Field),
+        (ring_keys, ring_positions): (&mut Tensor, &mut Tensor),
+        (raw, own): (&Tensor, &Tensor),
+        columns: &Columns,
+    ) -> Result<()> {
+        use evoserve::primitives::Binary::{Add, Div, Ge, Maximum, Mul, Remainder, Sub};
+
+        let tokens = raw.len();
+        if tokens == 0 {
+            return Ok(());
+        }
+        let position = &columns.position;
+        let constant = |value: i64| int(value, position);
+        let none = constant(-1)?.broadcast_as(&[tokens])?;
+
+        // 1. The live ring onto every token's page: both fields in one launch, each token's copy
+        //    from its request's live page (`pick`, −1 for a token past the last request).
+        let requests = keys.pages.len();
+        let into = concat(
+            &[
+                &keys.token_pages.reshape(&[1, tokens])?,
+                &coordinates.token_pages.reshape(&[1, tokens])?,
+            ],
+            0,
+        )?;
+        let from = concat(
+            &[
+                &keys.pages.reshape(&[1, requests])?,
+                &coordinates.pages.reshape(&[1, requests])?,
+            ],
+            0,
+        )?;
+        // A field's page is one request's ring of one layer: `capacity` rows.
+        let page_bytes =
+            |view: &Tensor| (self.capacity * view.width() * view.dtype().size()) as i64;
+        let bytes = concat(
+            &[
+                &into.full(&[1], DType::I64, page_bytes(ring_keys))?,
+                &into.full(&[1], DType::I64, page_bytes(ring_positions))?,
+            ],
+            0,
+        )?;
+        let pick = columns
+            .live
+            .where_cond(&columns.state_entry.to_dtype(DType::I32)?, &none)?;
+        let mut arena = keys.arena.view_as(DType::U8)?;
+        call::<CopyPages>(CopyPagesArgs {
+            arena: &mut arena,
+            into: &into,
+            from: &from,
+            pick: &pick,
+            bytes: &bytes,
+        })?;
+        drop(arena);
+
+        // 2. Each token's own row and those of its request's tokens before it in the step, newest
+        //    `capacity` at most, on the token's page.
+        let span = keys.span.max(1).min(self.capacity);
+        let token = position.arange(tokens, DType::I32)?;
+        let first_row = |field: &context::Field, view: &Tensor| -> Result<Tensor> {
+            let row_bytes = (view.width() * view.dtype().size()) as i64;
+            let page = &field.token_pages;
+            let first = page
+                .binary(&int(row_bytes, page)?, Div)?
+                .to_dtype(DType::I32)?;
+            let named = page.scalar(Ge, 0.0)?.binary(&columns.live, Mul)?;
+            named.where_cond(&first, &none)
+        };
+        let key_first = first_row(keys, ring_keys)?;
+        let coordinate_first = first_row(coordinates, ring_positions)?;
+        let capacity = constant(self.capacity as i64)?;
+        for back in 0..span {
+            let back_i = constant(back as i64)?;
+            let earlier = token.binary(&back_i, Sub)?.scalar(Maximum, 0.0)?;
+            let earlier_u = earlier.to_dtype(DType::U32)?;
+            let reaches = columns.leading.binary(&back_i, Ge)?;
+            let slot = position
+                .binary(&back_i, Sub)?
+                .binary(&capacity, Remainder)?;
+            let row_of = |first: &Tensor| -> Result<Tensor> {
+                first
+                    .scalar(Ge, 0.0)?
+                    .binary(&reaches, Mul)?
+                    .where_cond(&first.binary(&slot, Add)?, &none)
+            };
+            call::<IndexPut>(IndexPutArgs {
+                into: ring_keys,
+                at: &row_of(&key_first)?,
+                source: &raw.take(&earlier_u, 0)?,
+            })?;
+            call::<IndexPut>(IndexPutArgs {
+                into: ring_positions,
+                at: &row_of(&coordinate_first)?,
+                source: &own.take(&earlier_u, 0)?,
+            })?;
+        }
+        Ok(())
     }
 }
 

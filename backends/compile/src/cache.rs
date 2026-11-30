@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::key::Key;
+use crate::key::{Key, Toolchains};
 use crate::seal::{self, Trust};
 use crate::{Error, Result};
 
@@ -123,24 +123,23 @@ impl Cache {
         Ok(())
     }
 
-    /// The toolchain identity the first read-only root that records one was compiled with: what
+    /// The toolchain identities the first read-only root that records them was compiled with: what
     /// a host without a toolchain computes its keys against, so it finds the modules a release
     /// shipped.
-    pub fn toolchain(&self) -> Option<String> {
+    pub fn toolchain(&self) -> Option<Toolchains> {
         self.read_only.iter().find_map(|root| {
-            std::fs::read_to_string(root.join(TOOLCHAIN))
-                .ok()
-                .map(|text| text.trim().to_owned())
+            let text = std::fs::read_to_string(root.join(TOOLCHAIN)).ok()?;
+            serde_json::from_str::<Toolchains>(text.trim()).ok()
         })
     }
 
-    /// Records `identity` as the toolchain the writable root's modules are compiled with, for a
-    /// host that mounts this root read-only.
+    /// Records `toolchains` as the toolchain identities the writable root's modules are compiled
+    /// with, for a host that mounts this root read-only.
     ///
     /// # Errors
     ///
     /// [`Error::Io`] when the record cannot be written.
-    pub fn record_toolchain(&self, identity: &str) -> Result<()> {
+    pub fn record_toolchain(&self, toolchains: &Toolchains) -> Result<()> {
         // Each record stages its own file: two threads of one process may record at once, and a
         // staged file another record renamed away would leave this one nothing to rename.
         static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -150,7 +149,12 @@ impl Cache {
             std::process::id(),
             STAGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        std::fs::write(&staged, identity)
+        #[expect(
+            clippy::expect_used,
+            reason = "Toolchains contains only strings and always serializes"
+        )]
+        let bytes = serde_json::to_vec_pretty(toolchains).expect("toolchains serialize");
+        std::fs::write(&staged, bytes)
             .and_then(|()| std::fs::rename(&staged, &path))
             .map_err(|error| Error::io(&path, error))
     }
@@ -307,11 +311,17 @@ mod tests {
         let release = Cache::new(Vec::new(), shipped.path().to_owned()).unwrap();
         let staged = release.stage(&key('b')).unwrap();
         let shipped_place = release.publish(&key('b'), &staged, &record()).unwrap();
-        release.record_toolchain("t").unwrap();
+        let recorded = Toolchains {
+            all: "t".to_owned(),
+            triton: Some("t-triton".to_owned()),
+            cute_dsl: Some("t-cute".to_owned()),
+            cuda: Some("t-cuda".to_owned()),
+        };
+        release.record_toolchain(&recorded).unwrap();
 
         let cache = Cache::new(vec![shipped.path().to_owned()], local.path().to_owned()).unwrap();
         assert_eq!(cache.find(&key('b')), Some(shipped_place));
-        assert_eq!(cache.toolchain().as_deref(), Some("t"));
+        assert_eq!(cache.toolchain(), Some(recorded));
         assert_eq!(cache.find(&key('c')), None);
     }
 

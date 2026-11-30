@@ -10,9 +10,9 @@ USE Assumptions DEF Design, WellFormed
 -----------------------------------------------------------------------------
 THEOREM StepLaunch ==
   ASSUME IndInv, NEW p \in Procs, NEW e \in Epochs, NEW c \in {0, dep[Dep(p)].claim}, Launch(p, e, c)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ ProcInv /\ TensorInv /\ ReservedLive /\ QuotaBound
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ proc[p].st = "idle"
         /\ proc' = [proc EXCEPT ![p] = [st |-> "launched", e |-> e, c |-> c, alive |-> TRUE]]
         /\ UNCHANGED <<sess, dep, hconn, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
@@ -115,16 +115,16 @@ THEOREM StepLaunch ==
     <2> QED
       BY <1>0, <2>2 DEF QuotaBound, Fits
   <1>8. TaskInv'
-    BY <1>1, TaskKept DEF IndInv
+    BY <1>1, TaskKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>6, <1>7, <1>8 DEF IndInv
+    BY <1>2, <1>3, <1>4, <1>6, <1>7, <1>8 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepConnect ==
   ASSUME IndInv, NEW p \in Procs, Connect(p)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ ProcInv /\ TensorInv /\ ReservedLive /\ QuotaBound
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ proc[p].st = "launched" /\ proc[p].alive
         /\ proc' = [proc EXCEPT ![p].st = "connected"]
         /\ UNCHANGED <<sess, dep, hconn, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
@@ -210,16 +210,16 @@ THEOREM StepConnect ==
     <2> QED
       BY <1>0, <2>3 DEF QuotaBound, Fits
   <1>7. TaskInv'
-    BY <1>1, TaskKept DEF IndInv
+    BY <1>1, TaskKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7 DEF IndInv
+    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepDie ==
   ASSUME IndInv, NEW p \in Procs, Die(p)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ ProcInv /\ TensorInv /\ ReservedLive /\ QuotaBound
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ proc[p].alive
         /\ proc' = [proc EXCEPT ![p].alive = FALSE]
         /\ UNCHANGED <<sess, dep, hconn, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
@@ -267,16 +267,16 @@ THEOREM StepDie ==
     <2> QED
       BY <1>0, <2>2 DEF QuotaBound, Fits
   <1>8. TaskInv'
-    BY <1>1, TaskKept DEF IndInv
+    BY <1>1, TaskKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>4, <1>5, <1>6, <1>7, <1>8 DEF IndInv
+    BY <1>2, <1>4, <1>5, <1>6, <1>7, <1>8 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepDisconnect ==
   ASSUME IndInv, NEW p \in Procs, Disconnect(p)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ ProcInv /\ TensorInv /\ TaskInv /\ ReservedLive /\ QuotaBound
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1> DEFINE d == Dep(p)
              key == Retainer(p)
              others == {q \in Procs : q # p /\ Connected(q) /\ Retainer(q) = key}
@@ -451,14 +451,14 @@ THEOREM StepDisconnect ==
     <2> QED
       BY <1>0, <1>3, <2>2, QuotaMonotone
   <1> QED
-    BY <1>3, <1>4, <1>5, <1>6, <1>7, <1>8 DEF IndInv
+    BY <1>3, <1>4, <1>5, <1>6, <1>7, <1>8 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepShootDone ==
   ASSUME IndInv, NEW p \in Procs, ShootDone(p)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ ProcInv /\ TensorInv /\ QuotaBound
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ shot[p] = "killing" /\ ~proc[p].alive
         /\ shot' = [shot EXCEPT ![p] = "done"]
         /\ ten' = Out(p)
@@ -478,13 +478,13 @@ THEOREM StepShootDone ==
     <2> QED
       BY <1>0, <1>1, <2>1 DEF ProcInv, TypeInv, ShotType
   <1>5. QuotaBound' /\ TaskInv' /\ ReservedLive'
-    BY <1>1, QuotaKept, TaskKept, ReservedKept DEF IndInv
+    BY <1>1, QuotaKept, TaskKept, ReservedKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5 DEF IndInv
+    BY <1>2, <1>3, <1>4, <1>5 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepKill ==
   ASSUME IndInv, NEW p \in Procs, Kill(p)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   BY StepDie DEF Kill
 =============================================================================

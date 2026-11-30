@@ -780,7 +780,8 @@ mod tests {
                 thread: std::thread::spawn(|| {}),
                 idle: true,
             }],
-            graphs: shapes::Bounds::of(Vec::new(), ceilings, limits.clone(), scheduling).scheduling,
+            graphs: shapes::Bounds::of(Vec::new(), ceilings, limits.clone(), (scheduling, None))
+                .scheduling,
             limits,
             capacities: Vec::new(),
             ceilings,
@@ -877,7 +878,7 @@ mod tests {
             let (engine_successor, _successor) = UnixStream::pair().unwrap();
             let successor = Connection::new(engine_successor).unwrap();
             let window = std::num::NonZeroU32::new(WINDOW).unwrap();
-            main.attached("successor", Ok((successor, window)));
+            main.attached("successor", Ok((successor, window)), None);
             let takeover = command::Kind::Takeover(wire::Takeover {
                 events: 40,
                 engine_request: ENGINE.0,

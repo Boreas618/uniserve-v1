@@ -2,7 +2,7 @@
 //! as one `cuMemcpy3DBatchAsync` call between device memory and as one
 //! `cuMemcpy2DAsync` per layer with a page-locked end.
 
-use super::require_batch_stream;
+use super::{require_batch_stream, trace_copy_ends};
 use crate::driver::{Handle, driver};
 use crate::memory::lease::{Issued, Lease, Memory};
 use crate::sys::cuda as sys;
@@ -183,6 +183,7 @@ impl PitchedBatch {
         let (devices, hosts): (Vec<&Pitched>, Vec<&Pitched>) =
             self.copies.iter().partition(|copy| copy.between_devices());
         for copy in hosts {
+            trace_copy_ends(stream, &copy.destination, &copy.source, false)?;
             issued.hold(copy.destination.clone());
             issued.hold(copy.source.clone());
             // SAFETY: both operands lie inside their leases, which `issued` holds.
@@ -190,6 +191,7 @@ impl PitchedBatch {
         }
         if !devices.is_empty() {
             for copy in &devices {
+                trace_copy_ends(stream, &copy.destination, &copy.source, false)?;
                 issued.hold(copy.destination.clone());
                 issued.hold(copy.source.clone());
             }

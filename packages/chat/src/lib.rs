@@ -8,6 +8,8 @@
 //!   [`Messages`] and validated against the OpenAI protocol;
 //! - [`template`]: the Hugging Face Jinja chat template a checkpoint publishes, rendered with
 //!   Python Jinja's semantics;
+//! - [`json`]: JSON as Python's `json.dumps` writes it, as reference servings write the JSON of
+//!   their prompts and messages;
 //! - [`output`]: the reasoning and tool-call formats a model writes, each named for what is
 //!   written and not for a model ([`ReasoningFormat`], [`ToolCallFormat`]), and the streaming
 //!   parser that splits a completion into reasoning, content and tool calls.
@@ -17,6 +19,7 @@
 //! `Processor` over a `Chat`.
 
 pub mod conversation;
+pub mod json;
 pub mod output;
 pub mod template;
 #[cfg(test)]
@@ -29,7 +32,7 @@ use std::collections::BTreeSet;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use evoserve::checkpoint::Checkpoint;
-use evoserve::processor::{Completion, Input, Messages, Prompt, Refusal};
+use evoserve::processor::{Completion, Input, Messages, Piece, Prompt, Refusal};
 
 use conversation::{Conversation, Tool};
 use output::{Event, Options, Parser};
@@ -52,6 +55,41 @@ pub struct Formats {
     /// How the model's prompts take images, when it takes them; a model without it refuses an
     /// image part.
     pub images: Option<ImageMarkup>,
+}
+
+impl Formats {
+    /// The tokens the formats' delimiters are written with, which the model's parse reads
+    /// (`Processor::delimiters`): the reasoning format's opening and closing text, and the
+    /// tool-call format's opening and closing tag. A tool-call delimiter's surrounding newlines
+    /// belong to the format but are text of their own, so its token is the tag alone.
+    pub fn delimiters(&self) -> Vec<String> {
+        let reasoning = self
+            .reasoning
+            .into_iter()
+            .flat_map(|format| [format.open, format.close]);
+        let tool_calls = self.tool_calls.into_iter().flat_map(|format| {
+            let (open, close) = format.delimiters();
+            [open.trim(), close.trim()]
+        });
+
+        reasoning.chain(tool_calls).map(str::to_owned).collect()
+    }
+
+    /// The control pieces the formats delimit with (`output::CONTROL`, `ControlJson`): special
+    /// tokens the model never writes as text. A piece the parse does not consume, such as one
+    /// inside the reasoning or a closing piece without its opening, is dropped from the message's
+    /// text, as the model's reference serving drops every control piece outside its grammar.
+    fn control_pieces(&self) -> Vec<&'static str> {
+        let mut pieces = Vec::new();
+        if self.reasoning == Some(output::CONTROL) {
+            pieces.extend([output::CONTROL.open, output::CONTROL.close]);
+        }
+        if self.tool_calls == Some(ToolCallFormat::ControlJson) {
+            let (open, close) = ToolCallFormat::ControlJson.delimiters();
+            pieces.extend([open, close]);
+        }
+        pieces
+    }
 }
 
 /// How a chat model's prompts take images.
@@ -140,9 +178,9 @@ impl Chat {
         })
     }
 
-    /// Lowers `messages` into the model's prompt: the template's text, with the model's image
-    /// placeholder where each image stands, an [`Input`] for each image, and whether the prompt
-    /// opens the model's reasoning.
+    /// Lowers `messages` into the model's prompt: the template's text, one [`Piece::Markup`] with
+    /// the model's image placeholder where each image stands, an [`Input`] for each image, and
+    /// whether the prompt opens the model's reasoning.
     ///
     /// # Errors
     ///
@@ -181,7 +219,7 @@ impl Chat {
 
         Ok(Prompt {
             reasoning: self.opens_reasoning(&text),
-            text,
+            pieces: vec![Piece::Markup(text)],
             inputs,
         })
     }
@@ -196,6 +234,13 @@ impl Chat {
     /// tool-call format.
     pub fn parse(&self, completion: &Completion) -> evoserve::Result<Vec<u8>> {
         parse(&self.formats, completion)
+    }
+
+    /// The tokens the model's formats delimit its reasoning and tool calls with
+    /// ([`Formats::delimiters`]), which the base keeps in the completion it hands [`Self::parse`]
+    /// where they are special tokens of the checkpoint's tokenizer.
+    pub fn delimiters(&self) -> Vec<String> {
+        self.formats.delimiters()
     }
 
     /// Whether `prompt` ends opening the model's reasoning: the last of its reasoning
@@ -258,7 +303,25 @@ pub fn parse(formats: &Formats, completion: &Completion) -> evoserve::Result<Vec
         events
     };
 
+    // Control pieces left in the text are no text of the message.
+    let pieces = formats.control_pieces();
+    let events = events
+        .into_iter()
+        .map(|event| match event {
+            Event::Content(text) => Event::Content(without(text, &pieces)),
+            Event::Reasoning(text) => Event::Reasoning(without(text, &pieces)),
+            other => other,
+        })
+        .collect();
+
     Ok(message(events).to_string().into_bytes())
+}
+
+/// `text` without any of `pieces`.
+fn without(text: String, pieces: &[&str]) -> String {
+    pieces
+        .iter()
+        .fold(text, |text, piece| text.replace(piece, ""))
 }
 
 /// The message `events` state, as OpenAI's chat completion message: its visible text, its

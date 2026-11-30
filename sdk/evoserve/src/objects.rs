@@ -37,9 +37,9 @@ pub trait CheckpointObject: Send {
     fn format(&self) -> String;
     /// Maximum speculative draft tokens configured for the deployment (`0` when disabled).
     fn drafts(&self) -> u32;
-    /// The conditional acceptance rate of each draft depth under synthetic rejection sampling
-    /// (`speculative_config`), empty under the standard method.
-    fn acceptance(&self) -> Vec<f32>;
+    /// How the deployment's verifications accept drafts (`speculative_config`): the rule, how
+    /// the drafter drafts, and the synthetic rule's rates.
+    fn acceptance(&self) -> crate::progress::Acceptance;
 }
 
 /// A tensor handle in the instance's handle table.
@@ -156,6 +156,10 @@ pub trait DeviceObject: Send {
     /// Orders the forward after the launch `Module::start` returned `started` for
     /// (`compute::Started::wait`): what it wrote is readable from here on.
     fn finish(&mut self, started: u32) -> Result<()>;
+    /// The ranks the symmetric buffers of axis `axis` span (`collective::symmetric_ranks`),
+    /// without reserving any; `None` when the axis's communicator has none, as `symmetric`
+    /// would answer under the same forward.
+    fn symmetric_ranks(&self, axis: u32) -> Result<Option<u64>>;
 }
 
 /// A compiled kernel module (`compute::module`), launched over tensor handles.

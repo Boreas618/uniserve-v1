@@ -169,7 +169,9 @@ pub fn paired(
                 to.layout, from.layout
             )));
         }
-        if from.shape != to.shape || from.start != to.start || from.stride != to.stride {
+        // The regions may differ (another expert order holds other indices of the stacks);
+        // the extents may not, since the replacement takes the served weight's place.
+        if from.shape != to.shape {
             return Err(Error::Invalid(format!(
                 "{tensor} is {:?} and the served {:?}",
                 to.shape.dims(),
@@ -412,9 +414,11 @@ mod tests {
             dtype: DType::BF16,
             layout,
             tensors: tensors.iter().map(|tensor| (*tensor).to_owned()).collect(),
-            start: 0,
             shape: Shape::from((slots, 8)),
-            stride: None,
+            regions: tensors
+                .iter()
+                .map(|tensor| nn::Region::whole(*tensor, &[slots as u64 / tensors.len() as u64, 8]))
+                .collect(),
             provenance: None,
         };
         (key, false)

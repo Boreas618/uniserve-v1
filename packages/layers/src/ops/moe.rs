@@ -66,6 +66,83 @@ impl Op for TopkSoftmax {
     }
 }
 
+/// The router's choice of experts by sigmoid scores with a selection bias (DeepSeek-V3's
+/// `noaux_tc` without expert groups, Ergo's `sigmoid_topk`), in FP32:
+///
+/// ```text
+/// p       = sigmoid(scores)
+/// chosen  = top-k of p + bias                 descending, equal keys in ascending expert order
+/// weights = p[chosen] / (Σ p[chosen] + 1e-20) · scale     when `renormalize`, p[chosen] · scale otherwise
+/// weights = f32(bf16(weights))                when `rounded`
+/// ids     = slots[chosen]
+/// ```
+///
+/// The bias chooses the experts and enters no weight. `scores` is `[tokens, experts]` (F32, BF16
+/// or F16), `bias` `[experts]` F32, `slots` the `[experts]` U32 slot of each expert, `ids`
+/// `[tokens, top]` U32 and `weights` `[tokens, top]` F32. `block` names the routed block, whose
+/// expert load the kernel adds each live token's chosen experts into (`compute::expert_load`).
+pub struct TopkSigmoid;
+
+pub struct TopkSigmoidArgs<'a> {
+    pub scores: &'a Tensor,
+    pub bias: &'a Tensor,
+    pub top: usize,
+    pub renormalize: bool,
+    pub scale: f32,
+    pub rounded: bool,
+    pub slots: &'a Tensor,
+    pub block: &'a str,
+    pub ids: &'a mut Tensor,
+    pub weights: &'a mut Tensor,
+}
+
+impl Op for TopkSigmoid {
+    const NAME: &'static str = "topk_sigmoid";
+    type Args<'a> = TopkSigmoidArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut TopkSigmoidArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.scores),
+            Arg::Read(arguments.bias),
+            Arg::from(arguments.top),
+            Arg::from(usize::from(arguments.renormalize)),
+            Arg::from(arguments.scale),
+            Arg::from(usize::from(arguments.rounded)),
+            Arg::Read(arguments.slots),
+            Arg::Text(arguments.block),
+            Arg::Write(arguments.ids),
+            Arg::Write(arguments.weights),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<TopkSigmoidArgs<'a>> {
+        let [
+            scores,
+            bias,
+            top,
+            renormalize,
+            scale,
+            rounded,
+            slots,
+            block,
+            ids,
+            weights,
+        ] = listed(Self::NAME, arguments)?;
+        Ok(TopkSigmoidArgs {
+            scores: scores.read()?,
+            bias: bias.read()?,
+            top: top.integer()?,
+            renormalize: renormalize.integer::<u64>()? != 0,
+            scale: scale.float::<f32>()?,
+            rounded: rounded.integer::<u64>()? != 0,
+            slots: slots.read()?,
+            block: block.text()?,
+            ids: ids.write()?,
+            weights: weights.write()?,
+        })
+    }
+}
+
 /// The routed experts' sum of each token over the experts this rank holds (vLLM's and
 /// FlashInfer's fused MoE):
 ///

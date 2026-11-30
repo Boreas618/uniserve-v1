@@ -64,6 +64,61 @@ const CURRENT: &str = "current";
 /// The directory of the revisions.
 const REVISIONS: &str = "revisions";
 
+/// Durable role marker written by a leader before sending handover state to its target
+/// (`Leadership.tla`: `roles[Old] = "handing"`).
+const HANDING: &str = "handing.toml";
+
+/// Durable handover outcome written by a target node when taking or refusing a handover
+/// (`Leadership.tla`: `answer`).
+const HANDOVER: &str = "handover.toml";
+
+/// Durable record of an in-progress planned leader handover written synced before sending state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Handing {
+    /// Target host identity (`hosts[0]` of the handing revision).
+    pub target: String,
+    /// Target IP address so a restarted handing node can query the target.
+    pub target_address: String,
+    /// Converging revision number handed to the target.
+    pub revision: u64,
+    /// Join port of the target package (0 when single-node).
+    #[serde(default)]
+    pub join_port: u16,
+}
+
+/// Decisive outcome recorded by a target node for a handover revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum HandoverOutcome {
+    Taken,
+    Refused { reason: String },
+}
+
+/// Durable answer recorded in `handover.toml` on the handover target node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoverAnswer {
+    pub revision: u64,
+    #[serde(flatten)]
+    pub outcome: HandoverOutcome,
+}
+
+/// One stored revision serialized for cross-host leader handover.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedRevision {
+    pub number: u64,
+    pub record_toml: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_keys: Option<String>,
+    pub source: BTreeMap<PathBuf, Vec<u8>>,
+}
+
+/// Snapshot of a leader's persistent revisions directory for cross-host leader handover.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedRevisions {
+    pub current: Option<u64>,
+    pub revisions: Vec<ExportedRevision>,
+}
+
 /// The revisions a state directory keeps when no option states another number, beside the
 /// current one and the one that converges.
 pub const KEPT: usize = 64;
@@ -632,6 +687,157 @@ impl Revisions {
         let text = toml::to_string_pretty(record).context("printing the revision's record")?;
         write_synced(&self.path(record.revision).join(RECORD), text.as_bytes())
     }
+
+    /// Reads the durable `handing` marker if this node froze to hand leadership to another host.
+    pub fn handing(&self) -> anyhow::Result<Option<Handing>> {
+        let path = self.root.join(HANDING);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => toml::from_str(&text)
+                .map(Some)
+                .with_context(|| format!("reading {}", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    /// Persists the `handing` marker synced before sending handover state (`Leadership.tla::Freeze`).
+    pub fn write_handing(&self, handing: &Handing) -> anyhow::Result<()> {
+        let text = toml::to_string_pretty(handing).context("printing the handing record")?;
+        write_synced(&self.root.join(HANDING), text.as_bytes())
+    }
+
+    /// Removes the `handing` marker synced once the target refused or restarted without taking.
+    pub fn clear_handing(&self) -> anyhow::Result<()> {
+        let path = self.root.join(HANDING);
+        match std::fs::remove_file(&path) {
+            Ok(()) => sync_directory(&self.root),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("removing {}", path.display())),
+        }
+    }
+
+    /// Reads this node's last recorded handover answer, if any (`Leadership.tla::answer`).
+    pub fn handover_answer(&self) -> anyhow::Result<Option<HandoverAnswer>> {
+        let path = self.root.join(HANDOVER);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => toml::from_str(&text)
+                .map(Some)
+                .with_context(|| format!("reading {}", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    /// Persists this node's handover answer synced (`Take` or `Refuse`).
+    pub fn write_handover_answer(&self, answer: &HandoverAnswer) -> anyhow::Result<()> {
+        let text = toml::to_string_pretty(answer).context("printing the handover answer")?;
+        write_synced(&self.root.join(HANDOVER), text.as_bytes())
+    }
+
+    /// Exports every stored revision and the current revision number for transfer to a new leader.
+    pub fn export(&self) -> anyhow::Result<ExportedRevisions> {
+        let current = self.current()?;
+        let mut revisions = Vec::new();
+        for number in self.numbers()? {
+            let dir = self.path(number);
+            let record_toml = std::fs::read_to_string(dir.join(RECORD))
+                .with_context(|| format!("reading revision {number}'s record"))?;
+            let module_keys = match std::fs::read_to_string(dir.join(MODULE_KEYS)) {
+                Ok(text) => Some(text),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("reading revision {number}'s module keys"));
+                }
+            };
+            let source = copied_files(&dir.join(SOURCE))?;
+            revisions.push(ExportedRevision {
+                number,
+                record_toml,
+                module_keys,
+                source,
+            });
+        }
+        Ok(ExportedRevisions { current, revisions })
+    }
+
+    /// Stages exported revisions into `revisions/<number>` atomically without updating `current`.
+    /// Safe to run before the decisive handover take; leaving `current` untouched preserves member
+    /// status if binding listeners fails afterwards.
+    pub fn stage_import(&self, exported: &ExportedRevisions) -> anyhow::Result<()> {
+        let revisions_dir = self.root.join(REVISIONS);
+        std::fs::create_dir_all(&revisions_dir)
+            .with_context(|| format!("creating {}", revisions_dir.display()))?;
+        for rev in &exported.revisions {
+            let final_dir = self.path(rev.number);
+            let temporary = revisions_dir.join(format!("{}.new", rev.number));
+            if temporary.exists() {
+                std::fs::remove_dir_all(&temporary)
+                    .with_context(|| format!("removing {}", temporary.display()))?;
+            }
+            let source_dir = temporary.join(SOURCE);
+            let mut files: Vec<(PathBuf, &[u8])> = rev
+                .source
+                .iter()
+                .map(|(path, contents)| (source_dir.join(path), contents.as_slice()))
+                .collect();
+            if let Some(keys) = &rev.module_keys {
+                files.push((temporary.join(MODULE_KEYS), keys.as_bytes()));
+            }
+            files.push((temporary.join(RECORD), rev.record_toml.as_bytes()));
+            write_tree(&files)?;
+            if final_dir.exists() {
+                std::fs::remove_dir_all(&final_dir)
+                    .with_context(|| format!("replacing {}", final_dir.display()))?;
+            }
+            std::fs::rename(&temporary, &final_dir)
+                .with_context(|| format!("renaming {} into place", temporary.display()))?;
+        }
+        sync_directory(&revisions_dir)
+    }
+
+    /// Single decisive commit of a planned leader handover on the target node (`Leadership.tla::Take`):
+    /// marks `number` converged, records `handover.toml` as `Taken`, and atomically swaps `current`
+    /// to point at `revisions/<number>`.
+    pub fn take_converged(&self, number: u64, seconds: f64) -> anyhow::Result<Record> {
+        let mut record = self.record(number)?;
+        record.evoserve = super::evoserve_version();
+        record.result = Status::Converged;
+        record.seconds = Some(seconds);
+        self.write_record(&record)?;
+        self.write_handover_answer(&HandoverAnswer {
+            revision: number,
+            outcome: HandoverOutcome::Taken,
+        })?;
+
+        let temporary = self.root.join(format!("{CURRENT}.new"));
+        if std::fs::symlink_metadata(&temporary).is_ok() {
+            std::fs::remove_file(&temporary)
+                .with_context(|| format!("removing {}", temporary.display()))?;
+        }
+        std::os::unix::fs::symlink(Path::new(REVISIONS).join(number.to_string()), &temporary)
+            .with_context(|| format!("linking {}", temporary.display()))?;
+        std::fs::rename(&temporary, self.root.join(CURRENT))
+            .with_context(|| format!("replacing {}", self.root.join(CURRENT).display()))?;
+        sync_directory(&self.root)?;
+        self.traced(serde_json::json!({"k": "converged", "rev": number}));
+        Ok(record)
+    }
+
+    /// Removes the entire deployment state directory on an old leader after handover completion
+    /// (`Handover.tla::OldEnd`, leaving nothing of the deployment on the old host).
+    pub fn remove_all(&self) -> anyhow::Result<()> {
+        match std::fs::remove_dir_all(&self.root) {
+            Ok(()) => {
+                if let Some(parent) = self.root.parent() {
+                    let _ = sync_directory(parent);
+                }
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("removing {}", self.root.display())),
+        }
+    }
 }
 
 /// Records the changes of `record`'s modules, the deployment's package (`"package"`) and the
@@ -1151,5 +1357,77 @@ mod tests {
         revisions.prune(2).unwrap();
         assert_eq!(revisions.numbers().unwrap(), [5, 6]);
         assert_eq!(revisions.current().unwrap(), Some(6));
+    }
+
+    /// Handing/answer persistence, export + stage_import + decisive take_converged, and remove_all
+    /// satisfy the Leadership.tla state transitions on disk.
+    #[test]
+    fn handover_export_take_and_cleanup_round_trip() {
+        let old_dir = tempfile::tempdir().unwrap();
+        let new_dir = tempfile::tempdir().unwrap();
+        let old = Revisions::open(old_dir.path().join("dep")).unwrap();
+        let new = Revisions::open(new_dir.path().join("dep")).unwrap();
+
+        let p1 = package("model = \"m\"\nhosts = [\"a\", \"b\"]\n");
+        let r1 = old
+            .begin(
+                &p1,
+                "start",
+                None,
+                &[],
+                false,
+                &proto::checkpoint::Locks::default(),
+            )
+            .unwrap();
+        old.converged(r1, 0.2, false).unwrap();
+
+        let p2 = package("model = \"m\"\nhosts = [\"b\"]\n");
+        let changes = proto::reload::changes(Some(&p1.config), &p2.config);
+        let r2 = old
+            .begin(
+                &p2,
+                "operator",
+                Some(&p1),
+                &changes,
+                false,
+                &proto::checkpoint::Locks::default(),
+            )
+            .unwrap();
+
+        let handing = Handing {
+            target: "b".to_owned(),
+            target_address: "10.0.0.2".to_owned(),
+            revision: r2,
+            join_port: 29500,
+        };
+        old.write_handing(&handing).unwrap();
+        assert_eq!(old.handing().unwrap().as_ref(), Some(&handing));
+
+        let exported = old.export().unwrap();
+        assert_eq!(exported.current, Some(r1));
+        assert_eq!(exported.revisions.len(), 2);
+
+        // Staging writes revision files without making `new` leader of record yet.
+        new.stage_import(&exported).unwrap();
+        assert_eq!(new.current().unwrap(), None);
+        assert_eq!(new.handover_answer().unwrap(), None);
+
+        // Decisive take swaps `current` -> r2 and records `Taken`.
+        let taken = new.take_converged(r2, 1.5).unwrap();
+        assert_eq!(taken.result, Status::Converged);
+        assert_eq!(new.current().unwrap(), Some(r2));
+        assert_eq!(
+            new.handover_answer().unwrap(),
+            Some(HandoverAnswer {
+                revision: r2,
+                outcome: HandoverOutcome::Taken,
+            })
+        );
+        let (loaded, _) = new.load(r2).unwrap();
+        assert_eq!(loaded.config.hosts, vec!["b".to_owned()]);
+
+        // Old leader removes its state directory completely (`OldEmpty`).
+        old.remove_all().unwrap();
+        assert!(!old.root().exists());
     }
 }

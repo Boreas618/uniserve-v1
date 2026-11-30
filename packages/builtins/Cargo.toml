@@ -15,6 +15,7 @@ accept.workspace = true
 arrival.workspace = true
 builtin-kernels.workspace = true
 dynamo.workspace = true
+fused-layers.workspace = true
 graph-runner.workspace = true
 host-tier.workspace = true
 http-api.workspace = true

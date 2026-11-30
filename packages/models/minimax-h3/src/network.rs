@@ -367,6 +367,7 @@ impl Attention {
                     sin,
                     eps: self.eps,
                     centred: false,
+                    interleaved: false,
                 })?;
 
                 // Every interval's keys and values in sequence order, and the interval's own

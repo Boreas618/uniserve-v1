@@ -253,8 +253,11 @@ struct Replay<'a> {
     leases: HashMap<u64, usize>,
     /// The directly addressed ranges the trace stated a mapping, release or unmap of.
     followed: HashSet<usize>,
-    /// The ranges whose contents the trace follows: it placed, mapped or wrote them.
+    /// The ranges whose contents the trace follows: it placed or filled them.
     written: HashSet<usize>,
+    /// Ranges with a non-filling write since their last fill/map, so an untracked fill before a
+    /// read runs on the reader's stream rather than racing with its own unobserved partial write.
+    unobserved_writes: HashSet<usize>,
     /// Arena units already mapped, named by an entry, or given back: the initial startup `map` of
     /// an untouched held unit needs no `Grow` because `DeviceModel::new` starts every unit held.
     units_seen: HashSet<usize>,
@@ -350,14 +353,38 @@ impl Replay<'_> {
     }
 
     /// States a write, observed, of `range`, whose contents the trace does not follow, before
-    /// its first read: on the check's own stream, holding `lease`.
-    fn fill(&mut self, range: usize, lease: Option<usize>) -> Result<(), String> {
-        if !self.written.insert(range) {
-            return Ok(());
+    /// its first read: on the check's own stream (or on `on_stream` when `range` already holds an
+    /// unobserved partial write), holding `lease`. Returns `Some(rule)` if the synthetic fill was
+    /// refused (e.g. cross-stream `Rule::Order` conflict).
+    fn fill(
+        &mut self,
+        on_stream: usize,
+        range: usize,
+        lease: Option<usize>,
+    ) -> Result<Option<Rule>, String> {
+        if self.written.contains(&range) {
+            return Ok(None);
         }
         self.checked.unwritten += 1;
+        if self.unobserved_writes.contains(&range) {
+            let refused = self.take(DeviceInput::Issue {
+                stream: on_stream,
+                rank: None,
+                batch: 0,
+                range,
+                write: true,
+                fill: true,
+                moved: false,
+                lease,
+                tables: false,
+            })?;
+            if refused.is_none() {
+                self.written.insert(range);
+            }
+            return Ok(refused);
+        }
         let stream = self.names.streams[UNTRACKED];
-        self.take(DeviceInput::Issue {
+        let refused = self.take(DeviceInput::Issue {
             stream,
             rank: None,
             batch: 0,
@@ -368,12 +395,16 @@ impl Replay<'_> {
             lease,
             tables: false,
         })?;
+        if refused.is_some() {
+            return Ok(refused);
+        }
+        self.written.insert(range);
         let point = self.model.counts().1;
         self.take(DeviceInput::Record { stream })?;
         self.pass_to(point)?;
         self.take(DeviceInput::Observe { point })?;
         self.model.forget_point(point);
-        Ok(())
+        Ok(None)
     }
 
     /// Passes table writes sitting at the head of streams whose host entries already cleared
@@ -457,16 +488,24 @@ impl Replay<'_> {
                 // A trace written before `fill` was stated took every write for a fill.
                 let fill = record.field("fill").map_or(write, |fill| fill == "1");
                 let tables = record.field("tables") == Ok("1");
+                let stream = self.stream(record)?;
                 if fill {
                     self.written.insert(range);
-                } else if !write {
-                    self.fill(range, lease)?;
+                    self.unobserved_writes.remove(&range);
+                } else if write {
+                    self.unobserved_writes.insert(range);
+                } else if let Some(rule) = self.fill(stream, range, lease)? {
+                    self.checked.refusals.push(Refusal {
+                        record: record.clone(),
+                        rule,
+                    });
+                    return Ok(());
                 }
                 self.checked.uses += 1;
                 self.checked.moves += usize::from(moved);
                 self.checked.readers += usize::from(tables);
                 DeviceInput::Issue {
-                    stream: self.stream(record)?,
+                    stream,
                     rank,
                     batch: record.number("batch")?,
                     range,
@@ -566,7 +605,8 @@ impl Replay<'_> {
                 }
                 let range = self.range(record)?;
                 self.followed.insert(range);
-                self.written.insert(range);
+                self.written.remove(&range);
+                self.unobserved_writes.remove(&range);
                 DeviceInput::Map { range }
             }
             "place" => {
@@ -632,6 +672,7 @@ pub fn check(records: &[Record], steps: Option<&mut dyn Write>) -> Result<Checke
         leases: HashMap::new(),
         followed: HashSet::new(),
         written: HashSet::new(),
+        unobserved_writes: HashSet::new(),
         units_seen: HashSet::new(),
         checked: Checked::default(),
         steps,

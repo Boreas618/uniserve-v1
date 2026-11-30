@@ -10,9 +10,9 @@ USE Assumptions DEF Design, WellFormed
 -----------------------------------------------------------------------------
 THEOREM StepRetain ==
   ASSUME IndInv, NEW p \in Procs, NEW K \in SUBSET Ids, Retain(p, K)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ ProcInv /\ TensorInv /\ QuotaBound
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1> DEFINE r == Retainer(p)
              listed == Visible(p, K)
              tens == [id \in Ids |->
@@ -113,16 +113,16 @@ THEOREM StepRetain ==
     <2> QED
       BY <1>0, <1>4, <2>1, QuotaMonotone
   <1>6. ProcInv' /\ TaskInv' /\ ReservedLive'
-    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv
+    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>3, <1>4, <1>5, <1>6 DEF IndInv
+    BY <1>3, <1>4, <1>5, <1>6 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepGetWait ==
   ASSUME IndInv, NEW p \in Procs, NEW K \in SUBSET Ids, GetWait(p, K)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ ProcInv /\ TensorInv
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1> DEFINE found == Visible(p, K)
   <1>1. /\ shot' = [q \in Procs |-> IF q \in WriteVictims(p, found) /\ shot[q] = "none" THEN "killing" ELSE shot[q]]
         /\ UNCHANGED <<sess, dep, hconn, proc, ten, sto, limits, res, lost, wonly, ts, task, rs>>
@@ -146,17 +146,17 @@ THEOREM StepGetWait ==
     <2> QED
       BY <1>0, <1>1, <2>1, <2>2 DEF ProcInv
   <1>4. TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, TensorKept, TaskKept, ReservedKept, QuotaKept DEF IndInv
+    BY <1>1, TensorKept, TaskKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>3, <1>4 DEF IndInv
+    BY <1>2, <1>3, <1>4 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepGet ==
   ASSUME IndInv, NEW p \in Procs, NEW K \in SUBSET Ids, NEW mode \in {"read", "write", "standby"},
          Get(p, K, mode)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ ProcInv /\ TensorInv /\ QuotaBound
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1> DEFINE found == Visible(p, K)
              r == Retainer(p)
   <1>1. /\ Connected(p) /\ Holds(p)
@@ -262,16 +262,16 @@ THEOREM StepGet ==
     <2> QED
       BY <2>1, <2>2
   <1>6. ProcInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, ProcKept, TaskKept, ReservedKept, QuotaKept DEF IndInv
+    BY <1>1, ProcKept, TaskKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>3, <1>4, <1>6 DEF IndInv
+    BY <1>3, <1>4, <1>6 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepPut ==
   ASSUME IndInv, NEW p \in Procs, NEW puts \in SUBSET (Keys \X Locs \X Storages \X Nat \X Nat), Put(p, puts)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ ProcInv /\ TensorInv /\ QuotaBound
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1> DEFINE d == Dep(p)
              r == Retainer(p)
              idOf(pt) == <<pt[1], pt[2]>>
@@ -663,16 +663,16 @@ THEOREM StepPut ==
     <2> QED
       BY <1>0, <1>10, <2>2, QuotaMonotone
   <1>13. ProcInv' /\ TaskInv' /\ ReservedLive'
-    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv
+    BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>1, <1>10, <1>11, <1>12, <1>13 DEF IndInv
+    BY <1>1, <1>10, <1>11, <1>12, <1>13 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepPromoteWait ==
   ASSUME IndInv, NEW p \in Procs, NEW I \in SUBSET Ids, PromoteWait(p, I)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ ProcInv /\ TensorInv
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ \A id \in I : Exists(id)
         /\ shot' = [q \in Procs |-> IF q \in PromoteVictims(p, I) /\ shot[q] = "none" THEN "killing" ELSE shot[q]]
         /\ UNCHANGED <<sess, dep, hconn, proc, ten, sto, limits, res, lost, wonly, ts, task, rs>>
@@ -696,16 +696,16 @@ THEOREM StepPromoteWait ==
     <2> QED
       BY <1>0, <1>1, <2>1, <2>2 DEF ProcInv
   <1>4. TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, TensorKept, TaskKept, ReservedKept, QuotaKept DEF IndInv
+    BY <1>1, TensorKept, TaskKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>3, <1>4 DEF IndInv
+    BY <1>2, <1>3, <1>4 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepPromote ==
   ASSUME IndInv, NEW p \in Procs, NEW I \in SUBSET Ids, Promote(p, I)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ ProcInv /\ TensorInv /\ QuotaBound
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ Connected(p) /\ (\A id \in I : Exists(id)) /\ PromoteVictims(p, I) = {}
         /\ ten' = [id \in Ids |-> IF id \in I
                                   THEN [ten[id] EXCEPT !.writer = p, !.standby = @ \ {p}, !.wrote = @ \cup {p}]
@@ -792,16 +792,16 @@ THEOREM StepPromote ==
     <2> QED
       BY <2>1, <2>2
   <1>6. ProcInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, ProcKept, TaskKept, ReservedKept, QuotaKept DEF IndInv
+    BY <1>1, ProcKept, TaskKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>3, <1>4, <1>6 DEF IndInv
+    BY <1>3, <1>4, <1>6 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepReleaseWrite ==
   ASSUME IndInv, NEW p \in Procs, NEW C, ReleaseWrite(p, C)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ TensorInv /\ QuotaBound
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ ten' = [id \in Ids |-> IF id[1] \in C /\ Exists(id) /\ ten[id].writer = p
                                   THEN [ten[id] EXCEPT !.writer = None, !.wrote = @ \ {p}] ELSE ten[id]]
         /\ UNCHANGED <<sess, dep, hconn, proc, shot, sto, limits, res, lost, wonly, ts, task, rs>>
@@ -869,17 +869,17 @@ THEOREM StepReleaseWrite ==
     <2> QED
       BY <2>1, <2>2
   <1>4. ProcInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, ProcKept, TaskKept, ReservedKept, QuotaKept DEF IndInv
+    BY <1>1, ProcKept, TaskKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>3, <1>4 DEF IndInv
+    BY <1>2, <1>3, <1>4 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepReserve ==
   ASSUME IndInv, NEW p \in Procs, NEW g \in Gpus, NEW lim \in Limits \cup {0},
          NEW i \in Items, NEW b \in Bytes \cup {0}, Reserve(p, g, lim, {<<i, b>>})
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ ProcInv /\ ReservedLive /\ QuotaBound
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1> DEFINE R == {<<i, b>>}
              d == Dep(p)
              key == Retainer(p)
@@ -965,7 +965,7 @@ THEOREM StepReserve ==
     <2> QED
       BY <2>1, <2>2
   <1>6. ProcInv' /\ TensorInv' /\ TaskInv'
-    BY <1>1, ProcKept, TensorKept, TaskKept DEF IndInv
+    BY <1>1, ProcKept, TensorKept, TaskKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>3, <1>4, <1>5, <1>6 DEF IndInv
+    BY <1>3, <1>4, <1>5, <1>6 DEF IndInv, CoreInv
 =============================================================================

@@ -3,7 +3,8 @@
 use layers::ops::{
     ActAndMul, ActAndMulArgs, Add, AddArgs, AddRmsNorm, AddRmsNormArgs, AllReduce, AllReduceArgs,
     AllReduceAddRmsNorm, AllReduceAddRmsNormArgs, AllReduceArgmax, AllReduceArgmaxArgs, Cat,
-    CatArgs, Contiguous, ContiguousArgs, Embedding, EmbeddingArgs, GatedRmsNorm, GatedRmsNormArgs,
+    CatArgs, Contiguous, ContiguousArgs, Embedding, EmbeddingArgs, GatedResidualNorm,
+    GatedResidualNormArgs, GatedRmsNorm, GatedRmsNormArgs,
     Gemm, GemmArgs, IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs, LocalArgmax,
     LocalArgmaxArgs, Mxfp8Gemm, Mxfp8GemmArgs, QkNormRope, QkNormRopeArgs, ReduceArgmax,
     ReduceArgmaxArgs, RmsNorm, RmsNormArgs, Rotary, RotaryArgs, SiluAndMul, SiluAndMulArgs,
@@ -104,6 +105,15 @@ const ADD_RMS_NORM_SOURCE: Source = Source::Triton {
     kernel: "_add_rms_norm_inplace_kernel",
 };
 
+const GATED_RESIDUAL_NORM_SOURCE: Source = Source::Triton {
+    files: &[evoserve::kernel_file!(
+        "gated_residual_norm.py",
+        "element/residual/gated_residual_norm.py"
+    )],
+    module: "gated_residual_norm",
+    kernel: "_gated_residual_norm_kernel",
+};
+
 const ACT_AND_MUL_SOURCE: Source = Source::Triton {
     files: &[evoserve::kernel_file!(
         "act_and_mul.py",
@@ -137,6 +147,14 @@ const QK_NORM_ROPE_NARROWED_SOURCE: Source = Source::Triton {
     files: QK_NORM_ROPE_FILES,
     module: "qk_norm_rope",
     kernel: "_qk_norm_rope_narrowed_inplace_kernel",
+};
+
+/// `qk_norm_rope` of a call without rotary factors (NoPE): the weighted norm alone, a program
+/// with no factor ports.
+const QK_NORM_SOURCE: Source = Source::Triton {
+    files: QK_NORM_ROPE_FILES,
+    module: "qk_norm_rope",
+    kernel: "_qk_norm_inplace_kernel",
 };
 
 const LOGITS_GATHER_SOURCE: Source = Source::Triton {
@@ -792,6 +810,90 @@ impl Kernel<AddRmsNorm> for BuiltinAddRmsNorm {
     }
 }
 
+/// `gated_residual_norm` (`element/residual/gated_residual_norm.py`): one program a row, the
+/// row one tile.
+struct BuiltinGatedResidualNorm;
+impl Kernel<GatedResidualNorm> for BuiltinGatedResidualNorm {
+    fn launch(&self, a: GatedResidualNormArgs<'_>) -> Result<()> {
+        let shape = a.residual.shape();
+        let (num_rows, columns) = (rows(&shape), cols(&shape));
+        let branch = a.branch.is_bound();
+        let shared = branch && a.shared.is_bound();
+        if a.residual.dtype() != DType::F32 || a.next.shape() != shape {
+            return Err(Error::new(format!(
+                "gated_residual_norm keeps an F32 residual {shape:?} and writes the next input of \
+                 its extents, not {} and {:?}",
+                a.residual.dtype().name(),
+                a.next.shape()
+            )));
+        }
+        for (name, tensor, read) in [("branch", a.branch, branch), ("shared", a.shared, shared)] {
+            if read && (tensor.shape() != shape || tensor.dtype() != DType::Bf16) {
+                return Err(Error::new(format!(
+                    "gated_residual_norm reads a BF16 {name} {shape:?}, not {} {:?}",
+                    tensor.dtype().name(),
+                    tensor.shape()
+                )));
+            }
+        }
+        if num_rows == 0 || columns == 0 {
+            return Ok(());
+        }
+
+        // An operand the program does not read is passed as one it does: the residual, whose
+        // pointer type the program's constants state, is never dereferenced through it.
+        let unread = |tensor: &'_ Tensor, read: bool| -> Value {
+            match read {
+                true => ptr(tensor.dtype()),
+                false => ptr(DType::F32),
+            }
+        };
+        let tile = columns.next_power_of_two();
+        let constants: [Constant; 15] = [
+            ("branch_ptr", unread(a.branch, branch)),
+            ("shared_ptr", unread(a.shared, shared)),
+            ("shared_weight_ptr", ptr(DType::F32)),
+            ("post_weight_ptr", ptr(DType::F32)),
+            ("gate_ptr", ptr(DType::F32)),
+            ("residual_ptr", ptr(DType::F32)),
+            ("next_weight_ptr", ptr(a.next_weight.dtype())),
+            ("next_ptr", ptr(a.next.dtype())),
+            ("columns", extent(columns)),
+            ("eps", F32_ARG),
+            ("BRANCH", Value::Bool(branch)),
+            ("SHARED", Value::Bool(shared)),
+            ("BLOCK", Value::from(tile)),
+            (
+                "num_warps",
+                Value::Integer(if tile >= 4096 { 16 } else { row_warps(tile) }),
+            ),
+            ("num_stages", Value::Integer(1)),
+        ];
+        let program = compute::module(GATED_RESIDUAL_NORM_SOURCE, &constants)?;
+        let next_weight = a.next_weight;
+        let pick = |tensor, read: bool| match read {
+            true => Arg::Read(tensor),
+            false => Arg::Read(next_weight),
+        };
+        compute::launch(
+            &program,
+            Grid::linear(num_rows),
+            &mut [
+                pick(a.branch, branch),
+                pick(a.shared, shared),
+                pick(a.shared_weight, shared),
+                pick(a.post_weight, branch),
+                pick(a.gate, branch),
+                Arg::Write(a.residual),
+                Arg::Read(a.next_weight),
+                Arg::Write(a.next),
+                Arg::from(columns),
+                Arg::from(a.eps),
+            ],
+        )
+    }
+}
+
 /// `all_reduce` (`collective/all_reduce.cu`): in-place sum over an axis's ranks through the
 /// module's symmetric buffer when the axis has symmetric buffers and the device and buffer suit
 /// the kernel (SM90+, aligned BF16 or FP32 buffers), falling back to `collective::all_reduce`
@@ -1016,11 +1118,56 @@ impl Kernel<QkNormRope> for BuiltinQkNormRope {
         }
         let q_token_stride = q_strides[0];
         let k_token_stride = k_strides[0];
-        let pairs = a.cos.width();
-        let rotated = 2 * pairs;
+        if a.cos.is_bound() != a.sin.is_bound() {
+            return Err(Error::new(
+                "qk_norm_rope: the cosine and sine factors are bound together or not at all",
+            ));
+        }
         if tokens == 0 {
             return Ok(());
         }
+        let programs =
+            (tokens * q_heads).div_ceil(QK_NORM_ROWS) + (tokens * k_heads).div_ceil(QK_NORM_ROWS);
+
+        // A call without factors (NoPE) normalizes and turns nothing: its own program, which
+        // has no factor ports.
+        if !a.cos.is_bound() {
+            let constants: [Constant; 15] = [
+                ("query_ptr", ptr_unaligned(a.query.dtype())),
+                ("key_ptr", ptr_unaligned(a.key.dtype())),
+                ("q_weight_ptr", ptr_unaligned(a.query_weight.dtype())),
+                ("k_weight_ptr", ptr_unaligned(a.key_weight.dtype())),
+                ("tokens", I64_ARG),
+                ("q_token_stride", I64_ARG),
+                ("k_token_stride", I64_ARG),
+                ("epsilon", F32_ARG),
+                ("Q_HEADS", Value::from(q_heads)),
+                ("K_HEADS", Value::from(k_heads)),
+                ("DIM", Value::from(head_dim)),
+                ("ROWS", Value::from(QK_NORM_ROWS)),
+                ("CENTRED", Value::Bool(a.centred)),
+                ("PDL", Value::Bool(true)),
+                ("num_warps", Value::Integer(4)),
+            ];
+            let program = compute::module(QK_NORM_SOURCE, &constants)?;
+            return compute::launch(
+                &program,
+                Grid::linear(programs),
+                &mut [
+                    Arg::Write(a.query),
+                    Arg::Write(a.key),
+                    Arg::Read(a.query_weight),
+                    Arg::Read(a.key_weight),
+                    Arg::from(tokens),
+                    Arg::from(q_token_stride),
+                    Arg::from(k_token_stride),
+                    Arg::from(a.eps),
+                ],
+            );
+        }
+
+        let pairs = a.cos.width();
+        let rotated = 2 * pairs;
         if rotated == 0 || rotated > head_dim {
             return Err(Error::new(format!(
                 "qk_norm_rope: rotated width {rotated} does not fit head_dim {head_dim}"
@@ -1050,7 +1197,7 @@ impl Kernel<QkNormRope> for BuiltinQkNormRope {
             ("ROTATED", Value::from(rotated)),
             ("PAIRS", Value::from((rotated / 2).next_power_of_two())),
             ("ROWS", Value::from(QK_NORM_ROWS)),
-            ("INTERLEAVED", Value::Bool(false)),
+            ("INTERLEAVED", Value::Bool(a.interleaved)),
             ("AFFINE", Value::Bool(true)),
             ("CENTRED", Value::Bool(a.centred)),
             ("PDL", Value::Bool(true)),
@@ -1062,8 +1209,6 @@ impl Kernel<QkNormRope> for BuiltinQkNormRope {
             QK_NORM_ROPE_SOURCE
         };
         let program = compute::module(source, &constants)?;
-        let programs =
-            (tokens * q_heads).div_ceil(QK_NORM_ROWS) + (tokens * k_heads).div_ceil(QK_NORM_ROWS);
         let mut arguments = vec![
             Arg::Write(a.query),
             Arg::Write(a.key),
@@ -1344,6 +1489,7 @@ pub(crate) fn register() {
     register::kernel::<IndexSelect>("", BuiltinIndexSelect);
     register::kernel::<RmsNorm>("", BuiltinRmsNorm);
     register::kernel::<AddRmsNorm>("", BuiltinAddRmsNorm);
+    register::kernel::<GatedResidualNorm>("", BuiltinGatedResidualNorm);
     register::kernel::<AllReduce>("", BuiltinAllReduce);
     register::kernel::<AllReduceAddRmsNorm>("", BuiltinAllReduceAddRmsNorm);
     register::kernel::<AllReduceArgmax>("", BuiltinAllReduceArgmax);

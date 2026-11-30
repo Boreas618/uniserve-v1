@@ -429,6 +429,15 @@ pub(super) fn refused(reason: Refusal, what: &str) -> (ErrorKind, String) {
             "a counter of the ledger would overflow",
         ),
         Refusal::Repeated => (ErrorKind::Invalid, "the request names one item twice"),
+        Refusal::NotDerivable => (
+            ErrorKind::Invalid,
+            "a derivation names no source, or a source that is not a read-only tensor the \
+             caller's scope and epoch retains",
+        ),
+        Refusal::CopyFailed => (
+            ErrorKind::Resource,
+            "the derivation's copy did not complete, or made less storage than asked",
+        ),
     };
     (kind, format!("{what}: {why}"))
 }
@@ -444,6 +453,7 @@ pub(super) enum Answer {
     Open(evoserve_core::device_storage::Open),
     Allocate(evoserve_core::device_storage::Allocate),
     Moves(Vec<evoserve_core::device_storage::Move>),
+    Derive(evoserve_core::device_storage::Derive),
     /// The input changed what it names and answered nothing (a session's close).
     Taken,
 }
@@ -473,6 +483,7 @@ impl Server {
                 Output::Granting(granting) => answer = Answer::Granting(granting),
                 Output::Open(open) => answer = Answer::Open(open),
                 Output::Allocate(allocate) => answer = Answer::Allocate(allocate),
+                Output::Derive(derive) => answer = Answer::Derive(derive),
             }
         }
         if moves.is_empty() {

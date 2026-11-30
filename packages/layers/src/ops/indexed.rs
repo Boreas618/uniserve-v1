@@ -21,6 +21,12 @@ pub const INDEX_KEYS: &str = "index_keys";
 
 /// Writes a step's `key` and `value` into the [`KEYS`] and [`VALUES`] of layer `layer` of the
 /// appended context whose present half is `present`, at the slots the step's tokens write.
+///
+/// A caller that writes other positions than the step's own (a drafter's chained pass, one token
+/// a row past what the step commits) states each token's `slots` with the coordinates that place
+/// it (`lengths`, `offsets`, `queries`, as [`PagedAttentionArgs`](crate::ops::PagedAttentionArgs)
+/// takes them); the base writes a stated slot only where it is the token's own position in a block
+/// the step may write. Unbound, each is the step's own.
 pub struct KvWrite;
 
 pub struct KvWriteArgs<'a> {
@@ -29,6 +35,14 @@ pub struct KvWriteArgs<'a> {
     pub past: &'a Tensor,
     pub present: &'a mut Tensor,
     pub layer: usize,
+    /// `[rows]` U32: the positions each row holds once the token is written, or unbound.
+    pub lengths: &'a Tensor,
+    /// `[rows + 1]` U32: where each row's tokens begin, or unbound.
+    pub offsets: &'a Tensor,
+    /// `[rows]` U32: the tokens each row writes, or unbound.
+    pub queries: &'a Tensor,
+    /// `[tokens]` U32: the slot each token writes, `u32::MAX` for none, or unbound.
+    pub slots: &'a Tensor,
 }
 
 impl Op for KvWrite {
@@ -42,17 +56,35 @@ impl Op for KvWrite {
             Arg::Read(arguments.past),
             Arg::Write(arguments.present),
             Arg::from(arguments.layer),
+            Arg::read_bound(arguments.lengths),
+            Arg::read_bound(arguments.offsets),
+            Arg::read_bound(arguments.queries),
+            Arg::read_bound(arguments.slots),
         ]
     }
 
     fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<KvWriteArgs<'a>> {
-        let [key, value, past, present, layer] = listed(Self::NAME, arguments)?;
+        let [
+            key,
+            value,
+            past,
+            present,
+            layer,
+            lengths,
+            offsets,
+            queries,
+            slots,
+        ] = listed(Self::NAME, arguments)?;
         Ok(KvWriteArgs {
             key: key.read()?,
             value: value.read()?,
             past: past.read()?,
             present: present.write()?,
             layer: layer.integer()?,
+            lengths: lengths.bound()?,
+            offsets: offsets.bound()?,
+            queries: queries.bound()?,
+            slots: slots.bound()?,
         })
     }
 }

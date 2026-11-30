@@ -249,13 +249,17 @@ pub ghost struct SpecTensor {
 
 /// Abstract storage record matching `sto[s]` in `DeviceStorage.tla`: its location, its size as
 /// its allocator observed it (or as asked while it is created), the deployment that owns it, its
-/// lifecycle, and for a weight move's host copy the GPU it came from.
+/// lifecycle, for a weight move's host copy the GPU it came from, and for a storage held for a
+/// derivation the key derived into it and the tensors its copies read (the model keeps these on
+/// the derivation's task, `task[t].dkey` and `task[t].regions`; the task itself is the Transfer
+/// Server's, outside the ledger).
 pub ghost struct SpecStorage {
     pub location: LocationId,
     pub size: nat,
     pub owner: DeploymentId,
     pub state: StorageState,
     pub origin: Option<LocationId>,
+    pub derive: Option<(TensorKey, Set<TensorId>)>,
 }
 
 impl SpecStorage {
@@ -1930,6 +1934,7 @@ pub open spec fn spec_allocate(
             owner: pre.procs[proc_id].identity.deployment,
             state: StorageState::Allocating(StorageHolder::Proc(proc_id)),
             origin: None,
+            derive: None,
         },
     )
     &&& spec_fits_at(post, pre.procs[proc_id].identity.deployment, location)
@@ -1964,7 +1969,8 @@ pub open spec fn spec_allocated(
     &&& spec_only_storages(pre, post)
 }
 
-/// `Unallocate(s)` in `DeviceStorage.tla`: a pending allocation is freed.
+/// `Unallocate(s)` in `DeviceStorage.tla`: a pending allocation is freed; a derivation's storage
+/// is freed by its end alone (`spec_derived`).
 pub open spec fn spec_unallocate(
     pre: DeviceStorageSpec,
     post: DeviceStorageSpec,
@@ -1972,6 +1978,7 @@ pub open spec fn spec_unallocate(
 ) -> bool {
     &&& pre.storages.contains_key(storage)
     &&& pre.storages[storage].pending()
+    &&& !spec_deriving(pre.storages[storage].state)
     &&& post.storages == pre.storages.remove(storage)
     &&& spec_only_storages(pre, post)
 }
@@ -2099,6 +2106,7 @@ pub open spec fn spec_move_begin(
                 owner: d,
                 state: StorageState::Allocating(StorageHolder::Move),
                 origin: targets[t].2,
+                derive: None,
             },
         ))
         &&& forall|g: LocationId| spec_fits_at(post, d, g)
@@ -2186,6 +2194,126 @@ pub open spec fn spec_relocate(
     &&& post.tasks == pre.tasks
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.sessions == pre.sessions
+}
+
+/// Whether a storage in `state` is held for a derivation.
+pub open spec fn spec_deriving(state: StorageState) -> bool {
+    match state {
+        StorageState::Allocating(StorageHolder::Derive(_)) => true,
+        _ => false,
+    }
+}
+
+/// `Derive(p, t, k, l, s, bytes, srcs, prio)` in `DeviceStorage.tla`: storage `storage` of `bytes`
+/// is created at `location` for `proc_id`'s derivation of the read-only `key`, which has no copy
+/// there, from `sources`, read-only tensors of this host `proc_id`'s scope and epoch retains (a
+/// get before), or none when the derivation's copies read another host's storage alone; the
+/// quota counts it at once and refuses a derivation past it. Nothing lies in the storage until
+/// the derivation ends (`spec_derived`).
+pub open spec fn spec_derive(
+    pre: DeviceStorageSpec,
+    post: DeviceStorageSpec,
+    proc_id: ProcId,
+    storage: StorageId,
+    key: TensorKey,
+    location: LocationId,
+    bytes: nat,
+    sources: Set<TensorId>,
+) -> bool {
+    &&& pre.is_connected(proc_id)
+    &&& pre.is_held(proc_id)
+    &&& !pre.storages.contains_key(storage)
+    &&& !pre.tensors.contains_key((key, location))
+    &&& forall|x: TensorId| #[trigger] sources.contains(x) ==> {
+        &&& pre.tensors.contains_key(x)
+        &&& pre.tensors[x].access == TensorAccess::Shared
+        &&& pre.tensors[x].retainers.contains(pre.retainer_of(proc_id))
+    }
+    &&& post.storages == pre.storages.insert(
+        storage,
+        SpecStorage {
+            location,
+            size: bytes,
+            owner: pre.procs[proc_id].identity.deployment,
+            state: StorageState::Allocating(StorageHolder::Derive(proc_id)),
+            origin: None,
+            derive: Some((key, sources)),
+        },
+    )
+    &&& spec_fits_at(post, pre.procs[proc_id].identity.deployment, location)
+    &&& spec_only_storages(pre, post)
+}
+
+/// `DeriveOK(t, observed)` in `DeviceStorage.tla`, with the copies of the derivation held in
+/// `storage` landed and its allocator's `observed` size: the size is at least the one asked, the
+/// worker still reaches its deployment's tensors and its epoch still retains every source, and
+/// the key has no copy at the location.
+pub open spec fn spec_derive_ok(pre: DeviceStorageSpec, storage: StorageId, observed: nat) -> bool {
+    let st = pre.storages[storage];
+    match (st.state, st.derive) {
+        (StorageState::Allocating(StorageHolder::Derive(p)), Some((key, sources))) => {
+            &&& st.size <= observed
+            &&& pre.is_connected(p)
+            &&& pre.is_held(p)
+            &&& pre.procs[p].identity.deployment == st.owner
+            &&& !pre.tensors.contains_key((key, st.location))
+            &&& forall|x: TensorId| #[trigger] sources.contains(x) ==>
+                pre.tensors.contains_key(x) && pre.tensors[x].retainers.contains(pre.retainer_of(p))
+        }
+        _ => false,
+    }
+}
+
+/// The derived key's copy once derivation `storage` publishes: read-only, retained by its
+/// worker's scope and epoch, published by that epoch, the whole of the storage as asked.
+pub open spec fn spec_derived_tensor(pre: DeviceStorageSpec, storage: StorageId, p: ProcId) -> SpecTensor {
+    SpecTensor {
+        access: TensorAccess::Shared,
+        retainers: Set::empty().insert(pre.retainer_of(p)),
+        publisher: (pre.storages[storage].owner, pre.procs[p].epoch),
+        writer: None,
+        standby: Set::empty(),
+        storage,
+        wrote: Set::empty(),
+        offset: 0,
+        len: pre.storages[storage].size,
+    }
+}
+
+/// `DeriveEnd(t, observed)` in `DeviceStorage.tla`: the derivation held in `storage` ended, its
+/// copies landed with the allocator's `observed` size (`Some`) or not (`None`). With every copy
+/// landed and `spec_derive_ok`, its key is put, read-only, in the storage, retained at the observed
+/// size; otherwise (or whenever its task failed) the storage is freed and nothing is published.
+pub open spec fn spec_derived(
+    pre: DeviceStorageSpec,
+    post: DeviceStorageSpec,
+    storage: StorageId,
+    observed: Option<nat>,
+) -> bool {
+    &&& pre.storages.contains_key(storage)
+    &&& match (pre.storages[storage].state, pre.storages[storage].derive) {
+        (StorageState::Allocating(StorageHolder::Derive(p)), Some((key, _sources))) => {
+            let st = pre.storages[storage];
+            ||| match observed {
+                Some(b) => {
+                    &&& spec_derive_ok(pre, storage, b)
+                    &&& post.tensors == pre.tensors.insert((key, st.location), spec_derived_tensor(pre, storage, p))
+                    &&& post.storages == pre.storages.insert(
+                        storage,
+                        SpecStorage { size: b, state: StorageState::Retained, derive: None, ..st },
+                    )
+                    &&& spec_fits_at(post, st.owner, st.location)
+                    &&& post == (DeviceStorageSpec { tensors: post.tensors, storages: post.storages, ..pre })
+                }
+                None => false,
+            }
+            ||| {
+                &&& post.storages == pre.storages.remove(storage)
+                &&& spec_only_storages(pre, post)
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Every part of the state but the sessions is unchanged.
@@ -2446,6 +2574,9 @@ pub open spec fn spec_next(pre: DeviceStorageSpec, post: DeviceStorageSpec) -> b
     ||| exists|h: HeadId, ts: Map<StorageId, (StorageId, LocationId, Option<LocationId>)>|
             spec_move_begin(pre, post, h, ts)
     ||| exists|src: StorageId, tgt: StorageId, b: nat| spec_relocate(pre, post, src, tgt, b)
+    ||| exists|p: ProcId, sto: StorageId, k: TensorKey, loc: LocationId, b: nat, srcs: Set<TensorId>|
+            spec_derive(pre, post, p, sto, k, loc, b, srcs)
+    ||| exists|sto: StorageId, b: Option<nat>| spec_derived(pre, post, sto, b)
     ||| exists|h: HeadId, e: EpochId, g: u64, c: nat| spec_open_session(pre, post, h, e, g, c)
     ||| exists|h: HeadId, k: SessionId| spec_close_session(pre, post, h, k)
     ||| exists|k: SessionId| spec_session_end(pre, post, k)
@@ -3868,6 +3999,15 @@ pub proof fn lemma_spec_next_preserves_inv_and_safety(
     } else if exists|ps: Set<ProcId>, hs: Set<HeadId>| spec_prune(pre, post, ps, hs) {
         let (ps, hs) = choose|ps: Set<ProcId>, hs: Set<HeadId>| spec_prune(pre, post, ps, hs);
         lemma_step_prune_preserves(pre, post, ps, hs);
+    } else if exists|p: ProcId, sto: StorageId, k: TensorKey, loc: LocationId, b: nat, srcs: Set<TensorId>|
+        spec_derive(pre, post, p, sto, k, loc, b, srcs)
+    {
+        let (p, sto, k, loc, b, srcs) = choose|p: ProcId, sto: StorageId, k: TensorKey, loc: LocationId, b: nat, srcs: Set<TensorId>|
+            spec_derive(pre, post, p, sto, k, loc, b, srcs);
+        lemma_step_derive_preserves(pre, post, p, sto, k, loc, b, srcs);
+    } else if exists|sto: StorageId, b: Option<nat>| spec_derived(pre, post, sto, b) {
+        let (sto, b) = choose|sto: StorageId, b: Option<nat>| spec_derived(pre, post, sto, b);
+        lemma_step_derived_preserves(pre, post, sto, b);
     } else {
         lemma_step_misc_preserves(pre, post);
     }
@@ -4049,6 +4189,183 @@ pub(crate) proof fn lemma_step_unallocate_preserves(
         lemma_usage_le_frame(pre, post, dd, g);
         assert(pre.fits(dd, g));
     };
+}
+
+pub(crate) proof fn lemma_step_derive_preserves(
+    pre: DeviceStorageSpec,
+    post: DeviceStorageSpec,
+    proc_id: ProcId,
+    storage: StorageId,
+    key: TensorKey,
+    location: LocationId,
+    bytes: nat,
+    sources: Set<TensorId>,
+)
+    requires
+        pre.spec_inv(),
+        spec_derive(pre, post, proc_id, storage, key, location, bytes, sources),
+    ensures
+        post.spec_inv(),
+        spec_scoped_step(pre, post),
+        spec_hands_over_step(pre, post),
+        spec_retired_step(pre, post),
+        spec_priority_order_step(pre, post),
+{
+    let d = pre.procs[proc_id].identity.deployment;
+    // Every storage before keeps its record; the new one is pending, so it holds no copy.
+    assert forall|s: StorageId| #[trigger] pre.storages.contains_key(s) implies
+        s != storage && post.storages.contains_key(s) && post.storages[s] == pre.storages[s]
+    by {};
+    assert(post.dep_and_quota_inv());
+    assert(post.proc_inv());
+    assert(post.tensor_inv());
+    assert(post.task_inv());
+    assert(post.reserved_live());
+    // The quota of `d` at `location` holds the new storage by the action's guard; every other
+    // usage is unchanged.
+    assert forall|dd: DeploymentId, g: LocationId| post.gpu_locations.contains(g)
+    implies post.fits(dd, g) by {
+        if dd != d || g != location {
+            assert forall|s: StorageId| #[trigger] post.storages_of(dd, g).contains(s) implies
+                pre.storages_of(dd, g).contains(s) && post.storages[s].size <= pre.storages[s].size
+            by {
+                assert(s != storage);
+            };
+            lemma_usage_le_frame(pre, post, dd, g);
+            assert(pre.fits(dd, g));
+        }
+    };
+}
+
+pub(crate) proof fn lemma_step_derived_preserves(
+    pre: DeviceStorageSpec,
+    post: DeviceStorageSpec,
+    storage: StorageId,
+    observed: Option<nat>,
+)
+    requires
+        pre.spec_inv(),
+        spec_derived(pre, post, storage, observed),
+    ensures
+        post.spec_inv(),
+        spec_scoped_step(pre, post),
+        spec_hands_over_step(pre, post),
+        spec_retired_step(pre, post),
+        spec_priority_order_step(pre, post),
+{
+    let st = pre.storages[storage];
+    let p = match st.state {
+        StorageState::Allocating(StorageHolder::Derive(q)) => q,
+        _ => 0,
+    };
+    let key = match st.derive {
+        Some((k, _)) => k,
+        None => arbitrary(),
+    };
+    let x = (key, st.location);
+    // No copy lies in a pending storage.
+    assert forall|id: (TensorKey, LocationId)| #[trigger] pre.tensors.contains_key(id) implies
+        pre.tensors[id].storage != storage
+    by {};
+    if post.storages == pre.storages.remove(storage) && spec_only_storages(pre, post) {
+        // The derivation failed: its storage is freed, nothing else changes.
+        assert forall|s: StorageId| #[trigger] post.storages.contains_key(s) implies
+            pre.storages.contains_key(s) && post.storages[s] == pre.storages[s]
+        by {};
+        assert(post.dep_and_quota_inv());
+        assert(post.proc_inv());
+        assert(post.tensor_inv());
+        assert(post.task_inv());
+        assert(post.reserved_live());
+        assert forall|dd: DeploymentId, g: LocationId| post.gpu_locations.contains(g)
+        implies post.fits(dd, g) by {
+            lemma_usage_le_frame(pre, post, dd, g);
+            assert(pre.fits(dd, g));
+        };
+    } else {
+        // The derivation publishes: its key lies, read-only, in its storage, retained at the
+        // observed size; every other copy and storage keeps its record.
+        let b = match observed {
+            Some(b) => b,
+            None => 0,
+        };
+        let t = spec_derived_tensor(pre, storage, p);
+        assert(spec_derive_ok(pre, storage, b));
+        assert(post.tensors == pre.tensors.insert(x, t));
+        assert(!pre.tensors.contains_key(x));
+        let r = pre.retainer_of(p);
+        assert(t.retainers =~= set![r]);
+        assert(r.0 == t.publisher.0);
+        assert forall|s: StorageId| #[trigger] post.storages.contains_key(s) && s != storage implies
+            pre.storages.contains_key(s) && post.storages[s] == pre.storages[s]
+        by {};
+        assert(post.storages[storage].state == StorageState::Retained);
+        assert(post.storages[storage].location == st.location);
+        assert(post.storages[storage].owner == st.owner);
+        assert(post.storages[storage].size == b);
+        assert(post.dep_and_quota_inv());
+        assert(post.proc_inv());
+        assert forall|id: (TensorKey, LocationId)| #[trigger] post.tensors.contains_key(id) && id != x implies
+            post.tensors[id] == pre.tensors[id] && pre.tensors.contains_key(id)
+            && post.tensors[id].storage != storage
+        by {};
+        assert forall|s: StorageId| #[trigger] post.storages.contains_key(s)
+            && post.storages[s].state == StorageState::Retained implies
+            exists|id: (TensorKey, LocationId)|
+                #[trigger] post.tensors.contains_key(id) && post.tensors[id].storage == s
+        by {
+            if s == storage {
+                assert(post.tensors.contains_key(x) && post.tensors[x].storage == s);
+            } else {
+                let id = choose|id: (TensorKey, LocationId)|
+                    #[trigger] pre.tensors.contains_key(id) && pre.tensors[id].storage == s;
+                assert(id != x);
+                assert(post.tensors.contains_key(id) && post.tensors[id].storage == s);
+            }
+        };
+        assert(post.tensor_inv());
+        assert(post.task_inv());
+        assert(post.reserved_live());
+        assert forall|dd: DeploymentId, g: LocationId| post.gpu_locations.contains(g)
+        implies post.fits(dd, g) by {
+            if dd != st.owner || g != st.location {
+                assert forall|s: StorageId| #[trigger] post.storages_of(dd, g).contains(s) implies
+                    pre.storages_of(dd, g).contains(s) && post.storages[s].size <= pre.storages[s].size
+                by {
+                    assert(s != storage);
+                };
+                lemma_usage_le_frame(pre, post, dd, g);
+                assert(pre.fits(dd, g));
+            }
+        };
+        // The one retainer the step grants is the worker's, which reads what its epoch published.
+        assert(pre.procs.contains_key(p));
+        assert(spec_grant_ok(pre, p, t));
+        assert forall|id: (TensorKey, LocationId)| #[trigger] post.tensors.contains_key(id) implies {
+            let tt = post.tensors[id];
+            let pre_ret = if pre.tensors.contains_key(id) { pre.tensors[id].retainers } else { Set::empty() };
+            let pre_writer = if pre.tensors.contains_key(id) { pre.tensors[id].writer } else { None };
+            let pre_standby = if pre.tensors.contains_key(id) { pre.tensors[id].standby } else { Set::empty() };
+            &&& forall|rr: Retainer| tt.retainers.contains(rr) && !pre_ret.contains(rr) ==> (
+                (exists|q: ProcId| pre.procs.contains_key(q) && pre.retainer_of(q) == rr && spec_grant_ok(pre, q, tt))
+                || spec_carried_retainer(pre, post, id, rr))
+            &&& match tt.writer {
+                Some(w) => tt.writer != pre_writer ==> spec_grant_ok(pre, w, tt),
+                None => true,
+            }
+            &&& forall|q: ProcId| tt.standby.contains(q) && !pre_standby.contains(q) ==>
+                spec_grant_ok(pre, q, tt)
+        } by {
+            if id == x {
+                assert forall|rr: Retainer| post.tensors[id].retainers.contains(rr) implies
+                    (exists|q: ProcId| pre.procs.contains_key(q) && pre.retainer_of(q) == rr
+                        && spec_grant_ok(pre, q, post.tensors[id]))
+                by {
+                    assert(rr == r);
+                };
+            }
+        };
+    }
 }
 
 /// Adding the retainer of process `p` to copies `p` sees keeps `tensor_inv`: a copy `p` sees is

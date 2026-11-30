@@ -876,16 +876,21 @@ impl SplitRestore {
         };
         owner.restore_segments(&config, &self.storage, &self.indices)?;
 
-        let (first, bytes) = self.range;
-        // The range is the segments just created, mapped at their addresses in the storage this
-        // work holds.
-        let zeroed = self
-            .storage
-            .lease()
-            .slice(first, bytes)
-            .and_then(|range| platform::fill_u8(&range, 0, stream))
-            .and_then(platform::Issued::wait)
-            .map_err(Error::from);
+        let (first, _bytes) = self.range;
+        // Zero each restored segment at its own mapped base address inside one `Issued` so every
+        // restored segment receives a direct filling write before waiting on a single point.
+        let zeroed: Result<()> = (|| {
+            let mut filled = platform::Issued::new(stream);
+            let mut offset = first;
+            for &index in &self.indices {
+                let length = self.parts[index].length as u64;
+                let range = self.storage.lease().slice(offset, length)?;
+                filled.join(platform::fill_u8(&range, 0, stream)?)?;
+                offset += length;
+            }
+            filled.wait()?;
+            Ok(())
+        })();
         if let Err(error) = zeroed {
             owner
                 .release_segments(&config, &self.storage, &self.indices)

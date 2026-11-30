@@ -45,6 +45,56 @@ fn require_same_length(to: u64, from: u64) -> Result<()> {
     Ok(())
 }
 
+/// Records one read end and one write end of a copy on `stream` in the memory trace / live ledger.
+pub(super) fn trace_copy_ends(stream: &Stream, to: &Lease, from: &Lease, fill: bool) -> Result<()> {
+    if !crate::trace::wants("issue") {
+        return Ok(());
+    }
+    crate::trace::try_issue(
+        stream.raw(),
+        crate::trace::Range::Address(from.address()),
+        (false, false),
+        false,
+        from.trace_id(),
+    )?;
+    crate::trace::try_issue(
+        stream.raw(),
+        crate::trace::Range::Address(to.address()),
+        (true, fill),
+        false,
+        to.trace_id(),
+    )?;
+    Ok(())
+}
+
+/// Records one destination write/fill on `stream` in the memory trace / live ledger.
+fn trace_fill(stream: &Stream, to: &Lease, fill: bool) -> Result<()> {
+    if !crate::trace::wants("issue") {
+        return Ok(());
+    }
+    crate::trace::try_issue(
+        stream.raw(),
+        crate::trace::Range::Address(to.address()),
+        (true, fill),
+        false,
+        to.trace_id(),
+    )
+}
+
+/// Records one source read on `stream` in the memory trace / live ledger.
+fn trace_read(stream: &Stream, from: &Lease) -> Result<()> {
+    if !crate::trace::wants("issue") {
+        return Ok(());
+    }
+    crate::trace::try_issue(
+        stream.raw(),
+        crate::trace::Range::Address(from.address()),
+        (false, false),
+        false,
+        from.trace_id(),
+    )
+}
+
 /// Copies the bytes `from` lends into the bytes `to` lends, behind the work `stream` holds
 /// (`cuMemcpyAsync`). Each end is device or page-locked memory; the copy reads and writes them in
 /// stream order, after the call returned.
@@ -61,6 +111,7 @@ pub fn copy(to: &Lease, from: &Lease, stream: &Stream) -> Result<Issued> {
     if to.bytes() == 0 {
         return Ok(issued);
     }
+    trace_copy_ends(stream, to, from, true)?;
     // SAFETY: both ranges are leased; `issued` holds the leases until the device passed the copy.
     unsafe { memcpy_async(to.address(), from.address(), to.bytes() as usize, stream) }?;
     issued.hold(to.clone());
@@ -87,6 +138,7 @@ pub fn copy_from_host(to: &Lease, from: &[u8], stream: &Stream) -> Result<Issued
     if from.is_empty() {
         return Ok(issued);
     }
+    trace_fill(stream, to, true)?;
     // SAFETY: the destination is leased by `issued`; a pageable source is staged before the call
     // returns, within the borrow of `from`.
     unsafe { memcpy_async(to.address(), from.as_ptr() as u64, from.len(), stream) }?;
@@ -109,6 +161,7 @@ pub fn copy_to_host(to: &mut [u8], from: &Lease, stream: &Stream) -> Result<()> 
         return Ok(());
     }
 
+    trace_read(stream, from)?;
     // SAFETY: the source is leased for the call; the destination is borrowed until the point
     // below was observed, behind the copy.
     unsafe { memcpy_async(to.as_mut_ptr() as u64, from.address(), to.len(), stream) }?;
@@ -205,6 +258,9 @@ fn issue_fill<V: Word>(to: &Lease, value: V, stream: &Stream) -> Result<()> {
 /// Fills `to` on `stream` as [`fill_u8`] and its kin state.
 fn fill<V: Word>(to: &Lease, value: V, stream: &Stream) -> Result<Issued> {
     stream.require_eager(FILL_CALL)?;
+    if to.bytes() > 0 {
+        trace_fill(stream, to, true)?;
+    }
     issue_fill(to, value, stream)?;
 
     let mut issued = Issued::new(stream);
@@ -379,6 +435,8 @@ fn fill_rows(
     if width == 0 || height == 0 {
         return Ok(issued);
     }
+    let full = span == to.bytes() && (height <= 1 || pitch == row);
+    trace_fill(stream, to, full)?;
     let _scope = stream.enter()?;
     let driver = driver()?;
     driver.check(fill(driver), call)?;
@@ -513,6 +571,7 @@ impl CopyBatch {
         let _scope = stream.enter()?;
 
         for (to, from) in &self.host {
+            trace_copy_ends(stream, to, from, true)?;
             issued.hold(to.clone());
             issued.hold(from.clone());
             // SAFETY: both ends are leased, and `issued` holds them from here on.
@@ -524,6 +583,7 @@ impl CopyBatch {
             let sources: Vec<u64> = chunk.iter().map(|(_, from)| from.address()).collect();
             let sizes: Vec<usize> = chunk.iter().map(|(to, _)| to.bytes() as usize).collect();
             for (to, from) in chunk {
+                trace_copy_ends(stream, to, from, true)?;
                 issued.hold(to.clone());
                 issued.hold(from.clone());
             }

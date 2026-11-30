@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::records::{Sharing, Location};
+use crate::records::{Location, Sharing};
 use crate::transfer::{Link, LinkEnd, Listing, Region, Retainer, TensorListing, TransferListing};
 
 use super::*;
@@ -798,12 +798,45 @@ fn ranks_on_another_host_receive_over_the_links_from_its_gpus() {
         seconds(1)
     );
 
-    // Without a link from the other host's GPUs, no manifest reaches them.
+    // Without a link from the other host's GPUs, no copy reads them: what
+    // only they hold is missing, for the target to load.
     let mut unmeasured = request;
     unmeasured
         .links
         .retain(|measured| !matches!(measured.link.source, LinkEnd::Remote { .. }));
-    assert!(Manifest::compute(&unmeasured).is_err());
+    let manifest = Manifest::compute(&unmeasured).unwrap();
+    assert!(
+        manifest
+            .links
+            .iter()
+            .all(|load| !matches!(load.source, LinkEnd::Remote { .. }))
+    );
+    assert!(!manifest.missing.is_empty());
+    // The other host's GPUs hold what is missing: it is unreachable, not absent.
+    assert!(
+        manifest
+            .missing
+            .iter()
+            .all(|missing| missing.reason == Reason::Unreachable),
+        "{:?}",
+        manifest.missing
+    );
+
+    // A source that holds none of the target's weights leaves every region absent.
+    let mut unheld = unmeasured;
+    for rank in &mut unheld.source.ranks {
+        rank.storages.clear();
+    }
+    let manifest = Manifest::compute(&unheld).unwrap();
+    assert!(!manifest.missing.is_empty());
+    assert!(
+        manifest
+            .missing
+            .iter()
+            .all(|missing| missing.reason == Reason::Absent),
+        "{:?}",
+        manifest.missing
+    );
 }
 
 /// A `u32` field of `tokens` positions of 8 channels holding `segments`.
@@ -1462,19 +1495,20 @@ fn a_epochs_weight_manifests_are_sources_on_the_gpus_holding_all_their_chunks() 
     assert_eq!(combined.epoch.ranks[0].storages, expected);
     assert_eq!(combined.epoch.ranks[1].storages, vec![held]);
 
-    // Another deployment retains none of them, and without a Transfer
-    // Server nothing is copied.
+    // Another deployment retains none of them.
     assert!(
         weights::sources(&listing, "other", Some(&[1]), &fingerprints, read)
             .unwrap()
             .is_none()
     );
+    // A Transfer Server that measured no link copies nothing, and the
+    // weights on each GPU are still its sources, to map in place.
     listing.transfer = None;
-    assert!(
-        weights::sources(&listing, "model", Some(&[1]), &fingerprints, read)
-            .unwrap()
-            .is_none()
-    );
+    let uncalibrated = weights::sources(&listing, "model", Some(&[1]), &fingerprints, read)
+        .unwrap()
+        .unwrap();
+    assert_eq!(uncalibrated.epoch, sources.epoch);
+    assert!(uncalibrated.links.is_empty());
 }
 
 #[test]
@@ -1593,4 +1627,97 @@ fn a_page_is_keyed_by_what_it_holds_and_where() {
         fields: Vec::new(),
     };
     assert!(Storage::paged(empty, 0, &|_| Some(content)).is_err());
+}
+
+#[test]
+fn peer_weight_manifests_bind_remote_chunks_and_plan_over_stated_cross_host_links() {
+    use crate::transfer::{RetainedWeights, WeightsManifest};
+
+    let held = storage(vec![field("w/data", 0, &[128], vec![whole(128)], vec![1])]);
+    let manifest_key = Key([92; 32]);
+    let text = weight_manifest(&[("w", "digest-w")], &[&held]);
+    let mut tensors = vec![listed(
+        manifest_key,
+        weights::NAME,
+        Location::Host { numa_node: None },
+        1,
+    )];
+    tensors.extend(
+        held.chunks
+            .iter()
+            .map(|chunk| listed(chunk.key, "weights", Location::Device { gpu: gpu(0) }, 1)),
+    );
+    let peer = RetainedWeights {
+        tensors,
+        manifests: vec![WeightsManifest {
+            key: manifest_key,
+            text,
+        }],
+    };
+    let fingerprints = BTreeMap::from([("w".to_owned(), "digest-w".to_owned())]);
+    let endpoint = "10.0.0.1:4100";
+    let source = weights::peer_sources(endpoint, &peer, "model", None, &fingerprints).unwrap();
+    assert_eq!(source.ranks.len(), 1);
+    assert_eq!(source.ranks[0].gpu, Some(gpu(0)));
+    for chunk in &source.ranks[0].storages[0].chunks {
+        assert_eq!(
+            chunk.binding,
+            Binding::Remote {
+                endpoint: endpoint.to_owned(),
+                at: Location::Device { gpu: gpu(0) },
+            }
+        );
+    }
+
+    // Without cross-host links in `links`, adding conservative links lets the planner schedule
+    // cross-host copies whose bound spans target `Region::Remote`.
+    let mut measured = Vec::new();
+    weights::add_remote_links(&mut measured, &[gpu(0)], &[gpu(1)]);
+    assert_eq!(measured.len(), 1);
+    assert_eq!(
+        measured[0].bytes_per_second,
+        weights::REMOTE_GPU_BYTES_PER_SECOND
+    );
+    // Calling `add_remote_links` again does not duplicate or overwrite an already-stated link.
+    measured[0].bytes_per_second = 400_000_000_000;
+    weights::add_remote_links(&mut measured, &[gpu(0)], &[gpu(1)]);
+    assert_eq!(measured.len(), 1);
+    assert_eq!(measured[0].bytes_per_second, 400_000_000_000);
+
+    let request = Request {
+        source,
+        target: epoch(vec![(
+            Some(gpu(1)),
+            vec![storage(vec![field(
+                "w/data",
+                0,
+                &[128],
+                vec![whole(128)],
+                vec![1],
+            )])],
+        )]),
+        gpus: vec![gpu(1)],
+        links: measured,
+    };
+    let manifest = Manifest::compute(&request).unwrap();
+    assert!(manifest.missing.is_empty(), "{:?}", manifest.missing);
+    let spans: Vec<_> = manifest
+        .bind(&request, &request.source)
+        .spans()
+        .collect::<Result<_>>()
+        .unwrap();
+    assert_eq!(spans.len(), held.chunks.len());
+    for (span, chunk) in spans.iter().zip(&held.chunks) {
+        assert_eq!(
+            span.source,
+            Region::Remote {
+                endpoint: endpoint.to_owned(),
+                region: Box::new(Region::Tensor {
+                    key: chunk.key,
+                    at: Some(Location::Device { gpu: gpu(0) }),
+                }),
+                transport: evoserve::kv::Transport::Nixl,
+            }
+        );
+    }
 }

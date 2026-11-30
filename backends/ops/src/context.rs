@@ -420,11 +420,7 @@ mod generation_tests {
     /// new key stands for: the changed file's text.
     #[test]
     fn a_generation_of_other_sources_replaces_the_keys_of_the_changed_files() {
-        let build = Arc::new(compile::Build {
-            toolchain: "t".to_owned(),
-            target: "sm_100a".to_owned(),
-            device: "NVIDIA GB200".to_owned(),
-        });
+        let build = Arc::new(compile::Build::new("t", "sm_100a", "NVIDIA GB200"));
         let serving = Arc::new(
             Generation::new(1)
                 .with_build(Arc::clone(&build))
@@ -471,11 +467,7 @@ mod generation_tests {
     /// key stands for is remembered again once forgotten.
     #[test]
     fn a_module_message_takes_the_key_of_its_source_under_each_generation() {
-        let build = Arc::new(compile::Build {
-            toolchain: "t".to_owned(),
-            target: "sm_100a".to_owned(),
-            device: "NVIDIA GB200".to_owned(),
-        });
+        let build = Arc::new(compile::Build::new("t", "sm_100a", "NVIDIA GB200"));
         let serving = Arc::new(
             Generation::new(1)
                 .with_build(Arc::clone(&build))
@@ -537,11 +529,11 @@ mod generation_tests {
     /// A message that does not decode is refused with what its decoding refuses.
     #[test]
     fn a_module_message_that_does_not_decode_is_refused() {
-        let generation = Arc::new(Generation::new(1).with_build(Arc::new(compile::Build {
-            toolchain: "t".to_owned(),
-            target: "sm_100a".to_owned(),
-            device: "NVIDIA GB200".to_owned(),
-        })));
+        let generation = Arc::new(Generation::new(1).with_build(Arc::new(compile::Build::new(
+            "t",
+            "sm_100a",
+            "NVIDIA GB200",
+        ))));
         let context = crate::Context::meta(None);
         context.set_kernels(generation);
         let _guard = context.enter();

@@ -246,6 +246,14 @@ pub enum Partition {
     Units,
 }
 
+/// The tensor handles lent with one [`Batch`] across the WebAssembly boundary:
+/// `[ids, parents, positions, offsets, logits, draws, sampling, following, draft, draft_rows]`.
+///
+/// Every host and module caller encoding or decoding `Model::forward` or `Runner::run` uses this
+/// type so a change to [`Batch`]'s lent tensors fails to compile at every call site rather than
+/// mismatching the decoder at runtime.
+pub type BatchHandles = [u32; 10];
+
 /// One step's batch on one rank: the requests a schedule put together, their tokens, and their
 /// contexts lent for the step.
 #[derive(Debug)]
@@ -265,8 +273,12 @@ pub struct Batch<'step, S = ()> {
     /// The tokens of the step whose next token is chosen: each request's last, and every
     /// position a verification step checks.
     pub logits: &'step Tensor,
-    /// The step's Philox uniform draws (`[2, tokens]` F32): row 0 for sampling, row 1 for
-    /// verification acceptance.
+    /// The step's Philox uniform draws (`[2 + drafts, tokens]` F32): row 0 for sampling, row 1
+    /// for verification acceptance, and, in a deployment whose drafter draws its drafts
+    /// ([`Drafting::Sampled`]), row `2 + d` the draw of the draft at depth `d` a drafter proposes
+    /// after the token the step chooses at the token (`crate::progress`).
+    ///
+    /// [`Drafting::Sampled`]: crate::progress::Drafting::Sampled
     pub draws: &'step Tensor,
     /// Each request's sampling parameters and seed, from its record.
     pub sampling: &'step Tensor,
@@ -279,6 +291,17 @@ pub struct Batch<'step, S = ()> {
     ///
     /// [`Context::after`]: crate::context::Context::after
     pub following: &'step Tensor,
+    /// `[entries, vocabulary]` F32: the distributions the requests' drafts were drawn from, as
+    /// the base keeps them from the step that proposed the drafts ([`Proposal::drawn_from`]) to
+    /// the step that verifies them, which hands it to its acceptance as it is lent, with
+    /// `draft_rows` ([`AcceptArgs::draft`]). Unbound where the deployment's verification reads
+    /// no draft distribution.
+    ///
+    /// [`AcceptArgs::draft`]: crate::progress::AcceptArgs::draft
+    pub draft: &'step Tensor,
+    /// `[tokens]` I32: each token's row of `draft`, the distribution it was drawn from; −1 for a
+    /// token drawn from none: a row's first, a staged token, a column past its row's proposal.
+    pub draft_rows: &'step Tensor,
     /// The batch's requests in its order: what a function reads of their records beyond the
     /// tensors, such as the steps a request computed ([`Request::generated`]) and the fields its
     /// client stated ([`Request::extra`]).
@@ -306,6 +329,8 @@ impl<S> Batch<'_, S> {
             draws: self.draws,
             sampling: self.sampling,
             following: self.following,
+            draft: self.draft,
+            draft_rows: self.draft_rows,
             requests: self.requests,
             contexts: part(self.contexts),
             workspace: self.workspace,
@@ -363,10 +388,42 @@ pub struct Outputs {
 /// token's parent among them (−1 for one that follows the next token, `j` for one that follows
 /// token `j`): a chain when token `j` follows `j − 1`, a tree otherwise. A row proposes its
 /// tokens up to the first past the vocabulary.
+///
+/// A drafter that draws its tokens ([`Drafting::Sampled`]) also states the distribution each
+/// token was drawn from ([`Proposal::drawn_from`]), which the next step's verification judges it
+/// by ([`Batch::draft`]): the base keeps it with the proposal between the two steps.
+///
+/// [`Drafting::Sampled`]: crate::progress::Drafting::Sampled
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Proposal {
     pub tokens: Tensor,
     pub parents: Tensor,
+    /// `[rows, width, vocabulary]` F32: row `r`, column `j` the distribution proposed token `j` of
+    /// row `r` was drawn from; `None` for a drafter that proposes its argmax.
+    #[serde(default)]
+    pub distributions: Option<Tensor>,
+}
+
+impl Proposal {
+    /// The proposal of `tokens`, `[rows, width]` U32, each with its parent among them in
+    /// `parents`, `[rows, width]` I32, chosen without a distribution the verification reads (a
+    /// drafter's argmax, a prompt lookup's continuation).
+    pub fn new(tokens: Tensor, parents: Tensor) -> Self {
+        Self {
+            tokens,
+            parents,
+            distributions: None,
+        }
+    }
+
+    /// The same proposal, its tokens drawn from `distributions`, `[rows, width, vocabulary]` F32:
+    /// row `r`, column `j` the distribution token `j` of row `r` was drawn from, at the request's
+    /// sampling temperature, the one the next step's verification reads for it.
+    #[must_use]
+    pub fn drawn_from(mut self, distributions: Tensor) -> Self {
+        self.distributions = Some(distributions);
+        self
+    }
 }
 
 impl Outputs {

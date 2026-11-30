@@ -1,6 +1,73 @@
 use super::*;
 use evoserve_core::updater::WHOLE;
 
+/// An epoch update that moves a deployment entirely from `HOST` to a disjoint `OTHER` host
+/// spawns the target on `OTHER` carrying `weight_peers`, claims storage on both hosts, promotes
+/// `OTHER` and drains/stops `HOST`, and at commit retires the old epoch on both hosts (with empty
+/// scopes on `HOST`, allowing its GPUs to be released).
+#[test]
+fn an_epoch_update_moves_a_deployment_to_another_host_and_retires_the_old_host() {
+    let mut deployment = Deployment::new(Refusals::default());
+    let group = &mut deployment.target.engine.parallel.worker_groups[0];
+    group.ranks = [OTHER, OTHER]
+        .iter()
+        .enumerate()
+        .map(|(rank, host)| proto::config::WorkerRank {
+            host: (*host).to_owned(),
+            device: proto::config::RankDevice::cuda(rank as u32),
+        })
+        .collect();
+    deployment.target.engine.parallel.engine_host = OTHER.to_owned();
+
+    let serving_nodes = vec![Node::new(
+        HOST.to_owned(),
+        0,
+        PREVIOUS,
+        PREVIOUS,
+        scopes(0..2),
+        deployment.layout(),
+        SERVING,
+    )];
+    let mut target = target_launch(OTHER, 0, SPAWNED);
+    target.engine_config = deployment.target.engine.clone();
+    target.weight_peers = vec!["10.0.0.1:41001".to_owned()];
+
+    let switch = deployment.switch(vec![(target, Vec::new())]);
+    let update = deployment.epoch_over(1, serving_nodes, switch, LONG);
+    deployment.apply(update);
+
+    let spawns = deployment.engines.spawns();
+    assert_eq!(spawns.len(), 1);
+    assert_eq!(spawns[0].host, OTHER);
+    assert_eq!(spawns[0].generation, SPAWNED);
+    let launched: proto::config::EngineArgs =
+        serde_json::from_slice(&spawns[0].launch).expect("spawn carries EngineArgs");
+    assert_eq!(launched.weight_peers, vec!["10.0.0.1:41001".to_owned()]);
+
+    assert_eq!(names(&deployment.engines.received(SPAWNED)), ["promote"]);
+    assert_eq!(names(&deployment.engines.received(PREVIOUS)), ["drain"]);
+    assert_eq!(deployment.status()["phase"], "trial");
+
+    assert!(deployment.updater.commit().is_some());
+    deployment.run();
+    assert_eq!(deployment.engines.stops(), vec![Some(PREVIOUS)]);
+
+    let retired: Vec<_> = deployment
+        .engines
+        .claims()
+        .iter()
+        .filter(|claim| claim.retire == [SERVING])
+        .map(|claim| (claim.host.clone(), claim.scopes.clone()))
+        .collect();
+    assert_eq!(
+        retired,
+        vec![
+            (HOST.to_owned(), Vec::new()),
+            (OTHER.to_owned(), scopes(0..2)),
+        ]
+    );
+}
+
 /// The epoch form covers every node of both epochs: a target whose world
 /// spans two hosts starts one engine on each, its scheduler node inheriting
 /// the world's sockets, every node claims the target's storage, every target

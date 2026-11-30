@@ -2,9 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use proto::checkpoint::RootFile;
+use sha2::Digest as _;
 use tensor::DType;
 
 use super::adapter::{Adapter, Fusion};
@@ -242,7 +243,7 @@ impl PipelineIndex {
 /// pipeline has, and where each comes from, is its model family's statement read from the
 /// pipeline's index ([`PipelineIndex`]) and its manifests; nothing is discovered by scanning.
 pub struct Checkpoint {
-    shards: Shards,
+    shards: Arc<Shards>,
     /// A pipeline's stages, by component name.
     stages: BTreeMap<String, Checkpoint>,
     /// A pipeline's components that hold no weights, by component name, each with its directory.
@@ -270,7 +271,7 @@ impl Checkpoint {
     /// `.safetensors` weight shards (used for `load_format = "dummy"`).
     pub fn config_only(root: &Path) -> Self {
         Self {
-            shards: Shards::empty(Source::Local(root.to_path_buf())),
+            shards: Arc::new(Shards::empty(Source::Local(root.to_path_buf()))),
             stages: BTreeMap::new(),
             directories: BTreeMap::new(),
             read: Mutex::new(BTreeSet::new()),
@@ -330,7 +331,7 @@ impl Checkpoint {
         }
 
         Ok(Self {
-            shards: Shards::empty(root),
+            shards: Arc::new(Shards::empty(root)),
             stages,
             directories,
             read: Mutex::new(BTreeSet::new()),
@@ -338,15 +339,138 @@ impl Checkpoint {
         })
     }
 
+    /// This checkpoint with `part`, a checkpoint released apart from it, composed as its
+    /// component `name`: a drafter released as a checkpoint of its own beside its target's
+    /// (`speculative_config.model`), which the model reads as one checkpoint with its target's.
+    /// The part keeps its own shards and file identities: a read names its tensors by the
+    /// component (`drafter.layers.0.mlp.up_proj.weight`) and its files below it
+    /// (`drafter/config.json`, [`Checkpoint::sidecar`]), and the weights read from it are kept
+    /// under its files.
+    ///
+    /// # Errors
+    ///
+    /// When this checkpoint composes a component `name` already, or holds a tensor of its own
+    /// below the name, which a read of the component's tensors would find in its place.
+    pub fn with_component(mut self, name: &str, part: Checkpoint) -> Result<Self> {
+        let refuse = |problem: String| Error::Checkpoint {
+            path: self.root().to_path_buf(),
+            problem,
+        };
+        if self.stages.contains_key(name) || self.directories.contains_key(name) {
+            return Err(refuse(format!("composes a component `{name}` already")));
+        }
+        let prefix = format!("{name}.");
+        if let Some(tensor) = self.names().find(|tensor| tensor.starts_with(&prefix)) {
+            return Err(refuse(format!(
+                "holds the tensor `{tensor}` of its own, below the component `{name}` a \
+                 checkpoint released apart is composed as"
+            )));
+        }
+
+        self.stages.insert(name.to_owned(), part);
+        Ok(self)
+    }
+
     /// Open the shard set `paths`, files of the directory `source`, as one flat checkpoint.
     pub(crate) fn from_shards(source: &Source, paths: Vec<PathBuf>) -> Result<Self> {
         Ok(Self {
-            shards: Shards::from_shards(source, paths)?,
+            shards: Arc::new(Shards::from_shards(source, paths)?),
             stages: BTreeMap::new(),
             directories: BTreeMap::new(),
             read: Mutex::new(BTreeSet::new()),
             adapter: None,
         })
+    }
+
+    /// Returns a fresh view sharing this checkpoint's immutable shard handles and tensor index
+    /// with an independent empty read-tracking set, avoiding redundant file opens and header
+    /// parses across concurrent rank or profile loads. Returns `None` if an adapter is attached.
+    pub fn fresh(&self) -> Option<Self> {
+        if self.adapter.is_some() {
+            return None;
+        }
+        let mut stages = BTreeMap::new();
+        for (name, stage) in &self.stages {
+            stages.insert(name.clone(), stage.fresh()?);
+        }
+        Some(Self {
+            shards: Arc::clone(&self.shards),
+            stages,
+            directories: self.directories.clone(),
+            read: Mutex::new(BTreeSet::new()),
+            adapter: None,
+        })
+    }
+
+    /// Whether every open shard file in this checkpoint (and its pipeline stages) still matches
+    /// the [`FileIdentity`] recorded when it was opened.
+    pub fn is_current(&self) -> bool {
+        let files = self.shards.files();
+        let shards_match = if files.len() <= 8 {
+            files
+                .iter()
+                .all(|file| FileIdentity::of(file.path()).ok().as_ref() == Some(file.identity()))
+        } else {
+            service::fork_join(files, |file| {
+                FileIdentity::of(file.path()).ok().as_ref() == Some(file.identity())
+            })
+            .into_iter()
+            .all(|ok| ok)
+        };
+        shards_match && self.stages.values().all(Checkpoint::is_current)
+    }
+
+    /// Content-and-metadata fingerprint of this checkpoint, covering its root configuration
+    /// sidecars, every shard's [`FileIdentity`], pipeline stages, and directory components.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        fn feed_str(hasher: &mut sha2::Sha256, tag: &[u8], value: &str) {
+            hasher.update(tag);
+            hasher.update((value.len() as u64).to_le_bytes());
+            hasher.update(value.as_bytes());
+        }
+
+        fn feed_root_sidecars(hasher: &mut sha2::Sha256, dir: &Path) {
+            for name in ["config.json", "modular_model_index.json"] {
+                let path = dir.join(name);
+                if let Ok(identity) = FileIdentity::of(&path) {
+                    feed_str(hasher, b"sidecar:", name);
+                    feed_str(hasher, b"id:", identity.as_str());
+                }
+            }
+        }
+
+        let mut hasher = sha2::Sha256::new();
+        feed_str(&mut hasher, b"root:", &self.root().to_string_lossy());
+        feed_root_sidecars(&mut hasher, self.root());
+        for file in self.shards.files() {
+            feed_str(&mut hasher, b"shard:", &file.path().to_string_lossy());
+            feed_str(&mut hasher, b"id:", file.identity().as_str());
+        }
+        for (name, stage) in &self.stages {
+            feed_str(&mut hasher, b"stage:", name);
+            hasher.update(stage.fingerprint());
+        }
+        for (name, directory) in &self.directories {
+            feed_str(&mut hasher, b"dir:", name);
+            feed_str(
+                &mut hasher,
+                b"path:",
+                &directory.directory().to_string_lossy(),
+            );
+            feed_root_sidecars(&mut hasher, directory.directory());
+        }
+        if let Some(fusion) = &self.adapter {
+            hasher.update(b"adapter:1");
+            for name in self.shards.names() {
+                if let Some(delta) = fusion.delta(name) {
+                    feed_str(&mut hasher, b"delta:", name);
+                    feed_str(&mut hasher, b"id:", delta.identity.as_str());
+                }
+            }
+        } else {
+            hasher.update(b"adapter:0");
+        }
+        hasher.finalize().into()
     }
 
     /// The directory this checkpoint was opened at: a pipeline's, the directory of its own
@@ -374,9 +498,11 @@ impl Checkpoint {
             .map(String::as_str)
     }
 
-    /// Whether this checkpoint is a pipeline of components rather than one model's shards.
+    /// Whether this checkpoint is a pipeline of components rather than one model's shards: its
+    /// stages hold its tensors and its root holds none. A model's checkpoint with a part released
+    /// apart from it ([`Checkpoint::with_component`]) is one model's shards.
     pub fn is_pipeline(&self) -> bool {
-        !self.stages.is_empty()
+        self.shards.tensors.is_empty() && self.stages.values().any(|stage| !stage.is_empty())
     }
 
     /// The stage `name`, with its own shards and file identities.
@@ -584,7 +710,15 @@ impl Checkpoint {
                 problem: "an adapter is fused into one shard set that holds none yet".to_owned(),
             });
         }
-        let fusion = adapter.fuse_into(&mut self.shards)?;
+        let root = self.root().to_path_buf();
+        if Arc::get_mut(&mut self.shards).is_none() {
+            self.shards = Arc::new(self.shards.try_clone()?);
+        }
+        let shards = Arc::get_mut(&mut self.shards).ok_or_else(|| Error::Checkpoint {
+            path: root,
+            problem: "failed to obtain unique ownership of checkpoint shards".to_owned(),
+        })?;
+        let fusion = adapter.fuse_into(shards)?;
         self.adapter = Some(fusion);
         Ok(self)
     }
@@ -819,5 +953,72 @@ mod tests {
             message.contains("wide") && message.contains("F8_E5M2"),
             "the refusal names the tensor and the type: {message}"
         );
+    }
+
+    #[test]
+    fn parallel_multi_shard_open_fresh_and_fingerprint_detect_modifications() {
+        let root = tempfile::tempdir().expect("a temp directory");
+        let write_shard = |name: &str, tensor: &str, bytes: &[u8]| {
+            let mut entries = std::collections::HashMap::new();
+            entries.insert(
+                tensor.to_owned(),
+                TensorView::new(FormatDtype::U8, vec![bytes.len()], bytes).unwrap(),
+            );
+            safetensors::serialize_to_file(&entries, None, &root.path().join(name)).unwrap();
+        };
+        let mut weight_map = serde_json::Map::new();
+        for index in 0..12_usize {
+            let file = format!("model-{index:05}-of-00012.safetensors");
+            let tensor = format!("layer.{index}.weight");
+            write_shard(&file, &tensor, &[index as u8; 4]);
+            weight_map.insert(tensor, serde_json::Value::String(file));
+        }
+        std::fs::write(
+            root.path().join("model.safetensors.index.json"),
+            serde_json::json!({ "weight_map": weight_map }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(root.path().join("config.json"), r#"{"model_type":"test"}"#).unwrap();
+
+        let opened = Checkpoint::open(root.path()).expect("multi-shard checkpoint opens");
+        assert_eq!(opened.files().len(), 12);
+        assert_eq!(opened.len(), 12);
+        assert!(opened.is_current());
+        let fp_initial = opened.fingerprint();
+
+        // A `fresh()` clone shares shards while keeping independent read-tracking state.
+        let fresh = opened.fresh().expect("unadapted checkpoint clones freshly");
+        assert_eq!(fresh.fingerprint(), fp_initial);
+        assert_eq!(fresh.read("layer.5.weight").unwrap(), vec![5_u8; 4]);
+        let (opened_read, _) = opened.reading();
+        let (fresh_read, _) = fresh.reading();
+        assert!(opened_read.is_empty());
+        assert_eq!(fresh_read, vec!["layer.5.weight".to_owned()]);
+
+        // Modifying config.json changes fingerprint; modifying a shard flips is_current to false.
+        std::fs::write(
+            root.path().join("config.json"),
+            r#"{"model_type":"test","changed":true}"#,
+        )
+        .unwrap();
+        assert_ne!(opened.fingerprint(), fp_initial);
+
+        write_shard(
+            "model-00003-of-00012.safetensors",
+            "layer.3.weight",
+            &[99; 8],
+        );
+        assert!(!opened.is_current());
+
+        // Duplicate tensor name across two shards is still refused deterministically.
+        write_shard(
+            "model-00004-of-00012.safetensors",
+            "layer.3.weight",
+            &[1; 4],
+        );
+        let dup_err = Checkpoint::open(root.path())
+            .err()
+            .expect("duplicate tensor refused");
+        assert!(dup_err.to_string().contains("same name"), "{dup_err}");
     }
 }

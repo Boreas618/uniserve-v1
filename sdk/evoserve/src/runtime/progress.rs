@@ -33,6 +33,8 @@
 //!               drawn[t]     = sampling + depth(t)
 //!               refused[r]   = 1 when a token of the row takes NO_SLOT in a layer, 0 otherwise
 //!               following[t] = u32::MAX                           the step chooses it
+//!               draft_rows[t] = slot · (width − 1) + t − 1        for 0 < t < width proposed;
+//!                               −1 for t = 0 and past the slot's proposals
 //! every row     cache[t]     = start + t                          start: staged, or the slot's length
 //!               slots[l, t]  = tables[l, row, cache[t] / page] · page + cache[t] % page
 //!                              where the entry names a page and writable[row, cache[t] / page] ≠ 0,
@@ -40,6 +42,8 @@
 //!                              write: a staged token's is a recomputed one, which refuses nothing)
 //!               seq_lens[r]  = start + count
 //!               draws[s, t]  = Philox(key, drawn[t], stage s)     s = 0 sampling, 1 acceptance
+//!               draws[2 + d, t] = Philox(key, drawn[t] + 1 + d, stage 2)    d < drafts, for a
+//!                              drafter that draws its drafts (Drafting::Sampled)
 //!               state_pages[f, r]      = state_tables[r, 0, f] · state_aligns[f]
 //!               checkpoints[r]         = the last b = k · page in (start, start + count] whose
 //!                                        column k holds a page of every field f; 0 for none
@@ -56,6 +60,18 @@
 //! positions embeds: the prompt's token after each staged token is known on the host, and a
 //! token whose successor the step itself chooses (a device row's, a prompt's last) has none yet.
 //!
+//! A drafter that draws its drafts ([`Drafting::Sampled`]) draws the draft at depth `d` after
+//! the token a step chooses at token `t` with `draws[2 + d, t]`: the drafts take positions
+//! `drawn[t] + 1 + d`, and their draws are the request's at those positions in a stage of their
+//! own, so a draft, like a choice, is a function of the request's key and its position alone.
+//!
+//! `draft_rows` names, for each proposed token of a device row, its row of the **draft
+//! distributions**, `[slots + 1, width − 1, vocabulary]` F32 read as `[(slots + 1) · (width − 1),
+//! vocabulary]`: the distribution the token was drawn from, which the slot holds beside its
+//! future tokens where the deployment's verification reads them
+//! ([`Acceptance::keeps_distributions`]). A staged token was drawn from none (−1). In a chain a
+//! token's column is its depth.
+//!
 //! Every step ends with [`Commit`], on the step's stream after its forward: it applies what the
 //! function stated to the slots' progress, and the base then moves the entries and states the
 //! commit names ([`CompactEntries`] for each appended context, `copy_pages` for the
@@ -64,6 +80,8 @@
 //!
 //! [`Outputs::commit`]: crate::model::Outputs::commit
 //! [`Outputs::propose`]: crate::model::Outputs::propose
+
+use serde::{Deserialize, Serialize};
 
 use crate::Result;
 use crate::compute::Arg;
@@ -132,8 +150,11 @@ pub struct PrepareArgs<'a> {
     /// layer; `u32::MAX` past its row's tokens and where the layer's table holds no page it may
     /// write.
     pub slots: &'a mut Tensor,
-    /// `[2, tokens]` F32: receives each token's sampling and acceptance draws, at the position
-    /// of the token its choice is.
+    /// `[2 + drafts, tokens]` F32: receives each token's sampling and acceptance draws, at the
+    /// position of the token its choice is; then, for a deployment whose drafter draws its
+    /// drafts ([`Drafting::Sampled`]), row `2 + d` the draw of the draft at depth `d` a drafter
+    /// proposes after the token the step chooses there, at that position plus `1 + d` in the
+    /// drafter's stage (2). A deployment that drafts no samples has the two rows alone.
     pub draws: &'a mut Tensor,
     /// `[rows]` U32: receives the keys each row's last token sees, its length and its tokens.
     pub seq_lens: &'a mut Tensor,
@@ -165,6 +186,9 @@ pub struct PrepareArgs<'a> {
     /// `[tokens]` I32: receives each token's draw position, the position of the token its choice
     /// is (`drawn[t]` of the module documentation), which the step's commit reads.
     pub drawn: &'a mut Tensor,
+    /// `[tokens]` I32: receives each token's row of the draft distributions, the one its draft
+    /// was drawn from (`draft_rows[t]` of the module documentation), −1 for none.
+    pub draft_rows: &'a mut Tensor,
     /// `[3]` I64, read when the operator runs, never when it is recorded, since the arena
     /// gives memory back and takes it again between the replays of one graph: the bytes of the
     /// device arena, from its start, that a table entry may name (the region's pages the arena
@@ -221,6 +245,7 @@ impl Op for PrepareInputs {
             Arg::Read(arguments.staged_following),
             Arg::Write(arguments.following),
             Arg::Write(arguments.drawn),
+            Arg::Write(arguments.draft_rows),
             Arg::Read(arguments.bound),
             Arg::Read(arguments.state_bytes),
             Arg::Read(arguments.token_pages),
@@ -259,6 +284,7 @@ impl Op for PrepareInputs {
             staged_following,
             following,
             drawn,
+            draft_rows,
             bound,
             state_bytes,
             token_pages,
@@ -294,6 +320,7 @@ impl Op for PrepareInputs {
             staged_following: staged_following.read()?,
             following: following.write()?,
             drawn: drawn.write()?,
+            draft_rows: draft_rows.write()?,
             bound: bound.read()?,
             state_bytes: state_bytes.read()?,
             token_pages: token_pages.read()?,
@@ -333,6 +360,7 @@ impl Op for PrepareInputs {
 ///              state_from[r] = first + path[a − 1]      when count > 1
 /// proposal     future[s, 1..] = proposal[r]             future_parents[s, 1..] = proposal_parents[r] + 1
 ///              (unbound: u32::MAX and −1)
+///              distributions[s] = proposal_distributions[r]   (either unbound: nothing)
 /// history      history[s] = the last w ids of history[s] followed by the ids the row commits:
 ///              ids[first .. first + count] of a staged row, ids[first + path[k]] for k < a of a
 ///              device row (w = history's width; unbound: nothing)
@@ -343,6 +371,12 @@ impl Op for PrepareInputs {
 ///
 /// A penalty counts only for a row whose flags (`sampled[r, 2]`) set bit 0. `cache_from`,
 /// `cache_into` and `state_from` hold −1 wherever they name no move.
+///
+/// `distributions` is the slots' draft distributions ([`PrepareArgs::draft_rows`]): a row that
+/// installs its proposal installs the distributions its tokens were drawn from with it, so the
+/// slot's next verification reads them in place ([`AcceptArgs::draft`]). Within a step the
+/// verification reads a slot's distributions in its forward, and the commit, behind the forward
+/// on the step's stream, writes the new ones.
 ///
 /// `history` is the token history of a model whose layers read the ids before each token
 /// (`base::token_history`): the ids before each slot's next token, which a step lends the model
@@ -390,6 +424,11 @@ pub struct CommitArgs<'a> {
     /// `[rows, width − 1]` I32: each proposed token's parent among the proposal, −1 for one that
     /// follows the next token; unbound with `proposal`.
     pub proposal_parents: &'a Tensor,
+    /// `[rows, width − 1, vocabulary]` F32: the distribution each proposed token was drawn from
+    /// ([`Proposal::drawn_from`]); unbound when the function stated none.
+    ///
+    /// [`Proposal::drawn_from`]: crate::model::Proposal::drawn_from
+    pub proposal_distributions: &'a Tensor,
     /// `[tokens]` I32: each token's rotary position ([`PrepareArgs::positions`]).
     pub positions: &'a Tensor,
     /// `[tokens]` I32: each token's draw position ([`PrepareArgs::drawn`]).
@@ -406,6 +445,10 @@ pub struct CommitArgs<'a> {
     pub future: &'a mut Tensor,
     /// `[slots + 1, width]` I32: each future token's parent ([`PrepareArgs::future_parents`]).
     pub future_parents: &'a mut Tensor,
+    /// `[slots + 1, width − 1, vocabulary]` F32: the distribution each slot's proposed future
+    /// tokens were drawn from; `None` where the slots keep none
+    /// ([`Acceptance::keeps_distributions`]).
+    pub distributions: Option<&'a mut Tensor>,
     /// `[slots + 1]` I32: the rotary position of each slot's first future token.
     pub logical: &'a mut Tensor,
     /// `[slots + 1]` I32: the draw position of each slot's first future token.
@@ -435,8 +478,9 @@ impl Op for Commit {
     type Args<'a> = CommitArgs<'a>;
 
     /// The tensors read, those written, then the vocabulary. A tensor that may be unbound
-    /// (`commit`, `proposal`, `proposal_parents`) crosses as [`Arg::read_bound`], and the
-    /// history as [`Arg::write_bound`]: the integer 0 when unbound.
+    /// (`commit`, `proposal`, `proposal_parents`, `proposal_distributions`) crosses as
+    /// [`Arg::read_bound`], and the distributions and the history as [`Arg::write_bound`]: the
+    /// integer 0 when unbound.
     fn arguments<'a>(arguments: &'a mut CommitArgs<'_>) -> Vec<Arg<'a>> {
         vec![
             Arg::Read(arguments.rows),
@@ -445,6 +489,7 @@ impl Op for Commit {
             Arg::read_bound(arguments.commit),
             Arg::read_bound(arguments.proposal),
             Arg::read_bound(arguments.proposal_parents),
+            Arg::read_bound(arguments.proposal_distributions),
             Arg::Read(arguments.positions),
             Arg::Read(arguments.drawn),
             Arg::Read(arguments.parents),
@@ -452,6 +497,7 @@ impl Op for Commit {
             Arg::Write(arguments.lengths),
             Arg::Write(arguments.future),
             Arg::Write(arguments.future_parents),
+            Arg::write_bound(arguments.distributions.as_deref_mut()),
             Arg::Write(arguments.logical),
             Arg::Write(arguments.sampling),
             Arg::Write(arguments.penalties),
@@ -472,6 +518,7 @@ impl Op for Commit {
             commit,
             proposal,
             proposal_parents,
+            proposal_distributions,
             positions,
             drawn,
             parents,
@@ -479,6 +526,7 @@ impl Op for Commit {
             lengths,
             future,
             future_parents,
+            distributions,
             logical,
             sampling,
             penalties,
@@ -496,6 +544,7 @@ impl Op for Commit {
             commit: commit.bound()?,
             proposal: proposal.bound()?,
             proposal_parents: proposal_parents.bound()?,
+            proposal_distributions: proposal_distributions.bound()?,
             positions: positions.read()?,
             drawn: drawn.read()?,
             parents: parents.read()?,
@@ -503,6 +552,7 @@ impl Op for Commit {
             lengths: lengths.write()?,
             future: future.write()?,
             future_parents: future_parents.write()?,
+            distributions: distributions.bound_mut()?,
             logical: logical.write()?,
             sampling: sampling.write()?,
             penalties: penalties.write()?,
@@ -594,13 +644,141 @@ impl Op for CompactEntries {
     }
 }
 
-/// Judges which proposed tokens of a verification step stand, for chains and trees under either
-/// exact-equality (`rates[0] < 0`) or synthetic (`rates[0] >= 0`) acceptance.
+/// How a verification decides which of its drafts stand (`speculative_config.rejection_sample_method`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Rule {
+    /// The target's own choice: a draft stands when the token the target samples at its parent
+    /// is the draft itself, which keeps the target's distribution for a drafter that proposes its
+    /// argmax. Given the drafter's distributions ([`AcceptArgs::draft`]), speculative sampling
+    /// (Leviathan et al., 2023): a draft `x` drawn from `q` stands with probability
+    /// `min(1, p(x) / q(x))`, `p` the target's distribution at its parent, and the token after
+    /// the drafts that stand is drawn from `max(p - q, 0)` normalized where a draft was
+    /// rejected.
+    Standard,
+    /// vLLM's synthetic method: the draft at depth `j + 1` stands when its parent's acceptance
+    /// draw is below `rates[j]`, whatever the tokens.
+    Synthetic,
+    /// Block verification (Sun et al., 2024): the chain's drafts are judged together, keeping the
+    /// longest prefix whose joint acceptance a draw admits, and the token after them is drawn
+    /// from the block residual. The committed tokens are distributed as the target's, and the
+    /// drafts kept are at least as many in expectation as speculative sampling's.
+    Block,
+}
+
+impl Rule {
+    /// The rule's number in [`AcceptArgs::rule`]'s launch argument.
+    pub const fn code(self) -> usize {
+        match self {
+            Self::Standard => 0,
+            Self::Synthetic => 1,
+            Self::Block => 2,
+        }
+    }
+
+    /// The rule numbered `code`.
+    ///
+    /// # Errors
+    ///
+    /// A number no rule has.
+    pub fn of(code: usize) -> Result<Self> {
+        match code {
+            0 => Ok(Self::Standard),
+            1 => Ok(Self::Synthetic),
+            2 => Ok(Self::Block),
+            other => Err(crate::Error::new(format!("no acceptance rule is numbered {other}"))),
+        }
+    }
+
+    /// Whether the rule reads the target's distribution at every position
+    /// ([`AcceptArgs::target`]) when the drafter states its own ([`AcceptArgs::draft`]) or, for
+    /// [`Rule::Block`], always.
+    pub const fn reads_distributions(self, drafted: bool) -> bool {
+        match self {
+            Self::Standard => drafted,
+            Self::Synthetic => false,
+            Self::Block => true,
+        }
+    }
+}
+
+/// How a drafter chooses each draft (`speculative_config.draft_sample_method`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Drafting {
+    /// Its most likely token at every depth: a verification judges the drafts by the target's
+    /// choices ([`Rule::Standard`]) or one-hot draft distributions ([`Rule::Block`]).
+    #[default]
+    Argmax,
+    /// A draw from its own distribution at every depth, under the request's sampling
+    /// temperature: the drafter keeps the distribution each draft was drawn from, which the
+    /// verification reads ([`AcceptArgs::draft`]).
+    Sampled,
+}
+
+/// How the deployment's verifications accept drafts, as a model reads it when it opens
+/// (`Checkpoint::acceptance`): the rule, how the drafter drafts, and the synthetic rule's rates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Acceptance {
+    pub rule: Rule,
+    pub drafting: Drafting,
+    /// The conditional acceptance rate of each draft depth under [`Rule::Synthetic`]; empty
+    /// under every other rule.
+    pub rates: Vec<f32>,
+}
+
+impl Acceptance {
+    /// Whether the deployment's verifications read the distributions the drafts were drawn from
+    /// ([`AcceptArgs::draft`]): the drafter draws its drafts ([`Drafting::Sampled`]) and the
+    /// rule reads distributions ([`Rule::reads_distributions`]). The base then keeps each
+    /// slot's proposed drafts' distributions beside them, from the step that proposes them to the
+    /// one that verifies them ([`Commit`]).
+    pub fn keeps_distributions(&self) -> bool {
+        self.drafting == Drafting::Sampled && self.rule.reads_distributions(true)
+    }
+
+    /// The rule of a model whose drafter proposes its argmax and whose verification reads the
+    /// target's choices alone, no distribution: the standard or the synthetic rule.
+    ///
+    /// # Errors
+    ///
+    /// The deployment drafts by sampling (`draft_sample_method = "probabilistic"`) or verifies
+    /// by block verification (`rejection_sample_method = "block"`), which read the distributions
+    /// such a model does not compute.
+    pub fn by_choices(&self) -> Result<Rule> {
+        if self.drafting == Drafting::Sampled {
+            return Err(crate::Error::new(
+                "this model's drafter proposes its argmax: speculative_config.draft_sample_method \
+                 = \"probabilistic\" is not served",
+            ));
+        }
+        match self.rule {
+            Rule::Block => Err(crate::Error::new(
+                "this model's verification reads the target's choices, not its distribution: \
+                 speculative_config.rejection_sample_method = \"block\" is not served",
+            )),
+            rule => Ok(rule),
+        }
+    }
+}
+
+impl Default for Acceptance {
+    /// The standard rule over argmax drafts.
+    fn default() -> Self {
+        Self {
+            rule: Rule::Standard,
+            drafting: Drafting::Argmax,
+            rates: Vec::new(),
+        }
+    }
+}
+
+/// Judges which proposed tokens of a verification step stand, by [`AcceptArgs::rule`]: over
+/// chains and trees by the target's choices or the synthetic rates, and over chains by the
+/// target's and the drafter's distributions (speculative sampling, block verification).
 pub struct Accept;
 
-/// The arguments of [`Accept`].
 pub struct AcceptArgs<'a> {
-    /// `[tokens]` U32: the target's chosen token at each position of the step.
+    /// `[tokens]` U32: the target's chosen token at each position of the step; read by the
+    /// equality and synthetic rules, unbound under a rule that reads the distributions.
     pub chosen: &'a Tensor,
     /// `[tokens]` U32: the step's input token ids (`Batch::ids`).
     pub ids: &'a Tensor,
@@ -610,17 +788,32 @@ pub struct AcceptArgs<'a> {
     /// `[rows + 1]` U32: where each row's tokens begin in `ids`/`chosen`/`parents`, with the
     /// total after the last (`Batch::offsets`).
     pub offsets: &'a Tensor,
-    /// `[drafts]` F32: conditional acceptance rates per draft depth (`0..drafts`); `rates[0] < 0`
-    /// selects standard exact-equality acceptance, `rates[0] >= 0` selects synthetic acceptance.
+    /// The rule the drafts are judged by.
+    pub rule: Rule,
+    /// `[drafts]` F32: conditional acceptance rates per draft depth (`0..drafts`), read by
+    /// [`Rule::Synthetic`] alone.
     pub rates: &'a Tensor,
-    /// `[2, tokens]` F32: the step's Philox uniform draws (`Batch::draws`), row 1 used for
-    /// synthetic acceptance.
+    /// `[2, tokens]` F32: the step's Philox uniform draws (`Batch::draws`): row 1 a draft's
+    /// acceptance draw at its parent, row 0 the draw of the token a distribution rule commits
+    /// after the drafts that stand.
     pub draws: &'a Tensor,
+    /// `[tokens, vocabulary]` F32: the target's distribution at each position, the one its
+    /// sampler draws from under the request's sampling parameters; unbound under a rule that
+    /// reads none ([`Rule::reads_distributions`]).
+    pub target: &'a Tensor,
+    /// `[entries, vocabulary]` F32: the distributions the drafts were drawn from, read in place
+    /// at `draft_rows` (`Batch::draft`, the slots' draft distributions the base keeps); unbound
+    /// for a drafter that proposes its argmax, whose distribution is one-hot at each draft.
+    pub draft: &'a Tensor,
+    /// `[tokens]` I32: each token's row of `draft`, the distribution it was drawn from, −1 for
+    /// none (`Batch::draft_rows`); read with `draft`. A draft without a row ends its row's chain.
+    pub draft_rows: &'a Tensor,
     /// `[tokens]` U32: receives `1` for every standing (committed) position and `0` for every
     /// rejected or padding position.
     pub commit: &'a mut Tensor,
     /// `[tokens]` U32: receives each position's committed token (`ids[start + c]` when position
-    /// `k` has standing child `c`, else `chosen[start + k]`).
+    /// `k` has standing child `c`, else the token `k` commits after it: `chosen[start + k]`, or
+    /// the token a distribution rule draws).
     pub committed: &'a mut Tensor,
 }
 
@@ -630,12 +823,16 @@ impl Op for Accept {
 
     fn arguments<'a>(arguments: &'a mut AcceptArgs<'_>) -> Vec<Arg<'a>> {
         vec![
-            Arg::Read(arguments.chosen),
+            Arg::read_bound(arguments.chosen),
             Arg::Read(arguments.ids),
             Arg::Read(arguments.parents),
             Arg::Read(arguments.offsets),
+            Arg::from(arguments.rule.code()),
             Arg::Read(arguments.rates),
             Arg::Read(arguments.draws),
+            Arg::read_bound(arguments.target),
+            Arg::read_bound(arguments.draft),
+            Arg::read_bound(arguments.draft_rows),
             Arg::Write(arguments.commit),
             Arg::Write(arguments.committed),
         ]
@@ -647,18 +844,26 @@ impl Op for Accept {
             ids,
             parents,
             offsets,
+            rule,
             rates,
             draws,
+            target,
+            draft,
+            draft_rows,
             commit,
             committed,
         ] = listed(Self::NAME, arguments)?;
         Ok(AcceptArgs {
-            chosen: chosen.read()?,
+            chosen: chosen.bound()?,
             ids: ids.read()?,
             parents: parents.read()?,
             offsets: offsets.read()?,
+            rule: Rule::of(rule.integer()?)?,
             rates: rates.read()?,
             draws: draws.read()?,
+            target: target.bound()?,
+            draft: draft.bound()?,
+            draft_rows: draft_rows.bound()?,
             commit: commit.write()?,
             committed: committed.write()?,
         })
@@ -721,7 +926,7 @@ mod tests {
 
     #[test]
     fn prepare_inputs_lists_its_arguments_in_order_and_reads_each_back_into_its_field() {
-        let mut held = tensors::<30>();
+        let mut held = tensors::<31>();
         let [
             lengths,
             future,
@@ -749,6 +954,7 @@ mod tests {
             staged_following,
             following,
             drawn,
+            draft_rows,
             bound,
             state_bytes,
             token_pages,
@@ -782,6 +988,7 @@ mod tests {
             staged_following,
             following,
             drawn,
+            draft_rows,
             bound,
             state_bytes,
             token_pages,
@@ -791,7 +998,7 @@ mod tests {
         };
 
         // The 13 tensors read, the 10 written and the page, then the following token's tensor
-        // read and the two written, then the arena's bound, the state page bytes and the token
+        // read and the three written, then the arena's bound, the state page bytes and the token
         // pages read, the checked step pages written, and the KV page's alignment and bytes.
         let list = PrepareInputs::arguments(&mut arguments);
         let runs = [
@@ -799,7 +1006,7 @@ mod tests {
             Run::Write(10),
             Run::Integer(16),
             Run::Read(1),
-            Run::Write(2),
+            Run::Write(3),
             Run::Read(3),
             Run::Write(1),
             Run::Integer(4096),
@@ -835,6 +1042,7 @@ mod tests {
             read.staged_following.handle(),
             read.following.handle(),
             read.drawn.handle(),
+            read.draft_rows.handle(),
             read.bound.handle(),
             read.state_bytes.handle(),
             read.token_pages.handle(),
@@ -847,7 +1055,7 @@ mod tests {
 
     #[test]
     fn commit_lists_its_arguments_in_order_and_reads_each_back_into_its_field() {
-        let mut held = tensors::<21>();
+        let mut held = tensors::<23>();
         let [
             rows,
             sampled,
@@ -855,6 +1063,7 @@ mod tests {
             commit,
             proposal,
             proposal_parents,
+            proposal_distributions,
             positions,
             drawn,
             parents,
@@ -862,6 +1071,7 @@ mod tests {
             lengths,
             future,
             future_parents,
+            distributions,
             logical,
             sampling,
             penalties,
@@ -878,6 +1088,7 @@ mod tests {
             commit,
             proposal,
             proposal_parents,
+            proposal_distributions,
             positions,
             drawn,
             parents,
@@ -885,6 +1096,7 @@ mod tests {
             lengths,
             future,
             future_parents,
+            distributions: Some(distributions),
             logical,
             sampling,
             penalties,
@@ -896,9 +1108,9 @@ mod tests {
             vocabulary: 151_936,
         };
 
-        // The 10 tensors read, the 11 written, then the vocabulary.
+        // The 11 tensors read, the 12 written, then the vocabulary.
         let list = Commit::arguments(&mut arguments);
-        let runs = [Run::Read(10), Run::Write(11), Run::Integer(151_936)];
+        let runs = [Run::Read(11), Run::Write(12), Run::Integer(151_936)];
         assert_eq!(described(&list), expected(&runs));
 
         let read = Commit::from_arguments(list).unwrap();
@@ -909,6 +1121,7 @@ mod tests {
             read.commit.handle(),
             read.proposal.handle(),
             read.proposal_parents.handle(),
+            read.proposal_distributions.handle(),
             read.positions.handle(),
             read.drawn.handle(),
             read.parents.handle(),
@@ -916,6 +1129,9 @@ mod tests {
             read.lengths.handle(),
             read.future.handle(),
             read.future_parents.handle(),
+            read.distributions
+                .as_ref()
+                .map_or(0, |table| table.handle()),
             read.logical.handle(),
             read.sampling.handle(),
             read.penalties.handle(),
@@ -932,7 +1148,8 @@ mod tests {
     #[test]
     fn commit_carries_the_tensors_a_step_lends_none_of_as_unbound() {
         // A step of a model without an overwritten context whose function stated no commit
-        // flags and no proposal, of a model that reads no token ids.
+        // flags and no proposal, of a model that reads no token ids, over slots that keep no
+        // draft distributions.
         let mut held = tensors::<17>();
         let [
             rows,
@@ -953,8 +1170,8 @@ mod tests {
             cache_from,
             cache_into,
         ] = &mut held;
-        let unbound = [(); 3].map(|()| Tensor::unbound());
-        let [commit, proposal, proposal_parents] = &unbound;
+        let unbound = [(); 4].map(|()| Tensor::unbound());
+        let [commit, proposal, proposal_parents, proposal_distributions] = &unbound;
         let mut arguments = CommitArgs {
             rows,
             sampled,
@@ -962,6 +1179,7 @@ mod tests {
             commit,
             proposal,
             proposal_parents,
+            proposal_distributions,
             positions,
             drawn,
             parents,
@@ -969,6 +1187,7 @@ mod tests {
             lengths,
             future,
             future_parents,
+            distributions: None,
             logical,
             sampling,
             penalties,
@@ -987,8 +1206,11 @@ mod tests {
             Run::Integer(0),
             Run::Integer(0),
             Run::Integer(0),
+            Run::Integer(0),
             Run::Read(4),
-            Run::Write(6),
+            Run::Write(3),
+            Run::Integer(0),
+            Run::Write(3),
             Run::Integer(0),
             Run::Write(4),
             Run::Integer(32),
@@ -999,6 +1221,8 @@ mod tests {
         assert!(!read.commit.is_bound());
         assert!(!read.proposal.is_bound());
         assert!(!read.proposal_parents.is_bound());
+        assert!(!read.proposal_distributions.is_bound());
+        assert!(read.distributions.is_none());
         assert!(read.history.is_none());
         assert_eq!(
             (read.tokens.handle(), read.positions.handle()),

@@ -236,10 +236,21 @@ impl TextConfig {
     /// heads, in `dtype`: each position's keys and values, and the index key of each group of
     /// `indexer_compress_ratio` positions, which every rank keeps.
     pub fn attention_context(&self, kv_heads: usize, dtype: DType) -> Context {
+        self.attention_layers_context(self.layers_of(LayerType::FullAttention), kv_heads, dtype)
+    }
+
+    /// The appended context of `layers` attention layers ([`Self::attention_context`]): the
+    /// decoder stack's, or the drafter's one layer.
+    pub fn attention_layers_context(
+        &self,
+        layers: usize,
+        kv_heads: usize,
+        dtype: DType,
+    ) -> Context {
         let entry = [kv_heads, self.head_dim];
 
         Context::append(
-            self.layers_of(LayerType::FullAttention),
+            layers,
             &[
                 (KEYS, dtype, &entry),
                 (VALUES, dtype, &entry),
@@ -272,11 +283,25 @@ impl TextConfig {
     /// request's raw index keys in `dtype` and their rotary coordinates, a row of the axes padded
     /// to a power of two of I32 lanes.
     pub fn ring_context(&self, dtype: DType) -> Context {
-        let capacity = self.ring_capacity();
-        let lanes = self.rope_parameters.mrope_section.len().max(1).next_power_of_two();
+        self.rings_context(
+            self.layers_of(LayerType::FullAttention),
+            self.ring_capacity(),
+            dtype,
+        )
+    }
+
+    /// The overwritten context of the rings of `layers` attention layers of `capacity` rows each
+    /// ([`Self::ring_context`]): the decoder stack's, or the drafter's one layer.
+    pub fn rings_context(&self, layers: usize, capacity: usize, dtype: DType) -> Context {
+        let lanes = self
+            .rope_parameters
+            .mrope_section
+            .len()
+            .max(1)
+            .next_power_of_two();
 
         Context::overwrite(
-            self.layers_of(LayerType::FullAttention),
+            layers,
             &[
                 (RING_KEYS, dtype, &[capacity, self.indexer_head_dim]),
                 (RING_POSITIONS, DType::I32, &[capacity, lanes]),

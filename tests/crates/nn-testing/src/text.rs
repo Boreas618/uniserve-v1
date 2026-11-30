@@ -59,6 +59,8 @@ pub fn batch(
         parents: None,
         draws: None,
         following: None,
+        draft: None,
+        draft_rows: None,
     }
 }
 

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // One token per row drawn from the row's shaped logits under its top-k width,
-// nucleus threshold and min-p threshold, without ordering the vocabulary.
+// nucleus threshold and min-p threshold, without ordering the vocabulary; and
+// the distribution that draw takes its token from.
 //
 // The rule is the operator's (`ops::sampler::SamplingFromLogits`). In the row's
 // descending order (the order-preserving key of each FP32 logit, equal keys in
@@ -14,10 +15,13 @@
 //
 // Their intersection is the shortest of the three prefixes, so the kept set is
 // named by one boundary: every key above `bound`, and the first `quota` tokens
-// by id whose key equals it. The draw traverses the vocabulary in ascending token
-// id and takes the first kept token whose cumulative mass exceeds
-// `draw * total`: the token an inverse CDF over the kept candidates in token
-// order selects.
+// by id whose key equals it. One selection (`select`) finds it, and two entries
+// read it. The draw traverses the vocabulary in ascending token id and takes
+// the first kept token whose cumulative mass exceeds `draw * total`: the token
+// an inverse CDF over the kept candidates in token order selects. The
+// distribution writes each kept token's mass over `total`, and zero at every
+// other token, so a token is drawn with exactly the probability it states (up
+// to the draw's resolution), and a token it states zero is never drawn.
 //
 // A mass is `exp(x - max)` in FP32, held as an integer in units of 2^-40 of the
 // largest logit's, so every sum is exact and independent of the order a block
@@ -32,14 +36,20 @@
 // significant end, a histogram of counts per digit for the top-k width and of
 // masses for the nucleus. When the first digit already bounds the candidates
 // to `kCapacity` tokens - a top-k width or a nucleus of a few thousand tokens
-// at most - the block lists them in shared memory, in token order, and selects
-// and draws there: two passes over the row for a top-k width, three for a
-// nucleus alone. Otherwise the selection continues digit by digit over the
-// row, and the draw is one more pass.
+// at most - the block lists them in shared memory and selects there, and the
+// draw continues among them in token order: two passes over the row for a
+// top-k width, three for a nucleus alone. Otherwise the selection continues
+// digit by digit over the row, and the draw is one more pass. The
+// distribution takes two passes after either selection: the kept mass and the
+// tokens at the bound per segment of the row, then the write.
 //
-// The module is a cubin: its build module defines the warps of a block
-// (`EVOSERVE_WARPS`), and the kernel reads its arguments in the order its Rust
-// kernel launches them. Launches synchronize nothing, so CUDA graphs capture them.
+// A third entry writes the distribution of a greedy choice, one-hot at the
+// token the greedy pass chose.
+//
+// The module is a cubin of one entry: its build module names the entry and
+// defines the warps of a block (`EVOSERVE_WARPS`), and each entry reads its
+// arguments in the order its Rust kernel launches them. Launches synchronize
+// nothing, so CUDA graphs capture them.
 
 #include <cuda_runtime.h>
 
@@ -440,13 +450,16 @@ __device__ void sort_words(u64* words, int count) {
   }
 }
 
-/// Selects and draws among the listed candidates, which hold every token the
-/// row keeps. `limit` is the top-k width; the nucleus keeps `top_p` of the
-/// listed top-k set's mass when `share_top_k` holds, and `nucleus` mass
-/// otherwise (`~0` for none).
-__device__ void draw_listed(Shared& shared, int listed, u32 limit, bool share_top_k, float top_p,
-                            u64 nucleus, bool min_p_applies, float threshold, float maximum,
-                            float draw, int32_t* tokens, int32_t* valid, int row) {
+
+/// Selects among the listed candidates, which hold every token the row keeps:
+/// sorts them in the row's descending order and returns how many of its first
+/// positions the row keeps, naming them also as `bound` and `quota`. `limit` is
+/// the top-k width; the nucleus keeps `top_p` of the listed top-k set's mass
+/// when `share_top_k` holds, and `nucleus` mass otherwise (`~0` for none). The
+/// sorted list stays in shared memory for the draw.
+__device__ u32 select_listed(Shared& shared, int listed, u32 limit, bool share_top_k, float top_p,
+                             u64 nucleus, bool min_p_applies, float threshold, float maximum,
+                             u32& bound, u32& quota) {
   List& list = shared.list;
   sort_words(list.order, listed);
 
@@ -467,7 +480,9 @@ __device__ void draw_listed(Shared& shared, int listed, u32 limit, bool share_to
 
   // The nucleus keeps a position while the mass before it is at most its
   // share; min-p keeps the logits at or above its threshold. With the width,
-  // each keeps a prefix, so the kept set is the first `kept` positions.
+  // each keeps a prefix, so the kept set is the first `kept` positions. The
+  // largest logit's position is always kept: it has no mass before it, and a
+  // usable row's min-p threshold is at most its value.
   u64 top_k_mass;
   u64 before = exclusive_scan<u64>(own, shared.warp_words, top_k_mass);
   if (share_top_k) nucleus = share(top_k_mass, top_p);
@@ -481,6 +496,37 @@ __device__ void draw_listed(Shared& shared, int listed, u32 limit, bool share_to
     before += masses[i];
   }
   kept = block_sum<u32>(kept, shared.warp_counts);
+
+  // The kept prefix's last position holds the boundary key, and the positions
+  // holding that key end there, ordered by ascending id: the quota is the
+  // length of that run within the prefix.
+  const int last = static_cast<int>(kept) - 1;
+  if (threadIdx.x == 0) shared.found_bin = last;
+  if (static_cast<int>(threadIdx.x) == last / kListedPerThread) {
+    shared.found_count = ~static_cast<u32>(list.order[last] >> 32);
+  }
+  __syncthreads();
+  bound = shared.found_count;
+#pragma unroll
+  for (int i = 0; i < kListedPerThread; ++i) {
+    const int position = first + i;
+    if (position < last && ~static_cast<u32>(list.order[position] >> 32) == bound) {
+      atomicMin(&shared.found_bin, position);
+    }
+  }
+  __syncthreads();
+  quota = kept - static_cast<u32>(shared.found_bin);
+  __syncthreads();
+  return kept;
+}
+
+/// Draws among the `kept` first positions of the sorted list
+/// (`select_listed`): the first kept token by id whose cumulative mass exceeds
+/// the draw's share of the kept mass.
+__device__ void draw_listed(Shared& shared, u32 kept, float maximum, float draw, int32_t* tokens,
+                            int32_t* valid, int row) {
+  List& list = shared.list;
+  const int first = threadIdx.x * kListedPerThread;
 
   // The kept positions in token order: their keys and ids move out of the
   // sort words, which then sort `id << 32 | position`.
@@ -496,8 +542,6 @@ __device__ void draw_listed(Shared& shared, int listed, u32 limit, bool share_to
   __syncthreads();
   sort_words(list.order, static_cast<int>(kept));
 
-  // The draw: the first kept token by id whose cumulative mass exceeds the
-  // draw's share of the kept mass.
   u64 drawn[kListedPerThread];
   u64 mass_own = 0;
 #pragma unroll
@@ -572,175 +616,27 @@ __device__ void nucleus_boundary(Shared& shared, const float* values, int vocabu
   __syncthreads();
 }
 
-/// Draws over the row: the kept tokens' masses in segments of `kUnroll`
-/// chunks, the segment the draw's share of their total falls in, and the token
-/// in it, which one warp finds traversing the segment in token order.
-__device__ void draw_row(Shared& shared, const float* values, int vocabulary, float maximum,
-                         u32 bound, u32 quota, float draw, int32_t* tokens, int32_t* valid,
-                         int row) {
+/// A row's kept set, as `select` finds it: every key above `bound`, and the
+/// first `quota` tokens holding it, by token id. `maximum` is the row's largest
+/// logit, whose mass is the unit's reference. `listed` is the kept count when
+/// the selection listed the candidates, whose sorted list then stays in shared
+/// memory, and zero when it went over the row. A row that keeps nothing usable
+/// is not `usable`, and the rest is then unset.
+struct Kept {
+  bool usable;
+  float maximum;
+  u32 bound;
+  u32 quota;
+  u32 listed;
+};
+
+/// The kept set of the row `values` under its top-k width, nucleus threshold
+/// and min-p threshold: the selection the draw and the distribution share.
+/// Every thread of the block calls it and receives the same result.
+__device__ Kept select(Shared& shared, const float* values, int vocabulary, float top_k,
+                       float top_p, float min_p) {
   Histogram& histogram = shared.histogram;
-  const u64 bound_mass = mass_of(value_of(bound), maximum);
-  const int warp = threadIdx.x / kWarp;
-  const int lane = threadIdx.x % kWarp;
-  const int chunks = (vocabulary + kChunk - 1) / kChunk;
-  const int segments = (chunks + kUnroll - 1) / kUnroll;
-
-  // A segment's mass above the bound, and its tokens at the bound.
-  clear(histogram);
-  for (int segment = warp; segment < segments; segment += kWarps) {
-    float lane_values[kUnroll][4];
-#pragma unroll
-    for (int u = 0; u < kUnroll; ++u) {
-      load_chunk(values, vocabulary, segment * kUnroll + u, lane_values[u]);
-    }
-    u64 mass = 0;
-    u32 at = 0;
-#pragma unroll
-    for (int u = 0; u < kUnroll; ++u) {
-      const int first = (segment * kUnroll + u) * kChunk + 4 * lane;
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const u32 key = key_of(lane_values[u][j]);
-        const bool live = first + j < vocabulary;
-        if (live && key > bound) mass += mass_of(lane_values[u][j], maximum);
-        at += live && key == bound;
-      }
-    }
-    if (__any_sync(kFull, mass > 0 || at > 0)) {
-#pragma unroll
-      for (int offset = kWarp / 2; offset > 0; offset /= 2) {
-        mass += __shfl_xor_sync(kFull, mass, offset);
-        at += __shfl_xor_sync(kFull, at, offset);
-      }
-    }
-    if (lane == 0) {
-      histogram.masses[segment] = mass;
-      histogram.counts[segment] = at;
-    }
-  }
-  __syncthreads();
-
-  // Each thread's segments, at most one: the tokens at the bound before it,
-  // which give it its kept mass, then the kept mass before it.
-  const int segment = threadIdx.x;
-  const bool owns = segment < segments;
-  const u32 at = owns ? histogram.counts[segment] : 0u;
-  u32 at_total;
-  const u32 at_before = exclusive_scan<u32>(at, shared.warp_counts, at_total);
-  u64 mass = 0;
-  if (owns) {
-    const u32 kept_at = at_before >= quota ? 0u : min(at, quota - at_before);
-    mass = histogram.masses[segment] + static_cast<u64>(kept_at) * bound_mass;
-  }
-  u64 total;
-  const u64 before = exclusive_scan<u64>(mass, shared.warp_words, total);
-  const u64 target = share(total, fminf(fmaxf(draw, 0.0f), 0.99999994f));
-  if (threadIdx.x == 0) shared.found_bin = -1;
-  __syncthreads();
-  if (mass > 0 && before <= target && target < before + mass) {
-    shared.found_bin = segment;
-    shared.found_mass = before;
-    shared.found_count = at_before;
-  }
-  __syncthreads();
-  const int chosen = shared.found_bin;
-  if (warp != 0) return;
-  if (chosen < 0) {
-    // No kept mass: the largest logit is always kept, so only a defect of the
-    // selection reaches here, and the row reports itself unusable.
-    if (lane == 0) finish(tokens, valid, row, 0, false);
-    return;
-  }
-
-  // The chosen segment's chunks in token order, until the cumulative mass
-  // passes the target.
-  u64 running = shared.found_mass;
-  u32 at_rank = shared.found_count;
-  for (int chunk = chosen * kUnroll; chunk < min(chunks, (chosen + 1) * kUnroll); ++chunk) {
-    float lane_values[4];
-    load_chunk(values, vocabulary, chunk, lane_values);
-    const int first = chunk * kChunk + 4 * lane;
-    u64 masses[4];
-    u32 at_lane = 0;
-    u32 at_flags = 0;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const u32 key = key_of(lane_values[j]);
-      const bool live = first + j < vocabulary;
-      masses[j] = live && key > bound ? mass_of(lane_values[j], maximum) : 0ull;
-      if (live && key == bound) {
-        at_flags |= 1u << j;
-        ++at_lane;
-      }
-    }
-    // The tokens at the bound before this lane's, in token order.
-    u32 at_inclusive = at_lane;
-#pragma unroll
-    for (int offset = 1; offset < kWarp; offset *= 2) {
-      const u32 other = __shfl_up_sync(kFull, at_inclusive, offset);
-      if (lane >= offset) at_inclusive += other;
-    }
-    u32 lane_rank = at_rank + at_inclusive - at_lane;
-    u64 lane_mass = 0;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      if (at_flags >> j & 1u) {
-        if (lane_rank < quota) masses[j] = bound_mass;
-        ++lane_rank;
-      }
-      lane_mass += masses[j];
-    }
-    u64 inclusive = lane_mass;
-#pragma unroll
-    for (int offset = 1; offset < kWarp; offset *= 2) {
-      const u64 other = __shfl_up_sync(kFull, inclusive, offset);
-      if (lane >= offset) inclusive += other;
-    }
-    u64 cumulative = running + inclusive - lane_mass;
-    int token = -1;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      cumulative += masses[j];
-      if (token < 0 && masses[j] > 0 && cumulative > target) token = first + j;
-    }
-    const u32 crossed = __ballot_sync(kFull, token >= 0);
-    if (crossed != 0) {
-      if (lane == __ffs(crossed) - 1) finish(tokens, valid, row, token, true);
-      return;
-    }
-    running += __shfl_sync(kFull, inclusive, kWarp - 1);
-    at_rank += __shfl_sync(kFull, at_inclusive, kWarp - 1);
-  }
-}
-
-}  // namespace
-
-// The arguments are the operator's packed launch parameters: the shaped logits
-// and their row stride in elements, the row count, the vocabulary (at most
-// `kMaxVocabulary`), each row's parameters (`kParameterColumns` FP32: the
-// top-k width at 1, the nucleus threshold at 2 and the min-p threshold at 3),
-// each row's uniform draw in [0, 1), and the two outputs: each row's token, and
-// 1 for a row whose kept candidates form a distribution. A row that keeps
-// none, or whose kept candidates hold a NaN or +inf, reports 0 and holds
-// token 0. One block per row.
-extern "C" __global__ void __launch_bounds__(kThreads)
-    evoserve_sampling_from_logits(const float* logits, int64_t row_stride, int rows, int vocabulary,
-                                  const float* parameters, const float* draws, int32_t* tokens,
-                                  int32_t* valid) {
-  __shared__ Shared shared;
-  Histogram& histogram = shared.histogram;
-
-  // A vocabulary past the draw's segments would be drawn from in part, and
-  // a cubin has no error channel: the launch fails instead.
-  if (vocabulary <= 0 || vocabulary > kMaxVocabulary) __trap();
-
-  const int row = blockIdx.x;
-  if (row >= rows) return;
-  const float* values = logits + static_cast<int64_t>(row) * row_stride;
-  const float top_k = parameters[row * kParameterColumns + kTopK];
-  const float top_p = parameters[row * kParameterColumns + kTopP];
-  const float min_p = parameters[row * kParameterColumns + kMinP];
-  const float draw = draws[row];
+  Kept kept{false, 0.0f, 0u, 0u, 0u};
 
   // The top-k width: a width that is not positive keeps the whole row.
   const u32 width = static_cast<u32>(vocabulary);
@@ -780,13 +676,11 @@ extern "C" __global__ void __launch_bounds__(kThreads)
   const float maximum = value_of(largest);
   const bool min_p_applies = !(min_p <= 0.0f);
   const float threshold = maximum + logf(min_p);
-  const bool usable = largest < kPositiveInfinity && largest > kNegativeInfinity && limit > 0 &&
-                      limit <= width - negative_nans && !(top_p < 0.0f) &&
-                      (!min_p_applies || maximum >= threshold);
-  if (!usable) {
-    if (threadIdx.x == 0) finish(tokens, valid, row, 0, false);
-    return;
-  }
+  kept.usable = largest < kPositiveInfinity && largest > kNegativeInfinity && limit > 0 &&
+                limit <= width - negative_nans && !(top_p < 0.0f) &&
+                (!min_p_applies || maximum >= threshold);
+  if (!kept.usable) return kept;
+  kept.maximum = maximum;
 
   // The kept prefix so far, every token: the keys above `bound`, and `quota`
   // of the tokens at it, the lowest ids first.
@@ -801,9 +695,9 @@ extern "C" __global__ void __launch_bounds__(kThreads)
       __syncthreads();
       const u32 floor = static_cast<u32>(bin) << digit_shift(0);
       const int listed = list_candidates(shared, values, vocabulary, floor);
-      draw_listed(shared, listed, limit, nucleus, top_p, ~0ull, min_p_applies, threshold, maximum,
-                  draw, tokens, valid, row);
-      return;
+      kept.listed = select_listed(shared, listed, limit, nucleus, top_p, ~0ull, min_p_applies,
+                                  threshold, maximum, kept.bound, kept.quota);
+      return kept;
     }
 
     // The width's boundary digit by digit over the row.
@@ -851,9 +745,9 @@ extern "C" __global__ void __launch_bounds__(kThreads)
     if (counted_from(shared, bin) <= kCapacity) {
       const u32 floor = static_cast<u32>(bin) << digit_shift(0);
       const int listed = list_candidates(shared, values, vocabulary, floor);
-      draw_listed(shared, listed, width, false, top_p, kept_mass, min_p_applies, threshold,
-                  maximum, draw, tokens, valid, row);
-      return;
+      kept.listed = select_listed(shared, listed, width, false, top_p, kept_mass, min_p_applies,
+                                  threshold, maximum, kept.bound, kept.quota);
+      return kept;
     }
     nucleus_boundary(shared, values, vocabulary, maximum, bound, quota, 0, top_p, 1,
                      static_cast<u32>(bin) << digit_shift(0), above, kept_mass);
@@ -869,5 +763,343 @@ extern "C" __global__ void __launch_bounds__(kThreads)
     }
   }
 
-  draw_row(shared, values, vocabulary, maximum, bound, quota, draw, tokens, valid, row);
+  kept.bound = bound;
+  kept.quota = quota;
+  return kept;
+}
+
+/// The kept set's mass over the row in segments of `kUnroll` chunks, at most
+/// one segment per thread (thread `s` owns segment `s`): returns the kept
+/// total, and in `mass`, `before` and `at_before` the own segment's kept mass,
+/// the kept mass of the segments before it, and the tokens holding the bound
+/// before it. A thread past the last segment owns no mass.
+__device__ u64 kept_segments(Shared& shared, const float* values, int vocabulary, float maximum,
+                             u32 bound, u32 quota, u64& mass, u64& before, u32& at_before) {
+  Histogram& histogram = shared.histogram;
+  const u64 bound_mass = mass_of(value_of(bound), maximum);
+  const int warp = threadIdx.x / kWarp;
+  const int lane = threadIdx.x % kWarp;
+  const int chunks = (vocabulary + kChunk - 1) / kChunk;
+  const int segments = (chunks + kUnroll - 1) / kUnroll;
+
+  // A segment's mass above the bound, and its tokens at the bound.
+  clear(histogram);
+  for (int segment = warp; segment < segments; segment += kWarps) {
+    float lane_values[kUnroll][4];
+#pragma unroll
+    for (int u = 0; u < kUnroll; ++u) {
+      load_chunk(values, vocabulary, segment * kUnroll + u, lane_values[u]);
+    }
+    u64 above = 0;
+    u32 at = 0;
+#pragma unroll
+    for (int u = 0; u < kUnroll; ++u) {
+      const int first = (segment * kUnroll + u) * kChunk + 4 * lane;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const u32 key = key_of(lane_values[u][j]);
+        const bool live = first + j < vocabulary;
+        if (live && key > bound) above += mass_of(lane_values[u][j], maximum);
+        at += live && key == bound;
+      }
+    }
+    if (__any_sync(kFull, above > 0 || at > 0)) {
+#pragma unroll
+      for (int offset = kWarp / 2; offset > 0; offset /= 2) {
+        above += __shfl_xor_sync(kFull, above, offset);
+        at += __shfl_xor_sync(kFull, at, offset);
+      }
+    }
+    if (lane == 0) {
+      histogram.masses[segment] = above;
+      histogram.counts[segment] = at;
+    }
+  }
+  __syncthreads();
+
+  // The tokens at the bound before each segment give its kept mass: the
+  // bound's tokens it holds within the quota.
+  const int segment = threadIdx.x;
+  const bool owns = segment < segments;
+  const u32 at = owns ? histogram.counts[segment] : 0u;
+  u32 at_total;
+  at_before = exclusive_scan<u32>(at, shared.warp_counts, at_total);
+  mass = 0;
+  if (owns) {
+    const u32 kept_at = at_before >= quota ? 0u : min(at, quota - at_before);
+    mass = histogram.masses[segment] + static_cast<u64>(kept_at) * bound_mass;
+  }
+  u64 total;
+  before = exclusive_scan<u64>(mass, shared.warp_words, total);
+  return total;
+}
+
+/// The kept masses of the lane's four tokens of one chunk, whose first is
+/// `first`, in token order: a key above the bound holds its mass, and a key at
+/// the bound holds the bound's mass while its rank among the tokens at the
+/// bound, by id, is below the quota. `at_rank` counts the tokens at the bound
+/// before the chunk and advances past the chunk's. Every lane of a warp calls
+/// it for the same chunk.
+__device__ __forceinline__ void chunk_masses(const float (&lane_values)[4], int first,
+                                             int vocabulary, float maximum, u32 bound, u32 quota,
+                                             u64 bound_mass, u32& at_rank, u64 (&masses)[4]) {
+  const int lane = threadIdx.x % kWarp;
+  u32 at_lane = 0;
+  u32 at_flags = 0;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const u32 key = key_of(lane_values[j]);
+    const bool live = first + j < vocabulary;
+    masses[j] = live && key > bound ? mass_of(lane_values[j], maximum) : 0ull;
+    if (live && key == bound) {
+      at_flags |= 1u << j;
+      ++at_lane;
+    }
+  }
+  // The tokens at the bound before this lane's, in token order.
+  u32 at_inclusive = at_lane;
+#pragma unroll
+  for (int offset = 1; offset < kWarp; offset *= 2) {
+    const u32 other = __shfl_up_sync(kFull, at_inclusive, offset);
+    if (lane >= offset) at_inclusive += other;
+  }
+  u32 lane_rank = at_rank + at_inclusive - at_lane;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    if (at_flags >> j & 1u) {
+      if (lane_rank < quota) masses[j] = bound_mass;
+      ++lane_rank;
+    }
+  }
+  at_rank += __shfl_sync(kFull, at_inclusive, kWarp - 1);
+}
+
+/// Draws over the row: the segment the draw's share of the kept total falls
+/// in (`kept_segments`), and the token in it, which one warp finds traversing
+/// the segment in token order.
+__device__ void draw_row(Shared& shared, const float* values, int vocabulary, float maximum,
+                         u32 bound, u32 quota, float draw, int32_t* tokens, int32_t* valid,
+                         int row) {
+  const u64 bound_mass = mass_of(value_of(bound), maximum);
+  const int warp = threadIdx.x / kWarp;
+  const int lane = threadIdx.x % kWarp;
+  const int chunks = (vocabulary + kChunk - 1) / kChunk;
+
+  u64 mass;
+  u64 before;
+  u32 at_before;
+  const u64 total =
+      kept_segments(shared, values, vocabulary, maximum, bound, quota, mass, before, at_before);
+  const int segment = threadIdx.x;
+  const u64 target = share(total, fminf(fmaxf(draw, 0.0f), 0.99999994f));
+  if (threadIdx.x == 0) shared.found_bin = -1;
+  __syncthreads();
+  if (mass > 0 && before <= target && target < before + mass) {
+    shared.found_bin = segment;
+    shared.found_mass = before;
+    shared.found_count = at_before;
+  }
+  __syncthreads();
+  const int chosen = shared.found_bin;
+  if (warp != 0) return;
+  if (chosen < 0) {
+    // No kept mass: the largest logit is always kept, so only a defect of the
+    // selection reaches here, and the row reports itself unusable.
+    if (lane == 0) finish(tokens, valid, row, 0, false);
+    return;
+  }
+
+  // The chosen segment's chunks in token order, until the cumulative mass
+  // passes the target.
+  u64 running = shared.found_mass;
+  u32 at_rank = shared.found_count;
+  for (int chunk = chosen * kUnroll; chunk < min(chunks, (chosen + 1) * kUnroll); ++chunk) {
+    float lane_values[4];
+    load_chunk(values, vocabulary, chunk, lane_values);
+    const int first = chunk * kChunk + 4 * lane;
+    u64 masses[4];
+    chunk_masses(lane_values, first, vocabulary, maximum, bound, quota, bound_mass, at_rank, masses);
+    const u64 lane_mass = masses[0] + masses[1] + masses[2] + masses[3];
+    u64 inclusive = lane_mass;
+#pragma unroll
+    for (int offset = 1; offset < kWarp; offset *= 2) {
+      const u64 other = __shfl_up_sync(kFull, inclusive, offset);
+      if (lane >= offset) inclusive += other;
+    }
+    u64 cumulative = running + inclusive - lane_mass;
+    int token = -1;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      cumulative += masses[j];
+      if (token < 0 && masses[j] > 0 && cumulative > target) token = first + j;
+    }
+    const u32 crossed = __ballot_sync(kFull, token >= 0);
+    if (crossed != 0) {
+      if (lane == __ffs(crossed) - 1) finish(tokens, valid, row, token, true);
+      return;
+    }
+    running += __shfl_sync(kFull, inclusive, kWarp - 1);
+  }
+}
+
+/// Stores the lane's four values of `chunk` into `row`: one float4 when the
+/// row is 16-byte aligned and the chunk lies inside it, else one token at a
+/// time, none past the vocabulary.
+__device__ __forceinline__ void store_chunk(float* row, int vocabulary, int chunk,
+                                            const float (&values)[4]) {
+  const int first = chunk * kChunk + 4 * (threadIdx.x % kWarp);
+  if ((reinterpret_cast<uintptr_t>(row) & 15u) == 0 && first + 3 < vocabulary) {
+    *reinterpret_cast<float4*>(row + first) = make_float4(values[0], values[1], values[2], values[3]);
+  } else {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (first + j < vocabulary) row[first + j] = values[j];
+    }
+  }
+}
+
+/// Writes a row that keeps nothing: zero at every token, and an unusable flag.
+__device__ void distribute_nothing(float* out, int vocabulary, int32_t* valid, int row) {
+  const float zeros[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  const int chunks = (vocabulary + kChunk - 1) / kChunk;
+  for (int chunk = threadIdx.x / kWarp; chunk < chunks; chunk += kWarps) {
+    store_chunk(out, vocabulary, chunk, zeros);
+  }
+  if (threadIdx.x == 0) valid[row] = 0;
+}
+
+/// Writes the row's distribution into `out`: each kept token's mass over the
+/// kept total, the masses the draw accumulates, and zero at every other token.
+/// Each warp writes whole segments, ranking the tokens at the bound in token
+/// order from the count of those before its segment.
+__device__ void distribute_row(Shared& shared, const float* values, int vocabulary, float maximum,
+                               u32 bound, u32 quota, float* out, int32_t* valid, int row) {
+  Histogram& histogram = shared.histogram;
+  const u64 bound_mass = mass_of(value_of(bound), maximum);
+  const int warp = threadIdx.x / kWarp;
+  const int lane = threadIdx.x % kWarp;
+  const int chunks = (vocabulary + kChunk - 1) / kChunk;
+  const int segments = (chunks + kUnroll - 1) / kUnroll;
+
+  u64 mass;
+  u64 before;
+  u32 at_before;
+  const u64 total =
+      kept_segments(shared, values, vocabulary, maximum, bound, quota, mass, before, at_before);
+  if (total == 0) {
+    // As in the draw: only a defect of the selection keeps no mass.
+    distribute_nothing(out, vocabulary, valid, row);
+    return;
+  }
+  // Each thread's own segment's count is its own entry, read before the scans.
+  if (threadIdx.x < segments) histogram.counts[threadIdx.x] = at_before;
+  __syncthreads();
+
+  // Probabilities are the exact integer ratio, rounded once to FP32.
+  const double scale = static_cast<double>(total);
+  for (int segment = warp; segment < segments; segment += kWarps) {
+    u32 at_rank = histogram.counts[segment];
+    for (int chunk = segment * kUnroll; chunk < min(chunks, (segment + 1) * kUnroll); ++chunk) {
+      float lane_values[4];
+      load_chunk(values, vocabulary, chunk, lane_values);
+      const int first = chunk * kChunk + 4 * lane;
+      u64 masses[4];
+      chunk_masses(lane_values, first, vocabulary, maximum, bound, quota, bound_mass, at_rank,
+                   masses);
+      float probabilities[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        probabilities[j] = static_cast<float>(static_cast<double>(masses[j]) / scale);
+      }
+      store_chunk(out, vocabulary, chunk, probabilities);
+    }
+  }
+  if (threadIdx.x == 0) valid[row] = 1;
+}
+
+}  // namespace
+
+// The arguments are the operator's packed launch parameters: the shaped logits
+// and their row stride in elements, the row count, the vocabulary (at most
+// `kMaxVocabulary`), each row's parameters (`kParameterColumns` FP32: the
+// top-k width at 1, the nucleus threshold at 2 and the min-p threshold at 3),
+// each row's uniform draw in [0, 1), and the two outputs: each row's token, and
+// 1 for a row whose kept candidates form a distribution. A row that keeps
+// none, or whose kept candidates hold a NaN or +inf, reports 0 and holds
+// token 0. One block per row.
+extern "C" __global__ void __launch_bounds__(kThreads)
+    evoserve_sampling_from_logits(const float* logits, int64_t row_stride, int rows, int vocabulary,
+                                  const float* parameters, const float* draws, int32_t* tokens,
+                                  int32_t* valid) {
+  __shared__ Shared shared;
+
+  // A vocabulary past the draw's segments would be drawn from in part, and
+  // a cubin has no error channel: the launch fails instead.
+  if (vocabulary <= 0 || vocabulary > kMaxVocabulary) __trap();
+
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const float* values = logits + static_cast<int64_t>(row) * row_stride;
+  const float* own = parameters + static_cast<int64_t>(row) * kParameterColumns;
+
+  const Kept kept = select(shared, values, vocabulary, own[kTopK], own[kTopP], own[kMinP]);
+  if (!kept.usable) {
+    if (threadIdx.x == 0) finish(tokens, valid, row, 0, false);
+    return;
+  }
+  const float draw = draws[row];
+  if (kept.listed > 0) {
+    draw_listed(shared, kept.listed, kept.maximum, draw, tokens, valid, row);
+    return;
+  }
+  draw_row(shared, values, vocabulary, kept.maximum, kept.bound, kept.quota, draw, tokens, valid,
+           row);
+}
+
+// The distribution `evoserve_sampling_from_logits` draws each row's token from,
+// over the same kept set: the shaped logits, their row stride, the row count,
+// the vocabulary (at most `kMaxVocabulary`) and each row's parameters as the
+// draw reads them; then the output, `[rows, vocabulary]` FP32 at its own row
+// stride, and each row's validity as the draw writes it. Every element of a
+// row is written: a kept token's mass over the kept total, zero elsewhere, and
+// zero everywhere in a row the draw reports unusable. The output must not
+// overlap the logits. One block per row.
+extern "C" __global__ void __launch_bounds__(kThreads)
+    evoserve_sampling_distribution(const float* logits, int64_t row_stride, int rows,
+                                   int vocabulary, const float* parameters, float* distribution,
+                                   int64_t distribution_stride, int32_t* valid) {
+  __shared__ Shared shared;
+
+  if (vocabulary <= 0 || vocabulary > kMaxVocabulary) __trap();
+
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const float* values = logits + static_cast<int64_t>(row) * row_stride;
+  const float* own = parameters + static_cast<int64_t>(row) * kParameterColumns;
+  float* out = distribution + static_cast<int64_t>(row) * distribution_stride;
+
+  const Kept kept = select(shared, values, vocabulary, own[kTopK], own[kTopP], own[kMinP]);
+  if (!kept.usable) {
+    distribute_nothing(out, vocabulary, valid, row);
+    return;
+  }
+  distribute_row(shared, values, vocabulary, kept.maximum, kept.bound, kept.quota, out, valid,
+                 row);
+}
+
+// The distribution of a greedy choice: each row's chosen token (U32; a token
+// at or past the vocabulary, a row with no numeric logit, chooses none), the
+// row count and the vocabulary; then the output, `[rows, vocabulary]` FP32 at
+// its row stride, one at the chosen token and zero elsewhere. One block per
+// row.
+extern "C" __global__ void __launch_bounds__(kThreads)
+    evoserve_sampling_one_hot(const uint32_t* tokens, int rows, int vocabulary,
+                              float* distribution, int64_t distribution_stride) {
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  const u32 token = tokens[row];
+  float* out = distribution + static_cast<int64_t>(row) * distribution_stride;
+  for (int column = threadIdx.x; column < vocabulary; column += kThreads) {
+    out[column] = static_cast<u32>(column) == token ? 1.0f : 0.0f;
+  }
 }
