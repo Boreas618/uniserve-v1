@@ -471,21 +471,34 @@ __global__ void __launch_bounds__(GR_THREADS, 2) k_gemm_reduce_coop(const __grid
 #endif
 }
 
+// Split-K partial slice parameters for `k_gemm` cell `(g, w)`.
+__device__ __forceinline__ void splitk_cell(
+    int nsm_gemm, int ngroup, int nwin, int g, int w, int& cta0, int& parts) {
+  const int ncell = ngroup * nwin;
+  const int base = nsm_gemm / ncell, extra = nsm_gemm % ncell;
+  const int cell = g * nwin + w;
+  parts = cell < extra ? (base + 1) : base;
+  cta0 = cell < extra ? cell * (base + 1) : extra * (base + 1) + (cell - extra) * base;
+}
+
 // =============================================================================================
 // The stream gate's low-rank activations: silu(low / 4) in bf16, in the up projection's operand
 // layout, and the injection logits (rows 320..323 of the down projection).
-// An item is (K column of 8 elements, token); a warp's stores are consecutive tokens of one K column.
+// When `split_nsm > 0`, 8-lane sub-warps reduce `down`'s split-K partials directly in fixed order,
+// eliminating the intermediate `k_gemm_reduce` launch and HBM roundtrip.
 // =============================================================================================
 struct LowP {
-  const float* acc;        // down-projection sums: acc[token * acc_stride + row]
+  const float* acc;        // down-projection sums when split_nsm == 0: acc[token * acc_stride + row]
+  const float* part_buf;   // down-projection split-K partials when split_nsm > 0
   uint8_t* lowop;          // out: [token tile][40][M][16 B]
   uint16_t* inj;           // out: inj[t * inj_stride + j]
   Zero z;                  // accumulator slice of a later kernel to clear
   int acc_stride, inj_stride, T, M;
+  int split_nsm, split_nw, split_nwin, split_ngroup, split_tg;
   Sync sy;
   Trace tr;
 };
-constexpr int LOW_THREADS = 128;
+constexpr int LOW_THREADS = 256;
 
 __global__ void __launch_bounds__(LOW_THREADS, 1) k_lowop(const __grid_constant__ LowP p) {
 #if GDN_TARGET
@@ -494,22 +507,90 @@ __global__ void __launch_bounds__(LOW_THREADS, 1) k_lowop(const __grid_constant_
   pdl_wait(p.sy);
   trace_wait(p.tr);
   zero_slice(p.z);   // a write: after the wait
+  const int lane8 = threadIdx.x & 7;
+  const int grp = threadIdx.x >> 3;
+  const int ngrp = LOW_THREADS >> 3;
+  // Every 8-lane group shares `grp` and enters/exits each loop iteration uniformly.
+  const unsigned mask8 = 0xffu << (threadIdx.x & 24);
+  const int row_stride = p.split_tg * 128;
+  const size_t cta_stride = (size_t)p.split_nw * row_stride;
+
   const int nitem = (HC_RANK / 8) * p.T;
-  const int i0 = (int)((long long)blockIdx.x * nitem / gridDim.x), i1 = (int)((long long)(blockIdx.x + 1) * nitem / gridDim.x);
-  for (int i = i0 + threadIdx.x; i < i1; i += blockDim.x) {
+  const int i0 = (int)((long long)blockIdx.x * nitem / gridDim.x);
+  const int i1 = (int)((long long)(blockIdx.x + 1) * nitem / gridDim.x);
+  for (int i = i0 + grp; i < i1; i += ngrp) {
     const int kb = i / p.T, t = i - kb * p.T;
-    const float* src = p.acc + (size_t)t * p.acc_stride + kb * 8;
-    const float4 a = *reinterpret_cast<const float4*>(src), b = *reinterpret_cast<const float4*>(src + 4);
-    float f[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 b = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (p.split_nsm > 0) {
+      const int r0 = kb * 8;
+      const int w = t / p.split_nw, tok = t - w * p.split_nw;
+      const int g = r0 / row_stride, rr = r0 - g * row_stride;
+      int cta0, parts;
+      splitk_cell(p.split_nsm, p.split_ngroup, p.split_nwin, g, w, cta0, parts);
+      const float* pb = p.part_buf + (size_t)cta0 * cta_stride + (size_t)tok * row_stride + rr;
+      for (int k = lane8; k < parts; k += 8) {
+        const float4 va = *reinterpret_cast<const float4*>(pb + (size_t)k * cta_stride);
+        const float4 vb = *reinterpret_cast<const float4*>(pb + (size_t)k * cta_stride + 4);
+        a.x += va.x; a.y += va.y; a.z += va.z; a.w += va.w;
+        b.x += vb.x; b.y += vb.y; b.z += vb.z; b.w += vb.w;
+      }
 #pragma unroll
-    for (int j = 0; j < 8; j++) { const float x = f[j] * 0.25f; f[j] = x * sigmoid_fast(x); }
-    const int w = t / p.M, n = t - w * p.M;
-    *reinterpret_cast<uint4*>(p.lowop + (((size_t)w * (HC_RANK / 8) + kb) * p.M + n) * 16) = PACK8(f);
+      for (int d = 4; d > 0; d >>= 1) {
+        a.x += __shfl_xor_sync(mask8, a.x, d, 8);
+        a.y += __shfl_xor_sync(mask8, a.y, d, 8);
+        a.z += __shfl_xor_sync(mask8, a.z, d, 8);
+        a.w += __shfl_xor_sync(mask8, a.w, d, 8);
+        b.x += __shfl_xor_sync(mask8, b.x, d, 8);
+        b.y += __shfl_xor_sync(mask8, b.y, d, 8);
+        b.z += __shfl_xor_sync(mask8, b.z, d, 8);
+        b.w += __shfl_xor_sync(mask8, b.w, d, 8);
+      }
+    } else if (lane8 == 0) {
+      const float* src = p.acc + (size_t)t * p.acc_stride + kb * 8;
+      a = *reinterpret_cast<const float4*>(src);
+      b = *reinterpret_cast<const float4*>(src + 4);
+    }
+    if (lane8 == 0) {
+      float f[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+#pragma unroll
+      for (int j = 0; j < 8; j++) { const float x = f[j] * 0.25f; f[j] = x * sigmoid_fast(x); }
+      const int w = t / p.M, n = t - w * p.M;
+      *reinterpret_cast<uint4*>(p.lowop + (((size_t)w * (HC_RANK / 8) + kb) * p.M + n) * 16) = PACK8(f);
+    }
   }
-  if (blockIdx.x == gridDim.x - 1) {
-    for (int i = threadIdx.x; i < p.T * 4; i += blockDim.x) {
-      const int t = i >> 2, j = i & 3;
-      p.inj[(size_t)t * p.inj_stride + j] = f2bf(p.acc[(size_t)t * p.acc_stride + HC_RANK + j]);
+
+  // Spread the T * 4 injection logits across all CTAs so every CTA finishes balanced.
+  const int t0 = (int)((long long)blockIdx.x * p.T / gridDim.x);
+  const int t1 = (int)((long long)(blockIdx.x + 1) * p.T / gridDim.x);
+  for (int t = t0 + grp; t < t1; t += ngrp) {
+    float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (p.split_nsm > 0) {
+      const int w = t / p.split_nw, tok = t - w * p.split_nw;
+      const int g = HC_RANK / row_stride, rr = HC_RANK - g * row_stride;
+      int cta0, parts;
+      splitk_cell(p.split_nsm, p.split_ngroup, p.split_nwin, g, w, cta0, parts);
+      const float* pb = p.part_buf + (size_t)cta0 * cta_stride + (size_t)tok * row_stride + rr;
+      for (int k = lane8; k < parts; k += 8) {
+        const float4 v = *reinterpret_cast<const float4*>(pb + (size_t)k * cta_stride);
+        s.x += v.x; s.y += v.y; s.z += v.z; s.w += v.w;
+      }
+#pragma unroll
+      for (int d = 4; d > 0; d >>= 1) {
+        s.x += __shfl_xor_sync(mask8, s.x, d, 8);
+        s.y += __shfl_xor_sync(mask8, s.y, d, 8);
+        s.z += __shfl_xor_sync(mask8, s.z, d, 8);
+        s.w += __shfl_xor_sync(mask8, s.w, d, 8);
+      }
+    } else if (lane8 == 0) {
+      s = *reinterpret_cast<const float4*>(p.acc + (size_t)t * p.acc_stride + HC_RANK);
+    }
+    if (lane8 == 0) {
+      uint16_t* dst = p.inj + (size_t)t * p.inj_stride;
+      dst[0] = f2bf(s.x);
+      dst[1] = f2bf(s.y);
+      dst[2] = f2bf(s.z);
+      dst[3] = f2bf(s.w);
     }
   }
   stage_done(p.sy);
@@ -1401,7 +1482,8 @@ __global__ void __launch_bounds__(AR_THREADS, 1) k_allreduce(const __grid_consta
 // take a shared-expert channel each.
 // =============================================================================================
 struct RouteP {
-  const float* acc;          // router sums: acc[token * acc_stride + row]; rows: 512 logits, 160 + 160 shared gate/up, 1 shared-expert gate
+  const float* acc;          // router sums when split_nsm == 0: acc[token * acc_stride + row]
+  const float* part_buf;     // router split-K partials when split_nsm > 0
   const uint8_t* binop;      // MoE input [window][320][NWb][16 B]
   int NWb;                   // its token window
   uint32_t* cnt;             // [512] tokens per expert, zero at entry
@@ -1419,6 +1501,7 @@ struct RouteP {
   float* gsh;                // out: sigmoid(shared-expert gate) per token
   Zero z;                    // accumulator slice of the kernels after this one to clear
   int acc_stride, T, N, NWs;
+  int split_nsm, split_nw, split_nwin;
   // Up to 4 tokens (`fsh`) the shared expert's down projection is done here, without tensor cores, and there is no
   // kernel for it: every CTA takes its share of the 2560 output rows for all tokens, a warp per token whose lanes
   // hold the token's 160 intermediate values (8 a lane), and adds the gated result to the experts' accumulators.
@@ -1429,6 +1512,51 @@ struct RouteP {
   Trace tr;
 };
 constexpr int R_THREADS = 384, R_SHW = 7;   // R_SHW: first of the four warps of the fused shared expert
+
+__device__ __forceinline__ float4 load_router_f4(const RouteP& p, int t, int r0) {
+  if (p.split_nsm <= 0) {
+    return *reinterpret_cast<const float4*>(p.acc + (size_t)t * p.acc_stride + r0);
+  }
+  const int w = t / p.split_nw, tok = t - w * p.split_nw;
+  const int g = r0 >> 7, rr = r0 & 127;
+  int cta0, parts;
+  splitk_cell(p.split_nsm, (ROUTER_ROWS + 127) / 128, p.split_nwin, g, w, cta0, parts);
+  const size_t cta_stride = (size_t)p.split_nw * 128;
+  const float* pb = p.part_buf + (size_t)cta0 * cta_stride + (size_t)tok * 128 + rr;
+  float4 s0 = make_float4(0.f, 0.f, 0.f, 0.f), s1 = make_float4(0.f, 0.f, 0.f, 0.f);
+  int k = 0;
+  for (; k + 1 < parts; k += 2) {
+    const float4 v0 = *reinterpret_cast<const float4*>(pb + (size_t)k * cta_stride);
+    const float4 v1 = *reinterpret_cast<const float4*>(pb + (size_t)(k + 1) * cta_stride);
+    s0.x += v0.x; s0.y += v0.y; s0.z += v0.z; s0.w += v0.w;
+    s1.x += v1.x; s1.y += v1.y; s1.z += v1.z; s1.w += v1.w;
+  }
+  if (k < parts) {
+    const float4 v = *reinterpret_cast<const float4*>(pb + (size_t)k * cta_stride);
+    s0.x += v.x; s0.y += v.y; s0.z += v.z; s0.w += v.w;
+  }
+  return make_float4(s0.x + s1.x, s0.y + s1.y, s0.z + s1.z, s0.w + s1.w);
+}
+
+__device__ __forceinline__ float load_router_f1(const RouteP& p, int t, int r0) {
+  if (p.split_nsm <= 0) {
+    return p.acc[(size_t)t * p.acc_stride + r0];
+  }
+  const int w = t / p.split_nw, tok = t - w * p.split_nw;
+  const int g = r0 >> 7, rr = r0 & 127;
+  int cta0, parts;
+  splitk_cell(p.split_nsm, (ROUTER_ROWS + 127) / 128, p.split_nwin, g, w, cta0, parts);
+  const size_t cta_stride = (size_t)p.split_nw * 128;
+  const float* pb = p.part_buf + (size_t)cta0 * cta_stride + (size_t)tok * 128 + rr;
+  float s0 = 0.f, s1 = 0.f;
+  int k = 0;
+  for (; k + 1 < parts; k += 2) {
+    s0 += pb[(size_t)k * cta_stride];
+    s1 += pb[(size_t)(k + 1) * cta_stride];
+  }
+  if (k < parts) s0 += pb[(size_t)k * cta_stride];
+  return s0 + s1;
+}
 
 __global__ void __launch_bounds__(R_THREADS, 1) k_route(const __grid_constant__ RouteP p) {
 #if GDN_TARGET
@@ -1447,12 +1575,13 @@ __global__ void __launch_bounds__(R_THREADS, 1) k_route(const __grid_constant__ 
   zero_slice(p.z);   // a write: after the wait
   if (shw) {
     const int tt = warp - R_SHW;
-    const float* row = p.acc + (size_t)tt * p.acc_stride;
     float h[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    const float gs = sigmoidf_(row[NE + 2 * ED]);
+    const float gs = sigmoidf_(load_router_f1(p, tt, NE + 2 * ED));
     if (lane < ED / 8) {
-      const float4 g0 = *reinterpret_cast<const float4*>(row + NE + 8 * lane), g1 = *reinterpret_cast<const float4*>(row + NE + 8 * lane + 4);
-      const float4 u0 = *reinterpret_cast<const float4*>(row + NE + ED + 8 * lane), u1 = *reinterpret_cast<const float4*>(row + NE + ED + 8 * lane + 4);
+      const float4 g0 = load_router_f4(p, tt, NE + 8 * lane);
+      const float4 g1 = load_router_f4(p, tt, NE + 8 * lane + 4);
+      const float4 u0 = load_router_f4(p, tt, NE + ED + 8 * lane);
+      const float4 u1 = load_router_f4(p, tt, NE + ED + 8 * lane + 4);
       const float g[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w}, u[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
 #pragma unroll
       for (int j = 0; j < 8; j++) h[j] = bfr(siluf_(g[j]) * u[j]);
@@ -1479,7 +1608,6 @@ __global__ void __launch_bounds__(R_THREADS, 1) k_route(const __grid_constant__ 
   for (int k = (warp < 2 ? warp : 0); k < (warp < 2 ? warp + 1 : 2); k++) {
     const int t = t0 + k * (int)gridDim.x;
     if (t >= p.T) break;
-    const float* row = p.acc + (size_t)t * p.acc_stride;
     if (warp < 2) {
       // Every lane holds 16 logits and keeps its three largest in order (ties: the lower index first). A round is then
       // the warp maximum of the lanes' heads (ties: the lower lane, which holds the lower indices) and a shift of the
@@ -1487,7 +1615,7 @@ __global__ void __launch_bounds__(R_THREADS, 1) k_route(const __grid_constant__ 
       // three and may hold more rebuilds its list from what is left (rare: four of the top ten in one lane).
       float lv[16];
 #pragma unroll
-      for (int j = 0; j < 4; j++) { const float4 v = *reinterpret_cast<const float4*>(row + lane * 16 + j * 4); lv[4 * j] = v.x; lv[4 * j + 1] = v.y; lv[4 * j + 2] = v.z; lv[4 * j + 3] = v.w; }
+      for (int j = 0; j < 4; j++) { const float4 v = load_router_f4(p, t, lane * 16 + j * 4); lv[4 * j] = v.x; lv[4 * j + 1] = v.y; lv[4 * j + 2] = v.z; lv[4 * j + 3] = v.w; }
       float sel_v[TOPK]; int sel_e[TOPK];
       uint32_t taken = 0;
       float m1, m2, m3; int i1, i2, i3;
@@ -1563,10 +1691,10 @@ __global__ void __launch_bounds__(R_THREADS, 1) k_route(const __grid_constant__ 
       dst[HIDDEN / 2 + blk] = (uint8_t)sb;
     } else if (!p.fsh) {
       const int ch = tid - 224;
-      const float h = siluf_(row[NE + ch]) * row[NE + ED + ch];
+      const float h = siluf_(load_router_f1(p, t, NE + ch)) * load_router_f1(p, t, NE + ED + ch);
       const int w = t / p.NWs, n = t - w * p.NWs;
       reinterpret_cast<uint16_t*>(p.shop + (((size_t)w * (ED / 8) + (ch >> 3)) * p.NWs + n) * 16)[ch & 7] = f2bf(h);
-      if (ch == 0) p.gsh[t] = sigmoidf_(row[NE + 2 * ED]);
+      if (ch == 0) p.gsh[t] = sigmoidf_(load_router_f1(p, t, NE + 2 * ED));
     }
   }
   stage_done(p.sy);
@@ -2067,8 +2195,9 @@ int pow2_cols(int n) { int c = 32; while (c < n) c *= 2; return c; }
 struct Runner {
   evoserve_gdn_layer_call* call;
   cudaStream_t s;
-  const uint8_t* W;   // packed weights (weights.cuh)
-  uint8_t* scr;       // scratch (common.cuh)
+  const uint8_t* W;      // packed weights (weights.cuh)
+  uint8_t* scr;          // main-chain scratch (common.cuh's kL)
+  uint8_t* snap_scr;     // snapshot handoff scratch (common.cuh's kS)
   States st;
   int T, B, span, N, nsm, NWd, Mu, NWs, NW2;
   bool fuse_low;   // no k_lowop: the up projection works out its own operand
@@ -2078,6 +2207,7 @@ struct Runner {
 
   template <class T_> const T_* w(uint64_t off) const { return reinterpret_cast<const T_*>(W + off); }
   float* acc(int off) const { return reinterpret_cast<float*>(scr + kL.acc) + off; }
+  float* snap_inproj() const { return reinterpret_cast<float*>(snap_scr + kS.inproj); }
   // The first kernel of a call waits for everything before it on the stream: what precedes it is no stage of this
   // layer, and its pre-wait part (the first combine's loads, the clearing of scratch) must not run beside it. Every
   // later kernel overlaps its predecessor and waits for it with griddepcontrol.wait.
@@ -2088,15 +2218,15 @@ struct Runner {
     return 0;
   }
   int fail(const char* message) { failed = message; return 1; }
-  int gemm(const uint8_t* A, const uint8_t* Bop, int acc_off, int rows, int TG, int KS, int NW, int nwin, int id, const float* tokscale = nullptr, int smem_cap = 0, bool split_k = true, bool run_reduce = true) {
+  int gemm(const uint8_t* A, const uint8_t* Bop, float* acc_dst, int acc_stride, int rows, int TG, int KS, int NW, int nwin, int id, const float* tokscale = nullptr, int smem_cap = 0, bool split_k = true, bool run_reduce = true) {
     GemmP p{};
     p.tokscale = tokscale;
     if (id == S_ROUTER) { p.zero = scr + kL.cnt; p.zero_bytes = NE * 4; }   // routing counts into these
     const int ntile = (rows + 127) / 128;
     p.A = A; p.B = Bop;
-    p.acc = acc(acc_off);
+    p.acc = acc_dst;
     p.part_buf = reinterpret_cast<float*>(scr + kL.part);
-    p.acc_stride = ACC_STRIDE;
+    p.acc_stride = acc_stride;
     p.T = T; p.NW = NW; p.nwin = nwin;
     p.ngroup = (ntile + TG - 1) / TG; p.TG = TG; p.KS = KS; p.rows = rows; p.kb_total = KS * 2;
     const int ncell = p.ngroup * nwin;
@@ -2124,7 +2254,7 @@ struct Runner {
       rp.part_buf = p.part_buf;
       rp.acc = p.acc;
       rp.tokscale = tokscale;
-      rp.acc_stride = ACC_STRIDE;
+      rp.acc_stride = acc_stride;
       rp.T = T; rp.NW = NW; rp.nwin = nwin;
       rp.ngroup = p.ngroup; rp.TG = TG; rp.rows = rows; rp.nsm_gemm = grid;
       const int total_v4 = T * ((rows + 3) / 4);
@@ -2159,19 +2289,30 @@ struct Runner {
   }
   int down(int which) {
     // At T >= 64 use 128-row tiles (TG=1) so the split-K partial buffer stays bounded by PART_BYTES.
+    // When `!fuse_low` (T > 8), `k_lowop` reduces split-K partials directly in fixed order (`run_reduce=false`).
     const uint8_t* xop = scr + (which ? kL.x2op : kL.x1op);
     const int id = which ? S_DOWN2 : S_DOWN1, a = which ? A_DOWN2 : A_DOWN1;
-    if (T >= 64) return gemm(w<uint8_t>(kW.down_t[which]), xop, a, DOWN_ROWS, 1, HC * HIDDEN / 16, NWd, N / NWd, id);
-    return gemm(w<uint8_t>(kW.down_k[which]), xop, a, DOWN_ROWS, 3, HC * HIDDEN / 16, NWd, N / NWd, id);
+    if (T >= 64) return gemm(w<uint8_t>(kW.down_t[which]), xop, acc(a), ACC_STRIDE, DOWN_ROWS, 1, HC * HIDDEN / 16, NWd, N / NWd, id, nullptr, 0, true, fuse_low);
+    return gemm(w<uint8_t>(kW.down_k[which]), xop, acc(a), ACC_STRIDE, DOWN_ROWS, 3, HC * HIDDEN / 16, NWd, N / NWd, id, nullptr, 0, true, fuse_low);
   }
   int lowop(int which) {
     LowP p{};
     p.acc = acc(which ? A_DOWN2 : A_DOWN1);
+    p.part_buf = reinterpret_cast<const float*>(scr + kL.part);
     p.acc_stride = ACC_STRIDE;
     p.lowop = scr + kL.lowop;
     p.inj = reinterpret_cast<uint16_t*>(which ? static_cast<uint8_t*>(call->logits_out) : scr + kL.inj1);
     p.inj_stride = 4;
     p.T = T; p.M = Mu;
+    const int tg = T >= 64 ? 1 : 3;
+    const int ngroup = ((DOWN_ROWS + 127) / 128 + tg - 1) / tg;
+    const int nwin = N / NWd;
+    const int ncell = ngroup * nwin;
+    p.split_nsm = nsm > ncell ? nsm : 0;
+    p.split_nw = NWd;
+    p.split_nwin = nwin;
+    p.split_ngroup = ngroup;
+    p.split_tg = tg;
     p.tr = Trace{nullptr, which ? S_LOW2 : S_LOW1};
     return go(k_lowop, p, nsm, LOW_THREADS, 0, s);
   }
@@ -2211,40 +2352,40 @@ struct Runner {
     const int smem = 128 + nslot * sps * step + xbytes;
     return go(k_up, p, nsm, UP_THREADS, smem, s);
   }
-  int inproj() { return gemm(w<uint8_t>(kW.inproj), scr + kL.bin1op, A_INPROJ, INPROJ_ROWS, 1, HIDDEN / 16, NW2, N / NW2, S_INPROJ); }
+  int inproj() { return gemm(w<uint8_t>(kW.inproj), scr + kL.bin1op, snap_inproj(), INPROJ_STRIDE, INPROJ_ROWS, 1, HIDDEN / 16, NW2, N / NW2, S_INPROJ); }
   // conv + delta rule + gated norm, a unit per CTA pass
   int gdn() {
     GdnP p{};
-    p.acc = acc(A_INPROJ);
-    p.acc_stride = ACC_STRIDE;
+    p.acc = snap_inproj();
+    p.acc_stride = INPROJ_STRIDE;
     p.st = st;
     p.conv1d = w<float>(kW.conv);
     p.A = w<float>(kW.a);
     p.dt_bias = w<float>(kW.dt_bias);
     p.gnorm = w<float>(kW.gnorm);
-    p.dscal = reinterpret_cast<float*>(scr + kL.dscal);
-    p.ddl = reinterpret_cast<float*>(scr + kL.ddl);
-    p.snk = reinterpret_cast<float*>(scr + kL.snk);
+    p.dscal = reinterpret_cast<float*>(snap_scr + kS.dscal);
+    p.ddl = reinterpret_cast<float*>(snap_scr + kS.ddl);
+    p.snk = reinterpret_cast<float*>(snap_scr + kS.snk);
     p.oop = scr + kL.oop;
-    p.snap_next = reinterpret_cast<uint32_t*>(scr + kL.flags) + 2;
+    p.snap_next = reinterpret_cast<uint32_t*>(snap_scr + kS.flags) + 2;
     p.NWo = NW2;
     p.B = B; p.span = span;
     p.write_matrices = span == 1;
     p.tr = Trace{nullptr, S_DELTA};
     return go(k_gdn, p, nsm, GD_THREADS, GD_SMEM, s);
   }
-  // The windows and the states after each position. It reads only what k_gdn wrote and the step's states, and no later
-  // stage reads what it writes, so it may run beside them; it is launched without programmatic dependence, so it
-  // starts when everything before it on its stream is complete.
+  // The windows and the states after each position. It reads only what k_gdn wrote in `snap_scr`
+  // and the step's states, and no later stage reads what it writes, so it may run beside `tail`
+  // with disjoint scratch buffers.
   int snap() {
     SnapP q{};
-    q.acc = acc(A_INPROJ);
-    q.acc_stride = ACC_STRIDE;
+    q.acc = snap_inproj();
+    q.acc_stride = INPROJ_STRIDE;
     q.st = st;
-    q.snk = reinterpret_cast<const float*>(scr + kL.snk);
-    q.dscal = reinterpret_cast<const float*>(scr + kL.dscal);
-    q.ddl = reinterpret_cast<const float*>(scr + kL.ddl);
-    q.next = reinterpret_cast<uint32_t*>(scr + kL.flags) + 2;
+    q.snk = reinterpret_cast<const float*>(snap_scr + kS.snk);
+    q.dscal = reinterpret_cast<const float*>(snap_scr + kS.dscal);
+    q.ddl = reinterpret_cast<const float*>(snap_scr + kS.ddl);
+    q.next = reinterpret_cast<uint32_t*>(snap_scr + kS.flags) + 2;
     q.B = B; q.span = span;
     q.matrices = span > 1;
     q.tr = Trace{nullptr, S_SNAP};
@@ -2257,13 +2398,21 @@ struct Runner {
   }
   int outproj() {
     // k_allreduce(0) reduces outproj's split-K partials directly (run_reduce=false) when nsm > ncell.
-    return gemm(w<uint8_t>(kW.outproj), scr + kL.oop, A_OUT, HIDDEN, 1, Z_DIM / 16, NW2, N / NW2, S_OUTPROJ, nullptr, 0, true, false);
+    return gemm(w<uint8_t>(kW.outproj), scr + kL.oop, acc(A_OUT), ACC_STRIDE, HIDDEN, 1, Z_DIM / 16, NW2, N / NW2, S_OUTPROJ, nullptr, 0, true, false);
   }
-  int router() { return gemm(w<uint8_t>(kW.router), scr + kL.bin2op, A_ROUTER, ROUTER_ROWS, 1, HIDDEN / 16, NW2, N / NW2, S_ROUTER); }
+  int router() {
+    // k_route reduces router's split-K partials directly (run_reduce=false) when nsm > ncell.
+    return gemm(w<uint8_t>(kW.router), scr + kL.bin2op, acc(A_ROUTER), ACC_STRIDE, ROUTER_ROWS, 1, HIDDEN / 16, NW2, N / NW2, S_ROUTER, nullptr, 0, true, false);
+  }
   int route() {
     RouteP p{};
     p.acc = acc(A_ROUTER);
+    p.part_buf = reinterpret_cast<const float*>(scr + kL.part);
     p.acc_stride = ACC_STRIDE;
+    const int router_ncell = ((ROUTER_ROWS + 127) / 128) * (N / NW2);
+    p.split_nsm = nsm > router_ncell ? nsm : 0;
+    p.split_nw = NW2;
+    p.split_nwin = N / NW2;
     p.binop = scr + kL.bin2op;
     p.NWb = NW2;
     p.cnt = reinterpret_cast<uint32_t*>(scr + kL.cnt);
@@ -2292,7 +2441,7 @@ struct Runner {
   int shared() {
     // K = 160 (10 K-steps): launch 1 CTA per cell (split_k=false) so shared() writes A_EXP directly
     // without touching kL.part and can run directly after expert() as before.
-    return gemm(w<uint8_t>(kW.shdown), scr + kL.shop, A_EXP, HIDDEN, 1, ED / 16, NWs, N / NWs, S_SHARED,
+    return gemm(w<uint8_t>(kW.shdown), scr + kL.shop, acc(A_EXP), ACC_STRIDE, HIDDEN, 1, ED / 16, NWs, N / NWs, S_SHARED,
                 reinterpret_cast<const float*>(scr + kL.gsh), 40 * 1024, false);
   }
   int expert() {
@@ -2368,8 +2517,9 @@ int32_t run(evoserve_gdn_layer_call* call, cudaStream_t stream) {
     return refuse(call, "the layer chain takes requests of 1 to 4 positions each, every request the same");
   if (call->ranks != 4 || call->rank < 0 || call->rank >= 4) return refuse(call, "the layer chain meets exactly four ranks");
   if (call->weight_bytes != (int64_t)kW.total) return refuse(call, "the packed weights are not the layout this module reads");
-  if (call->scratch_bytes < (int64_t)kL.total) return refuse(call, "the scratch is smaller than the layer chain lays out");
-  if (call->region_bytes < AR_BYTES) return refuse(call, "the symmetric buffer is smaller than the layer's two all-reduces take");
+  if (call->part != 2 && call->scratch_bytes < (int64_t)kL.total) return refuse(call, "the scratch is smaller than the layer chain lays out");
+  if (call->part != 3 && call->snap_scratch_bytes < (int64_t)kS.total) return refuse(call, "the snap scratch is smaller than the layer chain lays out");
+  if (call->part != 2 && call->region_bytes < AR_BYTES) return refuse(call, "the symmetric buffer is smaller than the layer's two all-reduces take");
   if (call->multiprocessors < 1 || call->part < 0 || call->part > 3) return refuse(call, "a call of no multiprocessors or no part");
   if (cudaError_t e = set_attributes()) return refuse(call, cudaGetErrorString(e));
 
@@ -2377,6 +2527,7 @@ int32_t run(evoserve_gdn_layer_call* call, cudaStream_t stream) {
   r.call = call; r.s = stream;
   r.W = static_cast<const uint8_t*>(call->weights);
   r.scr = static_cast<uint8_t*>(call->scratch);
+  r.snap_scr = static_cast<uint8_t*>(call->snap_scratch);
   r.st = States{call->window, call->matrices,
                 static_cast<const int64_t*>(call->window_pages), static_cast<const int64_t*>(call->window_checkpoint_pages),
                 static_cast<const int64_t*>(call->window_token_pages), static_cast<const int64_t*>(call->matrix_pages),

@@ -83,7 +83,8 @@ WEIGHTS_SEED = 3838
 #: Bytes of one layer's packed weights and of a call's scratch (the
 #: modules' `kW.total` and `kL.total`, which they check).
 WEIGHT_BYTES = 454_136_064
-SCRATCH_BYTES = 72_667_136
+SCRATCH_BYTES = 55_754_752
+SNAP_SCRATCH_BYTES = 16_912_384
 #: The symmetric buffer the layer reserves: two all-reduces of [4 ranks][256
 #: tokens][2560] bf16 and one MiB, every 16-bit word armed with -0.0.
 SYMMETRIC_BYTES = 2 * 4 * 256 * HIDDEN * 2 + (1 << 20)
@@ -618,7 +619,7 @@ class LayerCall(ctypes.Structure):
                 "output",
                 "logits",
                 "weights",
-                "plan",
+                "snap_scratch",
                 "window",
                 "matrices",
                 "window_pages",
@@ -644,7 +645,7 @@ class LayerCall(ctypes.Structure):
             (name, ctypes.c_int64)
             for name in (
                 "weight_bytes",
-                "plan_bytes",
+                "snap_scratch_bytes",
                 "region_bytes",
                 "local_bytes",
                 "scratch_bytes",
@@ -922,6 +923,7 @@ class Layer:
     buffer: Symmetric
     local: list[torch.Tensor]
     scratch: list[torch.Tensor]
+    snap_scratch: list[torch.Tensor]
     multiprocessors: int
 
 
@@ -955,6 +957,10 @@ def make_layer(directory: Path) -> Layer:
         ],
         scratch=[
             torch.empty(SCRATCH_BYTES, dtype=torch.uint8, device=r)
+            for r in range(WORLD)
+        ],
+        snap_scratch=[
+            torch.empty(SNAP_SCRATCH_BYTES, dtype=torch.uint8, device=r)
             for r in range(WORLD)
         ],
         multiprocessors=torch.cuda.get_device_properties(
@@ -1088,7 +1094,7 @@ def stage(layer: Layer, case: Case) -> Staged:
             staged[rank]["output"].data_ptr(),
             staged[rank]["logits"].data_ptr(),
             layer.packed[rank].data_ptr(),
-            None,
+            layer.snap_scratch[rank].data_ptr(),
             window.data.data_ptr(),
             matrices.data.data_ptr(),
             *[
@@ -1114,7 +1120,7 @@ def stage(layer: Layer, case: Case) -> Staged:
             out["output"].data_ptr(),
             out["logits"].data_ptr(),
             WEIGHT_BYTES,
-            0,
+            SNAP_SCRATCH_BYTES,
             layer.buffer.extent,
             256,
             SCRATCH_BYTES,
