@@ -82,6 +82,24 @@ impl From<bool> for Arg<'_> {
     }
 }
 
+/// An integer type an [`Arg::Integer`] reads as ([`Arg::integer`]).
+pub trait Integer: TryFrom<i128> {
+    /// Type name reported in range-check refusal messages.
+    const NAME: &'static str;
+}
+
+macro_rules! integer_targets {
+    ($($integer:ty),*) => {
+        $(impl Integer for $integer {
+            const NAME: &'static str = stringify!($integer);
+        })*
+    };
+}
+
+integer_targets!(
+    u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize
+);
+
 /// A floating type an [`Arg::Float`] reads as ([`Arg::float`]).
 pub trait Floating: Sized {
     /// `value` in this type, rounded to nearest where it is narrower.
@@ -188,13 +206,13 @@ impl<'a> Arg<'a> {
     /// # Errors
     ///
     /// Another argument, or an integer `T`'s range does not hold.
-    pub fn integer<T: TryFrom<i128>>(self) -> Result<T> {
+    pub fn integer<T: Integer>(self) -> Result<T> {
         match self {
             Self::Integer(value) => T::try_from(value).map_err(|_| {
                 crate::Error::new(format!(
                     "an operator's argument list holds the integer {value}, beyond the range of \
                      the {} its arguments take",
-                    std::any::type_name::<T>()
+                    T::NAME
                 ))
             }),
             other => Err(expected_arg("an integer", &other)),
