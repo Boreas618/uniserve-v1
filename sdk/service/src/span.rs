@@ -470,15 +470,11 @@ thread_local! {
 
 /// The host's `CLOCK_REALTIME`, in nanoseconds since the Unix epoch.
 pub fn now() -> u64 {
-    let mut time = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `time` is a valid `timespec` the call writes.
-    unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut time) };
-    (time.tv_sec as u64)
+    let time = rustix::time::clock_gettime(rustix::time::ClockId::Realtime);
+    u64::try_from(time.tv_sec)
+        .unwrap_or(0)
         .saturating_mul(1_000_000_000)
-        .saturating_add(time.tv_nsec as u64)
+        .saturating_add(u64::try_from(time.tv_nsec).unwrap_or(0))
 }
 
 /// Writes `record` into the calling thread's ring. A thread that is exiting, whose ring was
