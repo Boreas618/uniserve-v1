@@ -62,9 +62,8 @@ use ::storage::protocol::Item;
 use evoserve::kv::Transport;
 use platform::{DeviceId, HostRegistration, PeerMapping, PrimaryContext};
 
-use super::network::Network;
 use super::storage::{HostMap, Mapping};
-use super::transport::{LocalRegion, MemoryKind, PerTransport, RemoteRegistration};
+use super::transport::{LocalRegion, PerTransport, RemoteRegistration};
 
 /// How long an idle GPU transfer session without cross-host RDMA registrations stays warm after
 /// its last hold drops before its CUDA context and mappings are torn down.
@@ -725,16 +724,19 @@ impl Session {
         }
     }
 
-    /// Registers `mapped` (a device allocation on this GPU) with `network` for `transport` on
-    /// first use and returns its [`LocalRegion`], the local end of this host's own READs and
+    /// Registers `mapped` (a device allocation on this GPU) for `transport` on first use via
+    /// `register` and returns its [`LocalRegion`], the local end of this host's own READs and
     /// WRITEs with another host. Registrations live in the session and drop before the underlying
-    /// device mapping (`Live`'s field order and [`Session::forget`]); an exposure's ranges are
-    /// registered apart ([`super::network::register`]).
+    /// device mapping (`Live`'s field order and [`Session::forget`]).
+    ///
+    /// `register` receives `(address, len)` where `address..address + len` stays mapped in this
+    /// GPU's session until after the returned [`RemoteRegistration`] drops, and no Rust reference
+    /// to those device bytes exists.
     pub(super) fn device_region(
         &self,
         transport: Transport,
-        network: &Network,
         mapped: &Mapping,
+        register: impl FnOnce(u64, usize) -> Result<RemoteRegistration, String>,
     ) -> Result<LocalRegion, String> {
         let address = self.device_address(mapped)?;
         let entry = self.entry(
@@ -742,12 +744,7 @@ impl Session {
             mapped.id(),
             || {
                 let len = mapped.length()?;
-                // SAFETY: the session keeps the device mapping until after the RDMA registration
-                // drops (`Live`'s field order, and `forget` drops them in the same order); the
-                // Transfer Server holds no Rust reference to the device bytes.
-                unsafe {
-                    network.register_memory(transport, MemoryKind::Device, address, len, true)
-                }
+                register(address, len)
             },
         )?;
         let made = entry.get().map(Result::as_ref);

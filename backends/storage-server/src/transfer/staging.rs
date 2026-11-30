@@ -35,7 +35,6 @@ use evoserve::kv::Transport;
 use platform::{DeviceId, DevicePtr, DeviceRange, Issued, Lease, Stream};
 
 use super::contexts::{Hold, StagingReservation};
-use super::network::Network;
 use super::storage::Mapping;
 use super::transport::LocalRegion;
 
@@ -142,8 +141,12 @@ impl Staging {
     }
 
     /// A place of `bytes` in this staging, in a chunk with room for it, or in a new chunk of at
-    /// least [`CHUNK_BYTES`] this process creates and registers with `network`'s agent.
-    pub(super) fn place(self: &Arc<Self>, network: &Network, bytes: u64) -> Result<Place, String> {
+    /// least [`CHUNK_BYTES`] this process creates and registers with its transport via `register`.
+    pub(super) fn place(
+        self: &Arc<Self>,
+        bytes: u64,
+        register: impl FnOnce(Transport, &Mapping, Option<&Hold>) -> Result<LocalRegion, String>,
+    ) -> Result<Place, String> {
         let wanted = bytes.next_multiple_of(ALIGNMENT);
         let mut chunks = ::service::lock(&self.state);
         for chunk in chunks.iter_mut() {
@@ -153,7 +156,7 @@ impl Staging {
         }
         // Made under the lock: placing in this staging waits for the chunk, which the next
         // places of the peer's exposures take too.
-        let storage = Arc::new(self.create(network, wanted.max(CHUNK_BYTES))?);
+        let storage = Arc::new(self.create(wanted.max(CHUNK_BYTES), register)?);
         let mut free = vec![(0, storage.mapping.bytes())];
         let offset = take(&mut free, wanted).ok_or("a new staging chunk holds no place")?;
         chunks.push(Chunk {
@@ -184,9 +187,13 @@ impl Staging {
         }
     }
 
-    /// Creates `bytes` of writable storage at the staging's end and registers it with the
-    /// agent of its transport.
-    fn create(&self, network: &Network, bytes: u64) -> Result<Storage, String> {
+    /// Creates `bytes` of writable storage at the staging's end and registers it with its
+    /// transport via `register`.
+    fn create(
+        &self,
+        bytes: u64,
+        register: impl FnOnce(Transport, &Mapping, Option<&Hold>) -> Result<LocalRegion, String>,
+    ) -> Result<Storage, String> {
         let Origin {
             end,
             device,
@@ -222,7 +229,7 @@ impl Staging {
                 (mapping, None, None)
             }
         };
-        let region = network.register_local(self.transport, &mapping, hold.as_ref())?;
+        let region = register(self.transport, &mapping, hold.as_ref())?;
         let address = match &hold {
             Some(hold) => hold.session()?.device_address(&mapping)?,
             None => mapping.host_address()?,

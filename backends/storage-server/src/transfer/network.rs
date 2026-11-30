@@ -689,8 +689,18 @@ impl Network {
         hold: Option<&Hold>,
     ) -> Result<LocalRegion, String> {
         match hold {
-            Some(hold) => hold.session()?.device_region(transport, self, mapped),
-            None => mapped.host_region(transport, self),
+            Some(hold) => hold.session()?.device_region(transport, mapped, |address, len| {
+                // SAFETY: `Session::device_region` keeps the device mapping until after the
+                // returned RDMA registration drops (`Live`'s field order and `Session::forget`);
+                // the Transfer Server holds no Rust reference to the device bytes.
+                unsafe { self.register_memory(transport, MemoryKind::Device, address, len, true) }
+            }),
+            None => mapped.host_region(transport, |address, len, writable| {
+                // SAFETY: `Mapping::host_region` keeps `host` valid (and writable when `writable`)
+                // until after the returned RDMA registration drops (`remote` is declared before
+                // `host`); the Transfer Server holds no Rust reference to the mapped bytes.
+                unsafe { self.register_memory(transport, MemoryKind::Host, address, len, writable) }
+            }),
         }
     }
 
@@ -1272,7 +1282,9 @@ pub(super) fn register(
         if hold.is_none() && mapped.link_end() != LinkEnd::Host {
             return Err("an exposed device allocation is held on no GPU".into());
         }
-        let place = staging.place(network, bytes)?;
+        let place = staging.place(bytes, |transport, mapping, hold| {
+            network.register_local(transport, mapping, hold)
+        })?;
         registered.push(
             place
                 .region()
