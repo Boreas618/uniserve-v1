@@ -544,7 +544,6 @@ pub(crate) fn launch_act_linear_relu2(
 /// The caller owns `activated` (`[m, k]` BF16) and `workspace` (`[CUBLAS_WORKSPACE]` U8) for the
 /// lifetime of the returned [`Started`] handle and calls [`Started::wait`] before reading `out` or
 /// dropping the scratch buffers.
-#[allow(dead_code)]
 pub(crate) fn start_act_linear_relu2<'a>(
     input: &'a Tensor,
     weight: &'a Tensor,
