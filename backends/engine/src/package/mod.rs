@@ -2042,10 +2042,6 @@ impl PackageModel {
         self.backings.clone()
     }
 
-    pub fn stream_width(&self) -> u32 {
-        self.hidden
-    }
-
     pub fn experts(&self) -> Option<ExpertShape> {
         self.routed
     }

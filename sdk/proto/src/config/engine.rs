@@ -297,11 +297,21 @@ impl Default for SchedulerConfig {
 }
 
 impl SchedulerConfig {
+    /// How long a copy of `tokens` tokens may take before the scheduler gives it up: `base`, plus
+    /// `per_ki_token` for every 1024 tokens.
+    pub fn copy_timeout_for(base: Duration, per_ki_token: Duration, tokens: u32) -> Duration {
+        let share = per_ki_token.saturating_mul(tokens) / 1024;
+        base.saturating_add(share)
+    }
+
     /// How long a copy of `tokens` tokens may take before the scheduler gives it up:
     /// `prefetch_timeout_base`, and `prefetch_timeout_per_ki_token` for every 1024 tokens.
     pub fn copy_timeout(&self, tokens: u32) -> Duration {
-        let share = self.prefetch_timeout_per_ki_token.saturating_mul(tokens) / 1024;
-        self.prefetch_timeout_base.saturating_add(share)
+        Self::copy_timeout_for(
+            self.prefetch_timeout_base,
+            self.prefetch_timeout_per_ki_token,
+            tokens,
+        )
     }
 }
 
