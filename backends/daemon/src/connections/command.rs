@@ -91,7 +91,7 @@ pub(crate) trait CommandService: Send + Sync + 'static {
     /// Watches update phase transitions while the deployment serves.
     fn phases(&self) -> Option<tokio::sync::watch::Receiver<Option<(u64, proto::admin::Phase)>>>;
 
-    /// Formats one summary line of probe metrics over the last `span`.
+    /// Formats one summary line of probe metrics over the last `span` of completed buckets.
     fn probe_line(&self, span: Duration) -> Option<String>;
 
     /// Formats before/after probe metric comparisons around `switched` (UNIX ns) over `span`.

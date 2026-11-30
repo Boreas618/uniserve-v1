@@ -90,7 +90,7 @@ impl Core {
         self.clock.now()
     }
 
-    #[cfg(test)]
+    /// The fine tier's bucket width, in nanoseconds.
     pub(super) fn fine_width(&self) -> i64 {
         self.limits.fine_width
     }

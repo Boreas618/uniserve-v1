@@ -283,3 +283,98 @@ async fn a_cursor_batch_holds_no_more_rows_than_its_fetch_asks_for() {
     assert_eq!(sizes, [6, 6, 6, 2]);
     assert_eq!(total, 20.0);
 }
+
+/// Periodic per-second probe summaries read completed fine buckets rather than a rolling `[now -
+/// 1s, now]` window: samples written after the ticker's offset within each second must still
+/// appear on the next tick, while samples written before the ticker's offset must not be
+/// double-counted across consecutive ticks.
+#[test]
+fn completed_probe_lines_are_phase_independent_without_double_counting() {
+    let (obs, clock) = store(Retention::default());
+    let counter = "generation_tokens_total";
+    let latency = "inter_token_latency_seconds";
+    let names = vec![counter.to_owned(), latency.to_owned()];
+    let none = Labels::new();
+    let one_second = Duration::from_secs(1);
+
+    // Phase A: samples arrive late in each second (offset 0.8s) while ticks fire early (offset
+    // 0.2s). The rolling `window(1s)` sees only the empty in-progress bucket, whereas
+    // `completed(1s)` reads the just-completed bucket on every tick.
+    for second in [10.0, 11.0, 12.0] {
+        at(&clock, second + 0.8);
+        obs.add(counter, &none, 1, 10.0).unwrap();
+        obs.observe(latency, &none, 1, 0.005).unwrap();
+
+        at(&clock, second + 1.2);
+        let line = format::completed_line(&obs.stats(), &names, one_second)
+            .expect("completed bucket must be visible even when writes follow tick phase");
+        assert!(line.contains("generation_tokens_total +10"), "{line}");
+        assert!(line.contains("inter_token_latency_seconds "), "{line}");
+        assert!(line.contains(" n 1"), "{line}");
+
+        let window = obs.stats().series(counter).completed(one_second);
+        assert_eq!(window.sum(), Some(10.0));
+        assert_eq!(window.rate(), Some(10.0));
+    }
+
+    // Phase B: samples arrive both before (0.2s) and after (0.9s) a late tick (0.8s).
+    // Each tick must report the exact full previous bucket without double-counting the open
+    // current bucket or losing the post-tick tail of the previous bucket.
+    at(&clock, 20.2);
+    obs.add(counter, &none, 1, 10.0).unwrap();
+    at(&clock, 20.9);
+    obs.add(counter, &none, 1, 3.0).unwrap();
+
+    at(&clock, 21.2);
+    obs.add(counter, &none, 1, 10.0).unwrap();
+    at(&clock, 21.8);
+    let bucket_20 = obs.stats().series(counter).completed(one_second);
+    assert_eq!(bucket_20.sum(), Some(13.0));
+    assert_eq!(bucket_20.rate(), Some(13.0));
+    let line_20 = format::completed_line(&obs.stats(), &names, one_second).unwrap();
+    assert_eq!(line_20, "generation_tokens_total +13");
+
+    at(&clock, 21.9);
+    obs.add(counter, &none, 1, 3.0).unwrap();
+    at(&clock, 22.2);
+    obs.add(counter, &none, 1, 10.0).unwrap();
+    at(&clock, 22.8);
+    let bucket_21 = obs.stats().series(counter).completed(one_second);
+    assert_eq!(bucket_21.sum(), Some(13.0));
+    assert_eq!(bucket_21.rate(), Some(13.0));
+
+    // Multi-second completed windows sum exact closed buckets and exclude the open bucket (23s).
+    at(&clock, 23.1);
+    obs.add(counter, &none, 1, 99.0).unwrap();
+    let three_seconds = obs
+        .stats()
+        .series(counter)
+        .completed(Duration::from_secs(3));
+    assert_eq!(three_seconds.sum(), Some(36.0));
+    assert_eq!(three_seconds.rate(), Some(12.0));
+    assert_eq!(
+        obs.stats().series(counter).completed(Duration::ZERO).sum(),
+        None
+    );
+
+    // A span smaller than the fine bucket width rounds up to one complete bucket with a matching
+    // effective duration so rate stays exact.
+    let (wide_store, wide_clock) = store(Retention {
+        fine: Tier {
+            width: Duration::from_secs(2),
+            keep: Duration::from_secs(20),
+        },
+        coarse: Tier {
+            width: Duration::from_secs(10),
+            keep: Duration::from_secs(60),
+        },
+        events: Duration::from_secs(20),
+        capacity: 4,
+    });
+    at(&wide_clock, 10.5);
+    wide_store.add(counter, &none, 1, 20.0).unwrap();
+    at(&wide_clock, 12.1);
+    let wide = wide_store.stats().series(counter).completed(one_second);
+    assert_eq!(wide.sum(), Some(20.0));
+    assert_eq!(wide.rate(), Some(10.0));
+}
