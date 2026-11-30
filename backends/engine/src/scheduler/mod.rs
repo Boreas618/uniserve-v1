@@ -29,7 +29,6 @@ mod bounds;
 pub(crate) mod cost;
 mod entry;
 mod group;
-mod holding;
 mod images;
 mod media;
 mod package;
@@ -44,7 +43,7 @@ pub(crate) use stats::STATS_PERIOD;
 pub(crate) mod tests;
 mod types;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -186,9 +185,6 @@ pub struct Scheduler {
     ledger: cost::Ledger,
     /// The execution cache: each request's immutable inputs, from its arrival to its `Forget`.
     cache: HashMap<RequestId, Entry>,
-    /// The running requests holding each shared block, per group, kept as the machine's
-    /// tables change ([`holding::Holding`]): read every step, through `&self`.
-    holding: std::cell::RefCell<holding::Holding>,
     /// The requests that arrived and wait for a slot, in arrival order.
     waiting: VecDeque<RequestId>,
     /// Requests of the daemon that took the id of a warm-up request still held, with their event
@@ -281,6 +277,9 @@ pub struct Scheduler {
     blocks: Blocks,
     /// The reclaims the machine granted so far.
     granted: u64,
+    /// The keys of granted reclaims waiting to be submitted together as ring-sized `Evict`
+    /// batches ([`Scheduler::flush_evicts`]).
+    pending_evicts: Vec<storage::Key>,
     /// The keys of granted reclaims the buffer pool kept: a block a request just released stays
     /// retained in the pool until the batches its `Release` was stamped behind complete, and an
     /// `Evict` that reaches the pool before then leaves the key cached. The machine has forgotten
@@ -320,8 +319,16 @@ pub struct Scheduler {
     hosted: Vec<u8>,
     /// The keys the write policy offered to the host tier, each once ([`Scheduler::offer`]).
     offered: HashSet<storage::Key>,
-    /// The machine's `Store`s the pool has not answered, each by the key it copies.
-    storing: Vec<evoserve_core::serving::Store>,
+    /// The machine's `Store`s not yet answered by the pool, by the digest key they copy.
+    storing: HashMap<storage::Key, evoserve_core::serving::Store>,
+    /// Queued host-tier store keys waiting to be submitted in `copy_budget`-paced waves, grouped
+    /// by `(group, class)` so each `Request::Store` names one context class.
+    pending_stores: BTreeMap<(runtime::GroupId, u8), VecDeque<storage::Key>>,
+    /// Total device bytes of host-tier `Request::Store` waves currently in flight (submitted to
+    /// the pool or copying on workers) per group, bounded by `copy_budget`.
+    store_bytes_in_flight: HashMap<runtime::GroupId, u64>,
+    /// `(group, block_bytes)` accounted in `store_bytes_in_flight` for each submitted store key.
+    store_key_bytes: HashMap<storage::Key, (runtime::GroupId, u64)>,
     /// The keys of each host-tier store's copy the workers carry out, by the number of its
     /// `Store`: the copy's `Finish` names that number.
     store_copies: HashMap<u64, Vec<storage::Key>>,
@@ -368,10 +375,10 @@ pub struct Scheduler {
     /// The groups a reservation found short since the last decision: none of their preempted
     /// requests resumes at the next ([`Scheduler::readmit`]).
     shortages: std::collections::HashSet<usize>,
-    /// The groups the last step passed moves to, each with the group's batches submitted then:
-    /// a group that forms no batch in the next step is given one of no rows to carry them
-    /// ([`Scheduler::carry`]).
-    carriers: Vec<(runtime::GroupId, u64)>,
+    /// Groups with mapped moves or copies that still need a batch submission to carry them out:
+    /// cleared as soon as any batch is submitted to the group's executor, or satisfied with a
+    /// single empty carrier batch when no batch forms and the group has queue room.
+    pending_carriers: HashSet<runtime::GroupId>,
     /// The session layout's classes.
     layout_classes: Vec<runtime::Class>,
     /// The positions of a block of the appended contexts.
@@ -658,7 +665,6 @@ impl Scheduler {
             serving,
             ledger: cost::Ledger::default(),
             cache: HashMap::new(),
-            holding: std::cell::RefCell::default(),
             waiting: VecDeque::new(),
             behind_warm_up: Vec::new(),
             homes: HashMap::new(),
@@ -677,6 +683,7 @@ impl Scheduler {
             publishing: Vec::new(),
             blocks: Blocks::default(),
             granted: 0,
+            pending_evicts: Vec::new(),
             kept: Vec::new(),
             asked_idle: HashSet::new(),
             aside: Vec::new(),
@@ -687,7 +694,10 @@ impl Scheduler {
             overwritten,
             hosted,
             offered: HashSet::new(),
-            storing: Vec::new(),
+            storing: HashMap::new(),
+            pending_stores: BTreeMap::new(),
+            store_bytes_in_flight: HashMap::new(),
+            store_key_bytes: HashMap::new(),
             store_copies: HashMap::new(),
             behind_stores: Vec::new(),
             mapping_pins: HashSet::new(),
@@ -702,7 +712,7 @@ impl Scheduler {
             windows,
             preempted: HashSet::new(),
             shortages: std::collections::HashSet::new(),
-            carriers: Vec::new(),
+            pending_carriers: HashSet::new(),
             layout_classes: layout.classes.clone(),
             block_size,
             pair: Pair::new(queue, arena_groups, shapes),
@@ -885,9 +895,17 @@ impl Scheduler {
                 }
             }
             let formed = self.step();
-            // Moves past this step's copy budget start in the next one, which does not wait.
+            // Moves past this step's copy budget wait for an in-flight batch of their group to
+            // return; when a group with queued moves is idle and has no uncarried slice, the next
+            // step starts them immediately.
+            let idle_moves = self.pair.moving_groups().any(|group| {
+                !self.pending_carriers.contains(&group)
+                    && self.group_index(group).is_some_and(|index| {
+                        self.groups[index].in_flight == 0 && self.groups[index].queued.is_empty()
+                    })
+            });
             ready = formed
-                || self.pair.moving()
+                || idle_moves
                 || (!self.stopped && !self.pair.queue().arm(self.interest(), self.seen));
         }
     }
@@ -1114,6 +1132,7 @@ impl Scheduler {
 
         // A copy past its bound is given up through its group's workers: the request it holds
         // computes those tokens, or migrates, as the copy's failed answer then decides.
+        self.flush_evicts();
         if self.pair.give_up_late_copies() > 0 {
             self.pair.flush(self.executor.as_ref());
         }
@@ -1126,6 +1145,17 @@ impl Scheduler {
         });
         self.perform();
         self.respond_to_drain();
+
+        // Start the next copy-budget slice of moves for groups without an uncarried slice before
+        // forming batches so any batch formed this step carries them without an extra empty batch.
+        self.pair.flush(self.executor.as_ref());
+        let pending_carriers = &self.pending_carriers;
+        let moving = self.pair.start_moves(
+            self.executor.as_ref(),
+            self.budget.copy_budget,
+            |group| !pending_carriers.contains(&group),
+        );
+        self.pending_carriers.extend(moving);
 
         let submitted = self.submitted();
         if !self.paused {
@@ -1151,26 +1181,27 @@ impl Scheduler {
         }
         let formed = self.submitted() > submitted;
 
-        // The moves the last step passed a group are carried out by the group's next batch: one
-        // this step formed, or, when it formed none, a batch of no rows.
-        for (group, before) in std::mem::take(&mut self.carriers) {
-            let formed = self
-                .group_index(group)
-                .is_some_and(|index| self.groups[index].submitted > before);
-            if !formed {
-                self.carry(group);
-            }
+        // Groups with mapped moves or copies that did not submit a batch this step receive one
+        // empty carrier batch when they have queue room; busy groups carry them with their next
+        // real batch once an in-flight batch returns.
+        let carry_groups: Vec<runtime::GroupId> = self
+            .pending_carriers
+            .iter()
+            .copied()
+            .filter(|&group| {
+                self.group_index(group).is_some_and(|index| {
+                    let depth = u32::try_from(self.groups[index].config.queue_depth.max(1))
+                        .unwrap_or(u32::MAX);
+                    self.groups[index].in_flight < depth
+                })
+            })
+            .collect();
+        for group in carry_groups {
+            self.carry(group);
         }
+        self.flush_stores();
+        self.flush_evicts();
         self.pair.flush(self.executor.as_ref());
-        let moving = self
-            .pair
-            .start_moves(self.executor.as_ref(), self.budget.copy_budget);
-        for group in moving {
-            let submitted = self
-                .group_index(group)
-                .map_or(0, |index| self.groups[index].submitted);
-            self.carriers.push((group, submitted));
-        }
         if let Err(error) = self.pair.post() {
             self.fail(error);
             return false;
@@ -1520,6 +1551,7 @@ impl Scheduler {
             self.take(Input::Store { block });
         }
         self.perform();
+        self.flush_stores();
         self.reply_to_demote();
     }
 
@@ -1531,6 +1563,7 @@ impl Scheduler {
             self.take(Input::Reclaim { block });
         }
         self.perform();
+        self.flush_evicts();
     }
 
     /// `Resize`: the region's arena takes `units` of its part bytes; the reply is the units it
@@ -1703,29 +1736,6 @@ impl Scheduler {
 
     /// Gives `input` to the serving machine, its cost accounted.
     pub(super) fn take(&mut self, input: Input) {
-        // An input that may change a running request's table: one that names the request marks
-        // it, one that may change any table marks them all; the step's answers, placements and
-        // ends change positions only ([`holding::Holding`]).
-        match &input {
-            Input::Cancelled { request }
-            | Input::Preempt { request }
-            | Input::Resume { request }
-            | Input::Defer { request }
-            | Input::MoveGroup { request, .. }
-            | Input::Lend { request } => self.holding.get_mut().touch(RequestId(*request)),
-            Input::Arrived(_)
-            | Input::Tick { .. }
-            | Input::Nexted(_)
-            | Input::Grown(_)
-            | Input::Finished(_)
-            | Input::Learned(_)
-            | Input::Store { .. }
-            | Input::Demote { .. }
-            | Input::Stored(_)
-            | Input::Prefetch { .. }
-            | Input::Uncordon => {}
-            _ => self.holding.get_mut().touch_all(),
-        }
         let operation = match &input {
             Input::Arrived(_) => cost::Operation::Arrive,
             Input::Cancelled { .. } => cost::Operation::Cancel,

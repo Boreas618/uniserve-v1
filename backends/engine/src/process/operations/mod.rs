@@ -393,9 +393,7 @@ fn here(binding: &Arc<WeightBinding>, operation: &RankOperation) -> Result<RankR
 /// `since` (nanoseconds since the Unix epoch): its control thread's, its schedulers' and its
 /// workers'.
 fn read_spans(since: u64) -> Vec<service::span::Span> {
-    let mut spans = service::span::spans(&service::span::records());
-    spans.retain(|span| span.end >= since);
-    spans
+    service::span::spans_in(&service::span::records(), since, None)
 }
 
 /// What a peer runs each operation of the scheduler node's data plane with
@@ -448,14 +446,11 @@ fn operate(
                 .as_ref()
                 .is_some_and(|options| options.reshapes(&serving));
             let shapes = match &options {
-                // The room a shape takes follows from its forwards' allocations, whatever keys
-                // its modules are compiled under.
-                Some(options) if reshapes => super::generation::measure(
+                Some(options) if reshapes => super::generation::measure_for_room(
                     workers,
                     binding,
-                    None,
+                    options,
                     &super::shapes::runner_options(config, options)?,
-                    None,
                 )?,
                 _ => super::generation::Shapes::new(),
             };

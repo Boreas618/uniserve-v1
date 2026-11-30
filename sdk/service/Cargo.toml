@@ -17,9 +17,10 @@ libc.workspace = true
 memmap2.workspace = true
 # The MessagePack codec of the protocols whose messages are serde types (`msgpack`).
 rmp-serde.workspace = true
-# `process`: the calling user's id, which owns the fallback runtime directory (`runtime`); `fs`:
-# the seals and length of a memory file a mapping checks (`Mapping::sealed`).
-rustix = { workspace = true, features = ["fs", "net", "process"] }
+# `event`: `eventfd`/`poll` for signal watching and pidfd readiness; `fs`: memfd creation and seals
+# (`os`, `Mapping::sealed`); `net`: socket options and SCM_RIGHTS framing; `pipe`: close-on-exec
+# pipes (`os`); `process`: uid (`runtime`), thread priority (`fork_join`), and `pidfd_open` (`os`).
+rustix = { workspace = true, features = ["event", "fs", "net", "pipe", "process"] }
 serde.workspace = true
 serde_json.workspace = true
 signal-hook-registry.workspace = true

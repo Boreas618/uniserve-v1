@@ -757,24 +757,22 @@ fn forward(
     function: &str,
 ) -> Result<Vec<String>, Error> {
     let f32 = dtype_code(DType::F32);
-    // The eight inputs `Model::forward` takes (ids, parents, positions, offsets, logits, draws,
-    // sampling, and each row's next prompt token) and the past are lent Read to the model's
-    // instance; the present is lent Write.
-    let mut lent = Vec::new();
-    for _ in 0..9 {
-        lent.push(
-            registry
-                .objects_for("Model", "ToyForCausalLM")
-                .lend_payload(
-                    Objects::TENSOR_INTERFACE,
-                    Shaped::contiguous(vec![4u64, 8], f32),
-                    Extent::whole(),
-                    Access::Read,
-                    Term::Call,
-                )
-                .expect("the instance's table has room"),
-        );
-    }
+    // The ten batch inputs `Model::forward` takes (`BatchHandles`) and the past are lent Read to
+    // the model's instance; the present is lent Write.
+    let mut lend_read = || {
+        registry
+            .objects_for("Model", "ToyForCausalLM")
+            .lend_payload(
+                Objects::TENSOR_INTERFACE,
+                Shaped::contiguous(vec![4u64, 8], f32),
+                Extent::whole(),
+                Access::Read,
+                Term::Call,
+            )
+            .expect("the instance's table has room")
+    };
+    let batch: evoserve::model::BatchHandles = std::array::from_fn(|_| lend_read());
+    let past = lend_read();
     let present = registry
         .objects_for("Model", "ToyForCausalLM")
         .lend_payload(
@@ -803,10 +801,8 @@ fn forward(
             model,
             function,
             0u32,
-            [
-                lent[0], lent[1], lent[2], lent[3], lent[4], lent[5], lent[6], lent[7],
-            ],
-            vec![("kv".to_owned(), lent[8], present)],
+            batch,
+            vec![("kv".to_owned(), past, present)],
             Vec::<evoserve::request::Request>::new(),
             // No media request's buffers.
             Vec::<(String, u32)>::new(),
@@ -1027,7 +1023,9 @@ fn a_handle_lent_to_another_module_instance_names_nothing_for_this_one() {
     };
     let elsewhere = unnamed(&reads);
     let present = unnamed(&writes)[0];
-    assert!(elsewhere.len() >= 9, "{elsewhere:?}");
+    let batch_len = evoserve::model::BatchHandles::default().len();
+    assert!(elsewhere.len() > batch_len, "{elsewhere:?}");
+    let batch: evoserve::model::BatchHandles = std::array::from_fn(|i| elsewhere[i]);
     type Output = (
         Option<u32>,
         Option<u32>,
@@ -1044,17 +1042,8 @@ fn a_handle_lent_to_another_module_instance_names_nothing_for_this_one() {
             model,
             "forward",
             0u32,
-            [
-                elsewhere[0],
-                elsewhere[1],
-                elsewhere[2],
-                elsewhere[3],
-                elsewhere[4],
-                elsewhere[5],
-                elsewhere[6],
-                elsewhere[7],
-            ],
-            vec![("kv".to_owned(), elsewhere[8], present)],
+            batch,
+            vec![("kv".to_owned(), elsewhere[batch_len], present)],
             Vec::<evoserve::request::Request>::new(),
             // No media request's buffers.
             Vec::<(String, u32)>::new(),
@@ -1578,8 +1567,12 @@ fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
             Argument::Read(lend(vec![8], DType::U32, Access::Read)),
             Argument::Read(lend(vec![8], DType::I32, Access::Read)),
             Argument::Read(lend(vec![3], DType::U32, Access::Read)),
+            Argument::Integer(evoserve::progress::Rule::Standard.code() as i128),
             Argument::Read(lend(vec![3], DType::F32, Access::Read)),
             Argument::Read(lend(vec![2, 8], DType::F32, Access::Read)),
+            Argument::Integer(0),
+            Argument::Integer(0),
+            Argument::Integer(0),
             Argument::Write(lend(vec![8], DType::U32, Access::Write)),
             Argument::Write(lend(vec![8], DType::U32, Access::Write)),
         ]

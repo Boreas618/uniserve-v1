@@ -432,7 +432,7 @@ reason = "performs outputs itself: the engine allocates, copies and launches on 
 
 [[workspace.metadata.rules.pending.unsafe]]
 crates = ["evoserve"]
-reason = "the guest half of the module boundary: the imports and exports of `abi.rs`, `base.rs` and `entropy.rs`, and objects whose handles cross the boundary as addresses (`register.rs`, `wire/interface.rs`, `kernel.rs`, `runtime/processor.rs`), which a per-instance handle table replaces"
+reason = "the guest half of the module boundary: the imports and exports of `abi.rs`, `base.rs` and `entropy.rs`, the trap-safe per-instance dispatch table in `wire/interface.rs`, and the remaining raw handle bridges in `kernel.rs` and `runtime/processor.rs`"
 
 [[workspace.metadata.rules.pending.unsafe]]
 crates = ["ops"]
@@ -457,10 +457,6 @@ reason = "performs outputs itself, until those parts are backends"
 [[workspace.metadata.rules.pending.disallowed]]
 crates = ["evoserve-cli"]
 reason = "connects to the daemon's command socket (`serve.rs`, `stats.rs`)"
-
-[[workspace.metadata.rules.pending.disallowed]]
-crates = ["evoserve"]
-reason = "checks the objects whose handles cross the module boundary as addresses by their `type_name` (`register.rs`, `kernel.rs`)"
 
 [[workspace.metadata.rules.pending.disallowed]]
 crates = ["proto"]

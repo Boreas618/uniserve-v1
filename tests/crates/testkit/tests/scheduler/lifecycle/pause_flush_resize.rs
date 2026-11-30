@@ -91,10 +91,14 @@ fn a_flush_evicts_the_published_blocks_no_request_holds() {
     flush(&mut harness);
     harness.run_until(10, |harness| {
         let responses = harness.responses().into_iter();
-        let evictions = responses
+        let evicted_keys: usize = responses
             .filter(|(request, _)| matches!(request, Request::Evict { .. }))
-            .filter(|(_, completion)| matches!(completion, Completion::Evicted { .. }));
-        evictions.count() >= 3
+            .filter_map(|(_, completion)| match completion {
+                Completion::Evicted { keys } => Some(keys.len()),
+                _ => None,
+            })
+            .sum();
+        evicted_keys >= 3
     });
     let mut gone = evicted(&harness);
     gone.sort_unstable_by_key(|key| key.0);

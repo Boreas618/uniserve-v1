@@ -50,34 +50,7 @@ fn image_condition(media: &[u8], pixels: std::ops::Range<usize>) -> ConditionRea
     }
 }
 
-/// A stereo 16-bit PCM WAV of `samples` samples at `rate`, written here.
-fn synthetic_wav(rate: u32, samples: usize) -> Vec<u8> {
-    // Two channels of two bytes: four bytes per sample.
-    let data_bytes = u32::try_from(samples * 4).expect("a small track");
-    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt ");
-    // The 16-byte PCM format chunk: format 1, channels, rate, byte rate,
-    // block alignment and bits per sample.
-    wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&2u16.to_le_bytes());
-    wav.extend_from_slice(&rate.to_le_bytes());
-    wav.extend_from_slice(&(rate * 4).to_le_bytes());
-    wav.extend_from_slice(&4u16.to_le_bytes());
-    wav.extend_from_slice(&16u16.to_le_bytes());
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&data_bytes.to_le_bytes());
-    for sample in 0..samples {
-        let value = ((sample % 64) as i16 - 32) * 512;
-        wav.extend_from_slice(&value.to_le_bytes());
-        wav.extend_from_slice(&(-value).to_le_bytes());
-    }
-    wav
-}
-
-/// The transform that keeps 800 samples of [`synthetic_wav`]`(44_100, 1_000)` from
+/// The transform that keeps 800 samples of [`crate::stereo_wav`]`(44_100, 1_000)` from
 /// sample 100 and brings them to 16 kHz: `ceil(16000 * 800 / 44100)` samples.
 const AUDIO: AudioTransform = AudioTransform {
     native_rate: 44_100,
@@ -145,7 +118,7 @@ fn images_refuse_a_product_of_another_extent() {
 #[cfg(feature = "ffmpeg")]
 #[test]
 fn audio_refuses_a_track_at_another_rate_or_with_fewer_samples() {
-    let media = synthetic_wav(44_100, 1_000);
+    let media = crate::stereo_wav(44_100, 1_000);
     let mut out = vec![0.0f32; AUDIO.samples * 2];
     read_audio(&media, &AUDIO, &mut out).expect("the transform's track reads");
 
@@ -168,7 +141,7 @@ fn audio_refuses_a_track_at_another_rate_or_with_fewer_samples() {
     ));
 }
 
-/// The samples of [`synthetic_wav`] in a Sun AU file: a container FFmpeg reads, but none of the
+/// The samples of [`crate::stereo_wav`] in a Sun AU file: a container FFmpeg reads, but none of the
 /// demuxers audio tracks are read through.
 #[cfg(feature = "ffmpeg")]
 fn synthetic_au(rate: u32, samples: usize) -> Vec<u8> {
@@ -195,7 +168,7 @@ fn synthetic_au(rate: u32, samples: usize) -> Vec<u8> {
 fn audio_is_read_only_through_its_demuxers() {
     use crate::probe::decoded_track;
 
-    let wav = decoded_track(&synthetic_wav(44_100, 1_000)).expect("a WAV track decodes");
+    let wav = decoded_track(&crate::stereo_wav(44_100, 1_000)).expect("a WAV track decodes");
     assert_eq!((wav.rate, wav.channels, wav.samples), (44_100, 2, 1_000));
 
     let au = synthetic_au(44_100, 1_000);
@@ -210,7 +183,7 @@ fn audio_is_read_only_through_its_demuxers() {
 #[test]
 fn an_audio_track_past_the_sample_bound_is_refused() {
     let samples = usize::try_from(crate::probe::readable::AUDIO_SAMPLES).unwrap() + 1;
-    let long = synthetic_wav(48_000, samples);
+    let long = crate::stereo_wav(48_000, samples);
     let decoded = crate::probe::decoded_track(&long);
     assert!(matches!(decoded, Err(Error::Invalid(_))), "{decoded:?}");
 }
@@ -292,7 +265,7 @@ fn readers_refuse_a_transform_the_host_cannot_address() {
     let mut no_samples = Vec::new();
     assert!(matches!(
         read_audio(
-            &synthetic_wav(44_100, 1_000),
+            &crate::stereo_wav(44_100, 1_000),
             &samples_transform,
             &mut no_samples
         ),

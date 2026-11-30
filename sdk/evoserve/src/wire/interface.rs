@@ -147,14 +147,75 @@ fn decode_reply<R: DeserializeOwned>(reply: &[u8]) -> Result<R> {
     }
 }
 
+/// Per-instance registration table backing wasm32 interface dispatch with bounded integer indices
+/// instead of raw pointers crossing the Wasm ABI.
+///
+/// Each entry lives in its own heap-allocated `Box<UnsafeCell<Handler>>` so growing the table
+/// never moves an active entry, and the table's `RefCell` borrow is released before invoking the
+/// handler so a Wasm `unreachable` trap (which skips stack `Drop`s under `panic = "abort"`) can
+/// never leave a borrow flag poisoned across subsequent calls into the same instance.
+#[cfg(target_arch = "wasm32")]
+mod table {
+    use std::cell::{RefCell, UnsafeCell};
+    use std::pin::Pin;
+
+    use super::Interface;
+    use crate::{abi, base};
+
+    type Handler = Box<dyn FnMut(u32, &[u8]) -> Vec<u8>>;
+
+    thread_local! {
+        static REGISTRATIONS: RefCell<Vec<Pin<Box<UnsafeCell<Handler>>>>> =
+            const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn register<I: Interface + ?Sized + 'static>(
+        key: &str,
+        mut implementation: Box<I>,
+    ) {
+        let handler: Handler = Box::new(move |method, input| {
+            match I::dispatch(implementation.as_mut(), method, input) {
+                Ok(output) => output,
+                Err(error) => {
+                    abi::encode(&Err::<(), String>(error.to_string())).unwrap_or_default()
+                }
+            }
+        });
+        let entry = REGISTRATIONS.with(|table| {
+            let mut slots = table.borrow_mut();
+            let index = slots.len();
+            slots.push(Box::pin(UnsafeCell::new(handler)));
+            index
+        });
+        base::register(I::NAME, key, entry, trampoline);
+    }
+
+    extern "C" fn trampoline(entry: usize, method: u32, input: usize, len: usize) -> u64 {
+        let input = abi::guest::input(input, len);
+        let reply = dispatch(entry, method, &input);
+        abi::guest::give(&reply)
+    }
+
+    fn dispatch(entry: usize, method: u32, input: &[u8]) -> Vec<u8> {
+        let ptr = REGISTRATIONS.with(|table| table.borrow().get(entry).map(|slot| slot.get()));
+        let Some(ptr) = ptr else {
+            return abi::encode(&Err::<(), String>(format!(
+                "unknown interface registration {entry}"
+            )))
+            .unwrap_or_default();
+        };
+        // SAFETY: `entry` was bounds-checked against `REGISTRATIONS`, each slot is heap-pinned in
+        // its own `Box<UnsafeCell<Handler>>` for the lifetime of the Wasm instance, and a Wasm
+        // instance runs single-threaded with re-entrant `base::call` targeting distinct entries.
+        let handler = unsafe { &mut *ptr };
+        handler(method, input)
+    }
+}
+
 /// Registers `implementation` of the interface `I` at the path `key`.
 #[cfg(target_arch = "wasm32")]
 pub fn register<I: Interface + ?Sized + 'static>(key: &str, implementation: Box<I>) {
-    // The table holds the implementation behind a thin pointer, which the base hands back to
-    // `trampoline::<I>` on every call. A registration lives as long as the instance.
-    let entry = Box::into_raw(Box::new(implementation));
-
-    base::register(I::NAME, key, entry as usize, trampoline::<I>);
+    table::register(key, implementation);
 }
 
 /// Outside wasm32, packages do not register into a native transport: every package runs in
@@ -165,33 +226,6 @@ pub fn register<I: Interface + ?Sized + 'static>(key: &str, implementation: Box<
     reason = "matches the wasm32 signature that takes a trait-object Box<I>"
 )]
 pub fn register<I: Interface + ?Sized + 'static>(_key: &str, _implementation: Box<I>) {}
-
-/// The [`abi::Dispatch`] of the interface `I`: the function the base calls a registration of
-/// `I` through.
-#[cfg(target_arch = "wasm32")]
-extern "C" fn trampoline<I: Interface + ?Sized + 'static>(
-    entry: usize,
-    method: u32,
-    input: usize,
-    len: usize,
-) -> u64 {
-    let input = abi::guest::input(input, len);
-    abi::guest::give(&dispatched::<I>(entry, method, &input))
-}
-
-/// The message of method `method` of the registration `entry` of `I` called on `input`: its
-/// result, or its error.
-#[cfg(target_arch = "wasm32")]
-fn dispatched<I: Interface + ?Sized + 'static>(entry: usize, method: u32, input: &[u8]) -> Vec<u8> {
-    // SAFETY: the base passes back the `entry` that `register::<I>` made of a `Box<Box<I>>`,
-    // which no other call borrows: an instance runs one call at a time.
-    let implementation = unsafe { &mut **(entry as *mut Box<I>) };
-
-    match I::dispatch(implementation, method, input) {
-        Ok(output) => output,
-        Err(error) => abi::encode(&Err::<(), String>(error.to_string())).unwrap_or_default(),
-    }
-}
 
 /// The message of a dispatched method's result: `Ok(value)` as `Result<T, String>`.
 ///

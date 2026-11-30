@@ -437,16 +437,9 @@ fn stage_kernels(
     });
     // The kernel sources of the generation's packages, each file read by its digest unless the
     // serving generation holds it at the same digest.
-    let sources = match (options, held.first()) {
-        (Some(options), Some(serving)) => Some(Arc::new(
-            crate::modules::sources(
-                &options.stated.builtins,
-                options.stated.package.as_ref(),
-                Some(serving.sources()),
-            )
-            .context("reading the kernel sources of the generation's packages")?,
-        )),
-        _ => None,
+    let sources = match options {
+        Some(options) => generation_sources(&options.stated, held.first())?,
+        None => None,
     };
     let plan = match options {
         None => Plan::Kernels,
@@ -1220,6 +1213,40 @@ fn unreached(
         .collect()
 }
 
+/// Reads the kernel sources of `stated`'s packages, reusing unchanged files already held by
+/// `serving` when one is present.
+fn generation_sources(
+    stated: &proto::config::GraphOptions,
+    serving: Option<&Arc<ops::Generation>>,
+) -> Result<Option<Arc<ops::compute::Sources>>> {
+    let Some(serving) = serving else {
+        return Ok(None);
+    };
+    Ok(Some(Arc::new(
+        crate::modules::sources(
+            &stated.builtins,
+            stated.package.as_ref(),
+            Some(serving.sources()),
+        )
+        .context("reading the kernel sources of the generation's packages")?,
+    )))
+}
+
+/// Measures every worker's runners' shapes for a room query (`MeasureRoom` on the scheduler node
+/// and `DataOperation::UpdateRoom` on peer nodes), keying the profiling context against `stated`'s
+/// kernel sources so packages introducing new kernel source files resolve them instead of failing
+/// against the serving epoch's source table.
+pub(crate) fn measure_for_room(
+    workers: &[Arc<Worker>],
+    binding: &WeightBinding,
+    stated: &proto::config::GraphOptions,
+    runners: &GraphOptions,
+) -> Result<Shapes> {
+    let held = serving_kernels(workers)?;
+    let sources = generation_sources(stated, held.first())?;
+    measure(workers, binding, Some(&held), runners, sources.as_ref())
+}
+
 /// What a generation update would take on every rank's device, this process's ranks then every
 /// peer's ([`update_room`]), measured without loading anything: with `recapture`, a generation
 /// that places the probes elsewhere, every graph is captured again; with `options`, the
@@ -1240,10 +1267,8 @@ pub(crate) fn room(
     (recapture, options): (bool, Option<&Options>),
 ) -> Result<Vec<UpdateRoom>> {
     let shapes = match options {
-        // The room a shape takes follows from its forwards' allocations, whatever keys its
-        // modules are compiled under.
         Some(options) if options.reshapes => {
-            measure(workers, binding, None, &options.runners, None)?
+            measure_for_room(workers, binding, &options.stated, &options.runners)?
         }
         _ => Shapes::new(),
     };

@@ -105,6 +105,11 @@ pub struct DeviceLedger {
     mapped: HashMap<u64, Held>,
     /// Direct model ranges whose `Map` has already been submitted to `model`.
     followed: HashSet<usize>,
+    /// Subset of `followed` mapped only implicitly via `follow` (untracked allocations or
+    /// narrowed slice leases without explicit `map`/`unmap`), so a later tracked `map` reusing the
+    /// same virtual address cleanly retires the implicit mapping (while still refusing
+    /// `Rule::Leased` if any lease of the old holder lives).
+    implicit_followed: HashSet<usize>,
     /// Model ranges whose contents are tracked by the ledger (`place` or a filling write).
     written: HashSet<usize>,
     /// Model ranges that have a non-filling write issued since their last full observation/map, so
@@ -150,6 +155,7 @@ impl DeviceLedger {
             leases: HashMap::new(),
             mapped: HashMap::new(),
             followed: HashSet::new(),
+            implicit_followed: HashSet::new(),
             written: HashSet::new(),
             unobserved_writes: HashSet::new(),
             units_seen: HashSet::new(),
@@ -282,6 +288,7 @@ impl DeviceLedger {
 
     fn follow(&mut self, range: usize) -> std::result::Result<(), Refusal> {
         if self.followed.insert(range) {
+            self.implicit_followed.insert(range);
             self.untracked_maps += 1;
             self.take("map", DeviceInput::Map { range })?;
         }
@@ -544,10 +551,15 @@ impl DeviceLedger {
 
     /// Grants traced lease `lease` of directly addressed `range`.
     pub fn grant(&mut self, lease: u64, range: Range) -> std::result::Result<(), Refusal> {
-        let range = self.ensure_range(range)?;
-        self.follow(range)?;
+        let range_id = self.ensure_range(range)?;
+        if let Range::Address(address) = range
+            && self.mapped.get(&address) == Some(&Held::Unmapped)
+        {
+            self.mapped.remove(&address);
+        }
+        self.follow(range_id)?;
         let model_lease = self.model.counts().3;
-        self.take("grant", DeviceInput::Grant { range })?;
+        self.take("grant", DeviceInput::Grant { range: range_id })?;
         self.leases.insert(lease, model_lease);
         Ok(())
     }
@@ -576,6 +588,13 @@ impl DeviceLedger {
             self.take("grow", DeviceInput::Grow { unit })?;
         }
         let range_id = self.ensure_range(range)?;
+        if self.implicit_followed.remove(&range_id) {
+            self.take("release", DeviceInput::Release { range: range_id })?;
+            self.mapped.insert(address, Held::Retiring);
+            self.take("unmap", DeviceInput::Unmap { range: range_id })?;
+            self.followed.remove(&range_id);
+        }
+        self.take("map", DeviceInput::Map { range: range_id })?;
         self.mapped.insert(address, Held::Owned);
         self.followed.insert(range_id);
         // Direct ranges may be populated by uninstrumented CUDA kernels, CPU writes into
@@ -583,7 +602,7 @@ impl DeviceLedger {
         // via `fill_untracked`, while `place` on pages still enforces strict `NoUninitRead`.
         self.written.remove(&range_id);
         self.unobserved_writes.remove(&range_id);
-        self.take("map", DeviceInput::Map { range: range_id })
+        Ok(())
     }
 
     /// Gives up directly addressed `range` (stays mapped until `unmap`).
@@ -629,8 +648,11 @@ impl DeviceLedger {
         }
         let range_id = self.ensure_range(range)?;
         self.follow(range_id)?;
+        self.take("unmap", DeviceInput::Unmap { range: range_id })?;
         self.mapped.insert(address, Held::Unmapped);
-        self.take("unmap", DeviceInput::Unmap { range: range_id })
+        self.followed.remove(&range_id);
+        self.implicit_followed.remove(&range_id);
+        Ok(())
     }
 
     /// Places page `range` for a new holder: its contents are uninitialized until a filling write
@@ -1074,5 +1096,117 @@ mod tests {
             ledger.issue(0x10, None, region, (false, false), false, Some(1), false),
             Ok(())
         );
+    }
+
+    #[test]
+    fn va_reuse_between_untracked_and_tracked_mappings_enforces_leases_and_double_map() {
+        let mut ledger = DeviceLedger::new();
+        let va = Range::Address(0x6000_0000);
+
+        // Untracked allocation grants and returns a lease at `va`.
+        assert_eq!(ledger.grant(1, va), Ok(()));
+        assert_eq!(ledger.return_lease(1), Ok(()));
+
+        // Tracked mapping reusing `va` retires the implicit mapping and maps cleanly.
+        assert_eq!(ledger.map(va), Ok(()));
+
+        // Double explicit map of a tracked mapping still refuses `Rule::Address`.
+        assert_eq!(
+            ledger.map(va),
+            Err(Refusal {
+                op: "map",
+                rule: Rule::Address,
+            })
+        );
+
+        // Explicit release + unmap frees `va`.
+        assert_eq!(ledger.release(va), Ok(()));
+        assert_eq!(ledger.unmap(va, false), Ok(()));
+
+        // A later untracked allocation reusing `va` can grant a lease without hitting `Rule::Owner`.
+        assert_eq!(ledger.grant(2, va), Ok(()));
+
+        // While lease 2 is still live, a tracked map over `va` refuses `Rule::Leased`.
+        assert_eq!(
+            ledger.map(va),
+            Err(Refusal {
+                op: "unmap",
+                rule: Rule::Leased,
+            })
+        );
+
+        // Once lease 2 returns, the tracked map succeeds.
+        assert_eq!(ledger.return_lease(2), Ok(()));
+        assert_eq!(ledger.map(va), Ok(()));
+    }
+
+    #[test]
+    fn between_batches_copy_after_report_is_allowed_while_batched_copy_before_report_refuses() {
+        let mut ledger = DeviceLedger::new();
+        let s0 = 0x10;
+        let host = Range::Address(0x7000_0000);
+        let dev = Range::Address(0x7100_0000);
+
+        assert_eq!(ledger.grant(1, host), Ok(()));
+        assert_eq!(ledger.grant(2, dev), Ok(()));
+        // An unawaited copy tagged with batch 1 prevents reporting batch 1 completed.
+        assert_eq!(
+            ledger.issue(
+                s0,
+                Some((rank(0), 1)),
+                dev,
+                (false, false),
+                false,
+                Some(2),
+                false
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            ledger.issue(
+                s0,
+                Some((rank(0), 1)),
+                host,
+                (true, true),
+                false,
+                Some(1),
+                false
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            ledger.report(rank(0), 1),
+            Err(Refusal {
+                op: "report",
+                rule: Rule::Completion,
+            })
+        );
+
+        // Once the point behind batch 1 is observed, batch 1 reports cleanly and a subsequent
+        // between-batches (`None`) async copy may remain in flight while batch 2 runs and ends.
+        assert_eq!(ledger.record(s0, 1), Ok(()));
+        assert_eq!(ledger.observe(1), Ok(()));
+        assert_eq!(ledger.return_lease(1), Ok(()));
+        assert_eq!(ledger.return_lease(2), Ok(()));
+        assert_eq!(ledger.report(rank(0), 1), Ok(()));
+
+        assert_eq!(ledger.grant(3, host), Ok(()));
+        assert_eq!(ledger.grant(4, dev), Ok(()));
+        assert_eq!(
+            ledger.issue(s0, None, dev, (false, false), false, Some(4), false),
+            Ok(())
+        );
+        assert_eq!(
+            ledger.issue(s0, None, host, (true, true), false, Some(3), false),
+            Ok(())
+        );
+        // Batch 2 can report completed without waiting for the unbatched background copy.
+        assert_eq!(ledger.report(rank(0), 2), Ok(()));
+
+        // Observing the background copy's point lets its leases return cleanly.
+        assert_eq!(ledger.record(s0, 2), Ok(()));
+        assert_eq!(ledger.observe(2), Ok(()));
+        assert_eq!(ledger.return_lease(3), Ok(()));
+        assert_eq!(ledger.return_lease(4), Ok(()));
     }
 }

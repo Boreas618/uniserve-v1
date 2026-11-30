@@ -35,12 +35,10 @@ import json
 import re
 import signal
 import subprocess
-import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
 from evoserve_testing import admin, chat, packages
 from evoserve_testing.assets import CHECKPOINTS
@@ -143,62 +141,24 @@ def two_replicas() -> dict[str, Any]:
     }
 
 
-class Loop:
-    """A closed loop of greedy requests, one client per prompt, that records
-    every completion and every failure as it happens.
-    """  # noqa: D205
+def _start_loop(base_url: str) -> chat.Traffic:
+    """Start the greedy ignore-EOS traffic loop used by the schedule tests."""
+    return chat.Traffic(
+        base_url,
+        NAME,
+        PROMPTS,
+        MAX_TOKENS,
+        **chat.GREEDY,
+        **chat.NO_THINKING,
+        ignore_eos=True,
+    )
 
-    def __init__(self, base_url: str) -> None:
-        self.base_url = base_url
-        self.failures: list[str] = []
-        self.completed = 0
-        self._progress = threading.Condition()
-        self._stop = threading.Event()
-        self._threads = [
-            threading.Thread(target=self._loop, args=(prompt,), daemon=True)
-            for prompt in PROMPTS
-        ]
-        for thread in self._threads:
-            thread.start()
 
-    def served(self, count: int) -> None:
-        """Wait until the loop completed `count` requests, or one failed."""
-        with self._progress:
-            self._progress.wait_for(
-                lambda: self.completed >= count or bool(self.failures),
-                timeout=chat.COMPLETION_S,
-            )
-        assert not self.failures, self.failures
-        assert self.completed >= count, (self.completed, count)
-
-    def _loop(self, prompt: str) -> None:
-        while not self._stop.is_set():
-            try:
-                chat.complete(
-                    self.base_url,
-                    chat.body(
-                        NAME,
-                        prompt,
-                        MAX_TOKENS,
-                        **chat.GREEDY,
-                        **chat.NO_THINKING,
-                        ignore_eos=True,
-                    ),
-                )
-            except httpx.HTTPError as error:
-                with self._progress:
-                    self.failures.append(f"{prompt!r}: {error!r}")
-                    self._progress.notify_all()
-                return
-            with self._progress:
-                self.completed += 1
-                self._progress.notify_all()
-
-    def stop(self) -> None:
-        """End the loop once every request in flight responded."""
-        self._stop.set()
-        for thread in self._threads:
-            thread.join(chat.COMPLETION_S)
+def _expect_served(loop: chat.Traffic, count: int) -> None:
+    """Wait up to ``chat.COMPLETION_S`` for `count` healthy completions."""
+    loop.served(count, timeout=chat.COMPLETION_S)
+    assert not loop.failures, loop.failures
+    assert loop.completed >= count, (loop.completed, count)
 
 
 def per_replica(server: Server, name: str) -> dict[str, float]:
@@ -236,11 +196,11 @@ def test_two_schedules_composed_by_role_divide_prefill_and_decode_under_load(
         calibration=deployments.calibration(),
     ) as server:
         before = per_replica(server, IMPORTS)
-        loop = Loop(server.base_url)
+        loop = _start_loop(server.base_url)
         try:
-            loop.served(4 * len(PROMPTS))
+            _expect_served(loop, 4 * len(PROMPTS))
         finally:
-            loop.stop()
+            loop.stop(timeout=chat.COMPLETION_S)
         completed = loop.completed
 
         def imported() -> dict[str, float]:
@@ -377,21 +337,21 @@ def test_a_mounted_schedule_is_replaced_and_rolled_back_under_load(
     ) as server:
         assert server.package is not None
         main = server.package / "src" / "main.rs"
-        loop = Loop(server.base_url)
+        loop = _start_loop(server.base_url)
         try:
-            loop.served(len(PROMPTS))
+            _expect_served(loop, len(PROMPTS))
 
             # The replacement: a program, swapped at the next step.
             main.write_text(PROGRAM_MAIN)
             replaced = admin.revision(admin.change(server, {}))
-            loop.served(loop.completed + len(PROMPTS))
+            _expect_served(loop, loop.completed + len(PROMPTS))
 
             # The rollback: a generation on trial, interrupted.
             main.write_text(GENERATION_MAIN)
             rolled_back = interrupted_on_trial(server)
-            loop.served(loop.completed + len(PROMPTS))
+            _expect_served(loop, loop.completed + len(PROMPTS))
         finally:
-            loop.stop()
+            loop.stop(timeout=chat.COMPLETION_S)
         mounted = logged(server, MOUNTED)
         released = logged(server, RELEASED)
         revealed = logged(server, REVEALED)

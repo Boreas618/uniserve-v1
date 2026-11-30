@@ -421,34 +421,6 @@ mod tests {
     use crate::subprocess::{ErrorKind, expect_media};
     use std::os::unix::net::UnixStream;
 
-    /// A stereo 16-bit PCM WAV of `samples` samples at `rate`: the left channel's first sample
-    /// is -16384 and the right's 16384, half of full scale.
-    fn stereo_wav(rate: u32, samples: usize) -> Vec<u8> {
-        // Two channels of two bytes: four bytes per sample.
-        let data_bytes = u32::try_from(samples * 4).unwrap();
-        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
-        wav.extend_from_slice(b"RIFF");
-        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
-        wav.extend_from_slice(b"WAVEfmt ");
-        // The 16-byte PCM format chunk: format 1, channels, rate, byte rate, block alignment
-        // and bits per sample.
-        wav.extend_from_slice(&16u32.to_le_bytes());
-        wav.extend_from_slice(&1u16.to_le_bytes());
-        wav.extend_from_slice(&2u16.to_le_bytes());
-        wav.extend_from_slice(&rate.to_le_bytes());
-        wav.extend_from_slice(&(rate * 4).to_le_bytes());
-        wav.extend_from_slice(&4u16.to_le_bytes());
-        wav.extend_from_slice(&16u16.to_le_bytes());
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&data_bytes.to_le_bytes());
-        for sample in 0..samples {
-            let value = ((sample % 64) as i16 - 32) * 512;
-            wav.extend_from_slice(&value.to_le_bytes());
-            wav.extend_from_slice(&(-value).to_le_bytes());
-        }
-        wav
-    }
-
     #[test]
     fn subprocess_service_handles_ping_memfd_probe_and_errors() {
         let service = Service::new();
@@ -457,7 +429,7 @@ mod tests {
             Response::Pong
         );
 
-        let wav = stereo_wav(16_000, 100);
+        let wav = crate::stereo_wav(16_000, 100);
         let fd = seal_to_memfd(&wav).unwrap();
         let (reply, out_fds) = service.dispatch(
             Request::DecodedTrack {
@@ -497,7 +469,7 @@ mod tests {
 
         // Four samples kept at the track's own rate: interleaved stereo `f32`, the first pair
         // at half of full scale.
-        let wav = stereo_wav(16_000, 100);
+        let wav = crate::stereo_wav(16_000, 100);
         let input_fd = seal_to_memfd(&wav).unwrap();
         client_conn
             .send_with(

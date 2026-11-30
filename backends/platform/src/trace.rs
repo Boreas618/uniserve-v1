@@ -268,10 +268,19 @@ fn append(kind: &str, fields: impl FnOnce(&mut Trace, &mut String)) {
 }
 
 /// Records `kind` in the trace file (if active for `kind`) and applies `op` to the live ledger
-/// (if active), under one shared lock. Surfaces any pending refusal from an earlier `Drop` site
-/// or any refusal from `op`.
-fn apply_model(
+/// (if active), under one shared lock.
+///
+/// When `pre_effect` is true (operations checked *before* submitting GPU work, such as `issue`,
+/// `step`, `entry`, `place`, `report`), any pending refusal from an earlier infallible site
+/// aborts *before* recording or applying `op` so no phantom live use enters the model.
+///
+/// When `pre_effect` is false (facts that *already occurred* on the GPU, such as `observe` or
+/// `wait`), the trace record and `op(ledger)` are applied first so the model stays faithful to
+/// completed GPU state (preventing cascading `Rule::Return` errors when leases drop), and any
+/// earlier pending refusal is surfaced afterwards.
+fn apply_model_checked(
     kind: &str,
+    pre_effect: bool,
     fields: impl FnOnce(&mut String),
     op: impl FnOnce(&mut crate::ledger::DeviceLedger) -> std::result::Result<(), crate::ledger::Refusal>,
 ) -> crate::Result<()> {
@@ -284,18 +293,42 @@ fn apply_model(
         return Ok(());
     };
     let mut trace = lock(trace);
-    if write_file && let Some(file) = trace.file.as_mut() {
-        write_record(file, kind, fields);
-    }
+    let trace = &mut *trace;
     if let Some(ledger) = trace.ledger.as_mut() {
         let pending = ledger.take_pending_refusal();
+        if pre_effect && let Some(refusal) = pending {
+            return Err(crate::Error::Ledger(refusal));
+        }
+        if write_file && let Some(file) = trace.file.as_mut() {
+            write_record(file, kind, fields);
+        }
         let result = op(ledger);
         if let Some(refusal) = pending {
             return Err(crate::Error::Ledger(refusal));
         }
         result?;
+    } else if write_file && let Some(file) = trace.file.as_mut() {
+        write_record(file, kind, fields);
     }
     Ok(())
+}
+
+/// Pre-effect fallible model hook (`pre_effect = true`).
+fn apply_model(
+    kind: &str,
+    fields: impl FnOnce(&mut String),
+    op: impl FnOnce(&mut crate::ledger::DeviceLedger) -> std::result::Result<(), crate::ledger::Refusal>,
+) -> crate::Result<()> {
+    apply_model_checked(kind, true, fields, op)
+}
+
+/// Post-effect fallible model hook (`pre_effect = false`).
+fn apply_model_observed(
+    kind: &str,
+    fields: impl FnOnce(&mut String),
+    op: impl FnOnce(&mut crate::ledger::DeviceLedger) -> std::result::Result<(), crate::ledger::Refusal>,
+) -> crate::Result<()> {
+    apply_model_checked(kind, false, fields, op)
 }
 
 /// Infallible counterpart to [`apply_model`]: records any refusal in the ledger's pending slot so
@@ -735,12 +768,12 @@ pub fn wait(stream: usize, point: u64) {
     );
 }
 
-/// Fallible counterpart to [`wait`].
+/// Fallible counterpart to [`wait`]. Called after `cuStreamWaitEvent` succeeded on the device.
 pub fn try_wait(stream: usize, point: u64) -> crate::Result<()> {
     if point == 0 {
         return Ok(());
     }
-    apply_model(
+    apply_model_observed(
         "wait",
         |line| {
             let _ = write!(line, " s={stream:#x} p={point}");
@@ -763,12 +796,13 @@ pub fn observe(point: u64) {
     );
 }
 
-/// Fallible counterpart to [`observe`].
+/// Fallible counterpart to [`observe`]. Called after `cuEventSynchronize` / `cuEventQuery`
+/// observed `point` passed on the device.
 pub fn try_observe(point: u64) -> crate::Result<()> {
     if point == 0 {
         return Ok(());
     }
-    apply_model(
+    apply_model_observed(
         "observe",
         |line| {
             let _ = write!(line, " p={point}");

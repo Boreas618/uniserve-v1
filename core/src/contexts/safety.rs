@@ -3,9 +3,7 @@
 
 use vstd::prelude::*;
 
-#[cfg(verus_keep_ghost)]
 use crate::collections::DenseMap;
-#[cfg(verus_keep_ghost)]
 use crate::key::Key;
 
 #[cfg(verus_keep_ghost)]
@@ -1097,5 +1095,476 @@ impl Contexts {
         };
     }
 }
+
+// ---------------------------------------------------------------------------
+// O(1) reverse block-id and holder-count index helpers
+// ---------------------------------------------------------------------------
+
+/// Whether `m` records `cell` (`(request, ctx, block_index)`) as holding digest `d`.
+pub open(crate) spec fn has_holder(
+    m: Map<Key, Set<(int, int, int)>>,
+    d: Key,
+    cell: (int, int, int),
+) -> bool {
+    m.dom().contains(d) && m[d].contains(cell)
+}
+
+/// Ghost update of a group's holder map when cell `cell` acquires `Cell::Shared(d)`.
+pub open(crate) spec fn holders_insert(
+    m: Map<Key, Set<(int, int, int)>>,
+    d: Key,
+    cell: (int, int, int),
+) -> Map<Key, Set<(int, int, int)>> {
+    if m.dom().contains(d) {
+        m.insert(d, m[d].insert(cell))
+    } else {
+        m.insert(d, set![cell])
+    }
+}
+
+/// Ghost update of a group's holder map when cell `cell` releases `Cell::Shared(d)`.
+/// `keep_key` is true when `held[d]` stays present (either count > 1 or saturated at `usize::MAX`).
+pub open(crate) spec fn holders_remove(
+    m: Map<Key, Set<(int, int, int)>>,
+    d: Key,
+    cell: (int, int, int),
+    keep_key: bool,
+) -> Map<Key, Set<(int, int, int)>> {
+    if keep_key {
+        m.insert(d, m[d].remove(cell))
+    } else {
+        m.remove(d)
+    }
+}
+
+/// `id_index_inv` holds across any step that leaves `by_id` and all `Some(id)` entries in `shared`
+/// unchanged (including steps that only add `id: None` entries).
+pub(crate) proof fn lemma_id_index_frame(pre: Contexts, post: Contexts)
+    requires
+        pre.id_index_inv(),
+        post.by_id == pre.by_id,
+        post.shared@.len() == pre.shared@.len(),
+        forall|g: int, d: Key| #[trigger] post.has(g, d) && post.entry(g, d).id.is_some() ==>
+            pre.has(g, d) && pre.entry(g, d).id == post.entry(g, d).id,
+        forall|g: int, d: Key| #[trigger] pre.has(g, d) && pre.entry(g, d).id.is_some() ==>
+            post.has(g, d) && post.entry(g, d).id == pre.entry(g, d).id,
+    ensures
+        post.id_index_inv(),
+{
+    reveal(Contexts::id_index_inv);
+    assert forall|id: usize| #[trigger] post.by_id.map_view().contains_key(id) implies {
+        let pair = post.by_id.map_view()[id];
+        let g = pair.0 as int;
+        let d = pair.1;
+        &&& 0 <= g < post.shared@.len()
+        &&& post.has(g, d)
+        &&& post.entry(g, d).id == Some(id)
+    } by {
+        assert(pre.by_id.map_view().contains_key(id));
+        let pair = pre.by_id.map_view()[id];
+        let g = pair.0 as int;
+        let d = pair.1;
+        assert(pre.has(g, d) && pre.entry(g, d).id == Some(id));
+        assert(post.has(g, d) && post.entry(g, d).id == Some(id));
+    };
+    assert forall|g: int, d: Key| #[trigger] post.has(g, d) && post.entry(g, d).id.is_some() implies {
+        let id = post.entry(g, d).id.unwrap();
+        &&& post.by_id.map_view().contains_key(id)
+        &&& post.by_id.map_view()[id] == (g as usize, d)
+    } by {
+        assert(pre.has(g, d) && pre.entry(g, d).id == post.entry(g, d).id);
+    };
+}
+
+/// `held_inv` holds across any step that leaves `reqs`, `decls`, `num_indices`, `shared.len()`,
+/// `held`, `holders` unchanged and keeps every `unheld_named[g].wf()`.
+pub(crate) proof fn lemma_held_inv_same_reqs(pre: Contexts, post: Contexts)
+    requires
+        pre.held_inv(),
+        post.shared@.len() == pre.shared@.len(),
+        post.decls@ == pre.decls@,
+        post.num_indices == pre.num_indices,
+        post.reqs@ == pre.reqs@,
+        post.held@ == pre.held@,
+        post.holders@ == pre.holders@,
+        post.unheld_named@ == pre.unheld_named@
+            || (post.unheld_named@.len() == post.shared@.len()
+                && forall|g: int| 0 <= g < post.shared@.len() ==> (#[trigger] post.unheld_named@[g]).wf()),
+    ensures
+        post.held_inv(),
+{
+    reveal(Contexts::held_inv);
+    assert forall|g: int| 0 <= g < post.shared@.len() implies {
+        &&& Contexts::group_held_ok(#[trigger] post.held@[g], post.holders@[g])
+        &&& post.group_holders_match(g, post.holders@[g])
+    } by {
+        assert(Contexts::group_held_ok(pre.held@[g], pre.holders@[g]));
+        assert(pre.group_holders_match(g, pre.holders@[g]));
+        assert forall|r: int, c: int, k: int|
+            0 <= r < post.reqs@.len()
+            && post.reqs@[r].state == RequestState::Running
+            && post.reqs@[r].group as int == g
+            && 0 <= c < post.decls@.len()
+            && 0 <= k < post.num_indices as int implies
+            match #[trigger] post.reqs@[r].tab@[c]@[k] {
+                Cell::Shared(d) => post.holders@[g].dom().contains(d) && post.holders@[g][d].contains((r, c, k)),
+                _ => true,
+            }
+        by {
+            assert(pre.reqs@[r].tab@[c]@[k] == post.reqs@[r].tab@[c]@[k]);
+        };
+        assert forall|d: Key, cell: (int, int, int)|
+            post.holders@[g].dom().contains(d) && #[trigger] post.holders@[g][d].contains(cell) implies
+            post.cell_holds_shared(g, d, cell.0, cell.1, cell.2)
+        by {
+            assert(pre.holders@[g].dom().contains(d) && pre.holders@[g][d].contains(cell));
+            assert(pre.cell_holds_shared(g, d, cell.0, cell.1, cell.2));
+        };
+    };
+    assert forall|g: int| 0 <= g < post.shared@.len() implies (#[trigger] post.unheld_named@[g]).wf() by {
+        if post.unheld_named@ == pre.unheld_named@ {
+            assert(pre.unheld_named@[g].wf());
+        }
+    };
+}
+
+/// `held_inv` holds across any step that leaves `decls`, `num_indices`, `shared.len()`, `held`,
+/// `holders`, `unheld_named` unchanged and preserves every running request's `(group, Shared cells)`.
+pub(crate) proof fn lemma_held_inv_frame(pre: Contexts, post: Contexts)
+    requires
+        pre.held_inv(),
+        post.shared@.len() == pre.shared@.len(),
+        post.decls@ == pre.decls@,
+        post.num_indices == pre.num_indices,
+        post.held@ == pre.held@,
+        post.holders@ == pre.holders@,
+        post.unheld_named@ == pre.unheld_named@,
+        forall|r: int, c: int, k: int|
+            0 <= r < post.reqs@.len()
+            && post.reqs@[r].state == RequestState::Running
+            && 0 <= c < post.decls@.len()
+            && 0 <= k < post.num_indices as int ==>
+            match #[trigger] post.reqs@[r].tab@[c]@[k] {
+                Cell::Shared(d) => pre.cell_holds_shared(post.reqs@[r].group as int, d, r, c, k),
+                _ => true,
+            },
+        forall|g: int, d: Key, r: int, c: int, k: int|
+            #[trigger] pre.cell_holds_shared(g, d, r, c, k) ==> post.cell_holds_shared(g, d, r, c, k),
+    ensures
+        post.held_inv(),
+{
+    reveal(Contexts::held_inv);
+    assert forall|g: int| 0 <= g < post.shared@.len() implies {
+        &&& Contexts::group_held_ok(#[trigger] post.held@[g], post.holders@[g])
+        &&& post.group_holders_match(g, post.holders@[g])
+    } by {
+        assert(Contexts::group_held_ok(pre.held@[g], pre.holders@[g]));
+        assert(pre.group_holders_match(g, pre.holders@[g]));
+        assert forall|r: int, c: int, k: int|
+            0 <= r < post.reqs@.len()
+            && post.reqs@[r].state == RequestState::Running
+            && post.reqs@[r].group as int == g
+            && 0 <= c < post.decls@.len()
+            && 0 <= k < post.num_indices as int implies
+            match #[trigger] post.reqs@[r].tab@[c]@[k] {
+                Cell::Shared(d) => post.holders@[g].dom().contains(d) && post.holders@[g][d].contains((r, c, k)),
+                _ => true,
+            }
+        by {
+            match post.reqs@[r].tab@[c]@[k] {
+                Cell::Shared(d) => {
+                    assert(pre.cell_holds_shared(g, d, r, c, k));
+                    assert(pre.reqs@[r].tab@[c]@[k] == Cell::Shared(d));
+                },
+                _ => {},
+            }
+        };
+        assert forall|d: Key, cell: (int, int, int)|
+            post.holders@[g].dom().contains(d) && #[trigger] post.holders@[g][d].contains(cell) implies
+            post.cell_holds_shared(g, d, cell.0, cell.1, cell.2)
+        by {
+            assert(pre.holders@[g].dom().contains(d) && pre.holders@[g][d].contains(cell));
+            assert(pre.cell_holds_shared(g, d, cell.0, cell.1, cell.2));
+        };
+    };
+    assert forall|g: int| 0 <= g < post.shared@.len() implies (#[trigger] post.unheld_named@[g]).wf() by {
+        assert(pre.unheld_named@[g].wf());
+    };
+}
+
+/// Increments the count of unheld named blocks for context `ctx` in `map`.
+pub(super) fn inc_unheld_named(map: &mut DenseMap<usize, usize>, ctx: usize)
+    requires
+        old(map).wf(),
+    ensures
+        final(map).wf(),
+{
+    let next = match map.get(&ctx) {
+        Some(&cnt) => if cnt < usize::MAX { cnt + 1 } else { usize::MAX },
+        None => 1,
+    };
+    let _ = map.insert(ctx, next);
+}
+
+/// Decrements the count of unheld named blocks for context `ctx` in `map`.
+pub(super) fn dec_unheld_named(map: &mut DenseMap<usize, usize>, ctx: usize)
+    requires
+        old(map).wf(),
+    ensures
+        final(map).wf(),
+{
+    match map.get(&ctx) {
+        Some(&cnt) => {
+            if cnt <= 1 {
+                let _ = map.remove(&ctx);
+            } else {
+                let _ = map.insert(ctx, cnt - 1);
+            }
+        },
+        None => {},
+    }
+}
+
+/// Records that cell `cell` (`(request, ctx, block_index)`) now holds `Cell::Shared(d)` in its
+/// group, updating both `held` and `unheld_named` in O(1).
+pub(super) fn inc_held_cell(
+    held: &mut DenseMap<Key, usize>,
+    unheld_named: &mut DenseMap<usize, usize>,
+    shared: &DenseMap<Key, Shared>,
+    holders: &mut Ghost<Map<Key, Set<(int, int, int)>>>,
+    d: Key,
+    Ghost(cell): Ghost<(int, int, int)>,
+)
+    requires
+        Contexts::group_held_ok(*old(held), old(holders)@),
+        old(unheld_named).wf(),
+        shared.wf(),
+        !has_holder(old(holders)@, d, cell),
+    ensures
+        Contexts::group_held_ok(*final(held), final(holders)@),
+        final(unheld_named).wf(),
+        final(holders)@ == holders_insert(old(holders)@, d, cell),
+        has_holder(final(holders)@, d, cell),
+        forall|d2: Key, x: (int, int, int)| #[trigger] has_holder(final(holders)@, d2, x) ==>
+            (d2 == d && x == cell) || has_holder(old(holders)@, d2, x),
+        forall|d2: Key, x: (int, int, int)| #[trigger] has_holder(old(holders)@, d2, x) ==>
+            has_holder(final(holders)@, d2, x),
+{
+    let ghost old_h = holders@;
+    match held.get(&d) {
+        None => {
+            let _ = held.insert(d, 1);
+            if let Some(entry) = shared.get(&d) {
+                if entry.id.is_some() {
+                    dec_unheld_named(unheld_named, entry.ctx);
+                }
+            }
+            *holders = Ghost(holders_insert(old_h, d, cell));
+            proof {
+                assert(!old_h.dom().contains(d));
+                let s = set![cell];
+                assert(s.finite());
+                assert(s.len() == 1) by {
+                    assert(s =~= Set::<(int, int, int)>::empty().insert(cell));
+                };
+                assert(holders@[d] == s);
+                assert forall|d2: Key| #[trigger] holders@.dom().contains(d2) implies {
+                    let sd = holders@[d2];
+                    &&& sd.finite()
+                    &&& held.map_view().contains_key(d2)
+                    &&& {
+                        let cnt = held.map_view()[d2];
+                        &&& cnt >= 1
+                        &&& (cnt < usize::MAX ==> sd.len() > 0 && cnt as nat == sd.len())
+                    }
+                } by {
+                    if d2 != d {
+                        assert(old_h.dom().contains(d2));
+                    }
+                };
+                assert forall|d2: Key| #[trigger] held.map_view().contains_key(d2) implies
+                    holders@.dom().contains(d2)
+                by {
+                    if d2 != d {
+                        assert(old(held).map_view().contains_key(d2));
+                    }
+                };
+            }
+        },
+        Some(&cnt) => {
+            let next = if cnt < usize::MAX - 1 { cnt + 1 } else { usize::MAX };
+            let _ = held.insert(d, next);
+            *holders = Ghost(holders_insert(old_h, d, cell));
+            proof {
+                assert(old_h.dom().contains(d));
+                let s0 = old_h[d];
+                let s1 = s0.insert(cell);
+                assert(s0.finite());
+                assert(!s0.contains(cell));
+                assert(s1.finite());
+                assert(s1.len() == s0.len() + 1);
+                assert(holders@[d] == s1);
+                assert forall|d2: Key| #[trigger] holders@.dom().contains(d2) implies {
+                    let sd = holders@[d2];
+                    &&& sd.finite()
+                    &&& held.map_view().contains_key(d2)
+                    &&& {
+                        let c2 = held.map_view()[d2];
+                        &&& c2 >= 1
+                        &&& (c2 < usize::MAX ==> sd.len() > 0 && c2 as nat == sd.len())
+                    }
+                } by {
+                    if d2 != d {
+                        assert(old_h.dom().contains(d2));
+                    }
+                };
+                assert forall|d2: Key| #[trigger] held.map_view().contains_key(d2) implies
+                    holders@.dom().contains(d2)
+                by {
+                    if d2 != d {
+                        assert(old(held).map_view().contains_key(d2));
+                    }
+                };
+            }
+        },
+    }
+}
+
+/// Records that cell `cell` (`(request, ctx, block_index)`) no longer holds `Cell::Shared(d)` in
+/// its group, updating both `held` and `unheld_named` in O(1).
+pub(super) fn dec_held_cell(
+    held: &mut DenseMap<Key, usize>,
+    unheld_named: &mut DenseMap<usize, usize>,
+    shared: &DenseMap<Key, Shared>,
+    holders: &mut Ghost<Map<Key, Set<(int, int, int)>>>,
+    d: Key,
+    Ghost(cell): Ghost<(int, int, int)>,
+)
+    requires
+        Contexts::group_held_ok(*old(held), old(holders)@),
+        old(unheld_named).wf(),
+        shared.wf(),
+        has_holder(old(holders)@, d, cell),
+    ensures
+        Contexts::group_held_ok(*final(held), final(holders)@),
+        final(unheld_named).wf(),
+        !has_holder(final(holders)@, d, cell),
+        forall|d2: Key, x: (int, int, int)| #[trigger] has_holder(final(holders)@, d2, x) ==>
+            (d2 != d || x != cell) && has_holder(old(holders)@, d2, x),
+        forall|d2: Key, x: (int, int, int)| (d2 != d || x != cell) && #[trigger] has_holder(old(holders)@, d2, x) ==>
+            has_holder(final(holders)@, d2, x),
+{
+    let ghost old_h = holders@;
+    let cnt = match held.get(&d) {
+        Some(&c) => c,
+        None => {
+            // Unreachable under `group_held_ok`: `old_h.dom().contains(d)` implies `held` has `d`.
+            proof {
+                assert(old(held).map_view().contains_key(d));
+            }
+            0
+        },
+    };
+    if cnt == usize::MAX {
+        *holders = Ghost(holders_remove(old_h, d, cell, true));
+        proof {
+            let s0 = old_h[d];
+            let s1 = s0.remove(cell);
+            assert(s0.finite());
+            assert(s1.finite());
+            assert forall|d2: Key| #[trigger] holders@.dom().contains(d2) implies {
+                let sd = holders@[d2];
+                &&& sd.finite()
+                &&& held.map_view().contains_key(d2)
+                &&& {
+                    let c2 = held.map_view()[d2];
+                    &&& c2 >= 1
+                    &&& (c2 < usize::MAX ==> sd.len() > 0 && c2 as nat == sd.len())
+                }
+            } by {
+                if d2 != d {
+                    assert(old_h.dom().contains(d2));
+                }
+            };
+            assert forall|d2: Key| #[trigger] held.map_view().contains_key(d2) implies
+                holders@.dom().contains(d2)
+            by {
+                if d2 != d {
+                    assert(old(held).map_view().contains_key(d2));
+                }
+            };
+        }
+    } else if cnt <= 1 {
+        let _ = held.remove(&d);
+        if let Some(entry) = shared.get(&d) {
+            if entry.id.is_some() {
+                inc_unheld_named(unheld_named, entry.ctx);
+            }
+        }
+        *holders = Ghost(holders_remove(old_h, d, cell, false));
+        proof {
+            let s0 = old_h[d];
+            let s1 = s0.remove(cell);
+            assert(s0.finite() && s0.len() == 1);
+            assert(s1.finite() && s1.len() == 0);
+            assert forall|x: (int, int, int)| x != cell implies !s0.contains(x) by {
+                if s0.contains(x) {
+                    assert(s1.contains(x));
+                    assert(s1.len() >= 1) by {
+                        assert(s1.remove(x).insert(x) =~= s1);
+                    };
+                }
+            };
+            assert forall|d2: Key| #[trigger] holders@.dom().contains(d2) implies {
+                let sd = holders@[d2];
+                &&& sd.finite()
+                &&& held.map_view().contains_key(d2)
+                &&& {
+                    let c2 = held.map_view()[d2];
+                    &&& c2 >= 1
+                    &&& (c2 < usize::MAX ==> sd.len() > 0 && c2 as nat == sd.len())
+                }
+            } by {
+                assert(d2 != d && old_h.dom().contains(d2));
+            };
+            assert forall|d2: Key| #[trigger] held.map_view().contains_key(d2) implies
+                holders@.dom().contains(d2)
+            by {
+                assert(d2 != d && old(held).map_view().contains_key(d2));
+            };
+        }
+    } else {
+        let _ = held.insert(d, cnt - 1);
+        *holders = Ghost(holders_remove(old_h, d, cell, true));
+        proof {
+            let s0 = old_h[d];
+            let s1 = s0.remove(cell);
+            assert(s0.finite() && s0.len() == cnt as nat);
+            assert(s1.finite() && s1.len() == (cnt - 1) as nat);
+            assert forall|d2: Key| #[trigger] holders@.dom().contains(d2) implies {
+                let sd = holders@[d2];
+                &&& sd.finite()
+                &&& held.map_view().contains_key(d2)
+                &&& {
+                    let c2 = held.map_view()[d2];
+                    &&& c2 >= 1
+                    &&& (c2 < usize::MAX ==> sd.len() > 0 && c2 as nat == sd.len())
+                }
+            } by {
+                if d2 != d {
+                    assert(old_h.dom().contains(d2));
+                }
+            };
+            assert forall|d2: Key| #[trigger] held.map_view().contains_key(d2) implies
+                holders@.dom().contains(d2)
+            by {
+                if d2 != d {
+                    assert(old(held).map_view().contains_key(d2));
+                }
+            };
+        }
+    }
+}
+
 
 } // verus!

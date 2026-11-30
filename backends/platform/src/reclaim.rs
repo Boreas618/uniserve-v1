@@ -12,13 +12,12 @@
 //!   mode would invalidate the capture. The reclaimer thread runs in relaxed
 //!   capture mode, so its calls never interact with other threads' captures.
 //!
-//! A release runs in the order it was queued, and orders itself after device
-//! work only when it waits for it: a captured graph's recording, once dropped,
-//! queues the return of its leases behind a wait for the point recorded after
-//! its last replay on each stream (`ops`), so storage that a lease of it keeps
-//! ([`crate::Lease`]) is released only after every graph over it ended. Other
-//! storage's owners guarantee that no queued device work still addresses it
-//! when they drop its last reference.
+//! A plain release ([`defer`]) is not ordered after device work: its owner
+//! guarantees that no queued or replayable device work still addresses the
+//! storage when it drops its last reference. A parked release ([`park`]) is:
+//! the reclaimer observes the points recorded behind the work before it drops
+//! what the work held, which is how unfinished [`crate::Pending`] work returns
+//! its leases.
 //!
 //! [`flush`] waits for every release queued so far and reports failures; the
 //! worker calls it last during shutdown.
@@ -246,6 +245,42 @@ pub fn defer(release: impl FnOnce() -> Result<()> + Send + 'static) {
         Some(worker) => worker.defer_or_run(release, |r| run_in(&FAILURES, r)),
         None => run_in(&FAILURES, release),
     }
+}
+
+/// What a faulted device's unfinished work held: kept for the process's life, since no
+/// observation will ever state that the work stopped using it ([`park`]).
+static QUARANTINE: Mutex<Vec<Box<dyn std::any::Any + Send>>> = Mutex::new(Vec::new());
+
+/// Keeps `held` for the process's life: what device work may still use, when no point can ever
+/// be observed behind that work (a point's wait failed, or no point could be recorded on a
+/// faulted context), is never released.
+pub fn quarantine<H: Send + 'static>(held: H) {
+    lock(&QUARANTINE).push(Box::new(held));
+}
+
+/// Parks `held`, what unfinished device work uses (its leases, a recording), until the device
+/// passed every one of `points`, the points recorded behind that work, and then drops it: the
+/// release is queued on the reclaimer thread ([`defer`]), which observes the points in order and
+/// only then drops `held`. Nothing `held` keeps is released before the work ended.
+///
+/// When a point's wait fails (the device faulted), the work's end is unknowable: `held` is
+/// quarantined for the process's life instead of dropped, and the failure is recorded as a
+/// deferred release's ([`flush`] reports it). At process exit ([`discarding`]) nothing is
+/// observed and `held` drops with the release.
+///
+/// The reclaimer thread waits for the points, so releases queued behind a park run once the
+/// device passed them.
+pub fn park<H: Send + 'static>(points: Vec<crate::Point>, held: H) {
+    defer(move || {
+        for point in points {
+            if let Err(error) = point.wait() {
+                quarantine(held);
+                return Err(error);
+            }
+        }
+        drop(held);
+        Ok(())
+    });
 }
 
 /// Stops running queued releases, waits for any in-flight release to finish,

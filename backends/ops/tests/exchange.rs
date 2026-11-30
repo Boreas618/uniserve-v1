@@ -31,7 +31,8 @@ use compile::{Build, Cache, Jobs, Key, Target};
 use ops::abi::MESSAGE;
 use ops::moe::ExchangeTransport;
 use ops::moe::exchange::{
-    ExchangeArgs, HostGroup, Lifecycle, Mode, Transport, TransportShape, TransportViews,
+    ExchangeArgs, HostGroup, Lifecycle, Mode, OwnedHostGroup, Transport, TransportShape,
+    TransportViews,
 };
 use ops::{Context, Generation, Image, Operand};
 use platform::{DeviceAllocation, DeviceId, Stream};
@@ -364,7 +365,7 @@ fn alltoall_rank(rank: u32, generation: Arc<Generation>, channel: Arc<Channel>) 
         channel,
         rank: rank as usize,
     });
-    let group = Box::new(HostGroup {
+    let abi = HostGroup {
         handle: std::ptr::from_mut(member.as_mut()).cast(),
         communicator: std::ptr::null_mut(),
         ranks: i64::from(RANKS),
@@ -373,10 +374,12 @@ fn alltoall_rank(rank: u32, generation: Arc<Generation>, channel: Arc<Channel>) 
         all_gather,
         barrier,
         error: [0 as c_char; MESSAGE],
-    });
+    };
+    // SAFETY: `member` is boxed at a stable heap address and owned by `OwnedHostGroup`.
+    let group = unsafe { OwnedHostGroup::new(abi, member) };
 
     let mut transport =
-        Transport::create(Arc::clone(&module), &*group, shape, &device.stream).unwrap();
+        Transport::create(Arc::clone(&module), group, shape, &device.stream).unwrap();
     let views: TransportViews = transport.views().unwrap();
     let local = EXPERTS / RANKS as usize;
     let factor: Vec<f32> = (1..=EXPERTS)
@@ -526,7 +529,7 @@ fn alltoall_rank(rank: u32, generation: Arc<Generation>, channel: Arc<Channel>) 
     // A transport that cannot suspend refuses the call and keeps its storage; one that suspends
     // keeps the views' addresses through the restore, since a captured graph holds them.
     let before = (views.states.ptr().address(), views.combined.ptr().address());
-    let mut call = lifecycle(&transport, &shape, &*group);
+    let mut call = lifecycle(&transport, &shape, transport.host_group());
     type Entry = unsafe extern "C" fn(*mut Lifecycle, *mut c_void) -> i32;
     // SAFETY: the symbols are the module's lifecycle entries, of the signature the header states.
     let (suspend, restore) = unsafe {
@@ -566,8 +569,6 @@ fn alltoall_rank(rank: u32, generation: Arc<Generation>, channel: Arc<Channel>) 
     // The views lease the transport's memory: they go before its release, as a graph's leases do.
     drop(views);
     transport.release().unwrap();
-    drop(group);
-    drop(member);
 }
 
 /// Runs `body` on one thread per rank, each with the group's channel.
@@ -618,7 +619,7 @@ fn created_and_released(attention: u32) {
             channel,
             rank: rank as usize,
         });
-        let group = Box::new(HostGroup {
+        let abi = HostGroup {
             handle: std::ptr::from_mut(member.as_mut()).cast(),
             communicator: std::ptr::null_mut(),
             ranks: i64::from(RANKS),
@@ -627,8 +628,10 @@ fn created_and_released(attention: u32) {
             all_gather,
             barrier,
             error: [0 as c_char; MESSAGE],
-        });
-        let transport = Transport::create(module, &*group, shape, &device.stream).unwrap();
+        };
+        // SAFETY: `member` is boxed at a stable heap address and owned by `OwnedHostGroup`.
+        let group = unsafe { OwnedHostGroup::new(abi, member) };
+        let transport = Transport::create(module, group, shape, &device.stream).unwrap();
         let views = transport.views().unwrap();
         assert_ne!(
             views.states.ptr().address(),
@@ -638,8 +641,6 @@ fn created_and_released(attention: u32) {
         // The views lease the transport's memory: they go before its release.
         drop(views);
         transport.release().unwrap();
-        drop(group);
-        drop(member);
     });
 }
 

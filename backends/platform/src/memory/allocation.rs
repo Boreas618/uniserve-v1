@@ -1,10 +1,10 @@
 //! Device allocations, pinned host buffers and host registrations.
 
 use std::ffi::c_void;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::ptr::NonNull;
 
-use super::vmm::{Protection, VirtualRange};
+use super::vmm::{Protection, VirtualRange, import_descriptor};
 use crate::driver::{driver, in_context};
 use crate::sys::cuda as sys;
 use crate::{DeviceId, Error, HandleType, PrimaryContext, Result, ShareableHandle, reclaim};
@@ -527,11 +527,7 @@ impl PeerMapping {
         let mut range = VirtualRange::new(context.clone());
         let imported = handles
             .iter()
-            .map(|handle| {
-                let imported = handle.import()?;
-                range.adopt(imported);
-                Ok(imported)
-            })
+            .map(|handle| Ok(range.adopt_owned(handle.import()?)))
             .collect::<Result<Vec<_>>>()?;
 
         range.reserve(total, granularity)?;
@@ -574,18 +570,12 @@ impl PeerMapping {
                  the {granularity}-byte granularity"
             )));
         }
-        let descriptor = descriptor
-            .try_clone()
-            .map_err(|error| Error::invalid(format!("duplicating a descriptor: {error}")))?;
-        let handle = ShareableHandle::Descriptor(descriptor);
-
         let mut devices = vec![device];
         devices.extend(access.iter().filter(|peer| **peer != device));
         let context = PrimaryContext::retain(device)?;
         let _guard = context.enter()?;
         let mut range = VirtualRange::new(context.clone());
-        let imported = handle.import()?;
-        range.adopt(imported);
+        let imported = range.adopt_owned(import_descriptor(descriptor.as_fd())?);
         range.reserve(bytes, granularity)?;
         range.map(0, bytes, imported)?;
         range.grant(&devices, protection)?;

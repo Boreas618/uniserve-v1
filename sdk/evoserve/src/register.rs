@@ -3,7 +3,7 @@
 //! A package calls these in its `register` function, which the deployment's `main` calls once
 //! when the base loads the deployment.
 
-use std::marker::PhantomData;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::allocator::Allocator;
 use crate::checkpoint::Checkpoint;
@@ -32,7 +32,7 @@ pub trait Architecture {
     fn blocks(&self, checkpoint: &Checkpoint) -> Result<Vec<Block>>;
 
     /// Opens the model on this rank and returns an opaque handle kept for the instance's lifetime.
-    fn open(&self, checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<u64>;
+    fn open(&mut self, checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<u64>;
 
     /// `Model::contexts` of the opened model: every context of a request with its name.
     fn contexts(&self, model: u64) -> Result<Vec<(&'static str, Context)>>;
@@ -209,28 +209,26 @@ impl Interface for dyn Architecture {
     }
 }
 
-/// An opened model tagged by its lexical type name rather than `std::any::TypeId`: `TypeId`
-/// hashes the crate's SVH, which changes on host-only edits to other modules of the same model
-/// crate and would falsely invalidate the module's device slice digest.
-#[repr(C)]
-struct Opened<M> {
-    name: &'static str,
-    model: M,
+/// Monotonic handle allocator shared across architectures in one instance so a handle opened by
+/// one architecture can never alias a handle opened by another.
+static NEXT_MODEL_HANDLE: AtomicU64 = AtomicU64::new(1);
+
+struct Typed<M> {
+    models: Vec<(u64, M)>,
 }
 
-struct Typed<M>(PhantomData<M>);
+impl<M> Typed<M> {
+    const fn new() -> Self {
+        Self { models: Vec::new() }
+    }
+}
 
 impl<M: Model> Typed<M> {
-    fn model(handle: u64) -> Result<&'static M> {
-        let ptr = handle as usize as *const &'static str;
-        // SAFETY: `handle` was returned by `Typed::open` as a leaked `Box<Opened<M>>` whose
-        // first `#[repr(C)]` field is `name: &'static str`.
-        let name = unsafe { *ptr };
-        if name != std::any::type_name::<M>() {
-            return Err(Error::new("the model was opened by another architecture"));
-        }
-        // SAFETY: `name` matched `type_name::<M>()`, so `handle` points to `Opened<M>`.
-        Ok(unsafe { &(*(handle as usize as *const Opened<M>)).model })
+    fn model(&self, handle: u64) -> Result<&M> {
+        self.models
+            .iter()
+            .find_map(|(id, model)| (*id == handle).then_some(model))
+            .ok_or_else(|| Error::new("the model was opened by another architecture"))
     }
 }
 
@@ -239,16 +237,15 @@ impl<M: Model> Architecture for Typed<M> {
         M::blocks(checkpoint)
     }
 
-    fn open(&self, checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<u64> {
-        let opened = Opened {
-            name: std::any::type_name::<M>(),
-            model: M::open(checkpoint, mesh)?,
-        };
-        Ok(Box::into_raw(Box::new(opened)) as usize as u64)
+    fn open(&mut self, checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<u64> {
+        let model = M::open(checkpoint, mesh)?;
+        let handle = NEXT_MODEL_HANDLE.fetch_add(1, Ordering::Relaxed);
+        self.models.push((handle, model));
+        Ok(handle)
     }
 
     fn contexts(&self, model: u64) -> Result<Vec<(&'static str, Context)>> {
-        let mut contexts = Self::model(model)?.contexts();
+        let mut contexts = self.model(model)?.contexts();
 
         Ok(contexts
             .named()
@@ -258,7 +255,7 @@ impl<M: Model> Architecture for Typed<M> {
     }
 
     fn next(&self, model: u64, request: &Request) -> Option<Forward> {
-        Self::model(model).ok()?.next(request)
+        self.model(model).ok()?.next(request)
     }
 
     fn forward(
@@ -267,7 +264,7 @@ impl<M: Model> Architecture for Typed<M> {
         batch: Batch<'_>,
         mut contexts: Vec<(String, Tensor, Tensor)>,
     ) -> Result<Outputs> {
-        let model = Self::model(model)?;
+        let model = self.model(model)?;
 
         // The declaration names the contexts; each is bound to the halves the base lent under
         // its name.
@@ -303,17 +300,17 @@ impl<M: Model> Architecture for Typed<M> {
     }
 
     fn compute_logits(&self, model: u64, hidden: &Tensor) -> Result<Tensor> {
-        Self::model(model)?.compute_logits(hidden)
+        self.model(model)?.compute_logits(hidden)
     }
 
     fn workspace(&self, model: u64, request: &Request) -> Result<Vec<Workspace>> {
-        Ok(Self::model(model)?.workspace(request))
+        Ok(self.model(model)?.workspace(request))
     }
 }
 
 /// Registers the model `M` for checkpoints whose `config.json` states `architecture`.
 pub fn model<M: Model>(architecture: &str) {
-    interface::register::<dyn Architecture>(architecture, Box::new(Typed::<M>(PhantomData)));
+    interface::register::<dyn Architecture>(architecture, Box::new(Typed::<M>::new()));
 }
 
 /// Registers a storage [`Tier`] implementation under `name` (such as `"mock"` or `"host"`).
@@ -452,7 +449,7 @@ mod tests {
 
     #[test]
     fn forward_with_unbound_ids_does_not_query_handle_zero() {
-        let mut arch = Typed::<DummyModel>(PhantomData);
+        let mut arch = Typed::<DummyModel>::new();
         let open_input = abi::encode(&(0u32, DeviceMesh::WHOLE)).unwrap();
         let open_reply =
             <dyn Architecture as Interface>::dispatch(&mut arch, 0, &open_input).unwrap();
@@ -474,9 +471,20 @@ mod tests {
             <dyn Architecture as Interface>::dispatch(&mut arch, 3, &forward_input)
                 .expect("non-token forward with unbound ids must succeed without querying handle 0");
         let _outputs: Outputs = abi::decode(&forward_reply[1..]).unwrap();
+    }
 
-        // SAFETY: `model` is the handle `open` returned, a leaked `Box<Opened<DummyModel>>` that
-        // nothing else reclaims.
-        let _ = unsafe { Box::from_raw(model as usize as *mut Opened<DummyModel>) };
+    #[test]
+    fn handle_from_another_architecture_is_refused_safely() {
+        let mut first = Typed::<DummyModel>::new();
+        let second = Typed::<DummyModel>::new();
+        let open_input = abi::encode(&(0u32, DeviceMesh::WHOLE)).unwrap();
+        let open_reply =
+            <dyn Architecture as Interface>::dispatch(&mut first, 0, &open_input).unwrap();
+        let handle: u64 = abi::decode(&open_reply[1..]).unwrap();
+
+        assert!(first.contexts(handle).is_ok());
+        assert!(second.contexts(handle).is_err());
+        assert!(first.contexts(0).is_err());
+        assert!(first.contexts(u64::MAX).is_err());
     }
 }

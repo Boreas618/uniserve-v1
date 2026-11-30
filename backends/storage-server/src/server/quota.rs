@@ -34,8 +34,8 @@ use evoserve_core::device_storage::{
 };
 
 use super::Server;
+use super::ledger::{item_id, item_of, refused};
 use crate::ClientId;
-use super::ledger::{item_of, refused};
 
 impl Server {
     /// The quotas of `gpus` (every GPU when empty) of `deployment` (every deployment when
@@ -250,6 +250,59 @@ impl Server {
                 })
             })
             .collect()
+    }
+
+    /// Checks that an unheld Transfer Server CUDA context on `gpu` fits within every quota of
+    /// `gpu` after the caller's own allocation was admitted by the ledger. When the Transfer
+    /// Server does not currently hold its context on `gpu` and retaining it would take any quota
+    /// past its limit, returns [`ErrorKind::Quota`] so engine weight loads can ask the serving
+    /// engine to make room from KV cache and retry instead of failing with [`ErrorKind::Resource`].
+    ///
+    /// Runs in O(deployments with limits on `gpu`) via the ledger's maintained totals
+    /// (`Ledger::quota`) and short-circuits in O(GPUs) when the Transfer Server already holds its
+    /// context, avoiding full storage-table scans on the per-segment allocation hot path.
+    pub(super) fn check_transfer_context_quota(
+        &self,
+        id: ClientId,
+        gpu: [u8; 16],
+        location: LocationId,
+    ) -> Result<(), (ErrorKind, String)> {
+        if let Some(context_item) = item_id(Item::TransferContext)
+            && self
+                .ledger
+                .transfer_reservations()
+                .iter()
+                .any(|((of, item), bytes)| *of == location && *item == context_item && *bytes > 0)
+        {
+            return Ok(());
+        }
+        let context_bytes = self.transfer_context_bytes(gpu);
+        if context_bytes == 0 {
+            return Ok(());
+        }
+        let mut checked: Vec<DeploymentId> = Vec::new();
+        for ((deployment, of, _), _) in self.ledger.list_limits() {
+            if *of != location || checked.contains(deployment) {
+                continue;
+            }
+            checked.push(*deployment);
+            let quota = self.ledger.quota(*deployment, location);
+            let exceeds = quota.limit.is_some_and(|limit| {
+                quota
+                    .usage()
+                    .and_then(|usage| usage.checked_add(context_bytes))
+                    .is_none_or(|total| total > limit)
+            });
+            if exceeds {
+                let caller = self.deployment_of_proc(id);
+                return Err(self.quota_refusal(
+                    &caller,
+                    location,
+                    "reserving the Transfer Server's CUDA context",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The refusal of a request doing `what` that would take the quota of `deployment` on `gpu`

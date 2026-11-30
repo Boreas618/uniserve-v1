@@ -334,7 +334,7 @@ pub(crate) fn page_work(cache: Arc<Mutex<KvCacheMemory>>, stream: Option<Stream>
         match work {
             PageWork::Tables(changes) => cache.apply(changes, stream.as_ref())?,
             PageWork::Moves(moves, completion) => {
-                *completion = cache.move_pages(moves, stream.as_ref())?.map(CopyWait::new);
+                *completion = cache.move_pages(moves, stream.as_ref())?;
             }
             PageWork::Copies(copies, waits) => {
                 // The arena copies a page's bytes as its own layout holds them: a copy of another

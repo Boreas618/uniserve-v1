@@ -60,10 +60,12 @@ pub mod segments;
 pub(crate) mod step;
 mod tables;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use platform::{Behind, CopyBatch, DeviceId, DevicePtr, DeviceRange, Issued, Lease, Stream};
+use platform::{
+    Behind, CopyBatch, DeviceId, DevicePtr, DeviceRange, Issued, Lease, Pending, Stream,
+};
 use storage::runtime::Page;
 use tensor::{DType, Tensor};
 
@@ -254,6 +256,11 @@ pub struct KvCacheMemory {
     /// Newly attached pages per `(slot, class)` not yet read by a forward, populated only while
     /// memory tracing or the live device ledger is active (`platform::trace::wants("issue")`).
     pending_reads: HashMap<(u32, u8), Vec<Page>>,
+    /// Currently writable blocks per `(slot, class)`, maintained only while memory tracing or the
+    /// live device ledger is active (`platform::trace::wants("issue")`) so progress/decode steps
+    /// with device-computed cache positions inspect only the active tail blocks rather than
+    /// scanning every committed block of a long context.
+    writable_blocks: HashMap<(u32, u8), BTreeMap<u32, Vec<Page>>>,
 }
 
 impl KvCacheMemory {
@@ -303,6 +310,7 @@ impl KvCacheMemory {
             placement: None,
             host: None,
             pending_reads: HashMap::new(),
+            writable_blocks: HashMap::new(),
         })
     }
 
@@ -361,6 +369,7 @@ impl KvCacheMemory {
             placement: None,
             host: None,
             pending_reads: HashMap::new(),
+            writable_blocks: HashMap::new(),
         })
     }
 
@@ -837,9 +846,26 @@ impl KvCacheMemory {
                             .entry(key)
                             .or_default()
                             .extend(pages.iter().copied());
+                        if change.writable {
+                            self.writable_blocks
+                                .entry(key)
+                                .or_default()
+                                .insert(change.position, pages.clone());
+                        } else if let Some(blocks) = self.writable_blocks.get_mut(&key) {
+                            blocks.remove(&change.position);
+                            if blocks.is_empty() {
+                                self.writable_blocks.remove(&key);
+                            }
+                        }
                     }
                     None => {
                         self.pending_reads.remove(&key);
+                        if let Some(blocks) = self.writable_blocks.get_mut(&key) {
+                            blocks.remove(&change.position);
+                            if blocks.is_empty() {
+                                self.writable_blocks.remove(&key);
+                            }
+                        }
                     }
                 }
             }
@@ -899,12 +925,12 @@ impl KvCacheMemory {
     /// Copies each page of `moves` to its new place, `(from, to)` in the arena's region, with the
     /// per-page state of every page in an appended class's block, on `stream`, the batch's:
     /// behind every batch that read the page before, ahead of the table write that repoints it
-    /// and of every batch that reads it after. Returns the copies behind the point recorded on
-    /// `stream` after them: the moves' own completion, which the device reaches once every copy
-    /// read its source and wrote its destination. Nothing else marks that point: a batch that
-    /// carries the moves may run no device work behind them, so a source may be given out again
-    /// only once this point was passed. An arena of no device checks them, issues nothing and
-    /// returns `None`.
+    /// and of every batch that reads it after. Returns pending work over the copies' leases and
+    /// the point recorded on `stream` after them: the moves' own completion, which the device
+    /// reaches once every copy read its source and wrote its destination. Nothing else marks that
+    /// point: a batch that carries the moves may run no device work behind them, so a source may
+    /// be given out again only once this pending work was observed. An arena of no device checks
+    /// them, issues nothing and returns `None`.
     ///
     /// # Errors
     ///
@@ -913,7 +939,7 @@ impl KvCacheMemory {
         &self,
         moves: &[(Page, Page)],
         stream: Option<&Stream>,
-    ) -> Result<Option<Behind>> {
+    ) -> Result<Option<Pending<()>>> {
         let region = self.arena.region_bytes();
         for (from, to) in moves {
             if from.bytes != to.bytes
@@ -981,9 +1007,9 @@ impl KvCacheMemory {
             }
         }
         // The stream orders the copies after the batches that read the sources and before those
-        // that read the destinations; the point recorded after them marks their end, which a
-        // source's return waits for.
-        Ok(Some(batch.submit(stream)?.behind()?))
+        // that read the destinations; the pending work holds the copies' leases and the point
+        // recorded after them, which a source's return waits for.
+        Ok(Some(batch.submit(stream)?.behind()?.into_pending(())))
     }
 
     /// Issues `restores`, a batch's state restores, each the pages of a checkpoint and the live
@@ -1323,6 +1349,9 @@ impl KvCacheMemory {
         }
         let classes = self.config.layout.classes.len();
         let rows = &batch.columns.rows;
+        if rows.calls.is_empty() {
+            return Ok(());
+        }
         let tokens = rows.tokens();
         let mut seen_blocks: HashSet<(u32, u8, u32)> = HashSet::new();
         let mut seen_pages: HashSet<u64> = HashSet::new();
@@ -1373,16 +1402,15 @@ impl KvCacheMemory {
             }
 
             // Progress/decode steps compute cache positions on device (`cache_positions` may be
-            // `-1`): cover the slot's writable tail block(s) so partial writes and reads of freshly
-            // placed decode pages are checked too.
-            if !touched_any {
-                for (block, pages) in tables.entries(call.slot, class) {
-                    if !tables.writable(call.slot, class, block)
-                        || !seen_blocks.insert((call.slot, class, block))
-                    {
+            // `-1`): cover only the slot's currently writable tail blocks in O(1) per request so
+            // partial writes and reads of freshly placed decode pages are checked without scanning
+            // every committed block of a long context.
+            if !touched_any && let Some(blocks) = self.writable_blocks.get(&(call.slot, class)) {
+                for (&block, pages) in blocks {
+                    if !seen_blocks.insert((call.slot, class, block)) {
                         continue;
                     }
-                    for page in &pages {
+                    for page in pages {
                         let range = self.traced_arena(page);
                         seen_pages.insert(page.offset);
                         platform::trace::try_issue(stream.raw(), range, (true, false), false, 0)?;

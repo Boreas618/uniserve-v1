@@ -17,7 +17,6 @@ of noise between them, and compares the two bit for bit.
 from __future__ import annotations
 
 import ctypes
-import importlib.util
 import random
 import subprocess
 from dataclasses import dataclass
@@ -25,6 +24,8 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+from evoserve_testing.devices import check_cuda as _checked
+from evoserve_testing.packages import load_module
 
 torch = pytest.importorskip("torch")
 
@@ -280,11 +281,7 @@ SHAPES = [
 @pytest.fixture(scope="module")
 def triton_program() -> ModuleType:
     """The Triton program's module, loaded from its file."""
-    spec = importlib.util.spec_from_file_location("causal_conv1d", SOURCE)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_module("causal_conv1d", SOURCE)
 
 
 def _triton(program: ModuleType, step: Step, ops: dict, shape: tuple) -> None:
@@ -323,13 +320,6 @@ def test_the_triton_program_over_scattered_pages_matches_the_block_layout(
 
 
 # ---- The CUDA programs (`causal_conv1d_cuda.cu`) ----
-
-
-def _checked(result: tuple) -> object:
-    """The value of a driver call, which must succeed."""
-    error, *values = result
-    assert int(error) == 0, error
-    return values[0] if values else None
 
 
 @pytest.fixture(scope="module")

@@ -1194,11 +1194,11 @@ impl Runner for StepRunner {
 
     /// Copies the pages of `moves` to their new places through the page-work hook
     /// ([`PageWork::Moves`]), on the runner's stream ahead of the next batch, and returns the
-    /// wait on their completion.
+    /// pending work holding the copies' leases and completion point.
     fn move_pages(
         &mut self,
         moves: &[(storage::runtime::Page, storage::runtime::Page)],
-    ) -> Result<Option<CopyWait>> {
+    ) -> Result<Option<platform::Pending<()>>> {
         match self.page_work.as_mut() {
             Some(hook) => {
                 let mut copied = None;

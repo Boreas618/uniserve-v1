@@ -253,6 +253,9 @@ struct Replay<'a> {
     leases: HashMap<u64, usize>,
     /// The directly addressed ranges the trace stated a mapping, release or unmap of.
     followed: HashSet<usize>,
+    /// Subset of `followed` mapped only implicitly via `follow` (untracked allocations or
+    /// narrowed slice leases without explicit `map`/`unmap`).
+    implicit_followed: HashSet<usize>,
     /// The ranges whose contents the trace follows: it placed or filled them.
     written: HashSet<usize>,
     /// Ranges with a non-filling write since their last fill/map, so an untracked fill before a
@@ -346,6 +349,7 @@ impl Replay<'_> {
     /// release or unmap.
     fn follow(&mut self, range: usize) -> Result<(), String> {
         if self.followed.insert(range) {
+            self.implicit_followed.insert(range);
             self.checked.untracked += 1;
             self.take(DeviceInput::Map { range })?;
         }
@@ -604,10 +608,28 @@ impl Replay<'_> {
                     self.apply(record, DeviceInput::Grow { unit })?;
                 }
                 let range = self.range(record)?;
+                if self.implicit_followed.remove(&range) {
+                    self.apply(record, DeviceInput::Release { range })?;
+                    if let Some(rule) = self.take(DeviceInput::Unmap { range })? {
+                        self.checked.refusals.push(Refusal {
+                            record: record.clone(),
+                            rule,
+                        });
+                        return Ok(());
+                    }
+                    self.followed.remove(&range);
+                }
+                if let Some(rule) = self.take(DeviceInput::Map { range })? {
+                    self.checked.refusals.push(Refusal {
+                        record: record.clone(),
+                        rule,
+                    });
+                    return Ok(());
+                }
                 self.followed.insert(range);
                 self.written.remove(&range);
                 self.unobserved_writes.remove(&range);
-                DeviceInput::Map { range }
+                return Ok(());
             }
             "place" => {
                 let range = self.range(record)?;
@@ -641,7 +663,16 @@ impl Replay<'_> {
                 let range = self.range(record)?;
                 self.follow(range)?;
                 self.checked.unmaps += 1;
-                DeviceInput::Unmap { range }
+                if let Some(rule) = self.take(DeviceInput::Unmap { range })? {
+                    self.checked.refusals.push(Refusal {
+                        record: record.clone(),
+                        rule,
+                    });
+                    return Ok(());
+                }
+                self.followed.remove(&range);
+                self.implicit_followed.remove(&range);
+                return Ok(());
             }
             // What spare segments and captured graphs' views are, for reading beside the device's
             // faults; the machine's ranges and leases state what it checks of them.
@@ -671,6 +702,7 @@ pub fn check(records: &[Record], steps: Option<&mut dyn Write>) -> Result<Checke
         points: HashMap::new(),
         leases: HashMap::new(),
         followed: HashSet::new(),
+        implicit_followed: HashSet::new(),
         written: HashSet::new(),
         unobserved_writes: HashSet::new(),
         units_seen: HashSet::new(),
@@ -1179,5 +1211,41 @@ unmap t=11 range=addr:0x1000
         assert_eq!(model.live_counts(), (0, 0, 0, 0));
         assert_eq!(model.counts(), (2, 20_000, 10_000, 10_000));
         assert!(!model.faulted());
+    }
+
+    /// Virtual-address reuse between untracked allocations (implicit `follow`) and explicit
+    /// tracked mappings (`map`/`release`/`unmap`) succeeds when old leases have returned, while
+    /// still refusing double explicit `map` (`Rule::Address`) and mapping over a live lease
+    /// (`Rule::Leased`).
+    #[test]
+    fn va_reuse_between_untracked_and_tracked_mappings_enforces_leases_and_double_map() {
+        let clean = "\
+grant t=1 l=1 range=addr:0x6000
+return t=2 l=1
+map t=3 range=addr:0x6000
+release t=4 range=addr:0x6000
+unmap t=5 range=addr:0x6000
+grant t=6 l=2 range=addr:0x6000
+return t=7 l=2
+map t=8 range=addr:0x6000
+";
+        let checked = check(&records(clean), None).unwrap();
+        assert!(checked.refusals.is_empty(), "{}", describe(&checked, 3));
+
+        let double_map = "\
+map t=1 range=addr:0x6000
+map t=2 range=addr:0x6000
+";
+        let checked = check(&records(double_map), None).unwrap();
+        assert_eq!(checked.refusals.len(), 1, "{}", describe(&checked, 3));
+        assert_eq!(checked.refusals[0].rule, Rule::Address);
+
+        let still_leased = "\
+grant t=1 l=1 range=addr:0x6000
+map t=2 range=addr:0x6000
+";
+        let checked = check(&records(still_leased), None).unwrap();
+        assert_eq!(checked.refusals.len(), 1, "{}", describe(&checked, 3));
+        assert_eq!(checked.refusals[0].rule, Rule::Leased);
     }
 }

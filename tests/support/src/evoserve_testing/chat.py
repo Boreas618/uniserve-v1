@@ -7,6 +7,7 @@ closeness rule, shared by every text case instead of a copy per file.
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Sequence
 from typing import Any
 
@@ -207,3 +208,92 @@ def long_prompt(records: int) -> str:
         for index in range(records)
     )
     return f"{listing} Summarize the first three records in one sentence."
+
+
+class Traffic:
+    """A closed loop of chat completion requests, one in flight per prompt.
+
+    Records every completion, every HTTP failure, and—when ``logprobs`` is
+    enabled in ``fields``—each prompt's ranked token responses as they happen.
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        model: str,
+        prompts: Sequence[str],
+        max_tokens: int,
+        **fields: Any,
+    ) -> None:
+        self.base_url = base_url
+        self.model = model
+        self.max_tokens = max_tokens
+        self._fields = fields
+        self._record_ranked = bool(fields.get("logprobs"))
+        self.failures: list[str] = []
+        #: Each prompt's ranked token responses, in completion order.
+        self.responses: dict[str, list[list[tuple[str, set[str]]]]] = {
+            prompt: [] for prompt in prompts
+        }
+        self.completed = 0
+        self._progress = threading.Condition()
+        self._stop = threading.Event()
+        self._threads = [
+            threading.Thread(target=self._loop, args=(prompt,), daemon=True)
+            for prompt in prompts
+        ]
+        for thread in self._threads:
+            thread.start()
+
+    def served(self, count: int, *, timeout: float | None = None) -> None:
+        """Wait until the loop completed `count` requests, or one failed."""
+        with self._progress:
+            self._progress.wait_for(
+                lambda: self.completed >= count or bool(self.failures),
+                timeout=timeout,
+            )
+
+    def served_each(self, count: int, *, timeout: float | None = None) -> None:
+        """Wait until the loop kept `count` responses of every prompt, or one
+        request failed.
+        """  # noqa: D205
+        with self._progress:
+            self._progress.wait_for(
+                lambda: (
+                    bool(self.failures)
+                    or all(
+                        len(kept) >= count for kept in self.responses.values()
+                    )
+                ),
+                timeout=timeout,
+            )
+
+    def counts(self) -> dict[str, int]:
+        """How many responses of each prompt the loop has kept so far."""
+        with self._progress:
+            return {
+                prompt: len(responses)
+                for prompt, responses in self.responses.items()
+            }
+
+    def _loop(self, prompt: str) -> None:
+        request = body(self.model, prompt, self.max_tokens, **self._fields)
+        while not self._stop.is_set():
+            try:
+                response = complete(self.base_url, request)
+            except httpx.HTTPError as error:
+                with self._progress:
+                    self.failures.append(f"{prompt!r}: {error!r}")
+                    self._progress.notify_all()
+                return
+            with self._progress:
+                if self._record_ranked:
+                    self.responses[prompt].append(ranked_tokens(response))
+                self.completed += 1
+                self._progress.notify_all()
+
+    def stop(self, *, timeout: float | None = None) -> None:
+        """End the loop once every request in flight responded."""
+        self._stop.set()
+        for thread in self._threads:
+            thread.join(timeout)

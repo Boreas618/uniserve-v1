@@ -1947,8 +1947,14 @@ async fn rows(
     };
     Ok(match declared {
         Ok(mut cursor) => {
+            // Keep each `FetchResponse` bounded to 1 MiB so bulk `/admin/query` transfers do not
+            // monopolize the shared front socket or block live `Submit` / `FormatEvents` frames.
+            const FETCH_STREAM_BYTES: usize = 1 << 20;
             let (cursor, rows) = tokio::task::spawn_blocking(move || {
-                let rows = cursor.fetch(proto::FETCH_MAX_BYTES, proto::FETCH_MAX_ROWS);
+                let rows = cursor.fetch(
+                    FETCH_STREAM_BYTES.min(proto::FETCH_MAX_BYTES),
+                    proto::FETCH_MAX_ROWS,
+                );
                 (cursor, rows)
             })
             .await

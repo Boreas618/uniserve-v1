@@ -100,13 +100,159 @@ struct Idle {
 // SAFETY: as for `OwnedStream`: an idle stream is only handed to the next owner.
 unsafe impl Send for Idle {}
 
+/// Default per-(device, priority) ceiling on retained idle streams when
+/// [`Stream::reserve`] has not requested a higher floor.
+const DEFAULT_IDLE_LIMIT: usize = 64;
+
+/// Idle streams cached for a single `(DeviceId, priority)` key together with
+/// that key's retention ceiling.
+struct IdleBucket<T> {
+    streams: Vec<T>,
+    limit: usize,
+}
+
+impl<T> Default for IdleBucket<T> {
+    fn default() -> Self {
+        Self {
+            streams: Vec::new(),
+            limit: DEFAULT_IDLE_LIMIT,
+        }
+    }
+}
+
+/// Bounded per-(device, priority) idle pool for reusable driver streams.
+struct IdlePool<T> {
+    buckets: std::collections::HashMap<(DeviceId, i32), IdleBucket<T>>,
+}
+
+impl<T> Default for IdlePool<T> {
+    fn default() -> Self {
+        Self {
+            buckets: std::collections::HashMap::new(),
+        }
+    }
+}
+
+impl<T> IdlePool<T> {
+    fn pop(&mut self, key: (DeviceId, i32)) -> Option<T> {
+        self.buckets
+            .get_mut(&key)
+            .and_then(|bucket| bucket.streams.pop())
+    }
+
+    /// Retains a stream created by `make` when `key`'s bucket has room below
+    /// its limit; returns `false` without invoking `make` when the bucket is
+    /// full so the caller destroys the excess stream immediately.
+    fn try_push(&mut self, key: (DeviceId, i32), make: impl FnOnce() -> T) -> bool {
+        let bucket = self.buckets.entry(key).or_default();
+        if bucket.streams.len() < bucket.limit {
+            bucket.streams.push(make());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ensures `key`'s bucket can hold at least `floor` idle streams so
+    /// streams created by [`Stream::reserve`] are never dropped on return.
+    fn raise_limit(&mut self, key: (DeviceId, i32), floor: usize) {
+        let bucket = self.buckets.entry(key).or_default();
+        bucket.limit = bucket.limit.max(floor);
+    }
+
+    /// Removes and returns every retained idle stream across all devices and
+    /// priorities.
+    fn drain_all(&mut self) -> Vec<T> {
+        self.buckets
+            .drain()
+            .flat_map(|(_, bucket)| bucket.streams)
+            .collect()
+    }
+}
+
 /// The process's idle streams by device and asked priority ([`Idle`]). A stream kept here may
 /// still have work queued from its last owner: the next owner's work follows it, as work on one
 /// stream does.
-static IDLE: std::sync::LazyLock<Mutex<IdleStreams>> = std::sync::LazyLock::new(Mutex::default);
+static IDLE: std::sync::LazyLock<Mutex<IdlePool<Idle>>> = std::sync::LazyLock::new(|| {
+    crate::context::on_reset(clear_idle);
+    Mutex::default()
+});
 
-/// The idle streams of each device and asked priority ([`IDLE`]).
-type IdleStreams = std::collections::HashMap<(DeviceId, i32), Vec<Idle>>;
+/// Removes every idle stream cached in [`IDLE`], releasing their retained
+/// primary contexts. When called outside process teardown (when
+/// [`crate::reclaim::discarding`] is `false`), each removed stream is also
+/// destroyed through the driver while its context retention is still alive.
+fn clear_idle() {
+    let drained = lock(&IDLE).drain_all();
+    if crate::reclaim::discarding() {
+        return;
+    }
+    if let Ok(driver) = driver() {
+        for idle in drained {
+            // SAFETY: `idle.raw` was created by this process, removed from
+            // `IDLE`, and is destroyed once here while `idle.retention` keeps
+            // its primary context alive.
+            let _ = unsafe { (driver.stream_destroy)(idle.raw) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod idle_pool_tests {
+    use super::{DEFAULT_IDLE_LIMIT, IdlePool};
+    use crate::DeviceId;
+
+    #[test]
+    fn idle_pool_enforces_default_limit_and_reuses_entries() {
+        let mut pool = IdlePool::<usize>::default();
+        let key = (DeviceId(0), 0);
+        let mut created = 0usize;
+
+        for i in 0..(DEFAULT_IDLE_LIMIT + 5) {
+            let kept = pool.try_push(key, || {
+                created += 1;
+                i
+            });
+            assert_eq!(kept, i < DEFAULT_IDLE_LIMIT);
+        }
+        assert_eq!(created, DEFAULT_IDLE_LIMIT);
+        assert_eq!(pool.pop(key), Some(DEFAULT_IDLE_LIMIT - 1));
+        assert!(pool.try_push(key, || 999));
+        assert!(!pool.try_push(key, || 1000));
+    }
+
+    #[test]
+    fn idle_pool_raise_limit_honors_higher_reservation_monotonically() {
+        let mut pool = IdlePool::<usize>::default();
+        let key = (DeviceId(1), -1);
+        let reserved = DEFAULT_IDLE_LIMIT + 16;
+
+        pool.raise_limit(key, reserved);
+        pool.raise_limit(key, 4);
+
+        for i in 0..reserved {
+            assert!(pool.try_push(key, || i));
+        }
+        assert!(!pool.try_push(key, || reserved));
+    }
+
+    #[test]
+    fn idle_pool_drain_all_clears_every_bucket() {
+        let mut pool = IdlePool::<usize>::default();
+        let k0 = (DeviceId(0), 0);
+        let k1 = (DeviceId(1), -1);
+
+        assert!(pool.try_push(k0, || 10));
+        assert!(pool.try_push(k0, || 11));
+        assert!(pool.try_push(k1, || 20));
+
+        let mut drained = pool.drain_all();
+        drained.sort_unstable();
+        assert_eq!(drained, vec![10, 11, 20]);
+        assert_eq!(pool.pop(k0), None);
+        assert_eq!(pool.pop(k1), None);
+    }
+}
 
 // SAFETY: as for `Stream`; the driver accepts `cuStreamDestroy` from any host
 // thread.
@@ -139,11 +285,12 @@ impl Drop for OwnedStream {
         if crate::reclaim::discarding() {
             return;
         }
-        if let Some(key) = self.reuse {
-            lock(&IDLE).entry(key).or_default().push(Idle {
+        if let Some(key) = self.reuse
+            && lock(&IDLE).try_push(key, || Idle {
                 raw: self.raw,
                 retention: self._retention.clone(),
-            });
+            })
+        {
             return;
         }
         if let Ok(driver) = driver() {
@@ -168,7 +315,7 @@ impl Stream {
     /// one an earlier stream of the same device and priority left idle ([`Idle`]):
     /// its last handle's drop keeps it for the next.
     pub fn with_priority(device: DeviceId, priority: i32) -> Result<Self> {
-        let idle = lock(&IDLE).get_mut(&(device, priority)).and_then(Vec::pop);
+        let idle = lock(&IDLE).pop((device, priority));
         if let Some(Idle { raw, retention }) = idle {
             let Retention::Primary { _context: context } = &retention;
             let context = context.raw();
@@ -250,6 +397,7 @@ impl Stream {
     ///
     /// When a stream cannot be created.
     pub fn reserve(device: DeviceId, priority: i32, count: usize) -> Result<()> {
+        lock(&IDLE).raise_limit((device, priority), count);
         let made = (0..count)
             .map(|_| Self::with_priority(device, priority))
             .collect::<Result<Vec<_>>>()?;
@@ -761,6 +909,30 @@ mod tests {
         assert!(!event.query()?);
         Ok(())
     }
+
+    #[test]
+    fn pending_work_with_no_points_returns_its_leases_when_observed_or_joined() -> Result<()> {
+        let lender = crate::Lender::new();
+        let range = crate::DeviceRange::new(DevicePtr::from_address(0x1000), 64);
+        // SAFETY: no GPU work addresses this synthetic range; the test observes the pending work
+        // before dropping the lender.
+        let lease_a = unsafe { lender.lease(range) };
+        // SAFETY: as above.
+        let lease_b = unsafe { lender.lease(range) };
+
+        let mut outer = Pending::new(7u64, vec![lease_a], Vec::new());
+        let inner = Pending::new((), vec![lease_b], Vec::new());
+        outer.join(inner);
+        assert_eq!(lender.leases(), 2);
+
+        let done = match outer.poll()? {
+            Ok(done) => done,
+            Err(_) => panic!("pending work with no points should complete immediately on poll"),
+        };
+        assert_eq!(lender.leases(), 0);
+        assert_eq!(done.map(|v| v + 1).into_value(), 8);
+        Ok(())
+    }
 }
 
 /// A device this process uses: its ordinal, its compute capability and a
@@ -945,6 +1117,154 @@ impl Point {
         match self.event.query()? {
             true => Ok(Ok(Observed(self))),
             false => Ok(Err(self)),
+        }
+    }
+}
+
+/// Device work issued and not yet known to have ended: its `value`, the leases of the memory it
+/// uses, and the points recorded behind it on each stream it was issued on.
+///
+/// The host learns that the work ended only by observing every point ([`Pending::wait`],
+/// [`Pending::poll`]), which alone make a [`Done`] and return the leases. Dropped unfinished, it
+/// parks its leases on the reclaimer behind its points ([`crate::reclaim::park`]): dropping or
+/// leaking pending work can delay a release, never make one early.
+#[must_use = "work whose end is not observed keeps its leases parked until the device passes it"]
+pub struct Pending<T> {
+    /// `None` only once [`Pending::wait`] or [`Pending::poll`] took it into a [`Done`].
+    value: Option<T>,
+    leases: Vec<crate::Lease>,
+    points: Vec<Point>,
+}
+
+impl<T> std::fmt::Debug for Pending<T> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Pending")
+            .field("leases", &self.leases.len())
+            .field("points", &self.points.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T> Pending<T> {
+    /// The work of `value`, which uses the memory of `leases` and ends at `points`: one point
+    /// recorded behind its last use on each stream it was issued on. Work issued on no stream has
+    /// no point, and ends when it is made.
+    pub fn new(value: T, leases: Vec<crate::Lease>, points: Vec<Point>) -> Self {
+        Self {
+            value: Some(value),
+            leases,
+            points,
+        }
+    }
+
+    /// Takes over the leases and points of `other`: this work ends only once the device has
+    /// passed every point of both, and returns both sets of leases then.
+    pub fn join<U>(&mut self, mut other: Pending<U>) {
+        self.leases.append(&mut other.leases);
+        self.points.append(&mut other.points);
+    }
+
+    /// Blocks until the device passed every point, and returns the work's end; its leases return
+    /// then.
+    ///
+    /// # Errors
+    ///
+    /// A device fault, which the driver reports for the work a point covers. The work's end is
+    /// unknowable then: its leases, and the points not observed, are quarantined for the
+    /// process's life ([`crate::reclaim::quarantine`]).
+    pub fn wait(mut self) -> Result<Done<T>> {
+        let mut points = std::mem::take(&mut self.points).into_iter();
+        while let Some(point) = points.next() {
+            if let Err(error) = point.wait() {
+                let held = (std::mem::take(&mut self.leases), points.collect::<Vec<_>>());
+                crate::reclaim::quarantine(held);
+                return Err(error);
+            }
+        }
+        Ok(self.end())
+    }
+
+    /// The work's end when the device passed every point, the work again when it has not. The
+    /// points it passed are not asked again.
+    ///
+    /// # Errors
+    ///
+    /// A device fault, as [`Pending::wait`].
+    pub fn poll(mut self) -> Result<std::result::Result<Done<T>, Self>> {
+        let mut unpassed = Vec::new();
+        let mut points = std::mem::take(&mut self.points).into_iter();
+        while let Some(point) = points.next() {
+            match point.poll() {
+                Ok(Ok(_observed)) => {}
+                Ok(Err(point)) => unpassed.push(point),
+                Err(error) => {
+                    unpassed.extend(points);
+                    let held = (std::mem::take(&mut self.leases), unpassed);
+                    crate::reclaim::quarantine(held);
+                    return Err(error);
+                }
+            }
+        }
+        if unpassed.is_empty() {
+            return Ok(Ok(self.end()));
+        }
+        self.points = unpassed;
+        Ok(Err(self))
+    }
+
+    /// The end of work whose every point was observed: its leases return, and its value is the
+    /// end's.
+    fn end(mut self) -> Done<T> {
+        drop(std::mem::take(&mut self.leases));
+        let value = self.value.take();
+        Done {
+            // `value` is taken only here, from a pending value this call consumes.
+            value: value.unwrap_or_else(|| unreachable!("a pending value ends once")),
+        }
+    }
+}
+
+impl<T> Drop for Pending<T> {
+    fn drop(&mut self) {
+        let points = std::mem::take(&mut self.points);
+        let leases = std::mem::take(&mut self.leases);
+        // Work with no point left either ended or was issued on no stream: its leases return.
+        if points.is_empty() {
+            return;
+        }
+        crate::reclaim::park(points, leases);
+    }
+}
+
+/// The observed end of device work: every point of a [`Pending`] was passed, and its leases
+/// returned. Only [`Pending::wait`] and [`Pending::poll`] make one, so code outside this crate
+/// cannot state that work ended without observing it:
+///
+/// ```compile_fail,E0451
+/// let claimed = platform::Done { value: 7_u64 };
+/// ```
+#[derive(Debug)]
+pub struct Done<T> {
+    value: T,
+}
+
+impl<T> Done<T> {
+    /// What the work was for.
+    pub fn value(&self) -> &T {
+        &self.value
+    }
+
+    /// What the work was for, taken out of its end.
+    pub fn into_value(self) -> T {
+        self.value
+    }
+
+    /// The same observed end, its value mapped by `f`: what the host derives from work it knows
+    /// ended.
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Done<U> {
+        Done {
+            value: f(self.value),
         }
     }
 }

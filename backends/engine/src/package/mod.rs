@@ -158,12 +158,12 @@ impl Replaced for Loaded {
             .iter()
             .filter_map(|&(caller, there, _)| Some((koid(tensors, caller)?, koid(callee, there)?)))
             .collect();
-        lock(&host).lend_reference(step, &renamed);
-        let made = loaded
-            .registry
-            .call::<_, Vec<u32>>("Kernel", key, host::LAUNCH_ARGUMENTS, &listed)
-            .map_err(|error| error.to_string());
-        lock(&host).end_reference();
+        let made = TensorHost::with_reference(&host, step, &renamed, || {
+            loaded
+                .registry
+                .call::<_, Vec<u32>>("Kernel", key, host::LAUNCH_ARGUMENTS, &listed)
+                .map_err(|error| error.to_string())
+        });
         lock(&host).return_bridged(
             lent,
             made,
@@ -848,39 +848,40 @@ pub(crate) fn load_with_format(
         )));
     }
 
-    // SAFETY: the loader outlives the `open` below, after which the lending ends.
-    unsafe { lock(&tensor_host).lend_loader(loader) };
-    // A weight loader such as `load/dummy` may compile and launch device kernels during `open`.
-    // When no execution context is installed on this thread (for example on a meta/host open),
-    // install a meta context for the duration of `Model::open` and record every kernel it asks
-    // for so the rank compiles them ahead of its device load.
-    let fallback_ctx = ops::compute::device().is_err().then(|| {
-        crate::modules::kernels::ensure_base();
-        let ctx = ops::Context::meta(None);
-        ctx.set_kernels(Arc::new(crate::modules::kernels::generation(0)));
-        ctx.record_launches();
-        ctx
-    });
-    let _fallback_guard = fallback_ctx.as_ref().map(ops::Context::enter);
-    let entered = ops::packages::enter(Arc::clone(&kernels) as Arc<dyn ops::Packages>);
-    let checkpoint = lend_checkpoint(&mut registry, architecture)?;
-    let model = registry.call::<_, u64>(MODEL, architecture, OPEN, &(checkpoint, mesh));
-    let finalized = match &model {
-        Ok(_) => lock(&tensor_host).finalize_open(),
-        Err(_) => Ok(()),
-    };
-    drop(entered);
-    drop(_fallback_guard);
-    let open_keys: crate::modules::kernels::Keys = fallback_ctx
-        .as_ref()
-        .map(|ctx| {
-            ctx.take_launches()
-                .into_iter()
-                .map(|(operator, key, ..)| (operator, key))
-                .collect()
-        })
-        .unwrap_or_default();
-    lock(&tensor_host).end_lending(registry.objects_mut().handles_mut());
+    let (model, finalized, open_keys) =
+        TensorHost::with_loader(&tensor_host, &mut registry, loader, |registry| {
+            // A weight loader such as `load/dummy` may compile and launch device kernels during
+            // `open`. When no execution context is installed on this thread (for example on a
+            // meta/host open), install a meta context for the duration of `Model::open` and record
+            // every kernel it asks for so the rank compiles them ahead of its device load.
+            let fallback_ctx = ops::compute::device().is_err().then(|| {
+                crate::modules::kernels::ensure_base();
+                let ctx = ops::Context::meta(None);
+                ctx.set_kernels(Arc::new(crate::modules::kernels::generation(0)));
+                ctx.record_launches();
+                ctx
+            });
+            let _fallback_guard = fallback_ctx.as_ref().map(ops::Context::enter);
+            let entered = ops::packages::enter(Arc::clone(&kernels) as Arc<dyn ops::Packages>);
+            let checkpoint = lend_checkpoint(registry, architecture)?;
+            let model = registry.call::<_, u64>(MODEL, architecture, OPEN, &(checkpoint, mesh));
+            let finalized = match &model {
+                Ok(_) => lock(&tensor_host).finalize_open(),
+                Err(_) => Ok(()),
+            };
+            drop(entered);
+            drop(_fallback_guard);
+            let open_keys: crate::modules::kernels::Keys = fallback_ctx
+                .as_ref()
+                .map(|ctx| {
+                    ctx.take_launches()
+                        .into_iter()
+                        .map(|(operator, key, ..)| (operator, key))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok::<_, nn::Error>((model, finalized, open_keys))
+        })?;
     // Every tensor created during `open` is published read-only from here on.
     registry.downgrade_owned(Objects::TENSOR_INTERFACE);
 
@@ -1365,6 +1366,19 @@ pub struct MediaCall {
     pub workspace: Vec<(String, Tensor)>,
 }
 
+/// Runs `body` against `loaded` with an RAII cleanup guard that unconditionally invokes
+/// [`TensorHost::end_lending`] on normal return, early `?` error, or unwind.
+fn with_lending<R>(loaded: &mut LoadedState, body: impl FnOnce(&mut LoadedState) -> R) -> R {
+    struct Cleanup<'a>(&'a mut LoadedState);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            lock(&self.0.host).end_lending(self.0.registry.objects_mut().handles_mut());
+        }
+    }
+    let cleanup = Cleanup(loaded);
+    body(cleanup.0)
+}
+
 impl PackageModel {
     /// Kernel keys launched during a meta `Model::open` (such as `load/dummy`'s fill kernel).
     pub(crate) fn open_keys(&self) -> &crate::modules::kernels::Keys {
@@ -1392,7 +1406,7 @@ impl PackageModel {
         // conversion) resolve in the model's modules.
         let _packages = ops::packages::enter(self.packages());
         let mut loaded = lock(&self.instance.0);
-        let first = attempt(self, &mut loaded);
+        let first = with_lending(&mut loaded, |loaded| attempt(self, loaded));
         let Some(trap) = loaded.registry.deployment_ended() else {
             return first;
         };
@@ -1407,7 +1421,7 @@ impl PackageModel {
         if launched > 0 {
             return first;
         }
-        attempt(self, &mut loaded)
+        with_lending(&mut loaded, |loaded| attempt(self, loaded))
     }
 
     /// Encodes an opaque content input payload directly into the model's declared content context
@@ -1439,7 +1453,7 @@ impl PackageModel {
                     NO_WORKSPACE,
                 ),
             );
-            let ended = computed.map_err(refused).and_then(|outputs| {
+            computed.map_err(refused).and_then(|outputs| {
                 let mut host = lock(&loaded.host);
                 let handles = loaded.registry.objects_mut().handles_mut();
                 let returned = outputs.chosen().into_iter().chain(outputs.last_hidden());
@@ -1447,9 +1461,7 @@ impl PackageModel {
                     host.take(handles, tensor.handle()).map_err(refused)?;
                 }
                 Ok(())
-            });
-            lock(&loaded.host).end_lending(loaded.registry.objects_mut().handles_mut());
-            ended
+            })
         })
     }
 
@@ -1470,7 +1482,7 @@ impl PackageModel {
                 ..host::Record::default()
             };
             let [request] = lock(&loaded.host).begin_media_call(record);
-            let stated = loaded
+            loaded
                 .registry
                 .call::<_, Vec<evoserve::model::Workspace>>(
                     MODEL,
@@ -1478,9 +1490,7 @@ impl PackageModel {
                     WORKSPACE,
                     &(handle, request),
                 )
-                .map_err(refused);
-            lock(&loaded.host).end_media_call();
-            stated
+                .map_err(refused)
         })
     }
 
@@ -1608,7 +1618,7 @@ impl PackageModel {
                     workspace,
                 ),
             );
-            let ended = computed.map_err(refused).and_then(|outputs| {
+            computed.map_err(refused).and_then(|outputs| {
                 let mut host = lock(&loaded.host);
                 let handles = loaded.registry.objects_mut().handles_mut();
                 let returned = outputs.chosen().into_iter().chain(outputs.last_hidden());
@@ -1619,11 +1629,7 @@ impl PackageModel {
                     .finished()
                     .map(|(buffer, first, rows)| (buffer.to_owned(), first, rows))
                     .collect())
-            });
-            let mut host = lock(&loaded.host);
-            host.end_media_call();
-            host.end_lending(loaded.registry.objects_mut().handles_mut());
-            ended
+            })
         })
     }
 
@@ -1653,13 +1659,14 @@ impl PackageModel {
         open_ctx.set_kernels(Arc::new(crate::modules::kernels::generation(0)));
         let open_guard = open_ctx.enter();
         let entered = ops::packages::enter(self.packages());
-        let checkpoint = lend_checkpoint(&mut registry, &self.architecture)?;
-        let model = registry
-            .call::<_, u64>(MODEL, &self.architecture, OPEN, &(checkpoint, self.mesh))
-            .map_err(refused);
+        let model = TensorHost::with_lending(&host, &mut registry, |registry| {
+            let checkpoint = lend_checkpoint(registry, &self.architecture)?;
+            registry
+                .call::<_, u64>(MODEL, &self.architecture, OPEN, &(checkpoint, self.mesh))
+                .map_err(refused)
+        });
         drop(entered);
         drop(open_guard);
-        lock(&host).end_lending(registry.objects_mut().handles_mut());
         registry.downgrade_owned(Objects::TENSOR_INTERFACE);
         let model = model?;
         *loaded = LoadedState {
@@ -1698,13 +1705,14 @@ impl PackageModel {
         open_ctx.set_kernels(Arc::new(crate::modules::kernels::generation(0)));
         let open_guard = open_ctx.enter();
         let entered = ops::packages::enter(self.packages());
-        let checkpoint = lend_checkpoint(&mut registry, &self.architecture)?;
-        let model = registry
-            .call::<_, u64>(MODEL, &self.architecture, OPEN, &(checkpoint, self.mesh))
-            .map_err(refused);
+        let model = TensorHost::with_lending(&host, &mut registry, |registry| {
+            let checkpoint = lend_checkpoint(registry, &self.architecture)?;
+            registry
+                .call::<_, u64>(MODEL, &self.architecture, OPEN, &(checkpoint, self.mesh))
+                .map_err(refused)
+        });
         drop(entered);
         drop(open_guard);
-        lock(&host).end_lending(registry.objects_mut().handles_mut());
         registry.downgrade_owned(Objects::TENSOR_INTERFACE);
         let model = model?;
         Ok(Arc::new(Self {
@@ -1908,7 +1916,7 @@ impl PackageModel {
                 NO_WORKSPACE,
             ),
         );
-        let outputs = computed.map_err(refused).and_then(|outputs| {
+        computed.map_err(refused).and_then(|outputs| {
             let mut host = lock(&loaded.host);
             let handles = loaded.registry.objects_mut().handles_mut();
             let returned = outputs.last_hidden().map(evoserve::tensor::Tensor::handle);
@@ -1964,10 +1972,7 @@ impl PackageModel {
                 propose,
                 hidden,
             })
-        });
-        lock(&loaded.host).end_lending(loaded.registry.objects_mut().handles_mut());
-
-        outputs
+        })
     }
 
     /// Computes logits from final normalized hidden rows via `Model::compute_logits`.
@@ -1986,13 +1991,11 @@ impl PackageModel {
                 loaded
                     .registry
                     .call(MODEL, &model.architecture, COMPUTE_LOGITS, &(handle, lent));
-            let logits = computed.map_err(refused).and_then(|logits| {
+            computed.map_err(refused).and_then(|logits| {
                 lock(&loaded.host)
                     .take(loaded.registry.objects_mut().handles_mut(), logits)
                     .map_err(refused)
-            });
-            lock(&loaded.host).end_lending(loaded.registry.objects_mut().handles_mut());
-            logits
+            })
         })
     }
 

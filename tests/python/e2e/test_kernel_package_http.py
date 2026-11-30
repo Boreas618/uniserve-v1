@@ -49,25 +49,30 @@ the step and the operator that differed most.
   its ``revision.toml``), the update's modules among them; the deployment
   started again finds each by its key in the compile cache and compiles
   nothing.
+- **Recurrent, speculating, and device-kernel-opening models verify and
+  commit generations.** Qwen3.6 (with and without speculation) and Qwen3.8
+  Flash Next gain ``chunked-rms-norm`` while requests run, and Qwen3.6 turns
+  speculation on and off in place; every response holds by vLLM's near-tie
+  rule to the responses of its prompt served before the update.
 """
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import signal
 import subprocess
-import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
-from evoserve_testing import admin, chat, packages
+from evoserve_testing import admin, chat, packages, updates
 from evoserve_testing.assets import CHECKPOINTS
 from evoserve_testing.deployments import Deployments
+from evoserve_testing.packages import Config, merged
 from evoserve_testing.servers import Server
 
 pytestmark = [
@@ -379,54 +384,6 @@ def served(
         yield server
 
 
-class Traffic:
-    """A closed loop of greedy requests that records every completion and
-    every failure as it happens.
-    """  # noqa: D205
-
-    def __init__(self, base_url: str) -> None:
-        self.base_url = base_url
-        self.failures: list[str] = []
-        self.completed = 0
-        self._progress = threading.Condition()
-        self._stop = threading.Event()
-        self._threads = [
-            threading.Thread(target=self._loop, args=(prompt,), daemon=True)
-            for prompt in PROMPTS
-        ]
-        for thread in self._threads:
-            thread.start()
-
-    def served(self, count: int) -> None:
-        """Wait until the loop completed `count` requests, or one failed."""
-        with self._progress:
-            self._progress.wait_for(
-                lambda: self.completed >= count or bool(self.failures)
-            )
-
-    def _loop(self, prompt: str) -> None:
-        while not self._stop.is_set():
-            try:
-                chat.complete(
-                    self.base_url,
-                    chat.body(NAME, prompt, MAX_TOKENS, temperature=0.0),
-                )
-            except httpx.HTTPError as error:
-                with self._progress:
-                    self.failures.append(f"{prompt!r}: {error!r}")
-                    self._progress.notify_all()
-                return
-            with self._progress:
-                self.completed += 1
-                self._progress.notify_all()
-
-    def stop(self) -> None:
-        """End the loop once every request in flight responded."""
-        self._stop.set()
-        for thread in self._threads:
-            thread.join()
-
-
 def logged(server: Server, line: re.Pattern[str]) -> list[dict[str, str]]:
     """Every match of `line` in the deployment's log, in log order."""
     assert server.log_path is not None
@@ -473,7 +430,9 @@ def committed(
     """  # noqa: D205
     serving, *changes = mains
     with served(deployments, repository, serving, degree=degree) as server:
-        traffic = Traffic(server.base_url)
+        traffic = chat.Traffic(
+            server.base_url, NAME, PROMPTS, MAX_TOKENS, temperature=0.0
+        )
         try:
             traffic.served(len(PROMPTS))
             started = module_keys(server)
@@ -526,7 +485,9 @@ def refused(
     """  # noqa: D205
     updates = []
     with served(deployments, repository, serving, degree=degree) as server:
-        traffic = Traffic(server.base_url)
+        traffic = chat.Traffic(
+            server.base_url, NAME, PROMPTS, MAX_TOKENS, temperature=0.0
+        )
         try:
             traffic.served(len(PROMPTS))
             for _ in range(attempts):
@@ -588,7 +549,9 @@ def rolled_back(
     """  # noqa: D205
     with served(deployments, repository, MODEL, degree=degree) as server:
         assert server.package is not None and server.executable is not None
-        traffic = Traffic(server.base_url)
+        traffic = chat.Traffic(
+            server.base_url, NAME, PROMPTS, MAX_TOKENS, temperature=0.0
+        )
         try:
             traffic.served(len(PROMPTS))
             after_event = admin.now(server)
@@ -843,3 +806,330 @@ def test_a_module_that_changes_the_attention_compares_it_with_the_serving_one(
     assert "operator_refused" not in rest, rest
     calls = re.search(r"\boperator_calls=(\d+)", rest)
     assert calls and int(calls.group(1)) >= 64 * 3, rest
+
+
+#: The drafts a verification of the speculating deployment carries at most.
+SPECULATED_DRAFTS = 3
+
+#: The responses of each prompt a closed-loop case (a kernel generation's, the
+#: speculation toggle's) serves before its first update, which every later
+#: response of the prompt holds to by vLLM's near-tie rule: the serving's own
+#: batch variance, which no single response stands for. Enough that a
+#: token a flat position ranks in a quarter of the serving's responses (the
+#: lighthouse prompt's ' John', on main and engine-half alike) is ranked by
+#: one of them all but surely (0.75 ** 24 < 0.1%).
+REFERENCE_RESPONSES = 24
+
+#: The tokens each response of a closed-loop generation case generates.
+GENERATION_TOKENS = 96
+
+#: The options shared by the recurrent and speculating generation cases.
+PROFILE_OPTIONS = merged(updates.PROFILE, {"update_config": {"trial": "5s"}})
+
+#: The ``main`` of a Qwen3.6 deployment.
+QWEN36_MAIN = "fn main() {\n    qwen36::register();\n}\n"
+
+#: A model package a kernel generation case serves: the package's name among
+#: the workspace's models, and the crate name its ``main`` registers.
+QWEN36 = ("qwen36", "qwen36")
+FLASH_NEXT = ("qwen4-exp", "qwen4_exp")
+
+
+def _model_main(crate: str, chunked: bool) -> str:
+    """The ``main`` of a deployment that registers the model crate `crate`
+    and, when `chunked`, also the kernel package ``chunked-rms-norm`` for
+    every ``add_rms_norm`` call of the model, traversing a row in chunks of
+    1024 elements: a kernel other than the base's, at a function every step
+    of the model computes, verifications among them.
+    """  # noqa: D205
+    kernel = "    chunked_rms_norm::register(1024);\n" if chunked else ""
+    return f"fn main() {{\n    {crate}::register();\n{kernel}}}\n"
+
+
+def _kernel_generation(
+    deployments: Deployments,
+    repository: Path,
+    name: str,
+    options: Config,
+    model: tuple[str, str] = QWEN36,
+) -> dict[str, Any]:
+    """Serve the model package `model` (:data:`QWEN36`, :data:`FLASH_NEXT`)
+    with `options` and, while a closed loop of greedy requests runs, apply
+    the same package with the kernel package ``chunked-rms-norm`` registered
+    beside the model.
+
+    Holds what every such update states: it is a generation the engine's
+    shadow sandbox verified within the deployment's shadow bounds, it
+    commits, no request fails, requests keep completing on the new kernel
+    after the commit, and every response kept after the update began holds,
+    by vLLM's near-tie rule with its top 5 tokens, to the
+    :data:`REFERENCE_RESPONSES` responses of its prompt served before it
+    (:func:`chat.assert_close_to_any`). Returns the update's record.
+    """  # noqa: D205
+    package, crate = model
+    serving = packages.path_dependencies(repository, package)
+    with deployments.serve(
+        options,
+        name=name,
+        dependencies=serving,
+        main=_model_main(crate, chunked=False),
+    ) as server:
+        assert server.package is not None
+        loop = chat.Traffic(
+            server.base_url,
+            name,
+            PROMPTS,
+            GENERATION_TOKENS,
+            **chat.GREEDY,
+            **chat.NO_THINKING,
+            logprobs=True,
+            top_logprobs=5,
+        )
+        # Each prompt's responses served before the update: the serving's own
+        # batch variance, which every later response holds to.
+        references: dict[str, int] = {}
+        try:
+            loop.served_each(REFERENCE_RESPONSES)
+            references = loop.counts()
+
+            # The next package: the same options, the kernel package among
+            # its dependencies and registered beside the model.
+            current = admin.current(server).config
+            packages.write(
+                server.package,
+                current,
+                dependencies=packages.path_dependencies(
+                    repository, package, "chunked-rms-norm"
+                ),
+                main=_model_main(crate, chunked=True),
+            )
+            record = admin.revision(admin.run(server))
+
+            # Requests keep completing on the new kernel after the commit.
+            committed = loop.completed
+            loop.served(committed + len(PROMPTS))
+        finally:
+            loop.stop()
+        verified = logged(server, VERIFIED)
+
+    (deployments.directory / "verified.json").write_text(
+        json.dumps(
+            {"verified": verified, "responses": loop.responses},
+            default=sorted,
+            indent=1,
+        )
+    )
+    assert not loop.failures, loop.failures
+    assert record["effect"] == "generation", record
+    assert loop.completed >= committed + len(PROMPTS)
+
+    # Every response kept after the update began is a greedy response of its
+    # prompt as the serving gave them before it, up to the near-tie rule: the
+    # batches a closed loop forms differ in rows, and buckets of other rows
+    # reduce in another order, so the reference is the set of them.
+    for prompt, responses in loop.responses.items():
+        served = references[prompt]
+        for index, response in enumerate(responses[served:], start=served):
+            chat.assert_close_to_any(
+                responses[:served], response, f"{prompt!r} {index}"
+            )
+
+    # The sandbox verified the generation once and passed it.
+    assert len(verified) == 1, verified
+    assert verified[0]["verdict"] in ("Strict", "Distribution"), verified
+    assert float(verified[0]["difference"]) <= CEILING, verified
+    return record
+
+
+@pytest.mark.model("qwen3.6")
+def test_a_speculating_deployments_kernel_generation_is_verified_and_commits(
+    deployments: Deployments, repository: Path
+):
+    """A kernel generation of a deployment that speculates is verified in its
+    shadow sandbox and commits, and the requests go on as they would.
+
+    Qwen3.6 serves as its model package with its multi-token-prediction head
+    speculating three drafts, so every step past a prompt is a verification
+    whose rows each take the request's token and its drafts. While a closed
+    loop of greedy requests runs, the package gains the kernel package
+    ``chunked-rms-norm``, which covers the base's ``add_rms_norm`` for every
+    call of the model. The sandbox computes its probe steps with the
+    generation within the deployment's shadow bounds; the update commits,
+    no request fails, requests keep completing on the new kernel, and every
+    response of a prompt kept across and after the switch holds by vLLM's
+    near-tie rule to the responses of its prompt served before the update.
+    """  # noqa: D205
+    name = "qwen36-live-speculating"
+    options = merged(
+        PROFILE_OPTIONS,
+        {
+            "model": CHECKPOINTS["qwen3.6"].model,
+            "served_model_name": name,
+            "speculative_config": {"num_draft_tokens": SPECULATED_DRAFTS},
+        },
+    )
+    _kernel_generation(deployments, repository, name, options)
+
+
+@pytest.mark.model("qwen3.6")
+def test_a_recurrent_deployments_kernel_generation_is_verified_and_commits(
+    deployments: Deployments, repository: Path
+):
+    """A kernel generation of a deployment that keeps a recurrent state and
+    speculates nothing is verified in its shadow sandbox and commits, and the
+    requests go on as they would.
+
+    Qwen3.6 serves as its model package without drafts. While a closed loop
+    of greedy requests runs, the package gains the kernel package
+    ``chunked-rms-norm``. The sandbox advances the recurrent states of its
+    own probe requests through its prompts and decodes with the generation,
+    within the deployment's shadow bounds; the update commits, no request fails,
+    requests keep completing on the new kernel, and every response kept
+    after the update began holds by vLLM's near-tie rule to the responses of
+    its prompt served before it.
+    """  # noqa: D205
+    name = "qwen36-live-recurrent"
+    options = merged(
+        PROFILE_OPTIONS,
+        {
+            "model": CHECKPOINTS["qwen3.6"].model,
+            "served_model_name": name,
+        },
+    )
+    _kernel_generation(deployments, repository, name, options)
+
+
+@pytest.mark.model("qwen4_exp")
+def test_a_kernel_generation_of_a_model_that_opens_with_device_kernels_commits(
+    deployments: Deployments, repository: Path
+):
+    """A kernel generation of a deployment whose model's opening launches
+    device kernels is verified in its shadow sandbox and commits, and the
+    requests go on as they would.
+
+    Qwen3.8 Flash Next serves in NVFP4 as its model package: opening it
+    launches kernels that write tables its load allocates, which the
+    sandbox's model of the generation computes with as the serving model
+    does. While a closed loop of greedy requests runs, the package gains the
+    kernel package ``chunked-rms-norm``, a generation of other modules, whose
+    model the sandbox opens over the serving weights; the sandbox passes it
+    within the deployment's shadow bounds, the update commits, no request
+    fails, requests keep completing on the new kernel, and every response
+    kept after the update began holds by vLLM's near-tie rule to the
+    responses of its prompt served before it.
+
+    The checkpoint's weights take about 120 GB of a GB200's memory: the
+    deployment holds 0.85 of it and sizes its arena from what the weights
+    leave, which holds two requests of 8192 positions at once,
+    rather than the fixed arena of the module's other deployments.
+    """  # noqa: D205
+    name = "flash-next-live-kernels"
+    sized = {
+        key: value
+        for key, value in PROFILE_OPTIONS.items()
+        if key != "kv_cache_config"
+    }
+    options = merged(
+        sized,
+        {
+            "model": CHECKPOINTS["qwen3.8-flash-next-nvfp4"].model,
+            "served_model_name": name,
+            "max_model_len": 8192,
+            "mem_fraction_static": 0.85,
+        },
+    )
+    _kernel_generation(deployments, repository, name, options, FLASH_NEXT)
+
+
+@pytest.mark.model("qwen3.6")
+def test_speculation_turns_on_and_off_in_place_under_requests(
+    deployments: Deployments, repository: Path
+):
+    """A deployment turns speculation on and off in place, and every request
+    is served.
+
+    Qwen3.6 serves as its model package without drafts: its request slots
+    hold one next token a row, and its arena lays out no token pages, the
+    pages a strided step keeps the recurrent state after each of its tokens
+    in. While a closed loop of greedy requests runs, the package states
+    ``speculative_config.num_draft_tokens`` 3: a generation inside the
+    serving engine, whose verifications continue from four tokens a row. Its
+    shape holds a slot future of its own and token pages of its own, made
+    beside the serving shape and handed each slot's next token at the switch.
+    It commits, and the package then states no drafts again, a generation
+    that commits as well and releases those pages. No request fails,
+    requests keep completing after each commit, and a switch changes no
+    response beyond the serving's own batch variance: every response kept
+    after the first update began holds, by vLLM's near-tie rule with its top
+    5 tokens, to some response of its prompt served before the update
+    (:data:`REFERENCE_RESPONSES` of each, :func:`chat.assert_close_to_any`).
+    Where it first differs from all of them, some such response with the
+    same prefix ranks its token among its 5, and it ranks that response's
+    token among its own.
+
+    The reference is that set rather than the prompt's first response because
+    greedy responses of one prompt differ with the batch they are served in,
+    without any update, on main and engine-half alike: over 100 s of this
+    closed loop at 0 drafts with no update, 14.6% (main) and 13.9%
+    (engine-half) of the responses differ from their prompt's first, and
+    over the positions they share the 5 ranked tokens' log probabilities
+    move by up to 2.0 and 2.1 nats (the 99th percentile 1.375 on both; the
+    chosen token's by at most 0.40). At a flat position (the lighthouse
+    prompt's token 27, six names within 0.8 nats) a token's membership in
+    the top 5 changes from response to response, so a single response
+    cannot stand for the serving's variance there.
+    """  # noqa: D205
+    name = "qwen36-live-drafts"
+    serving = packages.path_dependencies(repository, "qwen36")
+    options = merged(
+        PROFILE_OPTIONS,
+        {"model": CHECKPOINTS["qwen3.6"].model, "served_model_name": name},
+    )
+    with deployments.serve(
+        options, name=name, dependencies=serving, main=QWEN36_MAIN
+    ) as server:
+        assert server.package is not None
+        loop = chat.Traffic(
+            server.base_url,
+            name,
+            PROMPTS,
+            GENERATION_TOKENS,
+            **chat.GREEDY,
+            **chat.NO_THINKING,
+            logprobs=True,
+            top_logprobs=5,
+        )
+        # Each prompt's responses served before the first update: the
+        # serving's own batch variance, which every later response holds to.
+        references: dict[str, int] = {}
+        try:
+            loop.served_each(REFERENCE_RESPONSES)
+            references = loop.counts()
+            for drafts in (SPECULATED_DRAFTS, 0):
+                current = admin.current(server).config
+                packages.write(
+                    server.package,
+                    merged(
+                        current,
+                        {"speculative_config": {"num_draft_tokens": drafts}},
+                    ),
+                    dependencies=serving,
+                    main=QWEN36_MAIN,
+                )
+                record = admin.revision(admin.run(server))
+                assert record["effect"] == "generation", (drafts, record)
+                assert not loop.failures, (drafts, loop.failures)
+
+                # Requests keep completing under the committed count.
+                committed = loop.completed
+                loop.served(committed + len(PROMPTS))
+        finally:
+            loop.stop()
+
+    assert not loop.failures, loop.failures
+    for prompt, responses in loop.responses.items():
+        served = references[prompt]
+        for index, response in enumerate(responses[served:], start=served):
+            chat.assert_close_to_any(
+                responses[:served], response, f"{prompt!r} {index}"
+            )

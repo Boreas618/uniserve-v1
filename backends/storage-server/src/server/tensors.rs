@@ -469,6 +469,10 @@ impl Server {
                     }
                     return Err(super::transfers::unavailable());
                 };
+                if let Err(refusal) = self.check_transfer_context_quota(id, gpu, location_id) {
+                    self.allocation_failed(allocate);
+                    return Err(refusal);
+                }
                 self.events.push((
                     transfer_server,
                     ::storage::protocol::Event::Allocate {
@@ -710,7 +714,7 @@ impl Server {
     }
 
     /// The deployment of the worker `id`, as the ledger knows it.
-    fn deployment_of_proc(&self, id: ClientId) -> String {
+    pub(super) fn deployment_of_proc(&self, id: ClientId) -> String {
         self.ledger
             .proc(id)
             .map(|process| {

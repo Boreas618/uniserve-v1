@@ -27,7 +27,7 @@ use crate::memory::tables::{BlockCopy, BlockTables, Run};
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Graphs;
 use crate::runner::step::{PageWork, PageWorkHook};
-use crate::runner::{CopyWait, Forward, Runner};
+use crate::runner::{Forward, Runner};
 use crate::worker::completion::{Status, Submission, Waker};
 use crate::worker::{Error, Result};
 use service::lock;
@@ -353,7 +353,7 @@ impl Runner for LoggingRunner {
 
     /// Issues the moves through the page-work hook a step runner issues them through, when the
     /// test gave the runner one; refuses them otherwise, as a runner that maps no arena does.
-    fn move_pages(&mut self, moves: &[(Page, Page)]) -> Result<Option<CopyWait>> {
+    fn move_pages(&mut self, moves: &[(Page, Page)]) -> Result<Option<platform::Pending<()>>> {
         match self.page_work.as_mut() {
             Some(hook) => {
                 let mut completion = None;

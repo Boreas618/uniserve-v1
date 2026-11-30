@@ -1068,4 +1068,149 @@ mod tests {
             "{reason}"
         );
     }
+
+    /// A device allocation that fits under the GPU quota on its own but leaves no room for an
+    /// unheld Transfer Server CUDA context is refused with [`ErrorKind::Quota`] (so the engine
+    /// can ask the serving epoch for room from KV cache and retry) rather than failing inside the
+    /// Transfer Server as [`ErrorKind::Resource`].
+    #[test]
+    fn device_allocation_returns_quota_when_unheld_transfer_context_exceeds_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("storage.sock");
+        let (listener, starting) = service::host::bind::<::storage::Settings>(&socket)
+            .unwrap()
+            .owned(&socket)
+            .unwrap();
+        let _lock = starting
+            .finish(&readiness(&socket, None, &::storage::Settings::default()))
+            .unwrap();
+        let mut server = server_on(listener);
+        let (server_end, client_end) = std::os::unix::net::UnixStream::pair().unwrap();
+        let transfer_id = server.next_client;
+        server.next_client += 1;
+        let mut transfer_client = server.admit(server_end).unwrap();
+        transfer_client.child = Some(::storage::protocol::Child::TransferServer);
+        server.clients.insert(transfer_id, transfer_client);
+        let control = Arc::new(Control::new().unwrap());
+        let thread = running(server, Arc::clone(&control));
+
+        // Connect a Transfer Server role client announcing a 500-byte CUDA context on `gpu`
+        // (initially unheld — no `Item::TransferContext` reservation).
+        let gpu = [0x42; 16];
+        let mut transfer = Client::on_connection(
+            service::Connection::new(client_end).unwrap(),
+            Role::Transfer,
+        )
+        .unwrap();
+        let (measured, _) = transfer
+            .call(
+                &::storage::protocol::Request::Measured {
+                    links: Vec::new(),
+                    contexts: vec![::storage::protocol::ContextBytes { gpu, bytes: 500 }],
+                },
+                &[],
+            )
+            .unwrap();
+        assert!(matches!(measured, ::storage::protocol::Response::Noted));
+
+        let scope = Scope {
+            deployment: "model".into(),
+            group: "text".into(),
+            rank: 0,
+        };
+        let mut head = Client::connect(
+            &socket,
+            Role::Head {
+                deployment: "model".into(),
+                epoch: 0,
+                generation: 0,
+                claim: None,
+            },
+        )
+        .unwrap();
+        let claim = head
+            .claim(Claimant::Head, 1, vec![scope.clone()], Vec::new())
+            .unwrap();
+        head.publish(vec![1]).unwrap();
+        let mut worker = Client::connect(
+            &socket,
+            Role::Worker {
+                scope,
+                generation: 1,
+                claim,
+                epoch: 1,
+            },
+        )
+        .unwrap();
+
+        // Reserve 600 of a 1000-byte quota: a 200-byte allocation fits alone (600 + 200 <= 1000),
+        // but with the unheld 500-byte Transfer Server context it exceeds the limit (1300 > 1000).
+        worker
+            .reserve(gpu, 2000, Some(1000), vec![(Item::Process, 600)])
+            .unwrap();
+        let refused = worker.allocate(Location::Device { gpu }, 200, None);
+        assert!(
+            matches!(
+                refused,
+                Err(::storage::Error::Server {
+                    kind: ::storage::protocol::ErrorKind::Quota,
+                    ..
+                })
+            ),
+            "expected Quota refusal, got {refused:?}"
+        );
+        // Refusal rolled back the pending allocation in the ledger.
+        let quotas = worker.usage(vec![gpu]).unwrap().quotas;
+        assert_eq!(quotas[0].usage(), 600);
+
+        // Once room is made (200 + 200 + 500 <= 1000), the server admits the allocation and
+        // forwards `Event::Allocate` to the Transfer Server.
+        worker
+            .reserve(gpu, 2000, Some(1000), vec![(Item::Process, 200)])
+            .unwrap();
+        let alloc_thread = std::thread::spawn(move || {
+            let mut w = worker;
+            let res = w.allocate(Location::Device { gpu }, 200, None);
+            (w, res)
+        });
+        let event = match transfer
+            .wait_next_event(None, Some(Instant::now() + Duration::from_secs(5)))
+            .unwrap()
+        {
+            ::storage::client::Wait::Done((event, _)) => event,
+            other => panic!("expected Event::Allocate, got {other:?}"),
+        };
+        let ::storage::protocol::Event::Allocate {
+            request,
+            gpu: req_gpu,
+            bytes,
+        } = event
+        else {
+            panic!("expected Event::Allocate, got {event:?}");
+        };
+        assert_eq!((req_gpu, bytes), (gpu, 200));
+        let memfd = crate::memory::shared_memory("test-alloc", 200, None, false)
+            .unwrap()
+            .0;
+        let (noted, _) = transfer
+            .call(
+                &::storage::protocol::Request::Allocated {
+                    request,
+                    bytes: 200,
+                    fabric: None,
+                    failure: None,
+                },
+                &[std::os::fd::AsFd::as_fd(&memfd)],
+            )
+            .unwrap();
+        assert!(matches!(noted, ::storage::protocol::Response::Noted));
+        let (_worker, allocated) = alloc_thread.join().unwrap();
+        assert!(
+            allocated.is_ok(),
+            "allocation after MakeRoom failed: {allocated:?}"
+        );
+
+        control.stop();
+        assert!(thread.join().unwrap().is_none());
+    }
 }

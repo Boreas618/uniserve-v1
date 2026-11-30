@@ -11,6 +11,22 @@ use crate::{DeviceId, Error, Result};
 /// most once, and a later call finds nothing to do.
 static RESET_LOCK: Mutex<bool> = Mutex::new(false);
 
+/// Cleanup hooks registered by caches that retain a [`PrimaryContext`] (such as
+/// the idle stream pool), drained before [`PrimaryContext::reset_all`] destroys
+/// every primary context.
+static RESET_HOOKS: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
+
+/// Registers `hook` to run once before [`PrimaryContext::reset_all`] destroys
+/// active primary contexts. Keeping registration inverted avoids dependency
+/// cycles between `context` and higher-level modules that retain a
+/// [`PrimaryContext`].
+pub(crate) fn on_reset(hook: fn()) {
+    RESET_HOOKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(hook);
+}
+
 /// A retained reference to a device's primary context.
 ///
 /// Cloning shares one driver reference; the last clone releases it with
@@ -220,12 +236,19 @@ impl PrimaryContext {
         *reset_done = true;
 
         // Join `platform`'s own background daemon threads (`cupti-flush` and
-        // `cuda-reclaim`) before calling `cuDevicePrimaryCtxReset_v2`. Joining
-        // `cuda-reclaim` also finishes
-        // any in-flight deferred release and drops any `PrimaryContext` clones
-        // held inside discarded release closures.
+        // `cuda-reclaim`) and run registered cache-reset hooks before calling
+        // `cuDevicePrimaryCtxReset_v2`. Joining `cuda-reclaim` finishes any
+        // in-flight deferred release and drops `PrimaryContext` clones held in
+        // discarded release closures; reset hooks drain retained caches (such
+        // as idle streams) so no stale handle outlives context destruction.
         crate::cupti::subscriber::shutdown();
         let mut result = crate::reclaim::discard();
+        let hooks = std::mem::take(
+            &mut *RESET_HOOKS.lock().unwrap_or_else(PoisonError::into_inner),
+        );
+        for hook in hooks {
+            hook();
+        }
 
         let mut count = 0;
         // SAFETY: the driver writes the number of visible devices.

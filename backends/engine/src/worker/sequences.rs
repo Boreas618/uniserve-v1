@@ -20,6 +20,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use platform::Done;
 use storage::QueuePair;
 use storage::runtime::GroupId;
 
@@ -82,13 +83,36 @@ impl Sequences {
             .unwrap_or_default()
     }
 
-    /// States that `rank` has ended every numbered job up to `sequence`, and raises the group's
-    /// word in every register when the smallest over the ranks rose. A sequence below the rank's
-    /// last changes nothing, and so does a rank that does not report here.
+    /// States that `rank`, a rank of this process, has ended every numbered job up to the one
+    /// `batch` ended through, and raises the group's word in every register when the smallest
+    /// over the ranks rose. A sequence below the rank's last changes nothing, and so does a rank
+    /// that does not report here.
     ///
-    /// The caller has awaited the device's completion of every job it states ended; the word is
-    /// stored with release ordering, after that wait.
-    pub(crate) fn ended(&self, rank: usize, sequence: u64) {
+    /// Only an observed end states it: a [`Done`] is made only by observing the points recorded
+    /// behind the batch's device work, and a [`BatchEnd`] only by the rank's worker, so no bare
+    /// number raises `completed`:
+    ///
+    /// ```compile_fail,E0308
+    /// let sequences = engine::worker::Sequences::new(storage::runtime::GroupId(0), 1, Vec::new());
+    /// sequences.ended(0, 1_u64);
+    /// ```
+    ///
+    /// The word is stored with release ordering, after the observation.
+    pub fn ended(&self, rank: usize, batch: Done<BatchEnd>) {
+        self.raise(rank, batch.value().through);
+    }
+
+    /// States that `reporting`, ranks of the group in another engine process, have ended every
+    /// numbered job up to `sequence`, as that process's message states it: its workers stated it
+    /// from their own observed ends ([`Sequences::ended`]), and an end crosses the process
+    /// boundary only as a message, which carries a number.
+    pub(crate) fn reported(&self, reporting: usize, sequence: u64) {
+        self.raise(reporting, sequence);
+    }
+
+    /// Raises the ended sequence of the ranks reported as `rank` to `sequence`, and the group's
+    /// word when the smallest over the ranks rose.
+    fn raise(&self, rank: usize, sequence: u64) {
         let Some(ended) = self.ended.get(rank) else {
             return;
         };
@@ -110,6 +134,37 @@ impl Sequences {
             // A buffer pool asleep with requests waiting for this stamp wakes.
             pair.notify_registers();
         }
+    }
+}
+
+/// The end of a numbered job on one rank: its number, and the last number up to which every job
+/// the rank was passed has ended with it. Only the rank's worker makes one, as the value of the
+/// work it observed ([`Done`]): from the points recorded behind the job's device work when it
+/// succeeded, or once the device passed everything the runners issued when it failed.
+#[derive(Debug)]
+pub struct BatchEnd {
+    sequence: u64,
+    through: u64,
+}
+
+impl BatchEnd {
+    /// The end of job `sequence`, before the worker knows which earlier jobs are open.
+    pub(super) fn of(sequence: u64) -> Self {
+        Self {
+            sequence,
+            through: sequence,
+        }
+    }
+
+    /// The job's number.
+    pub(super) fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    /// The same end, with every job up to `through` ended: the worker's account of the jobs
+    /// that ended before this one or open across it.
+    pub(super) fn through(self, through: u64) -> Self {
+        Self { through, ..self }
     }
 }
 

@@ -475,6 +475,19 @@ pub struct Contexts {
     pub(crate) decls: Vec<ContextDecl>,
     /// Per group, the shared blocks the layer knows, by digest.
     pub(crate) shared: Vec<DenseMap<Key, Shared>>,
+    /// Reverse index from buffer-pool block identity to `(group, digest)` for every shared block
+    /// whose `id` is `Some(block)` (O(1) lookup for `Learned`, `Reclaim`, `Store`, `Load`, `Demote`).
+    pub(crate) by_id: DenseMap<usize, (usize, Key)>,
+    /// Per group, reference count of running-request table cells holding each shared digest
+    /// (saturated at `usize::MAX`, exact below it; O(1) `Reclaim`/`Demote` holder checks and
+    /// scheduler queries).
+    pub(crate) held: Vec<DenseMap<Key, usize>>,
+    /// Per group, count of named (`id.is_some()`) shared blocks with zero holders, keyed by
+    /// `Shared::ctx` (O(1) unheld-block accounting for scheduler admission and reporting).
+    pub(crate) unheld_named: Vec<DenseMap<usize, usize>>,
+    /// Ghost witness of the exact set of `(request, ctx, block_index)` cells holding each shared
+    /// digest in each group, tying `held` to `reqs[*].tab`.
+    pub(crate) holders: Ghost<Seq<Map<Key, Set<(int, int, int)>>>>,
     /// The blocks the host tier holds (`Contexts.tla` `tier`), by digest: copies of shared
     /// blocks whose store completed (`Input::Store`, `Input::Demote`), with their ghost
     /// content. A block of the tier counts in a group only once the pool loaded it there
@@ -930,6 +943,10 @@ impl Clone for Contexts {
             num_indices: self.num_indices,
             decls: self.decls.clone(),
             shared: self.shared.clone(),
+            by_id: self.by_id.clone(),
+            held: self.held.clone(),
+            unheld_named: self.unheld_named.clone(),
+            holders: self.holders,
             tier: self.tier.clone(),
             reqs: self.reqs.clone(),
             ver: self.ver,

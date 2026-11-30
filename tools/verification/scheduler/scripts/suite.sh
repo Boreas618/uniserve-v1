@@ -3,11 +3,13 @@
 # completes with no violation, every hazard violates the property stated for
 # it, every witness of reachability is violated, S6 holds in every
 # configuration under `FairSpec` (with the watchdog), the core scheduler's
-# model (`core`: its configurations, hazards and witnesses), plus in-place
-# Verus proof, Rust->TLC traces, TLC->Rust bidirectional replay, and Rust-side
-# hazards. Prints one line per run and exits non-zero when a run differs from
-# what is stated here.
-#   suite.sh [design|hazards|witnesses|finality|executor|core|verus|trace|bidirectional|rust-hazards]...
+# model (`core`: its configurations, hazards and witnesses), the scheduler
+# driver's shortage-relief and host-tier store-pacing models (`driver`: their
+# configurations, hazards, witnesses and finality), plus in-place Verus proof,
+# Rust->TLC traces, TLC->Rust bidirectional replay, and Rust-side hazards.
+# Prints one line per run and exits non-zero when a run differs from what is
+# stated here.
+#   suite.sh [design|hazards|witnesses|finality|executor|core|driver|verus|trace|bidirectional|rust-hazards]...
 set -u
 cd "$(dirname "$0")"
 source ../../scripts/env.sh
@@ -15,7 +17,7 @@ root=$(cd ../../../.. && pwd)
 PYTHON=${PYTHON:-$root/.venv/bin/python}
 export TLC_LOGS=${TLC_LOGS:-$root/artifacts/verification/scheduler/suite}
 export TLC_STATES=${TLC_STATES:-$TLC_LOGS}
-parts=${*:-design hazards witnesses finality executor core verus trace bidirectional rust-hazards}
+parts=${*:-design hazards witnesses finality executor core driver verus trace bidirectional rust-hazards}
 mkdir -p "$TLC_LOGS" "$TLC_STATES"
 results="$TLC_LOGS/suite.txt"; : > "$results"
 
@@ -60,6 +62,27 @@ MC_Window NoWatchdog Watchdog
 core_witnesses="
 MC_Core NoLaunch NoRefusedAnswer NoRefusal NoPipelined NoDrop NoAccepted NoRefusedWork
 MC_Window NoStalled NoFullGroup
+"
+
+# The scheduler driver's shortage-relief and host-tier store-pacing protocols
+# (`model/ShortageRelief.tla`, `model/StorePacing.tla`): configurations,
+# hazards, witnesses, and `FairSpec` finality (`Progress`).
+driver_design="MC_Relief:8 MC_Pacing:16 MC_PacingSmall:4"
+driver_hazards="
+MC_Relief NoCredit NoFalsePreempt
+MC_Relief NoDeduct CreditConservative
+MC_Relief DoubleCountYield CreditConservative
+MC_Relief OversizeEvict EvictChunked
+MC_Relief KeepUnheld NoDupEvict
+MC_Pacing UnpacedStore BudgetBounded
+MC_Pacing OversizeWave CarrierAndWaveBounded
+MC_Pacing LeakOnSkip InFlightExact
+MC_Pacing EvictBeforeStore NoEvictWhileStoring
+MC_Pacing CarrierStorm CarrierAndWaveBounded
+"
+driver_witnesses="
+MC_Relief NoCreditHit NoMultiChunkEvict NoYieldPreempt NoAllDone
+MC_Pacing NoMultiWave NoBehindStore NoCoalescedCarrier NoReoffer NoAllStored
 "
 
 for part in $parts; do
@@ -118,6 +141,26 @@ for part in $parts; do
                 done
             done <<< "$core_witnesses"
             wait ;;
+        driver)
+            for entry in $driver_design; do
+                config=${entry%:*}; workers=${entry#*:}
+                TLC_WORKERS=$workers TLC_HEAP=$((workers * 2))g tlc_expect "$results" "$config" "$config" none
+            done
+            while read -r config hazard expected; do
+                [ -n "$config" ] && TLC_WORKERS=4 TLC_HEAP=8g HAZARDS=$hazard tlc_expect "$results" "$config $hazard" "$config" "$expected" &
+            done <<< "$driver_hazards"
+            wait
+            while read -r config names; do
+                [ -z "$config" ] && continue
+                for name in $names; do
+                    TLC_WORKERS=4 TLC_HEAP=8g ONLY="$name" tlc_expect "$results" "$config $name" "$config" "$name" &
+                done
+            done <<< "$driver_witnesses"
+            wait
+            for entry in $driver_design; do
+                config=${entry%:*}; workers=${entry#*:}
+                TLC_WORKERS=$workers TLC_HEAP=$((workers * 2))g LIVE=1 tlc_expect "$results" "$config FairSpec" "$config" none
+            done ;;
         verus)
             # verus.sh exits zero only on a results line with functions verified and no error.
             if out=$(./verus.sh 2>&1); then
