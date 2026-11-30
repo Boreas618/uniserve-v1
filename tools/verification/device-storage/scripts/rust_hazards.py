@@ -77,7 +77,9 @@ if str(VERIF_DIR) not in sys.path:
     sys.path.insert(0, str(VERIF_DIR))
 import tool_paths  # noqa: E402
 
-shared_hazards = tool_paths.load_module("_ds_haz_shared", VERIF_DIR / "rust_hazards.py")
+shared_hazards = tool_paths.load_module(
+    "_ds_haz_shared", VERIF_DIR / "rust_hazards.py"
+)
 
 # The machine the hazards change; its crate is built with what the harness and Verus need.
 CORE_ROOTS = ("device_storage",)
@@ -303,6 +305,24 @@ HAZARDS: tuple[Hazard, ...] = (
             ),
         ),
     ),
+    # A head cannot reclaim a discarded trial epoch under the same claim, and publish removes
+    # published epochs from `discarded`.
+    Hazard(
+        "DiscardedReuse",
+        "PublishedReadable",
+        (
+            mutation(
+                "claims.rs",
+                "                if set_u64_contains(&self.deployments[d_idx].1.discarded, epoch) {",
+                "                if false && set_u64_contains(&self.deployments[d_idx].1.discarded, epoch) {",
+            ),
+            mutation(
+                "claims.rs",
+                "            set_u64_remove(&mut dep_pair.1.discarded, epochs[k]);",
+                "            // DiscardedReuse: set_u64_remove(&mut dep_pair.1.discarded, epochs[k]);",
+            ),
+        ),
+    ),
 )
 
 
@@ -372,7 +392,9 @@ def compile_harness(
     harness_rs = tmp_path / "harness.rs"
     harness_rs.write_text(HARNESS_RS)
     harness = tmp_path / "harness"
-    res = shared_hazards.compile_core_bin(harness_rs, harness, core_rlib, deps_tuple)
+    res = shared_hazards.compile_core_bin(
+        harness_rs, harness, core_rlib, deps_tuple
+    )
     if res.returncode != 0:
         return None, f"harness compile failed:\n{res.stderr[-1500:]}"
     return harness, ""

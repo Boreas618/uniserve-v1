@@ -186,6 +186,7 @@ pub struct StorageImage {
     pub owner: DeploymentId,
     pub state: StorageState,
     pub origin: Option<LocationId>,
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
     pub derivation: Option<Derivation>,
 }
 
@@ -751,6 +752,8 @@ pub enum Refusal {
     NotHead,
     StaleClaim,
     UnheldEpoch,
+    /// The claimed epoch was discarded after a rolled-back trial under the current claim.
+    DiscardedEpoch,
     BlockedByWriter,
     ExclusiveReadForbidden,
     ForeignDeployment,

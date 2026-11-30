@@ -380,6 +380,11 @@ pub(super) fn refused(reason: Refusal, what: &str) -> (ErrorKind, String) {
             "the caller belongs to a previous head of its deployment or to an epoch its head \
              does not hold",
         ),
+        Refusal::DiscardedEpoch => (
+            ErrorKind::Invalid,
+            "the epoch was discarded after a rolled-back trial under the current claim and \
+             cannot be reclaimed",
+        ),
         Refusal::BlockedByWriter => (
             ErrorKind::Held,
             "a live worker of the current head holds write access",

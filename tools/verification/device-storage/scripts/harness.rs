@@ -165,7 +165,18 @@ impl Rig {
     /// ReservedLive (S3); Layout (S8).
     fn check_state(&self, img: &Image) {
         let procs: BTreeMap<ProcId, _> = img.procs.iter().map(|(p, st)| (*p, st)).collect();
-        for (d, _) in &img.deployments {
+        for (d, dep) in &img.deployments {
+            let private = |e: EpochId| {
+                (dep.epochs.contains(&e) && !dep.published.contains(&e)) || dep.discarded.contains(&e)
+            };
+            for e in &dep.published {
+                if private(*e) {
+                    violated(
+                        "PublishedReadable",
+                        format!("deployment {d} published epoch {e} is still private (discarded={:?})", dep.discarded),
+                    );
+                }
+            }
             for g in &img.gpu_locations {
                 let q = self.m.quota(*d, *g);
                 let Some(limit) = q.limit else { continue };
@@ -492,8 +503,20 @@ fn unclaimed_session() {
     r.take(Input::OpenSession { head: 1, epoch: 2, generation: 1, token: None });
 }
 
+/// A head retires an unpublished trial epoch (adding it to `discarded`), then tries to reclaim
+/// and publish the same epoch number under the same claim: refused in the design so a published
+/// epoch can never remain private.
+fn discarded_reuse() {
+    let mut r = Rig::new();
+    r.head(1, 1);
+    r.claim(1, 1, vec![], 11);
+    r.claim(1, 2, vec![1], 11);
+    r.claim(1, 1, vec![], 11);
+    r.take(Input::Publish { head: 1, epochs: vec![1] });
+}
+
 fn main() {
-    let scenarios: [(&str, fn()); 13] = [
+    let scenarios: [(&str, fn()); 14] = [
         ("ShrinkingLimit", shrinking_limit),
         ("NoAdmission", no_admission),
         ("StatedAdmission", stated_admission),
@@ -507,6 +530,7 @@ fn main() {
         ("KeptChildReservation", kept_child_reservation),
         ("ForeignMerge", foreign_merge),
         ("UnclaimedSession", unclaimed_session),
+        ("DiscardedReuse", discarded_reuse),
     ];
     let only = std::env::args().nth(1);
     for (name, run) in scenarios {

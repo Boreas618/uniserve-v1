@@ -742,14 +742,17 @@ impl DeviceStorageSpec {
         }
     }
 
-    /// Deployment & quota map finiteness + D4 (`published <= epochs`).
+    /// Deployment & quota map finiteness + D4 (`published <= epochs` and `epochs` disjoint from
+    /// `discarded`, so no active or published epoch is ever marked discarded).
     pub open spec fn dep_and_quota_inv(self) -> bool {
         &&& self.deployments.dom().finite()
         &&& self.limits.dom().finite()
         &&& self.lost.dom().finite()
         &&& self.ts.res.dom().finite()
-        &&& forall|d: DeploymentId| #[trigger] self.deployments.contains_key(d) ==>
-            self.deployments[d].published.subset_of(self.deployments[d].epochs)
+        &&& forall|d: DeploymentId| #[trigger] self.deployments.contains_key(d) ==> {
+            &&& self.deployments[d].published.subset_of(self.deployments[d].epochs)
+            &&& self.deployments[d].epochs.disjoint(self.deployments[d].discarded)
+        }
         &&& forall|k: (DeploymentId, LocationId, EpochId)| #[trigger] self.limits.contains_key(k) ==>
             self.limits[k] > 0 && self.deployments.contains_key(k.0)
         &&& forall|r: Retainer| #[trigger] self.lost.contains_key(r) ==> {
@@ -1033,6 +1036,7 @@ pub open spec fn spec_claim(
             named: named1,
         };
         let named_now = dep1.named_scopes(epoch);
+        &&& (!held || !dep0.discarded.contains(epoch))
         &&& (held || pre.claim_victims(d).is_empty())
         &&& post.deployments == pre.deployments.insert(d, dep1)
         &&& spec_dropped(
@@ -1110,7 +1114,11 @@ pub open spec fn spec_publish(
         &&& epochs.subset_of(dep0.epochs)
         &&& post.deployments == pre.deployments.insert(
             d,
-            SpecDep { published: dep0.published.union(epochs), ..dep0 },
+            SpecDep {
+                published: dep0.published.union(epochs),
+                discarded: dep0.discarded.difference(epochs),
+                ..dep0
+            },
         )
         &&& post.heads == pre.heads
         &&& post.procs == pre.procs
@@ -2983,8 +2991,8 @@ pub proof fn lemma_spec_init_implies_inv(s: DeviceStorageSpec)
     assert forall|d: DeploymentId, g: LocationId| s.gpu_locations.contains(g) implies s.fits(d, g) by {};
 }
 
-/// Safety implication: `spec_inv(s)` implies all state safety invariants S1, S2 (`OneWriter`),
-/// S3 (`ReservedLive`), and S4 (`TaskEnd`).
+/// Safety implication: `spec_inv(s)` implies all state safety invariants S1, S2 (`OneWriter`,
+/// `PublishedReadable`), S3 (`ReservedLive`), and S4 (`TaskEnd`).
 pub proof fn lemma_spec_inv_implies_safety(s: DeviceStorageSpec)
     requires
         s.spec_inv(),
@@ -2993,7 +3001,15 @@ pub proof fn lemma_spec_inv_implies_safety(s: DeviceStorageSpec)
         s.one_writer(),
         s.reserved_live(),
         s.task_end(),
+        forall|d: DeploymentId| #[trigger] s.deployments.contains_key(d) ==>
+            s.deployments[d].published.disjoint(s.deployments[d].private_epochs()),
 {
+    assert forall|d: DeploymentId| #[trigger] s.deployments.contains_key(d) implies
+        s.deployments[d].published.disjoint(s.deployments[d].private_epochs()) by {
+        let dep = s.deployments[d];
+        assert(dep.published.subset_of(dep.epochs));
+        assert(dep.epochs.disjoint(dep.discarded));
+    };
     assert forall|id: (TensorKey, LocationId)| #[trigger] s.tensors.contains_key(id) implies
         forall|p1: ProcId, p2: ProcId|
             s.tensors[id].wrote.contains(p1)
