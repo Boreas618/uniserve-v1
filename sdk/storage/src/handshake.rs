@@ -198,7 +198,7 @@ impl Hello {
     ///
     /// Fails when the hello does not encode.
     pub fn proof(&self, secret: &PeerSecret, nonce: &[u8; 32]) -> std::io::Result<Proof> {
-        let hello = crate::protocol::encode(self)?;
+        let hello = service::msgpack::encode(self)?;
         let mut message = Vec::with_capacity(PROOF_LABEL.len() + nonce.len() + hello.len());
         message.extend_from_slice(PROOF_LABEL);
         message.extend_from_slice(nonce);
