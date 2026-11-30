@@ -46,6 +46,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import re
 import statistics
 import time
@@ -840,8 +841,16 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--base-url", required=True)
     p.add_argument("--endpoint", choices=["chat", "completions-ids"], default="chat")
-    p.add_argument("--model", default="DeepSeek-V4.1-Flash")
-    p.add_argument("--tokenizer", default="/workspace/models/DeepSeek-V4.1-Flash-1017/tokenizer.json")
+    default_model = os.environ.get("EVOSERVE_BENCH_MODEL")
+    p.add_argument("--model", default=default_model, required=not default_model)
+    p.add_argument(
+        "--tokenizer",
+        default=os.environ.get("EVOSERVE_BENCH_TOKENIZER"),
+        help=(
+            "Path to tokenizer.json (required for --endpoint chat unless "
+            "EVOSERVE_BENCH_TOKENIZER is set)."
+        ),
+    )
     p.add_argument("--label", required=True)
     p.add_argument("--system", required=True)
     p.add_argument("--out-dir", required=True)
@@ -857,6 +866,11 @@ def main() -> None:
     p.add_argument("--revision", type=int, default=None)
     p.add_argument("--live-pareto-jsonl", default=None)
     args = p.parse_args()
+    if args.endpoint == "chat" and not args.tokenizer:
+        p.error(
+            "--tokenizer (or EVOSERVE_BENCH_TOKENIZER) is required "
+            "for --endpoint chat"
+        )
     asyncio.run(run_sweep(args))
 
 

@@ -11,8 +11,10 @@
 //!
 //! The headers are found through the standard mechanisms of the packages that ship them:
 //!
-//! - `cuda.h`, `nvml.h` and the CUPTI headers through the `pkg-config` module `cuda-13.0` of
-//!   NVIDIA's CUDA packages (`cudart-13.0` for the runtime headers `nccl.h` includes);
+//! - `cuda.h`, `nvml.h` and the CUPTI headers through the `cuda-*` `pkg-config` module of
+//!   NVIDIA's CUDA packages (overridable via `EVOSERVE_CUDA_PKG_CONFIG`, or discovered via
+//!   `pkg-config --list-all` / `CUDA_HOME`), and `cudart-*` (`EVOSERVE_CUDART_PKG_CONFIG`) for the
+//!   runtime headers `nccl.h` includes;
 //! - `nccl.h` through the compiler's default include path, where NVIDIA's `libnccl-dev` package
 //!   installs it.
 //!
@@ -29,22 +31,106 @@
 //! name the headers no longer declare is missing from the output, which the crate's build then
 //! reports at the use.
 
-use std::process::ExitCode;
+use std::path::PathBuf;
+use std::process::{Command, ExitCode};
 
-/// The `pkg-config` module of the CUDA release whose driver API, NVML and CUPTI headers the
-/// bindings are generated from.
-const CUDA_MODULE: &str = "cuda-13.0";
+/// Which CUDA pkg-config family a library's headers require.
+#[derive(Clone, Copy)]
+enum PkgFamily {
+    /// Driver, NVML, and CUPTI headers (`cuda-*`).
+    Cuda,
+    /// Runtime headers included by `nccl.h` (`cudart-*`).
+    Runtime,
+}
 
-/// The `pkg-config` module of the same release's runtime headers, which `nccl.h` includes.
-const RUNTIME_MODULE: &str = "cudart-13.0";
+impl PkgFamily {
+    fn env_var(self) -> &'static str {
+        match self {
+            Self::Cuda => "EVOSERVE_CUDA_PKG_CONFIG",
+            Self::Runtime => "EVOSERVE_CUDART_PKG_CONFIG",
+        }
+    }
+
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Cuda => "cuda-",
+            Self::Runtime => "cudart-",
+        }
+    }
+
+    /// Resolves include directories from an explicit pkg-config module override, newest installed
+    /// `<prefix>*` pkg-config module, or `CUDA_HOME`/`CUDA_PATH` include paths.
+    fn include_paths(self) -> Result<Vec<PathBuf>, String> {
+        if let Ok(explicit) = std::env::var(self.env_var())
+            && !explicit.is_empty()
+        {
+            return probe_pkg_config(&explicit);
+        }
+        if let Some(discovered) = discover_pkg_config_module(self.prefix()) {
+            return probe_pkg_config(&discovered);
+        }
+        for var in ["CUDA_HOME", "CUDA_PATH"] {
+            if let Ok(root) = std::env::var(var)
+                && !root.is_empty()
+            {
+                let include = PathBuf::from(&root).join("include");
+                if include.is_dir() {
+                    let mut paths = vec![include];
+                    let cupti_include = PathBuf::from(root).join("extras/CUPTI/include");
+                    if cupti_include.is_dir() {
+                        paths.push(cupti_include);
+                    }
+                    return Ok(paths);
+                }
+            }
+        }
+        Err(format!(
+            "cannot find a `{}` pkg-config module or CUDA_HOME/include; set {} to the \
+             installed pkg-config module name",
+            self.prefix(),
+            self.env_var()
+        ))
+    }
+}
+
+fn probe_pkg_config(module: &str) -> Result<Vec<PathBuf>, String> {
+    pkg_config::Config::new()
+        .cargo_metadata(false)
+        .env_metadata(false)
+        .probe(module)
+        .map(|found| found.include_paths)
+        .map_err(|error| format!("pkg-config cannot find {module}: {error}"))
+}
+
+/// Returns the highest-version `pkg-config` module matching `<prefix><major>.<minor>`, if any.
+fn discover_pkg_config_module(prefix: &str) -> Option<String> {
+    let output = Command::new("pkg-config").arg("--list-all").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter_map(|name| {
+            let version = name.strip_prefix(prefix)?;
+            let mut parts = version.split('.');
+            let major: u32 = parts.next()?.parse().ok()?;
+            let minor: u32 = parts.next().unwrap_or("0").parse().ok()?;
+            parts.next().is_none().then_some(((major, minor), name))
+        })
+        .max_by_key(|(version, _)| *version)
+        .map(|(_, name)| name.to_owned())
+}
 
 /// One library's headers and the items generated from them.
 struct Library {
     /// The headers bindgen parses, each found on the include path as `#include <header>` finds
     /// it.
     headers: &'static [&'static str],
-    /// The `pkg-config` modules whose include directories hold the headers and what they include.
-    modules: &'static [&'static str],
+    /// The `pkg-config` module families whose include directories hold the headers and what they
+    /// include.
+    families: &'static [PkgFamily],
     /// Types (structures, unions, enums and typedefs), by exact name.
     types: &'static [&'static str],
     /// Constants (`#define` values and enumerators of anonymous enums), by exact name.
@@ -54,7 +140,7 @@ struct Library {
 /// `cuda.h`: the driver API the crate's driver table calls.
 const CUDA: Library = Library {
     headers: &["cuda.h"],
-    modules: &[CUDA_MODULE],
+    families: &[PkgFamily::Cuda],
     types: &[
         "CUresult",
         "CUdevice_attribute",
@@ -111,7 +197,7 @@ const CUDA: Library = Library {
 /// `nvml.h`: the device and process queries of the crate's NVML session.
 const NVML: Library = Library {
     headers: &["nvml.h"],
-    modules: &[CUDA_MODULE],
+    families: &[PkgFamily::Cuda],
     types: &["nvmlReturn_t", "nvmlProcessInfo_t", "nvmlMemory_v2_t"],
     constants: &["NVML_VALUE_NOT_AVAILABLE"],
 };
@@ -119,7 +205,7 @@ const NVML: Library = Library {
 /// `nccl.h`: the communicator configuration, rendezvous token and type codes.
 const NCCL: Library = Library {
     headers: &["nccl.h"],
-    modules: &[RUNTIME_MODULE],
+    families: &[PkgFamily::Runtime],
     types: &[
         "ncclResult_t",
         "ncclUniqueId",
@@ -146,7 +232,7 @@ const CUPTI: Library = Library {
         "cupti_pmsampling.h",
         "cupti_profiler_target.h",
     ],
-    modules: &[CUDA_MODULE],
+    families: &[PkgFamily::Cuda],
     types: &[
         "CUptiResult",
         "CUpti_CallbackDomain",
@@ -212,13 +298,8 @@ fn generate(library: &Library) -> Result<String, String> {
         .generate_comments(false)
         .formatter(bindgen::Formatter::Rustfmt);
 
-    for module in library.modules {
-        let found = pkg_config::Config::new()
-            .cargo_metadata(false)
-            .env_metadata(false)
-            .probe(module)
-            .map_err(|error| format!("pkg-config cannot find {module}: {error}"))?;
-        for directory in found.include_paths {
+    for family in library.families {
+        for directory in family.include_paths()? {
             builder = builder.clang_arg(format!("-I{}", directory.display()));
         }
     }

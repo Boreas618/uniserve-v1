@@ -32,15 +32,16 @@ mod native {
 
     use super::Result;
 
-    /// The pkg-config modules whose headers the shim includes, with each one's version in FFmpeg 8.1,
-    /// in link order: every library before the libraries it calls.
-    const LIBRARIES: [(&str, &str); 6] = [
-        ("libavformat", "62.12.102"),
-        ("libavfilter", "11.14.102"),
-        ("libavcodec", "62.28.102"),
-        ("libswscale", "9.5.102"),
-        ("libswresample", "6.3.102"),
-        ("libavutil", "60.26.102"),
+    /// The pkg-config modules whose headers the shim includes, each paired with its compatible
+    /// FFmpeg 8.1+ ABI range `[min, next_major)`, in link order: every library before the
+    /// libraries it calls.
+    const LIBRARIES: [(&str, &str, &str); 6] = [
+        ("libavformat", "62.12.100", "63.0.0"),
+        ("libavfilter", "11.14.100", "12.0.0"),
+        ("libavcodec", "62.28.100", "63.0.0"),
+        ("libswscale", "9.5.100", "10.0.0"),
+        ("libswresample", "6.3.100", "7.0.0"),
+        ("libavutil", "60.26.100", "61.0.0"),
     ];
 
     /// The variables pkg-config reads to find a module; a change of any of them can find another
@@ -126,30 +127,31 @@ mod native {
         Ok(())
     }
 
-    /// Finds every module of [`LIBRARIES`] at its exact version.
+    /// Finds every module of [`LIBRARIES`] within its compatible FFmpeg 8.1+ ABI range.
     ///
     /// # Errors
     ///
-    /// When a module is missing or has another version, naming the provisioning the build needs.
+    /// When a module is missing or outside its compatible ABI range, naming the provisioning the
+    /// build needs.
     fn probe() -> Result<Installation> {
         let mut installation = Installation {
             include_paths: Vec::new(),
             link_paths: Vec::new(),
             libraries: Vec::new(),
         };
-        for (module, version) in LIBRARIES {
+        for (module, min_version, next_major) in LIBRARIES {
             let library = pkg_config::Config::new()
-                .exactly_version(version)
+                .range_version(min_version..next_major)
                 .cargo_metadata(false)
                 .env_metadata(true)
                 .probe(module)
                 .map_err(|error| {
                     format!(
-                        "the media crate links FFmpeg 8.1 ({module} {version}), which pkg-config \
-                         does not provide: {error}\n\
-                         Install FFmpeg 8.1 with libx264 as shared libraries where pkg-config finds \
-                         them, or build with the `vendored` feature, which builds the pinned FFmpeg \
-                         8.1.2 and libx264 from source (backends/media/README.md)."
+                        "the media crate links FFmpeg 8.1+ ({module} >={min_version}, \
+                         <{next_major}), which pkg-config does not provide: {error}\n\
+                         Install FFmpeg 8.1+ with libx264 as shared libraries where pkg-config \
+                         finds them, or build with the `vendored` feature, which builds FFmpeg \
+                         and libx264 from source (backends/media/README.md)."
                     )
                 })?;
             for path in library.include_paths {

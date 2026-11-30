@@ -103,8 +103,30 @@ from live_matrix_plans import (  # noqa: E402
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 
+
+def _shared_repository_root() -> Path:
+    """Resolve the shared repository root across checkouts and worktrees."""
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=REPOSITORY,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        if out:
+            return Path(out).resolve().parent
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return REPOSITORY
+
+
+SHARED_REPOSITORY = _shared_repository_root()
+
 #: The GPU lock files of every host (``flock -n`` for a case's whole life).
-LOCKS = Path("/workspace/uniserve-v1/specs/gpu-locks")
+LOCKS = Path(
+    os.environ.get("EVOSERVE_GPU_LOCKS_DIR")
+    or str(SHARED_REPOSITORY / "specs" / "gpu-locks")
+)
 
 #: The host memory every launch leaves available beside its own peak, and the
 #: root disk every host keeps available, in GB: the kubelet evicts the pod
@@ -119,8 +141,15 @@ LOCK_RETRY_S = 10.0
 #: for its whole run, shared for an ordinary deployment and exclusively for a
 #: large load, which first states its want (``host-<host>.want``) so that no
 #: new shared holder overtakes it.
+_DEFAULT_HOST_LOCKS = (
+    SHARED_REPOSITORY
+    / "artifacts"
+    / "ownership"
+    / "engine-integration"
+    / "e2e"
+)
 HOST_LOCKS = Path(
-    "/workspace/uniserve-v1/artifacts/ownership/engine-integration/e2e"
+    os.environ.get("EVOSERVE_HOST_LOCKS_DIR") or str(_DEFAULT_HOST_LOCKS)
 )
 
 #: The checkpoints whose load counts as large (above about 100 GB of host
