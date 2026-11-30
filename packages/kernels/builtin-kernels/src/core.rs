@@ -327,6 +327,42 @@ fn launch_act_and_mul(
             &mut [Arg::Read(gate), Arg::Write(out), Arg::from(elements)],
         );
     }
+    if activation_name == "silu"
+        && !stepwise
+        && !wide
+        && dtype == DType::Bf16
+        && gate.dtype() == DType::Bf16
+        && value.dtype() == DType::Bf16
+        && num_rows <= i32::MAX as usize
+        && width <= i32::MAX as usize
+        && gate.shape().len() == 2
+        && value.shape().len() == 2
+        && out_shape.len() == 2
+        && gate.strides()[1] == 1
+        && value.strides()[1] == 1
+        && out.strides() == [width, 1]
+    {
+        let program = compute::module(
+            crate::moe::SHARED_EXPERT,
+            &[
+                ("KERNEL", Value::Text("evoserve_silu_mul_bf16")),
+                ("SHARED", Value::from(0)),
+            ],
+        )?;
+        return compute::launch(
+            &program,
+            Grid::new([num_rows, width.div_ceil(2048), 1]),
+            &mut [
+                Arg::Read(gate),
+                Arg::Read(value),
+                Arg::Write(out),
+                Arg::from(num_rows as i32),
+                Arg::from(width as i32),
+                Arg::from(gate_stride as i64),
+                Arg::from(value_stride as i64),
+            ],
+        );
+    }
     let constants: [Constant; 13] = [
         ("gate_ptr", ptr_unaligned(dtype)),
         (

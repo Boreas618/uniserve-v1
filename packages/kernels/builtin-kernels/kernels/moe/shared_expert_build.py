@@ -67,6 +67,16 @@ RELU2_SIGNATURE = {
     "elements": "i64",
 }
 
+SILU_MUL_SIGNATURE = {
+    "gate": "*bf16",
+    "up": "*bf16",
+    "out": "*bf16",
+    "rows": "i32",
+    "cols": "i32",
+    "gate_stride": "i64",
+    "up_stride": "i64",
+}
+
 SORT_MXFP8_SIGNATURE = {
     "ids": "*i32",
     "live_tokens": "*i32",
@@ -102,6 +112,7 @@ KERNELS = {
     "evoserve_combine_normed_w16c2_bf16": (16, COMBINE_NORMED_SIGNATURE, ("norm",)),
     "evoserve_mxfp8_rows_bf16": (8, MXFP8_ROWS_SIGNATURE, ()),
     "evoserve_relu2_bf16": (8, RELU2_SIGNATURE, ()),
+    "evoserve_silu_mul_bf16": (8, SILU_MUL_SIGNATURE, ()),
     "evoserve_sort_mxfp8_bf16": (32, SORT_MXFP8_SIGNATURE, ()),
 }
 
