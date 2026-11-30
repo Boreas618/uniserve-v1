@@ -206,7 +206,7 @@ pub(crate) struct MediaRunner {
     /// device states as the eager call would.
     finishing: RefCell<Vec<(String, u32, u32)>>,
     /// The thread that waits for each started call's end on the device, made by the first start.
-    lander: Option<Lander>,
+    lander: Option<super::Lander<Landing>>,
     /// Each started batch's call, until the worker ends it: its row, what its landing found and
     /// the rows of the request's buffers it finishes (`Outputs::finishing`).
     started: HashMap<crate::batch::BatchId, Started>,
@@ -228,53 +228,14 @@ struct Landing {
     resume: crate::error::Waker,
 }
 
-/// The runner's lander: a thread that waits for each started call's event, in the order the calls
-/// were started, records the outcome and wakes the worker ([`Runner::start`]). It ends once the
-/// runner is dropped and every call passed to it was landed.
-struct Lander {
-    calls: Option<crossbeam_channel::Sender<Landing>>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Lander {
-    /// Starts the thread.
-    fn spawn() -> Result<Self> {
-        let (calls, landings) = crossbeam_channel::unbounded::<Landing>();
-        let thread = std::thread::Builder::new()
-            .name("media-lander".to_owned())
-            .spawn(move || {
-                for landing in landings {
-                    let outcome = landing
-                        .event
-                        .synchronize()
-                        .map_err(|error| error.to_string());
-                    *lock(&landing.landed) = Some(outcome);
-                    (landing.resume)();
-                }
-            })
-            .map_err(|error| Error::transport_source("starting a media runner's lander", error))?;
-        Ok(Self {
-            calls: Some(calls),
-            thread: Some(thread),
-        })
-    }
-
-    /// Queues `landing` for the lander thread to synchronize and wake on; returns `false` if the
-    /// thread has already exited.
-    fn submit(&self, landing: Landing) -> bool {
-        self.calls
-            .as_ref()
-            .is_some_and(|calls| calls.send(landing).is_ok())
-    }
-}
-
-impl Drop for Lander {
-    fn drop(&mut self) {
-        // Closing the channel ends the thread once it landed every call passed to it.
-        self.calls.take();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+impl Landing {
+    fn land(self) {
+        let outcome = self
+            .event
+            .synchronize()
+            .map_err(|error| error.to_string());
+        *lock(&self.landed) = Some(outcome);
+        (self.resume)();
     }
 }
 
@@ -1034,7 +995,11 @@ impl MediaRunner {
             return Ok(false);
         }
         if self.lander.is_none() {
-            self.lander = Some(Lander::spawn()?);
+            self.lander = Some(super::Lander::spawn(
+                "media-lander",
+                "starting a media runner's lander",
+                Landing::land,
+            )?);
         }
 
         let (media, _) = self.turn(function, row)?.ok_or(Error::Invariant(
@@ -1056,7 +1021,11 @@ impl MediaRunner {
             .as_ref()
             .ok_or(Error::State("a runner that holds no device starts no call"))?;
         let event = Event::new(EventFlags::default());
-        let recorded = event.record(stream);
+        if let Err(error) = event.record(stream) {
+            // A call that is not landed leaves nothing running: it is waited for here.
+            self.synchronize()?;
+            return Err(error.into());
+        }
         let landed = Arc::new(Landed::default());
         let landing = Landing {
             event,
@@ -1066,11 +1035,10 @@ impl MediaRunner {
         let sent = self
             .lander
             .as_ref()
-            .is_some_and(|lander| lander.submit(landing));
-        if recorded.is_err() || !sent {
+            .is_some_and(|lander| lander.submit(landing).is_ok());
+        if !sent {
             // A call that is not landed leaves nothing running: it is waited for here.
             self.synchronize()?;
-            recorded?;
             return Err(Error::State("the media runner's lander has stopped"));
         }
         self.started.insert(batch, (row.clone(), landed, finished));
