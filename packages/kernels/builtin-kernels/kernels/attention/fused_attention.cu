@@ -1312,3 +1312,66 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_unstage_w4_bf16(
     int32_t span) {
     unstage_bf16_impl<4>(attended, queries, out, src_row_stride, dst_row_stride, width, span);
 }
+
+// Grid: `(rows, ceil(width / 1024), 1)`, Block: `128` threads (4 warps, 8 BF16 elements/lane).
+// Shifts right-aligned staged attention outputs back to left-aligned token order in place,
+// zeroing slots past `queries[row]`. Full-span rows (`queries[row] >= span`) are already aligned
+// and return immediately without touching `out`, eliminating the intermediate copy and HBM traffic.
+extern "C" __global__ void __launch_bounds__(128) evoserve_unstage_inplace_bf16(
+    __nv_bfloat16* out,
+    const uint32_t* queries,
+    int64_t row_stride,
+    int32_t width,
+    int32_t span) {
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t col_base = static_cast<int32_t>(blockIdx.y) * 1024 + (tid << 3);
+    const bool active = col_base < width;
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+    if (active) {
+        int32_t count = static_cast<int32_t>(queries[row]);
+        if (count < 0) count = 0;
+        if (count < span) {
+            const int32_t shift = span - count;
+            const int64_t base = static_cast<int64_t>(row) * span;
+            const bool vec8 =
+                (col_base + 8 <= width) && ((row_stride & 7) == 0) &&
+                ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u);
+            if (vec8) {
+                for (int32_t place = 0; place < count; ++place) {
+                    __nv_bfloat16* dst = out + (base + place) * row_stride + col_base;
+                    const __nv_bfloat16* src = out + (base + place + shift) * row_stride + col_base;
+                    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+                }
+                const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+                for (int32_t place = count; place < span; ++place) {
+                    __nv_bfloat16* dst = out + (base + place) * row_stride + col_base;
+                    *reinterpret_cast<uint4*>(dst) = zero4;
+                }
+            } else {
+                for (int32_t place = 0; place < count; ++place) {
+                    __nv_bfloat16* dst = out + (base + place) * row_stride + col_base;
+                    const __nv_bfloat16* src = out + (base + place + shift) * row_stride + col_base;
+                    for (int32_t j = 0; j < 8 && col_base + j < width; ++j) {
+                        dst[j] = src[j];
+                    }
+                }
+                const __nv_bfloat16 zero = __float2bfloat16(0.0f);
+                for (int32_t place = count; place < span; ++place) {
+                    __nv_bfloat16* dst = out + (base + place) * row_stride + col_base;
+                    for (int32_t j = 0; j < 8 && col_base + j < width; ++j) {
+                        dst[j] = zero;
+                    }
+                }
+            }
+        }
+    }
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}

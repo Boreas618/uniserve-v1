@@ -1597,6 +1597,41 @@ impl Kernel<StagedAttention> for BuiltinStagedAttention {
                 )));
             }
             heads_of(NAME, "output", a.out)?;
+            let width = q_heads * head_dim;
+            if a.out.dtype() == DType::Bf16
+                && a.out.strides()[1] == head_dim
+                && a.out.strides()[2] == 1
+                && tokens.is_multiple_of(coords.span)
+            {
+                attend(
+                    NAME,
+                    (self.tactic, true),
+                    (a.query, a.out),
+                    (&mut keys, &values),
+                    coords,
+                    a.scale,
+                )?;
+                let rows = tokens / coords.span;
+                if rows == 0 {
+                    return Ok(());
+                }
+                let module = compute::module(
+                    FUSED_ATTENTION,
+                    &[("KERNEL", Value::Text("evoserve_unstage_inplace_bf16"))],
+                )?;
+                let row_stride = a.out.strides()[0];
+                return compute::launch(
+                    &module,
+                    Grid::new([rows, width.div_ceil(1024), 1]),
+                    &mut [
+                        Arg::Write(a.out),
+                        Arg::Read(coords.queries),
+                        Arg::from(row_stride),
+                        Arg::from(word(NAME, "width", width)?),
+                        Arg::from(word(NAME, "span", coords.span)?),
+                    ],
+                );
+            }
             let mut staged_out = Tensor::temporary(&[tokens, q_heads, head_dim], a.out.dtype());
             attend(
                 NAME,
@@ -1606,13 +1641,7 @@ impl Kernel<StagedAttention> for BuiltinStagedAttention {
                 coords,
                 a.scale,
             )?;
-            return stage(
-                &staged_out,
-                a.out,
-                coords.queries,
-                (coords.span, q_heads * head_dim),
-                false,
-            );
+            return stage(&staged_out, a.out, coords.queries, (coords.span, width), false);
         }
         attend(
             NAME,
