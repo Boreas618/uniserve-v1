@@ -6,13 +6,10 @@ use layers::nn::dspark::{self, Drafter};
 use layers::nn::{
     Attention, Embedding, Head, Heads, Linear, Moe, Partial, Rotary, Rotation, Routing, RowLinear,
     Scoring, StackedNames, UngatedMlp, attention_context, distribution, sample,
-<<<<<<< HEAD
 };
 use layers::ops::{
     Accept, AcceptArgs, AllReduceGatedResidualNorm, AllReduceGatedResidualNormArgs,
     GatedResidualNorm, GatedResidualNormArgs, activation,
-=======
->>>>>>> 3824244d3 (perf(layers,builtin-kernels,ergo): fuse dense QKV, ungated relu2, key-only QkNormRope, and routed+shared all-reduce)
 };
 use layers::prelude::*;
 use layers::quantization::Quantization;
