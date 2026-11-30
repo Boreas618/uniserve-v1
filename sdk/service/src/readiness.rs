@@ -12,7 +12,7 @@
 
 use std::fs::File;
 use std::io::{self, BufRead as _, Write as _};
-use std::os::fd::{FromRawFd as _, OwnedFd, RawFd};
+use std::os::fd::{BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -135,6 +135,12 @@ impl ReadyFd {
         /// Makes the test of the flag and its setting one step for every caller.
         static TAKING: Mutex<()> = Mutex::new(());
 
+        if fd < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("inherited descriptor {fd} is negative"),
+            ));
+        }
         if (0..=2).contains(&fd) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -142,21 +148,17 @@ impl ReadyFd {
             ));
         }
         let _taking = crate::lock(&TAKING);
-        // SAFETY: fcntl takes integers only; a descriptor the process does not hold fails it.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        if flags == -1 {
-            return Err(io::Error::last_os_error());
-        }
-        if flags & libc::FD_CLOEXEC != 0 {
+        // SAFETY: `fd` is non-negative (`!= -1`); `fcntl_getfd` inspects the kernel fd table entry
+        // without taking ownership and returns `EBADF` if `fd` is not open.
+        let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+        let flags = rustix::io::fcntl_getfd(borrowed)?;
+        if flags.contains(rustix::io::FdFlags::CLOEXEC) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("descriptor {fd} is close-on-exec: this process opened or took it"),
             ));
         }
-        // SAFETY: as above.
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1 {
-            return Err(io::Error::last_os_error());
-        }
+        rustix::io::fcntl_setfd(borrowed, flags | rustix::io::FdFlags::CLOEXEC)?;
         // SAFETY: the descriptor is open, and it was not close-on-exec until this call set the
         // flag under the lock, so the process inherited it and nothing else owns it.
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
@@ -337,6 +339,8 @@ mod tests {
         assert_eq!(opened.kind(), io::ErrorKind::InvalidInput);
         let stream = ReadyFd::inherit(1).unwrap_err();
         assert_eq!(stream.kind(), io::ErrorKind::InvalidInput);
+        let negative = ReadyFd::inherit(-1).unwrap_err();
+        assert_eq!(negative.kind(), io::ErrorKind::InvalidInput);
 
         // The refused write end still reaches the reader.
         let mut ready = ReadyFd::from_owned(writer);

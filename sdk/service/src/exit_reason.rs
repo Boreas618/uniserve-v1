@@ -17,7 +17,7 @@
 
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd, RawFd};
 use std::os::unix::fs::FileExt as _;
 use std::process::Command;
 use std::sync::OnceLock;
@@ -91,13 +91,10 @@ pub fn take() {
     };
     // SAFETY: no other thread exists yet to read the environment (the caller's obligation).
     unsafe { std::env::remove_var(VARIABLE) };
-    // SAFETY: fcntl takes integers only; a descriptor this process does not hold fails the call.
-    if unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+    let Ok(owned) = crate::take_inherited_fd(descriptor) else {
         return;
-    }
-    // SAFETY: the supervisor passed this descriptor for the exit reason, and nothing else in the
-    // process owns it.
-    let _ = FILE.set(unsafe { File::from_raw_fd(descriptor) });
+    };
+    let _ = FILE.set(File::from(owned));
 }
 
 /// States `reason` as this process's exit reason: the file holds it alone from here on, cut to
