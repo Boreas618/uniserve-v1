@@ -6,14 +6,14 @@ use evoserve::mesh::Axis;
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, base, compute, register};
 use layers::ops::{
-    ActAndMul, ActAndMulArgs, Add, AddArgs, AddRmsNorm, AddRmsNormArgs, AllReduce,
-    AllReduceAddRmsNorm, AllReduceAddRmsNormArgs, AllReduceArgmax, AllReduceArgmaxArgs,
-    AllReduceArgs, AllReduceGatedResidualNorm, AllReduceGatedResidualNormArgs, Cat, CatArgs,
-    Contiguous, ContiguousArgs, Embedding, EmbeddingArgs, GatedResidualNorm, GatedResidualNormArgs,
-    GatedRmsNorm, GatedRmsNormArgs, Gemm, GemmArgs, IndexSelect, IndexSelectArgs, InvFreq,
-    InvFreqArgs, LocalArgmax, LocalArgmaxArgs, Mxfp8Gemm, Mxfp8GemmArgs, QkNormRope,
-    QkNormRopeArgs, ReduceArgmax, ReduceArgmaxArgs, RmsNorm, RmsNormArgs, Rotary, RotaryArgs,
-    SiluAndMul, SiluAndMulArgs, VocabUnpad, VocabUnpadArgs,
+    ActAndMul, ActAndMulArgs, Add, AddArgs, AddRmsNorm, AddRmsNormArgs, AllGatherRmsNorm,
+    AllGatherRmsNormArgs, AllReduce, AllReduceAddRmsNorm, AllReduceAddRmsNormArgs,
+    AllReduceArgmax, AllReduceArgmaxArgs, AllReduceArgs, AllReduceGatedResidualNorm,
+    AllReduceGatedResidualNormArgs, Cat, CatArgs, Contiguous, ContiguousArgs, Embedding,
+    EmbeddingArgs, GatedResidualNorm, GatedResidualNormArgs, GatedRmsNorm, GatedRmsNormArgs, Gemm,
+    GemmArgs, IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs, LocalArgmax, LocalArgmaxArgs,
+    Mxfp8Gemm, Mxfp8GemmArgs, QkNormRope, QkNormRopeArgs, ReduceArgmax, ReduceArgmaxArgs, RmsNorm,
+    RmsNormArgs, Rotary, RotaryArgs, SiluAndMul, SiluAndMulArgs, VocabUnpad, VocabUnpadArgs,
 };
 
 use crate::triton::{
@@ -254,6 +254,15 @@ const ALL_REDUCE_ADD_RMS_NORM_SOURCE: Source = Source::Cuda {
             "all_reduce_add_rms_norm.h",
             "norm/all_reduce_add_rms_norm.h"
         ),
+    ],
+    module: "build",
+};
+
+const ALL_GATHER_RMS_NORM_SOURCE: Source = Source::Cuda {
+    files: &[
+        evoserve::kernel_file!("build.py", "norm/all_gather_rms_norm_build.py"),
+        evoserve::kernel_file!("all_gather_rms_norm.cu", "norm/all_gather_rms_norm.cu"),
+        evoserve::kernel_file!("all_gather_rms_norm.h", "norm/all_gather_rms_norm.h"),
     ],
     module: "build",
 };
@@ -1189,6 +1198,98 @@ impl Kernel<AllReduceAddRmsNorm> for BuiltinAllReduceAddRmsNorm {
     }
 }
 
+/// `all_gather_rms_norm` (`norm/all_gather_rms_norm.cu`): gathers each rank's `[rows, block]`
+/// BF16 column shard over NVSwitch multicast directly into `[rows, ranks * block]` and applies
+/// RMSNorm in one PDL kernel, sharing `ALL_REDUCE_ADD_RMS_NORM_BUFFER`'s 24 MiB two-shot window
+/// and barrier state (zero extra GPU memory). Falls back to `collective::all_gather`, transpose,
+/// contiguous copy, and `BuiltinRmsNorm` when symmetric multicast is unavailable or operands do
+/// not fit.
+struct BuiltinAllGatherRmsNorm;
+impl Kernel<AllGatherRmsNorm> for BuiltinAllGatherRmsNorm {
+    fn launch(&self, a: AllGatherRmsNormArgs<'_>) -> Result<()> {
+        const MAX_HIDDEN: usize = 8192;
+
+        let axis = Axis::of(a.axis as u32)
+            .ok_or_else(|| Error::new(format!("all_gather_rms_norm: unknown axis {}", a.axis)))?;
+        let rows = a.x.len();
+        if rows == 0 {
+            return Ok(());
+        }
+        let block = a.x.width();
+        let hidden = a.out.width();
+        let ranks = if block > 0 && hidden.is_multiple_of(block) {
+            hidden / block
+        } else {
+            return Err(Error::new(format!(
+                "all_gather_rms_norm: out width {hidden} is not a multiple of block {block}"
+            )));
+        };
+        let fits = a.x.dtype() == DType::Bf16
+            && a.weight.dtype() == DType::Bf16
+            && a.out.dtype() == DType::Bf16
+            && block > 0
+            && block.is_multiple_of(8)
+            && hidden <= MAX_HIDDEN
+            && a.x.shape() == [rows, block]
+            && a.x.strides() == [block, 1]
+            && a.out.shape() == [rows, hidden]
+            && a.out.strides() == [hidden, 1]
+            && a.weight.shape() == [hidden]
+            && a.weight.strides() == [1];
+
+        let buffer = if multicast_capable()? {
+            ALL_REDUCE_ADD_RMS_NORM_BUFFER.reserve(axis)?
+        } else {
+            None
+        };
+        match buffer.filter(|b| fits && b.ranks == ranks as u64) {
+            Some(mut buffer) => {
+                let program = compute::module(ALL_GATHER_RMS_NORM_SOURCE, &[])?;
+                let (region, local) = (buffer.unicast.len(), buffer.local.len());
+                collective::launch(
+                    axis,
+                    &program,
+                    Grid::linear(1),
+                    &mut [
+                        Arg::Read(a.x),
+                        Arg::Read(a.weight),
+                        Arg::Write(a.out),
+                        Arg::Write(&mut buffer.unicast),
+                        Arg::Write(&mut buffer.multicast),
+                        Arg::Write(&mut buffer.local),
+                        Arg::from(region),
+                        Arg::from(local),
+                        Arg::from(buffer.rank),
+                        Arg::from(buffer.ranks),
+                        Arg::from(rows),
+                        Arg::from(block),
+                        Arg::from(a.eps),
+                        Arg::from(usize::from(a.centred)),
+                    ],
+                )
+            }
+            None => {
+                use layers::ops::TensorExt;
+                let mut gathered = Tensor::temporary(&[ranks * rows, block], a.x.dtype());
+                collective::all_gather(axis, a.x, &mut gathered)?;
+                let projected = gathered
+                    .reshape(&[ranks, rows, block])?
+                    .transpose(0, 1)?
+                    .contiguous()?
+                    .reshape(&[rows, hidden])?;
+                drop(gathered);
+                BuiltinRmsNorm.launch(RmsNormArgs {
+                    x: &projected,
+                    weight: a.weight,
+                    eps: a.eps,
+                    centred: a.centred,
+                    out: a.out,
+                })
+            }
+        }
+    }
+}
+
 /// `all_reduce_gated_residual_norm` (`norm/all_reduce_gated_residual_norm.cu`): reduces the
 /// partial sublayer output (and optional shared-expert partial packed as `[branch; shared]`)
 /// inside the gated FP32 residual update and next-sublayer RMSNorm over NVSwitch multicast when
@@ -1222,6 +1323,16 @@ impl Kernel<AllReduceGatedResidualNorm> for BuiltinAllReduceGatedResidualNorm {
         let contig_row = |t: &Tensor, expected_rows: usize| {
             t.shape() == [expected_rows, hidden] && t.strides() == [hidden, 1]
         };
+        let captured_fits = match a.captured.as_deref() {
+            None => true,
+            Some(cap) => {
+                cap.dtype() == DType::Bf16
+                    && cap.shape() == [rows, hidden]
+                    && cap.strides().get(1) == Some(&1)
+                    && (rows <= 1
+                        || (cap.strides()[0] >= hidden && cap.strides()[0].is_multiple_of(8)))
+            }
+        };
         let fits = hidden > 0
             && hidden <= MAX_HIDDEN
             && hidden.is_multiple_of(8)
@@ -1238,7 +1349,8 @@ impl Kernel<AllReduceGatedResidualNorm> for BuiltinAllReduceGatedResidualNorm {
             && a.post_weight.strides() == [1]
             && a.gate.strides() == [1]
             && a.next_weight.strides() == [1]
-            && (!has_shared || a.shared_weight.strides() == [1]);
+            && (!has_shared || a.shared_weight.strides() == [1])
+            && captured_fits;
 
         let buffer = if multicast_capable()? {
             ALL_REDUCE_GATED_RESIDUAL_NORM_BUFFER.reserve(axis)?
@@ -1253,6 +1365,11 @@ impl Kernel<AllReduceGatedResidualNorm> for BuiltinAllReduceGatedResidualNorm {
                     Arg::Read(a.shared_weight)
                 } else {
                     Arg::from(0)
+                };
+                let captured_stride = a.captured.as_deref().map_or(0, |cap| cap.strides()[0]);
+                let captured_arg = match a.captured {
+                    Some(cap) => Arg::Write(cap),
+                    None => Arg::from(0),
                 };
                 collective::launch(
                     axis,
@@ -1277,6 +1394,8 @@ impl Kernel<AllReduceGatedResidualNorm> for BuiltinAllReduceGatedResidualNorm {
                         Arg::from(hidden),
                         Arg::from(a.eps),
                         Arg::from(usize::from(has_shared)),
+                        captured_arg,
+                        Arg::from(captured_stride),
                     ],
                 )
             }
@@ -1296,7 +1415,7 @@ impl Kernel<AllReduceGatedResidualNorm> for BuiltinAllReduceGatedResidualNorm {
                         next_weight: a.next_weight,
                         eps: a.eps,
                         next: a.next,
-                    })
+                    })?;
                 } else {
                     BuiltinGatedResidualNorm.launch(GatedResidualNormArgs {
                         branch: a.partial,
@@ -1308,8 +1427,14 @@ impl Kernel<AllReduceGatedResidualNorm> for BuiltinAllReduceGatedResidualNorm {
                         next_weight: a.next_weight,
                         eps: a.eps,
                         next: a.next,
-                    })
+                    })?;
                 }
+                if let Some(cap) = a.captured {
+                    use layers::ops::TensorExt;
+                    let cast = a.residual.to_dtype(cap.dtype())?;
+                    copy(&cast, cap)?;
+                }
+                Ok(())
             }
         }
     }
@@ -1873,6 +1998,7 @@ pub(crate) fn register() {
     register::kernel::<GatedResidualNorm>("", BuiltinGatedResidualNorm);
     register::kernel::<AllReduce>("", BuiltinAllReduce);
     register::kernel::<AllReduceAddRmsNorm>("", BuiltinAllReduceAddRmsNorm);
+    register::kernel::<AllGatherRmsNorm>("", BuiltinAllGatherRmsNorm);
     register::kernel::<AllReduceGatedResidualNorm>("", BuiltinAllReduceGatedResidualNorm);
     register::kernel::<AllReduceArgmax>("", BuiltinAllReduceArgmax);
     register::kernel::<SiluAndMul>("", BuiltinSiluAndMul);

@@ -461,8 +461,9 @@ impl Op for AllReduceAddRmsNorm {
 
 /// `branch = all_reduce(partial[..rows])` (and `shared = all_reduce(partial[rows..])` when
 /// `shared_weight` is bound) along `axis`, fused with [`GatedResidualNorm`] over `residual` and
-/// `next`. `partial` is `[rows, width]` BF16 without a shared branch or `[2 * rows, width]` BF16
-/// (`[branch; shared]`) with one, and is consumed ([`Arg::Clobber`]).
+/// `next` (and optional strided BF16 `captured` copy of the updated `residual`). `partial` is
+/// `[rows, width]` BF16 without a shared branch or `[2 * rows, width]` BF16 (`[branch; shared]`)
+/// with one, and is consumed ([`Arg::Clobber`]).
 pub struct AllReduceGatedResidualNorm;
 
 pub struct AllReduceGatedResidualNormArgs<'a> {
@@ -475,6 +476,9 @@ pub struct AllReduceGatedResidualNormArgs<'a> {
     pub next_weight: &'a Tensor,
     pub eps: f32,
     pub next: &'a mut Tensor,
+    /// Optional `[rows, width]` BF16 view (possibly strided along axis 0) receiving
+    /// `bf16_rn(residual)` after the gated residual update.
+    pub captured: Option<&'a mut Tensor>,
 }
 
 impl Op for AllReduceGatedResidualNorm {
@@ -492,6 +496,7 @@ impl Op for AllReduceGatedResidualNorm {
             Arg::Read(arguments.next_weight),
             Arg::from(arguments.eps),
             Arg::Write(arguments.next),
+            Arg::write_bound(arguments.captured.as_deref_mut()),
         ]
     }
 
@@ -508,6 +513,7 @@ impl Op for AllReduceGatedResidualNorm {
             next_weight,
             eps,
             next,
+            captured,
         ] = listed(Self::NAME, arguments)?;
         Ok(AllReduceGatedResidualNormArgs {
             axis: axis.integer()?,
@@ -519,6 +525,50 @@ impl Op for AllReduceGatedResidualNorm {
             next_weight: next_weight.read()?,
             eps: eps.float()?,
             next: next.write()?,
+            captured: captured.bound_mut()?,
+        })
+    }
+}
+
+/// Gathers each rank's `[rows, block]` column shard along `axis` into `[rows, ranks * block]`
+/// and applies RMSNorm (`weight`, `eps`, `centred`) in one fused collective operation.
+pub struct AllGatherRmsNorm;
+
+pub struct AllGatherRmsNormArgs<'a> {
+    pub axis: usize,
+    pub x: &'a Tensor,
+    pub weight: &'a Tensor,
+    pub eps: f32,
+    pub centred: bool,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for AllGatherRmsNorm {
+    const NAME: &'static str = "all_gather_rms_norm";
+    type Args<'a> = AllGatherRmsNormArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut AllGatherRmsNormArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::from(arguments.axis),
+            Arg::Read(arguments.x),
+            Arg::Read(arguments.weight),
+            Arg::from(arguments.eps),
+            Arg::from(usize::from(arguments.centred)),
+            Arg::Write(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(
+        arguments: Vec<Arg<'a>>,
+    ) -> evoserve::Result<AllGatherRmsNormArgs<'a>> {
+        let [axis, x, weight, eps, centred, out] = listed(Self::NAME, arguments)?;
+        Ok(AllGatherRmsNormArgs {
+            axis: axis.integer()?,
+            x: x.read()?,
+            weight: weight.read()?,
+            eps: eps.float()?,
+            centred: centred.integer::<u64>()? != 0,
+            out: out.write()?,
         })
     }
 }

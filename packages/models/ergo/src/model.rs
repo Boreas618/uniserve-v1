@@ -287,7 +287,8 @@ fn boundary(
 
 /// One sublayer boundary consuming a `Partial` `[rows, hidden]` (or `[2 * rows, hidden]`
 /// `[branch; shared]` when `shared_weight` is `Some`), fusing the TP all-reduce into
-/// [`AllReduceGatedResidualNorm`] whenever `partial` spans a distributed axis.
+/// [`AllReduceGatedResidualNorm`] whenever `partial` spans a distributed axis. When `captured`
+/// is `Some`, writes `bf16_rn(residual)` into that strided slice in the same kernel.
 fn boundary_partial(
     mut partial: Partial,
     shared_weight: Option<&Tensor>,
@@ -295,6 +296,7 @@ fn boundary_partial(
     residual: &mut Tensor,
     next: &Tensor,
     eps: f32,
+    captured: Option<&mut Tensor>,
 ) -> Result<Tensor> {
     let unbound = Tensor::unbound();
     if let Some(axis) = partial.over() {
@@ -309,11 +311,12 @@ fn boundary_partial(
             next_weight: next,
             eps,
             next: &mut input,
+            captured,
         })?;
         return Ok(input);
     }
     let reduced = partial.reduce()?;
-    match shared_weight {
+    let input = match shared_weight {
         Some(sw) => {
             let rows = residual.len();
             let branch = reduced.narrow(0, 0, rows)?;
@@ -324,10 +327,15 @@ fn boundary_partial(
                 residual,
                 next,
                 eps,
-            )
+            )?
         }
-        None => boundary((Some(&reduced), None), Some(weights), residual, next, eps),
+        None => boundary((Some(&reduced), None), Some(weights), residual, next, eps)?,
+    };
+    if let Some(cap) = captured {
+        let cast = residual.to_dtype(DType::Bf16)?;
+        cap.slice_set(&cast, 0, 0)?;
     }
+    Ok(input)
 }
 
 /// The DSpark drafter of a deployment that drafts, and how its verifications judge the drafts.
@@ -487,13 +495,17 @@ impl Model for Ergo {
         // batch's positions; the global layers encode no position.
         let (cos, sin) = self.rotary.forward(batch.positions)?;
 
-        // The residual stream after each of the drafter's target layers, in BF16 as the
-        // reference's drafter reads it.
+        // The residual stream after each of the drafter's target layers, written directly in BF16
+        // into its `[tokens, hidden]` column slice of the pre-allocated `[tokens, targets · hidden]`
+        // buffer inside the target layer's FFN `boundary_partial` kernel (eliminating 5 casts and
+        // 5 `concat` copies per step).
         let targets = self
             .speculation
             .as_ref()
             .map_or(&[][..], |speculation| &speculation.targets[..]);
-        let mut captured = Vec::with_capacity(targets.len());
+        let hidden = residual.width();
+        let mut captured_buf = (!targets.is_empty())
+            .then(|| Tensor::temporary(&[residual.len(), targets.len() * hidden], DType::Bf16));
 
         for (index, layer) in self.layers.iter().enumerate() {
             let next_norm = match self.layers.get(index + 1) {
@@ -528,7 +540,16 @@ impl Model for Ergo {
                 &mut residual,
                 &layer.ffn_norm,
                 self.eps,
+                None,
             )?;
+
+            let mut capture_slot = match (
+                targets.iter().position(|&t| t == index),
+                captured_buf.as_mut(),
+            ) {
+                (Some(slot), Some(buf)) => Some(buf.narrow(1, slot * hidden, hidden)?),
+                _ => None,
+            };
 
             input = match &layer.feed_forward {
                 FeedForward::Dense(mlp) => {
@@ -546,7 +567,15 @@ impl Model for Ergo {
                         }
                         None => mlp.forward(&input)?,
                     };
-                    boundary_partial(fed, None, &layer.fed, &mut residual, next_norm, self.eps)?
+                    boundary_partial(
+                        fed,
+                        None,
+                        &layer.fed,
+                        &mut residual,
+                        next_norm,
+                        self.eps,
+                        capture_slot.as_mut(),
+                    )?
                 }
                 FeedForward::Routed(routed) => {
                     let combined = routed.router_and_shared_up.forward_as(&input, DType::F32)?;
@@ -559,7 +588,6 @@ impl Model for Ergo {
                             // all-reduce's two-shot unicast window (when `1 MiB < bytes <= 24 MiB`)
                             // while overlapping `relu2 + shared_down` with `topk + sort_mxfp8`.
                             let tokens = input.len();
-                            let hidden = input.width();
                             let both = symmetric_staging_or_temp(
                                 axis,
                                 AR_GRN_STAGING,
@@ -588,6 +616,7 @@ impl Model for Ergo {
                                 &mut residual,
                                 next_norm,
                                 self.eps,
+                                capture_slot.as_mut(),
                             )?
                         }
                         _ => {
@@ -606,20 +635,22 @@ impl Model for Ergo {
                             let fed = Partial::new(fed_buf, fed_axis).reduce()?;
                             let shared =
                                 Partial::new(shared_buf, routed.shared_down.over()).reduce()?;
-                            boundary(
+                            let next_in = boundary(
                                 (Some(&fed), Some((&shared, &routed.shared_norm))),
                                 Some(&layer.fed),
                                 &mut residual,
                                 next_norm,
                                 self.eps,
-                            )?
+                            )?;
+                            if let Some(cap) = capture_slot.as_mut() {
+                                let cast = residual.to_dtype(DType::Bf16)?;
+                                cap.slice_set(&cast, 0, 0)?;
+                            }
+                            next_in
                         }
                     }
                 }
             };
-            if targets.contains(&index) {
-                captured.push(residual.to_dtype(DType::Bf16)?);
-            }
         }
         drop((cos, sin, residual));
 
@@ -647,7 +678,9 @@ impl Model for Ergo {
             }
             false => (chosen, None),
         };
-        let captured = concat(&captured.iter().collect::<Vec<_>>(), 1)?;
+        let captured = captured_buf.ok_or_else(|| {
+            Error::new("the DSpark drafter requires target layer captures")
+        })?;
         let context =
             batch.contexts.drafter.as_mut().ok_or_else(|| {
                 Error::new("the DSpark drafter drafts without a lent draft cache")

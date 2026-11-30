@@ -110,6 +110,9 @@ __device__ __forceinline__ void gpu_mc_barrier(
                          : "=l"(v)
                          : "l"(local_flag)
                          : "memory");
+            if (v == 0xffffffffffffffffULL) {
+                *gpu_done = v;
+            }
         }
     }
     __syncthreads();
@@ -2128,11 +2131,195 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_add_rms_norm_lamp
 #endif
 }
 
+__device__ __forceinline__ void gpu_mc_barrier_cta0_w32(
+    uint64_t* local_arrive,
+    uint64_t* gpu_done,
+    uint64_t* mc_flag,
+    uint64_t* local_flag,
+    uint64_t target_arrive,
+    uint64_t target_flag) {
+    if (threadIdx.x == 0) {
+        if (blockIdx.x == 0) {
+            asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
+                         :: "l"(local_arrive), "l"(target_arrive)
+                         : "memory");
+            asm volatile("multimem.red.release.sys.global.add.u64 [%0], 1;"
+                         :: "l"(mc_flag)
+                         : "memory");
+            uint64_t v = 0;
+            do {
+                asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                             : "=l"(v)
+                             : "l"(local_flag)
+                             : "memory");
+            } while (v < target_flag);
+            asm volatile("st.release.gpu.global.u64 [%0], %1;"
+                         :: "l"(gpu_done), "l"(target_flag)
+                         : "memory");
+        } else {
+            uint64_t d = 0;
+            do {
+                asm volatile("ld.acquire.gpu.global.u64 %0, [%1];"
+                             : "=l"(d)
+                             : "l"(gpu_done)
+                             : "memory");
+            } while (d < target_flag);
+            uint64_t v = 0;
+            asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                         : "=l"(v)
+                         : "l"(local_flag)
+                         : "memory");
+            if (v == 0xffffffffffffffffULL) {
+                *gpu_done = v;
+            }
+        }
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ void gpu_mc_barrier_subset_w32(
+    uint64_t* local_arrive,
+    uint64_t* gpu_done,
+    uint64_t* mc_flag,
+    uint64_t* local_flag,
+    int32_t act,
+    uint64_t arrive_inc,
+    uint64_t target_arrive,
+    uint64_t target_flag) {
+    if (static_cast<int32_t>(blockIdx.x) < act) {
+        gpu_mc_barrier(
+            local_arrive, gpu_done, mc_flag, local_flag, nullptr, 0ULL,
+            arrive_inc, target_arrive, target_flag);
+    } else {
+        if (threadIdx.x == 0) {
+            uint64_t d = 0;
+            do {
+                asm volatile("ld.acquire.gpu.global.u64 %0, [%1];"
+                             : "=l"(d)
+                             : "l"(gpu_done)
+                             : "memory");
+            } while (d < target_flag);
+            uint64_t v = 0;
+            asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                         : "=l"(v)
+                         : "l"(local_flag)
+                         : "memory");
+            if (v == 0xffffffffffffffffULL) {
+                *gpu_done = v;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__device__ __forceinline__ void twoshot_pipe2_w32(
+    uint32_t* m,
+    int64_t r_base,
+    int64_t r_end,
+    int32_t bid,
+    int32_t tid,
+    int32_t act) {
+    constexpr int kU = 2;
+    const int64_t r_len = r_end - r_base;
+    if (bid >= act || r_len <= 0) {
+        return;
+    }
+    const int64_t per_cta_u4 =
+        (((r_len + static_cast<int64_t>(act) - 1) / static_cast<int64_t>(act)) + 31LL) & ~31LL;
+    const int64_t c_start = r_base + static_cast<int64_t>(bid) * per_cta_u4;
+    if (c_start >= r_end) {
+        return;
+    }
+    const int64_t c_end = (c_start + per_cta_u4 < r_end) ? (c_start + per_cta_u4) : r_end;
+    const int64_t step = static_cast<int64_t>(kU) * kWideThreads;
+    int64_t v = c_start + tid;
+
+    if (v + static_cast<int64_t>(kU - 1) * kWideThreads < c_end) {
+        uint32_t a0[kU], b0[kU], c0[kU], d0[kU];
+        uint32_t a1[kU], b1[kU], c1[kU], d1[kU];
+        #pragma unroll
+        for (int u = 0; u < kU; ++u) {
+            asm volatile("multimem.ld_reduce.relaxed.sys.global.add.v4.bf16x2 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(a0[u]), "=r"(b0[u]), "=r"(c0[u]), "=r"(d0[u])
+                         : "l"(m + (v + u * kWideThreads) * 4));
+        }
+        int64_t vp = v;
+        v += step;
+        for (; v + step + static_cast<int64_t>(kU - 1) * kWideThreads < c_end; v += 2 * step) {
+            #pragma unroll
+            for (int u = 0; u < kU; ++u) {
+                asm volatile("multimem.ld_reduce.relaxed.sys.global.add.v4.bf16x2 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(a1[u]), "=r"(b1[u]), "=r"(c1[u]), "=r"(d1[u])
+                             : "l"(m + (v + u * kWideThreads) * 4));
+            }
+            #pragma unroll
+            for (int u = 0; u < kU; ++u) {
+                asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
+                             :: "l"(m + (vp + u * kWideThreads) * 4),
+                                "r"(a0[u]), "r"(b0[u]), "r"(c0[u]), "r"(d0[u]));
+            }
+            vp = v;
+            const int64_t v2 = v + step;
+            #pragma unroll
+            for (int u = 0; u < kU; ++u) {
+                asm volatile("multimem.ld_reduce.relaxed.sys.global.add.v4.bf16x2 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(a0[u]), "=r"(b0[u]), "=r"(c0[u]), "=r"(d0[u])
+                             : "l"(m + (v2 + u * kWideThreads) * 4));
+            }
+            #pragma unroll
+            for (int u = 0; u < kU; ++u) {
+                asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
+                             :: "l"(m + (vp + u * kWideThreads) * 4),
+                                "r"(a1[u]), "r"(b1[u]), "r"(c1[u]), "r"(d1[u]));
+            }
+            vp = v2;
+        }
+        if (v + static_cast<int64_t>(kU - 1) * kWideThreads < c_end) {
+            #pragma unroll
+            for (int u = 0; u < kU; ++u) {
+                asm volatile("multimem.ld_reduce.relaxed.sys.global.add.v4.bf16x2 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(a1[u]), "=r"(b1[u]), "=r"(c1[u]), "=r"(d1[u])
+                             : "l"(m + (v + u * kWideThreads) * 4));
+            }
+            #pragma unroll
+            for (int u = 0; u < kU; ++u) {
+                asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
+                             :: "l"(m + (vp + u * kWideThreads) * 4),
+                                "r"(a0[u]), "r"(b0[u]), "r"(c0[u]), "r"(d0[u]));
+            }
+            #pragma unroll
+            for (int u = 0; u < kU; ++u) {
+                asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
+                             :: "l"(m + (v + u * kWideThreads) * 4),
+                                "r"(a1[u]), "r"(b1[u]), "r"(c1[u]), "r"(d1[u]));
+            }
+            v += step;
+        } else {
+            #pragma unroll
+            for (int u = 0; u < kU; ++u) {
+                asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
+                             :: "l"(m + (vp + u * kWideThreads) * 4),
+                                "r"(a0[u]), "r"(b0[u]), "r"(c0[u]), "r"(d0[u]));
+            }
+        }
+    }
+    for (; v < c_end; v += kWideThreads) {
+        uint32_t* p0 = m + v * 4;
+        uint32_t a0, b0, c0, d0;
+        asm volatile("multimem.ld_reduce.relaxed.sys.global.add.v4.bf16x2 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(a0), "=r"(b0), "=r"(c0), "=r"(d0)
+                     : "l"(p0));
+        asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
+                     :: "l"(p0), "r"(a0), "r"(b0), "r"(c0), "r"(d0));
+    }
+}
+
 // Wide (`2048 < hidden <= 8192`) 2-shot NVSwitch `multimem` BF16 All-Reduce + AddRmsNorm.
 // Uses 1024 threads/CTA (1 uint4/thread, 0 dynamic SMEM -> full PDL co-residency, 0 spills),
-// 256-bit `v4.u64` staging, all-CTA coalesced Step-2 scatter-reduce + broadcast, and single-barrier
-// 32-warp shuffle RMSNorm. Preserves `gridDim.x = ctas()` (`arrival_stride = 128`) compatibility
-// with persisted `state2` across zero-restart `effect generation` hot-updates.
+// zero-copy CTA-0 Barrier 1 when `src_ptr == uc_buf`, full-duplex ping-pong `pipe2 u2` Step 2
+// over `act in [6, 12]` active CTAs, `act`-subset Barrier 2, and single-barrier 32-warp shuffle
+// RMSNorm. Preserves `gridDim.x = ctas()` (`arrival_stride = 128`) compatibility with persisted
+// `state2` across zero-restart `effect generation` hot-updates.
 __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_add_rms_norm_twoshot_wide_bf16(
     const void* src_ptr,
     void* residual_ptr,
@@ -2156,19 +2343,40 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_add_rms_norm_twos
     const bool valid_col = tid < row_u4;
 
     const uint4* w_u4 = reinterpret_cast<const uint4*>(weight_ptr);
-    const uint4 wv = valid_col ? __ldg(w_u4 + tid) : make_uint4(0u, 0u, 0u, 0u);
+    if (bid < 8 && valid_col && (tid & 7) == 0) {
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(w_u4 + tid));
+    }
 
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
 
     const uint64_t seq = state_ptr[0] + 1ULL;
+    const int64_t r_base = (rank * n_u4) / nranks;
+    const int64_t r_end = ((rank + 1) * n_u4) / nranks;
+    const int64_t r_len = r_end - r_base;
+    int32_t act = static_cast<int32_t>(r_len / (3LL * 2LL * kWideThreads));
+    if (act < 6) {
+        act = 6;
+    }
+    if (act > 12) {
+        act = 12;
+    }
+    if (act > static_cast<int32_t>(gridDim.x)) {
+        act = static_cast<int32_t>(gridDim.x);
+    }
 
-    // Step 1: 256-bit vectorized staging of `src_ptr` into `uc_buf` (skipped zero-copy when the
-    // caller wrote its partial directly into `uc_buf`).
+    // Step 1 + Barrier 1: zero-copy CTA-0 immediate Barrier 1 when `src_ptr == uc_buf`.
     const uint4* s4 = reinterpret_cast<const uint4*>(src_ptr);
     uint4* u4 = reinterpret_cast<uint4*>(uc_buf);
-    if (s4 != u4) {
+    const uint64_t target_arr1 = (seq * 2ULL - 1ULL) * static_cast<uint64_t>(gridDim.x);
+    const uint64_t target_flag1 = (seq * 2ULL - 1ULL) * static_cast<uint64_t>(nranks);
+    if (s4 == u4) {
+        if (bid < act) {
+            gpu_mc_barrier_cta0_w32(
+                state_ptr + 16, state_ptr + 8, mc_flag, local_flag, target_arr1, target_flag1);
+        }
+    } else {
         const int64_t stride = static_cast<int64_t>(gridDim.x) * kWideThreads;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
         if ((((reinterpret_cast<uintptr_t>(s4) | reinterpret_cast<uintptr_t>(u4)) & 31u) == 0u) &&
@@ -2213,109 +2421,79 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_add_rms_norm_twos
                 u4[v] = s4[v];
             }
         }
+        gpu_mc_barrier(
+            state_ptr + 16, state_ptr + 8, mc_flag, local_flag, nullptr, 0ULL,
+            1ULL, target_arr1, target_flag1);
     }
 
-    gpu_mc_barrier(
+    // Step 2: Full-duplex ping-pong NVSwitch scatter-reduce + broadcast over `[r_base, r_end)`.
+    twoshot_pipe2_w32(reinterpret_cast<uint32_t*>(mc_buf), r_base, r_end, bid, tid, act);
+
+    // Barrier 2: Only CTAs `0..act-1` arrive; all CTAs release on `gpu_done`.
+    const uint64_t arrive_inc2 =
+        (bid == 0) ? (static_cast<uint64_t>(static_cast<int32_t>(gridDim.x) - act) + 1ULL) : 1ULL;
+    gpu_mc_barrier_subset_w32(
         state_ptr + 16,
         state_ptr + 8,
         mc_flag,
         local_flag,
-        state_ptr,
-        seq,
-        1ULL,
-        (seq * 2ULL - 1ULL) * static_cast<uint64_t>(gridDim.x),
-        (seq * 2ULL - 1ULL) * static_cast<uint64_t>(nranks));
-
-    // Step 2: All-CTA coalesced NVSwitch scatter-reduce + broadcast over `[r_base, r_end)`.
-    const int64_t r_base = (rank * n_u4) / nranks;
-    const int64_t r_end = ((rank + 1) * n_u4) / nranks;
-    const int64_t r_len = r_end - r_base;
-    if (r_len > 0) {
-        const int64_t per_cta_u4 =
-            (((r_len + static_cast<int64_t>(gridDim.x) - 1) / static_cast<int64_t>(gridDim.x)) +
-             31LL) &
-            ~31LL;
-        const int64_t c_start = r_base + static_cast<int64_t>(bid) * per_cta_u4;
-        if (c_start < r_end) {
-            const int64_t c_end =
-                (c_start + per_cta_u4 < r_end) ? (c_start + per_cta_u4) : r_end;
-            uint32_t* m = reinterpret_cast<uint32_t*>(mc_buf);
-            int64_t v = c_start + tid;
-            for (; v + kWideThreads < c_end; v += 2 * kWideThreads) {
-                uint32_t* p0 = m + v * 4;
-                uint32_t* p1 = m + (v + kWideThreads) * 4;
-                uint32_t a0, b0, c0, d0, a1, b1, c1, d1;
-                asm volatile(
-                    "multimem.ld_reduce.relaxed.sys.global.add.v4.bf16x2 {%0,%1,%2,%3}, [%4];"
-                    : "=r"(a0), "=r"(b0), "=r"(c0), "=r"(d0)
-                    : "l"(p0));
-                asm volatile(
-                    "multimem.ld_reduce.relaxed.sys.global.add.v4.bf16x2 {%0,%1,%2,%3}, [%4];"
-                    : "=r"(a1), "=r"(b1), "=r"(c1), "=r"(d1)
-                    : "l"(p1));
-                asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
-                             :: "l"(p0), "r"(a0), "r"(b0), "r"(c0), "r"(d0));
-                asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
-                             :: "l"(p1), "r"(a1), "r"(b1), "r"(c1), "r"(d1));
-            }
-            for (; v < c_end; v += kWideThreads) {
-                uint32_t* p0 = m + v * 4;
-                uint32_t a0, b0, c0, d0;
-                asm volatile(
-                    "multimem.ld_reduce.relaxed.sys.global.add.v4.bf16x2 {%0,%1,%2,%3}, [%4];"
-                    : "=r"(a0), "=r"(b0), "=r"(c0), "=r"(d0)
-                    : "l"(p0));
-                asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
-                             :: "l"(p0), "r"(a0), "r"(b0), "r"(c0), "r"(d0));
-            }
-        }
-    }
-
-    gpu_mc_barrier(
-        state_ptr + 16,
-        state_ptr + 8,
-        mc_flag,
-        local_flag,
-        nullptr,
-        0,
-        1ULL,
+        act,
+        arrive_inc2,
         (seq * 2ULL) * static_cast<uint64_t>(gridDim.x),
         (seq * 2ULL) * static_cast<uint64_t>(nranks));
 
     // Step 3: 1 uint4/thread Add + RMSNorm with register-resident `wv` and 1-barrier shuffle sum.
-    uint4* res_u4 = reinterpret_cast<uint4*>(residual_ptr);
-    uint4* out_u4 = reinterpret_cast<uint4*>(out_ptr);
-    __shared__ float s_warp[kWideWarps];
-    const int32_t warp = tid >> 5;
-    const int32_t lane = tid & 31;
-    const float inv_hidden = 1.0f / static_cast<float>(hidden);
+    if (bid < rows) {
+        const uint4 wv = valid_col ? __ldg(w_u4 + tid) : make_uint4(0u, 0u, 0u, 0u);
+        uint4* res_u4 = reinterpret_cast<uint4*>(residual_ptr);
+        uint4* out_u4 = reinterpret_cast<uint4*>(out_ptr);
+        __shared__ float s_warp[kWideWarps];
+        const int32_t warp = tid >> 5;
+        const int32_t lane = tid & 31;
+        const float inv_hidden = 1.0f / static_cast<float>(hidden);
 
-    for (int64_t r = bid; r < rows; r += gridDim.x) {
-        const int64_t idx = r * row_u4 + tid;
-        float c[8];
-        float ss = 0.0f;
-        if (valid_col) {
-            const uint4 xv = u4[idx];
-            const uint4 rv = res_u4[idx];
-            uint4 new_r;
-            new_r.x = add_bf16x2_to_f32_and_pack(xv.x, rv.x, c[0], c[1], ss);
-            new_r.y = add_bf16x2_to_f32_and_pack(xv.y, rv.y, c[2], c[3], ss);
-            new_r.z = add_bf16x2_to_f32_and_pack(xv.z, rv.z, c[4], c[5], ss);
-            new_r.w = add_bf16x2_to_f32_and_pack(xv.w, rv.w, c[6], c[7], ss);
-            res_u4[idx] = new_r;
+        for (int64_t r = bid; r < rows; r += gridDim.x) {
+            const int64_t idx = r * row_u4 + tid;
+            float c[8];
+            float ss = 0.0f;
+            if (valid_col) {
+                const uint4 xv = u4[idx];
+                const uint4 rv = res_u4[idx];
+                uint4 new_r;
+                new_r.x = add_bf16x2_to_f32_and_pack(xv.x, rv.x, c[0], c[1], ss);
+                new_r.y = add_bf16x2_to_f32_and_pack(xv.y, rv.y, c[2], c[3], ss);
+                new_r.z = add_bf16x2_to_f32_and_pack(xv.z, rv.z, c[4], c[5], ss);
+                new_r.w = add_bf16x2_to_f32_and_pack(xv.w, rv.w, c[6], c[7], ss);
+                res_u4[idx] = new_r;
+            }
+            const float inv_rms =
+                rsqrtf(block_reduce_sum_w32(ss, s_warp, warp, lane) * inv_hidden + eps);
+            if (valid_col) {
+                uint4 ov;
+                ov.x = norm_scale_bf16x2(c[0], c[1], wv.x, inv_rms, centred);
+                ov.y = norm_scale_bf16x2(c[2], c[3], wv.y, inv_rms, centred);
+                ov.z = norm_scale_bf16x2(c[4], c[5], wv.z, inv_rms, centred);
+                ov.w = norm_scale_bf16x2(c[6], c[7], wv.w, inv_rms, centred);
+                out_u4[idx] = ov;
+            }
+            if (r + gridDim.x < rows) {
+                __syncthreads();
+            }
         }
-        const float inv_rms =
-            rsqrtf(block_reduce_sum_w32(ss, s_warp, warp, lane) * inv_hidden + eps);
-        if (valid_col) {
-            uint4 ov;
-            ov.x = norm_scale_bf16x2(c[0], c[1], wv.x, inv_rms, centred);
-            ov.y = norm_scale_bf16x2(c[2], c[3], wv.y, inv_rms, centred);
-            ov.z = norm_scale_bf16x2(c[4], c[5], wv.z, inv_rms, centred);
-            ov.w = norm_scale_bf16x2(c[6], c[7], wv.w, inv_rms, centred);
-            out_u4[idx] = ov;
-        }
-        if (r + gridDim.x < rows) {
-            __syncthreads();
+    }
+
+    // Advance `state_ptr[0] = seq` only after ALL `gridDim.x` CTAs have read `state_ptr[0]`
+    // and passed Barrier 2. `state_ptr[24]` resets to 0 cleanly for hot-update compatibility.
+    if (tid == 0) {
+        uint64_t exit_prev;
+        asm volatile("atom.acq_rel.gpu.global.add.u64 %0, [%1], 1;"
+                     : "=l"(exit_prev)
+                     : "l"(state_ptr + 24)
+                     : "memory");
+        if (exit_prev + 1ULL == static_cast<uint64_t>(gridDim.x)) {
+            asm volatile("st.relaxed.gpu.global.u64 [%0], 0;" :: "l"(state_ptr + 24) : "memory");
+            asm volatile("st.relaxed.gpu.global.u64 [%0], %1;" :: "l"(state_ptr + 0), "l"(seq)
+                         : "memory");
         }
     }
 
