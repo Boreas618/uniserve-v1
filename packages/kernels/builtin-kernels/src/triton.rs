@@ -167,6 +167,7 @@ pub(crate) fn activation_name(code: usize) -> Result<&'static str> {
         activation::GELU => Ok("gelu"),
         activation::GELU_TANH => Ok("gelu_tanh"),
         activation::SIGMOID => Ok("sigmoid"),
+        activation::RELU2 => Ok("relu2"),
         other => Err(Error::new(format!("unknown activation code {other}"))),
     }
 }

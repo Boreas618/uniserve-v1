@@ -798,6 +798,11 @@ impl Kernel<DequantFusedMoe> for DequantExperts {
         let top = routing.top(NAME, tokens)?;
         require_dense(NAME, "out", a.out, &[tokens, hidden], &[dtype])?;
         let activation = activation_name(a.activation)?;
+        if !activation::gated(a.activation) {
+            return Err(Error::new(format!(
+                "{NAME}: activation {activation} is not gated"
+            )));
+        }
         // A step of no rows writes nothing; a token with no routes gets zeros, since the output
         // is written whole.
         if tokens == 0 {
