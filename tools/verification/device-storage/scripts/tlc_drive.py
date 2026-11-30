@@ -70,7 +70,6 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import importlib.util
 import os
 import random
 import re
@@ -90,21 +89,36 @@ PROPERTIES_DIR = MODEL_ROOT / "properties"
 PROOF_DIR = MODEL_ROOT / "proof"
 
 
-def _load_module(name: str, path: Path) -> Any:
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
 sys.path.insert(0, str(VERIF_ROOT))
-shared_hazards = _load_module(
+sys.path.insert(0, str(HERE))
+import tool_paths  # noqa: E402
+
+shared_hazards = tool_paths.load_module(
     "_ds_shared_rust_hazards", VERIF_ROOT / "rust_hazards.py"
 )
-tlc_sim = _load_module("_ds_shared_tlc_sim", VERIF_ROOT / "tlc_sim.py")
-tool_paths = _load_module("_ds_shared_tool_paths", VERIF_ROOT / "tool_paths.py")
+tlc_sim = tool_paths.load_module(
+    "_ds_shared_tlc_sim", VERIF_ROOT / "tlc_sim.py"
+)
+
+from state import (  # noqa: E402
+    ACCESS,
+    LIFECYCLE,
+    DivergenceError,
+    Symbols,
+    Tla,
+    check_state,
+    check_step,
+    claim_secret,
+    conv,
+    diff,
+    ids,
+    machine_view,
+    norm_out,
+    opt,
+    parse_debug,
+    runs_sorted,
+    symbols_of,
+)
 
 ALL_CONFIGS: tuple[str, ...] = (
     "MC_Tasks",
@@ -536,254 +550,7 @@ def simulate_config(
 # holds.
 # ---------------------------------------------------------------------------
 
-EXECUTOR_RS = r"""
-use std::collections::BTreeMap;
-use std::io::{self, BufRead, Write};
-use std::str::FromStr;
-
-use evoserve_core::device_storage::{
-    Allocate, Close, DeploymentId, Derive, DeviceStorage, GetMode, Input, Kill, LocationId, Move, Open,
-    Output, ProcId, ProcIdentity, Put, SessionId, StorageId, TensorAccess,
-};
-use evoserve_core::key::Key;
-use evoserve_core::machine::{Machine, drain};
-
-/// The outputs that await an answer, by what they name.
-#[derive(Default)]
-struct Held {
-    kill: BTreeMap<ProcId, Kill>,
-    allocate: BTreeMap<StorageId, Allocate>,
-    moves: BTreeMap<StorageId, Move>,
-    derives: BTreeMap<StorageId, Derive>,
-    open: BTreeMap<SessionId, Open>,
-    close: BTreeMap<SessionId, Close>,
-}
-
-fn num<T: FromStr>(s: &str) -> T
-where
-    T::Err: std::fmt::Debug,
-{
-    s.parse().unwrap_or_else(|e| panic!("bad number {s:?}: {e:?}"))
-}
-
-/// A comma-separated list, `-` for an empty one.
-fn list<T: FromStr>(s: &str) -> Vec<T>
-where
-    T::Err: std::fmt::Debug,
-{
-    if s == "-" { Vec::new() } else { s.split(',').map(num).collect() }
-}
-
-/// Key number `i` is the content address of 32 bytes `i`.
-fn keys(s: &str) -> Vec<Key> {
-    list::<u8>(s).into_iter().map(|i| Key([i; 32])).collect()
-}
-
-fn token(s: &str) -> Option<u128> {
-    if s == "-" { None } else { Some(num(s)) }
-}
-
-fn session(s: &str) -> SessionId {
-    let v: Vec<u64> = list(s);
-    (v[0] as DeploymentId, v[1], v[2])
-}
-
-fn input(w: &[&str]) -> Input {
-    match w[0] {
-        "head_connect" => Input::HeadConnect { head: num(w[1]), deployment: num(w[2]) },
-        "head_disconnect" => Input::HeadDisconnect { head: num(w[1]) },
-        "claim" => Input::Claim {
-            head: num(w[1]),
-            claimant: num(w[2]),
-            epoch: num(w[3]),
-            secret: num(w[4]),
-            scopes: list(w[5]),
-            retire: list(w[6]),
-        },
-        "unclaim" => Input::Unclaim { head: num(w[1]), epoch: num(w[2]), scopes: list(w[3]) },
-        "publish" => Input::Publish { head: num(w[1]), epochs: list(w[2]) },
-        "keep" => Input::KeepWeights { head: num(w[1]), epochs: list(w[2]), keep_exclusive: keys(w[3]) },
-        "launch" => Input::LaunchProc {
-            proc_id: num(w[1]),
-            identity: ProcIdentity { deployment: num(w[2]), scope: num(w[3]), generation: num(w[4]) },
-            epoch: num(w[5]),
-            token: token(w[6]),
-        },
-        "connect" => Input::ConnectProc { proc_id: num(w[1]) },
-        "disconnect" => Input::DisconnectProc { proc_id: num(w[1]) },
-        "died" => Input::ProcDied { proc_id: num(w[1]) },
-        "allocate" => Input::Allocate { proc_id: num(w[1]), location: num(w[2]), bytes: num(w[3]), tag: num(w[4]) },
-        "put" => Input::Put {
-            proc_id: num(w[1]),
-            tensors: w[2]
-                .split(',')
-                .map(|t| {
-                    let f: Vec<&str> = t.split(':').collect();
-                    Put {
-                        key: Key([num(f[0]); 32]),
-                        access: if f[1] == "x" { TensorAccess::Private } else { TensorAccess::Shared },
-                        storage: num(f[2]),
-                        offset: num(f[3]),
-                        len: num(f[4]),
-                        meta: Vec::new(),
-                    }
-                })
-                .collect(),
-        },
-        "get" => Input::Get {
-            proc_id: num(w[1]),
-            keys: keys(w[2]),
-            at: list(w[3]),
-            mode: match w[4] {
-                "read" => GetMode::Read,
-                "write" => GetMode::Write,
-                _ => GetMode::Standby,
-            },
-        },
-        "retain" => Input::Retain { proc_id: num(w[1]), keys: keys(w[2]), at: list(w[3]) },
-        "promote" => Input::Promote { proc_id: num(w[1]), keys: keys(w[2]) },
-        "release" => Input::ReleaseWrite { proc_id: num(w[1]), keys: keys(w[2]) },
-        "reserve" => Input::Reserve {
-            proc_id: num(w[1]),
-            gpu: num(w[2]),
-            limit: if w[3] == "-" { None } else { Some(num(w[3])) },
-            items: w[4].split(',').map(|x| {
-                let f: Vec<&str> = x.split(':').collect();
-                (num(f[0]), num(f[1]))
-            }).collect(),
-        },
-        "ts_reserve" => Input::TransferServerReserve {
-            gpu: num(w[1]),
-            items: w[2].split(',').map(|x| {
-                let f: Vec<&str> = x.split(':').collect();
-                (num(f[0]), num(f[1]))
-            }).collect(),
-        },
-        "ts_reset" => Input::TransferServerReset,
-        "offload" => Input::Offload { head: num(w[1]), epoch: num(w[2]), host: num(w[3]), tag: num(w[4]) },
-        "restore" => Input::Restore { head: num(w[1]), epoch: num(w[2]), tag: num(w[3]) },
-        "derive" => Input::Derive {
-            proc_id: num(w[1]),
-            key: Key([num(w[2]); 32]),
-            location: num(w[3]),
-            bytes: num(w[4]),
-            sources: if w[5] == "-" {
-                Vec::new()
-            } else {
-                w[5]
-                    .split(',')
-                    .map(|x| {
-                        let f: Vec<&str> = x.split(':').collect();
-                        (Key([num(f[0]); 32]), num(f[1]))
-                    })
-                    .collect()
-            },
-            meta: Vec::new(),
-            tag: num(w[6]),
-        },
-        "open" => Input::OpenSession { head: num(w[1]), epoch: num(w[2]), generation: num(w[3]), token: token(w[4]) },
-        "close" => Input::CloseSession { head: num(w[1]), epoch: num(w[2]), generation: num(w[3]) },
-        "prune" => Input::Prune,
-        other => panic!("unknown input {other:?}"),
-    }
-}
-
-/// The input that answers a held output, consuming it; `None` when none is held.
-fn answer(held: &mut Held, w: &[&str]) -> Option<Input> {
-    match w[0] {
-        "kill" => held.kill.remove(&num(w[1])).map(|k| if w[2] == "exited" { k.exited() } else { k.failed() }),
-        "allocate" => held.allocate.remove(&num(w[1])).map(|a| if w[2] == "done" { a.done(num(w[3])) } else { a.failed() }),
-        "move" => held.moves.remove(&num(w[1])).map(|m| if w[2] == "done" { m.done(num(w[3])) } else { m.failed() }),
-        "derive" => held.derives.remove(&num(w[1])).map(|d| if w[2] == "done" { d.done(num(w[3])) } else { d.failed() }),
-        "open" => held.open.remove(&session(w[1])).map(|o| o.refused()),
-        "close" => {
-            // A session that closes was not refused: its opening needs no answer any more.
-            let s = session(w[1]);
-            held.open.remove(&s);
-            held.close.remove(&s).map(|c| c.closed())
-        }
-        other => panic!("unknown answer {other:?}"),
-    }
-}
-
-/// Prints the outputs the machine gave and holds the ones that await an answer.
-fn hold(held: &mut Held, outputs: Vec<Output>) {
-    for out in outputs {
-        println!("OUT {out:?}");
-        let fresh = match out {
-            Output::Kill(k) => held.kill.insert(k.proc_id(), k).is_none(),
-            Output::Allocate(a) => held.allocate.insert(a.storage(), a).is_none(),
-            Output::Move(m) => held.moves.insert(m.target(), m).is_none(),
-            Output::Derive(d) => held.derives.insert(d.storage(), d).is_none(),
-            Output::Open(o) => held.open.insert(o.session(), o).is_none(),
-            Output::Close(c) => held.close.insert(c.session(), c).is_none(),
-            _ => true,
-        };
-        if !fresh {
-            println!("ERR an output awaiting an answer was given again");
-        }
-    }
-}
-
-fn report(m: &DeviceStorage, pairs: &[(DeploymentId, LocationId)]) {
-    let image = m.image();
-    println!("IMG {image:?}");
-    for &(d, g) in pairs {
-        println!("QUOTA {d} {g} {:?}", m.quota(d, g));
-    }
-    let restored = DeviceStorage::restore(m.image()).map(|r| r.image() == image);
-    println!("INV {}", if restored == Some(true) { "ok" } else { "fail" });
-}
-
-fn main() {
-    let stdin = io::stdin();
-    let mut m = DeviceStorage::new(Vec::new());
-    let mut held = Held::default();
-    let mut pairs: Vec<(DeploymentId, LocationId)> = Vec::new();
-    for line in stdin.lock().lines() {
-        let line = line.expect("read command");
-        let w: Vec<&str> = line.split_whitespace().collect();
-        match w[0] {
-            "new" => {
-                m = DeviceStorage::new(list(w[1]));
-                held = Held::default();
-                pairs = w[2]
-                    .split(',')
-                    .map(|p| {
-                        let f: Vec<&str> = p.split(':').collect();
-                        (num(f[0]), num(f[1]))
-                    })
-                    .collect();
-            }
-            "take" => {
-                m.take(input(&w[1..]));
-                hold(&mut held, drain(&mut m));
-            }
-            "answer" => match answer(&mut held, &w[1..]) {
-                Some(inp) => {
-                    m.take(inp);
-                    hold(&mut held, drain(&mut m));
-                }
-                None => println!("ERR no output awaits the answer {:?}", &w[1..]),
-            },
-            "handover" => {
-                // The handover stops the Transfer Server and passes the machine on as its
-                // image, which the successor restores.
-                m.take(Input::TransferServerReset);
-                hold(&mut held, drain(&mut m));
-                match DeviceStorage::restore(m.image()) {
-                    Some(next) => m = next,
-                    None => println!("ERR the image of the machine was not restored"),
-                }
-            }
-            other => panic!("unknown command {other:?}"),
-        }
-        report(&m, &pairs);
-        println!("END");
-        io::stdout().flush().expect("flush");
-    }
-}
-"""
+EXECUTOR_RS = (HERE / "driver.rs").read_text()
 
 
 def compile_executor(
@@ -794,42 +561,12 @@ def compile_executor(
     Without the `verification` feature: the inputs that report an effect can then only
     come from its output.
     """
-    deps, vstd_rlib, builtin_rlib, macros_so = deps_tuple
-    rustc = tool_paths.find_rustc()
+    deps = deps_tuple[0]
     src_dir = tmp_path / "src"
     shared_hazards.copy_core_subset(("device_storage",), src_dir, EXECUTOR_RS)
-    externs = [
-        "-L",
-        f"dependency={deps}",
-        "--extern",
-        f"vstd={vstd_rlib}",
-        "--extern",
-        f"verus_builtin={builtin_rlib}",
-        "--extern",
-        f"verus_builtin_macros={macros_so}",
-    ]
     core_rlib = tmp_path / "libevoserve_core.rlib"
-    common = [
-        rustc,
-        "--edition=2024",
-        "-C",
-        "panic=abort",
-        "-C",
-        "opt-level=1",
-        "-Awarnings",
-    ]
-    res = subprocess.run(
-        [
-            *common,
-            "--crate-type=rlib",
-            "--crate-name=evoserve_core",
-            *externs,
-            str(src_dir / "lib.rs"),
-            "-o",
-            str(core_rlib),
-        ],
-        capture_output=True,
-        text=True,
+    res = shared_hazards.compile_core_rlib(
+        src_dir, core_rlib, deps_tuple, verification=False
     )
     if res.returncode != 0:
         raise RuntimeError(
@@ -840,7 +577,13 @@ def compile_executor(
     exe = tmp_path / "executor"
     res = subprocess.run(
         [
-            *common,
+            tool_paths.find_rustc(),
+            "--edition=2024",
+            "-C",
+            "panic=abort",
+            "-C",
+            "opt-level=1",
+            "-Awarnings",
             "--crate-type=bin",
             "-L",
             f"dependency={deps}",
@@ -860,213 +603,6 @@ def compile_executor(
             f"failed to compile the executor:\n{res.stderr[-4000:]}"
         )
     return exe
-
-
-# ---------------------------------------------------------------------------
-# Values: TLA+ values as TLC prints them, and Rust values as `Debug` prints them.
-# ---------------------------------------------------------------------------
-
-
-def conv(v: Any) -> Any:
-    """A parsed TLC value made hashable.
-
-    Tuples for sequences and tuples, frozensets for sets, dicts for functions (keys
-    converted) and records.
-    """
-    if isinstance(v, list):
-        return tuple(conv(x) for x in v)
-    if isinstance(v, dict):
-        if "$set" in v:
-            return frozenset(conv(x) for x in v["$set"])
-        if "$fn" in v:
-            return {conv(k): conv(x) for k, x in v["$fn"]}
-        return {k: conv(x) for k, x in v.items()}
-    return v
-
-
-def fn(v: Any) -> dict[Any, Any]:
-    """A TLA+ function as a dict: TLC prints a function on `1..n` as a sequence."""
-    if isinstance(v, dict):
-        return v
-    if isinstance(v, tuple):
-        return {i + 1: x for i, x in enumerate(v)}
-    raise TypeError(f"not a function: {v!r}")
-
-
-DEBUG_TOKEN = re.compile(
-    r"\s*(?:(?P<num>\d+)|(?P<ident>[A-Za-z_][A-Za-z0-9_]*)|(?P<str>\"(?:\\.|[^\"\\])*\")|(?P<punct>[{}()\[\],:]))"
-)
-
-
-def parse_debug(text: str) -> Any:
-    """Parse a value Rust's derived `Debug` printed.
-
-    A struct is a dict with its name under `$`; a tuple struct or variant with fields is
-    a dict with its fields as a list under `_`; a unit variant (and `None`) is its name;
-    a tuple is a tuple, a `Vec` a list. A `Key` is the string `K<hex>`.
-    """
-    text = re.sub(r"Key\(([0-9a-f]{64})\)", r"K\1", text)
-    toks: list[tuple[str, str]] = []
-    pos = 0
-    while pos < len(text):
-        m = DEBUG_TOKEN.match(text, pos)
-        if m is None:
-            if text[pos:].strip() == "":
-                break
-            raise ValueError(
-                f"unexpected Debug text at {pos}: {text[pos : pos + 40]!r}"
-            )
-        kind = m.lastgroup
-        assert kind is not None
-        toks.append((kind, m.group(kind)))
-        pos = m.end()
-    i = 0
-
-    def peek(v: str) -> bool:
-        return i < len(toks) and toks[i] == ("punct", v)
-
-    def eat(v: str) -> None:
-        nonlocal i
-        if not peek(v):
-            raise ValueError(f"expected {v!r} at token {i}: {toks[i : i + 6]}")
-        i += 1
-
-    def seq(close: str) -> list[Any]:
-        out: list[Any] = []
-        while not peek(close):
-            out.append(value())
-            if peek(","):
-                eat(",")
-        eat(close)
-        return out
-
-    def value() -> Any:
-        nonlocal i
-        kind, tok = toks[i]
-        i += 1
-        if kind == "num":
-            return int(tok)
-        if kind == "str":
-            return tok[1:-1]
-        if kind == "punct":
-            if tok == "(":
-                return tuple(seq(")"))
-            if tok == "[":
-                return seq("]")
-            raise ValueError(f"unexpected {tok!r} at token {i - 1}")
-        if tok in ("true", "false"):
-            return tok == "true"
-        if peek("{"):
-            eat("{")
-            rec: dict[str, Any] = {"$": tok}
-            while not peek("}"):
-                field = toks[i][1]
-                i += 1
-                eat(":")
-                rec[field] = value()
-                if peek(","):
-                    eat(",")
-            eat("}")
-            return rec
-        if peek("("):
-            eat("(")
-            return {"$": tok, "_": seq(")")}
-        return tok
-
-    return value()
-
-
-def opt(v: Any) -> Any:
-    """An `Option` as `Debug` printed it: `None` or the value of `Some`."""
-    if v == "None":
-        return None
-    assert isinstance(v, dict) and v["$"] == "Some", v
-    return v["_"][0]
-
-
-class DivergenceError(Exception):
-    """The machine and the model disagree at a step."""
-
-
-# ---------------------------------------------------------------------------
-# Symbols: the model's constants and the machine's numbers for them.
-# ---------------------------------------------------------------------------
-
-SHOT = {
-    "none": "None",
-    "killing": "Killing",
-    "done": "Done",
-    "failed": "Failed",
-}
-LIFECYCLE = {
-    "launched": "Launched",
-    "connected": "Connected",
-    "closed": "Closed",
-}
-ACCESS = {"ro": "Shared", "x": "Private"}
-
-
-def numbered(names: Any, first: int = 1) -> dict[Any, int]:
-    return {n: i for i, n in enumerate(sorted(names), start=first)}
-
-
-class Symbols:
-    """The constants of a configuration, numbered for the machine.
-
-    As `Sim_<cfg>` printed them: deployments, heads, processes, scopes, keys, locations
-    (GPUs first) and items from 1, claimants from 0; epochs and generations are numbers
-    already.
-    """
-
-    def __init__(self, meta: dict[str, Any]) -> None:
-        self.dep = numbered(meta["deployments"])
-        head_of = fn(meta["heads"])
-        self.head = numbered(head_of)
-        self.head_of = head_of
-        self.head_dep = {h: self.dep[d] for h, d in head_of.items()}
-        self.head_dep_by_id = {
-            self.head[h]: d for h, d in self.head_dep.items()
-        }
-        self.epochs = sorted(meta["epochs"])
-        proc_of = fn(meta["procs"])
-        self.proc = numbered(proc_of)
-        self.scope = numbered(meta["scopes"])
-        self.proc_of = proc_of
-        self.claimant = numbered(meta["claimants"], first=0)
-        key_access = fn(meta["keys"])
-        self.key = numbered(key_access)
-        self.key_access = key_access
-        self.offset = fn(meta["offsets"])
-        gpus = sorted(meta["gpus"])
-        self.loc = {
-            g: i
-            for i, g in enumerate(
-                gpus + sorted(set(meta["locs"]) - set(gpus)), start=1
-            )
-        }
-        self.gpus = frozenset(meta["gpus"])
-        self.item = numbered(meta["items"])
-        self.tasks = sorted(meta["tasks"])
-        self.chunks = meta["chunks"]
-        self.env = meta["env"]
-        self.identity = {
-            p: (self.dep[r["d"]], self.scope[r["s"]], r["gen"])
-            for p, r in proc_of.items()
-        }
-
-    @staticmethod
-    def secret(d: int, claim: int) -> int:
-        """The token the replay draws for claim `claim` of deployment `d`."""
-        return d * 1_000_000 + claim if claim > 0 else 0
-
-    def retainer(self, r: tuple[Any, Any, int]) -> tuple[int, int, int]:
-        return (self.dep[r[0]], self.scope[r[1]], r[2])
-
-
-def ids(xs: Any) -> str:
-    """A list for the executor: comma-separated, `-` when empty."""
-    xs = list(xs)
-    return ",".join(str(x) for x in xs) if xs else "-"
 
 
 # ---------------------------------------------------------------------------
@@ -1125,483 +661,6 @@ class Executor:
 
 
 # ---------------------------------------------------------------------------
-# The model's state, in the machine's terms.
-# ---------------------------------------------------------------------------
-
-
-class Tla:
-    """One state of the model.
-
-    With the operators of `DeviceStorage.tla` the replay evaluates on it.
-    """
-
-    def __init__(self, sym: Symbols, st: dict[str, Any]) -> None:
-        self.sym = sym
-        self.st = st
-        self.dep = fn(st["dep"])
-        self.hconn = fn(st["hconn"])
-        self.proc = fn(st["proc"])
-        self.shot = fn(st["shot"])
-        self.ten = {k: v for k, v in fn(st["ten"]).items() if v["on"]}
-        self.sto = {k: v for k, v in fn(st["sto"]).items() if v["on"]}
-        self.res = fn(st["res"])
-        self.lost = fn(st["lost"])
-        self.limits = fn(st["limits"])
-        self.sess = {k: v for k, v in fn(st["sess"]).items() if v["on"]}
-        self.ts = st["ts"]
-        self.task = fn(st["task"])
-        self.rs = st["rs"]
-
-    def dep_of(self, p: Any) -> Any:
-        return self.sym.proc_of[p]["d"]
-
-    def connected(self, p: Any) -> bool:
-        return self.proc[p]["st"] == "connected"
-
-    def current(self, p: Any) -> bool:
-        return (
-            self.proc[p]["c"] == self.dep[self.dep_of(p)]["claim"]
-            and self.proc[p]["c"] > 0
-        )
-
-    def held(self, p: Any) -> bool:
-        return (
-            self.current(p)
-            and self.proc[p]["e"] in self.dep[self.dep_of(p)]["epochs"]
-        )
-
-    def private(self, d: Any) -> frozenset[int]:
-        dv = self.dep[d]
-        return (dv["epochs"] - dv["pub"]) | dv["disc"]
-
-    def sees(self, p: Any, t: dict[str, Any]) -> bool:
-        d = self.dep_of(p)
-        return t["pub"] == (d, self.proc[p]["e"]) or (
-            t["pub"][0] == d and t["pub"][1] not in self.private(t["pub"][0])
-        )
-
-    def visible(self, p: Any, ks: Any, ls: Any) -> list[tuple[Any, Any]]:
-        return sorted(
-            i
-            for i in self.ten
-            if i[0] in ks and i[1] in ls and self.sees(p, self.ten[i])
-        )
-
-    def refers(self, t: dict[str, Any], p: Any) -> bool:
-        return t["writer"] == p or p in t["standby"] or p in t["wrote"]
-
-    def claim_victims(self, d: Any) -> set[Any]:
-        claim = self.dep[d]["claim"]
-        holders = {
-            p
-            for p in self.proc
-            if self.dep_of(p) == d
-            and any(self.refers(t, p) for t in self.ten.values())
-        }
-        return {
-            p
-            for p in self.proc
-            if self.shot[p] != "done"
-            and (
-                (self.connected(p) and self.dep_of(p) == d)
-                or (p in holders and (self.proc[p]["c"] != claim or claim == 0))
-            )
-        }
-
-    def write_victims(self, p: Any, found: Any) -> set[Any]:
-        return {
-            self.ten[i]["writer"]
-            for i in found
-            if self.ten[i]["acc"] == "x"
-            and self.ten[i]["writer"] not in ("none", p)
-            and self.shot[self.ten[i]["writer"]] != "done"
-        }
-
-    def promote_victims(self, p: Any, found: Any) -> set[Any]:
-        return {
-            self.ten[i]["writer"]
-            for i in found
-            if self.ten[i]["writer"] not in ("none", p)
-            and self.shot[self.ten[i]["writer"]] != "done"
-        }
-
-    def standby_copies(self, p: Any, ks: Any) -> list[tuple[Any, Any]]:
-        return sorted(
-            i
-            for i, t in self.ten.items()
-            if i[0] in ks and self.sees(p, t) and p in t["standby"]
-        )
-
-    def usage_parts(self, d: Any, g: Any) -> tuple[int, int, int]:
-        storages = sum(
-            s["size"]
-            for s in self.sto.values()
-            if s["loc"] == g and s["dep"] == d
-        )
-        best: dict[tuple[Any, int, Any], int] = {}
-        for p in self.proc:
-            if self.connected(p) and self.dep_of(p) == d:
-                for (gg, item), b in fn(self.res[p]).items():
-                    if gg == g and b > 0:
-                        key = (
-                            self.sym.proc_of[p]["s"],
-                            self.proc[p]["e"],
-                            item,
-                        )
-                        best[key] = max(best.get(key, 0), b)
-        for (dd, s, e), slots in self.lost.items():
-            if dd == d:
-                for (gg, item), b in fn(slots).items():
-                    if gg == g and b > 0:
-                        best[(s, e, item)] = max(best.get((s, e, item), 0), b)
-        transfer = sum(
-            b for (gg, _), b in fn(self.ts["res"]).items() if gg == g
-        )
-        return storages, sum(best.values()), transfer
-
-    def limit(self, d: Any, g: Any) -> int | None:
-        stated = [
-            v
-            for (dd, gg, _), v in self.limits.items()
-            if dd == d and gg == g and v > 0
-        ]
-        return min(stated) if stated else None
-
-
-def holder_state(sym: Symbols, s: dict[str, Any]) -> Any:
-    if s["st"] == "retained":
-        return "Retained"
-    if s["holder"] in ("move", "derive"):
-        holder = s["holder"].capitalize()
-    else:
-        holder = ("Proc", sym.proc[s["holder"]])
-    return ("Allocating" if s["st"] == "allocating" else "Allocated", holder)
-
-
-def rust_holder_state(v: Any) -> Any:
-    if v == "Retained":
-        return "Retained"
-    h = v["_"][0]
-    if h == "Move":
-        return (v["$"], "Move")
-    # The model's storage held for a derivation names no process: its task does.
-    if h["$"] == "Derive":
-        return (v["$"], "Derive")
-    return (v["$"], ("Proc", h["_"][0]))
-
-
-def model_view(sym: Symbols, t: Tla, smap: dict[int, int]) -> dict[str, Any]:
-    """What the machine's image must state in model state `t`."""
-    view: dict[str, Any] = {}
-    view["heads"] = frozenset(sym.head[h] for h, c in t.hconn.items() if c)
-    deps = {}
-    for d, dv in t.dep.items():
-        named = frozenset(
-            (e, sym.claimant[c], sym.scope[s])
-            for e, byc in fn(dv["named"]).items()
-            for c, scs in fn(byc).items()
-            for s in scs
-        )
-        head = None if dv["head"] == "none" else sym.head[dv["head"]]
-        rec = (
-            dv["claim"],
-            Symbols.secret(sym.dep[d], dv["claim"]),
-            head,
-            dv["epochs"],
-            dv["pub"],
-            dv["disc"],
-            named,
-        )
-        if rec != (
-            0,
-            0,
-            None,
-            frozenset(),
-            frozenset(),
-            frozenset(),
-            frozenset(),
-        ):
-            deps[sym.dep[d]] = rec
-    view["deployments"] = deps
-    procs = {}
-    for p, pv in t.proc.items():
-        if pv["st"] in LIFECYCLE:
-            res = frozenset(
-                ((sym.loc[g], sym.item[i]), b)
-                for (g, i), b in fn(t.res[p]).items()
-                if b > 0
-            )
-            procs[sym.proc[p]] = (
-                sym.identity[p],
-                LIFECYCLE[pv["st"]],
-                pv["e"],
-                pv["c"],
-                pv["alive"],
-                SHOT[t.shot[p]],
-                res,
-            )
-    view["procs"] = procs
-    tensors = {}
-    for (k, loc), tv in t.ten.items():
-        if tv["sto"] not in smap:
-            raise DivergenceError(
-                f"tensor {(k, loc)} lies in storage {tv['sto']}, which no output of the machine named"
-            )
-        tensors[(sym.key[k], sym.loc[loc])] = (
-            ACCESS[tv["acc"]],
-            frozenset(sym.retainer(r) for r in tv["ret"]),
-            (sym.dep[tv["pub"][0]], tv["pub"][1]),
-            None if tv["writer"] == "none" else sym.proc[tv["writer"]],
-            frozenset(sym.proc[q] for q in tv["standby"]),
-            smap[tv["sto"]],
-            frozenset(sym.proc[q] for q in tv["wrote"]),
-            tv["off"],
-            tv["len"],
-            (),
-        )
-    view["tensors"] = tensors
-    storages = {}
-    for s, sv in t.sto.items():
-        if s not in smap:
-            raise DivergenceError(
-                f"storage {s} of the model has no storage of the machine"
-            )
-        origin = None if sv["origin"] == "none" else sym.loc[sv["origin"]]
-        storages[smap[s]] = (
-            sym.loc[sv["loc"]],
-            sv["size"],
-            sym.dep[sv["dep"]],
-            holder_state(sym, sv),
-            origin,
-        )
-    view["storages"] = storages
-    view["limits"] = {
-        (sym.dep[d], sym.loc[g], e): v
-        for (d, g, e), v in t.limits.items()
-        if v > 0
-    }
-    view["lost"] = {
-        (sym.dep[d], sym.scope[s], e, sym.loc[g], sym.item[i]): b
-        for (d, s, e), slots in t.lost.items()
-        for (g, i), b in fn(slots).items()
-        if b > 0
-    }
-    view["weights_only"] = frozenset((sym.dep[d], e) for d, e in t.st["wonly"])
-    view["ts_reservations"] = {
-        (sym.loc[g], sym.item[i]): b
-        for (g, i), b in fn(t.ts["res"]).items()
-        if b > 0
-    }
-    view["sessions"] = {
-        (sym.dep[d], e, g): (sym.head[v["opener"]], v["closing"])
-        for (d, e, g), v in t.sess.items()
-    }
-    view["gpu_locations"] = frozenset(sym.loc[g] for g in sym.gpus)
-    return view
-
-
-def machine_view(img: dict[str, Any]) -> dict[str, Any]:
-    """The same view of the machine's image."""
-    view: dict[str, Any] = {}
-    view["heads"] = frozenset(h for h, (_, c) in img["heads"] if c)
-    deps = {}
-    for d, dv in img["deployments"]:
-        named = frozenset(
-            (e, c, s) for e, byc in dv["named"] for c, scs in byc for s in scs
-        )
-        rec = (
-            dv["claim"],
-            dv["secret"],
-            opt(dv["head"]),
-            frozenset(dv["epochs"]),
-            frozenset(dv["published"]),
-            frozenset(dv["discarded"]),
-            named,
-        )
-        if rec != (
-            0,
-            0,
-            None,
-            frozenset(),
-            frozenset(),
-            frozenset(),
-            frozenset(),
-        ):
-            deps[d] = rec
-    view["deployments"] = deps
-    view["procs"] = {
-        p: (
-            (
-                pv["identity"]["deployment"],
-                pv["identity"]["scope"],
-                pv["identity"]["generation"],
-            ),
-            pv["lifecycle"],
-            pv["epoch"],
-            pv["claim"],
-            pv["alive"],
-            pv["shoot"],
-            frozenset(pv["reservations"]),
-        )
-        for p, pv in img["procs"]
-    }
-    view["tensors"] = {
-        (int(k[1:3], 16), loc): (
-            tv["access"],
-            frozenset(tv["retainers"]),
-            tv["publisher"],
-            opt(tv["writer"]),
-            frozenset(tv["standby"]),
-            tv["storage"],
-            frozenset(tv["wrote"]),
-            tv["offset"],
-            tv["len"],
-            tuple(tv["meta"]),
-        )
-        for (k, loc), tv in img["tensors"]
-    }
-    view["storages"] = {
-        s: (
-            sv["location"],
-            sv["size"],
-            sv["owner"],
-            rust_holder_state(sv["state"]),
-            opt(sv["origin"]),
-        )
-        for s, sv in img["storages"]
-    }
-    view["limits"] = dict(img["limits"])
-    view["lost"] = {
-        (d, s, e, g, i): b
-        for (d, s, e), slots in img["lost"]
-        for (g, i), b in slots
-    }
-    view["weights_only"] = frozenset(img["weights_only"])
-    view["ts_reservations"] = dict(img["ts_reservations"])
-    view["sessions"] = dict(img["sessions"])
-    view["gpu_locations"] = frozenset(img["gpu_locations"])
-    return view
-
-
-def norm_out(o: Any) -> tuple[Any, ...]:
-    """An output as a tuple, with the fields the model states as sets as sets."""
-    if o == "Wait":
-        return ("Wait",)
-    kind = o["$"]
-    if kind == "Refused":
-        return ("Refused", o["reason"])
-    body = o["_"][0]
-    if kind == "Done":
-        if isinstance(body, str):
-            return ("Done", body)
-        name = body["$"]
-        if name == "Claimed":
-            return (
-                "Done",
-                name,
-                body["deployment"],
-                body["claim"],
-                body["secret"],
-                frozenset(body["rolled_back"]),
-            )
-        if name == "Retained":
-            return ("Done", name, body["released"])
-        if name == "Published":
-            return ("Done", name, frozenset(body["newly"]))
-        if name == "Reserved":
-            return ("Done", name, body["gpu"], opt(body["deployment"]))
-        if name in ("Moved", "Derived"):
-            return ("Done", name, body["tag"])
-        raise ValueError(f"unknown Done {body!r}")
-    if kind == "Kill":
-        return ("Kill", body["proc_id"])
-    if kind == "Allocate":
-        return (
-            "Allocate",
-            body["storage"],
-            body["location"],
-            body["bytes"],
-            body["tag"],
-        )
-    if kind == "Granting":
-        return ("Granting", body["storage"], body["location"], body["bytes"])
-    if kind == "Grant":
-        tensors = frozenset(
-            (
-                int(g["key"][1:3], 16),
-                g["location"],
-                g["storage"],
-                g["offset"],
-                g["len"],
-                g["access"],
-                tuple(g["meta"]),
-            )
-            for g in body["tensors"]
-        )
-        missing = frozenset(int(k[1:3], 16) for k in body["missing"])
-        if (
-            len(tensors) != len(body["tensors"])
-            or len(missing) != len(body["missing"])
-            or len(set(body["storages"])) != len(body["storages"])
-        ):
-            return ("Grant", "repeated", repr(body))
-        return ("Grant", tensors, frozenset(body["storages"]), missing)
-    if kind == "Release":
-        if len(set(body["storages"])) != len(body["storages"]):
-            return ("Release", "repeated", tuple(body["storages"]))
-        return ("Release", frozenset(body["storages"]))
-    if kind == "Move":
-        return (
-            "Move",
-            body["source"],
-            body["target"],
-            body["location"],
-            body["bytes"],
-            body["tag"],
-        )
-    if kind == "Derive":
-        return (
-            "Derive",
-            body["storage"],
-            body["location"],
-            body["bytes"],
-            body["tag"],
-        )
-    if kind == "Open":
-        return ("Open", body["head"], body["session"])
-    if kind == "Close":
-        return (
-            "Close",
-            body["head"],
-            body["session"],
-            body["follow"],
-            frozenset(body["procs"]),
-            frozenset(body["locations"]),
-        )
-    raise ValueError(f"unknown output {o!r}")
-
-
-def runs_sorted(outs: list[tuple[Any, ...]]) -> list[tuple[Any, ...]]:
-    """Outputs with each run of fences, copies or closes sorted.
-
-    The model states them as a set, the machine gives them in the order of its tables.
-    """
-    out: list[tuple[Any, ...]] = []
-    run: list[tuple[Any, ...]] = []
-    for o in [*outs, ("",)]:
-        if run and o[0] == run[0][0]:
-            run.append(o)
-            continue
-        out.extend(sorted(run, key=repr))
-        run = []
-        if o[0] in ("Kill", "Move", "Close"):
-            run = [o]
-        elif o != ("",):
-            out.append(o)
-    return out
-
-
-# ---------------------------------------------------------------------------
 # One behaviour, replayed.
 # ---------------------------------------------------------------------------
 
@@ -1654,7 +713,9 @@ class Replay:
             for g in sorted(sym.loc.values())
         )
         self.compare(
-            Tla(sym, st), self.ex.send(f"new {ids(gpus)} {pairs}"), "Init"
+            Tla.from_state(sym, st),
+            self.ex.send(f"new {ids(gpus)} {pairs}"),
+            "Init",
         )
 
     def next_tag(self) -> int:
@@ -1672,7 +733,7 @@ class Replay:
         ctx: str,
     ) -> None:
         sym = self.sym
-        pre, post = Tla(sym, pre_st), Tla(sym, post_st)
+        pre, post = Tla.from_state(sym, pre_st), Tla.from_state(sym, post_st)
         a = [conv(x) for x in args]
         handler = getattr(
             self, "on_" + re.sub(r"(?<!^)(?=[A-Z])", "_", act[3:]).lower(), None
@@ -1774,7 +835,7 @@ class Replay:
         sym = self.sym
         dsym = sym.head_of[h]
         victims = pre.claim_victims(dsym)
-        secret = Symbols.secret(sym.dep[dsym], pre.dep[dsym]["claim"] + 1)
+        secret = claim_secret(sym.dep[dsym], pre.dep[dsym]["claim"] + 1)
         resp = self.take(
             f"claim {sym.head[h]} {min(sym.claimant.values())} {min(sym.epochs)} {secret} - -"
         )
@@ -1799,9 +860,9 @@ class Replay:
             x for x in trial if x in retire or (not held and x != e)
         )
         claim = post.dep[dsym]["claim"]
-        line = f"claim {sym.head[h]} {sym.claimant[cl]} {e} {Symbols.secret(d, pre.dep[dsym]['claim'] + 1)} {ids(sorted(sym.scope[s] for s in scopes))} {ids(sorted(retire))}"
+        line = f"claim {sym.head[h]} {sym.claimant[cl]} {e} {claim_secret(d, pre.dep[dsym]['claim'] + 1)} {ids(sorted(sym.scope[s] for s in scopes))} {ids(sorted(retire))}"
         return self.take(line), lambda r: [
-            ("Done", "Claimed", d, claim, Symbols.secret(d, claim), rolled),
+            ("Done", "Claimed", d, claim, claim_secret(d, claim), rolled),
             *self.released(pre, post),
         ]
 
@@ -1906,7 +967,7 @@ class Replay:
     ) -> Any:
         sym = self.sym
         d = sym.head_dep[h]
-        token = Symbols.secret(d, c) if c > 0 else "-"
+        token = claim_secret(d, c) if c > 0 else "-"
         return self.take(f"open {sym.head[h]} {e} {g} {token}"), lambda r: [
             ("Open", sym.head[h], (d, e, g))
         ]
@@ -1937,7 +998,7 @@ class Replay:
     def on_launch(self, pre: Tla, post: Tla, p: Any, e: int, c: int) -> Any:
         sym = self.sym
         d, s, gen = sym.identity[p]
-        token = Symbols.secret(d, c) if c > 0 else "-"
+        token = claim_secret(d, c) if c > 0 else "-"
         return self.take(
             f"launch {sym.proc[p]} {d} {s} {gen} {e} {token}"
         ), lambda r: []
@@ -2401,7 +1462,7 @@ class Replay:
 
     def compare(self, t: Tla, resp: Response, ctx: str) -> None:
         sym = self.sym
-        want = model_view(sym, t, self.smap)
+        want = t.model_view(self.smap)
         got = machine_view(resp.image)
         if got != want:
             raise DivergenceError(
@@ -2483,187 +1544,6 @@ class Replay:
                 )
 
 
-def diff(got: dict[str, Any], want: dict[str, Any]) -> str:
-    lines = []
-    for k in want:
-        if got.get(k) != want[k]:
-            g, w = got.get(k), want[k]
-            if isinstance(g, dict) and isinstance(w, dict):
-                keys = sorted(set(g) | set(w), key=repr)
-                parts = [
-                    f"{x!r}: machine {g.get(x)!r} model {w.get(x)!r}"
-                    for x in keys
-                    if g.get(x) != w.get(x)
-                ]
-                lines.append(f"{k}: " + "; ".join(parts))
-            else:
-                lines.append(f"{k}: machine {g!r} model {w!r}")
-    return "\n    " + "\n    ".join(lines)
-
-
-def check_state(img: dict[str, Any], ts_conn: bool, ctx: str) -> None:
-    """The state properties on the machine's image.
-
-    S2 `OneWriter`, S3 `ReservedLive` and S8 `Layout`.
-    """
-    procs = dict(img["procs"])
-    storages = dict(img["storages"])
-    tensors = {(k, loc): tv for (k, loc), tv in img["tensors"]}
-    for p, pv in procs.items():
-        if pv["reservations"] and pv["lifecycle"] != "Connected":
-            raise DivergenceError(
-                f"{ctx}: ReservedLive: process {p} reserves while {pv['lifecycle']}"
-            )
-    if img["ts_reservations"] and not ts_conn:
-        raise DivergenceError(
-            f"{ctx}: ReservedLive: the Transfer Server reserves while not connected"
-        )
-    for i, tv in tensors.items():
-        if sum(1 for q in tv["wrote"] if procs[q]["alive"]) > 1:
-            raise DivergenceError(
-                f"{ctx}: OneWriter: tensor {i} has two live writers {tv['wrote']}"
-            )
-        s = storages.get(tv["storage"])
-        if (
-            s is None
-            or s["state"] != "Retained"
-            or s["location"] != i[1]
-            or s["owner"] != tv["publisher"][0]
-        ):
-            raise DivergenceError(
-                f"{ctx}: OwnStorage: tensor {i} in storage {tv['storage']} {s}"
-            )
-        if tv["offset"] + tv["len"] > s["size"]:
-            raise DivergenceError(
-                f"{ctx}: WithinStorage: tensor {i} past its storage's end"
-            )
-        if any(r[0] != tv["publisher"][0] for r in tv["retainers"]):
-            raise DivergenceError(
-                f"{ctx}: OwnStorage: tensor {i} retained by another deployment"
-            )
-        if tv["access"] == "Private" and any(
-            j != i and u["storage"] == tv["storage"] for j, u in tensors.items()
-        ):
-            raise DivergenceError(
-                f"{ctx}: ExclusiveAlone: tensor {i} shares its storage"
-            )
-    for s, sv in storages.items():
-        holds = any(tv["storage"] == s for tv in tensors.values())
-        if (sv["state"] == "Retained") != holds:
-            raise DivergenceError(
-                f"{ctx}: StorageHeld: storage {s} {sv['state']} holding a tensor: {holds}"
-            )
-
-
-def grant_ok(img: dict[str, Any], q: int, t: dict[str, Any]) -> bool:
-    """`GrantOK(q, t)` of `StorageSafety.tla` on the machine's image."""
-    procs = dict(img["procs"])
-    deps = dict(img["deployments"])
-    pv = procs.get(q)
-    if pv is None:
-        return False
-    d = pv["identity"]["deployment"]
-    dv = deps.get(d)
-    if (
-        dv is None
-        or pv["claim"] == 0
-        or pv["claim"] != dv["claim"]
-        or pv["epoch"] not in dv["epochs"]
-    ):
-        return False
-    private = (set(dv["epochs"]) - set(dv["published"])) | set(dv["discarded"])
-    return t["publisher"][0] == d and (
-        t["publisher"][1] == pv["epoch"] or t["publisher"][1] not in private
-    )
-
-
-def check_step(before: dict[str, Any], after: dict[str, Any], ctx: str) -> None:
-    """The properties of steps on the machine's images before and after a step.
-
-    S2 `Scoped` and `SessionScoped`, S5 `Retired`.
-    """
-    t0 = {(k, loc): tv for (k, loc), tv in before["tensors"]}
-    t1 = {(k, loc): tv for (k, loc), tv in after["tensors"]}
-    retainer = {
-        p: (pv["identity"]["deployment"], pv["identity"]["scope"], pv["epoch"])
-        for p, pv in before["procs"]
-    }
-    for i, t in t1.items():
-        old = t0.get(i)
-        for r in set(t["retainers"]) - set(old["retainers"] if old else ()):
-            granted = any(
-                retainer[q] == r and grant_ok(before, q, t) for q in retainer
-            )
-            carried = any(
-                j[0] == i[0] and j != i and j not in t1 and r in u["retainers"]
-                for j, u in t0.items()
-            )
-            if not granted and not carried:
-                raise DivergenceError(
-                    f"{ctx}: Scoped: retainer {r} of tensor {i}"
-                )
-        w = opt(t["writer"])
-        if (
-            w is not None
-            and w != (opt(old["writer"]) if old else None)
-            and not grant_ok(before, w, t)
-        ):
-            raise DivergenceError(f"{ctx}: Scoped: writer {w} of tensor {i}")
-        for q in set(t["standby"]) - set(old["standby"] if old else ()):
-            if not grant_ok(before, q, t):
-                raise DivergenceError(
-                    f"{ctx}: Scoped: standby {q} of tensor {i}"
-                )
-    p0 = dict(before["procs"])
-    deps0 = dict(before["deployments"])
-    for p, pv in after["procs"]:
-        res0 = dict(p0[p]["reservations"]) if p in p0 else {}
-        if any(b > res0.get(slot, 0) for slot, b in pv["reservations"]):
-            q = p0.get(p)
-            dv = deps0.get(pv["identity"]["deployment"])
-            if (
-                q is None
-                or dv is None
-                or q["claim"] == 0
-                or q["claim"] != dv["claim"]
-            ):
-                raise DivergenceError(
-                    f"{ctx}: Scoped: process {p} reserves more under a claim not current"
-                )
-    heads0 = dict(before["heads"])
-    s0 = dict(before["sessions"])
-    for k, (h, _) in after["sessions"]:
-        if k not in s0:
-            d, e, _ = k
-            dv = deps0.get(d)
-            if (
-                heads0.get(h) != (d, True)
-                or dv is None
-                or dv["claim"] == 0
-                or e not in dv["epochs"]
-            ):
-                raise DivergenceError(
-                    f"{ctx}: SessionScoped: session {k} opened by head {h}"
-                )
-    deps1 = dict(after["deployments"])
-    for d, dv in deps0.items():
-        dv1 = deps1.get(d)
-        for e in dv["epochs"]:
-            if (
-                dv1 is not None
-                and e not in dv1["epochs"]
-                and (dv1["claim"] == dv["claim"] or e not in dv["published"])
-            ):
-                if any(
-                    r[0] == d and r[2] == e
-                    for t in t1.values()
-                    for r in t["retainers"]
-                ):
-                    raise DivergenceError(
-                        f"{ctx}: Retired: epoch {e} of deployment {d} still retains a tensor"
-                    )
-
-
 def swarm(seed: int, batch: int) -> frozenset[str]:
     """The disjuncts batch `batch` leaves out.
 
@@ -2699,7 +1579,7 @@ def replay_config(
     for batch in range(batches):
         omit = swarm(seed, batch)
         meta, traces = simulate_config(cfg, num, depth, seed + batch, omit)
-        sym = Symbols(meta)
+        sym = symbols_of(meta)
         ex = Executor(exe)
         try:
             for ti, trace in enumerate(traces):
