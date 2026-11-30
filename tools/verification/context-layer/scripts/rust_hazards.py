@@ -85,7 +85,7 @@ ENGINE_SIBLING = (
         ),
         (
             "backends/engine/src/runner/step/execute.rs",
-            """                copy_pages(state, (live, &token_pages), &state_from)?;""",
+            """                copy_pages(state, (live, token_pages), &state_from)?;""",
         ),
     ),
 )
