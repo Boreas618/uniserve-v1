@@ -48,6 +48,8 @@ pub(crate) struct Derives {
     next: u64,
     /// Each derivation under way by its tag.
     active: BTreeMap<u64, Deriving>,
+    /// Target device allocations awaiting the Transfer Server, by the storage number.
+    allocating: BTreeMap<u64, (u64, Derive)>,
 }
 
 /// A derivation under way: the worker waiting for it, and what its copies need.
@@ -69,7 +71,12 @@ struct Deriving {
 impl Derives {
     /// Whether no derivation is under way.
     pub(super) fn is_empty(&self) -> bool {
-        self.active.is_empty()
+        self.active.is_empty() && self.allocating.is_empty()
+    }
+
+    /// Whether a derivation awaits the Transfer Server's allocation of `storage`.
+    pub(super) fn has_allocating(&self, storage: u64) -> bool {
+        self.allocating.contains_key(&storage)
     }
 }
 
@@ -183,25 +190,29 @@ impl Server {
             },
             Vec::new(),
         ));
-        self.allocating.insert(
-            derive.storage(),
-            super::tensors::Pending::Derive { tag, derive },
-        );
+        self.derives
+            .allocating
+            .insert(derive.storage(), (tag, derive));
         Ok(Handling::Held)
     }
 
-    /// The Transfer Server created the storage of derivation `tag` (`descriptor`, `bytes` long
-    /// as it made it, exporting `fabric`), or `failure` says why it did not. The storage is held
-    /// before its copies start, so its release releases the creating handle of its fabric handle
-    /// too; the copies then run as one task.
+    /// The Transfer Server created the storage of a pending derivation `storage` (`descriptor`,
+    /// `bytes` long as it made it, exporting `fabric`), or `failure` says why it did not. The
+    /// storage is held before its copies start, so its release releases the creating handle of
+    /// its fabric handle too; the copies then run as one task.
     pub(super) fn derive_allocated(
         &mut self,
-        (tag, derive): (u64, Derive),
+        storage: u64,
         (bytes, fabric): (u64, Option<FabricHandle>),
         failure: Option<&str>,
         descriptor: Option<OwnedFd>,
     ) {
-        let storage = derive.storage();
+        let Some((tag, derive)) = self.derives.allocating.remove(&storage) else {
+            if fabric.is_some() {
+                self.storage_released(storage);
+            }
+            return;
+        };
         let gpu = self.names.gpu(derive.location());
         let (descriptor, gpu) = match (failure, descriptor, gpu) {
             (None, Some(descriptor), Some(gpu)) => (descriptor, gpu),
@@ -256,6 +267,14 @@ impl Server {
                 }
             }
             Err((_, message)) => self.end_derive(tag, derive, None, Some(message)),
+        }
+    }
+
+    /// The Transfer Server ended: every pending derivation storage allocation fails.
+    pub(super) fn fail_derive_allocations(&mut self) {
+        let requests: Vec<u64> = self.derives.allocating.keys().copied().collect();
+        for request in requests {
+            self.derive_allocated(request, (0, None), Some("the Transfer Server ended"), None);
         }
     }
 
