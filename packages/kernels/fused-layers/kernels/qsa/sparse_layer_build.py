@@ -1,11 +1,11 @@
 """The build module of the sparse layer's native module (`sparse_layer.cu`).
 
-Four units, the layer's kernels and their C entry (`sparse_layer.cu`) and the
-routed experts' NVFP4 products (`fp4_smalln.cu`, `fp4_first.cu`,
-`fp4_fused.cu`), compiled against CUTLASS's C++ headers, which the locked
-`flashinfer-python` distribution installs, and linked into one native module
-with the CUDA driver library (the tensor maps of the E4M3 attention).
-The module takes no constant: one object serves every call and every stage.
+Three units, the layer's kernels and their C entry (`sparse_layer.cu`) and the
+routed experts' NVFP4 products (`fp4_smalln.cu`, `fp4_fused.cu`), compiled
+against CUTLASS's C++ headers, which the locked `flashinfer-python` distribution
+installs, and linked into one native module with the CUDA driver library (the
+tensor maps of the E4M3 attention). The module takes no constant: one object
+serves every call and every stage.
 """
 
 import json
@@ -118,8 +118,6 @@ FIELDS = [
     ("first_scales", "*u8"),
     ("second_scales", "*u8"),
     ("expert_partials", "*u8"),
-    ("activation", "*u8"),
-    ("activation_scales", "*u8"),
     ("routed", "*u8"),
     ("shared_down", "*u8"),
     ("shared_product", "*u8"),
@@ -138,7 +136,7 @@ FIELDS = [
 ]
 
 #: The translation units of the module.
-UNITS = ("sparse_layer.cu", "fp4_smalln.cu", "fp4_first.cu", "fp4_fused.cu")
+UNITS = ("sparse_layer.cu", "fp4_smalln.cu", "fp4_fused.cu")
 
 
 def compile(request):

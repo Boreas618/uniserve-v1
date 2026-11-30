@@ -612,17 +612,6 @@ cudaError_t qsa_pack_down_tiles(const uint8_t* w, const uint8_t* ws, uint8_t* ti
     return cudaGetLastError();
 }
 
-cudaError_t qsa_down_bulk(const uint8_t* a, const uint8_t* sfa, const uint8_t* tiled,
-    const int* counts, const int* active, int groups, const int* route_slots, int rows, float* out,
-    cudaStream_t stream) {
-    int rp = (rows + 127) / 128 * 128;
-    auto kernel = rows <= 32 ? smalln::down_wide_kernel<2, true, true>
-                             : smalln::down_wide_kernel<2, true, false>;
-    return launch_dependent(kernel, dim3(10, groups), dim3(128), 0, stream,
-        a, sfa, nullptr, nullptr, counts, active, out, rp, 2560, tiled, route_slots, rows,
-        nullptr, nullptr);
-}
-
 cudaError_t qsa_down_from_partials(const float* partials, const uint8_t* tiled, const int* counts,
     const int* active, const float* first_scales, int groups, const int* route_slots, int rows,
     float* out, cudaStream_t stream) {

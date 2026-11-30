@@ -47,6 +47,39 @@ __device__ __forceinline__ void copy16(void* dst, const void* src, bool valid = 
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
         :: "r"(address), "l"(src), "r"(bytes) : "memory");
 }
+__global__ void pack_first_tiles_kernel(const uint8_t* w, const uint8_t* ws, uint8_t* packed) {
+    int e = blockIdx.x, tile = blockIdx.y, m0 = tile / 10 * 128, k0 = tile % 10 * 256;
+    __shared__ Stage stage;
+    auto sa = make_tensor(make_smem_ptr(stage.a.begin()),LA{});
+    auto sa16 = recast<uint128_t>(sa);
+    for (int i = threadIdx.x; i < 128 * 8; i += 128) {
+        int r = i / 8, k = i % 8 * 32;
+        bool valid = m0 + r < 320;
+        int split = m0 < 256 ? 64 : 32;
+        int source_row = valid ? (r / 32) * 16 + r % 16 + ((r & 16) ? split : 0) : r;
+        copy16(&sa16(make_coord(r,(k % 64) / 32),0,k / 64),
+            w + (int64_t(e) * 320 + (valid ? m0 + source_row : 0)) * 1280 + (k0 + k) / 2,valid);
+    }
+    #pragma unroll
+    for (int kb = 0; kb < 4; ++kb) {
+        int r = threadIdx.x;
+        bool valid = m0 + r < 320;
+        int split = m0 < 256 ? 64 : 32;
+        int source_row = valid ? (r / 32) * 16 + r % 16 + ((r & 16) ? split : 0) : r;
+        uint32_t destination = uint32_t(__cvta_generic_to_shared(
+            reinterpret_cast<uint8_t*>(stage.sfa.begin()) + sf_offset(r,kb * 64,256)));
+        const uint8_t* source = ws + int64_t(e) * 384 * 160
+            + sf_offset(m0 + source_row,k0 + kb * 64,2560);
+        int bytes = valid ? 4 : 0;
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;"
+            :: "r"(destination), "l"(source), "r"(bytes) : "memory");
+    }
+    asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+    auto* source = reinterpret_cast<const uint4*>(&stage);
+    auto* destination = reinterpret_cast<uint4*>(packed + (int64_t(e) * 30 + tile) * WeightBytes);
+    for (int i = threadIdx.x; i < WeightBytes / 16; i += 128) destination[i] = source[i];
+}
 __device__ __forceinline__ void prefetch(Stage& stage, uint64_t& full,
     const uint8_t* x, const uint8_t* xs, const uint8_t* tiled,
     int e, int rp, int m0, int n0, int count, int k0, const int* route_rows, int rows) {
@@ -406,6 +439,12 @@ __global__ void expert_fused_kernel(const uint8_t* x, const uint8_t* xs,
 #endif  // __CUDA_ARCH_FEAT_SM100_ALL
 }
 } // namespace fused_fp4
+
+cudaError_t qsa_pack_first_tiles(const uint8_t* w, const uint8_t* ws, uint8_t* packed,
+    cudaStream_t stream) {
+    fused_fp4::pack_first_tiles_kernel<<<dim3(512, 30), 128, 0, stream>>>(w, ws, packed);
+    return cudaGetLastError();
+}
 
 cudaError_t qsa_expert_fused(const uint8_t* a, const uint8_t* sfa, const uint8_t* first_tiled,
     const uint8_t* down_tiled, const int* counts, const int* active, const float* first_scales,

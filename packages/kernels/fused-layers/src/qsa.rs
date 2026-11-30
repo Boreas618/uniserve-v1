@@ -43,7 +43,6 @@ const SOURCE: Source = Source::Cuda {
         kernel_file!("sparse_layer.h", "qsa/sparse_layer.h"),
         kernel_file!("fp4.h", "qsa/fp4.h"),
         kernel_file!("fp4_smalln.cu", "qsa/fp4_smalln.cu"),
-        kernel_file!("fp4_first.cu", "qsa/fp4_first.cu"),
         kernel_file!("fp4_fused.cu", "qsa/fp4_fused.cu"),
         kernel_file!("common.cuh", "qsa/common.cuh"),
         kernel_file!("lamport.cuh", "qsa/lamport.cuh"),
@@ -224,8 +223,6 @@ enum Field {
     FirstScales,
     SecondScales,
     ExpertPartials,
-    Activation,
-    ActivationScales,
     Routed,
     SharedDown,
     SharedProduct,
@@ -1064,7 +1061,6 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
             FOUR => Tensor::temporary(&[groups * 2 * rows * 384], DType::F32),
             _ => Tensor::unbound(),
         };
-        let (mut activation, mut activation_scales) = (Tensor::unbound(), Tensor::unbound());
         let mut routed = Tensor::temporary(&[routes, SPARSE_HIDDEN], DType::F32);
         Launch::new(Stage::Experts)
             .step(rows, tokens, at.multiprocessors)
@@ -1088,17 +1084,9 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
             .read(Field::FirstScales, a.first_scales)
             .read(Field::SecondScales, a.second_scales)
             .bound_mut(Field::ExpertPartials, &mut expert_partials)
-            .bound_mut(Field::Activation, &mut activation)
-            .bound_mut(Field::ActivationScales, &mut activation_scales)
             .write(Field::Routed, &mut routed)
             .run(&module)?;
-        drop((
-            quantized,
-            quantized_scales,
-            expert_partials,
-            activation,
-            activation_scales,
-        ));
+        drop((quantized, quantized_scales, expert_partials));
         drop((counts, active, route_rows, route_slots, slot_indices));
 
         let shared = match rows {
