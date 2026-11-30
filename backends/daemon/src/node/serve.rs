@@ -475,25 +475,16 @@ async fn member_loop(
                 match handoff::exec_member(ctx, id, prev_image, prev_sysroot, None) {
                     Ok(never) => match never {},
                     Err(failure) => {
-                        let handoff::MemberExecFailure {
-                            state,
-                            command,
-                            error,
-                        } = *failure;
-                        let Some(mut state) = state else {
-                            return Err(error.context("member rollback exec lost service state"));
-                        };
-                        let reason = format!("member rollback exec failed: {error:#}");
-                        warn!(id, host = %identity.host, "{reason}");
-                        let _ = state.reply_member_exec(id, false, reason);
-                        member_command_stop = CancellationToken::new();
-                        command_task = command::serve_member(
-                            command,
-                            crate::config::leader_host(&config),
-                            &member_command_stop,
-                        );
-                        daemon = Daemon::resume_member_state(state)
-                            .context("resuming member daemon after rollback exec failure")?;
+                        let recovered = recover_member_exec_failure(
+                            *failure,
+                            id,
+                            &identity.host,
+                            &config,
+                            "member rollback exec",
+                        )?;
+                        member_command_stop = recovered.0;
+                        command_task = recovered.1;
+                        daemon = recovered.2;
                     }
                 }
             }
@@ -524,42 +515,53 @@ async fn member_loop(
                         .context("resuming member daemon after idempotent exec")?;
                     continue;
                 }
-                let prepared = (|| -> Result<(OwnedFd, OwnedFd)> {
-                    let image_path = PathBuf::from(&req.image);
-                    let new_image = std::fs::File::open(&image_path).with_context(|| {
-                        format!(
-                            "opening the image {} on host {}",
-                            image_path.display(),
-                            identity.host
-                        )
-                    })?;
-                    if !req.digest.is_empty() {
-                        let actual =
-                            crate::package::image_digest(&image_path).with_context(|| {
-                                format!(
-                                    "hashing the image {} on host {}",
-                                    image_path.display(),
-                                    identity.host
-                                )
-                            })?;
-                        anyhow::ensure!(
-                            actual == req.digest,
-                            "image {} on host {} has digest {actual}, expected {}",
-                            image_path.display(),
-                            identity.host,
-                            req.digest
-                        );
-                    }
-                    if let Some(named @ compile::sysroot::Named::Path(_)) = &target_sysroot {
-                        named.locate().with_context(|| {
-                            format!("locating target sysroot on host {}", identity.host)
+                let prepared =
+                    (|| -> Result<(OwnedFd, (OwnedFd, Option<compile::sysroot::Named>))> {
+                        let image_path = PathBuf::from(&req.image);
+                        let new_image = std::fs::File::open(&image_path).with_context(|| {
+                            format!(
+                                "opening the image {} on host {}",
+                                image_path.display(),
+                                identity.host
+                            )
                         })?;
-                    }
-                    let own = std::fs::File::open(crate::supervision::RUNNING_IMAGE)
-                        .context("opening this member daemon's own image")?;
-                    Ok((OwnedFd::from(new_image), OwnedFd::from(own)))
-                })();
-                let (new_image, own_image) = match prepared {
+                        if !req.digest.is_empty() {
+                            let actual =
+                                crate::package::image_digest(&image_path).with_context(|| {
+                                    format!(
+                                        "hashing the image {} on host {}",
+                                        image_path.display(),
+                                        identity.host
+                                    )
+                                })?;
+                            anyhow::ensure!(
+                                actual == req.digest,
+                                "image {} on host {} has digest {actual}, expected {}",
+                                image_path.display(),
+                                identity.host,
+                                req.digest
+                            );
+                        }
+                        if let Some(named @ compile::sysroot::Named::Path(_)) = &target_sysroot {
+                            named.locate().with_context(|| {
+                                format!("locating target sysroot on host {}", identity.host)
+                            })?;
+                        }
+                        // Preserve the original committed rollback image/sysroot across chained execs
+                        // rather than overwriting it with an uncommitted intermediate binary.
+                        let backup = match previous.as_ref() {
+                            Some(held) => held
+                                .clone_backup()
+                                .context("cloning held member rollback image")?,
+                            None => {
+                                let own = std::fs::File::open(crate::supervision::RUNNING_IMAGE)
+                                    .context("opening this member daemon's own image")?;
+                                (OwnedFd::from(own), None)
+                            }
+                        };
+                        Ok((OwnedFd::from(new_image), backup))
+                    })();
+                let (new_image, backup) = match prepared {
                     Ok(pair) => pair,
                     Err(error) => {
                         let reason = format!("{error:#}");
@@ -592,29 +594,19 @@ async fn member_loop(
                     image = %req.image,
                     "executing member daemon into target image"
                 );
-                match handoff::exec_member(ctx, req.id, new_image, target_sysroot, Some(own_image))
-                {
+                match handoff::exec_member(ctx, req.id, new_image, target_sysroot, Some(backup)) {
                     Ok(never) => match never {},
                     Err(failure) => {
-                        let handoff::MemberExecFailure {
-                            state,
-                            command,
-                            error,
-                        } = *failure;
-                        let Some(mut state) = state else {
-                            return Err(error.context("member exec lost service state"));
-                        };
-                        let reason = format!("member daemon exec failed: {error:#}");
-                        warn!(id = req.id, host = %identity.host, "{reason}");
-                        let _ = state.reply_member_exec(req.id, false, reason);
-                        member_command_stop = CancellationToken::new();
-                        command_task = command::serve_member(
-                            command,
-                            crate::config::leader_host(&config),
-                            &member_command_stop,
-                        );
-                        daemon = Daemon::resume_member_state(state)
-                            .context("resuming member daemon after failed exec")?;
+                        let recovered = recover_member_exec_failure(
+                            *failure,
+                            req.id,
+                            &identity.host,
+                            &config,
+                            "member daemon exec",
+                        )?;
+                        member_command_stop = recovered.0;
+                        command_task = recovered.1;
+                        daemon = recovered.2;
                     }
                 }
             }
@@ -694,6 +686,37 @@ async fn member_loop(
             }
         }
     }
+}
+
+/// Replies to a failed member `exec` or rollback `exec`, restarts the member command listener,
+/// and resumes the member service loop without disturbing running engines.
+fn recover_member_exec_failure(
+    failure: handoff::MemberExecFailure,
+    id: u64,
+    host: &str,
+    config: &Config,
+    label: &str,
+) -> Result<(
+    CancellationToken,
+    tokio::task::JoinHandle<command::Listener>,
+    Daemon,
+)> {
+    let handoff::MemberExecFailure {
+        state,
+        command,
+        error,
+    } = failure;
+    let Some(mut state) = state else {
+        return Err(error.context(format!("{label} lost service state")));
+    };
+    let reason = format!("{label} failed: {error:#}");
+    warn!(id, host = %host, "{reason}");
+    let _ = state.reply_member_exec(id, false, reason);
+    let stop = CancellationToken::new();
+    let task = command::serve_member(command, crate::config::leader_host(config), &stop);
+    let daemon = Daemon::resume_member_state(state)
+        .with_context(|| format!("resuming member daemon after {label} failure"))?;
+    Ok((stop, task, daemon))
 }
 
 /// Everything bound and staged on the target member before the single decisive commit write.
