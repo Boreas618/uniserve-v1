@@ -46,6 +46,10 @@ struct evoserve_all_reduce_gated_residual_norm_call {
   int64_t hidden;
   float eps;
   int64_t has_shared;
+  /// Optional `[rows, hidden]` BF16 view (row stride `captured_row_stride` BF16 elements,
+  /// `nullptr` when unused): receives `bf16_rn(residual)` after the gated residual update.
+  void *captured;
+  int64_t captured_row_stride;
   /// NUL-terminated refusal message on a nonzero return.
   char error[EVOSERVE_MESSAGE];
 };
@@ -66,8 +70,14 @@ static_assert(
     offsetof(evoserve_all_reduce_gated_residual_norm_call, has_shared) == 136,
     "the package's packing of evoserve_all_reduce_gated_residual_norm_call");
 static_assert(
-    offsetof(evoserve_all_reduce_gated_residual_norm_call, error) == 144,
+    offsetof(evoserve_all_reduce_gated_residual_norm_call, captured) == 144,
     "the package's packing of evoserve_all_reduce_gated_residual_norm_call");
 static_assert(
-    sizeof(evoserve_all_reduce_gated_residual_norm_call) == 656,
+    offsetof(evoserve_all_reduce_gated_residual_norm_call, captured_row_stride) == 152,
+    "the package's packing of evoserve_all_reduce_gated_residual_norm_call");
+static_assert(
+    offsetof(evoserve_all_reduce_gated_residual_norm_call, error) == 160,
+    "the package's packing of evoserve_all_reduce_gated_residual_norm_call");
+static_assert(
+    sizeof(evoserve_all_reduce_gated_residual_norm_call) == 672,
     "the package's packing of evoserve_all_reduce_gated_residual_norm_call");

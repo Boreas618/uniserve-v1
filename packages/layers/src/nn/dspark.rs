@@ -711,11 +711,10 @@ impl Drafter {
             )));
         }
 
-        // 1. Each position's context entry: the projection of the target's states, written as
-        //    each layer's keys and values at the position's own slot.
-        let projected = self.project(step.captured)?;
-        let entries = self.hidden_norm.forward(&projected)?;
-        drop(projected);
+        // 1. Each position's context entry: the projection of the target's states, gathered
+        //    across the tensor axis and RMS-normalized in one fused NVSwitch kernel, then written
+        //    as each layer's keys and values at the position's own slot.
+        let entries = self.project_and_norm(step.captured)?;
         let (cos, sin) = self.rotary.forward(step.positions)?;
         for (index, layer) in self.layers.iter().enumerate() {
             layer
@@ -885,28 +884,13 @@ impl Drafter {
         })
     }
 
-    /// `fc` over `captured`, `[tokens, targets · hidden]`: every rank's block of the output
-    /// features gathered over the tensor axis into the whole `[tokens, hidden]` projection, each
-    /// rank's block at its columns. `fc`'s weight is split by its output rows, so each rank reads
-    /// an eighth of it at a split of eight, and every feature is computed whole on one rank, its
-    /// sum over the input features never split.
-    fn project(&self, captured: &Tensor) -> Result<Tensor> {
+    /// `fc` over `captured`, `[tokens, targets · hidden]`, gathered over the tensor axis into the
+    /// whole `[tokens, hidden]` projection and RMS-normalized through `hidden_norm` in one fused
+    /// NVSwitch collective kernel.
+    fn project_and_norm(&self, captured: &Tensor) -> Result<Tensor> {
         let local = self.fc.forward(captured)?;
-        let (tokens, block) = (local.len(), local.width());
-        if self.fc_ranks <= 1 || tokens == 0 {
-            return Ok(local);
-        }
-
-        // The gather stacks the ranks' blocks along the first axis, `[ranks · tokens, block]`;
-        // block `r` holds features `[r · block, (r + 1) · block)` of every token.
-        let mut gathered = Tensor::temporary(&[self.fc_ranks * tokens, block], local.dtype());
-        collective::all_gather(Axis::Tensor, &local, &mut gathered)?;
-        drop(local);
-        gathered
-            .reshape(&[self.fc_ranks, tokens, block])?
-            .transpose(0, 1)?
-            .contiguous()?
-            .reshape(&[tokens, self.fc_ranks * block])
+        self.hidden_norm
+            .gather_forward(Axis::Tensor, &local, self.fc_ranks)
     }
 
     /// The cache slot of each token of each row's block in layer `layer` of the draft cache.

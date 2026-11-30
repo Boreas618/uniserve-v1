@@ -42,6 +42,8 @@ def compile(request):
             "hidden": "i64",
             "eps": "fp32",
             "has_shared": "i64",
+            "captured": "*u8",
+            "captured_row_stride": "i64",
         },
         "error_bytes": 512,
     }

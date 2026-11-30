@@ -12,15 +12,15 @@ use evoserve::tensor::{DType, Tensor};
 
 use super::quantized::{Share, Weight};
 use crate::ops::{
-    ActAndMul, ActAndMulArgs, ActLinear, ActLinearArgs, AddRmsNorm, AddRmsNormArgs, AllReduce,
-    AllReduceAddRmsNorm, AllReduceAddRmsNormArgs, AllReduceArgmax, AllReduceArgmaxArgs,
-    AllReduceArgs, Distribution, DistributionArgs, Embedding as EmbeddingOp, EmbeddingArgs,
-    IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs, KEYS, LocalArgmax, LocalArgmaxArgs,
-    ReduceArgmax, ReduceArgmaxArgs, RmsNorm as RmsNormOp, RmsNormArgs, RopeFrequencies,
-    RopeFrequenciesArgs, RopeKvStage, RopeKvStageArgs, Rotary as RotaryOp, RotaryArgs,
-    RotaryFactors, RotaryFactorsArgs, Sample, SampleArgs, SiluAndMul, SiluAndMulArgs,
-    StagedAttention, StagedAttentionArgs, TensorExt, VALUES, VocabUnpad, VocabUnpadArgs,
-    activation, concat, made,
+    ActAndMul, ActAndMulArgs, ActLinear, ActLinearArgs, AddRmsNorm, AddRmsNormArgs,
+    AllGatherRmsNorm, AllGatherRmsNormArgs, AllReduce, AllReduceAddRmsNorm,
+    AllReduceAddRmsNormArgs, AllReduceArgmax, AllReduceArgmaxArgs, AllReduceArgs, Distribution,
+    DistributionArgs, Embedding as EmbeddingOp, EmbeddingArgs, IndexSelect, IndexSelectArgs,
+    InvFreq, InvFreqArgs, KEYS, LocalArgmax, LocalArgmaxArgs, ReduceArgmax, ReduceArgmaxArgs,
+    RmsNorm as RmsNormOp, RmsNormArgs, RopeFrequencies, RopeFrequenciesArgs, RopeKvStage,
+    RopeKvStageArgs, Rotary as RotaryOp, RotaryArgs, RotaryFactors, RotaryFactorsArgs, Sample,
+    SampleArgs, SiluAndMul, SiluAndMulArgs, StagedAttention, StagedAttentionArgs, TensorExt,
+    VALUES, VocabUnpad, VocabUnpadArgs, activation, concat, made,
 };
 use crate::quantization::{Quantization, Scheme};
 
@@ -600,6 +600,26 @@ impl RmsNorm {
             out: &mut out,
         })?;
 
+        Ok(out)
+    }
+
+    /// Gathers each rank's `[rows, block]` column shard along `axis` into `[rows, ranks * block]`
+    /// and returns its RMS-normalized output in one fused collective operation.
+    pub fn gather_forward(&self, axis: Axis, local: &Tensor, ranks: usize) -> Result<Tensor> {
+        let rows = local.len();
+        let block = local.width();
+        if ranks <= 1 || rows == 0 {
+            return self.forward(local);
+        }
+        let mut out = Tensor::temporary(&[rows, ranks * block], local.dtype());
+        call::<AllGatherRmsNorm>(AllGatherRmsNormArgs {
+            axis: axis.code() as usize,
+            x: local,
+            weight: &self.weight,
+            eps: self.eps,
+            centred: self.centred,
+            out: &mut out,
+        })?;
         Ok(out)
     }
 
