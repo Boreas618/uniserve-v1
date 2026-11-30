@@ -63,7 +63,7 @@ use crate::batch::{Batch, BatchId, Columns, Shape as BatchShape};
 use nn::ExpertExchange;
 use ops::Generation;
 use ops::moe::ExchangeTransport;
-use ops::moe::exchange::{Transport, TransportShape};
+use ops::moe::exchange::{OwnedHostGroup, Transport, TransportShape};
 use platform::Stream;
 use tensor::Tensor;
 
@@ -141,17 +141,10 @@ pub(crate) struct Member {
     /// The rows per rank of the union's middle capture class (`moe_config.beside_rows`,
     /// [`classes`]).
     beside: u32,
-    /// The transport, once the members created it.
+    /// The transport, once the members created it; owns its pinned C-ABI host-group link and
+    /// retains an `Arc<HostGroup>` clone for as long as the transport or any view lease lives.
     transport: Option<Transport>,
-    /// What the package reaches the host group through: `link.handle` is the address of
-    /// `group`'s value, which the member keeps, and the transport holds `link`'s address, so
-    /// the box lives as long as the member.
-    link: Box<ops::moe::exchange::HostGroup>,
 }
-
-// SAFETY: a member moves once, with its runner, to its device's worker thread and is used
-// there alone; the raw addresses it holds are its own boxes and the package's transport.
-unsafe impl Send for Member {}
 
 impl Member {
     /// The member of `shape.rank` in the union whose members meet over `group`, before its
@@ -190,17 +183,6 @@ impl Member {
             regions.push(ops::meta_at(0, dims, dtype)?);
         }
 
-        let link = Box::new(ops::moe::exchange::HostGroup {
-            handle: Arc::as_ptr(&group).cast_mut().cast(),
-            communicator: std::ptr::null_mut(),
-            ranks: i64::from(shape.ranks),
-            rank: i64::from(shape.rank),
-            device: i64::from(shape.device),
-            all_gather,
-            barrier,
-            error: [0; 512],
-        });
-
         Ok(Self {
             records: vec![0; RECORD * group.size()],
             group,
@@ -212,7 +194,6 @@ impl Member {
             })?,
             beside,
             transport: None,
-            link,
         })
     }
 
@@ -232,13 +213,21 @@ impl Member {
 
         let module = Transport::module(kernels, &self.shape)
             .map_err(|error| Error::Invalid(format!("the expert exchange's module: {error}")))?;
-        let transport = Transport::create(
-            module,
-            std::ptr::from_ref(self.link.as_ref()),
-            self.shape,
-            stream,
-        )
-        .map_err(|error| Error::Invalid(format!("creating the expert transport: {error}")))?;
+        let abi = ops::moe::exchange::HostGroup {
+            handle: Arc::as_ptr(&self.group).cast_mut().cast(),
+            communicator: std::ptr::null_mut(),
+            ranks: i64::from(self.shape.ranks),
+            rank: i64::from(self.shape.rank),
+            device: i64::from(self.shape.device),
+            all_gather,
+            barrier,
+            error: [0; 512],
+        };
+        // SAFETY: `Arc::clone(&self.group)` keeps the `HostGroup` referent of `abi.handle` alive
+        // at a fixed heap address for the entire lifetime of `OwnedHostGroup`.
+        let owned_group = unsafe { OwnedHostGroup::new(abi, Arc::clone(&self.group)) };
+        let transport = Transport::create(module, owned_group, self.shape, stream)
+            .map_err(|error| Error::Invalid(format!("creating the expert transport: {error}")))?;
 
         let views = transport
             .views()
@@ -283,17 +272,15 @@ impl Member {
     /// Releases the member's transport, collectively: every member of the union calls this at
     /// the same point of its worker's retirement, each on its worker thread, once its runner,
     /// the runner's capture instances and every graph they captured are gone, and the call
-    /// returns once the members have met (`Transport::release`). The member's host group and
-    /// the package's link to it stay alive until the release returns; a member without a
-    /// transport releases nothing.
+    /// returns once the members have met (`Transport::release`). The transport owns its pinned
+    /// host-group link and retains an `Arc<HostGroup>` clone across release and any surviving
+    /// leases; a member without a transport releases nothing.
     ///
     /// # Errors
     ///
     /// [`Error::Invalid`] with the package's refusal; the transport's memory is then left to
-    /// the process's exit. A release refused because a lease of the transport's memory is still
-    /// held (a graph over its views was not dropped) leaves the member's host group and link to
-    /// the process's exit too, since the transport still reaches them; the other members, which
-    /// release in the same collective call, then wait for this one.
+    /// the process's exit while any surviving leases keep the module and host-group backing alive
+    /// until dropped.
     pub(crate) fn release(mut self) -> Result<()> {
         // The member's own tensors over the transport's memory hold its leases: they go first,
         // so the transport's release finds none but those of graphs still to be returned.
@@ -303,21 +290,9 @@ impl Member {
         let Some(transport) = self.transport.take() else {
             return Ok(());
         };
-        match transport.release() {
-            Ok(()) => Ok(()),
-            Err(error @ ops::Error::Platform(platform::Error::Leased { .. })) => {
-                // The module still holds the transport, which reaches the member's host group and
-                // the package's link to it: they stay with the transport's memory, until the
-                // process exits.
-                let _kept = std::mem::ManuallyDrop::new(self);
-                Err(Error::Invalid(format!(
-                    "releasing the expert transport: {error}"
-                )))
-            }
-            Err(error) => Err(Error::Invalid(format!(
-                "releasing the expert transport: {error}"
-            ))),
-        }
+        transport
+            .release()
+            .map_err(|error| Error::Invalid(format!("releasing the expert transport: {error}")))
     }
 
     /// The transport's handle, for the context of the member's forwards; `None` before the
