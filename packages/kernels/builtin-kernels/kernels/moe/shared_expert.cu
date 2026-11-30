@@ -1787,3 +1787,58 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_relu2_bf16(
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 }
+
+// Vectorized 128-bit Blackwell PDL BF16 gated SiLU (`bf16_rn(silu(gate) * up)`): 8 BF16 elements
+// per thread (2048 elements per 256-thread CTA) over strided `[rows, cols]` BF16 inputs into
+// contiguous `[rows, cols]` BF16 output.
+//
+// `gate` and `up` are step-produced and intentionally not `__restrict__` so `ptxas` emits coherent
+// loads strictly after `griddepcontrol.wait`.
+//
+// Grid: `(rows, ceil(cols / 2048), 1)`, Block: `256` threads.
+extern "C" __global__ void __launch_bounds__(256) evoserve_silu_mul_bf16(
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* up,
+    __nv_bfloat16* __restrict__ out,
+    int32_t rows,
+    int32_t cols,
+    int64_t gate_stride,
+    int64_t up_stride) {
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    const int32_t col =
+        (static_cast<int32_t>(blockIdx.y) * 256 + static_cast<int32_t>(threadIdx.x)) * 8;
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+    if (row < rows && col < cols) {
+        const __nv_bfloat16* g_row = gate + static_cast<int64_t>(row) * gate_stride;
+        const __nv_bfloat16* u_row = up + static_cast<int64_t>(row) * up_stride;
+        __nv_bfloat16* o_row = out + static_cast<int64_t>(row) * cols;
+        const bool vec8 = ((cols & 7) == 0) && ((gate_stride & 7) == 0) &&
+                          ((up_stride & 7) == 0) &&
+                          ((reinterpret_cast<uintptr_t>(gate) & 15u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(up) & 15u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u);
+        if (vec8) {
+            const uint4 gv = *reinterpret_cast<const uint4*>(g_row + col);
+            const uint4 uv = *reinterpret_cast<const uint4*>(u_row + col);
+            *reinterpret_cast<uint4*>(o_row + col) = silu_mul_u4(gv, uv);
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int32_t c = col + i;
+                if (c < cols) {
+                    const float gf = __bfloat162float(g_row[c]);
+                    const float uf = __bfloat162float(u_row[c]);
+                    o_row[c] = __float2bfloat16_rn(silu_f32(gf) * uf);
+                }
+            }
+        }
+    }
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
