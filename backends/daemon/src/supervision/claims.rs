@@ -251,11 +251,6 @@ impl ClaimHolder {
         Ok(())
     }
 
-    /// The deployment this claim holder serves.
-    pub(crate) fn deployment(&self) -> &str {
-        &self.deployment
-    }
-
     /// The spans the deployment's Storage Server on this node keeps in its rings that ended at
     /// or after `since` (`storage::protocol::Request::Spans`); none where no server serves.
     ///
