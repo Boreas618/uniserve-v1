@@ -93,6 +93,8 @@ pub struct DecoderLayer {
     ordinal: usize,
     /// The residual streams.
     streams: usize,
+    /// M-RoPE coordinate axis count (used by fused indexed attention when rotary tables are skipped).
+    mrope_axes: usize,
 }
 
 impl DecoderLayer {
@@ -162,6 +164,7 @@ impl DecoderLayer {
             fused,
             ordinal,
             streams: config.hc_count,
+            mrope_axes: config.mrope_axes(),
         })
     }
 
@@ -242,7 +245,10 @@ impl DecoderLayer {
                     .map_err(|error| at("the fused gated delta layer", error));
             }
             (Some(Fused::Indexed(layer)), true) => {
-                let axes = coordinates.shape()[0];
+                let axes = match coordinates.is_bound() {
+                    true => coordinates.shape()[0],
+                    false => self.mrope_axes,
+                };
                 return layer
                     .forward(
                         &streams,
@@ -526,11 +532,22 @@ impl Qwen4Exp {
         (ids, offsets, positions): (&Tensor, &Tensor, &Tensor),
         state: &mut Qwen4ExpState,
     ) -> Result<Tensor> {
-        let coordinates = self.coordinates(positions)?;
-        let (cos, sin) = self.rotary.forward(&coordinates)?;
-        let (streams, _) =
-            self.decode_with_rope(hidden, (ids, offsets), &coordinates, (&cos, &sin), state)?;
-        Ok(streams)
+        let fused = self.fused_step(state, hidden.len())?;
+        let unbound = Tensor::unbound();
+        let all_fused = fused && self.layers.iter().all(DecoderLayer::is_fused);
+        let entry_rope = match all_fused {
+            true => None,
+            false => {
+                let coordinates = self.coordinates(positions)?;
+                let (cos, sin) = self.rotary.forward(&coordinates)?;
+                Some((coordinates, cos, sin))
+            }
+        };
+        let (coords_ref, rope_refs) = match &entry_rope {
+            Some((c, cos, sin)) => (c, (cos, sin)),
+            None => (&unbound, (&unbound, &unbound)),
+        };
+        self.decode_with_rope(hidden, (ids, offsets), coords_ref, rope_refs, fused, state)
     }
 
     fn decode_with_rope(
@@ -539,8 +556,9 @@ impl Qwen4Exp {
         (ids, offsets): (&Tensor, &Tensor),
         coordinates: &Tensor,
         rope: (&Tensor, &Tensor),
+        fused: bool,
         state: &mut Qwen4ExpState,
-    ) -> Result<(Tensor, bool)> {
+    ) -> Result<Tensor> {
         let tokens = hidden.len();
         let streams = self.config.hc_count;
 
@@ -554,8 +572,6 @@ impl Qwen4Exp {
             }
             false => None,
         };
-
-        let fused = self.fused_step(state, tokens)?;
 
         let mut residual =
             HyperStreams::new(streams, self.config.hidden_size).expand_flat(&hidden)?;
@@ -589,13 +605,12 @@ impl Qwen4Exp {
         }
 
         // The last layer's output is folded in by the read-out.
-        let out = match pending {
+        match pending {
             Some((output, logits)) => {
-                HyperConnection::combine(&residual, &output, &logits, streams)?
+                HyperConnection::combine(&residual, &output, &logits, streams)
             }
-            None => residual,
-        };
-        Ok((out, fused))
+            None => Ok(residual),
+        }
     }
 }
 
@@ -733,16 +748,31 @@ impl Model for Qwen4Exp {
 
     fn forward(&self, batch: &mut Batch<Qwen4ExpState>) -> Result<Outputs> {
         let hidden = self.embed_tokens.forward(batch.ids)?;
-        let coordinates = self.coordinates(batch.positions)?;
-        let (cos, sin) = self.rotary.forward(&coordinates)?;
-        let (streams, entry_fused) = self.decode_with_rope(
+        let entry_fused = self.fused_step(batch.contexts, hidden.len())?;
+        let needs_entry_rope = !entry_fused
+            || !self.layers.iter().all(DecoderLayer::is_fused)
+            || self.mtp.as_ref().is_some_and(|m| !m.has_fused_attention());
+        let unbound = Tensor::unbound();
+        let entry_rope = match needs_entry_rope {
+            true => {
+                let coordinates = self.coordinates(batch.positions)?;
+                let (cos, sin) = self.rotary.forward(&coordinates)?;
+                Some((coordinates, cos, sin))
+            }
+            false => None,
+        };
+        let (coords_ref, rope_refs) = match &entry_rope {
+            Some((c, cos, sin)) => (c, (cos, sin)),
+            None => (&unbound, (&unbound, &unbound)),
+        };
+        let streams = self.decode_with_rope(
             hidden,
             (batch.ids, batch.offsets),
-            &coordinates,
-            (&cos, &sin),
+            coords_ref,
+            rope_refs,
+            entry_fused,
             batch.contexts,
         )?;
-        drop(coordinates);
 
         // The read-out is row-wise, so it runs on the rows whose tokens are chosen.
         let rows = streams.take(batch.logits, 0)?;
@@ -752,6 +782,7 @@ impl Model for Qwen4Exp {
         drop(logits);
 
         let Some(mtp) = &self.mtp else {
+            drop(entry_rope);
             return Ok(Outputs::tokens(chosen).hidden(streams));
         };
 
@@ -788,14 +819,14 @@ impl Model for Qwen4Exp {
             &drafter,
             (batch.following, batch.logits),
             batch.positions,
-            (&cos, &sin),
+            rope_refs,
             batch.offsets,
             &streams,
             &tokens,
             commit.as_ref(),
             &mut contexts,
         )?;
-        drop((cos, sin));
+        drop(entry_rope);
 
         let outputs = Outputs::tokens(tokens).propose(proposal).hidden(streams);
         Ok(match commit {
