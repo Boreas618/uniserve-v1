@@ -137,12 +137,10 @@ pub fn compiling<T: Send>(work: impl FnOnce() -> T + Send) -> T {
             .num_threads(COMPILING_THREADS)
             .thread_name(|index| format!("evoserve-compile-{index}"))
             .start_handler(|_| {
-                // SAFETY: `setpriority` on the calling thread (`who` 0 names the caller on
-                // Linux, whose threads each have their own nice value); lowering one's own
-                // priority needs no privilege, and a failure leaves the default priority.
-                unsafe {
-                    libc::setpriority(libc::PRIO_PROCESS, 0, 19);
-                }
+                // `None` names the calling thread, whose nice value Linux keeps apart from its
+                // process's other threads; lowering one's own priority needs no privilege, and a
+                // failure leaves the default priority.
+                let _ = rustix::process::setpriority_process(None, 19);
             })
             .build()
             .ok()
