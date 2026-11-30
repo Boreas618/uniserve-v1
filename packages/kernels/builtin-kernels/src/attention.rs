@@ -1631,22 +1631,35 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
     fn launch(&self, a: RopeKvStageArgs<'_>) -> Result<()> {
         const NAME: &str = "rope_kv_stage";
 
-        let (tokens, q_heads, head_dim) = heads_of(NAME, "query", a.query)?;
-        let (k_tokens, kv_heads, k_dim) = heads_of(NAME, "key", a.key)?;
+        let (tokens, kv_heads, head_dim) = heads_of(NAME, "key", a.key)?;
         let (v_tokens, v_heads, v_dim) = heads_of(NAME, "value", a.value)?;
-        if k_tokens != tokens
-            || v_tokens != tokens
-            || k_dim != head_dim
-            || v_heads != kv_heads
-            || v_dim != head_dim
-        {
+        if v_tokens != tokens || v_heads != kv_heads || v_dim != head_dim {
             return Err(Error::new(format!(
-                "{NAME}: mismatched shapes query={:?}, key={:?}, value={:?}",
-                a.query.shape(),
+                "{NAME}: mismatched shapes key={:?}, value={:?}",
                 a.key.shape(),
                 a.value.shape()
             )));
         }
+        let has_query = a.query.is_bound();
+        let q_heads = if has_query {
+            let (q_tokens, qh, q_dim) = heads_of(NAME, "query", a.query)?;
+            if q_tokens != tokens || q_dim != head_dim {
+                return Err(Error::new(format!(
+                    "{NAME}: mismatched shapes query={:?}, key={:?}, value={:?}",
+                    a.query.shape(),
+                    a.key.shape(),
+                    a.value.shape()
+                )));
+            }
+            if !a.query_weight.is_bound() {
+                return Err(Error::new(format!(
+                    "{NAME}: query_weight must be bound when query is present"
+                )));
+            }
+            qh
+        } else {
+            0
+        };
         let has_rope = match (a.cos.is_bound(), a.sin.is_bound()) {
             (true, true) => true,
             (false, false) => false,
@@ -1656,11 +1669,20 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
                 )));
             }
         };
+        let mut out_opt = a.out;
         if tokens == 0 {
-            if !a.out.is_bound() {
-                *a.out = Tensor::temporary(&[0, q_heads, head_dim], a.query.dtype());
+            if has_query
+                && let Some(out) = out_opt.as_deref_mut()
+                && !out.is_bound()
+            {
+                *out = Tensor::temporary(&[0, q_heads, head_dim], a.query.dtype());
             }
             return Ok(());
+        }
+        if has_query && out_opt.is_none() {
+            return Err(Error::new(format!(
+                "{NAME}: out must be provided when query is present"
+            )));
         }
 
         let mut keys = context::pages(a.present, a.layer, KEYS)?;
@@ -1694,7 +1716,8 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
         let pairs = if has_rope { a.cos.width() } else { 0 };
         let (capability, _) = compute::properties()?.capability;
         let cache_dtype = keys.blocks.dtype();
-        let stage_span = if effective_span > 1
+        let stage_span = if has_query
+            && effective_span > 1
             && self.tactic == AttentionTactic::Trtllm
             && trtllm_matches(
                 capability,
@@ -1710,20 +1733,25 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
         let unit_fp8 = trtllm_unit_fp8(
             self.tactic,
             capability,
-            a.query.dtype(),
+            a.key.dtype(),
             cache_dtype,
             head_dim,
             page,
         );
 
         let cache_strides = keys.blocks.strides();
-        let q_stride = a.query.strides()[0];
+        let q_stride = if has_query { a.query.strides()[0] } else { 0 };
         let k_stride = a.key.strides()[0];
         let v_stride = a.value.strides()[0];
-        let out_contig = !a.out.is_bound()
-            || (a.out.shape() == [tokens, q_heads, head_dim]
-                && a.out.dtype() == DType::Bf16
-                && a.out.strides() == contiguous_strides(&[tokens, q_heads, head_dim]));
+        let out_contig = match out_opt.as_deref() {
+            None => !has_query,
+            Some(out) => {
+                !out.is_bound()
+                    || (out.shape() == [tokens, q_heads, head_dim]
+                        && out.dtype() == DType::Bf16
+                        && out.strides() == contiguous_strides(&[tokens, q_heads, head_dim]))
+            }
+        };
 
         let rope_ok_128 = !has_rope
             || (a.cos.dtype() == DType::F32
@@ -1736,21 +1764,24 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
                 && 2 * pairs <= 128
                 && (a.interleaved || pairs.is_multiple_of(4)));
 
+        let query_ok_128 = !has_query
+            || (a.query.dtype() == DType::Bf16
+                && a.query_weight.dtype() == a.key_weight.dtype()
+                && a.query_weight.shape() == [128]
+                && a.query_weight.strides() == [1]
+                && q_stride.is_multiple_of(4));
+
         let fast_128 = head_dim == 128
-            && a.query.dtype() == DType::Bf16
+            && query_ok_128
             && a.key.dtype() == DType::Bf16
             && a.value.dtype() == DType::Bf16
-            && a.query_weight.dtype() == a.key_weight.dtype()
-            && matches!(a.query_weight.dtype(), DType::F32 | DType::Bf16)
-            && a.query_weight.shape() == [128]
+            && matches!(a.key_weight.dtype(), DType::F32 | DType::Bf16)
             && a.key_weight.shape() == [128]
-            && a.query_weight.strides() == [1]
             && a.key_weight.strides() == [1]
             && rope_ok_128
             && (cache_dtype == DType::Bf16 || unit_fp8)
             && values.blocks.dtype() == cache_dtype
             && values.blocks.strides() == cache_strides
-            && q_stride.is_multiple_of(4)
             && k_stride.is_multiple_of(4)
             && v_stride.is_multiple_of(4)
             && cache_strides[0].is_multiple_of(4)
@@ -1759,16 +1790,12 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             && out_contig;
 
         if fast_128 {
-            let mut allocated = if a.out.is_bound() {
-                None
-            } else {
+            let mut allocated = if has_query && !out_opt.as_deref().is_some_and(Tensor::is_bound) {
                 Some(Tensor::temporary(&[tokens, q_heads, 128], DType::Bf16))
+            } else {
+                None
             };
-            let staged_q = match allocated.as_mut() {
-                Some(tmp) => tmp,
-                None => &mut *a.out,
-            };
-            let weight_f32 = a.query_weight.dtype() == DType::F32;
+            let weight_f32 = a.key_weight.dtype() == DType::F32;
             let use_w4 = tokens >= 64 && tokens.is_multiple_of(4);
             let kernel_name = match (weight_f32, unit_fp8, use_w4) {
                 (true, true, true) => "evoserve_rope_kv_stage_128_f32w_fp8kv_w4",
@@ -1805,6 +1832,21 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             } else {
                 value_queries
             };
+            let (query_arg, query_weight_arg, staged_q_arg) = if has_query {
+                let staged_q = match allocated.as_mut() {
+                    Some(tmp) => tmp,
+                    None => out_opt.as_deref_mut().ok_or_else(|| {
+                        Error::new(format!("{NAME}: missing query output for bound query"))
+                    })?,
+                };
+                (
+                    Arg::Read(a.query),
+                    Arg::Read(a.query_weight),
+                    Arg::Write(staged_q),
+                )
+            } else {
+                (Arg::from(0), Arg::from(0), Arg::from(0))
+            };
             let (cos_arg, sin_arg) = if has_rope {
                 (Arg::Read(a.cos), Arg::Read(a.sin))
             } else {
@@ -1827,16 +1869,16 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
                 &module,
                 grid,
                 &mut [
-                    Arg::Read(a.query),
+                    query_arg,
                     Arg::Read(a.key),
                     Arg::Read(a.value),
-                    Arg::Read(a.query_weight),
+                    query_weight_arg,
                     Arg::Read(a.key_weight),
                     cos_arg,
                     sin_arg,
                     Arg::Read(queries_col),
                     Arg::Read(&slots),
-                    Arg::Write(staged_q),
+                    staged_q_arg,
                     Arg::Write(key_blocks),
                     Arg::Write(value_blocks),
                     Arg::Write(key_written),
@@ -1859,13 +1901,16 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
                     Arg::from(a.eps),
                 ],
             )?;
-            if let Some(tmp) = allocated {
-                *a.out = tmp;
+            if let Some(tmp) = allocated
+                && let Some(out) = out_opt
+            {
+                *out = tmp;
             }
             return Ok(());
         }
 
-        let fast_bf16 = has_rope
+        let fast_bf16 = has_query
+            && has_rope
             && !a.interleaved
             && a.query.dtype() == DType::Bf16
             && a.key.dtype() == DType::Bf16
@@ -1886,7 +1931,10 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             && 2 * pairs <= head_dim;
 
         if fast_bf16 {
-            let mut allocated = if a.out.is_bound() {
+            let out_slot = out_opt.ok_or_else(|| {
+                Error::new(format!("{NAME}: missing query output for bound query"))
+            })?;
+            let mut allocated = if out_slot.is_bound() {
                 None
             } else {
                 Some(Tensor::temporary(&[tokens, q_heads, head_dim], DType::Bf16))
@@ -1894,15 +1942,16 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             let staged_q = match allocated.as_mut() {
                 Some(tmp) => tmp,
                 None => {
-                    if a.out.shape() != [tokens, q_heads, head_dim] || a.out.dtype() != DType::Bf16
+                    if out_slot.shape() != [tokens, q_heads, head_dim]
+                        || out_slot.dtype() != DType::Bf16
                     {
                         return Err(Error::new(format!(
                             "{NAME}: out is {:?} of {:?}, [{tokens}, {q_heads}, {head_dim}] bf16 expected",
-                            a.out.shape(),
-                            a.out.dtype()
+                            out_slot.shape(),
+                            out_slot.dtype()
                         )));
                     }
-                    &mut *a.out
+                    &mut *out_slot
                 }
             };
             let fast_256 = head_dim == 256
@@ -1983,18 +2032,23 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
                 ],
             )?;
             if let Some(tmp) = allocated {
-                *a.out = tmp;
+                *out_slot = tmp;
             }
             return Ok(());
         }
 
         // Exact fallback for non-BF16 / scaled-FP8 caches or wide heads.
-        let mut q_tmp = Tensor::temporary(&[tokens, q_heads, head_dim], a.query.dtype());
+        let mut q_tmp = if has_query {
+            let mut tmp = Tensor::temporary(&[tokens, q_heads, head_dim], a.query.dtype());
+            copy(a.query, &mut tmp)?;
+            Some(tmp)
+        } else {
+            None
+        };
         let mut k_tmp = Tensor::temporary(&[tokens, kv_heads, head_dim], a.key.dtype());
-        copy(a.query, &mut q_tmp)?;
         copy(a.key, &mut k_tmp)?;
         crate::core::BuiltinQkNormRope.launch(QkNormRopeArgs {
-            query: Some(&mut q_tmp),
+            query: q_tmp.as_mut(),
             key: &mut k_tmp,
             query_weight: a.query_weight,
             key_weight: a.key_weight,
@@ -2012,35 +2066,41 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             &mut values,
             &slots,
         )?;
-        if stage_span > 1 {
-            let queries_col = if a.queries.is_bound() {
-                a.queries
+        if let Some(q_tmp) = q_tmp {
+            let out_slot = out_opt.ok_or_else(|| {
+                Error::new(format!("{NAME}: missing query output for bound query"))
+            })?;
+            if stage_span > 1 {
+                let queries_col = if a.queries.is_bound() {
+                    a.queries
+                } else {
+                    &values.queries
+                };
+                if out_slot.is_bound() {
+                    stage(
+                        &q_tmp,
+                        out_slot,
+                        queries_col,
+                        (stage_span, q_heads * head_dim),
+                        true,
+                    )?;
+                } else {
+                    let mut staged =
+                        Tensor::temporary(&[tokens, q_heads, head_dim], a.query.dtype());
+                    stage(
+                        &q_tmp,
+                        &mut staged,
+                        queries_col,
+                        (stage_span, q_heads * head_dim),
+                        true,
+                    )?;
+                    *out_slot = staged;
+                }
+            } else if out_slot.is_bound() {
+                copy(&q_tmp, out_slot)?;
             } else {
-                &values.queries
-            };
-            if a.out.is_bound() {
-                stage(
-                    &q_tmp,
-                    a.out,
-                    queries_col,
-                    (stage_span, q_heads * head_dim),
-                    true,
-                )?;
-            } else {
-                let mut staged = Tensor::temporary(&[tokens, q_heads, head_dim], a.query.dtype());
-                stage(
-                    &q_tmp,
-                    &mut staged,
-                    queries_col,
-                    (stage_span, q_heads * head_dim),
-                    true,
-                )?;
-                *a.out = staged;
+                *out_slot = q_tmp;
             }
-        } else if a.out.is_bound() {
-            copy(&q_tmp, a.out)?;
-        } else {
-            *a.out = q_tmp;
         }
         Ok(())
     }

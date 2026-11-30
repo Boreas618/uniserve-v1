@@ -765,18 +765,18 @@ impl Drafter {
         let (cos, sin) = self.rotary.forward(&block_positions)?;
 
         let mut hidden: Option<Partial> = None;
+        let slots = self.slots(context, 0, &positions, &queries)?;
+        let placement = Placement {
+            lengths: &lengths,
+            offsets: &offsets,
+            queries: &queries,
+            slots: &slots,
+            span: width,
+        };
         for (index, layer) in self.layers.iter().enumerate() {
             let normalized = match hidden.take() {
                 None => layer.input_norm.forward(&residual)?,
                 Some(fed) => layer.input_norm.add(fed, &mut residual)?,
-            };
-            let slots = self.slots(context, index, &positions, &queries)?;
-            let placement = Placement {
-                lengths: &lengths,
-                offsets: &offsets,
-                queries: &queries,
-                slots: &slots,
-                span: width,
             };
             let attended = layer.attention.forward_at(
                 &normalized,
@@ -785,10 +785,11 @@ impl Drafter {
                 index,
                 &placement,
             )?;
-            drop((normalized, slots));
+            drop(normalized);
             let normalized = layer.post_norm.add(attended, &mut residual)?;
             hidden = Some(layer.mlp.forward(&normalized)?);
         }
+        drop(slots);
         let fed = hidden.ok_or_else(|| Error::new("a DSpark drafter of no layers"))?;
         let normalized = self.norm.add(fed, &mut residual)?;
         drop((

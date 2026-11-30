@@ -222,6 +222,268 @@ __device__ __forceinline__ void ldmatrix_x2(
                  : "r"(addr));
 }
 
+__device__ __forceinline__ void ldmatrix_x4_trans(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(addr));
+}
+
+__device__ __forceinline__ void ldmatrix_x2_trans(
+    uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];\n"
+                 : "=r"(r0), "=r"(r1)
+                 : "r"(addr));
+}
+
+__device__ __forceinline__ uint4 relu2_u4(uint4 uv) {
+    const __nv_bfloat162* u2 = reinterpret_cast<const __nv_bfloat162*>(&uv);
+    uint4 out;
+    __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&out);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 uf = __bfloat1622float2(u2[i]);
+        const float r0 = uf.x > 0.0f ? uf.x : 0.0f;
+        const float r1 = uf.y > 0.0f ? uf.y : 0.0f;
+        o2[i] = __floats2bfloat162_rn(r0 * r0, r1 * r1);
+    }
+    return out;
+}
+
+// Fused `out[tokens, n] = bf16(relu(up[tokens, k])^2 @ weight[k, n])` for row-major `[k, n]`
+// transposed BF16 weights (`UngatedMlp::forward_into`). Prefetches stage-0 weight tiles via
+// `cp.async` before `griddepcontrol.wait` and computes `relu^2` on the fly during tile load.
+template <int kBM, int kBN>
+__device__ __forceinline__ void relu2_down_kn_mma_impl(
+    const __nv_bfloat16* up,
+    const __nv_bfloat16* __restrict__ weight,
+    __nv_bfloat16* __restrict__ out,
+    int32_t tokens,
+    int32_t k,
+    int32_t n,
+    int64_t up_stride,
+    int64_t out_stride) {
+    constexpr int kBK = 64;
+    constexpr int kSmemA = kBK + 8;  // 72 BF16 (16-byte aligned, bank-conflict free)
+    constexpr int kSmemB = kBN + 8;  // 72 BF16 (16-byte aligned, bank-conflict free)
+    constexpr int kThreads = 128;
+    constexpr int kWarpM = kBM / 2;
+    constexpr int kWarpN = kBN / 2;
+    constexpr int kMmaM = kWarpM / 16;
+    constexpr int kMmaN = kWarpN / 8;
+    constexpr int kVecA = (kBM * (kBK / 8)) / kThreads;
+    constexpr int kVecB = (kBK * (kBN / 8)) / kThreads;
+    constexpr int kColsB = kBN / 8;
+
+    __shared__ alignas(16) __nv_bfloat16 s_a[2][kBM][kSmemA];
+    __shared__ alignas(16) __nv_bfloat16 s_b[2][kBK][kSmemB];
+
+    const int32_t tid = threadIdx.x;
+    const int32_t m_base = static_cast<int32_t>(blockIdx.y) * kBM;
+    const int32_t n_base = static_cast<int32_t>(blockIdx.x) * kBN;
+
+    const int32_t warp_id = tid >> 5;
+    const int32_t lane = tid & 31;
+    const int32_t warp_m = (warp_id >> 1) * kWarpM;
+    const int32_t warp_n = (warp_id & 1) * kWarpN;
+    const int32_t group_id = lane >> 2;
+    const int32_t tid4 = lane & 3;
+
+    float d[kMmaM][kMmaN][4];
+#pragma unroll
+    for (int mi = 0; mi < kMmaM; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < kMmaN; ++ni) {
+            d[mi][ni][0] = 0.0f;
+            d[mi][ni][1] = 0.0f;
+            d[mi][ni][2] = 0.0f;
+            d[mi][ni][3] = 0.0f;
+        }
+    }
+
+    const bool aligned_u =
+        ((up_stride & 7) == 0) && ((reinterpret_cast<uintptr_t>(up) & 15u) == 0u);
+    const bool aligned_w =
+        ((n & 7) == 0) && ((reinterpret_cast<uintptr_t>(weight) & 15u) == 0u);
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+
+    auto load_weight = [&](int stage, int32_t k0) {
+#pragma unroll
+        for (int u = 0; u < kVecB; ++u) {
+            const int32_t idx = tid + u * kThreads;
+            const int32_t row_k = idx / kColsB;
+            const int32_t col_n = (idx - row_k * kColsB) << 3;
+            const int32_t gk = k0 + row_k;
+            const int32_t gn = n_base + col_n;
+            if (gk < k && gn + 8 <= n) {
+                if (aligned_w) {
+                    cp_async_cg_16(
+                        &s_b[stage][row_k][col_n], weight + static_cast<int64_t>(gk) * n + gn);
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        s_b[stage][row_k][col_n + j] =
+                            weight[static_cast<int64_t>(gk) * n + gn + j];
+                    }
+                }
+            } else {
+                *reinterpret_cast<uint4*>(&s_b[stage][row_k][col_n]) = zero4;
+            }
+        }
+        if (aligned_w) {
+            cp_async_commit();
+        }
+    };
+
+    auto load_act = [&](int stage, int32_t k0) {
+#pragma unroll
+        for (int u = 0; u < kVecA; ++u) {
+            const int32_t idx = tid + u * kThreads;
+            const int32_t row_m = idx >> 3;
+            const int32_t col_k = (idx & 7) << 3;
+            const int32_t gm = m_base + row_m;
+            const int32_t gk = k0 + col_k;
+            if (gm < tokens && gk + 8 <= k) {
+                if (aligned_u) {
+                    const uint4 uv = *reinterpret_cast<const uint4*>(
+                        up + static_cast<int64_t>(gm) * up_stride + gk);
+                    *reinterpret_cast<uint4*>(&s_a[stage][row_m][col_k]) = relu2_u4(uv);
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const float v =
+                            __bfloat162float(up[static_cast<int64_t>(gm) * up_stride + gk + j]);
+                        const float r = v > 0.0f ? v : 0.0f;
+                        s_a[stage][row_m][col_k + j] = __float2bfloat16_rn(r * r);
+                    }
+                }
+            } else {
+                *reinterpret_cast<uint4*>(&s_a[stage][row_m][col_k]) = zero4;
+            }
+        }
+    };
+
+    int stage = 0;
+    load_weight(0, 0);
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+    load_act(0, 0);
+    if (aligned_w) {
+        cp_async_wait_all();
+    }
+    __syncthreads();
+
+    for (int32_t k0 = 0; k0 < k; k0 += kBK) {
+        const int cur = stage;
+        const int nxt = stage ^ 1;
+        const bool has_next = (k0 + kBK) < k;
+        if (has_next) {
+            load_weight(nxt, k0 + kBK);
+            load_act(nxt, k0 + kBK);
+        }
+
+#pragma unroll
+        for (int kk = 0; kk < kBK; kk += 16) {
+            uint32_t a_frag[kMmaM][4];
+#pragma unroll
+            for (int mi = 0; mi < kMmaM; ++mi) {
+                const int32_t a_row = warp_m + mi * 16 + (lane & 15);
+                const int32_t a_col = kk + ((lane >> 4) << 3);
+                ldmatrix_x4(
+                    a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
+                    &s_a[cur][a_row][a_col]);
+            }
+
+            if constexpr (kMmaN % 2 == 0) {
+#pragma unroll
+                for (int ni = 0; ni < kMmaN; ni += 2) {
+                    const int32_t b_k = kk + (lane & 15);
+                    const int32_t b_n = warp_n + (ni + (lane >> 4)) * 8;
+                    uint32_t b00, b01, b10, b11;
+                    ldmatrix_x4_trans(b00, b01, b10, b11, &s_b[cur][b_k][b_n]);
+#pragma unroll
+                    for (int mi = 0; mi < kMmaM; ++mi) {
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                            : "+f"(d[mi][ni][0]), "+f"(d[mi][ni][1]),
+                              "+f"(d[mi][ni][2]), "+f"(d[mi][ni][3])
+                            : "r"(a_frag[mi][0]), "r"(a_frag[mi][1]),
+                              "r"(a_frag[mi][2]), "r"(a_frag[mi][3]),
+                              "r"(b00), "r"(b01));
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                            : "+f"(d[mi][ni + 1][0]), "+f"(d[mi][ni + 1][1]),
+                              "+f"(d[mi][ni + 1][2]), "+f"(d[mi][ni + 1][3])
+                            : "r"(a_frag[mi][0]), "r"(a_frag[mi][1]),
+                              "r"(a_frag[mi][2]), "r"(a_frag[mi][3]),
+                              "r"(b10), "r"(b11));
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int ni = 0; ni < kMmaN; ++ni) {
+                    const int32_t b_k = kk + (lane & 15);
+                    const int32_t b_n = warp_n + ni * 8;
+                    uint32_t b0, b1;
+                    ldmatrix_x2_trans(b0, b1, &s_b[cur][b_k][b_n]);
+#pragma unroll
+                    for (int mi = 0; mi < kMmaM; ++mi) {
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                            : "+f"(d[mi][ni][0]), "+f"(d[mi][ni][1]),
+                              "+f"(d[mi][ni][2]), "+f"(d[mi][ni][3])
+                            : "r"(a_frag[mi][0]), "r"(a_frag[mi][1]),
+                              "r"(a_frag[mi][2]), "r"(a_frag[mi][3]),
+                              "r"(b0), "r"(b1));
+                    }
+                }
+            }
+        }
+
+        if (has_next) {
+            if (aligned_w) {
+                cp_async_wait_all();
+            }
+            __syncthreads();
+            stage = nxt;
+        }
+    }
+
+#pragma unroll
+    for (int mi = 0; mi < kMmaM; ++mi) {
+        const int32_t m0 = m_base + warp_m + mi * 16 + group_id;
+        const int32_t m1 = m0 + 8;
+#pragma unroll
+        for (int ni = 0; ni < kMmaN; ++ni) {
+            const int32_t col_n = n_base + warp_n + ni * 8 + tid4 * 2;
+            if (col_n + 1 < n) {
+                if (m0 < tokens) {
+                    *reinterpret_cast<__nv_bfloat162*>(
+                        out + static_cast<int64_t>(m0) * out_stride + col_n) =
+                        __floats2bfloat162_rn(d[mi][ni][0], d[mi][ni][1]);
+                }
+                if (m1 < tokens) {
+                    *reinterpret_cast<__nv_bfloat162*>(
+                        out + static_cast<int64_t>(m1) * out_stride + col_n) =
+                        __floats2bfloat162_rn(d[mi][ni][2], d[mi][ni][3]);
+                }
+            }
+        }
+    }
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
 // 4-warp (128-thread, 2x2 warp grid) double-buffered `cp.async` BF16 Tensor-Core fused shared
 // expert (`(kBM/2) x (kBN/2)` per warp).
 // `kBK = 64` with `kSmemStride = 72` BF16 (36 words, 36 mod 32 = 4) guarantees 16-byte alignment
@@ -1370,6 +1632,45 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_mxfp8_rows_bf16(
             scales[static_cast<int64_t>(row) * (columns >> 5) + block_idx] =
                 static_cast<uint8_t>(exponent);
         }
+    }
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+// 32x64x64 4-warp BF16 Tensor-Core fused `relu(up)^2 @ weight[k, n]` (`tokens <= 144`).
+// Grid: `(ceil(n / 64), ceil(tokens / 32), 1)`, Block: `128` threads.
+extern "C" __global__ void __launch_bounds__(128) evoserve_relu2_down_kn_32x64_bf16(
+    const __nv_bfloat16* up,
+    const __nv_bfloat16* __restrict__ weight,
+    __nv_bfloat16* __restrict__ out,
+    int32_t tokens,
+    int32_t k,
+    int32_t n,
+    int64_t up_stride,
+    int64_t out_stride) {
+    relu2_down_kn_mma_impl<32, 64>(up, weight, out, tokens, k, n, up_stride, out_stride);
+}
+
+// Vectorized 128-bit Blackwell PDL BF16 element-wise `relu(x)^2` (8 BF16 elements per thread,
+// 2048 elements per 256-thread CTA).
+// Grid: `(ceil(elements / 2048), 1, 1)`, Block: `256` threads.
+extern "C" __global__ void __launch_bounds__(256) evoserve_relu2_bf16(
+    const __nv_bfloat16* x,
+    __nv_bfloat16* __restrict__ out,
+    int64_t elements) {
+    const int64_t vec_idx =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + static_cast<int64_t>(threadIdx.x);
+    const int64_t elem = vec_idx << 3;
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+    if (elem + 8 <= elements) {
+        const uint4 v = *reinterpret_cast<const uint4*>(x + elem);
+        *reinterpret_cast<uint4*>(out + elem) = relu2_u4(v);
     }
 
 #if __CUDA_ARCH__ >= 900

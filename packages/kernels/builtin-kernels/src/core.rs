@@ -298,6 +298,27 @@ fn launch_act_and_mul(
         aligned: v.is_multiple_of(16),
     };
     let dtype = out.dtype();
+    if activation_name == "relu2"
+        && !stepwise
+        && dtype == DType::Bf16
+        && gate.dtype() == DType::Bf16
+        && gate.strides() == [width, 1]
+        && out.strides() == [width, 1]
+        && elements.is_multiple_of(8)
+    {
+        let program = compute::module(
+            crate::moe::SHARED_EXPERT,
+            &[
+                ("KERNEL", Value::Text("evoserve_relu2_bf16")),
+                ("SHARED", Value::from(0)),
+            ],
+        )?;
+        return compute::launch(
+            &program,
+            Grid::linear(elements.div_ceil(2048)),
+            &mut [Arg::Read(gate), Arg::Write(out), Arg::from(elements)],
+        );
+    }
     let constants: [Constant; 13] = [
         ("gate_ptr", ptr_unaligned(dtype)),
         (

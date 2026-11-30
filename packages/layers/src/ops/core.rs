@@ -928,9 +928,12 @@ impl Op for StagedAttention {
 pub struct RopeKvStage;
 
 pub struct RopeKvStageArgs<'a> {
+    /// `[tokens, q_heads, head_dim]` queries to normalize, rotate and stage; unbound writes `key`
+    /// and `value` into the cache alone (`Attention::write`).
     pub query: &'a Tensor,
     pub key: &'a Tensor,
     pub value: &'a Tensor,
+    /// `[head_dim]` query RMSNorm weight; unbound when `query` is unbound.
     pub query_weight: &'a Tensor,
     pub key_weight: &'a Tensor,
     pub cos: &'a Tensor,
@@ -953,7 +956,8 @@ pub struct RopeKvStageArgs<'a> {
     /// stated slot only where it is the token's own in a block the step may write.
     pub slots: &'a Tensor,
     pub span: usize,
-    pub out: &'a mut Tensor,
+    /// `[tokens, q_heads, head_dim]` staged query output; `None` when `query` is unbound.
+    pub out: Option<&'a mut Tensor>,
 }
 
 impl Op for RopeKvStage {
@@ -962,10 +966,10 @@ impl Op for RopeKvStage {
 
     fn arguments<'a>(arguments: &'a mut RopeKvStageArgs<'_>) -> Vec<Arg<'a>> {
         vec![
-            Arg::Read(arguments.query),
+            Arg::read_bound(arguments.query),
             Arg::Read(arguments.key),
             Arg::Read(arguments.value),
-            Arg::Read(arguments.query_weight),
+            Arg::read_bound(arguments.query_weight),
             Arg::Read(arguments.key_weight),
             Arg::read_bound(arguments.cos),
             Arg::read_bound(arguments.sin),
@@ -980,7 +984,7 @@ impl Op for RopeKvStage {
             Arg::read_bound(arguments.queries),
             Arg::read_bound(arguments.slots),
             Arg::from(arguments.span),
-            Arg::Write(arguments.out),
+            Arg::write_bound(arguments.out.as_deref_mut()),
         ]
     }
 
@@ -1007,10 +1011,10 @@ impl Op for RopeKvStage {
             out,
         ] = listed(Self::NAME, arguments)?;
         Ok(RopeKvStageArgs {
-            query: query.read()?,
+            query: query.bound()?,
             key: key.read()?,
             value: value.read()?,
-            query_weight: query_weight.read()?,
+            query_weight: query_weight.bound()?,
             key_weight: key_weight.read()?,
             cos: cos.bound()?,
             sin: sin.bound()?,
@@ -1025,7 +1029,7 @@ impl Op for RopeKvStage {
             queries: queries.bound()?,
             slots: slots.bound()?,
             span: span.integer()?,
-            out: out.write()?,
+            out: out.bound_mut()?,
         })
     }
 }
@@ -1262,6 +1266,45 @@ impl Op for GatedRmsNorm {
             weight: weight.read()?,
             eps: eps.float()?,
             sigmoid: sigmoid.integer::<u64>()? != 0,
+            out: out.write()?,
+        })
+    }
+}
+
+/// Fused ungated activation followed by a dense linear projection:
+/// `out = activation(input) · weight` when `transposed` (`weight` is `[K, N]`), or
+/// `out = activation(input) · weightᵀ` otherwise (`weight` is `[N, K]`).
+pub struct ActLinear;
+
+pub struct ActLinearArgs<'a> {
+    pub input: &'a Tensor,
+    pub weight: &'a Tensor,
+    pub activation: usize,
+    pub transposed: bool,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for ActLinear {
+    const NAME: &'static str = "act_linear";
+    type Args<'a> = ActLinearArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut ActLinearArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.input),
+            Arg::Read(arguments.weight),
+            Arg::from(arguments.activation),
+            Arg::from(usize::from(arguments.transposed)),
+            Arg::Write(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<ActLinearArgs<'a>> {
+        let [input, weight, activation, transposed, out] = listed(Self::NAME, arguments)?;
+        Ok(ActLinearArgs {
+            input: input.read()?,
+            weight: weight.read()?,
+            activation: activation.integer()?,
+            transposed: transposed.integer::<u64>()? != 0,
             out: out.write()?,
         })
     }
