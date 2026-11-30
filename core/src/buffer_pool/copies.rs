@@ -28,12 +28,21 @@ impl BufferPool {
     pub(crate) fn hold_copies(&mut self, task: (QueueId, RequestId), copies: Vec<Copy>)
         requires
             old(self).inv(),
+            super::copy_list_fill_disjoint(copies@),
+            forall|i: int, k: (QueueId, RequestId), j: int|
+                #![trigger copies@[i], old(self).copies.map_view()[k]@[j]]
+                0 <= i < copies@.len()
+                    && old(self).copies.dom_spec().contains(k)
+                    && k != task
+                    && 0 <= j < old(self).copies.map_view()[k]@.len()
+                ==> super::copy_fill_disjoint_pair(copies@[i], old(self).copies.map_view()[k]@[j]),
         ensures
             final(self).inv(),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
+            final(self).copies.map_view() =~= old(self).copies.map_view().insert(task, copies),
     {
         let client = task.0.0;
         let mut i: usize = 0;
@@ -44,6 +53,7 @@ impl BufferPool {
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 self.groups == old(self).groups,
+                self.copies == old(self).copies,
                 0 <= i <= copies@.len(),
             decreases copies@.len() - i,
         {
@@ -55,6 +65,7 @@ impl BufferPool {
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
                     self.groups == old(self).groups,
+                    self.copies == old(self).copies,
                     i < copies@.len(),
                     0 <= r <= copies@[i as int].reads@.len(),
                 decreases copies@[i as int].reads@.len() - r,
@@ -337,30 +348,77 @@ impl BufferPool {
 
     /// Whether something fills one of the memories `memory` of the block: a
     /// load, a transfer or a crossing on the device, a store on the host.
-    pub(crate) fn filling(&self, block_id: BlockId, memory: Memories) -> bool
+    pub(crate) fn filling(&self, block_id: BlockId, memory: Memories) -> (res: bool)
         requires
             self.inv(),
+        ensures
+            res <==> super::copies_has_fill(self.copies.map_view(), block_id, memory),
     {
         let mut i: usize = 0;
         while i < self.copies.len()
             invariant
                 self.inv(),
                 0 <= i <= self.copies.keys_spec().len(),
+                forall|a: int, b: int|
+                    #![trigger self.copies.vals_spec()[a]@[b]]
+                    0 <= a < i && 0 <= b < self.copies.vals_spec()[a]@.len() ==> !(
+                        self.copies.vals_spec()[a]@[b].fill
+                            && self.copies.vals_spec()[a]@[b].write == block_id
+                            && self.copies.vals_spec()[a]@[b].memory.meets_spec(memory)
+                    ),
             decreases self.copies.keys_spec().len() - i,
         {
             let list = self.copies.val_at(i);
             let mut j: usize = 0;
             while j < list.len()
                 invariant
+                    self.inv(),
+                    i < self.copies.keys_spec().len(),
+                    list@ == self.copies.vals_spec()[i as int]@,
                     0 <= j <= list@.len(),
+                    forall|b: int|
+                        #![trigger list@[b]]
+                        0 <= b < j ==> !(
+                            list@[b].fill
+                                && list@[b].write == block_id
+                                && list@[b].memory.meets_spec(memory)
+                        ),
                 decreases list@.len() - j,
             {
                 if list[j].fill && list[j].memory.meets(memory) && list[j].write == block_id {
+                    proof {
+                        self.copies.lemma_map_view_at(i as int);
+                        let k = self.copies.keys_spec()[i as int];
+                        assert(self.copies.map_view()[k]@[j as int] == list@[j as int]);
+                    }
                     return true;
                 }
                 j = j + 1;
             }
             i = i + 1;
+        }
+        proof {
+            assert(!super::copies_has_fill(self.copies.map_view(), block_id, memory)) by {
+                if super::copies_has_fill(self.copies.map_view(), block_id, memory) {
+                    let k = choose|k: (QueueId, RequestId)|
+                        self.copies.dom_spec().contains(k)
+                            && exists|j: int|
+                                0 <= j < self.copies.map_view()[k]@.len()
+                                    && self.copies.map_view()[k]@[j].fill
+                                    && self.copies.map_view()[k]@[j].write == block_id
+                                    && self.copies.map_view()[k]@[j].memory.meets_spec(memory);
+                    let j = choose|j: int|
+                        0 <= j < self.copies.map_view()[k]@.len()
+                            && self.copies.map_view()[k]@[j].fill
+                            && self.copies.map_view()[k]@[j].write == block_id
+                            && self.copies.map_view()[k]@[j].memory.meets_spec(memory);
+                    let idx = choose|idx: int|
+                        0 <= idx < self.copies.keys_spec().len()
+                            && self.copies.keys_spec()[idx] == k;
+                    self.copies.lemma_map_view_at(idx);
+                    assert(self.copies.vals_spec()[idx]@[j] == self.copies.map_view()[k]@[j]);
+                }
+            };
         }
         false
     }
@@ -405,7 +463,20 @@ impl BufferPool {
             invariant
                 self.inv(),
                 super::keeps_outputs(*old(self), *self),
+                self.copies == old(self).copies,
                 0 <= ki <= keys@.len(),
+                forall|s: int|
+                    #![trigger sources@[s]]
+                    0 <= s < sources@.len() ==> match sources@[s].2 {
+                        Some(fid) => !super::copies_has_fill(self.copies.map_view(), fid, memory),
+                        None => true,
+                    },
+                forall|a: int, b: int|
+                    #![trigger sources@[a], sources@[b]]
+                    0 <= a < b < sources@.len() ==> match (sources@[a].2, sources@[b].2) {
+                        (Some(f1), Some(f2)) => f1 != f2,
+                        _ => true,
+                    },
             decreases keys@.len() - ki,
         {
             let key = keys[ki];
@@ -429,6 +500,7 @@ impl BufferPool {
                 invariant
                     self.inv(),
                     super::keeps_outputs(*old(self), *self),
+                    self.copies == old(self).copies,
                     cidx < self.cache.keys_spec().len(),
                     dev_len == self.cache.vals_spec()[cidx as int].device@.len(),
                     0 <= di <= dev_len,
@@ -446,6 +518,31 @@ impl BufferPool {
                     if !self.block_valid(bid).meets(memory) && maker == my_maker =>
                 {
                     if self.filling(bid, memory) {
+                        break;
+                    }
+                    let mut dup_fill = false;
+                    let mut si_chk: usize = 0;
+                    while si_chk < sources.len()
+                        invariant_except_break
+                            !dup_fill,
+                        invariant
+                            0 <= si_chk <= sources@.len(),
+                            forall|s: int|
+                                #![trigger sources@[s]]
+                                0 <= s < si_chk ==> sources@[s].2 != Some(bid),
+                        ensures
+                            !dup_fill ==> forall|s: int|
+                                #![trigger sources@[s]]
+                                0 <= s < sources@.len() ==> sources@[s].2 != Some(bid),
+                        decreases sources@.len() - si_chk,
+                    {
+                        if sources[si_chk].2 == Some(bid) {
+                            dup_fill = true;
+                            break;
+                        }
+                        si_chk = si_chk + 1;
+                    }
+                    if dup_fill {
                         break;
                     }
                     Some(bid)
@@ -657,11 +754,31 @@ impl BufferPool {
     ) -> (copies: Vec<Copy>)
         requires
             old(self).inv(),
+            forall|s: int|
+                #![trigger sources@[s]]
+                0 <= s < sources@.len() ==> match sources@[s].2 {
+                    Some(fid) => !super::copies_has_fill(old(self).copies.map_view(), fid, memory),
+                    None => true,
+                },
+            forall|a: int, b: int|
+                #![trigger sources@[a], sources@[b]]
+                0 <= a < b < sources@.len() ==> match (sources@[a].2, sources@[b].2) {
+                    (Some(f1), Some(f2)) => f1 != f2,
+                    _ => true,
+                },
         ensures
             final(self).inv(),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
+            final(self).copies == old(self).copies,
+            super::copy_list_fill_disjoint(copies@),
+            forall|i: int, k: (QueueId, RequestId), j: int|
+                #![trigger copies@[i], final(self).copies.map_view()[k]@[j]]
+                0 <= i < copies@.len()
+                    && final(self).copies.dom_spec().contains(k)
+                    && 0 <= j < final(self).copies.map_view()[k]@.len()
+                ==> super::copy_fill_disjoint_pair(copies@[i], final(self).copies.map_view()[k]@[j]),
     {
         let mut copies: Vec<Copy> = Vec::new();
         let mut bi: usize = 0;
@@ -672,8 +789,17 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                self.copies == old(self).copies,
                 0 <= idx <= sources@.len(),
+                copies@.len() == idx,
                 0 <= bi <= blocks@.len(),
+                forall|c: int|
+                    #![trigger copies@[c]]
+                    0 <= c < copies@.len() ==> {
+                        &&& copies@[c].fill == sources@[c].2.is_some()
+                        &&& copies@[c].memory == memory
+                        &&& (copies@[c].fill ==> sources@[c].2 == Some(copies@[c].write))
+                    },
             decreases sources@.len() - idx,
         {
             let (key, host_id, fills) = sources[idx];
@@ -712,6 +838,41 @@ impl BufferPool {
             });
             idx = idx + 1;
         }
+        proof {
+            assert(super::copy_list_fill_disjoint(copies@)) by {
+                assert forall|i: int, j: int|
+                    #![trigger copies@[i], copies@[j]]
+                    0 <= i < j < copies@.len() implies super::copy_fill_disjoint_pair(copies@[i], copies@[j])
+                by {
+                    if copies@[i].fill && copies@[j].fill {
+                        assert(sources@[i].2 == Some(copies@[i].write));
+                        assert(sources@[j].2 == Some(copies@[j].write));
+                        assert(copies@[i].write != copies@[j].write);
+                    }
+                };
+            };
+            assert forall|i: int, k: (QueueId, RequestId), j: int|
+                #![trigger copies@[i], self.copies.map_view()[k]@[j]]
+                0 <= i < copies@.len()
+                    && self.copies.dom_spec().contains(k)
+                    && 0 <= j < self.copies.map_view()[k]@.len()
+                implies super::copy_fill_disjoint_pair(copies@[i], self.copies.map_view()[k]@[j])
+            by {
+                if copies@[i].fill {
+                    let fid = copies@[i].write;
+                    assert(sources@[i].2 == Some(fid));
+                    assert(!super::copies_has_fill(self.copies.map_view(), fid, memory));
+                    let other = self.copies.map_view()[k]@[j];
+                    if other.fill && other.write == fid && copies@[i].memory.meets_spec(other.memory) {
+                        let m0 = memory.0;
+                        let om0 = other.memory.0;
+                        assert((om0 & m0) == (m0 & om0)) by (bit_vector);
+                        assert(other.memory.meets_spec(memory));
+                        assert(super::copies_has_fill(self.copies.map_view(), fid, memory));
+                    }
+                }
+            };
+        }
         copies
     }
 
@@ -749,8 +910,21 @@ impl BufferPool {
             invariant
                 self.inv(),
                 super::keeps_outputs(*old(self), *self),
+                self.copies == old(self).copies,
                 gidx < self.groups.keys_spec().len(),
                 0 <= ki <= keys@.len(),
+                forall|s: int|
+                    #![trigger sources@[s]]
+                    0 <= s < sources@.len() ==> match sources@[s].4 {
+                        Some(hid) => !super::copies_has_fill(self.copies.map_view(), hid, Memories::ALL),
+                        None => true,
+                    },
+                forall|a: int, b: int|
+                    #![trigger sources@[a], sources@[b]]
+                    0 <= a < b < sources@.len() ==> match (sources@[a].4, sources@[b].4) {
+                        (Some(h1), Some(h2)) => h1 != h2,
+                        _ => true,
+                    },
             decreases keys@.len() - ki,
         {
             let key = keys[ki];
@@ -774,6 +948,7 @@ impl BufferPool {
                 invariant
                     self.inv(),
                     super::keeps_outputs(*old(self), *self),
+                    self.copies == old(self).copies,
                     gidx < self.groups.keys_spec().len(),
                     cidx < self.cache.keys_spec().len(),
                     (entry_class as usize) < self.groups.vals_spec()[gidx as int].regions@.len(),
@@ -809,6 +984,32 @@ impl BufferPool {
                         ki = ki + 1;
                         continue;
                     }
+                    let mut dup_fill = false;
+                    let mut si_chk: usize = 0;
+                    while si_chk < sources.len()
+                        invariant_except_break
+                            !dup_fill,
+                        invariant
+                            0 <= si_chk <= sources@.len(),
+                            forall|s: int|
+                                #![trigger sources@[s]]
+                                0 <= s < si_chk ==> sources@[s].4 != Some(host_id),
+                        ensures
+                            !dup_fill ==> forall|s: int|
+                                #![trigger sources@[s]]
+                                0 <= s < sources@.len() ==> sources@[s].4 != Some(host_id),
+                        decreases sources@.len() - si_chk,
+                    {
+                        if sources[si_chk].4 == Some(host_id) {
+                            dup_fill = true;
+                            break;
+                        }
+                        si_chk = si_chk + 1;
+                    }
+                    if dup_fill {
+                        ki = ki + 1;
+                        continue;
+                    }
                     (Some(host_id), lacking)
                 }
             };
@@ -837,9 +1038,20 @@ impl BufferPool {
         let mut skip: Vec<BlockId> = Vec::new();
         let mut new_count: u32 = 0;
         let mut fi: usize = 0;
+        let ghost mut filtered_src: Seq<int> = Seq::empty();
         while fi < sources.len()
             invariant
                 0 <= fi <= sources@.len(),
+                filtered_src.len() == filtered@.len(),
+                forall|p: int|
+                    #![trigger filtered_src[p]]
+                    0 <= p < filtered@.len() ==> {
+                        &&& 0 <= filtered_src[p] < fi
+                        &&& filtered@[p].2 == sources@[filtered_src[p]].4
+                    },
+                forall|a: int, b: int|
+                    #![trigger filtered_src[a], filtered_src[b]]
+                    0 <= a < b < filtered@.len() ==> filtered_src[a] < filtered_src[b],
             decreases sources@.len() - fi,
         {
             let (key, dev_id, other_reg, units, fill_host, write_parts, of_class) = sources[fi];
@@ -851,6 +1063,9 @@ impl BufferPool {
                     new_count = sat_add_u32(new_count, 1);
                 }
                 filtered.push((key, dev_id, fill_host, write_parts));
+                proof {
+                    filtered_src = filtered_src.push(fi as int);
+                }
             }
             fi = fi + 1;
         }
@@ -865,6 +1080,7 @@ impl BufferPool {
                     super::keeps_outputs(*old(self), *self),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
+                    self.copies == old(self).copies,
                     0 <= b <= blocks@.len(),
                 decreases blocks@.len() - b,
             {
@@ -887,8 +1103,16 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                self.copies == old(self).copies,
                 0 <= idx <= filtered@.len(),
+                copies@.len() == idx,
                 0 <= bi <= blocks@.len(),
+                forall|c: int|
+                    #![trigger copies@[c]]
+                    0 <= c < copies@.len() ==> {
+                        &&& copies@[c].fill == filtered@[c].2.is_some()
+                        &&& (copies@[c].fill ==> filtered@[c].2 == Some(copies@[c].write))
+                    },
             decreases filtered@.len() - idx,
         {
             let (key, dev_id, fill_host, write_parts) = filtered[idx];
@@ -947,11 +1171,52 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                self.copies == old(self).copies,
                 0 <= bi <= blocks@.len(),
             decreases blocks@.len() - bi,
         {
             self.reclaim(blocks[bi]);
             bi = bi + 1;
+        }
+        proof {
+            assert(super::copy_list_fill_disjoint(copies@)) by {
+                assert forall|i: int, j: int|
+                    #![trigger copies@[i], copies@[j]]
+                    0 <= i < j < copies@.len() implies super::copy_fill_disjoint_pair(copies@[i], copies@[j])
+                by {
+                    if copies@[i].fill && copies@[j].fill {
+                        let si = filtered_src[i];
+                        let sj = filtered_src[j];
+                        assert(0 <= si < sj < sources@.len());
+                        assert(sources@[si].4 == Some(copies@[i].write));
+                        assert(sources@[sj].4 == Some(copies@[j].write));
+                        assert(copies@[i].write != copies@[j].write);
+                    }
+                };
+            };
+            assert forall|i: int, k: (QueueId, RequestId), j: int|
+                #![trigger copies@[i], self.copies.map_view()[k]@[j]]
+                0 <= i < copies@.len()
+                    && self.copies.dom_spec().contains(k)
+                    && 0 <= j < self.copies.map_view()[k]@.len()
+                implies super::copy_fill_disjoint_pair(copies@[i], self.copies.map_view()[k]@[j])
+            by {
+                if copies@[i].fill {
+                    let si = filtered_src[i];
+                    let hid = copies@[i].write;
+                    assert(sources@[si].4 == Some(hid));
+                    assert(!super::copies_has_fill(self.copies.map_view(), hid, Memories::ALL));
+                    let other = self.copies.map_view()[k]@[j];
+                    if other.fill && other.write == hid && copies@[i].memory.meets_spec(other.memory) {
+                        let cm0 = copies@[i].memory.0;
+                        let om0 = other.memory.0;
+                        assert((om0 & u64::MAX) != 0u64) by (bit_vector)
+                            requires (cm0 & om0) != 0u64;
+                        assert(other.memory.meets_spec(Memories::ALL));
+                        assert(super::copies_has_fill(self.copies.map_view(), hid, Memories::ALL));
+                    }
+                }
+            };
         }
         self.hold_copies((queue, id), copies);
         Ok(Some(Completion::Copy {

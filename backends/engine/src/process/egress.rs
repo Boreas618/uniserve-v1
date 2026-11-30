@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crossbeam_channel::Sender;
-use proto::process::{Dial, Hangup, Receive, Report, Send, command, report};
+use proto::process::{Dial, Hangup, Receive, Report, Send, Upstream, command, report, upstream};
 use service::{Connection, lock};
 
 /// The write half of the process interface, shared by the control thread's reports and the
@@ -113,13 +113,13 @@ impl Relay {
         };
 
         let written = match lock(&self.link).as_mut() {
-            Some(process) => super::daemon::report(
-                process,
-                Report {
-                    kind: Some(ask(id)),
-                },
-            )
-            .map_err(|error| format!("asking the daemon: {error}")),
+            Some(process) => process
+                .deliver(&Upstream {
+                    kind: Some(upstream::Kind::Report(Report {
+                        kind: Some(ask(id)),
+                    })),
+                })
+                .map_err(|error| format!("asking the daemon: {error}")),
             None => Err("the daemon closed this engine's process interface".to_owned()),
         };
         if let Err(error) = written {

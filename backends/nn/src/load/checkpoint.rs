@@ -13,8 +13,15 @@ use super::shards::Shards;
 pub use super::shards::{
     CheckpointFile, FileIdentity, Library, Snapshot, Source, Sources, TensorLocation,
 };
-use super::weights::Span;
 use crate::error::{Error, Result};
+
+/// One contiguous byte range of a checkpoint tensor that a weight's bytes are gathered from: the
+/// tensor, and the range within the tensor's own bytes.
+///
+/// A load computes its spans from the shard headers alone, so every bound a device load checks
+/// is checked by a meta load too, without a payload byte read; a device load then copies the
+/// spans in order.
+pub(crate) type Span<'c> = (&'c TensorLocation, std::ops::Range<usize>);
 
 /// A pipeline's index, as diffusers writes it: the pipeline's class and each component's
 /// library, class and directory.

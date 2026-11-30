@@ -86,6 +86,42 @@ impl Series {
             .unwrap_or_else(|| Window::new(instrument, span))
     }
 
+    /// The selected series over the last `span` of completed fine buckets — every
+    /// bucket strictly before the current in-progress bucket `[floor(now, width), now]`.
+    ///
+    /// A non-zero `span` that is not a multiple of the fine bucket width rounds up to whole
+    /// buckets so the returned window's duration matches the exact number of buckets admitted,
+    /// keeping `sum()` and `rate()` exact. Periodic per-second readers use this rather than
+    /// [`Self::window`] so a tick's phase within the second neither excludes the just-finished
+    /// bucket while the current bucket is still empty nor overlaps two consecutive buckets.
+    pub fn completed(&self, span: Duration) -> Window {
+        let now = nanos(self.core.now());
+        let width = self.core.fine_width();
+        let end = super::stats::floor(now, width);
+        let span_ns = i64::try_from(span.as_nanos()).unwrap_or(i64::MAX);
+        let aligned = if span_ns == 0 {
+            0
+        } else {
+            let rem = span_ns.rem_euclid(width);
+            if rem == 0 {
+                span_ns
+            } else {
+                span_ns.saturating_add(width - rem)
+            }
+        };
+        let start = end.saturating_sub(aligned);
+        let effective = if aligned == span_ns {
+            span
+        } else {
+            Duration::from_nanos(u64::try_from(aligned).unwrap_or(u64::MAX))
+        };
+
+        let (instrument, mut windows) = self.fold_range(now, start, Some(end), effective, None);
+        windows
+            .remove("")
+            .unwrap_or_else(|| Window::new(instrument, effective))
+    }
+
     /// The selected series over the last `span` split by the values of
     /// their label `key`: one window per value, each combining the series
     /// that carry it as [`Self::window`] combines a selection. A series
@@ -112,7 +148,19 @@ impl Series {
     ) -> (Option<Instrument>, BTreeMap<String, Window>) {
         let now = nanos(self.core.now());
         let start = now.saturating_sub(i64::try_from(span.as_nanos()).unwrap_or(i64::MAX));
+        self.fold_range(now, start, None, span, key)
+    }
 
+    /// One pass over the selected rows with `start <= bucket.start` (and `< end` when `end` is
+    /// bounded), attributing them to windows of duration `span`.
+    fn fold_range(
+        &self,
+        now: i64,
+        start: i64,
+        end: Option<i64>,
+        span: Duration,
+        key: Option<Group<'_>>,
+    ) -> (Option<Instrument>, BTreeMap<String, Window>) {
         let mut instrument = None;
         let mut windows = BTreeMap::new();
         let names = [self.name.clone()];
@@ -124,7 +172,7 @@ impl Series {
 
             let mut folds: BTreeMap<String, Fold<'_>> = BTreeMap::new();
             table.rows(Some(&names), now, |row| {
-                if row.bucket.start < start {
+                if row.bucket.start < start || end.is_some_and(|end| row.bucket.start >= end) {
                     return;
                 }
                 if self

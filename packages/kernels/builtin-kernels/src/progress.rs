@@ -1,11 +1,10 @@
 //! The kernels of the requests' progress on the device (`evoserve::progress`): the operator every
-//! step begins with (`PrepareInputs`), a step's inputs from the progress, one Triton program a row;
-//! and the two the base calls after the step's forward, the commit of the step's commit flags and
-//! proposal into the progress (`Commit`), one Triton program a row, with the copy of the proposal's
-//! distributions into the slots that keep them, one Triton program a tile of a proposed column of a
-//! row, and the moves of the cache
-//! entries of a tree path it compacted (`CompactEntries`), one Triton program a row, field view and
-//! chunk of an entry.
+//! step begins with (`PrepareInputs`), a step's inputs from the progress, one native PDL CUDA
+//! kernel; and the two the base calls after the step's forward, the commit of the step's commit
+//! flags and proposal into the progress (`Commit`), one warp per row, with the copy of the
+//! proposal's distributions into the slots that keep them (`evoserve_commit_distributions`), and
+//! the moves of the cache entries of a tree path it compacted (`CompactEntries`), one warp per
+//! row, field view and chunk of an entry.
 
 use std::collections::BTreeMap;
 
@@ -17,57 +16,38 @@ use evoserve::progress::{
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, kernel_file, register};
 
-const PREPARE_INPUTS: Source = Source::Triton {
-    files: &[kernel_file!(
-        "prepare_inputs.py",
-        "sequence/progress/prepare_inputs.py"
-    )],
-    module: "prepare_inputs",
-    kernel: "prepare_inputs",
+const PREPARE_INPUTS: Source = Source::Cuda {
+    files: &[
+        kernel_file!("build.py", "sequence/progress/prepare_inputs_build.py"),
+        kernel_file!("prepare_inputs.cu", "sequence/progress/prepare_inputs.cu"),
+    ],
+    module: "build",
 };
 
-const COMMIT: Source = Source::Triton {
-    files: &[kernel_file!("commit.py", "sequence/commit/commit.py")],
-    module: "commit",
-    kernel: "commit",
+const COMMIT: Source = Source::Cuda {
+    files: &[
+        kernel_file!("build.py", "sequence/commit/commit_build.py"),
+        kernel_file!("commit.cu", "sequence/commit/commit.cu"),
+    ],
+    module: "build",
 };
 
-const COMMIT_DISTRIBUTIONS: Source = Source::Triton {
-    files: &[kernel_file!("commit.py", "sequence/commit/commit.py")],
-    module: "commit",
-    kernel: "commit_distributions",
+const COMPACT_ENTRIES: Source = Source::Cuda {
+    files: &[
+        kernel_file!("build.py", "sequence/commit/compact_entries_build.py"),
+        kernel_file!("compact_entries.cu", "sequence/commit/compact_entries.cu"),
+    ],
+    module: "build",
 };
 
-const COMPACT_ENTRIES: Source = Source::Triton {
-    files: &[kernel_file!(
-        "compact_entries.py",
-        "sequence/commit/compact_entries.py"
-    )],
-    module: "compact_entries",
-    kernel: "compact_entries",
-};
-
-/// The tokens one block of a row's program covers: a verification's tokens in one, a prompt
-/// chunk's in turns.
-const BLOCK: usize = 64;
-
-/// The fewest and the most tokens one pass of a `commit` program covers: a verification's row in
-/// one pass, a prompt chunk's moves cleared in turns.
-const COMMIT_BLOCK: (usize, usize) = (128, 1024);
-
-/// The tokens of a distribution one `commit_distributions` program copies.
+/// The tokens of a distribution one `evoserve_commit_distributions` CTA copies.
 const DISTRIBUTION_BLOCK: usize = 2048;
 
-/// The views one `compact_entries` launch moves the entries of: the program's pointer parameters.
+/// The views one `compact_entries` launch moves the entries of: the kernel's pointer parameters.
 const VIEWS: usize = 32;
 
-/// The words of an entry one `compact_entries` program moves, and the tokens it reads for moves
-/// at once.
+/// The words of an entry one `compact_entries` CTA moves (`kBlock = 256`, 32 threads x 8 words).
 const COMPACT_BLOCK: usize = 256;
-const COMPACT_SCAN: usize = 64;
-
-/// The layer fields one pass of a `prepare_inputs` program reads the state tables of.
-const FIELD_BLOCK: usize = 64;
 
 /// The fields of a row of a step's `rows`, and of a row of `commit`'s `sampled`.
 const FIELDS: usize = 6;
@@ -76,27 +56,6 @@ const SAMPLED: usize = 3;
 fn refused(operator: &str, reason: String) -> Error {
     Error::new(format!("{operator}: {reason}"))
 }
-
-/// A pointer of the launch to elements of `dtype`.
-fn pointer(dtype: DType) -> Value {
-    let name = match dtype {
-        DType::U32 => "*u32",
-        DType::I32 => "*i32",
-        DType::U8 => "*u8",
-        DType::I64 => "*i64",
-        _ => "*fp32",
-    };
-    Value::Type {
-        name,
-        aligned: false,
-    }
-}
-
-/// The launch type of a 64-bit integer argument.
-const INTEGER: Value = Value::Type {
-    name: "i64",
-    aligned: false,
-};
 
 /// Whether `tensor` is row-major contiguous.
 fn contiguous(tensor: &Tensor) -> bool {
@@ -137,10 +96,10 @@ fn operand(
     Ok(())
 }
 
-/// `prepare_inputs` on its Triton program.
-struct PrepareInputsTriton;
+/// `prepare_inputs` on its native Blackwell-PDL CUDA kernel.
+struct PrepareInputsCuda;
 
-impl Kernel<PrepareInputs> for PrepareInputsTriton {
+impl Kernel<PrepareInputs> for PrepareInputsCuda {
     fn launch(&self, args: PrepareArgs<'_>) -> Result<()> {
         let operand = |name: &str, tensor: &Tensor, dtype, shape: &[Option<usize>]| {
             operand(PrepareInputs::NAME, name, tensor, dtype, shape)
@@ -356,57 +315,7 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
             return Ok(());
         }
 
-        let module = compute::module(
-            PREPARE_INPUTS,
-            &[
-                ("lengths", pointer(DType::I32)),
-                ("future", pointer(DType::U32)),
-                ("future_parents", pointer(DType::I32)),
-                ("logical", pointer(DType::I32)),
-                ("sampling", pointer(DType::I32)),
-                ("rows", pointer(DType::U32)),
-                ("staged", pointer(DType::U32)),
-                ("staged_positions", pointer(DType::I32)),
-                ("tables", pointer(DType::U32)),
-                ("writable", pointer(DType::U32)),
-                ("seeds", pointer(DType::U32)),
-                ("state_tables", pointer(DType::U32)),
-                ("state_aligns", pointer(DType::U32)),
-                ("staged_following", pointer(DType::U32)),
-                ("ids", pointer(DType::U32)),
-                ("parents", pointer(DType::I32)),
-                ("positions", pointer(DType::I32)),
-                ("slots", pointer(DType::U32)),
-                ("draws", pointer(DType::F32)),
-                ("seq_lens", pointer(DType::U32)),
-                ("checkpoints", pointer(DType::U32)),
-                ("state_pages", pointer(DType::I64)),
-                ("checkpoint_pages", pointer(DType::I64)),
-                ("refused", pointer(DType::U32)),
-                ("following", pointer(DType::U32)),
-                ("drawn", pointer(DType::I32)),
-                ("draft_rows", pointer(DType::I32)),
-                ("bound", pointer(DType::I64)),
-                ("state_bytes", pointer(DType::I64)),
-                ("token_pages", pointer(DType::I64)),
-                ("step_pages", pointer(DType::I64)),
-                ("token_columns", INTEGER),
-                ("token_stride", INTEGER),
-                ("align", INTEGER),
-                ("page_bytes", INTEGER),
-                ("tokens", INTEGER),
-                ("layers", INTEGER),
-                ("pages", INTEGER),
-                ("fields", INTEGER),
-                ("columns", INTEGER),
-                ("width", Value::from(width)),
-                ("page_tokens", Value::from(args.page)),
-                ("block", Value::from(BLOCK)),
-                ("FIELD_BLOCK", Value::from(FIELD_BLOCK)),
-                ("DRAFT_DRAWS", Value::from(draft_draws)),
-                ("num_warps", Value::Integer(2)),
-            ],
-        )?;
+        let module = compute::module(PREPARE_INPUTS, &[])?;
         compute::launch(
             &module,
             Grid::linear(rows),
@@ -451,16 +360,21 @@ impl Kernel<PrepareInputs> for PrepareInputsTriton {
                 Arg::from(pages),
                 Arg::from(fields),
                 Arg::from(columns),
+                Arg::from(width),
+                Arg::from(args.page),
+                Arg::from(draft_draws),
             ],
         )
     }
 }
 
-/// `commit` on its Triton program, one program a row. An unbound tensor the call lends none of
-/// is never read, and a bound tensor of the same element type stands in its place at the launch.
-struct CommitTriton;
+/// `commit` on its native PDL CUDA cubins: one warp a row (`evoserve_commit`), followed when draft
+/// distributions are bound by `evoserve_commit_distributions`. An unbound tensor the call lends
+/// none of is never read, and a bound tensor of the same element type stands in its place at the
+/// launch.
+struct CommitCuda;
 
-impl Kernel<Commit> for CommitTriton {
+impl Kernel<Commit> for CommitCuda {
     fn launch(&self, args: CommitArgs<'_>) -> Result<()> {
         let operand = |name: &str, tensor: &Tensor, dtype, shape: &[Option<usize>]| {
             operand(Commit::NAME, name, tensor, dtype, shape)
@@ -603,49 +517,7 @@ impl Kernel<Commit> for CommitTriton {
             return Ok(());
         }
 
-        let block = width
-            .next_power_of_two()
-            .clamp(COMMIT_BLOCK.0, COMMIT_BLOCK.1);
-        let columns = (width - 1).max(1).next_power_of_two();
-        let history_block = history.max(1).next_power_of_two();
-        let module = compute::module(
-            COMMIT,
-            &[
-                ("rows", pointer(DType::U32)),
-                ("sampled", pointer(DType::U32)),
-                ("tokens", pointer(DType::U32)),
-                ("commit", pointer(DType::U32)),
-                ("proposal", pointer(DType::U32)),
-                ("proposal_parents", pointer(DType::I32)),
-                ("positions", pointer(DType::I32)),
-                ("drawn", pointer(DType::I32)),
-                ("parents", pointer(DType::I32)),
-                ("ids", pointer(DType::U32)),
-                ("lengths", pointer(DType::I32)),
-                ("future", pointer(DType::U32)),
-                ("future_parents", pointer(DType::I32)),
-                ("logical", pointer(DType::I32)),
-                ("sampling", pointer(DType::I32)),
-                ("penalties", pointer(DType::I32)),
-                ("history", pointer(DType::U32)),
-                ("committed", pointer(DType::U32)),
-                ("state_from", pointer(DType::I32)),
-                ("cache_from", pointer(DType::I32)),
-                ("cache_into", pointer(DType::I32)),
-                ("slots", INTEGER),
-                ("token_count", INTEGER),
-                ("logit_count", INTEGER),
-                ("vocabulary", INTEGER),
-                ("WIDTH", Value::from(width)),
-                ("STANDS_ALL", Value::Bool(stands_all)),
-                ("PROPOSES", Value::Bool(proposes)),
-                ("BLOCK", Value::from(block)),
-                ("COLUMNS", Value::from(columns)),
-                ("HISTORY", Value::from(history)),
-                ("HISTORY_BLOCK", Value::from(history_block)),
-                ("num_warps", Value::Integer(4)),
-            ],
-        )?;
+        let module = compute::module(COMMIT, &[("KERNEL", Value::Text("evoserve_commit"))])?;
         compute::launch(
             &module,
             Grid::linear(rows),
@@ -666,7 +538,7 @@ impl Kernel<Commit> for CommitTriton {
                 Arg::Write(args.logical),
                 Arg::Write(args.sampling),
                 Arg::Write(args.penalties),
-                // A model of no token history: the tokens stand in, which the program never
+                // A model of no token history: the tokens stand in, which the kernel never
                 // reads or writes.
                 match args.history {
                     Some(history) => Arg::Write(history),
@@ -680,11 +552,16 @@ impl Kernel<Commit> for CommitTriton {
                 Arg::from(tokens),
                 Arg::from(logits),
                 Arg::from(args.vocabulary),
+                Arg::from(width as i32),
+                Arg::from(i32::from(stands_all)),
+                Arg::from(i32::from(proposes)),
+                Arg::from(history as i32),
             ],
         )?;
 
         // Behind the commit on the stream, the distributions of every row whose proposal it
-        // installed (`commit.py`, `commit_distributions`), which reads the rows' committed counts.
+        // installed (`commit.cu`, `evoserve_commit_distributions`), which reads the rows'
+        // committed counts.
         let (Some(table), true) = (args.distributions, distributed) else {
             return Ok(());
         };
@@ -692,19 +569,8 @@ impl Kernel<Commit> for CommitTriton {
             return Ok(());
         }
         let module = compute::module(
-            COMMIT_DISTRIBUTIONS,
-            &[
-                ("rows", pointer(DType::U32)),
-                ("sampled", pointer(DType::U32)),
-                ("committed", pointer(DType::U32)),
-                ("proposal_distributions", pointer(DType::F32)),
-                ("distributions", pointer(DType::F32)),
-                ("slots", INTEGER),
-                ("vocabulary", INTEGER),
-                ("WIDTH", Value::from(width)),
-                ("BLOCK", Value::from(DISTRIBUTION_BLOCK)),
-                ("num_warps", Value::Integer(4)),
-            ],
+            COMMIT,
+            &[("KERNEL", Value::Text("evoserve_commit_distributions"))],
         )?;
         compute::launch(
             &module,
@@ -721,6 +587,8 @@ impl Kernel<Commit> for CommitTriton {
                 Arg::Write(table),
                 Arg::from(slots),
                 Arg::from(args.vocabulary),
+                Arg::from(width),
+                Arg::from(DISTRIBUTION_BLOCK),
             ],
         )
     }
@@ -778,11 +646,11 @@ fn layout(view: &Tensor) -> Result<Layout> {
     ))
 }
 
-/// `compact_entries` on its Triton program: the views of one layout move in one launch of up to
-/// [`VIEWS`] views, each program a row's moves over one view and one chunk of the entry.
-struct CompactEntriesTriton;
+/// `compact_entries` on its native PDL CUDA cubin: the views of one layout move in one launch of
+/// up to [`VIEWS`] views, each warp owning a row's moves over one view and one 256-word chunk.
+struct CompactEntriesCuda;
 
-impl Kernel<CompactEntries> for CompactEntriesTriton {
+impl Kernel<CompactEntries> for CompactEntriesCuda {
     fn launch(&self, args: CompactEntriesArgs<'_>) -> Result<()> {
         let rows = args.rows.len();
         let tokens = args.into.len();
@@ -843,41 +711,24 @@ impl Kernel<CompactEntries> for CompactEntriesTriton {
                 continue;
             }
             let word = if words { DType::U32 } else { DType::U8 };
+            let kernel = if words {
+                "evoserve_compact_entries_u32"
+            } else {
+                "evoserve_compact_entries_u8"
+            };
             // The launch binds each view as the words it moves: the same bytes of the field's
             // storage, the element type its pointers state (a bf16 field's entries as `u32`).
             let mut views = views
                 .into_iter()
                 .map(|(layer, view)| Ok((layer, view.view_as(word)?)))
                 .collect::<Result<Vec<_>>>()?;
-            let block = entry.next_power_of_two().min(COMPACT_BLOCK);
-            let module = compute::module(
-                COMPACT_ENTRIES,
-                &(0..VIEWS)
-                    .map(|v| (VIEW_NAMES[v], pointer(word)))
-                    .chain((0..VIEWS).map(|v| (LAYER_NAMES[v], INTEGER)))
-                    .chain([
-                        ("rows", pointer(DType::U32)),
-                        ("slots", pointer(DType::U32)),
-                        ("cache_into", pointer(DType::I32)),
-                        ("cache_from", pointer(DType::I32)),
-                        ("unit_stride", INTEGER),
-                        ("slot_stride", INTEGER),
-                        ("units", INTEGER),
-                        ("token_count", INTEGER),
-                        ("ENTRY", Value::from(entry)),
-                        ("PAGE", Value::from(page)),
-                        ("BLOCK", Value::from(block)),
-                        ("SCAN", Value::from(COMPACT_SCAN)),
-                        ("num_warps", Value::Integer(4)),
-                    ])
-                    .collect::<Vec<_>>(),
-            )?;
+            let module = compute::module(COMPACT_ENTRIES, &[("KERNEL", Value::Text(kernel))])?;
             for chunk in views.chunks_mut(VIEWS) {
                 let held = chunk.len();
                 let layers: Vec<usize> = chunk.iter().map(|(layer, _)| *layer).collect();
-                let mut arguments: Vec<Arg<'_>> = Vec::with_capacity(2 * VIEWS + 8);
+                let mut arguments: Vec<Arg<'_>> = Vec::with_capacity(2 * VIEWS + 10);
                 arguments.extend(chunk.iter_mut().map(|(_, view)| Arg::Write(view)));
-                // A view the launch binds none of is a null pointer, which no program selects.
+                // A view the launch binds none of is a null pointer, which no CTA selects.
                 arguments.extend((held..VIEWS).map(|_| Arg::from(0_u64)));
                 arguments.extend(layers.iter().map(|layer| Arg::from(*layer)));
                 arguments.extend((held..VIEWS).map(|_| Arg::from(0_u64)));
@@ -890,8 +741,10 @@ impl Kernel<CompactEntries> for CompactEntriesTriton {
                     Arg::from(slot_stride),
                     Arg::from(units),
                     Arg::from(tokens),
+                    Arg::from(entry),
+                    Arg::from(page),
                 ]);
-                let grid = Grid::new([rows, held, entry.div_ceil(block)]);
+                let grid = Grid::new([rows, held, entry.div_ceil(COMPACT_BLOCK)]);
                 compute::launch(&module, grid, &mut arguments)?;
             }
         }
@@ -899,23 +752,9 @@ impl Kernel<CompactEntries> for CompactEntriesTriton {
     }
 }
 
-/// The names of `compact_entries`' view parameters.
-const VIEW_NAMES: [&str; VIEWS] = [
-    "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14",
-    "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
-    "v28", "v29", "v30", "v31",
-];
-
-/// The names of `compact_entries`' layer parameters, one a view.
-const LAYER_NAMES: [&str; VIEWS] = [
-    "l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9", "l10", "l11", "l12", "l13", "l14",
-    "l15", "l16", "l17", "l18", "l19", "l20", "l21", "l22", "l23", "l24", "l25", "l26", "l27",
-    "l28", "l29", "l30", "l31",
-];
-
 /// Registers the kernels at their operators' names.
 pub(crate) fn register() {
-    register::kernel::<PrepareInputs>("", PrepareInputsTriton);
-    register::kernel::<Commit>("", CommitTriton);
-    register::kernel::<CompactEntries>("", CompactEntriesTriton);
+    register::kernel::<PrepareInputs>("", PrepareInputsCuda);
+    register::kernel::<Commit>("", CommitCuda);
+    register::kernel::<CompactEntries>("", CompactEntriesCuda);
 }

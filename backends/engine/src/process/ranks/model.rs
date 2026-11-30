@@ -166,17 +166,33 @@ pub(crate) fn graph_buckets_with_modules(
     Ok(buckets)
 }
 
-/// The collective groups one kind of a deployment's parallel groups forms over the host group, and
-/// this rank's place among them.
-pub(crate) struct Collective {
-    /// Each group's members, as members of the host group in the group's rank order: a block's
-    /// ranks are any positions of its worker group, in the order the deployment states them.
-    pub(crate) groups: Vec<Vec<usize>>,
-    /// The group this rank is a member of and its rank in it, absent when it is in none.
-    pub(crate) member: Option<(usize, usize)>,
+pub(crate) use super::blocks::Collective;
+
+/// Whether `model` computes token steps: it declares an appended context the arena keeps in
+/// pages, which its steps write. A model that declares none computes calls of media requests.
+pub(crate) fn computes_tokens(model: &crate::package::PackageModel) -> bool {
+    crate::memory::context::pages(&model.contexts()).is_some()
 }
 
 impl ModelRunner {
+    /// The checkpoint tensors this rank's blocks keep in host storage
+    /// ([`super::blocks::offloaded`]); `None` for a rank that keeps every weight in device
+    /// storage.
+    ///
+    /// # Errors
+    ///
+    /// A rank no group places, or a group `blocks::stated` refuses.
+    pub(crate) fn offloaded(&self) -> Result<Option<crate::memory::offload::Scope>> {
+        let group = self
+            .worker_group()
+            .with_context(|| format!("the deployment states no worker group {}", self.group))?;
+        super::blocks::offloaded(
+            self.declared.as_deref().map(Vec::as_slice),
+            group,
+            &self.member.blocks,
+        )
+    }
+
     /// This rank holding `slots` request slots, as the division of its GPU's share decides
     /// (`crate::memory::division::request_slots`): the storages its slots take are sized by them,
     /// and its buckets are the deployment's.

@@ -264,7 +264,7 @@ impl ModelRunner {
         // A media runner keeps no slot state of its own: a slot's request holds its buffers at
         // the start of the media region, before what its calls compute in, so every slot adds
         // them to the region the graph pool makes (`super::media::media_region`).
-        if !super::media::computes_tokens(model) {
+        if !super::model::computes_tokens(model) {
             let fixed = runner
                 .cache_config(
                     Arc::clone(layout),
@@ -275,7 +275,7 @@ impl ModelRunner {
                 .fixed_bytes();
             return Ok(fixed.saturating_add(u64::from(slots).saturating_mul(self.request_buffers)));
         }
-        let config = runner.causal_config(model)?;
+        let config = runner.token_config(model);
         let step = StepRunner::step_counts(&config, !layout.fields.is_empty());
 
         let state = StepRunner::slot_bytes(&config, model)?;
@@ -962,26 +962,18 @@ pub(crate) fn stored_types(
 }
 
 impl ModelRunner {
-    /// The config of the rank's runner of `model` (step 7): the phases its buckets serve
-    /// (`StepRunner::served_phases`), the rank's request slots, pages and longest sequence, and
-    /// the candidates a scored row reports.
-    ///
-    /// # Errors
-    ///
-    /// None at present: the config follows from the rank's buckets and the deployment.
-    pub(crate) fn causal_config(&self, model: &crate::package::PackageModel) -> Result<StepConfig> {
-        // A model of no token step is served by a media runner, whose config states its calls.
-        if !super::media::computes_tokens(model) {
-            return self.media_config();
-        }
-        Ok(StepConfig {
+    /// The config of the rank's token-step runner of `model` (step 7): the phases its buckets
+    /// serve (`StepRunner::served_phases`), the rank's request slots, pages and longest sequence,
+    /// and the candidates a scored row reports.
+    pub(super) fn token_config(&self, model: &crate::package::PackageModel) -> StepConfig {
+        StepConfig {
             functions: StepRunner::served_functions(&self.buckets, model),
             buckets: self.buckets.clone(),
             slots: self.slots(),
             page_size: self.page_tokens(),
             max_kv_len: self.engine_config().model.max_model_len,
             candidates: self.engine_config().max_logprobs,
-        })
+        }
     }
 }
 

@@ -18,12 +18,32 @@ use evoserve::kernel::call;
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result};
 
-use super::moe::Held;
 use crate::ops::{
     DequantFusedMoe, DequantFusedMoeArgs, DynamicScale, DynamicScaleArgs, FusedMoe, FusedMoeArgs,
     MX_BLOCK, Mxfp4FusedMoe, Mxfp4FusedMoeArgs, NVFP4_BLOCK, Nvfp4FusedMoe, Nvfp4FusedMoeArgs,
 };
 use crate::quantization::{Quantization, Scheme};
+
+/// The experts of a routed block one rank holds.
+#[derive(Clone, Debug)]
+pub struct Held {
+    /// The experts the rank's slots hold, in slot order: what its stacks are loaded from.
+    pub experts: Vec<usize>,
+    /// The first slot the rank holds: its slots are `first .. first + experts.len()`.
+    pub first: usize,
+    /// The slot of every expert of the block, `[experts]`: where the deployment's expert order
+    /// puts it, the expert's own id without one.
+    pub slots: Vec<u32>,
+}
+
+/// The runs of a checkpoint's expert axis a stack of `held`'s experts reads, in slot order: one
+/// run of one expert per slot, which the deployment's expert order may permute.
+pub fn expert_runs(held: &Held) -> Vec<Range<usize>> {
+    held.experts
+        .iter()
+        .map(|expert| *expert..*expert + 1)
+        .collect()
+}
 
 /// One encoded stack: its values, their block scales, and each held expert's tensor scales
 /// (`[projections, held]` F32, unbound for an encoding without them).
@@ -207,7 +227,7 @@ impl Held {
         columns: &Range<usize>,
     ) -> Result<Stacks> {
         let width = columns.len();
-        let runs = super::moe::expert_runs(self);
+        let runs = expert_runs(self);
         let halves = [
             intermediate + columns.start..intermediate + columns.end,
             columns.clone(),

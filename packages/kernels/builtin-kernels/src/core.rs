@@ -191,7 +191,7 @@ const CAT_CUDA_SOURCE: Source = Source::Cuda {
     module: "cat_build",
 };
 
-const ROW_GATHER_CUDA_SOURCE: Source = Source::Cuda {
+pub(crate) const ROW_GATHER_CUDA_SOURCE: Source = Source::Cuda {
     files: &[
         evoserve::kernel_file!("row_gather_cuda.cu", "row_gather_cuda.cu"),
         evoserve::kernel_file!("row_gather_build.py", "row_gather_build.py"),
@@ -247,6 +247,14 @@ const ALL_REDUCE_ADD_RMS_NORM_SOURCE: Source = Source::Cuda {
         ),
     ],
     module: "build",
+};
+
+const ROTARY_CUDA_SOURCE: Source = Source::Cuda {
+    files: &[
+        evoserve::kernel_file!("rotary_build.py", "sequence/rope/rotary_build.py"),
+        evoserve::kernel_file!("rotary_cuda.cu", "sequence/rope/rotary_cuda.cu"),
+    ],
+    module: "rotary_build",
 };
 
 fn launch_act_and_mul(
@@ -311,7 +319,7 @@ impl Kernel<Add> for BuiltinAdd {
 }
 
 /// Returns true when `strides` form a dense row-major layout over `shape` (ignoring size-1 axes).
-fn is_row_major_contiguous(shape: &[usize], strides: &[usize]) -> bool {
+pub(crate) fn is_row_major_contiguous(shape: &[usize], strides: &[usize]) -> bool {
     if shape.len() != strides.len() {
         return false;
     }
@@ -392,11 +400,25 @@ impl Kernel<Cat> for BuiltinCat {
     }
 }
 
-fn row_gather_kernel(dtype: DType) -> Option<&'static str> {
+pub(crate) fn row_gather_kernel(dtype: DType) -> Option<&'static str> {
     match dtype {
         DType::U32 => Some("evoserve_row_gather_u32_u128"),
         DType::I32 => Some("evoserve_row_gather_i32_u128"),
         DType::I64 => Some("evoserve_row_gather_i64_u128"),
+        _ => None,
+    }
+}
+
+pub(crate) fn elem_gather_kernel(index_dtype: DType, elem_size: usize) -> Option<&'static str> {
+    match (index_dtype, elem_size) {
+        (DType::U32, 1) => Some("evoserve_elem_gather_u32_b1"),
+        (DType::U32, 2) => Some("evoserve_elem_gather_u32_b2"),
+        (DType::U32, 4) => Some("evoserve_elem_gather_u32_b4"),
+        (DType::U32, 8) => Some("evoserve_elem_gather_u32_b8"),
+        (DType::I64, 1) => Some("evoserve_elem_gather_i64_b1"),
+        (DType::I64, 2) => Some("evoserve_elem_gather_i64_b2"),
+        (DType::I64, 4) => Some("evoserve_elem_gather_i64_b4"),
+        (DType::I64, 8) => Some("evoserve_elem_gather_i64_b8"),
         _ => None,
     }
 }
@@ -1057,6 +1079,36 @@ impl Kernel<Rotary> for BuiltinRotary {
         let total = tokens * pairs;
         if total == 0 {
             return Ok(());
+        }
+        let cuda_kernel = match a.positions.dtype() {
+            DType::I32 => Some("evoserve_rotary_1d_f32_i32"),
+            DType::I64 => Some("evoserve_rotary_1d_f32_i64"),
+            DType::U32 => Some("evoserve_rotary_1d_f32_u32"),
+            _ => None,
+        };
+        if let Some(kernel) = cuda_kernel
+            && a.inv_freq.dtype() == DType::F32
+            && a.cos.dtype() == DType::F32
+            && a.sin.dtype() == DType::F32
+            && is_row_major_contiguous(&a.positions.shape(), &a.positions.strides())
+            && is_row_major_contiguous(&a.inv_freq.shape(), &a.inv_freq.strides())
+            && is_row_major_contiguous(&a.cos.shape(), &a.cos.strides())
+            && is_row_major_contiguous(&a.sin.shape(), &a.sin.strides())
+        {
+            let program = compute::module(ROTARY_CUDA_SOURCE, &[("KERNEL", Value::Text(kernel))])?;
+            return compute::launch(
+                &program,
+                Grid::linear(total.div_ceil(128)),
+                &mut [
+                    Arg::Read(a.positions),
+                    Arg::Read(a.inv_freq),
+                    Arg::Write(a.cos),
+                    Arg::Write(a.sin),
+                    Arg::from(total as i64),
+                    Arg::from(pairs as i32),
+                    Arg::from(1.0_f32),
+                ],
+            );
         }
         let constants: [Constant; 14] = [
             ("positions", ptr_unaligned(a.positions.dtype())),

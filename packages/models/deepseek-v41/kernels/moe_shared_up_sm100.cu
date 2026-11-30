@@ -55,7 +55,7 @@ static_assert(offsetof(evoserve_shared_up_call, error) == 128,
 namespace {
 
 static constexpr int kMaxDevices = 16;
-static constexpr int kNumKernelSlots = 18;
+static constexpr int kNumKernelSlots = 20;
 
 struct DeviceState {
   std::mutex init_mu;
@@ -1348,16 +1348,16 @@ __global__ void __cluster_dims__(1, 1, 2) __launch_bounds__(224, 1)
 }
 
 // Single-kernel 4-CTA `cluster=(1,1,4)` DSMEM split-K=4 fused `SharedUpSwigluQuant` (`BM in
-// {32, 64}`):
-// - Launches `n_tiles * tiles_m * 4` CTAs (`144` CTAs at BS=64 / `108` at DSpark BS=64 / `72` at
-//   BS=32 / `72` at BS=16 `BM=32`), filling up to 95% of 152 SMs in 1 wave while keeping the
-//   default `156 KiB` L1D carveout (`64.6 KiB` / `76.9 KiB` dynamic SMEM, `0 B` static SMEM).
+// {32, 64, 128}`):
+// - Launches `n_tiles * tiles_m * 4` CTAs (`72` CTAs at BS=64 `BM=128`, `72` at BS=32 `BM=64`,
+//   `72` at BS=16 `BM=32`), keeping the default `156 KiB` L1D carveout (`64.6 KiB` / `76.9 KiB` /
+//   `66.1 KiB` dynamic SMEM, `0 B` static SMEM) and leaving `76` SMs free for concurrent `router_aux`.
 // - Pre-`griddepcontrol.wait` prologue initializes uniform 33-arrival `mb_full` barriers,
 //   TMA-streams static weight slabs `0..pre_w-1` into `s_w`, and preloads the first 4096-K block
 //   of `w_sc` (all 10 slabs for `K=5120`).
-// - Post-mainloop dead `s_w/s_a` (`60–72 KiB`) hosts `12–24 KiB` `s_dsmem_f4` + `2–4 KiB`
-//   `s_up`/`s_gate` (`+0 B` extra SMEM, `0 B` HBM partials, `0` reduce launches). Each rank owns
-//   `CHUNK = BM / 4` rows (`8` @ BM=32, `16` @ BM=64), scatters 3 peer slices via full-duplex
+// - Post-mainloop dead `s_w/s_a` hosts `12–48 KiB` `s_dsmem_f4` + `2–8 KiB` `s_up`/`s_gate`
+//   (`+0 B` extra SMEM, `0 B` HBM partials, `0` reduce launches). Each rank owns `CHUNK = BM / 4`
+//   rows (`8` @ BM=32, `16` @ BM=64, `32` @ BM=128), scatters 3 peer slices via full-duplex
 //   `STAS.128`, reduces in-register into BF16 SMEM, and runs 4-warp parallel SwiGLU + MXFP8 quant.
 template <int BM, bool SWIZZLE>
 __global__ void __cluster_dims__(1, 1, 4) __launch_bounds__(224, 1)
@@ -1373,10 +1373,12 @@ __global__ void __cluster_dims__(1, 1, 4) __launch_bounds__(224, 1)
         int64_t depth,
         float limit) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
-  static_assert(BM == 32 || BM == 64, "shared_up_c4_dsmem_kernel supports BM in {32, 64}");
-  static constexpr int STAGES = 3;
+  static_assert(
+      BM == 32 || BM == 64 || BM == 128,
+      "shared_up_c4_dsmem_kernel supports BM in {32, 64, 128}");
+  static constexpr int STAGES = (BM == 128) ? 2 : 3;
   static constexpr int ACC_COLS = BM;
-  static constexpr int TMEM_COLS = 128;
+  static constexpr int TMEM_COLS = (BM == 128) ? 256 : 128;
   static constexpr uint32_t N_BITS = static_cast<uint32_t>(BM / 8) << 17;
   static constexpr uint32_t IDESC[4] = {
       0x08800000u | N_BITS | 0x00u,
@@ -1386,9 +1388,13 @@ __global__ void __cluster_dims__(1, 1, 4) __launch_bounds__(224, 1)
   };
   static constexpr int W_BYTES = 16384;
   static constexpr int A_BYTES = BM * 128;
-  static constexpr int CHUNK = BM / 4;  // 8 @ BM=32, 16 @ BM=64
-  static constexpr int NG = CHUNK / 4;  // 2 @ BM=32,  4 @ BM=64
+  static constexpr int CHUNK = BM / 4;  // 8 @ BM=32, 16 @ BM=64, 32 @ BM=128
+  static constexpr int NG = CHUNK / 4;  // 2 @ BM=32,  4 @ BM=64,  8 @ BM=128
   static constexpr uint32_t DSMEM_TX_BYTES = 3u * 128u * static_cast<uint32_t>(CHUNK) * 4u;
+  static_assert(
+      DSMEM_TX_BYTES + 2u * static_cast<uint32_t>(CHUNK) * 128u <=
+          static_cast<uint32_t>(STAGES) * static_cast<uint32_t>(W_BYTES + A_BYTES + 1024),
+      "c4_dsmem epilogue staging must fit strictly before s_mbars");
 
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint8_t (*s_w)[W_BYTES] = reinterpret_cast<uint8_t (*)[W_BYTES]>(smem_raw);
@@ -1542,8 +1548,15 @@ __global__ void __cluster_dims__(1, 1, 4) __launch_bounds__(224, 1)
             (BM >= 64 && m0 + 32 + lane < rows)
                 ? ld_global_u32(a_sc_ptr + static_cast<int64_t>(m0 + 32 + lane) * ks_w + ks)
                 : 0x7F7F7F7Fu;
-        reinterpret_cast<uint4*>(s_sfb[stage])[lane] =
-            make_uint4(as0, as1, 0x7F7F7F7Fu, 0x7F7F7F7Fu);
+        const uint32_t as2 =
+            (BM >= 128 && m0 + 64 + lane < rows)
+                ? ld_global_u32(a_sc_ptr + static_cast<int64_t>(m0 + 64 + lane) * ks_w + ks)
+                : 0x7F7F7F7Fu;
+        const uint32_t as3 =
+            (BM >= 128 && m0 + 96 + lane < rows)
+                ? ld_global_u32(a_sc_ptr + static_cast<int64_t>(m0 + 96 + lane) * ks_w + ks)
+                : 0x7F7F7F7Fu;
+        reinterpret_cast<uint4*>(s_sfb[stage])[lane] = make_uint4(as0, as1, as2, as3);
         asm volatile("fence.proxy.async.shared::cta;" : : : "memory");
         mbar_arrive(mb_full + static_cast<uint32_t>(stage) * 8u);
         if (++stage == STAGES) {
@@ -1605,8 +1618,8 @@ __global__ void __cluster_dims__(1, 1, 4) __launch_bounds__(224, 1)
       const uint32_t peer = (rank + static_cast<uint32_t>(step)) & 3u;
       const uint32_t peer_mc = peer * static_cast<uint32_t>(CHUNK);
       const uint32_t slot = static_cast<uint32_t>(3 - step);
-      float sv[CHUNK];
       if constexpr (CHUNK == 8) {
+        float sv[8];
         asm volatile(
             "tcgen05.ld.sync.aligned.32x32b.x8.b32 "
             "{%0,%1,%2,%3,%4,%5,%6,%7}, [%8];\n"
@@ -1614,23 +1627,37 @@ __global__ void __cluster_dims__(1, 1, 4) __launch_bounds__(224, 1)
             : "=f"(sv[0]), "=f"(sv[1]), "=f"(sv[2]), "=f"(sv[3]), "=f"(sv[4]), "=f"(sv[5]),
               "=f"(sv[6]), "=f"(sv[7])
             : "r"(td + peer_mc));
-      } else {
-        asm volatile(
-            "tcgen05.ld.sync.aligned.32x32b.x16.b32 "
-            "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, [%16];\n"
-            "tcgen05.wait::ld.sync.aligned;\n"
-            : "=f"(sv[0]), "=f"(sv[1]), "=f"(sv[2]), "=f"(sv[3]), "=f"(sv[4]), "=f"(sv[5]),
-              "=f"(sv[6]), "=f"(sv[7]), "=f"(sv[8]), "=f"(sv[9]), "=f"(sv[10]), "=f"(sv[11]),
-              "=f"(sv[12]), "=f"(sv[13]), "=f"(sv[14]), "=f"(sv[15])
-            : "r"(td + peer_mc));
-      }
 #pragma unroll
-      for (int g = 0; g < NG; ++g) {
-        shared_stas_cluster_f4(
-            &s_dsmem_f4[(slot * static_cast<uint32_t>(NG) + static_cast<uint32_t>(g)) * 128u + tid],
-            mb_dsmem,
-            peer,
-            make_float4(sv[g * 4 + 0], sv[g * 4 + 1], sv[g * 4 + 2], sv[g * 4 + 3]));
+        for (int g = 0; g < 2; ++g) {
+          shared_stas_cluster_f4(
+              &s_dsmem_f4[(slot * 2u + static_cast<uint32_t>(g)) * 128u + tid],
+              mb_dsmem,
+              peer,
+              make_float4(sv[g * 4 + 0], sv[g * 4 + 1], sv[g * 4 + 2], sv[g * 4 + 3]));
+        }
+      } else {
+        constexpr int HALVES = CHUNK / 16;  // 1 @ BM=64, 2 @ BM=128
+#pragma unroll
+        for (int half = 0; half < HALVES; ++half) {
+          float sv[16];
+          asm volatile(
+              "tcgen05.ld.sync.aligned.32x32b.x16.b32 "
+              "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, [%16];\n"
+              "tcgen05.wait::ld.sync.aligned;\n"
+              : "=f"(sv[0]), "=f"(sv[1]), "=f"(sv[2]), "=f"(sv[3]), "=f"(sv[4]), "=f"(sv[5]),
+                "=f"(sv[6]), "=f"(sv[7]), "=f"(sv[8]), "=f"(sv[9]), "=f"(sv[10]), "=f"(sv[11]),
+                "=f"(sv[12]), "=f"(sv[13]), "=f"(sv[14]), "=f"(sv[15])
+              : "r"(td + peer_mc + static_cast<uint32_t>(half * 16)));
+#pragma unroll
+          for (int g = 0; g < 4; ++g) {
+            const uint32_t g_idx = static_cast<uint32_t>(half * 4 + g);
+            shared_stas_cluster_f4(
+                &s_dsmem_f4[(slot * static_cast<uint32_t>(NG) + g_idx) * 128u + tid],
+                mb_dsmem,
+                peer,
+                make_float4(sv[g * 4 + 0], sv[g * 4 + 1], sv[g * 4 + 2], sv[g * 4 + 3]));
+          }
+        }
       }
     }
 
@@ -1641,8 +1668,8 @@ __global__ void __cluster_dims__(1, 1, 4) __launch_bounds__(224, 1)
     const int c64 = (warp & 1) * 32 + lane;
     __nv_bfloat16* const dst_bf16 = (warp < 2) ? s_gate : s_up;
 
-    float ov[CHUNK];
     if constexpr (CHUNK == 8) {
+      float ov[8];
       asm volatile(
           "tcgen05.ld.sync.aligned.32x32b.x8.b32 "
           "{%0,%1,%2,%3,%4,%5,%6,%7}, [%8];\n"
@@ -1650,28 +1677,49 @@ __global__ void __cluster_dims__(1, 1, 4) __launch_bounds__(224, 1)
           : "=f"(ov[0]), "=f"(ov[1]), "=f"(ov[2]), "=f"(ov[3]), "=f"(ov[4]), "=f"(ov[5]),
             "=f"(ov[6]), "=f"(ov[7])
           : "r"(td + own_mc));
-    } else {
-      asm volatile(
-          "tcgen05.ld.sync.aligned.32x32b.x16.b32 "
-          "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, [%16];\n"
-          "tcgen05.wait::ld.sync.aligned;\n"
-          : "=f"(ov[0]), "=f"(ov[1]), "=f"(ov[2]), "=f"(ov[3]), "=f"(ov[4]), "=f"(ov[5]),
-            "=f"(ov[6]), "=f"(ov[7]), "=f"(ov[8]), "=f"(ov[9]), "=f"(ov[10]), "=f"(ov[11]),
-            "=f"(ov[12]), "=f"(ov[13]), "=f"(ov[14]), "=f"(ov[15])
-          : "r"(td + own_mc));
-    }
-
-    mbar_wait(mb_dsmem, 0u);
-
+      mbar_wait(mb_dsmem, 0u);
 #pragma unroll
-    for (int g = 0; g < NG; ++g) {
-      const float4 p0 = s_dsmem_f4[(0u * static_cast<uint32_t>(NG) + static_cast<uint32_t>(g)) * 128u + tid];
-      const float4 p1 = s_dsmem_f4[(1u * static_cast<uint32_t>(NG) + static_cast<uint32_t>(g)) * 128u + tid];
-      const float4 p2 = s_dsmem_f4[(2u * static_cast<uint32_t>(NG) + static_cast<uint32_t>(g)) * 128u + tid];
-      dst_bf16[(g * 4 + 0) * 64 + c64] = __float2bfloat16(((ov[g * 4 + 0] + p0.x) + p1.x) + p2.x);
-      dst_bf16[(g * 4 + 1) * 64 + c64] = __float2bfloat16(((ov[g * 4 + 1] + p0.y) + p1.y) + p2.y);
-      dst_bf16[(g * 4 + 2) * 64 + c64] = __float2bfloat16(((ov[g * 4 + 2] + p0.z) + p1.z) + p2.z);
-      dst_bf16[(g * 4 + 3) * 64 + c64] = __float2bfloat16(((ov[g * 4 + 3] + p0.w) + p1.w) + p2.w);
+      for (int g = 0; g < 2; ++g) {
+        const float4 p0 = s_dsmem_f4[(0u * 2u + static_cast<uint32_t>(g)) * 128u + tid];
+        const float4 p1 = s_dsmem_f4[(1u * 2u + static_cast<uint32_t>(g)) * 128u + tid];
+        const float4 p2 = s_dsmem_f4[(2u * 2u + static_cast<uint32_t>(g)) * 128u + tid];
+        dst_bf16[(g * 4 + 0) * 64 + c64] = __float2bfloat16(((ov[g * 4 + 0] + p0.x) + p1.x) + p2.x);
+        dst_bf16[(g * 4 + 1) * 64 + c64] = __float2bfloat16(((ov[g * 4 + 1] + p0.y) + p1.y) + p2.y);
+        dst_bf16[(g * 4 + 2) * 64 + c64] = __float2bfloat16(((ov[g * 4 + 2] + p0.z) + p1.z) + p2.z);
+        dst_bf16[(g * 4 + 3) * 64 + c64] = __float2bfloat16(((ov[g * 4 + 3] + p0.w) + p1.w) + p2.w);
+      }
+    } else {
+      constexpr int HALVES = CHUNK / 16;  // 1 @ BM=64, 2 @ BM=128
+#pragma unroll
+      for (int half = 0; half < HALVES; ++half) {
+        float ov[16];
+        asm volatile(
+            "tcgen05.ld.sync.aligned.32x32b.x16.b32 "
+            "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, [%16];\n"
+            "tcgen05.wait::ld.sync.aligned;\n"
+            : "=f"(ov[0]), "=f"(ov[1]), "=f"(ov[2]), "=f"(ov[3]), "=f"(ov[4]), "=f"(ov[5]),
+              "=f"(ov[6]), "=f"(ov[7]), "=f"(ov[8]), "=f"(ov[9]), "=f"(ov[10]), "=f"(ov[11]),
+              "=f"(ov[12]), "=f"(ov[13]), "=f"(ov[14]), "=f"(ov[15])
+            : "r"(td + own_mc + static_cast<uint32_t>(half * 16)));
+        if (half == 0) {
+          mbar_wait(mb_dsmem, 0u);
+        }
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+          const uint32_t g_idx = static_cast<uint32_t>(half * 4 + g);
+          const float4 p0 =
+              s_dsmem_f4[(0u * static_cast<uint32_t>(NG) + g_idx) * 128u + tid];
+          const float4 p1 =
+              s_dsmem_f4[(1u * static_cast<uint32_t>(NG) + g_idx) * 128u + tid];
+          const float4 p2 =
+              s_dsmem_f4[(2u * static_cast<uint32_t>(NG) + g_idx) * 128u + tid];
+          const int rb = half * 16 + g * 4;
+          dst_bf16[(rb + 0) * 64 + c64] = __float2bfloat16(((ov[g * 4 + 0] + p0.x) + p1.x) + p2.x);
+          dst_bf16[(rb + 1) * 64 + c64] = __float2bfloat16(((ov[g * 4 + 1] + p0.y) + p1.y) + p2.y);
+          dst_bf16[(rb + 2) * 64 + c64] = __float2bfloat16(((ov[g * 4 + 2] + p0.z) + p1.z) + p2.z);
+          dst_bf16[(rb + 3) * 64 + c64] = __float2bfloat16(((ov[g * 4 + 3] + p0.w) + p1.w) + p2.w);
+        }
+      }
     }
 
     asm volatile("tcgen05.fence::before_thread_sync;" : : : "memory");
@@ -1837,7 +1885,7 @@ static_assert(
 
 template <int BM>
 constexpr size_t shared_up_c4_dsmem_smem_bytes() {
-  constexpr int STAGES = 3;
+  constexpr int STAGES = (BM == 128) ? 2 : 3;
   const size_t raw = static_cast<size_t>(STAGES) *
                          (16384u + static_cast<size_t>(BM) * 128u + 1024u) +
                      static_cast<size_t>(2 * STAGES + 2) * 8u + 16u;
@@ -1846,7 +1894,8 @@ constexpr size_t shared_up_c4_dsmem_smem_bytes() {
 
 static_assert(
     shared_up_c4_dsmem_smem_bytes<32>() <= 101376u &&
-        shared_up_c4_dsmem_smem_bytes<64>() <= 101376u,
+        shared_up_c4_dsmem_smem_bytes<64>() <= 101376u &&
+        shared_up_c4_dsmem_smem_bytes<128>() <= 101376u,
     "shared_up_c4_dsmem_kernel dynamic SMEM must stay <= 101,376 B (default 100 KiB SMEM / 156 KiB L1D carveout)");
 
 template <int BM, bool SWIZZLE>
@@ -2084,11 +2133,11 @@ extern "C" int32_t evoserve_launch(evoserve_shared_up_call* call, void* raw_stre
   const int64_t tiles_m = (call->rows + call->bm - 1) / call->bm;
   // Cap cluster=(1,1,4) count at <= 28 clusters (112 CTAs across 8 GPCs on GB200) so 1-CTA/SM
   // clusters never spill into a 2nd GPC wave or contend with concurrent `router_aux` (`rows=256`
-  // uses 36 clusters -> keep on `c2_dsmem` 72 CTAs, while `rows<=192` uses <=27 clusters in 1 wave).
-  const bool use_c4_dsmem = is_split && (call->bm == 32 || call->bm == 64) && (call->rows >= 17) &&
-                            (call->rows <= 256) && (call->depth >= 512) &&
-                            ((call->depth & 511) == 0) && (n_tiles > 0) && (tiles_m > 0) &&
-                            (n_tiles * tiles_m <= 28);
+  // with `bm=128` uses 18 clusters = 72 CTAs with 2x less weight TMA and 10 K-slabs/CTA).
+  const bool use_c4_dsmem =
+      is_split && (call->bm == 32 || call->bm == 64 || call->bm == 128) && (call->rows >= 17) &&
+      (call->rows <= 256) && (call->depth >= 512) && ((call->depth & 511) == 0) && (n_tiles > 0) &&
+      (tiles_m > 0) && (n_tiles * tiles_m <= 28);
   const bool use_c2_dsmem = !use_c4_dsmem && is_split && (call->bm == 64) && (call->rows >= 129) &&
                             (call->rows <= 256) && (call->depth >= 256) &&
                             ((call->depth & 255) == 0) && (n_tiles > 0) && (tiles_m > 0) &&
@@ -2117,7 +2166,7 @@ extern "C" int32_t evoserve_launch(evoserve_shared_up_call* call, void* raw_stre
                           static_cast<unsigned>(tiles_m),
                           limit,
                           stream);
-    } else {
+    } else if (call->bm == 64) {
       err = swizzle ? launch_shared_up_c4_dsmem<64, true>(
                           state,
                           17,
@@ -2131,6 +2180,27 @@ extern "C" int32_t evoserve_launch(evoserve_shared_up_call* call, void* raw_stre
                     : launch_shared_up_c4_dsmem<64, false>(
                           state,
                           16,
+                          call,
+                          w_tmap,
+                          *a_tmap_ptr,
+                          static_cast<unsigned>(n_tiles),
+                          static_cast<unsigned>(tiles_m),
+                          limit,
+                          stream);
+    } else {
+      err = swizzle ? launch_shared_up_c4_dsmem<128, true>(
+                          state,
+                          19,
+                          call,
+                          w_tmap,
+                          *a_tmap_ptr,
+                          static_cast<unsigned>(n_tiles),
+                          static_cast<unsigned>(tiles_m),
+                          limit,
+                          stream)
+                    : launch_shared_up_c4_dsmem<128, false>(
+                          state,
+                          18,
                           call,
                           w_tmap,
                           *a_tmap_ptr,

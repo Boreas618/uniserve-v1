@@ -4877,7 +4877,6 @@ dependencies = [
  "crossbeam-utils",
  "evoserve",
  "evoserve-core",
- "libc",
  "rmp-serde",
  "rustix",
  "serde",

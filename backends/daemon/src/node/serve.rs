@@ -1335,7 +1335,7 @@ impl CommandService for Node {
     }
 
     fn probe_line(&self, span: Duration) -> Option<String> {
-        self.probe_line_inner(span)
+        self.probe_line_completed(span)
     }
 
     fn probe_comparison(&self, switched: i64, span: Duration) -> Vec<String> {
@@ -1394,6 +1394,14 @@ impl Node {
 
     fn probe_line_inner(&self, span: Duration) -> Option<String> {
         format::line(
+            &self.recorder.store().stats(),
+            &self.recorder.probed(),
+            span,
+        )
+    }
+
+    fn probe_line_completed(&self, span: Duration) -> Option<String> {
+        format::completed_line(
             &self.recorder.store().stats(),
             &self.recorder.probed(),
             span,
@@ -2085,7 +2093,7 @@ impl Node {
                     tokio::select! {
                         () = token.cancelled() => break,
                         _ = second.tick() => {
-                            if let Some(line) = node.probe_line_inner(Duration::from_secs(1)) {
+                            if let Some(line) = node.probe_line_completed(Duration::from_secs(1)) {
                                 info!("probes: {line}");
                             }
                         }

@@ -117,7 +117,7 @@ pub(crate) fn layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> 
         .context("a worker group wider than a session states")?;
     let slots = first.model_runner.slots();
     // A media runner keeps no slot state: its requests' buffers lie in its media region.
-    let slot_bytes = match super::media::computes_tokens(text.model.as_ref()) {
+    let slot_bytes = match super::model::computes_tokens(text.model.as_ref()) {
         true => {
             StepRunner::slot_bytes(&text.config, text.model.as_ref())? / u64::from(slots.max(1))
         }

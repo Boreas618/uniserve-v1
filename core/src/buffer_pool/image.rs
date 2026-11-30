@@ -1779,8 +1779,11 @@ fn entry_from_image(e: &ImageEntry, blocks: usize) -> (res: Result<Entry, String
 fn table_from_image(t: &ImageTable, blocks: usize) -> (res: Result<Vec<(u32, Held)>, String>)
     ensures
         match res {
-            Ok(table) => table@.map_values(|e: (u32, Held)| (e.0, held_state(e.1)))
-                =~= t.0@.map_values(|e: (u32, ImageHeld)| (e.0, held_of(e.1))),
+            Ok(table) => {
+                &&& super::table_sorted(table@)
+                &&& table@.map_values(|e: (u32, Held)| (e.0, held_state(e.1)))
+                    =~= t.0@.map_values(|e: (u32, ImageHeld)| (e.0, held_of(e.1)))
+            }
             Err(_) => true,
         },
 {
@@ -1789,11 +1792,16 @@ fn table_from_image(t: &ImageTable, blocks: usize) -> (res: Result<Vec<(u32, Hel
     while i < t.0.len()
         invariant
             0 <= i <= t.0@.len(),
+            out@.len() == i,
+            super::table_sorted(out@),
             out@.map_values(|e: (u32, Held)| (e.0, held_state(e.1)))
                 =~= t.0@.map_values(|e: (u32, ImageHeld)| (e.0, held_of(e.1))).subrange(0, i as int),
         decreases t.0@.len() - i,
     {
         let (position, held) = t.0[i];
+        if i > 0 && position <= out[i - 1].0 {
+            return Err("an owner table's positions are not strictly ascending".to_owned());
+        }
         let h = match held {
             ImageHeld::Private(index) => Held::Private(block_from_image(index, blocks)?),
             ImageHeld::Shared(index) => Held::Shared(block_from_image(index, blocks)?),
@@ -1802,6 +1810,23 @@ fn table_from_image(t: &ImageTable, blocks: usize) -> (res: Result<Vec<(u32, Hel
         out.push((position, h));
         proof {
             assert(out@ =~= before.push((position, h)));
+            assert(super::table_sorted(out@)) by {
+                assert forall|a: int, b: int|
+                    #![trigger out@[a], out@[b]]
+                    0 <= a < b < out@.len() implies out@[a].0 < out@[b].0
+                by {
+                    if b < before.len() {
+                        assert(out@[a] == before[a] && out@[b] == before[b]);
+                    } else {
+                        assert(b == before.len());
+                        assert(out@[b].0 == position);
+                        if a < before.len() - 1 {
+                            assert(before[a].0 < before[before.len() - 1].0);
+                        }
+                        assert(before[before.len() - 1].0 < position);
+                    }
+                };
+            };
             let image_entries = t.0@.map_values(|e: (u32, ImageHeld)| (e.0, held_of(e.1)));
             assert(image_entries.subrange(0, i + 1) =~= image_entries.subrange(0, i as int).push(image_entries[i as int]));
         }
@@ -1813,7 +1838,11 @@ fn table_from_image(t: &ImageTable, blocks: usize) -> (res: Result<Vec<(u32, Hel
 fn owner_from_image(o: &ImageOwner, blocks: usize) -> (res: Result<Owner, String>)
     ensures
         match res {
-            Ok(owner) => owner.state() == o.state(),
+            Ok(owner) => {
+                &&& owner.state() == o.state()
+                &&& forall|c: int|
+                    0 <= c < owner.tables@.len() ==> super::table_sorted((#[trigger] owner.tables@[c])@)
+            }
             Err(_) => true,
         },
 {
@@ -1822,6 +1851,9 @@ fn owner_from_image(o: &ImageOwner, blocks: usize) -> (res: Result<Owner, String
     while i < o.tables.len()
         invariant
             0 <= i <= o.tables@.len(),
+            tables@.len() == i,
+            forall|c: int|
+                0 <= c < tables@.len() ==> super::table_sorted((#[trigger] tables@[c])@),
             tables@.map_values(
                 |t: Vec<(u32, Held)>| t@.map_values(|e: (u32, Held)| (e.0, held_state(e.1))),
             ) =~= o.tables@.map_values(
@@ -2361,7 +2393,11 @@ fn cache_from_image(image: &PoolImage, blocks: usize) -> (res: Result<DenseMap<K
 fn owners_from_image(image: &PoolImage, blocks: usize) -> (res: Result<DenseMap<(ClientId, OwnerId), Owner>, String>)
     ensures
         match res {
-            Ok(map) => map.wf() && owners_state(map.map_view()) == pairs_map(image.owners_pairs()),
+            Ok(map) => {
+                &&& map.wf()
+                &&& super::owner_tables_wf(map.map_view())
+                &&& owners_state(map.map_view()) == pairs_map(image.owners_pairs())
+            }
             Err(_) => true,
         },
 {
@@ -2371,6 +2407,7 @@ fn owners_from_image(image: &PoolImage, blocks: usize) -> (res: Result<DenseMap<
         invariant
             0 <= i <= image.owners@.len(),
             map.wf(),
+            super::owner_tables_wf(map.map_view()),
             owners_state(map.map_view()) =~= pairs_map(image.owners_pairs().subrange(0, i as int)),
         decreases image.owners@.len() - i,
     {
@@ -2879,6 +2916,150 @@ fn places_from_image(image: &PoolImage, held: usize) -> (res: Result<DenseMap<(u
     Ok(map)
 }
 
+/// Checks that no two fill copies in `copies` (within or across tasks) overlap on `(write, memory)`.
+fn copies_fill_disjoint_check(copies: &DenseMap<(QueueId, RequestId), Vec<Copy>>) -> (ok: bool)
+    requires
+        copies.wf(),
+    ensures
+        ok ==> super::copies_fill_disjoint(copies.map_view()),
+{
+    let mut a: usize = 0;
+    while a < copies.len()
+        invariant
+            copies.wf(),
+            0 <= a <= copies.keys_spec().len(),
+            forall|x: int|
+                #![trigger copies.vals_spec()[x]]
+                0 <= x < a ==> super::copy_list_fill_disjoint(copies.vals_spec()[x]@),
+            forall|x: int, y: int, i1: int, i2: int|
+                #![trigger copies.vals_spec()[x]@[i1], copies.vals_spec()[y]@[i2]]
+                0 <= x < a
+                    && 0 <= y < copies.keys_spec().len()
+                    && x != y
+                    && 0 <= i1 < copies.vals_spec()[x]@.len()
+                    && 0 <= i2 < copies.vals_spec()[y]@.len()
+                ==> super::copy_fill_disjoint_pair(copies.vals_spec()[x]@[i1], copies.vals_spec()[y]@[i2]),
+        decreases copies.keys_spec().len() - a,
+    {
+        let la = copies.val_at(a);
+        let mut i1: usize = 0;
+        while i1 < la.len()
+            invariant
+                copies.wf(),
+                a < copies.keys_spec().len(),
+                la@ == copies.vals_spec()[a as int]@,
+                0 <= i1 <= la@.len(),
+                forall|p: int, q: int|
+                    #![trigger la@[p], la@[q]]
+                    0 <= p < i1 && p < q < la@.len()
+                        ==> super::copy_fill_disjoint_pair(la@[p], la@[q]),
+                forall|y: int, p: int, i2: int|
+                    #![trigger la@[p], copies.vals_spec()[y]@[i2]]
+                    0 <= y < copies.keys_spec().len()
+                        && y != a as int
+                        && 0 <= p < i1
+                        && 0 <= i2 < copies.vals_spec()[y]@.len()
+                    ==> super::copy_fill_disjoint_pair(la@[p], copies.vals_spec()[y]@[i2]),
+            decreases la@.len() - i1,
+        {
+            let c1 = &la[i1];
+            if c1.fill {
+                let mut q: usize = i1 + 1;
+                while q < la.len()
+                    invariant
+                        i1 < la@.len(),
+                        c1 == &la@[i1 as int],
+                        c1.fill,
+                        i1 + 1 <= q <= la@.len(),
+                        forall|r: int|
+                            #![trigger la@[r]]
+                            i1 < r < q ==> super::copy_fill_disjoint_pair(la@[i1 as int], la@[r]),
+                    decreases la@.len() - q,
+                {
+                    let c2 = &la[q];
+                    if c2.fill && c1.write == c2.write && c1.memory.meets(c2.memory) {
+                        return false;
+                    }
+                    q = q + 1;
+                }
+                let mut b: usize = 0;
+                while b < copies.len()
+                    invariant
+                        copies.wf(),
+                        a < copies.keys_spec().len(),
+                        la@ == copies.vals_spec()[a as int]@,
+                        i1 < la@.len(),
+                        c1 == &la@[i1 as int],
+                        c1.fill,
+                        0 <= b <= copies.keys_spec().len(),
+                        forall|y: int, i2: int|
+                            #![trigger copies.vals_spec()[y]@[i2]]
+                            0 <= y < b
+                                && y != a as int
+                                && 0 <= i2 < copies.vals_spec()[y]@.len()
+                            ==> super::copy_fill_disjoint_pair(la@[i1 as int], copies.vals_spec()[y]@[i2]),
+                    decreases copies.keys_spec().len() - b,
+                {
+                    if b != a {
+                        let lb = copies.val_at(b);
+                        let mut i2: usize = 0;
+                        while i2 < lb.len()
+                            invariant
+                                copies.wf(),
+                                b < copies.keys_spec().len(),
+                                lb@ == copies.vals_spec()[b as int]@,
+                                c1 == &la@[i1 as int],
+                                c1.fill,
+                                0 <= i2 <= lb@.len(),
+                                forall|r: int|
+                                    #![trigger lb@[r]]
+                                    0 <= r < i2 ==> super::copy_fill_disjoint_pair(la@[i1 as int], lb@[r]),
+                            decreases lb@.len() - i2,
+                        {
+                            let c2 = &lb[i2];
+                            if c2.fill && c1.write == c2.write && c1.memory.meets(c2.memory) {
+                                return false;
+                            }
+                            i2 = i2 + 1;
+                        }
+                    }
+                    b = b + 1;
+                }
+            }
+            i1 = i1 + 1;
+        }
+        a = a + 1;
+    }
+    proof {
+        assert forall|k: (QueueId, RequestId)|
+            #![trigger copies.map_view()[k]]
+            copies.dom_spec().contains(k) implies super::copy_list_fill_disjoint(copies.map_view()[k]@)
+        by {
+            let idx = choose|idx: int|
+                0 <= idx < copies.keys_spec().len() && copies.keys_spec()[idx] == k;
+            copies.lemma_map_view_at(idx);
+        };
+        assert forall|k1: (QueueId, RequestId), k2: (QueueId, RequestId), i1: int, i2: int|
+            #![trigger copies.map_view()[k1]@[i1], copies.map_view()[k2]@[i2]]
+            copies.dom_spec().contains(k1)
+                && copies.dom_spec().contains(k2)
+                && k1 != k2
+                && 0 <= i1 < copies.map_view()[k1]@.len()
+                && 0 <= i2 < copies.map_view()[k2]@.len()
+            implies super::copy_fill_disjoint_pair(copies.map_view()[k1]@[i1], copies.map_view()[k2]@[i2])
+        by {
+            let x = choose|idx: int|
+                0 <= idx < copies.keys_spec().len() && copies.keys_spec()[idx] == k1;
+            let y = choose|idx: int|
+                0 <= idx < copies.keys_spec().len() && copies.keys_spec()[idx] == k2;
+            copies.lemma_map_view_at(x);
+            copies.lemma_map_view_at(y);
+            assert(x != y);
+        };
+    }
+    true
+}
+
 impl BufferPool {
     /// Reconstructs a pool from its [`PoolImage`]: the restored pool holds the representation
     /// invariant and its state is the image's ([`PoolImage::state`]); the counts the pool
@@ -3027,6 +3208,9 @@ impl BufferPool {
         let owners = owners_from_image(&image, num_blocks)?;
         let groups = groups_from_image(&image, num_blocks)?;
         let copies = copies_table_from_image(&image, num_blocks)?;
+        if !copies_fill_disjoint_check(&copies) {
+            return Err("the image's fill copies overlap on a block and memory".to_owned());
+        }
         let responses = responses_from_image(&image);
         let sessions = sessions_from_image(&image);
         let trial = trial_from_image(&image);

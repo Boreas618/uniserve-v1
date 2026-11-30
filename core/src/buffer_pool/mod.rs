@@ -146,23 +146,91 @@ impl Memories {
         c
     }
 
+    /// Whether the two sets share a memory (spec).
+    pub(crate) open spec fn meets_spec(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    /// Whether every memory of `other` is in this set (spec).
+    pub(crate) open spec fn holds_spec(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// The memories of this set that `other` lacks (spec).
+    pub(crate) open spec fn without_spec(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    /// Union of two memory sets (spec).
+    pub(crate) open spec fn union_spec(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Bitset membership for memory index `m < 64` (spec).
+    pub(crate) open spec fn contains_bit(self, m: u8) -> bool {
+        m < 64 && (self.0 & (1u64 << (m as u64))) != 0
+    }
+
+    /// Recursive finite set of bits `< n` set in `mask`.
+    pub(crate) open spec fn bits_set_below(mask: u64, n: nat) -> Set<u8>
+        decreases n,
+    {
+        if n == 0 {
+            Set::empty()
+        } else {
+            let prev = Self::bits_set_below(mask, (n - 1) as nat);
+            let m = (n - 1) as u8;
+            if m < 64 && (mask & (1u64 << (m as u64))) != 0 {
+                prev.insert(m)
+            } else {
+                prev
+            }
+        }
+    }
+
+    /// Finite set of memory indices `< 64` present in this bitmask.
+    pub(crate) open spec fn to_set_spec(self) -> Set<u8> {
+        Self::bits_set_below(self.0, 64)
+    }
+
     /// Whether the two sets share a memory.
-    pub(crate) fn meets(self, other: Self) -> bool {
+    pub(crate) fn meets(self, other: Self) -> (res: bool)
+        ensures
+            res <==> self.meets_spec(other),
+    {
         (self.0 & other.0) != 0
     }
 
     /// Whether every memory of `other` is in this set.
-    pub(crate) fn holds(self, other: Self) -> bool {
+    pub(crate) fn holds(self, other: Self) -> (res: bool)
+        ensures
+            res <==> self.holds_spec(other),
+    {
         (self.0 & other.0) == other.0
     }
 
     /// The memories of this set that `other` lacks.
-    pub(crate) fn without(self, other: Self) -> Self {
-        Self(self.0 & !other.0)
+    pub(crate) fn without(self, other: Self) -> (res: Self)
+        ensures
+            res == self.without_spec(other),
+            !res.meets_spec(other),
+            self.holds_spec(res),
+    {
+        let s0 = self.0;
+        let o0 = other.0;
+        let res = Self(s0 & !o0);
+        proof {
+            assert(((s0 & !o0) & o0) == 0u64) by (bit_vector);
+            assert((s0 & (s0 & !o0)) == (s0 & !o0)) by (bit_vector);
+        }
+        res
     }
 
     /// Intersection of two memory sets.
-    pub(crate) fn intersect(self, other: Self) -> Self {
+    pub(crate) fn intersect(self, other: Self) -> (res: Self)
+        ensures
+            res.0 == (self.0 & other.0),
+    {
         Self(self.0 & other.0)
     }
 
@@ -187,19 +255,141 @@ impl Memories {
         out
     }
 
+    /// Bitmask of the lowest `m` bits (`0..m`).
+    pub(crate) open spec fn low_bits(m: u8) -> u64 {
+        if m >= 64 {
+            u64::MAX
+        } else {
+            sub(1u64 << (m as u64), 1u64)
+        }
+    }
+
     /// Each memory of the set as a singleton set, by ascending number.
-    pub(crate) fn each_vec(self) -> Vec<Self> {
+    pub(crate) fn each_vec(self) -> (res: Vec<Self>)
+        ensures
+            forall|i: int| 0 <= i < res@.len() ==> {
+                &&& res@[i].0 != 0
+                &&& self.holds_spec(res@[i])
+            },
+            forall|i: int, j: int|
+                #![trigger res@[i], res@[j]]
+                0 <= i < j < res@.len() ==> !res@[i].meets_spec(res@[j]),
+            forall|other: Self|
+                #![trigger self.meets_spec(other)]
+                (forall|i: int| 0 <= i < res@.len() ==> !(#[trigger] res@[i]).meets_spec(other))
+                    ==> !self.meets_spec(other),
+    {
+        let s0 = self.0;
         let mut out: Vec<Self> = Vec::new();
+        let mut seen: u64 = 0;
         let mut m: u8 = 0;
+        proof {
+            let z: u64 = 0u64;
+            assert(Self::low_bits(0) == 0u64) by (bit_vector);
+            assert((s0 & z) == 0u64) by (bit_vector) requires z == 0u64;
+            assert forall|other: Self|
+                #![trigger Self(seen).meets_spec(other)]
+                !Self(seen).meets_spec(other)
+            by {
+                let o0 = other.0;
+                assert((0u64 & o0) == 0u64) by (bit_vector);
+            };
+        }
         while m < 64
             invariant
                 0 <= m <= 64,
+                s0 == self.0,
+                seen == (s0 & Self::low_bits(m)),
+                forall|i: int| 0 <= i < out@.len() ==> {
+                    &&& out@[i].0 != 0
+                    &&& self.holds_spec(out@[i])
+                    &&& (seen & out@[i].0) == out@[i].0
+                },
+                forall|i: int, j: int|
+                    #![trigger out@[i], out@[j]]
+                    0 <= i < j < out@.len() ==> !out@[i].meets_spec(out@[j]),
+                forall|other: Self|
+                    #![trigger Self(seen).meets_spec(other)]
+                    (forall|i: int| 0 <= i < out@.len() ==> !(#[trigger] out@[i]).meets_spec(other))
+                        ==> !Self(seen).meets_spec(other),
             decreases 64 - m,
         {
-            if (self.0 & (1u64 << (m as u64))) != 0 {
-                out.push(Self::one(m));
+            let bit: u64 = 1u64 << (m as u64);
+            let ghost next_mask = Self::low_bits((m + 1) as u8);
+            let ghost cur_mask = Self::low_bits(m);
+            proof {
+                assert(next_mask == (cur_mask | bit)) by (bit_vector)
+                    requires
+                        m < 64,
+                        bit == (1u64 << (m as u64)),
+                        cur_mask == sub(1u64 << (m as u64), 1u64),
+                        next_mask == (if m + 1 >= 64 { u64::MAX } else { sub(1u64 << ((m + 1) as u64), 1u64) });
+                assert((cur_mask & bit) == 0u64) by (bit_vector)
+                    requires m < 64, bit == (1u64 << (m as u64)), cur_mask == sub(1u64 << (m as u64), 1u64);
+            }
+            if (s0 & bit) != 0 {
+                let single = Self(bit);
+                let ghost prev_seen = seen;
+                let ghost prev_out = out@;
+                proof {
+                    assert(bit != 0u64) by (bit_vector) requires m < 64, bit == (1u64 << (m as u64));
+                    assert((s0 & bit) == bit) by (bit_vector)
+                        requires (s0 & bit) != 0, m < 64, bit == (1u64 << (m as u64));
+                    assert((prev_seen & bit) == 0u64) by (bit_vector)
+                        requires prev_seen == (s0 & cur_mask), (cur_mask & bit) == 0u64;
+                    assert forall|i: int| 0 <= i < prev_out.len() implies !prev_out[i].meets_spec(single) by {
+                        let oi = prev_out[i].0;
+                        assert((oi & bit) == 0u64) by (bit_vector)
+                            requires (prev_seen & oi) == oi, (prev_seen & bit) == 0u64;
+                    };
+                }
+                seen = seen | bit;
+                out.push(single);
+                proof {
+                    assert(seen == (s0 & next_mask)) by (bit_vector)
+                        requires prev_seen == (s0 & cur_mask), next_mask == (cur_mask | bit),
+                            (s0 & bit) == bit, seen == (prev_seen | bit);
+                    assert forall|i: int| 0 <= i < out@.len() implies {
+                        &&& out@[i].0 != 0
+                        &&& self.holds_spec(out@[i])
+                        &&& (seen & out@[i].0) == out@[i].0
+                    } by {
+                        if i < prev_out.len() {
+                            let oi = prev_out[i].0;
+                            assert(((prev_seen | bit) & oi) == oi) by (bit_vector)
+                                requires (prev_seen & oi) == oi;
+                        } else {
+                            assert(((prev_seen | bit) & bit) == bit) by (bit_vector);
+                        }
+                    };
+                    assert forall|other: Self|
+                        #![trigger Self(seen).meets_spec(other)]
+                        (forall|i: int| 0 <= i < out@.len() ==> !(#[trigger] out@[i]).meets_spec(other))
+                            implies !Self(seen).meets_spec(other)
+                    by {
+                        assert forall|i: int| 0 <= i < prev_out.len() implies !prev_out[i].meets_spec(other) by {
+                            assert(out@[i] == prev_out[i]);
+                        };
+                        assert(!Self(prev_seen).meets_spec(other));
+                        assert(out@[prev_out.len() as int] == single);
+                        assert(!single.meets_spec(other));
+                        let o0 = other.0;
+                        assert(((prev_seen | bit) & o0) == 0u64) by (bit_vector)
+                            requires (prev_seen & o0) == 0u64, (bit & o0) == 0u64;
+                    };
+                }
+            } else {
+                proof {
+                    assert(seen == (s0 & next_mask)) by (bit_vector)
+                        requires seen == (s0 & cur_mask), next_mask == (cur_mask | bit),
+                            (s0 & bit) == 0u64;
+                }
             }
             m = m + 1;
+        }
+        proof {
+            assert(seen == s0) by (bit_vector)
+                requires seen == (s0 & u64::MAX);
         }
         out
     }
@@ -220,8 +410,35 @@ impl Validity {
     /// Valid in no memory: a block before the copy or the batch that writes it.
     pub(crate) const NOWHERE: Self = Self::In(Memories::NONE);
 
+    /// Spec form of [`Self::meets`].
+    pub(crate) open spec fn meets_spec(self, memories: Memories) -> bool {
+        match self {
+            Self::Everywhere => memories.0 != 0,
+            Self::In(valid) => valid.meets_spec(memories),
+        }
+    }
+
+    /// Spec form of [`Self::lacking`].
+    pub(crate) open spec fn lacking_spec(self, memories: Memories) -> Memories {
+        match self {
+            Self::Everywhere => Memories::NONE,
+            Self::In(valid) => memories.without_spec(valid),
+        }
+    }
+
+    /// Spec set of memory indices `< 64` in which this block is valid.
+    pub(crate) open spec fn to_set_spec(self) -> Set<u8> {
+        match self {
+            Self::Everywhere => Memories::bits_set_below(u64::MAX, 64),
+            Self::In(valid) => valid.to_set_spec(),
+        }
+    }
+
     /// Whether the content is valid in a memory of `memories`.
-    pub(crate) fn meets(self, memories: Memories) -> bool {
+    pub(crate) fn meets(self, memories: Memories) -> (res: bool)
+        ensures
+            res <==> self.meets_spec(memories),
+    {
         match self {
             Self::Everywhere => !memories.is_empty(),
             Self::In(valid) => valid.meets(memories),
@@ -229,7 +446,13 @@ impl Validity {
     }
 
     /// Whether the content is valid in every memory of `memories`.
-    pub(crate) fn holds(self, memories: Memories) -> bool {
+    pub(crate) fn holds(self, memories: Memories) -> (res: bool)
+        ensures
+            res <==> match self {
+                Self::Everywhere => true,
+                Self::In(valid) => valid.holds_spec(memories),
+            },
+    {
         match self {
             Self::Everywhere => true,
             Self::In(valid) => valid.holds(memories),
@@ -237,10 +460,29 @@ impl Validity {
     }
 
     /// The memories of `memories` the content is not valid in.
-    pub(crate) fn lacking(self, memories: Memories) -> Memories {
+    pub(crate) fn lacking(self, memories: Memories) -> (res: Memories)
+        ensures
+            res == self.lacking_spec(memories),
+            !self.meets_spec(res),
+            memories.holds_spec(res),
+    {
         match self {
-            Self::Everywhere => Memories::NONE,
-            Self::In(valid) => memories.without(valid),
+            Self::Everywhere => {
+                proof {
+                    let m0 = memories.0;
+                    assert((m0 & 0u64) == 0u64) by (bit_vector);
+                }
+                Memories::NONE
+            }
+            Self::In(valid) => {
+                let res = memories.without(valid);
+                proof {
+                    let v0 = valid.0;
+                    let r0 = res.0;
+                    assert((v0 & r0) == (r0 & v0)) by (bit_vector);
+                }
+                res
+            }
         }
     }
 
@@ -407,72 +649,314 @@ impl Held {
     }
 }
 
+/// Strictly ascending position order on one owner block table.
+pub(crate) open spec fn table_sorted(table: Seq<(u32, Held)>) -> bool {
+    forall|i: int, j: int|
+        #![trigger table[i], table[j]]
+        0 <= i < j < table.len() ==> table[i].0 < table[j].0
+}
+
+/// Abstract map view of a sorted owner block table (`position -> Held`).
+pub(crate) open spec fn table_has_pos(table: Seq<(u32, Held)>, pos: u32) -> bool {
+    exists|i: int| 0 <= i < table.len() && (#[trigger] table[i]).0 == pos
+}
+
+/// Looks up `pos` in a sorted owner block table (spec).
+pub(crate) open spec fn table_lookup_spec(table: Seq<(u32, Held)>, pos: u32) -> Option<Held> {
+    if table_has_pos(table, pos) {
+        let i = choose|i: int| 0 <= i < table.len() && (#[trigger] table[i]).0 == pos;
+        Some(table[i].1)
+    } else {
+        None
+    }
+}
+
 /// Looks up `pos` in a position-sorted owner table `Vec<(u32, Held)>`.
-pub(crate) fn table_get(table: &[(u32, Held)], pos: u32) -> Option<Held> {
+pub(crate) fn table_get(table: &[(u32, Held)], pos: u32) -> (res: Option<Held>)
+    ensures
+        table_sorted(table@) ==> res == table_lookup_spec(table@, pos),
+{
     let mut lo: usize = 0;
     let mut hi: usize = table.len();
     while lo < hi
         invariant
             0 <= lo <= hi <= table@.len(),
+            table_sorted(table@) ==> forall|k: int| 0 <= k < lo ==> (#[trigger] table@[k]).0 < pos,
+            table_sorted(table@) ==> forall|k: int| hi <= k < table@.len() ==> pos < (#[trigger] table@[k]).0,
         decreases hi - lo,
     {
         let mid = lo + (hi - lo) / 2;
         if table[mid].0 == pos {
+            proof {
+                if table_sorted(table@) {
+                    assert(table@[mid as int].0 == pos);
+                    assert(table_has_pos(table@, pos));
+                    let chosen = choose|i: int| 0 <= i < table@.len() && (#[trigger] table@[i]).0 == pos;
+                    if chosen < mid as int {
+                        assert(table@[chosen].0 < table@[mid as int].0);
+                    } else if chosen > mid as int {
+                        assert(table@[mid as int].0 < table@[chosen].0);
+                    }
+                    assert(chosen == mid as int);
+                }
+            }
             return Some(table[mid].1);
         } else if table[mid].0 < pos {
+            proof {
+                if table_sorted(table@) {
+                    assert forall|k: int| 0 <= k < mid + 1 implies (#[trigger] table@[k]).0 < pos by {
+                        if k < mid as int {
+                            assert(table@[k].0 < table@[mid as int].0);
+                        }
+                    };
+                }
+            }
             lo = mid + 1;
         } else {
+            proof {
+                if table_sorted(table@) {
+                    assert forall|k: int| mid <= k < table@.len() implies pos < (#[trigger] table@[k]).0 by {
+                        if k > mid as int {
+                            assert(table@[mid as int].0 < table@[k].0);
+                        }
+                    };
+                }
+            }
             hi = mid;
+        }
+    }
+    proof {
+        if table_sorted(table@) {
+            assert(!table_has_pos(table@, pos)) by {
+                if table_has_pos(table@, pos) {
+                    let i = choose|i: int| 0 <= i < table@.len() && (#[trigger] table@[i]).0 == pos;
+                    if i < lo as int {
+                        assert(table@[i].0 < pos);
+                    } else {
+                        assert(pos < table@[i].0);
+                    }
+                }
+            };
         }
     }
     None
 }
 
 /// Inserts `(pos, val)` into a position-sorted owner table, returning any previous entry at `pos`.
-pub(crate) fn table_insert(table: &mut Vec<(u32, Held)>, pos: u32, val: Held) -> Option<Held> {
+pub(crate) fn table_insert(table: &mut Vec<(u32, Held)>, pos: u32, val: Held) -> (prev: Option<Held>)
+    requires
+        table_sorted(old(table)@),
+    ensures
+        table_sorted(final(table)@),
+{
     let mut lo: usize = 0;
     let mut hi: usize = table.len();
     while lo < hi
         invariant
+            table_sorted(table@),
+            table@ == old(table)@,
             0 <= lo <= hi <= table@.len(),
+            forall|k: int| 0 <= k < lo ==> (#[trigger] table@[k]).0 < pos,
+            forall|k: int| hi <= k < table@.len() ==> pos <= (#[trigger] table@[k]).0,
         decreases hi - lo,
     {
         let mid = lo + (hi - lo) / 2;
         if table[mid].0 < pos {
+            proof {
+                assert forall|k: int| 0 <= k < mid + 1 implies (#[trigger] table@[k]).0 < pos by {
+                    if k < mid as int {
+                        assert(table@[k].0 < table@[mid as int].0);
+                    }
+                };
+            }
             lo = mid + 1;
         } else {
+            proof {
+                assert forall|k: int| mid <= k < table@.len() implies pos <= (#[trigger] table@[k]).0 by {
+                    if k > mid as int {
+                        assert(table@[mid as int].0 < table@[k].0);
+                    }
+                };
+            }
             hi = mid;
         }
     }
+    let ghost pre = table@;
     if lo < table.len() && table[lo].0 == pos {
         let prev = table[lo].1;
         table.set(lo, (pos, val));
+        proof {
+            assert(table_sorted(table@)) by {
+                assert forall|i: int, j: int|
+                    #![trigger table@[i], table@[j]]
+                    0 <= i < j < table@.len() implies table@[i].0 < table@[j].0
+                by {
+                    assert(table@[i].0 == pre[i].0);
+                    assert(table@[j].0 == pre[j].0);
+                };
+            };
+        }
         Some(prev)
     } else {
         table.insert(lo, (pos, val));
+        proof {
+            assert(table_sorted(table@)) by {
+                assert forall|i: int, j: int|
+                    #![trigger table@[i], table@[j]]
+                    0 <= i < j < table@.len() implies table@[i].0 < table@[j].0
+                by {
+                    if j < lo as int {
+                        assert(table@[i] == pre[i] && table@[j] == pre[j]);
+                    } else if j == lo as int {
+                        assert(table@[i] == pre[i] && table@[j].0 == pos);
+                    } else if i == lo as int {
+                        assert(table@[i].0 == pos && table@[j] == pre[j - 1]);
+                        if j - 1 == lo as int {
+                            assert(pos <= pre[lo as int].0 && pre[lo as int].0 != pos);
+                        } else {
+                            assert(pos <= pre[lo as int].0 && pre[lo as int].0 < pre[j - 1].0);
+                        }
+                    } else if i < lo as int {
+                        assert(table@[i] == pre[i] && table@[j] == pre[j - 1]);
+                    } else {
+                        assert(table@[i] == pre[i - 1] && table@[j] == pre[j - 1]);
+                    }
+                };
+            };
+        }
         None
     }
 }
 
 /// Removes `pos` from a position-sorted owner table, returning its previous entry if present.
-pub(crate) fn table_remove(table: &mut Vec<(u32, Held)>, pos: u32) -> Option<Held> {
+pub(crate) fn table_remove(table: &mut Vec<(u32, Held)>, pos: u32) -> (prev: Option<Held>)
+    requires
+        table_sorted(old(table)@),
+    ensures
+        table_sorted(final(table)@),
+        prev == table_lookup_spec(old(table)@, pos),
+        table_lookup_spec(final(table)@, pos).is_none(),
+        forall|p: u32| p != pos ==> table_lookup_spec(final(table)@, p) == table_lookup_spec(old(table)@, p),
+{
     let mut lo: usize = 0;
     let mut hi: usize = table.len();
     while lo < hi
         invariant
+            table_sorted(table@),
+            table@ == old(table)@,
             0 <= lo <= hi <= table@.len(),
+            forall|k: int| 0 <= k < lo ==> (#[trigger] table@[k]).0 < pos,
+            forall|k: int| hi <= k < table@.len() ==> pos <= (#[trigger] table@[k]).0,
         decreases hi - lo,
     {
         let mid = lo + (hi - lo) / 2;
         if table[mid].0 < pos {
+            proof {
+                assert forall|k: int| 0 <= k < mid + 1 implies (#[trigger] table@[k]).0 < pos by {
+                    if k < mid as int {
+                        assert(table@[k].0 < table@[mid as int].0);
+                    }
+                };
+            }
             lo = mid + 1;
         } else {
+            proof {
+                assert forall|k: int| mid <= k < table@.len() implies pos <= (#[trigger] table@[k]).0 by {
+                    if k > mid as int {
+                        assert(table@[mid as int].0 < table@[k].0);
+                    }
+                };
+            }
             hi = mid;
         }
     }
+    let ghost pre = table@;
     if lo < table.len() && table[lo].0 == pos {
-        Some(table.remove(lo).1)
+        let removed = table.remove(lo).1;
+        proof {
+            assert(pre[lo as int].0 == pos);
+            assert(table_has_pos(pre, pos));
+            let c_old = choose|i: int| 0 <= i < pre.len() && (#[trigger] pre[i]).0 == pos;
+            assert(c_old == lo as int) by {
+                if c_old < lo as int {
+                    assert(pre[c_old].0 < pre[lo as int].0);
+                } else if c_old > lo as int {
+                    assert(pre[lo as int].0 < pre[c_old].0);
+                }
+            };
+            assert(table_sorted(table@)) by {
+                assert forall|i: int, j: int|
+                    #![trigger table@[i], table@[j]]
+                    0 <= i < j < table@.len() implies table@[i].0 < table@[j].0
+                by {
+                    let oi = if i < lo as int { i } else { i + 1 };
+                    let oj = if j < lo as int { j } else { j + 1 };
+                    assert(table@[i] == pre[oi] && table@[j] == pre[oj]);
+                };
+            };
+            assert(!table_has_pos(table@, pos)) by {
+                if table_has_pos(table@, pos) {
+                    let i = choose|i: int| 0 <= i < table@.len() && (#[trigger] table@[i]).0 == pos;
+                    let oi = if i < lo as int { i } else { i + 1 };
+                    assert(table@[i] == pre[oi]);
+                    if oi < lo as int {
+                        assert(pre[oi].0 < pre[lo as int].0);
+                    } else {
+                        assert(pre[lo as int].0 < pre[oi].0);
+                    }
+                }
+            };
+            assert forall|p: u32| p != pos implies
+                table_lookup_spec(table@, p) == table_lookup_spec(pre, p)
+            by {
+                assert(table_has_pos(table@, p) == table_has_pos(pre, p)) by {
+                    if table_has_pos(table@, p) {
+                        let i = choose|i: int| 0 <= i < table@.len() && (#[trigger] table@[i]).0 == p;
+                        let oi = if i < lo as int { i } else { i + 1 };
+                        assert(pre[oi] == table@[i]);
+                    }
+                    if table_has_pos(pre, p) {
+                        let i = choose|i: int| 0 <= i < pre.len() && (#[trigger] pre[i]).0 == p;
+                        assert(i != lo as int);
+                        if i < lo as int {
+                            assert(table@[i] == pre[i]);
+                        } else {
+                            assert(table@[i - 1] == pre[i]);
+                        }
+                    }
+                };
+                if table_has_pos(pre, p) {
+                    let i1 = choose|i: int| 0 <= i < table@.len() && (#[trigger] table@[i]).0 == p;
+                    let i2 = choose|i: int| 0 <= i < pre.len() && (#[trigger] pre[i]).0 == p;
+                    let oi = if i1 < lo as int { i1 } else { i1 + 1 };
+                    assert(pre[oi] == table@[i1]);
+                    assert(oi == i2) by {
+                        if oi < i2 {
+                            assert(pre[oi].0 < pre[i2].0);
+                        } else if oi > i2 {
+                            assert(pre[i2].0 < pre[oi].0);
+                        }
+                    };
+                }
+            };
+        }
+        Some(removed)
     } else {
+        proof {
+            assert(!table_has_pos(pre, pos)) by {
+                if table_has_pos(pre, pos) {
+                    let i = choose|i: int| 0 <= i < pre.len() && (#[trigger] pre[i]).0 == pos;
+                    if i < lo as int {
+                        assert(pre[i].0 < pos);
+                    } else if i == lo as int {
+                        assert(pre[lo as int].0 != pos);
+                    } else {
+                        assert(pre[lo as int].0 < pre[i].0);
+                        assert(pos <= pre[lo as int].0);
+                    }
+                }
+            };
+        }
         None
     }
 }
@@ -689,6 +1173,88 @@ impl Deadline {
         match self {
             Self::At(time) => Some(time),
             Self::Passed => None,
+        }
+    }
+}
+
+/// Every owner's per-class block table has strictly ascending positions (`table_sorted`).
+pub(crate) open spec fn owner_tables_wf(owners: Map<(ClientId, OwnerId), Owner>) -> bool {
+    forall|o: (ClientId, OwnerId), cls: int|
+        #![trigger owners[o].tables@[cls]]
+        owners.dom().contains(o) && 0 <= cls < owners[o].tables@.len()
+            ==> table_sorted(owners[o].tables@[cls]@)
+}
+
+/// P8 pair predicate: two fill copies never target overlapping memories of the same block.
+pub(crate) open spec fn copy_fill_disjoint_pair(c1: Copy, c2: Copy) -> bool {
+    !(c1.fill && c2.fill && c1.write == c2.write && c1.memory.meets_spec(c2.memory))
+}
+
+/// P8 intra-task fill disjointness: no two fill copies in one task overlap on `(write, memory)`.
+pub(crate) open spec fn copy_list_fill_disjoint(list: Seq<Copy>) -> bool {
+    forall|i: int, j: int|
+        #![trigger list[i], list[j]]
+        0 <= i < j < list.len() ==> copy_fill_disjoint_pair(list[i], list[j])
+}
+
+/// P8 cross-task and intra-task fill disjointness across all in-flight copies.
+pub(crate) open spec fn copies_fill_disjoint(
+    copies: Map<(QueueId, RequestId), Vec<Copy>>,
+) -> bool {
+    &&& forall|k: (QueueId, RequestId)|
+        #![trigger copies[k]]
+        copies.dom().contains(k) ==> copy_list_fill_disjoint(copies[k]@)
+    &&& forall|k1: (QueueId, RequestId), k2: (QueueId, RequestId), i1: int, i2: int|
+        #![trigger copies[k1]@[i1], copies[k2]@[i2]]
+        copies.dom().contains(k1)
+            && copies.dom().contains(k2)
+            && k1 != k2
+            && 0 <= i1 < copies[k1]@.len()
+            && 0 <= i2 < copies[k2]@.len()
+        ==> copy_fill_disjoint_pair(copies[k1]@[i1], copies[k2]@[i2])
+}
+
+/// Whether any in-flight copy in `copies` fills a memory overlapping `memory` of `block_id`.
+pub(crate) open spec fn copies_has_fill(
+    copies: Map<(QueueId, RequestId), Vec<Copy>>,
+    block_id: BlockId,
+    memory: Memories,
+) -> bool {
+    exists|k: (QueueId, RequestId), j: int|
+        #![trigger copies[k]@[j]]
+        copies.dom().contains(k)
+            && 0 <= j < copies[k]@.len()
+            && copies[k]@[j].fill
+            && copies[k]@[j].write == block_id
+            && copies[k]@[j].memory.meets_spec(memory)
+}
+
+/// Concrete P5 trial-visibility check for `maker` seen by `client`.
+pub(crate) open spec fn spec_visible_client(
+    sessions: Map<ClientId, u64>,
+    maker: Option<u64>,
+    client: ClientId,
+) -> bool {
+    match maker {
+        None => true,
+        Some(m) => sessions.dom().contains(client) && sessions[client] == m,
+    }
+}
+
+/// Concrete P5 visibility stamp of a copy created by `client`.
+pub(crate) open spec fn spec_made_by_client(
+    sessions: Map<ClientId, u64>,
+    trial: Map<u64, bool>,
+    client: ClientId,
+) -> Option<u64> {
+    if !sessions.dom().contains(client) {
+        None
+    } else {
+        let epoch = sessions[client];
+        if trial.dom().contains(epoch) && !trial[epoch] {
+            None
+        } else {
+            Some(epoch)
         }
     }
 }
@@ -1002,6 +1568,35 @@ impl BufferPool {
         self.regions@.len()
     }
 
+    /// Spec predicate for concrete P8 fill-copy disjointness across all in-flight copies.
+    pub closed spec fn fill_copies_disjoint_spec(&self) -> bool {
+        copies_fill_disjoint(self.copies.map_view())
+    }
+
+    /// Spec predicate for strictly ascending owner block tables (`table_sorted`).
+    pub closed spec fn owner_tables_sorted_spec(&self) -> bool {
+        owner_tables_wf(self.owners.map_view())
+    }
+
+    /// Spec predicate: `epoch` is not on trial if present in `self.trial`.
+    pub closed spec fn trial_cleared_spec(&self, epoch: u64) -> bool {
+        self.trial.dom_spec().contains(epoch) ==> !self.trial.map_view()[epoch]
+    }
+
+    /// Spec predicate: no device or host cache copy retains `Some(epoch)` as its trial maker (P5).
+    pub closed spec fn cache_clears_epoch_spec(&self, epoch: u64) -> bool {
+        forall|k: Key|
+            #![trigger self.cache.map_view()[k]]
+            self.cache.dom_spec().contains(k) ==> {
+                let e = self.cache.map_view()[k];
+                &&& (forall|d: int| 0 <= d < e.device@.len() ==> (#[trigger] e.device@[d]).1 != Some(epoch))
+                &&& match e.host {
+                    Some((_, m, _)) => m != Some(epoch),
+                    None => true,
+                }
+            }
+    }
+
     /// Core verified inductive invariant of [`BufferPool`].
     ///
     /// Guarantees P3 (disjointness of all live block runs from each other and from region
@@ -1024,8 +1619,10 @@ impl BufferPool {
         &&& self.classes.wf()
         &&& self.cache.wf()
         &&& self.owners.wf()
+        &&& owner_tables_wf(self.owners.map_view())
         &&& self.groups.wf()
         &&& self.copies.wf()
+        &&& copies_fill_disjoint(self.copies.map_view())
         &&& self.responses.wf()
         &&& self.sessions.wf()
         &&& self.trial.wf()
@@ -1483,6 +2080,7 @@ impl BufferPool {
             final(self).groups == old(self).groups,
             final(self).cache == old(self).cache,
             final(self).owners == old(self).owners,
+            final(self).copies == old(self).copies,
     {
         if id < self.blocks.len() {
             let mut slot = self.blocks[id].take();
@@ -1504,6 +2102,7 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
+            final(self).copies == old(self).copies,
     {
         if id < self.blocks.len() {
             let mut slot = self.blocks[id].take();
@@ -1526,6 +2125,7 @@ impl BufferPool {
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
             final(self).owners == old(self).owners,
+            final(self).copies == old(self).copies,
     {
         if id < self.blocks.len() {
             let mut slot: Option<Block> = None;
@@ -1572,6 +2172,7 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
+            final(self).copies == old(self).copies,
     {
         if id < self.blocks.len() {
             let mut slot = self.blocks[id].take();
@@ -1623,6 +2224,7 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
+            final(self).copies == old(self).copies,
     {
         if id < self.blocks.len() {
             let mut slot = self.blocks[id].take();
@@ -1658,6 +2260,7 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
+            final(self).copies == old(self).copies,
             id < final(self).blocks@.len(),
             final(self).blocks@[id as int] == Some(block),
     {
@@ -1671,6 +2274,7 @@ impl BufferPool {
                 self.now == old(self).now,
                 self.regions@ == old(self).regions@,
                 self.groups == old(self).groups,
+                self.copies == old(self).copies,
                 self.blocks@ == old(self).blocks@,
             ensures
                 match reused {
@@ -1781,6 +2385,7 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
+            final(self).copies == old(self).copies,
     {
         let r_idx = region as usize;
         if r_idx >= self.regions.len() || size == 0 {
@@ -2042,6 +2647,7 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
+            final(self).copies == old(self).copies,
     {
         if id >= self.blocks.len() {
             return;
@@ -2077,6 +2683,7 @@ impl BufferPool {
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 self.groups == old(self).groups,
+                self.copies == old(self).copies,
                 0 <= i <= runs@.len(),
                 forall|k: int| i <= k < runs@.len() ==> {
                     let run = #[trigger] runs@[k];
@@ -2171,6 +2778,7 @@ impl BufferPool {
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 self.groups == old(self).groups,
+                self.copies == old(self).copies,
                 0 <= j <= runs@.len(),
             decreases runs@.len() - j,
         {
@@ -2196,6 +2804,7 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
+            final(self).copies == old(self).copies,
             final(self).blocks@.len() == old(self).blocks@.len(),
     {
         if self.block_refs(id) != 1 {
@@ -2281,6 +2890,7 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
+            final(self).copies == old(self).copies,
             id < final(self).blocks@.len(),
     {
         let mut block = Block::new(Some(class), Vec::new(), valid, 1, 2);
@@ -2508,6 +3118,7 @@ impl BufferPool {
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 self.groups == old(self).groups,
+                self.copies == old(self).copies,
                 (space as usize) < self.quota@.len(),
                 0 <= i <= left@.len(),
                 forall|k: int| 0 <= k < left@.len() ==> left@[k].0 as int + left@[k].1 as int <= u64::MAX as int,
@@ -2528,6 +3139,7 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
+            final(self).copies == old(self).copies,
     {
         let r_idx = region as usize;
         if r_idx >= self.regions.len() {
@@ -2602,6 +3214,7 @@ impl BufferPool {
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 self.groups == old(self).groups,
+                self.copies == old(self).copies,
                 (space as usize) < self.quota@.len(),
                 0 <= i <= left@.len(),
                 forall|k: int| 0 <= k < left@.len() ==> left@[k].0 as int + left@[k].1 as int <= u64::MAX as int,
@@ -2675,9 +3288,14 @@ impl BufferPool {
         self.cache.find(key)
     }
 
-    pub(crate) fn cache_get(&self, key: &Key) -> Option<&Entry>
+    pub(crate) fn cache_get(&self, key: &Key) -> (res: Option<&Entry>)
         requires
             self.inv(),
+        ensures
+            match res {
+                Some(v) => self.cache.dom_spec().contains(*key) && *v == self.cache.map_view()[*key],
+                None => !self.cache.dom_spec().contains(*key),
+            },
     {
         self.cache.get(key)
     }
@@ -3132,14 +3750,48 @@ impl BufferPool {
     pub(crate) fn copies_insert(&mut self, task: (QueueId, RequestId), copies: Vec<Copy>)
         requires
             old(self).inv(),
+            copy_list_fill_disjoint(copies@),
+            forall|i: int, k: (QueueId, RequestId), j: int|
+                #![trigger copies@[i], old(self).copies.map_view()[k]@[j]]
+                0 <= i < copies@.len()
+                    && old(self).copies.dom_spec().contains(k)
+                    && k != task
+                    && 0 <= j < old(self).copies.map_view()[k]@.len()
+                ==> copy_fill_disjoint_pair(copies@[i], old(self).copies.map_view()[k]@[j]),
         ensures
             final(self).inv(),
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
+            final(self).copies.map_view() =~= old(self).copies.map_view().insert(task, copies),
     {
+        let ghost pre = self.copies.map_view();
         let _ = self.copies.insert(task, copies);
+        proof {
+            let post = self.copies.map_view();
+            assert forall|k1: (QueueId, RequestId), k2: (QueueId, RequestId), i1: int, i2: int|
+                #![trigger post[k1]@[i1], post[k2]@[i2]]
+                post.dom().contains(k1)
+                    && post.dom().contains(k2)
+                    && k1 != k2
+                    && 0 <= i1 < post[k1]@.len()
+                    && 0 <= i2 < post[k2]@.len()
+                implies copy_fill_disjoint_pair(post[k1]@[i1], post[k2]@[i2])
+            by {
+                if k1 == task {
+                    assert(post[k2] == pre[k2]);
+                } else if k2 == task {
+                    assert(post[k1] == pre[k1]);
+                    assert(copy_fill_disjoint_pair(post[k2]@[i2], pre[k1]@[i1]));
+                    let m1 = pre[k1]@[i1].memory.0;
+                    let m2 = post[k2]@[i2].memory.0;
+                    assert((m1 & m2) == (m2 & m1)) by (bit_vector);
+                } else {
+                    assert(post[k1] == pre[k1] && post[k2] == pre[k2]);
+                }
+            };
+        }
     }
 
     pub(crate) fn copies_remove(&mut self, task: (QueueId, RequestId)) -> Option<Vec<Copy>>
@@ -3151,6 +3803,7 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
+            final(self).copies.map_view() =~= old(self).copies.map_view().remove(task),
     {
         self.copies.remove(&task)
     }
@@ -3737,14 +4390,21 @@ impl BufferPool {
 
     /// Whether a copy made by `maker`, an epoch on trial or none, may be used
     /// by the session (R8).
-    pub(crate) fn visible(&self, maker: Option<u64>, client: ClientId) -> bool
+    pub(crate) fn visible(&self, maker: Option<u64>, client: ClientId) -> (res: bool)
         requires
             self.sessions.wf(),
+        ensures
+            res <==> spec_visible_client(self.sessions.map_view(), maker, client),
     {
         match maker {
             None => true,
-            Some(m) => match self.sessions_find(client) {
-                Some(idx) => *self.sessions.val_at(idx) == m,
+            Some(m) => match self.sessions.find(&client) {
+                Some(idx) => {
+                    proof {
+                        self.sessions.lemma_map_view_at(idx as int);
+                    }
+                    *self.sessions.val_at(idx) == m
+                }
                 None => false,
             },
         }
@@ -3752,16 +4412,30 @@ impl BufferPool {
 
     /// The visibility of a copy that the session's epoch makes: its own while
     /// it is on trial.
-    pub(crate) fn made_by(&self, client: ClientId) -> Option<u64>
+    pub(crate) fn made_by(&self, client: ClientId) -> (res: Option<u64>)
         requires
             self.sessions.wf(),
             self.trial.wf(),
+        ensures
+            res == spec_made_by_client(self.sessions.map_view(), self.trial.map_view(), client),
     {
-        let sidx = self.sessions_find(client)?;
+        let sidx = self.sessions.find(&client)?;
+        proof {
+            self.sessions.lemma_map_view_at(sidx as int);
+        }
         let epoch = *self.sessions.val_at(sidx);
-        match self.trial_find(epoch) {
-            Some(tidx) if !*self.trial.val_at(tidx) => None,
-            _ => Some(epoch),
+        match self.trial.find(&epoch) {
+            Some(tidx) => {
+                proof {
+                    self.trial.lemma_map_view_at(tidx as int);
+                }
+                if !*self.trial.val_at(tidx) {
+                    None
+                } else {
+                    Some(epoch)
+                }
+            }
+            None => Some(epoch),
         }
     }
 
@@ -3981,6 +4655,8 @@ impl BufferPool {
         while ci < class_count
             invariant
                 0 <= ci <= class_count,
+                tables@.len() == ci,
+                forall|c: int| 0 <= c < tables@.len() ==> table_sorted((#[trigger] tables@[c])@),
             decreases class_count - ci,
         {
             tables.push(Vec::new());
@@ -4271,6 +4947,7 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
+            final(self).copies == old(self).copies,
     {
         let mut blocks: Vec<BlockId> = Vec::new();
         let mut n: u32 = 0;
@@ -4281,6 +4958,7 @@ impl BufferPool {
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 self.groups == old(self).groups,
+                self.copies == old(self).copies,
                 0 <= n <= count,
             decreases count - n,
         {
@@ -4444,6 +5122,7 @@ impl BufferPool {
                     invariant
                         (class as usize) < found.tables@.len(),
                         0 <= pos_off <= blocks@.len(),
+                        forall|c: int| 0 <= c < found.tables@.len() ==> table_sorted((#[trigger] found.tables@[c])@),
                     decreases blocks@.len() - pos_off,
                 {
                     if (pos_off as u64) <= (u32::MAX as u64) - (at as u64) {
@@ -4543,6 +5222,7 @@ impl BufferPool {
                 invariant
                     (class as usize) < found.tables@.len(),
                     at <= pos <= end,
+                    forall|c: int| 0 <= c < found.tables@.len() ==> table_sorted((#[trigger] found.tables@[c])@),
                 decreases end - pos,
             {
                 if let Some(held) = table_remove(&mut found.tables[class as usize], pos) {
@@ -5164,6 +5844,9 @@ impl BufferPool {
         }
         // R6: the owner keeps a pin only if its table still holds the block at the position.
         if let Some(oidx) = self.owners_find(client, owner) {
+            proof {
+                self.owners.lemma_map_view_at(oidx as int);
+            }
             let mut matched = false;
             if (class as usize) < self.owners.val_at(oidx).tables.len() {
                 if let Some(Held::Private(other)) =

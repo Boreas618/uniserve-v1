@@ -42,6 +42,10 @@ pub use key::{Build, Key, Toolchains, digest};
 pub use source::{Constant, File, Kind, OwnedConstant, OwnedSource, Source, Value};
 pub use target::{Facts, Target};
 
+/// The Cargo package manifest filename (`Cargo.toml`), shared by package discovery and sysroot
+/// verification.
+pub const MANIFEST: &str = "Cargo.toml";
+
 /// The compile cache's errors.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

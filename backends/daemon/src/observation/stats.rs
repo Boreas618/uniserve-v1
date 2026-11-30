@@ -321,7 +321,7 @@ fn insert(buckets: &mut VecDeque<Bucket>, start: i64, value: &Value, instrument:
     });
 }
 
-fn floor(time: i64, width: i64) -> i64 {
+pub(super) fn floor(time: i64, width: i64) -> i64 {
     time - time.rem_euclid(width)
 }
 

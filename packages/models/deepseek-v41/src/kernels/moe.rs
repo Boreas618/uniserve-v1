@@ -824,16 +824,24 @@ impl Kernel<SharedUpSwigluQuant> for SharedUpSwigluQuantKernel {
         let sms = device_sms()?;
         let max_ctas = 3 * sms;
 
-        // Match `bm` to row count (avoiding wasted padding at `rows <= 16` and using `bm = 64`
-        // for `rows > 64` so BS=32/64 run 144 CTAs at 1 CTA/SM with `76.9 KiB` SMEM — halving
-        // weight TMA traffic vs `bm = 32` and leaving `>150 KiB` SMEM free for concurrent
-        // `router_aux`), splitting K up to 8 while `base_ctas < sms`.
+        // Match `bm` to row count (avoiding wasted padding at `rows <= 16`, using `bm = 64`
+        // for `65..=128`, and using `bm = 128` for `129..=256` when `c4_dsmem` fits `<= 28`
+        // clusters so BS=64 runs `72` CTAs at 10 K-slabs/CTA with 2x less weight TMA and
+        // `66.1 KiB` SMEM, leaving `>156 KiB` L1D and `76` SMs free for concurrent `router_aux`).
         let bm = if rows <= 8 {
             8
         } else if rows <= 16 {
             16
         } else if rows <= 64 {
             32
+        } else if rows <= 128 {
+            64
+        } else if rows <= 256
+            && depth >= 512
+            && depth.is_multiple_of(512)
+            && n_tiles * rows.div_ceil(128) <= 28
+        {
+            128
         } else {
             64
         };

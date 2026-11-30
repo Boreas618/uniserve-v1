@@ -60,6 +60,7 @@ DEVICE_MODEL = rh.ModelSpec(
                     "&& (other.write || w) && !self.known(s, other) {",
                     "if false && other.stream != s && other.range == x "
                     "&& (other.write || w) && !self.known(s, other) {",
+                    2,
                 ),
             ),
         ),

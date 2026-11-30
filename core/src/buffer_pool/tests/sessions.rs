@@ -1215,6 +1215,89 @@ fn a_store_fills_the_host_parts_a_host_copy_lacks() {
 }
 
 #[test]
+fn duplicate_keys_in_store_or_load_never_schedule_overlapping_fill_copies() {
+    // Store fill: repeating the same key in one Store must fill the host block once, not twice.
+    let mut fixture = Fixture::with_parts(PART, PART | OTHER_PART);
+    fixture.attach(1, PREFILL);
+    let unit = fixture.allocate(1, 0, 1)[0];
+    fixture.commit(1, 0, 7, Vec::new());
+    let crossing = fixture.submit(QUEUE, replicate(1, KV, 0, UNITS, DECODE, Vec::new()));
+    fixture.pool.ended((QUEUE, crossing), true);
+    fixture.checked();
+
+    let first = fixture.submit(
+        QUEUE,
+        Request::Store {
+            group: PREFILL,
+            keys: vec![key(7)],
+            tier: Medium::Host,
+        },
+    );
+    fixture.finish(first, true);
+
+    let dup_store = fixture.submit(
+        QUEUE,
+        Request::Store {
+            group: DECODE,
+            keys: vec![key(7), key(7)],
+            tier: Medium::Host,
+        },
+    );
+    assert_eq!(
+        fixture.response(dup_store),
+        Some(Completion::Copy {
+            group: DECODE,
+            keys: vec![key(7)],
+            from: vec![page(unit)],
+            to: vec![run(HOST, 0, 1)],
+            encodings: None,
+            parts: vec![0b10],
+        }),
+    );
+    fixture.checked();
+    fixture.finish(dup_store, true);
+
+    // Load fill: repeating the same key in one Load must not schedule two fill copies into the
+    // same device block.
+    let mut load_fix = Fixture::with_parts(PART, PART);
+    load_fix.attach(1, PREFILL);
+    let u2 = load_fix.allocate(1, 0, 1)[0];
+    load_fix.commit(1, 0, 9, Vec::new());
+    let s2 = load_fix.submit(
+        QUEUE,
+        Request::Store {
+            group: PREFILL,
+            keys: vec![key(9)],
+            tier: Medium::Host,
+        },
+    );
+    load_fix.finish(s2, true);
+    load_fix.attach(2, DECODE);
+    let dup_load = load_fix.submit(
+        QUEUE,
+        Request::Load {
+            owner: OwnerId(2),
+            class: KV,
+            at: 0,
+            keys: vec![key(9), key(9)],
+        },
+    );
+    assert_eq!(
+        load_fix.response(dup_load),
+        Some(Completion::Copy {
+            group: DECODE,
+            keys: vec![key(9)],
+            from: vec![run(HOST, 0, 1)],
+            to: vec![page(u2)],
+            encodings: None,
+            parts: Vec::new(),
+        }),
+    );
+    load_fix.checked();
+    load_fix.finish(dup_load, true);
+}
+
+#[test]
 fn a_host_copy_on_other_host_parts_is_neither_offered_nor_loaded_nor_restored() {
     // The groups' ranks lie on two hosts, each copying with its own host's part.
     let mut fixture = Fixture::with_parts(PART, OTHER_PART);

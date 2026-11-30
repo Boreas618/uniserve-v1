@@ -438,7 +438,7 @@ impl LoadedRank {
     pub(crate) fn encodes(&self) -> bool {
         let Loaded::Text(text) = &self.loaded;
         // A media rank's host-mode buckets are its calls, which write no encoder output.
-        let tokens = super::media::computes_tokens(text.model.as_ref());
+        let tokens = super::model::computes_tokens(text.model.as_ref());
         text.has_content || (tokens && text.config.buckets.iter().any(|bucket| bucket.mode.host))
     }
 
@@ -1012,7 +1012,7 @@ fn load_rank(
             "the rank adopted its symmetric group's profile"
         );
         (shared.profiles, keys, shared.peaks, shared.has_content)
-    } else if !super::media::computes_tokens(meta.as_ref()) {
+    } else if !super::model::computes_tokens(meta.as_ref()) {
         // A model of no token step: its calls are profiled once each over the deployment's
         // largest requests, which states the kernels they launch and the media region one call's
         // activations take beside every slot's buffers.
