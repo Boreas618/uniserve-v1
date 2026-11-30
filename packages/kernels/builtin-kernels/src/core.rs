@@ -200,7 +200,7 @@ const CAT_CUDA_SOURCE: Source = Source::Cuda {
     module: "cat_build",
 };
 
-const ROW_GATHER_CUDA_SOURCE: Source = Source::Cuda {
+pub(crate) const ROW_GATHER_CUDA_SOURCE: Source = Source::Cuda {
     files: &[
         evoserve::kernel_file!("row_gather_cuda.cu", "row_gather_cuda.cu"),
         evoserve::kernel_file!("row_gather_build.py", "row_gather_build.py"),
@@ -360,7 +360,7 @@ impl Kernel<Add> for BuiltinAdd {
 }
 
 /// Returns true when `strides` form a dense row-major layout over `shape` (ignoring size-1 axes).
-fn is_row_major_contiguous(shape: &[usize], strides: &[usize]) -> bool {
+pub(crate) fn is_row_major_contiguous(shape: &[usize], strides: &[usize]) -> bool {
     if shape.len() != strides.len() {
         return false;
     }
@@ -441,11 +441,25 @@ impl Kernel<Cat> for BuiltinCat {
     }
 }
 
-fn row_gather_kernel(dtype: DType) -> Option<&'static str> {
+pub(crate) fn row_gather_kernel(dtype: DType) -> Option<&'static str> {
     match dtype {
         DType::U32 => Some("evoserve_row_gather_u32_u128"),
         DType::I32 => Some("evoserve_row_gather_i32_u128"),
         DType::I64 => Some("evoserve_row_gather_i64_u128"),
+        _ => None,
+    }
+}
+
+pub(crate) fn elem_gather_kernel(index_dtype: DType, elem_size: usize) -> Option<&'static str> {
+    match (index_dtype, elem_size) {
+        (DType::U32, 1) => Some("evoserve_elem_gather_u32_b1"),
+        (DType::U32, 2) => Some("evoserve_elem_gather_u32_b2"),
+        (DType::U32, 4) => Some("evoserve_elem_gather_u32_b4"),
+        (DType::U32, 8) => Some("evoserve_elem_gather_u32_b8"),
+        (DType::I64, 1) => Some("evoserve_elem_gather_i64_b1"),
+        (DType::I64, 2) => Some("evoserve_elem_gather_i64_b2"),
+        (DType::I64, 4) => Some("evoserve_elem_gather_i64_b4"),
+        (DType::I64, 8) => Some("evoserve_elem_gather_i64_b8"),
         _ => None,
     }
 }
