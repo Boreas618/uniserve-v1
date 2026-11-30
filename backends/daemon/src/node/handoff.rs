@@ -1211,7 +1211,7 @@ pub(crate) fn exec_member(
     exec_id: u64,
     image: OwnedFd,
     sysroot: Option<Named>,
-    previous: Option<OwnedFd>,
+    previous: Option<(OwnedFd, Option<Named>)>,
 ) -> Result<std::convert::Infallible, Box<MemberExecFailure>> {
     let MemberExecContext {
         config,
@@ -1221,15 +1221,19 @@ pub(crate) fn exec_member(
         mut command,
         state,
     } = ctx;
-    let own_sysroot = match Named::of_process() {
-        Ok(sysroot) => sysroot,
-        Err(error) => {
-            return Err(Box::new(MemberExecFailure {
-                state: Some(state),
-                command,
-                error,
-            }));
-        }
+    let (previous, previous_sysroot) = match previous {
+        Some((fd, Some(saved))) => (Some(fd), Some(saved)),
+        Some((fd, None)) => match Named::of_process() {
+            Ok(saved) => (Some(fd), Some(saved)),
+            Err(error) => {
+                return Err(Box::new(MemberExecFailure {
+                    state: Some(state),
+                    command,
+                    error,
+                }));
+            }
+        },
+        None => (None, None),
     };
     let config_printed = match crate::config::printed(&config) {
         Ok(printed) => printed,
@@ -1289,7 +1293,7 @@ pub(crate) fn exec_member(
         command: command_at,
         exec_id,
         previous,
-        sysroot: Some(own_sysroot),
+        sysroot: previous_sysroot,
         descriptors: Vec::new(),
     };
     let error = execute_member(&mut handoff, &descriptors, &image, sysroot.as_ref());
