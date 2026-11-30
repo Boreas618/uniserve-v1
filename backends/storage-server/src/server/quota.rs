@@ -34,7 +34,7 @@ use evoserve_core::device_storage::{
 };
 
 use super::Server;
-use super::ledger::{item_of, refused};
+use super::ledger::{item_id, item_of, refused};
 use crate::ClientId;
 
 impl Server {
@@ -257,42 +257,50 @@ impl Server {
     /// Server does not currently hold its context on `gpu` and retaining it would take any quota
     /// past its limit, returns [`ErrorKind::Quota`] so engine weight loads can ask the serving
     /// engine to make room from KV cache and retry instead of failing with [`ErrorKind::Resource`].
+    ///
+    /// Runs in O(deployments with limits on `gpu`) via the ledger's maintained totals
+    /// (`Ledger::quota`) and short-circuits in O(GPUs) when the Transfer Server already holds its
+    /// context, avoiding full storage-table scans on the per-segment allocation hot path.
     pub(super) fn check_transfer_context_quota(
         &self,
         id: ClientId,
         gpu: [u8; 16],
         location: LocationId,
     ) -> Result<(), (ErrorKind, String)> {
-        let context_bytes = self
-            .transfer_contexts()
-            .into_iter()
-            .find(|(of, _)| *of == gpu)
-            .map_or(0, |(_, bytes)| bytes);
+        if let Some(context_item) = item_id(Item::TransferContext)
+            && self
+                .ledger
+                .transfer_reservations()
+                .iter()
+                .any(|((of, item), bytes)| *of == location && *item == context_item && *bytes > 0)
+        {
+            return Ok(());
+        }
+        let context_bytes = self.transfer_context_bytes(gpu);
         if context_bytes == 0 {
             return Ok(());
         }
-        let quotas = self.quotas_of(&[gpu], None);
-        let held = quotas.iter().any(|quota| {
-            quota
-                .reservations
-                .iter()
-                .any(|reservation| reservation.item == Item::TransferContext)
-        });
-        if held {
-            return Ok(());
-        }
-        let exceeds = quotas.iter().any(|quota| {
-            quota
-                .limit
-                .is_some_and(|limit| quota.usage().saturating_add(context_bytes) > limit)
-        });
-        if exceeds {
-            let deployment = self.deployment_of_proc(id);
-            return Err(self.quota_refusal(
-                &deployment,
-                location,
-                "reserving the Transfer Server's CUDA context",
-            ));
+        let mut checked: Vec<DeploymentId> = Vec::new();
+        for ((deployment, of, _), _) in self.ledger.list_limits() {
+            if *of != location || checked.contains(deployment) {
+                continue;
+            }
+            checked.push(*deployment);
+            let quota = self.ledger.quota(*deployment, location);
+            let exceeds = quota.limit.is_some_and(|limit| {
+                quota
+                    .usage()
+                    .and_then(|usage| usage.checked_add(context_bytes))
+                    .is_none_or(|total| total > limit)
+            });
+            if exceeds {
+                let caller = self.deployment_of_proc(id);
+                return Err(self.quota_refusal(
+                    &caller,
+                    location,
+                    "reserving the Transfer Server's CUDA context",
+                ));
+            }
         }
         Ok(())
     }
