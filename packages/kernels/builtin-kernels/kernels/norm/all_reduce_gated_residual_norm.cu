@@ -17,9 +17,9 @@
 // Symmetric buffer layout (`builtin-kernels/all_reduce_gated_residual_norm`, reserved via
 // `collective::symmetric`, zero-filled, `kRegionBytes` = 40 MiB + 384 B, `kLocalBytes` = 768 B):
 //
-//   region  [0, 2.5 MiB)      one-shot slot 0        ping-pong by call sequence number
-//           [2.5 MiB, 5 MiB)  one-shot slot 1
-//           [6 MiB, 26 MiB)   two-shot window        whole rows of a chunk (20 MiB)
+//   region  [0, 1 MiB)        one-shot slot 0        ping-pong by call sequence number
+//           [1 MiB, 2 MiB)    one-shot slot 1
+//           [4 MiB, 28 MiB)   two-shot window        whole rows of a chunk (24 MiB)
 //           [28 MiB, 40 MiB)  3-ring zero-barrier Lamport one-shot slots (3 x 4 MiB)
 //           [40 MiB, +384)    flags (+0 one-shot, +128 two-shot, +256 Lamport init)
 //   local   [0, 256)          one-shot state         [0] seq, [8] gpu_done, [16] CTA arrivals
@@ -27,22 +27,19 @@
 //           [512, 768)        Lamport state          [0] init, [8] seq, [16] arrivals,
 //                                                    [24..32] init barrier, [40..56] slot_n_u4[3]
 //
-// SM100a full-occupancy design (0 spills across all 10 kernels, <= 64 regs/thread):
-// - Every path precomputes `s_pw_ci[col] = post_weight[col] * sigmoid(gate[col])` and
-//   `s_ki[col] = sqrt(1 - sigmoid(gate[col])^2)` using a single-`expf`, single-`sqrtf` stable
-//   identity into dynamic SMEM (`2 * hidden * 4` B = 64 KiB at hidden=8192) BEFORE
-//   `griddepcontrol.wait`, eliminating all MUFU transcendentals and gate/post_weight reads from
-//   the critical path while keeping 0 registers live across collectives and leaving >= 100 KiB
-//   SMEM/SM free for upstream/downstream Blackwell PDL co-residency.
-// - Path 1 (Lamport, `NRanks * total_bytes <= 4 MiB`, e.g. BS=1): 1024 threads/CTA (1 CTA/SM),
-//   branchless SWAR `-0.0bf16`, fused `v2.u64` `(init_done, seq)` load, 256-bit `v4.u64` ring
-//   clears, NVSwitch-flight `s_res` overlap, and parallel back-to-back peer `ld.relaxed.sys`.
-// - Path 2 (One-shot, `total_bytes <= 2.5 MiB`, e.g. BS=8 attn/FFN & BS=16 attn): 1024 threads/CTA,
-//   256-bit staging, single NVSwitch barrier, fused `multimem.ld_reduce` + GatedResidualNorm.
-// - Path 3a (`rows <= sms`, e.g. BS=16 FFN) & Path 3b (`rows > sms`, e.g. BS=32/64/prefill,
-//   512 threads/CTA × 2 CTAs/SM = 296 concurrent CTAs): 256-bit staging, all-SM striped coalesced
-//   Step-2 `multimem.ld_reduce + multimem.st` (eliminating idle SMs), register-cached `sh`/`br`
-//   (0 spills, no second read of `sh`), and SMEM-precomputed gate coefficients.
+// SM100a full-occupancy design (<= 64 regs/thread, 0 spills on two-shot paths):
+// - Path 1 (Lamport, `NRanks * total_bytes <= 4 MiB`, e.g. BS=1): 1024 threads/CTA (1 CTA/SM,
+//   0 dynamic SMEM for full Blackwell PDL co-residency), branchless SWAR `-0.0bf16`, fused
+//   `v2.u64` `(init_done, seq)` load, 256-bit `v4.u64` ring clears, and non-blocking round-robin
+//   peer polling.
+// - Path 2 (One-shot, `total_bytes <= 1 MiB`): 1024 threads/CTA (0 dynamic SMEM), 256-bit
+//   staging, single NVSwitch barrier, fused `multimem.ld_reduce` + GatedResidualNorm.
+// - Path 3a (`rows <= sms`, e.g. BS=8/16): 1024 threads/CTA (0 dynamic SMEM -> full PDL
+//   co-residency, 0 spills), register-precomputed gate before `wait`, 256-bit staging, and
+//   all-SM coalesced Step-2 `multimem.ld_reduce + multimem.st`.
+// - Path 3b (`rows > sms`, e.g. BS=32/64/prefill): 512 threads/CTA × 2 CTAs/SM = 296 concurrent
+//   CTAs, 64 KiB dynamic SMEM gate precomputed before `wait`, 0 spills, 256-bit staging, all-SM
+//   coalesced Step 2, and `row_v[2]` register-cached `sh`/`br`.
 //
 // PDL safety: every step-produced and collective buffer pointer omits `__restrict__` so `ptxas`
 // never emits read-only-cache (`ld.global.nc`) loads or hoists step reads above
@@ -297,7 +294,8 @@ __device__ __forceinline__ void precompute_gate_smem_8(
 }
 
 // Vectorized 256-bit (`v4.u64` on sm_100+) or 128-bit (`uint4`) staging copy `dst[0..n_u4) = src`.
-template <int kThreads>
+// `kUnroll2 = false` keeps live registers low when `coeff/kept` remain live across staging.
+template <int kThreads, bool kUnroll2 = true>
 __device__ __forceinline__ void stage_copy_u4(
     uint4* dst, const uint4* src, int64_t n_u4, int32_t bid, int32_t tid, int32_t grid_x) {
   const int64_t stride = static_cast<int64_t>(grid_x) * kThreads;
@@ -306,24 +304,26 @@ __device__ __forceinline__ void stage_copy_u4(
       ((n_u4 & 1LL) == 0LL)) {
     const int64_t n_u8 = n_u4 >> 1;
     int64_t v = static_cast<int64_t>(bid) * kThreads + tid;
-    for (; v + stride < n_u8; v += 2 * stride) {
-      const uint4* s0 = src + (v << 1);
-      const uint4* s1 = src + ((v + stride) << 1);
-      uint64_t a0, b0, c0, d0, a1, b1, c1, d1;
-      asm volatile("ld.global.v4.u64 {%0,%1,%2,%3}, [%4];"
-                   : "=l"(a0), "=l"(b0), "=l"(c0), "=l"(d0)
-                   : "l"(s0));
-      asm volatile("ld.global.v4.u64 {%0,%1,%2,%3}, [%4];"
-                   : "=l"(a1), "=l"(b1), "=l"(c1), "=l"(d1)
-                   : "l"(s1));
-      asm volatile("st.global.v4.u64 [%0], {%1,%2,%3,%4};"
-                   ::"l"(dst + (v << 1)), "l"(a0), "l"(b0), "l"(c0), "l"(d0)
-                   : "memory");
-      asm volatile("st.global.v4.u64 [%0], {%1,%2,%3,%4};"
-                   ::"l"(dst + ((v + stride) << 1)), "l"(a1), "l"(b1), "l"(c1), "l"(d1)
-                   : "memory");
+    if constexpr (kUnroll2) {
+      for (; v + stride < n_u8; v += 2 * stride) {
+        const uint4* s0 = src + (v << 1);
+        const uint4* s1 = src + ((v + stride) << 1);
+        uint64_t a0, b0, c0, d0, a1, b1, c1, d1;
+        asm volatile("ld.global.v4.u64 {%0,%1,%2,%3}, [%4];"
+                     : "=l"(a0), "=l"(b0), "=l"(c0), "=l"(d0)
+                     : "l"(s0));
+        asm volatile("ld.global.v4.u64 {%0,%1,%2,%3}, [%4];"
+                     : "=l"(a1), "=l"(b1), "=l"(c1), "=l"(d1)
+                     : "l"(s1));
+        asm volatile("st.global.v4.u64 [%0], {%1,%2,%3,%4};"
+                     ::"l"(dst + (v << 1)), "l"(a0), "l"(b0), "l"(c0), "l"(d0)
+                     : "memory");
+        asm volatile("st.global.v4.u64 [%0], {%1,%2,%3,%4};"
+                     ::"l"(dst + ((v + stride) << 1)), "l"(a1), "l"(b1), "l"(c1), "l"(d1)
+                     : "memory");
+      }
     }
-    if (v < n_u8) {
+    for (; v < n_u8; v += stride) {
       uint64_t a0, b0, c0, d0;
       asm volatile("ld.global.v4.u64 {%0,%1,%2,%3}, [%4];"
                    : "=l"(a0), "=l"(b0), "=l"(c0), "=l"(d0)
@@ -336,13 +336,15 @@ __device__ __forceinline__ void stage_copy_u4(
   }
 #endif
   int64_t v = static_cast<int64_t>(bid) * kThreads + tid;
-  for (; v + stride < n_u4; v += 2 * stride) {
-    uint4 x0 = src[v];
-    uint4 x1 = src[v + stride];
-    dst[v] = x0;
-    dst[v + stride] = x1;
+  if constexpr (kUnroll2) {
+    for (; v + stride < n_u4; v += 2 * stride) {
+      uint4 x0 = src[v];
+      uint4 x1 = src[v + stride];
+      dst[v] = x0;
+      dst[v + stride] = x1;
+    }
   }
-  if (v < n_u4) {
+  for (; v < n_u4; v += stride) {
     dst[v] = src[v];
   }
 }
@@ -350,7 +352,7 @@ __device__ __forceinline__ void stage_copy_u4(
 // All-SM coalesced Step-2 NVSwitch scatter-reduce + broadcast over `[r_base, r_end)`.
 // Distributes 32-uint4 (512B, 1-warp) chunks evenly across every CTA in the grid so all SMs
 // drive NVSwitch concurrently at BS=8/16/32/64 instead of concentrating work on CTAs 0..N/8.
-template <int kThreads>
+template <int kThreads, bool kUnroll2 = true>
 __device__ __forceinline__ void twoshot_reduce_broadcast(
     uint32_t* mc_u32,
     int64_t r_base,
@@ -370,22 +372,24 @@ __device__ __forceinline__ void twoshot_reduce_broadcast(
   }
   const int64_t c_end = (c_start + per_cta_u4 < r_end) ? (c_start + per_cta_u4) : r_end;
   int64_t v = c_start + tid;
-  for (; v + kThreads < c_end; v += 2 * kThreads) {
-    uint32_t* p0 = mc_u32 + v * 4;
-    uint32_t* p1 = mc_u32 + (v + kThreads) * 4;
-    uint32_t a0, b0, c0, d0, a1, b1, c1, d1;
-    asm volatile("multimem.ld_reduce.relaxed.sys.global.add.v4.bf16x2 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(a0), "=r"(b0), "=r"(c0), "=r"(d0)
-                 : "l"(p0));
-    asm volatile("multimem.ld_reduce.relaxed.sys.global.add.v4.bf16x2 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(a1), "=r"(b1), "=r"(c1), "=r"(d1)
-                 : "l"(p1));
-    asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
-                 ::"l"(p0), "r"(a0), "r"(b0), "r"(c0), "r"(d0));
-    asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
-                 ::"l"(p1), "r"(a1), "r"(b1), "r"(c1), "r"(d1));
+  if constexpr (kUnroll2) {
+    for (; v + kThreads < c_end; v += 2 * kThreads) {
+      uint32_t* p0 = mc_u32 + v * 4;
+      uint32_t* p1 = mc_u32 + (v + kThreads) * 4;
+      uint32_t a0, b0, c0, d0, a1, b1, c1, d1;
+      asm volatile("multimem.ld_reduce.relaxed.sys.global.add.v4.bf16x2 {%0,%1,%2,%3}, [%4];"
+                   : "=r"(a0), "=r"(b0), "=r"(c0), "=r"(d0)
+                   : "l"(p0));
+      asm volatile("multimem.ld_reduce.relaxed.sys.global.add.v4.bf16x2 {%0,%1,%2,%3}, [%4];"
+                   : "=r"(a1), "=r"(b1), "=r"(c1), "=r"(d1)
+                   : "l"(p1));
+      asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
+                   ::"l"(p0), "r"(a0), "r"(b0), "r"(c0), "r"(d0));
+      asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
+                   ::"l"(p1), "r"(a1), "r"(b1), "r"(c1), "r"(d1));
+    }
   }
-  if (v < c_end) {
+  for (; v < c_end; v += kThreads) {
     uint32_t* p0 = mc_u32 + v * 4;
     uint32_t a0, b0, c0, d0;
     asm volatile("multimem.ld_reduce.relaxed.sys.global.add.v4.bf16x2 {%0,%1,%2,%3}, [%4];"
@@ -622,11 +626,6 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_lamport_bf16(
   const uint4* br_src = reinterpret_cast<const uint4*>(branch_ptr);
   const uint4* sh_src = reinterpret_cast<const uint4*>(shared_ptr);
 
-  // Issue source partial loads alongside fused `v2.u64` `(init_done, seq)` load right after
-  // `griddepcontrol.wait` so `multimem.st` fires at the earliest possible cycle.
-  uint4 br_raw = active ? br_src[br_idx] : make_uint4(0u, 0u, 0u, 0u);
-  uint4 sh_raw = (kShared && active) ? sh_src[br_idx] : make_uint4(0u, 0u, 0u, 0u);
-
   const uint64_t arrive_inc =
       (bid == 0) ? (static_cast<uint64_t>(arrival_stride - static_cast<int32_t>(gridDim.x)) + 1ULL)
                  : 1ULL;
@@ -672,13 +671,13 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_lamport_bf16(
   uint4 br_self = make_uint4(0u, 0u, 0u, 0u);
   uint4 sh_self = make_uint4(0u, 0u, 0u, 0u);
   if (active) {
-    br_self = scrub_neg_zero_u4(br_raw);
+    br_self = scrub_neg_zero_u4(br_src[br_idx]);
     uint4* dst_mc = mc_slot + rank * kLaneU4 + br_idx;
     asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
                  ::"l"(dst_mc), "r"(br_self.x), "r"(br_self.y), "r"(br_self.z), "r"(br_self.w)
                  : "memory");
     if constexpr (kShared) {
-      sh_self = scrub_neg_zero_u4(sh_raw);
+      sh_self = scrub_neg_zero_u4(sh_src[br_idx]);
       uint4* dst_sh = mc_slot + rank * kLaneU4 + sh_lane_idx;
       asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
                    ::"l"(dst_sh), "r"(sh_self.x), "r"(sh_self.y), "r"(sh_self.z), "r"(sh_self.w)
@@ -982,13 +981,14 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_twoshot_w32_b
       (bid == 0) ? (static_cast<uint64_t>(arrival_stride - static_cast<int32_t>(gridDim.x)) + 1ULL)
                  : 1ULL;
 
-  // Step 1: 256-bit vectorized staging of local partial (`branch`, then `shared`) into `uc_buf`.
+  // Step 1: 256-bit vectorized staging (1x unroll keeps coeff/kept/pre_w spill-free in 64 regs).
   const uint4* br_src = reinterpret_cast<const uint4*>(branch_ptr);
   const uint4* sh_src = reinterpret_cast<const uint4*>(shared_ptr);
   uint4* u4 = reinterpret_cast<uint4*>(uc_buf_ptr);
-  stage_copy_u4<kWideThreads>(u4, br_src, branch_u4, bid, tid, static_cast<int32_t>(gridDim.x));
+  stage_copy_u4<kWideThreads, false>(
+      u4, br_src, branch_u4, bid, tid, static_cast<int32_t>(gridDim.x));
   if constexpr (kShared) {
-    stage_copy_u4<kWideThreads>(
+    stage_copy_u4<kWideThreads, false>(
         u4 + branch_u4, sh_src, branch_u4, bid, tid, static_cast<int32_t>(gridDim.x));
   }
 
@@ -1006,7 +1006,7 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_twoshot_w32_b
   // Step 2: All-SM coalesced NVSwitch scatter-reduce + broadcast of this rank's `1 / nranks` shard.
   const int64_t r_base = (rank * total_u4) / nranks;
   const int64_t r_end = ((rank + 1) * total_u4) / nranks;
-  twoshot_reduce_broadcast<kWideThreads>(
+  twoshot_reduce_broadcast<kWideThreads, false>(
       reinterpret_cast<uint32_t*>(mc_buf_ptr), r_base, r_end, bid, tid,
       static_cast<int32_t>(gridDim.x));
 
