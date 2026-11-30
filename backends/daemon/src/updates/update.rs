@@ -21,7 +21,7 @@ use evoserve_core::updater as core;
 
 use crate::epoch::{Epoch, EpochId, EpochRecord, Epochs};
 use crate::package::trace::{config_name, name_of, scopes as trace_scopes};
-use crate::supervision::processes::Event;
+use crate::supervision::processes::{Event, scope_from_core};
 
 /// One engine process the update commands: a serving engine (a scheduler node's main process or a
 /// peer's), or a target the epoch form started.
@@ -404,13 +404,6 @@ pub(crate) fn previous_to_keep(prev: PreviousEpoch) -> core::KeepPrevious {
 
 pub(crate) fn scope_to_core(scope: &process::Scope) -> core::Scope {
     core::Scope {
-        group: scope.group.clone(),
-        rank: scope.rank,
-    }
-}
-
-pub(crate) fn scope_from_core(scope: &core::Scope) -> process::Scope {
-    process::Scope {
         group: scope.group.clone(),
         rank: scope.rank,
     }

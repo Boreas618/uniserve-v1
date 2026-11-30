@@ -482,8 +482,7 @@ pub struct AdminConfig {
     /// The lease under which every other node runs the deployment's processes
     /// (`crate::supervision::lease`): a node that has not had a heartbeat renewed for a third of
     /// it ends them, and the leader takes the processes of a node it lost as ended once the
-    /// whole lease passed since it last heard the node. At least
-    /// [`crate::supervision::lease::MIN_NODE_LEASE`].
+    /// whole lease passed since it last heard the node. At least [`MIN_NODE_LEASE`].
     #[serde(with = "values::duration")]
     pub node_lease: Duration,
 }
@@ -495,10 +494,24 @@ impl Default for AdminConfig {
             port: 0,
             uds: None,
             join: JOIN_PORT,
-            node_lease: crate::supervision::lease::DEFAULT_NODE_LEASE,
+            node_lease: DEFAULT_NODE_LEASE,
         }
     }
 }
+
+/// How long the processes of an ending session have after `SIGTERM` to end in order (an engine
+/// closes its workers and destroys its NCCL communicators, releasing `/dev/shm/nccl-*` segments)
+/// before the session is sent `SIGKILL`.
+pub(crate) const TERMINATE_GRACE: Duration = Duration::from_secs(10);
+
+/// The least lease a deployment of several nodes may state: three times the grace the
+/// supervisor gives a process between `SIGTERM` and `SIGKILL` ([`TERMINATE_GRACE`]), which
+/// leaves a third of the lease for the kernel to reap what was killed and for the clocks to
+/// drift.
+pub const MIN_NODE_LEASE: Duration = Duration::from_secs(3 * TERMINATE_GRACE.as_secs());
+
+/// The lease a deployment states when it states none (`admin_config.node_lease`).
+pub const DEFAULT_NODE_LEASE: Duration = MIN_NODE_LEASE;
 
 /// The default `admin_config.join`: a fixed port, since the other nodes of a deployment reach the
 /// leader at it before they can read anything the leader reports.
@@ -906,12 +919,12 @@ pub fn validate(config: &Config, stated: &Stated) -> anyhow::Result<()> {
     // here rather than at the bind.
     let admin = &config.admin_config;
     anyhow::ensure!(
-        admin.node_lease >= crate::supervision::lease::MIN_NODE_LEASE,
+        admin.node_lease >= MIN_NODE_LEASE,
         "`admin_config.node_lease` must be at least {:?}: a node ends its processes a third of the \
          lease after its last renewed heartbeat and kills them {:?} later, which must leave a \
          third of the lease before the leader takes them as ended; got {:?}",
-        crate::supervision::lease::MIN_NODE_LEASE,
-        crate::supervision::lease::MIN_NODE_LEASE / 3,
+        MIN_NODE_LEASE,
+        MIN_NODE_LEASE / 3,
         admin.node_lease
     );
     match &admin.uds {
