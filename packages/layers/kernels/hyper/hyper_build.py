@@ -25,23 +25,6 @@ def compile(request):
             "hidden": "i32",
         }
     elif kernel_name in (
-        "evoserve_hyper_combine_norm_bf16",
-        "evoserve_hyper_combine_norm_f32",
-    ):
-        signature = {
-            "streams": ptr,
-            "output": ptr,
-            "logits": ptr,
-            "norm_weight": ptr,
-            "streams_out": ptr,
-            "normed_out": ptr,
-            "tokens": "i32",
-            "count": "i32",
-            "hidden": "i32",
-            "eps": "fp32",
-        }
-        constant = ("norm_weight",)
-    elif kernel_name in (
         "evoserve_hyper_low_act_bf16",
         "evoserve_hyper_low_act_f32",
     ):

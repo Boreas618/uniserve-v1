@@ -28,28 +28,6 @@ __device__ __forceinline__ float from_f32<float>(float x) {
   return x;
 }
 
-__device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    v += __shfl_xor_sync(0xffffffffu, v, offset);
-  }
-  return v;
-}
-
-__device__ __forceinline__ float block_sum_256(float v, float* smem) {
-  const int lane = static_cast<int>(threadIdx.x) & 31;
-  const int warp = static_cast<int>(threadIdx.x) >> 5;
-  v = warp_sum(v);
-  // Ensure every warp has finished reading `smem` from any preceding reduction before overwriting.
-  __syncthreads();
-  if (lane == 0) {
-    smem[warp] = v;
-  }
-  __syncthreads();
-  const float partial = (lane < 8) ? smem[lane] : 0.0f;
-  return warp_sum(partial);
-}
-
 template <typename T>
 __device__ __forceinline__ void combine_impl(
     const T* streams,
@@ -69,65 +47,16 @@ __device__ __forceinline__ void combine_impl(
   if (b < tokens * count) {
     const int32_t t = b / count;
     const int32_t c = b % count;
+    const float inv_count = 1.0f / static_cast<float>(count);
     const float logit = to_f32(logits[static_cast<int64_t>(t) * count + c]);
-    const float gain = 2.0f / (1.0f + expf(-(logit / static_cast<float>(count))));
+    const float scaled = __fmul_rn(logit, inv_count);
+    const float gain = __fmul_rn(2.0f, __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-scaled))));
     const T* s_row = streams + static_cast<int64_t>(b) * hidden;
     const T* o_row = output + static_cast<int64_t>(t) * hidden;
     T* dst = out + static_cast<int64_t>(b) * hidden;
     for (int32_t d = tid; d < hidden; d += 256) {
-      dst[d] = from_f32<T>(to_f32(s_row[d]) + to_f32(o_row[d]) * gain);
-    }
-  }
-
-  __syncthreads();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
-#endif
-}
-
-template <typename T>
-__device__ __forceinline__ void combine_norm_impl(
-    const T* streams,
-    const T* output,
-    const T* logits,
-    const T* norm_weight,
-    T* __restrict__ streams_out,
-    T* __restrict__ normed_out,
-    int32_t tokens,
-    int32_t count,
-    int32_t hidden,
-    float eps) {
-  const int32_t b = static_cast<int32_t>(blockIdx.x);
-  const int32_t tid = static_cast<int32_t>(threadIdx.x);
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.wait;\n" ::: "memory");
-#endif
-
-  __shared__ float smem[8];
-
-  if (b < tokens * count) {
-    const int32_t t = b / count;
-    const int32_t c = b % count;
-    const float logit = to_f32(logits[static_cast<int64_t>(t) * count + c]);
-    const float gain = 2.0f / (1.0f + expf(-(logit / static_cast<float>(count))));
-    const T* s_row = streams + static_cast<int64_t>(b) * hidden;
-    const T* o_row = output + static_cast<int64_t>(t) * hidden;
-    const T* w_row = norm_weight + static_cast<int64_t>(c) * hidden;
-    T* dst_s = streams_out + static_cast<int64_t>(b) * hidden;
-    T* dst_n = normed_out + static_cast<int64_t>(b) * hidden;
-
-    float sum_sq = 0.0f;
-    for (int32_t d = tid; d < hidden; d += 256) {
-      const T val = from_f32<T>(to_f32(s_row[d]) + to_f32(o_row[d]) * gain);
-      dst_s[d] = val;
-      const float vf = to_f32(val);
-      sum_sq = fmaf(vf, vf, sum_sq);
-    }
-    const float inv = rsqrtf(block_sum_256(sum_sq, smem) / static_cast<float>(hidden) + eps);
-    for (int32_t d = tid; d < hidden; d += 256) {
-      const float vf = to_f32(dst_s[d]);
-      dst_n[d] = from_f32<T>(vf * inv * (1.0f + to_f32(w_row[d])));
+      const float update = __fmul_rn(to_f32(o_row[d]), gain);
+      dst[d] = from_f32<T>(__fadd_rn(to_f32(s_row[d]), update));
     }
   }
 
@@ -159,8 +88,9 @@ __device__ __forceinline__ void low_act_impl(
     T* dst_low = low_out + static_cast<int64_t>(t) * rank;
     const float inv_count = 1.0f / static_cast<float>(count);
     for (int32_t d = tid; d < rank; d += 256) {
-      const float x = to_f32(src[d]) * inv_count;
-      dst_low[d] = from_f32<T>(x / (1.0f + expf(-x)));
+      const float x = __fmul_rn(to_f32(src[d]), inv_count);
+      const float sig = __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-x)));
+      dst_low[d] = from_f32<T>(__fmul_rn(x, sig));
     }
     if (injects != 0) {
       T* dst_logits = logits_out + static_cast<int64_t>(t) * count;
@@ -195,14 +125,27 @@ __device__ __forceinline__ void mix_gate_impl(
     const int64_t t = i / hidden;
     const int64_t d = i % hidden;
     const int64_t base = t * count * hidden + d;
-    float sum = 0.0f;
-    for (int32_t c = 0; c < count; ++c) {
-      const int64_t idx = base + static_cast<int64_t>(c) * hidden;
-      const float g = to_f32(gate[idx]);
-      const float opened = 1.0f / (1.0f + expf(-g));
-      sum = fmaf(opened, to_f32(normed[idx]), sum);
+    float mean = 0.0f;
+    if (count == 4) {
+      // Pairwise non-FMA reduction matches `opened.broadcast_mul(&wide).mean(1)`.
+      float p[4];
+#pragma unroll
+      for (int32_t c = 0; c < 4; ++c) {
+        const int64_t idx = base + static_cast<int64_t>(c) * hidden;
+        const float opened = __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-to_f32(gate[idx]))));
+        p[c] = __fmul_rn(opened, to_f32(normed[idx]));
+      }
+      mean = __fmul_rn(__fadd_rn(__fadd_rn(p[0], p[1]), __fadd_rn(p[2], p[3])), 0.25f);
+    } else {
+      float sum = 0.0f;
+      for (int32_t c = 0; c < count; ++c) {
+        const int64_t idx = base + static_cast<int64_t>(c) * hidden;
+        const float opened = __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-to_f32(gate[idx]))));
+        sum = __fadd_rn(sum, __fmul_rn(opened, to_f32(normed[idx])));
+      }
+      mean = __fdiv_rn(sum, static_cast<float>(count));
     }
-    mixed_out[i] = from_f32<T>(sum / static_cast<float>(count));
+    mixed_out[i] = from_f32<T>(mean);
   }
 
   __syncthreads();
@@ -260,36 +203,6 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_hyper_combine_f32(
     int32_t count,
     int32_t hidden) {
   combine_impl<float>(streams, output, logits, out, tokens, count, hidden);
-}
-
-extern "C" __global__ void __launch_bounds__(256) evoserve_hyper_combine_norm_bf16(
-    const __nv_bfloat16* streams,
-    const __nv_bfloat16* output,
-    const __nv_bfloat16* logits,
-    const __nv_bfloat16* norm_weight,
-    __nv_bfloat16* __restrict__ streams_out,
-    __nv_bfloat16* __restrict__ normed_out,
-    int32_t tokens,
-    int32_t count,
-    int32_t hidden,
-    float eps) {
-  combine_norm_impl<__nv_bfloat16>(
-      streams, output, logits, norm_weight, streams_out, normed_out, tokens, count, hidden, eps);
-}
-
-extern "C" __global__ void __launch_bounds__(256) evoserve_hyper_combine_norm_f32(
-    const float* streams,
-    const float* output,
-    const float* logits,
-    const float* norm_weight,
-    float* __restrict__ streams_out,
-    float* __restrict__ normed_out,
-    int32_t tokens,
-    int32_t count,
-    int32_t hidden,
-    float eps) {
-  combine_norm_impl<float>(
-      streams, output, logits, norm_weight, streams_out, normed_out, tokens, count, hidden, eps);
 }
 
 extern "C" __global__ void __launch_bounds__(256) evoserve_hyper_low_act_bf16(
