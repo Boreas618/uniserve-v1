@@ -5,16 +5,15 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
+use evoserve::checkpoint::Layout;
 use evoserve::interface::Interface;
 use evoserve::mesh::{DeviceMesh, Split};
-use evoserve::objects::{
-    CheckpointObject, DeviceObject, GraphObject, ModuleObject, RequestStoreObject, TensorObject,
-};
+use evoserve::objects::{DeviceObject, ModuleObject, RequestStoreObject, TensorObject};
+use evoserve::progress::Acceptance;
 use nn::family::{ExpertOrder, ExpertShape};
 use registry::{
-    Access, Argument, Extent, Fault, Handle, Handles, InterfaceBackend, Koid, ObjectEntry, Objects,
-    Term, check_operator_arguments, decode_borrowed, koid, module_extra_borrows, ok_reply, reply,
-    tensor_extra_borrows,
+    Access, Extent, Fault, Handle, Handles, InterfaceBackend, Koid, ObjectEntry, Objects, Term,
+    decode_borrowed, koid, module_extra_borrows, ok_reply, reply, tensor_extra_borrows,
 };
 use service::lock;
 use tensor::DType;
@@ -22,9 +21,13 @@ use tensor::DType;
 use crate::memory::context::StateField;
 
 use super::files::{Files, concatenated, extents, holds, shard, staged};
+use super::launch::backends::{
+    CheckpointBackend, CheckpointHost, GraphBackend, RequestRecords, RequestStoreBackend,
+    interface_access,
+};
 use super::{
     FIELD, PAGES, Paged, Record, code, contiguous_strides, declared_fields, dtype, opened_key,
-    record_field, selected_key,
+    selected_key,
 };
 
 /// A strided, offset tensor view on the `"meta"` device: holds zero device storage while
@@ -429,13 +432,13 @@ impl ShapeHost {
         let host = Arc::new(Mutex::new(self));
         let mut objects = crate::stats::objects();
         // The checkpoint is lent to a model for the call that opens it.
-        objects.register_backend(ShapeCheckpointBackend(Arc::clone(&host)));
+        objects.register_backend(CheckpointBackend(Arc::clone(&host)));
         objects.register_backend(ShapeTensorBackend(Arc::clone(&host)));
         objects.register_backend_service(ShapeDeviceBackend(Arc::clone(&host)), Access::Write);
         objects.register_backend(ShapeModuleBackend);
-        objects.register_backend(ShapeGraphBackend);
+        objects.register_backend(GraphBackend);
         objects.register_service::<dyn RequestStoreObject>(
-            Box::new(ShapeRequestStore(Arc::clone(&host))),
+            Box::new(RequestStoreBackend(Arc::clone(&host))),
             Access::Read,
         );
         (objects, host)
@@ -905,70 +908,56 @@ impl ShapeHost {
     }
 }
 
-struct ShapeCheckpointBackend(Arc<Mutex<ShapeHost>>);
-
-impl InterfaceBackend for ShapeCheckpointBackend {
-    fn interface(&self) -> &'static str {
-        <dyn CheckpointObject as Interface>::NAME
+impl CheckpointHost for ShapeHost {
+    fn checkpoint_file(&self, name: &str) -> Result<Vec<u8>, String> {
+        ShapeHost::checkpoint_file(self, name)
     }
 
-    fn access(&self, method: u32) -> Access {
-        <dyn CheckpointObject as Interface>::ACCESS
-            .get(method as usize)
-            .copied()
-            .unwrap_or(Access::Read)
+    fn checkpoint_holds(&mut self, name: &str) -> Result<bool, String> {
+        ShapeHost::checkpoint_holds(self, name)
     }
 
-    fn call(
+    fn checkpoint_tensor(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
-        _handle: Handle,
-        method: u32,
-        input: &[u8],
-    ) -> evoserve::Result<Vec<u8>> {
-        let mut host = lock(&self.0);
-        match method {
-            0 => {
-                let (name,): (&str,) = decode_borrowed(input)?;
-                reply(host.checkpoint_file(name))
-            }
-            1 => {
-                let (name,): (&str,) = decode_borrowed(input)?;
-                reply(host.checkpoint_holds(name))
-            }
-            2 => {
-                let (name, axis, split, element, layout): (
-                    &str,
-                    u32,
-                    Split,
-                    u32,
-                    evoserve::checkpoint::Layout,
-                ) = decode_borrowed(input)?;
-                reply(dtype(element).and_then(|dtype| {
-                    host.checkpoint_tensor(handles, name, (axis, split), dtype, layout)
-                }))
-            }
-            3 => {
-                let (parts, shape, element, layout): (
-                    Vec<evoserve::base::Part>,
-                    Vec<u64>,
-                    u32,
-                    evoserve::checkpoint::Layout,
-                ) = evoserve::abi::decode(input)?;
-                let shape: Vec<usize> = shape.into_iter().map(|extent| extent as usize).collect();
-                reply(dtype(element).and_then(|dtype| {
-                    host.checkpoint_select(handles, &parts, (&shape, dtype), layout)
-                }))
-            }
-            4 => {
-                let (component,): (&str,) = decode_borrowed(input)?;
-                reply(host.checkpoint_mesh(component))
-            }
-            5 => ok_reply(&host.load_format),
-            6 => ok_reply(&host.drafts),
-            7 => ok_reply(&host.acceptance),
-            other => Err(evoserve::interface::unknown(self.interface(), other)),
-        }
+        name: &str,
+        split: (u32, Split),
+        dtype: DType,
+        layout: Layout,
+    ) -> Result<u32, String> {
+        ShapeHost::checkpoint_tensor(self, handles, name, split, dtype, layout)
+    }
+
+    fn checkpoint_select(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        parts: &[evoserve::base::Part],
+        target: (&[usize], DType),
+        layout: Layout,
+    ) -> Result<u32, String> {
+        ShapeHost::checkpoint_select(self, handles, parts, target, layout)
+    }
+
+    fn checkpoint_mesh(&self, block: &str) -> Result<DeviceMesh, String> {
+        ShapeHost::checkpoint_mesh(self, block)
+    }
+
+    fn checkpoint_format(&self) -> &str {
+        &self.load_format
+    }
+
+    fn checkpoint_drafts(&self) -> u32 {
+        self.drafts
+    }
+
+    fn checkpoint_acceptance(&self) -> &Acceptance {
+        &self.acceptance
+    }
+}
+
+impl RequestRecords for ShapeHost {
+    fn request_record(&self, request: u64) -> Option<&Record> {
+        self.record.as_ref().filter(|_| request == 0)
     }
 }
 
@@ -980,10 +969,7 @@ impl InterfaceBackend for ShapeTensorBackend {
     }
 
     fn access(&self, method: u32) -> Access {
-        <dyn TensorObject as Interface>::ACCESS
-            .get(method as usize)
-            .copied()
-            .unwrap_or(Access::Write)
+        interface_access::<dyn TensorObject>(method, Access::Write)
     }
 
     fn extra_borrows(
@@ -993,46 +979,6 @@ impl InterfaceBackend for ShapeTensorBackend {
         input: &[u8],
     ) -> std::result::Result<Vec<(&'static str, Vec<(Handle, Access)>)>, Fault> {
         tensor_extra_borrows(handle, method, input)
-    }
-
-    fn dispatch(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        handle: Handle,
-        method: u32,
-        input: &[u8],
-    ) -> std::result::Result<evoserve::Result<Vec<u8>>, Fault> {
-        match method {
-            5 => {
-                let (from,): (u32,) =
-                    decode_borrowed(input).map_err(|e| Fault::Trapped(e.to_string()))?;
-                handles.borrow(
-                    Objects::TENSOR_INTERFACE,
-                    &[(handle, Access::Write), (from, Access::Read)],
-                )?;
-                let mut host = lock(&self.0);
-                Ok(reply(host.copy(handles, handle, from)))
-            }
-            7..=9 => {
-                let (_axis, send): (u32, u32) =
-                    decode_borrowed(input).map_err(|e| Fault::Trapped(e.to_string()))?;
-                handles.borrow(
-                    Objects::TENSOR_INTERFACE,
-                    &[(handle, Access::Write), (send, Access::Read)],
-                )?;
-                let outcome = match method {
-                    9 => reply(
-                        meta_ref(handles, send)
-                            .and_then(|_| meta_ref(handles, handle).map(|_| 0u32)),
-                    ),
-                    _ => reply(
-                        meta_ref(handles, send).and_then(|_| meta_ref(handles, handle).map(drop)),
-                    ),
-                };
-                Ok(outcome)
-            }
-            _ => Ok(self.call(handles, handle, method, input)),
-        }
     }
 
     fn call(
@@ -1168,10 +1114,7 @@ impl InterfaceBackend for ShapeDeviceBackend {
     }
 
     fn access(&self, method: u32) -> Access {
-        <dyn DeviceObject as Interface>::ACCESS
-            .get(method as usize)
-            .copied()
-            .unwrap_or(Access::Write)
+        interface_access::<dyn DeviceObject>(method, Access::Write)
     }
 
     fn call(
@@ -1265,10 +1208,7 @@ impl InterfaceBackend for ShapeModuleBackend {
     }
 
     fn access(&self, method: u32) -> Access {
-        <dyn ModuleObject as Interface>::ACCESS
-            .get(method as usize)
-            .copied()
-            .unwrap_or(Access::Read)
+        interface_access::<dyn ModuleObject>(method, Access::Read)
     }
 
     fn extra_borrows(
@@ -1280,108 +1220,20 @@ impl InterfaceBackend for ShapeModuleBackend {
         module_extra_borrows(handle, method, input)
     }
 
-    fn dispatch(
+    fn call(
         &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        handle: Handle,
+        _handles: &mut Handles<ObjectEntry>,
+        _handle: Handle,
         method: u32,
-        input: &[u8],
-    ) -> std::result::Result<evoserve::Result<Vec<u8>>, Fault> {
+        _input: &[u8],
+    ) -> evoserve::Result<Vec<u8>> {
         // A meta forward launches nothing, a collective launch (1) or a started one (2) as
         // little as another; a started launch is named to its finish as none.
-        let arguments: Vec<Argument> = match method {
-            0 | 2 => {
-                let (_grid, arguments): ([u64; 3], Vec<Argument>) =
-                    evoserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
-                arguments
-            }
-            1 => {
-                let (_axis, _grid, arguments): (u32, [u64; 3], Vec<Argument>) =
-                    evoserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
-                arguments
-            }
-            _ => return Ok(self.call(handles, handle, method, input)),
-        };
-        check_operator_arguments(handles, &arguments)?;
-        match method {
-            2 => Ok(ok_reply(&0u32)),
-            _ => Ok(ok_reply(&())),
-        }
-    }
-
-    fn call(
-        &mut self,
-        _handles: &mut Handles<ObjectEntry>,
-        _handle: Handle,
-        method: u32,
-        _input: &[u8],
-    ) -> evoserve::Result<Vec<u8>> {
         match method {
             0 | 1 => ok_reply(&()),
+            2 => ok_reply(&0u32),
             other => Err(evoserve::interface::unknown(self.interface(), other)),
         }
-    }
-}
-
-struct ShapeGraphBackend;
-
-impl InterfaceBackend for ShapeGraphBackend {
-    fn interface(&self) -> &'static str {
-        <dyn GraphObject as Interface>::NAME
-    }
-
-    fn access(&self, method: u32) -> Access {
-        <dyn GraphObject as Interface>::ACCESS
-            .get(method as usize)
-            .copied()
-            .unwrap_or(Access::Read)
-    }
-
-    fn call(
-        &mut self,
-        _handles: &mut Handles<ObjectEntry>,
-        _handle: Handle,
-        method: u32,
-        _input: &[u8],
-    ) -> evoserve::Result<Vec<u8>> {
-        match method {
-            0 => ok_reply(&()),
-            other => Err(evoserve::interface::unknown(self.interface(), other)),
-        }
-    }
-}
-
-struct ShapeRequestStore(Arc<Mutex<ShapeHost>>);
-
-impl RequestStoreObject for ShapeRequestStore {
-    fn field(&self, request: u64, field: u32) -> u64 {
-        let host = lock(&self.0);
-        let record = host.record.as_ref().filter(|_| request == 0);
-        record_field(record, field)
-    }
-
-    fn output(&self, _request: u64, _name: &str) -> Vec<f32> {
-        Vec::new()
-    }
-
-    fn extra(&self, request: u64, name: &str) -> Option<String> {
-        let host = lock(&self.0);
-        host.record
-            .as_ref()
-            .filter(|_| request == 0)?
-            .extra
-            .get(name)
-            .cloned()
-    }
-
-    fn media(&self, request: u64) -> Option<evoserve::request::Media> {
-        let host = lock(&self.0);
-        host.record
-            .as_ref()
-            .filter(|_| request == 0)?
-            .media
-            .as_deref()
-            .cloned()
     }
 }
 

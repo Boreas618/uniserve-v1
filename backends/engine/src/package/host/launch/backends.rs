@@ -1,0 +1,678 @@
+//! Wire-protocol [`InterfaceBackend`], [`RequestStoreObject`], and [`OperatorBackend`] adapters
+//! shared across [`TensorHost`] and [`super::super::ShapeHost`], plus [`TensorHost::into_objects`].
+
+use std::sync::{Arc, Mutex};
+
+use evoserve::checkpoint::Layout;
+use evoserve::interface::Interface;
+use evoserve::mesh::{DeviceMesh, Split};
+use evoserve::objects::{
+    CheckpointObject, DeviceObject, GraphObject, ModuleObject, RequestStoreObject, TensorObject,
+};
+use evoserve::progress::Acceptance;
+use registry::{
+    Access, Argument, Fault, Handle, Handles, InterfaceBackend, ObjectEntry, Objects,
+    OperatorBackend, check_operator_arguments, decode_borrowed, module_extra_borrows, ok_reply,
+    reply, tensor_extra_borrows,
+};
+use service::lock;
+use tensor::DType;
+
+use super::super::{Record, TensorHost, dtype, record_field};
+use super::axis_of;
+
+/// Looks up the receiver access right for `method` on `I`, falling back to `default` for
+/// out-of-range method ids (which [`InterfaceBackend::call`] rejects as unknown).
+pub(in super::super) fn interface_access<I: Interface + ?Sized>(
+    method: u32,
+    default: Access,
+) -> Access {
+    I::ACCESS.get(method as usize).copied().unwrap_or(default)
+}
+
+/// Host implementation backing [`CheckpointBackend`], shared by CUDA [`TensorHost`] and meta
+/// [`super::super::ShapeHost`].
+pub(in super::super) trait CheckpointHost: Send + 'static {
+    fn checkpoint_file(&self, name: &str) -> Result<Vec<u8>, String>;
+    fn checkpoint_holds(&mut self, name: &str) -> Result<bool, String>;
+    fn checkpoint_tensor(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        name: &str,
+        split: (u32, Split),
+        dtype: DType,
+        layout: Layout,
+    ) -> Result<u32, String>;
+    fn checkpoint_select(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        parts: &[evoserve::base::Part],
+        target: (&[usize], DType),
+        layout: Layout,
+    ) -> Result<u32, String>;
+    fn checkpoint_mesh(&self, block: &str) -> Result<DeviceMesh, String>;
+    fn checkpoint_format(&self) -> &str;
+    fn checkpoint_drafts(&self) -> u32;
+    fn checkpoint_acceptance(&self) -> &Acceptance;
+}
+
+/// Generic [`CheckpointObject`] wire adapter shared by CUDA and meta device hosts.
+pub(in super::super) struct CheckpointBackend<H>(pub(in super::super) Arc<Mutex<H>>);
+
+impl<H: CheckpointHost> InterfaceBackend for CheckpointBackend<H> {
+    fn interface(&self) -> &'static str {
+        <dyn CheckpointObject as Interface>::NAME
+    }
+
+    fn access(&self, method: u32) -> Access {
+        interface_access::<dyn CheckpointObject>(method, Access::Read)
+    }
+
+    fn call(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        _handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> evoserve::Result<Vec<u8>> {
+        let mut host = lock(&self.0);
+        match method {
+            0 => {
+                let (name,): (&str,) = decode_borrowed(input)?;
+                reply(host.checkpoint_file(name))
+            }
+            1 => {
+                let (name,): (&str,) = decode_borrowed(input)?;
+                reply(host.checkpoint_holds(name))
+            }
+            2 => {
+                let (name, axis, split, element, layout): (&str, u32, Split, u32, Layout) =
+                    decode_borrowed(input)?;
+                reply(dtype(element).and_then(|dtype| {
+                    host.checkpoint_tensor(handles, name, (axis, split), dtype, layout)
+                }))
+            }
+            3 => {
+                let (parts, shape, element, layout): (
+                    Vec<evoserve::base::Part>,
+                    Vec<u64>,
+                    u32,
+                    Layout,
+                ) = evoserve::abi::decode(input)?;
+                let shape: Vec<usize> = shape.into_iter().map(|extent| extent as usize).collect();
+                reply(dtype(element).and_then(|dtype| {
+                    host.checkpoint_select(handles, &parts, (&shape, dtype), layout)
+                }))
+            }
+            4 => {
+                let (component,): (&str,) = decode_borrowed(input)?;
+                reply(host.checkpoint_mesh(component))
+            }
+            5 => ok_reply(&host.checkpoint_format()),
+            6 => ok_reply(&host.checkpoint_drafts()),
+            7 => ok_reply(host.checkpoint_acceptance()),
+            other => Err(evoserve::interface::unknown(self.interface(), other)),
+        }
+    }
+}
+
+/// No-op [`GraphObject`] wire adapter shared by CUDA and meta device hosts.
+pub(in super::super) struct GraphBackend;
+
+impl InterfaceBackend for GraphBackend {
+    fn interface(&self) -> &'static str {
+        <dyn GraphObject as Interface>::NAME
+    }
+
+    fn access(&self, method: u32) -> Access {
+        interface_access::<dyn GraphObject>(method, Access::Read)
+    }
+
+    fn call(
+        &mut self,
+        _handles: &mut Handles<ObjectEntry>,
+        _handle: Handle,
+        method: u32,
+        _input: &[u8],
+    ) -> evoserve::Result<Vec<u8>> {
+        match method {
+            0 => ok_reply(&()),
+            other => Err(evoserve::interface::unknown(self.interface(), other)),
+        }
+    }
+}
+
+/// Host lookup backing [`RequestStoreBackend`], shared by CUDA [`TensorHost`] and meta
+/// [`super::super::ShapeHost`].
+pub(in super::super) trait RequestRecords: Send + 'static {
+    fn request_record(&self, request: u64) -> Option<&Record>;
+}
+
+/// Generic [`RequestStoreObject`] service adapter shared by CUDA and meta device hosts.
+pub(in super::super) struct RequestStoreBackend<H>(pub(in super::super) Arc<Mutex<H>>);
+
+impl<H: RequestRecords> RequestStoreObject for RequestStoreBackend<H> {
+    fn field(&self, request: u64, field: u32) -> u64 {
+        let host = lock(&self.0);
+        record_field(host.request_record(request), field)
+    }
+
+    fn output(&self, _request: u64, _name: &str) -> Vec<f32> {
+        Vec::new()
+    }
+
+    fn extra(&self, request: u64, name: &str) -> Option<String> {
+        let host = lock(&self.0);
+        host.request_record(request)?.extra.get(name).cloned()
+    }
+
+    fn media(&self, request: u64) -> Option<evoserve::request::Media> {
+        let host = lock(&self.0);
+        host.request_record(request)?.media.as_deref().cloned()
+    }
+}
+
+impl CheckpointHost for TensorHost {
+    fn checkpoint_file(&self, name: &str) -> Result<Vec<u8>, String> {
+        TensorHost::checkpoint_file(self, name)
+    }
+
+    fn checkpoint_holds(&mut self, name: &str) -> Result<bool, String> {
+        TensorHost::checkpoint_holds(self, name)
+    }
+
+    fn checkpoint_tensor(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        name: &str,
+        split: (u32, Split),
+        dtype: DType,
+        layout: Layout,
+    ) -> Result<u32, String> {
+        TensorHost::checkpoint_tensor(self, handles, name, split, dtype, layout)
+    }
+
+    fn checkpoint_select(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        parts: &[evoserve::base::Part],
+        target: (&[usize], DType),
+        layout: Layout,
+    ) -> Result<u32, String> {
+        TensorHost::checkpoint_select(self, handles, parts, target, layout)
+    }
+
+    fn checkpoint_mesh(&self, block: &str) -> Result<DeviceMesh, String> {
+        TensorHost::checkpoint_mesh(self, block)
+    }
+
+    fn checkpoint_format(&self) -> &str {
+        self.files.load_format()
+    }
+
+    fn checkpoint_drafts(&self) -> u32 {
+        self.drafts
+    }
+
+    fn checkpoint_acceptance(&self) -> &Acceptance {
+        &self.acceptance
+    }
+}
+
+impl RequestRecords for TensorHost {
+    fn request_record(&self, request: u64) -> Option<&Record> {
+        self.requests.get(request as usize)
+    }
+}
+
+impl TensorHost {
+    /// Registers CUDA device object backends (`Checkpoint`, `Tensor`, `Device`, `Module`,
+    /// `Graph`, `RequestStore`), profiler/comparison hooks, and probe brackets into [`Objects`].
+    ///
+    /// The device is a service every module instance of the store is lent when it starts. The
+    /// checkpoint is lent to a model for the call that opens it, and lent on to a kernel of the
+    /// other module that a load in that call resolves to.
+    pub(crate) fn into_objects(self) -> (Objects, Arc<Mutex<Self>>) {
+        let host = Arc::new(Mutex::new(self));
+        let mut objects = crate::stats::objects();
+        objects.register_backend(CheckpointBackend(Arc::clone(&host)));
+        objects.register_backend(TensorBackend(Arc::clone(&host)));
+        objects.register_backend_service(DeviceBackend(Arc::clone(&host)), Access::Write);
+        objects.register_backend(ModuleBackend(Arc::clone(&host)));
+        objects.register_backend(GraphBackend);
+        objects.register_service::<dyn RequestStoreObject>(
+            Box::new(RequestStoreBackend(Arc::clone(&host))),
+            Access::Read,
+        );
+        objects.set_operators(TensorOperators(Arc::clone(&host)));
+        let probe_host = Arc::clone(&host);
+        objects.set_probe(move |function, exit| {
+            lock(&probe_host).bracket(function, exit);
+        });
+        (objects, host)
+    }
+}
+
+struct TensorBackend(Arc<Mutex<TensorHost>>);
+
+impl InterfaceBackend for TensorBackend {
+    fn interface(&self) -> &'static str {
+        <dyn TensorObject as Interface>::NAME
+    }
+
+    fn access(&self, method: u32) -> Access {
+        interface_access::<dyn TensorObject>(method, Access::Write)
+    }
+
+    fn extra_borrows(
+        &self,
+        handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> std::result::Result<Vec<(&'static str, Vec<(Handle, Access)>)>, Fault> {
+        tensor_extra_borrows(handle, method, input)
+    }
+
+    fn dispatch(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> std::result::Result<evoserve::Result<Vec<u8>>, Fault> {
+        match method {
+            5 => {
+                let (from,): (u32,) =
+                    decode_borrowed(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                handles.borrow(
+                    Objects::TENSOR_INTERFACE,
+                    &[(handle, Access::Write), (from, Access::Read)],
+                )?;
+                let mut host = lock(&self.0);
+                Ok(reply(host.copy(handles, handle, from)))
+            }
+            7..=9 => {
+                let (axis, send): (u32, u32) =
+                    decode_borrowed(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                handles.borrow(
+                    Objects::TENSOR_INTERFACE,
+                    &[(handle, Access::Write), (send, Access::Read)],
+                )?;
+                let mut host = lock(&self.0);
+                let outcome = match method {
+                    7 => reply(
+                        axis_of(axis).and_then(|axis| host.all_gather(handles, axis, send, handle)),
+                    ),
+                    8 => reply(
+                        axis_of(axis).and_then(|axis| host.all_to_all(handles, axis, send, handle)),
+                    ),
+                    _ => reply(
+                        axis_of(axis)
+                            .and_then(|axis| host.start_all_to_all(handles, axis, send, handle)),
+                    ),
+                };
+                Ok(outcome)
+            }
+            21 => {
+                let (axis, ids, weights): (u32, u32, u32) =
+                    decode_borrowed(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                handles.borrow(
+                    Objects::TENSOR_INTERFACE,
+                    &[
+                        (handle, Access::Read),
+                        (ids, Access::Read),
+                        (weights, Access::Read),
+                    ],
+                )?;
+                let mut host = lock(&self.0);
+                Ok(reply(axis_of(axis).and_then(|axis| {
+                    host.dispatch(handles, axis, (handle, ids, weights))
+                })))
+            }
+            22 => {
+                let (axis, sums): (u32, u32) =
+                    decode_borrowed(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                handles.borrow(
+                    Objects::TENSOR_INTERFACE,
+                    &[(handle, Access::Write), (sums, Access::Read)],
+                )?;
+                let mut host = lock(&self.0);
+                Ok(reply(axis_of(axis).and_then(|axis| {
+                    host.combine(handles, axis, (sums, handle))
+                })))
+            }
+            _ => Ok(self.call(handles, handle, method, input)),
+        }
+    }
+
+    fn call(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> evoserve::Result<Vec<u8>> {
+        let mut host = lock(&self.0);
+        match method {
+            0 => reply(host.tensor_shape(handles, handle)),
+            1 => reply(host.tensor_dtype(handles, handle)),
+            2 => {
+                let (shape,): (Vec<u64>,) = evoserve::abi::decode(input)?;
+                reply(host.tensor_reshape(handles, handle, &shape))
+            }
+            3 => {
+                let (axis, start, len): (u32, u64, u64) = evoserve::abi::decode(input)?;
+                reply(host.tensor_narrow(handles, handle, axis, start, len))
+            }
+            4 => {
+                handles.release(handle);
+                ok_reply(&())
+            }
+            5 => {
+                let (from,): (u32,) = evoserve::abi::decode(input)?;
+                reply(host.copy(handles, handle, from))
+            }
+            6 => {
+                let (axis,): (u32,) = evoserve::abi::decode(input)?;
+                reply(axis_of(axis).and_then(|axis| host.all_reduce(handles, axis, handle)))
+            }
+            7 => {
+                let (axis, send): (u32, u32) = evoserve::abi::decode(input)?;
+                reply(axis_of(axis).and_then(|axis| host.all_gather(handles, axis, send, handle)))
+            }
+            8 => {
+                let (axis, send): (u32, u32) = evoserve::abi::decode(input)?;
+                reply(axis_of(axis).and_then(|axis| host.all_to_all(handles, axis, send, handle)))
+            }
+            9 => {
+                let (axis, send): (u32, u32) = evoserve::abi::decode(input)?;
+                reply(
+                    axis_of(axis)
+                        .and_then(|axis| host.start_all_to_all(handles, axis, send, handle)),
+                )
+            }
+            10 => {
+                let (axis, own, first, count): (u32, u64, u64, u64) = evoserve::abi::decode(input)?;
+                reply(axis_of(axis).and_then(|axis| {
+                    host.start_gather_rows(handles, axis, handle, own, (first, count))
+                }))
+            }
+            11 => {
+                let (axis, root): (u32, u32) = evoserve::abi::decode(input)?;
+                reply(axis_of(axis).and_then(|axis| host.broadcast(handles, axis, handle, root)))
+            }
+            12 => {
+                let (layer, name): (u64, &str) = decode_borrowed(input)?;
+                reply(host.context_field(handles, handle, layer, name))
+            }
+            13 => reply(host.tensor_strides(handles, handle)),
+            14 => reply(host.tensor_offset(handles, handle)),
+            15 => {
+                let (first, second): (u32, u32) = evoserve::abi::decode(input)?;
+                reply(host.tensor_transpose(handles, handle, first, second))
+            }
+            16 => {
+                let (dims,): (Vec<u32>,) = evoserve::abi::decode(input)?;
+                reply(host.tensor_permute(handles, handle, &dims))
+            }
+            17 => {
+                let (shape,): (Vec<u64>,) = evoserve::abi::decode(input)?;
+                reply(host.tensor_broadcast_as(handles, handle, &shape))
+            }
+            18 => {
+                let (element,): (u32,) = evoserve::abi::decode(input)?;
+                reply(host.tensor_view_as(handles, handle, element))
+            }
+            19 => reply(host.tensor_read_bytes(handles, handle)),
+            20 => {
+                let (layer, name): (u64, &str) = decode_borrowed(input)?;
+                reply(host.context_pages(handles, handle, layer, name))
+            }
+            21 => {
+                let (axis, ids, weights): (u32, u32, u32) = evoserve::abi::decode(input)?;
+                reply(
+                    axis_of(axis)
+                        .and_then(|axis| host.dispatch(handles, axis, (handle, ids, weights))),
+                )
+            }
+            22 => {
+                let (axis, sums): (u32, u32) = evoserve::abi::decode(input)?;
+                reply(axis_of(axis).and_then(|axis| host.combine(handles, axis, (sums, handle))))
+            }
+            23 => reply(host.content_fields(handles, handle)),
+            other => Err(evoserve::interface::unknown(self.interface(), other)),
+        }
+    }
+}
+
+struct DeviceBackend(Arc<Mutex<TensorHost>>);
+
+impl InterfaceBackend for DeviceBackend {
+    fn interface(&self) -> &'static str {
+        <dyn DeviceObject as Interface>::NAME
+    }
+
+    fn access(&self, method: u32) -> Access {
+        interface_access::<dyn DeviceObject>(method, Access::Write)
+    }
+
+    fn call(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        _handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> evoserve::Result<Vec<u8>> {
+        let mut host = lock(&self.0);
+        match method {
+            0 | 1 => {
+                let (shape, element): (Vec<u64>, u32) = evoserve::abi::decode(input)?;
+                reply(host.tensor_temporary(handles, &shape, element))
+            }
+            2 => {
+                let (shape, element, bytes): (Vec<u64>, u32, &[u8]) = decode_borrowed(input)?;
+                reply(host.tensor_host(handles, &shape, element, bytes))
+            }
+            3 => {
+                let (source,): (&[u8],) = decode_borrowed(input)?;
+                reply(host.compile_module(handles, source))
+            }
+            4 => {
+                let (block, _experts, _top, _intermediate, _hidden): (&str, u32, u32, u32, u32) =
+                    decode_borrowed(input)?;
+                ok_reply(&host.routed(block))
+            }
+            5 => {
+                let (axis, work): (u32, u32) = evoserve::abi::decode(input)?;
+                reply(axis_of(axis).and_then(|axis| host.wait(axis, work)))
+            }
+            6 => reply(crate::modules::kernels::properties()),
+            7 => ok_reply(&host.live_rows(handles)),
+            8 => {
+                let (block,): (&str,) = decode_borrowed(input)?;
+                ok_reply(&host.expert_load(handles, block))
+            }
+            9 => {
+                let (axis, name, bytes, local_bytes, fill, pattern): (
+                    u32,
+                    &str,
+                    u64,
+                    u64,
+                    u32,
+                    u32,
+                ) = decode_borrowed(input)?;
+                reply(host.symmetric(handles, axis, name, (bytes, local_bytes, (fill, pattern))))
+            }
+            10 => ok_reply(&host.sampling(handles)),
+            11 => reply(host.token_history(handles)),
+            12 => {
+                let (shapes, seed): (Vec<Vec<u64>>, u64) = evoserve::abi::decode(input)?;
+                reply(host.tensor_normal(handles, &shapes, seed))
+            }
+            13 => {
+                let (started,): (u32,) = evoserve::abi::decode(input)?;
+                reply(host.finish(started))
+            }
+            14 => {
+                let (axis,): (u32,) = evoserve::abi::decode(input)?;
+                reply(host.symmetric_ranks(axis))
+            }
+            other => Err(evoserve::interface::unknown(self.interface(), other)),
+        }
+    }
+}
+
+struct ModuleBackend(Arc<Mutex<TensorHost>>);
+
+impl InterfaceBackend for ModuleBackend {
+    fn interface(&self) -> &'static str {
+        <dyn ModuleObject as Interface>::NAME
+    }
+
+    fn access(&self, method: u32) -> Access {
+        interface_access::<dyn ModuleObject>(method, Access::Read)
+    }
+
+    fn extra_borrows(
+        &self,
+        handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> std::result::Result<Vec<(&'static str, Vec<(Handle, Access)>)>, Fault> {
+        module_extra_borrows(handle, method, input)
+    }
+
+    fn dispatch(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> std::result::Result<evoserve::Result<Vec<u8>>, Fault> {
+        match method {
+            0 => {
+                let (grid, arguments): ([u64; 3], Vec<Argument>) =
+                    evoserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                check_operator_arguments(handles, &arguments)?;
+                let mut host = lock(&self.0);
+                Ok(reply(host.launch_module(handles, handle, grid, &arguments)))
+            }
+            1 => {
+                let (axis, grid, arguments): (u32, [u64; 3], Vec<Argument>) =
+                    evoserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                check_operator_arguments(handles, &arguments)?;
+                let mut host = lock(&self.0);
+                Ok(reply(host.launch_along(
+                    handles,
+                    (handle, axis),
+                    grid,
+                    &arguments,
+                )))
+            }
+            2 => {
+                let (grid, arguments): ([u64; 3], Vec<Argument>) =
+                    evoserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                check_operator_arguments(handles, &arguments)?;
+                let mut host = lock(&self.0);
+                Ok(reply(host.start_module(handles, handle, grid, &arguments)))
+            }
+            _ => Ok(self.call(handles, handle, method, input)),
+        }
+    }
+
+    fn call(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> evoserve::Result<Vec<u8>> {
+        let mut host = lock(&self.0);
+        match method {
+            0 => {
+                let (grid, arguments): ([u64; 3], Vec<Argument>) = evoserve::abi::decode(input)?;
+                reply(host.launch_module(handles, handle, grid, &arguments))
+            }
+            1 => {
+                let (axis, grid, arguments): (u32, [u64; 3], Vec<Argument>) =
+                    evoserve::abi::decode(input)?;
+                reply(host.launch_along(handles, (handle, axis), grid, &arguments))
+            }
+            2 => {
+                let (grid, arguments): ([u64; 3], Vec<Argument>) = evoserve::abi::decode(input)?;
+                reply(host.start_module(handles, handle, grid, &arguments))
+            }
+            other => Err(evoserve::interface::unknown(self.interface(), other)),
+        }
+    }
+}
+
+struct TensorOperators(Arc<Mutex<TensorHost>>);
+
+impl OperatorBackend for TensorOperators {
+    fn begin_call(&mut self, key: &str, _path: &str) -> Result<(), String> {
+        ops::begin_call(key).map_err(|error| error.to_string())
+    }
+
+    fn end_call(&mut self, _key: &str, path: &str) -> Result<(), String> {
+        ops::end_call(path, ops::PACKAGE).map_err(|error| error.to_string())
+    }
+
+    fn compares(&mut self, key: &str) -> bool {
+        lock(&self.0).compares(key)
+    }
+
+    fn lend(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        (written, clobbered): (&[u32], &[u32]),
+    ) -> Result<(), String> {
+        lock(&self.0).lend_compare(handles, (written, clobbered))
+    }
+
+    fn restore(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        written: &[u32],
+    ) -> Result<(), String> {
+        lock(&self.0).restore_compare(handles, written)
+    }
+
+    fn compare(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        key: &str,
+        arguments: &[Argument],
+        written: &[u32],
+    ) -> Result<(), String> {
+        lock(&self.0).compare_call(handles, key, arguments, written)
+    }
+
+    fn reruns(&mut self, _key: &str) -> bool {
+        lock(&self.0).reruns()
+    }
+
+    fn keep(&mut self, kept: bool) -> Result<(), String> {
+        ops::comparison::keep(kept).map_err(|error| error.to_string())
+    }
+
+    fn rerun(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        key: &str,
+        written: &[u32],
+        sides: (Result<(), String>, Result<(), String>),
+    ) -> Result<(), String> {
+        lock(&self.0).rerun_call(handles, key, written, sides)
+    }
+
+    fn refuse(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        key: &str,
+        arguments: &[Argument],
+        reason: &str,
+    ) -> Result<(), String> {
+        lock(&self.0).refuse_call(handles, key, arguments, reason)
+    }
+}
