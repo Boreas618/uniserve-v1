@@ -18,7 +18,7 @@ mod transfers;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::net::TcpListener;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2087,6 +2087,5 @@ fn resource(error: io::Error) -> (ErrorKind, String) {
 /// Read everything a wake descriptor holds.
 fn drain(wake: BorrowedFd<'_>) {
     let mut buffer = [0_u8; 64];
-    // SAFETY: a nonblocking read into a local buffer.
-    while unsafe { libc::read(wake.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) } > 0 {}
+    while matches!(rustix::io::read(wake, &mut buffer), Ok(n) if n > 0) {}
 }
