@@ -25,6 +25,37 @@ use crate::limits::{CALL_CPU, CALL_GRACE, CHILD_ADDRESS_SPACE, CHILD_PROCESSES};
 use crate::types::{AudioTransform, Container, DecodedTrack, Rgb24Frames, VideoClip};
 use crate::{Error, Result};
 
+/// Owns a newly spawned child process during setup and kills and reaps it on drop unless
+/// ownership transfers into [`Client`] via [`PendingChild::into_child`].
+struct PendingChild(Option<Child>);
+
+impl PendingChild {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn id(&self) -> u32 {
+        self.0.as_ref().map_or(0, Child::id)
+    }
+
+    fn into_child(mut self) -> Result<Child> {
+        self.0
+            .take()
+            .ok_or_else(|| Error::Codec("pending media child was already taken".to_owned()))
+    }
+}
+
+impl Drop for PendingChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            // The child never finished setup: end and reap it rather than leave a zombie.
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 /// Reusable handle to a long-lived, supervised `evoserve-media` child process speaking typed
 /// MessagePack frames over a Unix socketpair with `SCM_RIGHTS` sealed `memfd` payloads.
 pub struct Client {
@@ -89,33 +120,20 @@ impl Client {
             });
         }
 
-        let mut child = command
-            .spawn()
-            .map_err(|error| Error::Codec(format!("spawning {}: {error}", executable.display())))?;
+        let child = PendingChild::new(command.spawn().map_err(|error| {
+            Error::Codec(format!("spawning {}: {error}", executable.display()))
+        })?);
         drop(theirs);
         drop(lifeline.read);
 
         #[cfg(target_os = "linux")]
-        let pidfd = match service::pidfd_open(child.id()) {
-            Ok(fd) => fd,
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(Error::Codec(format!("opening media pidfd: {error}")));
-            }
-        };
+        let pidfd = service::pidfd_open(child.id())
+            .map_err(|error| Error::Codec(format!("opening media pidfd: {error}")))?;
 
-        let connection = match Connection::new(ours) {
-            Ok(connection) => connection,
-            Err(error) => {
-                // The child never gets a channel: end it and reap it rather than leave a zombie.
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(Error::Codec(format!("wrapping media connection: {error}")));
-            }
-        };
+        let connection = Connection::new(ours)
+            .map_err(|error| Error::Codec(format!("wrapping media connection: {error}")))?;
         Ok(Self {
-            child,
+            child: child.into_child()?,
             #[cfg(target_os = "linux")]
             pidfd,
             connection,
@@ -1266,5 +1284,25 @@ mod tests {
         assert!(client.pid().is_none());
         assert!(matches!(client.ping(), Err(Error::Codec(_))));
         assert!(client.pid().is_none());
+    }
+
+    #[test]
+    fn pending_child_kills_and_reaps_on_drop_and_preserves_when_transferred() {
+        // Dropping without transferring kills and reaps the child cleanly.
+        let sleeper = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        let pid = sleeper.id();
+        #[cfg(target_os = "linux")]
+        let pidfd = service::pidfd_open(pid).unwrap();
+        drop(PendingChild::new(sleeper));
+        #[cfg(target_os = "linux")]
+        assert!(service::pidfd_exited(pidfd.as_fd()));
+
+        // Transferring ownership leaves the child alive for the caller to reap.
+        let mut owned = PendingChild::new(Command::new("/bin/sleep").arg("60").spawn().unwrap())
+            .into_child()
+            .unwrap();
+        assert!(matches!(owned.try_wait(), Ok(None)));
+        let _ = owned.kill();
+        let _ = owned.wait();
     }
 }
