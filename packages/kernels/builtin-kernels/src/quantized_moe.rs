@@ -31,7 +31,8 @@ use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, register};
 
 use crate::moe::{
-    GEMM_WORKSPACE, Sorted, TILE_COLUMNS, TILE_TOKENS, cluster, combine, sort, token_tile,
+    GEMM_WORKSPACE, SHARED_EXPERT, Sorted, TILE_COLUMNS, TILE_TOKENS, cluster, combine, sort,
+    token_tile,
 };
 use crate::quantized::{
     DEQUANT_BLOCK_N, Packing, dequant_tile, encode_nvfp4, matrix, pointer, require_dense,
@@ -653,10 +654,38 @@ impl Kernel<Mxfp4FusedMoe> for Mxfp4Experts {
     }
 }
 
-/// The MXFP8 encoding of the BF16 rows `x` (`moe/mxfp8_rows.py`): E4M3 `codes` and row-major
-/// UE8M0 `scales` of 32 elements.
+/// The MXFP8 encoding of the BF16 rows `x` (`moe/shared_expert.cu` or `moe/mxfp8_rows.py`):
+/// E4M3 `codes` and row-major UE8M0 `scales` of 32 elements.
 fn encode_mxfp8(x: &Tensor, codes: &mut Tensor, scales: &mut Tensor) -> Result<()> {
     let (rows, columns) = (x.len(), x.width());
+    let stride = row_stride(x);
+    if x.dtype() == DType::Bf16
+        && columns.is_multiple_of(MX_BLOCK)
+        && stride.is_multiple_of(8)
+        && x.strides().last() == Some(&1)
+        && codes.strides() == [columns, 1]
+        && scales.strides() == [columns / MX_BLOCK, 1]
+    {
+        let program = compute::module(
+            SHARED_EXPERT,
+            &[
+                ("KERNEL", Value::Text("evoserve_mxfp8_rows_bf16")),
+                ("SHARED", Value::from(0)),
+            ],
+        )?;
+        return compute::launch(
+            &program,
+            Grid::new([rows, columns.div_ceil(2048), 1]),
+            &mut [
+                Arg::Read(x),
+                Arg::Write(codes),
+                Arg::Write(scales),
+                Arg::from(rows),
+                Arg::from(columns),
+                Arg::from(stride),
+            ],
+        );
+    }
     let program = compute::module(
         MXFP8_ROWS,
         &[
@@ -680,14 +709,15 @@ fn encode_mxfp8(x: &Tensor, codes: &mut Tensor, scales: &mut Tensor) -> Result<(
             Arg::Write(scales),
             Arg::from(rows),
             Arg::from(columns),
-            Arg::from(row_stride(x)),
+            Arg::from(stride),
         ],
     )
 }
 
 /// Each token's weighted sum of its held routes' `products`, each route normalized by its
-/// expert's row of `norm` first (`moe/combine_normed.py`): `expanded` maps a route to its
-/// permuted row, `tile_to_expert` a tile of `tile` permuted rows to its held expert.
+/// expert's row of `norm` first (`moe/shared_expert.cu` or `moe/combine_normed.py`):
+/// `expanded` maps a route to its permuted row, `tile_to_expert` a tile of `tile` permuted rows
+/// to its held expert.
 fn combine_normed(
     products: &Tensor,
     (expanded, weights, tile_to_expert): (&Tensor, &Tensor, &Tensor),
@@ -697,6 +727,46 @@ fn combine_normed(
 ) -> Result<()> {
     let (tokens, top) = (weights.len(), weights.width());
     let hidden = out.width();
+    if products.dtype() == DType::Bf16
+        && out.dtype() == DType::Bf16
+        && weights.dtype() == DType::F32
+        && norm.dtype() == DType::F32
+        && hidden <= 8192
+        && hidden.is_multiple_of(8)
+        && top <= 32
+        && products.strides() == [hidden, 1]
+        && out.strides() == [hidden, 1]
+        && norm.strides() == [hidden, 1]
+    {
+        let kernel = if hidden <= 2048 {
+            "evoserve_combine_normed_w8_bf16"
+        } else if hidden <= 4096 {
+            "evoserve_combine_normed_w16_bf16"
+        } else {
+            "evoserve_combine_normed_w32_bf16"
+        };
+        let program = compute::module(
+            SHARED_EXPERT,
+            &[("KERNEL", Value::Text(kernel)), ("SHARED", Value::from(0))],
+        )?;
+        return compute::launch(
+            &program,
+            Grid::linear(tokens),
+            &mut [
+                Arg::Read(products),
+                Arg::Read(expanded),
+                Arg::Read(weights),
+                Arg::Read(tile_to_expert),
+                Arg::Read(norm),
+                Arg::Write(out),
+                Arg::from(tokens),
+                Arg::from(hidden),
+                Arg::from(top),
+                Arg::from(tile),
+                Arg::from(eps),
+            ],
+        );
+    }
     let block = hidden.next_power_of_two();
     let program = compute::module(
         COMBINE_NORMED,

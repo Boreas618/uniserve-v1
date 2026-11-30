@@ -227,7 +227,7 @@ const ROUTES: Source = Source::Cuda {
     module: "build",
 };
 
-const SHARED_EXPERT: Source = Source::Cuda {
+pub(crate) const SHARED_EXPERT: Source = Source::Cuda {
     files: &[
         evoserve::kernel_file!("build.py", "moe/shared_expert_build.py"),
         evoserve::kernel_file!("shared_expert.cu", "moe/shared_expert.cu"),
