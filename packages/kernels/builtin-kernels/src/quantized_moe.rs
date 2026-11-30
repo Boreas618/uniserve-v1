@@ -20,16 +20,16 @@
 //!   (`moe/dequant_experts.py`), which decodes each expert's weight tile by tile in registers with
 //!   the weight-only products' helpers (`linear/dequant/dequant_tile.py`) and accumulates in FP32.
 
-use layers::ops::{
-    ActLinear, ActLinearArgs, DequantFusedMoe, DequantFusedMoeArgs, MX_BLOCK, Mxfp4FusedMoe,
-    Mxfp4FusedMoeArgs, Mxfp4SparseExperts, Mxfp4SparseExpertsArgs, NVFP4_BLOCK, Nvfp4FusedMoe,
-    Nvfp4FusedMoeArgs, TopkSigmoidArgs, activation,
-};
 use evoserve::checkpoint::Layout;
 use evoserve::compute::{self, Arg, Constant, Grid, Source, Value};
 use evoserve::kernel::{Kernel, call};
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, register};
+use layers::ops::{
+    ActLinear, ActLinearArgs, DequantFusedMoe, DequantFusedMoeArgs, MX_BLOCK, Mxfp4FusedMoe,
+    Mxfp4FusedMoeArgs, Mxfp4SparseExperts, Mxfp4SparseExpertsArgs, NVFP4_BLOCK, Nvfp4FusedMoe,
+    Nvfp4FusedMoeArgs, TopkSigmoidArgs, activation,
+};
 
 use crate::moe::{
     GEMM_WORKSPACE, SHARED_EXPERT, SigmoidRouter, Sorted, TILE_COLUMNS, TILE_TOKENS, cluster,
@@ -512,13 +512,7 @@ fn validate_mxfp4_stacks<'a>(
         &Mxfp4FusedMoe::up_scales(activation_code).extents(&blocks(up_rows, hidden)),
         &[DType::U8],
     )?;
-    require_dense(
-        name,
-        "down",
-        down,
-        &[held, hidden, width / 2],
-        &[DType::U8],
-    )?;
+    require_dense(name, "down", down, &[held, hidden, width / 2], &[DType::U8])?;
     require_dense(
         name,
         "down_scales",
@@ -750,16 +744,7 @@ impl Kernel<Mxfp4FusedMoe> for Mxfp4Experts {
 
         let (x_codes, x_scales, sorted) = encode_and_sort_mxfp4(&routing, tile, a.hidden)?;
         launch_mxfp4_gemms_and_combine(
-            &stacks,
-            tokens,
-            hidden,
-            top,
-            tile,
-            cluster,
-            x_codes,
-            x_scales,
-            sorted,
-            a.weights,
+            &stacks, tokens, hidden, top, tile, cluster, x_codes, x_scales, sorted, a.weights,
             a.out,
         )
     }
@@ -948,16 +933,7 @@ impl Kernel<Mxfp4SparseExperts> for Mxfp4SparseExpertsKernel {
         };
 
         launch_mxfp4_gemms_and_combine(
-            &stacks,
-            tokens,
-            hidden,
-            a.top,
-            tile,
-            cluster,
-            x_codes,
-            x_scales,
-            sorted,
-            &weights,
+            &stacks, tokens, hidden, a.top, tile, cluster, x_codes, x_scales, sorted, &weights,
             a.out,
         )
     }
@@ -1147,6 +1123,7 @@ fn combine_normed(
 ) -> Result<()> {
     let (tokens, top) = (weights.len(), weights.width());
     let hidden = out.width();
+    let held = norm.len();
     if products.dtype() == DType::Bf16
         && out.dtype() == DType::Bf16
         && weights.dtype() == DType::F32
@@ -1183,6 +1160,7 @@ fn combine_normed(
                 Arg::from(hidden),
                 Arg::from(top),
                 Arg::from(tile),
+                Arg::from(held),
                 Arg::from(eps),
             ],
         );

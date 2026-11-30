@@ -49,6 +49,7 @@ COMBINE_NORMED_SIGNATURE = {
     "hidden": "i32",
     "top": "i32",
     "tile": "i32",
+    "held": "i32",
     "eps": "fp32",
 }
 
