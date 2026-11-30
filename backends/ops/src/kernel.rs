@@ -536,7 +536,7 @@ impl Arguments {
     /// Holds `view`'s lease for the capture in progress, noting a view of none for the launch to
     /// refuse.
     fn hold(&mut self, view: &Operand) {
-        if crate::context::hold_operand(view).is_err() {
+        if hold_operand(view).is_err() {
             self.unleased.get_or_insert(view.ptr().address());
         }
     }
@@ -1429,5 +1429,85 @@ impl std::fmt::Debug for Image {
                 .field("metadata", metadata)
                 .finish_non_exhaustive(),
         }
+    }
+}
+
+/// One argument of a launch, in the kernel's parameter order.
+pub enum Arg<'a> {
+    /// A tensor the kernel reads: its address.
+    Read(&'a Operand),
+    /// A tensor the kernel writes: its address.
+    Write(&'a Operand),
+    /// A device address that is no tensor of the call, such as the scratch a kernel is lent:
+    /// the address a view starts at, whatever element type the kernel reads there.
+    Pointer(&'a Operand),
+    I32(i32),
+    U32(u32),
+    I64(i64),
+    U64(u64),
+    F32(f32),
+    F64(f64),
+    /// The call structure of a native module's entry: its one argument.
+    Native(&'a mut dyn NativeCall),
+}
+
+/// Holds the lease of `operand`, an argument of a launch, for the capture in progress on this
+/// thread: what keeps a launch from capturing an address no lease covers.
+///
+/// # Errors
+///
+/// [`Error::Unleased`] for an operand of no lease at an address other than zero while a capture
+/// is in progress: an operand over memory no owner lent, whose address the graph would keep
+/// beyond any guarantee that it stays mapped.
+pub(crate) fn hold_operand(operand: &Operand) -> Result<()> {
+    if !crate::base::capturing() {
+        return Ok(());
+    }
+    match operand.lease() {
+        Some(lease) => {
+            crate::base::hold(lease);
+            Ok(())
+        }
+        None if operand.ptr().address() == 0 => Ok(()),
+        None => Err(Error::Unleased {
+            address: operand.ptr().address(),
+        }),
+    }
+}
+
+/// The bytes one pair's difference takes: two FP32 numbers, the largest difference and the
+/// reference's largest magnitude (`difference`).
+pub(crate) const DIFFERENCE_BYTES: u64 = 8;
+
+/// The pairs whose differences a comparison's region holds at its start until they are read.
+pub(crate) const PENDING_PAIRS: u64 = 4096;
+
+/// The bytes at the start of a comparison's region its pending differences take
+/// ([`PENDING_PAIRS`]); a call's shadow outputs are carved after them.
+pub(crate) const DIFFERENCES_AREA: u64 = DIFFERENCE_BYTES * PENDING_PAIRS;
+
+/// Whole-byte extent of `real` for shadow output allocation.
+pub(crate) fn whole_bytes(real: &Operand) -> Result<u64> {
+    let width = crate::abi::bytes(real.dtype).ok_or_else(|| {
+        Error::Shape(format!(
+            "{} elements have no whole-byte size; a shadow output cannot address them",
+            crate::abi::name(real.dtype)
+        ))
+    })?;
+    Ok(real.numel() * width)
+}
+
+/// Bytes of shadow comparison scratch required for a call writing `written` tensors (pending
+/// differences area plus aligned shadow copies of each whole-byte operand).
+pub fn shadow_bytes<'o>(written: impl IntoIterator<Item = &'o Operand>) -> u64 {
+    let (end, pairs) = written
+        .into_iter()
+        .filter_map(|real| whole_bytes(real).ok())
+        .fold((0_u64, 0_u64), |(end, pairs), bytes| {
+            (end.next_multiple_of(crate::base::ALIGNMENT) + bytes, pairs + 1)
+        });
+    match pairs {
+        0 => 0,
+        _ => DIFFERENCES_AREA + end,
     }
 }

@@ -50,8 +50,8 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use platform::{CaptureStatus, Event, EventFlags, Issued, Lease, Stream};
 
 use crate::abi::Word;
-use crate::base::{Error, Result};
-use crate::dispatch::Arg;
+use crate::base::{Captured, Error, Result, hold};
+use crate::kernel::Arg;
 
 /// The slots a stack streams through: the layer a launch reads, the layer before it whose reads
 /// may still be queued, and two layers copied ahead.
@@ -505,7 +505,7 @@ impl Streaming {
                     }
                 } else {
                     // A capture: its graph copies at each replay, and keeps the leases.
-                    let mut keeper = crate::context::Captured::current()?;
+                    let mut keeper = Captured::current()?;
                     platform::Recording::new(&self.copy, &mut keeper)?.copy(&to, source)?;
                 }
             }
@@ -567,7 +567,7 @@ pub(crate) fn before(
     for (stack, layer) in reads {
         // A capture's segment replays the copies into the stack's slots from its host memory.
         for lease in &stack.held {
-            crate::context::hold(lease);
+            hold(lease);
         }
         state(states, stack, compute)?.before(stack, *layer, compute)?;
     }
