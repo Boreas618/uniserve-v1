@@ -839,8 +839,9 @@ impl Op for PagedAttention {
 }
 
 /// Attends pre-staged `query` tokens over keys and values already written into `present` (for
-/// example by [`RopeKvStage`]), writing outputs in the kernel's native staged layout for
-/// [`GatedScatter`] or another post-processing op.
+/// example by [`RopeKvStage`]). When `unstage` is true, verification outputs are un-staged back
+/// into dense token order; when false, outputs remain in the kernel's native staged layout for a
+/// fused consumer such as [`GatedScatter`].
 pub struct StagedAttention;
 
 pub struct StagedAttentionArgs<'a> {
@@ -856,6 +857,11 @@ pub struct StagedAttentionArgs<'a> {
     pub queries: &'a Tensor,
     pub slots: &'a Tensor,
     pub span: usize,
+    /// Keys each query sees, its own included (`0` for every earlier key).
+    pub window: usize,
+    /// Whether to un-stage verification outputs into dense token order (`true`) or leave them
+    /// right-aligned in the kernel's staged layout (`false`).
+    pub unstage: bool,
 }
 
 impl Op for StagedAttention {
@@ -876,6 +882,8 @@ impl Op for StagedAttention {
             Arg::read_bound(arguments.queries),
             Arg::read_bound(arguments.slots),
             Arg::from(arguments.span),
+            Arg::from(arguments.window),
+            Arg::from(usize::from(arguments.unstage)),
         ]
     }
 
@@ -893,6 +901,8 @@ impl Op for StagedAttention {
             queries,
             slots,
             span,
+            window,
+            unstage,
         ] = listed(Self::NAME, arguments)?;
         Ok(StagedAttentionArgs {
             query: query.read()?,
@@ -907,11 +917,14 @@ impl Op for StagedAttention {
             queries: queries.bound()?,
             slots: slots.bound()?,
             span: span.integer()?,
+            window: window.integer()?,
+            unstage: unstage.integer::<u64>()? != 0,
         })
     }
 }
 
-/// Fused Q/K RMSNorm + split-half RoPE + paged KV cache write + query staging for paged attention.
+/// Fused Q/K RMSNorm + optional RoPE (split-half or adjacent-pair) + paged KV cache write +
+/// query staging for paged attention. Unbound `cos`/`sin` select normalization without rotation.
 pub struct RopeKvStage;
 
 pub struct RopeKvStageArgs<'a> {
@@ -924,6 +937,8 @@ pub struct RopeKvStageArgs<'a> {
     pub sin: &'a Tensor,
     pub eps: f32,
     pub centred: bool,
+    /// Adjacent-pair (`true`) or split-half (`false`) rotation when `cos`/`sin` are bound.
+    pub interleaved: bool,
     pub past: &'a Tensor,
     pub present: &'a mut Tensor,
     pub layer: usize,
@@ -952,10 +967,11 @@ impl Op for RopeKvStage {
             Arg::Read(arguments.value),
             Arg::Read(arguments.query_weight),
             Arg::Read(arguments.key_weight),
-            Arg::Read(arguments.cos),
-            Arg::Read(arguments.sin),
+            Arg::read_bound(arguments.cos),
+            Arg::read_bound(arguments.sin),
             Arg::from(arguments.eps),
             Arg::from(usize::from(arguments.centred)),
+            Arg::from(usize::from(arguments.interleaved)),
             Arg::Read(arguments.past),
             Arg::Write(arguments.present),
             Arg::from(arguments.layer),
@@ -979,6 +995,7 @@ impl Op for RopeKvStage {
             sin,
             eps,
             centred,
+            interleaved,
             past,
             present,
             layer,
@@ -995,10 +1012,11 @@ impl Op for RopeKvStage {
             value: value.read()?,
             query_weight: query_weight.read()?,
             key_weight: key_weight.read()?,
-            cos: cos.read()?,
-            sin: sin.read()?,
+            cos: cos.bound()?,
+            sin: sin.bound()?,
             eps: eps.float()?,
             centred: centred.integer::<u64>()? != 0,
+            interleaved: interleaved.integer::<u64>()? != 0,
             past: past.read()?,
             present: present.write()?,
             layer: layer.integer()?,

@@ -71,7 +71,7 @@ KERNELS = {
     "evoserve_combine_shared_expert_large_bf16": (4, COMBINE_SIGNATURE, ("weight",)),
     "evoserve_combine_normed_w8_bf16": (8, COMBINE_NORMED_SIGNATURE, ("norm",)),
     "evoserve_combine_normed_w16_bf16": (16, COMBINE_NORMED_SIGNATURE, ("norm",)),
-    "evoserve_combine_normed_w32_bf16": (32, COMBINE_NORMED_SIGNATURE, ("norm",)),
+    "evoserve_combine_normed_w16c2_bf16": (16, COMBINE_NORMED_SIGNATURE, ("norm",)),
     "evoserve_mxfp8_rows_bf16": (8, MXFP8_ROWS_SIGNATURE, ()),
 }
 

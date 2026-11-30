@@ -1140,7 +1140,7 @@ __device__ __forceinline__ float combine_block_reduce_sum(float local_sum,
         s_warp[warp] = v;
     }
     __syncthreads();
-    float total = (lane < kWarps) ? s_warp[lane] : 0.0f;
+    float total = s_warp[lane & (kWarps - 1)];
 #pragma unroll
     for (int offset = kWarps / 2; offset > 0; offset >>= 1) {
         total += __shfl_xor_sync(0xffffffffu, total, offset);
@@ -1150,8 +1150,10 @@ __device__ __forceinline__ float combine_block_reduce_sum(float local_sum,
 
 // Vectorized 1-CTA-per-token Blackwell PDL per-expert-normed MoE combine.
 // Warp 0 compacts each token's EP-active routes once, then all threads process only active
-// routes with 128-bit `uint4`/`float4` transfers and single-barrier RMS reduction.
-template <int kWarps>
+// routes with 128-bit `uint4`/`float4` transfers and double-buffered `s_warp[2][kWarps]` so each
+// route needs only a single `__syncthreads()`. `kChunks = 2` at `kWarps = 16` keeps <= 64 regs
+// (2 CTAs/SM) for `hidden <= 8192`.
+template <int kWarps, int kChunks>
 __device__ __forceinline__ void combine_normed_impl(
     const __nv_bfloat16* products,
     const int32_t* expanded,
@@ -1165,12 +1167,11 @@ __device__ __forceinline__ void combine_normed_impl(
     int32_t tile,
     float eps) {
     constexpr int kMaxTop = 32;
+    constexpr int kStride = kWarps * 32 * 8;
     const int32_t token = static_cast<int32_t>(blockIdx.x);
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
     const int32_t warp = tid >> 5;
     const int32_t lane = tid & 31;
-    const int32_t col = tid << 3;
-    const bool valid_col = col < hidden;
 
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
@@ -1181,7 +1182,7 @@ __device__ __forceinline__ void combine_normed_impl(
         __shared__ int32_t s_expert[kMaxTop];
         __shared__ float s_weight[kMaxTop];
         __shared__ int32_t s_count;
-        __shared__ float s_warp[kWarps];
+        __shared__ float s_warp[2][kWarps];
 
         if (tid == 0) {
             int32_t count = 0;
@@ -1200,58 +1201,73 @@ __device__ __forceinline__ void combine_normed_impl(
         __syncthreads();
 
         const int32_t count = s_count;
-        float total[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        float total[kChunks][8];
+#pragma unroll
+        for (int c = 0; c < kChunks; ++c) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                total[c][i] = 0.0f;
+            }
+        }
         const float inv_hidden = 1.0f / static_cast<float>(hidden);
 
         for (int32_t idx = 0; idx < count; ++idx) {
-            const int32_t row = s_row[idx];
-            const int32_t expert = s_expert[idx];
+            const int64_t row_base = static_cast<int64_t>(s_row[idx]) * hidden;
+            const int64_t exp_base = static_cast<int64_t>(s_expert[idx]) * hidden;
             const float w = s_weight[idx];
 
-            float x[8];
-            float g[8];
+            float x[kChunks][8];
             float ss = 0.0f;
-            if (valid_col) {
-                const uint4 xv = *reinterpret_cast<const uint4*>(
-                    products + static_cast<int64_t>(row) * hidden + col);
-                const float* g_ptr = norm + static_cast<int64_t>(expert) * hidden + col;
-                const float4 g0 = __ldg(reinterpret_cast<const float4*>(g_ptr));
-                const float4 g1 = __ldg(reinterpret_cast<const float4*>(g_ptr + 4));
-                g[0] = g0.x; g[1] = g0.y; g[2] = g0.z; g[3] = g0.w;
-                g[4] = g1.x; g[5] = g1.y; g[6] = g1.z; g[7] = g1.w;
-
-                const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const float2 xf = __bfloat1622float2(x2[i]);
-                    x[2 * i + 0] = xf.x;
-                    x[2 * i + 1] = xf.y;
-                    ss = fmaf(xf.x, xf.x, ss);
-                    ss = fmaf(xf.y, xf.y, ss);
+            for (int c = 0; c < kChunks; ++c) {
+                const int32_t col = c * kStride + (tid << 3);
+                if (col < hidden) {
+                    const uint4 xv = *reinterpret_cast<const uint4*>(products + row_base + col);
+                    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float2 xf = __bfloat1622float2(x2[i]);
+                        x[c][2 * i + 0] = xf.x;
+                        x[c][2 * i + 1] = xf.y;
+                        ss = fmaf(xf.x, xf.x, ss);
+                        ss = fmaf(xf.y, xf.y, ss);
+                    }
                 }
             }
-            const float inv =
-                rsqrtf(combine_block_reduce_sum<kWarps>(ss, s_warp, warp, lane) * inv_hidden + eps);
-            if (valid_col) {
+            const float inv = rsqrtf(
+                combine_block_reduce_sum<kWarps>(ss, s_warp[idx & 1], warp, lane) * inv_hidden +
+                eps);
 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const float routed = __bfloat162float(__float2bfloat16_rn(x[i] * inv * g[i]));
-                    total[i] = fmaf(routed, w, total[i]);
+            for (int c = 0; c < kChunks; ++c) {
+                const int32_t col = c * kStride + (tid << 3);
+                if (col < hidden) {
+                    const float* g_ptr = norm + exp_base + col;
+                    const float4 g0 = __ldg(reinterpret_cast<const float4*>(g_ptr));
+                    const float4 g1 = __ldg(reinterpret_cast<const float4*>(g_ptr + 4));
+                    const float g[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const float routed =
+                            __bfloat162float(__float2bfloat16_rn(x[c][i] * inv * g[i]));
+                        total[c][i] = fmaf(routed, w, total[c][i]);
+                    }
                 }
-            }
-            if (idx + 1 < count) {
-                __syncthreads();
             }
         }
 
-        if (valid_col) {
-            uint4 packed;
-            __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&packed);
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                o2[i] = __floats2bfloat162_rn(total[2 * i + 0], total[2 * i + 1]);
+        for (int c = 0; c < kChunks; ++c) {
+            const int32_t col = c * kStride + (tid << 3);
+            if (col < hidden) {
+                uint4 packed;
+                __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&packed);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    o2[i] = __floats2bfloat162_rn(total[c][2 * i + 0], total[c][2 * i + 1]);
+                }
+                *reinterpret_cast<uint4*>(out + static_cast<int64_t>(token) * hidden + col) =
+                    packed;
             }
-            *reinterpret_cast<uint4*>(out + static_cast<int64_t>(token) * hidden + col) = packed;
         }
     }
 
@@ -1262,7 +1278,7 @@ __device__ __forceinline__ void combine_normed_impl(
 
 }  // namespace
 
-#define EVOSERVE_DEFINE_COMBINE_NORMED(NAME, WARPS)                                        \
+#define EVOSERVE_DEFINE_COMBINE_NORMED(NAME, WARPS, CHUNKS)                                \
     extern "C" __global__ void __launch_bounds__((WARPS) * 32) NAME(                       \
         const __nv_bfloat16* products,                                                     \
         const int32_t* expanded,                                                           \
@@ -1275,14 +1291,14 @@ __device__ __forceinline__ void combine_normed_impl(
         int32_t top,                                                                       \
         int32_t tile,                                                                      \
         float eps) {                                                                       \
-        combine_normed_impl<(WARPS)>(                                                      \
+        combine_normed_impl<(WARPS), (CHUNKS)>(                                            \
             products, expanded, weights, tile_to_expert, norm, out, tokens, hidden, top,   \
             tile, eps);                                                                    \
     }
 
-EVOSERVE_DEFINE_COMBINE_NORMED(evoserve_combine_normed_w8_bf16, 8)
-EVOSERVE_DEFINE_COMBINE_NORMED(evoserve_combine_normed_w16_bf16, 16)
-EVOSERVE_DEFINE_COMBINE_NORMED(evoserve_combine_normed_w32_bf16, 32)
+EVOSERVE_DEFINE_COMBINE_NORMED(evoserve_combine_normed_w8_bf16, 8, 1)
+EVOSERVE_DEFINE_COMBINE_NORMED(evoserve_combine_normed_w16_bf16, 16, 1)
+EVOSERVE_DEFINE_COMBINE_NORMED(evoserve_combine_normed_w16c2_bf16, 16, 2)
 
 #undef EVOSERVE_DEFINE_COMBINE_NORMED
 

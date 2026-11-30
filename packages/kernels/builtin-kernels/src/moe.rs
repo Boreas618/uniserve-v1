@@ -59,19 +59,19 @@ enum Tactic {
     },
 }
 
-/// The tactic of a step of `tokens` rows, `top` routes each, over a block of `experts` total
-/// experts of `width` columns and `hidden` features.
+/// The tactic of a step of `tokens` rows, `top` routes each, over `held` experts of `width`
+/// columns and `hidden` features.
 ///
 /// The tile is [`token_tile`]'s among the tiles the library holds BF16 kernels of for these
 /// extents: its kernels of 64 or more rows run in clusters of two alone ([`cluster`]), so over
 /// extents no cluster fills the largest tile is 32.
 ///
-/// A step with fewer than one route per expert on average (`routes < experts`) would run the
+/// A step with fewer than one route per expert on average (`routes < held`) would run the
 /// smallest 8-row tile mostly empty and pay a sort and a combine for it: it takes the per-route
 /// products (`routes.cu`), where their shared memory holds the step's rows.
-fn tactic(tokens: usize, top: usize, experts: usize, (width, hidden): (usize, usize)) -> Tactic {
+fn tactic(tokens: usize, top: usize, held: usize, (width, hidden): (usize, usize)) -> Tactic {
     let routes = tokens * top;
-    if routes < experts && staged(top, (width, hidden)) {
+    if routes < held && staged(top, (width, hidden)) {
         return Tactic::Routes;
     }
 
@@ -79,27 +79,24 @@ fn tactic(tokens: usize, top: usize, experts: usize, (width, hidden): (usize, us
         true => &TILE_TOKENS[..],
         false => &TILE_TOKENS[..3],
     };
-    let tile = token_tile(routes, experts, tiles);
+    let tile = token_tile(routes, held, tiles);
     let cluster = cluster(tile, (width, hidden));
 
     Tactic::Tiles { tile, cluster }
 }
 
-/// The sort's token tile of a step of `routes` total routes over `experts` total experts in the
-/// block, among `tiles` (ascending): FlashInfer's choice
-/// (`flashinfer.utils.calculate_tile_tokens_dim`), the routes the busiest expert is expected to
-/// take — the even split `routes / experts` scaled by [`IMBALANCE_TENTHS`] and rounded up to a
-/// power of two — or the largest tile when it takes more. Under expert parallelism (`held <
-/// experts`), each rank still sees the global `routes / experts` density per held expert rather
-/// than `routes / held`, so sizing by `experts` avoids inflating tiles by the EP factor. From
-/// `even >= 4` up (e.g. `BS=32` at 128 tokens), Zipfian routing skew pushes hot experts past 8
-/// rows, so starting at a 16-row tile avoids reading those experts' weights twice on SM100 MMA
-/// tiles while keeping `BS=8/16` (`even <= 2`) on the tighter 8-row tile.
+/// The sort's token tile of a step of `routes` routes over `held` experts, among `tiles`
+/// (ascending): FlashInfer's choice (`flashinfer.utils.calculate_tile_tokens_dim`), the routes
+/// the busiest expert is expected to take — the even split `routes / held` scaled by
+/// [`IMBALANCE_TENTHS`] and rounded up to a power of two — or the largest tile when it takes
+/// more. Sizing against `held` (rank-local experts) preserves wider MMA tiles and 2-CTA cluster
+/// execution (`tile >= 64`) on memory-bandwidth-bound quantized MoE blocks, avoiding weight
+/// re-reads when Zipfian routing skew sends many tokens to a single held expert.
 ///
 /// The choice reads the bucket's extents alone, never the routing, so every replay of a
 /// captured step launches the modules its capture compiled.
-pub(crate) fn token_tile(routes: usize, experts: usize, tiles: &[usize]) -> usize {
-    let even = routes / experts.max(1);
+pub(crate) fn token_tile(routes: usize, held: usize, tiles: &[usize]) -> usize {
+    let even = routes / held.max(1);
     let min_tile = if even >= 4 { 16 } else { 8 };
     let busiest = (even * IMBALANCE_TENTHS / 10)
         .max(1)
@@ -431,7 +428,7 @@ impl Kernel<FusedMoe> for Experts {
                      features and its {top} routes' {width} columns in {ROUTES_SHARED} bytes"
                 )));
             }
-            _ => tactic(tokens, top, a.experts, (width, hidden)),
+            _ => tactic(tokens, top, held, (width, hidden)),
         };
         match tactic {
             Tactic::Routes => routes(a, (tokens, top, held), (width, hidden)),
@@ -919,7 +916,7 @@ impl Kernel<SparseExperts> for SparseExpertsKernel {
             return Ok(());
         }
 
-        match tactic(tokens, top, a.experts, (width, hidden)) {
+        match tactic(tokens, top, held, (width, hidden)) {
             Tactic::Routes => {
                 let mut ids = Tensor::temporary(&[tokens, top], DType::U32);
                 let mut weights = Tensor::temporary(&[tokens, top], DType::F32);
