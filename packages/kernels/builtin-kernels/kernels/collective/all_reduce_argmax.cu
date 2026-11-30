@@ -214,6 +214,64 @@ __device__ __forceinline__ void scan_slice(
     float& best_v,
     uint32_t& best_i);
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+struct alignas(32) u64x4 {
+  uint64_t a;
+  uint64_t b;
+  uint64_t c;
+  uint64_t d;
+};
+
+__device__ __forceinline__ u64x4 load_256_nalloc(const u64x4* p) {
+  u64x4 v;
+  asm volatile("ld.global.L1::no_allocate.L2::256B.v4.u64 {%0,%1,%2,%3}, [%4];"
+               : "=l"(v.a), "=l"(v.b), "=l"(v.c), "=l"(v.d)
+               : "l"(p));
+  return v;
+}
+#endif
+
+__device__ __forceinline__ void update_bf16_pairs(
+    const __nv_bfloat162* pairs,
+    int num_pairs,
+    uint32_t col_base,
+    float& best_v,
+    uint32_t& best_i) {
+#pragma unroll
+  for (int p = 0; p < num_pairs; ++p) {
+    const float2 fv = __bfloat1622float2(pairs[p]);
+    const uint32_t i0 = col_base + static_cast<uint32_t>(p * 2);
+    if (better_pair(fv.x, i0, best_v, best_i)) {
+      best_v = fv.x;
+      best_i = i0;
+    }
+    if (better_pair(fv.y, i0 + 1u, best_v, best_i)) {
+      best_v = fv.y;
+      best_i = i0 + 1u;
+    }
+  }
+}
+
+__device__ __forceinline__ void scan_bf16x16_fast(
+    const __nv_bfloat162* p,
+    uint32_t col_base,
+    float& best_v,
+    uint32_t& best_i) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  const __nv_bfloat162 m0 = __hmax2(__hmax2(p[0], p[1]), __hmax2(p[2], p[3]));
+  const __nv_bfloat162 m1 = __hmax2(__hmax2(p[4], p[5]), __hmax2(p[6], p[7]));
+  const float2 mf = __bfloat1622float2(__hmax2(m0, m1));
+  const float vmax = fmaxf(mf.x, mf.y);
+  // Each thread visits columns in strictly increasing order, so equal values in a later vector
+  // can never win the smaller-index tie-break once any valid element has been observed.
+  if (vmax > best_v || (best_i == 0xFFFFFFFFu && !isnan(vmax))) {
+    update_bf16_pairs(p, 8, col_base, best_v, best_i);
+  }
+#else
+  update_bf16_pairs(p, 8, col_base, best_v, best_i);
+#endif
+}
+
 template <>
 __device__ __forceinline__ void scan_slice<__nv_bfloat16>(
     const __nv_bfloat16* row_ptr,
@@ -224,28 +282,57 @@ __device__ __forceinline__ void scan_slice<__nv_bfloat16>(
     uint32_t& best_i) {
   const int tid = threadIdx.x;
   int64_t c = col_start;
-  if (((reinterpret_cast<uintptr_t>(row_ptr + col_start) & 15u) == 0u) && ((col_start & 7) == 0)) {
-    const int64_t vec_count = (col_end - col_start) >> 3;
-    const uint4* r8 = reinterpret_cast<const uint4*>(row_ptr + col_start);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+  if (((reinterpret_cast<uintptr_t>(row_ptr + col_start) & 31u) == 0u) &&
+      ((col_start & 15) == 0)) {
+    const int64_t vec16_count = (col_end - col_start) >> 4;
+    const u64x4* r16 = reinterpret_cast<const u64x4*>(row_ptr + col_start);
+    int64_t vi = tid;
+    for (; vi + kThreads < vec16_count; vi += 2 * kThreads) {
+      const u64x4 raw0 = load_256_nalloc(r16 + vi);
+      const u64x4 raw1 = load_256_nalloc(r16 + vi + kThreads);
+      scan_bf16x16_fast(
+          reinterpret_cast<const __nv_bfloat162*>(&raw0),
+          static_cast<uint32_t>(rank_base + col_start + (vi << 4)),
+          best_v,
+          best_i);
+      scan_bf16x16_fast(
+          reinterpret_cast<const __nv_bfloat162*>(&raw1),
+          static_cast<uint32_t>(rank_base + col_start + ((vi + kThreads) << 4)),
+          best_v,
+          best_i);
+    }
+    if (vi < vec16_count) {
+      const u64x4 raw = load_256_nalloc(r16 + vi);
+      scan_bf16x16_fast(
+          reinterpret_cast<const __nv_bfloat162*>(&raw),
+          static_cast<uint32_t>(rank_base + col_start + (vi << 4)),
+          best_v,
+          best_i);
+    }
+    c = col_start + (vec16_count << 4);
+  }
+#endif
+  if (((reinterpret_cast<uintptr_t>(row_ptr + c) & 15u) == 0u) && ((c & 7) == 0)) {
+    const int64_t vec_count = (col_end - c) >> 3;
+    const uint4* r8 = reinterpret_cast<const uint4*>(row_ptr + c);
     for (int64_t vi = tid; vi < vec_count; vi += kThreads) {
       const uint4 raw = r8[vi];
       const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&raw);
-      const uint32_t c0 = static_cast<uint32_t>(rank_base + col_start + (vi << 3));
-#pragma unroll
-      for (int p = 0; p < 4; ++p) {
-        const float2 fv = __bfloat1622float2(pairs[p]);
-        const uint32_t i0 = c0 + static_cast<uint32_t>(p * 2);
-        if (better_pair(fv.x, i0, best_v, best_i)) {
-          best_v = fv.x;
-          best_i = i0;
-        }
-        if (better_pair(fv.y, i0 + 1u, best_v, best_i)) {
-          best_v = fv.y;
-          best_i = i0 + 1u;
-        }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      const __nv_bfloat162 m = __hmax2(__hmax2(pairs[0], pairs[1]), __hmax2(pairs[2], pairs[3]));
+      const float2 mf = __bfloat1622float2(m);
+      const float vmax = fmaxf(mf.x, mf.y);
+      if (vmax > best_v || (best_i == 0xFFFFFFFFu && !isnan(vmax))) {
+        update_bf16_pairs(
+            pairs, 4, static_cast<uint32_t>(rank_base + c + (vi << 3)), best_v, best_i);
       }
+#else
+      update_bf16_pairs(
+          pairs, 4, static_cast<uint32_t>(rank_base + c + (vi << 3)), best_v, best_i);
+#endif
     }
-    c = col_start + (vec_count << 3);
+    c += (vec_count << 3);
   }
   for (int64_t col = c + tid; col < col_end; col += kThreads) {
     const float v = __bfloat162float(row_ptr[col]);
@@ -377,7 +464,7 @@ __global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_kernel(
     const int64_t row = static_cast<int64_t>(bid / splits);
     const int s = bid - static_cast<int>(row) * splits;
     // Align chunk boundaries to 8 elements so BF16/FP16/FP32 vectorized loads stay 16-byte aligned.
-    const int64_t chunk = (((valid_cols + splits - 1) / splits) + 7) & ~7LL;
+    const int64_t chunk = (((valid_cols + splits - 1) / splits) + 15) & ~15LL;
     const int64_t col_start = static_cast<int64_t>(s) * chunk;
     const int64_t col_end = (col_start + chunk < valid_cols) ? (col_start + chunk) : valid_cols;
 
@@ -546,7 +633,7 @@ __global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_lamport_k
   if (splits > 1) {
     const int64_t row = static_cast<int64_t>(bid / splits);
     const int s = bid - static_cast<int>(row) * splits;
-    const int64_t chunk = (((valid_cols + splits - 1) / splits) + 7) & ~7LL;
+    const int64_t chunk = (((valid_cols + splits - 1) / splits) + 15) & ~15LL;
     const int64_t col_start = static_cast<int64_t>(s) * chunk;
     const int64_t col_end = (col_start + chunk < valid_cols) ? (col_start + chunk) : valid_cols;
 
@@ -1112,7 +1199,7 @@ int launch_impl(evoserve_all_reduce_argmax_call* call, void* stream) {
   }
 
   const int sm_count = cached_sm_count();
-  const int max_ctas = (sm_count < 128) ? sm_count : 128;
+  const int max_ctas = (sm_count < kArrivalStride) ? sm_count : kArrivalStride;
 
   // Choose power-of-two `splits` in `[1, kMaxSplits]` for small batches so all SMs participate
   // in scanning the vocabulary shard while keeping `grid <= max_ctas` (strict co-residency for
