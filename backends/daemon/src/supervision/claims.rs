@@ -295,16 +295,44 @@ impl ClaimHolder {
     }
 
     /// The TCP endpoint (`host:port`) other nodes reach this node's Storage Server at, starting
-    /// the server with the deployment's settings when none serves; `None` when it accepts no
+    /// the server with the deployment's settings when none serves and admitting the deployment's
+    /// peer secret so remote peers (such as member nodes reporting to the leader's cluster
+    /// directory when no engine runs on the leader) can connect; `None` when it accepts no
     /// other hosts.
     ///
     /// # Errors
     ///
-    /// Fails when the server cannot be started or its readiness record read.
+    /// Fails when the server cannot be started, claimed, or told the peer secret.
     pub(crate) fn endpoint(&mut self) -> anyhow::Result<Option<String>> {
         let record = self.serve()?;
         let tcp = self.tcp(&record);
-        Ok((!tcp.is_empty()).then_some(tcp))
+        if tcp.is_empty() {
+            return Ok(None);
+        }
+        let secret = self.peer_secret()?;
+        if self.stated != Some(secret) {
+            if self.claim.is_none() {
+                let socket = self.socket()?;
+                let mut client = storage::ClaimClient::connect(&socket, &self.deployment)
+                    .with_context(|| {
+                        format!("connecting to the storage server at {}", socket.display())
+                    })?;
+                client
+                    .claim(storage::Claimant::Head, 0, Vec::new(), Vec::new())
+                    .with_context(|| {
+                        format!("claiming deployment {} on directory node", self.deployment)
+                    })?;
+                self.claim = Some((client, tcp.clone()));
+                self.stated = None;
+            }
+            if let Some((client, _)) = &mut self.claim {
+                client
+                    .admit_peers(secret)
+                    .with_context(|| format!("stating the peer secret of {}", self.deployment))?;
+                self.stated = Some(secret);
+            }
+        }
+        Ok(Some(tcp))
     }
 
     /// The TCP endpoint (`host:port`) other nodes reach this node's already-running Storage Server
@@ -814,5 +842,26 @@ mod tests {
         assert!(usage.quotas.is_empty());
         assert!(usage.tasks.is_empty());
         assert!(holder.usage("other").is_err());
+    }
+
+    #[test]
+    fn endpoint_states_peer_secret_for_directory_node_without_local_engines() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = service::RuntimeDirectory::within(dir.path()).unwrap();
+        let mut settings = storage::Settings::default();
+        settings.server.tcp = Some("127.0.0.1:0".parse().unwrap());
+        let mut holder = ClaimHolder::new(
+            runtime,
+            "dep-dir".to_owned(),
+            "leader".to_owned(),
+            true,
+            Some([127, 0, 0, 1].into()),
+            settings,
+        );
+        let endpoint = holder.endpoint().unwrap().expect("peer TCP endpoint");
+        assert!(endpoint.starts_with("127.0.0.1:"), "{endpoint}");
+        let secret = holder.current_peer_secret().expect("peer secret issued");
+        assert_eq!(holder.stated, Some(secret));
+        assert!(holder.claim.is_some());
     }
 }
