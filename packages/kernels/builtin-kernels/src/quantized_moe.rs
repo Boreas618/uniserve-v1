@@ -543,18 +543,14 @@ impl Kernel<Mxfp4FusedMoe> for Mxfp4Experts {
         let mut x_scales = Tensor::temporary(&[tokens, hidden / MX_BLOCK], DType::U8);
         encode_mxfp8(a.hidden, &mut x_codes, &mut x_scales)?;
 
-        // Cap MXFP4 decode tiles at 64 rows (`routes / experts <= 32`): trtllm-gen's 128-row
-        // MXFP4 cubin doubles padded MMA/output traffic and switches to `SfLayout::R128c4`,
-        // adding ~80-100 us/layer over 64-row 2-CTA cluster tiles on SM100 decode while sizing
-        // against `held` still selects 32/64-row tiles under Zipfian skew at BS=8/16.
+        // Size the MXFP4 token tile against the global expert count (`a.experts`) rather than the
+        // rank-local `held` count so EP ranks do not over-select 32/64-row tiles, and enable
+        // SM100 2-CTA cluster MMA (`c2x1x1`: `m256x16x32` s6 / `m256x32x32` s5) starting at
+        // `tile = 16` whenever both stacks' output rows are divisible by 256.
         let routes = tokens * top;
-        let tiles = if routes / a.experts.max(1) <= 32 {
-            &TILE_TOKENS[..4]
-        } else {
-            &TILE_TOKENS[..]
-        };
-        let tile = token_tile(routes, held, tiles);
-        let (cluster_rows, cluster_columns) = cluster(tile, (width, hidden));
+        let can_cluster = up_rows.is_multiple_of(256) && hidden.is_multiple_of(256);
+        let tile = mxfp4_token_tile(routes, a.experts, can_cluster);
+        let (cluster_rows, cluster_columns) = mxfp4_cluster(tile, can_cluster);
         let Sorted {
             rows,
             tile_to_expert,
@@ -659,6 +655,37 @@ impl Kernel<Mxfp4FusedMoe> for Mxfp4Experts {
                 a.out,
             ),
         }
+    }
+}
+
+/// The token tile for `mxfp4_fused_moe`, sized from expected routes per global expert
+/// (`routes / experts`) to balance MXFP4 weight-read reuse against padded MMA/output traffic
+/// across SM100's 2-CTA pipeline depths (`t8 c1x1 K512 s3`, `t16 c2x1 s6`, `t32 c2x1 s5`,
+/// `t64 c2x1 s4`, `t128 c2x1 R128c4`). When output rows do not divide 256 (`!can_cluster`),
+/// `trtllm-gen-bmm` only provides 1-CTA MXFP4 cubins up to `tile = 32`.
+fn mxfp4_token_tile(routes: usize, experts: usize, can_cluster: bool) -> usize {
+    let experts = experts.max(1);
+    let even = routes / experts;
+    let raw = if routes < experts {
+        8
+    } else if even <= 6 {
+        16
+    } else if even <= 24 {
+        32
+    } else if even <= 48 {
+        64
+    } else {
+        128
+    };
+    if can_cluster { raw } else { raw.min(32) }
+}
+
+/// The thread-block cluster for `mxfp4_fused_moe`: 2-CTA MMA (`(2, 1)`) from `tile = 16` up
+/// whenever both stacks' row extents divide 256 (`can_cluster`), otherwise `(1, 1)`.
+fn mxfp4_cluster(tile: usize, can_cluster: bool) -> (usize, usize) {
+    match tile >= 16 && can_cluster {
+        true => (2, 1),
+        false => (1, 1),
     }
 }
 
@@ -995,5 +1022,36 @@ impl Products<'_> {
                 Arg::from(x_stride),
             ],
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mxfp4_cluster, mxfp4_token_tile};
+
+    #[test]
+    fn mxfp4_tactic_tracks_global_expert_density_and_cluster_divisibility() {
+        // 256 global experts, top-8 (Ergo TEP8 verify batches: T = 9, 72, 144, 288, 576, 1024, 2048).
+        let cases = [
+            (9 * 8, 256, true, 8, (1, 1)),
+            (72 * 8, 256, true, 16, (2, 1)),
+            (144 * 8, 256, true, 16, (2, 1)),
+            (288 * 8, 256, true, 32, (2, 1)),
+            (576 * 8, 256, true, 32, (2, 1)),
+            (1024 * 8, 256, true, 64, (2, 1)),
+            (2048 * 8, 256, true, 128, (2, 1)),
+        ];
+        for (routes, experts, can_cluster, want_tile, want_cluster) in cases {
+            let tile = mxfp4_token_tile(routes, experts, can_cluster);
+            assert_eq!(tile, want_tile, "routes={routes} experts={experts}");
+            assert_eq!(
+                mxfp4_cluster(tile, can_cluster),
+                want_cluster,
+                "tile={tile} can_cluster={can_cluster}"
+            );
+        }
+        // Narrow stacks not divisible by 256 stay on 1-CTA cubins capped at tile=32.
+        assert_eq!(mxfp4_token_tile(2048 * 8, 256, false), 32);
+        assert_eq!(mxfp4_cluster(32, false), (1, 1));
     }
 }
