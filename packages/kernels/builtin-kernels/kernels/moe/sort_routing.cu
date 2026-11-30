@@ -50,9 +50,10 @@ constexpr int kThreads = 1024;
 /// The warps of one block, each owning a slice of a chunk's routes.
 constexpr int kWarps = kThreads / 32;
 /// The routes one block sorts: what one launch serves, and a chunk of a larger batch.
-/// Since `kChunk = 4096 < 65535`, every per-warp count and intra-chunk prefix sum fits in
-/// `uint16_t`, keeping `kWarps * local_experts` at 16 KiB for 256 local experts.
-constexpr int64_t kChunk = 4096;
+/// Since `kChunk = 8192 < 65535`, every per-warp count and intra-chunk prefix sum fits in
+/// `uint16_t`, while keeping 1-launch single-block sorting through BS=64 speculative verification
+/// (e.g. `576 * 8 = 4608 <= 8192`) without changing `kWarps * local_experts` shared memory.
+constexpr int64_t kChunk = 8192;
 constexpr unsigned kAll = 0xffffffffu;
 
 /// Waits for the grid this launch depends on. A dependent launch may start while earlier kernels
