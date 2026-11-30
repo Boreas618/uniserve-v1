@@ -1198,37 +1198,40 @@ __device__ __forceinline__ void combine_normed_impl(
         __shared__ int32_t s_count;
         __shared__ float s_warp[2][kWarps];
 
-        if (tid == 0) {
-            int32_t count = 0;
+        if (warp == 0) {
             const int64_t base = static_cast<int64_t>(token) * top;
-            for (int32_t k = 0; k < top; ++k) {
-                const int32_t row = expanded[base + k];
-                if (row >= 0) {
-                    s_row[count] = row;
-                    s_expert[count] = tile_to_expert[row / tile];
-                    s_weight[count] = weights[base + k];
-                    ++count;
-                }
+            const int32_t row = (lane < top) ? expanded[base + lane] : -1;
+            const unsigned active = __ballot_sync(0xffffffffu, row >= 0);
+            if (row >= 0) {
+                const int pos = __popc(active & ((1u << lane) - 1u));
+                const bool pow2 = (tile & (tile - 1)) == 0;
+                const int32_t tile_idx = pow2 ? (row >> (__ffs(tile) - 1)) : (row / tile);
+                s_row[pos] = row;
+                s_expert[pos] = tile_to_expert[tile_idx];
+                s_weight[pos] = weights[base + lane];
             }
-            s_count = count;
+            if (lane == 0) {
+                s_count = __popc(active);
+            }
         }
         __syncthreads();
 
         const int32_t count = s_count;
-        float total[kChunks][8];
+        if (count == 0) {
+            const uint4 zeros = make_uint4(0u, 0u, 0u, 0u);
 #pragma unroll
-        for (int c = 0; c < kChunks; ++c) {
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                total[c][i] = 0.0f;
+            for (int c = 0; c < kChunks; ++c) {
+                const int32_t col = c * kStride + (tid << 3);
+                if (col < hidden) {
+                    *reinterpret_cast<uint4*>(out + static_cast<int64_t>(token) * hidden + col) =
+                        zeros;
+                }
             }
-        }
-        const float inv_hidden = 1.0f / static_cast<float>(hidden);
-
-        for (int32_t idx = 0; idx < count; ++idx) {
-            const int64_t row_base = static_cast<int64_t>(s_row[idx]) * hidden;
-            const int64_t exp_base = static_cast<int64_t>(s_expert[idx]) * hidden;
-            const float w = s_weight[idx];
+        } else if (count == 1) {
+            const int64_t row_base = static_cast<int64_t>(s_row[0]) * hidden;
+            const int64_t exp_base = static_cast<int64_t>(s_expert[0]) * hidden;
+            const float w = s_weight[0];
+            const float inv_hidden = 1.0f / static_cast<float>(hidden);
 
             float x[kChunks][8];
             float ss = 0.0f;
@@ -1249,8 +1252,7 @@ __device__ __forceinline__ void combine_normed_impl(
                 }
             }
             const float inv = rsqrtf(
-                combine_block_reduce_sum<kWarps>(ss, s_warp[idx & 1], warp, lane) * inv_hidden +
-                eps);
+                combine_block_reduce_sum<kWarps>(ss, s_warp[0], warp, lane) * inv_hidden + eps);
 #pragma unroll
             for (int c = 0; c < kChunks; ++c) {
                 const int32_t col = c * kStride + (tid << 3);
@@ -1259,28 +1261,91 @@ __device__ __forceinline__ void combine_normed_impl(
                     const float4 g0 = __ldg(reinterpret_cast<const float4*>(g_ptr));
                     const float4 g1 = __ldg(reinterpret_cast<const float4*>(g_ptr + 4));
                     const float g[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
+                    uint4 packed;
+                    __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&packed);
 #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        const float routed =
-                            __bfloat162float(__float2bfloat16_rn(x[c][i] * inv * g[i]));
-                        total[c][i] = fmaf(routed, w, total[c][i]);
+                    for (int i = 0; i < 4; ++i) {
+                        const float r0 = fmaf(
+                            __bfloat162float(__float2bfloat16_rn(x[c][2 * i + 0] * inv * g[2 * i + 0])),
+                            w, 0.0f);
+                        const float r1 = fmaf(
+                            __bfloat162float(__float2bfloat16_rn(x[c][2 * i + 1] * inv * g[2 * i + 1])),
+                            w, 0.0f);
+                        o2[i] = __floats2bfloat162_rn(r0, r1);
+                    }
+                    *reinterpret_cast<uint4*>(out + static_cast<int64_t>(token) * hidden + col) =
+                        packed;
+                }
+            }
+        } else {
+            float total[kChunks][8];
+#pragma unroll
+            for (int c = 0; c < kChunks; ++c) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    total[c][i] = 0.0f;
+                }
+            }
+            const float inv_hidden = 1.0f / static_cast<float>(hidden);
+
+            for (int32_t idx = 0; idx < count; ++idx) {
+                const int64_t row_base = static_cast<int64_t>(s_row[idx]) * hidden;
+                const int64_t exp_base = static_cast<int64_t>(s_expert[idx]) * hidden;
+                const float w = s_weight[idx];
+
+                float x[kChunks][8];
+                float ss = 0.0f;
+#pragma unroll
+                for (int c = 0; c < kChunks; ++c) {
+                    const int32_t col = c * kStride + (tid << 3);
+                    if (col < hidden) {
+                        const uint4 xv = *reinterpret_cast<const uint4*>(products + row_base + col);
+                        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const float2 xf = __bfloat1622float2(x2[i]);
+                            x[c][2 * i + 0] = xf.x;
+                            x[c][2 * i + 1] = xf.y;
+                            ss = fmaf(xf.x, xf.x, ss);
+                            ss = fmaf(xf.y, xf.y, ss);
+                        }
+                    }
+                }
+                const float inv = rsqrtf(
+                    combine_block_reduce_sum<kWarps>(ss, s_warp[idx & 1], warp, lane) *
+                        inv_hidden +
+                    eps);
+#pragma unroll
+                for (int c = 0; c < kChunks; ++c) {
+                    const int32_t col = c * kStride + (tid << 3);
+                    if (col < hidden) {
+                        const float* g_ptr = norm + exp_base + col;
+                        const float4 g0 = __ldg(reinterpret_cast<const float4*>(g_ptr));
+                        const float4 g1 = __ldg(reinterpret_cast<const float4*>(g_ptr + 4));
+                        const float g[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const float routed =
+                                __bfloat162float(__float2bfloat16_rn(x[c][i] * inv * g[i]));
+                            total[c][i] = fmaf(routed, w, total[c][i]);
+                        }
                     }
                 }
             }
-        }
 
 #pragma unroll
-        for (int c = 0; c < kChunks; ++c) {
-            const int32_t col = c * kStride + (tid << 3);
-            if (col < hidden) {
-                uint4 packed;
-                __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&packed);
+            for (int c = 0; c < kChunks; ++c) {
+                const int32_t col = c * kStride + (tid << 3);
+                if (col < hidden) {
+                    uint4 packed;
+                    __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&packed);
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    o2[i] = __floats2bfloat162_rn(total[c][2 * i + 0], total[c][2 * i + 1]);
+                    for (int i = 0; i < 4; ++i) {
+                        o2[i] = __floats2bfloat162_rn(total[c][2 * i + 0], total[c][2 * i + 1]);
+                    }
+                    *reinterpret_cast<uint4*>(out + static_cast<int64_t>(token) * hidden + col) =
+                        packed;
                 }
-                *reinterpret_cast<uint4*>(out + static_cast<int64_t>(token) * hidden + col) =
-                    packed;
             }
         }
     }
