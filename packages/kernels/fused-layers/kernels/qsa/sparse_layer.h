@@ -222,6 +222,10 @@ struct evoserve_sparse_layer_call {
     int64_t pack_rows;
     int64_t pack_columns;
 
+    /// PREPARE (chained drafter passes): `[tokens]` U32 token-page indices whose ring each token
+    /// reads and updates in place, or zero for normal step/entry passes.
+    void *ring_override;
+
     /// NUL-terminated refusal message on a nonzero return.
     char error[EVOSERVE_MESSAGE];
 };
@@ -242,5 +246,6 @@ static_assert(offsetof(evoserve_sparse_layer_call, first_stream) == 776, "the pa
 static_assert(offsetof(evoserve_sparse_layer_call, shared_down) == 840, "the package's packing of evoserve_sparse_layer_call");
 static_assert(offsetof(evoserve_sparse_layer_call, pack_stream) == 904, "the package's packing of evoserve_sparse_layer_call");
 static_assert(offsetof(evoserve_sparse_layer_call, pack_columns) == 936, "the package's packing of evoserve_sparse_layer_call");
-static_assert(offsetof(evoserve_sparse_layer_call, error) == 944, "the package's packing of evoserve_sparse_layer_call");
-static_assert(sizeof(evoserve_sparse_layer_call) == 1456, "the package's packing of evoserve_sparse_layer_call");
+static_assert(offsetof(evoserve_sparse_layer_call, ring_override) == 944, "the package's packing of evoserve_sparse_layer_call");
+static_assert(offsetof(evoserve_sparse_layer_call, error) == 952, "the package's packing of evoserve_sparse_layer_call");
+static_assert(sizeof(evoserve_sparse_layer_call) == 1464, "the package's packing of evoserve_sparse_layer_call");

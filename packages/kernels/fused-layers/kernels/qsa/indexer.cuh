@@ -89,6 +89,7 @@ struct Prepare {
     const int64_t* ring_position_pages;
     const int64_t* token_key_pages;
     const int64_t* token_position_pages;
+    const uint32_t* ring_override;
     int capacity;
     int lanes;
     int axes;
@@ -122,13 +123,22 @@ __device__ __forceinline__ void norm_rotate(float* v, const float* gain, float c
     v[1] = c * co + a * si;
 }
 
+/// Coherent 32-bit global load: prevents `nvcc` from promoting reads of step-produced `const
+/// uint32_t*` buffers inside a PDL kernel into non-coherent `ld.global.nc.u32` loads.
+__device__ __forceinline__ uint32_t coherent_u32(const uint32_t* ptr) {
+    uint32_t v;
+    asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
+    return v;
+}
+
 /// The request work of `prepare_kernel`: one warp for the request whose first token of the step
 /// is `t`.
 __device__ __forceinline__ void prepare_request(const Prepare& p, int t, int lane) {
     int n = min(p.trailing[t] + 1, min(4, p.tokens - t));
     int64_t first = p.position[t];
-    int64_t page = p.ring_key_pages[p.state_entry[t]];
-    int64_t position_page = p.ring_position_pages[p.state_entry[t]];
+    uint32_t ring_idx = p.ring_override ? coherent_u32(p.ring_override + t) : coherent_u32(p.state_entry + t);
+    int64_t page = p.ring_override ? p.token_key_pages[ring_idx] : p.ring_key_pages[ring_idx];
+    int64_t position_page = p.ring_override ? p.token_position_pages[ring_idx] : p.ring_position_pages[ring_idx];
     int capacity = p.capacity;
     float gain[4];
     #pragma unroll
@@ -172,9 +182,9 @@ __device__ __forceinline__ void prepare_request(const Prepare& p, int t, int lan
         norm_rotate<4>(pooled, gain, co, si);
         int64_t group = last / COMPRESS;
         int64_t column = group / p.groups_per_block;
-        bool writes = p.slots[t + u] != 0xffffffffu && column < p.index_width;
+        bool writes = coherent_u32(p.slots + t + u) != 0xffffffffu && column < p.index_width;
         if (writes) {
-            uint32_t block = p.index_tables[int64_t(p.entry[t]) * p.index_width + column];
+            uint32_t block = coherent_u32(p.index_tables + int64_t(coherent_u32(p.entry + t)) * p.index_width + column);
             if (block != NO_BLOCK) {
                 bf16* destination = p.index_keys + int64_t(block) * p.index_stride
                     + (group % p.groups_per_block) * ID;
@@ -202,7 +212,7 @@ __device__ __forceinline__ void prepare_request(const Prepare& p, int t, int lan
     // A verification keeps the ring after each token in that token's page: each row the latest
     // position at or before the token with the row's residue, from the step where the step holds
     // it and from the ring before the step otherwise.
-    if (!p.token_key_pages || !p.token_position_pages) return;
+    if (p.ring_override || !p.token_key_pages || !p.token_position_pages) return;
     for (int u = 0; u < n; ++u) {
         int64_t snapshot = p.token_key_pages[t + u], words_page = p.token_position_pages[t + u];
         if (snapshot < 0 || words_page < 0) continue;
@@ -302,7 +312,7 @@ __global__ __launch_bounds__(352) void prepare_kernel(const Prepare p, int rows)
         }
     } else {
         const bf16* value = p.projected + row * QKV + VALUE_COLUMN;
-        uint32_t slot = p.slots[row];
+        uint32_t slot = coherent_u32(p.slots + row);
         bf16* key_row = p.key + row * HD;
         bf16* value_row = p.value + row * HD;
         if (p.cache_keys) {

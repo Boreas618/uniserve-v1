@@ -252,6 +252,7 @@ Prepare prepare_of(const Call* call) {
     p.ring_position_pages = as<int64_t>(call->ring_position_pages);
     p.token_key_pages = as<int64_t>(call->token_key_pages);
     p.token_position_pages = as<int64_t>(call->token_position_pages);
+    p.ring_override = as<uint32_t>(call->ring_override);
     if (call->kv_dtype == EVOSERVE_DTYPE_BF16) {
         p.cache_keys = as<bf16>(call->kv_keys);
         p.cache_values = as<bf16>(call->kv_values);

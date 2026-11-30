@@ -134,6 +134,7 @@ FIELDS = [
     ("pack_intermediate_scale", "*u8"),
     ("pack_rows", "i64"),
     ("pack_columns", "i64"),
+    ("ring_override", "*u8"),
 ]
 
 #: The translation units of the module.

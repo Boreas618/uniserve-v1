@@ -13,13 +13,15 @@
 extern "C" __global__ void __launch_bounds__(128) evoserve_columns_build(
     const uint32_t* offsets,
     const uint32_t* lengths,
+    const uint32_t* queries,
     uint32_t* __restrict__ entry_out,
     int32_t* __restrict__ position_out,
     uint8_t* __restrict__ live_out,
     int32_t* __restrict__ leading_out,
     int32_t* __restrict__ trailing_out,
     int32_t tokens,
-    int32_t entries) {
+    int32_t entries,
+    int32_t has_queries) {
   const int32_t t = static_cast<int32_t>(blockIdx.x) * 128 + static_cast<int32_t>(threadIdx.x);
 
   // Before `griddepcontrol.wait` this grid reads and writes nothing.
@@ -54,9 +56,11 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_columns_build(
       lead = 0;
     }
 
+    const bool active = (t < end) && (has_queries == 0 || queries[e] > 0u);
+
     entry_out[t] = static_cast<uint32_t>(e);
     position_out[t] = pos;
-    live_out[t] = (t < end) ? static_cast<uint8_t>(1u) : static_cast<uint8_t>(0u);
+    live_out[t] = active ? static_cast<uint8_t>(1u) : static_cast<uint8_t>(0u);
     leading_out[t] = lead;
     trailing_out[t] = end - t - 1;
   }
