@@ -6,6 +6,8 @@ set -u
 source "$(dirname "$0")/../../scripts/env.sh"
 modules=(
     ResourceOwnershipProof
+    DeviceInductive
+    DeviceStep
 )
 (($#)) && modules=("$@")
 tlaps_prove "$(cd "$(dirname "$0")/.." && pwd)" -- "${modules[@]}"
