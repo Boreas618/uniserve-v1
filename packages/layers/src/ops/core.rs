@@ -485,7 +485,7 @@ impl Op for AllReduceGatedResidualNorm {
         vec![
             Arg::from(arguments.axis),
             Arg::Clobber(arguments.partial),
-            Arg::Read(arguments.shared_weight),
+            Arg::read_bound(arguments.shared_weight),
             Arg::Read(arguments.post_weight),
             Arg::Read(arguments.gate),
             Arg::Write(arguments.residual),
@@ -512,7 +512,7 @@ impl Op for AllReduceGatedResidualNorm {
         Ok(AllReduceGatedResidualNormArgs {
             axis: axis.integer()?,
             partial: partial.clobbered()?,
-            shared_weight: shared_weight.read()?,
+            shared_weight: shared_weight.bound()?,
             post_weight: post_weight.read()?,
             gate: gate.read()?,
             residual: residual.write()?,
