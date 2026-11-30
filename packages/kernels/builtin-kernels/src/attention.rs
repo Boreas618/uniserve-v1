@@ -1764,7 +1764,7 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
         copy(a.query, &mut q_tmp)?;
         copy(a.key, &mut k_tmp)?;
         crate::core::BuiltinQkNormRope.launch(QkNormRopeArgs {
-            query: &mut q_tmp,
+            query: Some(&mut q_tmp),
             key: &mut k_tmp,
             query_weight: a.query_weight,
             key_weight: a.key_weight,

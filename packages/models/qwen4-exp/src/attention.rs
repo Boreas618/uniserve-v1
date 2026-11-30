@@ -243,7 +243,7 @@ impl Attention {
 
         // 2. Each head normalized and turned, and the keys and values of every token stored.
         call::<QkNormRope>(QkNormRopeArgs {
-            query: &mut query,
+            query: Some(&mut query),
             key: &mut key,
             query_weight: &self.q_norm,
             key_weight: &self.k_norm,

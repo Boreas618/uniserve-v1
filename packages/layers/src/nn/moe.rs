@@ -200,10 +200,21 @@ impl Moe {
         Ok(self)
     }
 
-    /// The block's output over `x`, `[tokens, hidden]`, from the router's `scores`
-    /// (`[tokens, experts]`, possibly a strided view of a fused projection): this rank's addend
-    /// of the routes' weighted sum.
-    pub fn forward(&self, x: &Tensor, scores: &Tensor) -> Result<Partial> {
+    /// The axis this rank's sum of its experts' products runs over (`None` when the rank holds
+    /// every expert whole or an expert group exchanges routes).
+    pub fn over(&self) -> Option<Axis> {
+        self.over
+    }
+
+    /// Writes this rank's addend of the routed experts' weighted sum over `x` (`[tokens, hidden]`)
+    /// into `out` (contiguous `[tokens, hidden]` of `x`'s dtype), returning the axis that addend
+    /// sums over.
+    pub fn forward_into(
+        &self,
+        x: &Tensor,
+        scores: &Tensor,
+        out: &mut Tensor,
+    ) -> Result<Option<Axis>> {
         let tokens = x.len();
         let top = self.routing.top;
 
@@ -240,19 +251,27 @@ impl Moe {
         // An expert group's rows go to the ranks that hold their experts, whose products of
         // every rank's rows come back summed; a rank of no group computes its own rows over the
         // experts it holds.
-        let mut routed = x.like();
         if self.exchanges {
             let mut dispatched = collective::dispatch(Axis::Experts, x, &ids, &weights)?;
             drop((ids, weights));
 
             let received = (&dispatched.hidden, &dispatched.ids, &dispatched.weights);
             self.products(received, &dispatched.live, &mut dispatched.sums)?;
-            collective::combine(dispatched, &mut routed)?;
-            return Ok(Partial::from(routed));
+            collective::combine(dispatched, out)?;
+            return Ok(None);
         }
 
-        self.products((x, &ids, &weights), &compute::live_rows()?, &mut routed)?;
-        Ok(Partial::new(routed, self.over))
+        self.products((x, &ids, &weights), &compute::live_rows()?, out)?;
+        Ok(self.over)
+    }
+
+    /// The block's output over `x`, `[tokens, hidden]`, from the router's `scores`
+    /// (`[tokens, experts]`, possibly a strided view of a fused projection): this rank's addend
+    /// of the routes' weighted sum.
+    pub fn forward(&self, x: &Tensor, scores: &Tensor) -> Result<Partial> {
+        let mut routed = x.like();
+        let over = self.forward_into(x, scores, &mut routed)?;
+        Ok(Partial::new(routed, over))
     }
 
     /// The held experts' weighted sum of each row of `hidden` over its routes `ids` and

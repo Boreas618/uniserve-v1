@@ -29,7 +29,7 @@ def activate(gate, ACTIVATION: tl.constexpr):  # noqa: N803
 
     The activations every gated program evaluates (``act_and_mul``, the
     routed experts' ``moe/dequant_experts.py``), by their names: ``silu``,
-    ``sigmoid``, ``gelu_tanh`` and ``gelu``.
+    ``sigmoid``, ``gelu_tanh``, ``gelu``, and the ungated ``relu2``.
     """
     if ACTIVATION == "silu":
         return gate / (1.0 + tl.exp(-gate))
@@ -37,6 +37,10 @@ def activate(gate, ACTIVATION: tl.constexpr):  # noqa: N803
         # An attention's output gate: the logistic sigmoid alone, saturating
         # to exact 0 and 1.
         return 1.0 / (1.0 + tl.exp(-gate))
+    elif ACTIVATION == "relu2":
+        # Non-gated squared ReLU: evaluated in FP32 and rounded once on store.
+        positive = tl.maximum(gate, 0.0)
+        return positive * positive
     elif ACTIVATION == "gelu_tanh":
         # 0.5 * x * (1 + tanh(u)) equals x * sigmoid(2u) for
         # u = sqrt(2 / pi) * (x + 0.044715 x^3); the sigmoid form needs
@@ -107,11 +111,14 @@ def _act_and_mul_kernel(
     gate = tl.load(
         gate_ptr + row * gate_row_stride + column, mask=mask, other=0.0
     ).to(tl.float32)
-    value = tl.load(
-        value_ptr + row * value_row_stride + column, mask=mask, other=0.0
-    ).to(tl.float32)
     activated = activate(gate, ACTIVATION)
-    if stepwise:
-        activated = activated.to(gate_ptr.dtype.element_ty).to(tl.float32)
-    out = activated * value
+    if ACTIVATION == "relu2":
+        out = activated
+    else:
+        value = tl.load(
+            value_ptr + row * value_row_stride + column, mask=mask, other=0.0
+        ).to(tl.float32)
+        if stepwise:
+            activated = activated.to(gate_ptr.dtype.element_ty).to(tl.float32)
+        out = activated * value
     tl.store(out_ptr + offsets, out, mask=mask)

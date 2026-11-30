@@ -6,10 +6,13 @@ use layers::nn::dspark::{self, Drafter};
 use layers::nn::{
     Attention, Embedding, Head, Heads, Linear, Moe, Partial, Rotary, Rotation, Routing, RowLinear,
     Scoring, StackedNames, UngatedMlp, attention_context, distribution, sample,
+<<<<<<< HEAD
 };
 use layers::ops::{
     Accept, AcceptArgs, AllReduceGatedResidualNorm, AllReduceGatedResidualNormArgs,
     GatedResidualNorm, GatedResidualNormArgs, activation,
+=======
+>>>>>>> 3824244d3 (perf(layers,builtin-kernels,ergo): fuse dense QKV, ungated relu2, key-only QkNormRope, and routed+shared all-reduce)
 };
 use layers::prelude::*;
 use layers::quantization::Quantization;
@@ -501,14 +504,23 @@ impl Model for Ergo {
                     boundary_partial(fed, None, &layer.fed, &mut residual, next_norm, self.eps)?
                 }
                 FeedForward::Routed(routed) => {
-                    let shared = routed.shared.forward(&input)?;
-                    let scores = routed.router.forward_as(&input, DType::F32)?;
-                    let fed = routed.experts.forward(&input, &scores)?;
-                    drop(scores);
-                    match (fed.over(), shared.over()) {
+                    match (routed.experts.over(), routed.shared.over()) {
                         (Some(axis), Some(shared_axis)) if axis == shared_axis => {
-                            let both = concat(&[fed.value(), shared.value()], 0)?;
-                            drop((fed, shared));
+                            // Write the shared and routed partial sums into halves of one
+                            // `[2 * tokens, hidden]` buffer so one fused multicast all-reduce
+                            // + gated residual norm reduces and combines both without a copy.
+                            let tokens = input.len();
+                            let hidden = input.width();
+                            let both = Tensor::temporary(&[2 * tokens, hidden], input.dtype());
+                            {
+                                let mut fed_slot = both.narrow(0, 0, tokens)?;
+                                let mut shared_slot = both.narrow(0, tokens, tokens)?;
+                                routed.shared.forward_into(&input, &mut shared_slot)?;
+                                let scores = routed.router.forward_as(&input, DType::F32)?;
+                                routed
+                                    .experts
+                                    .forward_into(&input, &scores, &mut fed_slot)?;
+                            }
                             boundary_partial(
                                 Partial::new(both, Some(axis)),
                                 Some(&routed.shared_norm),
@@ -519,7 +531,10 @@ impl Model for Ergo {
                             )?
                         }
                         _ => {
-                            let fed = fed.reduce()?;
+                            let shared = routed.shared.forward(&input)?;
+                            let scores = routed.router.forward_as(&input, DType::F32)?;
+                            let fed = routed.experts.forward(&input, &scores)?.reduce()?;
+                            drop(scores);
                             let shared = shared.reduce()?;
                             boundary(
                                 (Some(&fed), Some((&shared, &routed.shared_norm))),

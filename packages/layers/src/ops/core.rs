@@ -662,8 +662,11 @@ impl Op for Rotary {
 pub struct QkNormRope;
 
 pub struct QkNormRopeArgs<'a> {
-    pub query: &'a mut Tensor,
+    /// `[tokens, q_heads, head_dim]` queries to normalize and rotate in place; `None` normalizes
+    /// and rotates `key` alone.
+    pub query: Option<&'a mut Tensor>,
     pub key: &'a mut Tensor,
+    /// `[head_dim]` query RMSNorm weight; unbound when `query` is `None`.
     pub query_weight: &'a Tensor,
     pub key_weight: &'a Tensor,
     /// `[tokens, pairs]` cosine factors, one per turned channel pair; unbound for a layer with
@@ -686,9 +689,9 @@ impl Op for QkNormRope {
 
     fn arguments<'a>(arguments: &'a mut QkNormRopeArgs<'_>) -> Vec<Arg<'a>> {
         vec![
-            Arg::Write(arguments.query),
+            Arg::write_bound(arguments.query.as_deref_mut()),
             Arg::Write(arguments.key),
-            Arg::Read(arguments.query_weight),
+            Arg::read_bound(arguments.query_weight),
             Arg::Read(arguments.key_weight),
             Arg::read_bound(arguments.cos),
             Arg::read_bound(arguments.sin),
@@ -711,9 +714,9 @@ impl Op for QkNormRope {
             interleaved,
         ] = listed(Self::NAME, arguments)?;
         Ok(QkNormRopeArgs {
-            query: query.write()?,
+            query: query.bound_mut()?,
             key: key.write()?,
-            query_weight: query_weight.read()?,
+            query_weight: query_weight.bound()?,
             key_weight: key_weight.read()?,
             cos: cos.bound()?,
             sin: sin.bound()?,
@@ -1187,7 +1190,7 @@ impl Op for ActAndMul {
     fn arguments<'a>(arguments: &'a mut ActAndMulArgs<'_>) -> Vec<Arg<'a>> {
         vec![
             Arg::Read(arguments.gate),
-            Arg::Read(arguments.value),
+            Arg::read_bound(arguments.value),
             Arg::from(arguments.activation),
             Arg::from(arguments.stepwise),
             Arg::Output(arguments.out),
@@ -1198,7 +1201,7 @@ impl Op for ActAndMul {
         let [gate, value, activation, stepwise, out] = listed(Self::NAME, arguments)?;
         Ok(ActAndMulArgs {
             gate: gate.read()?,
-            value: value.read()?,
+            value: value.bound()?,
             activation: activation.integer()?,
             stepwise: stepwise.integer()?,
             out: out.output()?,

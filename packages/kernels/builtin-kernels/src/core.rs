@@ -288,8 +288,9 @@ fn launch_act_and_mul(
     if elements == 0 {
         return Ok(());
     }
+    let gated = activation_name != "relu2";
     let gate_stride = row_stride(gate);
-    let value_stride = row_stride(value);
+    let value_stride = if gated { row_stride(value) } else { 0 };
     let widest = elements.max(num_rows.saturating_mul(gate_stride.max(value_stride)));
     let wide = widest >= (1usize << 31);
     let word = |v: usize| Value::Type {
@@ -299,7 +300,10 @@ fn launch_act_and_mul(
     let dtype = out.dtype();
     let constants: [Constant; 13] = [
         ("gate_ptr", ptr_unaligned(dtype)),
-        ("value_ptr", ptr_unaligned(dtype)),
+        (
+            "value_ptr",
+            ptr_unaligned(if gated { value.dtype() } else { dtype }),
+        ),
         ("out_ptr", ptr_unaligned(dtype)),
         ("elements", word(elements)),
         ("gate_row_stride", word(gate_stride)),
@@ -318,7 +322,7 @@ fn launch_act_and_mul(
         Grid::linear(elements.div_ceil(PACKED_BLOCK)),
         &mut [
             Arg::Read(gate),
-            Arg::Read(value),
+            if gated { Arg::Read(value) } else { Arg::from(0) },
             Arg::Write(out),
             Arg::from(elements),
             Arg::from(gate_stride),
@@ -1241,29 +1245,50 @@ pub(crate) struct BuiltinQkNormRope;
 impl Kernel<QkNormRope> for BuiltinQkNormRope {
     fn launch(&self, a: QkNormRopeArgs<'_>) -> Result<()> {
         const QK_NORM_ROWS: usize = 16;
-        let q_shape = a.query.shape();
         let k_shape = a.key.shape();
-        if q_shape.len() != 3 || k_shape.len() != 3 {
+        if k_shape.len() != 3 {
             return Err(Error::new(format!(
-                "qk_norm_rope expects 3D [tokens, heads, head_dim], got {q_shape:?} and {k_shape:?}"
+                "qk_norm_rope expects 3D [tokens, heads, head_dim] key, got {k_shape:?}"
             )));
         }
-        let (tokens, q_heads, head_dim) = (q_shape[0], q_shape[1], q_shape[2]);
-        let k_heads = k_shape[1];
-        let q_strides = a.query.strides();
+        let (tokens, k_heads, head_dim) = (k_shape[0], k_shape[1], k_shape[2]);
         let k_strides = a.key.strides();
-        if q_strides[2] != 1 || (q_heads > 1 && q_strides[1] != head_dim) {
-            return Err(Error::new(format!(
-                "qk_norm_rope: query must be contiguous within each token's heads, got strides {q_strides:?}"
-            )));
-        }
         if k_strides[2] != 1 || (k_heads > 1 && k_strides[1] != head_dim) {
             return Err(Error::new(format!(
                 "qk_norm_rope: key must be contiguous within each token's heads, got strides {k_strides:?}"
             )));
         }
-        let q_token_stride = q_strides[0];
         let k_token_stride = k_strides[0];
+
+        let (q_heads, q_token_stride, q_dtype, q_weight_dtype) = match a.query.as_deref() {
+            Some(query) => {
+                let q_shape = query.shape();
+                if q_shape.len() != 3 || q_shape[0] != tokens || q_shape[2] != head_dim {
+                    return Err(Error::new(format!(
+                        "qk_norm_rope expects 3D [{tokens}, q_heads, {head_dim}] query, got {q_shape:?}"
+                    )));
+                }
+                let q_heads = q_shape[1];
+                let q_strides = query.strides();
+                if q_strides[2] != 1 || (q_heads > 1 && q_strides[1] != head_dim) {
+                    return Err(Error::new(format!(
+                        "qk_norm_rope: query must be contiguous within each token's heads, got strides {q_strides:?}"
+                    )));
+                }
+                if !a.query_weight.is_bound() {
+                    return Err(Error::new(
+                        "qk_norm_rope: query_weight must be bound when query is present",
+                    ));
+                }
+                (
+                    q_heads,
+                    q_strides[0],
+                    query.dtype(),
+                    a.query_weight.dtype(),
+                )
+            }
+            None => (0, 0, a.key.dtype(), a.key_weight.dtype()),
+        };
         if a.cos.is_bound() != a.sin.is_bound() {
             return Err(Error::new(
                 "qk_norm_rope: the cosine and sine factors are bound together or not at all",
@@ -1274,14 +1299,15 @@ impl Kernel<QkNormRope> for BuiltinQkNormRope {
         }
         let programs =
             (tokens * q_heads).div_ceil(QK_NORM_ROWS) + (tokens * k_heads).div_ceil(QK_NORM_ROWS);
+        let has_query = a.query.is_some();
 
         // A call without factors (NoPE) normalizes and turns nothing: its own program, which
         // has no factor ports.
         if !a.cos.is_bound() {
             let constants: [Constant; 15] = [
-                ("query_ptr", ptr_unaligned(a.query.dtype())),
+                ("query_ptr", ptr_unaligned(q_dtype)),
                 ("key_ptr", ptr_unaligned(a.key.dtype())),
-                ("q_weight_ptr", ptr_unaligned(a.query_weight.dtype())),
+                ("q_weight_ptr", ptr_unaligned(q_weight_dtype)),
                 ("k_weight_ptr", ptr_unaligned(a.key_weight.dtype())),
                 ("tokens", I64_ARG),
                 ("q_token_stride", I64_ARG),
@@ -1300,9 +1326,16 @@ impl Kernel<QkNormRope> for BuiltinQkNormRope {
                 &program,
                 Grid::linear(programs),
                 &mut [
-                    Arg::Write(a.query),
+                    match a.query {
+                        Some(query) => Arg::Write(query),
+                        None => Arg::from(0),
+                    },
                     Arg::Write(a.key),
-                    Arg::Read(a.query_weight),
+                    if has_query {
+                        Arg::Read(a.query_weight)
+                    } else {
+                        Arg::from(0)
+                    },
                     Arg::Read(a.key_weight),
                     Arg::from(tokens),
                     Arg::from(q_token_stride),
@@ -1322,9 +1355,9 @@ impl Kernel<QkNormRope> for BuiltinQkNormRope {
         let narrowed = rotated != head_dim;
 
         let mut constants: Vec<Constant> = vec![
-            ("query_ptr", ptr_unaligned(a.query.dtype())),
+            ("query_ptr", ptr_unaligned(q_dtype)),
             ("key_ptr", ptr_unaligned(a.key.dtype())),
-            ("q_weight_ptr", ptr_unaligned(a.query_weight.dtype())),
+            ("q_weight_ptr", ptr_unaligned(q_weight_dtype)),
             ("k_weight_ptr", ptr_unaligned(a.key_weight.dtype())),
             ("cosine_ptr", ptr_unaligned(a.cos.dtype())),
             ("sine_ptr", ptr_unaligned(a.sin.dtype())),
@@ -1356,9 +1389,16 @@ impl Kernel<QkNormRope> for BuiltinQkNormRope {
         };
         let program = compute::module(source, &constants)?;
         let mut arguments = vec![
-            Arg::Write(a.query),
+            match a.query {
+                Some(query) => Arg::Write(query),
+                None => Arg::from(0),
+            },
             Arg::Write(a.key),
-            Arg::Read(a.query_weight),
+            if has_query {
+                Arg::Read(a.query_weight)
+            } else {
+                Arg::from(0)
+            },
             Arg::Read(a.key_weight),
             Arg::Read(a.cos),
             Arg::Read(a.sin),

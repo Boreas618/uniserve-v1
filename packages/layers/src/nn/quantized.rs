@@ -268,8 +268,19 @@ impl Weight {
     /// Another output type than `x`'s for an encoded weight, or the product's.
     pub fn forward_as(&self, x: &Tensor, bias: Option<&Tensor>, dtype: DType) -> Result<Tensor> {
         let mut out = Tensor::temporary(&[x.len(), self.features()], dtype);
+        self.forward_into(x, bias, &mut out)?;
+        Ok(out)
+    }
+
+    /// Writes `x · Wᵀ + bias` into `out` (`[rows, features]` contiguous in `out`'s dtype).
+    ///
+    /// # Errors
+    ///
+    /// Another output type than `x`'s for an encoded weight, or the product's.
+    pub fn forward_into(&self, x: &Tensor, bias: Option<&Tensor>, out: &mut Tensor) -> Result<()> {
         let unbound = Tensor::unbound();
         let bias = bias.unwrap_or(&unbound);
+        let dtype = out.dtype();
         if dtype != x.dtype() && !matches!(self, Self::Dense(_) | Self::Transposed(_)) {
             return Err(Error::new(format!(
                 "an encoded product writes {} rows, not {}",
@@ -283,18 +294,18 @@ impl Weight {
                 input: x,
                 weight,
                 bias: (bias.handle() != 0).then_some(bias),
-                out: &mut out,
+                out,
                 alpha: 1.0,
                 order: WeightOrder::KxN,
             })?,
             Self::Dense(weight) if bias.handle() == 0 => {
-                call::<Gemm>(GemmArgs::nxk(x, weight, &mut out))?
+                call::<Gemm>(GemmArgs::nxk(x, weight, out))?
             }
             Self::Dense(weight) => call::<LinearOp>(LinearArgs {
                 x,
                 weight,
                 bias,
-                out: &mut out,
+                out,
             })?,
             Self::Nvfp4 {
                 values,
@@ -308,7 +319,7 @@ impl Weight {
                 scales,
                 scale,
                 bias,
-                out: &mut out,
+                out,
             })?,
             Self::Fp8 {
                 weight,
@@ -320,7 +331,7 @@ impl Weight {
                 weight,
                 scale,
                 bias,
-                out: &mut out,
+                out,
             })?,
             Self::Dequant {
                 values,
@@ -335,10 +346,10 @@ impl Weight {
                 block_rows: *block_rows,
                 block_columns: *block_columns,
                 bias,
-                out: &mut out,
+                out,
             })?,
         }
-        Ok(out)
+        Ok(())
     }
 }
 

@@ -8,19 +8,18 @@ use evoserve::compute::collective;
 use evoserve::context::{Context, Slice};
 use evoserve::kernel::call;
 use evoserve::mesh::{Axis, DeviceMesh, Parallel, Projection, Split};
-use evoserve::primitives::Unary;
 use evoserve::tensor::{DType, Tensor};
 
 use super::quantized::{Share, Weight};
 use crate::ops::{
-    AddRmsNorm, AddRmsNormArgs, AllReduce, AllReduceAddRmsNorm, AllReduceAddRmsNormArgs,
-    AllReduceArgmax, AllReduceArgmaxArgs, AllReduceArgs, Distribution, DistributionArgs,
-    Embedding as EmbeddingOp, EmbeddingArgs, IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs,
-    KEYS, KvWrite, KvWriteArgs, LocalArgmax, LocalArgmaxArgs, PagedAttention, PagedAttentionArgs,
-    QkNormRope, QkNormRopeArgs, ReduceArgmax, ReduceArgmaxArgs, RmsNorm as RmsNormOp, RmsNormArgs,
-    RopeFrequencies, RopeFrequenciesArgs, Rotary as RotaryOp, RotaryArgs, RotaryFactors,
-    RotaryFactorsArgs, Sample, SampleArgs, SiluAndMul, SiluAndMulArgs, TensorExt, VALUES,
-    VocabUnpad, VocabUnpadArgs, concat, made,
+    ActAndMul, ActAndMulArgs, AddRmsNorm, AddRmsNormArgs, AllReduce, AllReduceAddRmsNorm,
+    AllReduceAddRmsNormArgs, AllReduceArgmax, AllReduceArgmaxArgs, AllReduceArgs, Distribution,
+    DistributionArgs, Embedding as EmbeddingOp, EmbeddingArgs, IndexSelect, IndexSelectArgs,
+    InvFreq, InvFreqArgs, KEYS, KvWrite, KvWriteArgs, LocalArgmax, LocalArgmaxArgs, PagedAttention,
+    PagedAttentionArgs, QkNormRope, QkNormRopeArgs, ReduceArgmax, ReduceArgmaxArgs,
+    RmsNorm as RmsNormOp, RmsNormArgs, RopeFrequencies, RopeFrequenciesArgs, Rotary as RotaryOp,
+    RotaryArgs, RotaryFactors, RotaryFactorsArgs, Sample, SampleArgs, SiluAndMul, SiluAndMulArgs,
+    TensorExt, VALUES, VocabUnpad, VocabUnpadArgs, activation, concat, made,
 };
 use crate::quantization::{Quantization, Scheme};
 
@@ -349,6 +348,18 @@ impl Linear {
         self.parts.iter().map(Weight::features).sum()
     }
 
+    /// A zero-copy view of `len` output rows starting at `start` for a single dense unbiased
+    /// weight (`None` for encoded, transposed, multi-part, or biased maps).
+    pub fn narrow_rows(&self, start: usize, len: usize) -> Result<Option<Self>> {
+        if self.bias.is_some() {
+            return Ok(None);
+        }
+        match self.parts.as_slice() {
+            [Weight::Dense(weight)] => Ok(Some(Self::from_weight(weight.narrow(0, start, len)?))),
+            _ => Ok(None),
+        }
+    }
+
     /// A tensor of the weight, whose device the map computes on.
     fn tensor(&self) -> &Tensor {
         self.parts[0].tensor()
@@ -411,9 +422,23 @@ impl RowLinear {
         })
     }
 
+    /// Writes this rank's addend of `x · weightᵀ` into `out` (`[rows, out_features]` contiguous),
+    /// returning the axis the sum runs over (`None` for a map no rank splits).
+    pub fn forward_into(&self, x: &Tensor, out: &mut Tensor) -> Result<Option<Axis>> {
+        self.weight.forward_into(x, None, out)?;
+        Ok(self.over)
+    }
+
     /// This rank's addend of `x · weightᵀ`, `[rows, out_features]`.
     pub fn forward(&self, x: &Tensor) -> Result<Partial> {
-        Ok(Partial::new(self.weight.forward(x, None)?, self.over))
+        let mut out = Tensor::temporary(&[x.len(), self.weight.features()], x.dtype());
+        let over = self.forward_into(x, &mut out)?;
+        Ok(Partial::new(out, over))
+    }
+
+    /// Output features of this projection.
+    pub fn features(&self) -> usize {
+        self.weight.features()
     }
 
     /// The axis the output's sum runs over, `None` for a map no rank splits.
@@ -806,13 +831,23 @@ pub struct Placement<'a> {
     pub span: usize,
 }
 
+/// How an attention layer stores its Q, K, and V input projections: one dense matrix
+/// (`[queries | keys | values]`) whose output is sliced zero-copy, or three separate maps when
+/// quantized or exchanging per-projection heads across sequence ranks.
+enum Projections {
+    Fused(Linear),
+    Separate {
+        query: Linear,
+        key: Linear,
+        value: Linear,
+    },
+}
+
 /// Causal self-attention with per-head Q/K RMSNorm, a position encoding ([`Rotation`]) and a
 /// paged KV context, attending every earlier key or a sliding window of them
 /// ([`Attention::window`]).
 pub struct Attention {
-    query: Linear,
-    key: Linear,
-    value: Linear,
+    projections: Projections,
     output: RowLinear,
     query_norm: RmsNorm,
     key_norm: RmsNorm,
@@ -864,29 +899,36 @@ impl Attention {
         let kv = kv_split(tensor, heads.heads, heads.kv_heads)?;
         let query_width = heads.heads * heads.head_dim;
         let kv_width = heads.kv_heads * heads.head_dim;
+        let (q_mod, k_mod, v_mod) = (
+            weights.at("q_proj"),
+            weights.at("k_proj"),
+            weights.at("v_proj"),
+        );
+        let projections = if quantization.scheme(&q_mod)? == Scheme::Dense
+            && quantization.scheme(&k_mod)? == Scheme::Dense
+            && quantization.scheme(&v_mod)? == Scheme::Dense
+        {
+            let q_rows = [tensor.range(query_width)];
+            let kv_rows = [kv.range(kv_width)];
+            Projections::Fused(Linear::concat(
+                quantization,
+                hidden,
+                &[
+                    (q_mod, &q_rows[..]),
+                    (k_mod, &kv_rows[..]),
+                    (v_mod, &kv_rows[..]),
+                ],
+            )?)
+        } else {
+            Projections::Separate {
+                query: Linear::new(q_mod, quantization, hidden, query_width, columns(tensor))?,
+                key: Linear::new(k_mod, quantization, hidden, kv_width, columns(kv))?,
+                value: Linear::new(v_mod, quantization, hidden, kv_width, columns(kv))?,
+            }
+        };
 
         Ok(Self {
-            query: Linear::new(
-                weights.at("q_proj"),
-                quantization,
-                hidden,
-                query_width,
-                columns(tensor),
-            )?,
-            key: Linear::new(
-                weights.at("k_proj"),
-                quantization,
-                hidden,
-                kv_width,
-                columns(kv),
-            )?,
-            value: Linear::new(
-                weights.at("v_proj"),
-                quantization,
-                hidden,
-                kv_width,
-                columns(kv),
-            )?,
+            projections,
             output: RowLinear::new(
                 weights.at("o_proj"),
                 quantization,
@@ -931,24 +973,34 @@ impl Attention {
         // Each rank's block of every part's rows: its query heads' rows, then the rows of the
         // key/value heads those queries read ([`kv_split`]: a block of them, or the one head
         // the rank shares when the split outnumbers them) in the keys' and the values' parts.
-        let query = tensor_split.range(query_width);
+        let q_rows = tensor_split.range(query_width);
         let keys = kv_split(tensor_split, heads.heads, heads.kv_heads)?.range(kv_width);
         let part = |start: usize, rows: &Range<usize>| start + rows.start..start + rows.end;
+        let k_rows = part(query_width, &keys);
+        let v_rows = part(query_width + kv_width, &keys);
         let fused = weights.at(projections.0);
-        let project = |rows: Range<usize>| -> Result<Linear> {
-            Linear::concat(
-                quantization,
-                hidden,
-                &[(fused.clone(), std::slice::from_ref(&rows))],
-            )
+        let qkv = if quantization.scheme(&fused)? == Scheme::Dense {
+            let runs = [q_rows, k_rows, v_rows];
+            Projections::Fused(Linear::concat(quantization, hidden, &[(fused, &runs[..])])?)
+        } else {
+            let project = |rows: Range<usize>| -> Result<Linear> {
+                Linear::concat(
+                    quantization,
+                    hidden,
+                    &[(fused.clone(), std::slice::from_ref(&rows))],
+                )
+            };
+            Projections::Separate {
+                query: project(q_rows)?,
+                key: project(k_rows)?,
+                value: project(v_rows)?,
+            }
         };
         let norm =
             |name: &str| RmsNorm::new(weights.at(name).with_dtype(DType::F32), heads.head_dim, eps);
 
         Ok(Self {
-            query: project(query)?,
-            key: project(part(query_width, &keys))?,
-            value: project(part(query_width + kv_width, &keys))?,
+            projections: qkv,
             output: RowLinear::new(
                 weights.at(projections.1),
                 quantization,
@@ -994,29 +1046,37 @@ impl Attention {
         };
         let query_width = heads.heads * heads.head_dim;
         let kv_width = heads.kv_heads * heads.head_dim;
+        let (q_mod, k_mod, v_mod) = (
+            weights.at("q_proj"),
+            weights.at("k_proj"),
+            weights.at("v_proj"),
+        );
+        let projections = if mesh.projection == Projection::Gather
+            && quantization.scheme(&q_mod)? == Scheme::Dense
+            && quantization.scheme(&k_mod)? == Scheme::Dense
+            && quantization.scheme(&v_mod)? == Scheme::Dense
+        {
+            let q_rows = [split.range(query_width)];
+            let kv_rows = [kv.range(kv_width)];
+            Projections::Fused(Linear::concat(
+                quantization,
+                hidden,
+                &[
+                    (q_mod, &q_rows[..]),
+                    (k_mod, &kv_rows[..]),
+                    (v_mod, &kv_rows[..]),
+                ],
+            )?)
+        } else {
+            Projections::Separate {
+                query: Linear::new(q_mod, quantization, hidden, query_width, query_columns)?,
+                key: Linear::new(k_mod, quantization, hidden, kv_width, kv_columns)?,
+                value: Linear::new(v_mod, quantization, hidden, kv_width, kv_columns)?,
+            }
+        };
 
         Ok(Self {
-            query: Linear::new(
-                weights.at("q_proj"),
-                quantization,
-                hidden,
-                query_width,
-                query_columns,
-            )?,
-            key: Linear::new(
-                weights.at("k_proj"),
-                quantization,
-                hidden,
-                kv_width,
-                kv_columns,
-            )?,
-            value: Linear::new(
-                weights.at("v_proj"),
-                quantization,
-                hidden,
-                kv_width,
-                kv_columns,
-            )?,
+            projections,
             output: RowLinear::new(
                 weights.at("o_proj"),
                 quantization,
@@ -1119,29 +1179,47 @@ impl Attention {
         layer: usize,
     ) -> Result<()> {
         let Heads {
-            kv_heads, head_dim, ..
+            heads,
+            kv_heads,
+            head_dim,
+            ..
         } = self.heads;
         let factors = self.factors(rope, layer)?;
         let tokens = x.len();
 
-        let mut key = self
-            .key
-            .forward(x)?
-            .reshape(&[tokens, kv_heads, head_dim])?;
-        let value = self
-            .value
-            .forward(x)?
-            .reshape(&[tokens, kv_heads, head_dim])?;
+        let (mut key, value) = match &self.projections {
+            Projections::Fused(qkv) => {
+                let q_width = heads * head_dim;
+                let kv_width = kv_heads * head_dim;
+                let kv = match qkv.narrow_rows(q_width, 2 * kv_width)? {
+                    Some(kv_proj) => {
+                        kv_proj
+                            .forward(x)?
+                            .reshape(&[tokens, 2 * kv_heads, head_dim])?
+                    }
+                    None => qkv
+                        .forward(x)?
+                        .reshape(&[tokens, heads + 2 * kv_heads, head_dim])?
+                        .narrow(1, heads, 2 * kv_heads)?,
+                };
+                (
+                    kv.narrow(1, 0, kv_heads)?,
+                    kv.narrow(1, kv_heads, kv_heads)?,
+                )
+            }
+            Projections::Separate { key, value, .. } => (
+                key.forward(x)?.reshape(&[tokens, kv_heads, head_dim])?,
+                value.forward(x)?.reshape(&[tokens, kv_heads, head_dim])?,
+            ),
+        };
 
-        // The key's norm and turn, the same operator over the same weights as the queries'
-        // keys: the normalized copy in the query's place is dropped.
-        let mut companion = key.contiguous()?;
+        // Normalize and rotate the keys alone without copying into a companion query tensor.
         let unbound = Tensor::unbound();
         let (cos, sin) = factors.unwrap_or((&unbound, &unbound));
         call::<QkNormRope>(QkNormRopeArgs {
-            query: &mut companion,
+            query: None,
             key: &mut key,
-            query_weight: self.key_norm.weight(),
+            query_weight: &unbound,
             key_weight: self.key_norm.weight(),
             cos,
             sin,
@@ -1149,7 +1227,6 @@ impl Attention {
             centred: self.key_norm.is_centred(),
             interleaved: self.rotation == Rotation::Pairs,
         })?;
-        drop(companion);
 
         let (past, present) = context.split();
         call::<KvWrite>(KvWriteArgs {
@@ -1192,9 +1269,9 @@ impl Attention {
     ) -> Result<Partial> {
         let Heads {
             heads,
-            kv_heads,
             head_dim,
             max_kv_len,
+            ..
         } = self.heads;
 
         // A context that releases what lies before its window must keep every key the layer's
@@ -1224,16 +1301,13 @@ impl Attention {
                 .len(),
         };
 
-        let [query, key, value] = self.project(x, tokens)?;
-        let mut query = query.reshape(&[tokens, heads, head_dim])?;
-        let mut key = key.reshape(&[tokens, kv_heads, head_dim])?;
-        let value = value.reshape(&[tokens, kv_heads, head_dim])?;
+        let [mut query, mut key, value] = self.project(x, tokens)?;
 
         // Unbound factors (NoPE) select the norm alone.
         let unbound = Tensor::unbound();
         let (cos, sin) = factors.unwrap_or((&unbound, &unbound));
         call::<QkNormRope>(QkNormRopeArgs {
-            query: &mut query,
+            query: Some(&mut query),
             key: &mut key,
             query_weight: self.query_norm.weight(),
             key_weight: self.key_norm.weight(),
@@ -1287,11 +1361,34 @@ impl Attention {
     }
 
     fn project(&self, x: &Tensor, rows: usize) -> Result<[Tensor; 3]> {
-        let projections = [&self.query, &self.key, &self.value];
+        let Heads {
+            heads,
+            kv_heads,
+            head_dim,
+            ..
+        } = self.heads;
+        let split_qkv = |input: &Tensor| -> Result<[Tensor; 3]> {
+            match &self.projections {
+                Projections::Fused(qkv) => {
+                    let projected =
+                        qkv.forward(input)?
+                            .reshape(&[rows, heads + 2 * kv_heads, head_dim])?;
+                    Ok([
+                        projected.narrow(1, 0, heads)?,
+                        projected.narrow(1, heads, kv_heads)?,
+                        projected.narrow(1, heads + kv_heads, kv_heads)?,
+                    ])
+                }
+                Projections::Separate { query, key, value } => Ok([
+                    query.forward(input)?.reshape(&[rows, heads, head_dim])?,
+                    key.forward(input)?.reshape(&[rows, kv_heads, head_dim])?,
+                    value.forward(input)?.reshape(&[rows, kv_heads, head_dim])?,
+                ]),
+            }
+        };
         let members = self.sequence.parts as usize;
         if members <= 1 {
-            let [query, key, value] = projections.map(|projection| projection.forward(x));
-            return Ok([query?, key?, value?]);
+            return split_qkv(x);
         }
 
         match self.projection {
@@ -1299,43 +1396,47 @@ impl Attention {
                 let mut gathered = Tensor::temporary(&[members * x.len(), x.width()], x.dtype());
                 collective::all_gather(Axis::Sequence, x, &mut gathered)?;
                 let sequence = gathered.narrow(0, 0, rows)?;
-                let [query, key, value] =
-                    projections.map(|projection| projection.forward(&sequence));
-                Ok([query?, key?, value?])
+                split_qkv(&sequence)
             }
             Projection::Exchange => {
+                let Projections::Separate { query, key, value } = &self.projections else {
+                    return Err(evoserve::Error::new(
+                        "sequence-exchange attention requires separate Q, K, and V projections",
+                    ));
+                };
                 let own = x.len();
-                let head_dim = self.heads.head_dim;
                 // Member `m` receives block `m` of each projection's features. A projection of
                 // fewer heads than members (replicated key/value heads) repeats each head for
                 // the `replicas` consecutive members that share it first, `[own, heads, head_dim]`
                 // → `[own, heads · replicas, head_dim]`, so block `m` is head `m / replicas`.
-                let deliver = |projection: &Linear, replicas: usize| -> Result<Tensor> {
-                    let mut projected = projection.forward(x)?;
-                    if replicas > 1 {
-                        let heads = projected.width() / head_dim;
-                        projected = projected
-                            .reshape(&[own, heads, 1, head_dim])?
-                            .broadcast_as(&[own, heads, replicas, head_dim])?
-                            .contiguous()?
-                            .reshape(&[own, heads * replicas * head_dim])?;
-                    }
-                    let block = projected.width() / members;
-                    let blocks = projected
-                        .reshape(&[own, members, block])?
-                        .transpose(0, 1)?
-                        .contiguous()?;
-                    let mut received = blocks.like();
-                    collective::all_to_all(Axis::Sequence, &blocks, &mut received)?;
+                let deliver =
+                    |projection: &Linear, replicas: usize, out_heads: usize| -> Result<Tensor> {
+                        let mut projected = projection.forward(x)?;
+                        if replicas > 1 {
+                            let local_heads = projected.width() / head_dim;
+                            projected = projected
+                                .reshape(&[own, local_heads, 1, head_dim])?
+                                .broadcast_as(&[own, local_heads, replicas, head_dim])?
+                                .contiguous()?
+                                .reshape(&[own, local_heads * replicas * head_dim])?;
+                        }
+                        let block = projected.width() / members;
+                        let blocks = projected
+                            .reshape(&[own, members, block])?
+                            .transpose(0, 1)?
+                            .contiguous()?;
+                        let mut received = blocks.like();
+                        collective::all_to_all(Axis::Sequence, &blocks, &mut received)?;
 
-                    received
-                        .reshape(&[members * own, block])?
-                        .narrow(0, 0, rows)
-                };
+                        received
+                            .reshape(&[members * own, block])?
+                            .narrow(0, 0, rows)?
+                            .reshape(&[rows, out_heads, head_dim])
+                    };
                 Ok([
-                    deliver(&self.query, 1)?,
-                    deliver(&self.key, self.kv_replicas)?,
-                    deliver(&self.value, self.kv_replicas)?,
+                    deliver(query, 1, heads)?,
+                    deliver(key, self.kv_replicas, kv_heads)?,
+                    deliver(value, self.kv_replicas, kv_heads)?,
                 ])
             }
         }
@@ -1479,12 +1580,33 @@ impl UngatedMlp {
         )))
     }
 
+    /// The axis this network's output sum runs over (`None` for a map no rank splits).
+    pub fn over(&self) -> Option<Axis> {
+        self.down.over()
+    }
+
+    /// Writes this rank's addend of `down(relu(up(x))²)` into `out` (contiguous `[rows, hidden]`),
+    /// returning the axis the sum runs over.
+    pub fn forward_into(&self, x: &Tensor, out: &mut Tensor) -> Result<Option<Axis>> {
+        let up = self.up.forward(x)?;
+        let unbound = Tensor::unbound();
+        let mut activated = Tensor::unbound();
+        call::<ActAndMul>(ActAndMulArgs {
+            gate: &up,
+            value: &unbound,
+            activation: activation::RELU2,
+            stepwise: 0,
+            out: &mut activated,
+        })?;
+        drop(up);
+        self.down.forward_into(&activated, out)
+    }
+
     /// This rank's addend of `down(relu(up(x))²)`, a sum over the tensor axis.
     pub fn forward(&self, x: &Tensor) -> Result<Partial> {
-        let up = self.up.forward(x)?;
-        let activated = up.unary(Unary::Relu)?.unary(Unary::Sqr)?;
-        drop(up);
-        self.down.forward(&activated)
+        let mut out = Tensor::temporary(&[x.len(), self.down.features()], x.dtype());
+        let over = self.forward_into(x, &mut out)?;
+        Ok(Partial::new(out, over))
     }
 }
 
