@@ -1,0 +1,323 @@
+// Pipelined native NVFP4 gate/up projection. Both operands remain packed.
+#include "fp4.h"
+#include <cutlass/cutlass.h>
+#include <cutlass/arch/barrier.h>
+#include <cutlass/detail/sm100_blockscaled_layout.hpp>
+#include <cutlass/detail/sm100_tmem_helper.hpp>
+#include <cute/tensor.hpp>
+#include <cute/arch/tmem_allocator_sm100.hpp>
+#include <cuda_fp8.h>
+
+namespace first_fp4 {
+using namespace cute;
+using E = cutlass::float_e2m1_t;
+using SF = cutlass::float_ue4m3_t;
+using Mma = decltype(make_tiled_mma(SM100_MMA_MXF4_SS<E,E,float,SF,128,16,16,
+    UMMA::Major::K,UMMA::Major::K>{}));
+using Tile = Shape<_128,_16,_256>;
+using ShapeA = decltype(partition_shape_A(Mma{}, Shape<_128,_256>{}));
+using ShapeB = decltype(partition_shape_B(Mma{}, Shape<_16,_256>{}));
+using LA = decltype(UMMA::tile_to_mma_shape(UMMA::Layout_K_SW32_Atom<E>{}, ShapeA{}));
+using LB = decltype(UMMA::tile_to_mma_shape(UMMA::Layout_K_SW32_Atom<E>{}, ShapeB{}));
+using SC = cutlass::detail::Sm1xxBlockScaledConfig<16>;
+using LSA = decltype(SC::deduce_smem_layoutSFA(Mma{}, Tile{}));
+using LSB = decltype(SC::deduce_smem_layoutSFB(Mma{}, Tile{}));
+struct Stage {
+    alignas(128) ArrayEngine<E,cosize_v<LA>> a;
+    alignas(128) ArrayEngine<SF,cosize_v<LSA>> sfa;
+    alignas(128) ArrayEngine<E,cosize_v<LB>> b;
+    alignas(128) ArrayEngine<SF,cosize_v<LSB>> sfb;
+};
+constexpr int WeightBytes = 16384 + 2048;
+static_assert(offsetof(Stage,b) == WeightBytes);
+struct Shared {
+    Stage stages[2];
+    alignas(16) uint64_t full[2];
+    alignas(16) uint64_t empty[2];
+    alignas(16) uint32_t tmem;
+};
+
+__device__ __forceinline__ int sf_offset(int row, int k, int K) {
+    return (row / 128) * (K * 8) + (k / 64) * 512 + (row % 32) * 16
+        + (row % 128 / 32) * 4 + (k / 16) % 4;
+}
+__device__ __forceinline__ void copy16(void* dst, const void* src, bool valid = true) {
+    uint32_t address = uint32_t(__cvta_generic_to_shared(dst));
+    int bytes = valid ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+        :: "r"(address), "l"(src), "r"(bytes) : "memory");
+}
+__global__ void pack_tiles_kernel(const uint8_t* w, const uint8_t* ws, uint8_t* packed) {
+    int e = blockIdx.x, tile = blockIdx.y, m0 = tile / 10 * 128, k0 = tile % 10 * 256;
+    __shared__ Stage stage;
+    auto sa = make_tensor(make_smem_ptr(stage.a.begin()),LA{});
+    auto sa16 = recast<uint128_t>(sa);
+    for (int i = threadIdx.x; i < 128 * 8; i += 128) {
+        int r = i / 8, k = i % 8 * 32;
+        bool valid = m0 + r < 320;
+        int split = m0 < 256 ? 64 : 32;
+        int source_row = valid ? (r / 32) * 16 + r % 16 + ((r & 16) ? split : 0) : r;
+        copy16(&sa16(make_coord(r,(k % 64) / 32),0,k / 64),
+            w + (int64_t(e) * 320 + (valid ? m0 + source_row : 0)) * 1280 + (k0 + k) / 2,valid);
+    }
+    #pragma unroll
+    for (int kb = 0; kb < 4; ++kb) {
+        int r = threadIdx.x;
+        bool valid = m0 + r < 320;
+        int split = m0 < 256 ? 64 : 32;
+        int source_row = valid ? (r / 32) * 16 + r % 16 + ((r & 16) ? split : 0) : r;
+        uint32_t destination = uint32_t(__cvta_generic_to_shared(
+            reinterpret_cast<uint8_t*>(stage.sfa.begin()) + sf_offset(r,kb * 64,256)));
+        const uint8_t* source = ws + int64_t(e) * 384 * 160
+            + sf_offset(m0 + source_row,k0 + kb * 64,2560);
+        int bytes = valid ? 4 : 0;
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;"
+            :: "r"(destination), "l"(source), "r"(bytes) : "memory");
+    }
+    asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+    auto* source = reinterpret_cast<const uint4*>(&stage);
+    auto* destination = reinterpret_cast<uint4*>(packed + (int64_t(e) * 30 + tile) * WeightBytes);
+    for (int i = threadIdx.x; i < WeightBytes / 16; i += 128) destination[i] = source[i];
+}
+
+__device__ __forceinline__ void prefetch(Stage& stage, uint64_t& full,
+    const uint8_t* x, const uint8_t* xs, const uint8_t* tiled,
+    int e, int rp, int m0, int n0, int count, int k0, const int* route_rows, int rows) {
+    int producer = threadIdx.x - 64;
+    auto sb = make_tensor(make_smem_ptr(stage.b.begin()), LB{});
+    auto sb16 = recast<uint128_t>(sb);
+    if (producer == 0) {
+        const uint8_t* source = tiled + (int64_t(e) * 30 + (m0 / 128) * 10 + k0 / 256) * WeightBytes;
+        if (m0 == 256) {
+            set_barrier_transaction_bytes(full,10240);
+            auto* destination = reinterpret_cast<uint8_t*>(&stage);
+            // Each K=64 slab stores 64 valid rows followed by 64 zero rows.
+            #pragma unroll
+            for (int slab = 0; slab < 4; ++slab)
+                SM90_BULK_COPY_G2S::copy(source + slab * 4096,&full,destination + slab * 4096,2048);
+            SM90_BULK_COPY_G2S::copy(source + 16384,&full,destination + 16384,2048);
+        } else {
+            set_barrier_transaction_bytes(full,WeightBytes);
+            SM90_BULK_COPY_G2S::copy(source,&full,&stage,WeightBytes);
+        }
+    }
+    #pragma unroll
+    for (int i = producer; i < 128; i += 64) {
+        // Adjacent lanes copy one 32-byte row segment into distinct banks.
+        int r = (i % 32) / 2, k = (i / 32) * 64 + (i % 2) * 32;
+        bool valid = n0 + r < count;
+        int source_row = valid ? route_rows[e * rows + n0 + r] : 0;
+        copy16(&sb16(make_coord(r, (k % 64) / 32), 0, k / 64),
+            x + int64_t(source_row) * 1280 + (k0 + k) / 2, valid);
+    }
+    if (producer < 16) {
+        #pragma unroll
+        for (int kb = 0; kb < 4; ++kb) {
+            int row = producer;
+            bool active_row = n0 + row < count;
+            uint32_t destination = uint32_t(__cvta_generic_to_shared(
+                reinterpret_cast<uint8_t*>(stage.sfb.begin()) + sf_offset(row, kb * 64, 256)));
+            int source_row = active_row ? route_rows[e * rows + n0 + row] : 0;
+            const uint8_t* source = xs + int64_t(source_row) * 160
+                + k0 / 16 + kb * 4;
+            int bytes = active_row ? 4 : 0;
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;"
+                :: "r"(destination), "l"(source), "r"(bytes) : "memory");
+        }
+    }
+    // The 64 producer arrivals are included in full's initial count of 65.
+    // Each arrival follows this thread's copies and permits the next stage
+    // to be issued while the current input copy remains in flight.
+    cutlass::arch::cpasync_barrier_arrive_noinc(&full);
+}
+
+__global__ void first_bulk_kernel(const uint8_t* x, const uint8_t* xs,
+    const uint8_t* tiled, const int* counts, const int* active, const float* gs,
+    uint8_t* activation, uint8_t* activation_sf, int rp, const int* route_rows, int rows,
+    const int* route_slots) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+    cudaTriggerProgrammaticLaunchCompletion();
+    int group = blockIdx.y;
+    if (group >= counts[512]) return;
+    int e = active[group], count = counts[e], m0 = blockIdx.x * 128;
+    __shared__ Shared sm;
+    Mma mma;
+    auto cta = mma.get_slice(0);
+    auto identity = make_identity_tensor(Shape<_128,_16>{});
+    auto partition = cta.partition_C(identity);
+    auto acc = cta.make_fragment_C(partition);
+    auto tsa = make_tensor<typename Mma::FrgTypeSFA>(shape(LSA{}));
+    auto tsb = make_tensor<typename Mma::FrgTypeSFB>(shape(LSB{}));
+    TMEM::Allocator1Sm allocator;
+    if (threadIdx.x < 32) {
+        allocator.allocate(64, &sm.tmem);
+        allocator.release_allocation_lock();
+    }
+    if (threadIdx.x == 0) {
+        for (int stage = 0; stage < 2; ++stage) {
+            initialize_barrier(sm.full[stage], 65);
+            initialize_barrier(sm.empty[stage], 1);
+        }
+    }
+    #pragma unroll
+    for (int slot = 0; slot < 2; ++slot)
+        reinterpret_cast<uint4*>(sm.stages[slot].sfb.begin())[threadIdx.x] = make_uint4(0,0,0,0);
+    if (m0 == 256) {
+        #pragma unroll
+        for (int slot = 0; slot < 2; ++slot) {
+            auto* words = reinterpret_cast<uint4*>(&sm.stages[slot]);
+            #pragma unroll
+            for (int slab = 0; slab < 4; ++slab)
+                words[slab * 256 + 128 + threadIdx.x] = make_uint4(0,0,0,0);
+        }
+    }
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    __syncthreads();
+    acc.data() = sm.tmem;
+    constexpr int acols = cutlass::detail::find_tmem_tensor_col_offset(decltype(acc){});
+    constexpr int scols = cutlass::detail::find_tmem_tensor_col_offset(decltype(tsa){});
+    static_assert(acols + 2 * scols <= 64);
+    using U = SM100_UTCCP_4x32dp128bit_1cta;
+    auto t2r = make_tmem_copy(SM100_TMEM_LOAD_32dp32b16x{}, acc);
+    auto thread_copy = t2r.get_slice(threadIdx.x);
+    auto coordinates = thread_copy.partition_D(partition);
+    auto source = thread_copy.partition_S(acc);
+    auto values = make_tensor<float>(shape(coordinates));
+    for (int n0 = 0; n0 < count; n0 += 16) {
+        int iteration = n0 / 16;
+        if (m0 == 256 && n0 > 0) {
+            auto* words = reinterpret_cast<uint4*>(&sm.stages[0]);
+            #pragma unroll
+            for (int slab = 0; slab < 4; ++slab)
+                words[slab * 256 + 128 + threadIdx.x] = make_uint4(0,0,0,0);
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            __syncthreads();
+        }
+        if (threadIdx.x >= 64) {
+            #pragma unroll 1
+            for (int tile = 0; tile < 10; ++tile) {
+                int slot = tile % 2, cycle = iteration * 5 + tile / 2;
+                if (tile >= 2) wait_barrier(sm.empty[slot], (cycle - 1) & 1);
+                prefetch(sm.stages[slot],sm.full[slot],x,xs,tiled,e,rp,m0,n0,count,tile * 256,route_rows,rows);
+            }
+        } else if (threadIdx.x < 32) {
+            #pragma unroll 1
+            for (int tile = 0; tile < 10; ++tile) {
+                int slot = tile % 2, cycle = iteration * 5 + tile / 2;
+                wait_barrier(sm.full[slot], cycle & 1);
+                if (tile > 0) {
+                    int previous = tile - 1;
+                    wait_barrier(sm.empty[previous % 2],(iteration * 5 + previous / 2) & 1);
+                }
+                auto& stage = sm.stages[slot];
+                auto sa = make_tensor(make_smem_ptr(stage.a.begin()), LA{});
+                auto sb = make_tensor(make_smem_ptr(stage.b.begin()), LB{});
+                auto sfa = make_tensor(make_smem_ptr(stage.sfa.begin()), LSA{});
+                auto sfb = make_tensor(make_smem_ptr(stage.sfb.begin()), LSB{});
+                auto ra = cta.make_fragment_A(sa);
+                auto rb = cta.make_fragment_B(sb);
+                tsa.data() = sm.tmem + acols;
+                tsb.data() = tsa.data().get() + scols;
+                auto tca = make_tensor(tsa.data(), filter_zeros(tsa.layout()));
+                auto tcb = make_tensor(tsb.data(), filter_zeros(tsb.layout()));
+                auto ca = make_utccp_copy(U{}, tca);
+                auto cb = make_utccp_copy(U{}, tcb);
+                auto cad = ca.get_slice(0).partition_D(tca);
+                auto cbd = cb.get_slice(0).partition_D(tcb);
+                auto sca = make_tensor(sfa.data(), filter_zeros(sfa.layout()));
+                auto scb = make_tensor(sfb.data(), filter_zeros(sfb.layout()));
+                auto cas = get_utccp_smem_desc_tensor<U>(ca.get_slice(0).partition_S(sca));
+                auto cbs = get_utccp_smem_desc_tensor<U>(cb.get_slice(0).partition_S(scb));
+                if (elect_one_sync()) {
+                    copy(ca, cas, cad);
+                    copy(cb, cbs, cbd);
+                    // One elected lane issues the unchanged four K=64 products.
+                    #pragma unroll
+                    for (int kb = 0; kb < 4; ++kb) {
+                        auto sfa_k = tsa(_,_,kb), sfb_k = tsb(_,_,kb);
+                        uint32_t a_sf = raw_pointer_cast(sfa_k.data());
+                        uint32_t b_sf = raw_pointer_cast(sfb_k.data());
+                        auto base_desc = UMMA::make_instr_desc_block_scaled<E,E,float,SF,
+                            128,16,UMMA::Major::K,UMMA::Major::K>();
+                        uint64_t idesc = UMMA::make_runtime_instr_desc_block_scaled<>(
+                            base_desc,a_sf,b_sf);
+                        uint64_t a_desc = ra(_,_,kb)[0], b_desc = rb(_,_,kb)[0];
+                        uint32_t accumulate = (tile != 0 || kb != 0);
+                        asm volatile(
+                            "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %4, 0;\n\t"
+                            "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16 "
+                            "[%0], %1, %2, %3, [%5], [%6], p;\n\t}"
+                            :: "r"(raw_pointer_cast(acc.data())), "l"(a_desc), "l"(b_desc),
+                               "r"(uint32_t(idesc >> 32)), "r"(accumulate), "r"(a_sf), "r"(b_sf));
+                    }
+                }
+                cutlass::arch::umma_arrive(&sm.empty[slot]);
+            }
+            wait_barrier(sm.empty[1], (iteration * 5 + 4) & 1);
+        }
+        __syncthreads();
+        // The matrix instructions have finished with both stage buffers.
+        float* tile_output = reinterpret_cast<float*>(&sm.stages[0]);
+        copy(t2r, source, values);
+        #pragma unroll
+        for (int i = 0; i < size(values); ++i) {
+            int m = get<0>(coordinates(i)), n = get<1>(coordinates(i));
+            int split = m0 < 256 ? 64 : 32;
+            if (m < 2 * split) m = (m / 32) * 16 + m % 16 + ((m & 16) ? split : 0);
+            tile_output[n * 128 + m] = values(i);
+        }
+        __syncthreads();
+        float input_scale = gs[e];
+        const float global = gs[EXPERT_COUNT];
+        int d = threadIdx.x % 64, d0 = (m0 / 128) * 64;
+        int split = m0 < 256 ? 64 : 32;
+        #pragma unroll 1
+        for (int n = threadIdx.x / 64; n < 16 && n0 + n < count; n += 2) {
+            float value = 0.f;
+            if (n0 + n < count && d < split) {
+                float a = tile_output[n * 128 + d] * input_scale;
+                value = (a * __fdividef(1.f,1.f + __expf(-a)))
+                    * tile_output[n * 128 + d + split] * input_scale;
+            }
+            float maximum = fabsf(value);
+            #pragma unroll
+            for (int delta = 8; delta; delta >>= 1)
+                maximum = fmaxf(maximum,__shfl_xor_sync(0xffffffff,maximum,delta,16));
+            __nv_fp8_e4m3 scale(fminf(maximum / 6.f / global,448.f));
+            float magnitude = fminf(fabsf(value) / fmaxf(float(scale) * global,1.e-20f),6.f);
+            unsigned code = (magnitude > .25f) + (magnitude > .75f) + (magnitude > 1.25f)
+                + (magnitude > 1.75f) + (magnitude > 2.5f) + (magnitude > 3.5f) + (magnitude > 5.f);
+            code |= value < 0.f ? 8 : 0;
+            unsigned next = __shfl_down_sync(0xffffffff,code,1);
+            if (n0 + n < count) {
+                int slot = route_slots[e * rows + n0 + n];
+                if ((d & 1) == 0)
+                    activation[int64_t(slot) * 96 + (d0 + d) / 2] = code | (next << 4);
+                if ((d & 15) == 0)
+                    reinterpret_cast<__nv_fp8_e4m3*>(activation_sf)[int64_t(slot) * 12
+                        + (d0 + d) / 16] = scale;
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x < 32) allocator.free(sm.tmem, 64);
+#endif  // __CUDA_ARCH_FEAT_SM100_ALL
+}
+} // namespace first_fp4
+
+cudaError_t qsa_pack_first_tiles(const uint8_t* w, const uint8_t* ws, uint8_t* packed,
+    cudaStream_t stream) {
+    first_fp4::pack_tiles_kernel<<<dim3(512, 30), 128, 0, stream>>>(w, ws, packed);
+    return cudaGetLastError();
+}
+
+cudaError_t qsa_first_bulk(const uint8_t* a, const uint8_t* sfa, const uint8_t* tiled,
+    const int* counts, const int* active, const float* first_scales, int groups,
+    const int* route_rows, const int* route_slots, int rows, uint8_t* activation,
+    uint8_t* activation_sf, cudaStream_t stream) {
+    int rp = (rows + 127) / 128 * 128;
+    first_fp4::first_bulk_kernel<<<dim3(3, groups), 128, 0, stream>>>(a, sfa, tiled, counts,
+        active, first_scales, activation, activation_sf, rp, route_rows, rows, route_slots);
+    return cudaGetLastError();
+}

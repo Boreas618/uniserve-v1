@@ -259,6 +259,20 @@ pub fn symmetric(
     }))
 }
 
+/// The ranks `axis`'s symmetric buffers span, without reserving any: what [`symmetric`] answers
+/// under the same forward, `None` when the axis's communicator has no symmetric buffers (a device
+/// without NVSwitch multicast, ranks on several hosts, an axis of one rank) and in a forward that
+/// meets no other rank (the base's forward of one token over extents, which learns the model's
+/// contexts). A model whose fused operators reduce through symmetric buffers reads it to choose
+/// them, so a forward that has none computes with its modules instead.
+///
+/// # Errors
+///
+/// An axis the forward is not partitioned along.
+pub fn symmetric_ranks(axis: Axis) -> Result<Option<u64>> {
+    base::symmetric_ranks(axis)
+}
+
 /// Launches `module` over `grid` as a collective of the ranks of `axis`: a kernel that meets
 /// the other ranks on the device, through the axis's [`Symmetric`] buffers, and waits there for
 /// their launch of it. Every rank launches it in the same order as the axis's other

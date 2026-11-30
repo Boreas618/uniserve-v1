@@ -285,6 +285,134 @@ fn a_loader_publishes_a_checkpoint_and_a_second_load_maps_what_was_published() {
     assert_eq!(device_bytes(&embed, device), embed_bytes(DEVICE_ROWS, 1.0));
 }
 
+/// The bytes a weight holds as its field `field` states them: the field's local tensor of the
+/// checkpoint's FP32 or BF16 `stored` bytes of a tensor `columns` wide, row-major.
+fn stated_bytes(field: &storage::manifest::Field, stored: &[u8], columns: u64) -> Vec<u8> {
+    let element = field.element as usize;
+    let segments = &field.logical.segments;
+    // A vector is one row.
+    let (rows, row_segments) = match segments.as_slice() {
+        [columns] => (vec![(0, 1)], columns),
+        [rows, columns] => (
+            rows.iter()
+                .map(|segment| (segment.span.start, segment.span.count))
+                .collect(),
+            columns,
+        ),
+        other => panic!("a field of {} axes", other.len()),
+    };
+    let mut bytes = Vec::new();
+    for (first, count) in rows {
+        for row in first..first + count {
+            for segment in row_segments {
+                let at = (row * columns + segment.span.start) as usize * element;
+                bytes.extend_from_slice(&stored[at..at + segment.span.count as usize * element]);
+            }
+        }
+    }
+    bytes
+}
+
+/// A finished load retains a manifest of its device's weights, which a reader of the server's
+/// listing finds as the epoch's source of weights on the GPU, and each storage of which states
+/// the bytes its weight holds on the device: a packed norm, a whole embedding and a block of
+/// the embedding's rows, each by the logical indices it holds.
+#[test]
+#[ignore = "requires a GPU"]
+fn a_finished_load_retains_a_manifest_that_states_each_weights_bytes() {
+    use std::collections::BTreeMap;
+
+    let device = DeviceId(0);
+    let server = StorageServer::with_transfer_server(crate::helper());
+    let (_head, client) = rank(&server);
+    let directory = tempfile::tempdir().unwrap();
+    let checkpoint = checkpoint(directory.path(), DEVICE_ROWS, 1.0);
+
+    let store = WeightStore::new(Arc::clone(&client), device).unwrap();
+    let (norm, embed) = load(&checkpoint, &store, DEVICE_ROWS);
+    // The second half of the embedding's rows, as a shard of two ranks holds them.
+    let half = DEVICE_ROWS / 2;
+    let rows = WeightLoader::new(&checkpoint, &store, None)
+        .root()
+        .pp("embed")
+        .get_rows((half, COLUMNS), "weight", half)
+        .unwrap();
+    let order = store.finish().unwrap();
+
+    // The reader states every tensor of the model by the fingerprints the keys give.
+    let fingerprints: BTreeMap<String, String> = order
+        .iter()
+        .flat_map(|(key, _)| {
+            key.regions.iter().map(move |region| {
+                let digest: String = key
+                    .fingerprint(&region.tensor)
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                (format!("{}#{digest}", region.tensor), digest)
+            })
+        })
+        .collect();
+    // The test's server runs its Transfer Server with no calibration, which measures no link:
+    // the weights on the GPU are its sources all the same, to map in place.
+    let listing = client.call("listing the server", Client::list).unwrap();
+    let read = |key: storage::Key| {
+        let (got, descriptors) = client
+            .call("reading a manifest", |client| {
+                client.get(vec![key], storage::Mode::Read, Vec::new())
+            })
+            .unwrap();
+        let tensor = got.tensors.iter().find(|tensor| tensor.key == key).unwrap();
+        let mut text = vec![0_u8; tensor.bytes as usize];
+        use std::os::unix::fs::FileExt;
+        std::fs::File::from(
+            descriptors
+                .into_iter()
+                .nth(tensor.storage as usize)
+                .unwrap(),
+        )
+        .read_exact_at(&mut text, tensor.offset)
+        .unwrap();
+        Ok::<_, ()>(Some(String::from_utf8(text).unwrap()))
+    };
+    let sources = storage::manifest::weights::sources(
+        &listing,
+        DEPLOYMENT,
+        Some(&[EPOCH]),
+        &fingerprints,
+        read,
+    )
+    .unwrap()
+    .expect("the epoch's weights are a source");
+
+    // One GPU, three weights, each one chunk of its bytes.
+    let [rank] = sources.epoch.ranks.as_slice() else {
+        panic!("{} source GPUs", sources.epoch.ranks.len());
+    };
+    assert_eq!(rank.storages.len(), 3);
+    let stored = |name: &str| checkpoint.read(name).unwrap();
+    for held in &rank.storages {
+        let [field] = held.layout.fields.as_slice() else {
+            panic!("a weight of one region");
+        };
+        assert_eq!(held.chunks.len(), 1);
+        let (tensor, columns) = match field.source.as_str() {
+            "norm.weight" => (&norm, NORM as u64),
+            "embed.weight" if field.logical.segments[0][0].span.count == DEVICE_ROWS as u64 => {
+                (&embed, COLUMNS as u64)
+            }
+            "embed.weight" => {
+                assert_eq!(field.logical.segments[0][0].span.start, half as u64);
+                (&rows, COLUMNS as u64)
+            }
+            other => panic!("no weight of {other}"),
+        };
+        let expected = stated_bytes(field, &stored(&field.source), columns);
+        assert_eq!(held.layout.bytes as usize, expected.len());
+        assert_eq!(device_bytes(tensor, device), expected, "{}", field.tensor);
+    }
+}
+
 /// The layers of the offloaded stack fixture, and the rows of each layer's matrix: 4 MiB of
 /// FP32, so each layer takes two allocation granules of its range.
 const LAYERS: usize = 4;

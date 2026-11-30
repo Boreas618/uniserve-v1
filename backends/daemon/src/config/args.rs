@@ -517,6 +517,44 @@ mod tests {
         assert!(unstated.is_err());
     }
 
+    /// A drafter released as a checkpoint of its own is stated under `speculative_config` as the
+    /// top-level model is, a repository or a directory, never both. Another drafter is a kernel
+    /// generation, whose graph options name the drafter for the model the engines open again.
+    #[test]
+    fn a_separate_drafter_takes_effect_by_a_generation() {
+        let drafting = |options: &str| {
+            package(&format!(
+                "[speculative_config]\nnum_draft_tokens = 7\n{options}"
+            ))
+        };
+        let (own, engine) = lowered(&drafting("")).unwrap();
+        let (separate, drafted) =
+            lowered(&drafting("model_dir = \"/models/Ergo-dspark\"\n")).unwrap();
+        let (released, _) =
+            lowered(&drafting("model = \"Amazon-FMR/Ergo-dspark@dd6ea892\"\n")).unwrap();
+
+        for (from, to) in [(&own, &separate), (&separate, &released), (&released, &own)] {
+            let changes = proto::reload::changes(Some(from), to);
+            assert_eq!(
+                proto::reload::Effects::of(&changes).heaviest(),
+                Some(proto::reload::Effect::Generation)
+            );
+        }
+        let (served, target) = (engine.graph_options(), drafted.graph_options());
+        assert!(target.reshapes(&served));
+        assert_eq!(served.drafter, None);
+        assert_eq!(target.drafter.as_deref(), Some("/models/Ergo-dspark"));
+
+        let both = lowered(&drafting(
+            "model = \"Amazon-FMR/Ergo-dspark\"\nmodel_dir = \"/models/Ergo-dspark\"\n",
+        ));
+        assert!(
+            both.as_ref()
+                .is_err_and(|error| error.to_string().contains("state one of them")),
+            "{both:?}"
+        );
+    }
+
     /// Expert parallelism, prefix caching and the scheduler budgets reach the engine
     /// configuration as stated, and unstated budgets stay unstated for the engine to default.
     #[test]
@@ -607,10 +645,27 @@ mod tests {
             config.server_config.egress,
             ["127.0.0.1:5557", "collector:4318", "unix:/run/otel.sock"]
         );
-        assert!(lowered(&package("")).unwrap().0.server_config.egress.is_empty());
-        for refused in ["127.0.0.1", ":80", "host:0", "host:65536", "tcp://host:80", "unix:run.sock"] {
+        assert!(
+            lowered(&package(""))
+                .unwrap()
+                .0
+                .server_config
+                .egress
+                .is_empty()
+        );
+        for refused in [
+            "127.0.0.1",
+            ":80",
+            "host:0",
+            "host:65536",
+            "tcp://host:80",
+            "unix:run.sock",
+        ] {
             assert!(
-                lowered(&package(&format!("[server_config]\negress = [{refused:?}]\n"))).is_err(),
+                lowered(&package(&format!(
+                    "[server_config]\negress = [{refused:?}]\n"
+                )))
+                .is_err(),
                 "{refused} is refused"
             );
         }
@@ -705,6 +760,62 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    /// A change that makes the one node of a deployment the leader of several takes the daemon's
+    /// exec, whose next image serves with the new `hosts` and so accepts the other nodes, and the
+    /// rest of the change is the epoch that follows; a change of the nodes of a deployment of
+    /// several, or of a deployment that stays one node, is an epoch; an update keeps the leader
+    /// of several nodes, the first of its hosts.
+    #[test]
+    fn a_deployment_that_becomes_several_nodes_takes_the_daemons_exec() {
+        use proto::reload::{Effect, Effects, Reload as _, changes};
+
+        let hosts = |hosts: &[&str]| -> Vec<String> {
+            hosts.iter().map(|host| (*host).to_owned()).collect()
+        };
+        let deployment = |listed: &[&str]| Config {
+            model: Some("m".to_owned()),
+            hosts: hosts(listed),
+            ..Config::default()
+        };
+        let effect = |from: &[&str], to: &[&str]| {
+            Effects::of(&changes(Some(&deployment(from)), &deployment(to))).heaviest()
+        };
+
+        assert_eq!(effect(&[], &["a", "b"]), Some(Effect::Daemon));
+        assert_eq!(effect(&["a"], &["a", "b"]), Some(Effect::Daemon));
+        assert_eq!(effect(&["a", "b"], &["a", "b", "c"]), Some(Effect::Epoch));
+        assert_eq!(effect(&["a", "b"], &["a"]), Some(Effect::Epoch));
+        assert_eq!(effect(&["a", "b"], &["b"]), Some(Effect::Daemon));
+        assert_eq!(effect(&["a", "b"], &["b", "a"]), Some(Effect::Daemon));
+        assert_eq!(effect(&[], &["a"]), Some(Effect::Epoch));
+        assert_eq!(effect(&["a", "b"], &["a", "b"]), None);
+
+        // The daemon's next image serves with the new hosts, and the engines' change, a layout
+        // that places ranks on the new node, is left to the epoch it converges.
+        let mut grown = deployment(&["a", "b"]);
+        grown.engine_host = Some("b".to_owned());
+        let mut next = deployment(&[]);
+        next.take(&grown, Effect::Daemon);
+        assert_eq!(next.hosts, hosts(&["a", "b"]));
+        assert_eq!(next.engine_host, None);
+        assert_eq!(
+            Effects::of(&changes(Some(&next), &grown)).heaviest(),
+            Some(Effect::Epoch)
+        );
+
+        let check = |from: &[&str], to: &[&str]| {
+            crate::config::check_hosts_change(&hosts(from), &hosts(to))
+        };
+        assert!(check(&[], &["a", "b"]).is_ok());
+        assert!(check(&["a", "b"], &["a", "c", "b"]).is_ok());
+        assert!(check(&["a", "b"], &["b", "a"]).is_ok());
+        assert!(check(&["a", "b"], &["b"]).is_ok());
+        let error = check(&["a", "b"], &["c", "a"]).unwrap_err();
+        assert!(error.to_string().contains("leader is a"), "{error}");
+        let error = check(&["a"], &["b"]).unwrap_err();
+        assert!(error.to_string().contains("leader is a"), "{error}");
     }
 
     /// A node's place is its entry's position in `hosts`; the first entry leads and accepts the

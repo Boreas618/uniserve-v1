@@ -136,6 +136,35 @@ impl ClaimHolder {
         Ok(secret)
     }
 
+    /// The deployment this claim holder serves.
+    pub(crate) fn deployment(&self) -> &str {
+        &self.deployment
+    }
+
+    /// The deployment's peer secret if already issued or received, without generating a new one.
+    pub(crate) fn current_peer_secret(&self) -> Option<storage::protocol::PeerSecret> {
+        self.peer_secret
+    }
+
+    /// Adopts leader storage settings and peer secret when this member daemon promotes to leader,
+    /// keeping the live Storage Server and claim running without restarting them.
+    pub(crate) fn promote_to_leader(
+        &mut self,
+        peer_secret: Option<[u8; 32]>,
+        settings: storage::Settings,
+        remote_pages: bool,
+        address: Option<std::net::IpAddr>,
+    ) {
+        if let Some(secret) = peer_secret {
+            self.peer_secret = Some(storage::protocol::PeerSecret(secret));
+        }
+        self.remote_pages = remote_pages;
+        self.address = address;
+        if let Err(error) = self.configure(&self.deployment.clone(), settings) {
+            tracing::warn!("updating storage settings during leader promotion failed: {error:#}");
+        }
+    }
+
     /// The deployment's default Storage Server settings in wire form, which the leader fills into
     /// any claim that states none so that every node's server starts with them.
     pub(crate) fn default_storage_settings(&self) -> proto::process::StorageSettings {
@@ -271,6 +300,53 @@ impl ClaimHolder {
         let record = self.serve()?;
         let tcp = self.tcp(&record);
         Ok((!tcp.is_empty()).then_some(tcp))
+    }
+
+    /// The TCP endpoint (`host:port`) other nodes reach this node's already-running Storage Server
+    /// at, without starting one if none serves; `None` when none serves or it accepts no peers.
+    pub(crate) fn current_endpoint(&self) -> Option<String> {
+        let storage = self.storage.as_ref()?;
+        let tcp = self.tcp(storage.record());
+        (!tcp.is_empty()).then_some(tcp)
+    }
+
+    /// Has the other nodes reach this node's server at `address` from now on, as a leader that
+    /// begins to lead several nodes: the server, passed on to this image with settings that have
+    /// it accept other hosts, is reached there, the claim held states that endpoint to every
+    /// engine that claims the node from now on, and the deployment's peer secret is admitted to
+    /// the local Storage Server so newly joined hosts can connect immediately.
+    pub(crate) fn reach(&mut self, address: std::net::IpAddr) {
+        self.remote_pages = true;
+        self.address = Some(address);
+        let tcp = self
+            .storage
+            .as_ref()
+            .map(|storage| self.tcp(storage.record()));
+        if let (Some((_, endpoint)), Some(tcp)) = (&mut self.claim, tcp) {
+            *endpoint = tcp;
+        }
+        if self.claim.is_some() {
+            match self.peer_secret() {
+                Ok(secret) if self.stated != Some(secret) => {
+                    if let Some((client, _)) = &mut self.claim {
+                        match client.admit_peers(secret) {
+                            Ok(()) => self.stated = Some(secret),
+                            Err(error) => tracing::warn!(
+                                deployment = %self.deployment,
+                                %error,
+                                "failed to state peer secret while enabling remote peers"
+                            ),
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(
+                    deployment = %self.deployment,
+                    %error,
+                    "failed to obtain peer secret while enabling remote peers"
+                ),
+            }
+        }
     }
 
     /// The `host:port` other nodes reach the server of `record` at: this node's address, on the
@@ -522,17 +598,68 @@ impl ClaimHolder {
         Ok(())
     }
 
+    /// The epochs currently retaining device storage on this node's Storage Server, used to verify
+    /// reconstructed GPU retention when adopting from an older daemon image. Returns an empty set
+    /// when no Storage Server is running, and `None` when the server cannot be queried.
+    pub(crate) fn retained_device_epochs(&mut self) -> Option<std::collections::BTreeSet<u64>> {
+        if self.storage.is_none() {
+            return Some(std::collections::BTreeSet::new());
+        }
+        let socket = match self.socket() {
+            Ok(socket) => socket,
+            Err(error) => {
+                tracing::warn!(%error, "could not locate Storage Server socket while reconstructing GPU retention");
+                return None;
+            }
+        };
+        let mut operator = match storage::Client::connect(&socket, storage::Role::Operator) {
+            Ok(client) => client,
+            Err(error) => {
+                tracing::warn!(%error, "could not connect to Storage Server while reconstructing GPU retention");
+                return None;
+            }
+        };
+        match operator.list() {
+            Ok(listing) => Some(
+                listing
+                    .device_bytes
+                    .into_iter()
+                    .filter(|entry| entry.scope.deployment == self.deployment)
+                    .map(|entry| entry.epoch)
+                    .collect(),
+            ),
+            Err(error) => {
+                tracing::warn!(%error, "could not list Storage Server while reconstructing GPU retention");
+                None
+            }
+        }
+    }
+
     /// The quotas this node's Storage Server keeps for `deployment`, one
     /// per GPU of the node it uses, what the host admits of new host
     /// storage, and what the deployment's tasks copied on the host by
-    /// priority, read over the claim this daemon holds.
+    /// priority, read over the claim this daemon holds. A freshly joined
+    /// node that has never launched an engine of `deployment` holds no claim
+    /// yet and reports empty usage instead of failing cluster-wide queries.
     ///
     /// # Errors
     ///
-    /// Fails when this daemon holds no claim of the deployment, or the
+    /// Fails when `deployment` is not this daemon's, or when a held claim's
     /// server cannot be reached.
     pub(crate) fn usage(&mut self, deployment: &str) -> anyhow::Result<storage::protocol::Usage> {
-        self.held(deployment)?
+        anyhow::ensure!(
+            deployment == self.deployment,
+            "this node's daemon serves deployment {}, not {deployment}",
+            self.deployment
+        );
+        let Some((client, _)) = self.claim.as_mut() else {
+            return Ok(storage::protocol::Usage {
+                quotas: Vec::new(),
+                host: storage::protocol::HostStorage::default(),
+                tasks: Vec::new(),
+            });
+        };
+        client
             .usage()
             .with_context(|| format!("reading the quotas of deployment {deployment}"))
     }
@@ -660,4 +787,27 @@ fn restore(client: &mut storage::ClaimClient, epoch: u64) -> anyhow::Result<()> 
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_returns_empty_for_unclaimed_deployment_and_refuses_other_deployment() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = service::RuntimeDirectory::within(dir.path()).unwrap();
+        let mut holder = ClaimHolder::new(
+            runtime,
+            "dep".to_owned(),
+            "member".to_owned(),
+            true,
+            None,
+            storage::Settings::default(),
+        );
+        let usage = holder.usage("dep").unwrap();
+        assert!(usage.quotas.is_empty());
+        assert!(usage.tasks.is_empty());
+        assert!(holder.usage("other").is_err());
+    }
 }

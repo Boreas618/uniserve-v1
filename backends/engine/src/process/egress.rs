@@ -234,7 +234,7 @@ mod tests {
         let link: ProcessLink = Arc::new(Mutex::new(Some(engine.writer().unwrap())));
         let relay = Arc::new(Relay::new(link, proto::Version(version)));
         let (inbox, commands) = crossbeam_channel::unbounded();
-        super::super::daemon::read_commands(engine, inbox, Arc::clone(&relay)).unwrap();
+        super::super::daemon::read_commands(0, engine, inbox, Arc::clone(&relay)).unwrap();
         (relay, commands, Connection::new(daemon).unwrap())
     }
 
@@ -295,7 +295,7 @@ mod tests {
         assert_eq!(dialing.join().unwrap(), Ok(7));
         assert!(matches!(
             commands.recv_timeout(Duration::from_secs(5)),
-            Ok(Input::Command(Some(command))) if matches!(command.kind, Some(command::Kind::Pause(_)))
+            Ok(Input::Command(0, Some(command))) if matches!(command.kind, Some(command::Kind::Pause(_)))
         ));
 
         let receiving = std::thread::spawn({

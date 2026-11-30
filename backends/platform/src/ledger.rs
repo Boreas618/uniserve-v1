@@ -105,8 +105,12 @@ pub struct DeviceLedger {
     mapped: HashMap<u64, Held>,
     /// Direct model ranges whose `Map` has already been submitted to `model`.
     followed: HashSet<usize>,
-    /// Model ranges whose contents are tracked by the ledger (`map`, `place`, or `fill`).
+    /// Model ranges whose contents are tracked by the ledger (`place` or a filling write).
     written: HashSet<usize>,
+    /// Model ranges that have a non-filling write issued since their last full observation/map, so
+    /// an untracked-content fill before a read runs on the reader's stream rather than conflicting
+    /// with the reader's own unobserved partial write.
+    unobserved_writes: HashSet<usize>,
     /// Arena units already seen by an entry, map, or unmap: the startup `map` of an untouched held
     /// unit needs no `Grow` because `add_unit` starts a unit held.
     units_seen: HashSet<usize>,
@@ -147,6 +151,7 @@ impl DeviceLedger {
             mapped: HashMap::new(),
             followed: HashSet::new(),
             written: HashSet::new(),
+            unobserved_writes: HashSet::new(),
             units_seen: HashSet::new(),
             refusals: Vec::new(),
             pending_refusal: None,
@@ -313,13 +318,35 @@ impl DeviceLedger {
 
     fn fill_untracked(
         &mut self,
+        on_stream: usize,
         range: usize,
         lease: Option<usize>,
     ) -> std::result::Result<(), Refusal> {
-        if !self.written.insert(range) {
+        if self.written.contains(&range) {
             return Ok(());
         }
         self.untracked_fills += 1;
+        if self.unobserved_writes.contains(&range) {
+            // An unobserved partial write (such as a forward `step` on its runner region) already
+            // exists on `range`: issue the synthetic fill on the reader's own stream so same-stream
+            // readback succeeds while a cross-stream read without a wait still triggers Rule::Order.
+            self.take(
+                "untracked-fill",
+                DeviceInput::Issue {
+                    stream: on_stream,
+                    rank: None,
+                    batch: 0,
+                    range,
+                    write: true,
+                    fill: true,
+                    moved: false,
+                    lease,
+                    tables: false,
+                },
+            )?;
+            self.written.insert(range);
+            return Ok(());
+        }
         self.take(
             "untracked-fill",
             DeviceInput::Issue {
@@ -334,6 +361,7 @@ impl DeviceLedger {
                 tables: false,
             },
         )?;
+        self.written.insert(range);
         let point = self.model.counts().1;
         self.take(
             "untracked-record",
@@ -397,8 +425,11 @@ impl DeviceLedger {
         let lease = lease.map(|id| self.leases.get(&id).copied().unwrap_or(usize::MAX));
         if fill {
             self.written.insert(range);
-        } else if !write {
-            self.fill_untracked(range, lease)?;
+            self.unobserved_writes.remove(&range);
+        } else if write {
+            self.unobserved_writes.insert(range);
+        } else {
+            self.fill_untracked(stream, range, lease)?;
         }
         self.take(
             if tables { "step" } else { "issue" },
@@ -547,7 +578,11 @@ impl DeviceLedger {
         let range_id = self.ensure_range(range)?;
         self.mapped.insert(address, Held::Owned);
         self.followed.insert(range_id);
-        self.written.insert(range_id);
+        // Direct ranges may be populated by uninstrumented CUDA kernels, CPU writes into
+        // page-locked buffers, or imported cross-epoch storage; do not prohibit their first read
+        // via `fill_untracked`, while `place` on pages still enforces strict `NoUninitRead`.
+        self.written.remove(&range_id);
+        self.unobserved_writes.remove(&range_id);
         self.take("map", DeviceInput::Map { range: range_id })
     }
 
@@ -731,6 +766,7 @@ mod tests {
     fn catches_uninitialized_placed_page_read_even_after_partial_write() {
         let mut ledger = DeviceLedger::new();
         let page = Range::Page {
+            base: 0x1000_0000,
             arena: 0,
             offset: 4096,
         };
@@ -791,6 +827,7 @@ mod tests {
         let s0 = 0x10;
         let s1 = 0x20;
         let page = Range::Page {
+            base: 0x1000_0000,
             arena: 0,
             offset: 8192,
         };
@@ -979,5 +1016,63 @@ mod tests {
         assert_eq!(stats.live_uses, 0);
         assert_eq!(stats.live_points, 0);
         assert_eq!(stats.live_leases, 1);
+    }
+
+    #[test]
+    fn multi_rank_pages_with_distinct_bases_do_not_collide_while_same_base_does() {
+        let mut ledger = DeviceLedger::new();
+        let rank0_page = Range::Page {
+            base: 0x1000_0000,
+            arena: 0,
+            offset: 4096,
+        };
+        let rank1_page = Range::Page {
+            base: 0x2000_0000,
+            arena: 0,
+            offset: 4096,
+        };
+        assert_eq!(
+            ledger.issue(0x10, None, rank0_page, (true, true), false, None, false),
+            Ok(())
+        );
+        // Distinct arena bases on distinct streams (TP ranks in one process) do not conflict.
+        assert_eq!(
+            ledger.issue(0x20, None, rank1_page, (true, true), false, None, false),
+            Ok(())
+        );
+        // Same base and offset on another stream without waiting still conflicts.
+        assert_eq!(
+            ledger.issue(0x20, None, rank0_page, (true, true), false, None, false),
+            Err(Refusal {
+                op: "issue",
+                rule: Rule::Order,
+            })
+        );
+    }
+
+    #[test]
+    fn direct_range_partial_write_permits_same_stream_read_and_refuses_cross_stream_race() {
+        let mut ledger = DeviceLedger::new();
+        let region = Range::Address(0x5000_0000);
+        assert_eq!(ledger.map(region), Ok(()));
+        assert_eq!(ledger.grant(1, region), Ok(()));
+        // Forward step writes region partially on s0.
+        assert_eq!(
+            ledger.issue(0x10, None, region, (true, false), false, Some(1), false),
+            Ok(())
+        );
+        // Unordered read on s1 refuses with Order.
+        assert_eq!(
+            ledger.issue(0x20, None, region, (false, false), false, Some(1), false),
+            Err(Refusal {
+                op: "untracked-fill",
+                rule: Rule::Order,
+            })
+        );
+        // Same-stream readback on s0 succeeds cleanly.
+        assert_eq!(
+            ledger.issue(0x10, None, region, (false, false), false, Some(1), false),
+            Ok(())
+        );
     }
 }

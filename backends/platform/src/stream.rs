@@ -383,7 +383,7 @@ impl Stream {
         let driver = driver()?;
         // The memory trace states the wait as a point behind everything queued, observed.
         let point = match crate::trace::wants("record") {
-            true => crate::trace::record(self.raw()),
+            true => crate::trace::try_record(self.raw())?,
             false => 0,
         };
         driver.check(
@@ -391,7 +391,9 @@ impl Stream {
             unsafe { (driver.stream_synchronize)(self.raw) },
             "cuStreamSynchronize",
         )?;
-        crate::trace::observe(point);
+        let observed = crate::trace::try_observe(point);
+        crate::trace::forget(point);
+        observed?;
         Ok(())
     }
 
@@ -418,7 +420,7 @@ impl Stream {
         )?;
         // A wait captured into a graph orders the graph's nodes, not this stream.
         if crate::trace::wants("wait") && self.capture_status()? == CaptureStatus::None {
-            crate::trace::wait(self.raw(), event.point.load(Ordering::Acquire));
+            crate::trace::try_wait(self.raw(), event.point.load(Ordering::Acquire))?;
         }
         Ok(())
     }
@@ -673,8 +675,9 @@ impl Event {
         // A record under capture is a node of the graph, not a point of the stream; the lock
         // on `current` orders this point against any other record of the event.
         if crate::trace::wants("record") && stream.capture_status()? == CaptureStatus::None {
-            self.point
-                .store(crate::trace::record(stream.raw()), Ordering::Release);
+            let next = crate::trace::try_record(stream.raw())?;
+            let previous = self.point.swap(next, Ordering::AcqRel);
+            crate::trace::retire(previous);
         }
         Ok(())
     }
@@ -698,7 +701,7 @@ impl Event {
             return Ok(false);
         }
         driver.check(status, "cuEventQuery")?;
-        crate::trace::observe(point);
+        crate::trace::try_observe(point)?;
         Ok(true)
     }
 
@@ -715,7 +718,7 @@ impl Event {
             unsafe { (driver.event_synchronize)(handle.raw) },
             "cuEventSynchronize",
         )?;
-        crate::trace::observe(point);
+        crate::trace::try_observe(point)?;
         Ok(())
     }
 
@@ -734,6 +737,12 @@ impl Event {
             "cuEventElapsedTime_v2",
         )?;
         Ok(milliseconds)
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        crate::trace::forget(self.point.load(Ordering::Acquire));
     }
 }
 

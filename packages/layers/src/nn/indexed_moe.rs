@@ -1,0 +1,418 @@
+//! An indexed sparse attention + routed experts layer over hyper-connected streams as one
+//! operator ([`crate::ops::SparseLayer`]), on one rank of a tensor split whose ranks each hold a
+//! block of every expert's intermediate columns.
+
+use evoserve::checkpoint::Weights;
+use evoserve::context::Context;
+use evoserve::kernel::call;
+use evoserve::mesh::{Axis, DeviceMesh, Parallel};
+use evoserve::primitives::{CopyStrided, CopyStridedArgs, Fill, FillArgs};
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result};
+
+use super::columns::Columns;
+use super::gated_delta_moe::{ExpertShape, StreamShape, fused_blocks, fused_device};
+use super::packed::{Stack, largest};
+use crate::ops::{
+    NVFP4_BLOCK, PackDenseTiles, PackDenseTilesArgs, PackExperts, PackExpertsArgs, PackStreamGates,
+    PackStreamGatesArgs, SPARSE_DOWN_ROWS, SPARSE_GATE_ROWS, SparseLayer, SparseLayerArgs,
+    TensorExt,
+};
+
+/// The attention block's shape: its query heads, key/value heads and the width of each, the
+/// indexer's heads and the width of each, the positions one compressed index key stands for, the
+/// positions a token selects, and the rows of a request's ring of raw index keys.
+#[derive(Clone, Copy, Debug)]
+pub struct IndexedShape {
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub index_heads: usize,
+    pub index_dim: usize,
+    pub ratio: usize,
+    pub budget: usize,
+    pub capacity: usize,
+}
+
+/// A hyper-connection's weights as the operator reads them: the norm's gains, the down
+/// projection with the next combine's logit rows and zero rows under it, the up projection and
+/// its tiles.
+struct Hyper {
+    norm: Tensor,
+    down: Tensor,
+    up: Tensor,
+    up_tiles: Tensor,
+}
+
+/// One indexed attention + routed experts layer on one rank: the rank's weights as the operator
+/// reads them, packed at open.
+pub struct IndexedMoeLayer {
+    attention: Hyper,
+    projection: Tensor,
+    projection_tiles: Tensor,
+    q_norm: Tensor,
+    k_norm: Tensor,
+    index_q_norm: Tensor,
+    index_k_norm: Tensor,
+    o_proj: Tensor,
+    o_proj_tiles: Tensor,
+    moe: Hyper,
+    gate: Tensor,
+    gate_tiles: Tensor,
+    shared_down: Tensor,
+    first_tiles: Tensor,
+    first_stream: Tensor,
+    second_tiles: Tensor,
+    first_scales: Tensor,
+    second_scales: Tensor,
+    streams: StreamShape,
+    /// The rows of a request's ring.
+    capacity: usize,
+}
+
+impl IndexedMoeLayer {
+    /// Whether the operator's kernels serve this layer on this device and rank
+    /// ([`super::GatedDeltaMoeLayer`]'s device and block shapes): 24 query heads of 256 over 2
+    /// key/value heads, an indexer of 4 heads of 128 keeping one key a 4 positions and selecting
+    /// 2048 positions, a ring of at most 8 rows, norms of ε 10⁻⁶.
+    ///
+    /// # Errors
+    ///
+    /// The device's properties unread.
+    pub fn serves(
+        streams: StreamShape,
+        attention: IndexedShape,
+        experts: ExpertShape,
+        eps: f32,
+        mesh: &DeviceMesh,
+    ) -> Result<bool> {
+        let heads = (attention.heads, attention.kv_heads, attention.head_dim);
+        let index = (attention.index_heads, attention.index_dim, attention.ratio);
+        Ok(fused_device(mesh)?
+            && fused_blocks(streams, experts)
+            && heads == (24, 2, 256)
+            && index == (4, 128, 4)
+            && attention.budget == 2048
+            && (1..=8).contains(&attention.capacity)
+            && eps.to_bits() == 1e-6_f32.to_bits())
+    }
+
+    /// The layer at `weights` (`<stack>.layers.<index>`: its `attn_hyper_connection`,
+    /// `self_attn`, `mlp_hyper_connection` and `mlp`) on the rank `mesh` places, its weights
+    /// gathered and packed from the rank's shards: its query heads' `[query | gate]` rows, the
+    /// rows of the key/value head its heads read (its share, or the one head consecutive ranks
+    /// share), the replicated indexer, the output projection's columns of its heads; its block of
+    /// every expert's and of the shared expert's intermediate columns, the replicated
+    /// hyper-connections and router whole. Every norm gain is read in BF16, as the operator
+    /// computes `1 + gain`. The routed experts are NVFP4: the first product's weight scale is the
+    /// gate projection's (a ModelOpt export stores the fused gate and up pair under one scale),
+    /// and the activation scale of each product the largest calibrated one of the block, so a
+    /// token is encoded once whichever experts it routes to.
+    ///
+    /// # Errors
+    ///
+    /// A mesh whose ranks do not each hold every expert's block of columns, a split that does not
+    /// divide the heads, a load's refusal, or a packing kernel's refusal of a shape it does not
+    /// serve.
+    pub fn new(
+        weights: Weights<'_>,
+        streams: StreamShape,
+        attention: IndexedShape,
+        experts: ExpertShape,
+        mesh: &DeviceMesh,
+    ) -> Result<Self> {
+        let tensor = mesh.tensor;
+        let expert_tensor = mesh.expert_tensor();
+        if mesh.experts.parts != 1
+            || (expert_tensor.parts, expert_tensor.index) != (tensor.parts, tensor.index)
+        {
+            return Err(Error::new(format!(
+                "an indexed attention + routed experts layer holds a block of every expert's \
+                 columns on each rank of its tensor axis, not {} expert ranks of {} column blocks",
+                mesh.experts.parts, expert_tensor.parts
+            )));
+        }
+        let parts = tensor.parts as usize;
+        if !attention.heads.is_multiple_of(parts) {
+            return Err(Error::new(format!(
+                "a tensor split of {parts} does not divide {} query heads",
+                attention.heads
+            )));
+        }
+        let width = streams.streams * streams.hidden;
+        let hidden = streams.hidden;
+        let bf16_gain = |at: Weights<'_>, extent: usize| {
+            at.at("weight")
+                .with_dtype(DType::Bf16)
+                .tensor(&[extent], Parallel::None)
+        };
+
+        // The hyper-connections: the down projection with the combine-logit rows and zero rows
+        // under it, the up projection and its four-row tiles, the norm's gains.
+        let hyper = |at: Weights<'_>| -> Result<Hyper> {
+            let down = Weights::concat(
+                &[streams.rank + streams.streams, width],
+                &[
+                    (at.at("input_mix_weight_down").at("weight"), &[]),
+                    (at.at("block_inject_weight").at("weight"), &[]),
+                ],
+            )?;
+            let up = at
+                .at("input_mix_weight_up")
+                .at("weight")
+                .tensor(&[width, streams.rank], Parallel::None)?;
+            let mut up_tiles = Tensor::unbound();
+            call::<PackStreamGates>(PackStreamGatesArgs {
+                up: &up,
+                out: &mut up_tiles,
+            })?;
+            Ok(Hyper {
+                norm: bf16_gain(at.at("hc_norm"), width)?,
+                down: padded(&down, SPARSE_DOWN_ROWS)?,
+                up,
+                up_tiles,
+            })
+        };
+
+        // The attention block's dense projection: the rank's heads' `[query | gate]` rows, its
+        // key/value head's key and value rows, the replicated index projection.
+        let attn = weights.at("self_attn");
+        let index = attn.at("indexer");
+        let (heads, head_dim) = (attention.heads, attention.head_dim);
+        let query_rows = tensor.range(2 * heads * head_dim);
+        let kv = tensor.over(attention.kv_heads)?;
+        let kv_rows = kv.range(attention.kv_heads * head_dim);
+        let index_rows = (attention.index_heads + 1) * attention.index_dim;
+        let projection = Weights::concat(
+            &[query_rows.len() + 2 * kv_rows.len() + index_rows, hidden],
+            &[
+                (
+                    attn.at("q_proj").at("weight"),
+                    &[(0, std::slice::from_ref(&query_rows))],
+                ),
+                (
+                    attn.at("k_proj").at("weight"),
+                    &[(0, std::slice::from_ref(&kv_rows))],
+                ),
+                (
+                    attn.at("v_proj").at("weight"),
+                    &[(0, std::slice::from_ref(&kv_rows))],
+                ),
+                (index.at("index_qk_proj").at("weight"), &[]),
+            ],
+        )?;
+        let value_columns = tensor.range(heads * head_dim);
+        let o_proj = attn.at("o_proj").at("weight").select(
+            &[hidden, value_columns.len()],
+            &[(1, std::slice::from_ref(&value_columns))],
+        )?;
+
+        // The router, the shared expert's gate and up rows of the rank and its gate row, with
+        // zero rows under them; the shared expert's down projection columns of the rank.
+        let mlp = weights.at("mlp");
+        let shared = mlp.at("shared_expert");
+        let shared_columns = tensor.range(experts.shared);
+        let shared_rows = [(0, std::slice::from_ref(&shared_columns))];
+        let gate = Weights::concat(
+            &[experts.experts + 2 * shared_columns.len() + 1, hidden],
+            &[
+                (mlp.at("gate").at("weight"), &[]),
+                (shared.at("gate_proj").at("weight"), &shared_rows),
+                (shared.at("up_proj").at("weight"), &shared_rows),
+                (mlp.at("shared_expert_gate").at("weight"), &[]),
+            ],
+        )?;
+        let gate = padded(&gate, SPARSE_GATE_ROWS)?;
+        let shared_down = shared.at("down_proj").at("weight").select(
+            &[hidden, shared_columns.len()],
+            &[(1, std::slice::from_ref(&shared_columns))],
+        )?;
+
+        // The routed experts' NVFP4 shares of the rank's columns.
+        let columns = tensor.range(experts.width);
+        if !columns.start.is_multiple_of(NVFP4_BLOCK) || !columns.len().is_multiple_of(NVFP4_BLOCK)
+        {
+            return Err(Error::new(format!(
+                "the experts' columns {columns:?} of the rank are no whole NVFP4 blocks"
+            )));
+        }
+        let stack = Stack {
+            experts: mlp.at("experts"),
+            count: experts.experts,
+            columns: &columns,
+            hidden,
+        };
+        let first = stack.up_gate("weight", 2, DType::U8)?;
+        let first_block_scales = stack.up_gate("weight_scale", NVFP4_BLOCK, DType::Fp8)?;
+        let second = stack.down("weight", 2, DType::U8)?;
+        let second_block_scales = stack.down("weight_scale", NVFP4_BLOCK, DType::Fp8)?;
+        let first_global = stack.scales(&["gate_proj"], "weight_scale_2")?;
+        let second_global = stack.scales(&["down_proj"], "weight_scale_2")?;
+        let input_scale = largest(&stack.scales(&["gate_proj", "up_proj"], "input_scale")?)?;
+        let intermediate_scale = largest(&stack.scales(&["down_proj"], "input_scale")?)?;
+        let (mut first_tiles, mut first_stream, mut second_tiles) =
+            (Tensor::unbound(), Tensor::unbound(), Tensor::unbound());
+        let (mut first_scales, mut second_scales) = (Tensor::unbound(), Tensor::unbound());
+        call::<PackExperts>(PackExpertsArgs {
+            first: &first,
+            first_scales: &first_block_scales,
+            first_global: &first_global,
+            second: &second,
+            second_scales: &second_block_scales,
+            second_global: &second_global,
+            input_scale: &input_scale,
+            intermediate_scale: &intermediate_scale,
+            first_tiles: &mut first_tiles,
+            first_stream: &mut first_stream,
+            second_tiles: &mut second_tiles,
+            first_out_scales: &mut first_scales,
+            second_out_scales: &mut second_scales,
+        })?;
+        drop((first, first_block_scales, second, second_block_scales));
+
+        let tiles = |weight: &Tensor| -> Result<Tensor> {
+            let mut out = Tensor::unbound();
+            call::<PackDenseTiles>(PackDenseTilesArgs {
+                weight,
+                out: &mut out,
+            })?;
+            Ok(out)
+        };
+        Ok(Self {
+            attention: hyper(weights.at("attn_hyper_connection"))?,
+            projection_tiles: tiles(&projection)?,
+            projection,
+            q_norm: bf16_gain(attn.at("q_norm"), head_dim)?,
+            k_norm: bf16_gain(attn.at("k_norm"), head_dim)?,
+            index_q_norm: bf16_gain(index.at("q_layernorm"), attention.index_dim)?,
+            index_k_norm: bf16_gain(index.at("k_layernorm"), attention.index_dim)?,
+            o_proj_tiles: tiles(&o_proj)?,
+            o_proj,
+            moe: hyper(weights.at("mlp_hyper_connection"))?,
+            gate_tiles: tiles(&gate)?,
+            gate,
+            shared_down,
+            first_tiles,
+            first_stream,
+            second_tiles,
+            first_scales,
+            second_scales,
+            streams,
+            capacity: attention.capacity,
+        })
+    }
+
+    /// The layer over `streams`, `[tokens, C · H]`, with the output and combine logits of the
+    /// block before it `pending` on them (`None` for nothing pending): `(streams, output,
+    /// logits)`, the streams the routed block read, its output, `[tokens, H]`, and its combine
+    /// logits, `[tokens, C]`, pending on them, as `HyperConnection::forward` leaves a block's.
+    ///
+    /// `columns` are the step's per-token columns and `inv_freq` the rotary inverse frequencies
+    /// of a head's turned channels, a text token turned by its position on each of `axes` axes.
+    /// The layer writes its keys, values and index keys into layer `layer` of `kv` and reads and
+    /// advances its ring, layer `layer` of `ring`.
+    ///
+    /// # Errors
+    ///
+    /// The operator's refusal of a step it does not serve (more than 256 tokens, a request of
+    /// more than four, a cache or ring it does not read, or an axis without symmetric buffers).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the tensors a decoder layer reads and the contexts it writes"
+    )]
+    pub fn forward(
+        &self,
+        streams: &Tensor,
+        pending: Option<(Tensor, Tensor)>,
+        columns: &Columns,
+        (inv_freq, axes): (&Tensor, usize),
+        kv: &mut Context,
+        ring: &mut Context,
+        layer: usize,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        let tokens = streams.len();
+        let dtype = streams.dtype();
+        let (hidden, count) = (self.streams.hidden, self.streams.streams);
+        // Nothing pending is an output of zeros: the combine adds zero to every stream.
+        let (output, logits) = match pending {
+            Some(pending) => pending,
+            None => (
+                streams.zeros_on(&[tokens, hidden], dtype)?,
+                streams.zeros_on(&[tokens, count], dtype)?,
+            ),
+        };
+
+        let (mut streams_out, mut output_out, mut logits_out) =
+            (Tensor::unbound(), Tensor::unbound(), Tensor::unbound());
+        let (_, ring) = ring.split();
+        let (kv_past, kv_present) = kv.split();
+        call::<SparseLayer>(SparseLayerArgs {
+            hidden: streams,
+            block_output: &output,
+            logits: &logits,
+            attention_norm: &self.attention.norm,
+            attention_down: &self.attention.down,
+            attention_up: &self.attention.up,
+            attention_up_tiles: &self.attention.up_tiles,
+            projection: &self.projection,
+            projection_tiles: &self.projection_tiles,
+            q_norm: &self.q_norm,
+            k_norm: &self.k_norm,
+            index_q_norm: &self.index_q_norm,
+            index_k_norm: &self.index_k_norm,
+            o_proj: &self.o_proj,
+            o_proj_tiles: &self.o_proj_tiles,
+            moe_norm: &self.moe.norm,
+            moe_down: &self.moe.down,
+            moe_up: &self.moe.up,
+            moe_up_tiles: &self.moe.up_tiles,
+            gate: &self.gate,
+            gate_tiles: &self.gate_tiles,
+            shared_down: &self.shared_down,
+            first_tiles: &self.first_tiles,
+            first_stream: &self.first_stream,
+            second_tiles: &self.second_tiles,
+            first_scales: &self.first_scales,
+            second_scales: &self.second_scales,
+            entry: &columns.entry,
+            position: &columns.position,
+            state_entry: &columns.state_entry,
+            live: &columns.live,
+            leading: &columns.leading,
+            trailing: &columns.trailing,
+            inv_freq,
+            axes,
+            kv_past,
+            kv_present,
+            ring,
+            capacity: self.capacity,
+            layer,
+            axis: Axis::Tensor.code() as usize,
+            hidden_out: &mut streams_out,
+            block_out: &mut output_out,
+            logits_out: &mut logits_out,
+        })?;
+        Ok((streams_out, output_out, logits_out))
+    }
+}
+
+/// `rows` of a model-lifetime tensor: `weight`'s rows, then zero rows to `rows`, which the
+/// operator's products read as rows of their tiles.
+fn padded(weight: &Tensor, rows: usize) -> Result<Tensor> {
+    let (held, width) = (weight.len(), weight.width());
+    if held > rows {
+        return Err(Error::new(format!(
+            "{held} rows of a weight padded to {rows}"
+        )));
+    }
+    let mut out = Tensor::new(&[rows, width], weight.dtype());
+    call::<Fill>(FillArgs {
+        destination: &mut out,
+        bits: 0,
+    })?;
+    call::<CopyStrided>(CopyStridedArgs {
+        source: weight,
+        destination: &mut out.narrow(0, 0, held)?,
+    })?;
+    Ok(out)
+}

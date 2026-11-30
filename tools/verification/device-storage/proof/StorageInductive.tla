@@ -3,16 +3,17 @@
 (* The inductive invariant of the Storage Server's device storage design   *)
 (* (no hazard): IndInv holds initially, is kept by every step of Next, and *)
 (* implies TypeOK and Safety (QuotaBound, OneWriter, ReservedLive,         *)
-(* TaskEnd and Layout of StorageSafety). The step properties Scoped,       *)
-(* SessionScoped, HandsOver, Retired and PriorityOrder hold of every step  *)
-(* from IndInv, Scoped also from StorageAction's SharedInv.                 *)
+(* TaskEnd, Layout and DeriveHidden of StorageSafety). The step          *)
+(* properties Scoped, SessionScoped, HandsOver, Retired, PriorityOrder and *)
+(* DeriveComplete hold of every step from IndInv, Scoped also from         *)
+(* StorageAction's SharedInv.                                              *)
 (***************************************************************************)
 EXTENDS StorageSafety
 
 (* The assumptions the proof rests on, of the configuration: the design's   *)
 (* guards in force, the constants well formed and finite where quotas sum   *)
-(* or maximise over them, and the sentinels None, "move" and 0 outside the  *)
-(* domains they stand beside.                                               *)
+(* or maximise over them, and the sentinels None, "move", "derive" and 0    *)
+(* outside the domains they stand beside.                                   *)
 Design == Hazards = {}
 
 WellFormed ==
@@ -29,7 +30,8 @@ WellFormed ==
     /\ IsFiniteSet(Procs) /\ IsFiniteSet(Scopes) /\ IsFiniteSet(Epochs)
     /\ IsFiniteSet(Storages) /\ IsFiniteSet(Items)
     /\ None \notin Deployments \cup Heads \cup Procs \cup Locs
-    /\ "move" \notin Procs
+    /\ "move" \notin Procs /\ "derive" \notin Procs
+    /\ None \notin Keys
     /\ Procs \cap Heads = {}
 
 -----------------------------------------------------------------------------
@@ -56,7 +58,7 @@ StoRec ==
     [on : BOOLEAN, size : Nat, loc : Locs \cup {None},
      dep : Deployments \cup {None},
      st : {"none", "allocating", "allocated", "retained"},
-     holder : Procs \cup {"move", None},
+     holder : Procs \cup {"move", "derive", None},
      origin : Locs \cup {None}]
 
 SessRec ==
@@ -70,7 +72,9 @@ TaskRec ==
     [st : {"free", "run", "lost", "done", "orphan"},
      owner : Procs \cup Heads \cup {None}, prio : Nat,
      regions : SUBSET Ids, cancel : BOOLEAN, deadline : BOOLEAN,
-     left : Nat, inflight : BOOLEAN, reaped : BOOLEAN]
+     left : Nat, inflight : BOOLEAN, reaped : BOOLEAN,
+     dkey : Keys \cup {None}, dsto : Storages \cup {0},
+     dst : {"none", "copying", "published", "failed"}]
 
 RsRec ==
     [st : {"none", "pending", "agreed"}, n : Nat, handed : Nat]
@@ -137,11 +141,30 @@ TaskInv ==
           /\ (task[t].st \in {"free", "done", "orphan"} \/ task[t].reaped) => ~task[t].inflight
           /\ task[t].inflight => task[t].left > 0
 
-IndInv ==
+(* A derivation that copies names a live storage held for it alone, still  *)
+(* allocating, of its worker's deployment, for a key; its task is in use. *)
+(* A storage held for a derivation is still allocating.                    *)
+DeriveInv ==
+    /\ \A t \in Tasks : task[t].dst = "copying" =>
+          /\ task[t].dsto \in Storages /\ sto[task[t].dsto].on
+          /\ sto[task[t].dsto].holder = "derive" /\ sto[task[t].dsto].st = "allocating"
+          /\ task[t].owner \in Procs /\ sto[task[t].dsto].dep = Dep(task[t].owner)
+          /\ task[t].dkey \in Keys
+          /\ task[t].st # "free"
+    /\ \A t, u \in Tasks : (task[t].dst = "copying" /\ task[u].dst = "copying" /\ task[t].dsto = task[u].dsto)
+                          => t = u
+    /\ \A s \in Storages : (sto[s].on /\ sto[s].holder = "derive") => sto[s].st = "allocating"
+
+(* The invariant of everything but the derivations, which StorageStep1 to  *)
+(* StorageStep5 prove kept action by action, and its whole: StorageStep6    *)
+(* proves DeriveInv kept by every step and the derivations' own steps.     *)
+CoreInv ==
     /\ TypeInv
     /\ ProcInv
     /\ TensorInv
     /\ TaskInv
     /\ ReservedLive
     /\ QuotaBound
+
+IndInv == CoreInv /\ DeriveInv
 =============================================================================

@@ -213,11 +213,7 @@ mod tests {
             path: "dyn_add.py",
             text: TEXT,
         }];
-        let build = Build {
-            toolchain: "test-tc".to_owned(),
-            target: "sm_100a".to_owned(),
-            device: "NVIDIA GB200".to_owned(),
-        };
+        let build = Build::new("test-tc", "sm_100a", "NVIDIA GB200");
         let expected = Key::new(
             &Source::Triton {
                 files: FILES,

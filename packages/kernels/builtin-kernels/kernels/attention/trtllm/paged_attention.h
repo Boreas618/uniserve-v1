@@ -84,7 +84,8 @@ struct evoserve_paged_attention_call {
   int64_t o_stride_heads;
   /// The softmax scale.
   double scale;
-  /// Inclusive history window; -1 for none.
+  /// A sliding window's left reach, the keys before a query's own it sees (`window - 1`); -1
+  /// for none.
   int64_t window_left;
   /// 1 when the causal mask applies.
   int64_t causal;

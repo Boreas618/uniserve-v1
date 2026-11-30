@@ -36,6 +36,11 @@ pub(super) enum Pending {
     },
     /// The target of copy `index` of weight move `tag`.
     Copy { tag: u64, index: usize, copy: Move },
+    /// The storage derivation `tag` fills ([`super::derives`]).
+    Derive {
+        tag: u64,
+        derive: evoserve_core::device_storage::Derive,
+    },
 }
 
 /// Who reserves on a GPU's quota ([`Server::reserve`]).
@@ -556,6 +561,9 @@ impl Server {
         match pending {
             Pending::Copy { tag, index, copy } => {
                 self.target_allocated((tag, index, copy), (bytes, fabric), failure, descriptor);
+            }
+            Pending::Derive { tag, derive } => {
+                self.derive_allocated((tag, derive), (bytes, fabric), failure, descriptor);
             }
             Pending::Worker {
                 allocate,

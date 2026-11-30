@@ -7,6 +7,7 @@
 
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,9 +32,11 @@ use crate::observation::Kind;
 use crate::observation::format;
 use crate::observation::record::Recorder;
 use crate::package::Package;
-use crate::package::revision::{KEPT, Record, Revisions, Status};
+use crate::package::revision::{
+    Handing, HandoverAnswer, HandoverOutcome, KEPT, Record, Revisions, Status,
+};
 use crate::package::trace::Trace;
-use crate::supervision::{Daemon, Starting};
+use crate::supervision::{Daemon, IncomingHandover, MemberEnded, Starting};
 use crate::updates::change::Convergence;
 use crate::updates::controllers::{self, Proposal};
 use crate::updates::observe::tuned_config;
@@ -53,6 +56,8 @@ enum Serving {
     Idle,
     Starting,
     Deployment(Arc<LiveDeployment>),
+    /// Frozen while handing leadership over to another host (`Leadership.tla`: `handing`).
+    Handing,
     Stopping,
 }
 
@@ -119,6 +124,9 @@ struct Node {
     shutdown: CancellationToken,
     serving: Mutex<Serving>,
     applying: tokio::sync::Mutex<()>,
+    /// Set once a planned leader handover has completed (`OldEnd`): the command reply triggers
+    /// clean daemon exit immediately after flushing `Report::Ended`.
+    handed: AtomicBool,
     trace: std::sync::OnceLock<Option<Arc<Trace>>>,
 }
 
@@ -205,7 +213,14 @@ pub async fn serve(
         .context("invalid serving configuration")?;
     let identity = crate::config::identity(&package.config, node.as_deref())?;
     if !identity.leads() {
-        return member(package.config, deployment, identity, ready, shutdown).await;
+        return Box::pin(member(
+            package.config,
+            deployment,
+            identity,
+            ready,
+            shutdown,
+        ))
+        .await;
     }
     // The leader resolves the media requests name by URL: a media directory it cannot read as
     // stated fails the start rather than every request that names a file.
@@ -213,6 +228,28 @@ pub async fn serve(
         .context("invalid serving configuration")?;
 
     let revisions = Revisions::open(crate::package::revision::directory(&deployment)?)?;
+    if let Some(handing) = revisions.handing()? {
+        // `Leadership.tla::RestartNode`: a node that crashed while `handing` never leads or
+        // applies again until the target confirms whether it took the revision.
+        match recover_handing(handing, &deployment, &package.config, shutdown.clone()).await? {
+            HandingRecovery::Taken => {
+                revisions.remove_all()?;
+                info!(
+                    deployment = %deployment,
+                    "target confirmed leader handover; removed old state directory and exiting"
+                );
+                return Ok(());
+            }
+            HandingRecovery::Resume => {
+                revisions.clear_handing()?;
+                info!(
+                    deployment = %deployment,
+                    "target did not take leader handover; resuming leader from current revision"
+                );
+            }
+            HandingRecovery::Stopped => return Ok(()),
+        }
+    }
     revisions.abandon()?;
     let revisions = Arc::new(revisions);
     let instance = create_instance()?;
@@ -265,6 +302,8 @@ pub async fn serve(
 }
 
 /// Runs a member node whose daemon joins the leader's and supervises this node's processes.
+/// When the leader hands leadership to this node (`MemberEnded::Handover`), promotes cleanly
+/// in-process without restarting the Storage Server or engines, then serves as the leader.
 async fn member(
     config: Config,
     deployment: String,
@@ -285,12 +324,19 @@ async fn member(
         &deployment,
     );
     let command = command::Listener::bind(&deployment)?;
-    command::serve_member(command, crate::config::leader_host(&config), &shutdown);
+    let member_command_stop = CancellationToken::new();
+    let command_task = command::serve_member(
+        command,
+        crate::config::leader_host(&config),
+        &member_command_stop,
+    );
     let start = Starting::new(options, None).context("failed to start this node's daemon")?;
-    let Some(daemon) = start_daemon(start, &shutdown)
+    let Some(mut daemon) = start_daemon(start, &shutdown)
         .await
         .context("failed to start this node's daemon")?
     else {
+        member_command_stop.cancel();
+        let _ = command_task.await;
         return Ok(());
     };
     ready.report(service::State::Serving);
@@ -299,15 +345,472 @@ async fn member(
         host = %identity.host,
         "serving this node's processes for the leader"
     );
-    let stopper = daemon.stopper();
-    let mut ended = tokio::task::spawn_blocking(move || daemon.wait());
-    tokio::select! {
-        ended = &mut ended => return ended.context("the daemon's service did not complete")?,
-        () = shutdown.cancelled() => stopper.stop(),
+    loop {
+        let stopper = daemon.stopper();
+        let mut ended = tokio::task::spawn_blocking(move || daemon.wait_member());
+        let outcome = tokio::select! {
+            ended = &mut ended => ended.context("the daemon's service did not complete")??,
+            () = shutdown.cancelled() => {
+                stopper.stop();
+                ended.await.context("the daemon's service did not complete")??
+            }
+        };
+        match outcome {
+            MemberEnded::Stopped => {
+                member_command_stop.cancel();
+                let _ = command_task.await;
+                return Ok(());
+            }
+            MemberEnded::Handover(mut incoming) => {
+                let revision = incoming.revision;
+                let prepared =
+                    prepare_handover(&deployment, &identity, &incoming.state, instance.path())
+                        .await;
+                match prepared {
+                    Ok(prepared) => {
+                        let promoted = commit_and_promote(
+                            &deployment,
+                            &identity,
+                            prepared,
+                            *incoming,
+                            &mut ready,
+                            shutdown.clone(),
+                        )
+                        .await?;
+                        member_command_stop.cancel();
+                        let command = command_task
+                            .await
+                            .context("recovering the command socket during leader promotion")?;
+                        let start = Start {
+                            options: promoted.config.clone(),
+                            deployment,
+                            revisions: promoted.revisions,
+                            recorder: promoted.recorder,
+                            instance,
+                            ready,
+                            connections: promoted.connections,
+                            shutdown,
+                        };
+                        return run_with_admin(
+                            start,
+                            promoted.listener,
+                            promoted.admin,
+                            command,
+                            First::Serving(Box::new(promoted.brought)),
+                        )
+                        .await;
+                    }
+                    Err(reason) => {
+                        let reason_text = format!("{reason:#}");
+                        warn!(
+                            revision,
+                            reason = %reason_text,
+                            "refusing planned leader handover and continuing as member"
+                        );
+                        if let Ok(dir) = crate::package::revision::directory(&deployment)
+                            && let Ok(revs) = Revisions::open(dir)
+                        {
+                            let _ = revs.write_handover_answer(&HandoverAnswer {
+                                revision,
+                                outcome: HandoverOutcome::Refused {
+                                    reason: reason_text.clone(),
+                                },
+                            });
+                        }
+                        let _ = incoming.leader.deliver(&proto::process::FromMember {
+                            kind: Some(proto::process::from_member::Kind::HandoverReply(
+                                proto::process::HandoverReply {
+                                    revision,
+                                    taken: false,
+                                    error: reason_text,
+                                    requests: String::new(),
+                                    process: String::new(),
+                                    join: String::new(),
+                                },
+                            )),
+                        });
+                        daemon = Daemon::resume_member(*incoming)
+                            .context("resuming member daemon after refusing leader handover")?;
+                    }
+                }
+            }
+        }
     }
-    ended
+}
+
+/// Everything bound and staged on the target member before the single decisive commit write.
+struct PreparedTake {
+    payload: handoff::HandoverPayload,
+    config: Config,
+    revisions: Arc<Revisions>,
+    listener: Listener,
+    admin: Listener,
+    admin_path: PathBuf,
+    join: Option<(::service::Listener, ::service::Endpoint)>,
+    process_address: Option<std::net::IpAddr>,
+    process_listener: ::service::Listener,
+    control: Arc<crate::engine::control::EngineControl>,
+    jobs: Vec<crate::leader::jobs::Kept>,
+    multi_node: bool,
+}
+
+/// Everything prepared by [`commit_and_promote`] on a promoted member, ready for [`run_with_admin`].
+struct PromotedLeader {
+    config: Config,
+    revisions: Arc<Revisions>,
+    recorder: Recorder,
+    connections: Arc<ConnectionManager>,
+    listener: Listener,
+    admin: Listener,
+    brought: Deployment,
+}
+
+/// Pre-commit phase of `Leadership.tla::Take`: validates the payload, stages revisions without
+/// mutating `current`, and binds every leader listener and socket. Any error leaves this node an
+/// untouched member ready to reply `Refused` and resume `serve_member`.
+async fn prepare_handover(
+    deployment: &str,
+    identity: &crate::config::Identity,
+    state: &[u8],
+    instance_path: &std::path::Path,
+) -> Result<PreparedTake> {
+    let (mut payload, config) =
+        handoff::decode_and_validate_handover(state, deployment, &identity.host)?;
+    let revisions = Arc::new(Revisions::open(crate::package::revision::directory(
+        deployment,
+    )?)?);
+    let exported = std::mem::replace(
+        &mut payload.revisions,
+        crate::package::revision::ExportedRevisions {
+            current: None,
+            revisions: Vec::new(),
+        },
+    );
+    {
+        let revs = Arc::clone(&revisions);
+        tokio::task::spawn_blocking(move || revs.stage_import(&exported))
+            .await
+            .context("staging imported revisions did not complete")??;
+    }
+
+    let listener = Listener::bind(&config.admin_config)
         .await
-        .context("the daemon's service did not complete")?
+        .context("failed to bind the new leader's client listener")?;
+    let admin_path = instance_path.join("admin.sock");
+    let admin = Listener::bind_over(&admin_path, 0o600).with_context(|| {
+        format!(
+            "binding the new leader's admin socket {}",
+            admin_path.display()
+        )
+    })?;
+    let leader_identity = crate::config::leader_identity(&config)?;
+    let multi_node = config.hosts.len() > 1;
+    let join = if multi_node {
+        leader_identity
+            .join
+            .as_ref()
+            .map(Daemon::bind_join)
+            .transpose()?
+    } else {
+        None
+    };
+    let process_address = if multi_node {
+        leader_identity.address.or(identity.address)
+    } else {
+        None
+    };
+    let process_listener =
+        Daemon::bind_process_socket(&instance_path.join("process.sock"), process_address)?;
+    let process_endpoint = process_listener.endpoint().to_string();
+    let control = Arc::new(crate::engine::control::EngineControl::new(
+        &crate::supervision::request_socket(instance_path),
+        process_endpoint,
+        identity.host.clone(),
+        deployment.to_owned(),
+    )?);
+    let jobs = handoff::restore_handover_jobs(std::mem::take(&mut payload.jobs))?;
+    Ok(PreparedTake {
+        payload,
+        config,
+        revisions,
+        listener,
+        admin,
+        admin_path,
+        join,
+        process_address,
+        process_listener,
+        control,
+        jobs,
+        multi_node,
+    })
+}
+
+/// Decisive commit and promotion phase of `Leadership.tla::Take` and `Handover.tla::Take`:
+/// atomically swaps `current -> rev`, promotes `incoming.local` into a leader `Daemon`, replies
+/// `Taken`, adopts running engines, and sends `HandoverDone`.
+async fn commit_and_promote(
+    deployment: &str,
+    identity: &crate::config::Identity,
+    prepared: PreparedTake,
+    mut incoming: IncomingHandover,
+    ready: &mut Ready,
+    shutdown: CancellationToken,
+) -> Result<PromotedLeader> {
+    let PreparedTake {
+        payload,
+        config,
+        revisions,
+        listener,
+        admin,
+        admin_path,
+        join,
+        process_address,
+        process_listener,
+        control,
+        jobs,
+        multi_node,
+    } = prepared;
+    let request_endpoint = control.request_address().to_owned();
+    let process_endpoint = process_listener.endpoint().to_string();
+
+    // Single decisive write (`Leadership.tla::Take`): atomically marks `rev` converged, records
+    // `handover.toml` as `Taken`, and renames `current -> rev`.
+    {
+        let revs = Arc::clone(&revisions);
+        let rev = payload.revision;
+        let elapsed = payload.elapsed_s;
+        tokio::task::spawn_blocking(move || revs.take_converged(rev, elapsed))
+            .await
+            .context("committing taken handover revision did not complete")??;
+    }
+    info!(
+        deployment,
+        revision = payload.revision,
+        host = %identity.host,
+        "committed planned leader handover as the new leader of record"
+    );
+
+    let adopted_pids: std::collections::BTreeMap<u64, u32> = payload
+        .replicas
+        .iter()
+        .filter_map(|replica| {
+            let pid = incoming.local.supervisor.pid_of(
+                crate::engine::control::ENGINE_GROUP,
+                0,
+                replica.engine,
+            )?;
+            Some((replica.engine, pid))
+        })
+        .collect();
+    incoming.local.claims.promote_to_leader(
+        payload.peer_secret,
+        crate::supervision::storage_settings(&config),
+        multi_node,
+        process_address,
+    );
+    incoming.local.address = process_address;
+
+    let (join_listener, join_endpoint) = match join {
+        Some((listener, endpoint)) => (Some(listener), Some(endpoint)),
+        None => (None, None),
+    };
+    let join_wire = join_endpoint
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    let daemon = Daemon::promote_from_member(
+        identity.host.clone(),
+        incoming.local,
+        process_listener,
+        join_listener,
+        config.admin_config.node_lease,
+        deployment.to_owned(),
+    )?;
+
+    // Reply `Taken` with our bound request, process, and join endpoints so the old leader tells
+    // running engines to attach and redirects any remaining members.
+    incoming.leader.deliver(&proto::process::FromMember {
+        kind: Some(proto::process::from_member::Kind::HandoverReply(
+            proto::process::HandoverReply {
+                revision: payload.revision,
+                taken: true,
+                error: String::new(),
+                requests: request_endpoint,
+                process: process_endpoint,
+                join: join_wire,
+            },
+        )),
+    })?;
+
+    let recorder = Recorder::new(
+        crate::observation::Store::new(
+            Arc::new(crate::observation::System),
+            crate::observation::Retention::default(),
+        )
+        .context("creating the observation store")?,
+        payload.revision,
+    );
+    let (updates, epoch_records, awake) =
+        Updater::from_daemon(&daemon, deployment.to_owned(), recorder.clone())
+            .context("the promoted leader's daemon commands no engine")?;
+    spawn_advancer(Arc::clone(&updates), awake).context("starting the updater's thread")?;
+
+    let adopted = handoff::adopt_handover_replicas(
+        &control,
+        payload.replicas,
+        &config,
+        &recorder,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let leader = handoff::build_adopted_leader(
+        &config,
+        &control,
+        adopted,
+        &adopted_pids,
+        updates,
+        &epoch_records,
+        &recorder,
+        jobs,
+        payload.adapters,
+        payload.admissions_paused,
+        true,
+    )?;
+
+    // Signal the old leader that engines have attached so it may detach and run OldStop -> OldEnd.
+    let _ = incoming.leader.deliver(&proto::process::FromMember {
+        kind: Some(proto::process::from_member::Kind::HandoverDone(
+            proto::process::HandoverDone {
+                revision: payload.revision,
+            },
+        )),
+    });
+
+    ready.set_endpoints(
+        Some(listener.endpoint()?),
+        Some(service::Endpoint::unix(&admin_path)),
+        join_endpoint,
+    );
+    let max_buffer_bytes =
+        proto::config::request_buffer_bytes(&config.server_config, &config.media_config);
+    let connections = ConnectionManager::new(max_buffer_bytes);
+    let stated = Stated::from_paths(payload.stated);
+    let brought = Deployment {
+        config: config.clone(),
+        stated,
+        leader,
+        daemon: Some(daemon),
+        streams: Vec::new(),
+        token: shutdown,
+        next: Next::Serve,
+        refused: None,
+        commanded: None,
+        previous: None,
+    };
+    Ok(PromotedLeader {
+        config,
+        revisions,
+        recorder,
+        connections,
+        listener,
+        admin,
+        brought,
+    })
+}
+
+enum HandingRecovery {
+    Taken,
+    Resume,
+    Stopped,
+}
+
+/// Recovers a leader that restarted with a durable `handing.toml` (`Leadership.tla::RestartNode`):
+/// queries the target's join listener (if multi-node) and listens for the target rejoining as a
+/// member; never resumes on silence (`ResumeUnasked` forbidden).
+async fn recover_handing(
+    handing: Handing,
+    deployment: &str,
+    config: &Config,
+    shutdown: CancellationToken,
+) -> Result<HandingRecovery> {
+    info!(
+        deployment,
+        target = %handing.target,
+        revision = handing.revision,
+        "node restarted while handing leadership; awaiting target confirmation"
+    );
+    // Also listen on our own join port if configured so a target that crashed before `Take` and
+    // restarted as a member can connect and report it did not take `handing.revision`.
+    let join_listener = crate::config::leader_identity(config)
+        .ok()
+        .and_then(|id| id.join)
+        .and_then(|ep| Daemon::bind_join(&ep).ok())
+        .map(|(listener, _)| listener);
+    let target_query_ep =
+        (handing.join_port > 0 && !handing.target_address.is_empty()).then(|| {
+            service::Endpoint::Tcp {
+                host: handing.target_address.clone(),
+                port: handing.join_port,
+            }
+        });
+    let deployment_owned = deployment.to_owned();
+    let target_host = handing.target.clone();
+    let revision = handing.revision;
+    let stop = shutdown.clone();
+    tokio::task::spawn_blocking(move || -> Result<HandingRecovery> {
+        let mut join_listener = join_listener;
+        let mut connecting: Vec<service::Connection> = Vec::new();
+        loop {
+            if stop.is_cancelled() {
+                return Ok(HandingRecovery::Stopped);
+            }
+            if let Some(ep) = &target_query_ep
+                && let Ok(status) = crate::supervision::query_handover(
+                    ep,
+                    &deployment_owned,
+                    revision,
+                    Duration::from_secs(2),
+                )
+                && status.revision == revision
+                && status.known
+            {
+                return Ok(if status.taken {
+                    HandingRecovery::Taken
+                } else {
+                    HandingRecovery::Resume
+                });
+            }
+            if let Some(listener) = &mut join_listener {
+                while let Ok(Some(conn)) = listener.try_accept() {
+                    connecting.push(conn);
+                }
+                let mut i = 0;
+                while i < connecting.len() {
+                    match connecting[i].try_recv::<proto::process::Hello>() {
+                        Ok(Some(hello)) => {
+                            let _conn = connecting.swap_remove(i);
+                            if let Some(proto::process::hello::Peer::Join(join)) = hello.peer
+                                && join.host == target_host
+                            {
+                                if join.handover_revision == revision && join.handover_taken {
+                                    return Ok(HandingRecovery::Taken);
+                                }
+                                // Target is running again as a member without taking `revision`.
+                                return Ok(HandingRecovery::Resume);
+                            }
+                        }
+                        Ok(None) => i += 1,
+                        Err(_) => {
+                            connecting.swap_remove(i);
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    })
+    .await
+    .context("recovering handing state did not complete")?
 }
 
 /// Runs a deployment restored across an in-place exec.
@@ -428,6 +931,7 @@ pub(crate) async fn run_with_admin(
         shutdown,
         serving: Mutex::new(Serving::Idle),
         applying: tokio::sync::Mutex::new(()),
+        handed: AtomicBool::new(false),
         trace: std::sync::OnceLock::new(),
     });
     // Until a deployment's engines serve (`Node::serve`), the node answers by itself.
@@ -521,6 +1025,12 @@ pub(crate) async fn run_with_admin(
             admin_server.abort();
         }
     }
+    if node.handed.load(Ordering::Acquire)
+        && let Ok(socket) = command::socket(&node.deployment)
+        && let Some(dir) = socket.parent()
+    {
+        let _ = std::fs::remove_dir(dir);
+    }
     if let Some(error) = failed {
         return Err(error);
     }
@@ -562,6 +1072,12 @@ impl CommandService for Node {
             names => names.to_vec(),
         };
         format::series(&self.recorder.store().stats(), &names, last, every)
+    }
+
+    fn on_ended(&self) {
+        if self.handed.load(Ordering::Acquire) {
+            self.shutdown.cancel();
+        }
     }
 }
 
@@ -717,7 +1233,7 @@ impl Node {
     fn live(&self) -> Option<Arc<LiveDeployment>> {
         match &*service::lock(&self.serving) {
             Serving::Deployment(live) => Some(Arc::clone(live)),
-            Serving::Idle | Serving::Starting | Serving::Stopping => None,
+            Serving::Idle | Serving::Starting | Serving::Handing | Serving::Stopping => None,
         }
     }
 
@@ -1178,6 +1694,18 @@ impl Node {
         token.cancelled().await;
         printer.abort();
         generations.abort();
+        if self.handed.load(Ordering::Acquire) {
+            status_stop.cancel();
+            egress_stop.cancel();
+            self.active_streams.set_resume(None);
+            self.set(Serving::Idle);
+            self.recorder.store().read_spans(None);
+            info!(
+                deployment = name,
+                "old leader exited after planned handover"
+            );
+            return Ok(());
+        }
         if let Some(line) = self.probe_line_inner(served.elapsed()) {
             info!("probes over the run: {line}");
         }
@@ -1278,10 +1806,13 @@ impl Node {
                     None => return,
                 },
             };
-            if matches!(*service::lock(&self.serving), Serving::Stopping) {
+            if matches!(
+                *service::lock(&self.serving),
+                Serving::Stopping | Serving::Handing
+            ) {
                 info!(
                     controller = proposal.controller,
-                    "a controller's options are not submitted as the node comes down"
+                    "a controller's options are not submitted while stopping or handing over"
                 );
                 continue;
             }
@@ -1468,6 +1999,10 @@ impl Node {
             return Ok(record.clone());
         }
         let previous = stored.as_ref().map(|(previous, _)| previous);
+        if let Some(previous) = previous {
+            crate::config::check_hosts_change(&previous.config.hosts, &package.config.hosts)
+                .map_err(ChangeError::state)?;
+        }
         let changes =
             proto::reload::changes(previous.map(|previous| &previous.config), &package.config);
         // A submission this image was executed for changed the daemon's image with it.
@@ -1599,6 +2134,20 @@ impl Node {
         // Whether the change committed as a program, which its record states.
         let mut program = false;
         let leader = &live.leader;
+        let serving_config = leader.serving_config();
+        if let Some(target) =
+            crate::config::leader_handover_target(&serving_config.hosts, &package.config.hosts)
+        {
+            return Box::pin(self.handover_leadership(
+                live,
+                (number, began),
+                (package, checkpoints),
+                &target,
+                force,
+                submission,
+            ))
+            .await;
+        }
         let mut phases = leader.update_watch();
         let serving_storage = leader.storage_settings();
         let target_storage = crate::supervision::storage_settings(&package.config);
@@ -1701,6 +2250,355 @@ impl Node {
         ended?;
         let revisions = Arc::clone(&self.revisions);
         revised(move || revisions.record(number)).await
+    }
+
+    /// Executes a planned leader handover from this leader to joined member `target`
+    /// (`Leadership.tla`, `Handover.tla`): applies any non-handover changes first (e.g., moving
+    /// engines off this host in the same package), verifies `Quiescent` and `Moved`, persists
+    /// `handing.toml` and freezes acting, sends the handover payload, and either finishes
+    /// (`Attach` -> `OldStop` -> `OldEnd` -> remove state dir) on `Taken`, or clears `handing.toml`
+    /// and rolls back on `Refused`.
+    async fn handover_leadership(
+        &self,
+        live: &LiveDeployment,
+        (number, began): (u64, Instant),
+        (package, checkpoints): (Package, &crate::leader::prepare::Checkpoints),
+        target: &str,
+        force: bool,
+        submission: Option<&Submission>,
+    ) -> Result<Record, ChangeError> {
+        let leader = &live.leader;
+        let serving_config = leader.serving_config();
+        let current_leader = crate::config::leader_host(&serving_config);
+        let rollback = |reason: String| async move {
+            let seconds = began.elapsed().as_secs_f64();
+            let revisions = Arc::clone(&self.revisions);
+            let msg = reason.clone();
+            let _ =
+                revised(move || revisions.ended(number, Status::RolledBack, msg, seconds)).await;
+            self.observe_revision(number);
+            Err(ChangeError::new(reason))
+        };
+
+        // 1. If the package also changes engine/step/generation/epoch options (e.g., moving
+        //    `worker_groups` from this leader to `target` in one package), apply those first while
+        //    keeping the current leader's `hosts` and `admin_config`.
+        let mut pre_handover = package.config.clone();
+        pre_handover.hosts = serving_config.hosts.clone();
+        pre_handover.admin_config = serving_config.admin_config.clone();
+        let pre_changes = proto::reload::changes(Some(&serving_config), &pre_handover);
+        if !pre_changes.is_empty() || leader.runs_other_build() {
+            let mut phases = leader.update_watch();
+            let held = submission.map(|s| s.held.clone());
+            let applied = Box::pin(leader.apply(
+                pre_handover,
+                package.stated.clone(),
+                checkpoints,
+                force,
+                number,
+                number,
+            ))
+            .await;
+            let step_result = match applied {
+                Ok(Convergence::Unchanged | Convergence::InPlace) => Ok(()),
+                Ok(Convergence::Update(_)) => {
+                    Self::follow_update(leader, number, &mut phases, held.as_ref())
+                        .await
+                        .map(drop)
+                }
+                Ok(Convergence::Daemon { .. }) => Err(ChangeError::new(
+                    "apply daemon-level changes separately before handing leadership to another host",
+                )),
+                Err(error) => Err(ChangeError::new(format!(
+                    "{:#}",
+                    anyhow::Error::from(error)
+                ))),
+            };
+            if let Err(error) = step_result {
+                return rollback(error.message).await;
+            }
+        }
+
+        // 2. Enforce `Handover.tla::Quiescent` and `Handover.tla::Moved` before freezing.
+        if let Err(error) = leader
+            .updater()
+            .wait_quiescent(Duration::from_secs(60))
+            .await
+        {
+            return rollback(format!("{error:#}")).await;
+        }
+        if leader.has_engines_on(&current_leader) {
+            return rollback(format!(
+                "engines still run on the current leader {current_leader}: move worker_groups off \
+                 {current_leader} before handing leadership to {target}"
+            ))
+            .await;
+        }
+
+        // 3. Verify target member is joined and speaks `proto::HANDOVER`, and every serving engine
+        //    speaks `proto::HANDOVER` so it can re-attach its process link cleanly.
+        let target_info = {
+            let checked = {
+                let daemon = service::lock(&live.daemon);
+                match daemon.as_ref() {
+                    Some(daemon) => daemon.handover_check(target),
+                    None => Err(anyhow::anyhow!(
+                        "this leader's daemon service is not running"
+                    )),
+                }
+            };
+            match checked {
+                Ok(info) => info,
+                Err(error) => return rollback(format!("{error:#}")).await,
+            }
+        };
+        for replica in leader.replicas() {
+            if let Some(client) = replica.client()
+                && let Some(ver) = client.interfaces().find(|ver| *ver < proto::HANDOVER)
+            {
+                return rollback(format!(
+                    "serving engine speaks interface v{ver}, which predates planned leader \
+                     handover (v{}); update engines to the current build first",
+                    proto::HANDOVER
+                ))
+                .await;
+            }
+        }
+
+        // 4. Freeze (`Leadership.tla::Freeze`, `Handover.tla::Freeze`): stop acting, pause
+        //    streams/jobs/admissions, snapshot state, and write `handing.toml` synced BEFORE
+        //    sending anything over the wire.
+        let _quiesce = leader.quiesce().await;
+        leader.end_standbys().await;
+
+        struct FreezeGuards<'a> {
+            node: &'a Node,
+            restore_live: Option<Arc<LiveDeployment>>,
+            leader: Arc<Leader>,
+            resume_admissions: bool,
+            _streams_paused: Option<crate::node::responses::ActiveStreamsPauseGuard>,
+            _jobs_paused: Option<handoff::JobsPaused>,
+        }
+        impl Drop for FreezeGuards<'_> {
+            fn drop(&mut self) {
+                if let Some(live) = self.restore_live.take() {
+                    self.node.set(Serving::Deployment(live));
+                    if self.resume_admissions {
+                        self.leader.resume_all();
+                    }
+                }
+            }
+        }
+        let restore_live = self.live();
+        let pre_freeze_paused: Vec<bool> = leader
+            .replicas()
+            .iter()
+            .map(|replica| replica.is_paused())
+            .collect();
+        let was_paused = !pre_freeze_paused.is_empty() && pre_freeze_paused.iter().all(|&p| p);
+        self.set(Serving::Handing);
+        if !was_paused {
+            leader.pause_all();
+        }
+        let (_streams, streams_paused) = self.active_streams.pause_all(&self.connections).await;
+        self.connections.flush_outbound().await;
+        let kept_jobs = leader.jobs().pause().await;
+        let mut guards = FreezeGuards {
+            node: self,
+            restore_live,
+            leader: Arc::clone(leader),
+            resume_admissions: !was_paused,
+            _streams_paused: Some(streams_paused),
+            _jobs_paused: Some(handoff::JobsPaused::new(Arc::clone(leader))),
+        };
+
+        let engines = match leader.engine_handoff() {
+            Ok(engines) => engines,
+            Err(error) => return rollback(format!("{error:#}")).await,
+        };
+        let target_config_printed = match crate::config::printed(&package.config) {
+            Ok(printed) => printed,
+            Err(error) => return rollback(format!("{error:#}")).await,
+        };
+        let exported = {
+            let revisions = Arc::clone(&self.revisions);
+            match revised(move || revisions.export()).await {
+                Ok(exported) => exported,
+                Err(error) => return rollback(error.message).await,
+            }
+        };
+        let spoken: Vec<u32> = engines
+            .iter()
+            .filter_map(|replica| replica.client.as_ref())
+            .flat_map(|client| client.interfaces().collect::<Vec<_>>())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let replicas: Vec<handoff::HandoverReplica> = engines
+            .iter()
+            .enumerate()
+            .map(|(index, replica)| handoff::HandoverReplica {
+                engine: replica.engine,
+                next_engine: replica.next_engine,
+                processes: replica.processes.clone(),
+                served: replica.served.clone(),
+                config: target_config_printed.clone(),
+                paused: pre_freeze_paused.get(index).copied().unwrap_or(false),
+                asleep: replica.asleep,
+                sleep_paused: replica.sleep_paused,
+                unavailable: replica.unavailable.clone(),
+            })
+            .collect();
+        let payload = handoff::HandoverPayload {
+            format: handoff::FORMATS.newest(),
+            deployment: self.deployment.clone(),
+            revision: number,
+            elapsed_s: began.elapsed().as_secs_f64(),
+            config: target_config_printed,
+            stated: package.stated.paths(),
+            api_key: package.config.server_config.api_key.clone(),
+            revisions: exported,
+            replicas,
+            adapters: leader.adapters_snapshot(),
+            admissions_paused: was_paused,
+            jobs: handoff::serialize_handover_jobs(kept_jobs),
+            peer_secret: target_info.peer_secret,
+            spoken,
+        };
+        let payload_bytes = match handoff::encode_handover(&payload) {
+            Ok(bytes) => bytes,
+            Err(error) => return rollback(format!("{error:#}")).await,
+        };
+
+        // Persist `handing.toml` synced BEFORE sending state (`Leadership.tla::Freeze`).
+        let handing = Handing {
+            target: target.to_owned(),
+            target_address: target_info.address.clone(),
+            revision: number,
+            join_port: if package.config.hosts.len() > 1 {
+                package.config.admin_config.join
+            } else {
+                0
+            },
+        };
+        {
+            let revisions = Arc::clone(&self.revisions);
+            if let Err(error) = revised(move || revisions.write_handing(&handing)).await {
+                return rollback(error.message).await;
+            }
+        }
+
+        // 5. Send handover payload and await decisive answer (`Taken` or `Refused` / target rejoin).
+        let daemon_arc = Arc::clone(&live.daemon);
+        let target_owned = target.to_owned();
+        let mut send_task = tokio::task::spawn_blocking(move || {
+            let daemon = service::lock(&daemon_arc);
+            let daemon = daemon
+                .as_ref()
+                .context("this leader's daemon service is not running")?;
+            daemon.handover_send(&target_owned, number, payload_bytes)
+        });
+        let outcome = tokio::select! {
+            result = &mut send_task => match result {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(error)) => {
+                    // Never clear `handing.toml` on an ambiguous service failure (`ResumeUnasked`).
+                    return Err(ChangeError::new(format!("{error:#}")));
+                }
+                Err(error) => {
+                    return Err(ChangeError::new(format!(
+                        "leader handover wait did not complete: {error}"
+                    )));
+                }
+            },
+            () = self.shutdown.cancelled() => {
+                if let Some(daemon) = service::lock(&live.daemon).as_ref() {
+                    daemon.handover_cancel();
+                }
+                return Err(ChangeError::new(
+                    "the leader stopped while handing leadership over; handing state kept on disk",
+                ));
+            }
+        };
+
+        match outcome {
+            crate::supervision::HandoverOutcome::Refused(reason) => {
+                // `Leadership.tla::Resume`: target confirmed it did not take `number`.
+                let revisions = Arc::clone(&self.revisions);
+                let _ = revised(move || revisions.clear_handing()).await;
+                drop(guards);
+                rollback(reason).await
+            }
+            crate::supervision::HandoverOutcome::Taken {
+                requests,
+                process,
+                join,
+            } => {
+                // `Leadership.tla::Handed`, `Handover.tla::OldStop` -> `OldEnd`.
+                // Disarm freeze restoration guards so this node never resumes leading.
+                guards.restore_live = None;
+                let _ = guards._streams_paused.take();
+                if let Some(mut jobs_paused) = guards._jobs_paused.take() {
+                    jobs_paused.disarm();
+                }
+                self.set(Serving::Stopping);
+                live.status_stop.cancel();
+
+                // Read the revision record before removing our state directory so the CLI receives
+                // the converged record.
+                let mut record = {
+                    let revisions = Arc::clone(&self.revisions);
+                    revised(move || revisions.record(number)).await?
+                };
+                record.result = Status::Converged;
+                record.seconds = Some(began.elapsed().as_secs_f64());
+                record.evoserve = crate::package::evoserve_version();
+
+                // Direct every serving engine to attach its process & request links to the new
+                // leader while our links are still open.
+                for replica in &engines {
+                    if let Some(client) = &replica.client {
+                        client.attach_to(&requests, Some(&process));
+                    }
+                }
+
+                // Redirect any remaining members, await `HandoverDone` from target, reap every
+                // local process on this host (`OldStop`), then drop our Storage Server (`OldEnd`).
+                let daemon_arc = Arc::clone(&live.daemon);
+                let target_owned = target.to_owned();
+                let new_hosts = package.config.hosts.clone();
+                let finish_res = tokio::task::spawn_blocking(move || {
+                    let daemon = service::lock(&daemon_arc);
+                    let Some(daemon) = daemon.as_ref() else {
+                        return Ok(());
+                    };
+                    daemon.handover_finish(&target_owned, number, join, new_hosts)
+                })
+                .await
+                .map_err(|error| {
+                    ChangeError::new(format!("leader handover finish failed: {error}"))
+                })?;
+                if let Err(error) = finish_res {
+                    warn!("old leader handover finish reported an error: {error:#}");
+                }
+
+                // Detach engine clients without sending `Shutdown` and join the stopped daemon.
+                leader.detach_all();
+                let stopped = service::lock(&live.daemon).take();
+                let _ = stop_daemon(stopped).await;
+
+                // Remove our entire state directory (`OldEmpty`).
+                let revisions = Arc::clone(&self.revisions);
+                revised(move || revisions.remove_all()).await?;
+
+                info!(
+                    revision = number,
+                    target, "planned leader handover completed; exiting old leader cleanly"
+                );
+                self.handed.store(true, Ordering::Release);
+                Ok(record)
+            }
+        }
     }
 
     /// Waits for the update `id` a change started to end, following its phases (`phases`): `Ok`
@@ -1897,6 +2795,12 @@ impl Node {
         commanded: Option<OwnedFd>,
         previous: Option<handoff::Previous>,
     ) {
+        // Keep a duplicated descriptor so if `apply_address` triggers a second exec (for example,
+        // a new binary submission that also changes `hosts` or `storage_config`), the CLI's
+        // command socket crosses that chained exec and still receives the final convergence report.
+        let chained_connection = commanded
+            .as_ref()
+            .and_then(|descriptor| descriptor.try_clone().ok());
         let mut command = commanded.and_then(|descriptor| {
             command::Connection::resume(descriptor, self.phases())
                 .inspect_err(|error| warn!("the command's connection does not go on: {error:#}"))
@@ -1907,21 +2811,46 @@ impl Node {
                 "the submitted image refused the deployment: {reason}"
             )),
             None => {
-                // The standby the handed-over epoch keeps starts as the change begins, as after
-                // the exec of a change this image's predecessor began.
-                if let Some(live) = self.live() {
-                    live.leader.replicas()[0].start_standby();
+                // An older daemon image that predates sysroot forwarding hands off a new binary
+                // under its own `EVOSERVE_SYSROOT`. If the waiting CLI still declares another
+                // sysroot on its command socket, re-exec once into that sysroot before reading
+                // the package or built-ins.
+                let sysroot_redirect =
+                    match chained_connection.as_ref().and_then(command::peer_sysroot) {
+                        Some(sysroot) => match other_sysroot(&sysroot) {
+                            Ok(true) => Some(Ok(sysroot)),
+                            Ok(false) => None,
+                            Err(reason) => Some(Err(reason)),
+                        },
+                        None => None,
+                    };
+                match sysroot_redirect {
+                    Some(Ok(sysroot)) => match std::env::current_exe() {
+                        Ok(image) => Err(self
+                            .hand_submission(submitted.address, image, sysroot, chained_connection)
+                            .await),
+                        Err(error) => Err(format!("reading this daemon's executable: {error:#}")),
+                    },
+                    Some(Err(reason)) => Err(reason),
+                    None => {
+                        // The standby the handed-over epoch keeps starts as the change begins, as
+                        // after the exec of a change this image's predecessor began.
+                        if let Some(live) = self.live() {
+                            live.leader.replicas()[0].start_standby();
+                        }
+                        let held = command
+                            .as_ref()
+                            .map_or_else(CancellationToken::new, command::Connection::held);
+                        let submission = Submission {
+                            held,
+                            connection: chained_connection,
+                            executed: true,
+                        };
+                        let applied =
+                            self.apply_address(submitted.address, submitted.force, &submission);
+                        Box::pin(applied).await
+                    }
                 }
-                let held = command
-                    .as_ref()
-                    .map_or_else(CancellationToken::new, command::Connection::held);
-                let submission = Submission {
-                    held,
-                    connection: None,
-                    executed: true,
-                };
-                let applied = self.apply_address(submitted.address, submitted.force, &submission);
-                Box::pin(applied).await
             }
         };
         match &ended {

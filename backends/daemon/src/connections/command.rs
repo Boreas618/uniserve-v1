@@ -99,6 +99,9 @@ pub(crate) trait CommandService: Send + Sync + 'static {
 
     /// Formats time-series lines for `names` over `last` sampled every `every`.
     fn series(&self, names: &[String], last: Duration, every: Duration) -> Vec<String>;
+
+    /// Called once a command's final `Report::Ended` has been written and flushed to its socket.
+    fn on_ended(&self) {}
 }
 
 /// The socket of the daemon that serves `deployment` on this node.
@@ -190,15 +193,23 @@ pub(crate) fn serve(
 }
 
 /// Serves a member's socket until `shutdown`: every submission is refused, naming the leader.
-pub(crate) fn serve_member(listener: Listener, leader: String, shutdown: &CancellationToken) {
+/// Returns the still-bound [`Listener`] when stopped so a member promoted to leader keeps the
+/// exact socket without unlinking `daemon.sock`.
+pub(crate) fn serve_member(
+    listener: Listener,
+    leader: String,
+    shutdown: &CancellationToken,
+) -> tokio::task::JoinHandle<Listener> {
     let stopped = shutdown.clone();
     tokio::spawn(async move {
         loop {
             let stream = tokio::select! {
-                () = stopped.cancelled() => return,
+                () = stopped.cancelled() => return listener,
                 accepted = listener.accept() => accepted,
             };
-            let Ok(mut stream) = stream else { return };
+            let Ok(mut stream) = stream else {
+                return listener;
+            };
             let refused = Report::Ended {
                 record: None,
                 refused: Some(format!(
@@ -208,7 +219,7 @@ pub(crate) fn serve_member(listener: Listener, leader: String, shutdown: &Cancel
             };
             let _ = write(&mut stream, &refused).await;
         }
-    });
+    })
 }
 
 async fn write<W: tokio::io::AsyncWrite + Unpin>(
@@ -244,6 +255,21 @@ pub(crate) fn stated_sysroot(pid: u32) -> anyhow::Result<compile::sysroot::Named
         .find_map(|entry| entry.strip_prefix(prefix.as_bytes()))
         .map(std::ffi::OsStr::from_bytes);
     compile::sysroot::Named::stated(value, &directory)
+}
+
+/// The sysroot stated by the process connected to `descriptor` (the CLI command socket), read
+/// through `SO_PEERCRED` and `/proc/<pid>/{environ,cwd}`. Returns `None` when peer credentials or
+/// the peer's environment cannot be read.
+pub(crate) fn peer_sysroot(descriptor: &OwnedFd) -> Option<compile::sysroot::Named> {
+    let credentials = rustix::net::sockopt::socket_peercred(descriptor)
+        .inspect_err(|error| warn!(%error, "reading the command's credentials failed"))
+        .ok()?;
+    let pid = credentials.pid.as_raw_nonzero().get();
+    u32::try_from(pid)
+        .map_err(anyhow::Error::from)
+        .and_then(stated_sysroot)
+        .inspect_err(|error| warn!("reading the command's sysroot failed: {error:#}"))
+        .ok()
 }
 
 async fn respond(stream: UnixStream, service: Arc<dyn CommandService>) {
@@ -371,6 +397,7 @@ async fn respond(stream: UnixStream, service: Arc<dyn CommandService>) {
         }
     };
     let _ = write(&mut writer, &ended).await;
+    service.on_ended();
 }
 
 fn phase_name(phase: proto::admin::Phase) -> String {

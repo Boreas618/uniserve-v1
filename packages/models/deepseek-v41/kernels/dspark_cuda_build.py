@@ -4,7 +4,7 @@ from evoserve_compile import cuda
 
 #: The pointer parameters holding model parameters, which no kernel of a step
 #: writes, of the kernels that read them: the context KV's RMSNorm gains and
-#: the RoPE inverse frequencies, and the Markov head's embedding and weight.
+#: the RoPE inverse frequencies.
 CONSTANT = {
     "dsv41_dspark_write_context_sm100": ("kv_norm_ptr", "freq_ptr"),
     "dsv41_dspark_write_context_all_sm100": (
@@ -13,40 +13,9 @@ CONSTANT = {
         "kv_norm2_ptr",
         "freq_ptr",
     ),
-    "dsv41_dspark_markov_argmax_gemv_sm100": (
-        "markov_embed_ptr",
-        "markov_weight_ptr",
-    ),
 }
 
 KERNELS = {
-    "dsv41_dspark_local_argmax": (
-        8,
-        {
-            "local_base": "*fp32",
-            "local_mk": "*fp32",
-            "out_best": "*i32",
-            "shard_stride": "i64",
-            "valid_cols": "i64",
-            "rank_base": "i64",
-            "step": "i64",
-            "drafts": "i64",
-        },
-    ),
-    "dsv41_dspark_local_argmax_part": (
-        8,
-        {
-            "local_base": "*fp32",
-            "local_mk": "*fp32",
-            "out_partial": "*i32",
-            "shard_stride": "i64",
-            "valid_cols": "i64",
-            "rank_base": "i64",
-            "step": "i64",
-            "drafts": "i64",
-            "parts": "i64",
-        },
-    ),
     "dsv41_local_argmax_f32": (
         8,
         {
@@ -209,24 +178,6 @@ KERNELS = {
             "parents_out_ptr": "*i32",
             "rows": "i64",
             "vocab_cap": "i64",
-        },
-    ),
-    "dsv41_dspark_markov_argmax_gemv_sm100": (
-        8,
-        {
-            "markov_embed_ptr": "*bf16",
-            "prev_ids_ptr": "*u32",
-            "markov_weight_ptr": "*bf16",
-            "local_base_ptr": "*fp32",
-            "out_partial_ptr": "*i32",
-            "rows": "i64",
-            "shard_stride": "i64",
-            "valid_cols": "i64",
-            "rank_base": "i64",
-            "step": "i64",
-            "drafts": "i64",
-            "vocab": "i64",
-            "parts": "i64",
         },
     ),
 }

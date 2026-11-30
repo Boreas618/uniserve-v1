@@ -33,8 +33,8 @@ pub(crate) mod processor;
 mod profile;
 
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use evoserve::context::Context;
 use evoserve::mesh::{DeviceMesh, Split};
@@ -54,6 +54,7 @@ use tensor::{DType, Tensor};
 use crate::memory::context::{self, ContextLayout, StateField};
 use crate::memory::pool::Blocks;
 use crate::memory::pool::View;
+use crate::modules::kernels::StageCache;
 use crate::runner::model::Sampling;
 pub(crate) use host::element;
 use host::{Files, Overwritten, Paged, Replaced, ShapeHost, TensorHost};
@@ -300,27 +301,174 @@ pub(crate) fn loader<'a>(
     Ok(WeightLoader::new(checkpoint, weights, None))
 }
 
+/// Maximum number of open checkpoints kept in [`CHECKPOINT_CACHE`] to bound open file descriptors.
+const MAX_CACHED_CHECKPOINTS: usize = 8;
+
+/// Maximum number of probed model layouts kept in [`SHAPE_CACHE`] across generations.
+const MAX_CACHED_SHAPES: usize = 64;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CheckpointCacheKey {
+    root: PathBuf,
+    base: Option<PathBuf>,
+    drafter: Option<PathBuf>,
+    root_files: [Option<nn::FileIdentity>; 4],
+    drafter_files: [Option<nn::FileIdentity>; 4],
+}
+
+impl CheckpointCacheKey {
+    fn of(root: &Path, base: Option<&Path>, drafter: Option<&Path>) -> Self {
+        let canonical =
+            |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let root_identities = |dir: &Path| {
+            [
+                nn::FileIdentity::of(&dir.join("config.json")).ok(),
+                nn::FileIdentity::of(&dir.join("modular_model_index.json")).ok(),
+                nn::FileIdentity::of(&dir.join("model.safetensors.index.json")).ok(),
+                nn::FileIdentity::of(&dir.join("model.safetensors")).ok(),
+            ]
+        };
+        let root_path = canonical(root);
+        let drafter_path = drafter.map(canonical);
+        let root_files = root_identities(&root_path);
+        let drafter_files = drafter_path
+            .as_deref()
+            .map(root_identities)
+            .unwrap_or_default();
+        Self {
+            root: root_path,
+            base: base.map(canonical),
+            drafter: drafter_path,
+            root_files,
+            drafter_files,
+        }
+    }
+}
+
+fn checkpoint_cache() -> &'static StageCache<CheckpointCacheKey, nn::Checkpoint> {
+    static CACHE: OnceLock<StageCache<CheckpointCacheKey, nn::Checkpoint>> = OnceLock::new();
+    CACHE.get_or_init(StageCache::new)
+}
+
+fn open_checkpoint_uncached(
+    root: &Path,
+    base: Option<&Path>,
+    drafter: Option<&Path>,
+) -> nn::Result<nn::Checkpoint> {
+    let checkpoint = match RootFile::of(root).map_err(unstated)? {
+        RootFile::Config => nn::Checkpoint::open(root)?,
+        RootFile::ModularIndex => {
+            let source = nn::Source::Local(root.to_path_buf());
+            let base = base.map(|base| nn::Source::Local(base.to_path_buf()));
+            nn::PipelineIndex::read(&source, RootFile::ModularIndex)?
+                .open(&source, base.as_ref())?
+        }
+    };
+    let drafter = drafter.map(nn::Checkpoint::open).transpose()?;
+
+    compose_drafter(checkpoint, drafter)
+}
+
+/// The configuration of the checkpoint at `root` and of the drafter released as a checkpoint of
+/// its own at `drafter`, composed as [`open_checkpoint`] composes them, reading or mapping no
+/// weight shard of either (`load_format = "dummy"`).
+///
+/// # Errors
+///
+/// A drafter that does not compose.
+pub(crate) fn config_checkpoint(root: &Path, drafter: Option<&Path>) -> nn::Result<nn::Checkpoint> {
+    compose_drafter(
+        nn::Checkpoint::config_only(root),
+        drafter.map(nn::Checkpoint::config_only),
+    )
+}
+
+/// `checkpoint` with `drafter`, a drafter released as a checkpoint of its own, composed as its
+/// component [`evoserve::checkpoint::DRAFTER`]: the model reads the drafter's tensors under the
+/// component's name and its files below it, each from the drafter's own shards and directory,
+/// so its weights are kept under its own files (`nn::WeightKey`).
+fn compose_drafter(
+    checkpoint: nn::Checkpoint,
+    drafter: Option<nn::Checkpoint>,
+) -> nn::Result<nn::Checkpoint> {
+    match drafter {
+        Some(drafter) => checkpoint.with_component(evoserve::checkpoint::DRAFTER, drafter),
+        None => Ok(checkpoint),
+    }
+}
+
 /// The checkpoint at `root` as a model package reads it, by the root file it is classified by
 /// (`proto::checkpoint::RootFile::of`, the rule the leader classified the launch by): the shard
 /// set of a transformers checkpoint, or the pipeline a diffusers modular pipeline's
 /// `modular_model_index.json` declares, each of its components from its own directory with its
 /// own shards (`nn::PipelineIndex::open`): under `root`, or under `base`, the snapshot of the base
 /// release an export continues (`proto::config::ModelConfig::base`), for a component the export
-/// omits. A pipeline holds no shard set at its root.
+/// omits. A pipeline holds no shard set at its root. A drafter released as a checkpoint of its
+/// own (`drafter`, `speculative_config.model_dir`) is composed as its `drafter` component
+/// ([`compose_drafter`]).
+///
+/// Shares open immutable shard handles and parsed headers across concurrent rank and profile loads
+/// via a process-local single-flight cache, validating shard file identities so modified files are
+/// never served stale.
 ///
 /// # Errors
 ///
-/// A directory that states neither, a pipeline component neither holds, or shards that do not
-/// parse.
-pub(crate) fn open_checkpoint(root: &Path, base: Option<&Path>) -> nn::Result<nn::Checkpoint> {
-    match RootFile::of(root).map_err(unstated)? {
-        RootFile::Config => nn::Checkpoint::open(root),
-        RootFile::ModularIndex => {
-            let source = nn::Source::Local(root.to_path_buf());
-            let base = base.map(|base| nn::Source::Local(base.to_path_buf()));
-            nn::PipelineIndex::read(&source, RootFile::ModularIndex)?.open(&source, base.as_ref())
-        }
+/// A directory that states neither, a pipeline component neither holds, shards that do not
+/// parse, or a drafter that does not compose.
+pub(crate) fn open_checkpoint(
+    root: &Path,
+    base: Option<&Path>,
+    drafter: Option<&Path>,
+) -> nn::Result<nn::Checkpoint> {
+    let cache = checkpoint_cache();
+    let key = CheckpointCacheKey::of(root, base, drafter);
+    if cache.len() >= MAX_CACHED_CHECKPOINTS {
+        cache.clear_ready();
     }
+    let mut own_error: Option<nn::Error> = None;
+    let resolve = |cache: &StageCache<CheckpointCacheKey, nn::Checkpoint>,
+                   key: CheckpointCacheKey,
+                   own_error: &mut Option<nn::Error>| {
+        cache.resolve_one(key, || match open_checkpoint_uncached(root, base, drafter) {
+            Ok(checkpoint) => Ok(checkpoint),
+            Err(error) => {
+                let message = error.to_string();
+                *own_error = Some(error);
+                Err(anyhow::anyhow!("{message}"))
+            }
+        })
+    };
+
+    let cached = match resolve(cache, key.clone(), &mut own_error) {
+        Ok(checkpoint) => checkpoint,
+        Err(error) => {
+            return Err(own_error.unwrap_or_else(|| nn::Error::Checkpoint {
+                path: root.to_path_buf(),
+                problem: format!("{error:#}"),
+            }));
+        }
+    };
+    if cached.is_current()
+        && let Some(fresh) = cached.fresh()
+    {
+        return Ok(fresh);
+    }
+    // A shard changed on disk without altering the root/index files: evict and reopen cleanly.
+    cache.evict(std::slice::from_ref(&key));
+    own_error = None;
+    let reopened = match resolve(cache, key, &mut own_error) {
+        Ok(checkpoint) => checkpoint,
+        Err(error) => {
+            return Err(own_error.unwrap_or_else(|| nn::Error::Checkpoint {
+                path: root.to_path_buf(),
+                problem: format!("{error:#}"),
+            }));
+        }
+    };
+    reopened.fresh().ok_or_else(|| nn::Error::Checkpoint {
+        path: root.to_path_buf(),
+        problem: "cached checkpoint cannot produce an unadapted view".to_owned(),
+    })
 }
 
 /// The architecture the checkpoint at `checkpoint` states, read from the root file it is
@@ -428,41 +576,85 @@ type Placement<'a> = (
     &'a ExpertOrder,
 );
 
-/// The model the deployment's `module` or the built-in packages' module `builtins` registers
-/// for `architecture`, opened over `checkpoint` at the rank's place `mesh` and read through
-/// `loader` in `load_format`; `bracketed` names the module functions the generation's probes
-/// attach to, `drafts` states how many speculative draft tokens the deployment proposes per
-/// step (`0` without speculation) and `acceptance_rates` the conditional rate its verifications
-/// accept each draft depth at under synthetic rejection sampling (none under the standard
-/// method), which the model reads when it opens, on the meta device and on the rank alike
-/// (`Checkpoint::drafts`, `Checkpoint::acceptance`). Both modules are the ones of one
-/// generation's configuration (`proto::config::EngineConfig::builtins` and `package`).
-///
-/// # Errors
-///
-/// No model registered for the architecture, a module whose `main` or the model's `open` fails,
-/// or a forward that lays out no context of every layer's keys and values.
-pub(crate) fn load_with_format(
-    (builtins, module): (&Module, Option<&Module>),
-    architecture: &str,
-    (checkpoint, mesh, (blocks, unread), order): Placement<'_>,
-    loader: &WeightLoader<'_>,
-    bracketed: &[String],
-    load_format: &str,
-    (drafts, acceptance_rates): (u32, &[f32]),
-) -> nn::Result<Arc<crate::package::PackageModel>> {
-    if !serves_architecture(builtins, module, architecture)? {
-        return Err(refused(format!(
-            "no model is registered for {architecture}"
-        )));
+/// How a model's verifications accept its drafts under `speculative` (`Checkpoint::acceptance`):
+/// the deployment's rule and draft sample method, and the synthetic rule's rate at each depth.
+pub(crate) fn acceptance(
+    speculative: &proto::config::SpeculativeConfig,
+) -> evoserve::progress::Acceptance {
+    use evoserve::progress::{Drafting, Rule};
+    use proto::config::{DraftSampleMethod, RejectionSampleMethod};
+
+    evoserve::progress::Acceptance {
+        rule: match speculative.rejection_sample_method {
+            RejectionSampleMethod::Standard => Rule::Standard,
+            RejectionSampleMethod::Synthetic => Rule::Synthetic,
+            RejectionSampleMethod::Block => Rule::Block,
+        },
+        drafting: match speculative.draft_sample_method {
+            DraftSampleMethod::Greedy => Drafting::Argmax,
+            DraftSampleMethod::Probabilistic => Drafting::Sampled,
+        },
+        rates: speculative.synthetic_conditional_rates(),
     }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ShapeCacheKey {
+    builtins: [u8; 32],
+    module: Option<[u8; 32]>,
+    checkpoint: [u8; 32],
+    architecture: String,
+    placement: Vec<u8>,
+    unread: Vec<String>,
+    order: ExpertOrder,
+    load_format: String,
+    drafts: u32,
+    acceptance_rule: usize,
+    acceptance_drafting: u8,
+    acceptance_bits: Vec<u32>,
+}
+
+#[derive(Clone)]
+struct ProbedShapes {
+    width: usize,
+    dtype: DType,
+    vocabulary: usize,
+    backings: Vec<ContextLayout>,
+    history: Option<TokenHistory>,
+    routed: Option<ExpertShape>,
+    routed_blocks: BTreeMap<String, u32>,
+    model_from_deployment: bool,
+}
+
+fn shape_cache() -> &'static StageCache<ShapeCacheKey, ProbedShapes> {
+    static CACHE: OnceLock<StageCache<ShapeCacheKey, ProbedShapes>> = OnceLock::new();
+    CACHE.get_or_init(StageCache::new)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "probing shapes passes the exact model, placement, and speculation inputs of load_with_format"
+)]
+fn probe_shapes(
+    builtins: &Module,
+    module: Option<&Module>,
+    architecture: &str,
+    checkpoint: &Arc<nn::Checkpoint>,
+    mesh: DeviceMesh,
+    blocks: &BTreeMap<String, DeviceMesh>,
+    unread: &[String],
+    order: &ExpertOrder,
+    load_format: &str,
+    drafts: u32,
+    acceptance: &evoserve::progress::Acceptance,
+) -> nn::Result<ProbedShapes> {
     // The shapes are read over the checkpoint the caller opened, composed with the base it
     // continues where it is an export of one.
     let opened = Arc::clone(checkpoint);
     let shape_host = ShapeHost::new(Arc::clone(&opened))
         .with_format(load_format)
         .with_drafts(drafts)
-        .with_acceptance_rates(acceptance_rates.to_vec())
+        .with_acceptance(acceptance.clone())
         .ordered(order.clone());
     let shape_host = match blocks.is_empty() {
         true => shape_host,
@@ -524,6 +716,100 @@ pub(crate) fn load_with_format(
         )));
     }
 
+    Ok(ProbedShapes {
+        width,
+        dtype,
+        vocabulary,
+        backings,
+        history,
+        routed,
+        routed_blocks,
+        model_from_deployment,
+    })
+}
+
+/// The model the deployment's `module` or the built-in packages' module `builtins` registers
+/// for `architecture`, opened over `checkpoint` at the rank's place `mesh` and read through
+/// `loader` in `load_format`; `bracketed` names the module functions the generation's probes
+/// attach to, `drafts` states how many speculative draft tokens the deployment proposes per
+/// step (`0` without speculation) and `acceptance` how its verifications accept them (the rule,
+/// how the drafter drafts and the synthetic rule's rates), which the model reads when it opens,
+/// on the meta device and on the rank alike
+/// (`Checkpoint::drafts`, `Checkpoint::acceptance`). Both modules are the ones of one
+/// generation's configuration (`proto::config::EngineConfig::builtins` and `package`).
+///
+/// # Errors
+///
+/// No model registered for the architecture, a module whose `main` or the model's `open` fails,
+/// or a forward that lays out no context of every layer's keys and values.
+pub(crate) fn load_with_format(
+    (builtins, module): (&Module, Option<&Module>),
+    architecture: &str,
+    (checkpoint, mesh, (blocks, unread), order): Placement<'_>,
+    loader: &WeightLoader<'_>,
+    bracketed: &[String],
+    load_format: &str,
+    (drafts, acceptance): (u32, &evoserve::progress::Acceptance),
+) -> nn::Result<Arc<crate::package::PackageModel>> {
+    if !serves_architecture(builtins, module, architecture)? {
+        return Err(refused(format!(
+            "no model is registered for {architecture}"
+        )));
+    }
+    let placed_in_blocks = !blocks.is_empty();
+    let placement = service::msgpack::encode(&(mesh, blocks))
+        .map_err(|error| refused(format!("encoding placement key: {error}")))?;
+    let shape_key = ShapeCacheKey {
+        builtins: builtins.bytes_digest(),
+        module: module.map(Module::bytes_digest),
+        checkpoint: checkpoint.fingerprint(),
+        architecture: architecture.to_owned(),
+        placement,
+        unread: unread.to_vec(),
+        order: order.clone(),
+        load_format: load_format.to_owned(),
+        drafts,
+        acceptance_rule: acceptance.rule.code(),
+        acceptance_drafting: match acceptance.drafting {
+            evoserve::progress::Drafting::Argmax => 0,
+            evoserve::progress::Drafting::Sampled => 1,
+        },
+        acceptance_bits: acceptance.rates.iter().copied().map(f32::to_bits).collect(),
+    };
+    let cache = shape_cache();
+    if cache.len() >= MAX_CACHED_SHAPES {
+        cache.clear_ready();
+    }
+    let probed = cache
+        .resolve_one(shape_key, || {
+            probe_shapes(
+                builtins,
+                module,
+                architecture,
+                checkpoint,
+                mesh,
+                blocks,
+                unread,
+                order,
+                load_format,
+                drafts,
+                acceptance,
+            )
+            .map_err(|error| anyhow::anyhow!("{error}"))
+        })
+        .map_err(|error| refused(format!("{error:#}")))?;
+
+    let ProbedShapes {
+        width,
+        dtype,
+        vocabulary,
+        backings,
+        history,
+        routed,
+        routed_blocks,
+        model_from_deployment,
+    } = probed.as_ref().clone();
+
     // A model of the deployment module serves in its probed copy when probes attach to its
     // functions; a deployment module that only overrides kernels still loads so cross-instance
     // `Kernel` calls reach it.
@@ -545,7 +831,7 @@ pub(crate) fn load_with_format(
         .without(unread);
     let tensor_host = TensorHost::new(files.clone())
         .with_drafts(drafts)
-        .with_acceptance_rates(acceptance_rates.to_vec())
+        .with_acceptance(acceptance.clone())
         .bracketing(bracketed.clone())
         .placed(mesh, order.clone());
     let tensor_host = match blocks.is_empty() {
@@ -662,6 +948,7 @@ pub(crate) fn load_with_format(
         vocabulary: vocabulary as u32,
         dtype,
         history,
+        acceptance: acceptance.clone(),
         backings,
         open_keys,
     }))
@@ -863,6 +1150,7 @@ fn layout(
             .ahead(positions(context.ahead_positions())?)
             .after(positions(context.after_positions())?)
             .encoded(context.is_encoded())
+            .draft(draft)
             .strides(
                 context
                     .strides()
@@ -975,10 +1263,22 @@ pub struct StepOutput {
     pub tokens: Tensor,
     /// Per-token commit flags (`[tokens]` U32, `1` = standing, `0` = rejected) on verification steps.
     pub commit: Option<Tensor>,
-    /// Next-step speculative proposal `(tokens [rows, drafts] U32, parents [rows, drafts] I32)`.
-    pub propose: Option<(Tensor, Tensor)>,
+    /// Next-step speculative proposal.
+    pub propose: Option<Proposed>,
     /// Final normalized hidden states `[tokens, hidden]`.
     pub hidden: Tensor,
+}
+
+/// The tokens a step proposes for its rows' next steps (`evoserve::model::Proposal`).
+pub struct Proposed {
+    /// `[rows, drafts]` U32: each row's proposed tokens.
+    pub tokens: Tensor,
+    /// `[rows, drafts]` I32: each proposed token's parent among them, −1 for one that follows the
+    /// row's next token.
+    pub parents: Tensor,
+    /// `[rows, drafts, vocabulary]` F32: the distribution each proposed token was drawn from;
+    /// `None` for tokens chosen without one.
+    pub distributions: Option<Tensor>,
 }
 
 /// A model package's model on a rank, as the causal runner computes with it.
@@ -1021,6 +1321,9 @@ pub struct PackageModel {
     dtype: DType,
     /// The ids before each entry the model's forward reads, which every step lends it.
     history: Option<TokenHistory>,
+    /// How the deployment's verifications accept the model's drafts, as the model opened with it
+    /// (`Checkpoint::acceptance`).
+    acceptance: evoserve::progress::Acceptance,
     /// What backs each context the model declares, by name, in its order.
     backings: Vec<ContextLayout>,
     /// The image processor of a model that encodes images (one that declares a context keyed by
@@ -1130,7 +1433,7 @@ impl PackageModel {
                     handle,
                     ENCODE,
                     0u32,
-                    [0u32; 8],
+                    evoserve::model::BatchHandles::default(),
                     contexts,
                     &requests[..],
                     NO_WORKSPACE,
@@ -1258,11 +1561,13 @@ impl PackageModel {
                     Some(tensor) => host.lend(handles, tensor.clone(), access),
                     None => 0,
                 };
-                let inputs = [
+                let inputs: evoserve::model::BatchHandles = [
                     lent(&call.ids, Access::Read),
                     0,
                     0,
                     lent(&call.offsets, Access::Read),
+                    0,
+                    0,
                     0,
                     0,
                     0,
@@ -1423,6 +1728,7 @@ impl PackageModel {
             vocabulary: self.vocabulary,
             dtype: self.dtype,
             history: self.history,
+            acceptance: self.acceptance.clone(),
             backings: self.backings.clone(),
             open_keys: self.open_keys.clone(),
         }))
@@ -1456,7 +1762,16 @@ impl PackageModel {
                 Some(following) => host.lend(handles, following.clone(), Access::Read),
                 None => 0,
             };
-            let inputs = [
+            // The slots' draft distributions, read in place by a verification's acceptance.
+            let draft = match &batch.draft {
+                Some(draft) => host.lend(handles, draft.clone(), Access::Read),
+                None => 0,
+            };
+            let draft_rows = match &batch.draft_rows {
+                Some(rows) => host.lend(handles, rows.clone(), Access::Read),
+                None => 0,
+            };
+            let inputs: evoserve::model::BatchHandles = [
                 host.lend(handles, ids.clone(), Access::Read),
                 parents,
                 host.lend(handles, positions.clone(), Access::Read),
@@ -1465,6 +1780,8 @@ impl PackageModel {
                 draws,
                 host.lend(handles, parameters.clone(), Access::Read),
                 following,
+                draft,
+                draft_rows,
             ];
 
             let mut first = 0;
@@ -1626,7 +1943,16 @@ impl PackageModel {
                     let prop_parents = host
                         .take(handles, proposal.parents.handle())
                         .map_err(refused)?;
-                    Ok::<_, nn::Error>((prop_tokens, prop_parents))
+                    let distributions = proposal
+                        .distributions
+                        .as_ref()
+                        .map(|tensor| host.take(handles, tensor.handle()).map_err(refused))
+                        .transpose()?;
+                    Ok::<_, nn::Error>(Proposed {
+                        tokens: prop_tokens,
+                        parents: prop_parents,
+                        distributions,
+                    })
                 })
                 .transpose()?;
             for (_, tensor) in outputs.outputs() {
@@ -1727,6 +2053,18 @@ impl PackageModel {
 
     pub fn token_history(&self) -> Option<TokenHistory> {
         self.history
+    }
+
+    /// Whether the request slots keep the distributions the model's proposed drafts were drawn
+    /// from, which its verifications read in place (`Acceptance::keeps_distributions`).
+    pub fn keeps_distributions(&self) -> bool {
+        self.acceptance.keeps_distributions()
+    }
+
+    /// Whether the model's drafter draws its drafts (`Drafting::Sampled`), each by a draw the
+    /// step prepares beside the token's own (`PrepareArgs::draws`, the drafter's stage).
+    pub fn draws_drafts(&self) -> bool {
+        self.acceptance.drafting == evoserve::progress::Drafting::Sampled
     }
 
     pub fn content_context(&self) -> Option<&ContextLayout> {
@@ -2029,5 +2367,39 @@ mod tests {
         assert_eq!(multi[0].decl.window, 0);
         assert_eq!(multi[1].decl.window, 64);
         assert!(multi[2].is_content() && multi[3].is_content());
+    }
+
+    #[test]
+    fn open_checkpoint_caches_immutable_shards_and_reopens_on_disk_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_shard = |bytes: &[u8]| {
+            let mut tensors = std::collections::HashMap::new();
+            tensors.insert(
+                "w".to_owned(),
+                safetensors::tensor::TensorView::new(
+                    safetensors::Dtype::U8,
+                    vec![bytes.len()],
+                    bytes,
+                )
+                .unwrap(),
+            );
+            safetensors::serialize_to_file(&tensors, None, &dir.path().join("model.safetensors"))
+                .unwrap();
+        };
+        std::fs::write(dir.path().join("config.json"), r#"{"architectures":["M"]}"#).unwrap();
+        write_shard(&[1, 2, 3, 4]);
+
+        let first = open_checkpoint(dir.path(), None, None).unwrap();
+        let second = open_checkpoint(dir.path(), None, None).unwrap();
+        assert_eq!(first.fingerprint(), second.fingerprint());
+        assert_eq!(first.read("w").unwrap(), vec![1, 2, 3, 4]);
+        // Independent read tracking across cached views.
+        assert!(second.reading().0.is_empty());
+
+        // Replacing the shard invalidates the cache and reads the new bytes.
+        write_shard(&[9, 8, 7, 6, 5, 4]);
+        let third = open_checkpoint(dir.path(), None, None).unwrap();
+        assert_ne!(third.fingerprint(), first.fingerprint());
+        assert_eq!(third.read("w").unwrap(), vec![9, 8, 7, 6, 5, 4]);
     }
 }

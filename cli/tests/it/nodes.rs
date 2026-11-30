@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-use daemon::{DEFAULT_NODE_LEASE, Daemon, DaemonOptions, JOIN_TIMEOUT};
+use daemon::{DEFAULT_NODE_LEASE, Daemon, DaemonOptions, JOIN_TIMEOUT, JOIN_WAIT};
 use proto::process::{Engine, Hello, Welcome, hello};
 
 struct Follower(Child);
@@ -82,6 +82,7 @@ fn a_node_started_as_its_entry_joins_and_is_reached_at_it() {
             dist_init_addr: Some(endpoint),
             socket: directory.path().join("leader.sock"),
             join_timeout: JOIN_TIMEOUT,
+            join_wait: JOIN_WAIT,
             node_lease: DEFAULT_NODE_LEASE,
             storage: Default::default(),
             // The `evoserve` executable the follower runs: the leader starts its engines as its

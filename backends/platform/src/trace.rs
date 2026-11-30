@@ -61,8 +61,9 @@ pub const RECORDS: &str = "EVOSERVE_MEMORY_TRACE_RECORDS";
 /// A named range of memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Range {
-    /// A page of the buffer pool's memory `arena`, starting at byte `offset` of it.
-    Page { arena: u32, offset: u64 },
+    /// A page of the buffer pool's memory `arena` (qualified by its mapping's `base` address so
+    /// multiple ranks in one process do not collide on region number 0), starting at byte `offset`.
+    Page { base: u64, arena: u32, offset: u64 },
     /// A directly addressed range, by its first device address.
     Address(u64),
 }
@@ -70,7 +71,16 @@ pub enum Range {
 impl fmt::Display for Range {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Page { arena, offset } => write!(formatter, "page:{arena}:{offset}"),
+            Self::Page {
+                base: 0,
+                arena,
+                offset,
+            } => write!(formatter, "page:{arena}:{offset}"),
+            Self::Page {
+                base,
+                arena,
+                offset,
+            } => write!(formatter, "page:{base:#x}:{arena}:{offset}"),
             Self::Address(address) => write!(formatter, "addr:{address:#x}"),
         }
     }

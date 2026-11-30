@@ -8,6 +8,7 @@ use crate::machine::Machine;
 
 #[cfg(verus_keep_ghost)]
 use super::actions::*;
+use super::image::clone_derivation;
 #[cfg(verus_keep_ghost)]
 use super::ledger::*;
 #[cfg(verus_keep_ghost)]
@@ -72,13 +73,7 @@ impl DeviceStorage {
         ensures
             res.is_some() == self.abstract_state().storages.contains_key(s),
             match res {
-                Some(r) => self.abstract_state().storages[s] == (SpecStorage {
-                    location: r.location,
-                    size: r.size as nat,
-                    owner: r.owner,
-                    state: r.state,
-                    origin: r.origin,
-                }),
+                Some(r) => self.abstract_state().storages[s] == r.spec_view(),
                 None => true,
             },
     {
@@ -94,6 +89,7 @@ impl DeviceStorage {
                 owner: rec.owner,
                 state: rec.state,
                 origin: rec.origin,
+                derivation: clone_derivation(&rec.derivation),
             }),
             None => None,
         }

@@ -484,9 +484,8 @@ pub fn checkpoint_drafts(checkpoint: u32) -> u32 {
     Proxy::<dyn CheckpointObject>::new(checkpoint).drafts()
 }
 
-/// The deployment's conditional acceptance rate of each draft depth under synthetic rejection
-/// sampling, empty under the standard method.
-pub fn checkpoint_acceptance(checkpoint: u32) -> Vec<f32> {
+/// How the deployment's verifications accept drafts (`speculative_config`).
+pub fn checkpoint_acceptance(checkpoint: u32) -> crate::progress::Acceptance {
     Proxy::<dyn CheckpointObject>::new(checkpoint).acceptance()
 }
 
@@ -563,6 +562,12 @@ pub fn symmetric(
         width,
         bits,
     )
+}
+
+/// The ranks `axis`'s symmetric buffers span, without reserving any; `None` when the axis has no
+/// symmetric buffers.
+pub fn symmetric_ranks(axis: Axis) -> Result<Option<u64>> {
+    Proxy::<dyn DeviceObject>::startup()?.symmetric_ranks(axis.code())
 }
 
 /// The handles of the step's sampling record, in its field order, `None` where the step lends

@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import os
 import signal
+import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from pathlib import Path
@@ -214,6 +215,51 @@ def _denoised(steps: int) -> Callable[[dict[str, Any]], bool]:
     return reached
 
 
+def _wait_for_switching_while_paused(
+    server: Server, after: int, timeout_s: float = 900.0
+) -> None:
+    """Wait for the daemon's ``update`` log of ``phase = switching`` while the
+    serving engine is ``SIGSTOP``ped.
+
+    ``/admin/query`` executes inside the currently serving engine's
+    ``sql-query`` package, so probes sent before the target engine promotes
+    time out against the paused engine; once the daemon promotes the target
+    and switches routing to it, the next probe completes immediately.
+    """  # noqa: D205
+    sql = (
+        "SELECT fields FROM events "
+        "WHERE kind = 'log' AND labels['source'] = 'update' "
+        f"AND CAST(time AS BIGINT) > {int(after)} ORDER BY 1"
+    )
+    deadline = time.monotonic() + server.scaled(timeout_s)
+    while True:
+        try:
+            response = admin.request(
+                server, "POST", admin.QUERY, data={"q": sql}, timeout_s=2.0
+            )
+        except httpx.TimeoutException:
+            response = None
+        if response is not None and response.status_code == 200:
+            for row in response.json():
+                fields = row.get("fields", {})
+                if (
+                    "phase" in fields
+                    and admin.decoded(fields["phase"]) == "switching"
+                ):
+                    return
+        elif (
+            response is not None
+            and response.status_code != httpx.codes.SERVICE_UNAVAILABLE
+        ):
+            raise AssertionError(f"{sql}: {response.text}")
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                "no update log of phase=switching within "
+                f"{server.scaled(timeout_s):.0f} s"
+            )
+        time.sleep(admin.POLL_S)
+
+
 def _change_under_a_denoising_request(
     server: Server, changes: dict[str, Any]
 ) -> tuple[str, dict]:
@@ -223,9 +269,7 @@ def _change_under_a_denoising_request(
 
     The job starts once the target prepares. The serving engine's process
     is paused after the job's first denoising step and continued once the
-    switch begins, so the drain finds the job mid-trajectory. The phases are
-    the ``update`` log events, which the daemon writes from its own state
-    while the serving engine is paused.
+    switch begins, so the drain finds the job mid-trajectory.
     """  # noqa: D205
     after = admin.now(server)
     with admin.changing(server, changes) as change:
@@ -235,7 +279,7 @@ def _change_under_a_denoising_request(
         engine = admin.serving_engine(server)["pid"]
         os.kill(engine, signal.SIGSTOP)
         try:
-            admin.wait_for_log(server, "update", after=after, phase="switching")
+            _wait_for_switching_while_paused(server, after)
         finally:
             os.kill(engine, signal.SIGCONT)
         trial = admin.wait_for_log(

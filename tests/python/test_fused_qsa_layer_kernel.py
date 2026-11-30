@@ -1,0 +1,1790 @@
+"""The sparse layer's native module on four GPUs against its float32 definition.
+
+The module (`packages/kernels/fused-layers/kernels/qsa`) runs one step of a
+decoder layer of indexed sparse attention and a sparse MoE over four hyper-
+connected streams at four tensor-parallel ranks (`layers::ops::SparseLayer`).
+These checks build it as its build module states it (the `evoserve_compile.cuda`
+calls are recorded and compiled here by nvcc against the compile environment's
+CUTLASS), launch its stages in the order the package's kernel sequences them
+(`src/qsa.rs`), with PyTorch's GEMM where the package calls the runtime's and
+the cache write of the runtime's `kv_write` (rows rounded into a BF16 cache, or
+quantized into an E4M3 cache by each block's growing scale), and hold the
+results to the layer's float32 definition.
+
+The definition and the bounds are the uploaded challenge's (`reference.py`,
+relative L2 with a row allowed five times the bound): the streams 2%, the next
+combine logits 12%, the block output 25% (W4A4 experts, and selection near the
+512th group), the step's new key and value rows 10%; the index keys and ring
+rows the step writes are held to the cache rows' bound. Where this repository's
+layout differs from the challenge's, the definition follows this repository:
+keys and values in blocks of 64 positions through block tables (BF16, or E4M3
+times a scale a block), BF16 index keys and queries, a ring of four rows with
+its rotary coordinates in its own field, and a step's tokens described by their
+columns, a decode of one token a request or a verification of four.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import functools
+import hashlib
+import importlib.util
+import os
+import subprocess
+import sys
+import types
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+torch = pytest.importorskip("torch")
+F = pytest.importorskip("torch.nn.functional")
+
+pytestmark = [
+    pytest.mark.unit,
+    pytest.mark.gpu,
+    pytest.mark.gpus(4),
+    pytest.mark.skipif(
+        not torch.cuda.is_available()
+        or torch.cuda.device_count() < 4
+        or torch.cuda.get_device_capability()[0] != 10,
+        reason="requires four data-center Blackwell GPUs",
+    ),
+]
+
+ROOT = Path(__file__).resolve().parents[2]
+KERNELS = ROOT / "packages" / "kernels" / "fused-layers" / "kernels" / "qsa"
+ABI = (
+    ROOT
+    / "backends"
+    / "compile"
+    / "python"
+    / "kernels"
+    / "src"
+    / "evoserve_kernels"
+    / "include"
+)
+#: The compile environment, whose `flashinfer-python` installs CUTLASS.
+COMPILE_ENVIRONMENT = Path(
+    os.environ.get(
+        "EVOSERVE_COMPILE_ENVIRONMENT",
+        ROOT / "backends" / "compile" / "python" / ".venv",
+    )
+)
+
+WORLD = 4
+HIDDEN, STREAMS, GATE_RANK, DOWN_ROWS = 2560, 4, 320, 336
+HEADS, HEAD, INDEX_HEADS, INDEX_HEAD = 6, 256, 4, 128
+EXPERTS, TOP, EXPERT_COLUMNS = 512, 10, 160
+GATE_ROWS, PROJECTION_ROWS = 840, 4224
+COMPRESS, BLOCK_TOPK, SELECTION = 4, 512, 2052
+PAGE, RING, ROTARY, THETA = 64, 4, 64, 10_000_000.0
+EPS = 1e-6
+FP4_MAX, E4M3_MAX = 6.0, 448.0
+INPUT_SCALE = 8.0 / (FP4_MAX * E4M3_MAX)
+INTERMEDIATE_SCALE = 16.0 / (FP4_MAX * E4M3_MAX)
+LAMPORT_BYTES = 3 * 256 * 4 * HIDDEN * 2
+
+STAGES = {
+    "pack_first": 1,
+    "pack_second": 2,
+    "pack_dense": 3,
+    "pack_stream_gates": 4,
+    "pack_scales": 5,
+    "hyper_norm": 10,
+    "hyper_low": 11,
+    "hyper_mix": 12,
+    "project": 13,
+    "prepare": 14,
+    "attend": 15,
+    "output": 16,
+    "reduce": 17,
+    "experts": 18,
+    "combine": 19,
+}
+
+
+# --- The module
+# -----------------------------------------------------------------------------
+
+
+def _cutlass() -> Path:
+    found = sorted(
+        COMPILE_ENVIRONMENT.glob(
+            "lib/python3*/site-packages/flashinfer/data/cutlass/include"
+        )
+    )
+    if not found:
+        pytest.skip(
+            "the compile environment's CUTLASS headers are not installed"
+        )
+    return found[0]
+
+
+def _recorded_build() -> tuple[list, list, dict]:
+    """The build module's units, libraries and metadata, its calls recorded."""
+    recorded: dict = {}
+
+    @dataclass
+    class Unit:
+        source: Path
+        standard: str
+        includes: tuple = ()
+        relaxed_constexpr: bool = False
+        definitions: dict | None = None
+
+    def native(request, units, libraries=()):
+        recorded["units"] = units
+        recorded["libraries"] = list(libraries)
+
+    cuda = types.SimpleNamespace(Unit=Unit, native=native)
+    fetch = types.SimpleNamespace(
+        installed=lambda distribution, path: _cutlass()
+    )
+    package = types.ModuleType("evoserve_compile")
+    package.cuda, package.fetch = cuda, fetch
+    output = (
+        Path(os.environ.get("TMPDIR", "/tmp")) / f"qsa-metadata-{os.getpid()}"
+    )
+    output.mkdir(parents=True, exist_ok=True)
+    request = types.SimpleNamespace(package=KERNELS, output=output)
+    saved = sys.modules.get("evoserve_compile")
+    sys.modules["evoserve_compile"] = package
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "sparse_layer_build", KERNELS / "sparse_layer_build.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.compile(request)
+    finally:
+        if saved is None:
+            del sys.modules["evoserve_compile"]
+        else:
+            sys.modules["evoserve_compile"] = saved
+    import json
+
+    metadata = json.loads((output / "metadata.json").read_text())
+    return recorded["units"], recorded["libraries"], metadata
+
+
+class Module:
+    """The compiled module and its entry, launched with a call structure."""
+
+    def __init__(self, directory: Path):
+        from torch.utils.cpp_extension import CUDA_HOME
+
+        units, libraries, metadata = _recorded_build()
+        self.fields = list(metadata["signature"])
+        digest = hashlib.sha256()
+        for path in sorted(KERNELS.rglob("*")):
+            if path.is_file():
+                digest.update(path.name.encode() + path.read_bytes())
+        library = directory / f"module-{digest.hexdigest()[:16]}.so"
+        nvcc = str(Path(CUDA_HOME) / "bin" / "nvcc")
+        if not library.exists():
+            objects, jobs = [], []
+            for unit in units:
+                obj = directory / f"{Path(unit.source).name}.o"
+                command = [
+                    nvcc,
+                    "-c",
+                    "-O3",
+                    f"-std={unit.standard}",
+                    "-arch=sm_100a",
+                    "-Xcompiler",
+                    "-fPIC,-fno-gnu-unique",
+                    f"-I{ABI}",
+                    *[f"-I{include}" for include in unit.includes],
+                    "-o",
+                    str(obj),
+                    str(unit.source),
+                ]
+                if unit.relaxed_constexpr:
+                    command.insert(2, "--expt-relaxed-constexpr")
+                jobs.append(
+                    subprocess.Popen(
+                        command,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                    )
+                )
+                objects.append(obj)
+            for job in jobs:
+                out, _ = job.communicate()
+                assert job.returncode == 0, out.decode()[-4000:]
+            exports = directory / "exports.map"
+            exports.write_text(
+                "{\n  global:\n    evoserve_*;\n  local:\n    *;\n};\n"
+            )
+            subprocess.run(
+                [
+                    nvcc,
+                    "--shared",
+                    "-O3",
+                    "-std=c++17",
+                    "-arch=sm_100a",
+                    "-Xcompiler",
+                    "-fPIC,-fno-gnu-unique",
+                    "-Xlinker",
+                    f"--version-script={exports}",
+                    *map(str, objects),
+                    "-lcudart",
+                    *[f"-l{name}" for name in libraries],
+                    "-o",
+                    str(library),
+                ],
+                check=True,
+            )
+        self.library = ctypes.CDLL(str(library))
+        self.library.evoserve_launch.restype = ctypes.c_int32
+        self.library.evoserve_launch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+
+        class Call(ctypes.Structure):
+            _fields_ = [
+                *[(name, ctypes.c_int64) for name in self.fields],
+                ("error", ctypes.c_char * metadata["error_bytes"]),
+            ]
+
+        self.Call = Call
+
+    def launch(self, stage: str, stream, **values) -> None:
+        call = self.Call()
+        call.stage = STAGES[stage]
+        for name, value in values.items():
+            assert name in self.fields, name
+            if isinstance(value, torch.Tensor):
+                value = value.data_ptr()
+            setattr(call, name, int(value or 0))
+        status = self.library.evoserve_launch(
+            ctypes.byref(call), ctypes.c_void_p(stream.cuda_stream)
+        )
+        assert status == 0, call.error.decode()
+
+
+@pytest.fixture(scope="module")
+def module(tmp_path_factory) -> Module:
+    _cutlass()
+    cache = Path(
+        os.environ.get("EVOSERVE_QSA_BUILD", tmp_path_factory.mktemp("qsa"))
+    )
+    cache.mkdir(parents=True, exist_ok=True)
+    return Module(cache)
+
+
+# --- The symmetric buffer
+# -------------------------------------------------------------------
+
+
+def _checked(result):
+    from cuda.bindings import driver as cu
+
+    error, *values = result
+    assert error == cu.CUresult.CUDA_SUCCESS, error
+    return values[0] if len(values) == 1 else values
+
+
+@dataclass
+class Symmetric:
+    """A multicast buffer of every rank, as `collective::symmetric` lends it."""
+
+    multicast: int
+    unicast: list
+    local: list
+    region: int
+
+
+def symmetric(bytes_: int) -> Symmetric:
+    from cuda.bindings import driver as cu
+
+    for device in range(WORLD):
+        torch.cuda.set_device(device)
+        torch.zeros(1, device=f"cuda:{device}")
+    prop = cu.CUmulticastObjectProp()
+    prop.numDevices = WORLD
+    prop.size = bytes_
+    granularity = _checked(
+        cu.cuMulticastGetGranularity(
+            prop,
+            cu.CUmulticastGranularity_flags.CU_MULTICAST_GRANULARITY_RECOMMENDED,
+        )
+    )
+    size = -(-bytes_ // granularity) * granularity
+    prop.size = size
+    handle = _checked(cu.cuMulticastCreate(prop))
+    for device in range(WORLD):
+        _checked(
+            cu.cuMulticastAddDevice(handle, _checked(cu.cuDeviceGet(device)))
+        )
+
+    def mapped(memory) -> int:
+        address = _checked(cu.cuMemAddressReserve(size, 0, 0, 0))
+        _checked(cu.cuMemMap(address, size, 0, memory, 0))
+        access = []
+        for device in range(WORLD):
+            desc = cu.CUmemAccessDesc()
+            desc.location.type = (
+                cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+            )
+            desc.location.id = device
+            desc.flags = cu.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+            access.append(desc)
+        _checked(cu.cuMemSetAccess(address, size, access, len(access)))
+        return int(address)
+
+    unicast, local = [], []
+    for device in range(WORLD):
+        torch.cuda.set_device(device)
+        alloc = cu.CUmemAllocationProp()
+        alloc.type = cu.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
+        alloc.location.type = cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+        alloc.location.id = device
+        memory = _checked(cu.cuMemCreate(size, alloc, 0))
+        _checked(cu.cuMulticastBindMem(handle, 0, memory, 0, size, 0))
+        address = mapped(memory)
+        # The reservation's fill: every 32-bit word the Lamport sentinel.
+        _checked(cu.cuMemsetD32(address, 0x80000000, size // 4))
+        unicast.append(address)
+        local.append(
+            torch.zeros(64, dtype=torch.uint8, device=f"cuda:{device}")
+        )
+    torch.cuda.set_device(0)
+    multicast = mapped(handle)
+    for device in range(WORLD):
+        torch.cuda.synchronize(device)
+    return Symmetric(multicast, unicast, local, size)
+
+
+@pytest.fixture(scope="module")
+def buffer() -> Symmetric:
+    return symmetric(LAMPORT_BYTES)
+
+
+# --- The layer's definition (the challenge's reference.py, in this repository's
+# layout) -------
+
+
+def bf16(x):
+    return x.to(torch.bfloat16)
+
+
+def randn(gen, *shape, std=1.0, device="cuda:0"):
+    return (
+        torch.randn(shape, generator=gen, device=device, dtype=torch.float32)
+        * std
+    )
+
+
+E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+BOUNDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+
+
+def dequantize(packed, scale, global_scale=1.0):
+    table = torch.tensor(E2M1 + tuple(-v for v in E2M1), device=packed.device)
+    values = torch.stack(
+        (table[(packed & 0xF).long()], table[(packed >> 4).long()]), -1
+    ).flatten(-2)
+    return (
+        values.unflatten(-1, (-1, 16)) * scale.float().unsqueeze(-1)
+    ).flatten(-2) * global_scale
+
+
+def quantize(x, global_scale):
+    blocks = x.float().unflatten(-1, (-1, 16))
+    scale = (
+        (blocks.abs().amax(-1) / 6.0 / global_scale)
+        .clamp(max=448.0)
+        .to(torch.float8_e4m3fn)
+    )
+    scaled = (
+        blocks / (scale.float().clamp(min=1e-20).unsqueeze(-1) * global_scale)
+    ).clamp(-6, 6)
+    magnitude = torch.zeros_like(scaled, dtype=torch.uint8)
+    for bound in BOUNDS:
+        magnitude += scaled.abs() > bound
+    codes = (magnitude | ((scaled < 0).to(torch.uint8) << 3)).flatten(-2)
+    return codes[..., 0::2] | (codes[..., 1::2] << 4), scale
+
+
+def fake_quantize(x, global_scale):
+    return dequantize(*quantize(x, global_scale), global_scale)
+
+
+def hyper_connection(gen):
+    down = torch.zeros(DOWN_ROWS, STREAMS * HIDDEN, device="cuda:0")
+    down[: GATE_RANK + STREAMS] = randn(
+        gen,
+        GATE_RANK + STREAMS,
+        STREAMS * HIDDEN,
+        std=(STREAMS * HIDDEN) ** -0.5 * 2,
+    )
+    return {
+        "norm": bf16(randn(gen, STREAMS * HIDDEN, std=0.1)),
+        "down": bf16(down),
+        "up": bf16(
+            randn(gen, STREAMS * HIDDEN, GATE_RANK, std=GATE_RANK**-0.5)
+        ),
+    }
+
+
+@functools.cache
+def weights() -> list[dict]:
+    """Every rank's shards of one layer, drawn as the challenge draws them."""
+    gen = torch.Generator(device="cuda:0").manual_seed(3839)
+    shared = {
+        "attention": hyper_connection(gen),
+        "moe": hyper_connection(gen),
+        "router": bf16(randn(gen, EXPERTS, HIDDEN, std=HIDDEN**-0.5 * 2)),
+        "shared_expert_gate": bf16(randn(gen, 1, HIDDEN, std=HIDDEN**-0.5)),
+        "index_proj": bf16(
+            randn(gen, (INDEX_HEADS + 1) * INDEX_HEAD, HIDDEN, std=HIDDEN**-0.5)
+        ),
+        "index_q_norm": bf16(randn(gen, INDEX_HEAD, std=0.05)),
+        "index_k_norm": bf16(randn(gen, INDEX_HEAD, std=0.05)),
+        "q_norm": bf16(randn(gen, HEAD, std=0.05)),
+        "k_norm": bf16(randn(gen, HEAD, std=0.05)),
+    }
+    kv_proj = [
+        bf16(randn(gen, 2 * HEAD, HIDDEN, std=HIDDEN**-0.5)) for _ in range(2)
+    ]
+    ranks = []
+    for rank in range(WORLD):
+        w13 = randn(gen, EXPERTS, 2 * EXPERT_COLUMNS, HIDDEN, std=HIDDEN**-0.5)
+        w2 = randn(
+            gen,
+            EXPERTS,
+            HIDDEN,
+            EXPERT_COLUMNS,
+            std=(EXPERT_COLUMNS * WORLD) ** -0.5,
+        )
+        scale13 = float(w13.abs().amax()) / (FP4_MAX * E4M3_MAX)
+        scale2 = float(w2.abs().amax()) / (FP4_MAX * E4M3_MAX)
+        w13q, w13s = quantize(w13, scale13)
+        w2q, w2s = quantize(w2, scale2)
+        del w13, w2
+        ranks.append(
+            {
+                **shared,
+                "q_proj": bf16(
+                    randn(gen, 2 * HEADS * HEAD, HIDDEN, std=HIDDEN**-0.5)
+                ),
+                "o_proj": bf16(
+                    randn(
+                        gen,
+                        HIDDEN,
+                        HEADS * HEAD,
+                        std=(4 * HEADS * HEAD) ** -0.5,
+                    )
+                ),
+                "shared_gate_up": bf16(
+                    randn(gen, 2 * EXPERT_COLUMNS, HIDDEN, std=HIDDEN**-0.5)
+                ),
+                "shared_down": bf16(
+                    randn(gen, HIDDEN, EXPERT_COLUMNS, std=640**-0.5)
+                ),
+                "kv_proj": kv_proj[rank // 2],
+                "w13": w13q,
+                "w13_sf": w13s,
+                "w13_gs": torch.full((EXPERTS,), scale13, device="cuda:0"),
+                "w2": w2q,
+                "w2_sf": w2s,
+                "w2_gs": torch.full((EXPERTS,), scale2, device="cuda:0"),
+            }
+        )
+    return ranks
+
+
+def rope_angles(positions):
+    inv = 1.0 / (
+        THETA
+        ** (
+            torch.arange(0, ROTARY, 2, device=positions.device).float() / ROTARY
+        )
+    )
+    return positions.float()[..., None] * inv
+
+
+def norm_rope(x, weight, positions):
+    """Gemma RMSNorm, then NeoX rotation of 64 channels by BF16 cos and sin."""
+    y = (
+        x.float()
+        * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + EPS)
+        * (1.0 + weight.float())
+    )
+    y = bf16(y).float()
+    angles = rope_angles(positions)
+    cos, sin = bf16(angles.cos()).float(), bf16(angles.sin()).float()
+    if y.dim() == 3:
+        cos, sin = cos[:, None, :], sin[:, None, :]
+    r0, r1 = y[..., :32], y[..., 32:64]
+    return torch.cat(
+        (r0 * cos - r1 * sin, r1 * cos + r0 * sin, y[..., 64:]), dim=-1
+    )
+
+
+def combine_norm(hidden, block, logits, weight):
+    tokens = hidden.shape[0]
+    h = hidden.float().view(tokens, STREAMS, HIDDEN)
+    gain = 2.0 * torch.sigmoid(logits.float() / STREAMS)
+    h = bf16(h + block.float()[:, None, :] * gain[:, :, None]).float()
+    normed = h * torch.rsqrt(h.square().mean(-1, keepdim=True) + EPS)
+    return h, bf16(
+        normed * (1.0 + weight.float().view(STREAMS, HIDDEN))
+    ).float()
+
+
+def mix(normed, hc):
+    tokens = normed.shape[0]
+    both = normed.flatten(1) @ hc["down"].float().T
+    low, injection = (
+        both[:, :GATE_RANK],
+        both[:, GATE_RANK : GATE_RANK + STREAMS],
+    )
+    low = bf16(F.silu(low / STREAMS)).float()
+    gate = bf16(low @ hc["up"].float().T).float().view(tokens, STREAMS, HIDDEN)
+    return bf16((torch.sigmoid(gate) * normed).mean(1)).float(), bf16(injection)
+
+
+# --- A step -------------------------------------------------------------------
+# --------------
+
+
+@dataclass
+class Step:
+    """A step's requests and caches as every rank holds them."""
+
+    batch: int
+    span: int
+    kv: str
+    start: torch.Tensor  # [batch] the requests' first positions of the step
+    hidden: torch.Tensor
+    block_output: torch.Tensor
+    logits: torch.Tensor
+    tables: torch.Tensor  # [batch, width] I32 block ids
+    keys: list  # each KV head's cache: [blocks, PAGE, HEAD]
+    values: list
+    key_scales: list  # [blocks] F32 for E4M3, else None
+    value_scales: list
+    index_keys: torch.Tensor  # [blocks, PAGE / 4, INDEX_HEAD] BF16
+    ring_keys: torch.Tensor  # [batch, RING, INDEX_HEAD] BF16
+    ring_positions: torch.Tensor  # [batch, RING, 4] I32
+
+    @property
+    def tokens(self) -> int:
+        return self.batch * self.span
+
+    def positions(self) -> torch.Tensor:
+        return (
+            self.start[:, None]
+            + torch.arange(self.span, device=self.start.device)
+        ).flatten()
+
+
+def make_step(batch: int, context: int, span: int, kv: str, seed: int) -> Step:
+    """Requests of `span` tokens from `context` plus each one's own phase."""
+    device = "cuda:0"
+    gen = torch.Generator(device=device).manual_seed(seed)
+    tokens = batch * span
+    start = context + torch.randint(
+        0, COMPRESS, (batch,), generator=gen, device=device
+    )
+    width = int(start.max() + span + PAGE - 1) // PAGE + 1
+    blocks = 1 + batch * width
+    order = (
+        torch.randperm(
+            blocks - 1, generator=torch.Generator().manual_seed(seed)
+        )
+        + 1
+    )
+    tables = order.view(batch, width).to(device=device, dtype=torch.int32)
+    logits = torch.zeros(tokens, DOWN_ROWS, device=device)
+    logits[:, GATE_RANK : GATE_RANK + STREAMS] = randn(gen, tokens, STREAMS)
+
+    keys, values, key_scales, value_scales = [], [], [], []
+    for _ in range(2):
+        if kv == "bf16":
+            keys.append(bf16(randn(gen, blocks, PAGE, HEAD)))
+            values.append(bf16(randn(gen, blocks, PAGE, HEAD)))
+            key_scales.append(None)
+            value_scales.append(None)
+        else:
+            for planes, scales in ((keys, key_scales), (values, value_scales)):
+                scale = (
+                    0.5 + torch.rand(blocks, generator=gen, device=device) / 100
+                )
+                planes.append(
+                    randn(gen, blocks, PAGE, HEAD)
+                    .clamp(-E4M3_MAX, E4M3_MAX)
+                    .to(torch.float8_e4m3fn)
+                )
+                scales.append(scale)
+    ring_positions = torch.zeros(
+        batch, RING, 4, dtype=torch.int32, device=device
+    )
+    before = start[:, None] - 1 - torch.arange(RING, device=device)[None, :]
+    for axis in range(3):
+        ring_positions[:, :, axis].scatter_(
+            1, (before % RING).long(), before.int()
+        )
+    return Step(
+        batch=batch,
+        span=span,
+        kv=kv,
+        start=start,
+        hidden=bf16(randn(gen, tokens, STREAMS * HIDDEN)),
+        block_output=bf16(randn(gen, tokens, HIDDEN, std=0.5)),
+        logits=bf16(logits)[:, GATE_RANK : GATE_RANK + STREAMS],
+        tables=tables,
+        keys=keys,
+        values=values,
+        key_scales=key_scales,
+        value_scales=value_scales,
+        index_keys=bf16(randn(gen, blocks, PAGE // COMPRESS, INDEX_HEAD)),
+        ring_keys=bf16(randn(gen, batch, RING, INDEX_HEAD)),
+        ring_positions=ring_positions,
+    )
+
+
+def decoded(planes, scales):
+    return (
+        planes.float()
+        if scales is None
+        else planes.float() * scales[:, None, None]
+    )
+
+
+def write_rows(planes, scales, slots, rows):
+    """The runtime's cache write of `rows` at `slots`.
+
+    A BF16 cache takes the rows rounded; an E4M3 block takes a scale that
+    only grows (`max |rows| / 448`), its earlier rows re-encoded by it.
+    """
+    block, offset = slots // PAGE, slots % PAGE
+    if scales is None:
+        planes[block, offset] = bf16(rows)
+        return
+    # Without host synchronization, so a step's graph can hold it: every
+    # touched block's new scale, then its rows re-encoded by old / new (a
+    # ratio of one leaves an E4M3 row as it is), then the step's rows.
+    proposed = torch.zeros_like(scales).scatter_reduce(
+        0, block, rows.float().abs().amax(-1) / E4M3_MAX, "amax"
+    )
+    new = torch.maximum(scales, proposed)
+    ratio = (scales / new)[block]
+    planes[block] = (
+        (planes[block].float() * ratio[:, None, None])
+        .clamp(-E4M3_MAX, E4M3_MAX)
+        .to(torch.float8_e4m3fn)
+    )
+    scales.copy_(new)
+    planes[block, offset] = (
+        (rows.float() / new[block][:, None])
+        .clamp(-E4M3_MAX, E4M3_MAX)
+        .to(torch.float8_e4m3fn)
+    )
+
+
+@functools.cache
+def scaled_write():
+    """The runtime's quantizing cache write, the built-in package's program."""
+    path = (
+        ROOT
+        / "packages"
+        / "kernels"
+        / "builtin-kernels"
+        / "kernels"
+        / "attention"
+        / "kv_write_scaled.py"
+    )
+    spec = importlib.util.spec_from_file_location("kv_write_scaled", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def runtime_write(plane, scales, written, slots, rows):
+    """An E4M3 plane's write as the runtime's `kv_write` launches it.
+
+    One program a token; each block's scale grows by the rows it receives.
+    """
+    tokens = rows.shape[0]
+    scaled_write()._kv_write_scaled_kernel[(tokens, 1, 1)](
+        rows.contiguous(),
+        slots,
+        scales,
+        plane,
+        written,
+        tokens,
+        HEAD,
+        PAGE,
+        plane.shape[0],
+        plane.stride(0),
+        1,
+        HEAD,
+        BLOCK=128,
+        PDL=False,
+        SCAN=1024,
+    )
+
+
+def slots_of(step: Step) -> torch.Tensor:
+    positions = step.positions()
+    request = torch.arange(step.tokens, device=positions.device) // step.span
+    blocks = step.tables[request, positions // PAGE].long()
+    return blocks * PAGE + positions % PAGE
+
+
+def reference(step: Step) -> dict:
+    """The layer's step in float32 on GPU 0, and the caches it leaves."""
+    w = weights()
+    positions = step.positions()
+    tokens = step.tokens
+    h1, normed = combine_norm(
+        step.hidden, step.block_output, step.logits, w[0]["attention"]["norm"]
+    )
+    x, injection1 = mix(normed, w[0]["attention"])
+
+    # The indexer: compressed keys of the groups the step completes, the ring,
+    # the selection.
+    index = bf16(x @ w[0]["index_proj"].float().T)
+    q_index = bf16(
+        norm_rope(
+            index[:, : INDEX_HEADS * INDEX_HEAD].view(
+                -1, INDEX_HEADS, INDEX_HEAD
+            ),
+            w[0]["index_q_norm"],
+            positions,
+        )
+    ).float()
+    raw = index[:, INDEX_HEADS * INDEX_HEAD :]
+    index_keys = step.index_keys.clone()
+    ring_keys, ring_positions = (
+        step.ring_keys.clone(),
+        step.ring_positions.clone(),
+    )
+    written_groups = []
+    for b in range(step.batch):
+        first = int(step.start[b])
+        for t in range(step.span):
+            position = first + t
+            if (position + 1) % COMPRESS:
+                continue
+            members = []
+            for member in range(position - COMPRESS + 1, position + 1):
+                members.append(
+                    raw[b * step.span + member - first].float()
+                    if member >= first
+                    else ring_keys[b, member % RING].float()
+                )
+            pooled = bf16(torch.stack(members).mean(0))
+            key = norm_rope(
+                pooled[None],
+                w[0]["index_k_norm"],
+                torch.tensor([position - COMPRESS + 1], device=raw.device),
+            )[0]
+            group = position // COMPRESS
+            block = int(step.tables[b, group // (PAGE // COMPRESS)])
+            index_keys[block, group % (PAGE // COMPRESS)] = bf16(key)
+            written_groups.append((block, group % (PAGE // COMPRESS)))
+        for t in range(step.span):
+            position = first + t
+            ring_keys[b, position % RING] = raw[b * step.span + t]
+            ring_positions[b, position % RING, :3] = position
+    selected, token_scores = [], []
+    for i in range(tokens):
+        b, position = i // step.span, int(positions[i])
+        visible = (position + 1) // COMPRESS
+        group_blocks = step.tables[b].long()
+        keys = index_keys[group_blocks].flatten(0, 1)[:visible].float()
+        scores = torch.relu(q_index[i] @ keys.T).sum(0)
+        token_scores.append(scores)
+        chosen = scores.topk(min(BLOCK_TOPK, visible)).indices
+        groups = (
+            chosen[:, None] * COMPRESS + torch.arange(COMPRESS, device=x.device)
+        ).flatten()
+        tail = visible * COMPRESS
+        selected.append(
+            torch.cat(
+                (groups, torch.arange(tail, position + 1, device=x.device))
+            )
+        )
+
+    # Attention on every rank, each over its own key/value head's cache.
+    slots = slots_of(step)
+    caches = {
+        "keys": [k.clone() for k in step.keys],
+        "values": [v.clone() for v in step.values],
+        "key_scales": [s if s is None else s.clone() for s in step.key_scales],
+        "value_scales": [
+            s if s is None else s.clone() for s in step.value_scales
+        ],
+    }
+    new_rows = [None, None]
+    attended = torch.zeros(tokens, HIDDEN, device=x.device)
+    for rank in range(WORLD):
+        local = w[rank]
+        head = rank // 2
+        q_all = x @ local["q_proj"].float().T
+        kv = x @ local["kv_proj"].float().T
+        heads = bf16(q_all).float().view(tokens, HEADS, 2, HEAD)
+        q = bf16(norm_rope(heads[:, :, 0], local["q_norm"], positions)).float()
+        gate = heads[:, :, 1]
+        k = bf16(
+            norm_rope(bf16(kv[:, :HEAD]).float(), local["k_norm"], positions)
+        )
+        v = bf16(kv[:, HEAD:])
+        if rank % 2 == 0:
+            write_rows(
+                caches["keys"][head], caches["key_scales"][head], slots, k
+            )
+            write_rows(
+                caches["values"][head], caches["value_scales"][head], slots, v
+            )
+            new_rows[head] = (k.float(), v.float())
+        keys = decoded(caches["keys"][head], caches["key_scales"][head])
+        values = decoded(caches["values"][head], caches["value_scales"][head])
+        out = torch.empty(tokens, HEADS, HEAD, device=x.device)
+        for i in range(tokens):
+            chosen = selected[i]
+            blocks = step.tables[i // step.span].long()[chosen // PAGE]
+            rows_k, rows_v = (
+                keys[blocks, chosen % PAGE],
+                values[blocks, chosen % PAGE],
+            )
+            out[i] = (
+                torch.softmax((q[i] @ rows_k.T) * HEAD**-0.5, dim=-1) @ rows_v
+            )
+        out = bf16(out).float() * torch.sigmoid(gate)
+        attended += bf16(
+            bf16(out.flatten(1)).float() @ local["o_proj"].float().T
+        ).float()
+
+    h2, normed = combine_norm(
+        bf16(h1.flatten(1)), bf16(attended), injection1, w[0]["moe"]["norm"]
+    )
+    x2, injection2 = mix(normed, w[0]["moe"])
+    logits = x2 @ w[0]["router"].float().T
+    top, ids = logits.topk(TOP, dim=-1)
+    route = torch.softmax(top, dim=-1)
+    block_out = torch.zeros_like(x2)
+    quantized = fake_quantize(x2, INPUT_SCALE)
+    for local in w:
+        routed = torch.zeros_like(x2)
+        for e in ids.unique().tolist():
+            rows, slot = (ids == e).nonzero(as_tuple=True)
+            w13 = dequantize(
+                local["w13"][e], local["w13_sf"][e], local["w13_gs"][e]
+            )
+            w2 = dequantize(
+                local["w2"][e], local["w2_sf"][e], local["w2_gs"][e]
+            )
+            hh = quantized[rows] @ w13.T
+            hh = fake_quantize(
+                F.silu(hh[:, :EXPERT_COLUMNS]) * hh[:, EXPERT_COLUMNS:],
+                INTERMEDIATE_SCALE,
+            )
+            routed.index_add_(0, rows, (hh @ w2.T) * route[rows, slot, None])
+        hh = x2 @ local["shared_gate_up"].float().T
+        hh = F.silu(hh[:, :EXPERT_COLUMNS]) * hh[:, EXPERT_COLUMNS:]
+        shared = (
+            bf16(hh).float() @ local["shared_down"].float().T
+        ) * torch.sigmoid(x2 @ local["shared_expert_gate"].float().T)
+        block_out += bf16(routed + shared).float()
+    return {
+        "hidden": bf16(h2.flatten(1)),
+        "block_output": bf16(block_out),
+        "injection": injection2,
+        "new_rows": new_rows,
+        "index_keys": index_keys,
+        "written_groups": written_groups,
+        "ring_keys": ring_keys,
+        "ring_positions": ring_positions,
+        "scores": token_scores,
+    }
+
+
+# --- The module's step on four ranks
+# --------------------------------------------------------
+
+
+class Rank:
+    """One rank's packed weights, step tensors and stream."""
+
+    def __init__(self, module: Module, rank: int):
+        self.rank, self.device = rank, f"cuda:{rank}"
+        torch.cuda.set_device(rank)
+        self.stream = torch.cuda.Stream(device=self.device)
+        w = {
+            k: (
+                v.to(self.device)
+                if isinstance(v, torch.Tensor)
+                else {a: b.to(self.device) for a, b in v.items()}
+                if isinstance(v, dict)
+                else v
+            )
+            for k, v in weights()[rank].items()
+        }
+        self.w = w
+        with torch.cuda.stream(self.stream):
+            self.projection = torch.cat(
+                (w["q_proj"], w["kv_proj"], w["index_proj"])
+            ).contiguous()
+            self.gate = torch.cat(
+                (
+                    w["router"],
+                    w["shared_gate_up"],
+                    w["shared_expert_gate"],
+                    torch.zeros(
+                        7, HIDDEN, dtype=torch.bfloat16, device=self.device
+                    ),
+                )
+            ).contiguous()
+            self.tiles = {}
+            for name, weight in (
+                ("projection", self.projection),
+                ("o_proj", w["o_proj"]),
+                ("gate", self.gate),
+            ):
+                columns, inner = weight.shape
+                out = torch.empty(
+                    -(-columns // 16) * 8 * -(-inner // 128) * 512,
+                    dtype=torch.uint8,
+                    device=self.device,
+                )
+                module.launch(
+                    "pack_dense",
+                    self.stream,
+                    pack_source=weight,
+                    pack_tiles=out,
+                    pack_rows=columns,
+                    pack_columns=inner,
+                )
+                self.tiles[name] = out
+            for name in ("attention", "moe"):
+                out = torch.empty(
+                    STREAMS * HIDDEN * GATE_RANK * 2,
+                    dtype=torch.uint8,
+                    device=self.device,
+                )
+                module.launch(
+                    "pack_stream_gates",
+                    self.stream,
+                    pack_source=w[name]["up"],
+                    pack_tiles=out,
+                )
+                self.tiles[name] = out
+            self.first_tiles = torch.empty(
+                EXPERTS * 3 * 10 * 18432, dtype=torch.uint8, device=self.device
+            )
+            self.first_stream = torch.empty(
+                EXPERTS * 3 * 184320, dtype=torch.uint8, device=self.device
+            )
+            self.second_tiles = torch.empty(
+                EXPERTS * 20 * 13824, dtype=torch.uint8, device=self.device
+            )
+            module.launch(
+                "pack_second",
+                self.stream,
+                pack_source=w["w2"],
+                pack_scales=w["w2_sf"],
+                pack_tiles=self.second_tiles,
+                pack_stream=self.first_stream,
+            )
+            module.launch(
+                "pack_first",
+                self.stream,
+                pack_source=w["w13"],
+                pack_scales=w["w13_sf"],
+                pack_tiles=self.first_tiles,
+                pack_stream=self.first_stream,
+            )
+            self.first_scales = torch.empty(
+                EXPERTS + 2, dtype=torch.float32, device=self.device
+            )
+            self.second_scales = torch.empty(
+                EXPERTS, dtype=torch.float32, device=self.device
+            )
+            scales = torch.tensor(
+                [INPUT_SCALE, INTERMEDIATE_SCALE], device=self.device
+            )
+            module.launch(
+                "pack_scales",
+                self.stream,
+                pack_source=w["w13_gs"],
+                pack_scales=w["w2_gs"],
+                pack_input_scale=scales[0:1],
+                pack_intermediate_scale=scales[1:2],
+                pack_output=self.first_scales,
+                pack_output_scales=self.second_scales,
+            )
+            self.inv_freq = 1.0 / (
+                THETA
+                ** (
+                    torch.arange(0, ROTARY, 2, device=self.device).float()
+                    / ROTARY
+                )
+            )
+        self.stream.synchronize()
+        for name in ("w13", "w13_sf", "w2", "w2_sf"):
+            del self.w[name]
+
+
+@pytest.fixture(scope="module")
+def ranks(module) -> list[Rank]:
+    return [Rank(module, rank) for rank in range(WORLD)]
+
+
+@dataclass
+class Bound:
+    """A rank's copy of a step's inputs and caches, and its columns."""
+
+    arena: torch.Tensor
+    keys: torch.Tensor
+    values: torch.Tensor
+    index_keys: torch.Tensor
+    key_scales: torch.Tensor | None
+    value_scales: torch.Tensor | None
+    written: torch.Tensor
+    key_written: torch.Tensor
+    value_written: torch.Tensor
+    tables: torch.Tensor
+    ring: torch.Tensor
+    ring_key_pages: torch.Tensor
+    ring_position_pages: torch.Tensor
+    columns: dict
+    stride: int
+    index_stride: int
+    inputs: list
+
+
+def bind(step: Step, rank: int) -> Bound:
+    """The caches as fields of one arena.
+
+    A block holds the head's keys, its values and the index keys of its
+    positions, each part at a multiple of 256 bytes, so every field's blocks
+    lie at the block's stride rather than its own
+    extent's.
+    """
+    device = f"cuda:{rank}"
+    head = rank // 2
+    element = 2 if step.kv == "bf16" else 1
+    kv_bytes = PAGE * HEAD * element
+    index_bytes = PAGE // COMPRESS * INDEX_HEAD * 2
+    block_bytes = 2 * kv_bytes + index_bytes + 256
+    blocks = step.keys[0].shape[0]
+    arena = torch.randint(
+        0, 0x38, (blocks, block_bytes), dtype=torch.uint8, device=device
+    )
+    dtype = torch.bfloat16 if step.kv == "bf16" else torch.float8_e4m3fn
+
+    def field(offset, count, dtype_, shape):
+        flat = arena.view(dtype_) if dtype_.itemsize > 1 else arena.view(dtype_)
+        size = dtype_.itemsize
+        view = flat[:, offset // size : (offset + count) // size]
+        return view.unflatten(1, shape)
+
+    keys = field(0, kv_bytes, dtype, (PAGE, HEAD))
+    values = field(kv_bytes, kv_bytes, dtype, (PAGE, HEAD))
+    index_keys = field(
+        2 * kv_bytes,
+        index_bytes,
+        torch.bfloat16,
+        (PAGE // COMPRESS, INDEX_HEAD),
+    )
+    keys.copy_(step.keys[head].to(device))
+    values.copy_(step.values[head].to(device))
+    index_keys.copy_(step.index_keys.to(device))
+    key_scales = (
+        None
+        if step.key_scales[head] is None
+        else step.key_scales[head].to(device).clone()
+    )
+    value_scales = (
+        None
+        if step.value_scales[head] is None
+        else step.value_scales[head].to(device).clone()
+    )
+
+    # The ring: each request's key page and coordinate page in one arena of
+    # 256-byte pages.
+    ring = torch.zeros(step.batch * 2 * 1024, dtype=torch.uint8, device=device)
+    key_pages = (
+        torch.arange(step.batch, device=device, dtype=torch.int64) * 2048
+    )
+    position_pages = key_pages + 1024
+    ring_keys = ring.view(torch.bfloat16)
+    ring_words = ring.view(torch.int32)
+    for b in range(step.batch):
+        ring_keys[
+            int(key_pages[b]) // 2 : int(key_pages[b]) // 2 + RING * INDEX_HEAD
+        ] = step.ring_keys[b].flatten().to(device)
+        ring_words[
+            int(position_pages[b]) // 4 : int(position_pages[b]) // 4 + RING * 4
+        ] = step.ring_positions[b].flatten().to(device)
+
+    tokens, span = step.tokens, step.span
+    token = torch.arange(tokens, device=device)
+    request = token // span
+    columns = {
+        "entry": request.to(torch.int32).view(torch.int32),
+        "position": step.positions().to(device=device, dtype=torch.int32),
+        "state_entry": request.to(torch.int32),
+        "live": torch.ones(tokens, dtype=torch.uint8, device=device),
+        "leading": (token % span).to(torch.int32),
+        "trailing": (span - 1 - token % span).to(torch.int32),
+        "slots": slots_of(step).to(device=device, dtype=torch.int32),
+    }
+    written = torch.zeros(blocks, dtype=torch.uint8, device=device)
+    return Bound(
+        arena=arena,
+        keys=keys,
+        values=values,
+        index_keys=index_keys,
+        key_scales=key_scales,
+        value_scales=value_scales,
+        written=written,
+        # An E4M3 block's flag tells the write its scale holds rows (every
+        # block of the step's cache does); a BF16 cache's flags start down,
+        # for the check that the stage raises them.
+        key_written=torch.full_like(written, int(step.kv != "bf16")),
+        value_written=torch.full_like(written, int(step.kv != "bf16")),
+        tables=step.tables.to(device),
+        ring=ring,
+        ring_key_pages=key_pages,
+        ring_position_pages=position_pages,
+        columns=columns,
+        stride=block_bytes // element,
+        index_stride=block_bytes // 2,
+        inputs=[
+            x.to(device) for x in (step.hidden, step.block_output, step.logits)
+        ],
+    )
+
+
+def gemm_f32(x, weight):
+    """`x · weightᵀ` of BF16 operands into FP32 (FP32 accumulation).
+
+    The runtime's GEMM computes a product of an FP32 output the same way.
+    """
+    return torch.mm(x, weight.t(), out_dtype=torch.float32)
+
+
+def splits_of(rows: int, encoded: bool) -> int:
+    if rows <= 4:
+        return 33
+    if encoded:
+        return 4 if rows == 256 else 8
+    return 8 if rows <= 64 else 4
+
+
+def run(
+    module: Module,
+    ranks: list[Rank],
+    buffer: Symmetric,
+    step: Step,
+    bound: list[Bound],
+    only: int | None = None,
+) -> list[dict]:
+    """The package's sequence of the module's stages, on every rank.
+
+    Each stage is launched on every rank before the next, so a rank waiting in
+    a collective never holds back the host; `only` instead launches every stage
+    of that one rank, for a graph capture of its step, and leaves its stream
+    unsynchronized.
+    """
+    tokens = step.tokens
+    rows = max(tokens, 4)
+    states: list[dict] = [{} for _ in ranks]
+
+    def each(function):
+        for r, rank in enumerate(ranks):
+            if only is not None and r != only:
+                continue
+            torch.cuda.set_device(r)
+            with torch.cuda.stream(rank.stream):
+                function(r, rank, states[r])
+
+    def common(rank):
+        return {
+            "rows": rows,
+            "tokens": tokens,
+            "multiprocessors": torch.cuda.get_device_properties(
+                rank.rank
+            ).multi_processor_count,
+        }
+
+    def padded(x):
+        if x.shape[0] == rows:
+            return x
+        return torch.cat(
+            (x.contiguous(), x.new_zeros(rows - x.shape[0], x.shape[1]))
+        )
+
+    def hyper(r, rank, s, name, hidden, block, logits):
+        dev = rank.device
+        out = {
+            key: torch.empty(rows, width, dtype=torch.bfloat16, device=dev)
+            for key, width in (
+                ("next", STREAMS * HIDDEN),
+                ("normed", STREAMS * HIDDEN),
+                ("low", GATE_RANK),
+                ("injection", STREAMS),
+                ("mixed", HIDDEN),
+            )
+        }
+        hc = rank.w[name]
+        module.launch(
+            "hyper_norm",
+            rank.stream,
+            **common(rank),
+            hc_hidden=hidden,
+            hc_block=block,
+            hc_logits=logits,
+            hc_logits_stride=logits.stride(0),
+            hc_norm=hc["norm"],
+            hc_down=hc["down"],
+            hc_up_tiles=rank.tiles[name],
+            hc_next=out["next"],
+            hc_normed=out["normed"],
+            hc_low=out["low"],
+            hc_injection=out["injection"],
+            hc_mixed=out["mixed"],
+        )
+        if rows != 4:
+            product = gemm_f32(out["normed"], hc["down"])
+            module.launch(
+                "hyper_low",
+                rank.stream,
+                **common(rank),
+                hc_product=product,
+                hc_low=out["low"],
+                hc_injection=out["injection"],
+            )
+            gates = F.linear(out["low"], hc["up"]).contiguous()
+            module.launch(
+                "hyper_mix",
+                rank.stream,
+                **common(rank),
+                hc_normed=out["normed"],
+                hc_gates=gates,
+                hc_mixed=out["mixed"],
+            )
+            s.setdefault("keep", []).extend((product, gates))
+        s[name] = out
+
+    def attention_hyper(r, rank, s):
+        inputs = [padded(x) for x in bound[r].inputs]
+        s.setdefault("keep", []).extend(inputs)
+        hyper(r, rank, s, "attention", *inputs)
+
+    def attention(r, rank, s):
+        dev, b = rank.device, bound[r]
+        x = s["attention"]["mixed"]
+        if rows == 4:
+            projected = torch.empty(
+                rows, PROJECTION_ROWS, dtype=torch.bfloat16, device=dev
+            )
+            module.launch(
+                "project",
+                rank.stream,
+                **common(rank),
+                block_input=x,
+                qkv_tiles=rank.tiles["projection"],
+                projected=projected,
+            )
+        else:
+            projected = F.linear(x, rank.projection).contiguous()
+        query = torch.empty(rows, HEADS, HEAD, dtype=torch.bfloat16, device=dev)
+        index_query = torch.empty(
+            rows, INDEX_HEADS, INDEX_HEAD, dtype=torch.bfloat16, device=dev
+        )
+        key = torch.empty(rows, HEAD, dtype=torch.bfloat16, device=dev)
+        value = torch.empty(rows, HEAD, dtype=torch.bfloat16, device=dev)
+        c = b.columns
+        ring_keys = b.ring.view(torch.bfloat16)
+        ring_words = b.ring.view(torch.int32)
+        module.launch(
+            "prepare",
+            rank.stream,
+            **common(rank),
+            projected=projected,
+            q_norm=rank.w["q_norm"],
+            k_norm=rank.w["k_norm"],
+            index_q_norm=rank.w["index_q_norm"],
+            index_k_norm=rank.w["index_k_norm"],
+            inv_freq=rank.inv_freq,
+            position=c["position"],
+            entry=c["entry"],
+            state_entry=c["state_entry"],
+            live=c["live"],
+            leading=c["leading"],
+            trailing=c["trailing"],
+            query=query,
+            index_query=index_query,
+            key=key,
+            value=value,
+            index_keys=b.index_keys,
+            index_stride=b.index_stride,
+            groups_per_block=PAGE // COMPRESS,
+            index_tables=b.tables,
+            index_width=b.tables.shape[1],
+            index_written=b.written,
+            slots=c["slots"],
+            ring_keys=ring_keys,
+            ring_positions=ring_words,
+            ring_key_pages=b.ring_key_pages,
+            ring_position_pages=b.ring_position_pages,
+            capacity=RING,
+            lanes=4,
+            axes=3,
+            kv_dtype=4 if step.kv == "bf16" else 6,
+            kv_keys=b.keys,
+            kv_values=b.values,
+            kv_stride=b.stride,
+            page=PAGE,
+            key_written=b.key_written,
+            value_written=b.value_written,
+        )
+        # An E4M3 cache takes the rows from the runtime's write, on the rank's
+        # stream after the prepare stage; a BF16 cache from the stage itself.
+        if step.kv != "bf16":
+            runtime_write(
+                b.keys, b.key_scales, b.key_written, c["slots"], key[:tokens]
+            )
+            runtime_write(
+                b.values,
+                b.value_scales,
+                b.value_written,
+                c["slots"],
+                value[:tokens],
+            )
+        columns = b.tables.shape[1] * PAGE // COMPRESS
+        scores = torch.empty(rows, columns, dtype=torch.float32, device=dev)
+        top_width = -(-columns // 4096) * 512
+        top_scores = torch.empty(
+            2, rows, top_width, dtype=torch.float32, device=dev
+        )
+        top_indices = torch.empty(
+            2, rows, top_width, dtype=torch.int32, device=dev
+        )
+        # The radix selector's exchange, and its tie pass's members (as the
+        # package sizes them, `src/qsa.rs`).
+        ties = rows * (2 * 2048 + 3) if columns > 100_000 else 0
+        scratch = torch.empty(
+            rows * 16 * (4096 + 2) + ties, dtype=torch.int32, device=dev
+        )
+        chosen = torch.empty(rows, SELECTION, dtype=torch.int32, device=dev)
+        splits = splits_of(rows, step.kv != "bf16")
+        partial = torch.empty(
+            rows, HEADS, splits, HEAD, dtype=torch.float32, device=dev
+        )
+        lse = torch.empty(rows, HEADS, splits, dtype=torch.float32, device=dev)
+        attended = torch.empty(
+            rows, HEADS * HEAD, dtype=torch.bfloat16, device=dev
+        )
+        module.launch(
+            "attend",
+            rank.stream,
+            **common(rank),
+            projected=projected,
+            position=c["position"],
+            entry=c["entry"],
+            live=c["live"],
+            leading=c["leading"],
+            trailing=c["trailing"],
+            index_query=index_query,
+            index_keys=b.index_keys,
+            index_stride=b.index_stride,
+            groups_per_block=PAGE // COMPRESS,
+            index_tables=b.tables,
+            index_width=b.tables.shape[1],
+            query=query,
+            scores=scores,
+            columns=columns,
+            top_scores=top_scores,
+            top_indices=top_indices,
+            top_width=top_width,
+            chosen=chosen,
+            select_scratch=scratch,
+            kv_keys=b.keys,
+            kv_values=b.values,
+            key_scales=b.key_scales,
+            value_scales=b.value_scales,
+            kv_stride=b.stride,
+            page=PAGE,
+            kv_tables=b.tables,
+            kv_width=b.tables.shape[1],
+            kv_dtype=4 if step.kv == "bf16" else 6,
+            kv_blocks=b.keys.shape[0],
+            partial=partial,
+            lse=lse,
+            attended=attended,
+        )
+        s["attended"], s["projected"], s["chosen"] = attended, projected, chosen
+        s.setdefault("keep", []).extend(
+            (
+                query,
+                index_query,
+                key,
+                value,
+                scores,
+                top_scores,
+                top_indices,
+                scratch,
+                chosen,
+                partial,
+                lse,
+            )
+        )
+
+    def collective(rank, r):
+        return {
+            "unicast": buffer.unicast[r],
+            "multicast": buffer.multicast,
+            "local": buffer.local[r],
+            "region_bytes": buffer.region,
+            "rank": r,
+            "ranks": WORLD,
+        }
+
+    def output(r, rank, s):
+        out = torch.empty(
+            rows, HIDDEN, dtype=torch.bfloat16, device=rank.device
+        )
+        if rows == 4:
+            module.launch(
+                "output",
+                rank.stream,
+                **common(rank),
+                **collective(rank, r),
+                attended=s["attended"],
+                o_tiles=rank.tiles["o_proj"],
+                reduce_output=out,
+            )
+        else:
+            product = F.linear(s["attended"], rank.w["o_proj"]).contiguous()
+            s["keep"].append(product)
+            module.launch(
+                "reduce",
+                rank.stream,
+                **common(rank),
+                **collective(rank, r),
+                reduce_input=product,
+                reduce_output=out,
+            )
+        s["output"] = out
+
+    def moe_hyper(r, rank, s):
+        a = s["attention"]
+        hyper(r, rank, s, "moe", a["next"], s["output"], a["injection"])
+
+    def experts(r, rank, s):
+        dev = rank.device
+        x = s["moe"]["mixed"]
+        routes, groups = rows * TOP, min(rows * TOP, EXPERTS)
+        t = {}
+        if rows in (4, 32):
+            t["logits"] = torch.empty(
+                rows, GATE_ROWS, dtype=torch.float32, device=dev
+            )
+        else:
+            t["logits"] = gemm_f32(x, rank.gate)
+        for name, shape, dtype in (
+            ("counts", (EXPERTS + 1,), torch.int32),
+            ("active", (EXPERTS,), torch.int32),
+            ("route_rows", (EXPERTS * rows,), torch.int32),
+            ("route_slots", (EXPERTS * rows,), torch.int32),
+            ("slot_experts", (routes,), torch.int32),
+            ("slot_indices", (routes,), torch.int32),
+            ("route_weights", (routes,), torch.float32),
+            ("route_scales", (routes,), torch.float32),
+            ("shared_mid", (rows, EXPERT_COLUMNS), torch.bfloat16),
+            ("quantized", (rows, HIDDEN // 2), torch.uint8),
+            ("quantized_scales", (rows, HIDDEN // 16), torch.uint8),
+            ("expert_partials", (groups * 2 * rows * 384,), torch.float32),
+            ("activation", (routes, 96), torch.uint8),
+            ("activation_scales", (routes, 12), torch.uint8),
+            ("routed", (routes, HIDDEN), torch.float32),
+        ):
+            t[name] = torch.empty(shape, dtype=dtype, device=dev)
+        module.launch(
+            "experts",
+            rank.stream,
+            **common(rank),
+            block_input=x,
+            gate_tiles=rank.tiles["gate"],
+            first_tiles=rank.first_tiles,
+            first_stream=rank.first_stream,
+            second_tiles=rank.second_tiles,
+            first_scales=rank.first_scales,
+            second_scales=rank.second_scales,
+            **t,
+        )
+        s["experts"] = t
+
+    def combine(r, rank, s):
+        t = s["experts"]
+        out = torch.empty(
+            rows, HIDDEN, dtype=torch.bfloat16, device=rank.device
+        )
+        shared = None
+        if rows != 4:
+            shared = gemm_f32(t["shared_mid"], rank.w["shared_down"])
+            s["keep"].append(shared)
+        module.launch(
+            "combine",
+            rank.stream,
+            **common(rank),
+            **collective(rank, r),
+            shared_mid=t["shared_mid"],
+            shared_down=rank.w["shared_down"],
+            shared_product=shared,
+            routed=t["routed"],
+            route_weights=t["route_weights"],
+            route_scales=t["route_scales"],
+            logits=t["logits"],
+            slot_experts=t["slot_experts"],
+            second_scales=rank.second_scales,
+            combined=out,
+        )
+        s["block_out"] = out
+
+    for stage in (
+        attention_hyper,
+        attention,
+        output,
+        moe_hyper,
+        experts,
+        combine,
+    ):
+        each(stage)
+    if only is not None:
+        return states
+    for r in range(WORLD):
+        torch.cuda.synchronize(r)
+    return [
+        {
+            "hidden": s["moe"]["next"][:tokens],
+            "block_output": s["block_out"][:tokens],
+            "injection": s["moe"]["injection"][:tokens],
+            "chosen": s["chosen"][:tokens],
+        }
+        for s in states
+    ]
+
+
+ROW_FACTOR, ROW_NORM_FLOOR = 5.0, 0.1
+
+
+def compare(output, ref, tol: float) -> tuple[bool, str]:
+    """Relative L2 overall within `tol`, and every row within five times it."""
+    out, r = output.float(), ref.float()
+    if not torch.isfinite(out).all():
+        return False, "NaN or Inf"
+    diff = out - r
+    err = float(diff.norm() / r.norm().clamp(min=1e-12))
+    rows = diff.flatten(1).norm(dim=-1)
+    norms = r.flatten(1).norm(dim=-1)
+    floor = (ROW_NORM_FLOOR * norms.mean()).clamp(min=1e-12)
+    worst = float((rows / torch.maximum(norms, floor)).max())
+    return (
+        err <= tol and worst <= ROW_FACTOR * tol,
+        f"{err:.3e} (worst row {worst:.3e}, bound {tol:g})",
+    )
+
+
+def check(
+    step: Step, outputs: list[dict], bound: list[Bound], expect: dict
+) -> list[str]:
+    """Every bound the step misses, by name."""
+    failures, report = [], []
+    for name, tol in (
+        ("hidden", 2e-2),
+        ("injection", 0.12),
+        ("block_output", 0.25),
+    ):
+        for r in range(WORLD):
+            ok, message = compare(
+                outputs[r][name].to("cuda:0"), expect[name], tol
+            )
+            if r == 0:
+                report.append(f"{name}: {message}")
+            if not ok:
+                failures.append(f"rank {r} {name}: {message}")
+    slots = slots_of(step)
+    if step.kv == "bf16":
+        # The stage writes a BF16 cache itself and raises each written block's
+        # flags, as the runtime's write does.
+        for r in range(WORLD):
+            blocks = (slots // PAGE).to(bound[r].key_written.device)
+            for flags in (bound[r].key_written, bound[r].value_written):
+                if not bool((flags[blocks] == 1).all()):
+                    failures.append(f"rank {r}: a written block's flag is down")
+    for head in range(2):
+        b = bound[2 * head]
+        keys = decoded(b.keys, b.key_scales).to("cuda:0")
+        values = decoded(b.values, b.value_scales).to("cuda:0")
+        for name, plane, want in (
+            ("keys", keys, expect["new_rows"][head][0]),
+            ("values", values, expect["new_rows"][head][1]),
+        ):
+            got = plane[slots // PAGE, slots % PAGE]
+            ok, message = compare(got, want, 0.1)
+            report.append(f"new {name} head {head}: {message}")
+            if not ok:
+                failures.append(f"new {name}, head {head}: {message}")
+    for r in range(WORLD):
+        b = bound[r]
+        if expect["written_groups"]:
+            blocks = torch.tensor(
+                [g[0] for g in expect["written_groups"]],
+                device=b.index_keys.device,
+            )
+            within = torch.tensor(
+                [g[1] for g in expect["written_groups"]],
+                device=b.index_keys.device,
+            )
+            got = b.index_keys[blocks, within].to("cuda:0")
+            want = expect["index_keys"][
+                blocks.to("cuda:0"), within.to("cuda:0")
+            ]
+            ok, message = compare(got, want, 0.1)
+            if r == 0:
+                report.append(f"index keys: {message}")
+            if not ok:
+                failures.append(f"rank {r} index keys: {message}")
+        ring_keys = b.ring.view(torch.bfloat16)
+        ring_words = b.ring.view(torch.int32)
+        keys = torch.stack(
+            [
+                ring_keys[int(p) // 2 : int(p) // 2 + RING * INDEX_HEAD].view(
+                    RING, INDEX_HEAD
+                )
+                for p in b.ring_key_pages
+            ]
+        ).to("cuda:0")
+        words = torch.stack(
+            [
+                ring_words[int(p) // 4 : int(p) // 4 + RING * 4].view(RING, 4)
+                for p in b.ring_position_pages
+            ]
+        ).to("cuda:0")
+        ok, message = compare(
+            keys.flatten(0, 1), expect["ring_keys"].flatten(0, 1), 0.1
+        )
+        if not ok:
+            failures.append(f"rank {r} ring keys: {message}")
+        if not torch.equal(words, expect["ring_positions"]):
+            failures.append(f"rank {r} ring coordinates differ")
+    print(f"{step.batch}x{step.span} {step.kv}: " + "; ".join(report))
+    return failures
+
+
+def run_case(
+    module, ranks, buffer, batch, context, span, kv, seed=1
+) -> list[str]:
+    step = make_step(batch, context, span, kv, seed)
+    expect = reference(step)
+    bound = [bind(step, r) for r in range(WORLD)]
+    outputs = run(module, ranks, buffer, step, bound)
+    return check(step, outputs, bound, expect)
+
+
+#: Decode steps (one token a request) and verification steps (four), over
+#: contexts whose groups a histogram selector serves (300 to 8K), whose
+#: selection runs the partition selector (64K at many tokens) or the radix
+#: selector (64K at four tokens or fewer); four or fewer tokens run the module's
+#: four-row kernels, 32 its 32-row router, 256 its fused experts.
+CASES = [
+    (1, 300, 4, "bf16"),
+    (8, 3000, 4, "bf16"),
+    (8, 2100, 4, "bf16"),
+    (1, 8192, 4, "bf16"),
+    (32, 8192, 4, "bf16"),
+    (64, 8192, 4, "bf16"),
+    (1, 65536, 4, "bf16"),
+    (8, 65536, 4, "bf16"),
+    (1, 2100, 1, "bf16"),
+    (3, 2100, 1, "bf16"),
+    (4, 8192, 1, "bf16"),
+    (32, 8192, 1, "bf16"),
+    (100, 3000, 1, "bf16"),
+    (256, 2100, 1, "bf16"),
+    (2, 65536, 1, "bf16"),
+    (1, 8192, 4, "e4m3"),
+    (8, 3000, 4, "e4m3"),
+    (32, 2100, 1, "e4m3"),
+    (64, 8192, 4, "e4m3"),
+]
+
+
+@pytest.mark.parametrize(
+    ("batch", "context", "span", "kv"),
+    CASES,
+    ids=[f"{b}x{s}-{c}-{k}" for b, c, s, k in CASES],
+)
+def test_step_matches_definition(
+    module, ranks, buffer, batch, context, span, kv
+):
+    assert run_case(module, ranks, buffer, batch, context, span, kv) == []
+
+
+def test_long_context_step(module, ranks, buffer):
+    """One request of four tokens at 999 000 positions, the widest radix row."""
+    free = min(torch.cuda.mem_get_info(r)[0] for r in range(WORLD))
+    if free < 24 << 30:
+        pytest.skip("too little device memory for a million-position cache")
+    assert run_case(module, ranks, buffer, 1, 999_000, 4, "bf16") == []
+
+
+def test_mixed_order_in_one_process(module, ranks, buffer):
+    """Shapes of every path in one process, through one buffer.
+
+    A serving process runs every shape in some order: each step's numbers hold
+    whatever ran before it.
+    """
+    order = [
+        (64, 8192, 4, "bf16"),
+        (1, 300, 4, "bf16"),
+        (32, 8192, 1, "bf16"),
+        (1, 65536, 4, "bf16"),
+        (256, 2100, 1, "bf16"),
+        (3, 2100, 1, "e4m3"),
+        (8, 3000, 4, "bf16"),
+        (64, 8192, 4, "bf16"),
+        (1, 8192, 4, "bf16"),
+    ]
+    failures = []
+    for seed, case in enumerate(order, start=7):
+        failures += [
+            f"{case}: {f}"
+            for f in run_case(module, ranks, buffer, *case, seed=seed)
+        ]
+    assert failures == []
+
+
+def test_selection_ranks_the_boundary_exactly(module, ranks, buffer):
+    """Over more than 100 000 visible groups the 512th group's bin is ranked.
+
+    The radix selector's bin of the 512th best score holds on the order of a
+    thousand groups there for a few hundred slots. Each token's selected groups
+    must be its best 512 by score up to the selector's sub-bin resolution
+    (twelve more key bits, 2^-15 of a score), not the first members of the bin.
+    """
+    step = make_step(1, 600_000, 4, "bf16", seed=5)
+    bound = [bind(step, r) for r in range(WORLD)]
+    outputs = run(module, ranks, buffer, step, bound)
+    expect = reference(step)
+    chosen = outputs[0]["chosen"].to("cuda:0")
+    for token, scores in enumerate(expect["scores"]):
+        groups = chosen[token, : BLOCK_TOPK * COMPRESS : COMPRESS] // COMPRESS
+        picked = scores[groups.long()].sort(descending=True).values
+        best = scores.topk(BLOCK_TOPK).values
+        gap = float(((best - picked) / best.abs().clamp(min=1e-12)).max())
+        assert gap <= 2.0**-14, (
+            f"token {token}: a selected group {gap:.2e} below"
+        )

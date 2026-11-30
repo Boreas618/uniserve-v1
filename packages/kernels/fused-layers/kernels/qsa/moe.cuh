@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// The MoE block's routing and its combine: the router's logits and the shared expert's gate/up
+// products (one product by the `[840, 2560]` gate matrix), the exact top ten experts a token
+// takes with the softmax over their logits, the NVFP4 quantization of the block's input, and the
+// sum of the ten routed products, the shared expert's product gated by its sigmoid, and the
+// all-reduce over the ranks.
+//
+//   logits = x · gateᵀ                    [512 router | 160 gate | 160 up | 1 shared gate | pad]
+//   routes = top 10 of logits[:512],  weights = softmax over those ten
+//   shared = (silu(g) · u) · shared_downᵀ · sigmoid(logits[832])
+//   out    = all_reduce(Σ_k weight_k · second_scale_e · routed_k + shared)
+//
+// The quantization of `x` uses the experts' input global scale (`first_scales[513]`): a block of
+// 16 values takes the E4M3 scale `max|x| / 6 / global`, its values the nearest E2M1 code of
+// `x / (scale · global)`. A routed product is FP32 before its scale; `second_scales[e]` is
+// expert `e`'s weight scale times the intermediate's global scale.
+
+#pragma once
+
+namespace qsa {
+
+/// The entries of the experts' first scales past the 512 experts' (`fp4.h`): the global scale
+/// of the activation between the two products, then of the block's input.
+constexpr int INTERMEDIATE_GLOBAL = 512, INPUT_GLOBAL = 513, FIRST_SCALES = 514;
+
+__device__ __forceinline__ float max16(float x) {
+    #pragma unroll
+    for (int delta = 8; delta; delta >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, delta, 16));
+    return x;
+}
+
+__device__ __forceinline__ unsigned fp4_code(float v, float scale) {
+    float a = fminf(fabsf(v) / fmaxf(scale, 1.e-20f), 6.f);
+    unsigned c = (a > .25f) + (a > .75f) + (a > 1.25f) + (a > 1.75f)
+                 + (a > 2.5f) + (a > 3.5f) + (a > 5.f);
+    return c | (v < 0.f ? 8 : 0);
+}
+
+/// One 256-value tile of row `row` of `x` into NVFP4 codes and E4M3 block scales.
+__device__ __forceinline__ void route_quantize(const bf16* x, const float* first_scales,
+    uint8_t* packed, fp8* sf, int row, int tile) {
+    int d = tile * 256 + threadIdx.x;
+    const float global = first_scales[INPUT_GLOBAL];
+    float value = float(x[row * H + d]);
+    fp8 block_scale(fminf(max16(fabsf(value)) / 6.f / global, 448.f));
+    unsigned code = fp4_code(value, float(block_scale) * global);
+    unsigned next = __shfl_down_sync(0xffffffff, code, 1);
+    if ((d & 1) == 0) packed[row * (H / 2) + d / 2] = code | (next << 4);
+    if ((d & 15) == 0) sf[row * (H / 16) + d / 16] = block_scale;
+}
+
+__global__ void route_quantize_kernel(const bf16* x, const float* first_scales, uint8_t* packed,
+    fp8* sf) {
+    route_quantize(x, first_scales, packed, sf, blockIdx.x, blockIdx.y);
+}
+
+}  // namespace qsa
+
+namespace qsa_routing {
+using qsa::bf16;
+
+// Find the exact top-ten set, then normalize only those ten logits. Their internal order is free;
+// each route carries its own expert and weight.
+__device__ __forceinline__ void route_cutoff(const float* logits, int* counts,
+    int* route_rows, int* route_slots, float* route_weights, int* active,
+    int* slot_experts, int* slot_indices, bf16* shared_mid,
+    int rows, int stride, const float* second_scales = nullptr, float* route_scales = nullptr) {
+    using Scan = cub::BlockScan<int, 256>;
+    __shared__ typename Scan::TempStorage scan;
+    __shared__ int histogram[256], selected_rank, selected_count;
+    __shared__ unsigned selected_prefix;
+    __shared__ float top_values[10];
+    __shared__ int top_experts[10];
+    int row = blockIdx.x, lane = threadIdx.x % 32;
+    float keys[2]; unsigned ordered[2];
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        keys[j] = logits[row * stride + threadIdx.x + j * 256];
+        unsigned bits = __float_as_uint(keys[j]);
+        ordered[j] = keys[j] == keys[j]
+            ? bits ^ ((bits & 0x80000000u) ? 0xffffffffu : 0x80000000u) : 0xffffffffu;
+    }
+    unsigned prefix = 0, mask = 0;
+    int rank = 9;
+    #pragma unroll 1
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        histogram[threadIdx.x] = 0;
+        __syncthreads();
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            bool matches = (ordered[j] & mask) == prefix;
+            unsigned participants = __ballot_sync(0xffffffff, matches);
+            if (matches) {
+                int digit = (ordered[j] >> shift) & 255;
+                unsigned peers = __match_any_sync(participants, digit);
+                if (lane == __ffs(peers) - 1) atomicAdd(histogram + digit, __popc(peers));
+            }
+        }
+        __syncthreads();
+        int digit = 255 - threadIdx.x, count = histogram[digit], preceding;
+        Scan(scan).ExclusiveSum(count, preceding);
+        if (rank >= preceding && rank < preceding + count) {
+            selected_prefix = prefix | (unsigned(digit) << shift);
+            selected_rank = rank - preceding;
+            selected_count = count;
+        }
+        __syncthreads();
+        prefix = selected_prefix;
+        rank = selected_rank;
+        mask |= 255u << shift;
+        if (selected_count == 1) {
+            #pragma unroll
+            for (int j = 0; j < 2; ++j)
+                if ((ordered[j] & mask) == prefix) atomicExch(&selected_prefix, ordered[j]);
+            __syncthreads();
+            prefix = selected_prefix;
+            break;
+        }
+    }
+    int greater = 0, equal = 0;
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        greater += ordered[j] > prefix;
+        equal += ordered[j] == prefix;
+    }
+    int greater_offset, greater_total, equal_offset;
+    Scan(scan).ExclusiveSum(greater, greater_offset, greater_total);
+    __syncthreads();
+    Scan(scan).ExclusiveSum(equal, equal_offset);
+    __syncthreads();
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        int destination = -1;
+        if (ordered[j] > prefix) destination = greater_offset++;
+        else if (ordered[j] == prefix) {
+            int tie = equal_offset++;
+            if (tie < 10 - greater_total) destination = greater_total + tie;
+        }
+        if (destination >= 0) {
+            top_values[destination] = keys[j];
+            top_experts[destination] = threadIdx.x + j * 256;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float value = lane < 10 ? top_values[lane] : -CUDART_INF_F;
+        float maximum = value;
+        #pragma unroll
+        for (int delta = 16; delta; delta >>= 1)
+            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, delta));
+        float numerator = lane < 10 ? __expf(value - maximum) : 0.f;
+        float denominator = numerator;
+        #pragma unroll
+        for (int delta = 16; delta; delta >>= 1)
+            denominator += __shfl_xor_sync(0xffffffff, denominator, delta);
+        if (lane < 10) {
+            int expert = top_experts[lane], index = atomicAdd(counts + expert, 1);
+            if (index == 0) active[atomicAdd(counts + 512, 1)] = expert;
+            int slot = row * 10 + lane;
+            route_rows[expert * rows + index] = row;
+            route_slots[expert * rows + index] = slot;
+            slot_experts[slot] = expert;
+            slot_indices[slot] = index;
+            route_weights[slot] = numerator / denominator;
+            if (route_scales) route_scales[slot] = second_scales[expert];
+        }
+    }
+    if (threadIdx.x < 160) {
+        float a = logits[row * stride + 512 + threadIdx.x];
+        float b = logits[row * stride + 672 + threadIdx.x];
+        shared_mid[row * 160 + threadIdx.x] = __float2bfloat16_rn(
+            (a * (1.f / (1.f + __expf(-a)))) * b);
+    }
+}
+
+__global__ void route_cutoff_kernel(const float* logits, int* counts,
+    int* route_rows, int* route_slots, float* route_weights, int* active,
+    int* slot_experts, int* slot_indices, bf16* shared_mid,
+    int rows, int stride, const float* second_scales, float* route_scales) {
+    route_cutoff(logits, counts, route_rows, route_slots, route_weights, active,
+        slot_experts, slot_indices, shared_mid, rows, stride, second_scales, route_scales);
+}
+}  // namespace qsa_routing
+
+namespace qsa {
+
+/// The router's product, the routes and the quantized input of a four-token step, one
+/// cooperative launch: 53 blocks of the dense product, a grid barrier, then four blocks of
+/// routing beside 40 blocks of quantization.
+__global__ __launch_bounds__(256, 2) void gate_route_quantize_four_kernel(
+    const bf16* x, const uint4* weight, float* logits, int* counts,
+    int* route_rows, int* route_slots, float* route_weights, int* active,
+    int* slot_experts, int* slot_indices, bf16* shared_mid,
+    uint8_t* packed, fp8* sf, const float* first_scales) {
+    auto grid = cooperative_groups::this_grid();
+    int index = blockIdx.x * 256 + threadIdx.x;
+    dense_four_body<2560, true, true>(x, weight, logits, GATE_ROWS);
+    // The step's earlier kernels may still read this storage until the programmatic dependency
+    // completes; the counts are zeroed after it.
+    if (index <= EXPERTS) counts[index] = 0;
+    grid.sync();
+    if (blockIdx.x < 4)
+        qsa_routing::route_cutoff(logits, counts, route_rows, route_slots, route_weights,
+            active, slot_experts, slot_indices, shared_mid, 4, GATE_ROWS);
+    if (blockIdx.x >= 4 && blockIdx.x < 44) {
+        int tile = blockIdx.x - 4;
+        route_quantize(x, first_scales, packed, sf, tile / 10, tile % 10);
+    }
+}
+
+/// The same for a step of 32 tokens: four row groups of eight tokens, then the 32 tokens' routes
+/// and each route's down scale.
+__global__ __launch_bounds__(256, 2) void gate_route_quantize_thirtytwo_kernel(
+    const bf16* x, const uint4* weight, float* logits, int* counts,
+    int* route_rows, int* route_slots, float* route_weights, int* active,
+    int* slot_experts, int* slot_indices, bf16* shared_mid,
+    uint8_t* packed, fp8* sf, const float* first_scales, const float* second_scales,
+    float* route_scales) {
+    auto grid = cooperative_groups::this_grid();
+    int linear = blockIdx.y * gridDim.x + blockIdx.x;
+    int index = linear * 256 + threadIdx.x;
+    if (index <= EXPERTS) counts[index] = 0;
+    dense_four_body<2560, true, false, 8>(x + blockIdx.y * 8 * H, weight,
+        logits + blockIdx.y * 8 * GATE_ROWS, GATE_ROWS);
+    grid.sync();
+    if (blockIdx.y == 0 && blockIdx.x < 32)
+        qsa_routing::route_cutoff(logits, counts, route_rows, route_slots, route_weights,
+            active, slot_experts, slot_indices, shared_mid, 32, GATE_ROWS, second_scales,
+            route_scales);
+    for (int tile = linear; tile < 320; tile += gridDim.x * gridDim.y) {
+        route_quantize(x, first_scales, packed, sf, tile / 10, tile % 10);
+        __syncthreads();
+    }
+}
+
+/// The combine of a step of any token count and its all-reduce: eight output columns a thread,
+/// the ten routes' products by their weights and down scales, plus the gated shared expert.
+__global__ __launch_bounds__(128, 6) void expert_reduce_packed_collective_kernel(
+    const float* routed, const float* weights, const float* shared, const float* gate,
+    const float* route_scales, uint4* output, int packs, int gate_stride,
+    uint8_t* multicast, uint8_t* unicast, uint32_t* state, uint64_t stride, int rank) {
+    LamportPacked collective;
+    collective.initialize(multicast, unicast, state, stride, rank);
+    int index = blockIdx.x * blockDim.x + threadIdx.x;
+    uint4 payload{};
+    if (index < packs) {
+        int row = index / (H / 8), d = (index % (H / 8)) * 8;
+        float value[8] = {};
+        #pragma unroll
+        for (int k = 0; k < TOP; ++k) {
+            int slot = row * TOP + k;
+            float scale = route_scales[slot];
+            float weight = weights[slot];
+            float4 low = *reinterpret_cast<const float4*>(routed + int64_t(slot) * H + d);
+            float4 high = *reinterpret_cast<const float4*>(routed + int64_t(slot) * H + d + 4);
+            float values[8] = {low.x, low.y, low.z, low.w, high.x, high.y, high.z, high.w};
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) value[j] += values[j] * scale * weight;
+        }
+        float gain = sigmoid(gate[row * gate_stride + EXPERTS + 2 * ED]);
+        float4 low = *reinterpret_cast<const float4*>(shared + index * 8);
+        float4 high = *reinterpret_cast<const float4*>(shared + index * 8 + 4);
+        float values[8] = {low.x, low.y, low.z, low.w, high.x, high.y, high.z, high.w};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float even = value[j * 2] + values[j * 2] * gain;
+            float odd = value[j * 2 + 1] + values[j * 2 + 1] * gain;
+            reinterpret_cast<uint32_t*>(&payload)[j] = pack_bf16_pair(even, odd);
+        }
+    }
+    collective.exchange(payload, output, packs);
+}
+
+/// The combine of a four-token step and its all-reduce: four channels a warp share the shared
+/// expert's BF16 input over the four tokens, and the same warp adds the ten routed products.
+__global__ __launch_bounds__(32, 8) void expert_reduce_shared_four_kernel(const bf16* shared_mid,
+    const bf16* shared_weight, const float* routed, const float* route_weights,
+    const float* gate, const int* slot_experts, const float* second_scales, bf16* output,
+    int gate_stride, uint8_t* multicast, uint8_t* unicast, uint32_t* state, uint64_t stride,
+    int rank, int rows) {
+    LamportFour collective;
+    collective.initialize(multicast, unicast, state, stride, rank);
+    int lane = threadIdx.x, channel = blockIdx.x * 4 + lane / 8;
+    float even[4] = {}, odd[4] = {};
+    #pragma unroll
+    for (int tile = 0; tile < 3; ++tile) {
+        int k = tile * 64 + (lane % 8) * 8;
+        uint4 loaded = {0, 0, 0, 0};
+        if (k < ED) loaded = *reinterpret_cast<const uint4*>(shared_weight + channel * ED + k);
+        unsigned words[4] = {loaded.x, loaded.y, loaded.z, loaded.w};
+        float2 w[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) w[j] = unpack_bf16_pair(words[j]);
+        #pragma unroll
+        for (int row = 0; row < 4; ++row) {
+            uint4 value = {0, 0, 0, 0};
+            if (k < ED) value = *reinterpret_cast<const uint4*>(shared_mid + row * ED + k);
+            unsigned a[4] = {value.x, value.y, value.z, value.w};
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 pair = unpack_bf16_pair(a[j]);
+                even[row] = fmaf(pair.x, w[j].x, even[row]);
+                odd[row] = fmaf(pair.y, w[j].y, odd[row]);
+            }
+        }
+    }
+    float sums[4];
+    #pragma unroll
+    for (int row = 0; row < 4; ++row) {
+        float value = even[row] + odd[row];
+        #pragma unroll
+        for (int delta = 4; delta; delta >>= 1)
+            value += __shfl_xor_sync(0xffffffff, value, delta, 8);
+        sums[row] = __shfl_sync(0xffffffff, value, (lane % 4) * 8);
+    }
+    float final_value = 0.f;
+    if (lane < 16) {
+        int row = lane / 4, d = blockIdx.x * 4 + lane % 4;
+        float value = 0.f;
+        #pragma unroll
+        for (int k = 0; k < TOP; ++k) {
+            int slot = row * TOP + k, e = slot_experts[slot];
+            value += routed[int64_t(slot) * H + d] * second_scales[e] * route_weights[slot];
+        }
+        value += sums[row] * sigmoid(gate[row * gate_stride + EXPERTS + 2 * ED]);
+        final_value = value;
+    }
+    collective.exchange(final_value, output, rows);
+}
+
+}  // namespace qsa

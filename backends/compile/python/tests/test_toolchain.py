@@ -20,6 +20,7 @@ from evoserve_compile.toolchain import Toolchain
 FIELDS = {
     "interpreter",
     "driver",
+    "drivers",
     "kernels",
     "distributions",
     "triton",
@@ -119,3 +120,215 @@ def test_what_the_environment_installs_is_part_of_its_description(
     empty = toolchain.installed()
     (site / "hook.pth").write_text("import os\n")
     assert toolchain.installed() != empty
+
+
+def test_installed_is_independent_of_venv_and_sysroot_paths(
+    tmp_path: pathlib.Path, monkeypatch
+) -> None:
+    """Moving an environment to another path keeps ``installed()`` stable.
+
+    Any real code, script-body, env, or ``.pth`` hook change must still alter
+    the digest.
+    """
+    import base64
+    import hashlib
+    import importlib.metadata
+    import importlib.resources
+    import sysconfig
+
+    from evoserve_compile import toolchain
+
+    host_bin = tmp_path / "host-bin"
+    host_bin.mkdir()
+    host_python = host_bin / "python3.12"
+    host_python.write_bytes(b"")
+
+    def digest_b64(data: bytes) -> str:
+        return (
+            "sha256="
+            + base64.urlsafe_b64encode(hashlib.sha256(data).digest())
+            .rstrip(b"=")
+            .decode()
+        )
+
+    def make_env(
+        name: str,
+        *,
+        timestamp: int,
+        long_shebang: bool = False,
+        script_body: bytes = b"import sys\nsys.exit(0)\n",
+        pth_extra: str = "",
+        uv_env: dict[str, str] | None = None,
+    ) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path]:
+        root = tmp_path / name
+        src_compile = root / "backends" / "compile" / "python" / "src"
+        src_kernels = (
+            root / "backends" / "compile" / "python" / "kernels" / "src"
+        )
+        (src_compile / "evoserve_compile").mkdir(parents=True)
+        (src_kernels / "evoserve_kernels").mkdir(parents=True)
+        venv = root / "backends" / "compile" / "python" / ".venv"
+        scripts = venv / "bin"
+        site = venv / "lib" / "python3.12" / "site-packages"
+        scripts.mkdir(parents=True)
+        site.mkdir(parents=True)
+        # Real venvs symlink `<venv>/bin/python*` to the host interpreter.
+        python_exe = scripts / "python3"
+        python_exe.symlink_to(host_python)
+
+        # Regular wheel with a console script whose shebang embeds the venv.
+        if long_shebang:
+            shebang = (
+                b"#!/bin/sh\n"
+                + f"'''exec' '{python_exe}' \"$0\" \"$@\"\n' '''\n".encode()
+            )
+        else:
+            shebang = f"#!{python_exe}\n".encode()
+        tool_bytes = shebang + script_body
+        tool_path = scripts / "tool"
+        tool_path.write_bytes(tool_bytes)
+        wheel_dist = site / "sample_pkg-1.0.0.dist-info"
+        wheel_dist.mkdir()
+        (wheel_dist / "METADATA").write_text(
+            "Name: sample-pkg\nVersion: 1.0.0\n"
+        )
+        (wheel_dist / "RECORD").write_text(
+            f"../../../bin/tool,{digest_b64(tool_bytes)},{len(tool_bytes)}\n"
+            f"sample_pkg/__init__.py,sha256=abc,10\n"
+            f"sample_pkg-1.0.0.dist-info/RECORD,,\n"
+        )
+
+        # Editable evoserve-compile and evoserve-kernels distributions.
+        for dist_name, pkg_name, src_dir in (
+            ("evoserve_compile", "evoserve_compile", src_compile),
+            ("evoserve_kernels", "evoserve_kernels", src_kernels),
+        ):
+            dist_dir = site / f"{dist_name}-2.0.0.dist-info"
+            dist_dir.mkdir()
+            (dist_dir / "METADATA").write_text(
+                f"Name: {dist_name.replace('_', '-')}\nVersion: 2.0.0\n"
+            )
+            direct_url = json.dumps(
+                {
+                    "url": f"file://{src_dir.parent}",
+                    "dir_info": {"editable": True},
+                }
+            ).encode()
+            (dist_dir / "direct_url.json").write_bytes(direct_url)
+            uv_cache = json.dumps(
+                {
+                    "timestamp": {
+                        "secs_since_epoch": timestamp,
+                        "nanos_since_epoch": 0,
+                    },
+                    "commit": None,
+                    "tags": None,
+                    "env": uv_env or {},
+                    "directories": {
+                        "src": {
+                            "secs_since_epoch": timestamp - 5,
+                            "nanos_since_epoch": 0,
+                        }
+                    },
+                }
+            ).encode()
+            (dist_dir / "uv_cache.json").write_bytes(uv_cache)
+            pth_bytes = f"{src_dir}\n{pth_extra}".encode()
+            (site / f"{pkg_name}.pth").write_bytes(pth_bytes)
+            (dist_dir / "RECORD").write_text(
+                f"{dist_dir.name}/direct_url.json,"
+                f"{digest_b64(direct_url)},{len(direct_url)}\n"
+                f"{dist_dir.name}/uv_cache.json,"
+                f"{digest_b64(uv_cache)},{len(uv_cache)}\n"
+                f"{pkg_name}.pth,{digest_b64(pth_bytes)},{len(pth_bytes)}\n"
+                f"{dist_dir.name}/RECORD,,\n"
+            )
+        return venv, site, src_compile, src_kernels
+
+    orig_get_paths = sysconfig.get_paths
+    orig_distributions = importlib.metadata.distributions
+    orig_files = importlib.resources.files
+
+    def measure(
+        env: tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path],
+    ) -> str:
+        venv, site, src_compile, src_kernels = env
+        paths = dict(orig_get_paths())
+        paths["purelib"] = str(site)
+        paths["platlib"] = str(site)
+        paths["scripts"] = str(venv / "bin")
+        monkeypatch.setattr(sysconfig, "get_paths", lambda: paths)
+        monkeypatch.setattr(sys, "prefix", str(venv))
+        monkeypatch.setattr(sys, "executable", str(venv / "bin" / "python3"))
+        monkeypatch.setattr(
+            importlib.metadata,
+            "distributions",
+            lambda: list(orig_distributions(path=[str(site)])),
+        )
+
+        def fake_files(pkg: str):
+            if pkg == "evoserve_compile":
+                return src_compile / "evoserve_compile"
+            if pkg == "evoserve_kernels":
+                return src_kernels / "evoserve_kernels"
+            return orig_files(pkg)
+
+        monkeypatch.setattr(importlib.resources, "files", fake_files)
+        return toolchain.installed()
+
+    env_a = make_env("sysroot-a", timestamp=1_700_000_000)
+    env_b = make_env(
+        "sysroot-b-with-a-different-longer-checkout-path",
+        timestamp=1_800_000_000,
+        long_shebang=True,
+    )
+    digest_a = measure(env_a)
+    digest_b = measure(env_b)
+    assert digest_a == digest_b
+
+    # Any real change to script body, .pth hook, or uv env alters the digest.
+    changed_script = make_env(
+        "changed-script",
+        timestamp=1_700_000_000,
+        script_body=b"import sys\nsys.exit(1)\n",
+    )
+    changed_pth = make_env(
+        "changed-pth", timestamp=1_700_000_000, pth_extra="import os\n"
+    )
+    changed_env = make_env(
+        "changed-uv-env", timestamp=1_700_000_000, uv_env={"CC": "clang"}
+    )
+    assert measure(changed_script) != digest_a
+    assert measure(changed_pth) != digest_a
+    assert measure(changed_env) != digest_a
+
+
+def test_toolchain_cli_does_not_import_heavy_compilers() -> None:
+    """``toolchain --json`` must not eagerly import Triton or CuTe DSL."""
+    probe = "\n".join(
+        [
+            "import contextlib, io, sys",
+            "from evoserve_compile.__main__ import main",
+            "buf = io.StringIO()",
+            "with contextlib.redirect_stdout(buf):",
+            "    rc = main(['toolchain', '--json'])",
+            "assert rc == 0",
+            "heavy = ('triton', 'cutlass', 'torch')",
+            "loaded = [m for m in heavy if m in sys.modules]",
+            "assert not loaded, f'eagerly imported heavy modules: {loaded}'",
+        ]
+    )
+    subprocess.run([sys.executable, "-c", probe], check=True)
+
+
+def test_per_kind_driver_and_kernel_digests_are_scoped() -> None:
+    """Driver and kernel library digests expose per-kind scopes."""
+    description = described()
+    drivers = description["drivers"]
+    assert set(drivers) == {"triton", "cute_dsl", "cuda"}
+    for digest_hex in drivers.values():
+        assert re.fullmatch(r"[0-9a-f]{64}", digest_hex)
+    assert drivers["triton"] != drivers["cuda"]
+    kernels = description["kernels"]["available"]
+    assert re.fullmatch(r"[0-9a-f]{64}", kernels["python_digest"])
+    assert kernels["python_digest"] != kernels["digest"]

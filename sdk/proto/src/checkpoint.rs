@@ -170,12 +170,18 @@ pub struct Locks {
     /// The base release a pipeline export continues, which its contract pins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
+    /// The drafter released as a checkpoint of its own (`speculative_config.model`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drafter: Option<String>,
 }
 
 impl Locks {
     /// Whether no checkpoint has a lock.
     pub fn is_empty(&self) -> bool {
-        self.model.is_none() && self.adapter.is_none() && self.base.is_none()
+        self.model.is_none()
+            && self.adapter.is_none()
+            && self.base.is_none()
+            && self.drafter.is_none()
     }
 }
 

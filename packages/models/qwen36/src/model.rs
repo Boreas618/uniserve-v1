@@ -4,7 +4,7 @@ use layers::nn::{
     Embedding, GatedDeltaConfig, GatedDeltaNet, Head, Heads, Partial, Pipeline, RmsNorm, Rotary,
     SparseMoe, attention_context, sample,
 };
-use layers::ops::{Accept, AcceptArgs, DEFAULT_SPAN};
+use layers::ops::DEFAULT_SPAN;
 use layers::prelude::*;
 use layers::quantization::Quantization;
 use qwen3_vl::{ImageRules, VisionConfig, VisionTower};
@@ -12,7 +12,7 @@ use qwen3_vl::{ImageRules, VisionConfig, VisionTower};
 use crate::attention::{AttentionCoords, GatedAttention};
 use crate::config::{Config, LayerType, TextConfig};
 use crate::moe::sparse_moe;
-use crate::mtp::Mtp;
+use crate::mtp::{Drafting, Mtp};
 
 /// What one request keeps on the device.
 pub struct Qwen36State {
@@ -26,7 +26,7 @@ pub struct Qwen36State {
     pub image: Context,
     /// The multi-token-prediction drafter's keys and values (the draft cache), declared when the
     /// checkpoint carries the drafter (`mtp_num_hidden_layers`), whether or not the deployment
-    /// speculates (`crate::mtp::draft_context`).
+    /// speculates (`layers::nn::draft_context`).
     pub mtp: Option<Context>,
 }
 
@@ -405,9 +405,7 @@ impl Model for Qwen36 {
             .content(),
             mtp: match &self.mtp {
                 Some(mtp) => Some(mtp.context()),
-                None => self
-                    .draft_kv
-                    .map(|kv| crate::mtp::draft_context(kv, 0)),
+                None => self.draft_kv.map(|kv| layers::nn::draft_context(kv, 0)),
             },
         }
     }
@@ -418,7 +416,7 @@ impl Model for Qwen36 {
     /// choice reads the host's facts only (`unissued`), so it waits for no step in flight.
     fn next(&self, request: &Request) -> Option<Forward> {
         match (request.unissued(), &self.mtp) {
-            (0, Some(mtp)) => Some(Forward::new("verify", mtp.drafts() as u32 + 1)),
+            (0, Some(mtp)) => Some(Forward::new("verify", mtp.chain().drafts() as u32 + 1)),
             (0, None) => Some(Forward::new("forward", 1)),
             (left, _) => Some(Forward::new("forward", left)),
         }
@@ -467,24 +465,13 @@ impl Model for Qwen36 {
             .as_mut()
             .ok_or_else(|| Error::new("MTP drafter enabled without lent `mtp` context"))?;
 
+        let drafter = Drafting { mtp, target: self };
         if is_verify {
-            let tokens = ids.len();
-            let mut commit = Tensor::temporary(&[tokens], DType::U32);
-            let mut committed = Tensor::temporary(&[tokens], DType::U32);
-            call::<Accept>(AcceptArgs {
-                chosen: &chosen,
-                ids,
-                parents,
-                offsets,
-                rates: mtp.rates(),
-                draws,
-                commit: &mut commit,
-                committed: &mut committed,
-            })?;
+            let (commit, committed) = mtp.chain().accept(&chosen, ids, parents, offsets, draws)?;
             drop(chosen);
 
-            let proposal = mtp.propose(
-                self,
+            let proposal = mtp.chain().propose(
+                &drafter,
                 (following, logits),
                 positions,
                 (&cos, &sin),
@@ -501,8 +488,8 @@ impl Model for Qwen36 {
                 .hidden(normalized));
         }
 
-        let proposal = mtp.propose(
-            self,
+        let proposal = mtp.chain().propose(
+            &drafter,
             (following, logits),
             positions,
             (&cos, &sin),

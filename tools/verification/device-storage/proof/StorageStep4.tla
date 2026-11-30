@@ -12,9 +12,9 @@ USE Assumptions DEF Design, WellFormed
 -----------------------------------------------------------------------------
 THEOREM StepTsStart ==
   ASSUME IndInv, TsStart
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ TaskInv /\ ReservedLive /\ QuotaBound
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ ts.st = "down" /\ ~ts.conn
         /\ ts' = [st |-> "up", conn |-> TRUE, alive |-> TRUE, res |-> [x \in Slots |-> 0], starts |-> ts.starts + 1]
         /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, task, rs>>
@@ -51,16 +51,16 @@ THEOREM StepTsStart ==
     <2> QED
       BY <1>0, <2>2 DEF QuotaBound, Fits
   <1>6. ProcInv' /\ TensorInv'
-    BY <1>1, ProcKept, TensorKept DEF IndInv
+    BY <1>1, ProcKept, TensorKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5, <1>6 DEF IndInv
+    BY <1>2, <1>3, <1>4, <1>5, <1>6 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepTsReserve ==
   ASSUME IndInv, NEW g \in Gpus, NEW i \in Items, NEW b \in Bytes \cup {0}, TsReserve(g, {<<i, b>>})
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ ReservedLive /\ QuotaBound
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1> DEFINE R == {<<i, b>>}
              res1 == Reserved(ts.res, g, R)
   <1>1. /\ ts.conn
@@ -90,7 +90,7 @@ THEOREM StepTsReserve ==
     <2>1. ts'.st = ts.st /\ ts'.alive = ts.alive
       BY <1>0, <1>1 DEF TypeInv, TsType, TsRec
     <2> QED
-      BY <1>1, <2>1 DEF IndInv, TaskInv
+      BY <1>1, <2>1 DEF IndInv, CoreInv, TaskInv
   <1>5. ReservedLive'
     <2>1. ts'.conn = ts.conn
       BY <1>0, <1>1 DEF TypeInv, TsType, TsRec
@@ -129,16 +129,16 @@ THEOREM StepTsReserve ==
     <2> QED
       BY <2>2, <2>3
   <1>7. ProcInv' /\ TensorInv'
-    BY <1>1, ProcKept, TensorKept DEF IndInv
+    BY <1>1, ProcKept, TensorKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>3, <1>4, <1>5, <1>6, <1>7 DEF IndInv
+    BY <1>3, <1>4, <1>5, <1>6, <1>7 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepTsDie ==
   ASSUME IndInv, TsDie
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ TaskInv
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ ts' = [ts EXCEPT !.alive = FALSE]
         /\ task' = [t \in Tasks |-> [task[t] EXCEPT !.inflight = FALSE]]
         /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, rs>>
@@ -173,7 +173,7 @@ THEOREM StepTsDie ==
     <2>1. ts'.conn = ts.conn /\ ts'.res = ts.res
       BY <1>0, <1>1 DEF TypeInv, TsType, TsRec
     <2> QED
-      BY <1>1, <2>1 DEF IndInv, ReservedLive, Connected
+      BY <1>1, <2>1 DEF IndInv, CoreInv, ReservedLive, Connected
   <1>5. QuotaBound'
     <2>1. ts'.res = ts.res
       BY <1>0, <1>1 DEF TypeInv, TsType, TsRec
@@ -194,18 +194,18 @@ THEOREM StepTsDie ==
       <3> QED
         BY <1>1, <3>4 DEF HasLimit, Stated, Limit
     <2> QED
-      BY <1>0, <2>2 DEF IndInv, QuotaBound, Fits
+      BY <1>0, <2>2 DEF IndInv, CoreInv, QuotaBound, Fits
   <1>6. ProcInv' /\ TensorInv'
-    BY <1>1, ProcKept, TensorKept DEF IndInv
+    BY <1>1, ProcKept, TensorKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5, <1>6 DEF IndInv
+    BY <1>2, <1>3, <1>4, <1>5, <1>6 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepTsClose ==
   ASSUME IndInv, TsClose
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ TaskInv /\ ReservedLive /\ QuotaBound
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ ts' = [ts EXCEPT !.conn = FALSE, !.res = [x \in Slots |-> 0]]
         /\ task' = [t \in Tasks |-> IF task[t].st = "run"
                                     THEN [task[t] EXCEPT !.st = "lost", !.reaped = ts.st = "down"]
@@ -296,16 +296,16 @@ THEOREM StepTsClose ==
     <2> QED
       BY <1>0, <1>2, <2>1, QuotaMonotone
   <1>6. ProcInv' /\ TensorInv'
-    BY <1>1, ProcKept, TensorKept DEF IndInv
+    BY <1>1, ProcKept, TensorKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5, <1>6 DEF IndInv
+    BY <1>2, <1>3, <1>4, <1>5, <1>6 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepTsReap ==
   ASSUME IndInv, TsReap
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ TaskInv
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ ts.st = "up" /\ ~ts.alive
         /\ ts' = [ts EXCEPT !.st = "down"]
         /\ task' = [t \in Tasks |-> IF task[t].st = "lost" THEN [task[t] EXCEPT !.st = "done"] ELSE task[t]]
@@ -344,7 +344,7 @@ THEOREM StepTsReap ==
     <2>1. ts'.conn = ts.conn /\ ts'.res = ts.res
       BY <1>0, <1>1 DEF TypeInv, TsType, TsRec
     <2> QED
-      BY <1>1, <2>1 DEF IndInv, ReservedLive, Connected
+      BY <1>1, <2>1 DEF IndInv, CoreInv, ReservedLive, Connected
   <1>5. QuotaBound'
     <2>1. ts'.res = ts.res
       BY <1>0, <1>1 DEF TypeInv, TsType, TsRec
@@ -365,18 +365,18 @@ THEOREM StepTsReap ==
       <3> QED
         BY <1>1, <3>4 DEF HasLimit, Stated, Limit
     <2> QED
-      BY <1>0, <2>2 DEF IndInv, QuotaBound, Fits
+      BY <1>0, <2>2 DEF IndInv, CoreInv, QuotaBound, Fits
   <1>6. ProcInv' /\ TensorInv'
-    BY <1>1, ProcKept, TensorKept DEF IndInv
+    BY <1>1, ProcKept, TensorKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5, <1>6 DEF IndInv
+    BY <1>2, <1>3, <1>4, <1>5, <1>6 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepTsSettle ==
   ASSUME IndInv, TsSettle
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ TaskInv
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ task' = [t \in Tasks |-> IF task[t].st = "lost" /\ task[t].reaped
                                     THEN [task[t] EXCEPT !.st = "done"] ELSE task[t]]
         /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
@@ -411,20 +411,20 @@ THEOREM StepTsSettle ==
     <2> QED
       BY <1>0, <1>1, <2>1 DEF TaskInv
   <1>4. ProcInv' /\ TensorInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept DEF IndInv
+    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>3, <1>4 DEF IndInv
+    BY <1>2, <1>3, <1>4 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepSubmit ==
   ASSUME IndInv, NEW c \in Procs, NEW t \in Tasks, NEW srcs \in SUBSET Ids, NEW dsts \in SUBSET Ids,
          NEW prio \in Priorities, NEW dl \in BOOLEAN, Submit(c, t, srcs, dsts, prio, dl)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ TaskInv
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ task' = [task EXCEPT ![t] = [st |-> "run", owner |-> c, prio |-> prio, regions |-> srcs \cup dsts,
                                         cancel |-> FALSE, deadline |-> dl, left |-> Chunks, inflight |-> FALSE,
-                                        reaped |-> FALSE]]
+                                        reaped |-> FALSE, dkey |-> None, dsto |-> 0, dst |-> "none"]]
         /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
     BY DEF Submit
   <1>2. TypeInv'
@@ -440,16 +440,16 @@ THEOREM StepSubmit ==
     <2> QED
       BY <1>0, <1>1, <2>1 DEF TaskInv
   <1>4. ProcInv' /\ TensorInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept DEF IndInv
+    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>3, <1>4 DEF IndInv
+    BY <1>2, <1>3, <1>4 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepCancel ==
   ASSUME IndInv, NEW c \in Procs, NEW t \in Tasks, Cancel(c, t)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ TaskInv
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ task' = [task EXCEPT ![t].cancel = TRUE]
         /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
     BY DEF Cancel
@@ -478,16 +478,16 @@ THEOREM StepCancel ==
     <2> QED
       BY <1>0, <1>1, <2>1, <2>2 DEF TaskInv
   <1>4. ProcInv' /\ TensorInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept DEF IndInv
+    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>3, <1>4 DEF IndInv
+    BY <1>2, <1>3, <1>4 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepExpire ==
   ASSUME IndInv, NEW t \in Tasks, Expire(t)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ TaskInv
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ task' = [task EXCEPT ![t].cancel = TRUE]
         /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
     BY DEF Expire
@@ -516,16 +516,16 @@ THEOREM StepExpire ==
     <2> QED
       BY <1>0, <1>1, <2>1, <2>2 DEF TaskInv
   <1>4. ProcInv' /\ TensorInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept DEF IndInv
+    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>3, <1>4 DEF IndInv
+    BY <1>2, <1>3, <1>4 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepStartChunk ==
   ASSUME IndInv, NEW t \in Tasks, StartChunk(t)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ TaskInv
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ ts.alive /\ Queued(t)
         /\ task' = [task EXCEPT ![t].inflight = TRUE]
         /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
@@ -558,16 +558,16 @@ THEOREM StepStartChunk ==
     <2> QED
       BY <1>0, <1>1, <2>1, <2>2, <2>3, <2>4 DEF TaskInv
   <1>4. ProcInv' /\ TensorInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept DEF IndInv
+    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>3, <1>4 DEF IndInv
+    BY <1>2, <1>3, <1>4 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepEndChunk ==
   ASSUME IndInv, NEW t \in Tasks, EndChunk(t)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ TaskInv
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ task[t].inflight
         /\ task' = [task EXCEPT ![t].inflight = FALSE, ![t].left = @ - 1]
         /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
@@ -598,16 +598,16 @@ THEOREM StepEndChunk ==
     <2> QED
       BY <1>0, <1>1, <2>1, <2>2 DEF TaskInv
   <1>5. ProcInv' /\ TensorInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept DEF IndInv
+    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>3, <1>4, <1>5 DEF IndInv
+    BY <1>3, <1>4, <1>5 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepTsReport ==
   ASSUME IndInv, NEW t \in Tasks, TsReport(t)
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ TaskInv
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ ~task[t].inflight
         /\ task' = [task EXCEPT ![t].st = "done"]
         /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, rs>>
@@ -636,16 +636,16 @@ THEOREM StepTsReport ==
     <2> QED
       BY <1>0, <1>1, <2>1, <2>2 DEF TaskInv
   <1>4. ProcInv' /\ TensorInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept DEF IndInv
+    BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>3, <1>4 DEF IndInv
+    BY <1>2, <1>3, <1>4 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepRestartControl ==
   ASSUME IndInv, BeginRestart \/ Agree \/ GiveUp
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ RsType'
         /\ UNCHANGED <<sess, dep, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task>>
     BY <1>0 DEF BeginRestart, Agree, GiveUp, TypeInv, RsType, RsRec
@@ -653,16 +653,16 @@ THEOREM StepRestartControl ==
     BY <1>0, <1>1 DEF TypeInv, DepType, HconnType, ProcType, ShotType, TenType, StoType,
        LimitsType, ResType, LostType, WonlyType, SessType, TsType, TaskType
   <1>3. ProcInv' /\ TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound'
-    BY <1>1, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept DEF IndInv
+    BY <1>1, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>2, <1>3 DEF IndInv
+    BY <1>2, <1>3 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepHandover ==
   ASSUME IndInv, Handover
-  PROVE  IndInv'
+  PROVE  CoreInv'
   <1>0. TypeInv /\ TaskInv /\ ReservedLive /\ QuotaBound
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. /\ ts' = [ts EXCEPT !.st = "down", !.conn = FALSE, !.alive = FALSE, !.res = [x \in Slots |-> 0]]
         /\ task' = [t \in Tasks |-> [task[t] EXCEPT !.inflight = FALSE,
                                      !.st = IF @ \in {"run", "lost"} THEN "orphan" ELSE @]]
@@ -739,7 +739,7 @@ THEOREM StepHandover ==
     <2> QED
       BY <1>0, <1>3, <2>1, QuotaMonotone
   <1>7. ProcInv' /\ TensorInv'
-    BY <1>2, ProcKept, TensorKept DEF IndInv
+    BY <1>2, ProcKept, TensorKept DEF IndInv, CoreInv
   <1> QED
-    BY <1>3, <1>4, <1>5, <1>6, <1>7 DEF IndInv
+    BY <1>3, <1>4, <1>5, <1>6, <1>7 DEF IndInv, CoreInv
 =============================================================================

@@ -162,18 +162,25 @@ fn lockfile_digest(path: &Path) -> anyhow::Result<[u8; 32]> {
 ///
 /// The manifest cannot be read or is no valid manifest, or it changed while it was read.
 fn manifest_at(path: &Path) -> anyhow::Result<Option<([u8; 32], index::Manifest)>> {
-    let Some((_, digest)) = index::digest_if_present(path)? else {
+    let Some((_, digest, read_bytes)) = index::digest_if_present_with_bytes(path, true)? else {
         return Ok(None);
     };
     if let Some(manifest) = index::manifest(&digest) {
         return Ok(Some((digest, manifest)));
     }
-    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    ensure!(
-        sha256(&bytes) == digest,
-        "{} changed while it was read: read the package again",
-        path.display()
-    );
+    let bytes = match read_bytes {
+        Some(bytes) => bytes,
+        None => {
+            let bytes =
+                std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+            ensure!(
+                sha256(&bytes) == digest,
+                "{} changed while it was read: read the package again",
+                path.display()
+            );
+            bytes
+        }
+    };
     let manifest = read_manifest(&bytes).with_context(|| format!("reading {}", path.display()))?;
     index::keep_manifest(&digest, manifest.clone());
     Ok(Some((digest, manifest)))
@@ -573,6 +580,22 @@ fn qualified_packages(lock: &toml::Table) -> anyhow::Result<Vec<toml::Table>> {
 /// reads and compiles, which its module names by path and never reads as it is built.
 pub const KERNELS: &str = "kernels";
 
+/// The root prefix stripped from file paths when covering a source's digest and matching
+/// placements in a shared source tree: the outermost ancestor of `directory` whose `Cargo.toml`
+/// belongs to the source, falling back to `directory`.
+///
+/// For a member of a workspace (such as `<sysroot>/packages/builtins`), stripping the workspace
+/// root keeps every sibling workspace crate and `Cargo.lock` path-independent across sysroot
+/// directory moves, so identical built-in packages at two checkouts share one digest and reuse the
+/// compiled `.wasm` artifact. For a standalone package with its own `[workspace]`, this is
+/// `directory` itself.
+pub(super) fn cover_root(directory: &Path, mut has_manifest: impl FnMut(&Path) -> bool) -> &Path {
+    directory
+        .ancestors()
+        .filter(|ancestor| has_manifest(&ancestor.join(MANIFEST)))
+        .last()
+        .unwrap_or(directory)
+}
 /// What [`source`] read of a package: what its module is built from, its digest, and the kernel
 /// sources of the path packages it depends on.
 pub struct Read {
@@ -698,9 +721,9 @@ pub fn source(directory: &Path, sysroot: &Path) -> anyhow::Result<Read> {
     let digested = service::fork_join(&files, |&(package, path)| -> anyhow::Result<Digested> {
         let file = directories[package].join(path);
         if path.starts_with(KERNELS) {
-            let (_, digest) = index::digest(&file)?;
+            let (_, digest, bytes) = index::digest_with_bytes(&file)?;
             let digest = hex(&digest);
-            keep_kernel_file(&digest, &file)?;
+            keep_kernel_file(&digest, &file, bytes.as_deref())?;
             return Ok(Digested::Kernel(digest));
         }
         if path == Path::new(MANIFEST) {
@@ -719,21 +742,18 @@ pub fn source(directory: &Path, sysroot: &Path) -> anyhow::Result<Read> {
     .collect::<anyhow::Result<Vec<Digested>>>()?;
     service::logging::phase("digest", digesting);
 
-    // What each file of the copy is covered by, by its name ([`digest_of`]).
-    let mut covered: BTreeMap<String, (u64, [u8; 32])> = BTreeMap::new();
-    let named = |file: &Path| {
-        file.strip_prefix(&base)
-            .unwrap_or(file)
-            .to_string_lossy()
-            .into_owned()
-    };
+    // Collect every source file and its covered (length, digest) before stripping `cover_root`,
+    // because workspace manifests added in `beside` determine the outermost workspace root of
+    // `directory` identically to [`digest_of`].
+    let mut covered_paths: Vec<(PathBuf, (u64, [u8; 32]))> = Vec::new();
     let mut source = BTreeMap::new();
     let mut kernels = proto::config::Kernels::new();
     let lockfile = workspace_root.join(LOCKFILE);
     if let Some((length, digest)) = index::digest_if_present(&lockfile)? {
-        covered.insert(named(&lockfile), (length, digest));
+        let placed_path = placed(&lockfile);
+        covered_paths.push((placed_path.clone(), (length, digest)));
         source.insert(
-            placed(&lockfile),
+            placed_path,
             Content::File {
                 path: lockfile,
                 digest,
@@ -744,6 +764,7 @@ pub fn source(directory: &Path, sysroot: &Path) -> anyhow::Result<Read> {
     for (&(package, path), digested) in files.iter().zip(digested) {
         let root = &directories[package];
         let file = root.join(path);
+        let placed_path = placed(&file);
         let digest = match digested {
             Digested::Kernel(digest) => {
                 let kernel = path.strip_prefix(KERNELS).unwrap_or(path);
@@ -751,15 +772,15 @@ pub fn source(directory: &Path, sysroot: &Path) -> anyhow::Result<Read> {
                 continue;
             }
             Digested::Manifest(digest, length, bare) => {
-                covered.insert(named(&file), (length, bare));
+                covered_paths.push((placed_path.clone(), (length, bare)));
                 digest
             }
             Digested::File(length, digest) => {
-                covered.insert(named(&file), (length, digest));
+                covered_paths.push((placed_path.clone(), (length, digest)));
                 digest
             }
         };
-        source.insert(placed(&file), Content::File { path: file, digest });
+        source.insert(placed_path, Content::File { path: file, digest });
     }
     for (root, held) in directories.iter().zip(held) {
         if held.is_empty() {
@@ -797,6 +818,7 @@ pub fn source(directory: &Path, sysroot: &Path) -> anyhow::Result<Read> {
         }
     }
     for file in beside {
+        let placed_path = placed(&file);
         let content = if file.file_name() == Some(MANIFEST.as_ref()) {
             // The copy holds the workspace of its own packages, which its digest covers.
             let bytes =
@@ -805,7 +827,7 @@ pub fn source(directory: &Path, sysroot: &Path) -> anyhow::Result<Read> {
                 .with_context(|| format!("reading {}", file.display()))?;
             let bare =
                 bare_manifest(&copied).with_context(|| format!("reading {}", file.display()))?;
-            covered.insert(named(&file), (bare.len() as u64, sha256(&bare)));
+            covered_paths.push((placed_path.clone(), (bare.len() as u64, sha256(&bare))));
             Content::Workspace {
                 path: file.clone(),
                 digest: sha256(&bytes),
@@ -813,13 +835,24 @@ pub fn source(directory: &Path, sysroot: &Path) -> anyhow::Result<Read> {
             }
         } else {
             let (length, digest) = index::digest(&file)?;
-            covered.insert(named(&file), (length, digest));
+            covered_paths.push((placed_path.clone(), (length, digest)));
             Content::File {
                 path: file.clone(),
                 digest,
             }
         };
-        source.insert(placed(&file), content);
+        source.insert(placed_path, content);
+    }
+
+    let cover = cover_root(directory, |path| source.contains_key(path));
+    let mut covered: BTreeMap<String, (u64, [u8; 32])> = BTreeMap::new();
+    for (file, entry) in covered_paths {
+        let name = file
+            .strip_prefix(cover)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .into_owned();
+        covered.insert(name, entry);
     }
     service::logging::timed("index", index::save);
     Ok(Read {
@@ -836,9 +869,10 @@ pub fn source(directory: &Path, sysroot: &Path) -> anyhow::Result<Read> {
 /// its bytes it writes them with ([`copy::write`]).
 ///
 /// The digest is the lowercase hexadecimal SHA-256, in the files' names' order, of each file's
-/// name (its path in `directory`, or its own path outside it), length and SHA-256 of the bytes it
-/// is covered by: its bytes, or for a manifest (`Cargo.toml`) its bytes without the deployment's
-/// options ([`bare_manifest`]). It is the digest [`source`] names the source it read by.
+/// name (relative to [`cover_root`], or its own path outside it), length and SHA-256 of the bytes
+/// it is covered by: its bytes, or for a manifest (`Cargo.toml`) its bytes without the
+/// deployment's options ([`bare_manifest`]). It is the digest [`source`] names the source it read
+/// by.
 ///
 /// # Errors
 ///
@@ -847,12 +881,15 @@ pub fn digest_of(
     directory: &Path,
     files: &BTreeMap<String, Vec<u8>>,
 ) -> anyhow::Result<(String, BTreeMap<String, [u8; 32]>)> {
+    let cover = cover_root(directory, |path| {
+        files.contains_key(path.to_string_lossy().as_ref())
+    });
     let entries: Vec<(&String, &Vec<u8>)> = files.iter().collect();
     let read = service::fork_join(&entries, |(path, bytes)| -> anyhow::Result<_> {
         let object = sha256(bytes);
         let file = Path::new(path.as_str());
         let named = file
-            .strip_prefix(directory)
+            .strip_prefix(cover)
             .unwrap_or(file)
             .to_string_lossy()
             .into_owned();
@@ -944,12 +981,13 @@ pub fn keep_kernel(digest: &str, contents: &[u8]) -> anyhow::Result<()> {
 }
 
 /// Keeps the kernel source `file`, of digest `digest`, on this host unless the host keeps that
-/// digest already: the file is read only then, and kept only when it still holds those bytes.
+/// digest already: reuses `already_read` when [`index::digest_with_bytes`] just read the bytes
+/// from disk, and otherwise reads the file only when absent and verifies its digest before writing.
 ///
 /// # Errors
 ///
 /// As [`keep_kernel`], or a file that cannot be read or changed since it was digested.
-fn keep_kernel_file(digest: &str, file: &Path) -> anyhow::Result<()> {
+fn keep_kernel_file(digest: &str, file: &Path, already_read: Option<&[u8]>) -> anyhow::Result<()> {
     // A kept kernel source is never removed, so one this process found kept is not looked up
     // again.
     static KEPT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
@@ -963,13 +1001,18 @@ fn keep_kernel_file(digest: &str, file: &Path) -> anyhow::Result<()> {
         service::lock(known).insert(digest.to_owned());
         return Ok(());
     }
-    let contents = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
-    ensure!(
-        hex(&sha256(&contents)) == digest,
-        "{} changed since the package was read: read the package again",
-        file.display()
-    );
-    keep_kernel(digest, &contents)?;
+    if let Some(contents) = already_read {
+        keep_kernel(digest, contents)?;
+    } else {
+        let contents =
+            std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+        ensure!(
+            hex(&sha256(&contents)) == digest,
+            "{} changed since the package was read: read the package again",
+            file.display()
+        );
+        keep_kernel(digest, &contents)?;
+    }
     service::lock(known).insert(digest.to_owned());
     Ok(())
 }

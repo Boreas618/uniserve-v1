@@ -362,6 +362,7 @@ pub(crate) fn page_work(cache: Arc<Mutex<KvCacheMemory>>, stream: Option<Stream>
                 if !restores.is_empty() {
                     cache.copy_states(&restores, stream.as_ref())?;
                 }
+                cache.trace_forward_pages(batch, tables, stream.as_ref())?;
             }
             PageWork::Ended => {
                 for wait in copied.drain(..) {

@@ -275,6 +275,77 @@ impl Op for Sample {
     }
 }
 
+/// Overwrites each row's logits with the distribution [`Sample`] draws that row's token from,
+/// under the same sampling record the step lends (`evoserve::sampling::lent`).
+///
+/// The logits are contiguous `[rows, vocabulary]` F32. Row `r` becomes the probability of each
+/// token: a token of the row's kept set (its shaping, then top-k, nucleus and min-p, ties at the
+/// boundary kept lowest token id first) holds its mass over the kept total, and every other token
+/// zero. A step whose rows are all greedy, which `sample` serves by each row's largest shaped
+/// logit, gets one-hot rows at that choice (an all-zero row where the row holds no numeric
+/// logit). In a step that draws, a row whose kept set is unusable becomes all zero, and the
+/// record's validity reports it as `sample` reports it. A step that lends no record (a
+/// drafter's) gets one-hot rows at each row's largest raw logit.
+///
+/// The operator reads the logits before it overwrites them, so a step that also samples or
+/// scores the same logits calls those operators first.
+pub struct Distribution;
+
+pub struct DistributionArgs<'a> {
+    /// `[rows, vocabulary]` F32, contiguous: read as the rows' logits, written as their
+    /// distributions.
+    pub logits: &'a mut Tensor,
+}
+
+impl Op for Distribution {
+    const NAME: &'static str = "distribution";
+    type Args<'a> = DistributionArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut DistributionArgs<'_>) -> Vec<Arg<'a>> {
+        vec![Arg::Write(arguments.logits)]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<DistributionArgs<'a>> {
+        let [logits] = listed(Self::NAME, arguments)?;
+        Ok(DistributionArgs {
+            logits: logits.write()?,
+        })
+    }
+}
+
+operator! {
+    /// A sublayer's boundary over an FP32 residual stream with sandwich norms and a gated
+    /// residual (Ergo's), per row and in FP32:
+    ///
+    /// ```text
+    /// shared   = bf16(rmsnorm(shared) · shared_weight)         when `shared` is bound
+    /// branch   = bf16(branch + shared)                          when `shared` is bound
+    /// branch   = rmsnorm(branch) · post_weight
+    /// c        = sigmoid(gate)
+    /// residual = c · branch + sqrt(1 − c²) · residual           in place
+    /// next     = rmsnorm(residual) · next_weight                 rounded to next's type
+    /// ```
+    ///
+    /// `rmsnorm(x) = x / sqrt(mean(x²) + eps)`, every weight applied as stored, the residual
+    /// coefficient evaluated without the cancellation of `1 − c²` at large `gate`
+    /// (`c · sqrt(2 e^−gate + e^−2·gate)` from `gate = 1` on). `branch` and `shared` are
+    /// `[rows, width]` BF16 (the sublayer's reduced output, the shared expert's before its norm),
+    /// `residual` `[rows, width]` F32, the weights and `gate` `[width]` F32, `next` `[rows,
+    /// width]` (the next projection's input). With `branch` unbound the operator normalizes the
+    /// residual alone into `next`, the stack's first norm, and leaves the residual as it is.
+    GatedResidualNorm, GatedResidualNormArgs = "gated_residual_norm" {
+        branch: read,
+        shared: read,
+        shared_weight: read,
+        post_weight: read,
+        gate: read,
+        residual: write,
+        next_weight: read,
+        eps: float,
+        next: write,
+    }
+}
+
 /// `residual = x + residual`, then `out = rms_norm(residual) · weight` (or `· (1 + weight)`).
 pub struct AddRmsNorm;
 
@@ -521,7 +592,9 @@ impl Op for Rotary {
     }
 }
 
-/// Each head of `query` and `key`, `[tokens, heads, head_dim]`, RMS-normalized and rotated in place.
+/// Each head of `query` and `key`, `[tokens, heads, head_dim]`, RMS-normalized over the whole
+/// head with one `[head_dim]` weight per side, then rotated in place by the token's rotary
+/// factors: the leading `2 · cos.width()` channels of every head turn.
 pub struct QkNormRope;
 
 pub struct QkNormRopeArgs<'a> {
@@ -529,10 +602,18 @@ pub struct QkNormRopeArgs<'a> {
     pub key: &'a mut Tensor,
     pub query_weight: &'a Tensor,
     pub key_weight: &'a Tensor,
+    /// `[tokens, pairs]` cosine factors, one per turned channel pair; unbound for a layer with
+    /// no position encoding (NoPE), whose heads are normalized and not rotated. Bound exactly
+    /// when `sin` is.
     pub cos: &'a Tensor,
+    /// `[tokens, pairs]` sine factors; unbound exactly when `cos` is.
     pub sin: &'a Tensor,
     pub eps: f32,
     pub centred: bool,
+    /// Which channels turn together: adjacent pairs `(2i, 2i + 1)` when set (GPT-J's layout,
+    /// Hugging Face's `is_neox_style=False`), split halves `(i, i + pairs)` otherwise
+    /// (GPT-NeoX's). A call without factors turns none, whatever this states.
+    pub interleaved: bool,
 }
 
 impl Op for QkNormRope {
@@ -545,25 +626,36 @@ impl Op for QkNormRope {
             Arg::Write(arguments.key),
             Arg::Read(arguments.query_weight),
             Arg::Read(arguments.key_weight),
-            Arg::Read(arguments.cos),
-            Arg::Read(arguments.sin),
+            Arg::read_bound(arguments.cos),
+            Arg::read_bound(arguments.sin),
             Arg::from(arguments.eps),
             Arg::from(usize::from(arguments.centred)),
+            Arg::from(usize::from(arguments.interleaved)),
         ]
     }
 
     fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<QkNormRopeArgs<'a>> {
-        let [query, key, query_weight, key_weight, cos, sin, eps, centred] =
-            listed(Self::NAME, arguments)?;
+        let [
+            query,
+            key,
+            query_weight,
+            key_weight,
+            cos,
+            sin,
+            eps,
+            centred,
+            interleaved,
+        ] = listed(Self::NAME, arguments)?;
         Ok(QkNormRopeArgs {
             query: query.write()?,
             key: key.write()?,
             query_weight: query_weight.read()?,
             key_weight: key_weight.read()?,
-            cos: cos.read()?,
-            sin: sin.read()?,
+            cos: cos.bound()?,
+            sin: sin.bound()?,
             eps: eps.float()?,
             centred: centred.integer::<u64>()? != 0,
+            interleaved: interleaved.integer::<u64>()? != 0,
         })
     }
 }
@@ -576,6 +668,13 @@ pub const DEFAULT_SPAN: usize = i32::MAX as usize;
 /// `present`, then attends each of the step's `query` tokens causally over the positions its row
 /// holds: `out` is `[tokens, heads, head_dim]` in the query's type, each query head reading the
 /// key-value head of its group. `max_kv_len` is the longest key run the deployment serves.
+///
+/// A query at position `p` sees the keys `[p − window + 1, p]` of its row, itself included, as
+/// a sliding-window layer attends (Hugging Face's sliding mask, vLLM's
+/// `per_layer_sliding_window`); `window` 0 is unbounded, every key up to `p`. A windowed call
+/// reads no key before the earliest window of its queries, so the context may release the
+/// blocks wholly before it (`Context::window` of at least `window` positions), whose table
+/// entries then name no page.
 pub struct PagedAttention;
 
 pub struct PagedAttentionArgs<'a> {
@@ -605,6 +704,9 @@ pub struct PagedAttentionArgs<'a> {
     /// Step span override (`0` packed/prefill, `>= 1` strided decode/verify, [`DEFAULT_SPAN`]
     /// for the lent context's default).
     pub span: usize,
+    /// The keys each query sees, its own included: `[p − window + 1, p]` for a query at
+    /// position `p`; `0` for every key up to `p`.
+    pub window: usize,
 }
 
 impl Op for PagedAttention {
@@ -627,6 +729,7 @@ impl Op for PagedAttention {
             Arg::read_bound(arguments.queries),
             Arg::read_bound(arguments.slots),
             Arg::from(arguments.span),
+            Arg::from(arguments.window),
         ]
     }
 
@@ -646,6 +749,7 @@ impl Op for PagedAttention {
             queries,
             slots,
             span,
+            window,
         ] = listed(Self::NAME, arguments)?;
         Ok(PagedAttentionArgs {
             query: query.read()?,
@@ -662,6 +766,7 @@ impl Op for PagedAttention {
             queries: queries.bound()?,
             slots: slots.bound()?,
             span: span.integer()?,
+            window: window.integer()?,
         })
     }
 }
@@ -989,6 +1094,15 @@ pub mod activation {
     pub const GELU: usize = 1;
     pub const GELU_TANH: usize = 2;
     pub const SIGMOID: usize = 3;
+    /// `relu(x)²`, a non-gated activation: the expert's first product has no gate rows and
+    /// the activation applies to its one product (`up`) alone.
+    pub const RELU2: usize = 4;
+
+    /// Whether `activation` gates a second product (`act(gate) · up`) rather than applying to
+    /// one product alone.
+    pub const fn gated(activation: usize) -> bool {
+        activation != RELU2
+    }
 }
 
 /// `out = activation(gate) · value`.

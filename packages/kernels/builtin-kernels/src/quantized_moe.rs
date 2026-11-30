@@ -21,7 +21,8 @@
 //!   the weight-only products' helpers (`linear/dequant/dequant_tile.py`) and accumulates in FP32.
 
 use layers::ops::{
-    DequantFusedMoe, DequantFusedMoeArgs, NVFP4_BLOCK, Nvfp4FusedMoe, Nvfp4FusedMoeArgs, activation,
+    DequantFusedMoe, DequantFusedMoeArgs, MX_BLOCK, Mxfp4FusedMoe, Mxfp4FusedMoeArgs, NVFP4_BLOCK,
+    Nvfp4FusedMoe, Nvfp4FusedMoeArgs, activation,
 };
 use evoserve::checkpoint::Layout;
 use evoserve::compute::{self, Arg, Constant, Grid, Source, Value};
@@ -37,7 +38,7 @@ use crate::quantized::{
     require_half, require_scale, require_unbound,
 };
 use crate::triton::{
-    F32_PTR_UNALIGNED, I32_ARG, activation_name, bound, extent, fill, native_dtype_code,
+    F32_ARG, F32_PTR_UNALIGNED, I32_ARG, activation_name, bound, extent, fill, native_dtype_code,
     row_stride,
 };
 
@@ -72,6 +73,46 @@ const NVFP4_DOWN: Source = Source::Cuda {
     module: "build",
 };
 
+const MXFP8_ROWS: Source = Source::Triton {
+    files: &[evoserve::kernel_file!("mxfp8_rows.py", "moe/mxfp8_rows.py")],
+    module: "mxfp8_rows",
+    kernel: "_mxfp8_rows_kernel",
+};
+
+const MXFP4_UP: Source = Source::Cuda {
+    files: &[
+        evoserve::kernel_file!("build.py", "moe/mxfp4_up_build.py"),
+        evoserve::kernel_file!("mxfp4_options.py", "moe/mxfp4_options.py"),
+        evoserve::kernel_file!("mxfp4_up.cu", "moe/mxfp4_up.cu"),
+        evoserve::kernel_file!("mxfp4_up.h", "moe/mxfp4_up.h"),
+        evoserve::kernel_file!("routed_gemm.h", "moe/routed_gemm.h"),
+    ],
+    module: "build",
+};
+
+const MXFP4_DOWN: Source = Source::Cuda {
+    files: &[
+        evoserve::kernel_file!("build.py", "moe/mxfp4_down_build.py"),
+        evoserve::kernel_file!("mxfp4_options.py", "moe/mxfp4_options.py"),
+        evoserve::kernel_file!("mxfp4_down.cu", "moe/mxfp4_down.cu"),
+        evoserve::kernel_file!("mxfp4_down.h", "moe/mxfp4_down.h"),
+        evoserve::kernel_file!("routed_gemm.h", "moe/routed_gemm.h"),
+    ],
+    module: "build",
+};
+
+const COMBINE_NORMED: Source = Source::Triton {
+    files: &[evoserve::kernel_file!(
+        "combine_normed.py",
+        "moe/combine_normed.py"
+    )],
+    module: "combine_normed",
+    kernel: "_combine_normed_kernel",
+};
+
+/// The blocks of 32 elements one MXFP8 encoding program covers.
+const MXFP8_BLOCKS: usize = 16;
+
 const DEQUANT_EXPERTS: Source = Source::Triton {
     files: &[
         evoserve::kernel_file!("dequant_experts.py", "moe/dequant_experts.py"),
@@ -92,6 +133,7 @@ const DEQUANT_TILES: [usize; 2] = [16, 32];
 
 pub(crate) fn register() {
     register::kernel::<Nvfp4FusedMoe>("", Nvfp4Experts);
+    register::kernel::<Mxfp4FusedMoe>("", Mxfp4Experts);
     register::kernel::<DequantFusedMoe>("", DequantExperts);
 }
 
@@ -401,6 +443,295 @@ impl Kernel<Nvfp4FusedMoe> for Nvfp4Experts {
 
         combine(&products, &expanded_to_permuted, a.weights, a.out)
     }
+}
+
+/// `mxfp4_fused_moe`: the tokens' MXFP8 encoding, the sort, trtllm-gen's two routed
+/// block-scaled products and the combine, normalizing each route by its expert's output norm
+/// when the block states one.
+struct Mxfp4Experts;
+
+impl Kernel<Mxfp4FusedMoe> for Mxfp4Experts {
+    fn launch(&self, a: Mxfp4FusedMoeArgs<'_>) -> Result<()> {
+        const NAME: &str = "mxfp4_fused_moe";
+
+        // The second product writes BF16 rows, which the combine sums into an output of their
+        // type.
+        if a.hidden.dtype() != DType::Bf16 {
+            return Err(Error::new(format!(
+                "{NAME}: hidden is {}; the MXFP4 products serve bf16 rows",
+                a.hidden.dtype().name()
+            )));
+        }
+        let (tokens, hidden) = matrix(NAME, "hidden", a.hidden)?;
+        let gated = activation::gated(a.activation);
+        let activation = match a.activation {
+            activation::RELU2 => "relu2",
+            activation::SILU => "silu",
+            other => {
+                return Err(Error::new(format!(
+                    "{NAME}: the products' epilogues apply relu2 or gate with silu, not code {other}"
+                )));
+            }
+        };
+        let [held, up_rows, _] = stack(NAME, "up", a.up)?;
+        let width = match gated {
+            true => up_rows / 2,
+            false => up_rows,
+        };
+
+        // The products tile both stacks' rows by the MMA's 128 weight rows and contract whole
+        // 128x4 scale atoms (4 blocks of 32 elements) of `hidden` and `width`.
+        if !up_rows.is_multiple_of(TILE_COLUMNS)
+            || !hidden.is_multiple_of(TILE_COLUMNS)
+            || !width.is_multiple_of(4 * MX_BLOCK)
+        {
+            return Err(Error::new(format!(
+                "{NAME}: experts of {width} columns over {hidden} features; the up stack's rows \
+                 ({up_rows}) and hidden are whole {TILE_COLUMNS}-row tiles and the width whole \
+                 {}-element scale atoms",
+                4 * MX_BLOCK
+            )));
+        }
+        let blocks = |rows: usize, columns: usize| [held, rows, columns / MX_BLOCK];
+        require_dense(NAME, "up", a.up, &[held, up_rows, hidden / 2], &[DType::U8])?;
+        require_dense(
+            NAME,
+            "up_scales",
+            a.up_scales,
+            &Mxfp4FusedMoe::up_scales(a.activation).extents(&blocks(up_rows, hidden)),
+            &[DType::U8],
+        )?;
+        require_dense(
+            NAME,
+            "down",
+            a.down,
+            &[held, hidden, width / 2],
+            &[DType::U8],
+        )?;
+        require_dense(
+            NAME,
+            "down_scales",
+            a.down_scales,
+            &Mxfp4FusedMoe::DOWN_SCALES.extents(&blocks(hidden, width)),
+            &[DType::U8],
+        )?;
+        if a.norm.is_bound() {
+            require_dense(NAME, "norm", a.norm, &[held, hidden], &[DType::F32])?;
+        }
+
+        let routing = Routing {
+            ids: a.ids,
+            weights: a.weights,
+            live: a.live,
+            experts: a.experts,
+            first: a.first,
+            held,
+        };
+        let top = routing.top(NAME, tokens)?;
+        require_dense(NAME, "out", a.out, &[tokens, hidden], &[DType::Bf16])?;
+        if tokens == 0 {
+            return Ok(());
+        }
+        if top == 0 {
+            return fill(a.out, 0.0);
+        }
+
+        // The tokens' MXFP8 encoding, block scales row-major: the first product gathers each
+        // permuted row's token, codes and scales alike.
+        let mut x_codes = Tensor::temporary(&[tokens, hidden], DType::U8);
+        let mut x_scales = Tensor::temporary(&[tokens, hidden / MX_BLOCK], DType::U8);
+        encode_mxfp8(a.hidden, &mut x_codes, &mut x_scales)?;
+
+        // The tile is FlashInfer's for the step's extents, the cluster of two where the extents
+        // fill it, as the NVFP4 products choose theirs.
+        let tile = token_tile(tokens * top, held, &TILE_TOKENS);
+        let (cluster_rows, cluster_columns) = cluster(tile, (width, hidden));
+        let Sorted {
+            rows,
+            tile_to_expert,
+            tile_to_limit,
+            expanded_to_permuted,
+            permuted_to_token,
+            padded,
+            working,
+            ..
+        } = routing.sort(tile)?;
+
+        let constants = |first: bool| -> Vec<Constant> {
+            let mut constants: Vec<Constant> = vec![
+                ("hidden", Value::from(hidden)),
+                ("intermediate", Value::from(width)),
+                ("experts", Value::from(held)),
+                ("top", Value::from(top)),
+                ("tile", Value::from(vec![tile as i64, TILE_COLUMNS as i64])),
+                (
+                    "cluster",
+                    Value::from(vec![cluster_rows as i64, cluster_columns as i64]),
+                ),
+            ];
+            if first {
+                constants.push(("activation", Value::Text(activation)));
+            }
+            constants
+        };
+        let tactic = || {
+            [
+                Arg::from(tokens),
+                Arg::from(rows),
+                Arg::from(hidden),
+                Arg::from(width),
+                Arg::from(held),
+                Arg::from(top),
+                Arg::from(tile),
+                Arg::from(TILE_COLUMNS),
+                Arg::from(cluster_rows),
+                Arg::from(cluster_columns),
+            ]
+        };
+
+        // The activated rows, MXFP8-encoded by the first product's epilogue, their block scales
+        // in the layout of the token tile's second product; the 128x4 extents of the permuted
+        // rows hold either layout, since the rows are whole tiles.
+        let mut activated = Tensor::temporary(&[rows, width], DType::U8);
+        let mut activated_scales = Tensor::temporary(
+            &Mxfp4FusedMoe::DOWN_SCALES.extents(&[rows, width / MX_BLOCK]),
+            DType::U8,
+        );
+        let mut workspace = Tensor::temporary(&[GEMM_WORKSPACE], DType::U8);
+        let up = compute::module(MXFP4_UP, &constants(true))?;
+        let mut arguments = vec![
+            Arg::Read(&x_codes),
+            Arg::Read(&x_scales),
+            Arg::Read(a.up),
+            Arg::Read(a.up_scales),
+            Arg::Read(&tile_to_expert),
+            Arg::Read(&tile_to_limit),
+            Arg::Read(&permuted_to_token),
+            Arg::Read(&working),
+            Arg::Read(&padded),
+            Arg::Write(&mut activated),
+            Arg::Write(&mut activated_scales),
+            Arg::Write(&mut workspace),
+            Arg::from(GEMM_WORKSPACE),
+        ];
+        arguments.extend(tactic());
+        arguments.push(Arg::from(native_dtype_code(DType::U8)));
+        compute::launch(&up, Grid::linear(1), &mut arguments)?;
+        drop((x_codes, x_scales, permuted_to_token));
+
+        let mut products = Tensor::temporary(&[rows, hidden], DType::Bf16);
+        let down = compute::module(MXFP4_DOWN, &constants(false))?;
+        let mut arguments = vec![
+            Arg::Read(&activated),
+            Arg::Read(&activated_scales),
+            Arg::Read(a.down),
+            Arg::Read(a.down_scales),
+            Arg::Read(&tile_to_expert),
+            Arg::Read(&tile_to_limit),
+            Arg::Read(&working),
+            Arg::Read(&padded),
+            Arg::Write(&mut products),
+            Arg::Write(&mut workspace),
+            Arg::from(GEMM_WORKSPACE),
+        ];
+        arguments.extend(tactic());
+        arguments.push(Arg::from(native_dtype_code(DType::Bf16)));
+        compute::launch(&down, Grid::linear(1), &mut arguments)?;
+        drop((activated, activated_scales, workspace));
+        drop((tile_to_limit, padded, working));
+
+        match a.norm.is_bound() {
+            false => combine(&products, &expanded_to_permuted, a.weights, a.out),
+            true => combine_normed(
+                &products,
+                (&expanded_to_permuted, a.weights, &tile_to_expert),
+                (a.norm, a.eps),
+                tile,
+                a.out,
+            ),
+        }
+    }
+}
+
+/// The MXFP8 encoding of the BF16 rows `x` (`moe/mxfp8_rows.py`): E4M3 `codes` and row-major
+/// UE8M0 `scales` of 32 elements.
+fn encode_mxfp8(x: &Tensor, codes: &mut Tensor, scales: &mut Tensor) -> Result<()> {
+    let (rows, columns) = (x.len(), x.width());
+    let program = compute::module(
+        MXFP8_ROWS,
+        &[
+            ("x_ptr", pointer(x)),
+            ("codes_ptr", pointer(codes)),
+            ("scales_ptr", pointer(scales)),
+            ("rows", I32_ARG),
+            ("columns", I32_ARG),
+            ("x_stride", I32_ARG),
+            ("BLOCKS", Value::from(MXFP8_BLOCKS)),
+            ("num_warps", Value::Integer(4)),
+        ],
+    )?;
+    compute::launch(
+        &program,
+        Grid::new([rows, (columns / MX_BLOCK).div_ceil(MXFP8_BLOCKS), 1]),
+        &mut [
+            Arg::Read(x),
+            Arg::Write(codes),
+            Arg::Write(scales),
+            Arg::from(rows),
+            Arg::from(columns),
+            Arg::from(row_stride(x)),
+        ],
+    )
+}
+
+/// Each token's weighted sum of its held routes' `products`, each route normalized by its
+/// expert's row of `norm` first (`moe/combine_normed.py`): `expanded` maps a route to its
+/// permuted row, `tile_to_expert` a tile of `tile` permuted rows to its held expert.
+fn combine_normed(
+    products: &Tensor,
+    (expanded, weights, tile_to_expert): (&Tensor, &Tensor, &Tensor),
+    (norm, eps): (&Tensor, f32),
+    tile: usize,
+    out: &mut Tensor,
+) -> Result<()> {
+    let (tokens, top) = (weights.len(), weights.width());
+    let hidden = out.width();
+    let block = hidden.next_power_of_two();
+    let program = compute::module(
+        COMBINE_NORMED,
+        &[
+            ("products_ptr", pointer(products)),
+            ("expanded_ptr", pointer(expanded)),
+            ("weights_ptr", pointer(weights)),
+            ("tile_to_expert_ptr", pointer(tile_to_expert)),
+            ("norm_ptr", pointer(norm)),
+            ("out_ptr", pointer(out)),
+            ("tokens", I32_ARG),
+            ("eps", F32_ARG),
+            ("TOP", Value::from(top)),
+            ("HIDDEN", Value::from(hidden)),
+            ("TILE", Value::from(tile)),
+            ("BLOCK", Value::from(block)),
+            (
+                "num_warps",
+                Value::Integer(if block >= 4096 { 16 } else { 8 }),
+            ),
+        ],
+    )?;
+    compute::launch(
+        &program,
+        Grid::linear(tokens),
+        &mut [
+            Arg::Read(products),
+            Arg::Read(expanded),
+            Arg::Read(weights),
+            Arg::Read(tile_to_expert),
+            Arg::Read(norm),
+            Arg::Write(out),
+            Arg::from(tokens),
+            Arg::from(eps),
+        ],
+    )
 }
 
 /// `dequant_fused_moe`: the sort, the weight-only program's gated first product and second

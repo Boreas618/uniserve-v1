@@ -222,6 +222,49 @@ pub(crate) fn attach(
     Ok((connection, window))
 }
 
+/// Connects to another leader daemon's process socket at `address`, as a planned leader handover
+/// asks (`Attach::process`), says hello as engine `engine` of `deployment` in `agreed`, and reads
+/// its welcome without claiming storage anew (this process keeps its existing storage claim).
+///
+/// # Errors
+///
+/// When the connection cannot be made, or the daemon closes it or refuses this engine.
+pub(crate) fn attach_process(
+    address: &str,
+    deployment: &str,
+    engine: u64,
+    agreed: proto::Version,
+) -> Result<Connection> {
+    let mut connection = address
+        .parse()
+        .map_err(std::io::Error::from)
+        .and_then(|endpoint| Connection::connect(&endpoint))
+        .with_context(|| {
+            format!("connecting to the attaching daemon's process socket {address}")
+        })?;
+    let offer = agreed.offer();
+    connection.deliver(&proto::process::Hello {
+        oldest: offer.oldest(),
+        newest: offer.newest(),
+        build: compile::sysroot::engine_build(),
+        peer: Some(proto::process::hello::Peer::Engine(
+            proto::process::Engine {
+                deployment: deployment.to_owned(),
+                engine,
+                interface: proto::process::Interface::Process as i32,
+            },
+        )),
+    })?;
+    let welcome: proto::process::Welcome = next(&mut connection)
+        .context("the attaching daemon closed the process interface before its welcome")?;
+    if let Some(refusal) = welcome.refusal {
+        return Err(anyhow::Error::new(refusal)
+            .context("the attaching daemon refused this engine's process interface"));
+    }
+    proto::agreed(offer, welcome.version).map_err(anyhow::Error::msg)?;
+    Ok(connection)
+}
+
 /// The hello of the request interface in the versions `offer`, and the daemon's welcome: the
 /// event window it states and the version it agreed on.
 fn hello(
@@ -399,13 +442,14 @@ fn receive_part(
 ///
 /// When the thread cannot start.
 pub(crate) fn read_commands(
+    link: u64,
     connection: Connection,
     inbox: Sender<Input>,
     relay: Arc<super::egress::Relay>,
 ) -> Result<JoinHandle<()>> {
     let closing = inbox.clone();
     read(
-        "commands".to_owned(),
+        format!("commands-{link}"),
         connection,
         // The process interface passes no descriptor to the engine. An answer to a package's
         // outbound connection ask goes to the asker, which waits for it on its own thread.
@@ -415,9 +459,12 @@ pub(crate) fn read_commands(
             })) => match command.kind.map(|kind| relay.answer(kind)) {
                 Some(None) => true,
                 kind => inbox
-                    .send(Input::Command(Some(Box::new(proto::process::Command {
-                        kind: kind.flatten(),
-                    }))))
+                    .send(Input::Command(
+                        link,
+                        Some(Box::new(proto::process::Command {
+                            kind: kind.flatten(),
+                        })),
+                    ))
                     .is_ok(),
             },
             // An exit names a group this process does not supervise, and this process sends no
@@ -429,7 +476,7 @@ pub(crate) fn read_commands(
             None => true,
         },
         move || {
-            let _ = closing.send(Input::Command(None));
+            let _ = closing.send(Input::Command(link, None));
         },
     )
 }
@@ -590,5 +637,73 @@ mod tests {
         assert_eq!(media.len(), 2);
         assert_eq!(media[0].bytes(), b"0123456789");
         assert_eq!(media[1].bytes(), b"abc");
+    }
+
+    /// Re-attaching the process interface during a leader handover performs `Hello`/`Welcome`
+    /// as `Interface::Process` in the agreed version without re-sending `Request::Claim`.
+    #[test]
+    fn attach_process_greets_new_leader_without_reclaiming_storage() {
+        let listener = Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = listener.endpoint().to_string();
+        let agreed = proto::Version(proto::HANDOVER);
+
+        let server = std::thread::spawn(move || {
+            let mut conn = loop {
+                if let Some(conn) = listener.try_accept().unwrap() {
+                    break conn;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            let hello: proto::process::Hello = next(&mut conn).unwrap();
+            assert_eq!(hello.oldest, proto::HANDOVER);
+            assert_eq!(hello.newest, proto::HANDOVER);
+            match hello.peer {
+                Some(proto::process::hello::Peer::Engine(engine)) => {
+                    assert_eq!(engine.deployment, "dep");
+                    assert_eq!(engine.engine, 7);
+                    assert_eq!(engine.interface, proto::process::Interface::Process as i32);
+                }
+                other => panic!("expected Engine peer hello, got {other:?}"),
+            }
+            conn.deliver(&proto::process::Welcome {
+                build: proto::BUILD.to_owned(),
+                nodes: Vec::new(),
+                refusal: None,
+                version: proto::HANDOVER,
+                lease_ms: 0,
+                handover_status: None,
+            })
+            .unwrap();
+            conn
+        });
+
+        let mut attached = attach_process(&addr, "dep", 7, agreed).unwrap();
+        let mut peer = server.join().unwrap();
+        // Verify no `Request::Claim` was sent on the re-attached process link.
+        assert!(
+            peer.try_recv::<proto::process::Upstream>()
+                .unwrap()
+                .is_none()
+        );
+        // And commands flow down the attached process link.
+        peer.deliver(&proto::process::Downstream {
+            kind: Some(downstream::Kind::Event(proto::process::Event {
+                kind: Some(proto::process::event::Kind::Command(
+                    proto::process::Command {
+                        kind: Some(proto::process::command::Kind::Pause(
+                            proto::process::Pause { paused: true },
+                        )),
+                    },
+                )),
+            })),
+        })
+        .unwrap();
+        let received: proto::process::Downstream = next(&mut attached).unwrap();
+        assert!(matches!(
+            received.kind,
+            Some(downstream::Kind::Event(proto::process::Event {
+                kind: Some(proto::process::event::Kind::Command(_)),
+            }))
+        ));
     }
 }

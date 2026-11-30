@@ -42,11 +42,7 @@ pub(crate) fn built_in() -> (registry::Module, Option<registry::Module>, Numeric
 /// What the kernels of the tests' schedulers compute with: the numerics of the built-in packages
 /// of no device slice and no kernel source, compiled for no device.
 pub(crate) fn numerics() -> Numerics {
-    let build = compile::Build {
-        toolchain: "meta".to_owned(),
-        target: "meta".to_owned(),
-        device: "meta".to_owned(),
-    };
+    let build = compile::Build::new("meta", "meta", "meta");
     Numerics::of(&build, ("", &proto::config::Kernels::new()), None)
 }
 

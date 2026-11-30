@@ -2,13 +2,15 @@
 (***************************************************************************)
 (* The properties of steps of DeviceStorage, proved for every step of      *)
 (* [Next]_vars case by case: S2 Scoped and SessionScoped, S3 HandsOver,    *)
-(* S5 Retired and S6 PriorityOrder. Each rests on IndInv (StorageStep);    *)
+(* S5 Retired, S6 PriorityOrder and S9 DeriveComplete. Each rests on      *)
+(* IndInv (StorageStep);                                                    *)
 (* Scoped rests also on SharedInv, inductive beside IndInv: a read-only    *)
 (* tensor has no writer and no standby, so a relocation that carries a     *)
 (* copy to its target, with the copy's writer and standbys, grants no      *)
 (* writer and no standby. Then                                             *)
 (*     Spec => []SharedInv                                                 *)
-(*     Spec => Scoped, SessionScoped, HandsOver, Retired, PriorityOrder    *)
+(*     Spec => Scoped, SessionScoped, HandsOver, Retired, PriorityOrder,   *)
+(*             DeriveComplete                                              *)
 (***************************************************************************)
 EXTENDS StorageStep
 
@@ -32,7 +34,7 @@ THEOREM StepPriority ==
   ASSUME IndInv, [Next]_vars
   PROVE  [PriorityStep]_vars
   <1>0. TypeInv
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   (* A step that puts no chunk in flight keeps the order. *)
   <1>1. (\A t \in Tasks : task'[t].inflight => task[t].inflight) => PriorityStep
     BY DEF PriorityStep
@@ -111,6 +113,8 @@ THEOREM StepPriority ==
                \/ \E t \in Tasks :
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
     <2>1. PICK p \in Procs :
                \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)
                \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
@@ -131,18 +135,22 @@ THEOREM StepPriority ==
                \/ \E t \in Tasks :
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
       BY <1>4
     <2>2. CASE Disconnect(p)
                \/ \E t \in Tasks :
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
       <3>1. \A t \in Tasks : task'[t].inflight => task[t].inflight
         <4> SUFFICES ASSUME NEW t \in Tasks PROVE task'[t].inflight => task[t].inflight
           OBVIOUS
         <4>1. task[t] \in TaskRec
           BY <1>0 DEF TypeInv, TaskType
         <4> QED
-          BY <1>0, <2>2, <4>1 DEF Disconnect, Cancel, Submit, TypeInv, TaskType, TaskRec
+          BY <1>0, <2>2, <4>1 DEF Disconnect, Cancel, Submit, Derive, TypeInv, TaskType, TaskRec
       <3> QED
         BY <1>1, <3>1
     <2>3. CASE (\E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c))
@@ -228,8 +236,18 @@ THEOREM StepPriority ==
         BY <1>1, <3>1
     <2> QED
       BY <2>1, <2>2, <2>3
+  <1>9. CASE \E t \in Tasks, b \in Sizes : DeriveEnd(t, b)
+    <2>1. \A t \in Tasks : task'[t].inflight => task[t].inflight
+      <3> SUFFICES ASSUME NEW t \in Tasks PROVE task'[t].inflight => task[t].inflight
+        OBVIOUS
+      <3>1. task[t] \in TaskRec
+        BY <1>0 DEF TypeInv, TaskType
+      <3> QED
+        BY <1>0, <1>9, <3>1 DEF DeriveEnd, TypeInv, TaskType, TaskRec
+    <2> QED
+      BY <1>1, <2>1
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8 DEF Next
+    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9 DEF Next
 
 -----------------------------------------------------------------------------
 (* S5 Retired: only Claim takes an epoch out of dep[d].epochs, and it drops *)
@@ -238,7 +256,7 @@ THEOREM StepRetired ==
   ASSUME IndInv, [Next]_vars
   PROVE  [RetiredStep]_vars
   <1>0. TypeInv
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   (* A step that keeps every deployment's epochs retires none. *)
   <1>1. (\A d \in Deployments : dep'[d].epochs = dep[d].epochs) => RetiredStep
     BY DEF RetiredStep
@@ -369,6 +387,8 @@ THEOREM StepRetired ==
                \/ \E t \in Tasks :
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
     <2>1. PICK p \in Procs :
                \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)
                \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
@@ -389,6 +409,8 @@ THEOREM StepRetired ==
                \/ \E t \in Tasks :
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
       BY <1>4
     <2>2. CASE (\E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c))
                \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
@@ -408,9 +430,11 @@ THEOREM StepRetired ==
                      Reserve(p, g, lim, {<<i, b>>}))
                \/ (\E t \in Tasks :
                      \/ Cancel(p, t)
-                     \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl))
+                     \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio))
       <3>1. UNCHANGED dep
-        BY <2>3 DEF Retain, GetWait, Get, PromoteWait, Promote, ReleaseWrite, Reserve, Cancel, Submit
+        BY <2>3 DEF Retain, GetWait, Get, PromoteWait, Promote, ReleaseWrite, Reserve, Cancel, Submit, Derive
       <3> QED
         BY <1>1, <3>1
     <2>4. CASE \/ \E s \in Storages, C \in SUBSET Keys :
@@ -441,8 +465,13 @@ THEOREM StepRetired ==
                   StartChunk, EndChunk, TsReport, Expire, BeginRestart, Agree, GiveUp, Handover, carried
     <2> QED
       BY <1>1, <2>1
+  <1>7. CASE \E t \in Tasks, b \in Sizes : DeriveEnd(t, b)
+    <2>1. UNCHANGED dep
+      BY <1>7 DEF DeriveEnd
+    <2> QED
+      BY <1>1, <2>1
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5, <1>6 DEF Next
+    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7 DEF Next
 
 -----------------------------------------------------------------------------
 (* S2 SessionScoped: only OpenSession opens a session, and the design's     *)
@@ -452,7 +481,7 @@ THEOREM StepSessionScoped ==
   ASSUME IndInv, [Next]_vars
   PROVE  [SessionStep]_vars
   <1>0. TypeInv
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   (* A step that opens no session keeps the property. *)
   <1>1. (\A k \in Sessions : sess'[k].on => sess[k].on) => SessionStep
     BY DEF SessionStep
@@ -558,6 +587,8 @@ THEOREM StepSessionScoped ==
                \/ \E t \in Tasks :
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
     <2>1. PICK p \in Procs :
                \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)
                \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
@@ -578,6 +609,8 @@ THEOREM StepSessionScoped ==
                \/ \E t \in Tasks :
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
       BY <1>4
     <2>2. CASE (\E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c))
                \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
@@ -597,9 +630,11 @@ THEOREM StepSessionScoped ==
                      Reserve(p, g, lim, {<<i, b>>}))
                \/ (\E t \in Tasks :
                      \/ Cancel(p, t)
-                     \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl))
+                     \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio))
       <3>1. UNCHANGED sess
-        BY <2>3 DEF Retain, GetWait, Get, PromoteWait, Promote, ReleaseWrite, Reserve, Cancel, Submit
+        BY <2>3 DEF Retain, GetWait, Get, PromoteWait, Promote, ReleaseWrite, Reserve, Cancel, Submit, Derive
       <3> QED
         BY <1>1, <3>1
     <2>4. CASE \/ \E s \in Storages, C \in SUBSET Keys :
@@ -636,8 +671,13 @@ THEOREM StepSessionScoped ==
                   StartChunk, EndChunk, TsReport, Expire, BeginRestart, Agree, GiveUp, Handover, carried
     <2> QED
       BY <1>1, <2>1
+  <1>8. CASE \E t \in Tasks, b \in Sizes : DeriveEnd(t, b)
+    <2>1. UNCHANGED sess
+      BY <1>8 DEF DeriveEnd
+    <2> QED
+      BY <1>1, <2>1
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7 DEF Next
+    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8 DEF Next
 
 -----------------------------------------------------------------------------
 (* S2 Scoped, with SharedInv: every retainer a tensor gains is borne by a   *)
@@ -695,7 +735,7 @@ LEMMA ScopedHeadActions ==
          \/ \E k \in Sessions : CloseSession(h, k)
   PROVE  SharedInv' /\ ScopedStep
   <1>0. TypeInv
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. CASE \/ HeadConnect(h) \/ ClaimWait(h)
              \/ \E E \in SUBSET Epochs : E # {} /\ Publish(h, E)
              \/ \E src \in Storages, l \in Locs :
@@ -781,7 +821,7 @@ LEMMA ScopedProcNoGrant ==
          \/ \E t \in Tasks : Cancel(p, t)
   PROVE  SharedInv' /\ ScopedStep
   <1>0. TypeInv
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. \A id \in Ids : ten'[id].on =>
           /\ ten[id].on /\ ten'[id].acc = ten[id].acc /\ ten'[id].ret \subseteq ten[id].ret
           /\ (ten'[id].writer = ten[id].writer \/ ten'[id].writer = None)
@@ -848,7 +888,7 @@ LEMMA ScopedTsRestart ==
          \/ BeginRestart \/ Agree \/ GiveUp \/ Handover
   PROVE  SharedInv' /\ ScopedStep
   <1>0. TypeInv
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. UNCHANGED <<ten, res>>
     BY DEF TsStart, TsDie, TsClose, TsReap, TsSettle, TsReserve,
            StartChunk, EndChunk, TsReport, Expire, BeginRestart, Agree, GiveUp, Handover, carried
@@ -879,7 +919,7 @@ THEOREM StepScoped ==
   ASSUME IndInv, SharedInv, [Next]_vars
   PROVE  SharedInv' /\ [ScopedStep]_vars
   <1>0. TypeInv /\ ProcInv /\ TensorInv
-    BY DEF IndInv
+    BY DEF IndInv, CoreInv
   <1>1. CASE UNCHANGED vars
     <2>1. UNCHANGED ten
       BY <1>1 DEF vars
@@ -1039,6 +1079,8 @@ THEOREM StepScoped ==
                \/ \E t \in Tasks :
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
     <2>1. PICK p \in Procs :
                \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)
                \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
@@ -1059,6 +1101,8 @@ THEOREM StepScoped ==
                \/ \E t \in Tasks :
                      \/ Cancel(p, t)
                      \/ \E src, dst \in Ids, prio \in Priorities, dl \in BOOLEAN : Submit(p, t, {src}, {dst}, prio, dl)
+                     \/ "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                           (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
       BY <1>6
     <2> DEFINE r == Retainer(p)
     <2>2. CASE (\E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c))
@@ -1379,10 +1423,104 @@ THEOREM StepScoped ==
           BY <4>1, <4>2
       <3> QED
         BY <3>2, <3>3, <3>4 DEF ScopedStep, SharedInv
+    (* A derivation's start grants no tensor: it starts its worker's task,   *)
+    (* under the current claim.                                              *)
+    <2>10. CASE \E t \in Tasks : "derive" \in Env /\ \E k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+                  (\E s \in Storages : ~sto[s].on) /\ Derive(p, t, k, l, FreeStorage, b, R, prio)
+      <3>1. PICK t0 \in Tasks, k \in Keys, l \in Locs, b \in Sizes, R \in SourceSets, prio \in Priorities :
+              Derive(p, t0, k, l, FreeStorage, b, R, prio)
+        BY <2>10
+      <3>2. Current(p) /\ UNCHANGED <<ten, res>>
+            /\ task'[t0].owner = p
+            /\ (\A t \in Tasks : t # t0 => task'[t] = task[t])
+        BY <1>0, <3>1, DesignOff DEF Derive, Held, TypeInv, TaskType
+      <3>3. \A q \in Procs : (\E x \in Slots : res'[q][x] > res[q][x]) => Current(q)
+        BY <1>0, <3>2 DEF TypeInv, ResType
+      <3>4. \A t \in Tasks : (task[t].st = "free" /\ task'[t].st = "run" /\ task'[t].owner \in Procs) => Current(task'[t].owner)
+        <4> SUFFICES ASSUME NEW t \in Tasks, task[t].st = "free", task'[t].st = "run", task'[t].owner \in Procs
+                     PROVE  Current(task'[t].owner)
+          OBVIOUS
+        <4>1. CASE t = t0
+          BY <3>2, <4>1
+        <4>2. CASE t # t0
+          BY <3>2, <4>2
+        <4> QED
+          BY <4>1, <4>2
+      <3> QED
+        BY <3>2, <3>3, <3>4 DEF ScopedStep, SharedInv
     <2> QED
-      BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8, <2>9
+      BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8, <2>9, <2>10
+  (* A derivation's end grants its key, read-only, to its worker alone,     *)
+  (* which still reaches its deployment's tensors and reads what its own    *)
+  (* epoch published.                                                       *)
+  <1>7. CASE \E t \in Tasks, b \in Sizes : DeriveEnd(t, b)
+    <2>1. PICK t0 \in Tasks, b \in Sizes : DeriveEnd(t0, b)
+      BY <1>7
+    <2> DEFINE p == task[t0].owner
+               s == task[t0].dsto
+               id == <<task[t0].dkey, sto[s].loc>>
+               ok == DeriveOK(t0, b)
+               trec == [on |-> TRUE, acc |-> "ro", ret |-> {Retainer(p)},
+                        pub |-> <<Dep(p), proc[p].e>>, writer |-> None, standby |-> {},
+                        sto |-> s, wrote |-> {}, off |-> 0, len |-> sto[s].size]
+    <2>2. /\ task[t0].dst = "copying"
+          /\ ten' = IF ok THEN [ten EXCEPT ![id] = trec] ELSE ten
+          /\ task' = [task EXCEPT ![t0].dst = IF ok THEN "published" ELSE "failed", ![t0].dsto = 0]
+          /\ UNCHANGED res
+      BY <2>1 DEF DeriveEnd
+    <2>3. /\ p \in Procs /\ s \in Storages /\ sto[s].on /\ task[t0].dkey \in Keys
+          /\ sto[s].loc \in Locs /\ id \in Ids
+      BY <1>0, <2>2 DEF IndInv, CoreInv, DeriveInv, TensorInv, Ids
+    <2>4. \A q \in Procs, x \in Slots : res'[q][x] \in Nat /\ res'[q][x] <= res[q][x]
+      BY <1>0, <2>2 DEF TypeInv, ResType
+    <2>5. \A t \in Tasks : ~(task[t].st = "free" /\ task'[t].st = "run")
+      <3> SUFFICES ASSUME NEW t \in Tasks PROVE task'[t].st = task[t].st
+        OBVIOUS
+      <3>1. task[t] \in TaskRec
+        BY <1>0 DEF TypeInv, TaskType
+      <3> QED
+        BY <1>0, <2>2, <3>1 DEF TypeInv, TaskType, TaskRec
+    <2>6. CASE ~ok
+      <3>1. UNCHANGED ten
+        BY <2>2, <2>6
+      <3> QED
+        BY <1>0, <2>4, <2>5, <3>1, ScopedNoGrants
+    <2>7. CASE ok
+      <3>1. /\ Connected(p) /\ Held(p) /\ ~ten[id].on
+        BY <2>7 DEF DeriveOK, Exists
+      <3>2. /\ ten'[id] = trec /\ \A x \in Ids \ {id} : ten'[x] = ten[x]
+        BY <1>0, <2>2, <2>3, <2>7 DEF TypeInv, TenType
+      <3>3. GrantOK(p, trec)
+        BY <2>3, <3>1, HeldIffHolds DEF GrantOK, Reads
+      <3>4. SharedInv'
+        BY <3>2 DEF SharedInv
+      <3>5. \A x \in Ids : ten'[x].on =>
+              LET t == ten'[x]
+                  before == IF ten[x].on THEN ten[x] ELSE NoTensor
+              IN /\ \A r \in t.ret \ before.ret : (\E q \in Procs : Retainer(q) = r /\ GrantOK(q, t)) \/ Carried(x, r)
+                 /\ (t.writer # before.writer /\ t.writer \in Procs) => GrantOK(t.writer, t)
+                 /\ \A q \in t.standby \ before.standby : GrantOK(q, t)
+        <4> SUFFICES ASSUME NEW x \in Ids, ten'[x].on
+                     PROVE  LET t == ten'[x]
+                                before == IF ten[x].on THEN ten[x] ELSE NoTensor
+                            IN /\ \A r \in t.ret \ before.ret : (\E q \in Procs : Retainer(q) = r /\ GrantOK(q, t)) \/ Carried(x, r)
+                               /\ (t.writer # before.writer /\ t.writer \in Procs) => GrantOK(t.writer, t)
+                               /\ \A q \in t.standby \ before.standby : GrantOK(q, t)
+          OBVIOUS
+        <4>1. CASE x = id
+          BY <2>3, <3>1, <3>2, <3>3, <4>1 DEF NoTensor
+        <4>2. CASE x # id
+          BY <3>2, <4>2
+        <4> QED
+          BY <4>1, <4>2
+      <3>6. \A q \in Procs : (\E x \in Slots : res'[q][x] > res[q][x]) => Current(q)
+        BY <1>0, <2>4 DEF TypeInv, ResType
+      <3> QED
+        BY <2>5, <3>4, <3>5, <3>6 DEF ScopedStep
+    <2> QED
+      BY <2>6, <2>7
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6 DEF Next
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7 DEF Next
 
 -----------------------------------------------------------------------------
 (* The step properties of every behaviour of Spec.                          *)
@@ -1423,4 +1561,34 @@ THEOREM SafePriority == Spec => PriorityOrder
     BY StepPriority
   <1> QED
     BY <1>1, Invariant, PTL DEF Spec, PriorityOrder
+
+-----------------------------------------------------------------------------
+(* S9 DeriveComplete: only a derivation's end publishes it, and only when   *)
+(* its task copied every chunk, was not cancelled, and its worker's epoch   *)
+(* still retains every source (`DeriveOK`).                                 *)
+THEOREM StepDeriveComplete ==
+  ASSUME IndInv, [Next]_vars
+  PROVE  [DeriveStep]_vars
+  <1>0. TypeInv
+    BY DEF IndInv, CoreInv
+  <1>1. CASE DstKept
+    BY <1>1 DEF DstKept, DeriveStep
+  <1>2. CASE \E t \in Tasks, b \in Sizes : DeriveEnd(t, b)
+    <2>1. PICK t0 \in Tasks, b \in Sizes : DeriveEnd(t0, b)
+      BY <1>2
+    <2>2. /\ task' = [task EXCEPT ![t0].dst = IF DeriveOK(t0, b) THEN "published" ELSE "failed", ![t0].dsto = 0]
+      BY <2>1 DEF DeriveEnd
+    <2>3. /\ \A t \in Tasks \ {t0} : task'[t] = task[t]
+          /\ task'[t0].dst = "published" => DeriveOK(t0, b)
+      BY <1>0, <2>2 DEF TypeInv, TaskType, TaskRec
+    <2> QED
+      BY <2>3 DEF DeriveOK, DeriveStep, Exists
+  <1> QED
+    BY <1>1, <1>2, DeriveInvStep
+
+THEOREM SafeDeriveComplete == Spec => DeriveComplete
+  <1>1. IndInv /\ [Next]_vars => [DeriveStep]_vars
+    BY StepDeriveComplete
+  <1> QED
+    BY <1>1, Invariant, PTL DEF Spec, DeriveComplete
 =============================================================================

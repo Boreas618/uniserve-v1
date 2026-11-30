@@ -30,6 +30,7 @@ use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Profiles;
 
 /// What profiling a candidate model's probe steps found ([`StepRunner::profile_shadow_model`]).
+#[derive(Clone)]
 pub(crate) struct ShadowProfile {
     /// Each probe bucket's launch table, which the candidate's graphs adopt.
     pub(crate) profiles: Profiles,
@@ -191,11 +192,17 @@ impl StepRunner {
         model: &Arc<crate::package::PackageModel>,
         kernels: &Arc<ops::Generation>,
         buckets: &[Bucket],
+        width: u32,
     ) -> Result<ShadowProfile> {
         let graphs = self
             .graphs
             .measuring(Arc::clone(kernels), self.graphs.inputs_bytes())?;
-        let profiled = self.remodeled(model, graphs)?;
+        let mut profiled = self.remodeled(model, graphs)?;
+        let distributed = model.keeps_distributions();
+        profiled.slots = match profiled.slots.holds_less(width, distributed) {
+            true => profiled.slots.with_future(width, distributed)?,
+            false => profiled.slots.keeping(distributed),
+        };
         let graphs = Forward::graphs(profiled.as_ref());
         for bucket in buckets {
             graphs.profile_with(bucket, || profiled.shadow_forward(bucket).map(drop))?;
@@ -224,6 +231,7 @@ impl StepRunner {
         kernels: Arc<ops::Generation>,
         (region, values): (Option<platform::Lease>, u64),
         profiles: &Profiles,
+        width: u32,
     ) -> Result<Box<Self>> {
         let graphs = self
             .graphs
@@ -231,8 +239,14 @@ impl StepRunner {
         graphs.adopt_profiles(profiles);
         let mut runner = self.remodeled(model, graphs)?;
         // A remodeled instance reads the slot state and writes none of it from the host; the
-        // candidate starts its own probe slots, so it holds the means to.
-        runner.slots = self.slots.with_rows(self.slots.rows())?;
+        // candidate starts its own probe slots, so it holds the means to. When the candidate
+        // speculates over more drafts than the serving slots hold, widen its future/parents tables.
+        let slots = self.slots.with_rows(self.slots.rows())?;
+        let distributed = model.keeps_distributions();
+        runner.slots = match slots.holds_less(width, distributed) {
+            true => slots.with_future(width, distributed)?,
+            false => slots.keeping(distributed),
+        };
         runner.stream = self.stream.clone();
         Ok(runner)
     }

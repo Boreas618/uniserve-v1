@@ -26,13 +26,14 @@ broadcast use {
 
 impl StorageImage {
     /// The storage an image states, as the spec states it.
-    pub(crate) open spec fn spec_view(&self) -> SpecStorage {
+    pub open spec fn spec_view(&self) -> SpecStorage {
         SpecStorage {
             location: self.location,
             size: self.size as nat,
             owner: self.owner,
             state: self.state,
             origin: self.origin,
+            derive: derivation_view(self.derivation),
         }
     }
 }
@@ -299,6 +300,22 @@ pub(crate) fn clone_tensor(src: &TensorRecord) -> (res: TensorRecord)
         offset: src.offset,
         len: src.len,
         meta: clone_bytes(&src.meta),
+    }
+}
+
+/// Copies a storage's derivation.
+pub(crate) fn clone_derivation(src: &Option<Derivation>) -> (res: Option<Derivation>)
+    ensures
+        derivation_view(res) == derivation_view(*src),
+{
+    match src {
+        Some(d) => Some(Derivation {
+            key: d.key,
+            sources: copy_vec(&d.sources),
+            meta: clone_bytes(&d.meta),
+            tag: d.tag,
+        }),
+        None => None,
     }
 }
 
@@ -1033,6 +1050,7 @@ impl DeviceStorage {
                 owner: rec.owner,
                 state: rec.state,
                 origin: rec.origin,
+                derivation: clone_derivation(&rec.derivation),
             }));
             s += 1;
         }
@@ -1244,7 +1262,8 @@ impl DeviceStorage {
                 storages_view(m.storages) == storage_list_view(s0.subrange(0, s as int)),
             decreases s0.len() - s,
         {
-            let (id, st) = storages[s];
+            let id = storages[s].0;
+            let st = &storages[s].1;
             proof {
                 assert(m.storages.map_view().dom() =~= m.storages.dom_spec());
             }
@@ -1256,14 +1275,14 @@ impl DeviceStorage {
                 return None;
             }
             let ghost pre_stos = storages_view(m.storages);
-            m.add_storage(id, st.location, st.size, st.owner, st.state, st.origin);
+            m.add_storage(id, st.location, st.size, st.owner, st.state, st.origin, clone_derivation(&st.derivation));
             proof {
                 let pre_l = s0.subrange(0, s as int);
                 let post_l = s0.subrange(0, s + 1);
-                assert(post_l =~= pre_l.push((id, st)));
+                assert(post_l =~= pre_l.push((id, *st)));
                 lemma_kv_dom_finite(pre_l);
                 assert(!kv_dom(pre_l).contains(id));
-                lemma_kv_push_fresh(pre_l, id, st);
+                lemma_kv_push_fresh(pre_l, id, *st);
                 lemma_kv_dom_finite(post_l);
                 assert(storage_list_view(post_l) =~= storage_list_view(pre_l).insert(id, st.spec_view()));
                 assert(storages_view(m.storages) =~= pre_stos.insert(id, st.spec_view()));

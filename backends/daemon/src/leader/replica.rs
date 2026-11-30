@@ -101,6 +101,8 @@ pub(crate) struct EngineHandoff {
     pub(crate) client: Option<Arc<EngineClient>>,
     pub(crate) engine: u64,
     pub(crate) next_engine: u64,
+    /// Every `(host, engine_id)` process of this replica's world, scheduler node first.
+    pub(crate) processes: Vec<(String, u64)>,
     pub(crate) served: proto::config::EngineArgs,
     pub(crate) config: Config,
     /// New requests wait (`Replica::pause`).
@@ -1927,10 +1929,21 @@ impl Replica {
         let served = service::lock(&self.served)
             .clone()
             .context("this leader starts no engine of its own")?;
+        let processes = client
+            .as_ref()
+            .map(|client| {
+                client
+                    .processes()
+                    .into_iter()
+                    .map(|process| (process.host, process.engine))
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(EngineHandoff {
             next_engine: control.next_engine(),
             client,
             engine,
+            processes,
             served,
             config: service::lock(&self.config).clone(),
             paused: self.hold.is_paused(),

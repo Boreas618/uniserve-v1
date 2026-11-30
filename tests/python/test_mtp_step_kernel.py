@@ -1,4 +1,4 @@
-"""The Qwen3.6 drafter's entry preparation on a GPU (``mtp_step.cu``).
+"""The MTP drafting chain's entry preparation on a GPU (``mtp_step.cu``).
 
 The drafter's entry at a position embeds the token after that position. The
 step states that token where the base knows it (``Batch::following``: the
@@ -33,13 +33,14 @@ pytestmark = [
     ),
 ]
 
-#: The drafter's kernels, as the package compiles them.
+#: The drafting chain's kernels (``layers::nn::MtpChain``), as the package
+#: compiles them.
 SOURCE = (
     Path(__file__).resolve().parents[2]
     / "packages"
-    / "models"
-    / "qwen36"
+    / "layers"
     / "kernels"
+    / "mtp"
     / "mtp_step.cu"
 )
 

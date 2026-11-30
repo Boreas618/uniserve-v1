@@ -12,13 +12,16 @@
 //!     2. Builds the `D = 3` draft block `[anchor, noise, noise]` per request and runs all 3
 //!        `DraftBlock`s ONCE with non-causal block attention over `[last 128 context, D block]`.
 //!     3. Projects `target_head(norm(hc_pre(h)))` (`[rows * D, vocab]` FP32) and runs the 3-step
-//!        Markov head chain (`mtp.2.markov_head.{embed, head}`) to produce `(d0, d1, d2)`.
+//!        greedy chain of the shared Markov head (`layers::nn::dspark::Markov` over
+//!        `mtp.2.markov_head.{embed, head}`, an FP32 chain) to produce `(d0, d1, d2)`.
 //!     4. Packs `(d0, d1, d2)` into the step's `[rows, 3]` `Proposal`, which the forward
 //!        returns with the target's tokens (`Outputs::propose`).
 
 use evoserve::checkpoint::Selection;
 use evoserve::compute::Started;
 use evoserve::model::Proposal;
+use evoserve::progress::{Acceptance, Rule};
+use layers::nn::dspark::Markov;
 use layers::nn::{Embedding, RmsNorm};
 use layers::ops::{KvWrite, KvWriteArgs};
 use layers::prelude::*;
@@ -28,11 +31,11 @@ use crate::config::Config;
 use crate::hyper::{Connection, NormQuant, Partial, Spread, Streams, lamport_reduce_argmax};
 use crate::kernels::{
     DsparkAttend, DsparkAttendArgs, DsparkAttendInvQuant, DsparkAttendInvQuantArgs,
-    DsparkBuildBlock, DsparkBuildBlockArgs, DsparkMarkovLocalArgmax, DsparkMarkovLocalArgmaxArgs,
-    DsparkPackProposal3, DsparkPackProposal3Args, DsparkPrepareEntries, DsparkPrepareEntriesArgs,
-    DsparkWriteContextAll, DsparkWriteContextAllArgs, RopeHeads, RopeHeadsArgs, RopeHeadsInvQuant,
-    RopeHeadsInvQuantArgs, SplitQKvNorm, SplitQKvNormArgs, StreamMeanCat, StreamMeanCatArgs,
-    StreamMeanCatQuant, StreamMeanCatQuantArgs,
+    DsparkBuildBlock, DsparkBuildBlockArgs, DsparkPackProposal3, DsparkPackProposal3Args,
+    DsparkPrepareEntries, DsparkPrepareEntriesArgs, DsparkWriteContextAll,
+    DsparkWriteContextAllArgs, RopeHeads, RopeHeadsArgs, RopeHeadsInvQuant, RopeHeadsInvQuantArgs,
+    SplitQKvNorm, SplitQKvNormArgs, StreamMeanCat, StreamMeanCatArgs, StreamMeanCatQuant,
+    StreamMeanCatQuantArgs,
 };
 use crate::linear::{BlockScaled, quantize_swizzled};
 use crate::model::{Head, MARK};
@@ -456,11 +459,9 @@ pub struct Dspark {
     main_norm: RmsNorm,
     blocks: Vec<DraftBlock>,
     norm: RmsNorm,
-    /// `[vocab_size, dspark_markov_rank]` BF16; indexed directly by fused Markov argmax so the
-    /// target's `Embedding` remains the sole model embedding table observed by `ShapeHost`.
-    markov_embed: Tensor,
-    /// `[local_vocab, dspark_markov_rank]` BF16: this TP rank's `markov_head.head.weight` shard.
-    markov_weight: Tensor,
+    /// The Markov head (`mtp.2.markov_head`): its `[vocab_size, dspark_markov_rank]` embedding
+    /// whole, its head this TP rank's vocabulary shard; an FP32 chain.
+    markov: Markov,
     /// The target layers whose attention inputs `combine_hidden` reads, by capture slot.
     pub target_layers: TargetLayers,
     noise_token_id: usize,
@@ -469,6 +470,9 @@ pub struct Dspark {
     /// `[depths]` F32 on the device: the rates a verification accepts the drafts by
     /// (`Checkpoint::acceptance`).
     rates: Tensor,
+    /// The rule a verification judges the drafts by: the target's choices, or the synthetic
+    /// rates.
+    rule: Rule,
     /// The drafts a verification checks: the deployment's, at most the [`DRAFT_TOKENS`] a
     /// proposal holds.
     drafts: usize,
@@ -476,15 +480,22 @@ pub struct Dspark {
 
 impl Dspark {
     /// Opens the drafter at `weights`' `mtp.{0,1,2}`, whose verifications check `drafts` of its
-    /// proposals (the deployment's, `Checkpoint::drafts`) and accept them by `rates`
-    /// (`Checkpoint::acceptance`, one a draft depth).
+    /// proposals (the deployment's, `Checkpoint::drafts`) and accept them as `acceptance` states
+    /// (`Checkpoint::acceptance`: the rule, and its rates, one a draft depth).
+    ///
+    /// # Errors
+    ///
+    /// Among others, an acceptance that reads distributions, which this drafter's argmax
+    /// proposals and the target's choices do not state (`Acceptance::by_choices`).
     pub fn open(
         config: &Config,
         weights: &Weights<'_>,
         mesh: &DeviceMesh,
         drafts: usize,
-        rates: &[f32],
+        acceptance: &Acceptance,
     ) -> Result<Self> {
+        let rule = acceptance.by_choices()?;
+        let rates = &acceptance.rates;
         let n_layers = config.num_nextn_predict_layers.unwrap_or(0);
         if n_layers != 3 {
             return Err(Error::new(format!(
@@ -503,26 +514,16 @@ impl Dspark {
             .map(|stage| DraftBlock::new(config, mtp.at(stage), mesh, stage))
             .collect::<Result<Vec<_>>>()?;
 
-        let split = mesh.tensor;
-        let ranks = split.parts as usize;
         let hidden = config.hidden_size;
         let markov_rank = config.dspark_markov_rank.unwrap_or(256);
-        let markov_parallel = match ranks {
-            1 => Parallel::None,
-            _ => Parallel::Column(split),
-        };
-        let markov_weight = mtp2
-            .at("markov_head")
-            .at("head")
-            .at("weight")
-            .tensor(&[config.vocab_size, markov_rank], markov_parallel)?;
-
-        let markov_embed = mtp2
-            .at("markov_head")
-            .at("embed")
-            .at("weight")
-            .tensor(&[config.vocab_size, markov_rank], Parallel::None)?;
-        let rates = Tensor::host(rates, &[rates.len()])?.to_device(&markov_embed)?;
+        let markov_head = mtp2.at("markov_head");
+        let markov = Markov::new(
+            (markov_head.at("embed"), markov_head.at("head")),
+            (config.vocab_size, markov_rank),
+            mesh.tensor,
+        )?;
+        let norm = RmsNorm::new(mtp2.at("norm"), hidden, eps)?;
+        let rates = Tensor::host(rates, &[rates.len()])?.to_device(norm.weight())?;
 
         Ok(Self {
             main_proj: BlockScaled::new(
@@ -533,14 +534,14 @@ impl Dspark {
             )?,
             main_norm: RmsNorm::new(mtp0.at("main_norm"), hidden, eps)?,
             blocks,
-            norm: RmsNorm::new(mtp2.at("norm"), hidden, eps)?,
-            markov_embed,
-            markov_weight,
+            norm,
+            markov,
             target_layers,
             noise_token_id: config.dspark_noise_token_id.unwrap_or(128799) as usize,
             hidden_size: hidden,
             eps,
             rates,
+            rule,
             drafts: drafts.min(DRAFT_TOKENS),
         })
     }
@@ -548,6 +549,11 @@ impl Dspark {
     /// The drafts a verification checks after the token a request continues from.
     pub fn drafts(&self) -> usize {
         self.drafts
+    }
+
+    /// The rule a verification judges this drafter's proposals by (`AcceptArgs::rule`).
+    pub fn rule(&self) -> Rule {
+        self.rule
     }
 
     /// The rates a verification accepts this drafter's proposals by, one a draft depth
@@ -637,12 +643,18 @@ impl Dspark {
             .contiguous()?
             .reshape(&[tokens, 1, MARK])?;
         let (past, present) = drafter.split();
+        // The step's own slots: the base writes each token at its own position.
+        let unbound = Tensor::unbound();
         call::<KvWrite>(KvWriteArgs {
             key: &key,
             value: &key,
             past,
             present,
             layer: 0,
+            lengths: &unbound,
+            offsets: &unbound,
+            queries: &unbound,
+            slots: &unbound,
         })?;
         drop(key);
 
@@ -794,34 +806,21 @@ impl Dspark {
         let local_base = target_head.local_project(&normalized)?;
         drop(normalized);
 
+        // The Markov head corrects the columns of the target head's shard: both split the
+        // vocabulary over the tensor axis, `⌈vocab / ranks⌉` tokens a rank.
         let ranks = target_head.ranks();
-        let rank = target_head.rank();
-        let shard_step = vocab.div_ceil(ranks);
-        let rank_base = rank * shard_step;
-        let valid_cols = shard_step.min(vocab.saturating_sub(rank_base));
-
-        let mut drafts: Vec<Tensor> = Vec::with_capacity(DRAFT_TOKENS);
-        for step in 0..DRAFT_TOKENS {
-            let prev: &Tensor = match step {
-                0 => &anchor_ids,
-                _ => &drafts[step - 1],
-            };
-            let mut local_best = Tensor::temporary(&[rows, 2], DType::I32);
-            call::<DsparkMarkovLocalArgmax>(DsparkMarkovLocalArgmaxArgs {
-                markov_embed: &self.markov_embed,
-                prev_ids: prev,
-                markov_weight: &self.markov_weight,
-                local_base: &local_base,
-                out_best: &mut local_best,
-                valid_cols,
-                rank_base,
-                step,
-                drafts: DRAFT_TOKENS,
-            })?;
-
-            let next_tok = lamport_reduce_argmax(&local_best, ranks, vocab)?;
-            drafts.push(next_tok);
+        let first = target_head.rank() * vocab.div_ceil(ranks);
+        if self.markov.shard().start != first {
+            return Err(Error::new(format!(
+                "the Markov head's shard {:?} is not the target head's, from token {first}",
+                self.markov.shard()
+            )));
         }
+        let drafts = self
+            .markov
+            .greedy(&local_base, &anchor_ids, DRAFT_TOKENS, |local_best| {
+                lamport_reduce_argmax(local_best, ranks, vocab)
+            })?;
         drop((local_base, anchor_ids));
 
         // 6. Pack `[d0, d1, d2]` into `Proposal { tokens: [rows, 3] U32, parents: [rows, 3] I32 }`.
@@ -836,10 +835,7 @@ impl Dspark {
             vocab_cap,
         })?;
 
-        Ok(Proposal {
-            tokens: prop_tokens,
-            parents: prop_parents,
-        })
+        Ok(Proposal::new(prop_tokens, prop_parents))
     }
 }
 
