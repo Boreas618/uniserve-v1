@@ -31,10 +31,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context as _;
 use proto::admin::NodeUsage;
-use proto::process::{self, downstream, event, hello, reply, request, upstream};
+use proto::process::{self, downstream, event, reply, request, upstream};
 use proto::request::wire;
 use service::{Cancel, Cancellation, Connection, Listener, Wake, Waker};
 
+use super::await_reply;
+pub(crate) use super::ENGINE_GROUP;
+pub use super::ProcessSocket;
 use crate::engine::client::{EngineClient, EngineInfo, EngineProcess, EngineState, StatsSink};
 
 /// How [`EngineControl::start`] numbers the engine processes of a world.
@@ -83,103 +86,6 @@ pub enum NodeReply {
     StorageReports(Vec<NodeUsage>),
     ThrottledHosts(Vec<String>),
     NodeSpans(Vec<(String, Vec<service::span::Span>)>),
-}
-
-/// The worker group a daemon supervises an engine process under.
-pub(crate) const ENGINE_GROUP: &str = "engine";
-
-/// The daemon's process socket as the deployment's head reaches it, as a client that is no link
-/// of an engine: what engine control asks for every start, reservation and node operation, and
-/// what an engine's client asks to stop the engine's process when its request link fails
-/// ([`ProcessSocket::stop`]).
-#[derive(Debug, Clone)]
-pub struct ProcessSocket {
-    /// The daemon's process socket.
-    endpoint: service::Endpoint,
-    /// The deployment whose head the connections speak for.
-    deployment: String,
-}
-
-impl ProcessSocket {
-    /// The process socket at `endpoint` of the daemon serving `deployment`.
-    pub(crate) fn new(endpoint: service::Endpoint, deployment: String) -> Self {
-        Self {
-            endpoint,
-            deployment,
-        }
-    }
-
-    /// Connects to the daemon's process socket as a client of it, and returns the connection and
-    /// the deployment's nodes the daemon's welcome states. The daemon's service responds to every
-    /// request on it, so each read of a response ends with the response or with the connection's
-    /// end.
-    fn connect(&self) -> anyhow::Result<(Connection, Vec<process::Node>)> {
-        let mut control = Connection::connect(&self.endpoint)
-            .with_context(|| format!("connecting to the daemon at {}", self.endpoint))?;
-        let window = super::engine_window();
-        control.deliver(&process::Hello {
-            oldest: window.oldest(),
-            newest: window.newest(),
-            build: proto::BUILD.to_owned(),
-            peer: Some(hello::Peer::Engine(process::Engine {
-                deployment: self.deployment.clone(),
-                // This connection asks the daemon's supervisor to start and stop processes; it is
-                // not one itself, so it states no engine number and no interface, and no command is
-                // addressed to it.
-                engine: 0,
-                interface: 0,
-            })),
-        })?;
-        let welcome: process::Welcome = control
-            .recv_next()
-            .context("the daemon closed the control connection before its welcome")?;
-        if let Some(refusal) = welcome.refusal {
-            return Err(
-                anyhow::Error::new(refusal).context("the daemon refused the control connection")
-            );
-        }
-
-        Ok((control, welcome.nodes))
-    }
-
-    /// Has the daemon stop launch `generation` of worker group `group` (an engine process is
-    /// the launch of its number in [`ENGINE_GROUP`]) on whichever node runs it, and returns once
-    /// the daemon reports it stopped.
-    ///
-    /// The report is the supervision's: a node responds to a stop once it signalled every
-    /// process of the launch and reaped it through its pidfd, and at once when it supervises none
-    /// of the launch any more, every one having exited and been reaped already; the leader
-    /// responds once every node did. Stopping a launch that ended is therefore harmless, and
-    /// what returns is the proof that the launch's processes run no more.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the daemon cannot be reached, closes the connection before it responds, or
-    /// responds with an error: the launch's end is then not proven.
-    pub(crate) fn stop(&self, group: &str, generation: u64) -> anyhow::Result<()> {
-        let (mut connection, _) = self.connect()?;
-        connection.deliver(&process::Upstream {
-            kind: Some(upstream::Kind::Request(process::Request {
-                id: 1,
-                kind: Some(request::Kind::Stop(process::Stop {
-                    group: group.to_owned(),
-                    generation: Some(generation),
-                })),
-            })),
-        })?;
-        let reply = await_reply(&mut connection, 1)
-            .with_context(|| format!("awaiting the stop of {group} launch {generation}"))?;
-        anyhow::ensure!(
-            reply.error.is_empty(),
-            "the daemon did not stop {group} launch {generation}: {}",
-            reply.error
-        );
-        anyhow::ensure!(
-            matches!(reply.kind, Some(reply::Kind::Stopped(_))),
-            "the daemon responded to the stop of {group} launch {generation} with no stop"
-        );
-        Ok(())
-    }
 }
 
 pub struct EngineControl {
@@ -1427,19 +1333,6 @@ fn await_starts(
             }
         }
         service::wait_ready(&mut descriptors, None)?;
-    }
-}
-
-/// Reads the reply `id` on a control connection. The daemon's service responds to every request on
-/// it, so the read ends with the reply or with the connection's end.
-fn await_reply(control: &mut Connection, id: u64) -> anyhow::Result<process::Reply> {
-    loop {
-        let message: process::Downstream = control.recv_next()?;
-        if let Some(downstream::Kind::Reply(reply)) = message.kind
-            && reply.id == id
-        {
-            return Ok(reply);
-        }
     }
 }
 
