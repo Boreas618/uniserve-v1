@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::net::ToSocketAddrs;
-use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -748,10 +748,8 @@ impl Client {
         self.connection.flush()?;
         // Shutting the socket's sending side ends it at the server whatever other handles of the
         // socket exist, such as a forked child's before it executes.
-        // SAFETY: shuts down the socket the connection owns, which stays open.
-        if unsafe { libc::shutdown(self.connection.as_fd().as_raw_fd(), libc::SHUT_WR) } == -1 {
-            return Err(Error::Io(io::Error::last_os_error()));
-        }
+        rustix::net::shutdown(self.connection.as_fd(), rustix::net::Shutdown::Write)
+            .map_err(io::Error::from)?;
         loop {
             match self.connection.recv_with::<ServerMessage>(Duration::MAX) {
                 Ok(_) => {}
@@ -1336,23 +1334,12 @@ pub enum Wait<T> {
 /// Enables TCP keepalive on a remote Storage Server connection so a dead or rebooted peer
 /// closes the socket within ~30 s instead of hanging an active transfer wait indefinitely.
 fn enable_keepalive(stream: &std::net::TcpStream) {
-    let fd = stream.as_raw_fd();
-    let set = |level: libc::c_int, name: libc::c_int, value: libc::c_int| {
-        // SAFETY: `fd` is a valid live TCP socket and `&value` points to a `c_int`.
-        unsafe {
-            libc::setsockopt(
-                fd,
-                level,
-                name,
-                (&raw const value).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        }
-    };
-    set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
-    set(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 15);
-    set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 5);
-    set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3);
+    use rustix::net::sockopt;
+
+    let _ = sockopt::set_socket_keepalive(stream, true);
+    let _ = sockopt::set_tcp_keepidle(stream, Duration::from_secs(15));
+    let _ = sockopt::set_tcp_keepintvl(stream, Duration::from_secs(5));
+    let _ = sockopt::set_tcp_keepcnt(stream, 3);
 }
 
 /// The next message from the server, waiting until `deadline` (unbounded for `None`).

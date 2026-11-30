@@ -59,10 +59,14 @@
 //! words are hints: a side that writes nonsense into them wakes the other end
 //! without cause or delays its own wake-ups, and reaches no other queue pair.
 
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::io;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 use std::time::{Duration, Instant};
+
+use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
+use rustix::fs::{MemfdFlags, fstat, ftruncate, memfd_create};
 
 use crate::{Error, Result};
 
@@ -177,11 +181,51 @@ impl QueueDescriptors {
     }
 }
 
+/// An RAII shared read/write `mmap` of a queue pair's backing memfd.
+///
+/// Unmaps automatically on drop, including when header validation fails in [`QueuePair::open`].
+struct SharedMapping {
+    base: NonNull<u8>,
+    bytes: usize,
+}
+
+impl SharedMapping {
+    /// Maps `bytes` of `memory` shared and writable.
+    fn map(memory: &OwnedFd, bytes: usize) -> Result<Self> {
+        // SAFETY: a new shared mapping of an owned descriptor at an address the kernel chooses;
+        // `Drop` unmaps the exact `bytes` length once nothing borrows the mapping.
+        let address = unsafe {
+            rustix::mm::mmap(
+                std::ptr::null_mut(),
+                bytes,
+                rustix::mm::ProtFlags::READ | rustix::mm::ProtFlags::WRITE,
+                rustix::mm::MapFlags::SHARED,
+                memory,
+                0,
+            )
+        }
+        .map_err(io::Error::from)?;
+        let base = NonNull::new(address.cast())
+            .ok_or_else(|| Error::Protocol("mmap returned a null address".into()))?;
+        Ok(Self { base, bytes })
+    }
+
+    fn as_ptr(&self) -> *mut u8 {
+        self.base.as_ptr()
+    }
+}
+
+impl Drop for SharedMapping {
+    fn drop(&mut self) {
+        // SAFETY: the mapping was made with this length and nothing borrows it beyond `self`.
+        let _ = unsafe { rustix::mm::munmap(self.base.as_ptr().cast(), self.bytes) };
+    }
+}
+
 /// One end of a queue pair.
 pub struct QueuePair {
     /// The mapping of the whole memfd.
-    base: NonNull<u8>,
-    bytes: usize,
+    mapping: SharedMapping,
     memory: OwnedFd,
     /// The doorbells, indexed by end ([`POOL`], [`ENGINE`]): this end waits on
     /// its own and rings the other's.
@@ -222,42 +266,34 @@ impl QueuePair {
             .ok_or_else(|| Error::Protocol(format!("{registers} registers overflow a layout")))?;
         let bytes = rings + 2 * ring_bytes;
 
-        // SAFETY: the name is a NUL-terminated literal; the call creates a new
-        // descriptor this process owns.
-        let descriptor =
-            unsafe { libc::memfd_create(c"evoserve-queue-pair".as_ptr(), libc::MFD_CLOEXEC) };
-        if descriptor < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        // SAFETY: the descriptor was just created and is owned here alone.
-        let memory = unsafe { OwnedFd::from_raw_fd(descriptor) };
-        // SAFETY: a plain system call on an owned descriptor.
-        if unsafe { libc::ftruncate(memory.as_raw_fd(), bytes as libc::off_t) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        let memory =
+            memfd_create(c"evoserve-queue-pair", MemfdFlags::CLOEXEC).map_err(io::Error::from)?;
+        ftruncate(&memory, bytes as u64).map_err(io::Error::from)?;
         let doorbells = [doorbell()?, doorbell()?];
 
-        let base = map(&memory, bytes)?;
+        let mapping = SharedMapping::map(&memory, bytes)?;
         // SAFETY: the mapping holds `bytes` zeroed bytes, the header lies inside
         // it at eight-byte aligned offsets, and nothing else maps it yet.
         unsafe {
-            base.as_ptr()
+            mapping
+                .as_ptr()
                 .add(HEADER_RING_BYTES)
                 .cast::<u64>()
                 .write(ring_bytes as u64);
-            base.as_ptr()
+            mapping
+                .as_ptr()
                 .add(HEADER_REGISTERS)
                 .cast::<u64>()
                 .write(registers as u64);
-            base.as_ptr()
+            mapping
+                .as_ptr()
                 .add(HEADER_SEPARATION)
                 .cast::<u64>()
                 .write(SEPARATION as u64);
-            base.as_ptr().cast::<u64>().write(MAGIC);
+            mapping.as_ptr().cast::<u64>().write(MAGIC);
         }
         Ok(Self {
-            base,
-            bytes,
+            mapping,
             memory,
             doorbells,
             ring_bytes,
@@ -281,27 +317,27 @@ impl QueuePair {
             pool,
             engine: engine_doorbell,
         } = descriptors;
-        // SAFETY: `stat` is plain data the call fills for an owned descriptor.
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: as above.
-        if unsafe { libc::fstat(memory.as_raw_fd(), &mut stat) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let bytes = stat.st_size as usize;
+        let stat = fstat(&memory).map_err(io::Error::from)?;
+        let bytes = usize::try_from(stat.st_size).map_err(|_| {
+            Error::Protocol(format!(
+                "a queue pair of {} bytes has no header",
+                stat.st_size
+            ))
+        })?;
         if bytes < HEADER_BYTES {
             return Err(Error::Protocol(format!(
                 "a queue pair of {bytes} bytes has no header"
             )));
         }
 
-        let base = map(&memory, bytes)?;
+        let mapping = SharedMapping::map(&memory, bytes)?;
         // SAFETY: the mapping holds at least the header, at aligned offsets.
         let (magic, ring_bytes, registers, separation) = unsafe {
             (
-                base.as_ptr().cast::<u64>().read(),
-                base.as_ptr().add(HEADER_RING_BYTES).cast::<u64>().read() as usize,
-                base.as_ptr().add(HEADER_REGISTERS).cast::<u64>().read() as usize,
-                base.as_ptr().add(HEADER_SEPARATION).cast::<u64>().read() as usize,
+                mapping.as_ptr().cast::<u64>().read(),
+                mapping.as_ptr().add(HEADER_RING_BYTES).cast::<u64>().read() as usize,
+                mapping.as_ptr().add(HEADER_REGISTERS).cast::<u64>().read() as usize,
+                mapping.as_ptr().add(HEADER_SEPARATION).cast::<u64>().read() as usize,
             )
         };
         // The indices start a separation in, after the header's line, and the doorbell words
@@ -314,16 +350,13 @@ impl QueuePair {
             .and_then(|rings| ring_bytes.checked_mul(2)?.checked_add(rings))
             .is_some_and(|total| total == bytes);
         if magic != MAGIC || !ring_bytes.is_power_of_two() || ring_bytes < 64 || !fits {
-            // SAFETY: the mapping was made above with this length.
-            unsafe { libc::munmap(base.as_ptr().cast(), bytes) };
             return Err(Error::Protocol(
                 "the memory is not a queue pair of this layout".into(),
             ));
         }
 
         let mut pair = Self {
-            base,
-            bytes,
+            mapping,
             memory,
             doorbells: [pool, engine_doorbell],
             ring_bytes,
@@ -377,7 +410,7 @@ impl QueuePair {
         let at = REGISTERS * self.separation + index * 8;
         // SAFETY: the register lies inside the mapping at an aligned offset, and
         // the mapping lives as long as `self`.
-        unsafe { &*self.base.as_ptr().add(at).cast::<AtomicU64>() }
+        unsafe { &*self.mapping.as_ptr().add(at).cast::<AtomicU64>() }
     }
 
     /// Writes a request into the submission queue (the engine's end). False:
@@ -484,16 +517,9 @@ impl QueuePair {
     /// readable.
     pub fn drain(&self) {
         let mut count = [0_u8; 8];
-        // SAFETY: an eventfd read of its eight-byte counter into a live
-        // buffer; the descriptor is non-blocking, so an unrung doorbell
-        // responds EAGAIN, which leaves nothing to take.
-        unsafe {
-            libc::read(
-                self.doorbell().as_raw_fd(),
-                count.as_mut_ptr().cast(),
-                count.len(),
-            )
-        };
+        // The descriptor is non-blocking, so an unrung doorbell responds EAGAIN, leaving nothing
+        // to take.
+        let _ = rustix::io::read(self.doorbell(), &mut count);
     }
 
     /// Blocks until the other end publishes what `interest` names after
@@ -524,27 +550,22 @@ impl QueuePair {
                 return Ok(false);
             }
 
-            let mut doorbell = libc::pollfd {
-                fd: self.doorbell().as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let milliseconds = remaining.map_or(-1, |remaining| {
-                // Rounded up, so the poll does not return before the deadline.
-                let rounded = remaining.as_nanos().div_ceil(1_000_000);
-                libc::c_int::try_from(rounded).unwrap_or(libc::c_int::MAX)
+            let spec = remaining.map(|remaining| {
+                Timespec::try_from(remaining).unwrap_or(Timespec {
+                    tv_sec: i64::MAX,
+                    tv_nsec: 999_999_999,
+                })
             });
-            // SAFETY: poll borrows one live `pollfd` for the call.
-            let polled = unsafe { libc::poll(&mut doorbell, 1, milliseconds) };
-            let failed = (polled < 0).then(std::io::Error::last_os_error);
+            let mut doorbell = [PollFd::from_borrowed_fd(self.doorbell(), PollFlags::IN)];
+            let polled = poll(&mut doorbell, spec.as_ref());
             self.disarm();
             self.drain();
             // A ring, a timeout or a signal: the next declaration looks at the
             // counts again, which tells a publication from a stale ring.
-            if let Some(error) = failed
-                && error.kind() != std::io::ErrorKind::Interrupted
+            if let Err(error) = polled
+                && error != rustix::io::Errno::INTR
             {
-                return Err(error.into());
+                return Err(io::Error::from(error).into());
             }
         }
     }
@@ -583,7 +604,7 @@ impl QueuePair {
         let offset = (INDICES + 2 * ring + usize::from(consumer)) * self.separation;
         // SAFETY: the index lies inside the mapping at an aligned offset, and the
         // mapping lives as long as `self`.
-        unsafe { &*self.base.as_ptr().add(offset).cast::<AtomicU64>() }
+        unsafe { &*self.mapping.as_ptr().add(offset).cast::<AtomicU64>() }
     }
 
     /// The kinds `end` declared it waits for.
@@ -591,7 +612,7 @@ impl QueuePair {
         let offset = (DOORBELLS + 2 * end) * self.separation;
         // SAFETY: the word lies inside the mapping at an aligned offset, and the
         // mapping lives as long as `self`.
-        unsafe { &*self.base.as_ptr().add(offset).cast::<AtomicU64>() }
+        unsafe { &*self.mapping.as_ptr().add(offset).cast::<AtomicU64>() }
     }
 
     /// The count of publications of `kind` (a bit index of [`Interest`]) made
@@ -599,7 +620,7 @@ impl QueuePair {
     fn signal(&self, end: usize, kind: usize) -> &AtomicU64 {
         let offset = (DOORBELLS + 2 * end + 1) * self.separation + kind * 8;
         // SAFETY: as `interest`.
-        unsafe { &*self.base.as_ptr().add(offset).cast::<AtomicU64>() }
+        unsafe { &*self.mapping.as_ptr().add(offset).cast::<AtomicU64>() }
     }
 
     /// Counts a publication of `kind` to the other end, and rings the other
@@ -623,7 +644,7 @@ impl QueuePair {
     /// The first byte of `ring`'s bytes.
     fn data(&self, ring: usize) -> *mut u8 {
         // SAFETY: both rings lie inside the mapping.
-        unsafe { self.base.as_ptr().add(self.rings + ring * self.ring_bytes) }
+        unsafe { self.mapping.as_ptr().add(self.rings + ring * self.ring_bytes) }
     }
 
     fn push(&mut self, record: &[u8]) -> Result<bool> {
@@ -732,23 +753,9 @@ impl QueuePair {
     }
 }
 
-impl Drop for QueuePair {
-    fn drop(&mut self) {
-        // SAFETY: the mapping was made with this length and nothing borrows it
-        // beyond `self`.
-        unsafe { libc::munmap(self.base.as_ptr().cast(), self.bytes) };
-    }
-}
-
 /// A new doorbell: a non-blocking eventfd, unrung.
 fn doorbell() -> Result<OwnedFd> {
-    // SAFETY: the call creates a new descriptor this process owns.
-    let descriptor = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-    if descriptor < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    // SAFETY: the descriptor was just created and is owned here alone.
-    Ok(unsafe { OwnedFd::from_raw_fd(descriptor) })
+    Ok(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).map_err(io::Error::from)?)
 }
 
 /// Rings `doorbell`. A write that fails changes nothing the waiting end
@@ -756,29 +763,7 @@ fn doorbell() -> Result<OwnedFd> {
 /// already near its limit, which leaves it readable.
 fn ring(doorbell: &OwnedFd) {
     let one = 1_u64.to_ne_bytes();
-    // SAFETY: an eventfd write of an eight-byte addend from a live buffer.
-    unsafe { libc::write(doorbell.as_raw_fd(), one.as_ptr().cast(), one.len()) };
-}
-
-/// Maps `bytes` of `memory` shared and writable.
-fn map(memory: &OwnedFd, bytes: usize) -> Result<NonNull<u8>> {
-    // SAFETY: a new shared mapping of an owned descriptor at an address the
-    // kernel chooses.
-    let address = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            bytes,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            memory.as_raw_fd(),
-            0,
-        )
-    };
-    if address == libc::MAP_FAILED {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    NonNull::new(address.cast())
-        .ok_or_else(|| Error::Protocol("mmap returned a null address".into()))
+    let _ = rustix::io::write(doorbell, &one);
 }
 
 #[cfg(test)]
@@ -872,8 +857,7 @@ mod tests {
     fn write_word(pair: &QueuePair, offset: i64, value: u64) {
         let bytes = value.to_ne_bytes();
         let [memory, ..] = pair.descriptors();
-        // SAFETY: a write of eight bytes from a live buffer to an open descriptor.
-        let written = unsafe { libc::pwrite(memory.as_raw_fd(), bytes.as_ptr().cast(), 8, offset) };
+        let written = rustix::io::pwrite(memory, &bytes, offset as u64).unwrap();
         assert_eq!(written, 8);
     }
 
@@ -978,13 +962,8 @@ mod tests {
         // A record written while nobody declares anything rings nothing.
         let seen = pool.signals();
         assert!(engine.submit(b"quiet").unwrap());
-        let mut doorbell = libc::pollfd {
-            fd: pool.doorbell().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: poll borrows one live `pollfd` for the call.
-        assert_eq!(unsafe { libc::poll(&mut doorbell, 1, 0) }, 0);
+        let mut doorbell = [PollFd::from_borrowed_fd(pool.doorbell(), PollFlags::IN)];
+        assert_eq!(poll(&mut doorbell, Some(&Timespec::default())).unwrap(), 0);
         assert!(pool.wait(Interest::RECORDS, seen, Some(LOST)).unwrap());
     }
 
