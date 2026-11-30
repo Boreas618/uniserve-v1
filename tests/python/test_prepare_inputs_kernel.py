@@ -11,9 +11,10 @@ against the Random123 known-answer vectors the base's own test states.
 
 from __future__ import annotations
 
-import importlib.util
+import ctypes
+import subprocess
 from pathlib import Path
-from types import ModuleType
+from typing import Any
 
 import pytest
 
@@ -27,7 +28,7 @@ pytestmark = [
     ),
 ]
 
-#: The kernel's source, as the package compiles it.
+#: The kernel's CUDA source, as the package compiles it.
 SOURCE = (
     Path(__file__).resolve().parents[2]
     / "packages"
@@ -36,7 +37,7 @@ SOURCE = (
     / "kernels"
     / "sequence"
     / "progress"
-    / "prepare_inputs.py"
+    / "prepare_inputs.cu"
 )
 
 NONE = 0xFFFFFFFF
@@ -92,14 +93,48 @@ def test_the_reference_philox_is_random123s() -> None:
     ]
 
 
+def _checked(result):
+    from cuda.bindings import driver
+
+    err = result[0] if isinstance(result, tuple) else result
+    assert err == driver.CUresult.CUDA_SUCCESS, f"CUDA driver error {err}"
+    return (
+        result[1]
+        if isinstance(result, tuple) and len(result) == 2
+        else result[1:]
+    )
+
+
 @pytest.fixture(scope="module")
-def kernel() -> ModuleType:
-    """The kernel's module, loaded from its file."""
-    spec = importlib.util.spec_from_file_location("prepare_inputs", SOURCE)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+def kernel(tmp_path_factory):
+    """The compiled ``prepare_inputs`` CUDA function on the active GPU."""
+    from cuda.bindings import driver
+    from torch.utils.cpp_extension import CUDA_HOME
+
+    assert CUDA_HOME is not None, (
+        "CUDA toolkit is required to compile prepare_inputs.cu"
+    )
+    major, minor = torch.cuda.get_device_capability()
+    arch = f"sm_{major}{minor}a" if major >= 9 else f"sm_{major}{minor}"
+    cubin = tmp_path_factory.mktemp("prepare_inputs") / "prepare_inputs.cubin"
+    subprocess.run(
+        [
+            str(Path(CUDA_HOME) / "bin" / "nvcc"),
+            "-cubin",
+            f"-arch={arch}",
+            "-O3",
+            "-std=c++20",
+            str(SOURCE),
+            "-o",
+            str(cubin),
+        ],
+        check=True,
+    )
+    torch.zeros(1, device="cuda")
+    module = _checked(driver.cuModuleLoadData(cubin.read_bytes()))
+    function = _checked(driver.cuModuleGetFunction(module, b"prepare_inputs"))
+    yield function
+    _checked(driver.cuModuleUnload(module))
 
 
 def u32(values: list[int]) -> torch.Tensor:
@@ -123,7 +158,7 @@ def i64(values: list[int]) -> torch.Tensor:
 
 
 def launch(
-    kernel: ModuleType,
+    kernel: Any,
     *,
     rows: torch.Tensor,
     tables: torch.Tensor,
@@ -221,7 +256,10 @@ def launch(
         "draft_rows": torch.full((tokens,), 9, dtype=torch.int32).cuda(),
     }
     step_pages = torch.full(token_pages.shape, 9, dtype=torch.int64).cuda()
-    kernel.prepare_inputs[(count,)](
+    from cuda.bindings import driver
+
+    bound_tensor = i64([bound, *steps])
+    ptr_args = [
         lengths,
         future,
         future_parents,
@@ -237,10 +275,12 @@ def launch(
         state_aligns,
         staged_following,
         *outputs.values(),
-        i64([bound, *steps]),
+        bound_tensor,
         state_bytes,
         token_pages,
         step_pages,
+    ]
+    scalar_args = [
         token_columns,
         token_pages.stride(0),
         align,
@@ -250,18 +290,38 @@ def launch(
         pages,
         fields,
         columns,
-        width=width,
-        page_tokens=page,
-        block=block,
-        FIELD_BLOCK=4,
-        DRAFT_DRAWS=draft_draws,
+        width,
+        page,
+        draft_draws,
+    ]
+    c_args = [ctypes.c_uint64(t.data_ptr()) for t in ptr_args] + [
+        ctypes.c_int64(int(v)) for v in scalar_args
+    ]
+    c_ptrs = (ctypes.c_void_p * len(c_args))(
+        *(ctypes.addressof(a) for a in c_args)
     )
+    _checked(
+        driver.cuLaunchKernel(
+            kernel,
+            count,
+            1,
+            1,
+            128,
+            1,
+            1,
+            0,
+            torch.cuda.current_stream().cuda_stream,
+            ctypes.addressof(c_ptrs),
+            0,
+        )
+    )
+    torch.cuda.synchronize()
     outputs["step_pages"] = step_pages
     return outputs
 
 
 def test_rows_take_their_staged_tokens_or_their_progress(
-    kernel: ModuleType,
+    kernel: Any,
 ) -> None:
     page, pages, width = 4, 8, 4
     # Slot 0 continues a verification from length 9 at rotary 9: its future
@@ -344,6 +404,7 @@ def test_rows_take_their_staged_tokens_or_their_progress(
     # chunk's precede its next staged token, and its last the prompt's 14.
     assert as_int(out["following"]) == [NONE] * 4 + [12, 13, 14] + [NONE] * 3
     assert as_int(out["drawn"]) == [10, 11, 12, 13, 1, 2, 3, 0, 0, 0]
+    assert as_int(out["draft_rows"]) == [-1, 0, 1, 2, -1, -1, -1, -1, -1, -1]
     # Slot 0's position 12 names an entry without a page: the row is refused.
     # The prompt and the padding row are not.
     assert as_int(out["refused"]) == [1, 0, 0]
@@ -362,7 +423,7 @@ def test_rows_take_their_staged_tokens_or_their_progress(
 
 
 def test_a_tree_of_proposals_takes_positions_by_depth(
-    kernel: ModuleType,
+    kernel: Any,
 ) -> None:
     width = 4
     # Proposals 1 and 2 follow the future token; proposal 3 follows proposal 1.
@@ -397,7 +458,7 @@ def test_a_tree_of_proposals_takes_positions_by_depth(
 
 
 def test_a_slot_without_proposals_still_reserves_its_positions(
-    kernel: ModuleType,
+    kernel: Any,
 ) -> None:
     width = 3
     # The slot holds its future token 40 and no proposal; the row asks for
@@ -432,7 +493,7 @@ def test_a_slot_without_proposals_still_reserves_its_positions(
 
 
 def test_a_page_whose_writable_bit_is_clear_refuses_a_device_row_alone(
-    kernel: ModuleType,
+    kernel: Any,
 ) -> None:
     width, page = 1, 4
     # Two decode rows of one token: slot 0's position 5 lies in its writable
@@ -469,7 +530,7 @@ def test_a_page_whose_writable_bit_is_clear_refuses_a_device_row_alone(
 
 
 def test_a_staged_token_is_followed_by_the_next_prompt_token(
-    kernel: ModuleType,
+    kernel: Any,
 ) -> None:
     # Row 0 computes the chunk 31, 32, 33 of a prompt that continues with 34;
     # row 1 the last chunk 41, 42 of another prompt, which ends there, so the
@@ -504,7 +565,7 @@ def test_a_staged_token_is_followed_by_the_next_prompt_token(
 
 
 def test_a_drafter_s_draws_are_its_requests_at_the_drafts_positions(
-    kernel: ModuleType,
+    kernel: Any,
 ) -> None:
     # Row 0 verifies its future token and two proposals from draw position
     # 20; row 1 computes the last chunk of a prompt, drawn from position 3;
@@ -566,7 +627,7 @@ def test_a_drafter_s_draws_are_its_requests_at_the_drafts_positions(
 
 
 def test_a_row_states_its_live_pages_and_the_last_boundary_every_field_holds(
-    kernel: ModuleType,
+    kernel: Any,
 ) -> None:
     page = 4
     # Three layer fields of different alignments; tables of 4 columns: the
@@ -626,7 +687,7 @@ def test_a_row_states_its_live_pages_and_the_last_boundary_every_field_holds(
 
 
 def test_a_kv_page_past_the_arenas_bound_takes_no_slot_and_refuses_its_row(
-    kernel: ModuleType,
+    kernel: Any,
 ) -> None:
     page, align, page_bytes = 4, 1024, 3072
     # Three decode rows of one token at position 5, in each row's page 1. The
@@ -667,7 +728,7 @@ def test_a_kv_page_past_the_arenas_bound_takes_no_slot_and_refuses_its_row(
 
 
 def test_a_state_page_past_the_arenas_bound_is_no_page_and_refuses_its_row(
-    kernel: ModuleType,
+    kernel: Any,
 ) -> None:
     page, columns = 4, 2
     # One layer field of pages aligned at 256 that span 512 bytes, in an arena
@@ -709,7 +770,7 @@ def test_a_state_page_past_the_arenas_bound_is_no_page_and_refuses_its_row(
 
 
 def test_a_token_page_outside_the_mapped_step_pages_is_no_page_and_refuses(
-    kernel: ModuleType,
+    kernel: Any,
 ) -> None:
     # Two verification rows of two tokens each over two layer fields of pages
     # of 512 bytes, whose step pages are mapped at [8192, 10240). Field 0:
@@ -747,3 +808,98 @@ def test_a_token_page_outside_the_mapped_step_pages_is_no_page_and_refuses(
         9216, 9728, 9216, 8704,
     ]  # fmt: skip
     assert as_int(out["refused"]) == [0, BEYOND]
+
+
+def test_wide_prefill_and_many_field_decode_match_contract(
+    kernel: Any,
+) -> None:
+    # Exercise both the decode parallel path (extent <= 16, 60 recurrent fields,
+    # 10 KV layers) and the wide prefill path (extent = 48 > 16) in one launch,
+    # including non-zero slot `draft_rows` and `draft_draws = 3`.
+    page, pages, width, layers, fields, columns = 16, 8, 4, 10, 60, 6
+    rows = u32(
+        [
+            2, 0, 4, 4, 0, NONE,
+            1, 4, 44, 48, 10, 16,
+        ]
+    ).reshape(2, 6)  # fmt: skip
+    tokens = 52
+    lengths = torch.tensor([0, 0, 31, 0], dtype=torch.int32).cuda()
+    logical = torch.tensor([0, 0, 31, 0], dtype=torch.int32).cuda()
+    sampling = torch.tensor([0, 0, 32, 0], dtype=torch.int32).cuda()
+    future = u32([0] * 8 + [100, 101, NONE, 103] + [0] * 4).reshape(4, width)
+    future_parents = (
+        torch.tensor([-1] * 8 + [-1, 0, -1, 1] + [-1] * 4, dtype=torch.int32)
+        .cuda()
+        .reshape(4, width)
+    )
+    staged = u32([NONE] * 4 + [200 + i for i in range(44)] + [NONE] * 4)
+    staged_positions = torch.tensor(
+        [0] * 4 + [16 + i for i in range(44)] + [0] * 4, dtype=torch.int32
+    ).cuda()
+    tables = u32(
+        [
+            1 + layer * 100 + r * 20 + p
+            for layer in range(layers)
+            for r in range(2)
+            for p in range(pages)
+        ]
+    ).reshape(layers, 2, pages)
+    state_tables = u32(
+        [
+            10 + r * 1000 + col * 100 + f
+            for r in range(2)
+            for col in range(columns)
+            for f in range(fields)
+        ]
+    ).reshape(2, columns, fields)
+    state_aligns = u32([512] * fields)
+    token_pages = i64(
+        [
+            4096 + (f * tokens + t) * 512
+            for f in range(fields)
+            for t in range(tokens)
+        ]
+    ).reshape(fields, tokens)
+    out = launch(
+        kernel,
+        rows=rows,
+        tables=tables,
+        tokens=tokens,
+        width=width,
+        page=page,
+        lengths=lengths,
+        future=future,
+        future_parents=future_parents,
+        logical=logical,
+        sampling=sampling,
+        staged=staged,
+        staged_positions=staged_positions,
+        seeds=u32([11, 22, 33, 44]).reshape(2, 2),
+        state_tables=state_tables,
+        state_aligns=state_aligns,
+        staged_following=u32([NONE, 999]),
+        steps=(4096, 4096 + fields * tokens * 512),
+        token_pages=token_pages,
+        draft_draws=3,
+    )
+    # Row 0 (slot 2) advances 31 -> 35, crossing page boundary 32 (column 2);
+    # Row 1 advances 16 -> 60, crossing 32 and 48 (highest complete column 3).
+    assert as_int(out["checkpoints"]) == [32, 48]
+    assert as_int(out["refused"]) == [0, 0]
+    assert as_int(out["ids"][:4]) == [100, 101, 0, 103]
+    assert as_int(out["ids"][4:48]) == [200 + i for i in range(44)]
+    assert as_int(out["ids"][48:]) == [0, 0, 0, 0]
+    # Slot 2 has draft rows `2 * (4 - 1) + t - 1 = 6, 7, 8`; token 2 has NONE.
+    assert as_int(out["draft_rows"][:4]) == [-1, 6, -1, 8]
+    assert as_int(out["draft_rows"][4:]) == [-1] * 48
+    assert out["draws"][2:, 48:].cpu().tolist() == [[0.0] * 4] * 3
+    assert int(out["following"][47].item()) == 999
+    assert as_int(out["slots"][9, :4]) == [
+        tables[9, 0, 1].item() * page + 15,
+        tables[9, 0, 2].item() * page + 0,
+        tables[9, 0, 2].item() * page + 1,
+        tables[9, 0, 2].item() * page + 2,
+    ]
+    assert as_int(out["slots"][9, 48:]) == [NONE] * 4
+    assert torch.equal(out["step_pages"], token_pages)
