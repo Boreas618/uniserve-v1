@@ -6,11 +6,11 @@ use std::fmt;
 use half::{bf16, f16};
 use tensor::{CpuStorage, DType, Shape, Storage, Tensor};
 
-use super::super::checkpoint::{Checkpoint, FileIdentity, TensorLocation};
+use super::super::checkpoint::{Checkpoint, FileIdentity, Span, TensorLocation};
 use super::super::shards::{dim, last, numel};
 use super::store::{
-    Layout, PartBlock, Provenance, Region, RetainedWeights, Rows, Span, Tiles, WeightKey,
-    WeightSource, regions, stored_bytes,
+    Layout, PartBlock, Provenance, Region, RetainedWeights, Rows, Tiles, WeightKey, WeightSource,
+    regions, stored_bytes,
 };
 use crate::error::{Error, Result};
 
