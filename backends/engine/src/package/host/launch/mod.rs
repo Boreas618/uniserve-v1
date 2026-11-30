@@ -12,7 +12,6 @@
 //!   verified through `evoserve_core::Handles::borrow` (enforcing handle existence, interface
 //!   identity, read/write access rights, and non-aliasing) before native execution runs.
 
-pub(super) mod backends;
 mod compare;
 
 use evoserve::mesh::{Axis, DeviceMesh, Split};
@@ -34,7 +33,7 @@ use super::{
 /// (`TensorHost::tensor_normal`).
 const NOISE_THREADS: usize = 16;
 
-fn axis_of(code: u32) -> Result<Axis, String> {
+pub(super) fn axis_of(code: u32) -> Result<Axis, String> {
     Axis::of(code).ok_or_else(|| format!("no mesh axis has the code {code}"))
 }
 
@@ -56,7 +55,7 @@ fn live_tokens<'a>(batch: &'a TokenBatch, mesh: &DeviceMesh) -> Option<&'a Tenso
 }
 
 impl TensorHost {
-    fn bracket(&mut self, function: u32, exit: bool) {
+    pub(super) fn bracket(&mut self, function: u32, exit: bool) {
         if !exit {
             let Some(name) = self.bracketed.get(function as usize) else {
                 return;
@@ -81,11 +80,11 @@ impl TensorHost {
         }
     }
 
-    fn checkpoint_file(&self, name: &str) -> Result<Vec<u8>, String> {
+    pub(super) fn checkpoint_file(&self, name: &str) -> Result<Vec<u8>, String> {
         self.files.read(name)
     }
 
-    fn checkpoint_holds(&mut self, name: &str) -> Result<bool, String> {
+    pub(super) fn checkpoint_holds(&mut self, name: &str) -> Result<bool, String> {
         if self.files.load_format() == "dummy" {
             return Ok(false);
         }
@@ -123,7 +122,7 @@ impl TensorHost {
 
     /// Adopts the weight `read` names, read converted to `dtype` when both it and its stored type
     /// are floating, viewed with the extents `shape` when given, in `layout`.
-    fn adopt_read(
+    pub(super) fn adopt_read(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         read: StoredRead,
@@ -138,7 +137,7 @@ impl TensorHost {
         Ok(adopt_slot(handles, slot, Access::Read))
     }
 
-    fn checkpoint_select(
+    pub(super) fn checkpoint_select(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         parts: &[evoserve::base::Part],
@@ -158,19 +157,19 @@ impl TensorHost {
         )
     }
 
-    fn checkpoint_mesh(&self, block: &str) -> Result<DeviceMesh, String> {
+    pub(super) fn checkpoint_mesh(&self, block: &str) -> Result<DeviceMesh, String> {
         super::block_mesh(self.blocks.as_ref(), block)
     }
 
     /// The experts routed block `block`'s slots hold, in slot order: the deployment's expert
     /// order of the block, none for the checkpoint's own.
-    fn routed(&self, block: &str) -> Vec<u32> {
+    pub(super) fn routed(&self, block: &str) -> Vec<u32> {
         self.order.get(block).cloned().unwrap_or_default()
     }
 
     /// The step's live row count, lent read-only: unbound outside a forward's step and for a
     /// rank whose rows are a sequence split's.
-    fn live_rows(&mut self, handles: &mut Handles<ObjectEntry>) -> u32 {
+    pub(super) fn live_rows(&mut self, handles: &mut Handles<ObjectEntry>) -> u32 {
         let live = self
             .batch
             .and_then(|batch| {
@@ -186,7 +185,7 @@ impl TensorHost {
 
     /// The step's token history, lent read-only: the history the model's trace declared, which
     /// every step of a model that declares one lends.
-    fn token_history(&mut self, handles: &mut Handles<ObjectEntry>) -> Result<u32, String> {
+    pub(super) fn token_history(&mut self, handles: &mut Handles<ObjectEntry>) -> Result<u32, String> {
         let history = self
             .step()?
             .token_history
@@ -197,14 +196,14 @@ impl TensorHost {
 
     /// The expert load counters of routed block `block` the forward's context lends, writable;
     /// 0 where it counts none.
-    fn expert_load(&mut self, handles: &mut Handles<ObjectEntry>, block: &str) -> u32 {
+    pub(super) fn expert_load(&mut self, handles: &mut Handles<ObjectEntry>, block: &str) -> u32 {
         match ops::moe::layer_load(block) {
             Some(load) => lend_slot(handles, Slot::Bound(load), Access::Write),
             None => 0,
         }
     }
 
-    fn tensor_shape(
+    pub(super) fn tensor_shape(
         &self,
         handles: &Handles<ObjectEntry>,
         tensor: u32,
@@ -218,7 +217,7 @@ impl TensorHost {
         Ok(shape.into_iter().map(|extent| extent as u64).collect())
     }
 
-    fn tensor_dtype(&self, handles: &Handles<ObjectEntry>, tensor: u32) -> Result<u32, String> {
+    pub(super) fn tensor_dtype(&self, handles: &Handles<ObjectEntry>, tensor: u32) -> Result<u32, String> {
         match slot_ref(handles, tensor) {
             Some(Slot::Bound(tensor) | Slot::Opened(tensor, _)) => code(tensor.dtype()),
             Some(Slot::Pending(pending)) => code(pending.meta.dtype()),
@@ -227,7 +226,7 @@ impl TensorHost {
         }
     }
 
-    fn tensor_strides(
+    pub(super) fn tensor_strides(
         &self,
         handles: &Handles<ObjectEntry>,
         tensor: u32,
@@ -241,7 +240,7 @@ impl TensorHost {
         Ok(strides.into_iter().map(|s| s as u64).collect())
     }
 
-    fn tensor_offset(&self, handles: &Handles<ObjectEntry>, tensor: u32) -> Result<u64, String> {
+    pub(super) fn tensor_offset(&self, handles: &Handles<ObjectEntry>, tensor: u32) -> Result<u64, String> {
         match slot_ref(handles, tensor) {
             Some(Slot::Bound(tensor) | Slot::Opened(tensor, _)) => {
                 Ok(tensor.layout().start_offset() as u64)
@@ -296,7 +295,7 @@ impl TensorHost {
         ))
     }
 
-    fn tensor_host(
+    pub(super) fn tensor_host(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         shape: &[u64],
@@ -333,7 +332,7 @@ impl TensorHost {
     /// seeded with `seed` (`evoserve::noise`): for each shape, its uniforms drawn in order where
     /// the previous draw left the generator, then each group of sixteen transformed on the
     /// host's threads; the values the module's own generator draws.
-    fn tensor_normal(
+    pub(super) fn tensor_normal(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         shapes: &[Vec<u64>],
@@ -379,7 +378,7 @@ impl TensorHost {
 
     /// Applies a pure view transformation to `tensor`, preserving pending open-time buffers and
     /// cryptographic origin digests whenever the view shares storage with its source.
-    fn derive_view(
+    pub(super) fn derive_view(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         tensor: u32,
@@ -434,7 +433,7 @@ impl TensorHost {
         Ok(handle)
     }
 
-    fn tensor_narrow(
+    pub(super) fn tensor_narrow(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         tensor: u32,
@@ -449,7 +448,7 @@ impl TensorHost {
         })
     }
 
-    fn tensor_transpose(
+    pub(super) fn tensor_transpose(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         tensor: u32,
@@ -463,7 +462,7 @@ impl TensorHost {
         })
     }
 
-    fn tensor_permute(
+    pub(super) fn tensor_permute(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         tensor: u32,
@@ -476,7 +475,7 @@ impl TensorHost {
         })
     }
 
-    fn tensor_broadcast_as(
+    pub(super) fn tensor_broadcast_as(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         tensor: u32,
@@ -489,7 +488,7 @@ impl TensorHost {
         })
     }
 
-    fn tensor_view_as(
+    pub(super) fn tensor_view_as(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         tensor: u32,
@@ -508,7 +507,7 @@ impl TensorHost {
         })
     }
 
-    fn tensor_read_bytes(
+    pub(super) fn tensor_read_bytes(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         tensor: u32,
@@ -519,7 +518,7 @@ impl TensorHost {
 
     /// Returns a bound `Tensor` for `handle`, materializing a `Declared` writable slot on
     /// demand.
-    fn storage_or_read(
+    pub(super) fn storage_or_read(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         handle: u32,
@@ -538,7 +537,7 @@ impl TensorHost {
     ///
     /// A host source copied into a declared tensor while the model opens is published as a
     /// constant of the weight store instead: new retained storage holding the source's bytes.
-    fn copy(
+    pub(super) fn copy(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         to: u32,
@@ -768,7 +767,7 @@ impl TensorHost {
     ///
     /// While a diagnostic forward compares a generation's kernels, the states of every page the
     /// kernel may write are kept first, so the comparison can put them back.
-    fn context_field(
+    pub(super) fn context_field(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         present: u32,
@@ -856,7 +855,7 @@ impl TensorHost {
     /// context's fields. While a diagnostic forward compares a generation's kernels, the rows of a
     /// contiguous field the step's tokens may write are kept first, so the comparison can put
     /// them back.
-    fn context_pages(
+    pub(super) fn context_pages(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         present: u32,
@@ -908,7 +907,7 @@ impl TensorHost {
         Ok((lent, numbers))
     }
 
-    fn all_reduce(
+    pub(super) fn all_reduce(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         axis: Axis,
@@ -919,7 +918,7 @@ impl TensorHost {
             .map_err(|error| format!("all_reduce: {error}"))
     }
 
-    fn all_gather(
+    pub(super) fn all_gather(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         axis: Axis,
@@ -934,7 +933,7 @@ impl TensorHost {
             .map_err(|error| format!("all_gather: {error}"))
     }
 
-    fn all_to_all(
+    pub(super) fn all_to_all(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         axis: Axis,
@@ -951,7 +950,7 @@ impl TensorHost {
 
     /// The exchange transport the forward is lent, for a collective along `axis`, which only the
     /// expert axis's routes travel over.
-    fn transport_along(&self, axis: Axis) -> Result<nn::ExpertExchange, String> {
+    pub(super) fn transport_along(&self, axis: Axis) -> Result<nn::ExpertExchange, String> {
         if axis != Axis::Experts {
             return Err(format!(
                 "routes are dispatched and combined along the expert axis, not {axis:?}"
@@ -962,7 +961,7 @@ impl TensorHost {
 
     /// The rows one launch of the transport sends or takes back, `[tokens, hidden]`: at most one
     /// rank's block of it.
-    fn exchanged_rows(tokens: usize, exchange: &nn::ExpertExchange) -> Result<u32, String> {
+    pub(super) fn exchanged_rows(tokens: usize, exchange: &nn::ExpertExchange) -> Result<u32, String> {
         u32::try_from(tokens)
             .ok()
             .filter(|tokens| *tokens <= exchange.rank_rows)
@@ -976,7 +975,7 @@ impl TensorHost {
 
     /// The step's live token rows, which a dispatch sends and a combine takes back: none past
     /// them, all of them outside a step.
-    fn live_tokens(&self) -> Option<Tensor> {
+    pub(super) fn live_tokens(&self) -> Option<Tensor> {
         // SAFETY: set by `lend_step` for the step in progress.
         let batch = self.batch.map(|batch| unsafe { &*batch })?;
         live_tokens(batch, &self.mesh).cloned()
@@ -987,7 +986,7 @@ impl TensorHost {
     /// that hold their experts, and what this rank received lent to the forward: the rows, their
     /// ids, weights and live count read-only, the sums its experts leave writable, each the
     /// step's capacity of every rank's block.
-    fn dispatch(
+    pub(super) fn dispatch(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         axis: Axis,
@@ -1036,7 +1035,7 @@ impl TensorHost {
     /// The expert axis's combine (`collective::combine`): the sums every rank's experts left in
     /// the `sums` of their dispatch returned to the ranks whose rows they are, and this rank's
     /// written whole into `out`.
-    fn combine(
+    pub(super) fn combine(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         axis: Axis,
@@ -1068,7 +1067,7 @@ impl TensorHost {
         Ok(())
     }
 
-    fn broadcast(
+    pub(super) fn broadcast(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         axis: Axis,
@@ -1089,7 +1088,7 @@ impl TensorHost {
         Ok(adopt_slot(handles, Slot::Bound(received), Access::Write))
     }
 
-    fn start_all_to_all(
+    pub(super) fn start_all_to_all(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         axis: Axis,
@@ -1109,7 +1108,7 @@ impl TensorHost {
         u32::try_from(started).map_err(|_| format!("collective {started} has no handle"))
     }
 
-    fn start_gather_rows(
+    pub(super) fn start_gather_rows(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         axis: Axis,
@@ -1127,12 +1126,12 @@ impl TensorHost {
         u32::try_from(started).map_err(|_| format!("collective {started} has no handle"))
     }
 
-    fn wait(&self, axis: Axis, work: u32) -> Result<(), String> {
+    pub(super) fn wait(&self, axis: Axis, work: u32) -> Result<(), String> {
         self.along(axis, || nn::collective::finish(work as usize))
             .map_err(|error| format!("wait: {error}"))
     }
 
-    fn compile_module(
+    pub(super) fn compile_module(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         message: &[u8],
@@ -1171,7 +1170,7 @@ impl TensorHost {
         Ok(handle)
     }
 
-    fn launch_module(
+    pub(super) fn launch_module(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         module: u32,
@@ -1184,7 +1183,7 @@ impl TensorHost {
 
     /// Starts `module` beside the forward (`compute::start`): the value names it to
     /// [`TensorHost::finish`].
-    fn start_module(
+    pub(super) fn start_module(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         module: u32,
@@ -1196,7 +1195,7 @@ impl TensorHost {
     }
 
     /// Orders the forward after the launch [`TensorHost::start_module`] named `started`.
-    fn finish(&self, started: u32) -> Result<(), String> {
+    pub(super) fn finish(&self, started: u32) -> Result<(), String> {
         ops::compute::finish(started as usize)
             .map_err(|error| format!("finishing a started launch: {error}"))
     }
@@ -1205,7 +1204,7 @@ impl TensorHost {
     /// buffers from provenance-tracked inputs. Returns `Ok(true)` when recorded (deferring GPU
     /// execution to `finalize_open` on a Storage Server miss), or `Ok(false)` to fall through to
     /// immediate execution.
-    fn try_record_launch(
+    pub(super) fn try_record_launch(
         &mut self,
         handles: &Handles<ObjectEntry>,
         module: &ops::compute::Module,
@@ -1295,7 +1294,7 @@ impl TensorHost {
 
     /// Issues `module` over `grid` with `arguments` as `issue` states, each tensor handle
     /// resolved to the tensor it names; a started launch's value, zero for a launch.
-    fn issue_module(
+    pub(super) fn issue_module(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         module: u32,
@@ -1350,7 +1349,7 @@ impl TensorHost {
 
     /// Launches `module` as a collective of the ranks of axis `axis` (`collective::launch`):
     /// along the axis, issued as the axis's collectives are ([`ops::collective::issue`]).
-    fn launch_along(
+    pub(super) fn launch_along(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         (module, axis): (u32, u32),
@@ -1388,7 +1387,7 @@ impl TensorHost {
 
     /// The ranks the symmetric buffers of axis `axis` span (`collective::symmetric_ranks`),
     /// reserving none; `None` when the axis's communicator has no heap of symmetric buffers.
-    fn symmetric_ranks(&self, axis: u32) -> Result<Option<u64>, String> {
+    pub(super) fn symmetric_ranks(&self, axis: u32) -> Result<Option<u64>, String> {
         let axis = axis_of(axis)?;
         let mut ranks = None;
         self.along(axis, || {
@@ -1404,7 +1403,7 @@ impl TensorHost {
     /// side by side (`[ranks · bytes]`) and the rank's own memory, lent writable as U8 tensors
     /// over the communicator's addresses (meta tensors under a meta context), with the rank's
     /// place; `None` when the axis's communicator has no heap of symmetric buffers.
-    fn symmetric(
+    pub(super) fn symmetric(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         axis: u32,

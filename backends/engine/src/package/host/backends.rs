@@ -1,5 +1,5 @@
 //! Wire-protocol [`InterfaceBackend`], [`RequestStoreObject`], and [`OperatorBackend`] adapters
-//! shared across [`TensorHost`] and [`super::super::ShapeHost`], plus [`TensorHost::into_objects`].
+//! shared across [`TensorHost`] and [`super::ShapeHost`], plus [`tensor_objects`].
 
 use std::sync::{Arc, Mutex};
 
@@ -18,12 +18,12 @@ use registry::{
 use service::lock;
 use tensor::DType;
 
-use super::super::{Record, TensorHost, dtype, record_field};
-use super::axis_of;
+use super::{Record, TensorHost, dtype, record_field};
+use super::launch::axis_of;
 
 /// Looks up the receiver access right for `method` on `I`, falling back to `default` for
 /// out-of-range method ids (which [`InterfaceBackend::call`] rejects as unknown).
-pub(in super::super) fn interface_access<I: Interface + ?Sized>(
+pub(super) fn interface_access<I: Interface + ?Sized>(
     method: u32,
     default: Access,
 ) -> Access {
@@ -31,8 +31,8 @@ pub(in super::super) fn interface_access<I: Interface + ?Sized>(
 }
 
 /// Host implementation backing [`CheckpointBackend`], shared by CUDA [`TensorHost`] and meta
-/// [`super::super::ShapeHost`].
-pub(in super::super) trait CheckpointHost: Send + 'static {
+/// [`super::ShapeHost`].
+pub(super) trait CheckpointHost: Send + 'static {
     fn checkpoint_file(&self, name: &str) -> Result<Vec<u8>, String>;
     fn checkpoint_holds(&mut self, name: &str) -> Result<bool, String>;
     fn checkpoint_tensor(
@@ -57,7 +57,7 @@ pub(in super::super) trait CheckpointHost: Send + 'static {
 }
 
 /// Generic [`CheckpointObject`] wire adapter shared by CUDA and meta device hosts.
-pub(in super::super) struct CheckpointBackend<H>(pub(in super::super) Arc<Mutex<H>>);
+pub(super) struct CheckpointBackend<H>(pub(super) Arc<Mutex<H>>);
 
 impl<H: CheckpointHost> InterfaceBackend for CheckpointBackend<H> {
     fn interface(&self) -> &'static str {
@@ -117,7 +117,7 @@ impl<H: CheckpointHost> InterfaceBackend for CheckpointBackend<H> {
 }
 
 /// No-op [`GraphObject`] wire adapter shared by CUDA and meta device hosts.
-pub(in super::super) struct GraphBackend;
+pub(super) struct GraphBackend;
 
 impl InterfaceBackend for GraphBackend {
     fn interface(&self) -> &'static str {
@@ -143,13 +143,13 @@ impl InterfaceBackend for GraphBackend {
 }
 
 /// Host lookup backing [`RequestStoreBackend`], shared by CUDA [`TensorHost`] and meta
-/// [`super::super::ShapeHost`].
-pub(in super::super) trait RequestRecords: Send + 'static {
+/// [`super::ShapeHost`].
+pub(super) trait RequestRecords: Send + 'static {
     fn request_record(&self, request: u64) -> Option<&Record>;
 }
 
 /// Generic [`RequestStoreObject`] service adapter shared by CUDA and meta device hosts.
-pub(in super::super) struct RequestStoreBackend<H>(pub(in super::super) Arc<Mutex<H>>);
+pub(super) struct RequestStoreBackend<H>(pub(super) Arc<Mutex<H>>);
 
 impl<H: RequestRecords> RequestStoreObject for RequestStoreBackend<H> {
     fn field(&self, request: u64, field: u32) -> u64 {
@@ -225,32 +225,30 @@ impl RequestRecords for TensorHost {
     }
 }
 
-impl TensorHost {
-    /// Registers CUDA device object backends (`Checkpoint`, `Tensor`, `Device`, `Module`,
-    /// `Graph`, `RequestStore`), profiler/comparison hooks, and probe brackets into [`Objects`].
-    ///
-    /// The device is a service every module instance of the store is lent when it starts. The
-    /// checkpoint is lent to a model for the call that opens it, and lent on to a kernel of the
-    /// other module that a load in that call resolves to.
-    pub(crate) fn into_objects(self) -> (Objects, Arc<Mutex<Self>>) {
-        let host = Arc::new(Mutex::new(self));
-        let mut objects = crate::stats::objects();
-        objects.register_backend(CheckpointBackend(Arc::clone(&host)));
-        objects.register_backend(TensorBackend(Arc::clone(&host)));
-        objects.register_backend_service(DeviceBackend(Arc::clone(&host)), Access::Write);
-        objects.register_backend(ModuleBackend(Arc::clone(&host)));
-        objects.register_backend(GraphBackend);
-        objects.register_service::<dyn RequestStoreObject>(
-            Box::new(RequestStoreBackend(Arc::clone(&host))),
-            Access::Read,
-        );
-        objects.set_operators(TensorOperators(Arc::clone(&host)));
-        let probe_host = Arc::clone(&host);
-        objects.set_probe(move |function, exit| {
-            lock(&probe_host).bracket(function, exit);
-        });
-        (objects, host)
-    }
+/// Registers CUDA device object backends (`Checkpoint`, `Tensor`, `Device`, `Module`,
+/// `Graph`, `RequestStore`), profiler/comparison hooks, and probe brackets into [`Objects`].
+///
+/// The device is a service every module instance of the store is lent when it starts. The
+/// checkpoint is lent to a model for the call that opens it, and lent on to a kernel of the
+/// other module that a load in that call resolves to.
+pub(crate) fn tensor_objects(host: TensorHost) -> (Objects, Arc<Mutex<TensorHost>>) {
+    let host = Arc::new(Mutex::new(host));
+    let mut objects = crate::stats::objects();
+    objects.register_backend(CheckpointBackend(Arc::clone(&host)));
+    objects.register_backend(TensorBackend(Arc::clone(&host)));
+    objects.register_backend_service(DeviceBackend(Arc::clone(&host)), Access::Write);
+    objects.register_backend(ModuleBackend(Arc::clone(&host)));
+    objects.register_backend(GraphBackend);
+    objects.register_service::<dyn RequestStoreObject>(
+        Box::new(RequestStoreBackend(Arc::clone(&host))),
+        Access::Read,
+    );
+    objects.set_operators(TensorOperators(Arc::clone(&host)));
+    let probe_host = Arc::clone(&host);
+    objects.set_probe(move |function, exit| {
+        lock(&probe_host).bracket(function, exit);
+    });
+    (objects, host)
 }
 
 struct TensorBackend(Arc<Mutex<TensorHost>>);
