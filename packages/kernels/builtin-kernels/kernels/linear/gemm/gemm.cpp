@@ -631,7 +631,9 @@ MatmulCache& matmuls() {
 /// One dense product. Returns 0 when the product ran, 1 with this entry's
 /// message in `call->error` otherwise: a module reports through the call
 /// structure it was given.
-extern "C" int evoserve_launch(EvoserveGemmCall* call, void* stream) {
+namespace evoserve_gemm {
+
+int run(EvoserveGemmCall* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }
@@ -708,3 +710,11 @@ extern "C" int evoserve_launch(EvoserveGemmCall* call, void* stream) {
   }
   return 0;
 }
+
+}  // namespace evoserve_gemm
+
+#ifndef EVOSERVE_GEMM_EMBEDDED
+extern "C" int evoserve_launch(EvoserveGemmCall* call, void* stream) {
+  return evoserve_gemm::run(call, stream);
+}
+#endif

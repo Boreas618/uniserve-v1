@@ -2,7 +2,7 @@
 //! arithmetic for built-in kernels compiled into `evoserve-builtins`.
 
 use layers::ops::activation;
-use evoserve::compute::{Arg, Constant, File, Grid, Source, Value};
+use evoserve::compute::{Arg, Constant, File, Grid, Source, Started, Value};
 use evoserve::primitives::{CopyStrided, CopyStridedArgs, Fill, FillArgs};
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, abi, compute, kernel};
@@ -273,6 +273,21 @@ pub(crate) const GEMM_SOURCE: Source = Source::Cuda {
     module: "build",
 };
 
+/// Native PDL `relu2` activation + cuBLASLt linear projection (`module.so` + `metadata.json`):
+/// runs both the activation kernel and `cuBLASLt` on the same stream so a single `compute::launch`
+/// serves synchronous `ActLinear` and a single `compute::start` runs the whole shared-expert
+/// activation + down projection on the forward's branch stream.
+pub(crate) const ACT_LINEAR_SOURCE: Source = Source::Cuda {
+    files: &[
+        evoserve::kernel_file!("build.py", "linear/gemm/act_linear_build.py"),
+        evoserve::kernel_file!("act_linear.cu", "linear/gemm/act_linear.cu"),
+        evoserve::kernel_file!("act_linear.h", "linear/gemm/act_linear.h"),
+        evoserve::kernel_file!("gemm.cpp", "linear/gemm/gemm.cpp"),
+        evoserve::kernel_file!("gemm.h", "linear/gemm/gemm.h"),
+    ],
+    module: "build",
+};
+
 /// The bytes of device scratch every cuBLASLt product is offered (`gemm.h`'s `workspace`), the
 /// most the algorithm its heuristic chooses may use: cuBLAS's recommended workspace for Hopper
 /// and Blackwell, 32 MiB. The product takes it as a temporary of the forward that launches it,
@@ -442,6 +457,106 @@ pub(crate) fn launch_gemm(
             Arg::from(alpha),
         ],
     )
+}
+
+/// Builds the compiled module and positional argument list for native PDL `relu2` + cuBLASLt
+/// (`ACT_LINEAR_SOURCE`). Callers pass owned `activated` (`[m, k]` BF16) and `workspace`
+/// (`[CUBLAS_WORKSPACE]` U8) scratch buffers so `compute::start` can hold both until `.wait()`.
+fn act_linear_relu2_call<'a>(
+    input: &'a Tensor,
+    weight: &'a Tensor,
+    out: &'a mut Tensor,
+    activated: &'a mut Tensor,
+    workspace: &'a mut Tensor,
+    kxn: bool,
+    alpha: f32,
+) -> Result<(compute::Module, Vec<Arg<'a>>)> {
+    let pre_f32 = match input.dtype() {
+        DType::Bf16 => false,
+        DType::F32 => true,
+        other => {
+            return Err(Error::new(format!(
+                "act_linear: native relu2 supports bf16 or f32 input, not {}",
+                other.name()
+            )));
+        }
+    };
+    let m = rows(&input.shape());
+    let k = input.width();
+    let n = if kxn {
+        weight.width()
+    } else {
+        rows(&weight.shape())
+    };
+    let in_stride = row_stride(input);
+    let w_stride = row_stride(weight);
+    let out_stride = row_stride(out);
+    let constants: [Constant; 2] = [
+        ("EVOSERVE_PRE_INPUT_F32", Value::Bool(pre_f32)),
+        ("EVOSERVE_KXN", Value::Bool(kxn)),
+    ];
+    let program = compute::module(ACT_LINEAR_SOURCE, &constants)?;
+    let args = vec![
+        Arg::Write(out),
+        Arg::Read(input),
+        Arg::Read(weight),
+        Arg::Write(activated),
+        Arg::Write(workspace),
+        Arg::from(m),
+        Arg::from(n),
+        Arg::from(k),
+        Arg::from(in_stride),
+        Arg::from(w_stride),
+        Arg::from(out_stride),
+        Arg::from(CUBLAS_WORKSPACE),
+        Arg::from(alpha),
+    ];
+    Ok((program, args))
+}
+
+/// Launches native PDL `relu2` + cuBLASLt projection synchronously on the forward's stream.
+pub(crate) fn launch_act_linear_relu2(
+    input: &Tensor,
+    weight: &Tensor,
+    out: &mut Tensor,
+    kxn: bool,
+    alpha: f32,
+) -> Result<()> {
+    let m = rows(&input.shape());
+    let k = input.width();
+    let n = if kxn {
+        weight.width()
+    } else {
+        rows(&weight.shape())
+    };
+    if m == 0 || n == 0 || k == 0 {
+        return Ok(());
+    }
+    let mut activated = Tensor::temporary(&[m, k], DType::Bf16);
+    let mut workspace = Tensor::temporary(&[CUBLAS_WORKSPACE], DType::U8);
+    let (program, mut args) =
+        act_linear_relu2_call(input, weight, out, &mut activated, &mut workspace, kxn, alpha)?;
+    compute::launch(&program, Grid::linear(1), &mut args)
+}
+
+/// Starts native PDL `relu2` + cuBLASLt projection on the forward's branch stream (`compute::start`).
+///
+/// The caller owns `activated` (`[m, k]` BF16) and `workspace` (`[CUBLAS_WORKSPACE]` U8) for the
+/// lifetime of the returned [`Started`] handle and calls [`Started::wait`] before reading `out` or
+/// dropping the scratch buffers.
+#[allow(dead_code)]
+pub(crate) fn start_act_linear_relu2<'a>(
+    input: &'a Tensor,
+    weight: &'a Tensor,
+    out: &'a mut Tensor,
+    activated: &'a mut Tensor,
+    workspace: &'a mut Tensor,
+    kxn: bool,
+    alpha: f32,
+) -> Result<Started<'a>> {
+    let (program, args) =
+        act_linear_relu2_call(input, weight, out, activated, workspace, kxn, alpha)?;
+    compute::start(&program, Grid::linear(1), args)
 }
 
 /// Embedded `scaled_add.py` Triton kernel (`target <- beta * target + alpha * source` in FP32).

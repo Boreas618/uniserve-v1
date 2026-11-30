@@ -27,7 +27,9 @@ use layers::ops::{
     activation,
 };
 
-use crate::triton::{I64_ARG, bound, native_dtype_code, numel, ptr, ptr_name, row_stride};
+use crate::triton::{
+    I64_ARG, bound, launch_act_linear_relu2, native_dtype_code, numel, ptr, ptr_name, row_stride,
+};
 
 /// The routed products' MMA tile in weight rows: every module of the library's routed GEMMs,
 /// BF16 and NVFP4, is compiled for it (`mEpilogueTileM`).
@@ -1424,6 +1426,17 @@ impl Kernel<ActLinear> for BuiltinActLinear {
         }
         if tokens == 0 || k == 0 || n == 0 {
             return Ok(());
+        }
+
+        if a.activation == activation::RELU2
+            && matches!(a.input.dtype(), DType::Bf16 | DType::F32)
+            && a.weight.dtype() == DType::Bf16
+            && a.out.dtype() == DType::Bf16
+            && a.input.strides().last() == Some(&1)
+            && a.weight.strides().last() == Some(&1)
+            && a.out.strides().last() == Some(&1)
+        {
+            return launch_act_linear_relu2(a.input, a.weight, a.out, a.transposed, 1.0);
         }
 
         let unbound = Tensor::unbound();
