@@ -543,9 +543,17 @@ impl Kernel<Mxfp4FusedMoe> for Mxfp4Experts {
         let mut x_scales = Tensor::temporary(&[tokens, hidden / MX_BLOCK], DType::U8);
         encode_mxfp8(a.hidden, &mut x_codes, &mut x_scales)?;
 
-        // The tile is FlashInfer's for the step's extents, the cluster of two where the extents
-        // fill it, as the NVFP4 products choose theirs.
-        let tile = token_tile(tokens * top, held, &TILE_TOKENS);
+        // Size the tile against `a.experts` (global block experts, matching per-expert route
+        // density under EP) and cap decode tiles at 64 rows (`even <= 32`): trtllm-gen's 128-row
+        // MXFP4 cubin doubles padded MMA/output traffic and switches to `SfLayout::R128c4`,
+        // adding ~80-100 us/layer over 64-row 2-CTA cluster tiles when average density is <= 32.
+        let routes = tokens * top;
+        let tiles = if routes / a.experts.max(1) <= 32 {
+            &TILE_TOKENS[..4]
+        } else {
+            &TILE_TOKENS[..]
+        };
+        let tile = token_tile(routes, a.experts, tiles);
         let (cluster_rows, cluster_columns) = cluster(tile, (width, hidden));
         let Sorted {
             rows,
