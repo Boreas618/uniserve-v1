@@ -135,3 +135,53 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_row_gather_i64_u128(
     row_gather_u128_impl<int64_t>(
         ids, table, out, tokens, row_bytes, first, table_rows, tiles_per_row, clamp_neg);
 }
+
+namespace {
+
+template <typename IndexT, typename ElemT>
+__device__ __forceinline__ void elem_gather_impl(
+    const IndexT* ids,
+    const ElemT* src,
+    ElemT* __restrict__ out,
+    int64_t count,
+    int64_t src_len) {
+    const int64_t idx =
+        static_cast<int64_t>(blockIdx.x) * 256 + static_cast<int64_t>(threadIdx.x);
+    if (idx >= count) {
+        return;
+    }
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+    const int64_t pos = static_cast<int64_t>(ids[idx]);
+    out[idx] = (pos >= 0 && pos < src_len) ? src[pos] : static_cast<ElemT>(0);
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+}  // namespace
+
+#define EVOSERVE_ELEM_GATHER_KERNEL(NAME, ID_T, ELEM_T)              \
+    extern "C" __global__ void __launch_bounds__(256) NAME(          \
+        const ID_T* ids,                                             \
+        const ELEM_T* src,                                           \
+        ELEM_T* __restrict__ out,                                    \
+        int64_t count,                                               \
+        int64_t src_len) {                                           \
+        elem_gather_impl<ID_T, ELEM_T>(ids, src, out, count, src_len); \
+    }
+
+EVOSERVE_ELEM_GATHER_KERNEL(evoserve_elem_gather_u32_b1, uint32_t, uint8_t)
+EVOSERVE_ELEM_GATHER_KERNEL(evoserve_elem_gather_u32_b2, uint32_t, uint16_t)
+EVOSERVE_ELEM_GATHER_KERNEL(evoserve_elem_gather_u32_b4, uint32_t, uint32_t)
+EVOSERVE_ELEM_GATHER_KERNEL(evoserve_elem_gather_u32_b8, uint32_t, uint64_t)
+EVOSERVE_ELEM_GATHER_KERNEL(evoserve_elem_gather_i64_b1, int64_t, uint8_t)
+EVOSERVE_ELEM_GATHER_KERNEL(evoserve_elem_gather_i64_b2, int64_t, uint16_t)
+EVOSERVE_ELEM_GATHER_KERNEL(evoserve_elem_gather_i64_b4, int64_t, uint32_t)
+EVOSERVE_ELEM_GATHER_KERNEL(evoserve_elem_gather_i64_b8, int64_t, uint64_t)
+
+#undef EVOSERVE_ELEM_GATHER_KERNEL
