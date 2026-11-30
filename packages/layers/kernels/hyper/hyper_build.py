@@ -9,6 +9,7 @@ def compile(request):
         source=request.package / "hyper.cu",
         standard="c++20",
     )
+    constant: tuple[str, ...] = ()
     ptr = "*bf16" if kernel_name.endswith("_bf16") else "*fp32"
     if kernel_name in (
         "evoserve_hyper_combine_bf16",
@@ -39,6 +40,7 @@ def compile(request):
             "hidden": "i32",
             "eps": "fp32",
         }
+        constant = ("norm_weight",)
     elif kernel_name in (
         "evoserve_hyper_low_act_bf16",
         "evoserve_hyper_low_act_f32",
@@ -87,5 +89,6 @@ def compile(request):
             warps=8,
             signature=signature,
             pdl=True,
+            constant=constant,
         ),
     )
