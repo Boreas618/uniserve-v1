@@ -300,6 +300,13 @@ extern "C" int32_t evoserve_launch(const evoserve_paged_attention_call* call, vo
   params.ptrAttentionSinks = nullptr;
 
   if (decode) {
+    // At BS=1 with 1 KV head (`base_ctas == 1`, non-windowed, `head_dim < 512`), cap KV splits
+    // at 64 SMs so each CTA keeps a large KV tile (~2K tokens at 128K) and avoids GMEM partial
+    // reduction overhead across all 148 SMs.
+    const int64_t base_ctas = call->batch * call->kv_heads;
+    if (!windowed && base_ctas == 1 && call->head_dim < 512) {
+      params.mMultiProcessorCount = std::min(sm_count, 64);
+    }
     // Allow multi-wave KV splitting for unwindowed BF16-Q long-context attention; keep
     // sliding-window layers and native FP8-Q (`QkvE4m3OBfloat16`, Kv256 tiles) on FlashInfer's
     // zero-scratch 1-wave policy where 1-wave splitting avoids multi-wave GMEM reduction overhead.
