@@ -885,16 +885,23 @@ impl Kernel<GatedResidualNorm> for BuiltinGatedResidualNorm {
                     && a.shared_weight.dtype() == DType::F32
                     && a.shared_weight.strides() == [1]));
         if fast_cuda {
-            let kernel = match (branch, shared, columns) {
-                (false, _, ..=2048) => "evoserve_gated_residual_norm_plain_w8_bf16",
-                (false, _, ..=4096) => "evoserve_gated_residual_norm_plain_w16_bf16",
-                (false, _, _) => "evoserve_gated_residual_norm_plain_w32_bf16",
-                (true, false, ..=2048) => "evoserve_gated_residual_norm_branch_w8_bf16",
-                (true, false, ..=4096) => "evoserve_gated_residual_norm_branch_w16_bf16",
-                (true, false, _) => "evoserve_gated_residual_norm_branch_w32_bf16",
-                (true, true, ..=2048) => "evoserve_gated_residual_norm_shared_w8_bf16",
-                (true, true, ..=4096) => "evoserve_gated_residual_norm_shared_w16_bf16",
-                (true, true, _) => "evoserve_gated_residual_norm_shared_w32_bf16",
+            // For `4097..=8192`, `w32` (1024 threads, 1 CTA/SM) stays 100% register-resident in
+            // one wave up to 148 rows; above 148 rows `w16c2` (512 threads, <=64 regs, 2 CTAs/SM)
+            // halves wave count and beats both `w32` and Triton.
+            let wide_chunked = num_rows > 148;
+            let kernel = match (branch, shared, columns, wide_chunked) {
+                (false, _, ..=2048, _) => "evoserve_gated_residual_norm_plain_w8_bf16",
+                (false, _, ..=4096, _) => "evoserve_gated_residual_norm_plain_w16_bf16",
+                (false, _, _, false) => "evoserve_gated_residual_norm_plain_w32_bf16",
+                (false, _, _, true) => "evoserve_gated_residual_norm_plain_w16c2_bf16",
+                (true, false, ..=2048, _) => "evoserve_gated_residual_norm_branch_w8_bf16",
+                (true, false, ..=4096, _) => "evoserve_gated_residual_norm_branch_w16_bf16",
+                (true, false, _, false) => "evoserve_gated_residual_norm_branch_w32_bf16",
+                (true, false, _, true) => "evoserve_gated_residual_norm_branch_w16c2_bf16",
+                (true, true, ..=2048, _) => "evoserve_gated_residual_norm_shared_w8_bf16",
+                (true, true, ..=4096, _) => "evoserve_gated_residual_norm_shared_w16_bf16",
+                (true, true, _, false) => "evoserve_gated_residual_norm_shared_w32_bf16",
+                (true, true, _, true) => "evoserve_gated_residual_norm_shared_w16c2_bf16",
             };
             let program = compute::module(RMS_NORM_CUDA_SOURCE, &[("KERNEL", Value::Text(kernel))])?;
             let opt_read = |tensor, present: bool| match present {

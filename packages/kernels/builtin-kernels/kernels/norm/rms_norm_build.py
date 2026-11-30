@@ -31,6 +31,7 @@ KERNELS = {
     "evoserve_gated_residual_norm_plain_w8_bf16": (8, GRN_SIGNATURE, ("next_weight",)),
     "evoserve_gated_residual_norm_plain_w16_bf16": (16, GRN_SIGNATURE, ("next_weight",)),
     "evoserve_gated_residual_norm_plain_w32_bf16": (32, GRN_SIGNATURE, ("next_weight",)),
+    "evoserve_gated_residual_norm_plain_w16c2_bf16": (16, GRN_SIGNATURE, ("next_weight",)),
     "evoserve_gated_residual_norm_branch_w8_bf16": (
         8,
         GRN_SIGNATURE,
@@ -46,6 +47,11 @@ KERNELS = {
         GRN_SIGNATURE,
         ("next_weight", "post_weight", "gate"),
     ),
+    "evoserve_gated_residual_norm_branch_w16c2_bf16": (
+        16,
+        GRN_SIGNATURE,
+        ("next_weight", "post_weight", "gate"),
+    ),
     "evoserve_gated_residual_norm_shared_w8_bf16": (
         8,
         GRN_SIGNATURE,
@@ -58,6 +64,11 @@ KERNELS = {
     ),
     "evoserve_gated_residual_norm_shared_w32_bf16": (
         32,
+        GRN_SIGNATURE,
+        ("next_weight", "post_weight", "gate", "shared_weight"),
+    ),
+    "evoserve_gated_residual_norm_shared_w16c2_bf16": (
+        16,
         GRN_SIGNATURE,
         ("next_weight", "post_weight", "gate", "shared_weight"),
     ),

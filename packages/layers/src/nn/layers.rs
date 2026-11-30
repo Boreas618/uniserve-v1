@@ -15,11 +15,12 @@ use crate::ops::{
     ActAndMul, ActAndMulArgs, AddRmsNorm, AddRmsNormArgs, AllReduce, AllReduceAddRmsNorm,
     AllReduceAddRmsNormArgs, AllReduceArgmax, AllReduceArgmaxArgs, AllReduceArgs, Distribution,
     DistributionArgs, Embedding as EmbeddingOp, EmbeddingArgs, IndexSelect, IndexSelectArgs,
-    InvFreq, InvFreqArgs, KEYS, KvWrite, KvWriteArgs, LocalArgmax, LocalArgmaxArgs, PagedAttention,
-    PagedAttentionArgs, QkNormRope, QkNormRopeArgs, ReduceArgmax, ReduceArgmaxArgs,
-    RmsNorm as RmsNormOp, RmsNormArgs, RopeFrequencies, RopeFrequenciesArgs, Rotary as RotaryOp,
+    InvFreq, InvFreqArgs, KEYS, KvWrite, KvWriteArgs, LocalArgmax, LocalArgmaxArgs, QkNormRope,
+    QkNormRopeArgs, ReduceArgmax, ReduceArgmaxArgs, RmsNorm as RmsNormOp, RmsNormArgs,
+    RopeFrequencies, RopeFrequenciesArgs, RopeKvStage, RopeKvStageArgs, Rotary as RotaryOp,
     RotaryArgs, RotaryFactors, RotaryFactorsArgs, Sample, SampleArgs, SiluAndMul, SiluAndMulArgs,
-    TensorExt, VALUES, VocabUnpad, VocabUnpadArgs, activation, concat, made,
+    StagedAttention, StagedAttentionArgs, TensorExt, VALUES, VocabUnpad, VocabUnpadArgs,
+    activation, concat, made,
 };
 use crate::quantization::{Quantization, Scheme};
 
@@ -1301,25 +1302,12 @@ impl Attention {
                 .len(),
         };
 
-        let [mut query, mut key, value] = self.project(x, tokens)?;
+        let [query, key, value] = self.project(x, tokens)?;
 
-        // Unbound factors (NoPE) select the norm alone.
+        // Unbound factors (NoPE) select per-head normalization without rotation.
         let unbound = Tensor::unbound();
         let (cos, sin) = factors.unwrap_or((&unbound, &unbound));
-        call::<QkNormRope>(QkNormRopeArgs {
-            query: Some(&mut query),
-            key: &mut key,
-            query_weight: self.query_norm.weight(),
-            key_weight: self.key_norm.weight(),
-            cos,
-            sin,
-            eps: self.query_norm.eps(),
-            centred: self.query_norm.is_centred(),
-            interleaved: self.rotation == Rotation::Pairs,
-        })?;
-
         let (past, present) = context.split();
-        let mut attended = query.like();
 
         // The context's lent coordinates, or the ones the caller places the queries at.
         let (lengths, offsets, queries, slots, span) = match placement {
@@ -1338,10 +1326,33 @@ impl Attention {
                 crate::ops::DEFAULT_SPAN,
             ),
         };
-        call::<PagedAttention>(PagedAttentionArgs {
+        let mut staged_q = Tensor::temporary(&[tokens, heads, head_dim], query.dtype());
+        call::<RopeKvStage>(RopeKvStageArgs {
             query: &query,
             key: &key,
             value: &value,
+            query_weight: self.query_norm.weight(),
+            key_weight: self.key_norm.weight(),
+            cos,
+            sin,
+            eps: self.query_norm.eps(),
+            centred: self.query_norm.is_centred(),
+            interleaved: self.rotation == Rotation::Pairs,
+            past,
+            present,
+            layer,
+            lengths,
+            offsets,
+            queries,
+            slots,
+            span,
+            out: &mut staged_q,
+        })?;
+        drop((query, key, value));
+
+        let mut attended = staged_q.like();
+        call::<StagedAttention>(StagedAttentionArgs {
+            query: &staged_q,
             past,
             present,
             layer,
@@ -1354,8 +1365,9 @@ impl Attention {
             slots,
             span,
             window: self.window,
+            unstage: true,
         })?;
-        drop((query, key, value));
+        drop(staged_q);
 
         self.project_out(&attended.reshape(&[tokens, heads * head_dim])?, own)
     }

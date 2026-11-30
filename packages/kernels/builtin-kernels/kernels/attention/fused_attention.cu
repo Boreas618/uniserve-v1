@@ -19,6 +19,7 @@
 // move above the wait. The RMSNorm gains are model parameters and keep `__ldg`.
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
@@ -382,6 +383,365 @@ __device__ __forceinline__ void rope_kv_stage_256_warp(
         if (kv_h == 0 && lane == 0) {
             key_written[page_of] = 1;
             value_written[page_of] = 1;
+        }
+    }
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ uint32_t pack_fp8_e4m3_4(float a, float b, float c, float d) {
+    const __nv_fp8x2_storage_t lo =
+        __nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3);
+    const __nv_fp8x2_storage_t hi =
+        __nv_cvt_float2_to_fp8x2(make_float2(c, d), __NV_SATFINITE, __NV_E4M3);
+    return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+}
+
+// Applies optional RoPE (`rope_mode`: 0 = None, 1 = Halves, 2 = Pairs) in-place to a warp's
+// `head_dim == 128` normalized head vector (4 elements/lane). All 32 lanes must enter together.
+__device__ __forceinline__ void apply_rope_128(
+    float (&y)[4],
+    const float* cos,
+    const float* sin,
+    int32_t src_tok,
+    int32_t pairs,
+    int32_t rope_mode,
+    int32_t lane) {
+    if (rope_mode == 2) {
+        // Adjacent-pair (interleaved) RoPE: lane owns pairs `2*lane` and `2*lane + 1`, so no
+        // warp shuffle is needed.
+        const int32_t pair_base = lane << 1;
+        if (pair_base < pairs) {
+            const float* cos_row = cos + static_cast<int64_t>(src_tok) * pairs + pair_base;
+            const float* sin_row = sin + static_cast<int64_t>(src_tok) * pairs + pair_base;
+            float c0, c1, s0, s1;
+            if ((pair_base + 1 < pairs) &&
+                ((reinterpret_cast<uintptr_t>(cos_row) & 7u) == 0u) &&
+                ((reinterpret_cast<uintptr_t>(sin_row) & 7u) == 0u)) {
+                const float2 cv = *reinterpret_cast<const float2*>(cos_row);
+                const float2 sv = *reinterpret_cast<const float2*>(sin_row);
+                c0 = cv.x;
+                c1 = cv.y;
+                s0 = sv.x;
+                s1 = sv.y;
+            } else {
+                c0 = cos_row[0];
+                s0 = sin_row[0];
+                c1 = (pair_base + 1 < pairs) ? cos_row[1] : 1.0f;
+                s1 = (pair_base + 1 < pairs) ? sin_row[1] : 0.0f;
+            }
+            const float y0 = y[0];
+            const float y1 = y[1];
+            y[0] = y0 * c0 - y1 * s0;
+            y[1] = y1 * c0 + y0 * s0;
+            if (pair_base + 1 < pairs) {
+                const float y2 = y[2];
+                const float y3 = y[3];
+                y[2] = y2 * c1 - y3 * s1;
+                y[3] = y3 * c1 + y2 * s1;
+            }
+        }
+    } else if (rope_mode == 1) {
+        // Split-half RoPE (`pairs % 4 == 0`): lane holds 4 consecutive channels, so partners live
+        // at `lane +/- (pairs / 4)` and exchange via `__shfl_sync`.
+        const int32_t col_base = lane << 2;
+        const int32_t pair_lanes = pairs >> 2;
+        const bool is_rot = lane < 2 * pair_lanes;
+        const bool is_first = lane < pair_lanes;
+        const int32_t partner =
+            is_first ? (lane + pair_lanes) : (is_rot ? (lane - pair_lanes) : lane);
+        float p[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            p[j] = __shfl_sync(0xffffffffu, y[j], partner);
+        }
+        if (is_rot) {
+            const int32_t p_col = is_first ? col_base : (col_base - pairs);
+            const float* cos_row = cos + static_cast<int64_t>(src_tok) * pairs + p_col;
+            const float* sin_row = sin + static_cast<int64_t>(src_tok) * pairs + p_col;
+            float cs[4];
+            float sn[4];
+            if (((reinterpret_cast<uintptr_t>(cos_row) & 15u) == 0u) &&
+                ((reinterpret_cast<uintptr_t>(sin_row) & 15u) == 0u)) {
+                const float4 cv = *reinterpret_cast<const float4*>(cos_row);
+                const float4 sv = *reinterpret_cast<const float4*>(sin_row);
+                cs[0] = cv.x;
+                cs[1] = cv.y;
+                cs[2] = cv.z;
+                cs[3] = cv.w;
+                sn[0] = sv.x;
+                sn[1] = sv.y;
+                sn[2] = sv.z;
+                sn[3] = sv.w;
+            } else {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    cs[j] = cos_row[j];
+                    sn[j] = sin_row[j];
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                y[j] = is_first ? (y[j] * cs[j] - p[j] * sn[j]) : (y[j] * cs[j] + p[j] * sn[j]);
+            }
+        }
+    }
+}
+
+// Zero-smem specialized `head_dim == 128` warp helper (32 lanes x 4 elements/lane) for
+// `rope_kv_stage`: supports F32/BF16 norm weights, BF16/unit-scale FP8 E4M3 KV caches, and
+// None/Halves/Pairs RoPE. Prefetches RMSNorm gains via `__ldg` before `griddepcontrol.wait`;
+// every step-produced input (`queries`, `slots`, `cos`/`sin`, Q/K/V) is read after the wait.
+template <bool kWeightF32, bool kCacheFp8>
+__device__ __forceinline__ void rope_kv_stage_128_warp(
+    const __nv_bfloat16* query,
+    const __nv_bfloat16* key,
+    const __nv_bfloat16* value,
+    const uint8_t* __restrict__ q_weight,
+    const uint8_t* __restrict__ k_weight,
+    const float* cos,
+    const float* sin,
+    const uint32_t* queries,
+    const uint32_t* slots,
+    __nv_bfloat16* __restrict__ staged_q,
+    uint8_t* __restrict__ key_cache,
+    uint8_t* __restrict__ value_cache,
+    uint8_t* __restrict__ key_written,
+    uint8_t* __restrict__ value_written,
+    float* __restrict__ key_scale,
+    float* __restrict__ value_scale,
+    int64_t q_token_stride,
+    int64_t k_token_stride,
+    int64_t v_token_stride,
+    int64_t cache_page_stride,
+    int64_t cache_pos_stride,
+    int64_t cache_head_stride,
+    int64_t num_pages,
+    int32_t q_heads,
+    int32_t pairs,
+    int32_t page,
+    int32_t span,
+    int32_t rope_mode,
+    int32_t centred,
+    float eps,
+    int32_t slot_idx,
+    int32_t head_idx,
+    int32_t lane) {
+    const int32_t col_base = lane << 2;
+    const bool is_q = head_idx < q_heads;
+
+    // Prefetch model-parameter RMSNorm gains before waiting on upstream producers.
+    float w[4];
+    if constexpr (kWeightF32) {
+        const float* wp = reinterpret_cast<const float*>(is_q ? q_weight : k_weight);
+        if ((reinterpret_cast<uintptr_t>(wp) & 15u) == 0u) {
+            const float4 wv = __ldg(reinterpret_cast<const float4*>(wp + col_base));
+            w[0] = centred ? (wv.x + 1.0f) : wv.x;
+            w[1] = centred ? (wv.y + 1.0f) : wv.y;
+            w[2] = centred ? (wv.z + 1.0f) : wv.z;
+            w[3] = centred ? (wv.w + 1.0f) : wv.w;
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float wf = __ldg(wp + col_base + j);
+                w[j] = centred ? (wf + 1.0f) : wf;
+            }
+        }
+    } else {
+        const __nv_bfloat16* wp =
+            reinterpret_cast<const __nv_bfloat16*>(is_q ? q_weight : k_weight);
+        const uint2 wv = __ldg(reinterpret_cast<const uint2*>(wp + col_base));
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        const float2 wf0 = __bfloat1622float2(w2[0]);
+        const float2 wf1 = __bfloat1622float2(w2[1]);
+        w[0] = centred ? (wf0.x + 1.0f) : wf0.x;
+        w[1] = centred ? (wf0.y + 1.0f) : wf0.y;
+        w[2] = centred ? (wf1.x + 1.0f) : wf1.x;
+        w[3] = centred ? (wf1.y + 1.0f) : wf1.y;
+    }
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+    if (is_q) {
+        int32_t src_tok = slot_idx;
+        bool is_pad = false;
+        if (span > 1) {
+            const int32_t row = slot_idx / span;
+            const int32_t place = slot_idx - row * span;
+            int32_t count = static_cast<int32_t>(queries[row]);
+            if (count > span) count = span;
+            if (count < 0) count = 0;
+            const int32_t shift = span - count;
+            if (place < shift) {
+                is_pad = true;
+            } else {
+                src_tok = row * span + (place - shift);
+            }
+        }
+
+        __nv_bfloat16* dst_row =
+            staged_q + (static_cast<int64_t>(slot_idx) * q_heads + head_idx) * 128;
+        if (is_pad) {
+            *reinterpret_cast<uint2*>(dst_row + col_base) = make_uint2(0u, 0u);
+        } else {
+            const __nv_bfloat16* src_row =
+                query + static_cast<int64_t>(src_tok) * q_token_stride +
+                static_cast<int64_t>(head_idx) * 128;
+            const uint2 xv = *reinterpret_cast<const uint2*>(src_row + col_base);
+            const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            const float2 xf0 = __bfloat1622float2(x2[0]);
+            const float2 xf1 = __bfloat1622float2(x2[1]);
+            float sq = fmaf(xf0.x, xf0.x, 0.0f);
+            sq = fmaf(xf0.y, xf0.y, sq);
+            sq = fmaf(xf1.x, xf1.x, sq);
+            sq = fmaf(xf1.y, xf1.y, sq);
+            const float inv = rsqrtf(warp_reduce_sum(sq) * (1.0f / 128.0f) + eps);
+            float y[4] = {
+                xf0.x * inv * w[0],
+                xf0.y * inv * w[1],
+                xf1.x * inv * w[2],
+                xf1.y * inv * w[3],
+            };
+            apply_rope_128(y, cos, sin, src_tok, pairs, rope_mode, lane);
+            uint2 out;
+            __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&out);
+            o2[0] = __floats2bfloat162_rn(y[0], y[1]);
+            o2[1] = __floats2bfloat162_rn(y[2], y[3]);
+            *reinterpret_cast<uint2*>(dst_row + col_base) = out;
+        }
+    } else {
+        const uint32_t raw_slot = slots[slot_idx];
+        const int64_t slot64 = static_cast<int64_t>(raw_slot);
+        if (raw_slot != 0xffffffffu && slot64 < num_pages * static_cast<int64_t>(page)) {
+            const int32_t kv_h = head_idx - q_heads;
+            const int64_t page_of = slot64 / page;
+            const int64_t offset_of = slot64 - page_of * page;
+            const int64_t cache_off = page_of * cache_page_stride +
+                                      offset_of * cache_pos_stride +
+                                      static_cast<int64_t>(kv_h) * cache_head_stride;
+
+            const __nv_bfloat16* k_src =
+                key + static_cast<int64_t>(slot_idx) * k_token_stride +
+                static_cast<int64_t>(kv_h) * 128;
+            const __nv_bfloat16* v_src =
+                value + static_cast<int64_t>(slot_idx) * v_token_stride +
+                static_cast<int64_t>(kv_h) * 128;
+
+            // Issue K and V loads back-to-back so V conversion/store overlaps K norm+RoPE.
+            const uint2 kv = *reinterpret_cast<const uint2*>(k_src + col_base);
+            const uint2 vv = *reinterpret_cast<const uint2*>(v_src + col_base);
+
+            if constexpr (kCacheFp8) {
+                const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vv);
+                const float2 vf0 = __bfloat1622float2(v2[0]);
+                const float2 vf1 = __bfloat1622float2(v2[1]);
+                *reinterpret_cast<uint32_t*>(value_cache + cache_off + col_base) =
+                    pack_fp8_e4m3_4(vf0.x, vf0.y, vf1.x, vf1.y);
+            } else {
+                __nv_bfloat16* v_dst = reinterpret_cast<__nv_bfloat16*>(value_cache) + cache_off;
+                *reinterpret_cast<uint2*>(v_dst + col_base) = vv;
+            }
+
+            const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&kv);
+            const float2 xf0 = __bfloat1622float2(x2[0]);
+            const float2 xf1 = __bfloat1622float2(x2[1]);
+            float sq = fmaf(xf0.x, xf0.x, 0.0f);
+            sq = fmaf(xf0.y, xf0.y, sq);
+            sq = fmaf(xf1.x, xf1.x, sq);
+            sq = fmaf(xf1.y, xf1.y, sq);
+            const float inv = rsqrtf(warp_reduce_sum(sq) * (1.0f / 128.0f) + eps);
+            float y[4] = {
+                xf0.x * inv * w[0],
+                xf0.y * inv * w[1],
+                xf1.x * inv * w[2],
+                xf1.y * inv * w[3],
+            };
+            apply_rope_128(y, cos, sin, slot_idx, pairs, rope_mode, lane);
+
+            if constexpr (kCacheFp8) {
+                *reinterpret_cast<uint32_t*>(key_cache + cache_off + col_base) =
+                    pack_fp8_e4m3_4(y[0], y[1], y[2], y[3]);
+            } else {
+                __nv_bfloat16* k_dst = reinterpret_cast<__nv_bfloat16*>(key_cache) + cache_off;
+                uint2 out;
+                __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&out);
+                o2[0] = __floats2bfloat162_rn(y[0], y[1]);
+                o2[1] = __floats2bfloat162_rn(y[2], y[3]);
+                *reinterpret_cast<uint2*>(k_dst + col_base) = out;
+            }
+
+            if (kv_h == 0 && lane == 0) {
+                if constexpr (kCacheFp8) {
+                    key_scale[page_of] = 1.0f;
+                    value_scale[page_of] = 1.0f;
+                }
+                key_written[page_of] = 1;
+                value_written[page_of] = 1;
+            }
+        }
+    }
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+template <int kWarps>
+__device__ __forceinline__ void unstage_bf16_impl(
+    const __nv_bfloat16* attended,
+    const uint32_t* queries,
+    __nv_bfloat16* __restrict__ out,
+    int64_t src_row_stride,
+    int64_t dst_row_stride,
+    int32_t width,
+    int32_t span) {
+    const int32_t tok = static_cast<int32_t>(blockIdx.x);
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t col_base = static_cast<int32_t>(blockIdx.y) * (kWarps * 256) + (tid << 3);
+    const bool active = col_base < width;
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+    if (active) {
+        const int32_t row = tok / span;
+        const int32_t place = tok - row * span;
+        int32_t count = static_cast<int32_t>(queries[row]);
+        if (count > span) count = span;
+        if (count < 0) count = 0;
+        const bool valid = place < count;
+
+        __nv_bfloat16* dst_row = out + static_cast<int64_t>(tok) * dst_row_stride;
+        const bool vec8 =
+            (col_base + 8 <= width) && ((src_row_stride & 7) == 0) && ((dst_row_stride & 7) == 0) &&
+            ((reinterpret_cast<uintptr_t>(attended) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u);
+        if (!valid) {
+            if (vec8) {
+                *reinterpret_cast<uint4*>(dst_row + col_base) = make_uint4(0u, 0u, 0u, 0u);
+            } else {
+                const __nv_bfloat16 zero = __float2bfloat16(0.0f);
+                for (int32_t j = 0; j < 8 && col_base + j < width; ++j) {
+                    dst_row[col_base + j] = zero;
+                }
+            }
+        } else {
+            const int32_t src_tok = row * span + place + (span - count);
+            const __nv_bfloat16* att_row =
+                attended + static_cast<int64_t>(src_tok) * src_row_stride;
+            if (vec8) {
+                *reinterpret_cast<uint4*>(dst_row + col_base) =
+                    *reinterpret_cast<const uint4*>(att_row + col_base);
+            } else {
+                for (int32_t j = 0; j < 8 && col_base + j < width; ++j) {
+                    dst_row[col_base + j] = att_row[col_base + j];
+                }
+            }
         }
     }
 
@@ -824,4 +1184,117 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_gated_scatter_w4_bf16
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
+}
+
+#define DEFINE_ROPE_KV_128_PAIR(SUFFIX, WEIGHT_F32, CACHE_FP8)                                     \
+    extern "C" __global__ void __launch_bounds__(32) evoserve_rope_kv_stage_128_##SUFFIX(          \
+        const __nv_bfloat16* query,                                                                \
+        const __nv_bfloat16* key,                                                                  \
+        const __nv_bfloat16* value,                                                                \
+        const uint8_t* __restrict__ q_weight,                                                      \
+        const uint8_t* __restrict__ k_weight,                                                      \
+        const float* cos,                                                                          \
+        const float* sin,                                                                          \
+        const uint32_t* queries,                                                                   \
+        const uint32_t* slots,                                                                     \
+        __nv_bfloat16* __restrict__ staged_q,                                                      \
+        uint8_t* __restrict__ key_cache,                                                           \
+        uint8_t* __restrict__ value_cache,                                                         \
+        uint8_t* __restrict__ key_written,                                                         \
+        uint8_t* __restrict__ value_written,                                                       \
+        float* __restrict__ key_scale,                                                             \
+        float* __restrict__ value_scale,                                                           \
+        int64_t q_token_stride,                                                                    \
+        int64_t k_token_stride,                                                                    \
+        int64_t v_token_stride,                                                                    \
+        int64_t cache_page_stride,                                                                 \
+        int64_t cache_pos_stride,                                                                  \
+        int64_t cache_head_stride,                                                                 \
+        int64_t num_pages,                                                                         \
+        int32_t q_heads,                                                                           \
+        int32_t pairs,                                                                             \
+        int32_t page,                                                                              \
+        int32_t span,                                                                              \
+        int32_t rope_mode,                                                                         \
+        int32_t centred,                                                                           \
+        float eps) {                                                                               \
+        rope_kv_stage_128_warp<WEIGHT_F32, CACHE_FP8>(                                             \
+            query, key, value, q_weight, k_weight, cos, sin, queries, slots, staged_q, key_cache,  \
+            value_cache, key_written, value_written, key_scale, value_scale, q_token_stride,       \
+            k_token_stride, v_token_stride, cache_page_stride, cache_pos_stride,                   \
+            cache_head_stride, num_pages, q_heads, pairs, page, span, rope_mode, centred, eps,     \
+            static_cast<int32_t>(blockIdx.x), static_cast<int32_t>(blockIdx.y),                    \
+            static_cast<int32_t>(threadIdx.x));                                                    \
+    }                                                                                              \
+    extern "C" __global__ void __launch_bounds__(128) evoserve_rope_kv_stage_128_##SUFFIX##_w4(    \
+        const __nv_bfloat16* query,                                                                \
+        const __nv_bfloat16* key,                                                                  \
+        const __nv_bfloat16* value,                                                                \
+        const uint8_t* __restrict__ q_weight,                                                      \
+        const uint8_t* __restrict__ k_weight,                                                      \
+        const float* cos,                                                                          \
+        const float* sin,                                                                          \
+        const uint32_t* queries,                                                                   \
+        const uint32_t* slots,                                                                     \
+        __nv_bfloat16* __restrict__ staged_q,                                                      \
+        uint8_t* __restrict__ key_cache,                                                           \
+        uint8_t* __restrict__ value_cache,                                                         \
+        uint8_t* __restrict__ key_written,                                                         \
+        uint8_t* __restrict__ value_written,                                                       \
+        float* __restrict__ key_scale,                                                             \
+        float* __restrict__ value_scale,                                                           \
+        int64_t q_token_stride,                                                                    \
+        int64_t k_token_stride,                                                                    \
+        int64_t v_token_stride,                                                                    \
+        int64_t cache_page_stride,                                                                 \
+        int64_t cache_pos_stride,                                                                  \
+        int64_t cache_head_stride,                                                                 \
+        int64_t num_pages,                                                                         \
+        int32_t q_heads,                                                                           \
+        int32_t pairs,                                                                             \
+        int32_t page,                                                                              \
+        int32_t span,                                                                              \
+        int32_t rope_mode,                                                                         \
+        int32_t centred,                                                                           \
+        float eps) {                                                                               \
+        const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;                               \
+        const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;                               \
+        const int32_t slot_idx = (static_cast<int32_t>(blockIdx.x) << 2) + warp;                   \
+        rope_kv_stage_128_warp<WEIGHT_F32, CACHE_FP8>(                                             \
+            query, key, value, q_weight, k_weight, cos, sin, queries, slots, staged_q, key_cache,  \
+            value_cache, key_written, value_written, key_scale, value_scale, q_token_stride,       \
+            k_token_stride, v_token_stride, cache_page_stride, cache_pos_stride,                   \
+            cache_head_stride, num_pages, q_heads, pairs, page, span, rope_mode, centred, eps,     \
+            slot_idx, static_cast<int32_t>(blockIdx.y), lane);                                     \
+    }
+
+DEFINE_ROPE_KV_128_PAIR(f32w_fp8kv, true, true)
+DEFINE_ROPE_KV_128_PAIR(f32w_bf16kv, true, false)
+DEFINE_ROPE_KV_128_PAIR(bf16w_fp8kv, false, true)
+DEFINE_ROPE_KV_128_PAIR(bf16w_bf16kv, false, false)
+
+#undef DEFINE_ROPE_KV_128_PAIR
+
+// Grid: `(tokens, ceil(width / 256), 1)`, Block: `32` threads (1 warp, 8 BF16 elements/lane).
+extern "C" __global__ void __launch_bounds__(32) evoserve_unstage_bf16(
+    const __nv_bfloat16* attended,
+    const uint32_t* queries,
+    __nv_bfloat16* __restrict__ out,
+    int64_t src_row_stride,
+    int64_t dst_row_stride,
+    int32_t width,
+    int32_t span) {
+    unstage_bf16_impl<1>(attended, queries, out, src_row_stride, dst_row_stride, width, span);
+}
+
+// Grid: `(tokens, ceil(width / 1024), 1)`, Block: `128` threads (4 warps, 8 BF16 elements/lane).
+extern "C" __global__ void __launch_bounds__(128) evoserve_unstage_w4_bf16(
+    const __nv_bfloat16* attended,
+    const uint32_t* queries,
+    __nv_bfloat16* __restrict__ out,
+    int64_t src_row_stride,
+    int64_t dst_row_stride,
+    int32_t width,
+    int32_t span) {
+    unstage_bf16_impl<4>(attended, queries, out, src_row_stride, dst_row_stride, width, span);
 }

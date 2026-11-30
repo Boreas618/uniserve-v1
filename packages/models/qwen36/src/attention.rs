@@ -179,6 +179,7 @@ impl GatedAttention {
             sin: rope.1,
             eps: self.query_norm.eps(),
             centred: self.query_norm.is_centred(),
+            interleaved: false,
             past,
             present,
             layer,
@@ -205,6 +206,8 @@ impl GatedAttention {
             queries: coords.queries,
             slots: coords.slots,
             span: coords.span,
+            window: 0,
+            unstage: false,
         })?;
         drop(staged_q);
 

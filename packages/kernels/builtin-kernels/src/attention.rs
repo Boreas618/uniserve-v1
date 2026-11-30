@@ -1027,7 +1027,44 @@ fn stage(
     gather: bool,
 ) -> Result<()> {
     let slots = target.shape()[0];
+    if slots == 0 {
+        return Ok(());
+    }
     let dtype = source.dtype();
+    if !gather
+        && dtype == DType::Bf16
+        && target.dtype() == DType::Bf16
+        && span > 1
+        && source.strides().last() == Some(&1)
+        && target.strides().last() == Some(&1)
+    {
+        let (kernel_name, grid) = if slots >= 128 && width >= 1024 {
+            (
+                "evoserve_unstage_w4_bf16",
+                Grid::new([slots, width.div_ceil(1024), 1]),
+            )
+        } else {
+            (
+                "evoserve_unstage_bf16",
+                Grid::new([slots, width.div_ceil(256), 1]),
+            )
+        };
+        let module = compute::module(FUSED_ATTENTION, &[("KERNEL", Value::Text(kernel_name))])?;
+        let (source_stride, target_stride) = (source.strides()[0], target.strides()[0]);
+        return compute::launch(
+            &module,
+            grid,
+            &mut [
+                Arg::Read(source),
+                Arg::Read(queries),
+                Arg::Write(target),
+                Arg::from(source_stride),
+                Arg::from(target_stride),
+                Arg::from(word("stage", "width", width)?),
+                Arg::from(word("stage", "span", span)?),
+            ],
+        );
+    }
     let block = width.next_power_of_two().min(STAGE_BLOCK);
     let module = compute::module(
         STAGE,
@@ -1506,8 +1543,10 @@ impl Kernel<PagedAttention> for BuiltinPagedAttention {
 }
 
 /// Attends pre-staged queries over keys and values already written into `present`, skipping
-/// `kv_write` and verification staging copies.
-struct BuiltinStagedAttention;
+/// `kv_write` and query staging copies, and optionally un-staging verification outputs.
+struct BuiltinStagedAttention {
+    tactic: AttentionTactic,
+}
 
 impl Kernel<StagedAttention> for BuiltinStagedAttention {
     fn launch(&self, a: StagedAttentionArgs<'_>) -> Result<()> {
@@ -1521,21 +1560,9 @@ impl Kernel<StagedAttention> for BuiltinStagedAttention {
             keys.slots.narrow(0, 0, keys.slots.len())?
         };
         let coords = Coords {
-            lengths: if a.lengths.is_bound() {
-                a.lengths
-            } else {
-                &values.lengths
-            },
-            offsets: if a.offsets.is_bound() {
-                a.offsets
-            } else {
-                &values.offsets
-            },
-            queries: if a.queries.is_bound() {
-                a.queries
-            } else {
-                &values.queries
-            },
+            lengths: stated(a.lengths, &values.lengths),
+            offsets: stated(a.offsets, &values.offsets),
+            queries: stated(a.queries, &values.queries),
             slots: &slots,
             span: if a.span == DEFAULT_SPAN {
                 keys.span
@@ -1543,14 +1570,49 @@ impl Kernel<StagedAttention> for BuiltinStagedAttention {
                 a.span
             },
             max_kv_len: a.max_kv_len,
-            // `staged_attention` states no window: every key up to a query's own.
-            window: 0,
+            window: a.window,
         };
-        // The caller staged the queries for trtllm-gen's kernels, so the selection is the
-        // default's whatever tactic paged attention takes.
+        let (tokens, q_heads, head_dim) = heads_of(NAME, "queries", a.query)?;
+        let (capability, _) = compute::properties()?.capability;
+        let needs_unstage = a.unstage
+            && coords.span > 1
+            && self.tactic == AttentionTactic::Trtllm
+            && trtllm_matches(
+                capability,
+                (a.query.dtype(), keys.blocks.dtype(), a.out.dtype()),
+                head_dim,
+                keys.page,
+                Phase::Decode,
+            );
+        if needs_unstage {
+            if a.out.shape() != a.query.shape() {
+                return Err(Error::new(format!(
+                    "{NAME}: the output is {:?}, the queries' {:?} expected",
+                    a.out.shape(),
+                    a.query.shape()
+                )));
+            }
+            heads_of(NAME, "output", a.out)?;
+            let mut staged_out = Tensor::temporary(&[tokens, q_heads, head_dim], a.out.dtype());
+            attend(
+                NAME,
+                (self.tactic, true),
+                (a.query, &mut staged_out),
+                (&mut keys, &values),
+                coords,
+                a.scale,
+            )?;
+            return stage(
+                &staged_out,
+                a.out,
+                coords.queries,
+                (coords.span, q_heads * head_dim),
+                false,
+            );
+        }
         attend(
             NAME,
-            (AttentionTactic::Trtllm, true),
+            (self.tactic, true),
             (a.query, a.out),
             (&mut keys, &values),
             coords,
@@ -1559,9 +1621,11 @@ impl Kernel<StagedAttention> for BuiltinStagedAttention {
     }
 }
 
-/// Fuses Q/K per-head RMSNorm + split-half RoPE + paged KV cache write + verification query
-/// staging into a single CUDA kernel on BF16 caches, with an exact fallback for other types.
-struct BuiltinRopeKvStage;
+/// Fuses Q/K per-head RMSNorm + optional RoPE (split-half or adjacent-pair) + paged KV cache write
+/// + verification query staging into a single PDL CUDA kernel, with an exact fallback.
+struct BuiltinRopeKvStage {
+    tactic: AttentionTactic,
+}
 
 impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
     fn launch(&self, a: RopeKvStageArgs<'_>) -> Result<()> {
@@ -1583,6 +1647,15 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
                 a.value.shape()
             )));
         }
+        let has_rope = match (a.cos.is_bound(), a.sin.is_bound()) {
+            (true, true) => true,
+            (false, false) => false,
+            _ => {
+                return Err(Error::new(format!(
+                    "{NAME}: the cosine and sine factors are bound together or not at all"
+                )));
+            }
+        };
         if tokens == 0 {
             if !a.out.is_bound() {
                 *a.out = Tensor::temporary(&[0, q_heads, head_dim], a.query.dtype());
@@ -1618,12 +1691,14 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
         } else {
             a.span
         };
-        let pairs = a.cos.width();
+        let pairs = if has_rope { a.cos.width() } else { 0 };
         let (capability, _) = compute::properties()?.capability;
+        let cache_dtype = keys.blocks.dtype();
         let stage_span = if effective_span > 1
+            && self.tactic == AttentionTactic::Trtllm
             && trtllm_matches(
                 capability,
-                (a.query.dtype(), keys.blocks.dtype(), a.query.dtype()),
+                (a.query.dtype(), cache_dtype, a.query.dtype()),
                 head_dim,
                 page,
                 Phase::Decode,
@@ -1632,17 +1707,176 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
         } else {
             0
         };
+        let unit_fp8 = trtllm_unit_fp8(
+            self.tactic,
+            capability,
+            a.query.dtype(),
+            cache_dtype,
+            head_dim,
+            page,
+        );
 
-        let fast_bf16 = a.query.dtype() == DType::Bf16
+        let cache_strides = keys.blocks.strides();
+        let q_stride = a.query.strides()[0];
+        let k_stride = a.key.strides()[0];
+        let v_stride = a.value.strides()[0];
+        let out_contig = !a.out.is_bound()
+            || (a.out.shape() == [tokens, q_heads, head_dim]
+                && a.out.dtype() == DType::Bf16
+                && a.out.strides() == contiguous_strides(&[tokens, q_heads, head_dim]));
+
+        let rope_ok_128 = !has_rope
+            || (a.cos.dtype() == DType::F32
+                && a.sin.dtype() == DType::F32
+                && a.cos.shape() == [tokens, pairs]
+                && a.sin.shape() == [tokens, pairs]
+                && a.cos.strides() == [pairs, 1]
+                && a.sin.strides() == [pairs, 1]
+                && pairs > 0
+                && 2 * pairs <= 128
+                && (a.interleaved || pairs.is_multiple_of(4)));
+
+        let fast_128 = head_dim == 128
+            && a.query.dtype() == DType::Bf16
+            && a.key.dtype() == DType::Bf16
+            && a.value.dtype() == DType::Bf16
+            && a.query_weight.dtype() == a.key_weight.dtype()
+            && matches!(a.query_weight.dtype(), DType::F32 | DType::Bf16)
+            && a.query_weight.shape() == [128]
+            && a.key_weight.shape() == [128]
+            && a.query_weight.strides() == [1]
+            && a.key_weight.strides() == [1]
+            && rope_ok_128
+            && (cache_dtype == DType::Bf16 || unit_fp8)
+            && values.blocks.dtype() == cache_dtype
+            && values.blocks.strides() == cache_strides
+            && q_stride.is_multiple_of(4)
+            && k_stride.is_multiple_of(4)
+            && v_stride.is_multiple_of(4)
+            && cache_strides[0].is_multiple_of(4)
+            && cache_strides[1].is_multiple_of(4)
+            && cache_strides[2].is_multiple_of(4)
+            && out_contig;
+
+        if fast_128 {
+            let mut allocated = if a.out.is_bound() {
+                None
+            } else {
+                Some(Tensor::temporary(&[tokens, q_heads, 128], DType::Bf16))
+            };
+            let staged_q = match allocated.as_mut() {
+                Some(tmp) => tmp,
+                None => &mut *a.out,
+            };
+            let weight_f32 = a.query_weight.dtype() == DType::F32;
+            let use_w4 = tokens >= 64 && tokens.is_multiple_of(4);
+            let kernel_name = match (weight_f32, unit_fp8, use_w4) {
+                (true, true, true) => "evoserve_rope_kv_stage_128_f32w_fp8kv_w4",
+                (true, true, false) => "evoserve_rope_kv_stage_128_f32w_fp8kv",
+                (true, false, true) => "evoserve_rope_kv_stage_128_f32w_bf16kv_w4",
+                (true, false, false) => "evoserve_rope_kv_stage_128_f32w_bf16kv",
+                (false, true, true) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_w4",
+                (false, true, false) => "evoserve_rope_kv_stage_128_bf16w_fp8kv",
+                (false, false, true) => "evoserve_rope_kv_stage_128_bf16w_bf16kv_w4",
+                (false, false, false) => "evoserve_rope_kv_stage_128_bf16w_bf16kv",
+            };
+            let grid = if use_w4 {
+                Grid::new([tokens / 4, q_heads + kv_heads, 1])
+            } else {
+                Grid::new([tokens, q_heads + kv_heads, 1])
+            };
+            let module = compute::module(FUSED_ATTENTION, &[("KERNEL", Value::Text(kernel_name))])?;
+            let num_pages = keys.blocks.shape()[0].min(values.blocks.shape()[0]);
+            let Pages {
+                blocks: ref mut key_blocks,
+                written: ref mut key_written,
+                scales: ref mut key_scales,
+                ..
+            } = keys;
+            let Pages {
+                blocks: ref mut value_blocks,
+                written: ref mut value_written,
+                scales: ref mut value_scales,
+                queries: ref value_queries,
+                ..
+            } = values;
+            let queries_col = if a.queries.is_bound() {
+                a.queries
+            } else {
+                value_queries
+            };
+            let (cos_arg, sin_arg) = if has_rope {
+                (Arg::Read(a.cos), Arg::Read(a.sin))
+            } else {
+                (Arg::from(0), Arg::from(0))
+            };
+            let (key_scale_arg, value_scale_arg) = if unit_fp8 {
+                (Arg::Write(key_scales), Arg::Write(value_scales))
+            } else {
+                (Arg::from(0), Arg::from(0))
+            };
+            let rope_mode: usize = if !has_rope {
+                0
+            } else if a.interleaved {
+                2
+            } else {
+                1
+            };
+            column(NAME, "slots", &slots, tokens)?;
+            compute::launch(
+                &module,
+                grid,
+                &mut [
+                    Arg::Read(a.query),
+                    Arg::Read(a.key),
+                    Arg::Read(a.value),
+                    Arg::Read(a.query_weight),
+                    Arg::Read(a.key_weight),
+                    cos_arg,
+                    sin_arg,
+                    Arg::Read(queries_col),
+                    Arg::Read(&slots),
+                    Arg::Write(staged_q),
+                    Arg::Write(key_blocks),
+                    Arg::Write(value_blocks),
+                    Arg::Write(key_written),
+                    Arg::Write(value_written),
+                    key_scale_arg,
+                    value_scale_arg,
+                    Arg::from(q_stride),
+                    Arg::from(k_stride),
+                    Arg::from(v_stride),
+                    Arg::from(cache_strides[0]),
+                    Arg::from(cache_strides[1]),
+                    Arg::from(cache_strides[2]),
+                    Arg::from(num_pages),
+                    Arg::from(word(NAME, "q_heads", q_heads)?),
+                    Arg::from(word(NAME, "pairs", pairs)?),
+                    Arg::from(word(NAME, "page", page)?),
+                    Arg::from(word(NAME, "span", stage_span)?),
+                    Arg::from(rope_mode),
+                    Arg::from(usize::from(a.centred)),
+                    Arg::from(a.eps),
+                ],
+            )?;
+            if let Some(tmp) = allocated {
+                *a.out = tmp;
+            }
+            return Ok(());
+        }
+
+        let fast_bf16 = has_rope
+            && !a.interleaved
+            && a.query.dtype() == DType::Bf16
             && a.key.dtype() == DType::Bf16
             && a.value.dtype() == DType::Bf16
             && a.query_weight.dtype() == DType::Bf16
             && a.key_weight.dtype() == DType::Bf16
             && a.cos.dtype() == DType::F32
             && a.sin.dtype() == DType::F32
-            && keys.blocks.dtype() == DType::Bf16
+            && cache_dtype == DType::Bf16
             && values.blocks.dtype() == DType::Bf16
-            && values.blocks.strides() == keys.blocks.strides()
+            && values.blocks.strides() == cache_strides
             && a.query_weight.strides() == [1]
             && a.key_weight.strides() == [1]
             && a.cos.strides() == [pairs, 1]
@@ -1671,10 +1905,6 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
                     &mut *a.out
                 }
             };
-            let cache_strides = keys.blocks.strides();
-            let q_stride = a.query.strides()[0];
-            let k_stride = a.key.strides()[0];
-            let v_stride = a.value.strides()[0];
             let fast_256 = head_dim == 256
                 && pairs.is_multiple_of(8)
                 && pairs <= 128
@@ -1758,7 +1988,7 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             return Ok(());
         }
 
-        // Exact fallback for non-BF16 / FP8 caches or wide heads.
+        // Exact fallback for non-BF16 / scaled-FP8 caches or wide heads.
         let mut q_tmp = Tensor::temporary(&[tokens, q_heads, head_dim], a.query.dtype());
         let mut k_tmp = Tensor::temporary(&[tokens, kv_heads, head_dim], a.key.dtype());
         copy(a.query, &mut q_tmp)?;
@@ -1772,12 +2002,11 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             sin: a.sin,
             eps: a.eps,
             centred: a.centred,
-            // `rope_kv_stage` turns split halves, as its fused kernel does.
-            interleaved: false,
+            interleaved: a.interleaved,
         })?;
         write(
             NAME,
-            AttentionTactic::Trtllm,
+            self.tactic,
             (&k_tmp, a.value),
             &mut keys,
             &mut values,
@@ -2165,19 +2394,19 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
 
 pub(crate) fn register() {
     register_paged_attention(AttentionTactic::default());
-    register::kernel::<StagedAttention>("", BuiltinStagedAttention);
-    register::kernel::<RopeKvStage>("", BuiltinRopeKvStage);
     register::kernel::<GatedScatter>("", BuiltinGatedScatter);
     register::kernel::<IndexScores>("", BuiltinIndexScores);
     register::kernel::<IndexedAttention>("", BuiltinIndexedAttention);
 }
 
-/// Registers the built-in `kv_write` and `paged_attention` computing with the programs `tactic`
-/// selects, for every call of the operators. A deployment's `main` calls it to choose the tactic:
-/// its module's registration covers the built-in one.
+/// Registers the built-in `kv_write`, `paged_attention`, `staged_attention` and `rope_kv_stage`
+/// computing with the programs `tactic` selects, for every call of the operators. A deployment's
+/// `main` calls it to choose the tactic: its module's registration covers the built-in one.
 pub fn register_paged_attention(tactic: AttentionTactic) {
     register::kernel::<KvWrite>("", BuiltinKvWrite { tactic });
     register::kernel::<PagedAttention>("", BuiltinPagedAttention { tactic });
+    register::kernel::<StagedAttention>("", BuiltinStagedAttention { tactic });
+    register::kernel::<RopeKvStage>("", BuiltinRopeKvStage { tactic });
 }
 
 #[cfg(test)]

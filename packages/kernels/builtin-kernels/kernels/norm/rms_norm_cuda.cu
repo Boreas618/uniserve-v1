@@ -162,7 +162,7 @@ __device__ __forceinline__ float block_reduce_sum_w(float local_sum, float* __re
         s_warp[warp] = w_sum;
     }
     __syncthreads();
-    float total = (lane < kWarps) ? s_warp[lane] : 0.0f;
+    float total = s_warp[lane & (kWarps - 1)];
 #pragma unroll
     for (int offset = kWarps / 2; offset > 0; offset >>= 1) {
         total += __shfl_xor_sync(0xffffffffu, total, offset);
@@ -345,6 +345,187 @@ __device__ __forceinline__ void gated_residual_norm_impl(
 #endif
 }
 
+// High-occupancy 2-chunk 16-warp variant (`columns <= 8192`, `num_rows > 148`): keeps register
+// pressure <= 64 regs/thread at 512 threads/CTA so 2 CTAs/SM (296 concurrent CTAs across 148 SMs)
+// eliminate multi-wave stalls at BS >= 32 while pre-fetching static weights into L2 before the
+// PDL wait.
+template <bool kBranch, bool kShared, int kWarps, int kChunks>
+__device__ __forceinline__ void gated_residual_norm_chunked_impl(
+    const __nv_bfloat16* branch,
+    const __nv_bfloat16* shared,
+    const float* __restrict__ shared_weight,
+    const float* __restrict__ post_weight,
+    const float* __restrict__ gate,
+    float* residual,
+    const float* __restrict__ next_weight,
+    __nv_bfloat16* next,
+    int64_t rows,
+    int32_t columns,
+    float eps) {
+    constexpr int kStride = kWarps * 32 * 8;
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t warp = tid >> 5;
+    const int32_t lane = tid & 31;
+
+    // Prefetch model-parameter weights into L2 before waiting on upstream producers (zero extra
+    // register pressure, preserving 2 CTAs/SM occupancy).
+    if ((tid & 3) == 0) {
+#pragma unroll
+        for (int c = 0; c < kChunks; ++c) {
+            const int32_t col = c * kStride + (tid << 3);
+            if (col < columns) {
+                asm volatile("prefetch.global.L2 [%0];" ::"l"(next_weight + col));
+                if constexpr (kBranch) {
+                    asm volatile("prefetch.global.L2 [%0];" ::"l"(post_weight + col));
+                    asm volatile("prefetch.global.L2 [%0];" ::"l"(gate + col));
+                }
+                if constexpr (kShared) {
+                    asm volatile("prefetch.global.L2 [%0];" ::"l"(shared_weight + col));
+                }
+            }
+        }
+    }
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+    if (row < rows) {
+        __shared__ float s_warp[3][kWarps];
+        __shared__ __nv_bfloat16 s_br[kShared ? 8192 : 1];
+        const int64_t row_base = row * static_cast<int64_t>(columns);
+        const float inv_cols = 1.0f / static_cast<float>(columns);
+
+        float res_ss = 0.0f;
+        if constexpr (kBranch) {
+            float br_ss = 0.0f;
+            if constexpr (kShared) {
+                float sh_ss = 0.0f;
+#pragma unroll
+                for (int c = 0; c < kChunks; ++c) {
+                    const int32_t col = c * kStride + (tid << 3);
+                    if (col < columns) {
+                        float sh[8];
+                        unpack_bf16x8_grn(
+                            *reinterpret_cast<const uint4*>(shared + row_base + col), sh);
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            sh_ss = fmaf(sh[i], sh[i], sh_ss);
+                        }
+                    }
+                }
+                const float sh_rms =
+                    sqrtf(block_reduce_sum_w<kWarps>(sh_ss, s_warp[0], warp, lane) * inv_cols + eps);
+#pragma unroll
+                for (int c = 0; c < kChunks; ++c) {
+                    const int32_t col = c * kStride + (tid << 3);
+                    if (col < columns) {
+                        float sh[8];
+                        float br[8];
+                        float sw[8];
+                        unpack_bf16x8_grn(
+                            *reinterpret_cast<const uint4*>(shared + row_base + col), sh);
+                        unpack_bf16x8_grn(
+                            *reinterpret_cast<const uint4*>(branch + row_base + col), br);
+                        ldg_f32x8_grn(shared_weight + col, sw);
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const float sh_norm =
+                                __bfloat162float(__float2bfloat16_rn((sh[i] / sh_rms) * sw[i]));
+                            br[i] = __bfloat162float(__float2bfloat16_rn(br[i] + sh_norm));
+                            br_ss = fmaf(br[i], br[i], br_ss);
+                        }
+                        *reinterpret_cast<uint4*>(s_br + col) = pack_bf16x8_grn(br);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int c = 0; c < kChunks; ++c) {
+                    const int32_t col = c * kStride + (tid << 3);
+                    if (col < columns) {
+                        float br[8];
+                        unpack_bf16x8_grn(
+                            *reinterpret_cast<const uint4*>(branch + row_base + col), br);
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            br_ss = fmaf(br[i], br[i], br_ss);
+                        }
+                    }
+                }
+            }
+            const float br_inv =
+                rsqrtf(block_reduce_sum_w<kWarps>(br_ss, s_warp[1], warp, lane) * inv_cols + eps);
+#pragma unroll
+            for (int c = 0; c < kChunks; ++c) {
+                const int32_t col = c * kStride + (tid << 3);
+                if (col < columns) {
+                    float br[8];
+                    if constexpr (kShared) {
+                        unpack_bf16x8_grn(*reinterpret_cast<const uint4*>(s_br + col), br);
+                    } else {
+                        unpack_bf16x8_grn(
+                            *reinterpret_cast<const uint4*>(branch + row_base + col), br);
+                    }
+                    float pw[8];
+                    float g[8];
+                    float r[8];
+                    ldg_f32x8_grn(post_weight + col, pw);
+                    ldg_f32x8_grn(gate + col, g);
+                    load_f32x8_grn(residual + row_base + col, r);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const float gi = g[i];
+                        const float ci = 1.0f / (1.0f + expf(-gi));
+                        const float large = ci * sqrtf(2.0f * expf(-gi) + expf(-2.0f * gi));
+                        const float small = sqrtf(fmaxf(0.0f, 1.0f - ci * ci));
+                        const float ki = (gi < 1.0f) ? small : large;
+                        r[i] = fmaf(ci, br[i] * br_inv * pw[i], ki * r[i]);
+                        res_ss = fmaf(r[i], r[i], res_ss);
+                    }
+                    store_f32x8_grn(residual + row_base + col, r);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int c = 0; c < kChunks; ++c) {
+                const int32_t col = c * kStride + (tid << 3);
+                if (col < columns) {
+                    float r[8];
+                    load_f32x8_grn(residual + row_base + col, r);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        res_ss = fmaf(r[i], r[i], res_ss);
+                    }
+                }
+            }
+        }
+
+        const float res_inv =
+            rsqrtf(block_reduce_sum_w<kWarps>(res_ss, s_warp[2], warp, lane) * inv_cols + eps);
+#pragma unroll
+        for (int c = 0; c < kChunks; ++c) {
+            const int32_t col = c * kStride + (tid << 3);
+            if (col < columns) {
+                float r[8];
+                float nw[8];
+                float out_f[8];
+                load_f32x8_grn(residual + row_base + col, r);
+                ldg_f32x8_grn(next_weight + col, nw);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    out_f[i] = r[i] * res_inv * nw[i];
+                }
+                *reinterpret_cast<uint4*>(next + row_base + col) = pack_bf16x8_grn(out_f);
+            }
+        }
+    }
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
 }  // namespace
 
 #define EVOSERVE_DEFINE_GRN(NAME, BRANCH, SHARED, WARPS)                                        \
@@ -365,14 +546,36 @@ __device__ __forceinline__ void gated_residual_norm_impl(
             rows, columns, eps);                                                                \
     }
 
+#define EVOSERVE_DEFINE_GRN_CHUNKED(NAME, BRANCH, SHARED, WARPS, CHUNKS)                        \
+    extern "C" __global__ void __launch_bounds__((WARPS) * 32) NAME(                            \
+        const __nv_bfloat16* branch,                                                            \
+        const __nv_bfloat16* shared,                                                            \
+        const float* __restrict__ shared_weight,                                                \
+        const float* __restrict__ post_weight,                                                  \
+        const float* __restrict__ gate,                                                         \
+        float* residual,                                                                        \
+        const float* __restrict__ next_weight,                                                  \
+        __nv_bfloat16* next,                                                                    \
+        int64_t rows,                                                                           \
+        int32_t columns,                                                                        \
+        float eps) {                                                                            \
+        gated_residual_norm_chunked_impl<(BRANCH), (SHARED), (WARPS), (CHUNKS)>(                \
+            branch, shared, shared_weight, post_weight, gate, residual, next_weight, next,      \
+            rows, columns, eps);                                                                \
+    }
+
 EVOSERVE_DEFINE_GRN(evoserve_gated_residual_norm_plain_w8_bf16, false, false, 8)
 EVOSERVE_DEFINE_GRN(evoserve_gated_residual_norm_plain_w16_bf16, false, false, 16)
 EVOSERVE_DEFINE_GRN(evoserve_gated_residual_norm_plain_w32_bf16, false, false, 32)
+EVOSERVE_DEFINE_GRN_CHUNKED(evoserve_gated_residual_norm_plain_w16c2_bf16, false, false, 16, 2)
 EVOSERVE_DEFINE_GRN(evoserve_gated_residual_norm_branch_w8_bf16, true, false, 8)
 EVOSERVE_DEFINE_GRN(evoserve_gated_residual_norm_branch_w16_bf16, true, false, 16)
 EVOSERVE_DEFINE_GRN(evoserve_gated_residual_norm_branch_w32_bf16, true, false, 32)
+EVOSERVE_DEFINE_GRN_CHUNKED(evoserve_gated_residual_norm_branch_w16c2_bf16, true, false, 16, 2)
 EVOSERVE_DEFINE_GRN(evoserve_gated_residual_norm_shared_w8_bf16, true, true, 8)
 EVOSERVE_DEFINE_GRN(evoserve_gated_residual_norm_shared_w16_bf16, true, true, 16)
 EVOSERVE_DEFINE_GRN(evoserve_gated_residual_norm_shared_w32_bf16, true, true, 32)
+EVOSERVE_DEFINE_GRN_CHUNKED(evoserve_gated_residual_norm_shared_w16c2_bf16, true, true, 16, 2)
 
 #undef EVOSERVE_DEFINE_GRN
+#undef EVOSERVE_DEFINE_GRN_CHUNKED
