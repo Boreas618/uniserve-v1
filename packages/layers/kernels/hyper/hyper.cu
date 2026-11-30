@@ -40,20 +40,14 @@ __device__ __forceinline__ float block_sum_256(float v, float* smem) {
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int warp = static_cast<int>(threadIdx.x) >> 5;
   v = warp_sum(v);
+  // Ensure every warp has finished reading `smem` from any preceding reduction before overwriting.
+  __syncthreads();
   if (lane == 0) {
     smem[warp] = v;
   }
   __syncthreads();
-  float total = 0.0f;
-  if (warp == 0) {
-    total = (lane < 8) ? smem[lane] : 0.0f;
-    total = warp_sum(total);
-    if (lane == 0) {
-      smem[0] = total;
-    }
-  }
-  __syncthreads();
-  return smem[0];
+  const float partial = (lane < 8) ? smem[lane] : 0.0f;
+  return warp_sum(partial);
 }
 
 template <typename T>
