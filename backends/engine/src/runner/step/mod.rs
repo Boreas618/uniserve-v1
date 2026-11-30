@@ -172,7 +172,6 @@ pub(crate) mod wiring;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 use std::time::Instant;
 
 use crate::batch::{Batch, BatchOutput, Shape as BatchShape, TimingCounters};
@@ -298,77 +297,7 @@ pub(crate) struct State {
 /// PTX kernel producing `[fields, rows * stride]` I64 step token pages from the static scratch
 /// `base_tokens` (`[fields, base_cols]`) while replacing each row's last live token (`s + 1 ==
 /// queries[r]`, when `live[f, r] >= 0`) with its live state page `live[f, r]`.
-pub(super) const ALIAS_LAST_TOKEN_PAGES_PTX: &[u8] = br#"
-.version 7.0
-.target sm_80
-.address_size 64
-
-.visible .entry alias_last_token_pages(
-    .param .u64 param_out,
-    .param .u64 param_base,
-    .param .u64 param_live,
-    .param .u64 param_queries,
-    .param .u32 param_rows,
-    .param .u32 param_stride,
-    .param .u32 param_base_cols
-)
-{
-    .reg .pred %p<4>;
-    .reg .b32  %r<12>;
-    .reg .b64  %rd<14>;
-
-    mov.u32        %r0, %ctaid.x;
-    mov.u32        %r1, %ntid.x;
-    mov.u32        %r2, %tid.x;
-    mad.lo.u32     %r3, %r0, %r1, %r2;
-    ld.param.u32   %r4, [param_rows];
-    ld.param.u32   %r5, [param_stride];
-    mul.lo.u32     %r6, %r4, %r5;
-    setp.ge.u32    %p0, %r3, %r6;
-    @%p0 bra       DONE;
-
-    mov.u32        %r7, %ctaid.y;
-    div.u32        %r8, %r3, %r5;
-    rem.u32        %r9, %r3, %r5;
-
-    ld.param.u64   %rd0, [param_out];
-    ld.param.u64   %rd1, [param_base];
-    ld.param.u64   %rd2, [param_live];
-    ld.param.u64   %rd3, [param_queries];
-    ld.param.u32   %r10, [param_base_cols];
-
-    mul.wide.u32   %rd4, %r8, 4;
-    add.u64        %rd5, %rd3, %rd4;
-    ld.global.u32  %r11, [%rd5];
-
-    add.u32        %r9, %r9, 1;
-    setp.eq.u32    %p1, %r9, %r11;
-
-    mad.lo.u32     %r0, %r7, %r10, %r3;
-    mul.wide.u32   %rd6, %r0, 8;
-    add.u64        %rd7, %rd1, %rd6;
-    ld.global.s64  %rd8, [%rd7];
-
-    @!%p1 bra      STORE;
-
-    mad.lo.u32     %r1, %r7, %r4, %r8;
-    mul.wide.u32   %rd9, %r1, 8;
-    add.u64        %rd10, %rd2, %rd9;
-    ld.global.s64  %rd11, [%rd10];
-
-    setp.ge.s64    %p2, %rd11, 0;
-    selp.b64       %rd8, %rd11, %rd8, %p2;
-
-STORE:
-    mad.lo.u32     %r2, %r7, %r6, %r3;
-    mul.wide.u32   %rd12, %r2, 8;
-    add.u64        %rd13, %rd0, %rd12;
-    st.global.s64  [%rd13], %rd8;
-
-DONE:
-    ret;
-}
-"#;
+pub(super) const ALIAS_LAST_TOKEN_PAGES_PTX: &[u8] = include_bytes!("alias_last_token_pages.ptx");
 
 /// The runner of a causal language model (module documentation).
 pub struct StepRunner {
@@ -430,7 +359,7 @@ pub struct StepRunner {
     flights: VecDeque<(crate::batch::BatchId, Arc<Landed>)>,
     /// The thread that wakes the worker once a step in `flights` completed on the device,
     /// started with the runner's first such step.
-    lander: Option<Lander>,
+    lander: Option<super::Lander<Landing>>,
     /// Per-batch asynchronous copy wait handles from the immediately preceding [`Runner::copy`]
     /// call, awaiting handoff via [`Runner::take_copy_waits`] to an overlapping batch's lander.
     pending_copy_waits: Option<Vec<Arc<CopyWait>>>,
@@ -539,47 +468,6 @@ impl Landing {
     }
 }
 
-/// The thread that lands each step a runner launched ahead of its settling turn
-/// ([`Runner::start`]): it waits until the device completed the step, reads its outputs from the
-/// host copy into the batch's output and wakes the worker, which settles the batch. It is what
-/// keeps the worker thread from blocking on a step, and from reading one, while it could issue
-/// the next: the wait for the device and the read move here, and the worker blocks only on its
-/// queue.
-struct Lander {
-    steps: Option<crossbeam_channel::Sender<Landing>>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Lander {
-    /// Starts the thread, which ends once the lander is dropped and every step passed to it was
-    /// landed.
-    fn spawn() -> Result<Self> {
-        let (steps, landings) = crossbeam_channel::unbounded::<Landing>();
-        let thread = std::thread::Builder::new()
-            .name("lander".to_owned())
-            .spawn(move || {
-                for landing in landings {
-                    landing.land();
-                }
-            })
-            .map_err(|error| Error::transport_source("starting a runner's lander thread", error))?;
-
-        Ok(Self {
-            steps: Some(steps),
-            thread: Some(thread),
-        })
-    }
-
-    /// Lands `landing` once every step passed over before it was landed; the landing back, boxed
-    /// as the rare case it is, when the thread has stopped.
-    fn watch(&self, landing: Landing) -> std::result::Result<(), Box<Landing>> {
-        match &self.steps {
-            Some(steps) => steps.send(landing).map_err(|returned| Box::new(returned.0)),
-            None => Err(Box::new(landing)),
-        }
-    }
-}
-
 /// Lands `flight`, the step a runner launched for `batch`: waits until the device completed it
 /// and its outputs reached `readback`'s host memory, and assembles one `CallOutput` per call, in
 /// the batch's order, a refused call's as a failure (step 8 of the module documentation, but
@@ -619,15 +507,6 @@ fn land(readback: &mut Readback, batch: &Batch, flight: Flight) -> Result<BatchO
         },
         forward_stats: None,
     })
-}
-
-impl Drop for Lander {
-    fn drop(&mut self) {
-        drop(self.steps.take());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
 }
 
 impl StepRunner {
@@ -2004,5 +1883,12 @@ mod alias_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn alias_last_token_pages_ptx_declares_expected_entry() {
+        let ptx = std::str::from_utf8(ALIAS_LAST_TOKEN_PAGES_PTX).expect("valid UTF-8 PTX");
+        assert!(ptx.contains(".version 7.0"));
+        assert!(ptx.contains(".visible .entry alias_last_token_pages("));
     }
 }

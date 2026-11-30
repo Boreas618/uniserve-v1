@@ -27,7 +27,14 @@ use proto::process::{self, Command, Report, Request, Spawn};
 use crate::epoch::Epochs;
 use crate::observation::record::Recorder;
 use crate::supervision::{Greeting, ProcessCommands, Reaped, Start, ToService};
-use crate::updates::update::scope_from_core;
+
+/// Converts a core updater process scope into the wire process scope.
+pub(crate) fn scope_from_core(scope: &core::Scope) -> process::Scope {
+    process::Scope {
+        group: scope.group.clone(),
+        rank: scope.rank,
+    }
+}
 
 /// The update's ends of the leader service: requests down, and what the
 /// service sees up.

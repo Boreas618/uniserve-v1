@@ -484,7 +484,7 @@ impl CudaStorage {
         // A device operand carries its memory's lease, and a capture in progress holds it.
         let lease = self.lease().cloned();
         if let Some(lease) = &lease {
-            context::hold(lease);
+            crate::base::hold(lease);
         }
         let operand =
             Operand::with_layout(lease, DevicePtr::from_address(address), self.dtype, layout);

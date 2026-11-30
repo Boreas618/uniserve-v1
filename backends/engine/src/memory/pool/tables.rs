@@ -62,44 +62,7 @@ struct WordWrite {
 
 /// Minimal PTX kernel scattering `(word_offset: u32, value: u32)` pairs from the device staging
 /// ring into the page-table storage in one stream-ordered launch.
-const SCATTER_U32_PTX: &[u8] = br#"
-.version 7.0
-.target sm_80
-.address_size 64
-
-.visible .entry scatter_u32(
-    .param .u64 param_dst,
-    .param .u64 param_pairs,
-    .param .u32 param_count
-)
-{
-    .reg .pred %p<2>;
-    .reg .b32  %r<6>;
-    .reg .b64  %rd<8>;
-
-    mov.u32        %r0, %ctaid.x;
-    mov.u32        %r1, %ntid.x;
-    mov.u32        %r2, %tid.x;
-    mad.lo.u32     %r3, %r0, %r1, %r2;
-    ld.param.u32   %r4, [param_count];
-    setp.ge.u32    %p0, %r3, %r4;
-    @%p0 bra       DONE;
-
-    ld.param.u64   %rd0, [param_dst];
-    ld.param.u64   %rd1, [param_pairs];
-
-    mul.wide.u32   %rd2, %r3, 8;
-    add.u64        %rd3, %rd1, %rd2;
-    ld.global.v2.u32 {%r5, %r2}, [%rd3];
-
-    mul.wide.u32   %rd4, %r5, 4;
-    add.u64        %rd5, %rd0, %rd4;
-    st.global.u32  [%rd5], %r2;
-
-DONE:
-    ret;
-}
-"#;
+const SCATTER_U32_PTX: &[u8] = include_bytes!("scatter_u32.ptx");
 
 /// Page-locked host ring and mirrored device staging ring that apply table writes in stream order
 /// without issuing hundreds of per-range `cuMemcpyAsync` calls or host-ended `cuMemcpyBatchAsync_v2`.
@@ -1110,5 +1073,12 @@ mod tests {
             &after_dup[state_at..state_at + tables.state.len()],
             &tables.state[..]
         );
+    }
+
+    #[test]
+    fn scatter_u32_ptx_declares_expected_entry() {
+        let ptx = std::str::from_utf8(SCATTER_U32_PTX).expect("valid UTF-8 PTX");
+        assert!(ptx.contains(".version 7.0"));
+        assert!(ptx.contains(".visible .entry scatter_u32("));
     }
 }

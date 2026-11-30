@@ -13,7 +13,6 @@
 
 use std::io;
 use std::os::fd::{AsRawFd as _, OwnedFd};
-use std::os::unix::process::CommandExt as _;
 use std::process::Command;
 
 use proto::config::EngineArgs;
@@ -41,17 +40,7 @@ pub(crate) fn inherit(command: &mut Command, launch: OwnedFd) {
     command
         .arg(proto::LAUNCH_OPTION)
         .arg(descriptor.to_string());
-    // SAFETY: the closure runs in the forked child between fork and exec and only calls
-    // `fcntl`, which is async-signal-safe. `launch` is moved into the closure, so the descriptor
-    // is open in the parent at fork time.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::fcntl(launch.as_raw_fd(), libc::F_SETFD, 0) == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    ::service::inherit_owned(command, launch);
 }
 
 #[cfg(test)]

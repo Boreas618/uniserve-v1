@@ -1303,27 +1303,14 @@ impl Pools {
 
         if armed {
             let mut descriptors = vec![waker.poll_fd()];
-            descriptors.extend(queues().map(|served| libc::pollfd {
-                fd: served.pair.doorbell().as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            }));
-            // Until the earliest deadline, rounded up to whole milliseconds so
-            // the poll does not return before it; without one, until a wake.
-            let timeout = self.next_deadline().map_or(-1, |deadline| {
-                let left = deadline.saturating_sub(monotonic());
-                libc::c_int::try_from(left.div_ceil(1_000_000)).unwrap_or(libc::c_int::MAX)
-            });
-            // SAFETY: poll borrows this live array only for the call. A
-            // failure (a signal) ends the sleep like a wake: the next turn
-            // looks at everything.
-            unsafe {
-                libc::poll(
-                    descriptors.as_mut_ptr(),
-                    descriptors.len() as libc::nfds_t,
-                    timeout,
-                )
-            };
+            descriptors.extend(
+                queues().map(|served| ::service::readable_fd(served.pair.doorbell().as_raw_fd())),
+            );
+            // Until the earliest deadline; without one, until a wake or doorbell.
+            let timeout = self
+                .next_deadline()
+                .map(|deadline| Duration::from_nanos(deadline.saturating_sub(monotonic())));
+            let _ = ::service::wait_ready(&mut descriptors, timeout);
         }
 
         for served in queues() {

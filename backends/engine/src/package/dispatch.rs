@@ -53,7 +53,7 @@ impl Kernels {
     ///
     /// A module that does not instantiate.
     pub(crate) fn new(builtins: &Module, module: Option<&Module>) -> nn::Result<Self> {
-        let (objects, host) = TensorHost::new(Files::default()).into_objects();
+        let (objects, host) = super::host::tensor_objects(TensorHost::new(Files::default()));
         let registry =
             Registry::with_builtins(builtins, module, objects, Budget::MODEL).map_err(refused)?;
         // The instance opens no model: its one use is the kernels it registers.

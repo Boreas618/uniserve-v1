@@ -1162,10 +1162,14 @@ mod tests {
         assert_eq!(victims, unheld.chain(latest).collect::<Vec<_>>());
     }
 
-    /// Ergo as the hosts hold it (`Amazon-FMR/Ergo`, revision 368c8664) and its DSpark drafter,
-    /// released as a checkpoint of its own (`Amazon-FMR/Ergo-dspark`, revision dd6ea892).
-    const ERGO: &str = "/workspace/models/Ergo";
-    const ERGO_DRAFTER: &str = "/workspace/models/Ergo-dspark";
+    /// Resolves a checkpoint path from `env_var` for ignored checkpoint tests without pinning
+    /// host-specific `/workspace/models/...` locations in source.
+    fn checkpoint_dir_env(env_var: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(
+            std::env::var_os(env_var)
+                .unwrap_or_else(|| panic!("set {env_var} to the checkpoint directory")),
+        )
+    }
 
     /// A generation that states a drafter released as a checkpoint of its own where the serving
     /// epoch stated none, and drafts with it, is asked of the model of the generation's
@@ -1174,11 +1178,13 @@ mod tests {
     /// model computes it. The serving epoch's checkpoint holds no drafter, over which the model
     /// does not draft, and the scheduler would ask it for a decode of one token.
     #[test]
-    #[ignore = "reads the checkpoints /workspace/models/Ergo and Ergo-dspark and builds the \
-                package tests/deployments/ergo for wasm32"]
+    #[ignore = "reads EVOSERVE_ERGO_CHECKPOINT and EVOSERVE_ERGO_DRAFTER_CHECKPOINT and builds \
+                the package tests/deployments/ergo for wasm32"]
     fn a_generation_of_another_drafter_is_asked_of_its_checkpoints_model() {
         const DRAFTS: u32 = 8;
 
+        let ergo = checkpoint_dir_env("EVOSERVE_ERGO_CHECKPOINT");
+        let drafter_path = checkpoint_dir_env("EVOSERVE_ERGO_DRAFTER_CHECKPOINT");
         let builtins = registry::tree_builtins().expect("the built-in packages build");
         let deployment = proto::config::Package {
             directory: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1197,13 +1203,9 @@ mod tests {
         .expect("the Ergo schedule instantiates");
 
         // The serving epoch: Ergo alone, no drafts.
-        let open = |drafter: Option<&str>| {
-            let checkpoint = crate::package::open_checkpoint(
-                std::path::Path::new(ERGO),
-                None,
-                drafter.map(std::path::Path::new),
-            )
-            .expect("the checkpoint opens");
+        let open = |drafter: Option<&std::path::Path>| {
+            let checkpoint = crate::package::open_checkpoint(&ergo, None, drafter)
+                .expect("the checkpoint opens");
             Arc::new(checkpoint)
         };
         schedule
@@ -1229,7 +1231,7 @@ mod tests {
         assert_eq!(next(&mut schedule), Forward::new("forward", 1));
 
         // The generation composes the drafter into the checkpoint and drafts with it.
-        schedule.follow_model(Some(&open(Some(ERGO_DRAFTER))), DRAFTS);
+        schedule.follow_model(Some(&open(Some(&drafter_path))), DRAFTS);
         assert_eq!(
             next(&mut schedule),
             Forward::new("verify", DRAFTS + 1),

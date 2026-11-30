@@ -17,56 +17,24 @@
 
 use std::ops::Range;
 
-use layers::ops::{Gemm, GemmArgs};
-use layers::prelude::*;
 use evoserve::checkpoint::{Layout, Rows, Selection, Tiles};
 use evoserve::compute::Started;
+use layers::ops::{Gemm, GemmArgs};
+use layers::prelude::*;
 
 use crate::config::Config;
 use crate::hyper::Partial;
+pub use crate::hyper::RoutedSum;
 use crate::kernels::{
-    Align, AlignArgs, Combine, CombineArgs, CombineRoutes, CombineRoutesArgs, ExpertDown,
-    ExpertDownAccum, ExpertDownAccumArgs, ExpertDownArgs, ExpertUp, ExpertUpArgs, Grouping,
-    Route, RouteArgs, RouterOverlap,
-    RouterOverlapArgs, SharedDownCombine, SharedDownCombineArgs, SharedOverlapCombine,
-    SharedOverlapArgs, SharedOverlapCombineArgs, SharedUpSwigluQuant,
-    SharedUpSwigluQuantArgs, SwigluQuant, SwigluQuantArgs, router_is_overlapped,
-    router_route_align_is_overlapped, shared_down_is_overlapped, shared_is_overlapped,
-    supports_sm100_moe,
-    ROUTER_PARTIALS, router_scratch, start_router, start_shared_down, start_shared_expert,
+    Align, AlignArgs, Combine, CombineArgs, ExpertDown, ExpertDownAccum, ExpertDownAccumArgs,
+    ExpertDownArgs, ExpertUp, ExpertUpArgs, Grouping, ROUTER_PARTIALS, Route, RouteArgs,
+    RouterOverlap, RouterOverlapArgs, SharedDownCombine, SharedDownCombineArgs, SharedOverlapArgs,
+    SharedOverlapCombine, SharedOverlapCombineArgs, SharedUpSwigluQuant, SharedUpSwigluQuantArgs,
+    SwigluQuant, SwigluQuantArgs, router_is_overlapped, router_route_align_is_overlapped,
+    router_scratch, shared_down_is_overlapped, shared_is_overlapped, start_router,
+    start_shared_down, start_shared_expert, supports_sm100_moe,
 };
 use crate::linear::BlockScaled;
-
-/// An MoE block's rank-local output whose routed rows are not yet summed: the shared expert's
-/// FP32 output and each route's FP32 down-projected row ([`ExpertDownAccum`]).
-///
-/// The output is `accum[t] + routes[t · top + 0] + … + routes[t · top + top − 1]`, FP32 adds in
-/// exactly this order, rounded once to BF16. Its consumer computes the sum where it reads the
-/// rows: the fused HC all-reduce at its FP32 input load
-/// ([`crate::hyper::Streams::all_reduce_write_and_read_norm_quant`]), any other consumer through
-/// [`RoutedSum::sum`]. Both give the same bits, whatever order the routes' rows were produced in.
-pub struct RoutedSum {
-    /// `[tokens, hidden]` FP32: this rank's share of the shared expert's output.
-    pub accum: Tensor,
-    /// `[tokens · top, hidden]` FP32: route `token · top + k`'s down-projected row.
-    pub routes: Tensor,
-    /// The routes of a token.
-    pub top: usize,
-}
-
-impl RoutedSum {
-    /// The summed rows, `[tokens, hidden]` BF16 ([`CombineRoutes`]).
-    pub fn sum(&self) -> Result<Tensor> {
-        let mut out = Tensor::temporary(&[self.accum.len(), self.accum.width()], DType::Bf16);
-        call::<CombineRoutes>(CombineRoutesArgs {
-            accum: &self.accum,
-            routes: &self.routes,
-            top: self.top,
-            out: &mut out,
-        })?;
-        Ok(out)
-    }
-}
 
 /// A layer's routed experts and its shared expert, on one rank.
 pub struct Experts {
@@ -787,7 +755,9 @@ impl Experts {
             // Waiting consumes the launch, whose borrow of `down_buffers` ends there.
             let accum_f32 = if down_started.map(Started::wait).transpose()?.is_some() {
                 let Some((sh_codes, sh_scales, accum_f32)) = down_buffers.take() else {
-                    return Err(Error::new("a started shared down projection holds no buffers"));
+                    return Err(Error::new(
+                        "a started shared down projection holds no buffers",
+                    ));
                 };
                 drop((sh_codes, sh_scales));
                 accum_f32
@@ -795,8 +765,7 @@ impl Experts {
                 let (sh_codes, sh_scales) = match shared_ready {
                     Some(ready) => ready,
                     None => {
-                        let mut sh_codes =
-                            Tensor::temporary(&[tokens, shared_inter], DType::Fp8);
+                        let mut sh_codes = Tensor::temporary(&[tokens, shared_inter], DType::Fp8);
                         let mut sh_scales = alloc_sh_scales();
                         call::<SharedUpSwigluQuant>(SharedUpSwigluQuantArgs {
                             codes: x_codes,
@@ -810,12 +779,9 @@ impl Experts {
                         (sh_codes, sh_scales)
                     }
                 };
-                let accum_f32 = self.shared_down.local_quantized_input(
-                    &sh_codes,
-                    &sh_scales,
-                    1,
-                    DType::F32,
-                )?;
+                let accum_f32 =
+                    self.shared_down
+                        .local_quantized_input(&sh_codes, &sh_scales, 1, DType::F32)?;
                 drop((sh_codes, sh_scales));
                 accum_f32
             };

@@ -221,8 +221,8 @@ impl PooledSignalFd {
             drain_eventfd(&fd);
             return Ok(Self(Some(fd)));
         }
-        let fd = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
-            .map_err(io::Error::from)?;
+        let fd =
+            eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).map_err(io::Error::from)?;
         Ok(Self(Some(fd)))
     }
 
@@ -280,8 +280,8 @@ impl SignalWatch {
             .as_fd()
             .ok_or_else(|| io::Error::other("pooled signal eventfd missing"))?
             .as_raw_fd();
-        let cancel = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
-            .map_err(io::Error::from)?;
+        let cancel =
+            eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).map_err(io::Error::from)?;
         let cancel_reader = cancel.try_clone()?;
 
         let fired = Arc::new(AtomicBool::new(false));
@@ -381,7 +381,9 @@ mod tests {
         file.read_to_end(&mut contents).expect("read sealed memfd");
         assert_eq!(contents, b"hello-seal");
 
-        let err = file.write_all(b"x").expect_err("sealed memfd refuses write");
+        let err = file
+            .write_all(b"x")
+            .expect_err("sealed memfd refuses write");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 

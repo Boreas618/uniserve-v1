@@ -797,6 +797,24 @@ impl Leader {
     }
 }
 
+impl crate::updates::controllers::Source for Leader {
+    fn updater(&self) -> &Arc<Updater> {
+        self.updater()
+    }
+
+    fn request_counts(&self) -> (u64, u64) {
+        self.recorder().requests().counts()
+    }
+
+    fn any_client(&self) -> Option<Arc<EngineClient>> {
+        self.any_client()
+    }
+
+    fn serving_config(&self) -> Config {
+        self.serving_config()
+    }
+}
+
 /// The spans of a serving deployment.
 pub(crate) struct DeploymentSpans(pub(crate) std::sync::Weak<Leader>);
 

@@ -116,7 +116,7 @@ impl ProcessSocket {
     fn connect(&self) -> anyhow::Result<(Connection, Vec<process::Node>)> {
         let mut control = Connection::connect(&self.endpoint)
             .with_context(|| format!("connecting to the daemon at {}", self.endpoint))?;
-        let window = crate::supervision::engine_window();
+        let window = super::engine_window();
         control.deliver(&process::Hello {
             oldest: window.oldest(),
             newest: window.newest(),
@@ -1340,11 +1340,7 @@ pub(crate) fn welcome(
     hello: &wire::Hello,
     engine: u64,
 ) -> anyhow::Result<u32> {
-    let agreed = proto::agree(
-        hello.oldest,
-        hello.newest,
-        crate::supervision::engine_window(),
-    )
+    let agreed = proto::agree(hello.oldest, hello.newest, super::engine_window())
     .map_err(wire::Refusal::of_versions)
     .and_then(|version| {
         if hello.engine == engine {

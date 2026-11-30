@@ -37,8 +37,7 @@ use evoserve::kv::Transport;
 use platform::{DeviceId, PeerMapping, Protection, ShareableHandle};
 
 use super::devices::Gpus;
-use super::network::Network;
-use super::transport::{LocalRegion, MemoryKind, PerTransport, RemoteRegistration};
+use super::transport::{LocalRegion, PerTransport, RemoteRegistration};
 
 /// A mapping made once, or why it could not be made.
 type Once<T> = OnceLock<Result<T, String>>;
@@ -262,28 +261,27 @@ impl Mapping {
         node.clone()
     }
 
-    /// Registers this host allocation with `network` for `transport` on first use and returns its
+    /// Registers this host allocation for `transport` on first use via `register` and returns its
     /// [`LocalRegion`], the local end of this host's own READs and WRITEs with another host. Host
     /// registrations take no CUDA context and live as long as the allocation; device allocations
     /// register in their GPU's session instead
-    /// ([`Session::device_region`](super::contexts::Session::device_region)). An exposure to
-    /// another host registers its ranges apart ([`super::network::register`]).
+    /// ([`Session::device_region`](super::contexts::Session::device_region)).
+    ///
+    /// `register` receives `(address, len, writable)` where `address..address + len` stays mapped
+    /// (and writable when `writable` is true) until after the returned [`RemoteRegistration`]
+    /// drops (`Mapping` declares `remote` before `host`), and no Rust reference to those bytes
+    /// exists.
     pub(super) fn host_region(
         &self,
         transport: Transport,
-        network: &Network,
+        register: impl FnOnce(u64, usize, bool) -> Result<RemoteRegistration, String>,
     ) -> Result<LocalRegion, String> {
         if self.end != LinkEnd::Host {
             return Err("a device allocation registers in its GPU's session".into());
         }
         let registration = self.remote.get(transport).get_or_init(|| {
             let (address, len) = (self.host_address()?, self.length()?);
-            // SAFETY: `host` is declared after `remote`, so the mapping stays valid (and writable
-            // when `self.writable`) until after the registration drops; the Transfer Server holds
-            // no Rust reference to the mapped bytes.
-            unsafe {
-                network.register_memory(transport, MemoryKind::Host, address, len, self.writable)
-            }
+            register(address, len, self.writable)
         });
         registration
             .as_ref()

@@ -411,6 +411,15 @@ pub struct Staging {
     pub bytes: u64,
 }
 
+/// One field of a rank's storage participating in a [`Conversion`], identified by its
+/// storage and field indices in that rank's layout (multiple encoded groups or regions within
+/// one storage may share the same logical tensor name).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ConversionField {
+    pub storage: u32,
+    pub field: u32,
+}
+
 /// A conversion of a field group between its encoding and its canonical
 /// encoding in a staging space: a source converts to canonical before the
 /// copies read the staging space, a target converts from canonical after
@@ -420,8 +429,8 @@ pub struct Conversion {
     pub staging: u32,
     /// The encoding the group's fields are stored in.
     pub encoding: String,
-    /// The storages holding the group's fields, by their tensor names.
-    pub fields: Vec<(u32, String)>,
+    /// The fields of the group, each by its storage and field index on its side's rank.
+    pub fields: Vec<ConversionField>,
 }
 
 /// `rows` runs of `length` zero bytes of a target storage, row `r` at

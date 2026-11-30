@@ -317,7 +317,7 @@ impl Connection {
             if self.try_flush()? {
                 return Ok(());
             }
-            let mut writable = [pollfd(self.as_raw_fd(), libc::POLLOUT)];
+            let mut writable = [poll_fd(self.as_raw_fd(), libc::POLLOUT)];
             wait_ready(&mut writable, None)?;
         }
     }
@@ -488,7 +488,7 @@ impl Connection {
             let mut descriptors = [
                 socket,
                 local,
-                pollfd(interrupt.map_or(-1, |fd| fd.as_raw_fd()), libc::POLLIN),
+                readable_fd(interrupt.map_or(-1, |fd| fd.as_raw_fd())),
             ];
             // A negative descriptor is one `poll` skips.
             wait_ready(&mut descriptors, remaining)?;
@@ -527,7 +527,7 @@ impl Connection {
             libc::POLLOUT
         };
         [
-            pollfd(self.as_raw_fd(), libc::POLLIN | writing),
+            poll_fd(self.as_raw_fd(), libc::POLLIN | writing),
             self.local.poll_fd(),
         ]
     }
@@ -926,7 +926,7 @@ impl LocalWake {
 
     /// The descriptor to poll for a pending wake.
     fn poll_fd(&self) -> libc::pollfd {
-        pollfd(self.reader.as_raw_fd(), libc::POLLIN)
+        readable_fd(self.reader.as_raw_fd())
     }
 
     /// Drains the descriptor; whether any wake had fired.
@@ -1025,7 +1025,7 @@ impl Cancel {
 impl Cancellation {
     /// The descriptor a wait includes among the sources it polls: readable once cancelled.
     pub fn poll_fd(&self) -> libc::pollfd {
-        pollfd(self.end.as_raw_fd(), libc::POLLIN)
+        readable_fd(self.end.as_raw_fd())
     }
 
     /// Whether the owner cancelled, without waiting.
@@ -1067,8 +1067,8 @@ impl Hangup {
     /// Fails when the wait fails.
     pub fn wait(&self, cancel: &impl AsRawFd) -> io::Result<bool> {
         let mut descriptors = [
-            pollfd(self.socket.as_raw_fd(), libc::POLLRDHUP),
-            pollfd(cancel.as_raw_fd(), libc::POLLIN),
+            poll_fd(self.socket.as_raw_fd(), libc::POLLRDHUP),
+            readable_fd(cancel.as_raw_fd()),
         ];
         wait_ready(&mut descriptors, None)?;
         let closed = libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
@@ -1076,8 +1076,9 @@ impl Hangup {
     }
 }
 
-/// A `pollfd` of `fd` for `events`.
-fn pollfd(fd: RawFd, events: libc::c_short) -> libc::pollfd {
+/// Builds a `pollfd` waiting on `fd` for the requested `events`.
+#[must_use]
+pub fn poll_fd(fd: RawFd, events: libc::c_short) -> libc::pollfd {
     libc::pollfd {
         fd,
         events,
@@ -1085,11 +1086,20 @@ fn pollfd(fd: RawFd, events: libc::c_short) -> libc::pollfd {
     }
 }
 
-/// Polls `descriptors` once until one is ready or `timeout` passes (forever for `None`), keeping
+/// Builds a `pollfd` waiting for `fd` to become readable (`POLLIN`).
+#[must_use]
+pub fn readable_fd(fd: RawFd) -> libc::pollfd {
+    poll_fd(fd, libc::POLLIN)
+}
+
+/// Polls `descriptors` once until one is ready or `deadline` passes (forever for `None`), keeping
 /// the deadline across signals. Returns after any completed poll, ready or timed out: callers
 /// check their own state rather than `revents`.
-pub fn wait_ready(descriptors: &mut [libc::pollfd], timeout: Option<Duration>) -> io::Result<()> {
-    let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+///
+/// # Errors
+///
+/// Fails when `poll(2)` fails with an error other than `EINTR`.
+pub fn wait_until(descriptors: &mut [libc::pollfd], deadline: Option<Instant>) -> io::Result<()> {
     loop {
         // Rounded up to whole milliseconds, so the poll does not return before the deadline.
         let milliseconds = match deadline {
@@ -1117,6 +1127,18 @@ pub fn wait_ready(descriptors: &mut [libc::pollfd], timeout: Option<Duration>) -
             return Err(error);
         }
     }
+}
+
+/// Polls `descriptors` once until one is ready or `timeout` passes (forever for `None`), keeping
+/// the deadline across signals. Returns after any completed poll, ready or timed out: callers
+/// check their own state rather than `revents`.
+///
+/// # Errors
+///
+/// Fails when `poll(2)` fails with an error other than `EINTR`.
+pub fn wait_ready(descriptors: &mut [libc::pollfd], timeout: Option<Duration>) -> io::Result<()> {
+    let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+    wait_until(descriptors, deadline)
 }
 
 /// The most bytes one receive from `socket` returns: the size of its receive buffer

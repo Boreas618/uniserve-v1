@@ -24,11 +24,12 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
-use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 
+use rustix::fs::FlockOperation;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -52,28 +53,54 @@ fn open_lock(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// Takes `operation` (`LOCK_EX`, `LOCK_SH`, with `LOCK_NB` or without) on `file`; whether it was
-/// taken (`false` only for a non-blocking lock another holder has).
-fn flock(file: &File, operation: libc::c_int) -> io::Result<bool> {
+/// Takes `operation` on `file`; returns `false` only for a non-blocking lock another holder owns.
+fn flock(file: &File, operation: FlockOperation) -> io::Result<bool> {
     loop {
-        // SAFETY: flock on a descriptor `file` owns.
-        if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
-            return Ok(true);
+        match rustix::fs::flock(file, operation) {
+            Ok(()) => return Ok(true),
+            Err(rustix::io::Errno::WOULDBLOCK) => return Ok(false),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(io::Error::from(error)),
         }
-        let error = io::Error::last_os_error();
-        match error.raw_os_error() {
-            Some(libc::EWOULDBLOCK) => return Ok(false),
-            Some(libc::EINTR) => {}
-            _ => return Err(error),
+    }
+}
+
+/// Removes a service's published readiness record and socket on drop unless disarmed by
+/// [`SocketLock::hand_over`].
+struct SocketCleanup(Option<PathBuf>);
+
+impl SocketCleanup {
+    fn new(socket: PathBuf) -> Self {
+        Self(Some(socket))
+    }
+
+    fn socket(&self) -> Option<&Path> {
+        self.0.as_deref()
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for SocketCleanup {
+    /// The owner removes its socket and its record when it stops, so a later server binds a
+    /// fresh socket and no reader finds the record of a server that is gone.
+    fn drop(&mut self) {
+        if let Some(socket) = self.0.as_ref() {
+            let _ = std::fs::remove_file(beside(socket, "ready"));
+            let _ = std::fs::remove_file(socket);
         }
     }
 }
 
 /// The lock that makes a server the owner of its socket, held for the server's life; dropping it
-/// removes the socket and the published record.
+/// removes the socket and the published record before releasing the ownership lock.
 pub struct SocketLock {
+    // Declared before `file` so `SocketCleanup::drop` removes the ready record and socket while
+    // `file` still holds the advisory `flock`.
+    cleanup: SocketCleanup,
     file: File,
-    socket: PathBuf,
 }
 
 impl SocketLock {
@@ -85,16 +112,28 @@ impl SocketLock {
     ///
     /// What serializing, writing or renaming fails with.
     pub fn publish<S: Serialize>(&self, record: &Readiness<S>) -> io::Result<()> {
-        publish(&self.socket, record)
+        let socket = self
+            .cleanup
+            .socket()
+            .ok_or_else(|| io::Error::other("socket lock already handed over"))?;
+        publish(socket, record)
     }
 
     /// The lock's file, for a successor that goes on with the server to hold
     /// ([`SocketLock::resume`]); this process leaves the socket and the record in place.
+    ///
+    /// Consuming `self` prevents the predecessor from publishing or reusing the lock after
+    /// handover:
+    ///
+    /// ```compile_fail,E0382
+    /// fn reuse(lock: service::host::SocketLock, record: &service::Readiness<u32>) {
+    ///     let _fd = lock.hand_over();
+    ///     let _ = lock.publish(record);
+    /// }
+    /// ```
     pub fn hand_over(self) -> OwnedFd {
-        let lock = std::mem::ManuallyDrop::new(self);
-        // SAFETY: `lock` is never dropped, so its file is read out exactly once; its path is
-        // leaked with it.
-        let file = unsafe { std::ptr::read(&lock.file) };
+        let Self { mut cleanup, file } = self;
+        cleanup.disarm();
         OwnedFd::from(file)
     }
 
@@ -114,18 +153,9 @@ impl SocketLock {
     /// removes when it stops.
     pub fn resume(file: OwnedFd, socket: PathBuf) -> Self {
         Self {
+            cleanup: SocketCleanup::new(socket),
             file: File::from(file),
-            socket,
         }
-    }
-}
-
-impl Drop for SocketLock {
-    /// The owner removes its socket and its record when it stops, so a later server binds a
-    /// fresh socket and no reader finds the record of a server that is gone.
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(beside(&self.socket, "ready"));
-        let _ = std::fs::remove_file(&self.socket);
     }
 }
 
@@ -231,7 +261,7 @@ pub fn bind<S: DeserializeOwned>(socket: &Path) -> io::Result<Bound<S>> {
     std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
 
     let start = open_lock(&beside(socket, "start"))?;
-    flock(&start, libc::LOCK_EX)?;
+    flock(&start, FlockOperation::LockExclusive)?;
     loop {
         if let Some((listener, lock)) = own(socket)? {
             std::fs::set_permissions(socket, std::fs::Permissions::from_mode(PRIVATE_FILE))?;
@@ -257,7 +287,7 @@ pub fn bind<S: DeserializeOwned>(socket: &Path) -> io::Result<Bound<S>> {
 /// child it forked while it held the lock has executed or ended.
 fn released(socket: &Path) -> io::Result<()> {
     let lock = open_lock(&beside(socket, "lock"))?;
-    flock(&lock, libc::LOCK_SH)?;
+    flock(&lock, FlockOperation::LockShared)?;
     Ok(())
 }
 
@@ -276,7 +306,7 @@ pub fn own(socket: &Path) -> io::Result<Option<(UnixListener, SocketLock)>> {
     use std::os::unix::fs::FileTypeExt as _;
 
     let lock = open_lock(&beside(socket, "lock"))?;
-    if !flock(&lock, libc::LOCK_EX | libc::LOCK_NB)? {
+    if !flock(&lock, FlockOperation::NonBlockingLockExclusive)? {
         return Ok(None);
     }
     // The lock is ours, so a socket file present now belongs to no live owner.
@@ -295,8 +325,8 @@ pub fn own(socket: &Path) -> io::Result<Option<(UnixListener, SocketLock)>> {
     Ok(Some((
         listener,
         SocketLock {
+            cleanup: SocketCleanup::new(socket.to_owned()),
             file: lock,
-            socket: socket.to_owned(),
         },
     )))
 }
@@ -314,13 +344,13 @@ pub fn running<S: DeserializeOwned>(socket: &Path) -> io::Result<Option<Readines
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    flock(&start, libc::LOCK_SH)?;
+    flock(&start, FlockOperation::LockShared)?;
     let lock = match OpenOptions::new().write(true).open(beside(socket, "lock")) {
         Ok(lock) => lock,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    if flock(&lock, libc::LOCK_SH | libc::LOCK_NB)? {
+    if flock(&lock, FlockOperation::NonBlockingLockShared)? {
         return Ok(None);
     }
     match read_published(socket) {
@@ -407,7 +437,7 @@ mod tests {
         // when it ends.
         drop(open_lock(&beside(&socket, "start")).unwrap());
         let held = open_lock(&beside(&socket, "lock")).unwrap();
-        assert!(flock(&held, libc::LOCK_EX).unwrap());
+        assert!(flock(&held, FlockOperation::LockExclusive).unwrap());
 
         assert!(running::<u32>(&socket).unwrap().is_none());
 
@@ -456,5 +486,34 @@ mod tests {
         let published = record(&socket);
         let _lock = starting.finish(&published).unwrap();
         assert_eq!(waiting.join().unwrap(), published);
+    }
+
+    /// Handing over a `SocketLock` leaves the socket and readiness record in place while keeping
+    /// the ownership lock held until the resumed successor drops it.
+    #[test]
+    fn hand_over_preserves_socket_and_transfers_lock_to_successor() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("service.sock");
+        let Bound::Owner {
+            listener: _listener,
+            starting,
+        } = bind::<u32>(&socket).unwrap()
+        else {
+            panic!("first server owns the socket");
+        };
+        let published = record(&socket);
+        let lock = starting.finish(&published).unwrap();
+
+        let fd = lock.hand_over();
+        assert!(socket.exists(), "hand_over must leave the socket in place");
+        assert_eq!(running::<u32>(&socket).unwrap(), Some(published));
+
+        let resumed = SocketLock::resume(fd, socket.clone());
+        assert!(
+            own(&socket).unwrap().is_none(),
+            "resumed lock stays exclusive"
+        );
+        drop(resumed);
+        assert!(!socket.exists(), "dropping resumed lock removes socket");
     }
 }

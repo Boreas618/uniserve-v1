@@ -601,7 +601,7 @@ impl Joins {
     /// The descriptors a wait for joins polls: the listener, readable while a connection waits,
     /// and every connection whose hello has not arrived.
     pub(crate) fn poll_fds(&self) -> impl Iterator<Item = libc::pollfd> + '_ {
-        std::iter::once(readable(self.listener.as_raw_fd())).chain(
+        std::iter::once(::service::readable_fd(self.listener.as_raw_fd())).chain(
             self.connecting
                 .iter()
                 .flat_map(|connection| connection.poll_fds()),
@@ -1786,7 +1786,10 @@ impl LeaderService {
     /// to look at the sessions that are ending again ([`Supervisor::next_look`]). Frames a
     /// connection already buffered were taken this round, so the wait cannot sleep on work.
     fn wait(&self, stop: &mut Stop) -> anyhow::Result<()> {
-        let mut descriptors = vec![readable(self.listener.as_raw_fd()), stop.waker.poll_fd()];
+        let mut descriptors = vec![
+            ::service::readable_fd(self.listener.as_raw_fd()),
+            stop.waker.poll_fd(),
+        ];
         if let Some(joins) = &self.joins {
             descriptors.extend(joins.poll_fds());
         }
@@ -1800,7 +1803,7 @@ impl LeaderService {
                 .iter()
                 .flat_map(|member| member.connection.poll_fds()),
         );
-        descriptors.extend(self.local.descriptors().map(readable));
+        descriptors.extend(self.local.descriptors().map(::service::readable_fd));
         let held = self
             .held
             .iter()
@@ -2993,7 +2996,7 @@ pub(crate) fn serve_member(
         // sessions that are ending again, or the lease's next heartbeat or end end the wait.
         let mut descriptors = leader.poll_fds().to_vec();
         descriptors.push(stop.waker.poll_fd());
-        descriptors.extend(local.descriptors().map(readable));
+        descriptors.extend(local.descriptors().map(::service::readable_fd));
         service::wait_ready(&mut descriptors, wake)?;
         stop.waker.drain();
     }
@@ -3620,14 +3623,5 @@ fn downstream_exit(exit: proto::process::Exit) -> Downstream {
         kind: Some(downstream::Kind::Event(Event {
             kind: Some(event::Kind::Exit(exit)),
         })),
-    }
-}
-
-/// A `pollfd` that waits for `descriptor` to turn readable.
-pub(crate) fn readable(descriptor: RawFd) -> libc::pollfd {
-    libc::pollfd {
-        fd: descriptor,
-        events: libc::POLLIN,
-        revents: 0,
     }
 }

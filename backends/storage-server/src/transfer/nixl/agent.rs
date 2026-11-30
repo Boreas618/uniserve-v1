@@ -95,10 +95,11 @@ impl Backend {
     /// Fails when the kernel states no RDMA device or no usable port.
     pub(crate) fn of_host(transports: Transports) -> Result<Self> {
         let class = crate::transfer::ports::CLASS;
-        let ports = crate::transfer::ports::fabric_ucx_names(std::path::Path::new(class))
-            .map_err(|error| {
+        let ports = crate::transfer::ports::fabric_ucx_names(std::path::Path::new(class)).map_err(
+            |error| {
                 Error::NixlArgument(format!("reading the host's RDMA ports in {class}: {error}"))
-            })?;
+            },
+        )?;
         if ports.is_empty() {
             return Err(Error::NixlArgument(
                 "the host has no usable RDMA port (an active link that holds an address)"
@@ -179,6 +180,87 @@ struct State {
 // its mutex; NIXL's agent accepts calls from any thread one at a time.
 unsafe impl Send for State {}
 
+/// Owns a NIXL opaque handle and destroys it on drop unless ownership transfers via
+/// [`ScopedHandle::into_raw`].
+struct ScopedHandle {
+    handle: Option<ptr::NonNull<c_void>>,
+    destroy: unsafe extern "C" fn(Handle) -> capi::Status,
+}
+
+impl ScopedHandle {
+    /// Wraps a nullable handle so partial multi-handle C API results still clean up safely.
+    fn from_nullable(
+        handle: Handle,
+        destroy: unsafe extern "C" fn(Handle) -> capi::Status,
+    ) -> Self {
+        Self {
+            handle: ptr::NonNull::new(handle),
+            destroy,
+        }
+    }
+
+    /// Takes ownership of a handle expected to be non-null.
+    fn new(
+        handle: Handle,
+        destroy: unsafe extern "C" fn(Handle) -> capi::Status,
+        null_message: &str,
+    ) -> Result<Self> {
+        let handle = ptr::NonNull::new(handle)
+            .ok_or_else(|| Error::NixlArgument(null_message.to_owned()))?;
+        Ok(Self {
+            handle: Some(handle),
+            destroy,
+        })
+    }
+
+    fn is_null(&self) -> bool {
+        self.handle.is_none()
+    }
+
+    fn as_ptr(&self) -> Handle {
+        self.handle.map_or(ptr::null_mut(), ptr::NonNull::as_ptr)
+    }
+
+    /// Transfers ownership out of the guard without invoking the destructor.
+    fn into_raw(mut self) -> Handle {
+        self.handle
+            .take()
+            .map_or(ptr::null_mut(), ptr::NonNull::as_ptr)
+    }
+}
+
+impl Drop for ScopedHandle {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            // SAFETY: `handle` is non-null and owned exclusively by this guard, paired with its
+            // matching NIXL destructor.
+            unsafe { (self.destroy)(handle.as_ptr()) };
+        }
+    }
+}
+
+/// Owns a heap buffer allocated by NIXL's C API (`malloc`/`strdup`) and frees it on drop.
+struct CAlloc(ptr::NonNull<c_void>);
+
+impl CAlloc {
+    fn new(pointer: *mut c_void, null_message: &str) -> Result<Self> {
+        ptr::NonNull::new(pointer)
+            .map(Self)
+            .ok_or_else(|| Error::NixlArgument(null_message.to_owned()))
+    }
+
+    fn as_ptr(&self) -> *mut c_void {
+        self.0.as_ptr()
+    }
+}
+
+impl Drop for CAlloc {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was allocated by NIXL's C API with `malloc`/`strdup` and is freed once.
+        unsafe { capi::free(self.0.as_ptr()) };
+    }
+}
+
 impl Agent {
     /// Creates an agent called `name`, which names it to its peers and must
     /// differ from theirs, with a UCX backend as `backend` states. Loads NIXL's C API library
@@ -198,36 +280,28 @@ impl Agent {
             .map_err(|_| Error::NixlArgument("an agent's name holds no NUL byte".to_owned()))?;
         let engine_config = backend.engine_config()?;
 
-        let mut agent = ptr::null_mut();
+        let mut raw_agent = ptr::null_mut();
         // SAFETY: the name outlives the call, which writes the new agent's handle on success.
         check("creating an agent", unsafe {
-            (api.create_agent)(c_name.as_ptr(), &mut agent)
+            (api.create_agent)(c_name.as_ptr(), &mut raw_agent)
         })?;
-        if agent.is_null() {
-            return Err(Error::NixlArgument(
-                "NIXL created an agent with a null handle".to_owned(),
-            ));
-        }
+        let agent = ScopedHandle::new(
+            raw_agent,
+            api.destroy_agent,
+            "NIXL created an agent with a null handle",
+        )?;
 
         // The plugin's default parameters (one worker, and peer error handling, under which a
         // peer's failure fails the transfers with it rather than this process), with the
         // backend's UCX settings.
-        let created = Self::create_backend(api, agent, &engine_config);
-        let backend = match created {
-            Ok(backend) => backend,
-            Err(error) => {
-                // SAFETY: the agent created above, which nothing else holds.
-                unsafe { (api.destroy_agent)(agent) };
-                return Err(error);
-            }
-        };
+        let backend = Self::create_backend(api, agent.as_ptr(), &engine_config)?;
 
         Ok(Self {
             shared: Arc::new(Shared {
                 api,
                 name: name.to_owned(),
                 state: Mutex::new(State {
-                    agent,
+                    agent: agent.into_raw(),
                     backend,
                     peers: HashSet::new(),
                     cached_metadata: None,
@@ -239,49 +313,36 @@ impl Agent {
     /// Creates `agent`'s UCX backend with the plugin's default parameters
     /// and the UCX settings `engine_config` ([`Backend::engine_config`]).
     fn create_backend(api: &Api, agent: Handle, engine_config: &CStr) -> Result<Handle> {
-        let mut storages = ptr::null_mut();
-        let mut parameters = ptr::null_mut();
-        // SAFETY: a live agent; the call writes two lists this function
-        // destroys below.
+        let mut raw_storages = ptr::null_mut();
+        let mut raw_parameters = ptr::null_mut();
+        // SAFETY: a live agent; the call writes two lists owned by the guards below.
         check("reading the UCX plugin's parameters", unsafe {
-            (api.get_plugin_params)(agent, UCX.as_ptr(), &mut storages, &mut parameters)
+            (api.get_plugin_params)(agent, UCX.as_ptr(), &mut raw_storages, &mut raw_parameters)
         })?;
+        // Wrap both handles before checking either so a partial non-null result never leaks.
+        let storages = ScopedHandle::from_nullable(raw_storages, api.destroy_mem_list);
+        let parameters = ScopedHandle::from_nullable(raw_parameters, api.destroy_params);
         if storages.is_null() || parameters.is_null() {
-            // SAFETY: destroy whichever handle NIXL allocated before returning an error.
-            unsafe {
-                if !storages.is_null() {
-                    (api.destroy_mem_list)(storages);
-                }
-                if !parameters.is_null() {
-                    (api.destroy_params)(parameters);
-                }
-            }
             return Err(Error::NixlArgument(
                 "NIXL returned a null parameter handle for the UCX plugin".to_owned(),
             ));
         }
+
         // SAFETY: the parameters read above and two NUL-terminated strings,
         // which the call copies.
-        let configured = check("configuring the UCX backend", unsafe {
+        check("configuring the UCX backend", unsafe {
             (api.params_add)(
-                parameters,
+                parameters.as_ptr(),
                 c"engine_config".as_ptr(),
                 engine_config.as_ptr(),
             )
-        });
+        })?;
+
         let mut backend = ptr::null_mut();
-        let created = configured.and_then(|()| {
-            // SAFETY: a live agent and the parameters read above.
-            check("creating the UCX backend", unsafe {
-                (api.create_backend)(agent, UCX.as_ptr(), parameters, &mut backend)
-            })
-        });
-        // SAFETY: the lists the plugin-parameter call created, used no more.
-        unsafe {
-            (api.destroy_mem_list)(storages);
-            (api.destroy_params)(parameters);
-        }
-        created?;
+        // SAFETY: a live agent and the parameters read above.
+        check("creating the UCX backend", unsafe {
+            (api.create_backend)(agent, UCX.as_ptr(), parameters.as_ptr(), &mut backend)
+        })?;
         if backend.is_null() {
             return Err(Error::NixlArgument(
                 "NIXL created a UCX backend with a null handle".to_owned(),
@@ -347,19 +408,17 @@ impl Agent {
         check("exporting agent metadata", unsafe {
             (self.shared.api.get_local_md)(state.agent, &mut data, &mut len)
         })?;
-        if data.is_null() {
-            return Err(Error::NixlArgument(
-                "NIXL exported agent metadata with a null buffer pointer".to_owned(),
-            ));
-        }
+        let buffer = CAlloc::new(
+            data,
+            "NIXL exported agent metadata with a null buffer pointer",
+        )?;
         let metadata = if len == 0 {
             Vec::new()
         } else {
-            // SAFETY: `data` is non-null and holds `len` bytes written by NIXL.
-            unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) }.to_vec()
+            // SAFETY: `buffer` is non-null and holds `len` bytes written by NIXL.
+            unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), len) }.to_vec()
         };
-        // SAFETY: `data` is non-null and allocated by the C API with `malloc`.
-        unsafe { capi::free(data) };
+        drop(buffer);
         if metadata.is_empty() {
             return Err(Error::NixlArgument(
                 "NIXL exported empty agent metadata".to_owned(),
@@ -393,17 +452,15 @@ impl Agent {
                 &mut name,
             )
         })?;
-        if name.is_null() {
-            return Err(Error::NixlArgument(
-                "NIXL loaded peer metadata with a null peer name pointer".to_owned(),
-            ));
-        }
-        // SAFETY: `name` is non-null and NUL-terminated, freed once copied.
-        let peer = unsafe { CStr::from_ptr(name) }
+        let buffer = CAlloc::new(
+            name.cast(),
+            "NIXL loaded peer metadata with a null peer name pointer",
+        )?;
+        // SAFETY: `buffer` is non-null and NUL-terminated; freed automatically on drop.
+        let peer = unsafe { CStr::from_ptr(buffer.as_ptr().cast()) }
             .to_string_lossy()
             .into_owned();
-        // SAFETY: the C API allocated the name with `strdup`.
-        unsafe { capi::free(name.cast()) };
+        drop(buffer);
         state.peers.insert(peer.clone());
         Ok(peer)
     }
@@ -576,37 +633,34 @@ impl Shared {
         call: impl FnOnce(&Api, Handle, Handle) -> Result<()>,
     ) -> Result<()> {
         let api = self.api;
-        let mut list = ptr::null_mut();
-        // SAFETY: the call writes a new list this function destroys below.
+        let mut raw_list = ptr::null_mut();
+        // SAFETY: the call writes a new list owned by the guard below.
         check("creating a registration list", unsafe {
-            (api.create_reg_dlist)(region.segment.kind(), &mut list)
+            (api.create_reg_dlist)(region.segment.kind(), &mut raw_list)
         })?;
-        if list.is_null() {
-            return Err(Error::NixlArgument(
-                "NIXL created a registration list with a null handle".to_owned(),
-            ));
-        }
+        let list = ScopedHandle::new(
+            raw_list,
+            api.destroy_reg_dlist,
+            "NIXL created a registration list with a null handle",
+        )?;
+
         // SAFETY: the list created above; a device address is a unified
         // address, which NIXL and UCX take as a pointer value and never
         // dereference on the host; the metadata is copied by the call.
-        let result = check("describing storage", unsafe {
+        check("describing storage", unsafe {
             (api.reg_dlist_add_desc)(
-                list,
+                list.as_ptr(),
                 region.address as usize,
                 region.len,
                 region.key,
                 metadata.as_ptr().cast(),
                 metadata.len(),
             )
-        })
-        .and_then(|()| {
-            let mut state = self.lock();
-            state.cached_metadata = None;
-            call(api, state.agent, list)
-        });
-        // SAFETY: the list created above, used no more.
-        unsafe { (api.destroy_reg_dlist)(list) };
-        result
+        })?;
+
+        let mut state = self.lock();
+        state.cached_metadata = None;
+        call(api, state.agent, list.as_ptr())
     }
 
     /// Deregisters `region`, which a [`Registration`] registered. A failure
@@ -807,5 +861,39 @@ mod tests {
         let mut target = [0u8; 8];
         let err = fill_random(&mut target, |_| Ok(0)).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn scoped_handle_destroys_on_drop_and_skips_when_transferred() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static DESTROYED: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn count_destroy(handle: Handle) -> capi::Status {
+            assert!(!handle.is_null());
+            DESTROYED.fetch_add(1, Ordering::Relaxed);
+            capi::SUCCESS
+        }
+
+        let mut token = 0_u8;
+        let ptr = std::ptr::from_mut(&mut token).cast::<c_void>();
+
+        let before = DESTROYED.load(Ordering::Relaxed);
+        {
+            let guard = ScopedHandle::new(ptr, count_destroy, "non-null").unwrap();
+            assert_eq!(guard.as_ptr(), ptr);
+        }
+        assert_eq!(DESTROYED.load(Ordering::Relaxed), before + 1);
+
+        let transferred = ScopedHandle::new(ptr, count_destroy, "non-null")
+            .unwrap()
+            .into_raw();
+        assert_eq!(transferred, ptr);
+        assert_eq!(DESTROYED.load(Ordering::Relaxed), before + 1);
+
+        let null_guard = ScopedHandle::from_nullable(ptr::null_mut(), count_destroy);
+        assert!(null_guard.is_null());
+        drop(null_guard);
+        assert_eq!(DESTROYED.load(Ordering::Relaxed), before + 1);
     }
 }

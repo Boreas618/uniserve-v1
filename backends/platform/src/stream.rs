@@ -636,10 +636,43 @@ impl Stream {
     /// function captured into a graph would run once per replay, so this
     /// rejects capturing streams. If submission fails, the action is dropped
     /// without running.
+    ///
+    /// Non-`Send` closures are rejected at compile time because the driver
+    /// invokes `action` on a driver-owned thread:
+    ///
+    /// ```compile_fail,E0277
+    /// use std::rc::Rc;
+    /// fn submit(stream: &platform::Stream, local: Rc<u32>) {
+    ///     let _ = stream.launch_host_fn(move || drop(local));
+    /// }
+    /// ```
     pub fn launch_host_fn<F>(&self, action: F) -> Result<()>
     where
         F: FnOnce() + Send + 'static,
     {
+        /// RAII guard reclaiming the boxed closure if submission fails or unwinds.
+        struct PendingHostFn<F>(Option<*mut F>);
+
+        impl<F> PendingHostFn<F> {
+            fn as_ptr(&self) -> Handle {
+                self.0.map_or(std::ptr::null_mut(), |raw| raw.cast())
+            }
+
+            fn disarm(&mut self) {
+                self.0 = None;
+            }
+        }
+
+        impl<F> Drop for PendingHostFn<F> {
+            fn drop(&mut self) {
+                if let Some(raw) = self.0.take() {
+                    // SAFETY: `raw` was allocated with `Box::into_raw` and ownership was not
+                    // transferred to the CUDA driver.
+                    drop(unsafe { Box::from_raw(raw) });
+                }
+            }
+        }
+
         unsafe extern "C" fn invoke<F: FnOnce()>(data: Handle) {
             // SAFETY: launch_host_fn transferred exactly one boxed action to
             // this single invocation.
@@ -649,14 +682,14 @@ impl Stream {
 
         self.require_eager("cuLaunchHostFunc")?;
         let driver = driver()?;
-        let data = Box::into_raw(Box::new(action));
+        let mut pending = PendingHostFn(Some(Box::into_raw(Box::new(action))));
 
-        // SAFETY: the stream is live. On success the driver owns `data` and
-        // `invoke` consumes it exactly once after preceding work completes.
-        let status = unsafe { (driver.launch_host_func)(self.raw, invoke::<F>, data.cast()) };
-        if status != sys::CUDA_SUCCESS {
-            // SAFETY: a rejected launch did not transfer ownership.
-            drop(unsafe { Box::from_raw(data) });
+        // SAFETY: the stream is live. On success `disarm` transfers ownership
+        // of the boxed action to the driver so `invoke` consumes it exactly once;
+        // on failure `PendingHostFn::drop` reclaims the allocation automatically.
+        let status = unsafe { (driver.launch_host_func)(self.raw, invoke::<F>, pending.as_ptr()) };
+        if status == sys::CUDA_SUCCESS {
+            pending.disarm();
         }
         driver.check(status, "cuLaunchHostFunc")
     }

@@ -1080,7 +1080,7 @@ fn open_shadow_rank(rank: &mut LoadedRank, probe: (u32, u32)) -> Result<ShadowRa
     // The arena holds the probe slots' blocks, in whole units, at least the fewest a rank serves
     // with; its step pages are the runner's, as a serving rank's are.
     let config = model_runner.causal_config(text.model.as_ref())?;
-    let (_, placed) = crate::process::shadow::probe_placement(&layout, probe);
+    let (_, placed) = super::probe_placement(&layout, probe);
     let units = u32::try_from(placed.div_ceil(SHADOW_UNIT))
         .context("a shadow rank's probe blocks exceed an arena's units")?
         .max(super::memory::fewest_units(&layout, SHADOW_UNIT));
@@ -1089,7 +1089,7 @@ fn open_shadow_rank(rank: &mut LoadedRank, probe: (u32, u32)) -> Result<ShadowRa
         model_runner.cache_config(Arc::clone(&layout), (units, SHADOW_UNIT), None, step);
     let mut cache = KvCacheMemory::open(
         cache_config,
-        (device, &[], crate::process::shadow::SHADOW_ENGINE_ID),
+        (device, &[], super::SHADOW_ENGINE_ID),
         &crate::memory::exclusive::LocalStorage,
         &stream,
     )
