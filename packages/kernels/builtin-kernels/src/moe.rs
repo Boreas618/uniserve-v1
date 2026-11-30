@@ -1377,9 +1377,8 @@ fn routes_shared(
     )
 }
 
-/// `act_linear`: fuses ungated activation with dense linear projection (`out = act(input) @ W`
-/// when `transposed`, else `act(input) @ W^T`). Uses Blackwell PDL BF16 Tensor-Core kernels in
-/// `moe/shared_expert.cu` for transposed `RELU2` weights, with an exact fallback otherwise.
+/// `act_linear`: ungated activation followed by dense linear projection (`out = act(input) @ W`
+/// when `transposed`, else `act(input) @ W^T`) via PDL CUDA `act_and_mul` + cuBLASLt `gemm`.
 struct BuiltinActLinear;
 
 impl Kernel<ActLinear> for BuiltinActLinear {
@@ -1425,47 +1424,6 @@ impl Kernel<ActLinear> for BuiltinActLinear {
         }
         if tokens == 0 || k == 0 || n == 0 {
             return Ok(());
-        }
-
-        // Fused single-wave `relu(up)^2 @ weight[k, n]` beats unfused `relu2` + cuBLASLt when
-        // one M-tile covers the batch (`tokens <= 32`, reading weights once in a single wave);
-        // larger batches delegate to PDL CUDA `relu2` + cuBLASLt `tcgen05` GEMM.
-        let fast_relu2_kn = a.activation == activation::RELU2
-            && a.transposed
-            && tokens <= 32
-            && a.input.dtype() == DType::Bf16
-            && a.weight.dtype() == DType::Bf16
-            && a.out.dtype() == DType::Bf16
-            && k.is_multiple_of(8)
-            && n.is_multiple_of(8)
-            && a.input.strides().last() == Some(&1)
-            && a.weight.strides() == [n, 1]
-            && a.out.strides().last() == Some(&1);
-
-        if fast_relu2_kn {
-            let module = compute::module(
-                SHARED_EXPERT,
-                &[
-                    ("KERNEL", Value::Text("evoserve_relu2_down_kn_32x64_bf16")),
-                    ("SHARED", Value::from(0)),
-                ],
-            )?;
-            let in_stride = row_stride(a.input);
-            let out_stride = row_stride(a.out);
-            return compute::launch(
-                &module,
-                Grid::new([n.div_ceil(64), tokens.div_ceil(32), 1]),
-                &mut [
-                    Arg::Read(a.input),
-                    Arg::Read(a.weight),
-                    Arg::Write(a.out),
-                    Arg::from(tokens),
-                    Arg::from(k),
-                    Arg::from(n),
-                    Arg::from(in_stride),
-                    Arg::from(out_stride),
-                ],
-            );
         }
 
         let unbound = Tensor::unbound();

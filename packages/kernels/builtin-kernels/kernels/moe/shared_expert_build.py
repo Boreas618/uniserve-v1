@@ -61,17 +61,6 @@ MXFP8_ROWS_SIGNATURE = {
     "x_stride": "i32",
 }
 
-RELU2_DOWN_KN_SIGNATURE = {
-    "up": "*bf16",
-    "weight": "*bf16",
-    "out": "*bf16",
-    "tokens": "i32",
-    "k": "i32",
-    "n": "i32",
-    "up_stride": "i64",
-    "out_stride": "i64",
-}
-
 RELU2_SIGNATURE = {
     "x": "*bf16",
     "out": "*bf16",
@@ -90,7 +79,6 @@ KERNELS = {
     "evoserve_combine_normed_w16_bf16": (16, COMBINE_NORMED_SIGNATURE, ("norm",)),
     "evoserve_combine_normed_w16c2_bf16": (16, COMBINE_NORMED_SIGNATURE, ("norm",)),
     "evoserve_mxfp8_rows_bf16": (8, MXFP8_ROWS_SIGNATURE, ()),
-    "evoserve_relu2_down_kn_32x64_bf16": (4, RELU2_DOWN_KN_SIGNATURE, ("weight",)),
     "evoserve_relu2_bf16": (8, RELU2_SIGNATURE, ()),
 }
 
