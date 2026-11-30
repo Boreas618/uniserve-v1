@@ -659,7 +659,12 @@ impl MainProcess {
                     .map(|package| crate::modules::installed(package, handed.1.as_ref()))
                     .transpose()?;
                 service::logging::phase("install", installing);
-                let alike = service::logging::timed("alike", || {
+                let alike = service::logging::timed("alike", || -> nn::Result<bool> {
+                    if crate::probes::device(&serving.0, serving.1.as_ref())
+                        != crate::probes::device(&target.0, target.1.as_ref())
+                    {
+                        return Ok(false);
+                    }
                     crate::modules::computes_alike(
                         (&serving.0, serving.1.as_ref()),
                         (&target.0, target.1.as_ref()),

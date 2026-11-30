@@ -280,14 +280,31 @@ impl registry::Sink for Written {
     }
 }
 
+/// The process's egress, once its control thread started ([`install_egress`]).
+static EGRESS: OnceLock<Arc<dyn registry::Egress>> = OnceLock::new();
+
+/// What the hosts of this process dial through: the relay of its process interface, or, in a
+/// process no daemon link serves (a worker, a test), the egress that dials nothing.
+pub(crate) fn egress() -> Arc<dyn registry::Egress> {
+    EGRESS
+        .get()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(registry::Unreachable))
+}
+
+/// Makes `relay` the egress of every host this process builds from now on.
+pub(crate) fn install_egress(relay: Arc<dyn registry::Egress>) {
+    let _ = EGRESS.set(relay);
+}
+
 /// The object table every host of the process builds on ([`registry::Objects::new`]): its
 /// packages read the series of [`store`], write their metrics for the next report, and dial
-/// through the process's link to its daemon ([`crate::process::egress::egress`]).
+/// through the process's link to its daemon ([`egress`]).
 pub(crate) fn objects() -> Objects {
     Objects::new(
         Arc::clone(store()) as Arc<dyn registry::Series>,
         Arc::new(Written),
-        crate::process::egress::egress(),
+        egress(),
     )
 }
 

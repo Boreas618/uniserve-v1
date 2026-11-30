@@ -76,10 +76,5 @@ pub(crate) fn probe_placement(
     (blocks, end)
 }
 
-/// The rule a rank's arena takes its cache element type by, which the package profile tests
-/// apply to the released packages' declarations.
-#[cfg(test)]
-pub(crate) use self::memory::stored_types;
-
 #[cfg(test)]
 pub(crate) mod tests;

@@ -229,7 +229,7 @@ pub(super) fn objects(shared: &SharedState) -> Objects {
     let mut objects = Objects::new(
         Arc::new(CallSeries(shared.clone())),
         Arc::new(crate::stats::Written),
-        crate::process::egress::egress(),
+        crate::stats::egress(),
     );
     objects.register_service::<dyn ControllerHostObject>(Box::new(shared.clone()), Access::Read);
     objects

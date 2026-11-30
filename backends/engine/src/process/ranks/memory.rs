@@ -35,7 +35,7 @@ use crate::memory::context::ContextLayout;
 use crate::memory::division;
 use crate::memory::pool::segments::{self, PlaneSegment};
 use crate::memory::pool::{
-    ATTENTION_WORKSPACE_BYTES, CacheLayout, KvCacheConfig, StepCounts, Stored,
+    ATTENTION_WORKSPACE_BYTES, CacheLayout, KvCacheConfig, StepCounts,
 };
 use crate::memory::room;
 use crate::parallel::HostGroup;
@@ -44,7 +44,6 @@ use anyhow::{Context as _, Result, bail};
 use platform::DeviceId;
 use proto::config::WorkerGroupConfig;
 use storage::runtime::Segments;
-use tensor::DType;
 
 use super::model::ModelRunner;
 
@@ -877,89 +876,7 @@ pub(crate) fn fewest_units(layout: &CacheLayout, unit: u64) -> u32 {
 
 /// The element type the cache pool stores, from the deployment when it states one.
 ///
-/// An unstated cache dtype is the model's own activation dtype, which is what its layers compute
-/// in until the deployment asks for a narrower cache. A model whose activations have no cache
-/// element type cannot have its pool laid out, and says so rather than taking the nearest.
-pub(super) fn cache_dtype(
-    activations: DType,
-    stated: Option<proto::request::PrefixCacheDtype>,
-) -> Result<proto::request::PrefixCacheDtype> {
-    if let Some(dtype) = stated {
-        return Ok(dtype);
-    }
-    match activations {
-        DType::BF16 => Ok(proto::request::PrefixCacheDtype::BFloat16),
-        DType::F16 => Ok(proto::request::PrefixCacheDtype::Float16),
-        DType::F32 => Ok(proto::request::PrefixCacheDtype::Float32),
-        DType::F8E4M3 => Ok(proto::request::PrefixCacheDtype::Float8E4m3Fn),
-        other => {
-            bail!("this build lays out no KV cache in a model whose activations are {other:?}")
-        }
-    }
-}
-
-/// The element types the arena stores the fields of `contexts` kept at every position in, per
-/// context kind ([`Stored`]): the type the deployment states for the kind
-/// (`kv_cache_config.dtypes`), else its cache element type (`kv_cache_config.dtype`), else the
-/// model's `activations`' ([`cache_dtype`]).
-///
-/// A context that holds the model's own encoding (`evoserve::context::Context::encoded`, such as
-/// DeepSeek-V4.1's compact MXFP8/NVFP4 planes in BF16 containers) keeps its declared types,
-/// which its kernels address its pages by, whatever the deployment states
-/// (`crate::memory::pool::layout`). A deployment that states another type for its kind states
-/// a representation those fields cannot take, so it is refused here, before the arena is laid
-/// out, naming the option, rather than served in a cache that ignores it.
-///
-/// # Errors
-///
-/// As [`cache_dtype`]; and a type stated for an encoded context's kind other than the declared
-/// type of a field it keeps at every position.
-pub(crate) fn stored_types(
-    contexts: &[ContextLayout],
-    activations: DType,
-    kv: &proto::config::KvCacheConfig,
-) -> Result<Stored> {
-    let wire = |dtype: proto::request::PrefixCacheDtype| ops::abi::from_wire(dtype.dtype());
-    let stored = Stored {
-        default: wire(cache_dtype(activations, kv.dtype)?),
-        kinds: kv
-            .dtypes
-            .iter()
-            .map(|(kind, dtype)| (*kind, wire(*dtype)))
-            .collect(),
-    };
-
-    for context in contexts.iter().filter(|context| context.encoded) {
-        let kind = context.kind();
-        let Some(stated) = kv.dtype_of(kind) else {
-            continue;
-        };
-        let option = match kv.dtypes.contains_key(&kind) {
-            true => format!("kv_cache_config.dtypes.{}", kind.name()),
-            false => "kv_cache_config.dtype".to_owned(),
-        };
-        let required = wire(stated);
-
-        // The fields of the context's first layer: every layer keeps the same ones.
-        let fields = context.fields.first().into_iter().flatten();
-        let mut every_position = fields
-            .zip(&context.strides)
-            .filter(|&(_, &every)| every <= 1)
-            .map(|(field, _)| field);
-        if let Some(field) = every_position.find(|field| field.dtype != required) {
-            bail!(
-                "{option} `{stated}` cannot store the model's context `{}`: its field `{}` holds \
-                 the model's own encoding in {} elements, which its kernels address it by; state \
-                 no {option} for this model, or that type",
-                context.name,
-                field.name,
-                ops::abi::name(field.dtype)
-            );
-        }
-    }
-
-    Ok(stored)
-}
+use crate::memory::pool::layout::stored_types;
 
 impl ModelRunner {
     /// The config of the rank's token-step runner of `model` (step 7): the phases its buckets
@@ -998,6 +915,7 @@ pub(crate) fn block_positions(contexts: &[ContextLayout], block: u32) -> u32 {
 mod tests {
     use crate::memory::context::{ContextLayout, StateField};
     use storage::Segment;
+    use tensor::DType;
 
     use super::*;
 
