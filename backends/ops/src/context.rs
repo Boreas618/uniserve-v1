@@ -2225,8 +2225,8 @@ impl InputCopy {
 /// A captured copy, which a replay repeats from its place in the buffer, and a meta context's,
 /// which only measures, still take one place.
 ///
-/// The destination is `to`'s storage: its lease under a launching context (the eager copy holds
-/// it until the device passed the copy, a captured one gives it to the recording), its address
+/// The destination is `(address, lease)`: `lease` under a launching context (the eager copy holds
+/// it until the device passed the copy, a captured one gives it to the recording), `address`
 /// alone under a meta context, which writes nothing.
 ///
 /// # Errors
@@ -2236,13 +2236,12 @@ impl InputCopy {
 /// cannot hold the bytes of a captured or measured copy; [`Error::Unleased`] for a destination
 /// of no lease under a launching context; [`Error::Platform`] when the stream cannot be
 /// queried, waited for or the copy issued.
-pub(crate) fn copy_to_device(to: &crate::backend::CudaStorage, bytes: &[u8]) -> Result<()> {
+pub(crate) fn copy_to_device(address: u64, lease: Option<&Lease>, bytes: &[u8]) -> Result<()> {
     let context = current("a host-to-device copy")?;
     if bytes.is_empty() {
         return Ok(());
     }
     let length = bytes.len() as u64;
-    let address = to.address();
 
     // Read before the cursor moves, so a copy that cannot be made leaves the buffer as it was.
     let captured = match context.stream() {
@@ -2252,7 +2251,7 @@ pub(crate) fn copy_to_device(to: &crate::backend::CudaStorage, bytes: &[u8]) -> 
     // A launching context reaches the destination only through its lease.
     let destination = match captured {
         Some(_) => Some(
-            to.lease()
+            lease
                 .ok_or(Error::Unleased { address })?
                 .narrow(address, length)?,
         ),
@@ -2410,25 +2409,19 @@ fn reserve(state: &mut State, bytes: u64) -> Result<u64> {
 #[cfg(test)]
 mod input_tests {
     use super::copy_to_device;
-    use crate::backend::CudaStorage;
     use crate::{Context, Error};
 
     /// A device address no meta context writes.
     const UNREAD: u64 = 0x8000;
-
-    /// A meta storage of `bytes` bytes at [`UNREAD`]: what a meta forward copies to.
-    fn unread(bytes: usize) -> CudaStorage {
-        CudaStorage::meta_at(UNREAD, bytes, tensor::DType::U8).unwrap()
-    }
 
     /// Makes the three host-to-device copies of one forward: 3, 300 and 1 bytes.
     fn forward(context: &Context, value: u8) {
         context.reset();
         let _guard = context.enter();
 
-        copy_to_device(&unread(3), &[value; 3]).unwrap();
-        copy_to_device(&unread(300), &[value + 1; 300]).unwrap();
-        copy_to_device(&unread(1), &[value + 2; 1]).unwrap();
+        copy_to_device(UNREAD, None, &[value; 3]).unwrap();
+        copy_to_device(UNREAD, None, &[value + 1; 300]).unwrap();
+        copy_to_device(UNREAD, None, &[value + 2; 1]).unwrap();
     }
 
     #[test]
@@ -2509,8 +2502,8 @@ mod input_tests {
             .unwrap();
         let _guard = context.enter();
 
-        copy_to_device(&unread(300), &[1; 300]).unwrap();
-        let refused = copy_to_device(&unread(300), &[2; 300]).unwrap_err();
+        copy_to_device(UNREAD, None, &[1; 300]).unwrap();
+        let refused = copy_to_device(UNREAD, None, &[2; 300]).unwrap_err();
 
         assert!(matches!(
             refused,
@@ -2525,7 +2518,7 @@ mod input_tests {
 
     #[test]
     fn a_copy_with_no_context_installed_names_what_is_missing() {
-        let refused = copy_to_device(&unread(1), &[1]).unwrap_err();
+        let refused = copy_to_device(UNREAD, None, &[1]).unwrap_err();
         assert!(matches!(
             refused,
             Error::NoContext {
