@@ -22,10 +22,14 @@ with each row's proposal.
 
 from __future__ import annotations
 
+import ctypes
 import importlib.util
 import math
+import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 
@@ -44,7 +48,7 @@ ROOT = Path(__file__).resolve().parents[2] / "packages" / "kernels"
 #: The kernels' sources, as their packages compile them.
 ACCEPT = ROOT / "accept" / "kernels" / "accept.py"
 COMMIT = (
-    ROOT / "builtin-kernels" / "kernels" / "sequence" / "commit" / "commit.py"
+    ROOT / "builtin-kernels" / "kernels" / "sequence" / "commit" / "commit.cu"
 )
 
 #: The tokens a verification row holds: its root and three drafts, vLLM's
@@ -71,10 +75,68 @@ def load(path: Path) -> ModuleType:
     return module
 
 
+def _checked(result):
+    from cuda.bindings import driver
+
+    err = result[0] if isinstance(result, tuple) else result
+    assert err == driver.CUresult.CUDA_SUCCESS, f"CUDA driver error {err}"
+    return (
+        result[1]
+        if isinstance(result, tuple) and len(result) == 2
+        else result[1:]
+    )
+
+
 @pytest.fixture(scope="module")
 def kernel() -> ModuleType:
     """The acceptance kernel's module."""
     return load(ACCEPT)
+
+
+@pytest.fixture(scope="module")
+def commit_kernels(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[dict[str, Any]]:
+    """The compiled ``evoserve_commit`` and ``evoserve_commit_distributions``
+    CUDA functions on the active GPU.
+    """  # noqa: D205
+    from cuda.bindings import driver
+    from torch.utils.cpp_extension import CUDA_HOME
+
+    assert CUDA_HOME is not None, (
+        "CUDA toolkit is required to compile commit.cu"
+    )
+    major, minor = torch.cuda.get_device_capability()
+    arch = f"sm_{major}{minor}a" if major >= 9 else f"sm_{major}{minor}"
+    cubin = tmp_path_factory.mktemp("commit") / "commit.cubin"
+    subprocess.run(
+        [
+            str(Path(CUDA_HOME) / "bin" / "nvcc"),
+            "-cubin",
+            f"-arch={arch}",
+            "-O3",
+            "-std=c++17",
+            "-o",
+            str(cubin),
+            str(COMMIT),
+        ],
+        check=True,
+    )
+    torch.empty(1, device="cuda")
+    mod = _checked(driver.cuModuleLoad(str(cubin).encode()))
+    try:
+        yield {
+            "commit": _checked(
+                driver.cuModuleGetFunction(mod, b"evoserve_commit")
+            ),
+            "distributions": _checked(
+                driver.cuModuleGetFunction(
+                    mod, b"evoserve_commit_distributions"
+                )
+            ),
+        }
+    finally:
+        _checked(driver.cuModuleUnload(mod))
 
 
 def u32(values: list[int]) -> torch.Tensor:
@@ -255,7 +317,7 @@ def test_synthetic_mean_length_is_the_stated_one(kernel: ModuleType) -> None:
 
 
 def test_a_tree_stands_along_one_path_that_commit_compacts(
-    kernel: ModuleType,
+    kernel: ModuleType, commit_kernels: dict[str, Any]
 ) -> None:
     # Tokens 1 and 2 follow the root, token 3 follows token 2. The target
     # chose 21 after the root and 22 after token 2: the branch 0, 2, 3
@@ -279,7 +341,7 @@ def test_a_tree_stands_along_one_path_that_commit_compacts(
     slots = Slots(1, 64)
     slots.lengths[0] = 40
     committed_positions, _, cache_from, cache_into = launch_commit(
-        load(COMMIT),
+        commit_kernels,
         slots,
         rows=[[0, 0, WIDTH, WIDTH, 0, NONE]],
         sampled=[[0, WIDTH, 1]],
@@ -327,7 +389,7 @@ class Slots:
 
 
 def launch_commit(
-    module: ModuleType,
+    commit_kernels: dict[str, Any],
     slots: Slots,
     rows: list[list[int]],
     sampled: list[list[int]],
@@ -347,6 +409,8 @@ def launch_commit(
     the proposal's distributions follows on the stream. Returns the rows'
     committed counts and state sources and the tokens' entry moves.
     """
+    from cuda.bindings import driver
+
     positions, drawn, parents, ids = prepared
     count, token_count, logit_count = len(rows), len(parents), len(tokens)
     out = [
@@ -356,65 +420,108 @@ def launch_commit(
         i32([9] * token_count),
     ]
     stated = u32(tokens)
+    flags_of = u32(flags)
+    positions_of = i32(positions)
+    drawn_of = i32(drawn)
     parents_of = i32(parents)
+    ids_of = u32(ids)
     rows_of = u32(sum(rows, [])).reshape(count, 6)
     sampled_of = u32(sum(sampled, [])).reshape(count, 3)
-    module.commit[(count,)](
-        rows_of,
-        sampled_of,
-        stated,
-        u32(flags),
-        proposal[0] if proposal else stated,
-        proposal[1] if proposal else parents_of,
-        i32(positions),
-        i32(drawn),
-        parents_of,
-        u32(ids),
-        slots.lengths,
-        slots.future,
-        slots.future_parents,
-        slots.logical,
-        slots.sampling,
-        slots.penalties,
-        stated,
-        *out,
-        slots.penalties.shape[0],
-        token_count,
-        logit_count,
-        slots.vocabulary,
-        WIDTH=WIDTH,
-        STANDS_ALL=False,
-        PROPOSES=proposal is not None,
-        BLOCK=128,
-        COLUMNS=WIDTH,
-        HISTORY=0,
-        HISTORY_BLOCK=1,
+    prop_tokens = proposal[0] if proposal else stated
+    prop_parents = proposal[1] if proposal else parents_of
+    args = [
+        ctypes.c_void_p(rows_of.data_ptr()),
+        ctypes.c_void_p(sampled_of.data_ptr()),
+        ctypes.c_void_p(stated.data_ptr()),
+        ctypes.c_void_p(flags_of.data_ptr()),
+        ctypes.c_void_p(prop_tokens.data_ptr()),
+        ctypes.c_void_p(prop_parents.data_ptr()),
+        ctypes.c_void_p(positions_of.data_ptr()),
+        ctypes.c_void_p(drawn_of.data_ptr()),
+        ctypes.c_void_p(parents_of.data_ptr()),
+        ctypes.c_void_p(ids_of.data_ptr()),
+        ctypes.c_void_p(slots.lengths.data_ptr()),
+        ctypes.c_void_p(slots.future.data_ptr()),
+        ctypes.c_void_p(slots.future_parents.data_ptr()),
+        ctypes.c_void_p(slots.logical.data_ptr()),
+        ctypes.c_void_p(slots.sampling.data_ptr()),
+        ctypes.c_void_p(slots.penalties.data_ptr()),
+        ctypes.c_void_p(stated.data_ptr()),
+        ctypes.c_void_p(out[0].data_ptr()),
+        ctypes.c_void_p(out[1].data_ptr()),
+        ctypes.c_void_p(out[2].data_ptr()),
+        ctypes.c_void_p(out[3].data_ptr()),
+        ctypes.c_int64(slots.penalties.shape[0]),
+        ctypes.c_int64(token_count),
+        ctypes.c_int64(logit_count),
+        ctypes.c_int64(slots.vocabulary),
+        ctypes.c_int32(WIDTH),
+        ctypes.c_int32(0),
+        ctypes.c_int32(int(proposal is not None)),
+        ctypes.c_int32(0),
+    ]
+    ptrs = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
+    stream = torch.cuda.current_stream().cuda_stream
+    _checked(
+        driver.cuLaunchKernel(
+            commit_kernels["commit"],
+            count,
+            1,
+            1,
+            32,
+            1,
+            1,
+            0,
+            stream,
+            ptrs,
+            0,
+        )
     )
     if proposal is not None and slots.distributions is not None:
-        # Tiles of 32 tokens, so a distribution spans several programs.
+        # Tiles of 32 tokens, so a distribution spans several CTAs.
         tile = 32
-        module.commit_distributions[
-            (count, WIDTH - 1, -(-slots.vocabulary // tile))
-        ](
-            rows_of,
-            sampled_of,
-            out[0],
-            proposal[2],
-            slots.distributions,
-            slots.penalties.shape[0],
-            slots.vocabulary,
-            WIDTH=WIDTH,
-            BLOCK=tile,
+        dist_args = [
+            ctypes.c_void_p(rows_of.data_ptr()),
+            ctypes.c_void_p(sampled_of.data_ptr()),
+            ctypes.c_void_p(out[0].data_ptr()),
+            ctypes.c_void_p(proposal[2].data_ptr()),
+            ctypes.c_void_p(slots.distributions.data_ptr()),
+            ctypes.c_int64(slots.penalties.shape[0]),
+            ctypes.c_int64(slots.vocabulary),
+            ctypes.c_int64(WIDTH),
+            ctypes.c_int64(tile),
+        ]
+        dist_ptrs = (ctypes.c_void_p * len(dist_args))(
+            *[ctypes.addressof(a) for a in dist_args]
         )
+        _checked(
+            driver.cuLaunchKernel(
+                commit_kernels["distributions"],
+                count,
+                WIDTH - 1,
+                -(-slots.vocabulary // tile),
+                256,
+                1,
+                1,
+                0,
+                stream,
+                dist_ptrs,
+                0,
+            )
+        )
+    torch.cuda.synchronize()
     return out
 
 
-def test_commit_installs_each_proposal_s_distributions_in_its_slot() -> None:
-    # Three slots over 80 tokens. Row 0 continues slot 2 from the device and
-    # keeps its first draft; row 1 is a prompt chunk of slot 0 that samples;
-    # row 2 is a bucket's padding; row 3 continues slot 1, and its standing
-    # tokens are no path from its root, a row error.
-    vocabulary = 80
+@pytest.mark.parametrize("vocabulary", [80, 77])
+def test_commit_installs_each_proposal_s_distributions_in_its_slot(
+    commit_kernels: dict[str, Any], vocabulary: int
+) -> None:
+    # Three slots over aligned (80) and unaligned (77) vocabularies. Row 0
+    # continues slot 2 from the device and keeps its first draft; row 1 is a
+    # prompt chunk of slot 0 that samples; row 2 is a bucket's padding; row 3
+    # continues slot 1, and its standing tokens are no path from its root, a
+    # row error.
     slots = Slots(3, vocabulary, distributions=True)
     generator = torch.Generator().manual_seed(5)
     drawn_from = torch.rand(
@@ -426,7 +533,7 @@ def test_commit_installs_each_proposal_s_distributions_in_its_slot() -> None:
         drawn_from,
     )
     committed, _, _, _ = launch_commit(
-        load(COMMIT),
+        commit_kernels,
         slots,
         rows=[
             [2, 0, WIDTH, WIDTH, 0, NONE],

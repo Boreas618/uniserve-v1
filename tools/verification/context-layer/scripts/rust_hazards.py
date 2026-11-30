@@ -71,17 +71,16 @@ ENGINE_SIBLING = (
     "KeepLive",
     (
         (
-            "packages/kernels/builtin-kernels/kernels/sequence/commit/commit.py",
-            """            at = first + last
-            chosen = tl.load(tokens + logits + last)""",
+            "packages/kernels/builtin-kernels/kernels/sequence/commit/commit.cu",
+            """      const int64_t at = first + last;
+      const uint32_t chosen = tokens[logits + last];""",
         ),
         (
-            "packages/kernels/builtin-kernels/kernels/sequence/commit/commit.py",
-            """            if count > 1:
-                # The state after the last standing token is the live state
-                # the slot continues from: a step of several tokens keeps the
-                # state after each in a page of its own.
-                tl.store(state_from + row, at.to(tl.int32))""",
+            "packages/kernels/builtin-kernels/kernels/sequence/commit/commit.cu",
+            """        if (count > 1) {
+          // The state after the last standing token is the live state the slot continues from.
+          state_from[row] = static_cast<int32_t>(at);
+        }""",
         ),
         (
             "backends/engine/src/runner/step/execute.rs",
