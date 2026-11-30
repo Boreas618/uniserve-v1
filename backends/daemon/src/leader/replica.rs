@@ -6,21 +6,23 @@
 //! replacement lock.
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
+use evoserve_core::updater as core;
 use futures::StreamExt as _;
 use proto::admin::ServingState;
 use proto::request::{Request, wire};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
-use super::migration::{Migrator, Next, RequestEvents, Target};
+use super::migration::{Migrator, Next, RequestEvents, Router, Target};
 use super::prepare::stats_sink;
 use super::standby::{Action, MainProcess, StandbyOptions, StandbyRoom, Standbys, Storage, rooms};
-use super::updates::{Ended, take};
 use crate::config::Config;
 use crate::engine::client::{
     EngineClient, EngineOp, EngineReply, EngineState, Program, StateSeeds, SubmitError,
@@ -354,7 +356,7 @@ impl Replicas {
                         Arc::clone(&epochs),
                         std::sync::Weak::clone(&updates),
                         Arc::clone(&adapters),
-                        std::sync::Weak::clone(routes),
+                        std::sync::Weak::clone(routes) as std::sync::Weak<dyn Router>,
                     )
                 })
                 .collect();
@@ -423,7 +425,7 @@ impl Replicas {
             Arc::clone(&self.epochs),
             std::sync::Weak::clone(&self.updates),
             Arc::clone(&self.adapters),
-            Arc::downgrade(self),
+            Arc::downgrade(self) as std::sync::Weak<dyn Router>,
         )
     }
 
@@ -862,6 +864,78 @@ pub(crate) struct Replica {
     following: AtomicBool,
 }
 
+impl Router for Replicas {
+    fn route<'a>(
+        &'a self,
+        request: &'a Request,
+        named: Option<(u32, u32)>,
+    ) -> Pin<Box<dyn Future<Output = Result<Target, SubmitError>> + Send + 'a>> {
+        Box::pin(async move {
+            let (_replica, target) = self.route(request, named, None).await?;
+            Ok(target)
+        })
+    }
+}
+
+/// How long a replica's engine may take a program: building the target's modules compiles them.
+const PROGRAM_BOUND: Duration = Duration::from_secs(600);
+
+/// Has `client`'s engine take `taken`, which `program` asks of it, and returns how it took it.
+pub(super) async fn take(client: &EngineClient, taken: Program, program: core::Program) -> Ended {
+    let (program, applied) = apply_program(client, program, taken).await;
+    match applied {
+        Ok(Some(_)) => Ended::Swapped(program),
+        Ok(None) => Ended::Declined(program),
+        Err(reason) => Ended::Failed(program, reason),
+    }
+}
+
+/// Has `client`'s engine execute `taken`, which `program` asks of it, from its next step, within
+/// [`PROGRAM_BOUND`]: the modules it built of it once it does, `None` when it declined it (its
+/// modules compute otherwise on the devices), or why it did not take it; with `program` back,
+/// whose end the caller makes of it. The engine's own command carries the updater's effect, so
+/// no program the updater did not ask for reaches an engine.
+pub(super) async fn apply_program(
+    client: &EngineClient,
+    program: core::Program,
+    taken: Program,
+) -> (
+    core::Program,
+    Result<Option<crate::engine::client::Built>, String>,
+) {
+    let asked = std::time::Instant::now();
+    let (program, reply) = client.take_program(program, taken, PROGRAM_BOUND).await;
+    service::logging::phase("program", asked);
+    let taken = match reply {
+        Ok(EngineReply::ProgramApplied {
+            swapped: true,
+            built,
+        }) => Ok(Some(built)),
+        Ok(EngineReply::ProgramApplied { swapped: false, .. }) => Ok(None),
+        Ok(_) => Err("an unexpected reply to the program".to_owned()),
+        Err(error) => Err(error),
+    };
+    (program, taken)
+}
+
+/// How an engine took a program.
+pub(super) enum Ended {
+    Swapped(core::Program),
+    Declined(core::Program),
+    Failed(core::Program, String),
+}
+
+impl Ended {
+    /// The program's end as the machine takes it, at the time the updater gives.
+    pub(super) fn input(self) -> impl FnOnce(u64) -> core::Input {
+        move |now_ns| match self {
+            Self::Swapped(program) => program.swapped(now_ns),
+            Self::Declined(program) => program.declined(now_ns),
+            Self::Failed(program, reason) => program.failed(reason, now_ns),
+        }
+    }
+}
+
 impl Replica {
     /// Creates a new replica with an optional serving `client`; when `None`, the hold starts
     /// closed so a subsequent live update can recover the replica in place.
@@ -878,7 +952,7 @@ impl Replica {
         epochs: Arc<Epochs>,
         updates: std::sync::Weak<crate::updates::Updater>,
         adapters: Arc<std::sync::Mutex<BTreeMap<String, Adapter>>>,
-        routes: std::sync::Weak<Replicas>,
+        routes: std::sync::Weak<dyn Router>,
     ) -> Arc<Self> {
         let hold = Arc::new(RequestHold::new());
         let replica = Arc::new(Self {
@@ -888,7 +962,7 @@ impl Replica {
             migrator: Migrator::new(
                 Arc::clone(&hold),
                 options.migration_config.max_migrations,
-                routes,
+                Some(routes),
             ),
             hold: Arc::clone(&hold),
             control: std::sync::OnceLock::new(),

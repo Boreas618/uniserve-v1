@@ -34,7 +34,7 @@ use super::prepare::{
     Checkpoints, deployment, epoch_hosts, epoch_launches, installed_media, prepare_engine,
     replica_configs, stats_sink,
 };
-use super::replica::{ControlThrottle, EpochTarget, Replica, Replicas};
+use super::replica::{ControlThrottle, Ended, EpochTarget, Replica, Replicas, apply_program, take};
 use crate::config::{Config, Stated};
 use crate::engine::client::{EngineClient, EngineOp, EngineReply, Program};
 use crate::engine::control::{EngineControl, LaunchNumbers, NodeOp};
@@ -132,9 +132,6 @@ type Built = Arc<std::sync::Mutex<Option<Program>>>;
 /// host's retention.
 const RETAIN_BOUND: Duration = Duration::from_secs(660);
 
-/// How long a replica's engine may take a program: building the target's modules compiles them.
-const PROGRAM_BOUND: Duration = Duration::from_secs(600);
-
 /// Whether `program` asks an engine of a program update's: a replica's serving engine or its
 /// parked standby, as opposed to a promoted standby's.
 fn of_update(replicas: &[Arc<Replica>], program: &core::Program) -> bool {
@@ -214,62 +211,6 @@ async fn take_program(
         }
         Ok(None) => Ended::Declined(program),
         Err(reason) => Ended::Failed(program, reason),
-    }
-}
-
-/// Has `client`'s engine take `taken`, which `program` asks of it, and returns how it took it.
-pub(super) async fn take(client: &EngineClient, taken: Program, program: core::Program) -> Ended {
-    let (program, applied) = apply_program(client, program, taken).await;
-    match applied {
-        Ok(Some(_)) => Ended::Swapped(program),
-        Ok(None) => Ended::Declined(program),
-        Err(reason) => Ended::Failed(program, reason),
-    }
-}
-
-/// Has `client`'s engine execute `taken`, which `program` asks of it, from its next step, within
-/// [`PROGRAM_BOUND`]: the modules it built of it once it does, `None` when it declined it (its
-/// modules compute otherwise on the devices), or why it did not take it; with `program` back,
-/// whose end the caller makes of it. The engine's own command carries the updater's effect, so
-/// no program the updater did not ask for reaches an engine.
-async fn apply_program(
-    client: &EngineClient,
-    program: core::Program,
-    taken: Program,
-) -> (
-    core::Program,
-    Result<Option<crate::engine::client::Built>, String>,
-) {
-    let asked = std::time::Instant::now();
-    let (program, reply) = client.take_program(program, taken, PROGRAM_BOUND).await;
-    service::logging::phase("program", asked);
-    let taken = match reply {
-        Ok(EngineReply::ProgramApplied {
-            swapped: true,
-            built,
-        }) => Ok(Some(built)),
-        Ok(EngineReply::ProgramApplied { swapped: false, .. }) => Ok(None),
-        Ok(_) => Err("an unexpected reply to the program".to_owned()),
-        Err(error) => Err(error),
-    };
-    (program, taken)
-}
-
-/// How an engine took a program.
-pub(super) enum Ended {
-    Swapped(core::Program),
-    Declined(core::Program),
-    Failed(core::Program, String),
-}
-
-impl Ended {
-    /// The program's end as the machine takes it, at the time the updater gives.
-    pub(super) fn input(self) -> impl FnOnce(u64) -> core::Input {
-        move |now_ns| match self {
-            Self::Swapped(program) => program.swapped(now_ns),
-            Self::Declined(program) => program.declined(now_ns),
-            Self::Failed(program, reason) => program.failed(reason, now_ns),
-        }
     }
 }
 
