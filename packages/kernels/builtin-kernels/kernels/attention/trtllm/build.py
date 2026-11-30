@@ -81,8 +81,10 @@ def options(fields: dict[str, Any]) -> dict[str, Any]:
     causal = decode or fields["causal"]
     q_dtype_name = fields["dtype"]
     kv_dtype_name = fields.get("kv_dtype", q_dtype_name)
+    out_dtype_name = fields.get("out_dtype", q_dtype_name)
     q_dtype = DATA_TYPES[q_dtype_name]
     kv_dtype = DATA_TYPES[kv_dtype_name]
+    out_dtype = DATA_TYPES[out_dtype_name]
     separate_transformed_kv = (
         decode and q_dtype_name == "bf16" and kv_dtype_name == "f8e4m3"
     )
@@ -95,7 +97,7 @@ def options(fields: dict[str, Any]) -> dict[str, Any]:
     return {
         "mDataTypeQ": q_dtype,
         "mDataTypeKv": kv_dtype,
-        "mDataTypeO": q_dtype,
+        "mDataTypeO": out_dtype,
         "mHeadDimQk": fields["head_dim"],
         "mHeadDimV": fields["head_dim"],
         "mQkvLayout": "QkvLayout::PagedKv",

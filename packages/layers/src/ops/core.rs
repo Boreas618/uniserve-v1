@@ -984,7 +984,11 @@ impl Op for RopeKvStage {
             Arg::read_bound(arguments.queries),
             Arg::read_bound(arguments.slots),
             Arg::from(arguments.span),
-            Arg::write_bound(arguments.out.as_deref_mut()),
+            match arguments.out.as_deref_mut() {
+                Some(out) if out.is_bound() => Arg::Write(out),
+                Some(out) => Arg::Output(out),
+                None => Arg::Integer(0),
+            },
         ]
     }
 
@@ -1029,7 +1033,16 @@ impl Op for RopeKvStage {
             queries: queries.bound()?,
             slots: slots.bound()?,
             span: span.integer()?,
-            out: out.bound_mut()?,
+            out: match out {
+                Arg::Integer(0) => None,
+                Arg::Write(tensor) | Arg::Output(tensor) => Some(tensor),
+                other => {
+                    return Err(evoserve::Error::new(format!(
+                        "{}: expected out tensor or 0, got {other:?}",
+                        Self::NAME
+                    )));
+                }
+            },
         })
     }
 }

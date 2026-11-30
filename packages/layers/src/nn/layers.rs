@@ -1332,7 +1332,8 @@ impl Attention {
                 crate::ops::DEFAULT_SPAN,
             ),
         };
-        let mut staged_q = Tensor::temporary(&[tokens, heads, head_dim], query.dtype());
+        let out_dtype = query.dtype();
+        let mut staged_q = Tensor::unbound();
         call::<RopeKvStage>(RopeKvStageArgs {
             query: &query,
             key: &key,
@@ -1356,7 +1357,7 @@ impl Attention {
         })?;
         drop((query, key, value));
 
-        let mut attended = staged_q.like();
+        let mut attended = Tensor::temporary(&[tokens, heads, head_dim], out_dtype);
         call::<StagedAttention>(StagedAttentionArgs {
             query: &staged_q,
             past,
