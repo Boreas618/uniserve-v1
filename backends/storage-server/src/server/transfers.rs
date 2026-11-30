@@ -2033,6 +2033,15 @@ impl Server {
             .collect()
     }
 
+    /// The bytes the Transfer Server's CUDA context holds on `gpu`, or `0` if none is recorded.
+    pub(super) fn transfer_context_bytes(&self, gpu: [u8; 16]) -> u64 {
+        self.transfers
+            .contexts
+            .iter()
+            .find(|context| context.gpu == gpu)
+            .map_or(0, |context| context.bytes)
+    }
+
     /// The bandwidth of copies from host storage to `gpu` the connected
     /// Transfer Server measured, in bytes per second.
     pub(super) fn host_link(&self, gpu: [u8; 16]) -> Option<u64> {
