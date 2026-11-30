@@ -385,6 +385,7 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
+            final(self).copies == old(self).copies,
             final(self).blocks@ == old(self).blocks@,
     {
         let mut effects: Vec<Effect> = Vec::new();
@@ -449,6 +450,7 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
+            final(self).copies == old(self).copies,
             final(self).blocks@ == old(self).blocks@,
     {
         let mut rest = outputs;
@@ -459,6 +461,7 @@ impl BufferPool {
                 self.now == old(self).now,
                 self.regions@ == old(self).regions@,
                 self.groups == old(self).groups,
+                self.copies == old(self).copies,
                 self.blocks@ == old(self).blocks@,
             decreases rest@.len(),
         {
@@ -1442,6 +1445,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
+            final(self).copies == old(self).copies,
     {
         let client = queue.0;
         let shapes = match self.shapes(queue, group) {
@@ -1481,6 +1485,7 @@ impl BufferPool {
                 keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                self.copies == old(self).copies,
                 0 <= b <= sources@.len(),
             decreases sources@.len() - b,
         {
@@ -1659,6 +1664,7 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
+            final(self).copies == old(self).copies,
             final(self).blocks@ == old(self).blocks@,
     {
         if let Some(paged) = paged {

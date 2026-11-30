@@ -162,6 +162,7 @@ impl BufferPool {
             final(self).cache == old(self).cache,
             final(self).memories@ == old(self).memories@,
             final(self).groups == old(self).groups,
+            final(self).copies == old(self).copies,
     {
         while self.quota.len() <= space as usize
             invariant
@@ -173,6 +174,7 @@ impl BufferPool {
                 self.cache == old(self).cache,
                 self.memories@ == old(self).memories@,
                 self.groups == old(self).groups,
+                self.copies == old(self).copies,
             decreases (space as int) + 1 - self.quota@.len(),
         {
             let empty: Vec<(u64, u64)> = Vec::new();
@@ -195,6 +197,7 @@ impl BufferPool {
             final(self).cache == old(self).cache,
             final(self).memories@ == old(self).memories@,
             final(self).groups == old(self).groups,
+            final(self).copies == old(self).copies,
             final(self).quota@.len() == old(self).quota@.len(),
     {
         let mut ranges: Vec<(u64, u64)> = Vec::new();
@@ -2577,8 +2580,10 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
+            final(self).trial_cleared_spec(epoch),
+            final(self).cache_clears_epoch_spec(epoch),
     {
-        if let Some(tidx) = self.trial_find(epoch) {
+        if let Some(tidx) = self.trial.find(&epoch) {
             self.trial.set_val(tidx, false);
         }
         let mut i: usize = 0;
@@ -2588,7 +2593,19 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                old(self).trial.dom_spec().contains(epoch)
+                    ==> self.trial.dom_spec().contains(epoch) && !self.trial.map_view()[epoch],
                 0 <= i <= self.cache.keys_spec().len(),
+                forall|c: int|
+                    #![trigger self.cache.vals_spec()[c]]
+                    0 <= c < i ==> {
+                        let e = self.cache.vals_spec()[c];
+                        &&& (forall|d: int| 0 <= d < e.device@.len() ==> (#[trigger] e.device@[d]).1 != Some(epoch))
+                        &&& match e.host {
+                            Some((_, m, _)) => m != Some(epoch),
+                            None => true,
+                        }
+                    },
             decreases self.cache.keys_spec().len() - i,
         {
             let mut entry = super::Entry {
@@ -2605,6 +2622,7 @@ impl BufferPool {
                 invariant
                     dlen == entry.device@.len(),
                     0 <= d <= dlen,
+                    forall|q: int| 0 <= q < d ==> (#[trigger] entry.device@[q]).1 != Some(epoch),
                 decreases dlen - d,
             {
                 if entry.device[d].1 == Some(epoch) {
@@ -2620,6 +2638,23 @@ impl BufferPool {
             }
             self.cache.swap_val(i, &mut entry);
             i = i + 1;
+        }
+        proof {
+            assert forall|k: Key|
+                #![trigger self.cache.map_view()[k]]
+                self.cache.dom_spec().contains(k) implies {
+                    let e = self.cache.map_view()[k];
+                    &&& (forall|d: int| 0 <= d < e.device@.len() ==> (#[trigger] e.device@[d]).1 != Some(epoch))
+                    &&& match e.host {
+                        Some((_, m, _)) => m != Some(epoch),
+                        None => true,
+                    }
+                }
+            by {
+                let idx = choose|idx: int|
+                    0 <= idx < self.cache.keys_spec().len() && self.cache.keys_spec()[idx] == k;
+                self.cache.lemma_map_view_at(idx);
+            };
         }
     }
 
