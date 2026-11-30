@@ -1192,23 +1192,6 @@ impl Graphs {
         Ok(())
     }
 
-    /// Refreshes `executable` before replay and records its first instantiation's host time and,
-    /// for a graph whose device bytes no figure states yet, the device memory it took.
-    ///
-    /// The bytes are measured by the device's free memory across the instantiation
-    /// (`cuMemGetInfo`), a call that waits for the driver's resource lock: under load it took up
-    /// to 131 ms on the thread that replays, where an instantiation took 3 to 7 ms. A graph
-    /// captured again for a bucket whose graph was measured states that figure already
-    /// ([`Graph::instantiate`]), so a bucket is measured once, at its first instantiation in the
-    /// process, and never again at an update's switch.
-    fn refresh_executable(
-        device: platform::DeviceId,
-        executable: &mut Executable,
-        costs: &mut Costs,
-    ) -> Result<()> {
-        executable.refresh_costs(device, costs)
-    }
-
     /// Counts an eager forward's non-break profiled launches into `state`.
     fn record_eager_forward(state: &mut State, bucket: &Bucket) {
         let launched = state.profiles.get(bucket).map_or(0, |table| {
