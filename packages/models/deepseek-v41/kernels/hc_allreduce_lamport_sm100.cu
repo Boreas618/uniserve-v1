@@ -1456,17 +1456,37 @@ dsv41_bt_pub_reduce(
                  : "memory");
   }
 
-  // Phase 3: Stage-1 self-clean (ring has 3 slots, so next AllReduce uses `(seq+1)%3`).
-  if (active_self) {
+  // Stage-1 peer input lanes are self-cleaned in `dsv41_bt_consumer_320*` AFTER
+  // `griddepcontrol.launch_dependents`, so `dsv41_bt_pub_reduce` exits immediately upon
+  // `multimem.st` and lets Stage-2 consumer `residual` loads overlap with NVSwitch flight.
+}
+
+// Self-cleans the `NRanks - 1` Stage-1 peer input lanes for rows owned by `rank`, executed by
+// `dsv41_bt_consumer_320*` after `griddepcontrol.launch_dependents` (off the critical path) and
+// strictly before `__syncthreads()` + `bt_retire_sequence`.
+template <int NRanks>
+__device__ __forceinline__ void bt_clean_stage1_owned_row(
+    uint4* uc_slot, int64_t tok, int64_t rank, int tid) {
+  if ((tok & (NRanks - 1)) != rank) {
+    return;
+  }
+  constexpr int kRankShift = (NRanks == 2) ? 1 : (NRanks == 4) ? 2 : 3;
+  constexpr int64_t kBtInLaneU4 = (kBtInBytes / NRanks) >> 4;
+  constexpr int kRowU4 = 5120 / 8;  // 640
+  const int64_t local_row = tok >> kRankShift;
+  const int64_t in_idx0 = local_row * kRowU4 + static_cast<int64_t>(tid) * 2;
 #pragma unroll
-    for (int i = 0; i < NRanks - 1; ++i) {
-      uint4* p =
-          uc_slot + static_cast<int64_t>(peer_ranks[i]) * kBtInLaneU4 + local_row * kRowU4 + frag;
-      asm volatile("st.relaxed.gpu.global.v4.b32 [%0], {%1,%2,%3,%4};"
-                   :
-                   : "l"(p), "r"(kNegZero2), "r"(kNegZero2), "r"(kNegZero2), "r"(kNegZero2)
-                   : "memory");
-    }
+  for (int i = 1; i < NRanks; ++i) {
+    const int peer = (static_cast<int>(rank) + i) & (NRanks - 1);
+    uint4* p0 = uc_slot + static_cast<int64_t>(peer) * kBtInLaneU4 + in_idx0;
+    asm volatile("st.relaxed.gpu.global.v4.b32 [%0], {%1,%2,%3,%4};"
+                 :
+                 : "l"(p0), "r"(kNegZero2), "r"(kNegZero2), "r"(kNegZero2), "r"(kNegZero2)
+                 : "memory");
+    asm volatile("st.relaxed.gpu.global.v4.b32 [%0], {%1,%2,%3,%4};"
+                 :
+                 : "l"(p0 + 1), "r"(kNegZero2), "r"(kNegZero2), "r"(kNegZero2), "r"(kNegZero2)
+                 : "memory");
   }
 }
 
@@ -1515,6 +1535,7 @@ __global__ void __launch_bounds__(320, 2) dsv41_bt_consumer_320(
     uint8_t* __restrict__ scales_ptr,
     void* __restrict__ uc_lamport_base,
     uint64_t* __restrict__ lstate,
+    int64_t rank,
     int64_t rows,
     float eps,
     int32_t flags) {
@@ -1658,20 +1679,23 @@ __global__ void __launch_bounds__(320, 2) dsv41_bt_consumer_320(
                :
                : "l"(poll_p1), "r"(kNegZero2), "r"(kNegZero2), "r"(kNegZero2), "r"(kNegZero2)
                : "memory");
+  bt_clean_stage1_owned_row<NRanks>(uc_slot, tok, rank, tid);
 
+  __syncthreads();
   if (tid == 0) {
     bt_retire_sequence(lstate, seq, slot);
   }
 }
 
-// 1-wave 320-thread BT Stage-2 nonorm consumer (`op=4`, pre-Engram layers 0 & 13, `rows >= 77`).
+// 1-wave 320-thread BT Stage-2 nonorm consumer (`op=4`, pre-Engram layers 0 & 13).
 template <int NRanks>
 __global__ void __launch_bounds__(320, 2) dsv41_bt_consumer_320_nonorm(
     const __nv_bfloat16* residual_ptr,
     const float* weights_ptr,
     __nv_bfloat16* __restrict__ h_out_ptr,
     void* __restrict__ uc_lamport_base,
-    uint64_t* __restrict__ lstate) {
+    uint64_t* __restrict__ lstate,
+    int64_t rank) {
   constexpr int kRowU4 = 5120 / 8;  // 640
 
   const int64_t tok = static_cast<int64_t>(blockIdx.x);
@@ -1768,7 +1792,9 @@ __global__ void __launch_bounds__(320, 2) dsv41_bt_consumer_320_nonorm(
                :
                : "l"(poll_p1), "r"(kNegZero2), "r"(kNegZero2), "r"(kNegZero2), "r"(kNegZero2)
                : "memory");
+  bt_clean_stage1_owned_row<NRanks>(uc_slot, tok, rank, tid);
 
+  __syncthreads();
   if (tid == 0) {
     bt_retire_sequence(lstate, seq, slot);
   }
@@ -3335,14 +3361,15 @@ cudaError_t dispatch_hc_mode(
           dim3(rows_u, 1u, 1u),
           dim3(320u, 1u, 1u),
           stream,
-          res, w, g, ho, xo, co, so, uc_base, lstate, call->rows_or_count, call->eps, flags);
+          res, w, g, ho, xo, co, so, uc_base, lstate, call->rank, call->rows_or_count, call->eps,
+          flags);
     } else {
       return launch_pdl(
           dsv41_bt_consumer_320_nonorm<NRanks>,
           dim3(rows_u, 1u, 1u),
           dim3(320u, 1u, 1u),
           stream,
-          res, w, ho, uc_base, lstate);
+          res, w, ho, uc_base, lstate, call->rank);
     }
   }
 
