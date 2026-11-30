@@ -24,10 +24,12 @@ def compile(request):
     kernel = request.field("kernel")
     if kernel != "markov_argmax":
         raise SystemExit(f"unknown markov_argmax_sm100 kernel {kernel!r}")
+    rounded = bool(request.fields.get("rounded", False))
 
     unit = cuda.Unit(
         source=request.package / "markov_argmax_sm100.cu",
         standard="c++20",
+        definitions={"EVOSERVE_MARKOV_ROUNDED": rounded},
     )
     cuda.native(request, [unit], libraries=["cuda"])
     metadata = {

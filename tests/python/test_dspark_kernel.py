@@ -429,6 +429,164 @@ def test_the_fused_greedy_step_is_the_argmax_of_the_corrected_logits(
         chain.assert_argmax(best, depth)
 
 
+@pytest.mark.parametrize("rows", [1, 16, 64])
+def test_the_fused_greedy_step_matches_bf16_rounded_step(
+    tmp_path_factory: pytest.TempPathFactory,
+    dspark: ModuleType,
+    rows: int,
+) -> None:
+    """Fused sm_100a and fallback markov_argmax with EVOSERVE_MARKOV_ROUNDED=1
+    match BF16 step rounding (bf16(bf16(base) + bf16(bias))) over Ergo's shard.
+    """  # noqa: D205
+    if torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("the fused step's tcgen05 tiles run on Blackwell")
+    chain = Chain(
+        rows=rows,
+        depths=8,
+        vocabulary=262144,
+        shard=(32768, 32768, 32768),
+        seed=100 + rows,
+    )
+    operands = chain.device()
+    depth = 3
+
+    # Reference via markov_correct(ROUND=True, PDL=True).
+    corrected = torch.empty(
+        (rows, chain.stride), dtype=torch.float32, device="cuda"
+    )
+    dspark.markov_correct[
+        (triton_cdiv(chain.stride, 128), triton_cdiv(rows, 16))
+    ](
+        operands["embed"],
+        operands["prev"],
+        operands["head"],
+        operands["base"],
+        corrected,
+        rows,
+        chain.stride,
+        chain.columns,
+        depth,
+        chain.depths,
+        RANK=RANK,
+        ROUND=True,
+        BLOCK_M=16,
+        BLOCK_N=128,
+        BLOCK_K=64,
+        PDL=True,
+        num_warps=4,
+    )
+    torch.cuda.synchronize()
+    expected_vals, expected_idx = corrected[:, : chain.columns].max(dim=1)
+    expected_tokens = expected_idx + chain.first
+
+    # 1. Fused Blackwell tcgen05 kernel with -DEVOSERVE_MARKOV_ROUNDED=1.
+    lib_path = compiled(
+        SOURCES / "markov_argmax_sm100.cu",
+        tmp_path_factory.mktemp(f"markov_argmax_sm100_bf16_{rows}"),
+        "-DEVOSERVE_MARKOV_ROUNDED=1",
+        "-shared",
+        "-Xcompiler",
+        "-fPIC",
+        libraries=("cuda",),
+    )
+    lib = ctypes.CDLL(str(lib_path))
+    lib.evoserve_launch.restype = ctypes.c_int32
+    lib.evoserve_launch.argtypes = [ctypes.POINTER(Native), ctypes.c_void_p]
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    parts = max(1, min(math.ceil(chain.columns / 128), 2 * sms, 512))
+    partial = torch.empty((rows, parts, 2), dtype=torch.int32, device="cuda")
+    best = torch.full((rows, 2), -1, dtype=torch.int32, device="cuda")
+    call = Native(
+        operands["embed"].data_ptr(),
+        operands["prev"].data_ptr(),
+        operands["head"].data_ptr(),
+        operands["base"].data_ptr(),
+        partial.data_ptr(),
+        best.data_ptr(),
+        rows,
+        chain.stride,
+        chain.columns,
+        chain.first,
+        depth,
+        chain.depths,
+        chain.vocabulary,
+        parts,
+    )
+    status = lib.evoserve_launch(
+        ctypes.byref(call), torch.cuda.current_stream().cuda_stream
+    )
+    torch.cuda.synchronize()
+    assert status == 0, call.error
+
+    got_vals = best[:, 0].view(torch.float32)
+    got_tokens = best[:, 1].to(torch.int64)
+    # Every BF16-rounded value is exact modulo FP32 GEMM accumulation order.
+    torch.testing.assert_close(got_vals, expected_vals, atol=1e-2, rtol=1e-2)
+    assert torch.equal(got_vals, got_vals.to(torch.bfloat16).float()), (
+        "output value must be BF16-rounded"
+    )
+    # Rows without a BF16 tie at the top must pick the exact same token id.
+    top2 = corrected[:, : chain.columns].topk(2, dim=1).values
+    distinct = (top2[:, 0] - top2[:, 1]) > 1e-2
+    assert torch.equal(got_tokens[distinct], expected_tokens[distinct])
+
+    # 2. Fallback cubin with -DEVOSERVE_MARKOV_ROUNDED=1 (check exact match).
+    if rows == 16:
+        from cuda.bindings import driver
+
+        cubin_path = compiled(
+            SOURCES / "markov_argmax.cu",
+            tmp_path_factory.mktemp("markov_argmax_bf16"),
+            "-DEVOSERVE_MARKOV_ROUNDED=1",
+            "-cubin",
+        )
+        module = checked(driver.cuModuleLoadData(cubin_path.read_bytes()))
+        fn = checked(
+            driver.cuModuleGetFunction(module, b"evoserve_markov_local_argmax")
+        )
+        correction = (
+            operands["embed"][operands["prev"].to(torch.int64)].float()
+            @ operands["head"].float().T
+        ).contiguous()
+        fb_best = torch.full((rows, 2), -1, dtype=torch.int32, device="cuda")
+        args = (
+            (operands["base"].data_ptr(), ctypes.c_void_p),
+            (correction.data_ptr(), ctypes.c_void_p),
+            (fb_best.data_ptr(), ctypes.c_void_p),
+            (chain.stride, ctypes.c_int64),
+            (chain.columns, ctypes.c_int64),
+            (chain.first, ctypes.c_int64),
+            (depth, ctypes.c_int64),
+            (chain.depths, ctypes.c_int64),
+        )
+        checked(
+            driver.cuLaunchKernel(
+                fn,
+                rows,
+                1,
+                1,
+                256,
+                1,
+                1,
+                0,
+                torch.cuda.current_stream().cuda_stream,
+                (tuple(v for v, _ in args), tuple(t for _, t in args)),
+                0,
+            )
+        )
+        torch.cuda.synchronize()
+        base_rows = operands["base"][
+            torch.arange(rows, device="cuda") * chain.depths + depth
+        ]
+        fb_ref = (
+            base_rows.to(torch.bfloat16) + correction.to(torch.bfloat16)
+        ).float()
+        assert ints(fb_best[:, 1]) == ints(fb_ref.argmax(dim=1) + chain.first)
+        assert fb_best[:, 0].view(torch.float32).tolist() == (
+            fb_ref.max(dim=1).values.tolist()
+        )
+
+
 @pytest.mark.parametrize("rounded", [False, True])
 def test_the_corrected_logits_are_the_base_plus_the_bias_in_the_step_type(
     dspark: ModuleType, rounded: bool

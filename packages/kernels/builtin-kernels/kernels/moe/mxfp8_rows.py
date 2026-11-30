@@ -26,6 +26,7 @@ The kernel body imports nothing but Triton.
 
 import triton
 import triton.language as tl
+from evoserve_kernels import dependent_launch
 
 
 @triton.jit
@@ -37,8 +38,10 @@ def _mxfp8_rows_kernel(
     columns,
     x_stride,
     BLOCKS: tl.constexpr,  # noqa: N803
+    PDL: tl.constexpr = False,  # noqa: N803
 ):
     """Encode ``BLOCKS`` blocks of 32 elements of row ``program_id(0)``."""
+    dependent_launch.prologue(PDL)
     row = tl.program_id(0)
     first = tl.program_id(1) * BLOCKS
     if row >= rows:

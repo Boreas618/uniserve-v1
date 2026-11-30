@@ -667,6 +667,7 @@ fn encode_mxfp8(x: &Tensor, codes: &mut Tensor, scales: &mut Tensor) -> Result<(
             ("columns", I32_ARG),
             ("x_stride", I32_ARG),
             ("BLOCKS", Value::from(MXFP8_BLOCKS)),
+            ("PDL", Value::Bool(true)),
             ("num_warps", Value::Integer(4)),
         ],
     )?;
@@ -712,6 +713,7 @@ fn combine_normed(
             ("HIDDEN", Value::from(hidden)),
             ("TILE", Value::from(tile)),
             ("BLOCK", Value::from(block)),
+            ("PDL", Value::Bool(true)),
             (
                 "num_warps",
                 Value::Integer(if block >= 4096 { 16 } else { 8 }),
