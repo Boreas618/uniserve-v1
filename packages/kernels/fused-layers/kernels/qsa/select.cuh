@@ -10,11 +10,12 @@
 // 2051. A token of no request selects nothing (count 0). The order of the selected groups is
 // free. Three selectors serve the step's score width (`columns`, the block tables' groups):
 //
-// - up to 20480 groups: vLLM's histogram top-k (`vendor/vllm`), one block a token;
-// - a step of at most four tokens over more groups: a 12-bit radix pass on the score's order-
-//   preserving key, one cluster of blocks a token (`select_kernel`);
-// - any other step over more groups: an exact hierarchical top-512 over partitions of 4096
-//   groups (`partition_top512_kernel`), reduced until one partition remains.
+// - up to 20480 groups (or up to 36864 groups when rows > 4): vLLM's histogram top-k
+//   (`vendor/vllm`), one block a token with exact FP32 tie breaking and PDL;
+// - a step of at most four tokens over more than 20480 groups: a 12-bit radix pass on the
+//   score's order-preserving key, one cluster of blocks a token (`select_kernel`);
+// - any other step over more than 36864 groups: an exact hierarchical top-512 over partitions of
+//   4096 groups (`partition_top512_kernel`), reduced until one partition remains.
 
 #pragma once
 
@@ -56,6 +57,10 @@ __global__ __launch_bounds__(1024, 1) void histogram_select_kernel(const float* 
     __shared__ __align__(128) unsigned char scratch[sizeof(hist::Histogram4096Smem<512, 12>)];
     __shared__ int selected[512];
     int row = blockIdx.x;
+    // Wait for `index_scores_kernel` before reading step-produced `position`, `live`, `scores`,
+    // and let the attention kernel's TMEM/barrier prologue overlap this block's selection work.
+    cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
     Selected s = selected_of(position, live, tokens, row);
     int* out = chosen + int64_t(row) * SELECTION;
     if (!s.live) {

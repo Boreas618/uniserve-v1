@@ -92,6 +92,7 @@ const SELECTION: usize = 2052;
 
 /// The selection widths the module's histogram and radix selectors serve (`sparse_layer.cu`).
 const HISTOGRAM_COLUMNS: usize = 20480;
+const HISTOGRAM_COLUMNS_WIDE: usize = 36_864;
 const RADIX_COLUMNS: usize = 262_144;
 
 /// The selection width above which the radix selector ranks its boundary bin exactly.
@@ -450,13 +451,10 @@ fn rows_of(tokens: usize) -> usize {
 }
 
 /// The splits of a token's selection the attention runs in parallel (the module's rule,
-/// `attention_splits` in `sparse_layer.cu`): 33 for four rows; beyond, for an E4M3 cache 4 at 256
-/// rows (its tensor-memory kernel) and 8 below, for a BF16 cache 8 up to 64 rows and 4 beyond.
-fn splits_of(rows: usize, encoded: bool) -> usize {
+/// `attention_splits` in `sparse_layer.cu`): 33 for four rows, 8 up to 64 rows, and 4 beyond.
+fn splits_of(rows: usize) -> usize {
     match rows {
         0..=4 => 33,
-        256 if encoded => 4,
-        _ if encoded => 8,
         5..=64 => 8,
         _ => 4,
     }
@@ -836,8 +834,9 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
     let keys = context::pages(a.kv_present, a.layer, KEYS)?;
     let values = context::pages(a.kv_present, a.layer, VALUES)?;
     let mut scores = Tensor::temporary(&[rows, columns], DType::F32);
-    let partition = columns > HISTOGRAM_COLUMNS && (rows > FOUR || columns > RADIX_COLUMNS);
-    let radix = columns > HISTOGRAM_COLUMNS && !partition;
+    let partition = (rows > FOUR && columns > HISTOGRAM_COLUMNS_WIDE)
+        || (rows <= FOUR && columns > RADIX_COLUMNS);
+    let radix = rows <= FOUR && columns > HISTOGRAM_COLUMNS && columns <= RADIX_COLUMNS;
     let top_width = columns.div_ceil(4096) * 512;
     let (mut top_scores, mut top_indices) = match partition {
         true => (
@@ -860,7 +859,7 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
         false => Tensor::unbound(),
     };
     let mut chosen = Tensor::temporary(&[rows, SELECTION], DType::I32);
-    let splits = splits_of(rows, encoded);
+    let splits = splits_of(rows);
     let mut partial = Tensor::temporary(&[rows, HEADS, splits, HEAD], DType::F32);
     let mut lse = Tensor::temporary(&[rows, HEADS, splits], DType::F32);
     let mut attended = Tensor::temporary(&[rows, HEADS * HEAD], DType::Bf16);
@@ -1065,13 +1064,7 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
             FOUR => Tensor::temporary(&[groups * 2 * rows * 384], DType::F32),
             _ => Tensor::unbound(),
         };
-        let (mut activation, mut activation_scales) = match rows {
-            FOUR | MAX_ROWS => (Tensor::unbound(), Tensor::unbound()),
-            _ => (
-                Tensor::temporary(&[routes, 96], DType::U8),
-                Tensor::temporary(&[routes, 12], DType::U8),
-            ),
-        };
+        let (mut activation, mut activation_scales) = (Tensor::unbound(), Tensor::unbound());
         let mut routed = Tensor::temporary(&[routes, SPARSE_HIDDEN], DType::F32);
         Launch::new(Stage::Experts)
             .step(rows, tokens, at.multiprocessors)

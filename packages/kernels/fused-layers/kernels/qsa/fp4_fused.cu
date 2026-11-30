@@ -366,6 +366,9 @@ __global__ void expert_fused_kernel(const uint8_t* x, const uint8_t* xs,
     const int* active, const float* gs, const int* route_rows, const int* route_slots,
     int rows, float* out) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+    // Wait for routing and input quantization before reading `counts`, `active`, `route_*`, `x`.
+    cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
     int group = blockIdx.y;
     if (group >= counts[512]) return;
     int e = active[group], count = counts[e];
@@ -412,8 +415,17 @@ cudaError_t qsa_expert_fused(const uint8_t* a, const uint8_t* sfa, const uint8_t
     cudaError_t status = cudaFuncSetAttribute(fused_fp4::expert_fused_kernel,
         cudaFuncAttributeMaxDynamicSharedMemorySize, fused_fp4::SharedBytes);
     if (status != cudaSuccess) return status;
-    fused_fp4::expert_fused_kernel<<<dim3(1, groups), 128, fused_fp4::SharedBytes, stream>>>(
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t config{};
+    config.gridDim = dim3(1, groups);
+    config.blockDim = dim3(128);
+    config.dynamicSmemBytes = fused_fp4::SharedBytes;
+    config.stream = stream;
+    config.attrs = &attr;
+    config.numAttrs = 1;
+    return cudaLaunchKernelEx(&config, fused_fp4::expert_fused_kernel,
         a, sfa, first_tiled, down_tiled, counts, active, first_scales, route_rows, route_slots,
         rows, out);
-    return cudaGetLastError();
 }

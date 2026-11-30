@@ -52,6 +52,8 @@ __device__ __forceinline__ void route_quantize(const bf16* x, const float* first
 
 __global__ void route_quantize_kernel(const bf16* x, const float* first_scales, uint8_t* packed,
     fp8* sf) {
+    cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
     route_quantize(x, first_scales, packed, sf, blockIdx.x, blockIdx.y);
 }
 
@@ -178,6 +180,8 @@ __global__ void route_cutoff_kernel(const float* logits, int* counts,
     int* route_rows, int* route_slots, float* route_weights, int* active,
     int* slot_experts, int* slot_indices, bf16* shared_mid,
     int rows, int stride, const float* second_scales, float* route_scales) {
+    cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
     route_cutoff(logits, counts, route_rows, route_slots, route_weights, active,
         slot_experts, slot_indices, shared_mid, rows, stride, second_scales, route_scales);
 }
@@ -220,9 +224,10 @@ __global__ __launch_bounds__(256, 2) void gate_route_quantize_thirtytwo_kernel(
     auto grid = cooperative_groups::this_grid();
     int linear = blockIdx.y * gridDim.x + blockIdx.x;
     int index = linear * 256 + threadIdx.x;
-    if (index <= EXPERTS) counts[index] = 0;
-    dense_four_body<2560, true, false, 8>(x + blockIdx.y * 8 * H, weight,
+    dense_four_body<2560, true, true, 8>(x + blockIdx.y * 8 * H, weight,
         logits + blockIdx.y * 8 * GATE_ROWS, GATE_ROWS);
+    // Zero counts only after the programmatic dependency wait inside `dense_four_body`.
+    if (index <= EXPERTS) counts[index] = 0;
     grid.sync();
     if (blockIdx.y == 0 && blockIdx.x < 32)
         qsa_routing::route_cutoff(logits, counts, route_rows, route_slots, route_weights,
@@ -240,6 +245,9 @@ __global__ __launch_bounds__(128, 6) void expert_reduce_packed_collective_kernel
     const float* routed, const float* weights, const float* shared, const float* gate,
     const float* route_scales, uint4* output, int packs, int gate_stride,
     uint8_t* multicast, uint8_t* unicast, uint32_t* state, uint64_t stride, int rank) {
+    // Wait for routed experts and shared product before reading Lamport state and step outputs.
+    cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
     LamportPacked collective;
     collective.initialize(multicast, unicast, state, stride, rank);
     int index = blockIdx.x * blockDim.x + threadIdx.x;
@@ -279,16 +287,24 @@ __global__ __launch_bounds__(32, 8) void expert_reduce_shared_four_kernel(const 
     const float* gate, const int* slot_experts, const float* second_scales, bf16* output,
     int gate_stride, uint8_t* multicast, uint8_t* unicast, uint32_t* state, uint64_t stride,
     int rank, int rows) {
+    int lane = threadIdx.x, channel = blockIdx.x * 4 + lane / 8;
+    // Preload immutable `shared_weight` while routed experts finish.
+    uint4 w_loaded[3];
+    #pragma unroll
+    for (int tile = 0; tile < 3; ++tile) {
+        int k = tile * 64 + (lane % 8) * 8;
+        w_loaded[tile] = {0, 0, 0, 0};
+        if (k < ED) w_loaded[tile] = *reinterpret_cast<const uint4*>(shared_weight + channel * ED + k);
+    }
+    cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
     LamportFour collective;
     collective.initialize(multicast, unicast, state, stride, rank);
-    int lane = threadIdx.x, channel = blockIdx.x * 4 + lane / 8;
     float even[4] = {}, odd[4] = {};
     #pragma unroll
     for (int tile = 0; tile < 3; ++tile) {
         int k = tile * 64 + (lane % 8) * 8;
-        uint4 loaded = {0, 0, 0, 0};
-        if (k < ED) loaded = *reinterpret_cast<const uint4*>(shared_weight + channel * ED + k);
-        unsigned words[4] = {loaded.x, loaded.y, loaded.z, loaded.w};
+        unsigned words[4] = {w_loaded[tile].x, w_loaded[tile].y, w_loaded[tile].z, w_loaded[tile].w};
         float2 w[4];
         #pragma unroll
         for (int j = 0; j < 4; ++j) w[j] = unpack_bf16_pair(words[j]);
