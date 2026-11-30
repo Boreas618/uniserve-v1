@@ -144,17 +144,20 @@ extern "C" int32_t evoserve_launch(const evoserve_paged_attention_call* call, vo
       !dtype_of(call->dtype_output, output_type)) {
     return refuse_call("the trtllm module serves bf16, fp16 and fp8 e4m3");
   }
-  // An FP8 cache is a separate trade: the launch code reads one E4M3 block scale
-  // per sixteen elements of the head dimension per key, per head and per page,
-  // while the call carries one FP32 scale per page, so a call here cannot hand
-  // the kernel the scales it reads.
+  // Plain FP8 E4M3 caches hold unit-scale values (`k_scale = v_scale = 1.0`, no block scale
+  // tensors — per-16 E4M3 block scales in trtllm-gen are NVFP4 E2M1 only). On decode with BF16
+  // queries and BF16 output, FlashInfer's `SeparateKv` transform kernels support grouped
+  // multi-token verification and CGA SMEM reduction without quantizing queries.
   if (key_value_type == DATA_TYPE_E4M3) {
-    return refuse_call(
-        "the trtllm module serves an unquantized cache: trtllm-gen reads E4M3 block scales "
-        "per sixteen head elements and the call carries one scale per page");
+    if (call->phase != EVOSERVE_PHASE_DECODE || query_type != DATA_TYPE_BF16 ||
+        output_type != DATA_TYPE_BF16) {
+      return refuse_call(
+          "the trtllm module serves a unit-scale E4M3 cache on decode with bf16 queries and "
+          "bf16 output");
+    }
   }
   if (call->key_scale != nullptr || call->value_scale != nullptr) {
-    return refuse_call("an unquantized cache takes no scales");
+    return refuse_call("the trtllm module takes no per-page scale pointers");
   }
   if (call->out == nullptr || call->query == nullptr || call->key == nullptr ||
       call->value == nullptr || call->page_table == nullptr || call->seq_lens == nullptr ||
@@ -224,7 +227,12 @@ extern "C" int32_t evoserve_launch(const evoserve_paged_attention_call* call, vo
 
   TllmGenFmhaRunnerParams params{};
   params.lseScale = 1.0f;
-  params.mBf16QFp8KvTransformMode = Bf16QFp8KvTransformMode::Full;
+  const bool bf16q_fp8kv_decode = decode && query_type == DATA_TYPE_BF16 &&
+                                  key_value_type == DATA_TYPE_E4M3 &&
+                                  output_type == DATA_TYPE_BF16;
+  params.mBf16QFp8KvTransformMode = bf16q_fp8kv_decode
+                                        ? Bf16QFp8KvTransformMode::SeparateKv
+                                        : Bf16QFp8KvTransformMode::Full;
   params.qPtr = const_cast<void*>(call->query);
   params.kPtr = const_cast<void*>(call->key);
   params.vPtr = const_cast<void*>(call->value);
