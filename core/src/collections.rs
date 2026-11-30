@@ -728,6 +728,15 @@ impl<K: TableKey, V> DenseMap<K, V> {
     {
     }
 
+    /// Length equality between dense key and value storage for any well-formed map.
+    pub proof fn lemma_wf_lens(&self)
+        requires
+            self.wf(),
+        ensures
+            self.vals_spec().len() == self.keys_spec().len(),
+    {
+    }
+
     /// Key-value agreement between dense index `idx` and [`Self::map_view`].
     pub proof fn lemma_map_view_at(&self, idx: int)
         requires
@@ -815,8 +824,19 @@ impl<K: TableKey, V> DenseMap<K, V> {
             final(self).keys_spec() == old(self).keys_spec(),
             final(self).vals_spec() =~= old(self).vals_spec().update(idx as int, *old(val)),
             *final(val) == old(self).vals_spec()[idx as int],
+            final(self).dom_spec() =~= old(self).dom_spec(),
+            final(self).map_view()
+                =~= old(self).map_view().insert(old(self).keys_spec()[idx as int], *old(val)),
+            *final(val) == old(self).map_view()[old(self).keys_spec()[idx as int]],
     {
+        let ghost old_vals = self.vals@;
+        proof {
+            self.lemma_map_view_at(idx as int);
+        }
         self.vals.set_and_swap(idx, val);
+        proof {
+            self.lemma_map_view_after_swap_val(old_vals, idx as int, *old(val));
+        }
     }
 
     /// Replaces the value at dense index `idx` in place in O(1) without touching keys or hash slots.
@@ -830,8 +850,15 @@ impl<K: TableKey, V> DenseMap<K, V> {
             final(self).vals_spec().len() == final(self).keys_spec().len(),
             final(self).keys_spec() == old(self).keys_spec(),
             final(self).vals_spec() =~= old(self).vals_spec().update(idx as int, val),
+            final(self).dom_spec() =~= old(self).dom_spec(),
+            final(self).map_view()
+                =~= old(self).map_view().insert(old(self).keys_spec()[idx as int], val),
     {
+        let ghost old_vals = self.vals@;
         self.vals.set(idx, val);
+        proof {
+            self.lemma_map_view_after_swap_val(old_vals, idx as int, val);
+        }
     }
 
     /// Clears all entries and resets the index table in O(1).

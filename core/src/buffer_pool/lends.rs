@@ -908,6 +908,7 @@ impl BufferPool {
                 self.regions@.len() == old(self).regions@.len(),
                 taken@.len() == wanted@.len(),
                 0 <= wi2 <= wanted@.len(),
+                forall|c: int| 0 <= c < copies@.len() ==> !(#[trigger] copies@[c]).fill,
             decreases wanted@.len() - wi2,
         {
             let (class, at, count, _, _) = wanted[wi2];
@@ -923,6 +924,7 @@ impl BufferPool {
                     wi2 < wanted@.len(),
                     blk_list_len == taken@[wi2 as int]@.len(),
                     0 <= bi <= blk_list_len,
+                    forall|c: int| 0 <= c < copies@.len() ==> !(#[trigger] copies@[c]).fill,
                 decreases blk_list_len - bi,
             {
                 let position = sat_add_u32(at, bi as u32);
