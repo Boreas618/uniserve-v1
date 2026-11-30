@@ -41,9 +41,8 @@ pub(crate) const TILE_TOKENS: [usize; 5] = [8, 16, 32, 64, 128];
 pub(crate) const GEMM_WORKSPACE: usize = 65_536;
 
 /// The imbalance FlashInfer's tile choice allows the busiest expert over the even split of the
-/// routes (`flashinfer.utils.calculate_tile_tokens_dim`), as a ratio of tenths: 4.0 to cover
-/// Zipfian routing skew without splitting hot experts across multiple weight-reading tiles.
-const IMBALANCE_TENTHS: usize = 40;
+/// routes (`flashinfer.utils.calculate_tile_tokens_dim`), as a ratio of tenths: 1.3.
+const IMBALANCE_TENTHS: usize = 13;
 
 /// The dynamic shared memory one block of a per-route kernel may take without opting in.
 const ROUTES_SHARED: usize = 48 * 1024;
@@ -87,20 +86,20 @@ fn tactic(tokens: usize, top: usize, held: usize, (width, hidden): (usize, usize
     Tactic::Tiles { tile, cluster }
 }
 
-/// The sort's token tile of a step of `routes` total routes over `experts` total experts in the
-/// block, among `tiles` (ascending): the routes the busiest expert is expected to take — the
-/// global even split `routes / experts` scaled by [`IMBALANCE_TENTHS`] before integer division
-/// and rounded up to a power of two — or the largest tile when it takes more. Under expert
-/// parallelism (`held < experts`), each rank still sees the global `routes / experts` density per
-/// held expert rather than `routes / held`, while [`IMBALANCE_TENTHS`] covers Zipfian skew.
+/// The sort's token tile of a step of `routes` routes over `held` experts, among `tiles`
+/// (ascending): FlashInfer's choice (`flashinfer.utils.calculate_tile_tokens_dim`), the routes
+/// the busiest expert is expected to take — the even split `routes / held` scaled by
+/// [`IMBALANCE_TENTHS`] and rounded up to a power of two — or the largest tile when it takes
+/// more. Sizing against `held` (rank-local experts) preserves wider MMA tiles and 2-CTA cluster
+/// execution (`tile >= 64`) on memory-bandwidth-bound quantized MoE blocks, avoiding weight
+/// re-reads when Zipfian routing skew sends many tokens to a single held expert.
 ///
 /// The choice reads the bucket's extents alone, never the routing, so every replay of a
 /// captured step launches the modules its capture compiled.
-pub(crate) fn token_tile(routes: usize, experts: usize, tiles: &[usize]) -> usize {
-    let denom = experts.max(1);
-    let even = routes / denom;
+pub(crate) fn token_tile(routes: usize, held: usize, tiles: &[usize]) -> usize {
+    let even = routes / held.max(1);
     let min_tile = if even >= 4 { 16 } else { 8 };
-    let busiest = (routes.saturating_mul(IMBALANCE_TENTHS) / (10 * denom))
+    let busiest = (even * IMBALANCE_TENTHS / 10)
         .max(1)
         .next_power_of_two()
         .max(min_tile);
