@@ -176,6 +176,11 @@ impl Mtp {
         &self.chain
     }
 
+    /// Whether this drafter carries the fused SM100a attention block.
+    pub fn has_fused_attention(&self) -> bool {
+        self.fused_attention.is_some()
+    }
+
     /// The drafter's input streams `S0`, `[tokens, C · H]`, of the tokens `ids` after the rows of
     /// `streams`: each stream of the normalized streams projected by `fc_hidden`, plus the
     /// projected embedding, in FP32 and rounded once.
@@ -305,5 +310,9 @@ impl<'c> MtpStep<DraftContexts<'c>> for Drafting<'_> {
         self.target
             .rotary()
             .forward(&self.target.coordinates(positions)?)
+    }
+
+    fn needs_chained_rope(&self, rows: usize) -> bool {
+        !(self.symmetric_four && rows <= FUSED_STEP_TOKENS && self.mtp.has_fused_attention())
     }
 }

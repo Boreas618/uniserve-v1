@@ -93,6 +93,13 @@ pub trait MtpStep<C: ?Sized> {
 
     /// The rotation factors of `positions` (`[tokens]`, or `[axes, tokens]`).
     fn rope(&self, positions: &Tensor) -> Result<(Tensor, Tensor)>;
+
+    /// Whether a chained draft pass of `rows` rows reads precomputed `(cos, sin)` tables from
+    /// [`Self::rope`]. Drafters whose fused attention computes rotations internally from
+    /// `inv_freq` return `false` to skip the unused trigonometric pass.
+    fn needs_chained_rope(&self, _rows: usize) -> bool {
+        true
+    }
 }
 
 /// The draft cache of a drafter whose layer keeps `context` (an appended context of one layer),
@@ -337,15 +344,27 @@ impl MtpChain {
         draft_cols.push(drafter.greedy(&current_hidden)?);
 
         // 3. The chained passes `1..drafts`, one token a row (`span = 1`). The rotation of every
-        //    chained pass is evaluated once, in one launch.
+        //    chained pass is evaluated once in one launch when the drafter consumes `(cos, sin)`.
         if chain_steps > 0 {
-            let (all_cos, all_sin) = drafter.rope(&chain_pos)?;
+            let chained_rope = match drafter.needs_chained_rope(rows) {
+                true => Some(drafter.rope(&chain_pos)?),
+                false => None,
+            };
 
             for s in 0..chain_steps {
                 let step_lens = chain_lens.narrow(0, s, 1)?.reshape(&[rows])?;
                 let step_slots = chain_slots.narrow(0, s, 1)?.reshape(&[rows])?;
-                let step_cos = all_cos.narrow(0, s * rows, rows)?;
-                let step_sin = all_sin.narrow(0, s * rows, rows)?;
+                let step_rope = match &chained_rope {
+                    Some((all_cos, all_sin)) => Some((
+                        all_cos.narrow(0, s * rows, rows)?,
+                        all_sin.narrow(0, s * rows, rows)?,
+                    )),
+                    None => None,
+                };
+                let rope_refs = match &step_rope {
+                    Some((cos, sin)) => (cos, sin),
+                    None => (&unbound, &unbound),
+                };
                 let step_pos = chain_pos.narrow(pos_axes.min(2) - 1, s * rows, rows)?;
 
                 let next_hidden = drafter.step(
@@ -353,7 +372,7 @@ impl MtpChain {
                     &current_hidden,
                     Pass {
                         positions: &step_pos,
-                        rope: (&step_cos, &step_sin),
+                        rope: rope_refs,
                         lengths: &step_lens,
                         offsets: &chain_offsets,
                         queries: &chain_queries,
@@ -364,8 +383,7 @@ impl MtpChain {
                     contexts,
                 )?;
                 drop((
-                    step_cos,
-                    step_sin,
+                    step_rope,
                     step_pos,
                     step_lens,
                     step_slots,
@@ -375,7 +393,7 @@ impl MtpChain {
                 draft_cols.push(drafter.greedy(&next_hidden)?);
                 current_hidden = next_hidden;
             }
-            drop((all_cos, all_sin));
+            drop(chained_rope);
         }
         drop((
             current_hidden,
