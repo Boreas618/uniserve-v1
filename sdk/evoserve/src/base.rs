@@ -9,7 +9,9 @@
 
 pub use crate::abi::Part;
 use crate::abi::{Argument, DType, Level};
-use crate::checkpoint::Layout;
+use crate::boundary::{
+    Acceptance, Arena, Event, Fill, Layout, Media, Page, Properties, Trial,
+};
 use crate::interface::{Interface, Proxy};
 use crate::mesh::{Axis, DeviceMesh, Split};
 use crate::objects::{
@@ -145,16 +147,6 @@ pub mod test_objects {
             Some(dispatcher) => (dispatcher, result),
             None => panic!("test object dispatcher was removed while in scope"),
         }
-    }
-
-    /// Runs `body` with the checkpoint lent as `handle`, as the base lends one to a package's
-    /// `Model::open` or `Processor::open` for the call: its calls reach the dispatcher in scope
-    /// ([`scope`]) as interface `Checkpoint` on `handle`.
-    pub fn lend_checkpoint<R>(
-        handle: u32,
-        body: impl FnOnce(&crate::checkpoint::Checkpoint) -> R,
-    ) -> R {
-        body(&crate::checkpoint::Checkpoint::from_handle(handle))
     }
 
     pub(super) fn call(handle: u32, interface: &str, method: u32, input: &[u8]) -> Result<Vec<u8>> {
@@ -485,12 +477,12 @@ pub fn checkpoint_drafts(checkpoint: u32) -> u32 {
 }
 
 /// How the deployment's verifications accept drafts (`speculative_config`).
-pub fn checkpoint_acceptance(checkpoint: u32) -> crate::progress::Acceptance {
+pub fn checkpoint_acceptance(checkpoint: u32) -> Acceptance {
     Proxy::<dyn CheckpointObject>::new(checkpoint).acceptance()
 }
 
 /// The properties of the rank's GPU (`compute::properties`).
-pub fn properties() -> Result<crate::compute::Properties> {
+pub fn properties() -> Result<Properties> {
     Proxy::<dyn DeviceObject>::startup()?.properties()
 }
 
@@ -547,7 +539,7 @@ pub fn symmetric(
     name: &str,
     bytes: usize,
     local_bytes: usize,
-    fill: crate::runtime::collective::Fill,
+    fill: Fill,
 ) -> Result<Option<(Vec<u32>, u64, u64)>> {
     let count = |value: usize| {
         u64::try_from(value)
@@ -855,18 +847,18 @@ pub fn request_extra(request: u64, name: &str) -> Option<String> {
 }
 
 /// The record of the media request `request`; `None` for a token request.
-pub fn request_media(request: u64) -> Option<crate::request::Media> {
+pub fn request_media(request: u64) -> Option<Media> {
     service::<dyn RequestStoreObject>().media(request)
 }
 
 /// Every arena of the host, by its number ([`crate::allocator::arenas`]).
-pub fn allocator_arenas() -> Vec<crate::allocator::Arena> {
+pub fn allocator_arenas() -> Vec<Arena> {
     service::<dyn AllocatorHostObject>().arenas()
 }
 
 /// The next batch of the pages the base holds in arena `arena`, from byte `from` on
 /// ([`crate::allocator::held`]).
-pub fn allocator_held(arena: u32, from: u64) -> Vec<crate::allocator::Page> {
+pub fn allocator_held(arena: u32, from: u64) -> Vec<Page> {
     service::<dyn AllocatorHostObject>().held(arena, from)
 }
 
@@ -931,12 +923,12 @@ pub fn series_count(series: u32, window_ns: u64) -> u64 {
 }
 
 /// The active update trial, as exposed by the base to controllers (`controller::trial()`).
-pub fn controller_trial() -> Option<crate::controller::Trial> {
+pub fn controller_trial() -> Option<Trial> {
     service::<dyn ControllerHostObject>().trial()
 }
 
 /// The lifecycle events the base lends to the controller's call (`controller::events()`).
-pub fn controller_events() -> Vec<crate::controller::Event> {
+pub fn controller_events() -> Vec<Event> {
     service::<dyn ControllerHostObject>().events()
 }
 

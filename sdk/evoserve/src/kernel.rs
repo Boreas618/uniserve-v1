@@ -354,10 +354,10 @@ pub trait Op: 'static {
 /// what they compute is trusted as the base's own: only the built-in packages' module registers
 /// a kernel at one of these paths, once, and no registration covers it, at the path or below it.
 pub const RESERVED: [&str; 4] = [
-    crate::progress::PrepareInputs::NAME,
-    crate::progress::Commit::NAME,
-    crate::progress::CompactEntries::NAME,
-    crate::context::CopyPages::NAME,
+    abi::OP_PREPARE_INPUTS,
+    abi::OP_COMMIT,
+    abi::OP_COMPACT_ENTRIES,
+    abi::OP_COPY_PAGES,
 ];
 
 /// The operator of [`RESERVED`] whose kernels' paths hold `key` (the operator's name, or a path

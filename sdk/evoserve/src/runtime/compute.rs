@@ -8,6 +8,7 @@
 use serde::Serialize;
 
 use crate::Result;
+pub use crate::boundary::Properties;
 use crate::abi::{self, Argument};
 use crate::base;
 pub use crate::kernel::Arg;
@@ -139,20 +140,6 @@ impl From<bool> for Value {
 
 /// A named value a kernel is compiled for.
 pub type Constant = (&'static str, Value);
-
-/// The properties of the rank's device a kernel derives its tactics from (CUDA's device
-/// properties, `cudaDeviceProp`): its compute capability and its multiprocessor count.
-///
-/// A profile run on the meta device and a capture on the GPU are handed the same properties, those
-/// of the rank's GPU, so a tactic chosen from them launches the same grid on both sides and the
-/// two launch tables agree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
-pub struct Properties {
-    /// The compute capability, `(major, minor)`: `(10, 0)` for a data-center Blackwell GPU.
-    pub capability: (u32, u32),
-    /// The streaming multiprocessors one grid's blocks are spread over.
-    pub multiprocessors: u32,
-}
 
 /// The properties of the rank's device ([`Properties`]).
 ///

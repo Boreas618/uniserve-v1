@@ -251,27 +251,7 @@ pub struct Muxing {
     pub sample_rate: u32,
 }
 
-/// A conversation to render, as JSON: `messages` as the client sent them; `tools`, the tools
-/// the model may call, absent when it may call none; `chat_template_kwargs`, the deployment's
-/// template arguments with the request's over them; `reasoning_effort`; and
-/// `add_generation_prompt` and `continue_final_message`, how the prompt ends after the
-/// conversation, absent when the request states none.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Messages {
-    json: Vec<u8>,
-}
-
-impl Messages {
-    /// The conversation `json`.
-    pub fn new(json: Vec<u8>) -> Self {
-        Self { json }
-    }
-
-    /// The conversation as JSON.
-    pub fn json(&self) -> &[u8] {
-        &self.json
-    }
-}
+pub use crate::boundary::Messages;
 
 /// A conversation lowered into the model's prompt.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
