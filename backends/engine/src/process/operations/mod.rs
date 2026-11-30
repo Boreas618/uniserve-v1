@@ -446,14 +446,11 @@ fn operate(
                 .as_ref()
                 .is_some_and(|options| options.reshapes(&serving));
             let shapes = match &options {
-                // The room a shape takes follows from its forwards' allocations, whatever keys
-                // its modules are compiled under.
-                Some(options) if reshapes => super::generation::measure(
+                Some(options) if reshapes => super::generation::measure_for_room(
                     workers,
                     binding,
-                    None,
+                    options,
                     &super::shapes::runner_options(config, options)?,
-                    None,
                 )?,
                 _ => super::generation::Shapes::new(),
             };
