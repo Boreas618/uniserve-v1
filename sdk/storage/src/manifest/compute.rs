@@ -7,8 +7,8 @@ use std::ops::Range;
 use super::layout::{Encoding, Field, Logical, Piece, Segment};
 use super::region::{Span, atoms, volume};
 use super::{
-    Binding, Conversion, Copy, Endpoint, Error, Fill, Gpu, LinkLoad, Manifest, Mapping, Missing,
-    Reason, Request, Result, Side, Space, Staging,
+    Binding, Conversion, ConversionField, Copy, Endpoint, Error, Fill, Gpu, LinkLoad, Manifest,
+    Mapping, Missing, Reason, Request, Result, Side, Space, Staging,
 };
 use crate::Key;
 use crate::transfer::LinkEnd;
@@ -99,6 +99,9 @@ struct Context<'r> {
     request: &'r Request,
     /// Source fields by logical tensor.
     sources: HashMap<&'r str, Vec<FieldRef>>,
+    /// Encoded fields by `(side, rank)` then `group`, so group staging and conversion planning
+    /// resolve members in O(group size) without scanning every field or aliasing by tensor name.
+    groups: HashMap<(Side, u32), HashMap<&'r str, Vec<FieldRef>>>,
     /// Source regions by GPU, retained allocation, byte offset and length.
     chunks: HashMap<(LinkEnd, Key, u64, u64), SourceChunk>,
     /// Each measured link's bandwidth in bytes per second.
@@ -108,16 +111,26 @@ struct Context<'r> {
 impl<'r> Context<'r> {
     fn new(request: &'r Request) -> Result<Self> {
         let mut sources: HashMap<&str, Vec<FieldRef>> = HashMap::new();
+        let mut groups: HashMap<(Side, u32), HashMap<&str, Vec<FieldRef>>> = HashMap::new();
         let mut chunks = HashMap::new();
         for (rank, source) in request.source.ranks.iter().enumerate() {
             for (storage, held) in source.storages.iter().enumerate() {
                 held.layout.validate()?;
                 for (field, value) in held.layout.fields.iter().enumerate() {
-                    sources.entry(&value.tensor).or_default().push(FieldRef {
+                    let at = FieldRef {
                         rank: rank as u32,
                         storage: storage as u32,
                         field: field as u32,
-                    });
+                    };
+                    sources.entry(&value.tensor).or_default().push(at);
+                    if let Encoding::Encoded { group, .. } = &value.encoding {
+                        groups
+                            .entry((Side::Source, rank as u32))
+                            .or_default()
+                            .entry(group.as_str())
+                            .or_default()
+                            .push(at);
+                    }
                 }
                 for (chunk, value) in held.chunks.iter().enumerate() {
                     chunks
@@ -131,8 +144,8 @@ impl<'r> Context<'r> {
                 }
             }
         }
-        for target in &request.target.ranks {
-            for held in &target.storages {
+        for (rank, target) in request.target.ranks.iter().enumerate() {
+            for (storage, held) in target.storages.iter().enumerate() {
                 held.layout.validate()?;
                 if held
                     .chunks
@@ -142,6 +155,20 @@ impl<'r> Context<'r> {
                     return Err(Error::Manifest(
                         "remote storage is a source; submit the request on the target host".into(),
                     ));
+                }
+                for (field, value) in held.layout.fields.iter().enumerate() {
+                    if let Encoding::Encoded { group, .. } = &value.encoding {
+                        groups
+                            .entry((Side::Target, rank as u32))
+                            .or_default()
+                            .entry(group.as_str())
+                            .or_default()
+                            .push(FieldRef {
+                                rank: rank as u32,
+                                storage: storage as u32,
+                                field: field as u32,
+                            });
+                    }
                 }
             }
         }
@@ -168,6 +195,7 @@ impl<'r> Context<'r> {
         Ok(Self {
             request,
             sources,
+            groups,
             chunks,
             bandwidth,
         })
@@ -186,6 +214,13 @@ impl<'r> Context<'r> {
 
     fn sources_for(&self, tensor: &str) -> &[FieldRef] {
         self.sources.get(tensor).map_or(&[], Vec::as_slice)
+    }
+
+    fn group_fields(&self, side: Side, rank: u32, group: &str) -> &[FieldRef] {
+        self.groups
+            .get(&(side, rank))
+            .and_then(|by_group| by_group.get(group))
+            .map_or(&[], Vec::as_slice)
     }
 
     fn matching_chunk(
@@ -766,32 +801,31 @@ impl<'c, 'r> Draft<'c, 'r> {
         let mut bytes = 0;
         let mut fields = Vec::new();
         let mut encoding = None;
-        for (storage, held) in self.context.rank(side, rank).storages.iter().enumerate() {
-            for field in &held.layout.fields {
-                if let Encoding::Encoded {
-                    name,
-                    group: named,
-                    canonical,
-                } = &field.encoding
-                    && named == group
-                {
-                    let canonical = canonical.as_ref().ok_or_else(|| {
-                        Error::Manifest(format!(
-                            "field {} of group {group} has no canonical form",
-                            field.tensor
-                        ))
-                    })?;
-                    let extent = canonical
-                        .shape
-                        .iter()
-                        .zip(&canonical.strides)
-                        .map(|(extent, stride)| extent.saturating_sub(1) * stride)
-                        .sum::<u64>()
-                        + 1;
-                    bytes = bytes.max(canonical.offset + extent * field.element);
-                    fields.push((storage as u32, field.tensor.clone()));
-                    encoding = Some(name.clone());
-                }
+        for &at in self.context.group_fields(side, rank, group) {
+            let field = self.context.field(side, at);
+            if let Encoding::Encoded {
+                name, canonical, ..
+            } = &field.encoding
+            {
+                let canonical = canonical.as_ref().ok_or_else(|| {
+                    Error::Manifest(format!(
+                        "field {} of group {group} has no canonical form",
+                        field.tensor
+                    ))
+                })?;
+                let extent = canonical
+                    .shape
+                    .iter()
+                    .zip(&canonical.strides)
+                    .map(|(extent, stride)| extent.saturating_sub(1) * stride)
+                    .sum::<u64>()
+                    + 1;
+                bytes = bytes.max(canonical.offset + extent * field.element);
+                fields.push(ConversionField {
+                    storage: at.storage,
+                    field: at.field,
+                });
+                encoding = Some(name.clone());
             }
         }
         let encoding = encoding.ok_or_else(|| {
@@ -849,8 +883,17 @@ impl<'c, 'r> Draft<'c, 'r> {
     fn need(&mut self, at: FieldRef, form: Form, logical: Vec<Span>) {
         let context = self.context;
         let field = context.field(Side::Target, at);
-        // Sources of the same tensor, element type and logical shape, each
+        // Sources of the same tensor, element type and logical shape whose
+        // region intersects `logical` on every axis (excluding disjoint slices
+        // of stacked tensors so they neither slow planning nor fragment atoms),
         // read as stored when affine and in canonical form otherwise.
+        let overlaps = |held: &Logical| {
+            logical.iter().enumerate().all(|(dim, span)| {
+                held.segments[dim]
+                    .iter()
+                    .any(|segment| segment.span.intersect(span).is_some())
+            })
+        };
         let sources: Vec<(FieldRef, Form, &Logical)> = context
             .sources_for(&field.tensor)
             .iter()
@@ -861,12 +904,13 @@ impl<'c, 'r> Draft<'c, 'r> {
                 }
                 // An encoded source without a canonical form gives its
                 // bytes whole only (`encoded_group`).
-                match &other.encoding {
-                    Encoding::Affine => Some((source, Form::Stored, &other.logical)),
-                    Encoding::Encoded { canonical, .. } => canonical
-                        .as_ref()
-                        .map(|canonical| (source, Form::Canonical, &canonical.logical)),
-                }
+                let (source_form, held) = match &other.encoding {
+                    Encoding::Affine => (Form::Stored, &other.logical),
+                    Encoding::Encoded { canonical, .. } => {
+                        (Form::Canonical, &canonical.as_ref()?.logical)
+                    }
+                };
+                overlaps(held).then_some((source, source_form, held))
             })
             .collect();
         // Each dimension's atoms against every source segment.
@@ -983,19 +1027,15 @@ impl<'c, 'r> Draft<'c, 'r> {
             }
             return Ok(());
         }
-        let target = context.rank(Side::Target, rank);
-        let convertible = target.storages.iter().all(|held| {
-            held.layout
-                .fields
-                .iter()
-                .all(|field| match &field.encoding {
-                    Encoding::Encoded {
-                        group: named,
-                        canonical,
-                        ..
-                    } if named == group => canonical.is_some(),
-                    _ => true,
-                })
+        let members = context.group_fields(Side::Target, rank, group);
+        let convertible = members.iter().all(|&at| {
+            matches!(
+                &context.field(Side::Target, at).encoding,
+                Encoding::Encoded {
+                    canonical: Some(_),
+                    ..
+                }
+            )
         });
         if !convertible {
             // Without a canonical form the fields no source holds as they
@@ -1028,33 +1068,20 @@ impl<'c, 'r> Draft<'c, 'r> {
             return Ok(());
         }
         // The group converts from canonical once every field of it is
-        // there: need each field's canonical region.
+        // there: need each member field's canonical region by its exact
+        // `FieldRef`, even when multiple groups share a logical tensor name.
         let staging = self.staging(Side::Target, rank, group)?;
-        let Some(conversion) = self.decodes.get(&staging) else {
+        if !self.decodes.contains_key(&staging) {
             return Err(Error::Manifest(format!("group {group} has no conversion")));
-        };
-        let fields = conversion.fields.clone();
-        for (storage, tensor) in fields {
-            let held = &target.storages[storage as usize].layout;
-            let Some((index, member)) = held
-                .fields
-                .iter()
-                .enumerate()
-                .find(|(_, member)| member.tensor == tensor)
-            else {
-                continue;
-            };
+        }
+        for &member_at in members {
+            let member = context.field(Side::Target, member_at);
             let Encoding::Encoded {
                 canonical: Some(canonical),
                 ..
             } = &member.encoding
             else {
                 continue;
-            };
-            let member_at = FieldRef {
-                rank,
-                storage,
-                field: index as u32,
             };
             let boxes: Vec<Vec<Span>> = product_spans(&canonical.logical);
             for logical in boxes {

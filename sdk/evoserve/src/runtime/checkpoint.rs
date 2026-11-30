@@ -293,6 +293,66 @@ impl std::fmt::Display for Layout {
     }
 }
 
+impl std::str::FromStr for Layout {
+    type Err = Error;
+
+    /// Parses the stable layout name produced by [`std::fmt::Display`] (row order, tile packing,
+    /// and optional `_padded_<rows>x<columns>` multiples).
+    fn from_str(name: &str) -> Result<Self> {
+        let invalid = || Error::new(format!("unknown weight layout `{name}`"));
+        let (base, padding) = match name.split_once("_padded_") {
+            Some((base, padding)) => {
+                let (rows, columns) = padding.split_once('x').ok_or_else(invalid)?;
+                let rows: u32 = rows.parse().map_err(|_| invalid())?;
+                let columns: u32 = columns.parse().map_err(|_| invalid())?;
+                if rows == 0 || columns == 0 || (rows == 1 && columns == 1) {
+                    return Err(invalid());
+                }
+                (base, Padding { rows, columns })
+            }
+            None => (name, Padding::NONE),
+        };
+        let (prefix, tiles) = [
+            ("row_major", Tiles::RowMajor),
+            ("block_k", Tiles::BlockMajorK),
+            ("swizzled_128x4", Tiles::Swizzled),
+        ]
+        .into_iter()
+        .find_map(|(suffix, tiles)| {
+            if base == suffix {
+                Some(("", tiles))
+            } else {
+                base.strip_suffix(suffix)
+                    .and_then(|head| head.strip_suffix('_'))
+                    .filter(|head| !head.is_empty())
+                    .map(|head| (head, tiles))
+            }
+        })
+        .ok_or_else(invalid)?;
+        let rows = match prefix {
+            "" => Rows::Stored,
+            "up_gate" => Rows::Shuffled { gated: true },
+            "down" => Rows::Shuffled { gated: false },
+            other => {
+                let block = other
+                    .strip_prefix("expanded")
+                    .ok_or_else(invalid)?
+                    .parse::<u32>()
+                    .map_err(|_| invalid())?;
+                if block == 0 {
+                    return Err(invalid());
+                }
+                Rows::Expanded { block }
+            }
+        };
+        Ok(Self {
+            rows,
+            padding,
+            tiles,
+        })
+    }
+}
+
 /// A position in a checkpoint's tree of tensor names (`model.layers.3.self_attn`).
 #[derive(Clone, Debug)]
 pub struct Weights<'checkpoint> {
@@ -598,5 +658,61 @@ impl Op for Load {
             .map(|tensor| std::mem::ManuallyDrop::new(tensor).handle())
             .unwrap_or(0);
         Ok(vec![handle])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Layout, Padding, Rows, Tiles};
+
+    #[test]
+    fn layout_display_and_from_str_round_trip() {
+        let rows = [
+            Rows::Stored,
+            Rows::Shuffled { gated: false },
+            Rows::Shuffled { gated: true },
+            Rows::Expanded { block: 32 },
+        ];
+        let tiles = [Tiles::RowMajor, Tiles::BlockMajorK, Tiles::Swizzled];
+        let paddings = [
+            Padding::NONE,
+            Padding {
+                rows: 128,
+                columns: 1,
+            },
+            Padding {
+                rows: 1,
+                columns: 64,
+            },
+            Padding {
+                rows: 128,
+                columns: 64,
+            },
+        ];
+        for row in rows {
+            for tile in tiles {
+                for padding in paddings {
+                    let layout = Layout {
+                        rows: row,
+                        padding,
+                        tiles: tile,
+                    };
+                    let text = layout.to_string();
+                    assert_eq!(text.parse::<Layout>().ok(), Some(layout), "{text}");
+                }
+            }
+        }
+        for invalid in [
+            "",
+            "_row_major",
+            "unknown_block_k",
+            "expanded0_swizzled_128x4",
+            "expanded_swizzled_128x4",
+            "up_gate_block_k_padded_0x1",
+            "up_gate_block_k_padded_1x1",
+            "up_gate_block_k_padded_128",
+        ] {
+            assert!(invalid.parse::<Layout>().is_err(), "{invalid}");
+        }
     }
 }
